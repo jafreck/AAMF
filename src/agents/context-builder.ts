@@ -1,6 +1,7 @@
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { AgentName, AgentContext, type AgentPayloadByName } from './types.js';
 import { AGENT_CONTEXT_SCHEMAS } from './contracts.js';
+import { AGENT_REGISTRY } from './registry.js';
 import { MigrationConfig } from '../config/schema.js';
 import { writeJson, ensureDir } from '../util/fs.js';
 import type { RuntimePaths } from '../core/runtime-paths.js';
@@ -44,14 +45,14 @@ export class ContextBuilder {
     taskId?: string,
     payload?: AgentPayloadByName[A] | object,
   ): Promise<{ contextPath: string; outputPath: string }> {
-    const context = this.createContext(agent, phase, taskId, payload as Record<string, unknown> | undefined);
+    const { context, outputPath } = this.createContext(agent, phase, taskId, payload as Record<string, unknown> | undefined);
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `${agent}-${taskId ?? 'main'}-${timestamp}.json`;
     const contextDir = join(this.progressDir, 'artifacts', 'contexts');
     await ensureDir(contextDir);
     const contextPath = join(contextDir, filename);
     await writeJson(contextPath, context);
-    return { contextPath, outputPath: context.outputPath };
+    return { contextPath, outputPath };
   }
 
   private isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,7 +111,7 @@ export class ContextBuilder {
     phase: PhaseId,
     taskId?: string,
     payload?: Record<string, unknown>,
-  ): AgentContext {
+  ): { context: AgentContext; outputPath: string } {
     const base: Omit<AgentContext, 'inputFiles' | 'outputPath' | 'payload'> = {
       agent,
       projectName: this.config.projectName,
@@ -135,8 +136,15 @@ export class ContextBuilder {
     const mergedPayload = payload || agentPayload
       ? { ...(payload ?? {}), ...(agentPayload ?? {}) }
       : undefined;
-    const context = { ...base, inputFiles: Array.from(new Set(inputFiles)), outputPath, payload: mergedPayload };
-    return AGENT_CONTEXT_SCHEMAS[agent].parse(context) as AgentContext;
+    const scenario = AGENT_REGISTRY[agent];
+    const responseOnly = scenario.artifactPolicy === 'structured-only' && !scenario.capabilities.includes('write');
+    const context = {
+      ...base,
+      inputFiles: Array.from(new Set(inputFiles)),
+      ...(!responseOnly ? { outputPath } : {}),
+      payload: mergedPayload,
+    };
+    return { context: AGENT_CONTEXT_SCHEMAS[agent].parse(context) as AgentContext, outputPath };
   }
 
   /**

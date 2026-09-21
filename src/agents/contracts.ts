@@ -170,16 +170,16 @@ function taskContextSchema<A extends AgentName>(
 export const AGENT_CONTEXT_SCHEMAS = {
   'knowledge-builder': contextSchema('knowledge-builder', PayloadSchemas['knowledge-builder']),
   'migration-planner': contextSchema('migration-planner', PayloadSchemas['migration-planner']),
-  adjudicator: contextSchema('adjudicator', PayloadSchemas.adjudicator),
+  adjudicator: contextSchema('adjudicator', PayloadSchemas.adjudicator).extend({ outputPath: z.never().optional() }),
   'code-migrator': taskContextSchema('code-migrator', PayloadSchemas['code-migrator']),
-  'parity-verifier': taskContextSchema('parity-verifier', PayloadSchemas['parity-verifier']),
+  'parity-verifier': taskContextSchema('parity-verifier', PayloadSchemas['parity-verifier']).extend({ outputPath: z.never().optional() }),
   'test-writer': taskContextSchema('test-writer', PayloadSchemas['test-writer']),
   'parity-failure-resolver': taskContextSchema('parity-failure-resolver', PayloadSchemas['parity-failure-resolver']),
-  'final-parity-checker': contextSchema('final-parity-checker', PayloadSchemas['final-parity-checker']),
+  'final-parity-checker': contextSchema('final-parity-checker', PayloadSchemas['final-parity-checker']).extend({ outputPath: z.never().optional() }),
   'e2e-test-crafter': contextSchema('e2e-test-crafter', PayloadSchemas['e2e-test-crafter']),
   'documentation-writer': contextSchema('documentation-writer', PayloadSchemas['documentation-writer']),
-  'idiomatic-reviewer': taskContextSchema('idiomatic-reviewer', PayloadSchemas['idiomatic-reviewer']),
-  'idiomatic-planner': contextSchema('idiomatic-planner', PayloadSchemas['idiomatic-planner']),
+  'idiomatic-reviewer': taskContextSchema('idiomatic-reviewer', PayloadSchemas['idiomatic-reviewer']).extend({ outputPath: z.never().optional() }),
+  'idiomatic-planner': contextSchema('idiomatic-planner', PayloadSchemas['idiomatic-planner']).extend({ outputPath: z.never().optional() }),
   'idiomatic-refactorer': taskContextSchema('idiomatic-refactorer', PayloadSchemas['idiomatic-refactorer']),
 } satisfies Record<AgentName, z.ZodTypeAny>;
 

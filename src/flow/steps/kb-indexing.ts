@@ -36,7 +36,7 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_INDEX_TIMEOUT_MS = 5 * 60_000;
 const LORE_VERSION = '0.4.2';
-const AAMF_INDEX_FINGERPRINT_KEY = 'aamf_index_fingerprint_v2';
+const AAMF_INDEX_FINGERPRINT_KEY = 'aamf_index_fingerprint_v3';
 const COMPILATION_DATABASE_PATHS = [
   'compile_commands.json',
   'build/compile_commands.json',
@@ -111,10 +111,19 @@ async function resolveSourceRevision(rootDir: string): Promise<SourceRevision | 
     const repositoryRoot = await realpath(repositoryRootOutput.trim());
     const canonicalRoot = await realpath(rootDir);
     if (!isPathWithin(repositoryRoot, canonicalRoot)) return null;
+    const sourcePath = relative(repositoryRoot, canonicalRoot).replaceAll('\\', '/');
+    const headSha = headOutput.trim();
+    if (sourcePath) {
+      const { stdout: objectType } = await execFileAsync(
+        'git', ['-C', repositoryRoot, 'cat-file', '-t', `${headSha}:${sourcePath}`],
+        { encoding: 'utf8' },
+      );
+      if (objectType.trim() !== 'tree') return null;
+    }
     return {
       repositoryRoot,
-      sourcePath: relative(repositoryRoot, canonicalRoot).replaceAll('\\', '/'),
-      headSha: headOutput.trim(),
+      sourcePath,
+      headSha,
     };
   } catch {
     return null;
@@ -193,7 +202,7 @@ export async function computeKbInputFingerprint(
     }),
   );
   const hash = createHash('sha256');
-  hash.update('aamf-lore-index-v2\0');
+  hash.update('aamf-lore-index-v3\0');
   hash.update(stableJson({
     rootDir: canonicalRoot,
     sourceRevision: await resolveSourceRevision(canonicalRoot),
@@ -868,8 +877,11 @@ export async function prepareExistingKbForUse(ctx: MigrationFlowContext): Promis
     const db = lore.openDb(ctx.paths.kbDbFile);
     try {
       const storedFingerprint = lore.getLoreMeta(db, AAMF_INDEX_FINGERPRINT_KEY);
-      if (!storedFingerprint || storedFingerprint !== inputs.currentFingerprint) {
-        throw new Error('knowledge-base inputs changed or lack AAMF cache identity');
+      if (!storedFingerprint) {
+        throw new Error('knowledge base lacks the current AAMF cache identity (v3); a certified rebuild is required');
+      }
+      if (storedFingerprint !== inputs.currentFingerprint) {
+        throw new Error('knowledge-base inputs changed');
       }
       if (!hasPersistedEmbeddings(lore, db, inputs.embeddingModelName)) {
         throw new Error('knowledge base lacks compatible persisted embeddings');

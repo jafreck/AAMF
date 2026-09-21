@@ -411,7 +411,10 @@ Here are the tasks:
     });
 
     it('should validate AdjudicatorSchema', () => {
-      expect(() => AdjudicatorSchema.parse({ status: 'completed' })).not.toThrow();
+      expect(() => AdjudicatorSchema.parse({
+        status: 'completed',
+        decision: { selectedOption: 'Option A', rationale: 'Preserves dependency order' },
+      })).not.toThrow();
     });
 
     it('should validate CodeMigratorSchema', () => {
@@ -550,7 +553,7 @@ intermediate text
     });
 
     it('should handle CRLF line endings in the fenced block', () => {
-      const stdout = '```aamf-json\r\n{"status":"completed"}\r\n```';
+      const stdout = '```aamf-json\r\n{"status":"completed","decision":{"selectedOption":"Option A","rationale":"Preserves dependency order"}}\r\n```';
       const result = parseAamfOutput(stdout, AdjudicatorSchema);
       expect(result.parsed).toBe(true);
     });

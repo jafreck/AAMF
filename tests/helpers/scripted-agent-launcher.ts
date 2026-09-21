@@ -85,9 +85,6 @@ export class ScriptedAgentLauncher {
       case 'migration-planner':
         await write(join(context.outputPath, 'strategy.md'), '# Migration Strategy\n');
         break;
-      case 'adjudicator':
-        await write(context.outputPath, '# Adjudication\n\nUse the deterministic strategy.\n');
-        break;
       case 'code-migrator': {
         const targetFiles = this.stringArray(context.payload?.targetFiles);
         for (const targetFile of targetFiles) {
@@ -133,6 +130,7 @@ export class ScriptedAgentLauncher {
         }
         break;
       }
+      case 'adjudicator':
       case 'parity-verifier':
       case 'parity-failure-resolver':
       case 'final-parity-checker':
@@ -151,6 +149,18 @@ export class ScriptedAgentLauncher {
       tokenUsage: { prompt: 10, completion: 5, total: 15 },
     };
 
+    if (context.agent === 'adjudicator') {
+      return {
+        ...base,
+        outputFiles: [],
+        decision: {
+          selectedOption: 'Strategy A',
+          rationale: 'Dependency-led migration preserves shared-state contracts.',
+          tradeOffs: ['Later complete CLI usability'],
+          risks: [{ description: 'Integration defects', mitigation: 'Independent interoperability fixtures' }],
+        },
+      };
+    }
     if (context.agent === 'parity-verifier') {
       return { ...base, parity: 'pass', issues: [] };
     }
@@ -189,7 +199,7 @@ export class ScriptedAgentLauncher {
       stdout: `\`\`\`aamf-json\n${JSON.stringify(parsedOutput)}\n\`\`\``,
       stderr: '',
       tokenUsage: { input: 10, output: 5 },
-      outputPath: context.outputPath,
+      outputPath: invocation.outputPath,
       outputExists: (options.outputFiles?.length ?? 0) > 0,
       error: options.error,
       extensions: {

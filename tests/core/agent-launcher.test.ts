@@ -12,12 +12,19 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { AgentLauncher, buildBackendRuntimeConfig, toFrameworkInvocation, registerAamfAgentBackends } from '../../src/core/agent-launcher.js';
+import { AgentLauncher, buildBackendRuntimeConfig, buildScenarioInvocationRequest, toFrameworkInvocation, registerAamfAgentBackends } from '../../src/core/agent-launcher.js';
 import { createMockConfig, createSilentLogger } from '../helpers/mocks.js';
 import type { AgentInvocation } from '../../src/agents/types.js';
 import { TokenTracker } from '../../src/budget/token-tracker.js';
 import { CostEstimator } from '../../src/budget/cost-estimator.js';
 import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
+import { AGENT_REGISTRY } from '../../src/agents/registry.js';
+
+const COMPLETED_ADJUDICATION = `\`\`\`aamf-json\n${JSON.stringify({
+  status: 'completed',
+  outputFiles: [],
+  decision: { selectedOption: 'Strategy A', rationale: 'Preserves dependency order', tradeOffs: [], risks: [] },
+})}\n\`\`\``;
 
 describe('buildBackendRuntimeConfig', () => {
   it('should map copilot runtime to "copilot" backend', () => {
@@ -64,6 +71,32 @@ describe('buildBackendRuntimeConfig', () => {
     });
     const rtConfig = buildBackendRuntimeConfig(config);
     expect(rtConfig.environment.extraPath).toEqual(['/usr/local/bin', '/opt/bin']);
+  });
+});
+
+describe('buildScenarioInvocationRequest', () => {
+  it.each(Object.values(AGENT_REGISTRY))('honors $name artifact policy', (scenario) => {
+    const outputPath = '/tmp/runtime-output';
+    const request = buildScenarioInvocationRequest({
+      agent: scenario.name,
+      contextPath: '/tmp/context.json',
+      outputPath,
+      phase: scenario.phases[0]!,
+      workItemId: 'main',
+    }, '/tmp');
+
+    if (scenario.artifactPolicy === 'structured-only' && !scenario.capabilities.includes('write')) {
+      expect(request).toContain('final aamf-json response only (no filesystem artifact)');
+      expect(request).toContain('Do not create or modify files. Set outputFiles to []');
+      expect(request).not.toContain(outputPath);
+    } else if (scenario.artifactPolicy === 'structured-only') {
+      expect(request).toContain(`Available output path: ${outputPath}`);
+      expect(request).toContain('Filesystem artifacts are optional');
+      expect(request).not.toContain('Do not create or modify files');
+    } else {
+      expect(request).toContain(`Expected output: ${outputPath}`);
+      expect(scenario.capabilities).toContain('write');
+    }
   });
 });
 
@@ -196,7 +229,7 @@ describe('AgentLauncher token usage post-processing', () => {
       success: true,
       timedOut: false,
       duration: 100,
-      stdout: 'Agent output with useful content\n```aamf-json\n{"status":"completed"}\n```',
+      stdout: `Agent output with useful content\n${COMPLETED_ADJUDICATION}`,
       stderr: '',
       tokenUsage: 0,
       outputPath: '',
@@ -408,7 +441,7 @@ describe('AgentLauncher token usage post-processing', () => {
     const { launcher, contextPath, tempDir } = await createHarness({
       agentBackend: { runtime: 'claude-code', cliCommand: 'claude' },
     });
-    const assistantText = 'Completed\n```aamf-json\n{"status":"completed","outputFiles":[]}\n```';
+    const assistantText = `Completed\n${COMPLETED_ADJUDICATION}`;
     const rawEnvelope = JSON.stringify({
       type: 'result',
       subtype: 'success',
@@ -756,10 +789,20 @@ describe('AgentLauncher token usage post-processing', () => {
       agent: 'adjudicator' as const,
       exitCode: 0,
       processSuccess: true,
-      stdout: '```aamf-json\n{"status":"completed","outputFiles":[]}\n```',
+      stdout: COMPLETED_ADJUDICATION,
       removeArtifact: true,
       expectedSuccess: true,
       expectedFailureKind: undefined,
+    },
+    {
+      name: 'rejects adjudicator completion without a structured decision',
+      agent: 'adjudicator' as const,
+      exitCode: 0,
+      processSuccess: true,
+      stdout: '```aamf-json\n{"status":"completed","outputFiles":[]}\n```',
+      removeArtifact: true,
+      expectedSuccess: false,
+      expectedFailureKind: 'structured-output',
     },
     {
       name: 'accepts parity scope reduction without a filesystem artifact',
@@ -803,7 +846,7 @@ describe('AgentLauncher token usage post-processing', () => {
       agent,
       contextPath,
       outputPath: '',
-      phase: agent === 'final-parity-checker' ? 5 : 2,
+      phase: agent === 'adjudicator' ? 3 : agent === 'final-parity-checker' ? 5 : 2,
       workItemId: '',
     });
 

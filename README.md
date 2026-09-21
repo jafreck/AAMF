@@ -196,9 +196,9 @@ Both runtimes follow the same lifecycle. AAMF compiles and validates every activ
      └─ VS Code environment variables stripped from child process
 
 3. Invocation metadata is delivered in the dynamic request:
-     context path, project root, phase, work item, and expected output path
+     context path, project root, phase, work item, and scenario-specific output contract
 
-4. The agent reads its context, performs reasoning, writes output files
+4. The agent reads its context, returns structured output, and writes files only when permitted
      └─ stdout/stderr streamed live to .live.log files
      └─ 30s heartbeat logs agent activity
      └─ 10s output directory polling detects new files
@@ -261,7 +261,7 @@ The runtime always uses `@jafreck/lore` in Phase 0 to build a SQLite knowledge-b
 1. Derives a trusted SCIP scope from `source.languages`, `source.includePatterns`, and `source.excludePatterns`, intersected with the Lore walker.
 2. Runs structural indexing with LSP explicitly disabled and only the execution capabilities granted in `kbIndex.execution`.
 3. Enforces a migration-grade policy, including configured required symbols and calls, then repeats the same walker, branch, scope, and policy during revalidation.
-4. Reuses a KB only when its v2 content/configuration/toolchain identity matches and revalidation succeeds. Rebuilds use a candidate database so failure preserves the last valid KB.
+4. Reuses a KB only when its v3 content/configuration/toolchain identity matches and revalidation succeeds. Rebuilds use a candidate database so failure preserves the last valid KB.
 5. Optionally initializes embeddings (requires Python + sentence-transformers) when `kbIndex.embeddings.enabled` is set.
 6. Starts an HTTP MCP server on a random local port, making the KB queryable by all downstream agents.
 
@@ -280,7 +280,7 @@ The `knowledge-builder` agent documents all modules, producing a structured know
 Phase 3 is a multi-step flow:
 
 1. **Step 3a:** `migration-planner` reads the knowledge base + impact assessment and writes planning artifacts under `artifacts/planning/` (notably `groups.json` and `strategy.md`). The planner's context includes the `ExecutionStrategy` so it can produce dependency-safe module groups compatible with the configured execution mode.
-2. **Adjudication:** If the planner writes `competing-strategies.md`, the runtime spawns `adjudicator` to select the best strategy.
+2. **Adjudication:** If the planner writes `competing-strategies.md`, the runtime spawns the read-only `adjudicator` to select the best strategy. It returns a `decision` with the selected option, rationale, trade-offs, and risks in its final `aamf-json` response, with `outputFiles: []`. AAMF validates the decision and atomically saves `artifacts/adjudication/adjudication-result.md` under the runtime root before completing planning; the agent does not write the report.
 3. **Step 3b:** `task-decomposer` is launched in parallel per module group (via `ParallelExecutor` + `RetryExecutor`). Outputs are validated against a Zod schema and merged into `artifacts/planning/tasks-merged.json`.
 
 ### Phase 4: Iterative Migration

@@ -206,14 +206,15 @@ describe('ContextBuilder', () => {
     });
 
     it('should route adjudicator to competing strategies file', async () => {
-      const { contextPath } = await builder.buildContext('adjudicator', 3, undefined, {
+      const { contextPath, outputPath } = await builder.buildContext('adjudicator', 3, undefined, {
         competingStrategiesFile: '/tmp/strategies.md',
         decisionType: 'migration-strategy',
       });
       const context = await readJson<AgentContext>(contextPath);
 
       expect(context.inputFiles).toContain('/tmp/strategies.md');
-      expect(context.outputPath).toContain('adjudication-result.md');
+      expect(context).not.toHaveProperty('outputPath');
+      expect(outputPath).toContain('adjudication-result.md');
     });
 
     it('should default adjudicator decisionType and allow empty competing strategies input', async () => {
@@ -222,7 +223,7 @@ describe('ContextBuilder', () => {
 
       expect(context.inputFiles).toEqual([]);
       expect(context.payload?.decisionType).toBe('migration-strategy');
-      expect(context.outputPath).toContain('adjudication-result.md');
+      expect(context).not.toHaveProperty('outputPath');
     });
 
     it('should route code-migrator with task-specific source/target files', async () => {
@@ -344,7 +345,7 @@ describe('ContextBuilder', () => {
       ]));
       expect(context.payload?.sourceFiles).toEqual(['src/auth.py', 'src/session.py']);
       expect(context.payload?.targetFiles).toEqual(['src/auth.ts', 'src/session.ts']);
-      expect(context.outputPath).toBe('/tmp/target');
+      expect(context).not.toHaveProperty('outputPath');
     });
 
     it('should include taskScope in parity-verifier payload when provided', async () => {
@@ -741,7 +742,7 @@ describe('ContextBuilder', () => {
       expect(context.inputFiles).toContain('/tmp/source');
       expect(context.inputFiles).toContain('/tmp/target');
       expect(context.inputFiles.some((f: string) => f.includes('migration-plan.md'))).toBe(true);
-      expect(context.outputPath).toBe('/tmp/target');
+      expect(context).not.toHaveProperty('outputPath');
     });
 
     it('should route e2e-test-crafter to KB architecture docs', async () => {
@@ -769,7 +770,7 @@ describe('ContextBuilder', () => {
       const context = await readJson<AgentContext>(contextPath);
 
       expect(context.inputFiles).toContain('/tmp/target');
-      expect(context.outputPath).toBe('/tmp/target');
+      expect(context).not.toHaveProperty('outputPath');
     });
 
     it('should round-trip an idiomatic-refactorer task and include every task file', async () => {
@@ -818,11 +819,18 @@ describe('ContextBuilder', () => {
         ...(agent === 'idiomatic-planner' ? { reviewFindings: { issues: [] } } : {}),
         ...(agent === 'idiomatic-refactorer' ? { task: { files: ['src/a.ts'] } } : {}),
       };
-      const { contextPath } = await builder.buildContext(agent, phaseByAgent[agent] ?? 0, 'contract', payload);
+      const { contextPath, outputPath } = await builder.buildContext(agent, phaseByAgent[agent] ?? 0, 'contract', payload);
       const context = await readJson<AgentContext>(contextPath);
       expect(context.agent).toBe(agent);
       expect(context.payload?.callerMarker).toBe(agent);
       expect(() => AGENT_REGISTRY[agent].contextSchema.parse(context)).not.toThrow();
+      const scenario = AGENT_REGISTRY[agent];
+      if (scenario.artifactPolicy === 'structured-only' && !scenario.capabilities.includes('write')) {
+        expect(context).not.toHaveProperty('outputPath');
+        expect(scenario.contextSchema.safeParse({ ...context, outputPath }).success).toBe(false);
+      } else {
+        expect(context.outputPath).toBe(outputPath);
+      }
     });
 
   });

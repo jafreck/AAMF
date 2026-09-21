@@ -74,6 +74,31 @@ describe('ScenarioPromptCatalog', () => {
     expect(prompt.byteLength).toBeLessThanOrEqual(MAX_SCENARIO_PROMPT_BYTES);
   });
 
+  it('keeps adjudication response-only with a typed decision contract', async () => {
+    const prompt = (await ScenarioPromptCatalog.load()).get('adjudicator');
+
+    expect(prompt.capabilities).not.toContain('write');
+    expect(prompt.capabilities).not.toContain('execute');
+    expect(prompt.instructions).toContain('Do not create or modify files');
+    expect(prompt.instructions).toContain('AAMF validates your decision and persists the report itself');
+    expect(prompt.instructions).toContain('outputFiles: []');
+    expect(extractOutputSchema(prompt.instructions)).toMatchObject({
+      properties: {
+        outputFiles: { maxItems: 0 },
+        decision: {
+          type: 'object',
+          required: expect.arrayContaining(['selectedOption', 'rationale']),
+          properties: {
+            selectedOption: { type: 'string' },
+            rationale: { type: 'string' },
+            tradeOffs: { type: 'array' },
+            risks: { type: 'array' },
+          },
+        },
+      },
+    });
+  });
+
   it('produces path-independent hashes for identical templates', async () => {
     const copyRoot = await mkdtemp(join(tmpdir(), 'aamf-prompt-copy-'));
     const copiedTemplates = join(copyRoot, 'templates');
