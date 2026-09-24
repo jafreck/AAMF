@@ -32,7 +32,7 @@
     "commander": "^15",
     "date-fns": "^4",
     "fast-glob": "^3.3.3",
-    "p-limit": "^7.3.2",
+    "p-limit": "^7.3.3",
     "sqlite-vec": "^0.1.9",
     "zod": "^4.5"
   },
