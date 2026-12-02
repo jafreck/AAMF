@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -328,11 +328,76 @@ describe('TargetChangeSetManager', () => {
       const changes = manager();
       await changes.begin('empty-unborn', { mode: 'full' });
 
+      const scopeDirs = await readdir(join(state, 'target-change-sets'));
+      const manifest = JSON.parse(
+        await readFile(join(state, 'target-change-sets', scopeDirs[0]!, 'manifest.json'), 'utf-8'),
+      ) as { mode: string; treeHash?: string };
+      expect(manifest.mode).toBe('git-tree');
+      expect(manifest.treeHash).toBe('4b825dc642cb6eb9a060e54bf8d69288fbee4904');
+
       await writeFile(join(target, 'created.ts'), 'candidate\n');
       await changes.rollback('empty-unborn');
 
       expect(() => git('rev-parse', '--verify', 'HEAD')).toThrow();
       expect(await fileExists(join(target, 'created.ts'))).toBe(false);
+    });
+
+    it('captures same-length dirty edits even when file mtime matches the committed index entry (racy-git)', async () => {
+      await rm(join(target, '.git'), { recursive: true, force: true });
+      const git = initGitRepo(target);
+      git('config', 'core.trustctime', 'false');
+
+      const filePath = join(target, 'racy.ts');
+      const baselineContent = 'export const dirty = 1;\n';
+      const dirtyContent = 'export const dirty = 2;\n';
+      expect(dirtyContent.length).toBe(baselineContent.length);
+
+      await writeFile(filePath, baselineContent);
+      const fixedTime = new Date(Date.now() - 10_000);
+      await utimes(filePath, fixedTime, fixedTime);
+      git('add', '-A');
+      git('commit', '--quiet', '-m', 'baseline');
+
+      // Overwrite with same-length content and preserve the exact committed mtime.
+      const beforeStat = await stat(filePath);
+      await writeFile(filePath, dirtyContent);
+      await utimes(filePath, beforeStat.atime, beforeStat.mtime);
+
+      const changes = manager();
+      await changes.begin('racy-scope', { mode: 'full' });
+
+      await writeFile(filePath, 'export const dirty = 999;\n');
+      await changes.rollback('racy-scope');
+
+      expect(await readFile(filePath, 'utf-8')).toBe(dirtyContent);
+    });
+
+    it('round-trips a committed repo whose working tree has all files deleted before snapshot', async () => {
+      await rm(join(target, '.git'), { recursive: true, force: true });
+      const git = initGitRepo(target);
+      git('add', '-A');
+      git('commit', '--quiet', '-m', 'baseline');
+      const baselineHead = git('rev-parse', 'HEAD');
+
+      await rm(join(target, 'existing.ts'));
+
+      const changes = manager();
+      await changes.begin('empty-working-tree', { mode: 'full' });
+
+      const scopeDirs = await readdir(join(state, 'target-change-sets'));
+      const manifest = JSON.parse(
+        await readFile(join(state, 'target-change-sets', scopeDirs[0]!, 'manifest.json'), 'utf-8'),
+      ) as { mode: string; treeHash?: string };
+      expect(manifest.mode).toBe('git-tree');
+      expect(manifest.treeHash).toBe('4b825dc642cb6eb9a060e54bf8d69288fbee4904');
+
+      await writeFile(join(target, 'existing.ts'), 'recreated by candidate\n');
+      await writeFile(join(target, 'extra.ts'), 'candidate\n');
+      await changes.rollback('empty-working-tree');
+
+      expect(git('rev-parse', 'HEAD')).toBe(baselineHead);
+      expect(await fileExists(join(target, 'existing.ts'))).toBe(false);
+      expect(await fileExists(join(target, 'extra.ts'))).toBe(false);
     });
 
     it('handles file-to-directory and directory-to-file path swaps during git-tree rollback', async () => {
