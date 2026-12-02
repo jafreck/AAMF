@@ -42,7 +42,6 @@ import {
   recordPhase4TaskStart,
   getPhase4TaskDuration,
   assertPhaseSuccess,
-  updateTargetIndex,
 } from './shared.js';
 import type { Phase4TaskSubstep } from '../phase4-substeps.js';
 import { nodeIdToPhase } from '../phase-registry.js';
@@ -343,13 +342,6 @@ export async function runMigrateSubstep(
     });
   }
   return { durationMs: migratorResult.duration };
-}
-
-export async function runTargetIndexSubstep(
-  ctx: MigrationFlowContext,
-  task: MigrationTask,
-): Promise<void> {
-  await updateTargetIndex(ctx, task.targetFiles, `Target index update for ${task.id}`);
 }
 
 function isUsableParityResult(result: AgentResult | undefined): boolean {

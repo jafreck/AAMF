@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import type { MigrationTask } from '../../agents/types.js';
 import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
 import { ensureDir, atomicWrite, fileExists } from '../../util/fs.js';
-import { resolveCanonicalPath } from '../../core/target-change-set.js';
+import { resolveCanonicalPath, type TransactionAcceptResult } from '../../core/target-change-set.js';
 import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseId } from '../phases.js';
@@ -262,11 +262,11 @@ export async function finalizeAcceptedTransaction(
     commitMessage: string;
     allowEmpty?: boolean;
     publish?: boolean;
-    onBeforeRelease?: () => Promise<void>;
+    onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>;
   },
-): Promise<void> {
+): Promise<TransactionAcceptResult> {
   const shouldPublish = options.publish ?? isGitAutomationEnabled(ctx);
-  await ctx.targetChanges.accept(
+  const accepted = await ctx.targetChanges.accept(
     scopeId,
     shouldPublish
       ? { publish: { commitMessage: options.commitMessage, allowEmpty: options.allowEmpty ?? false } }
@@ -279,9 +279,10 @@ export async function finalizeAcceptedTransaction(
     });
   }
   if (options.onBeforeRelease) {
-    await options.onBeforeRelease();
+    await options.onBeforeRelease(accepted);
   }
   await ctx.targetChanges.release(scopeId);
+  return accepted;
 }
 
 export async function finalizePhaseTransaction(
@@ -289,9 +290,9 @@ export async function finalizePhaseTransaction(
   scopeId: string,
   phase: PhaseId,
   description: string,
-  onBeforeRelease?: () => Promise<void>,
-): Promise<void> {
-  await finalizeAcceptedTransaction(ctx, scopeId, {
+  onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
+): Promise<TransactionAcceptResult> {
+  return finalizeAcceptedTransaction(ctx, scopeId, {
     commitMessage: `aamf: phase ${phase} - ${description}`,
     allowEmpty: false,
     onBeforeRelease,
@@ -302,11 +303,11 @@ export async function finalizeTaskTransaction(
   ctx: MigrationFlowContext,
   scopeId: string,
   task: MigrationTask,
-  onBeforeRelease?: () => Promise<void>,
-): Promise<void> {
+  onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
+): Promise<TransactionAcceptResult> {
   const publish = isGitAutomationEnabled(ctx) && ctx.config.options.git?.commitPerTask !== false;
   const allowEmpty = ctx.config.options.git?.allowEmptyTaskCommits ?? true;
-  await finalizeAcceptedTransaction(ctx, scopeId, {
+  return finalizeAcceptedTransaction(ctx, scopeId, {
     commitMessage: `aamf: complete ${task.id} - ${task.name}`,
     allowEmpty,
     publish,
@@ -319,10 +320,10 @@ export async function finalizeEpochTransaction(
   scopeId: string,
   epochIndex: number,
   taskIds: string[],
-  onBeforeRelease?: () => Promise<void>,
-): Promise<void> {
+  onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
+): Promise<TransactionAcceptResult> {
   const taskList = taskIds.join(', ');
-  await finalizeAcceptedTransaction(ctx, scopeId, {
+  return finalizeAcceptedTransaction(ctx, scopeId, {
     commitMessage: `aamf: epoch ${epochIndex} — ${taskIds.length} task(s) [${taskList}]`,
     allowEmpty: false,
     onBeforeRelease,

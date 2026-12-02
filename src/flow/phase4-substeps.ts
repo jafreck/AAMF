@@ -9,7 +9,6 @@ export const PHASE4_TASK_SUBSTEPS = [
   'minor-repass',
   'test-writer',
   'test',
-  'target-index',
   'complete',
 ] as const;
 

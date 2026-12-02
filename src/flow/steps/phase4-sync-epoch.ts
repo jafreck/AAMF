@@ -19,7 +19,10 @@ import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import {
   finalizeEpochTransaction,
+  findCompletedCompilationUnits,
   raiseTerminalExhaustion,
+  rebuildTargetIndexWithScip,
+  resolveIndexedTargetFiles,
   runCommand,
   updateTargetIndex,
 } from './shared.js';
@@ -204,6 +207,7 @@ export function buildSyncEpochFlow(
     ? 'unlimited'
     : String(configuredMaxConvergence ?? 3);
   const testEveryN = epochConfig?.testEveryNEpochs ?? 2;
+  const allEpochTasks = epochs.flatMap(ep => ep.tasks);
 
   for (let e = 0; e < epochs.length; e++) {
     const epoch = epochs[e]!;
@@ -370,15 +374,31 @@ export function buildSyncEpochFlow(
       id: commitId,
       dependsOn: [checkId],
       run: async (c) => {
-        const epochTargetFiles = [...new Set(epochTasks.flatMap(t => t.targetFiles))];
+        const plannedTargetFiles = [...new Set(epochTasks.flatMap(t => t.targetFiles))];
         await finalizeEpochTransaction(
           c.context,
           targetChangeScope,
           e,
           epochTaskIds,
-          async () => {
-            await updateTargetIndex(c.context, epochTargetFiles, `Target index update for epoch ${e}`);
+          async (accepted) => {
+            const indexedFiles = resolveIndexedTargetFiles(
+              c.context,
+              accepted.changedPaths,
+              plannedTargetFiles,
+            );
+            await updateTargetIndex(c.context, indexedFiles, `Target index update for epoch ${e}`);
             await completePhase4Tasks(c.context, epochTasks);
+            const completedUnits = findCompletedCompilationUnits(
+              allEpochTasks,
+              epochTasks,
+              new Set(c.context.checkpoint.getState().completedTasks),
+            );
+            if (completedUnits.length > 0) {
+              await rebuildTargetIndexWithScip(
+                c.context,
+                `Target index SCIP rebuild after epoch ${e} completed unit(s) [${completedUnits.join(', ')}]`,
+              );
+            }
           },
         );
         c.context.logger.event({ type: 'epoch-sync-released', epoch: e, duration: 0 });

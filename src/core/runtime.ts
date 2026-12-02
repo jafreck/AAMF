@@ -344,8 +344,9 @@ export class MigrationRuntime {
     };
     this.flowContext = flowContext;
 
-    // Lazy-start the target KB server after the first target index build.
-    targetIndexer.setOnFirstBuild(async () => {
+    // Lazily start (or resurrect after rollback/startup failure) the target KB server
+    // whenever a target index build or update completes and the server is not running.
+    targetIndexer.setOnBuildReady(async () => {
       if (!flowContext.targetKbServer) {
         const { startTargetKbServer } = await import('../flow/steps/kb-server-lifecycle.js');
         await startTargetKbServer(flowContext);

@@ -6,6 +6,9 @@
  * build/test at epoch boundaries, and convergence recovery.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import {
   buildPhase4Subflow,
   computePhase4Concurrency,
@@ -523,5 +526,142 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     } finally {
       spawnSpy.mockRestore();
     }
+  });
+
+  it('indexes actual accepted shadow-Git diff paths (new helpers, lib edits, tests, deletions) rather than only planned targetFiles', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['src/planned.rs'] },
+    ];
+
+    const baseLauncher = createMockLauncher();
+    const launcherFn = async (inv: AgentInvocation) => {
+      if (inv.agent === 'code-migrator') {
+        const outDir = env.ctx.config.target.outputPath;
+        await mkdir(join(outDir, 'src'), { recursive: true });
+        await mkdir(join(outDir, 'tests'), { recursive: true });
+        await writeFile(join(outDir, 'src/planned.rs'), 'pub fn planned() {}\n');
+        await writeFile(join(outDir, 'src/helper.rs'), 'pub fn helper() {}\n');
+        await writeFile(join(outDir, 'src/lib.rs'), 'pub mod planned; pub mod helper;\n');
+        await unlink(join(outDir, 'src/obsolete.rs'));
+      } else if (inv.agent === 'test-writer') {
+        const outDir = env.ctx.config.target.outputPath;
+        await mkdir(join(outDir, 'tests'), { recursive: true });
+        await writeFile(join(outDir, 'tests/planned_test.rs'), '#[test] fn ok() {}\n');
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, tasks, {
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        qualityPolicy: 'advisory',
+      },
+    });
+
+    // Seed a pre-existing file that the migrator deletes so the diff includes a deletion
+    await mkdir(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
+    await writeFile(join(env.ctx.config.target.outputPath, 'src/obsolete.rs'), 'pub fn old() {}\n');
+
+    const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+    const indexer = new TargetIndexer(
+      env.ctx.paths.kbTargetDbFile,
+      env.ctx.config.target.outputPath,
+      env.logger,
+      vi.fn().mockResolvedValue(builder),
+    );
+    const updateSpy = vi.spyOn(indexer, 'updateForFiles');
+    env.ctx.targetIndexer = indexer;
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    const indexedFiles = updateSpy.mock.calls[0]![0]!.sort();
+    const outRoot = env.ctx.config.target.outputPath;
+    expect(indexedFiles).toEqual([
+      resolve(outRoot, 'src/helper.rs'),
+      resolve(outRoot, 'src/lib.rs'),
+      resolve(outRoot, 'src/obsolete.rs'),
+      resolve(outRoot, 'src/planned.rs'),
+      resolve(outRoot, 'tests/planned_test.rs'),
+    ].sort());
+  });
+
+  it('invokes rebuildWithScip() at compilation-unit completion boundary when allowSubprocessExecution is true', async () => {
+    // unit-a spans two epochs (levelsPerSync=1, closure disabled):
+    // Epoch 0 completes task-1 (unit-a still has task-2 pending) -> no SCIP rebuild yet
+    // Epoch 1 completes task-2 (last task in unit-a) -> triggers rebuildWithScip()
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-1'), compilationUnit: 'unit-a', targetFiles: ['src/u1.rs'] },
+      { ...makeTask('task-2', ['task-1']), compilationUnit: 'unit-a', targetFiles: ['src/u2.rs'] },
+    ];
+
+    const scipCallsAtEpoch: number[] = [];
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        qualityPolicy: 'advisory',
+        kbIndex: {
+          execution: { allowSubprocessExecution: true },
+        },
+      },
+    });
+
+    const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+    const indexer = new TargetIndexer(
+      env.ctx.paths.kbTargetDbFile,
+      env.ctx.config.target.outputPath,
+      env.logger,
+      vi.fn().mockResolvedValue(builder),
+      { execution: { allowSubprocessExecution: true } },
+    );
+    const rebuildSpy = vi.spyOn(indexer, 'rebuildWithScip');
+    const origComplete = env.checkpoint.completeTasks.bind(env.checkpoint);
+    vi.spyOn(env.checkpoint, 'completeTasks').mockImplementation(async (items) => {
+      await origComplete(items);
+      scipCallsAtEpoch.push(rebuildSpy.mock.calls.length);
+    });
+    env.ctx.targetIndexer = indexer;
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    // Before task-2 finished (after epoch 0), rebuildWithScip had NOT run yet
+    expect(scipCallsAtEpoch).toEqual([0, 0]);
+    // Once task-2 completed unit-a in epoch 1, rebuildWithScip ran exactly once
+    expect(rebuildSpy).toHaveBeenCalledTimes(1);
+    expect(indexer.isScipFresh).toBe(true);
+  });
+
+  it('skips rebuildWithScip() at compilation-unit completion when allowSubprocessExecution is false', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-1'), compilationUnit: 'unit-a', targetFiles: ['src/u1.rs'] },
+    ];
+
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        qualityPolicy: 'advisory',
+        kbIndex: {
+          execution: { allowSubprocessExecution: false },
+        },
+      },
+    });
+
+    const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+    const indexer = new TargetIndexer(
+      env.ctx.paths.kbTargetDbFile,
+      env.ctx.config.target.outputPath,
+      env.logger,
+      vi.fn().mockResolvedValue(builder),
+    );
+    const rebuildSpy = vi.spyOn(indexer, 'rebuildWithScip');
+    env.ctx.targetIndexer = indexer;
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(rebuildSpy).not.toHaveBeenCalled();
   });
 });

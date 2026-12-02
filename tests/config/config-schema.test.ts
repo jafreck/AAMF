@@ -779,9 +779,9 @@ describe('MigrationConfigSchema', () => {
         });
         expect(result.options.kbIndex?.server).toEqual({
           maxRequestBytes: 4 * 1024 * 1024,
-          sessionIdleTimeoutMs: 30 * 60_000,
-          sessionSweepIntervalMs: 60_000,
-          maxSessions: 64,
+          sessionIdleTimeoutMs: 10 * 60_000,
+          sessionSweepIntervalMs: 30_000,
+          maxSessions: 256,
           stopTimeoutMs: 5_000,
         });
       });

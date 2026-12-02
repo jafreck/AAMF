@@ -23,7 +23,11 @@ const KB_FAST_PATH_MAX_FILES = 12;
 const KB_FAST_PATH_MAX_LINES = 2000;
 const KB_CHUNK_MAX_FILES = 15;
 const KB_CHUNK_MAX_LINES = 3000;
-const KB_MAX_CHUNKS = 12;
+
+export interface CrossChunkDependency {
+  moduleId: string;
+  dependsOn: Array<{ moduleId: string; chunkId: string }>;
+}
 
 export interface KnowledgeBaseChunk {
   chunkId: string;
@@ -36,6 +40,7 @@ export interface KnowledgeBaseChunk {
     lines: number;
     symbolCount: number;
   }>;
+  crossChunkDependencies: CrossChunkDependency[];
 }
 
 interface ComponentBundle {
@@ -43,6 +48,152 @@ interface ComponentBundle {
   files: string[];
   totalLines: number;
   modules: KnowledgeBaseChunk['modules'];
+}
+
+function getDirectoryPrefix(files: readonly string[]): string {
+  if (files.length === 0) return '';
+  const dirCounts = new Map<string, number>();
+  for (const rawFile of files) {
+    const file = rawFile.replace(/\\/g, '/');
+    const lastSlash = file.lastIndexOf('/');
+    const dir = lastSlash > 0 ? file.slice(0, lastSlash) : '';
+    dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);
+  }
+  let bestDir = '';
+  let bestCount = -1;
+  for (const [dir, count] of dirCounts) {
+    if (count > bestCount || (count === bestCount && dir < bestDir)) {
+      bestDir = dir;
+      bestCount = count;
+    }
+  }
+  return bestDir;
+}
+
+function partitionComponentByDirectory(
+  modules: KnowledgeBaseChunk['modules'],
+  maxFiles: number,
+  maxLines: number,
+): ComponentBundle[] {
+  const byDir = new Map<string, KnowledgeBaseChunk['modules']>();
+  for (const mod of modules) {
+    const dir = getDirectoryPrefix(mod.files);
+    const list = byDir.get(dir) ?? [];
+    list.push(mod);
+    byDir.set(dir, list);
+  }
+
+  const sortedDirs = [...byDir.keys()].sort((a, b) => a.localeCompare(b));
+  const result: ComponentBundle[] = [];
+
+  for (const dir of sortedDirs) {
+    const dirModules = byDir.get(dir)!;
+    const normalMods: KnowledgeBaseChunk['modules'] = [];
+
+    for (const mod of dirModules) {
+      if (mod.files.length > maxFiles || mod.lines > maxLines) {
+        result.push({
+          moduleIds: [mod.id],
+          files: [...new Set(mod.files)],
+          totalLines: mod.lines,
+          modules: [mod],
+        });
+      } else {
+        normalMods.push(mod);
+      }
+    }
+
+    if (normalMods.length === 0) continue;
+
+    const dirFileSet = new Set<string>();
+    let dirLines = 0;
+    for (const mod of normalMods) {
+      for (const file of mod.files) dirFileSet.add(file);
+      dirLines += mod.lines;
+    }
+
+    if (dirFileSet.size <= maxFiles && dirLines <= maxLines) {
+      result.push({
+        moduleIds: normalMods.map(m => m.id),
+        files: [...dirFileSet],
+        totalLines: dirLines,
+        modules: normalMods,
+      });
+      continue;
+    }
+
+    normalMods.sort((a, b) =>
+      (b.lines - a.lines) ||
+      (b.files.length - a.files.length) ||
+      a.id.localeCompare(b.id),
+    );
+
+    const targetBinCount = Math.max(
+      Math.ceil(dirLines / maxLines),
+      Math.ceil(dirFileSet.size / maxFiles),
+    );
+
+    interface SubBundle {
+      moduleIds: string[];
+      fileSet: Set<string>;
+      totalLines: number;
+      modules: KnowledgeBaseChunk['modules'];
+    }
+
+    const subBundles: SubBundle[] = Array.from({ length: targetBinCount }, () => ({
+      moduleIds: [],
+      fileSet: new Set<string>(),
+      totalLines: 0,
+      modules: [],
+    }));
+
+    for (const mod of normalMods) {
+      let bestIndex = -1;
+      let bestLines = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < subBundles.length; i++) {
+        const sub = subBundles[i]!;
+        let addedFiles = 0;
+        for (const file of mod.files) {
+          if (!sub.fileSet.has(file)) addedFiles++;
+        }
+        if (
+          sub.fileSet.size + addedFiles <= maxFiles &&
+          sub.totalLines + mod.lines <= maxLines &&
+          sub.totalLines < bestLines
+        ) {
+          bestLines = sub.totalLines;
+          bestIndex = i;
+        }
+      }
+
+      if (bestIndex === -1) {
+        subBundles.push({
+          moduleIds: [mod.id],
+          fileSet: new Set(mod.files),
+          totalLines: mod.lines,
+          modules: [mod],
+        });
+      } else {
+        const target = subBundles[bestIndex]!;
+        target.moduleIds.push(mod.id);
+        for (const file of mod.files) target.fileSet.add(file);
+        target.totalLines += mod.lines;
+        target.modules.push(mod);
+      }
+    }
+
+    for (const sub of subBundles) {
+      if (sub.moduleIds.length === 0) continue;
+      result.push({
+        moduleIds: sub.moduleIds,
+        files: [...sub.fileSet],
+        totalLines: sub.totalLines,
+        modules: sub.modules,
+      });
+    }
+  }
+
+  return result;
 }
 
 async function loadDependencySummary(
@@ -62,7 +213,8 @@ async function loadDependencySummary(
 
 export function shouldUseChunkedKb(summary: DependencySummary | undefined): summary is DependencySummary {
   if (!summary || !Array.isArray(summary.connectedComponents)) return false;
-  if (summary.connectedComponents.length <= 1) return false;
+  if (summary.connectedComponents.length === 0) return false;
+  if (!Array.isArray(summary.modules) || summary.modules.length <= 1) return false;
   if (summary.fileCount <= KB_FAST_PATH_MAX_FILES && summary.totalLines <= KB_FAST_PATH_MAX_LINES) {
     return false;
   }
@@ -75,7 +227,7 @@ export function buildKbChunks(
 ): KnowledgeBaseChunk[] {
   const maxFiles = options?.maxFilesPerChunk ?? KB_CHUNK_MAX_FILES;
   const maxLines = options?.maxLinesPerChunk ?? KB_CHUNK_MAX_LINES;
-  const maxChunks = options?.maxChunks ?? KB_MAX_CHUNKS;
+  const maxChunks = options?.maxChunks ?? Number.POSITIVE_INFINITY;
 
   const moduleById = new Map<string, CondensedModule>(
     (summary.modules ?? []).map(mod => [mod.id, mod]),
@@ -102,15 +254,21 @@ export function buildKbChunks(
     }
 
     if (moduleIds.length === 0 && fileSet.size === 0) continue;
-    bundles.push({
-      moduleIds,
-      files: [...fileSet],
-      totalLines: component.totalLines > 0 ? component.totalLines : moduleLineSum,
-      modules,
-    });
+
+    const totalLines = component.totalLines > 0 ? component.totalLines : moduleLineSum;
+    if (modules.length > 1 && (fileSet.size > maxFiles || totalLines > maxLines)) {
+      bundles.push(...partitionComponentByDirectory(modules, maxFiles, maxLines));
+    } else {
+      bundles.push({
+        moduleIds,
+        files: [...fileSet],
+        totalLines,
+        modules,
+      });
+    }
   }
 
-  // Largest components first for balanced bin packing.
+  // Largest bundles first for balanced bin packing.
   bundles.sort((a, b) =>
     (b.totalLines - a.totalLines) ||
     (b.files.length - a.files.length) ||
@@ -155,7 +313,7 @@ export function buildKbChunks(
         });
         continue;
       }
-      // At chunk cap — balance into the lightest existing bucket.
+      // At explicit chunk cap — balance into the lightest existing bucket.
       bestIndex = 0;
       for (let i = 1; i < buckets.length; i++) {
         if (buckets[i]!.totalLines < buckets[bestIndex]!.totalLines) {
@@ -171,13 +329,49 @@ export function buildKbChunks(
     target.modules.push(...bundle.modules);
   }
 
-  return buckets.map((bucket, index) => ({
-    chunkId: `kb-chunk-${index}`,
-    moduleIds: bucket.moduleIds,
-    files: [...bucket.fileSet],
-    totalLines: bucket.totalLines,
-    modules: bucket.modules,
-  }));
+  const moduleToChunkId = new Map<string, string>();
+  buckets.forEach((bucket, index) => {
+    const chunkId = `kb-chunk-${index}`;
+    for (const moduleId of bucket.moduleIds) {
+      moduleToChunkId.set(moduleId, chunkId);
+    }
+  });
+
+  return buckets.map((bucket, index) => {
+    const chunkId = `kb-chunk-${index}`;
+    const crossChunkDependencies: CrossChunkDependency[] = [];
+
+    for (const moduleId of bucket.moduleIds) {
+      const mod = moduleById.get(moduleId);
+      if (!mod || !Array.isArray(mod.dependsOn) || mod.dependsOn.length === 0) continue;
+
+      const seenDeps = new Set<string>();
+      const externalDeps: Array<{ moduleId: string; chunkId: string }> = [];
+      for (const depId of mod.dependsOn) {
+        if (seenDeps.has(depId)) continue;
+        const depChunkId = moduleToChunkId.get(depId);
+        if (!depChunkId || depChunkId === chunkId) continue;
+        seenDeps.add(depId);
+        externalDeps.push({ moduleId: depId, chunkId: depChunkId });
+      }
+
+      if (externalDeps.length > 0) {
+        externalDeps.sort((a, b) =>
+          a.chunkId.localeCompare(b.chunkId) || a.moduleId.localeCompare(b.moduleId),
+        );
+        crossChunkDependencies.push({ moduleId, dependsOn: externalDeps });
+      }
+    }
+
+    return {
+      chunkId,
+      moduleIds: bucket.moduleIds,
+      files: [...bucket.fileSet],
+      totalLines: bucket.totalLines,
+      modules: bucket.modules,
+      crossChunkDependencies,
+    };
+  });
 }
 
 async function listModuleDocs(modulesDir: string): Promise<string[]> {
@@ -241,6 +435,7 @@ export async function launchKnowledgeBuilder(
             chunkId: chunk.chunkId,
             moduleIds: chunk.moduleIds,
             files: chunk.files,
+            crossChunkDependencies: chunk.crossChunkDependencies,
           },
         },
       );

@@ -26,6 +26,7 @@ import {
   buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
   finalizePhaseTransaction, buildRemediationContext, rollbackPhaseCandidate, runParallelInvocations,
   runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex,
+  resolveIndexedTargetFiles, rebuildTargetIndexWithScip,
 } from './shared.js';
 import { PHASE } from '../phases.js';
 
@@ -195,6 +196,9 @@ export async function runFinalParityCheck(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<FinalParityCheckResult> {
   const ctx = flowCtx.context;
+  if (ctx.targetIndexer && !ctx.targetIndexer.isScipFresh) {
+    await rebuildTargetIndexWithScip(ctx, 'Phase 5 target index SCIP rebuild');
+  }
   const fixes = await collectFinalParityFixes(flowCtx);
   const fixesPath = finalParityFixesArtifactPath(ctx);
   await ensureDir(ctx.paths.artifactsPlanningDir);
@@ -329,13 +333,23 @@ export async function buildFinalParityFixSubflow(
             c.signal,
             { includeFormat: true },
           );
-          await updateTargetIndex(innerCtx, [...modifiedFiles], `Phase 5 target index update (${batchScope})`);
-
           await finalizePhaseTransaction(
             innerCtx,
             batchScope,
             PHASE.FINAL_PARITY,
             `validated final parity ${nodeId}`,
+            async (accepted) => {
+              const indexedFiles = resolveIndexedTargetFiles(
+                innerCtx,
+                accepted.changedPaths,
+                [...modifiedFiles],
+              );
+              await updateTargetIndex(
+                innerCtx,
+                indexedFiles,
+                `Phase 5 target index update (${batchScope})`,
+              );
+            },
           );
           return { applied: batch.length };
         } catch (error) {

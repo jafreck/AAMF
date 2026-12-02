@@ -6,8 +6,8 @@
  * budget gating, quality-gate policy, and checkpoint cursor helpers.
  */
 
-import { join } from 'node:path';
-import type { AgentInvocation, AgentResult, CompilationUnit, PhaseResult } from '../../agents/types.js';
+import { join, resolve } from 'node:path';
+import type { AgentInvocation, AgentResult, CompilationUnit, MigrationTask, PhaseResult } from '../../agents/types.js';
 import type { MigrationFlowContext, QualityGateMode } from '../context.js';
 import type { PhaseId } from '../phases.js';
 import { nodeIdToPhase } from '../phase-registry.js';
@@ -180,6 +180,58 @@ export async function rollbackPhaseCandidate(
   }
 }
 
+/**
+ * Resolve shadow-Git accepted relative `changedPaths` to absolute paths under
+ * `target.outputPath`, falling back to planned target files when no diff paths
+ * were recorded.
+ */
+export function resolveIndexedTargetFiles(
+  ctx: MigrationFlowContext,
+  changedPaths: readonly string[] | undefined,
+  fallbackTargetFiles: readonly string[] = [],
+): string[] {
+  const accepted = (changedPaths ?? [])
+    .filter(relPath => relPath.length > 0)
+    .map(relPath => resolve(ctx.config.target.outputPath, relPath));
+  if (accepted.length > 0) {
+    return [...new Set(accepted)];
+  }
+  return [...new Set(fallbackTargetFiles.filter(file => file.length > 0))];
+}
+
+/**
+ * Return compilation unit IDs touched by `justCompletedTasks` for which every
+ * task in `allTasks` belonging to that unit is now in `completedTaskIds`.
+ */
+export function findCompletedCompilationUnits(
+  allTasks: readonly MigrationTask[],
+  justCompletedTasks: readonly MigrationTask[],
+  completedTaskIds: ReadonlySet<string>,
+): string[] {
+  const touchedUnits = new Set<string>();
+  for (const task of justCompletedTasks) {
+    if (task.compilationUnit) touchedUnits.add(task.compilationUnit);
+  }
+  if (touchedUnits.size === 0) return [];
+
+  const unitTasks = new Map<string, MigrationTask[]>();
+  for (const task of allTasks) {
+    if (!task.compilationUnit || !touchedUnits.has(task.compilationUnit)) continue;
+    const list = unitTasks.get(task.compilationUnit) ?? [];
+    list.push(task);
+    unitTasks.set(task.compilationUnit, list);
+  }
+
+  const completedUnits: string[] = [];
+  for (const unit of touchedUnits) {
+    const tasksInUnit = unitTasks.get(unit) ?? [];
+    if (tasksInUnit.length > 0 && tasksInUnit.every(t => completedTaskIds.has(t.id))) {
+      completedUnits.push(unit);
+    }
+  }
+  return completedUnits.sort();
+}
+
 /** Incrementally re-index changed target files under the serialized git/DB limiter. */
 export async function updateTargetIndex(
   ctx: MigrationFlowContext,
@@ -190,6 +242,27 @@ export async function updateTargetIndex(
   await ctx.gitLimiter(async () => {
     try {
       await ctx.targetIndexer!.updateForFiles(files);
+    } catch (err) {
+      ctx.logger.warn(
+        `${logContext} failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  });
+}
+
+/**
+ * Trigger a non-fatal semantic SCIP rebuild of the target index under the
+ * serialized git/DB limiter when subprocess execution is explicitly permitted.
+ */
+export async function rebuildTargetIndexWithScip(
+  ctx: MigrationFlowContext,
+  logContext: string,
+): Promise<void> {
+  if (!ctx.targetIndexer) return;
+  if (ctx.config.options.kbIndex?.execution?.allowSubprocessExecution !== true) return;
+  await ctx.gitLimiter(async () => {
+    try {
+      await ctx.targetIndexer!.rebuildWithScip();
     } catch (err) {
       ctx.logger.warn(
         `${logContext} failed: ${err instanceof Error ? err.message : String(err)}`,
