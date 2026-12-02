@@ -1555,3 +1555,54 @@ describe('buildBackendRuntimeConfig Copilot option passthrough', () => {
     expect((rtConfig.agent.copilot as any)?.context).toBeUndefined();
   });
 });
+
+describe('AgentLauncher output file detection edge cases', () => {
+  it('detects project-relative targetFiles without doubling outputPath and detects deleted files', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-launcher-outputs-'));
+    const targetDir = join(tempDir, 'target');
+    const pkgPath = join(targetDir, 'package.json');
+    const stubPath = join(targetDir, 'stub.ts');
+    const contextPath = join(tempDir, 'context.json');
+    const fakeCli = join(tempDir, 'fake-claude.cjs');
+    await mkdir(targetDir, { recursive: true });
+    await writeFile(pkgPath, '{"name":"demo"}\n');
+    await writeFile(stubPath, '// leftover stub\n');
+    await writeFile(contextPath, JSON.stringify({
+      agent: 'code-migrator',
+      outputPath: targetDir,
+      config: { target: { outputPath: targetDir } },
+      payload: { targetFiles: ['target/package.json', 'target/stub.ts'] },
+    }));
+    await writeFile(fakeCli, [
+      '#!/usr/bin/env node',
+      "const fs = require('node:fs');",
+      `fs.writeFileSync(${JSON.stringify(pkgPath)}, '{"name":"demo","type":"module"}\\n');`,
+      `fs.unlinkSync(${JSON.stringify(stubPath)});`,
+      'process.stdout.write(JSON.stringify({',
+      "  type: 'result', subtype: 'success', is_error: false,",
+      "  result: '```aamf-json\\n{\"status\":\"completed\",\"outputFiles\":[\"target/package.json\"]}\\n```',",
+      '  usage: { input_tokens: 10, output_tokens: 5 }',
+      '}));',
+    ].join('\n'));
+    await chmod(fakeCli, 0o755);
+
+    const catalog = await ScenarioPromptCatalog.load();
+    const config = createMockConfig({
+      target: { language: 'typescript', outputPath: targetDir },
+      agentBackend: { runtime: 'claude-code', cliCommand: fakeCli, timeout: 30_000 },
+    });
+    const launcher = new AgentLauncher(config, tempDir, createSilentLogger(tempDir), catalog);
+    await launcher.init();
+
+    const result = await launcher.launchAgent({
+      agent: 'code-migrator',
+      workItemId: 'fix-1-0',
+      phase: 5,
+      contextPath,
+      outputPath: targetDir,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.extensions.outputFiles).toEqual([pkgPath, stubPath].sort());
+  });
+});

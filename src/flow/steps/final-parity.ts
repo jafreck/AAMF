@@ -6,7 +6,7 @@
  * fixes via code-migrator, and reports whether more fixes are needed.
  */
 
-import { join } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { AgentResult, PhaseResult } from '../../agents/types.js';
@@ -59,6 +59,18 @@ function isUsableFinalParityResult(result: AgentResult): boolean {
       result.extensions.failureKind === 'review-required' &&
       parsed.data.fixes.length > 0)
   );
+}
+
+function resolveFixTargetFile(ctx: MigrationFlowContext, targetFile: string): string {
+  if (!targetFile) return targetFile;
+  if (isAbsolute(targetFile)) return resolve(targetFile);
+  const targetRoot = resolve(ctx.config.target.outputPath);
+  const fromProject = resolve(ctx.projectRoot, targetFile);
+  const relFromTarget = relative(targetRoot, fromProject);
+  if (relFromTarget !== '..' && !relFromTarget.startsWith(`..${sep}`) && !isAbsolute(relFromTarget)) {
+    return fromProject;
+  }
+  return resolve(targetRoot, targetFile);
 }
 
 /**
@@ -126,19 +138,20 @@ export async function runFinalParityIteration(
       lastSuccessfulStep: 'fix-started',
     });
 
+    const resolvedTargetFile = fix.targetFile ? resolveFixTargetFile(ctx, fix.targetFile) : '';
     const fixRemediation = buildRemediationContext({
       failureKind: 'parity', failureSummary: fix.description, taskId: fixTaskId,
       check: 'final-parity-checker',
       artifactPaths: [
         ...(fix.sourceFile ? [fix.sourceFile] : []),
-        ...(fix.targetFile ? [fix.targetFile] : []),
+        ...(resolvedTargetFile ? [resolvedTargetFile] : []),
       ],
       expectedSuccessCondition: `Parity issue resolved: ${fix.description}`,
     });
 
     const fixCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.FINAL_PARITY, fixTaskId, {
       sourceFiles: fix.sourceFile ? [fix.sourceFile] : [],
-      targetFiles: fix.targetFile ? [fix.targetFile] : [],
+      targetFiles: resolvedTargetFile ? [resolvedTargetFile] : [],
       taskScope: {
         description: `Fix parity issue: ${fix.description}`,
         acceptanceCriteria: [fix.description],
