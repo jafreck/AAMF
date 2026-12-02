@@ -6,14 +6,18 @@ You have access to two **Lore** MCP servers for querying indexed codebases. **Yo
 
 ### Source KB — `aamf-kb`
 
-Query the **source** codebase index. Tool names (use these exact names):
+Query the **source** codebase index. All tools accept either repo-relative or absolute paths. Tool names (use these exact names):
 
 | Tool | Purpose |
 |------|---------|
-| `aamf-kb(lore_search)` | Find symbols, functions, and files by name or text query |
-| `aamf-kb(lore_lookup)` | Look up a specific symbol by exact name — returns its definition, location, and metadata |
-| `aamf-kb(lore_graph)` | Query call chains and dependency relationships between symbols |
-| `aamf-kb(lore_snippet)` | Extract a specific code section by file path and line range |
+| `aamf-kb(lore_architecture)` | High-level codebase map: modules, hubs (highest fan-in), entry points, symbol cycles, and connected components |
+| `aamf-kb(lore_search)` | Search symbols by name, camelCase/snake_case tokens, doc comments, or semantics |
+| `aamf-kb(lore_lookup)` | Look up a symbol or file by name/path — returns definitions, export status, and metadata |
+| `aamf-kb(lore_dependents)` | Reverse blast-radius query: callers, importers, subclasses (with `depth`/`hop` and `path` disambiguation), and type references |
+| `aamf-kb(lore_graph)` | Forward/inbound call, import, inheritance, or type-dependency edges by ID or `source_name`/`target_name` with configurable `depth` |
+| `aamf-kb(lore_trace)` | Trace forward or point-to-point call chains with inlined source snippets |
+| `aamf-kb(lore_snippet)` | Extract exact source lines by file path (repo-relative or absolute), symbol name, or `symbol_id` |
+| `aamf-kb(lore_metrics)` | Rank callable symbols by cyclomatic complexity, line count, nesting depth, or parameter count |
 
 ### Target KB — `aamf-kb-target`
 
@@ -21,10 +25,12 @@ Query the **migrated target** codebase index. Updated after each task commit, so
 
 | Tool | Purpose |
 |------|---------|
-| `aamf-kb-target(lore_search)` | Search the migrated codebase for symbols and files |
-| `aamf-kb-target(lore_lookup)` | Look up a specific migrated symbol by name |
-| `aamf-kb-target(lore_graph)` | Query dependency relationships in the migrated code |
-| `aamf-kb-target(lore_snippet)` | Extract a specific migrated code section by file and line range |
+| `aamf-kb-target(lore_architecture)` | Overview of migrated target modules, hubs, entry points, and dependency cycles |
+| `aamf-kb-target(lore_search)` | Search the migrated codebase for symbols by name, tokens, or doc comments |
+| `aamf-kb-target(lore_lookup)` | Look up a specific migrated symbol or file by name/path |
+| `aamf-kb-target(lore_dependents)` | Find migrated callers, importers, subclasses, and type references for a symbol or file |
+| `aamf-kb-target(lore_graph)` | Query forward/inbound dependency relationships in the migrated code by name or ID |
+| `aamf-kb-target(lore_snippet)` | Extract a specific migrated code section by file path or `symbol_id` |
 
 > **Note:** The target KB is only available after the first task has been committed. If tools return empty results, the target index may not yet contain relevant code — fall back to reading target files directly with `view`.
 
