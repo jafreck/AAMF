@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { join } from 'node:path';
-import { writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { runFinalParityIteration, noFixesNeeded } from '../../../src/flow/steps/final-parity.js';
@@ -245,6 +245,167 @@ describe('runFinalParityIteration', () => {
     } finally {
       spawnSpy.mockRestore();
     }
+  });
+
+  it('should take fast path when compilation-units.json has a single unit', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'main', name: 'Main', targetPath: '.', sourceFiles: ['src/main.py'], dependsOn: [] },
+    ]));
+
+    const result = await runFinalParityIteration(env.flowCtx);
+    expect(result).toEqual({ detected: 0, applied: 0, failed: 0, remaining: 0 });
+    const checkerInvs = env.mockLauncher.invocations.filter(i => i.agent === 'final-parity-checker');
+    expect(checkerInvs).toHaveLength(1);
+    expect(checkerInvs[0]!.workItemId).toBe('');
+  });
+
+  it('should chunk final-parity-checker per compilation unit and deduplicate fixes across units', async () => {
+    const seenContexts: Array<{ workItemId: string; context: Record<string, unknown> }> = [];
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        if (inv.workItemId === 'core') {
+          return {
+            tokenUsage: { input: 100, output: 50 },
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                fixes: [
+                  {
+                    description: 'Shared boundary mismatch',
+                    sourceFile: 'src/shared.py',
+                    targetFile: 'crates/core/src/shared.rs',
+                    sourceLocation: 'src/shared.py:10-20',
+                  },
+                  {
+                    description: 'Core error handling gap',
+                    sourceFile: 'src/core.py',
+                    targetFile: 'crates/core/src/core.rs',
+                    sourceLocation: 'src/core.py:5-12',
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          tokenUsage: { input: 120, output: 60 },
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              fixes: [
+                // Duplicate of core's fix (same sourceFile:targetFile:sourceLocation:description)
+                {
+                  description: 'Shared boundary mismatch',
+                  sourceFile: 'src/shared.py',
+                  targetFile: 'crates/core/src/shared.rs',
+                  sourceLocation: 'src/shared.py:10-20',
+                },
+                {
+                  description: 'App CLI flag missing',
+                  sourceFile: 'src/app.py',
+                  targetFile: 'crates/app/src/main.rs',
+                  sourceLocation: 'src/app.py:42',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return { tokenUsage: { input: 50, output: 25 } };
+    });
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      if (inv.agent === 'final-parity-checker') {
+        const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as Record<string, unknown>;
+        seenContexts.push({ workItemId: inv.workItemId, context: ctxJson });
+      }
+      return baseLauncher(inv);
+    };
+    env = await setupFlowTestWithTasks(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'core', name: 'Core Library', targetPath: 'crates/core', sourceFiles: ['src/core.py', 'src/shared.py'], dependsOn: [] },
+      { id: 'app', name: 'App Binary', targetPath: 'crates/app', sourceFiles: ['src/app.py'], dependsOn: ['core'] },
+    ]));
+
+    const result = await runFinalParityIteration(env.flowCtx);
+
+    // 4 raw fixes across 2 units -> 3 unique fixes after deduplication
+    expect(result).toEqual({ detected: 3, applied: 3, failed: 0, remaining: 3 });
+    expect(env.ctx.peakConcurrency).toBeGreaterThanOrEqual(1);
+
+    const checkerInvs = env.mockLauncher.invocations.filter(i => i.agent === 'final-parity-checker');
+    expect(checkerInvs).toHaveLength(2);
+    expect(checkerInvs.map(i => i.workItemId).sort()).toEqual(['app', 'core']);
+
+    const coreCtx = seenContexts.find(c => c.workItemId === 'core')!.context;
+    expect((coreCtx.payload as Record<string, unknown>).scope).toEqual({
+      unitId: 'core',
+      unitName: 'Core Library',
+      targetPath: 'crates/core',
+      sourceFiles: ['src/core.py', 'src/shared.py'],
+    });
+    expect(coreCtx.inputFiles).not.toContain(env.ctx.config.source.path);
+    expect(coreCtx.inputFiles).not.toContain(env.ctx.config.target.outputPath);
+
+    // Exactly 3 code-migrator invocations for the 3 deduplicated fixes
+    const fixInvs = env.mockLauncher.invocations.filter(i => i.agent === 'code-migrator' && i.phase === 5);
+    expect(fixInvs).toHaveLength(3);
+    // Tokens recorded for both checkers (150 + 180) and all 3 fixes (3 * 75 = 225)
+    expect(env.ctx.tokenTracker.getTotal()).toBe(555);
+  });
+
+  it('should fail Phase 5 if any scoped unit parity checker fails', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        if (inv.workItemId === 'app') {
+          return { success: false, exitCode: 1, error: 'checker crashed', tokenUsage: { input: 40, output: 10 } };
+        }
+        return {
+          tokenUsage: { input: 60, output: 20 },
+          extensions: { outputParsed: true, structuredOutput: { fixes: [] } },
+        };
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.py'], dependsOn: [] },
+      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.py'], dependsOn: ['core'] },
+    ]));
+
+    await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/unit app: checker crashed/);
+    // Tokens from both units still recorded
+    expect(env.ctx.tokenTracker.getTotal()).toBe(130);
+  });
+
+  it('should fail Phase 5 if a scoped unit parity checker omits structured fixes', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        if (inv.workItemId === 'app') {
+          return { extensions: { outputParsed: false, structuredOutput: undefined } };
+        }
+        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+      }
+      return {};
+    });
+    env = await setupFlowTest(launcherFn);
+    vi.spyOn(env.ctx.launcher, 'launchAgent').mockImplementation(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.py'], dependsOn: [] },
+      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.py'], dependsOn: ['core'] },
+    ]));
+
+    await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/No structured output with fixes array for unit app/);
   });
 });
 

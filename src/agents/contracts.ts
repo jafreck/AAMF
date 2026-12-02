@@ -81,6 +81,13 @@ const PayloadSchemas = {
   'knowledge-builder': z.object({
     dependencySummaryPath: z.string().min(1),
     moduleGroups: z.array(LooseObjectSchema).optional(),
+    chunkScope: z.object({
+      chunkId: z.string().min(1),
+      moduleIds: StringArraySchema,
+      files: StringArraySchema,
+    }).passthrough().optional(),
+    synthesisOnly: z.boolean().optional(),
+    moduleDocs: StringArraySchema.optional(),
   }).passthrough(),
   'migration-planner': z.object({
     executionStrategy: ExecutionStrategySchema,
@@ -127,7 +134,14 @@ const PayloadSchemas = {
     taskScope: TaskScopeSchema.optional(),
     remediationContext: RemediationContextSchema.optional(),
   }).passthrough(),
-  'final-parity-checker': LooseObjectSchema,
+  'final-parity-checker': z.object({
+    scope: z.object({
+      unitId: z.string().min(1).optional(),
+      unitName: z.string().min(1).optional(),
+      targetPath: z.string().min(1).optional(),
+      sourceFiles: PathArraySchema.optional(),
+    }).passthrough().optional(),
+  }).passthrough(),
   'e2e-test-crafter': z.object({ planOnly: z.boolean().optional() }).passthrough(),
   'documentation-writer': z.object({ documentationPaths: PathArraySchema.optional() }).passthrough(),
   'idiomatic-reviewer': z.object({

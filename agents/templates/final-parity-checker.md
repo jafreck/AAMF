@@ -14,6 +14,10 @@ Per-task parity verification catches issues within individual files but can miss
 - Global state or configuration that was lost in migration
 - Stubs or TODOs that slipped through per-task checks
 
+## Scoped Unit Mode
+
+When `payload.scope` is present, audit **only** that compilation unit (`payload.scope.unitId` / `payload.scope.unitName`): verify the source files in `payload.scope.sourceFiles` against the migrated target code under `payload.scope.targetPath`, including any cross-unit imports referenced by this unit. Report all gaps for the unit in the `fixes` array.
+
 ## Responsibilities
 
 1. **Completeness Audit**
