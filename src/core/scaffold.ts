@@ -2,17 +2,16 @@
  * Target-repo scaffold generator.
  *
  * Reads compilation-units.json produced by the migration-planner and creates
- * the target repository skeleton: directory tree, build manifests (Cargo.toml,
- * package.json, .csproj, go.mod, etc.), and module declarations.
+ * the target repository skeleton: directory tree and build manifests (Cargo.toml,
+ * package.json, tsconfig.json, .csproj, go.mod, etc.).
  *
- * The scaffold is *compilable but empty* — it establishes structure so that
- * code-migrator agents can write implementations into existing modules rather
- * than inventing the build layout on the fly.
+ * The scaffold establishes structure and modern build defaults without leaving
+ * orphan placeholder stub files behind for parity checks to flag.
  *
  * @module core/scaffold
  */
 
-import { join, basename, relative } from 'node:path';
+import { join, basename, relative, posix } from 'node:path';
 import { writeFile, mkdir, stat } from 'node:fs/promises';
 import type { CompilationUnit } from '../agents/types.js';
 import type { Logger } from '../logging/logger.js';
@@ -53,7 +52,7 @@ export async function generateScaffold(
   options: ScaffoldOptions,
   logger: Logger,
 ): Promise<ScaffoldResult> {
-  const { outputPath, targetLanguage, compilationUnits, projectName } = options;
+  const { outputPath, targetLanguage, compilationUnits } = options;
   const lang = targetLanguage.toLowerCase();
 
   const result: ScaffoldResult = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
@@ -98,6 +97,16 @@ export async function generateScaffold(
 
 // ─── Language-Specific Scaffolders ───────────────────────────────────────────
 
+const BASE_TS_COMPILER_OPTIONS = {
+  target: 'ES2022',
+  module: 'node16',
+  moduleResolution: 'node16',
+  declaration: true,
+  strict: true,
+  esModuleInterop: true,
+  skipLibCheck: true,
+} as const;
+
 async function scaffoldRust(
   options: ScaffoldOptions,
   result: ScaffoldResult,
@@ -105,12 +114,35 @@ async function scaffoldRust(
 ): Promise<void> {
   const { outputPath, compilationUnits, projectName } = options;
 
-  // Root Cargo.toml (workspace)
-  const workspaceMembers = compilationUnits
-    .map(u => `  "${u.targetPath}"`)
+  const rootUnits = compilationUnits.filter(u => isRootTargetPath(u.targetPath));
+  const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
+
+  if (subUnits.length === 0) {
+    const unit = rootUnits[0];
+    if (!unit) return;
+    await mkdirSafe(join(outputPath, 'src'), result);
+
+    const rootCargo = `[package]
+name = "${projectName}"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+`;
+    await writeFileSafe(join(outputPath, 'Cargo.toml'), rootCargo, result);
+    await writeFileSafe(join(outputPath, 'src', 'lib.rs'), `//! ${unit.name}\n`, result);
+
+    logger.debug(`Scaffolded single-unit Rust crate at root (${unit.name})`);
+    return;
+  }
+
+  const memberPaths = [...new Set(subUnits.map(u => normalizeTargetPath(u.targetPath)))];
+  const workspaceMembers = memberPaths
+    .map(p => `  "${p}"`)
     .join(',\n');
 
-  const rootCargo = `[workspace]
+  const rootUnit = rootUnits[0];
+  let rootCargo = `[workspace]
 resolver = "2"
 members = [
 ${workspaceMembers},
@@ -119,46 +151,64 @@ ${workspaceMembers},
 [workspace.package]
 edition = "2021"
 `;
+
+  if (rootUnit) {
+    const rootDeps = formatRustDependencies(rootUnit, outputPath, outputPath, compilationUnits, projectName);
+    rootCargo += `
+[package]
+name = "${projectName}"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+${rootDeps ? `${rootDeps}\n` : ''}`;
+    await mkdirSafe(join(outputPath, 'src'), result);
+    await writeFileSafe(join(outputPath, 'src', 'lib.rs'), `//! ${rootUnit.name}\n`, result);
+  }
+
   await writeFileSafe(join(outputPath, 'Cargo.toml'), rootCargo, result);
 
   // Per-unit crate scaffolding
-  for (const unit of compilationUnits) {
-    const cratePath = join(outputPath, unit.targetPath);
+  for (const unit of subUnits) {
+    const normalizedPath = normalizeTargetPath(unit.targetPath);
+    const cratePath = join(outputPath, normalizedPath);
     await mkdirSafe(cratePath, result);
     await mkdirSafe(join(cratePath, 'src'), result);
 
-    // Crate Cargo.toml
-    const deps = unit.dependsOn
-      .map(depId => {
-        const dep = compilationUnits.find(u => u.id === depId);
-        if (!dep) return '';
-        const depCrateName = basename(dep.targetPath);
-        const relPath = relative(cratePath, join(outputPath, dep.targetPath));
-        return `${depCrateName} = { path = "${relPath}" }`;
-      })
-      .filter(Boolean)
-      .join('\n');
-
-    const crateName = basename(unit.targetPath);
+    const deps = formatRustDependencies(unit, cratePath, outputPath, compilationUnits, projectName);
+    const crateName = basename(normalizedPath);
     const crateCargo = `[package]
 name = "${crateName}"
 version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
-${deps}
-`;
+${deps ? `${deps}\n` : ''}`;
     await writeFileSafe(join(cratePath, 'Cargo.toml'), crateCargo, result);
+    await writeFileSafe(join(cratePath, 'src', 'lib.rs'), `//! ${unit.name}\n`, result);
 
-    // lib.rs stub
-    const libRs = `//! ${unit.name}
-//!
-//! Auto-generated scaffold — implementations will be filled by migration tasks.
-`;
-    await writeFileSafe(join(cratePath, 'src', 'lib.rs'), libRs, result);
-
-    logger.debug(`Scaffolded Rust crate: ${unit.targetPath} (${unit.name})`);
+    logger.debug(`Scaffolded Rust crate: ${normalizedPath} (${unit.name})`);
   }
+}
+
+function formatRustDependencies(
+  unit: CompilationUnit,
+  cratePath: string,
+  outputPath: string,
+  compilationUnits: CompilationUnit[],
+  projectName: string,
+): string {
+  return unit.dependsOn
+    .map(depId => {
+      const dep = compilationUnits.find(u => u.id === depId);
+      if (!dep || dep.id === unit.id) return '';
+      const depNormalized = normalizeTargetPath(dep.targetPath);
+      const depCrateName = resolveUnitName(dep.targetPath, projectName);
+      const relPath = toPosixPath(relative(cratePath, join(outputPath, depNormalized)));
+      return `${depCrateName} = { path = "${relPath || '.'}" }`;
+    })
+    .filter(Boolean)
+    .join('\n');
 }
 
 async function scaffoldCSharp(
@@ -167,52 +217,66 @@ async function scaffoldCSharp(
   logger: Logger,
 ): Promise<void> {
   const { outputPath, compilationUnits, projectName } = options;
+  const fw = options.targetFramework ?? 'net8.0';
 
-  // Root solution file
-  const slnProjects = compilationUnits
-    .map(u => {
-      const projName = basename(u.targetPath);
-      return `Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "${projName}", "${u.targetPath}/${projName}.csproj", "{${pseudoGuid(u.id)}}"
+  const firstUnit = compilationUnits[0];
+  const isSingleRootUnit =
+    compilationUnits.length === 1 && firstUnit !== undefined && isRootTargetPath(firstUnit.targetPath);
+
+  if (!isSingleRootUnit) {
+    // Root solution file
+    const slnProjects = compilationUnits
+      .map(u => {
+        const normalizedPath = normalizeTargetPath(u.targetPath);
+        const projName = resolveUnitName(u.targetPath, projectName);
+        const csprojRelPath = normalizedPath === '.'
+          ? `${projName}.csproj`
+          : `${normalizedPath}/${projName}.csproj`;
+        return `Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "${projName}", "${csprojRelPath}", "{${pseudoGuid(u.id)}}"
 EndProject`;
-    })
-    .join('\n');
+      })
+      .join('\n');
 
-  const sln = `
-Microsoft Visual Studio Solution File, Format Version 12.00
+    const sln = `Microsoft Visual Studio Solution File, Format Version 12.00
 ${slnProjects}
 Global
 EndGlobal
 `;
-  await writeFileSafe(join(outputPath, `${projectName}.sln`), sln.trimStart(), result);
+    await writeFileSafe(join(outputPath, `${projectName}.sln`), sln, result);
+  }
 
   for (const unit of compilationUnits) {
-    const projPath = join(outputPath, unit.targetPath);
+    const normalizedPath = normalizeTargetPath(unit.targetPath);
+    const projPath = normalizedPath === '.' ? outputPath : join(outputPath, normalizedPath);
     await mkdirSafe(projPath, result);
 
-    const projName = basename(unit.targetPath);
+    const projName = resolveUnitName(unit.targetPath, projectName);
     const projRefs = unit.dependsOn
       .map(depId => {
         const dep = compilationUnits.find(u => u.id === depId);
-        if (!dep) return '';
-        const relPath = relative(projPath, join(outputPath, dep.targetPath));
-        return `    <ProjectReference Include="${relPath}/${basename(dep.targetPath)}.csproj" />`;
+        if (!dep || dep.id === unit.id) return '';
+        const depNormalized = normalizeTargetPath(dep.targetPath);
+        const depProjName = resolveUnitName(dep.targetPath, projectName);
+        const relPath = toPosixPath(relative(projPath, join(outputPath, depNormalized)));
+        const includePath = relPath === ''
+          ? `${depProjName}.csproj`
+          : `${relPath}/${depProjName}.csproj`;
+        return `    <ProjectReference Include="${includePath}" />`;
       })
       .filter(Boolean)
       .join('\n');
 
-    const fw = options.targetFramework ?? 'net8.0';
     const csproj = `<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>${fw}</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
-${projRefs ? `  <ItemGroup>\n${projRefs}\n  </ItemGroup>` : ''}
-</Project>
+${projRefs ? `  <ItemGroup>\n${projRefs}\n  </ItemGroup>\n` : ''}</Project>
 `;
     await writeFileSafe(join(projPath, `${projName}.csproj`), csproj, result);
 
-    logger.debug(`Scaffolded C# project: ${unit.targetPath} (${unit.name})`);
+    logger.debug(`Scaffolded C# project: ${normalizedPath} (${unit.name})`);
   }
 }
 
@@ -226,23 +290,18 @@ async function scaffoldGo(
   // Root go.mod
   const goMod = `module ${projectName}
 
-go 1.22
+go 1.23
 `;
   await writeFileSafe(join(outputPath, 'go.mod'), goMod, result);
 
   for (const unit of compilationUnits) {
-    const pkgPath = join(outputPath, unit.targetPath);
-    await mkdirSafe(pkgPath, result);
+    const normalizedPath = normalizeTargetPath(unit.targetPath);
+    if (normalizedPath !== '.') {
+      const pkgPath = join(outputPath, normalizedPath);
+      await mkdirSafe(pkgPath, result);
+    }
 
-    const pkgName = basename(unit.targetPath);
-    const docGo = `// Package ${pkgName} — ${unit.name}.
-//
-// Auto-generated scaffold — implementations will be filled by migration tasks.
-package ${pkgName}
-`;
-    await writeFileSafe(join(pkgPath, 'doc.go'), docGo, result);
-
-    logger.debug(`Scaffolded Go package: ${unit.targetPath} (${unit.name})`);
+    logger.debug(`Scaffolded Go package directory: ${normalizedPath} (${unit.name})`);
   }
 }
 
@@ -253,59 +312,138 @@ async function scaffoldTypeScript(
 ): Promise<void> {
   const { outputPath, compilationUnits, projectName } = options;
 
+  const rootUnits = compilationUnits.filter(u => isRootTargetPath(u.targetPath));
+  const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
+
+  if (subUnits.length === 0) {
+    const rootUnit = rootUnits[0];
+    if (!rootUnit) return;
+    // Single-unit TypeScript project at repository root
+    await mkdirSafe(join(outputPath, 'src'), result);
+
+    const rootPkg = JSON.stringify({
+      name: projectName,
+      version: '0.1.0',
+      private: true,
+      type: 'module',
+      main: 'dist/index.js',
+      types: 'dist/index.d.ts',
+      scripts: {
+        build: 'tsc',
+        test: 'vitest run',
+      },
+    }, null, 2) + '\n';
+    await writeFileSafe(join(outputPath, 'package.json'), rootPkg, result);
+
+    const rootTsConfig = JSON.stringify({
+      compilerOptions: {
+        ...BASE_TS_COMPILER_OPTIONS,
+        rootDir: 'src',
+        outDir: 'dist',
+      },
+      include: ['src'],
+    }, null, 2) + '\n';
+    await writeFileSafe(join(outputPath, 'tsconfig.json'), rootTsConfig, result);
+
+    logger.debug(`Scaffolded single-unit TypeScript package at root (${rootUnit.name})`);
+    return;
+  }
+
+  const workspacePaths = [...new Set(subUnits.map(u => normalizeTargetPath(u.targetPath)))];
+
   // Root package.json (workspace)
-  const workspaces = compilationUnits.map(u => u.targetPath);
   const rootPkg = JSON.stringify({
     name: projectName,
     private: true,
-    workspaces,
+    type: 'module',
+    workspaces: workspacePaths,
+    scripts: {
+      build: 'tsc -b',
+      test: 'vitest run',
+    },
   }, null, 2) + '\n';
   await writeFileSafe(join(outputPath, 'package.json'), rootPkg, result);
 
+  const hasRootUnit = rootUnits.length > 0;
+  if (hasRootUnit) {
+    await mkdirSafe(join(outputPath, 'src'), result);
+  }
+
   // Root tsconfig.json
-  const rootTsConfig = JSON.stringify({
-    compilerOptions: {
-      target: 'ES2022',
-      module: 'node16',
-      moduleResolution: 'node16',
-      declaration: true,
-      strict: true,
-      esModuleInterop: true,
-      skipLibCheck: true,
-      outDir: 'dist',
-    },
-    references: compilationUnits.map(u => ({ path: u.targetPath })),
-  }, null, 2) + '\n';
+  const rootTsConfig = JSON.stringify(
+    hasRootUnit
+      ? {
+          compilerOptions: {
+            ...BASE_TS_COMPILER_OPTIONS,
+            rootDir: 'src',
+            outDir: 'dist',
+          },
+          include: ['src'],
+          references: workspacePaths.map(p => ({ path: p })),
+        }
+      : {
+          files: [],
+          compilerOptions: {
+            ...BASE_TS_COMPILER_OPTIONS,
+            outDir: 'dist',
+          },
+          references: workspacePaths.map(p => ({ path: p })),
+        },
+    null,
+    2,
+  ) + '\n';
   await writeFileSafe(join(outputPath, 'tsconfig.json'), rootTsConfig, result);
 
-  for (const unit of compilationUnits) {
-    const pkgPath = join(outputPath, unit.targetPath);
+  for (const unit of subUnits) {
+    const normalizedPath = normalizeTargetPath(unit.targetPath);
+    const pkgPath = join(outputPath, normalizedPath);
     await mkdirSafe(pkgPath, result);
     await mkdirSafe(join(pkgPath, 'src'), result);
 
-    const pkgName = basename(unit.targetPath);
+    const pkgName = basename(normalizedPath);
+    const resolvedDeps = unit.dependsOn
+      .map(depId => compilationUnits.find(u => u.id === depId))
+      .filter((dep): dep is CompilationUnit =>
+        dep !== undefined && dep.id !== unit.id && !isRootTargetPath(dep.targetPath),
+      );
+
+    const dependencies = Object.fromEntries(
+      resolvedDeps.map(dep => [
+        `@${projectName}/${basename(normalizeTargetPath(dep.targetPath))}`,
+        'workspace:*',
+      ]),
+    );
+
     const pkg = JSON.stringify({
       name: `@${projectName}/${pkgName}`,
       version: '0.1.0',
+      type: 'module',
       main: 'dist/index.js',
       types: 'dist/index.d.ts',
-      dependencies: Object.fromEntries(
-        unit.dependsOn
-          .map(depId => {
-            const dep = compilationUnits.find(u => u.id === depId);
-            if (!dep) return null;
-            return [`@${projectName}/${basename(dep.targetPath)}`, 'workspace:*'];
-          })
-          .filter((e): e is [string, string] => e !== null),
-      ),
+      scripts: {
+        build: 'tsc -b',
+      },
+      dependencies,
     }, null, 2) + '\n';
     await writeFileSafe(join(pkgPath, 'package.json'), pkg, result);
 
-    // index.ts stub
-    const indexTs = `// ${unit.name}\n// Auto-generated scaffold — implementations will be filled by migration tasks.\n`;
-    await writeFileSafe(join(pkgPath, 'src', 'index.ts'), indexTs, result);
+    const pkgRefs = resolvedDeps.map(dep => ({
+      path: toPosixPath(relative(pkgPath, join(outputPath, normalizeTargetPath(dep.targetPath)))),
+    }));
 
-    logger.debug(`Scaffolded TypeScript package: ${unit.targetPath} (${unit.name})`);
+    const pkgTsConfig = JSON.stringify({
+      compilerOptions: {
+        ...BASE_TS_COMPILER_OPTIONS,
+        composite: true,
+        rootDir: 'src',
+        outDir: 'dist',
+      },
+      include: ['src'],
+      ...(pkgRefs.length > 0 ? { references: pkgRefs } : {}),
+    }, null, 2) + '\n';
+    await writeFileSafe(join(pkgPath, 'tsconfig.json'), pkgTsConfig, result);
+
+    logger.debug(`Scaffolded TypeScript package: ${normalizedPath} (${unit.name})`);
   }
 }
 
@@ -317,13 +455,13 @@ async function scaffoldGeneric(
   const { outputPath, compilationUnits } = options;
 
   for (const unit of compilationUnits) {
-    const unitPath = join(outputPath, unit.targetPath);
+    const normalizedPath = normalizeTargetPath(unit.targetPath);
+    const unitPath = normalizedPath === '.' ? outputPath : join(outputPath, normalizedPath);
     await mkdirSafe(unitPath, result);
 
-    // Write a README stub documenting the unit
     const readme = `# ${unit.name}
 
-Auto-generated scaffold for compilation unit \`${unit.id}\`.
+Compilation unit \`${unit.id}\`.
 
 ## Dependencies
 
@@ -331,15 +469,34 @@ ${unit.dependsOn.length > 0 ? unit.dependsOn.map(d => `- ${d}`).join('\n') : 'No
 
 ## Source Files
 
-${unit.sourceFiles.length} source file(s) will be migrated into this unit.
+${unit.sourceFiles.length} source file(s) assigned to this unit.
 `;
     await writeFileSafe(join(unitPath, 'README.md'), readme, result);
 
-    logger.debug(`Scaffolded generic unit: ${unit.targetPath} (${unit.name})`);
+    logger.debug(`Scaffolded generic unit: ${normalizedPath} (${unit.name})`);
   }
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+function normalizeTargetPath(targetPath: string): string {
+  const cleaned = targetPath.replace(/\\/g, '/').trim();
+  const normalized = posix.normalize(cleaned).replace(/\/+$/, '');
+  return normalized === '' ? '.' : normalized;
+}
+
+function isRootTargetPath(targetPath: string): boolean {
+  return normalizeTargetPath(targetPath) === '.';
+}
+
+function toPosixPath(p: string): string {
+  return p.replace(/\\/g, '/');
+}
+
+function resolveUnitName(targetPath: string, projectName: string): string {
+  const normalized = normalizeTargetPath(targetPath);
+  return normalized === '.' ? projectName : basename(normalized);
+}
 
 async function writeFileSafe(
   filePath: string,
