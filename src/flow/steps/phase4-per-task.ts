@@ -28,7 +28,10 @@ import {
 } from './shared.js';
 import {
   completePhase4Tasks,
+  extractPhase4FailureSummary,
+  isQuarantinablePhase4Error,
   isStubsTask,
+  quarantinePhase4Tasks,
   resolveTaskCommand,
   rollbackTaskCandidate,
   runBuildSubstep,
@@ -69,9 +72,10 @@ export function buildPerTaskFlow(
       id: migrateId,
       dependsOn: deps.size > 0 ? [...deps] : undefined,
       run: (c) => {
+        if (c.context.checkpoint.isTaskQuarantined(task.id)) return;
         assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `task ${task.id}`);
         return runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
-          runMigrateSubstep(c.context, task, c.signal));
+          runMigrateSubstep(c.context, task, c.signal), { allTasks: tasks });
       },
     }));
     let lastId = migrateId;
@@ -83,7 +87,7 @@ export function buildPerTaskFlow(
         id: fmtId,
         dependsOn: [lastId],
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'format', () =>
-          runFormatSubstep(c.context, task, c.signal)),
+          runFormatSubstep(c.context, task, c.signal), { allTasks: tasks }),
       }));
       lastId = fmtId;
     }
@@ -93,7 +97,7 @@ export function buildPerTaskFlow(
         id: buildId,
         dependsOn: [lastId],
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'build', () =>
-          runBuildSubstep(c.context, task, c.signal)),
+          runBuildSubstep(c.context, task, c.signal), { allTasks: tasks }),
       }));
       lastId = buildId;
     }
@@ -103,7 +107,7 @@ export function buildPerTaskFlow(
         id: lintId,
         dependsOn: [lastId],
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'lint', () =>
-          runLintSubstep(c.context, task, c.signal)),
+          runLintSubstep(c.context, task, c.signal), { allTasks: tasks }),
       }));
       lastId = lintId;
     }
@@ -115,7 +119,7 @@ export function buildPerTaskFlow(
         id: parityId,
         dependsOn: [lastId],
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
-          runParitySubstep(c.context, task, c.signal)),
+          runParitySubstep(c.context, task, c.signal), { allTasks: tasks }),
       }));
       lastId = parityId;
 
@@ -124,7 +128,7 @@ export function buildPerTaskFlow(
         id: parityGateId,
         dependsOn: [lastId],
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-          runParityGateSubstep(c.context, task, c.signal)),
+          runParityGateSubstep(c.context, task, c.signal), { allTasks: tasks }),
       }));
 
       const repassId = `${task.id}/minor-repass`;
@@ -132,7 +136,7 @@ export function buildPerTaskFlow(
         id: repassId,
         dependsOn: [parityGateId],
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
-          runMinorRepassSubstep(c.context, task, c.signal)),
+          runMinorRepassSubstep(c.context, task, c.signal), { allTasks: tasks }),
       }));
       lastId = repassId;
     }
@@ -143,7 +147,7 @@ export function buildPerTaskFlow(
       id: testWriterId,
       dependsOn: [lastId],
       run: (c) => runTrackedPhase4TaskSubstep(c, task, 'test-writer', () =>
-        runTestWriterSubstep(c.context, task, c.signal)),
+        runTestWriterSubstep(c.context, task, c.signal), { allTasks: tasks }),
     }));
     lastId = testWriterId;
 
@@ -154,7 +158,7 @@ export function buildPerTaskFlow(
         id: testId,
         dependsOn: [lastId],
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'test', () =>
-          runTestSubstep(c.context, task, c.signal)),
+          runTestSubstep(c.context, task, c.signal), { allTasks: tasks }),
       }));
       lastId = testId;
     }
@@ -167,6 +171,7 @@ export function buildPerTaskFlow(
       id: completeId,
       dependsOn: [lastId],
       run: async (c) => {
+        if (c.context.checkpoint.isTaskQuarantined(task.id)) return;
         const scopeId = c.context.targetChanges.scopeForTask(task.id);
         const existingCompleted = new Set(c.context.checkpoint.getState().completedTasks);
         const alreadyFinalized = existingCompleted.has(task.id)
@@ -228,6 +233,14 @@ export function buildPerTaskFlow(
                 });
               }
             } catch (error) {
+              if (isQuarantinablePhase4Error(c.context, error, c.signal)) {
+                await rollbackTaskCandidate(c.context, task.id, { preserveFlowCheckpoint: true });
+                await quarantinePhase4Tasks(c.context, tasks, [{
+                  taskId: task.id,
+                  summary: extractPhase4FailureSummary(error),
+                }]);
+                return;
+              }
               await rollbackTaskCandidate(c.context, task.id);
               throw error;
             }

@@ -478,6 +478,7 @@ export class MigrationRuntime {
 
     // Select the flow definition — truncate if --phase was specified
     const fullFlow = createMigrationFlow({
+      finalParityMaxIterations: this.config.options.finalParityMaxIterations,
       idiomaticMaxIterations: this.config.options.idiomaticRefactor?.maxIterations,
     });
     const flow = this.phase != null
@@ -610,11 +611,25 @@ export class MigrationRuntime {
     // Filter stale entries
     const completedSet = new Set(finalState.completedTasks);
     const filteredFailed = finalState.failedTasks.filter(f => !completedSet.has(f.taskId));
-    const filteredBlocked = finalState.blockedTasks.filter(id => !completedSet.has(id));
+    const filteredQuarantined = (finalState.quarantinedTasks ?? []).filter(q => !completedSet.has(q.taskId));
+    const filteredBlocked = Array.from(new Set([
+      ...finalState.blockedTasks.filter(id => !completedSet.has(id)),
+      ...filteredQuarantined.map(q => q.taskId),
+    ]));
+
+    // Critical safety invariant: a run with any quarantined or blocked task
+    // MUST NEVER report status: 'completed' or success: true.
+    const hasIncompleteOrQuarantined = filteredQuarantined.length > 0 || filteredBlocked.length > 0;
+    const allPhasesSucceeded = !aborted && [...phaseResultsByPhase.values()].every(r => r.success);
+    const finalStatus: NonNullable<MigrationResult['status']> = !allPhasesSucceeded
+      ? flowTerminalStatus
+      : hasIncompleteOrQuarantined
+        ? 'partial'
+        : flowTerminalStatus;
 
     const migrationResult: MigrationResult = {
-      success: !aborted && [...phaseResultsByPhase.values()].every(r => r.success),
-      status: flowTerminalStatus,
+      success: allPhasesSucceeded && !hasIncompleteOrQuarantined,
+      status: finalStatus,
       projectName: this.config.projectName,
       phases: [...phaseResultsByPhase.values()].sort((left, right) => left.phase - right.phase),
       totalDuration,
@@ -622,6 +637,7 @@ export class MigrationRuntime {
       tokenUsage: tokenTracker.toCheckpointData(),
       failedTasks: filteredFailed.map(f => f.taskId),
       blockedTasks: filteredBlocked,
+      ...(filteredQuarantined.length > 0 ? { quarantinedTasks: filteredQuarantined } : {}),
     };
 
     this.logger.event({ type: 'migration-completed', projectName: this.config.projectName, success: migrationResult.success, duration: totalDuration });
@@ -635,6 +651,7 @@ export class MigrationRuntime {
       await reportGenerator.generate(
         this.paths.metricsDir, this.paths.reportsObservabilityDir,
         metricsCollector.getMetrics(), aggregates,
+        { quarantinedTasks: filteredQuarantined },
       );
     } catch (err) {
       this.logger.warn(`Failed to write observability report: ${err instanceof Error ? err.message : String(err)}`);
@@ -693,6 +710,9 @@ export class MigrationRuntime {
     status += `Completed Tasks: ${state.completedTasks.length}\n`;
     status += `Failed Tasks: ${state.failedTasks.length}\n`;
     status += `Blocked Tasks: ${state.blockedTasks.length}\n`;
+    if (state.quarantinedTasks && state.quarantinedTasks.length > 0) {
+      status += `Quarantined Tasks: ${state.quarantinedTasks.length}\n`;
+    }
     status += `Token Usage: ${state.tokenUsage.total.toLocaleString()}\n`;
     status += `Started: ${state.startedAt}\n`;
     status += `Last Checkpoint: ${state.lastCheckpoint}\n`;
@@ -779,7 +799,13 @@ export class MigrationRuntime {
 
   private printSummary(result: MigrationResult): void {
     console.log('\n' + '='.repeat(60));
-    console.log(result.success ? '✅ Migration Complete' : '❌ Migration Failed');
+    console.log(
+      result.success
+        ? '✅ Migration Complete'
+        : result.status === 'partial'
+          ? '⚠️  Migration Partial (Quarantined Tasks Require Handoff)'
+          : '❌ Migration Failed',
+    );
     console.log('='.repeat(60));
     console.log(`Project: ${result.projectName}`);
     console.log(`Duration: ${formatDuration(result.totalDuration)}`);
@@ -804,6 +830,13 @@ export class MigrationRuntime {
     }
     if (result.blockedTasks.length > 0) {
       console.log(`Blocked Tasks: ${result.blockedTasks.join(', ')}`);
+    }
+    if (result.quarantinedTasks && result.quarantinedTasks.length > 0) {
+      const rootCount = result.quarantinedTasks.filter(q => q.reason === 'exhausted').length;
+      const upstreamCount = result.quarantinedTasks.length - rootCount;
+      console.log(
+        `Quarantined Tasks: ${result.quarantinedTasks.length} (${rootCount} root-cause, ${upstreamCount} upstream-skipped)`,
+      );
     }
     console.log('='.repeat(60) + '\n');
   }

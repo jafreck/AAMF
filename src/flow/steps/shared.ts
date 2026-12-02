@@ -82,6 +82,14 @@ export class MigrationError extends Error {
   }
 }
 
+/** Error thrown when token budget exhaustion halts execution. Never absorbed by task quarantine. */
+export class BudgetExceededError extends MigrationError {
+  constructor(phaseId: number, phaseName: string, result: PhaseResult) {
+    super(phaseId, phaseName, result);
+    this.name = 'BudgetExceededError';
+  }
+}
+
 /**
  * Assert that a phase result is successful, throwing a {@link MigrationError}
  * if it is not.  Every phase is critical — a failure halts the flow.
@@ -341,7 +349,7 @@ export function assertBudgetAvailable(
   if (!checkBudget(ctx)) {
     const usage = ctx.tokenTracker.getTotal();
     const budget = ctx.config.options.tokenBudget ?? 0;
-    assertPhaseSuccess({
+    throw new BudgetExceededError(phase, phaseName, {
       phase,
       name: phaseName,
       success: false,

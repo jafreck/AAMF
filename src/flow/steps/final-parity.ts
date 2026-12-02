@@ -16,17 +16,19 @@ import {
   type FlowRunnerOptions,
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
-import type { AgentResult, PhaseResult } from '../../agents/types.js';
+import type { AgentInvocation, AgentResult, MigrationTask, PhaseResult } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import { FinalParityCheckerSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
+import { RetryExecutor } from '../../execution/retry.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import {
-  buildInvocation, launchAgentWithEvents, loadCompilationUnits,
+  buildInvocation, launchAgentWithEvents, launchAgentWithInfraRetry, loadCompilationUnits,
   finalizePhaseTransaction, buildRemediationContext, rollbackPhaseCandidate, runParallelInvocations,
-  runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex,
-  resolveIndexedTargetFiles, rebuildTargetIndexWithScip,
+  runCommand, runCommandWithRecovery, runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex,
+  resolveIndexedTargetFiles, rebuildTargetIndexWithScip, getFailureRecoveryModel,
+  isTransientModelFailure, recordRetryTarget,
 } from './shared.js';
 import { PHASE } from '../phases.js';
 
@@ -99,6 +101,141 @@ function resolveFixTargetFile(ctx: MigrationFlowContext, targetFile: string): st
   return resolve(targetRoot, targetFile);
 }
 
+async function launchFinalParityFixWithRetry(
+  ctx: MigrationFlowContext,
+  invocation: AgentInvocation,
+  fixTaskId: string,
+  signal: AbortSignal,
+): Promise<AgentResult> {
+  const backoff = ctx.config.options.rateLimitBackoff;
+  const fallbackModel = getFailureRecoveryModel(ctx);
+  const retryExec = new RetryExecutor(
+    inv => launchAgentWithEvents(ctx, inv, signal),
+    ctx.logger,
+    { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
+  );
+  return retryExec.executeWithRetry(invocation, {
+    maxAttempts: ctx.config.options.maxRetriesPerTask,
+    maxInfraRetries: backoff.maxInfraRetries,
+    initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
+    maxDelayMs: backoff.maxDelayMs,
+    signal,
+    onInfraRetry: async (_infraAttempt, error, failedResult) => {
+      if (fallbackModel && isTransientModelFailure(error, failedResult) && invocation.modelOverride !== fallbackModel) {
+        invocation.modelOverride = fallbackModel;
+        ctx.logger.warn(`Switching Phase 5 ${fixTaskId} code-migrator to fallback model: ${fallbackModel}`);
+      }
+    },
+    onRetry: async (attempt, error) => {
+      await recordRetryTarget(ctx, {
+        scope: 'parity',
+        attempt,
+        maxAttempts: ctx.config.options.maxRetriesPerTask,
+        taskId: fixTaskId,
+        check: 'final-parity-fix',
+        summary: error,
+      });
+      if (fallbackModel && isTransientModelFailure(error) && invocation.modelOverride !== fallbackModel) {
+        invocation.modelOverride = fallbackModel;
+        ctx.logger.warn(`Switching Phase 5 ${fixTaskId} code-migrator to fallback model: ${fallbackModel}`);
+      }
+    },
+  });
+}
+
+function buildFinalParityBatchRecoveryTask(
+  batchScope: string,
+  batch: ReadonlyArray<{ index: number; fix: FinalParityFix; resolvedTargetFile: string }>,
+  modifiedFiles: ReadonlySet<string>,
+): MigrationTask {
+  const sourceFiles = Array.from(new Set(batch.map(item => item.fix.sourceFile).filter(Boolean)));
+  const targetFiles = Array.from(new Set([
+    ...batch.map(item => item.resolvedTargetFile).filter(Boolean),
+    ...modifiedFiles,
+  ]));
+  const descriptions = batch.map(item => item.fix.description).filter(Boolean);
+  return {
+    id: batchScope,
+    name: `Final parity ${batchScope} gate recovery`,
+    sourceFiles,
+    targetFiles,
+    knowledgeBaseRef: batchScope,
+    dependencies: [],
+    complexity: 'moderate',
+    description: `Recover verification gate failure after applying final parity fixes: ${descriptions.join('; ')}`,
+    acceptanceCriteria: descriptions.length > 0 ? descriptions : [`${batchScope} verification gates pass`],
+    parityChecks: ['final-parity-gate'],
+  };
+}
+
+async function runFinalParityBatchVerificationGates(
+  ctx: MigrationFlowContext,
+  batchScope: string,
+  batch: ReadonlyArray<{ index: number; fix: FinalParityFix; resolvedTargetFile: string }>,
+  modifiedFiles: ReadonlySet<string>,
+  signal: AbortSignal,
+): Promise<void> {
+  if (ctx.config.target.formatCommand) {
+    const fmt = await runCommand(ctx, 'format', ctx.config.target.formatCommand, batchScope, signal);
+    if (!fmt.success) {
+      ctx.logger.warn(`Phase 5 format failed: ${fmt.error ?? 'unknown'}`);
+    }
+  }
+
+  const checks: Array<{ label: 'build' | 'lint' | 'test'; command?: string }> = [
+    { label: 'build', command: ctx.config.target.buildCommand },
+    { label: 'lint', command: ctx.config.target.lintCommand },
+    { label: 'test', command: ctx.config.target.testCommand },
+  ];
+  const configuredChecks = checks.filter((c): c is { label: 'build' | 'lint' | 'test'; command: string } => Boolean(c.command));
+  const recoveryTask = buildFinalParityBatchRecoveryTask(batchScope, batch, modifiedFiles);
+  const artifactPaths = Array.from(new Set([...recoveryTask.sourceFiles, ...recoveryTask.targetFiles]));
+
+  let anyRecovered = false;
+  let passedBeforeRecovery = 0;
+
+  for (const check of configuredChecks) {
+    const result = await runCommand(ctx, check.label, check.command, batchScope, signal);
+    if (result.success) {
+      if (!anyRecovered) passedBeforeRecovery++;
+      continue;
+    }
+
+    const recovered = await runCommandWithRecovery(ctx, check.label, check.command, recoveryTask, {
+      initialFailure: result,
+      phase: PHASE.FINAL_PARITY,
+      retryScope: 'command',
+      artifactPaths,
+      failureSummary: result.error ?? `Phase 5 ${check.label} gate failed`,
+      expectedSuccessCondition: `Phase 5 ${check.label} gate passes for ${batchScope}`,
+      suppressTerminalOnExhaustion: true,
+      signal,
+    });
+    if (!recovered) {
+      assertPhaseSuccess({
+        phase: 5,
+        name: 'Final Parity Verification',
+        success: false,
+        duration: 0,
+        error: `Phase 5 ${check.label} gate failed: ${result.error ?? 'unknown'}`,
+      });
+    }
+    anyRecovered = true;
+  }
+
+  // If recovery edited code after an earlier gate had already passed (e.g. test recovery after build),
+  // re-run the deterministic gates once to ensure no regression was introduced.
+  if (anyRecovered && passedBeforeRecovery > 0) {
+    await runPhaseVerificationGates(
+      ctx,
+      PHASE.FINAL_PARITY,
+      'Final Parity Verification',
+      batchScope,
+      signal,
+    );
+  }
+}
+
 async function collectFinalParityFixes(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<FinalParityFix[]> {
@@ -108,7 +245,7 @@ async function collectFinalParityFixes(
   if (units.length <= 1) {
     const ctxFile = await ctx.contextBuilder.buildContext('final-parity-checker', PHASE.FINAL_PARITY);
     const inv = buildInvocation(ctx, 'final-parity-checker', ctxFile, PHASE.FINAL_PARITY);
-    const result = await launchAgentWithEvents(ctx, inv, flowCtx.signal);
+    const result = await launchAgentWithInfraRetry(ctx, inv, flowCtx.signal);
 
     if (!result.success && !isUsableFinalParityResult(result)) {
       const failResult: PhaseResult = {
@@ -155,6 +292,7 @@ async function collectFinalParityFixes(
 
   const results = await runParallelInvocations(ctx, PHASE.FINAL_PARITY, invocations, {
     concurrency,
+    launcher: inv => launchAgentWithInfraRetry(ctx, inv, flowCtx.signal),
     signal: flowCtx.signal,
   });
 
@@ -312,7 +450,7 @@ export async function buildFinalParityFixSubflow(
               remediationContext: toAgentRemediationContext(fixRemediation),
             });
             const fixInv = buildInvocation(innerCtx, 'code-migrator', fixCtx, PHASE.FINAL_PARITY, fixTaskId);
-            const fixResult = await launchAgentWithEvents(innerCtx, fixInv, c.signal);
+            const fixResult = await launchFinalParityFixWithRetry(innerCtx, fixInv, fixTaskId, c.signal);
 
             if (!fixResult.success) {
               assertPhaseSuccess({
@@ -329,13 +467,12 @@ export async function buildFinalParityFixSubflow(
             if (resolvedTargetFile) modifiedFiles.add(resolvedTargetFile);
           }
 
-          await runPhaseVerificationGates(
+          await runFinalParityBatchVerificationGates(
             innerCtx,
-            PHASE.FINAL_PARITY,
-            'Final Parity Verification',
             batchScope,
+            batch,
+            modifiedFiles,
             c.signal,
-            { includeFormat: true },
           );
           await finalizePhaseTransaction(
             innerCtx,

@@ -1477,4 +1477,124 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(env.checkpoint.getState().completedTasks).toEqual([]);
     });
   });
+
+  // ─── Task Quarantine / Graceful Degradation Mode (per-task) ───────────
+
+  describe('Task Quarantine (per-task mode)', () => {
+    it('keeps default halt behavior when onTaskExhaustion is omitted/halt', async () => {
+      const tasks: MigrationTask[] = [
+        makeTask('task-fail'),
+        makeTask('task-independent'),
+      ];
+      const launcherFn = createMockLauncher((inv) => {
+        if (inv.workItemId === 'task-fail' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
+          return { exitCode: 1, success: false, error: 'permanent failure' };
+        }
+        return {};
+      });
+      env = await setupFlowTestWithTasks(launcherFn, tasks, {
+        options: {
+          executionMode: 'per-task',
+          maxRetriesPerTask: 1,
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxInfraRetries: 0 },
+        },
+      });
+
+      await expect(runPhase4(env)).rejects.toThrow(/task-fail|permanent failure/);
+      expect(env.checkpoint.getState().completedTasks).toEqual([]);
+      expect(env.checkpoint.getQuarantinedTasks()).toEqual([]);
+      expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-independent')).toBe(false);
+    });
+
+    it('rolls back only the failing task, quarantines it and transitive dependents, and completes independent tasks', async () => {
+      const tasks: MigrationTask[] = [
+        { ...makeTask('task-root'), targetFiles: ['src/root.ts'] },
+        { ...makeTask('task-child', ['task-root']), targetFiles: ['src/child.ts'] },
+        { ...makeTask('task-grandchild', ['task-child']), targetFiles: ['src/grandchild.ts'] },
+        { ...makeTask('task-independent'), targetFiles: ['src/independent.ts'] },
+      ];
+
+      const baseLauncher = createMockLauncher((inv) => {
+        if (inv.workItemId === 'task-root' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
+          return { exitCode: 1, success: false, error: 'unrecoverable parse error in root' };
+        }
+        return {};
+      });
+      const launcherFn = async (inv: AgentInvocation) => {
+        const outDir = env.ctx.config.target.outputPath;
+        await mkdir(join(outDir, 'src'), { recursive: true });
+        if (inv.agent === 'code-migrator' && inv.workItemId === 'task-root') {
+          await writeFile(join(outDir, 'src/root.ts'), 'broken partial code\n');
+        }
+        if (inv.agent === 'code-migrator' && inv.workItemId === 'task-independent') {
+          await writeFile(join(outDir, 'src/independent.ts'), 'export const ok = true;\n');
+        }
+        return baseLauncher(inv);
+      };
+
+      env = await setupFlowTestWithTasks(launcherFn, tasks, {
+        options: {
+          executionMode: 'per-task',
+          onTaskExhaustion: 'quarantine',
+          maxRetriesPerTask: 1,
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxInfraRetries: 0 },
+        },
+      });
+
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+
+      // Independent task completed and kept its files; failing task's partial file was rolled back!
+      expect(env.checkpoint.getState().completedTasks).toEqual(['task-independent']);
+      expect(await readFile(join(env.ctx.config.target.outputPath, 'src/independent.ts'), 'utf-8'))
+        .toBe('export const ok = true;\n');
+      const { fileExists } = await import('../../../src/util/fs.js');
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/root.ts'))).toBe(false);
+
+      // Root cause + transitive dependents quarantined; skipped dependents never invoked any agents
+      const quarantined = env.checkpoint.getQuarantinedTasks();
+      expect(quarantined).toHaveLength(3);
+      expect(quarantined).toEqual([
+        expect.objectContaining({
+          taskId: 'task-root',
+          reason: 'exhausted',
+          rootCauseTaskId: 'task-root',
+        }),
+        expect.objectContaining({
+          taskId: 'task-child',
+          reason: 'upstream-quarantined',
+          rootCauseTaskId: 'task-root',
+        }),
+        expect.objectContaining({
+          taskId: 'task-grandchild',
+          reason: 'upstream-quarantined',
+          rootCauseTaskId: 'task-root',
+        }),
+      ]);
+      expect(env.checkpoint.getState().blockedTasks).toEqual(['task-root', 'task-child', 'task-grandchild']);
+      expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-child')).toBe(false);
+      expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-grandchild')).toBe(false);
+    });
+
+    it('still halts on token budget exhaustion even when onTaskExhaustion is quarantine', async () => {
+      const tasks: MigrationTask[] = [
+        makeTask('task-001'),
+        makeTask('task-002'),
+      ];
+      const launcherFn = createMockLauncher(() => ({
+        tokenUsage: { input: 600, output: 400 },
+      }));
+      env = await setupFlowTestWithTasks(launcherFn, tasks, {
+        options: {
+          executionMode: 'per-task',
+          onTaskExhaustion: 'quarantine',
+          qualityPolicy: 'advisory',
+          tokenBudget: 1500,
+        },
+      });
+
+      await expect(runPhase4(env)).rejects.toThrow(/Token budget exceeded before task task-002/);
+      expect(env.checkpoint.getQuarantinedTasks()).toEqual([]);
+    });
+  });
 });

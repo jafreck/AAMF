@@ -323,6 +323,42 @@ describe('ReportGenerator', () => {
       await generator.generate(metricsDir, reportDir, metrics, aggregates);
       const content = await readFile(join(reportDir, 'index.md'), 'utf-8');
       expect(content).toContain('No parallelism data');
+      expect(content).not.toContain('Quarantined Tasks / Human Handoff');
+    });
+
+    it('should render Quarantined Tasks / Human Handoff section and persist quarantinedTasks in metrics.json when tasks are quarantined', async () => {
+      const metrics = [makeMetric()];
+      const aggregates = makeAggregates();
+      const quarantinedTasks = [
+        {
+          taskId: 'task-001',
+          reason: 'exhausted' as const,
+          rootCauseTaskId: 'task-001',
+          summary: 'code-migrator failed after 3 retries | compile error',
+          quarantinedAt: '2026-02-27T06:05:00.000Z',
+        },
+        {
+          taskId: 'task-002',
+          reason: 'upstream-quarantined' as const,
+          rootCauseTaskId: 'task-001',
+          summary: 'Skipped because upstream dependency task-001 was quarantined',
+          quarantinedAt: '2026-02-27T06:05:00.000Z',
+        },
+      ];
+
+      await generator.generate(metricsDir, reportDir, metrics, aggregates, { quarantinedTasks });
+
+      const content = await readFile(join(reportDir, 'index.md'), 'utf-8');
+      expect(content).toContain('## Quarantined Tasks / Human Handoff');
+      expect(content).toContain('Status: PARTIAL');
+      expect(content).toContain('### Root-Cause Quarantined Tasks');
+      expect(content).toContain('task-001');
+      expect(content).toContain('code-migrator failed after 3 retries \\| compile error');
+      expect(content).toContain('### Transitively Skipped Dependents');
+      expect(content).toContain('task-002');
+
+      const parsed = JSON.parse(await readFile(join(reportDir, 'metrics.json'), 'utf-8'));
+      expect(parsed.quarantinedTasks).toEqual(quarantinedTasks);
     });
   });
 });

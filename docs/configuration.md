@@ -64,6 +64,8 @@ Relative paths in `source.path` and `target.outputPath` are resolved relative to
       "preferCompilationUnitClosure": true,
       "maxConvergenceIterations": 3
     },
+    "finalParityMaxIterations": 3,
+    "onTaskExhaustion": "halt",
     "qualityPolicy": "strict",
     "maxInfraRetries": 3,
     "commandTimeout": 300000,
@@ -192,6 +194,8 @@ Whole-target oracle verification (`policyCommand`, `verifyCommand`, `differentia
 | `options.epochControl.testEveryNEpochs` | `integer (≥1)` | `2` | Run full test command every N epochs (`1` to test every epoch; final epoch always runs tests). |
 | `options.epochControl.preferCompilationUnitClosure` | `boolean` | `true` | Expand epoch boundaries to keep compilation units intact when dependency order allows. |
 | `options.epochControl.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix cycles per epoch before halting (`0` = unlimited). |
+| `options.finalParityMaxIterations` | `integer (≥0)` | `3` | Max Phase 5 final parity check-and-fix iterations before failing convergence (`0` = unlimited). |
+| `options.onTaskExhaustion` | `'halt' \| 'quarantine'` | `'halt'` | Phase 4 task exhaustion policy: `'halt'` fails fast on terminal exhaustion; `'quarantine'` rolls back the failing task/epoch transaction, quarantines the failing task(s) and their transitive dependents, continues unaffected tasks, and finishes with `status: 'partial'` (`success: false`) plus a **Quarantined Tasks / Human Handoff** section in the observability report. |
 | `options.qualityPolicy` | `'strict' \| 'advisory'` | `'strict'` | Phase 4 intermediate quality gate policy (`strict` enforces recovery/blocking; `advisory` logs warnings and defers). Final verification gates in Phases 5–7 are always mandatory. |
 | `options.rateLimitBackoff.initialDelayMs` | `integer (≥0)` | `60000` | Initial delay in ms when an agent hits a rate limit. |
 | `options.rateLimitBackoff.maxDelayMs` | `integer (≥0)` | `7200000` | Maximum backoff delay in ms (also clamps `Retry-After` headers). |

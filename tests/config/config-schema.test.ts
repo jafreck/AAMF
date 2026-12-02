@@ -552,6 +552,53 @@ describe('MigrationConfigSchema', () => {
       });
     });
 
+    describe('finalParityMaxIterations & onTaskExhaustion options', () => {
+      it('should default finalParityMaxIterations to 3 and onTaskExhaustion to halt', () => {
+        const result = MigrationConfigSchema.parse(validConfig);
+        expect(result.options.finalParityMaxIterations).toBe(3);
+        expect(result.options.onTaskExhaustion).toBe('halt');
+      });
+
+      it('should accept finalParityMaxIterations of 0 (unlimited) and positive integers', () => {
+        const unlimited = MigrationConfigSchema.parse({
+          ...validConfig,
+          options: { finalParityMaxIterations: 0 },
+        });
+        expect(unlimited.options.finalParityMaxIterations).toBe(0);
+
+        const custom = MigrationConfigSchema.parse({
+          ...validConfig,
+          options: { finalParityMaxIterations: 6 },
+        });
+        expect(custom.options.finalParityMaxIterations).toBe(6);
+      });
+
+      it('should reject negative or non-integer finalParityMaxIterations', () => {
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          options: { finalParityMaxIterations: -1 },
+        }).success).toBe(false);
+
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          options: { finalParityMaxIterations: 1.5 },
+        }).success).toBe(false);
+      });
+
+      it('should accept onTaskExhaustion of quarantine and reject unknown values', () => {
+        const quarantine = MigrationConfigSchema.parse({
+          ...validConfig,
+          options: { onTaskExhaustion: 'quarantine' },
+        });
+        expect(quarantine.options.onTaskExhaustion).toBe('quarantine');
+
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          options: { onTaskExhaustion: 'skip' },
+        }).success).toBe(false);
+      });
+    });
+
     it('should default agentBackend.runtime to copilot', () => {
       const result = MigrationConfigSchema.parse(validConfig);
       expect(result.agentBackend.runtime).toBe('copilot');

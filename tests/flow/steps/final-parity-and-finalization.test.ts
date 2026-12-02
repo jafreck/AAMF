@@ -502,6 +502,146 @@ describe('runFinalParityIteration', () => {
       resolve(outRoot, 'src/auth.ts'),
     ].sort());
   });
+
+  it('retries final-parity-checker on transient rate-limit/transport errors and retries code-migrator fixes on transient and logical failures', async () => {
+    let checkerAttempts = 0;
+    let fixAttempts = 0;
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        checkerAttempts++;
+        if (checkerAttempts === 1) {
+          return {
+            success: false,
+            exitCode: 1,
+            error: '429 rate limit exceeded',
+            extensions: { failureKind: 'rate-limit' },
+          };
+        }
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              fixes: [{ description: 'Fix edge case', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+            },
+          },
+        };
+      }
+      if (inv.agent === 'code-migrator' && inv.phase === 5) {
+        fixAttempts++;
+        if (fixAttempts === 1) {
+          return {
+            success: false,
+            exitCode: 1,
+            error: 'HTTP/2 GOAWAY transport reset',
+            extensions: { failureKind: 'transport' },
+          };
+        }
+        if (fixAttempts === 2) {
+          return {
+            success: false,
+            exitCode: 1,
+            error: 'Logical patch conflict',
+            extensions: { failureKind: 'process' },
+          };
+        }
+        return {};
+      }
+      return {};
+    });
+
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      models: { failureRecovery: 'claude-opus-5.5' },
+      options: {
+        maxRetriesPerTask: 3,
+        rateLimitBackoff: {
+          initialDelayMs: 0,
+          maxDelayMs: 0,
+          backoffMultiplier: 2,
+          maxInfraRetries: 3,
+        },
+      },
+    });
+
+    const result = await runFinalParityIteration(env.flowCtx);
+    expect(result).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
+    expect(checkerAttempts).toBe(2);
+    expect(fixAttempts).toBe(3);
+
+    const fixInvs = env.mockLauncher.invocations.filter(i => i.agent === 'code-migrator' && i.phase === 5);
+    expect(fixInvs).toHaveLength(3);
+    expect(fixInvs[1]?.modelOverride).toBe('claude-opus-5.5');
+  });
+
+  it('recovers post-fix verification gate failures via runCommandWithRecovery before committing the Phase 5 batch', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              fixes: [{ description: 'Fix bug', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+            },
+          },
+        };
+      }
+      if (inv.agent === 'code-migrator' && inv.phase === 5) {
+        mkdirSync(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
+        writeFileSync(join(env.ctx.config.target.outputPath, 'src', 'a.ts'), 'export const fixed = 1;\n');
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        testCommand: 'npm test',
+      },
+      options: {
+        maxRetriesPerTask: 2,
+        rateLimitBackoff: {
+          initialDelayMs: 0,
+          maxDelayMs: 0,
+          backoffMultiplier: 2,
+          maxInfraRetries: 2,
+        },
+      },
+    });
+
+    let testRuns = 0;
+    let buildRuns = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('build')) {
+        buildRuns++;
+        return { exitCode: 0, stdout: 'built', stderr: '', killed: false, duration: 0 };
+      }
+      testRuns++;
+      // Initial test fails; recovery after parity-failure-resolver succeeds; post-recovery re-verify succeeds
+      if (testRuns === 1) {
+        return { exitCode: 1, stdout: '', stderr: 'AssertionError in a.test.ts', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'tests passed', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runFinalParityIteration(env.flowCtx);
+      expect(result).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
+      // Recovery invoked parity-failure-resolver in Phase 5
+      const resolvers = env.mockLauncher.invocations.filter(
+        i => i.agent === 'parity-failure-resolver' && i.phase === 5,
+      );
+      expect(resolvers).toHaveLength(1);
+      // Build ran initially AND re-verified after test recovery
+      expect(buildRuns).toBe(2);
+      expect(testRuns).toBe(3);
+      // Fix file persisted after accepted transaction
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src', 'a.ts'))).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
 });
 
 describe('noFixesNeeded', () => {
