@@ -1,9 +1,21 @@
 import { join } from 'node:path';
 import { atomicWrite, ensureDir } from '../util/fs.js';
 import { MigrationConfig } from '../config/schema.js';
-import type { AdjudicationEventRecord, CheckpointState, TerminalExhaustionState } from './checkpoint.js';
+import type { CheckpointState, TerminalExhaustionState } from './checkpoint.js';
 import type { TaskDetails } from '../agents/types.js';
 import { formatDuration } from '../util/format.js';
+
+const PROGRESS_PHASES: ReadonlyArray<readonly [number, string]> = [
+  [0, 'KB Indexing'],
+  [1, 'Task Graph Construction'],
+  [2, 'Knowledge Base Construction'],
+  [3, 'Migration Planning'],
+  [4, 'Iterative Migration'],
+  [5, 'Final Parity Verification'],
+  [6, 'E2E Testing & Documentation'],
+  [7, 'Idiomatic Refactor'],
+  [8, 'Completion'],
+];
 
 export interface WaveLifecycleEvent {
   wave: number;
@@ -36,7 +48,6 @@ export class ProgressWriter {
   private wavePlan: WavePlanEntry[] = [];
   private retryTargets: RetryTargetEvent[] = [];
   private terminalExhaustion?: TerminalExhaustionState;
-  private adjudicationEvents: AdjudicationEventRecord[] = [];
   private totalTasks: number = 0;
   private totalWaves: number = 0;
   private tokenUsage: { total: number; byPhase: Record<number, number>; byAgent: Record<string, number> } = { total: 0, byPhase: {}, byAgent: {} };
@@ -51,15 +62,12 @@ export class ProgressWriter {
     this.startTime = new Date();
     this.retryTargets = [];
     this.terminalExhaustion = undefined;
-    this.adjudicationEvents = [];
     this.wavePlan = [];
     this.totalWaves = 0;
-    this.phases.set(2, { name: 'Knowledge Base Construction', status: 'pending' });
-    this.phases.set(3, { name: 'Migration Planning', status: 'pending' });
-    this.phases.set(4, { name: 'Iterative Migration', status: 'pending' });
-    this.phases.set(5, { name: 'Final Parity Verification', status: 'pending' });
-    this.phases.set(6, { name: 'E2E Testing & Documentation', status: 'pending' });
-    this.phases.set(8, { name: 'Completion', status: 'pending' });
+    this.phases.clear();
+    for (const [id, name] of PROGRESS_PHASES) {
+      this.phases.set(id, { name, status: 'pending' });
+    }
 
     await this.write(config.projectName);
   }
@@ -76,19 +84,12 @@ export class ProgressWriter {
       | 'tokenUsage'
       | 'resumeCount'
       | 'terminalExhaustion'
-      | 'adjudicationEvents'
     >,
   ): void {
-    // Ensure phase definitions exist
-    const phaseNames: [number, string][] = [
-      [2, 'Knowledge Base Construction'], [3, 'Migration Planning'],
-      [4, 'Iterative Migration'], [5, 'Final Parity Verification'],
-      [6, 'E2E Testing & Documentation'], [8, 'Completion'],
-    ];
-    for (const [id, name] of phaseNames) {
-      if (!this.phases.has(id)) {
-        this.phases.set(id, { name, status: 'pending' });
-      }
+    // Ensure all phase definitions (0–8) exist with clean baseline status
+    this.phases.clear();
+    for (const [id, name] of PROGRESS_PHASES) {
+      this.phases.set(id, { name, status: 'pending' });
     }
 
     // Mark completed phases
@@ -98,7 +99,7 @@ export class ProgressWriter {
     }
 
     // Mark current phase as in-progress
-    if (state.currentPhase <= 8) {
+    if (state.currentPhase >= 0 && state.currentPhase <= 8) {
       const current = this.phases.get(state.currentPhase);
       if (current) current.status = 'in-progress';
     }
@@ -131,7 +132,6 @@ export class ProgressWriter {
     // Add resume event
     this.events.push(`[${new Date().toISOString()}] Resumed from checkpoint (resume #${state.resumeCount})`);
     this.terminalExhaustion = state.terminalExhaustion;
-    this.adjudicationEvents = [...(state.adjudicationEvents ?? [])];
   }
 
   /** Update current phase status */
@@ -197,12 +197,6 @@ export class ProgressWriter {
   /** Persist terminal fail-fast metadata for progress output. */
   async setTerminalExhaustion(terminalExhaustion: TerminalExhaustionState): Promise<void> {
     this.terminalExhaustion = terminalExhaustion;
-    await this.writeCurrentState();
-  }
-
-  /** Append an adjudication event for auditability in progress output. */
-  async appendAdjudicationEvent(event: AdjudicationEventRecord): Promise<void> {
-    this.adjudicationEvents.push(event);
     await this.writeCurrentState();
   }
 
@@ -412,16 +406,6 @@ export class ProgressWriter {
       }
       if (this.terminalExhaustion.summary) {
         md += `- **summary:** ${this.terminalExhaustion.summary}\n`;
-      }
-      md += '\n';
-    }
-
-    if (this.adjudicationEvents.length > 0) {
-      md += `## Adjudication Events\n\n`;
-      md += `| Time | Decision | Fingerprint | Scope | Expires | Task |\n`;
-      md += `|------|----------|-------------|-------|---------|------|\n`;
-      for (const ev of this.adjudicationEvents) {
-        md += `| ${ev.createdAt} | ${ev.decision} | ${ev.issueFingerprint ?? ''} | ${ev.scope ?? ''} | ${ev.expiresAt ?? ''} | ${ev.taskId ?? ''} |\n`;
       }
       md += '\n';
     }

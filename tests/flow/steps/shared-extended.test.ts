@@ -36,6 +36,8 @@ import {
   checkBudget,
   checkParityResult,
   hasNonMinorParityIssues,
+  getParityIssueSummary,
+  storeParityResult,
 } from '../../../src/flow/steps/shared.js';
 import {
   setupFlowTest,
@@ -891,5 +893,48 @@ describe('checkParityResult rehydration', () => {
     expect(checkParityResult(env.ctx, 'task-001')).toBe(false);
     expect(hasNonMinorParityIssues(env.ctx, 'task-001')).toBe(true);
     expect(env.ctx.parityResults.has('task-001')).toBe(false);
+  });
+
+  it('reads persisted structured parity results from checkpoint across reload without any log files', async () => {
+    env = await setupFlowTest(createMockLauncher());
+    await storeParityResult(
+      env.ctx,
+      makeAgentResult({
+        extensions: {
+          outputParsed: true,
+          structuredOutput: {
+            status: 'completed',
+            parity: 'partial',
+            issues: [{
+              severity: 'major',
+              description: 'missing edge case',
+              details: 'null input',
+              sourceLocation: 'src/a.py:5',
+              targetLocation: 'src/a.ts:8',
+            }],
+          },
+        },
+      }),
+      'task-001',
+    );
+
+    // Simulate process restart: fresh CheckpointManager + empty in-memory parityResults + zero log files
+    const { CheckpointManager } = await import('../../../src/core/checkpoint.js');
+    const reloadedCheckpoint = new CheckpointManager(env.ctx.paths.root, env.logger);
+    await reloadedCheckpoint.load(env.ctx.config.projectName);
+    const resumedCtx = {
+      ...env.ctx,
+      checkpoint: reloadedCheckpoint,
+      parityResults: new Map(),
+    };
+
+    expect(checkParityResult(resumedCtx, 'task-001')).toBe(false);
+    expect(hasNonMinorParityIssues(resumedCtx, 'task-001')).toBe(true);
+    expect(getParityIssueSummary(resumedCtx, 'task-001')).toContain('1 major: missing edge case');
+    expect(resumedCtx.parityResults.get('task-001')?.parity).toBe('partial');
+
+    // Completing the task prunes its persisted parity result from checkpoint
+    await reloadedCheckpoint.completeTask('task-001');
+    expect(reloadedCheckpoint.getParityResult('task-001')).toBeUndefined();
   });
 });

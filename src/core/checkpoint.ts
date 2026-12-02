@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { atomicWrite, ensureDir, fileExists, readJson, writeJson } from '../util/fs.js';
+import { atomicWrite, ensureDir, fileExists, readJson } from '../util/fs.js';
 import { Logger } from '../logging/logger.js';
 import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import type { TerminalReasonCode } from '../agents/types.js';
@@ -82,6 +82,20 @@ export interface Phase4TaskMetadata {
 
 export type SerialisableFlowSnapshot = FlowCheckpointSnapshot<Record<string, unknown>>;
 
+/** Parity result data extracted from parity-verifier aamf-json output. */
+export interface ParityResultData {
+  status?: 'completed' | 'failed' | 'needs-review';
+  parity: 'pass' | 'partial' | 'fail';
+  issues: Array<{
+    severity: 'critical' | 'major' | 'minor';
+    description: string;
+    details: string;
+    sourceLocation: string;
+    targetLocation?: string;
+    suggestedFix?: string;
+  }>;
+}
+
 /**
  * Clean on-disk representation persisted to `checkpoint.json`.
  *
@@ -114,10 +128,8 @@ export interface PersistedCheckpointState {
   phase0Fingerprint?: string;
   /** Terminal Phase 4 exhaustion metadata, when execution stopped fail-fast. */
   terminalExhaustion?: TerminalExhaustionState;
-  /** Persisted waiver records for adjudicated false-positive findings. */
-  adjudicationWaivers?: AdjudicationWaiverRecord[];
-  /** Auditable adjudication event history across retries/resume. */
-  adjudicationEvents?: AdjudicationEventRecord[];
+  /** Structured parity results for in-flight Phase 4 tasks, pruned on task completion. */
+  parityResults?: Record<string, ParityResultData>;
   /** Top-level Cadre flow checkpoint snapshot (managed by AamfFlowCheckpointAdapter). */
   __flowCheckpoint?: SerialisableFlowSnapshot;
   /** Phase 4 nested Cadre flow checkpoint snapshot (managed by Phase4CheckpointAdapter). */
@@ -146,27 +158,6 @@ export interface CheckpointFailedTask {
   attempts: number;
   lastError: string;
   recoveryAttempted: boolean;
-}
-
-export interface AdjudicationWaiverRecord {
-  issueFingerprint: string;
-  decision: 'fixed' | 'false_positive' | 'real_gap' | 'inconclusive';
-  scope?: string;
-  expiresAt?: string;
-  taskId?: string;
-  createdAt: string;
-}
-
-export interface AdjudicationEventRecord {
-  decision: 'fixed' | 'false_positive' | 'real_gap' | 'inconclusive';
-  issueFingerprint?: string;
-  scope?: string;
-  expiresAt?: string;
-  taskId?: string;
-  rationale?: string;
-  confidence?: string;
-  evidence?: string[];
-  createdAt: string;
 }
 
 const CHECKPOINT_VERSION = 1;
@@ -529,8 +520,9 @@ function toPersistedState(state: PersistedCheckpointState): PersistedCheckpointS
   };
   if (state.phase0Fingerprint !== undefined) persisted.phase0Fingerprint = state.phase0Fingerprint;
   if (state.terminalExhaustion !== undefined) persisted.terminalExhaustion = state.terminalExhaustion;
-  if (state.adjudicationWaivers !== undefined) persisted.adjudicationWaivers = state.adjudicationWaivers;
-  if (state.adjudicationEvents !== undefined) persisted.adjudicationEvents = state.adjudicationEvents;
+  if (state.parityResults !== undefined && Object.keys(state.parityResults).length > 0) {
+    persisted.parityResults = state.parityResults;
+  }
   if (state.__flowCheckpoint !== undefined) persisted.__flowCheckpoint = state.__flowCheckpoint;
   if (state.__phase4FlowCheckpoint !== undefined) persisted.__phase4FlowCheckpoint = state.__phase4FlowCheckpoint;
   if (state.invalidatedFromPhase !== undefined) persisted.invalidatedFromPhase = state.invalidatedFromPhase;
@@ -539,6 +531,7 @@ function toPersistedState(state: PersistedCheckpointState): PersistedCheckpointS
 
 export class CheckpointManager {
   private state: CheckpointState | null = null;
+  private saveQueue: Promise<void> = Promise.resolve();
   private readonly checkpointPath: string;
   private readonly backupPath: string;
   private readonly stateDir: string;
@@ -744,23 +737,41 @@ export class CheckpointManager {
     await this.save(state);
   }
 
-  /** Atomically write checkpoint (backup old, write to .tmp then rename) */
+  /** Atomically write checkpoint (backup old, write to .tmp then rename), serialized to avoid concurrent races. */
   async save(state: CheckpointState): Promise<void> {
     this.state = attachDerivedViews(state);
     this.state.lastCheckpoint = new Date().toISOString();
+    const serialized = JSON.stringify(toPersistedState(this.state), null, 2) + '\n';
 
-    // Backup current checkpoint before overwriting
-    if (await fileExists(this.checkpointPath)) {
-      try {
-        const existing = await readFile(this.checkpointPath, 'utf-8');
-        await atomicWrite(this.backupPath, existing);
-      } catch {
-        // Backup failed — continue anyway
+    const next = this.saveQueue.then(async () => {
+      // Backup current checkpoint before overwriting
+      if (await fileExists(this.checkpointPath)) {
+        try {
+          const existing = await readFile(this.checkpointPath, 'utf-8');
+          await atomicWrite(this.backupPath, existing);
+        } catch {
+          // Backup failed — continue anyway
+        }
       }
-    }
 
-    await writeJson(this.checkpointPath, toPersistedState(this.state));
-    this.logger.debug('Checkpoint saved');
+      await atomicWrite(this.checkpointPath, serialized);
+      this.logger.debug('Checkpoint saved');
+    });
+    this.saveQueue = next.catch(() => undefined);
+    await next;
+  }
+
+  /** Read a persisted structured parity result for a task. */
+  getParityResult(taskId: string): ParityResultData | undefined {
+    return this.state?.parityResults?.[taskId];
+  }
+
+  /** Persist a structured parity result for a task until the task completes. */
+  async setParityResult(taskId: string, result: ParityResultData): Promise<void> {
+    const state = this.getState();
+    state.parityResults ??= {};
+    state.parityResults[taskId] = result;
+    await this.save(state);
   }
 
   /** Mark a phase as complete in `__flowCheckpoint` and checkpoint. */
@@ -802,6 +813,9 @@ export class CheckpointManager {
       }
       state.failedTasks = state.failedTasks.filter(f => f.taskId !== taskId);
       state.blockedTasks = state.blockedTasks.filter(id => id !== taskId);
+      if (state.parityResults) {
+        delete state.parityResults[taskId];
+      }
 
       const meta = (tasksMeta[taskId] ??= {});
       const resolvedExecutionId = executionId ?? buildSyntheticSubstepExecutionId(
@@ -815,6 +829,9 @@ export class CheckpointManager {
       }
       meta.executionIds ??= {};
       meta.executionIds.complete = resolvedExecutionId;
+    }
+    if (state.parityResults && Object.keys(state.parityResults).length === 0) {
+      state.parityResults = undefined;
     }
     snapshot.updatedAt = new Date().toISOString();
     state.currentTask = null;
@@ -842,28 +859,6 @@ export class CheckpointManager {
     } else {
       state.failedTasks.push({ taskId, attempts: attempt, lastError: error, recoveryAttempted });
     }
-    await this.save(state);
-  }
-
-  /** Persist an adjudication waiver for future fingerprint reuse checks. */
-  async recordAdjudicationWaiver(waiver: Omit<AdjudicationWaiverRecord, 'createdAt'> & { createdAt?: string }): Promise<void> {
-    const state = this.getState();
-    state.adjudicationWaivers ??= [];
-    state.adjudicationWaivers.push({
-      ...waiver,
-      createdAt: waiver.createdAt ?? new Date().toISOString(),
-    });
-    await this.save(state);
-  }
-
-  /** Append an auditable adjudication event. */
-  async appendAdjudicationEvent(event: Omit<AdjudicationEventRecord, 'createdAt'> & { createdAt?: string }): Promise<void> {
-    const state = this.getState();
-    state.adjudicationEvents ??= [];
-    state.adjudicationEvents.push({
-      ...event,
-      createdAt: event.createdAt ?? new Date().toISOString(),
-    });
     await this.save(state);
   }
 
@@ -984,8 +979,7 @@ export class CheckpointManager {
       state.blockedTasks = [];
       state.completedTaskDurationsMs = [];
       state.terminalExhaustion = undefined;
-      state.adjudicationWaivers = [];
-      state.adjudicationEvents = [];
+      state.parityResults = undefined;
       state.__phase4FlowCheckpoint = undefined;
     }
 
@@ -1026,6 +1020,7 @@ export class CheckpointManager {
       state.failedTasks = [];
       state.blockedTasks = [];
       state.completedTaskDurationsMs = [];
+      state.parityResults = undefined;
       state.__phase4FlowCheckpoint = undefined;
     }
 
@@ -1064,6 +1059,14 @@ export class CheckpointManager {
     state.completedTasks = state.completedTasks.filter(taskId => !affected.has(taskId));
     state.failedTasks = state.failedTasks.filter(task => !affected.has(task.taskId));
     state.blockedTasks = state.blockedTasks.filter(taskId => !affected.has(taskId));
+    if (state.parityResults) {
+      for (const taskId of affected) {
+        delete state.parityResults[taskId];
+      }
+      if (Object.keys(state.parityResults).length === 0) {
+        state.parityResults = undefined;
+      }
+    }
 
     if (isFlowCheckpointSnapshot(state.__phase4FlowCheckpoint)) {
       const snapshot = state.__phase4FlowCheckpoint;
@@ -1177,8 +1180,6 @@ export class CheckpointManager {
       completedTaskDurationsMs: [],
       metricsCount: 0,
       terminalExhaustion: undefined,
-      adjudicationWaivers: [],
-      adjudicationEvents: [],
     });
   }
 
@@ -1324,8 +1325,6 @@ export class CheckpointManager {
     state.metricsCount ??= 0;
     state.phase0Fingerprint ??= undefined;
     state.terminalExhaustion ??= undefined;
-    state.adjudicationWaivers ??= [];
-    state.adjudicationEvents ??= [];
     state.invalidatedFromPhase ??= undefined;
     return attachDerivedViews(state);
   }
