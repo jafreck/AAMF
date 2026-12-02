@@ -12,7 +12,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { AgentLauncher, buildBackendRuntimeConfig, buildScenarioInvocationRequest, toFrameworkInvocation, registerAamfAgentBackends } from '../../src/core/agent-launcher.js';
+import { AgentLauncher, buildBackendRuntimeConfig, buildScenarioInvocationRequest, getCopilotExcludedTools, toFrameworkInvocation, registerAamfAgentBackends } from '../../src/core/agent-launcher.js';
 import { createMockConfig, createSilentLogger } from '../helpers/mocks.js';
 import type { AgentInvocation } from '../../src/agents/types.js';
 import { TokenTracker } from '../../src/budget/token-tracker.js';
@@ -1364,16 +1364,19 @@ describe('registerAamfAgentBackends', () => {
     const invocationErrorOptions = spawnMock.mock.calls[2]![2];
     expect(invocationErrorOptions.env.CADRE_SESSION_ID).toBe('session-123');
 
+    const expectedMinimalExcluded = getCopilotExcludedTools(AGENT_REGISTRY.adjudicator.capabilities);
     const minimalArgs = spawnMock.mock.calls[5]![1];
     expect(spawnMock.mock.calls[5]![0]).toBe('copilot');
     expect(minimalArgs).toEqual(expect.arrayContaining([
       '--no-ask-user',
       '--no-custom-instructions',
       '--output-format', 'json',
-      '--excluded-tools=task,list_agents,read_agent,write_agent,apply_patch,create,edit,shell,shell_session',
+      `--excluded-tools=${expectedMinimalExcluded.join(',')}`,
       '--deny-tool=write',
       '--deny-tool=shell',
     ]));
+    expect(expectedMinimalExcluded).not.toContain('shell');
+    expect(expectedMinimalExcluded).not.toContain('shell_session');
     expect(minimalArgs).not.toContain('--agent');
     expect(minimalArgs).not.toContain('--allow-all-tools');
     expect(minimalArgs).not.toContain('--allow-all-paths');
@@ -1381,6 +1384,50 @@ describe('registerAamfAgentBackends', () => {
     expect(minimalArgs).not.toContain('--effort');
     expect(minimalArgs).not.toContain('--context');
     expect(minimalArgs).not.toContain('--additional-mcp-config');
+  });
+
+  it('maps Copilot CLI tool exclusions to supported built-in tool names across models and platforms', () => {
+    const readOnlyCaps = AGENT_REGISTRY.adjudicator.capabilities;
+
+    const codexUnix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-5.3-codex', platform: 'darwin' });
+    expect(codexUnix).toEqual([
+      'task', 'list_agents', 'read_agent', 'write_agent',
+      'apply_patch',
+      'bash', 'read_bash', 'write_bash', 'stop_bash', 'list_bash',
+    ]);
+    expect(codexUnix).not.toContain('create');
+    expect(codexUnix).not.toContain('edit');
+    expect(codexUnix).not.toContain('shell');
+    expect(codexUnix).not.toContain('shell_session');
+
+    const gpt6Unix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-6-astra', platform: 'linux' });
+    expect(gpt6Unix).toContain('apply_patch');
+    expect(gpt6Unix).not.toContain('create');
+    expect(gpt6Unix).not.toContain('edit');
+
+    const claudeWin = getCopilotExcludedTools(readOnlyCaps, { model: 'claude-sonnet-4.6', platform: 'win32' });
+    expect(claudeWin).toEqual([
+      'task', 'list_agents', 'read_agent', 'write_agent',
+      'create', 'edit',
+      'powershell', 'read_powershell', 'write_powershell', 'stop_powershell', 'list_powershell',
+    ]);
+    expect(claudeWin).not.toContain('apply_patch');
+    expect(claudeWin).not.toContain('bash');
+
+    const unknownModel = getCopilotExcludedTools(readOnlyCaps, { platform: 'linux' });
+    expect(unknownModel).toEqual(expect.arrayContaining(['apply_patch', 'create', 'edit', 'bash']));
+    expect(unknownModel).not.toContain('shell');
+    expect(unknownModel).not.toContain('shell_session');
+
+    const noSearchCodex = getCopilotExcludedTools(['read'], { model: 'gpt-5.4', platform: 'linux' });
+    expect(noSearchCodex).toContain('glob');
+    expect(noSearchCodex).toContain('rg');
+    expect(noSearchCodex).not.toContain('grep');
+
+    const noSearchClaude = getCopilotExcludedTools(['read'], { model: 'claude-opus-4.6', platform: 'linux' });
+    expect(noSearchClaude).toContain('glob');
+    expect(noSearchClaude).toContain('grep');
+    expect(noSearchClaude).not.toContain('rg');
   });
 
   it('should invoke a fake Claude CLI with separated prompts, strict tools and MCP, model override, and JSON usage', async () => {

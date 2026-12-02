@@ -502,7 +502,23 @@ function spawnAgent(command: string, args: string[], opts: { cwd: string; env: R
 }
 
 const COPILOT_DELEGATION_TOOLS = ['task', 'list_agents', 'read_agent', 'write_agent'] as const;
+const COPILOT_UNIX_SHELL_TOOLS = ['bash', 'read_bash', 'write_bash', 'stop_bash', 'list_bash'] as const;
+const COPILOT_WINDOWS_SHELL_TOOLS = ['powershell', 'read_powershell', 'write_powershell', 'stop_powershell', 'list_powershell'] as const;
 const CLAUDE_DELEGATION_TOOLS = ['Task', 'TaskOutput', 'Agent'] as const;
+
+type CopilotToolProfile = 'apply-patch' | 'split-edit' | 'unknown';
+
+function classifyCopilotToolProfile(model: string | undefined): CopilotToolProfile {
+  const normalized = model?.trim().toLowerCase();
+  if (!normalized) return 'unknown';
+  if (normalized.includes('codex') || /^gpt-(?:5\.(?:[4-9]|\d{2,})|[6-9]|\d{2,})/.test(normalized)) {
+    return 'apply-patch';
+  }
+  if (/^(?:claude-|gemini-|gpt-4|gpt-5(?:$|-(?:mini|nano)|\.[0-3](?:$|-)))/.test(normalized)) {
+    return 'split-edit';
+  }
+  return 'unknown';
+}
 
 function requireAgentName(value: string): AgentName {
   if (!Object.hasOwn(AGENT_REGISTRY, value)) {
@@ -564,13 +580,29 @@ function getAuthorizedMcpServers(
   return Object.keys(authorized).length > 0 ? authorized : undefined;
 }
 
-function getCopilotExcludedTools(capabilityList: readonly ScenarioCapability[]): string[] {
+export function getCopilotExcludedTools(
+  capabilityList: readonly ScenarioCapability[],
+  options: { model?: string; platform?: NodeJS.Platform } = {},
+): string[] {
   const capabilities = new Set(capabilityList);
+  const profile = classifyCopilotToolProfile(options.model);
+  const platform = options.platform ?? process.platform;
   const excluded: string[] = [...COPILOT_DELEGATION_TOOLS];
   if (!capabilities.has('read')) excluded.push('view');
-  if (!capabilities.has('search')) excluded.push('glob', 'grep');
-  if (!capabilities.has('write')) excluded.push('apply_patch', 'create', 'edit');
-  if (!capabilities.has('execute')) excluded.push('shell', 'shell_session');
+  if (!capabilities.has('search')) {
+    excluded.push('glob');
+    if (profile === 'apply-patch') excluded.push('rg');
+    else if (profile === 'split-edit') excluded.push('grep');
+    else excluded.push('grep', 'rg');
+  }
+  if (!capabilities.has('write')) {
+    if (profile === 'apply-patch') excluded.push('apply_patch');
+    else if (profile === 'split-edit') excluded.push('create', 'edit');
+    else excluded.push('apply_patch', 'create', 'edit');
+  }
+  if (!capabilities.has('execute')) {
+    excluded.push(...(platform === 'win32' ? COPILOT_WINDOWS_SHELL_TOOLS : COPILOT_UNIX_SHELL_TOOLS));
+  }
   return excluded;
 }
 
@@ -694,13 +726,13 @@ class AamfCopilotBackend implements AgentBackend {
       '--disable-builtin-mcps',
       '--output-format', 'json',
     ];
+    const model = invocation.modelOverride ?? this.defaultModel;
     if (this.allowAllTools) args.push('--allow-all-tools');
     if (this.allowAllPaths) args.push('--allow-all-paths');
-    args.push(`--excluded-tools=${getCopilotExcludedTools(scenario.capabilities).join(',')}`);
+    args.push(`--excluded-tools=${getCopilotExcludedTools(scenario.capabilities, { model }).join(',')}`);
     if (!scenario.capabilities.includes('write')) args.push('--deny-tool=write');
     if (!scenario.capabilities.includes('execute')) args.push('--deny-tool=shell');
 
-    const model = invocation.modelOverride ?? this.defaultModel;
     if (model) args.push('--model', model);
     if (this.effort) args.push('--effort', this.effort);
     if (this.context) args.push('--context', this.context);
