@@ -419,6 +419,51 @@ describe('generateScaffold', () => {
     });
   });
 
+  // ─── Validation guards ────────────────────────────────────────────
+
+  describe('compilation-unit validation', () => {
+    it('should reject cyclic compilation units before writing manifests', async () => {
+      const cyclicUnits: CompilationUnit[] = [
+        {
+          id: 'a',
+          name: 'Crate A',
+          targetPath: 'crates/a',
+          sourceFiles: ['src/a.c'],
+          dependsOn: ['b'],
+        },
+        {
+          id: 'b',
+          name: 'Crate B',
+          targetPath: 'crates/b',
+          sourceFiles: ['src/b.c'],
+          dependsOn: ['a'],
+        },
+      ];
+
+      await expect(
+        generateScaffold(baseOptions(tempDir, 'rust', cyclicUnits), logger),
+      ).rejects.toThrow(/Compilation unit dependency cycle detected.*a <-> b/);
+      expect(await exists(join(tempDir, 'Cargo.toml'))).toBe(false);
+    });
+
+    it('should reject unknown dependsOn references before writing manifests', async () => {
+      const badUnits: CompilationUnit[] = [
+        {
+          id: 'a',
+          name: 'Crate A',
+          targetPath: 'crates/a',
+          sourceFiles: ['src/a.c'],
+          dependsOn: ['missing'],
+        },
+      ];
+
+      await expect(
+        generateScaffold(baseOptions(tempDir, 'rust', badUnits), logger),
+      ).rejects.toThrow(/unknown dependency "missing"/);
+      expect(await exists(join(tempDir, 'Cargo.toml'))).toBe(false);
+    });
+  });
+
   // ─── Empty units ──────────────────────────────────────────────────
 
   describe('empty units', () => {

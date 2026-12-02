@@ -27,6 +27,26 @@ import {
 } from './scc-splitter.js';
 
 const RESOLVED_METHOD_SET = new Set<string>(RESOLVED_METHODS);
+const C_HEADER_EXTENSIONS = new Set(['.h', '.hh', '.hpp', '.hxx', '.h++']);
+const C_SOURCE_EXTENSIONS = new Set(['.c', '.cc', '.cpp', '.cxx', '.c++']);
+
+function parsePairedCFile(filePath: string): { key: string; role: 'header' | 'source' } | undefined {
+  const normalized = filePath.replace(/\\/g, '/');
+  const lastSlash = normalized.lastIndexOf('/');
+  const dir = lastSlash >= 0 ? normalized.slice(0, lastSlash) : '';
+  const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0) return undefined;
+  const stem = base.slice(0, dotIdx);
+  const ext = base.slice(dotIdx).toLowerCase();
+  if (C_HEADER_EXTENSIONS.has(ext)) {
+    return { key: `${dir}\0${stem}`, role: 'header' };
+  }
+  if (C_SOURCE_EXTENSIONS.has(ext)) {
+    return { key: `${dir}\0${stem}`, role: 'source' };
+  }
+  return undefined;
+}
 
 // ─── Graph Primitives (delegated to @jafreck/lore) ──────────────────────────
 
@@ -116,6 +136,7 @@ export function buildMigrationClusters(
   maxLines: number,
   linesPerStub: number = 4,
   fileIdToPath?: Map<number, string>,
+  fileIdToUnit?: Map<number, string>,
 ): Cluster[] {
   if (symbols.length === 0) return [];
 
@@ -282,6 +303,79 @@ export function buildMigrationClusters(
     wouldCreateCycle,
   );
 
+  const sameCompilationUnit = (a: Cluster, b: Cluster): boolean => {
+    if (!fileIdToUnit || fileIdToUnit.size === 0) return true;
+    const units = new Set<string | undefined>();
+    for (const sym of a.symbols) units.add(fileIdToUnit.get(sym.fileId));
+    for (const sym of b.symbols) units.add(fileIdToUnit.get(sym.fileId));
+    return units.size <= 1;
+  };
+
+  // Step 2a: Cycle-aware paired C/C++ header/source co-location in the same directory
+  // (e.g. foo.h + foo.c, foo.hpp + foo.cpp, foo.hh + foo.cc).
+  if (fileIdToPath && fileIdToPath.size > 0) {
+    const pairedGroups = new Map<string, { headers: string[]; sources: string[] }>();
+    for (const [cid, cluster] of clusterMap) {
+      if (cluster.isStubs || cluster.sccGroup !== undefined) continue;
+      const fids = clusterFileIds(cluster);
+      if (fids.size !== 1) continue;
+      const path = fileIdToPath.get([...fids][0]!);
+      if (!path) continue;
+      const parsed = parsePairedCFile(path);
+      if (!parsed) continue;
+      let group = pairedGroups.get(parsed.key);
+      if (!group) {
+        group = { headers: [], sources: [] };
+        pairedGroups.set(parsed.key, group);
+      }
+      if (parsed.role === 'header') {
+        group.headers.push(cid);
+      } else {
+        group.sources.push(cid);
+      }
+    }
+
+    const byStartLine = (a: string, b: string): number => {
+      const aMin = Math.min(...clusterMap.get(a)!.symbols.map(s => s.startLine));
+      const bMin = Math.min(...clusterMap.get(b)!.symbols.map(s => s.startLine));
+      return aMin - bMin || a.localeCompare(b);
+    };
+
+    for (const { headers, sources } of pairedGroups.values()) {
+      if (headers.length === 0 || sources.length === 0) continue;
+      headers.sort(byStartLine);
+      sources.sort(byStartLine);
+
+      for (const hid of headers) {
+        const headerCluster = clusterMap.get(hid);
+        if (!headerCluster) continue;
+
+        let bestSourceId: string | undefined;
+        let bestIsConnected = false;
+        for (const sid of sources) {
+          const sourceCluster = clusterMap.get(sid);
+          if (!sourceCluster) continue;
+          if (!sameCompilationUnit(sourceCluster, headerCluster)) continue;
+          if (computeLineSpan([...sourceCluster.symbols, ...headerCluster.symbols]) > maxLines) continue;
+          if (wouldCreateCycle(sid, hid)) continue;
+
+          const isConnected =
+            (clusterDeps.get(sid)?.has(hid) ?? false) ||
+            (clusterDeps.get(hid)?.has(sid) ?? false);
+          if (bestSourceId === undefined || (isConnected && !bestIsConnected)) {
+            bestSourceId = sid;
+            bestIsConnected = isConnected;
+            if (bestIsConnected) break;
+          }
+        }
+
+        if (bestSourceId) {
+          mergeClusters(bestSourceId, hid);
+        }
+      }
+    }
+  }
+
   // Step 2b: Same-directory micro-cluster folding (<= 20 lines) into a majority
   // connected neighbor in the same directory so tiny helpers don't spawn standalone tasks.
   const MICRO_TASK_LINES = 20;
@@ -320,6 +414,7 @@ export function buildMigrationClusters(
       const sharesDir = target.symbols.some(s => myDirs.has(getFileDir(s.fileId)));
       if (
         sharesDir
+        && sameCompilationUnit(target, cluster)
         && computeLineSpan([...cluster.symbols, ...target.symbols]) <= maxLines
         && !wouldCreateCycle(bestNeighbor, cid)
       ) {

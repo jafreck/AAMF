@@ -32,6 +32,9 @@ export interface Cluster {
   sccGroup?: string;
 }
 
+/** Default multiplier allowing moderately large single symbols to stay intact without mid-function slicing. */
+export const SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER = 2;
+
 /** Estimated lines per stub signature by target language. */
 export function estimateLinesPerStub(targetLanguage: string): number {
   switch (targetLanguage.toLowerCase()) {
@@ -268,6 +271,11 @@ export function consolidateSameFileClusters(
  * Preserves any existing `sccGroup` (or creates a dedicated `line-split-*`
  * group) so dependency recomputation keeps the chunk chain intact, and rewires
  * any existing structural dependants of the original cluster to the final chunk.
+ *
+ * Moderately large single symbols up to `maxSingleSymbolLines` (defaulting to
+ * `SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER * maxLines`) remain intact to avoid
+ * arbitrary mid-function slicing; truly gigantic symbols above the soft cap
+ * split into sequential chunks of at most `maxLines`.
  */
 function splitSingleSymbolByLineRange(
   oversizedId: string,
@@ -276,10 +284,11 @@ function splitSingleSymbolByLineRange(
   symbolToCluster: Map<number, string>,
   maxLines: number,
   nextCounter: number,
+  maxSingleSymbolLines: number = maxLines * SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER,
 ): number {
   const sym = cluster.symbols[0]!;
   const totalSpan = sym.endLine - sym.startLine + 1;
-  if (totalSpan <= maxLines) return nextCounter;
+  if (totalSpan <= maxSingleSymbolLines) return nextCounter;
 
   const numChunks = Math.ceil(totalSpan / maxLines);
   const linesPerChunk = Math.ceil(totalSpan / numChunks);
@@ -419,6 +428,7 @@ export function splitOversizedClusters(
   maxLines: number,
   clusterCounter: number,
   linesPerStub: number,
+  maxSingleSymbolLines?: number,
 ): number {
   let nextCounter = clusterCounter;
   const oversizedIds = [...clusterMap.entries()]
@@ -438,6 +448,7 @@ export function splitOversizedClusters(
         symbolToCluster,
         maxLines,
         nextCounter,
+        maxSingleSymbolLines,
       );
       continue;
     }
@@ -472,6 +483,7 @@ export function splitTaskLevelSCCs(
   maxLines: number,
   clusterCounter: number,
   linesPerStub: number,
+  maxSingleSymbolLines?: number,
 ): number {
   let nextCounter = clusterCounter;
   let didSplit = false;
@@ -539,7 +551,7 @@ export function splitTaskLevelSCCs(
     registerSplitClusters(subClusters, externalDeps, clusterMap, symbolToCluster);
     nextCounter += subClusters.length;
 
-    // Line-range split any single-symbol non-stub chunk that still exceeds maxLines
+    // Line-range split any single-symbol non-stub chunk that still exceeds the single-symbol cap
     for (const sub of subClusters) {
       if (!sub.isStubs && sub.symbols.length === 1) {
         nextCounter = splitSingleSymbolByLineRange(
@@ -549,6 +561,7 @@ export function splitTaskLevelSCCs(
           symbolToCluster,
           maxLines,
           nextCounter,
+          maxSingleSymbolLines,
         );
       }
     }

@@ -9,6 +9,7 @@
  * @module core/task-graph-builder
  */
 
+import type { Database } from '@jafreck/lore';
 import type { MigrationTask, CompilationUnit } from '../agents/types.js';
 import {
   buildMigrationClusters,
@@ -20,10 +21,12 @@ import {
   type SymbolInfo,
 } from './scc-splitter.js';
 import {
+  buildFileToUnitMap,
   normalizeSourcePath,
   projectClustersToTasks,
   projectEmptySymbolTasks,
   projectLoreCodebaseSummary,
+  validateCompilationUnits,
   type CondensedModule,
   type DependencySummary,
 } from './task-projector.js';
@@ -45,6 +48,61 @@ export interface TaskGraphResult {
   tasks: MigrationTask[];
   sccs: string[][];
   compilationUnits: CompilationUnit[];
+}
+
+// ─── Non-Truncating Lore SQL Queries ─────────────────────────────────────────
+
+function hasEffectiveViews(db: Database.Database): boolean {
+  const row = db
+    .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'view' AND name = 'effective_files' LIMIT 1")
+    .get() as { ok: number } | undefined;
+  return row?.ok === 1;
+}
+
+/** Load every indexed file without Lore's default 1,000 / hard 10,000 row clamp. */
+function loadAllFiles(db: Database.Database): Array<{ id: number; path: string }> {
+  const table = hasEffectiveViews(db) ? 'effective_files' : 'files';
+  return db
+    .prepare(`SELECT id, path FROM ${table} ORDER BY id ASC`)
+    .all() as Array<{ id: number; path: string }>;
+}
+
+/** Load every resolved call-graph edge without Lore's 100,000-row default limit. */
+function loadAllResolvedCallEdges(
+  db: Database.Database,
+): Array<{ caller_id: number; callee_id: number | null; resolution_method: string }> {
+  const effective = hasEffectiveViews(db);
+  const refs = effective ? 'effective_symbol_refs' : 'symbol_refs';
+  const symbols = effective ? 'effective_symbols' : 'symbols';
+  return db
+    .prepare(
+      `SELECT sr.caller_id, sr.callee_id, sr.resolution_method
+         FROM ${refs} sr
+         JOIN ${symbols} s_caller ON s_caller.id = sr.caller_id
+         JOIN ${symbols} s_callee ON s_callee.id = sr.callee_id
+        WHERE sr.callee_id IS NOT NULL
+        ORDER BY sr.caller_id ASC, sr.call_line ASC, sr.id ASC`,
+    )
+    .all() as Array<{ caller_id: number; callee_id: number | null; resolution_method: string }>;
+}
+
+/** Load every resolved type-reference edge without Lore's 100,000-row default limit. */
+function loadAllResolvedTypeRefs(
+  db: Database.Database,
+): Array<{ symbol_id: number | null; type_id: number | null; resolution_method: string }> {
+  const effective = hasEffectiveViews(db);
+  const refs = effective ? 'effective_type_refs' : 'type_refs';
+  const symbols = effective ? 'effective_symbols' : 'symbols';
+  return db
+    .prepare(
+      `SELECT tr.symbol_id, tr.type_id, tr.resolution_method
+         FROM ${refs} tr
+         JOIN ${symbols} s_src ON s_src.id = tr.symbol_id
+         JOIN ${symbols} s_dst ON s_dst.id = tr.type_id
+        WHERE tr.symbol_id IS NOT NULL AND tr.type_id IS NOT NULL
+        ORDER BY tr.file_id ASC, tr.ref_line ASC, tr.id ASC`,
+    )
+    .all() as Array<{ symbol_id: number | null; type_id: number | null; resolution_method: string }>;
 }
 
 // ─── Public Functions ────────────────────────────────────────────────────────
@@ -79,7 +137,7 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
   const db = lore.openReadOnly(kbDbPath);
 
   try {
-    const files = lore.listFiles(db);
+    const files = loadAllFiles(db);
     if (files.length === 0) {
       return { tasks: [], sccs: [], compilationUnits: compilationUnits ?? [] };
     }
@@ -89,13 +147,15 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
       fileIdToPath.set(f.id, f.path);
     }
 
-    const fileToUnit = new Map<string, string>();
-    if (compilationUnits) {
-      for (const unit of compilationUnits) {
-        for (const sf of unit.sourceFiles) {
-          fileToUnit.set(sf, unit.id);
-          fileToUnit.set(normalizeSourcePath(sf, sourceRoot), unit.id);
-        }
+    const fileToUnit = compilationUnits
+      ? buildFileToUnitMap(compilationUnits, sourceRoot)
+      : new Map<string, string>();
+
+    const fileIdToUnit = new Map<number, string>();
+    if (fileToUnit.size > 0) {
+      for (const f of files) {
+        const unitId = fileToUnit.get(f.path) ?? fileToUnit.get(normalizeSourcePath(f.path, sourceRoot));
+        if (unitId) fileIdToUnit.set(f.id, unitId);
       }
     }
 
@@ -105,9 +165,24 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
       fileId: s.file_id, startLine: s.start_line, endLine: s.end_line,
     }));
 
+    const missingFileIds = new Set<number>();
+    for (const sym of symInfos) {
+      if (!fileIdToPath.has(sym.fileId)) {
+        missingFileIds.add(sym.fileId);
+      }
+    }
+    if (missingFileIds.size > 0) {
+      const sample = [...missingFileIds].slice(0, 10).join(', ');
+      throw new Error(
+        `Lore KB inconsistency: ${missingFileIds.size} file ID(s) referenced by symbols ` +
+        `were not found in indexed files (${sample})`,
+      );
+    }
+
     if (symInfos.length === 0) {
       const tasks = projectEmptySymbolTasks(files, targetLanguage, outputPath, sourceRoot, fileToUnit, compilationUnits);
-      return { tasks, sccs: [], compilationUnits: compilationUnits ?? [] };
+      const validatedUnits = validateCompilationUnits(tasks, compilationUnits ?? [], sourceRoot);
+      return { tasks, sccs: [], compilationUnits: validatedUnits };
     }
 
     // Delegate symbol-level SCC detection to Lore's SQL-backed graph analysis,
@@ -115,8 +190,8 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
     const symbolSCCs = lore.detectSymbolCycles(db);
     const edges = buildSymbolEdgeMap(
       symInfos,
-      lore.listResolvedEdges(db, { resolvedOnly: true }),
-      lore.listTypeRefs(db),
+      loadAllResolvedCallEdges(db),
+      loadAllResolvedTypeRefs(db),
     );
 
     const linesPerStub = estimateLinesPerStub(targetLanguage);
@@ -127,6 +202,7 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
       maxLinesPerTask,
       linesPerStub,
       fileIdToPath,
+      fileIdToUnit,
     );
 
     return projectClustersToTasks({
@@ -137,6 +213,9 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
       sourceRoot,
       compilationUnits,
       fileToUnit,
+      maxLinesPerTask,
+      symbols: symInfos,
+      symbolEdges: edges,
     });
   } finally {
     db.close();

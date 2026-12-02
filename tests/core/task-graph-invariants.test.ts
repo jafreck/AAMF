@@ -9,7 +9,12 @@ import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { openDb, presentationLineToStorage, type Database } from '@jafreck/lore';
 import { buildMigrationClusters, findSCCs } from '../../src/core/graph-clustering.js';
-import { splitOversizedSCC, type Cluster, type SymbolInfo } from '../../src/core/scc-splitter.js';
+import {
+  SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER,
+  splitOversizedSCC,
+  type Cluster,
+  type SymbolInfo,
+} from '../../src/core/scc-splitter.js';
 import { buildTaskGraph } from '../../src/core/task-graph-builder.js';
 import { topologicalSort } from '../../src/execution/task-graph.js';
 import type { MigrationTask } from '../../src/agents/types.js';
@@ -784,10 +789,11 @@ function assertClusterInvariants(graph: SyntheticGraph, clusters: Cluster[]): vo
       expect(sorted[i]!.start).toBe(sorted[i - 1]!.end + 1);
     }
 
-    // (b) Every single giant symbol (> maxLines) forms a strict dependency chain
-    // chunk[i] -> chunk[i-1] with every chunk <= maxLines
+    // (b) Every single truly gigantic symbol (> 2 * maxLines) forms a strict
+    // dependency chain chunk[i] -> chunk[i-1] with every chunk <= maxLines;
+    // moderately large single symbols up to 2 * maxLines stay intact.
     const origLines = orig.endLine - orig.startLine + 1;
-    if (origLines > graph.maxLines) {
+    if (origLines > graph.maxLines * SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER) {
       expect(sorted.length).toBeGreaterThanOrEqual(2);
       for (let i = 0; i < sorted.length; i++) {
         const chunk = sorted[i]!.cluster;
@@ -798,6 +804,8 @@ function assertClusterInvariants(graph: SyntheticGraph, clusters: Cluster[]): vo
           expect(chunk.dependencies.has(sorted[i - 1]!.cluster.id)).toBe(true);
         }
       }
+    } else {
+      expect(sorted).toHaveLength(1);
     }
   }
 
@@ -875,13 +883,14 @@ function assertTaskGraphInvariants(
     }
   }
 
-  // (a) 100% of source symbols appear in at least one non-stub task
-  // (or, for micro-symbols <= 30 lines elided by elideMicroTasks, in knowledgeBaseRef)
+  // (a) 100% of source symbols appear in task.symbols of an actual non-stub task
+  // (never silently dropped or relegated to knowledgeBaseRef text only)
   const nonStubTasks = tasks.filter(t => !t.name.startsWith('[stubs]'));
-  const allKbRefs = nonStubTasks.map(t => t.knowledgeBaseRef).join(', ');
   const taskIntervalsByKey = new Map<string, Array<{ start: number; end: number; task: MigrationTask }>>();
   for (const t of nonStubTasks) {
     for (const s of t.symbols ?? []) {
+      expect(t.sourceFiles, `task ${t.id} missing sourceFile ${s.file} for owned symbol ${s.name}`)
+        .toContain(s.file);
       const key = `${s.file}::${s.name}`;
       const list = taskIntervalsByKey.get(key) ?? [];
       list.push({ start: s.startLine, end: s.endLine, task: t });
@@ -894,28 +903,31 @@ function assertTaskGraphInvariants(
     const origLines = orig.endLine - orig.startLine + 1;
     const entries = taskIntervalsByKey.get(`${file}::${orig.name}`);
 
-    if (entries && entries.length > 0) {
-      const sorted = [...entries].sort((a, b) => a.start - b.start);
-      expect(sorted[0]!.start).toBe(orig.startLine);
-      expect(sorted[sorted.length - 1]!.end).toBe(orig.endLine);
-      for (let i = 1; i < sorted.length; i++) {
-        expect(sorted[i]!.start).toBe(sorted[i - 1]!.end + 1);
-      }
+    expect(
+      entries,
+      `source symbol ${orig.name} (${file}:${orig.startLine}-${orig.endLine}) missing from task.symbols`,
+    ).toBeDefined();
+    expect(entries!.length).toBeGreaterThanOrEqual(1);
 
-      // (b) Task-level strict dependency chain & maxLines for giant symbols
-      if (origLines > graph.maxLines) {
-        expect(sorted.length).toBeGreaterThanOrEqual(2);
-        for (let i = 0; i < sorted.length; i++) {
-          expect(sorted[i]!.task.totalLines).toBeLessThanOrEqual(graph.maxLines);
-          if (i > 0) {
-            expect(sorted[i]!.task.dependencies).toContain(sorted[i - 1]!.task.id);
-          }
+    const sorted = [...entries!].sort((a, b) => a.start - b.start);
+    expect(sorted[0]!.start).toBe(orig.startLine);
+    expect(sorted[sorted.length - 1]!.end).toBe(orig.endLine);
+    for (let i = 1; i < sorted.length; i++) {
+      expect(sorted[i]!.start).toBe(sorted[i - 1]!.end + 1);
+    }
+
+    // (b) Task-level strict dependency chain & maxLines for truly gigantic symbols (> 2 * maxLines);
+    // unique single-task ownership for every non-split symbol.
+    if (origLines > graph.maxLines * SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER) {
+      expect(sorted.length).toBeGreaterThanOrEqual(2);
+      for (let i = 0; i < sorted.length; i++) {
+        expect(sorted[i]!.task.totalLines).toBeLessThanOrEqual(graph.maxLines);
+        if (i > 0) {
+          expect(sorted[i]!.task.dependencies).toContain(sorted[i - 1]!.task.id);
         }
       }
     } else {
-      // Only <= 30-line micro-symbols may be elided into consumer knowledgeBaseRef
-      expect(origLines, `non-micro symbol ${orig.name} (${origLines} lines) dropped from tasks`).toBeLessThanOrEqual(30);
-      expect(allKbRefs).toContain(`kb/${file}#L${orig.startLine}-L${orig.endLine}`);
+      expect(sorted, `symbol ${orig.name} duplicated across multiple tasks`).toHaveLength(1);
     }
   }
 

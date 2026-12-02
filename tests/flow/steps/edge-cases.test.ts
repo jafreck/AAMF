@@ -331,12 +331,12 @@ describe('launchMigrationPlanner — extended', () => {
     }
   });
 
-  it('should warn when scaffold build fails but still succeed', async () => {
+  it('should fail and roll back when scaffold build verification fails', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
       target: {
         language: 'typescript',
-        outputPath: join(tmpdir(), `aamf-scaffold-warn-${Date.now()}`),
+        outputPath: join(tmpdir(), `aamf-scaffold-fail-${Date.now()}`),
         buildCommand: 'npm run build',
       },
     });
@@ -346,15 +346,13 @@ describe('launchMigrationPlanner — extended', () => {
     const planningDir = env.ctx.paths.artifactsPlanningDir;
     await mkdir(planningDir, { recursive: true });
 
-    // Use a properly structured compilation unit with targetPath
     await writeFile(
       join(planningDir, 'compilation-units.json'),
       JSON.stringify([{
         id: 'cu-1',
+        name: 'Main',
         sourceFiles: ['src/main.py'],
-        targetFiles: ['src/main.ts'],
         targetPath: 'packages/main',
-        dependencies: [],
         dependsOn: [],
       }]),
     );
@@ -364,14 +362,60 @@ describe('launchMigrationPlanner — extended', () => {
       exitCode: 1, stdout: '', stderr: 'compile error', killed: false, duration: 0,
     });
 
-    const warnSpy = vi.spyOn(env.logger, 'warn');
+    try {
+      await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow(
+        /Scaffold build verification failed/,
+      );
+      expect(await env.ctx.targetChanges.has('phase-3-scaffold')).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should verify scaffold build even when scaffold files already exist (filesCreated === 0)', async () => {
+    const launcherFn = createMockLauncher();
+    const outDir = join(tmpdir(), `aamf-scaffold-existing-${Date.now()}`);
+    env = await setupFlowTest(launcherFn, {
+      target: {
+        language: 'typescript',
+        outputPath: outDir,
+        buildCommand: 'npm run build',
+      },
+    });
+
+    await mkdir(outDir, { recursive: true });
+    const planningDir = env.ctx.paths.artifactsPlanningDir;
+    await mkdir(planningDir, { recursive: true });
+    await writeFile(
+      join(planningDir, 'compilation-units.json'),
+      JSON.stringify([{
+        id: 'cu-1',
+        name: 'Main',
+        sourceFiles: ['src/main.py'],
+        targetPath: 'packages/main',
+        dependsOn: [],
+      }]),
+    );
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0,
+    });
 
     try {
-      const result = await launchMigrationPlanner(env.flowCtx);
-      expect(result.success).toBe(true);
-      expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining('[advisory:scaffold-verification]'),
+      // First run creates scaffold files and passes build verification
+      const first = await launchMigrationPlanner(env.flowCtx);
+      expect(first.success).toBe(true);
+      expect(spawnSpy).toHaveBeenCalledTimes(1);
+
+      // Second run skips creating files (filesCreated === 0) yet MUST still verify build
+      spawnSpy.mockResolvedValueOnce({
+        exitCode: 1, stdout: '', stderr: 'broken workspace', killed: false, duration: 0,
+      });
+      await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow(
+        /Scaffold build verification failed/,
       );
+      expect(spawnSpy).toHaveBeenCalledTimes(2);
     } finally {
       spawnSpy.mockRestore();
     }

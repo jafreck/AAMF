@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb, presentationLineToStorage, type Database } from '@jafreck/lore';
 import { buildTaskGraph, buildDependencySummary, findSCCs } from '../../src/core/task-graph-builder.js';
+import { projectClustersToTasks } from '../../src/core/task-projector.js';
 import type { CompilationUnit } from '../../src/agents/types.js';
 
 // ─── DB Helpers ─────────────────────────────────────────────────────────────
@@ -387,7 +388,7 @@ describe('buildTaskGraph', () => {
     expect(appUnit.dependsOn).toContain('base');
   });
 
-  it('should warn about uncovered files in compilation units', async () => {
+  it('should reject compilation units that leave task source files uncovered', async () => {
     const dbPath = join(tempDir, 'kb.db');
     const db = createTestDb(dbPath);
     const f1 = insertFile(db, 'src/core.c');
@@ -400,15 +401,61 @@ describe('buildTaskGraph', () => {
     const units: CompilationUnit[] = [
       { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
     ];
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath, compilationUnits: units });
-      expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining('src/orphan.c'),
-      );
-    } finally {
-      warnSpy.mockRestore();
-    }
+    await expect(
+      buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath, compilationUnits: units }),
+    ).rejects.toThrow(/not covered by any compilation unit.*src\/orphan\.c/);
+  });
+
+  it('should reject duplicate sourceFiles assigned to different compilation units', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const f1 = insertFile(db, 'src/shared.c');
+    insertSymbol(db, f1, 'shared_fn', 'function', 1, 80);
+    db.close();
+
+    const units: CompilationUnit[] = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/shared.c'], dependsOn: [] },
+      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/shared.c'], dependsOn: [] },
+    ];
+    await expect(
+      buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath, compilationUnits: units }),
+    ).rejects.toThrow(/Duplicate compilation unit assignment.*src\/shared\.c/);
+  });
+
+  it('should reject unknown dependsOn IDs in compilation units', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const f1 = insertFile(db, 'src/core.c');
+    insertSymbol(db, f1, 'core_fn', 'function', 1, 80);
+    db.close();
+
+    const units: CompilationUnit[] = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: ['nonexistent'] },
+    ];
+    await expect(
+      buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath, compilationUnits: units }),
+    ).rejects.toThrow(/unknown dependency "nonexistent"/);
+  });
+
+  it('should detect and reject cyclic compilation units derived from symbol edges', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const f1 = insertFile(db, 'src/a.c');
+    const fnA = insertSymbol(db, f1, 'fn_a', 'function', 1, 80);
+    const f2 = insertFile(db, 'src/b.c');
+    const fnB = insertSymbol(db, f2, 'fn_b', 'function', 1, 80);
+    // Mutual calls between unit 'a' and unit 'b' (even though both end up in 1 SCC cluster)
+    insertRef(db, fnA, 'fn_b', 10, fnB);
+    insertRef(db, fnB, 'fn_a', 10, fnA);
+    db.close();
+
+    const units: CompilationUnit[] = [
+      { id: 'unit-a', name: 'Unit A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+      { id: 'unit-b', name: 'Unit B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+    ];
+    await expect(
+      buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath, compilationUnits: units }),
+    ).rejects.toThrow(/Compilation unit dependency cycle detected.*unit-a <-> unit-b/);
   });
 
   it('should produce unique task IDs', async () => {
@@ -574,10 +621,10 @@ describe('buildTaskGraph', () => {
     expect(appTask.dependencies).toEqual([]);
   });
 
-  it('should elide micro-tasks (< 30 lines) into their consumers', async () => {
+  it('should elide micro-tasks (< 30 lines) into a single consumer with full symbol ownership transfer', async () => {
     const dbPath = join(tempDir, 'kb.db');
     const db = createTestDb(dbPath);
-    const f1 = insertFile(db, 'src/macro.c');
+    const f1 = insertFile(db, 'other/macro.c');
     const macro = insertSymbol(db, f1, 'MAGIC_CONSTANT', 'macro', 1, 5);
     const f2 = insertFile(db, 'src/consumer.c');
     const consumer = insertSymbol(db, f2, 'use_macro', 'function', 1, 80);
@@ -586,11 +633,67 @@ describe('buildTaskGraph', () => {
     db.close();
 
     const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath });
-    // The tiny macro task (5 lines) should be elided into the consumer
+    // The tiny macro task (5 lines) should be folded into the consumer with full ownership
     expect(result.tasks).toHaveLength(1);
-    expect(result.tasks[0]!.sourceFiles).toContain('src/consumer.c');
-    // The elided KB refs should be added to the consumer task
-    expect(result.tasks[0]!.knowledgeBaseRef).toContain('src/macro.c');
+    const task = result.tasks[0]!;
+    expect(task.sourceFiles).toEqual(['other/macro.c', 'src/consumer.c']);
+    expect(task.targetFiles).toEqual(['target/src/other/macro.rs', 'target/src/src/consumer.rs']);
+    expect(task.symbols?.map(s => s.name)).toContain('MAGIC_CONSTANT');
+    expect(task.symbols?.map(s => s.name)).toContain('use_macro');
+    expect(task.fileRanges).toEqual({
+      'other/macro.c': { start: 1, end: 5 },
+      'src/consumer.c': { start: 1, end: 80 },
+    });
+    expect(task.totalLines).toBe(85);
+    expect(task.knowledgeBaseRef).toContain('other/macro.c#L1-L5');
+  });
+
+  it('should give a micro-task with multiple consumers a unique owner and rewire other consumers', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const fHelper = insertFile(db, 'util/helper.c');
+    const helper = insertSymbol(db, fHelper, 'tiny_helper', 'function', 1, 10);
+    const fC1 = insertFile(db, 'c1/first.c');
+    const c1 = insertSymbol(db, fC1, 'first_fn', 'function', 1, 80);
+    const fC2 = insertFile(db, 'c2/second.c');
+    const c2 = insertSymbol(db, fC2, 'second_fn', 'function', 1, 80);
+    insertRef(db, c1, 'tiny_helper', 10, helper);
+    insertRef(db, c2, 'tiny_helper', 10, helper);
+    db.close();
+
+    const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath });
+    expect(result.sccs).toEqual([]);
+    expect(result.tasks).toHaveLength(2);
+
+    const ownersOfHelper = result.tasks.filter(t => t.symbols?.some(s => s.name === 'tiny_helper'));
+    expect(ownersOfHelper).toHaveLength(1);
+    const owner = ownersOfHelper[0]!;
+    const other = result.tasks.find(t => t.id !== owner.id)!;
+    expect(other.dependencies).toContain(owner.id);
+    expect(owner.sourceFiles).toContain('util/helper.c');
+  });
+
+  it('should not elide micro-tasks across compilation unit boundaries', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const fBase = insertFile(db, 'base/const.c');
+    const baseSym = insertSymbol(db, fBase, 'BASE_CONST', 'macro', 1, 5);
+    const fApp = insertFile(db, 'app/main.c');
+    const appSym = insertSymbol(db, fApp, 'app_main', 'function', 1, 80);
+    insertRef(db, appSym, 'BASE_CONST', 10, baseSym);
+    db.close();
+
+    const units: CompilationUnit[] = [
+      { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: ['base/const.c'], dependsOn: [] },
+      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['app/main.c'], dependsOn: [] },
+    ];
+    const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath, compilationUnits: units });
+    expect(result.tasks).toHaveLength(2);
+    const baseTask = result.tasks.find(t => t.compilationUnit === 'base')!;
+    const appTask = result.tasks.find(t => t.compilationUnit === 'app')!;
+    expect(baseTask.symbols?.map(s => s.name)).toEqual(['BASE_CONST']);
+    expect(appTask.dependencies).toContain(baseTask.id);
+    expect(result.compilationUnits.find(u => u.id === 'app')!.dependsOn).toEqual(['base']);
   });
 
   it('should retain work when every task is below the micro-task threshold', async () => {
@@ -1112,6 +1215,194 @@ describe('buildTaskGraph', () => {
         expect.stringMatching(/call chains.*wired/i),
       ]),
     );
+  });
+
+  it('should align generated parityChecks with behavioral/idiomatic parity instead of verbatim signatures', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const f = insertFile(db, 'src/api.c');
+    insertSymbol(db, f, 'do_work', 'function', 1, 60);
+    db.close();
+
+    const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath });
+    expect(result.tasks).toHaveLength(1);
+    const checks = result.tasks[0]!.parityChecks;
+    expect(checks.join(' ')).not.toContain('Function signatures preserved across source→target boundary');
+    expect(checks).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/idiomatic target signatures/i),
+      ]),
+    );
+
+    // Empty-symbol fallback should also emit behavioral/idiomatic parity check
+    const emptyDbPath = join(tempDir, 'empty-syms.db');
+    const emptyDb = createTestDb(emptyDbPath);
+    insertFile(emptyDb, 'src/only_file.c');
+    emptyDb.close();
+    const emptyResult = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: emptyDbPath });
+    expect(emptyResult.tasks[0]!.parityChecks.join(' ')).not.toContain(
+      'Function signatures preserved across source→target boundary',
+    );
+    expect(emptyResult.tasks[0]!.parityChecks[0]).toMatch(/idiomatic target signatures/i);
+  });
+
+  it('should co-locate paired C/C++ header and source files in the same directory when acyclic and within maxLines', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const fh1 = insertFile(db, 'src/codec/foo.h');
+    insertSymbol(db, fh1, 'FooCtx', 'struct', 1, 60);
+    const fc1 = insertFile(db, 'src/codec/foo.c');
+    insertSymbol(db, fc1, 'foo_encode', 'function', 1, 120);
+
+    const fh2 = insertFile(db, 'src/net/bar.hpp');
+    insertSymbol(db, fh2, 'BarSession', 'class', 1, 50);
+    const fc2 = insertFile(db, 'src/net/bar.cpp');
+    insertSymbol(db, fc2, 'bar_send', 'function', 1, 100);
+
+    const fh3 = insertFile(db, 'src/io/baz.hh');
+    insertSymbol(db, fh3, 'BazReader', 'class', 1, 45);
+    const fc3 = insertFile(db, 'src/io/baz.cc');
+    insertSymbol(db, fc3, 'baz_read', 'function', 1, 90);
+    db.close();
+
+    const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath, maxLinesPerTask: 300 });
+    expect(result.sccs).toEqual([]);
+    expect(result.tasks).toHaveLength(3);
+
+    const fooTask = result.tasks.find(t => t.sourceFiles.includes('src/codec/foo.c'))!;
+    expect(fooTask.sourceFiles).toEqual(['src/codec/foo.c', 'src/codec/foo.h']);
+
+    const barTask = result.tasks.find(t => t.sourceFiles.includes('src/net/bar.cpp'))!;
+    expect(barTask.sourceFiles).toEqual(['src/net/bar.cpp', 'src/net/bar.hpp']);
+
+    const bazTask = result.tasks.find(t => t.sourceFiles.includes('src/io/baz.cc'))!;
+    expect(bazTask.sourceFiles).toEqual(['src/io/baz.cc', 'src/io/baz.hh']);
+  });
+
+  it('should skip paired header/source co-location when it would introduce a cycle', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const fh = insertFile(db, 'src/foo.h');
+    const hSym = insertSymbol(db, fh, 'FooHeader', 'struct', 1, 60);
+    const fExt = insertFile(db, 'src/ext.c');
+    const extSym = insertSymbol(db, fExt, 'ext_bridge', 'function', 1, 80);
+    const fc = insertFile(db, 'src/foo.c');
+    const cSym = insertSymbol(db, fc, 'foo_impl', 'function', 1, 80);
+    // foo.c -> ext.c -> foo.h: merging foo.h into foo.c would create a cycle with ext.c
+    insertRef(db, cSym, 'ext_bridge', 10, extSym);
+    insertRef(db, extSym, 'FooHeader', 10, hSym);
+    db.close();
+
+    const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath, maxLinesPerTask: 500 });
+    expect(result.sccs).toEqual([]);
+    expect(result.tasks).toHaveLength(3);
+  });
+
+  it('should keep moderately large single functions intact up to 2x maxLines while splitting truly gigantic ones', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const fMod = insertFile(db, 'src/moderate.c');
+    insertSymbol(db, fMod, 'moderate_fn', 'function', 1, 750); // 1.5x of 500 -> stay intact
+    const fGiant = insertFile(db, 'src/giant.c');
+    insertSymbol(db, fGiant, 'giant_fn', 'function', 1, 1250); // 2.5x of 500 -> split
+    db.close();
+
+    const result = await buildTaskGraph({
+      ...DEFAULT_OPTIONS,
+      kbDbPath: dbPath,
+      maxLinesPerTask: 500,
+    });
+
+    const modTasks = result.tasks.filter(t => t.sourceFiles.includes('src/moderate.c'));
+    expect(modTasks).toHaveLength(1);
+    expect(modTasks[0]!.lineRange).toEqual({ start: 1, end: 750 });
+
+    const giantTasks = result.tasks
+      .filter(t => t.sourceFiles.includes('src/giant.c'))
+      .sort((a, b) => a.lineRange!.start - b.lineRange!.start);
+    expect(giantTasks).toHaveLength(3);
+    for (const chunk of giantTasks) {
+      expect(chunk.totalLines).toBeLessThanOrEqual(500);
+    }
+  });
+
+  it('should load >1,000 files without silent Lore listFiles truncation', async () => {
+    const dbPath = join(tempDir, 'many-files.db');
+    const db = createTestDb(dbPath);
+    const totalFiles = 1150;
+    const insertFileStmt = db.prepare('INSERT INTO files (path, language) VALUES (?, ?)');
+    const insertSymStmt = db.prepare(
+      'INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)',
+    );
+    db.transaction(() => {
+      for (let i = 0; i < totalFiles; i++) {
+        const fid = Number(insertFileStmt.run(`pkg/dir${Math.floor(i / 50)}/file_${i}.c`, 'c').lastInsertRowid);
+        insertSymStmt.run(
+          fid,
+          `fn_${i}`,
+          'function',
+          presentationLineToStorage(1),
+          presentationLineToStorage(45),
+        );
+      }
+    })();
+    db.close();
+
+    const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath });
+    expect(result.tasks).toHaveLength(totalFiles);
+    const allFiles = new Set(result.tasks.flatMap(t => t.sourceFiles));
+    expect(allFiles.size).toBe(totalFiles);
+    expect(allFiles.has('pkg/dir22/file_1149.c')).toBe(true);
+  });
+
+  it('should load >100,000 resolved call edges without silent Lore listResolvedEdges truncation', async () => {
+    const dbPath = join(tempDir, 'many-edges.db');
+    const db = createTestDb(dbPath);
+    const fSink = insertFile(db, 'src/sink.c');
+    const sinkSym = insertSymbol(db, fSink, 'sink_fn', 'function', 1, 60);
+    const fCaller = insertFile(db, 'src/caller.c');
+    const callerSym = insertSymbol(db, fCaller, 'caller_fn', 'function', 1, 60);
+    const fTail = insertFile(db, 'src/tail_caller.c');
+    const tailSym = insertSymbol(db, fTail, 'tail_caller_fn', 'function', 1, 60);
+    const fTailCallee = insertFile(db, 'src/tail_callee.c');
+    const tailCalleeSym = insertSymbol(db, fTailCallee, 'tail_callee_fn', 'function', 1, 60);
+
+    const insertRefStmt = db.prepare(
+      `INSERT INTO symbol_refs
+         (caller_id, callee_id, callee_name, call_line, file_id, resolution_method)
+       VALUES (?, ?, ?, ?, ?, 'name_unique')`,
+    );
+    db.transaction(() => {
+      // Insert 102,000 call edges with lower caller_id so tailSym's edge sits past row 100,000
+      for (let i = 0; i < 102_000; i++) {
+        insertRefStmt.run(callerSym, sinkSym, 'sink_fn', i, fCaller);
+      }
+      insertRefStmt.run(tailSym, tailCalleeSym, 'tail_callee_fn', 10, fTail);
+    })();
+    db.close();
+
+    const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath });
+    const tailTask = result.tasks.find(t => t.sourceFiles.includes('src/tail_caller.c'))!;
+    const tailCalleeTask = result.tasks.find(t => t.sourceFiles.includes('src/tail_callee.c'))!;
+    expect(tailTask.dependencies).toContain(tailCalleeTask.id);
+  });
+
+  it('should throw a clear error in projectClustersToTasks if a symbol fileId is missing from fileIdToPath', () => {
+    expect(() =>
+      projectClustersToTasks({
+        clusters: [{
+          id: 'c0',
+          symbols: [{ id: 1, name: 'orphan_fn', kind: 'function', fileId: 999, startLine: 1, endLine: 40 }],
+          totalLines: 40,
+          dependencies: new Set(),
+        }],
+        fileIdToPath: new Map(),
+        targetLanguage: 'rust',
+        outputPath: 'target/src',
+        sourceRoot: '/src',
+        fileToUnit: new Map(),
+      }),
+    ).toThrow(/symbol file ID\(s\) missing from file table.*999/);
   });
 });
 
