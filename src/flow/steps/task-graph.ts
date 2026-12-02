@@ -5,6 +5,7 @@
  * analysis. Persists tasks, SCCs, and compilation units as JSON artifacts.
  */
 
+import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
@@ -59,9 +60,10 @@ export async function buildTaskGraphStep(
   // Build task graph
   ctx.logger.info('Phase 1: building task graph from Lore KB');
   try {
+    const canonicalSourceRoot = await realpath(ctx.config.source.path).catch(() => ctx.config.source.path);
     const graphResult = await buildTaskGraph({
       kbDbPath: ctx.paths.kbDbFile,
-      sourceRoot: ctx.config.source.path,
+      sourceRoot: canonicalSourceRoot,
       maxLinesPerTask: ctx.config.options.maxLinesPerTask,
       targetLanguage: ctx.config.target.language,
       outputPath: ctx.config.target.outputPath,

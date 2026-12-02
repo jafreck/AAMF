@@ -1,4 +1,5 @@
 import { chmod, mkdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -124,9 +125,18 @@ function healthyReport() {
   };
 }
 
+function canonicalSourceRootFor(env: FlowTestEnv): string {
+  const raw = join(env.tempDir, 'source');
+  try {
+    return realpathSync(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function walkerConfigFor(env: FlowTestEnv) {
   return {
-    rootDir: join(env.tempDir, 'source'),
+    rootDir: canonicalSourceRootFor(env),
     branch: env.ctx.config.source.branch,
     includeGlobs: [...env.ctx.config.source.includePatterns],
     excludeGlobs: [...env.ctx.config.source.excludePatterns],
@@ -179,7 +189,7 @@ function migrationGradePolicy(env: FlowTestEnv) {
 
 function validationOptionsFor(env: FlowTestEnv) {
   return {
-    rootDir: join(env.tempDir, 'source'),
+    rootDir: canonicalSourceRootFor(env),
     branch: env.ctx.config.source.branch,
     walkerConfig: walkerConfigFor(env),
     scipScope: scipScopeFor(env),

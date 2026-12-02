@@ -2,10 +2,12 @@
  * Phase 2 — Knowledge Base Construction (agentic, single agent)
  */
 
+import { join } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult } from '../../agents/types.js';
 import { buildInvocation, launchAgentWithEvents, recordTokens, assertPhaseSuccess } from './shared.js';
+import { ensureDir } from '../../util/fs.js';
 import { PHASE } from '../phases.js';
 
 export async function launchKnowledgeBuilder(
@@ -20,6 +22,9 @@ export async function launchKnowledgeBuilder(
     ctx.logger.info('Phase 2 skipped on resume — knowledge base already built');
     return { phase: 2, name: 'Knowledge Base Construction', success: true, outputPath, duration: Date.now() - start };
   }
+
+  // Pre-create output directories because knowledge-builder has write without execute.
+  await ensureDir(join(outputPath, 'modules'));
 
   const kbContext = await ctx.contextBuilder.buildContext('knowledge-builder', PHASE.KB_CONSTRUCTION);
   const kbInv = buildInvocation(ctx, 'knowledge-builder', kbContext, PHASE.KB_CONSTRUCTION);

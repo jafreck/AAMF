@@ -14,7 +14,7 @@ import type { AgentResult, AgentName, E2eSuiteBrief } from '../../agents/types.j
 import { parseE2eTestPlan } from '../../agents/plan-parser.js';
 import { ParallelExecutor } from '../../execution/parallel-executor.js';
 import { RetryExecutor } from '../../execution/retry.js';
-import { fileExists } from '../../util/fs.js';
+import { ensureDir, fileExists } from '../../util/fs.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens,
   commitForPhase,
@@ -51,6 +51,8 @@ export async function launchE2eTestCrafter(
   if (completedAgents.has('e2e-test-crafter')) {
     return { agent: 'e2e-test-crafter', workItemId: '', exitCode: 0, success: true, timedOut: false, duration: 0, stdout: '', stderr: '', tokenUsage: null, outputPath: '', outputExists: false, extensions: {} };
   }
+
+  await ensureDir(join(ctx.config.target.outputPath, 'e2e'));
 
   const e2eCtx = await ctx.contextBuilder.buildContext('e2e-test-crafter', PHASE.FINALIZATION, undefined, { planOnly: true });
   const crafterResult = await launchAgentWithEvents(
@@ -152,6 +154,8 @@ export async function launchDocWriter(
   if (completedAgents.has('documentation-writer')) {
     return { agent: 'documentation-writer', workItemId: '', exitCode: 0, success: true, timedOut: false, duration: 0, stdout: '', stderr: '', tokenUsage: null, outputPath: '', outputExists: false, extensions: {} };
   }
+
+  await ensureDir(join(ctx.config.target.outputPath, 'docs'));
 
   const docCtx = await ctx.contextBuilder.buildContext('documentation-writer', PHASE.FINALIZATION);
   const docResult = await launchAgentWithEvents(

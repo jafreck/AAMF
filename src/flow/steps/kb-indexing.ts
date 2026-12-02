@@ -771,7 +771,8 @@ interface KbIndexInputs {
 }
 
 async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<KbIndexInputs> {
-  const sourceRoot = resolve(ctx.projectRoot, ctx.config.source.path);
+  const resolvedSourcePath = resolve(ctx.projectRoot, ctx.config.source.path);
+  const sourceRoot = await realpath(resolvedSourcePath).catch(() => resolvedSourcePath);
   const sourceRevision = await resolveSourceRevision(sourceRoot);
   const embCfg = ctx.config.options.kbIndex?.embeddings;
   const embeddingModelName = embCfg?.enabled

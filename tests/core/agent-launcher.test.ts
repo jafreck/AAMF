@@ -1393,12 +1393,13 @@ describe('registerAamfAgentBackends', () => {
     expect(codexUnix).toEqual([
       'task', 'list_agents', 'read_agent', 'write_agent',
       'apply_patch',
-      'bash', 'read_bash', 'write_bash', 'stop_bash', 'list_bash',
+      'bash', 'read_bash', 'stop_bash', 'list_bash',
     ]);
     expect(codexUnix).not.toContain('create');
     expect(codexUnix).not.toContain('edit');
     expect(codexUnix).not.toContain('shell');
     expect(codexUnix).not.toContain('shell_session');
+    expect(codexUnix).not.toContain('write_bash');
 
     const gpt6Unix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-6-astra', platform: 'linux' });
     expect(gpt6Unix).toContain('apply_patch');
@@ -1409,10 +1410,11 @@ describe('registerAamfAgentBackends', () => {
     expect(claudeWin).toEqual([
       'task', 'list_agents', 'read_agent', 'write_agent',
       'create', 'edit',
-      'powershell', 'read_powershell', 'write_powershell', 'stop_powershell', 'list_powershell',
+      'powershell', 'read_powershell', 'stop_powershell', 'list_powershell',
     ]);
     expect(claudeWin).not.toContain('apply_patch');
     expect(claudeWin).not.toContain('bash');
+    expect(claudeWin).not.toContain('write_powershell');
 
     const unknownModel = getCopilotExcludedTools(readOnlyCaps, { platform: 'linux' });
     expect(unknownModel).toEqual(expect.arrayContaining(['apply_patch', 'create', 'edit', 'bash']));

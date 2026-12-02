@@ -502,8 +502,8 @@ function spawnAgent(command: string, args: string[], opts: { cwd: string; env: R
 }
 
 const COPILOT_DELEGATION_TOOLS = ['task', 'list_agents', 'read_agent', 'write_agent'] as const;
-const COPILOT_UNIX_SHELL_TOOLS = ['bash', 'read_bash', 'write_bash', 'stop_bash', 'list_bash'] as const;
-const COPILOT_WINDOWS_SHELL_TOOLS = ['powershell', 'read_powershell', 'write_powershell', 'stop_powershell', 'list_powershell'] as const;
+const COPILOT_UNIX_SHELL_TOOLS = ['bash', 'read_bash', 'stop_bash', 'list_bash'] as const;
+const COPILOT_WINDOWS_SHELL_TOOLS = ['powershell', 'read_powershell', 'stop_powershell', 'list_powershell'] as const;
 const CLAUDE_DELEGATION_TOOLS = ['Task', 'TaskOutput', 'Agent'] as const;
 
 type CopilotToolProfile = 'apply-patch' | 'split-edit' | 'unknown';
