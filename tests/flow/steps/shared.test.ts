@@ -1,8 +1,7 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import {
   classifyError,
   MigrationError,
-  TerminalExhaustionError,
   assertPhaseSuccess,
   normalizeFailureSummary,
   isTransientModelFailure,

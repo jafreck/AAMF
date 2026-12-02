@@ -1,10 +1,10 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { ParallelExecutor } from '../../src/execution/parallel-executor.js';
 import { AgentInvocation, AgentResult } from '../../src/agents/types.js';
-import { createMockLauncher, createSilentLogger, createMockConfig, makeAgentResult } from '../helpers/mocks.js';
+import { createMockLauncher, createSilentLogger, makeAgentResult } from '../helpers/mocks.js';
 
 describe('ParallelExecutor', () => {
   let tempDir: string;

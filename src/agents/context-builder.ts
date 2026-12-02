@@ -59,15 +59,6 @@ export class ContextBuilder {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
   }
 
-  private isLikelyPathString(value: unknown): value is string {
-    if (typeof value !== 'string') return false;
-    const trimmed = value.trim();
-    if (!trimmed) return false;
-    if (trimmed.includes('\n') || trimmed.includes('\r')) return false;
-    if (trimmed.length > 320) return false;
-    return true;
-  }
-
   private getRemediationContext(payload?: Record<string, unknown>): Record<string, unknown> | undefined {
     const nestedRemediation = payload?.remediationContext ?? payload?.remediation;
     if (this.isRecord(nestedRemediation)) {

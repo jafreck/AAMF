@@ -18,9 +18,10 @@
     "typecheck:prod": "tsc --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
     "typecheck": "npm run typecheck:prod && npm run typecheck:test",
-    "lint": "npm run typecheck",
-    "ci:prepush": "npm run typecheck",
-    "ci:local": "npm run typecheck && vitest run --coverage",
+    "lint:static": "oxlint --type-aware src tests",
+    "lint": "npm run typecheck && npm run lint:static",
+    "ci:prepush": "npm run lint",
+    "ci:local": "npm run lint && npm run build && node dist/index.js --help > /dev/null && vitest run --coverage",
     "hooks:install": "git config core.hooksPath .githooks"
   },
   "dependencies": {
@@ -40,6 +41,8 @@
   "devDependencies": {
     "@types/node": "^24.19.4",
     "@vitest/coverage-v8": "^5.1.2",
+    "oxlint": "^1.96.0",
+    "oxlint-tsgolint": "^7.0.2009",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

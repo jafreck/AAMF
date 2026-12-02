@@ -15,20 +15,8 @@ import type { CostEstimator } from '../budget/cost-estimator.js';
 import type { MetricsCollector, Phase4MetricsSnapshot } from '../observability/metrics-collector.js';
 import type { ReportGenerator } from '../observability/report-generator.js';
 import type { ContextBuilder } from '../agents/context-builder.js';
-import type { RetryExecutor } from '../execution/retry.js';
 import type { RuntimePaths } from '../core/runtime-paths.js';
-import type {
-  AgentInvocation,
-  AgentResult,
-  AgentName,
-  MigrationTask,
-  CompilationUnit,
-  RemediationContext,
-  RoutingDecision,
-  ModelTier,
-  InvocationMetric,
-  E2eSuiteBrief,
-} from '../agents/types.js';
+import type { AgentResult } from '../agents/types.js';
 import type { EmbeddingProvider } from '@jafreck/lore';
 import type { KbServerProcess } from '../core/kb-server-process.js';
 import type { TargetIndexer } from '../core/target-indexer.js';

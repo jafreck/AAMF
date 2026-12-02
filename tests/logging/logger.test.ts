@@ -335,8 +335,6 @@ describe('Logger', () => {
     const agentLog = files.find(f => f.startsWith('parity-verifier-task-002-') && f.endsWith('.log'));
     expect(agentLog).toBeDefined();
     // Should not contain an invocationId segment — just agent-taskId-timestamp.log
-    const parts = agentLog!.replace('.log', '').split('-');
-    // No inv-* segment
     expect(agentLog).not.toMatch(/inv-/);
   });
 });

@@ -35,7 +35,7 @@ import {
   buildRemediationContext, taskScopePayload,
   recordRetryTarget, raiseTerminalExhaustion,
   getConfiguredRuntimeModel, getQualityGateMode,
-  isGitAutomationEnabled, getFailureRecoveryModel, isTransientModelFailure,
+  getFailureRecoveryModel, isTransientModelFailure,
   selectModelForInvocation, applyRoutingCaps, getDefaultRoutingModel,
   storeParityResult, checkParityResult, hasNonMinorParityIssues,
   getParityIssueSummary, resolverReducedScope,
@@ -1665,89 +1665,4 @@ async function recoverWaveValidationFailure(
     failureSummary: failure.error ?? `Wave ${wave} ${failedLabel} failed`,
     expectedSuccessCondition: `Wave ${wave} ${failedLabel} passes`,
   });
-}
-
-async function runWaveEndQualityGates(
-  ctx: MigrationFlowContext, waveTasks: MigrationTask[] = [], waveNumber?: number,
-): Promise<string | undefined> {
-  const policy = ctx.config.options.qualityPolicy;
-  ctx.logger.info(`Running wave-end quality gates (qualityPolicy=${policy})`);
-  if (ctx.config.target.buildCommand) {
-    const buildResult = await runCommand(ctx, 'build', ctx.config.target.buildCommand, 'wave-end');
-    if (!buildResult.success) return `wave-end build gate failed: ${buildResult.error ?? 'unknown'}`;
-  }
-  if (ctx.config.target.testCommand) {
-    const testResult = await runCommand(ctx, 'test', ctx.config.target.testCommand, 'wave-end');
-    if (!testResult.success) return `wave-end test gate failed: ${testResult.error ?? 'unknown'}`;
-  }
-
-  if (policy === 'deferred-strict' && waveTasks.length > 0) {
-    const maxRetries = ctx.config.options.maxRetriesPerTask;
-    let failingTasks: MigrationTask[] = [];
-    for (const task of waveTasks) {
-      if (hasNonMinorParityIssues(ctx, task.id)) failingTasks.push(task);
-    }
-    if (failingTasks.length === 0) return undefined;
-    ctx.logger.info(`Wave-end parity gate: ${failingTasks.length}/${waveTasks.length} task(s) have non-minor issues`);
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      await Promise.all(failingTasks.map(async task => {
-        const issueSummary = getParityIssueSummary(ctx, task.id);
-        const enrichedSummary = issueSummary ? `Parity failed for ${task.id}: ${issueSummary}` : `Parity failed for ${task.id}`;
-        const storedParityResult = ctx.parityResults.get(task.id);
-        const parityRemediation = buildRemediationContext({
-          failureKind: 'parity', failureSummary: enrichedSummary, taskId: task.id,
-          wave: waveNumber, check: 'parity-verifier',
-          artifactPaths: [...task.sourceFiles, ...task.targetFiles],
-          expectedSuccessCondition: `Parity passes for ${task.id}`,
-        });
-        parityRemediation.parityIssues = storedParityResult?.issues ?? [];
-
-        const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, task.id, {
-          failureReport: enrichedSummary, sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-          kbEntry: task.knowledgeBaseRef, attemptNumber: attempt,
-          ...taskScopePayload(task), remediationContext: toAgentRemediationContext(parityRemediation),
-        });
-        const recoveryResult = await launchAgentWithInfraRetry(ctx, buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id));
-        recordTokens(ctx, recoveryResult, PHASE.MIGRATION);
-        if (!recoveryResult.success) return;
-
-        const reMigrateCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
-          sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-          kbEntry: task.knowledgeBaseRef, ...taskScopePayload(task),
-          remediationContext: toAgentRemediationContext(parityRemediation),
-        });
-        const reMigrateResult = await launchAgentWithInfraRetry(ctx, buildInvocation(ctx, 'code-migrator', reMigrateCtx, PHASE.MIGRATION, task.id));
-        recordTokens(ctx, reMigrateResult, PHASE.MIGRATION);
-        if (!reMigrateResult.success) return;
-
-        const reParityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
-          sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
-        });
-        const reParityResult = await launchAgentWithInfraRetry(ctx, buildInvocation(ctx, 'parity-verifier', reParityCtx, PHASE.MIGRATION, task.id));
-        recordTokens(ctx, reParityResult, PHASE.MIGRATION);
-        storeParityResult(ctx, reParityResult, task.id);
-      }));
-
-      const stillFailing: MigrationTask[] = [];
-      for (const task of failingTasks) {
-        if (hasNonMinorParityIssues(ctx, task.id)) stillFailing.push(task);
-      }
-      failingTasks = stillFailing;
-      if (failingTasks.length === 0) {
-        ctx.logger.info(`Wave-end parity remediation converged on attempt ${attempt}`);
-        return undefined;
-      }
-    }
-
-    const firstFailing = failingTasks[0];
-    if (firstFailing) {
-      await raiseTerminalExhaustion(ctx, {
-        reasonCode: 'parity-non-minor-exhausted', taskId: firstFailing.id,
-        wave: waveNumber, check: 'parity-verifier',
-        summary: `Wave-end parity still has non-minor issues for ${failingTasks.length} task(s)`,
-      });
-    }
-  }
-  return undefined;
 }

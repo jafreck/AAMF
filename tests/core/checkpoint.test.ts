@@ -32,7 +32,7 @@ describe('CheckpointManager', () => {
   });
 
   it('should persist and reload state', async () => {
-    const state = await manager.load('test-project');
+    await manager.load('test-project');
     await manager.completePhase(1, '/output/phase1.md');
     
     // Create new manager, reload
@@ -885,7 +885,7 @@ describe('CheckpointManager', () => {
   });
 
   it('resetFromPhase should clear adjudication state when resetting from phase <= 4', async () => {
-    const state = await manager.load('test-project');
+    await manager.load('test-project');
     for (let p = 0; p <= 4; p++) {
       await manager.completePhase(p, `/out/${p}`);
     }

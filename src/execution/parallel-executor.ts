@@ -18,7 +18,7 @@ export class ParallelExecutor {
     private concurrency: number,
     private launcher: AgentLauncherFn,
     private logger: Logger,
-    private config?: MigrationConfig,
+    _config?: MigrationConfig,
   ) {
     this.limit = pLimit(concurrency);
   }

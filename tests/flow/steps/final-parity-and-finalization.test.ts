@@ -4,9 +4,9 @@
  * Phase 7 — Idiomatic Refactor (step-level tests)
  * Phase 8 — Completion (step-level tests)
  */
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { join } from 'node:path';
-import { writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { runFinalParityIteration, noFixesNeeded } from '../../../src/flow/steps/final-parity.js';
@@ -19,10 +19,7 @@ import {
   setupFlowTest,
   setupFlowTestWithTasks,
   createMockLauncher,
-  createFailingLauncher,
   writeE2eTestPlan,
-  DEFAULT_PLANNING_TASKS,
-  SINGLE_AUTH_TASK,
 } from '../../helpers/flow-mocks.js';
 import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
 
@@ -50,10 +47,8 @@ describe('runFinalParityIteration', () => {
   });
 
   it('should return fixes count and launch code-migrator for each fix', async () => {
-    let parityCallCount = 0;
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'final-parity-checker') {
-        parityCallCount++;
         return {
           extensions: { outputParsed: true, structuredOutput: {
             fixes: [
@@ -77,10 +72,8 @@ describe('runFinalParityIteration', () => {
   });
 
   it('should resume from checkpoint fix index', async () => {
-    let parityCallCount = 0;
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'final-parity-checker') {
-        parityCallCount++;
         return {
           extensions: { outputParsed: true, structuredOutput: {
             fixes: [
@@ -434,7 +427,7 @@ describe('runIdiomaticRefactorPipeline', () => {
   });
 
   it('should resume from checkpoint with completed tasks', async () => {
-    const launcherFn = createMockLauncher((inv) => {
+    const launcherFn = createMockLauncher(() => {
       return {};
     });
     env = await setupFlowTest(launcherFn);

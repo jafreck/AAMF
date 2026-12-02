@@ -33,17 +33,13 @@ import {
   launchAgentWithEvents,
   recordTokens,
   checkBudget,
-  getParityIssueSummary,
   checkParityResult,
   hasNonMinorParityIssues,
 } from '../../../src/flow/steps/shared.js';
 import {
   setupFlowTest,
-  setupFlowTestWithTasks,
   createMockLauncher,
   makeAgentResult,
-  DEFAULT_PLANNING_TASKS,
-  SINGLE_AUTH_TASK,
   makeTask,
 } from '../../helpers/flow-mocks.js';
 import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
@@ -252,7 +248,7 @@ describe('runCommandWithRecovery', () => {
     const task = makeTask('task-001');
 
     try {
-      const result = await runCommandWithRecovery(env.ctx, 'build', 'npm run build', task);
+      await runCommandWithRecovery(env.ctx, 'build', 'npm run build', task);
       // Should eventually succeed or throw on exhaustion
       const resolverInvs = env.mockLauncher.invocations.filter(
         i => i.agent === 'parity-failure-resolver',

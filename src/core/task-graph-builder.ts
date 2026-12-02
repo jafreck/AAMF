@@ -1158,7 +1158,7 @@ function clusterSymbols(
   // merging.  Uses computeLineSpan (already defined in Step 3) to measure
   // actual source range including inter-function gaps.
   const oversizedIds = [...clusterMap.entries()]
-    .filter(([_, c]) => computeLineSpan(c.symbols) > maxLines)
+    .filter(([, c]) => computeLineSpan(c.symbols) > maxLines)
     .map(([id]) => id);
 
   for (const oversizedId of oversizedIds) {

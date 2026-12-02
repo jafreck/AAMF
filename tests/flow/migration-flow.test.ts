@@ -1,11 +1,10 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import {
   migrationFlow,
   createMigrationFlow,
   buildFlowUpToPhase,
   nodeIdToPhase,
   MigrationError,
-  classifyError,
   TerminalExhaustionError,
 } from '../../src/flow/index.js';
 

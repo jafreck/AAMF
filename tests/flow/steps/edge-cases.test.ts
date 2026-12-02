@@ -9,7 +9,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { writeFile, mkdir, readFile } from 'node:fs/promises';
+import { writeFile, mkdir } from 'node:fs/promises';
 
 // ─── flow/index.ts barrel import ─────────────────────────────────────────────
 
@@ -56,8 +56,6 @@ import {
   createFailingLauncher,
   makeAgentResult,
   writeE2eTestPlan,
-  DEFAULT_PLANNING_TASKS,
-  SINGLE_AUTH_TASK,
 } from '../../helpers/flow-mocks.js';
 import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
 
@@ -209,7 +207,7 @@ describe('launchE2eSuiteWriters — budget and retry', () => {
     };
     await env.checkpoint.save(state);
 
-    const result = await launchE2eSuiteWriters(env.flowCtx);
+    await launchE2eSuiteWriters(env.flowCtx);
     // Should report the total suite count but not invoke any writers
     expect(env.mockLauncher.invocations.filter(i => i.agent === 'test-writer')).toHaveLength(0);
   });

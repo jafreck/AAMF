@@ -178,7 +178,7 @@ export class ScriptedAgentLauncher {
 
   private result(
     invocation: AgentInvocation,
-    context: AgentContext,
+    _context: AgentContext,
     options: {
       success: boolean;
       exitCode: number;

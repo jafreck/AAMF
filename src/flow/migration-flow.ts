@@ -22,7 +22,7 @@ import {
 import type { MigrationFlowContext } from './context.js';
 import type { TaskGraphOutput } from './steps/task-graph.js';
 import { checkBudget } from './steps/shared.js';
-import { MAX_PHASE, PHASE_BOUNDARY_NODE_IDS } from './phase-registry.js';
+import { PHASE_BOUNDARY_NODE_IDS } from './phase-registry.js';
 
 // Step implementations
 import { buildKbIndex } from './steps/kb-indexing.js';

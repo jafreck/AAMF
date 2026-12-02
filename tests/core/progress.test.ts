@@ -337,7 +337,7 @@ describe('ProgressWriter', () => {
   describe('Token Usage Breakdown', () => {
     it('should render per-phase and per-agent token breakdowns in progress.md', async () => {
       await writer.initialize(config);
-      writer.setTokenUsage({
+      await writer.setTokenUsage({
         total: 15000,
         byPhase: { 1: 5000, 2: 10000 },
         byAgent: { 'code-migrator': 12000, 'parity-verifier': 3000 },
@@ -359,7 +359,7 @@ describe('ProgressWriter', () => {
 
     it('should not render Token Usage section when no breakdown data exists', async () => {
       await writer.initialize(config);
-      writer.setTokenUsage({ total: 0, byPhase: {}, byAgent: {} });
+      await writer.setTokenUsage({ total: 0, byPhase: {}, byAgent: {} });
       await writer.appendEvent('no tokens yet');
 
       const content = await readFile(progressFile, 'utf-8');

@@ -9,22 +9,17 @@
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
-import pLimit from 'p-limit';
-import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type {
   AgentInvocation,
   AgentResult,
   AgentName,
   MigrationTask,
   RemediationContext,
-  AgentRemediationContext,
   RoutingDecision,
   ModelTier,
   InvocationMetric,
-  TerminalReasonCode,
 } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
-import { CostEstimator } from '../../budget/cost-estimator.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { spawnWithTimeout } from '../../util/process.js';
 import { ensureDir, atomicWrite } from '../../util/fs.js';
@@ -36,7 +31,6 @@ import type {
   RetryTargetDetails,
   TerminalExhaustionDetails,
 } from '../context.js';
-import { formatDuration } from '../../util/format.js';
 import type { Phase4TaskSubstepState } from '../../core/checkpoint.js';
 import type { Phase4TaskSubstep } from '../phase4-substeps.js';
 import { assertAgentPhase, PHASE, type PhaseId } from '../phases.js';
@@ -151,8 +145,6 @@ export function getDefaultRoutingModel(ctx: MigrationFlowContext): string {
 function getRoutingConfig(ctx: MigrationFlowContext) {
   return ctx.config.models?.routing;
 }
-
-type RoutingConfig = NonNullable<ReturnType<typeof getRoutingConfig>>;
 
 function getRoutingHeavyModel(routing: ReturnType<typeof getRoutingConfig>): string | undefined {
   return routing?.heavy;

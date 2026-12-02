@@ -136,7 +136,7 @@ export class MigrationRuntime {
   private flowContext?: MigrationFlowContext;
   private abortController?: AbortController;
   private runLock?: MigrationRunLock;
-  private shutdownListeners: Array<{ event: NodeJS.Signals | 'exit'; listener: (...args: any[]) => void }> = [];
+  private shutdownListeners: Array<{ event: NodeJS.Signals | 'exit'; listener: (...args: unknown[]) => void }> = [];
   private shutdownInProgress = false;
   private resourcesCleaned = false;
   private activeFlowRun?: Promise<unknown>;
@@ -461,7 +461,7 @@ export class MigrationRuntime {
               flowContext.phase4Snapshot.phase4DurationMs = phaseResult.duration;
               metricsCollector.setPhase4Snapshot(flowContext.phase4Snapshot);
             }
-            this.progress.setTokenUsage(tokenTracker.toCheckpointData());
+            await this.progress.setTokenUsage(tokenTracker.toCheckpointData());
           },
         },
       };
@@ -721,7 +721,7 @@ export class MigrationRuntime {
       process.exit(signal === 'SIGINT' ? 130 : 143);
     };
 
-    const register = (event: NodeJS.Signals | 'exit', listener: (...args: any[]) => void): void => {
+    const register = (event: NodeJS.Signals | 'exit', listener: (...args: unknown[]) => void): void => {
       process.on(event, listener);
       this.shutdownListeners.push({ event, listener });
     };
