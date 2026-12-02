@@ -148,32 +148,8 @@ export function splitOversizedSCC(
   let currentSymbols: SymbolInfo[] = [];
   let currentLines = 0;
 
-  for (const sym of ordered) {
-    const symLines = sym.endLine - sym.startLine + 1;
-    if (currentLines + symLines > maxLines && currentSymbols.length > 0) {
-      const chunkId = `c${counterStart + chunkIdx}`;
-      const chunk: Cluster = {
-        id: chunkId,
-        symbols: currentSymbols,
-        totalLines: computeClusterLines(currentSymbols),
-        dependencies: new Set([stubsId]),
-        sccGroup: sccGroupId,
-      };
-      // Each chunk depends on the previous chunk for sequential ordering
-      if (chunkIdx > 1) {
-        chunk.dependencies.add(`c${counterStart + chunkIdx - 1}`);
-      }
-      chunks.push(chunk);
-      chunkIdx++;
-      currentSymbols = [];
-      currentLines = 0;
-    }
-    currentSymbols.push(sym);
-    currentLines += symLines;
-  }
-
-  // Flush remaining
-  if (currentSymbols.length > 0) {
+  const flushChunk = (): void => {
+    if (currentSymbols.length === 0) return;
     const chunkId = `c${counterStart + chunkIdx}`;
     const chunk: Cluster = {
       id: chunkId,
@@ -182,12 +158,26 @@ export function splitOversizedSCC(
       dependencies: new Set([stubsId]),
       sccGroup: sccGroupId,
     };
+    // Each chunk depends on the previous chunk for sequential ordering
     if (chunkIdx > 1) {
       chunk.dependencies.add(`c${counterStart + chunkIdx - 1}`);
     }
     chunks.push(chunk);
+    chunkIdx++;
+    currentSymbols = [];
+    currentLines = 0;
+  };
+
+  for (const sym of ordered) {
+    const symLines = sym.endLine - sym.startLine + 1;
+    if (currentLines + symLines > maxLines && currentSymbols.length > 0) {
+      flushChunk();
+    }
+    currentSymbols.push(sym);
+    currentLines += symLines;
   }
 
+  flushChunk();
   return chunks;
 }
 
@@ -373,6 +363,23 @@ export function recomputeInterClusterDependencies(
   }
 }
 
+function registerSplitClusters(
+  subClusters: readonly Cluster[],
+  externalDeps: ReadonlySet<string>,
+  clusterMap: Map<string, Cluster>,
+  symbolToCluster: Map<number, string>,
+): void {
+  for (const sub of subClusters) {
+    for (const dep of externalDeps) sub.dependencies.add(dep);
+    clusterMap.set(sub.id, sub);
+    if (!sub.isStubs) {
+      for (const sym of sub.symbols) {
+        symbolToCluster.set(sym.id, sub.id);
+      }
+    }
+  }
+}
+
 /**
  * Split any oversized clusters that grew past `maxLines` during merging,
  * including line-range splitting for single oversized symbols.
@@ -417,22 +424,8 @@ export function splitOversizedClusters(
     const subClusters = splitOversizedSCC(
       cluster.symbols, edges, maxLines, nextCounter, linesPerStub,
     );
-    // Remove the oversized cluster
     clusterMap.delete(oversizedId);
-
-    // Add the sub-clusters
-    for (const sub of subClusters) {
-      // Preserve any external dependencies the oversized cluster had
-      for (const dep of cluster.dependencies) {
-        if (!sub.dependencies.has(dep)) sub.dependencies.add(dep);
-      }
-      clusterMap.set(sub.id, sub);
-      if (!sub.isStubs) {
-        for (const sym of sub.symbols) {
-          symbolToCluster.set(sym.id, sub.id);
-        }
-      }
-    }
+    registerSplitClusters(subClusters, cluster.dependencies, clusterMap, symbolToCluster);
     nextCounter += subClusters.length;
   }
 
@@ -515,15 +508,7 @@ export function splitTaskLevelSCCs(
 
     // Re-split into stubs + sequential chunks
     const subClusters = splitOversizedSCC(sccSymbols, edges, maxLines, nextCounter, linesPerStub);
-    for (const sub of subClusters) {
-      for (const dep of externalDeps) sub.dependencies.add(dep);
-      clusterMap.set(sub.id, sub);
-      if (!sub.isStubs) {
-        for (const sym of sub.symbols) {
-          symbolToCluster.set(sym.id, sub.id);
-        }
-      }
-    }
+    registerSplitClusters(subClusters, externalDeps, clusterMap, symbolToCluster);
     nextCounter += subClusters.length;
 
     // Line-range split any single-symbol non-stub chunk that still exceeds maxLines

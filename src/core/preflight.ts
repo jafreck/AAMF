@@ -20,10 +20,10 @@ import { CostEstimator } from '../budget/cost-estimator.js';
 import type { MigrationConfig } from '../config/schema.js';
 import type { MigrationFlowContext } from '../flow/context.js';
 import { resolveKbIndexInputs } from '../flow/steps/kb-fingerprint.js';
-import { buildKbIndex } from '../flow/steps/kb-indexing.js';
+import { buildKbIndex, buildKbValidationOptions } from '../flow/steps/kb-indexing.js';
 import { AVG_TOKENS_PER_TASK, RETRY_OVERHEAD_MULTIPLIER } from '../flow/steps/model-routing.js';
 import { Logger } from '../logging/logger.js';
-import { atomicWrite, ensureDir, fileExists } from '../util/fs.js';
+import { fileExists, writeJson } from '../util/fs.js';
 import { resolveCommandPath } from '../util/process.js';
 import { buildRuntimePaths, type RuntimePaths } from './runtime-paths.js';
 import {
@@ -463,7 +463,11 @@ function toIndexMetrics(report: IndexHealthReport): PreflightIndexMetrics {
   };
 }
 
-async function defaultValidateSource(config: MigrationConfig): Promise<void> {
+/**
+ * Verify that the configured source path exists and configured entry points
+ * are present before any migration phases run.
+ */
+export async function validateSourceAvailability(config: MigrationConfig): Promise<void> {
   const sourcePath = config.source.path;
   let sourceStat;
   try {
@@ -484,15 +488,26 @@ async function defaultValidateSource(config: MigrationConfig): Promise<void> {
       entryStat = await stat(resolvedEntryPoint);
     } catch {
       throw new Error(
-        `Configured source entry point not found: ${entryPoint} (resolved: ${resolvedEntryPoint})`,
+        `Configured source entry point not found: ${entryPoint} ` +
+        `(resolved: ${resolvedEntryPoint})`,
       );
     }
     if (!entryStat.isFile()) {
       throw new Error(
-        `Configured source entry point is not a file: ${entryPoint} (resolved: ${resolvedEntryPoint})`,
+        `Configured source entry point is not a file: ${entryPoint} ` +
+        `(resolved: ${resolvedEntryPoint})`,
       );
     }
   }
+}
+
+async function runHealthValidation(
+  dbPath: string,
+  preflightCtx: MigrationFlowContext,
+): Promise<IndexHealthReport> {
+  const lore = await import('@jafreck/lore');
+  const inputs = await resolveKbIndexInputs(preflightCtx);
+  return lore.validateIndex(dbPath, buildKbValidationOptions(inputs));
 }
 
 async function defaultRunPhase0And1(
@@ -534,30 +549,12 @@ async function defaultRunPhase0And1(
 
   try {
     await buildKbIndex(flowExecCtx);
-    const lore = await import('@jafreck/lore');
-    const inputs = await resolveKbIndexInputs(preflightCtx);
-    healthReport = lore.validateIndex(paths.kbDbFile, {
-      rootDir: inputs.sourceRoot,
-      branch: inputs.walkerConfig.branch,
-      walkerConfig: inputs.walkerConfig,
-      scipScope: inputs.scipScope,
-      policy: inputs.validationPolicy,
-      ...(inputs.sourceRevision ? { expectedHeadSha: inputs.sourceRevision.headSha } : {}),
-    });
+    healthReport = await runHealthValidation(paths.kbDbFile, preflightCtx);
   } catch (err) {
     indexError = err instanceof Error ? err.message : String(err);
     if (await fileExists(paths.kbDbFile)) {
       try {
-        const lore = await import('@jafreck/lore');
-        const inputs = await resolveKbIndexInputs(preflightCtx);
-        healthReport = lore.validateIndex(paths.kbDbFile, {
-          rootDir: inputs.sourceRoot,
-          branch: inputs.walkerConfig.branch,
-          walkerConfig: inputs.walkerConfig,
-          scipScope: inputs.scipScope,
-          policy: inputs.validationPolicy,
-          ...(inputs.sourceRevision ? { expectedHeadSha: inputs.sourceRevision.headSha } : {}),
-        });
+        healthReport = await runHealthValidation(paths.kbDbFile, preflightCtx);
       } catch {
         // Keep original indexError.
       }
@@ -620,7 +617,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   // 1. Source availability
   let sourceOk = true;
   try {
-    await (deps.validateSource ?? defaultValidateSource)(config);
+    await (deps.validateSource ?? validateSourceAvailability)(config);
     checks.push({
       name: 'source',
       category: 'source',
@@ -857,10 +854,9 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   };
 
   if (options.writeReport !== false) {
-    await ensureDir(paths.artifactsDir);
     const reportPath = join(paths.artifactsDir, 'preflight-report.json');
     report.reportPath = reportPath;
-    await atomicWrite(reportPath, JSON.stringify(report, null, 2) + '\n');
+    await writeJson(reportPath, report);
   }
 
   return report;

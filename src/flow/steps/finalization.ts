@@ -12,29 +12,20 @@ import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { AgentResult, E2eSuiteBrief } from '../../agents/types.js';
 import { parseE2eTestPlan } from '../../agents/plan-parser.js';
-import { ParallelExecutor } from '../../execution/parallel-executor.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { ensureDir, fileExists } from '../../util/fs.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens,
-  commitForPhase, runPhaseVerificationGates,
+  commitForPhase, rollbackPhaseCandidate, runParallelInvocations, runPhaseVerificationGates,
   getPhase6Cursor, savePhase6Cursor,
   assertPhaseSuccess,
 } from './shared.js';
 import { PHASE } from '../phases.js';
-import { nodeIdToPhase } from '../phase-registry.js';
 
 const PHASE6_CHANGE_SCOPE = 'phase-6-finalization';
 
 async function rollbackPhase6Candidate(ctx: MigrationFlowContext): Promise<void> {
-  if (!(await ctx.targetChanges.has(PHASE6_CHANGE_SCOPE))) return;
-  if (ctx.targetKbServer) {
-    await ctx.targetKbServer.stop();
-    ctx.targetKbServer = undefined;
-  }
-  await ctx.targetChanges.rollback(PHASE6_CHANGE_SCOPE);
-  if (ctx.targetIndexer) await ctx.targetIndexer.invalidate();
-  await ctx.checkpoint.invalidateExecutionFromPhase(PHASE.FINALIZATION, nodeIdToPhase);
+  await rollbackPhaseCandidate(ctx, PHASE6_CHANGE_SCOPE, PHASE.FINALIZATION, { onlyIfPending: true });
 }
 
 // ─── Stage 1: E2E Test Plan ──────────────────────────────────────────
@@ -205,25 +196,31 @@ export async function promotePhase6Changes(
 
 // ─── Helpers ──────────────────────────────────────────────────────────
 
+function createSuiteRetryRunner(ctx: MigrationFlowContext, signal: AbortSignal) {
+  const backoff = ctx.config.options.rateLimitBackoff;
+  const retryExec = new RetryExecutor(inv => launchAgentWithEvents(ctx, inv, signal), ctx.logger);
+  return (inv: ReturnType<typeof buildInvocation>) => retryExec.executeWithRetry(inv, {
+    maxAttempts: ctx.config.options.maxRetriesPerTask,
+    maxInfraRetries: backoff.maxInfraRetries,
+    initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
+    maxDelayMs: backoff.maxDelayMs,
+    signal,
+  });
+}
+
+async function buildSuiteInvocation(ctx: MigrationFlowContext, suite: E2eSuiteBrief) {
+  const suiteCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.FINALIZATION, suite.id, { e2eSuiteBrief: suite });
+  return buildInvocation(ctx, 'test-writer', suiteCtx, PHASE.FINALIZATION, suite.id);
+}
+
 async function executeSuiteWithRetry(
   ctx: MigrationFlowContext, suite: E2eSuiteBrief,
   completedAgents: Set<string>, completedSuites: Set<string>,
   signal: AbortSignal,
 ): Promise<AgentResult> {
   assertSuiteBudgetAvailable(ctx, suite.id);
-  const suiteCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.FINALIZATION, suite.id, { e2eSuiteBrief: suite });
-  const backoff = ctx.config.options.rateLimitBackoff;
-  const retryExec = new RetryExecutor(inv => launchAgentWithEvents(ctx, inv, signal), ctx.logger);
-  const suiteResult = await retryExec.executeWithRetry(
-    buildInvocation(ctx, 'test-writer', suiteCtx, PHASE.FINALIZATION, suite.id),
-    {
-      maxAttempts: ctx.config.options.maxRetriesPerTask,
-      maxInfraRetries: backoff.maxInfraRetries,
-      initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
-      maxDelayMs: backoff.maxDelayMs,
-      signal,
-    },
-  );
+  const runWithRetry = createSuiteRetryRunner(ctx, signal);
+  const suiteResult = await runWithRetry(await buildSuiteInvocation(ctx, suite));
   recordTokens(ctx, suiteResult, PHASE.FINALIZATION);
   if (suiteResult.success) {
     completedSuites.add(suite.id);
@@ -257,32 +254,19 @@ async function executeParallelSuiteFanOut(
   signal: AbortSignal,
 ): Promise<void> {
   pendingSuites.forEach(suite => assertSuiteBudgetAvailable(ctx, suite.id));
-  const budgetFiltered = pendingSuites;
   const invocations = [];
-  for (const suite of budgetFiltered) {
-    const suiteCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.FINALIZATION, suite.id, { e2eSuiteBrief: suite });
-    invocations.push(buildInvocation(ctx, 'test-writer', suiteCtx, PHASE.FINALIZATION, suite.id));
+  for (const suite of pendingSuites) {
+    invocations.push(await buildSuiteInvocation(ctx, suite));
   }
-  const backoff = ctx.config.options.rateLimitBackoff;
-  const retryExec = new RetryExecutor(inv => launchAgentWithEvents(ctx, inv, signal), ctx.logger);
-  const parallel = new ParallelExecutor(
-    Math.min(ctx.config.options.maxE2eSuiteConcurrency ?? ctx.config.options.maxParallelAgents, budgetFiltered.length),
-    inv => retryExec.executeWithRetry(inv, {
-      maxAttempts: ctx.config.options.maxRetriesPerTask,
-      maxInfraRetries: backoff.maxInfraRetries,
-      initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
-      maxDelayMs: backoff.maxDelayMs,
-      signal,
-    }),
-    ctx.logger,
-  );
-  const parallelResults = await parallel.executeAll(invocations);
-  ctx.peakConcurrency = Math.max(ctx.peakConcurrency, parallel.peakConcurrency);
+  const parallelResults = await runParallelInvocations(ctx, PHASE.FINALIZATION, invocations, {
+    concurrency: Math.min(ctx.config.options.maxE2eSuiteConcurrency ?? ctx.config.options.maxParallelAgents, pendingSuites.length),
+    launcher: createSuiteRetryRunner(ctx, signal),
+    signal,
+  });
   for (let i = 0; i < parallelResults.length; i++) {
-    const suite = budgetFiltered[i]!;
+    const suite = pendingSuites[i]!;
     const result = parallelResults[i]!;
     results.push(result);
-    recordTokens(ctx, result, PHASE.FINALIZATION);
     if (result.success) completedSuites.add(suite.id);
   }
   await savePhase6Cursor(ctx, {

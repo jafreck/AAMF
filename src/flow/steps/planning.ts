@@ -10,14 +10,14 @@ import type { PhaseResult, CompilationUnit } from '../../agents/types.js';
 import { AdjudicatorSchema } from '../../agents/registry.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens, runCommand,
-  assertPhaseSuccess, commitForPhase,
+  assertPhaseSuccess, commitForPhase, rollbackPhaseCandidate,
 } from './shared.js';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
+import { persistTaskGraphArtifacts } from './task-graph.js';
 import { PHASE } from '../phases.js';
 import { recordAdvisoryFailure } from '../failure-policy.js';
-import { nodeIdToPhase } from '../phase-registry.js';
 
 const PHASE3_CHANGE_SCOPE = 'phase-3-scaffold';
 
@@ -32,9 +32,7 @@ export async function launchMigrationPlanner(
     await ctx.targetChanges.accept(PHASE3_CHANGE_SCOPE);
     return result;
   } catch (error) {
-    await ctx.targetChanges.rollback(PHASE3_CHANGE_SCOPE);
-    if (ctx.targetIndexer) await ctx.targetIndexer.invalidate();
-    await ctx.checkpoint.invalidateExecutionFromPhase(PHASE.PLANNING, nodeIdToPhase);
+    await rollbackPhaseCandidate(ctx, PHASE3_CHANGE_SCOPE, PHASE.PLANNING, { stopTargetKbServer: false });
     throw error;
   }
 }
@@ -143,35 +141,7 @@ async function launchMigrationPlannerCandidate(
               compilationUnits: units,
             });
             units = graphResult.compilationUnits;
-
-            const mergedTasksFile = join(planningDir, 'tasks-merged.json');
-            const sccsFile = join(planningDir, 'sccs.json');
-            await atomicWrite(mergedTasksFile, JSON.stringify(graphResult.tasks, null, 2));
-            await atomicWrite(sccsFile, JSON.stringify(graphResult.sccs, null, 2));
-            await atomicWrite(compilationUnitsFile, JSON.stringify(units, null, 2));
-
-            ctx.phase1TaskGraphResult = {
-              agent: 'migration-planner',
-              exitCode: 0,
-              success: true,
-              workItemId: '',
-              timedOut: false,
-              duration: Date.now() - start,
-              stdout: '',
-              stderr: '',
-              tokenUsage: null,
-              outputPath: mergedTasksFile,
-              outputExists: true,
-              extensions: {
-                outputFiles: [mergedTasksFile],
-                outputParsed: true,
-                structuredOutput: {
-                  tasks: graphResult.tasks,
-                  sccs: graphResult.sccs,
-                  compilationUnits: units,
-                },
-              },
-            };
+            await persistTaskGraphArtifacts(ctx, graphResult, Date.now() - start);
             ctx.logger.info(
               `Re-projected task graph: ${graphResult.tasks.length} task(s), ` +
               `${graphResult.sccs.length} SCC(s), ${units.length} compilation unit(s)`,

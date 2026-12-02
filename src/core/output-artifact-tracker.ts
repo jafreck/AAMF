@@ -1,8 +1,8 @@
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import type { AgentName, AgentResult } from '../agents/types.js';
 import type { MigrationConfig } from '../config/schema.js';
-import { ensureDir, atomicWrite, fileExists } from '../util/fs.js';
+import { ensureDir, atomicWrite, fileExists, isPathInsideRoot } from '../util/fs.js';
 import { parseAamfOutput, MISSING_BLOCK_ERROR } from '../agents/agent-output-schemas.js';
 import { parseTokenUsage } from '../agents/token-usage-parser.js';
 import { AGENT_REGISTRY, getOutputSchema } from '../agents/registry.js';
@@ -25,7 +25,17 @@ const RATE_LIMIT_ERROR_TYPE_RE = /rate[_ -]?limit|too[_ -]?many[_ -]?requests|qu
 const RATE_LIMIT_TEXT_RE = /\b429\b|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit/i;
 
 const TRANSPORT_ERROR_TYPE_RE = /connection[_ -]?error|transport|network|service[_ -]?unavailable|bad[_ -]?gateway|gateway[_ -]?timeout/i;
-const TRANSPORT_TEXT_RE = /\b(?:502|503|504)\b|HTTP\/2 GOAWAY|\bGOAWAY\b|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|connection_error|service unavailable|bad gateway|gateway timeout|socket hang up|network error|connection (?:refused|reset|timed out|terminated|closed)|deadline exceeded|Failed to get response from the AI model/i;
+const TRANSPORT_TEXT_RE = /\b(?:502|503|504)\b|goaway|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|connection_error|service unavailable|bad gateway|gateway timeout|socket hang up|network error|connection (?:refused|reset|timed out|terminated|closed)|deadline exceeded|Failed to get response from the AI model/i;
+
+/** Check whether an error string indicates a rate-limit failure. */
+export function isRateLimitErrorText(errorText: string): boolean {
+  return RATE_LIMIT_TEXT_RE.test(errorText);
+}
+
+/** Check whether an error string indicates a transient transport/API failure. */
+export function isTransportErrorText(errorText: string): boolean {
+  return TRANSPORT_TEXT_RE.test(errorText);
+}
 
 const UNIT_MS: Record<string, number> = {
   ms: 1,
@@ -278,15 +288,6 @@ async function readArtifactContext(contextPath: string): Promise<ArtifactContext
   } catch {
     return undefined;
   }
-}
-
-function isPathInsideRoot(absoluteRoot: string, absolutePath: string): boolean {
-  const relativePath = relative(absoluteRoot, absolutePath);
-  return !(
-    relativePath === '..' ||
-    relativePath.startsWith(`..${sep}`) ||
-    isAbsolute(relativePath)
-  );
 }
 
 function normalizeInsideRoot(root: string, path: string, projectRoot?: string): string | undefined {

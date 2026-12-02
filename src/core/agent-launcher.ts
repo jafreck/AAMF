@@ -17,6 +17,7 @@ import type { MigrationConfig } from '../config/schema.js';
 import { hasScenarioCapability } from '../agents/registry.js';
 import type { ScenarioPromptCatalog, ScenarioPrompt } from '../agents/prompt-catalog.js';
 import type { Logger } from '../logging/logger.js';
+import { abortableSleep } from '../util/process.js';
 import { buildRuntimePaths } from './runtime-paths.js';
 import {
   AamfCopilotBackend,
@@ -183,22 +184,8 @@ export interface AgentLauncherOptions {
   transportStormThreshold?: number;
 }
 
-function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  if (signal?.aborted) {
-    return Promise.reject(new Error('Agent launch cancelled while waiting for backoff'));
-  }
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(new Error('Agent launch cancelled while waiting for backoff'));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+function launcherSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return abortableSleep(ms, signal, 'Agent launch cancelled while waiting for backoff');
 }
 
 function formatPauseSeconds(ms: number): string {
@@ -233,7 +220,7 @@ export class RateLimitGate {
   ) {
     this.transportStormThreshold = config.transportStormThreshold ?? 3;
     this.now = deps?.now ?? (() => Date.now());
-    this.sleep = deps?.sleep ?? abortableSleep;
+    this.sleep = deps?.sleep ?? launcherSleep;
   }
 
   /** Wait until any active pause window expires. Returns total ms waited. */
@@ -261,31 +248,8 @@ export class RateLimitGate {
     retryAfterMs: number | undefined,
     logger: { warn(msg: string, ctx?: Record<string, unknown>): void },
   ): number {
-    const currentTime = this.now();
-    const alreadyPaused = currentTime < this.pausedUntil;
     this.consecutiveTransportFailures = 0;
-
-    let delayMs: number;
-    if (!alreadyPaused) {
-      this.consecutiveHits++;
-      delayMs = this.computeBackoffMs(retryAfterMs);
-    } else if (retryAfterMs !== undefined && retryAfterMs > 0) {
-      delayMs = Math.min(retryAfterMs, this.config.maxDelayMs);
-    } else {
-      return Math.max(0, this.pausedUntil - currentTime);
-    }
-
-    const targetUntil = currentTime + delayMs;
-    if (delayMs > 0 && targetUntil > this.pausedUntil) {
-      this.pausedUntil = targetUntil;
-      const durationSec = formatPauseSeconds(delayMs);
-      logger.warn(`Rate limit detected — pausing all agent launches for ${durationSec}s`, {
-        delayMs,
-        consecutiveHits: this.consecutiveHits,
-        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-      });
-    }
-    return Math.max(0, this.pausedUntil - currentTime);
+    return this.applyPause(retryAfterMs, logger);
   }
 
   /** Record a transport failure; activates global pause on explicit Retry-After or sustained storm. */
@@ -293,16 +257,29 @@ export class RateLimitGate {
     retryAfterMs: number | undefined,
     logger: { warn(msg: string, ctx?: Record<string, unknown>): void },
   ): number {
-    const currentTime = this.now();
     this.consecutiveTransportFailures++;
 
     const hasRetryAfter = retryAfterMs !== undefined && retryAfterMs > 0;
     const isStorm = this.consecutiveTransportFailures >= this.transportStormThreshold;
     if (!hasRetryAfter && !isStorm) {
-      return Math.max(0, this.pausedUntil - currentTime);
+      return Math.max(0, this.pausedUntil - this.now());
     }
 
+    return this.applyPause(retryAfterMs, logger, {
+      reason: isStorm ? 'transport-storm' : 'transport-retry-after',
+      consecutiveTransportFailures: this.consecutiveTransportFailures,
+    });
+  }
+
+  private applyPause(
+    retryAfterMs: number | undefined,
+    logger: { warn(msg: string, ctx?: Record<string, unknown>): void },
+    extraContext?: Record<string, unknown>,
+  ): number {
+    const currentTime = this.now();
     const alreadyPaused = currentTime < this.pausedUntil;
+    const hasRetryAfter = retryAfterMs !== undefined && retryAfterMs > 0;
+
     let delayMs: number;
     if (!alreadyPaused) {
       this.consecutiveHits++;
@@ -318,10 +295,9 @@ export class RateLimitGate {
       this.pausedUntil = targetUntil;
       const durationSec = formatPauseSeconds(delayMs);
       logger.warn(`Rate limit detected — pausing all agent launches for ${durationSec}s`, {
-        reason: isStorm ? 'transport-storm' : 'transport-retry-after',
+        ...extraContext,
         delayMs,
         consecutiveHits: this.consecutiveHits,
-        consecutiveTransportFailures: this.consecutiveTransportFailures,
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       });
     }
@@ -387,7 +363,7 @@ export class AgentLauncher {
     this.frameworkLauncher = new FrameworkAgentLauncher(runtimeConfig, adaptedLogger, { backend });
     this.logDir = buildRuntimePaths(projectRoot, config.projectName).logsAgentsDir;
     this.now = options?.now ?? (() => Date.now());
-    this.sleep = options?.sleep ?? abortableSleep;
+    this.sleep = options?.sleep ?? launcherSleep;
     const backoff = config.options.rateLimitBackoff;
     this.rateLimitGate = new RateLimitGate(
       {

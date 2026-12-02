@@ -12,8 +12,10 @@ import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult } from '../../agents/types.js';
 import type { CondensedModule, DependencySummary } from '../../core/task-projector.js';
-import { ParallelExecutor } from '../../execution/parallel-executor.js';
-import { buildInvocation, launchAgentWithEvents, recordTokens, assertPhaseSuccess } from './shared.js';
+import {
+  buildInvocation, launchAgentWithEvents, recordTokens,
+  runParallelInvocations, assertPhaseSuccess,
+} from './shared.js';
 import { ensureDir, fileExists, readJson } from '../../util/fs.js';
 import { PHASE } from '../phases.js';
 
@@ -232,12 +234,6 @@ export async function launchKnowledgeBuilder(
     `Phase 2 chunked KB construction: ${chunks.length} chunk(s) across ${summary!.fileCount} files with concurrency ${concurrency}`,
   );
 
-  const executor = new ParallelExecutor(
-    concurrency,
-    inv => launchAgentWithEvents(ctx, inv, flowCtx.signal),
-    ctx.logger,
-  );
-
   const chunkInvocations = await Promise.all(
     chunks.map(async (chunk) => {
       const chunkCtx = await ctx.contextBuilder.buildContext(
@@ -257,12 +253,10 @@ export async function launchKnowledgeBuilder(
     }),
   );
 
-  const chunkResults = await executor.executeAll(chunkInvocations);
-  ctx.peakConcurrency = Math.max(ctx.peakConcurrency, executor.peakConcurrency);
-
-  for (const result of chunkResults) {
-    recordTokens(ctx, result, PHASE.KB_CONSTRUCTION);
-  }
+  const chunkResults = await runParallelInvocations(ctx, PHASE.KB_CONSTRUCTION, chunkInvocations, {
+    concurrency,
+    signal: flowCtx.signal,
+  });
 
   for (let i = 0; i < chunkResults.length; i++) {
     const result = chunkResults[i]!;

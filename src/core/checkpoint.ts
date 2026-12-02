@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../util/fs.js';
 import { Logger } from '../logging/logger.js';
-import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
+import { invalidateFlowSnapshot, type FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import type { TerminalReasonCode } from '../agents/types.js';
 import { PHASE4_TASK_SUBSTEPS, type Phase4TaskSubstep } from '../flow/phase4-substeps.js';
 import {
@@ -568,30 +568,28 @@ export class CheckpointManager {
       return this.state;
     }
 
-    const checkpointToRead = await this.resolveCheckpointReadPath();
-    const backupToRead = await this.resolveBackupReadPath();
-
-    if (checkpointToRead) {
-      try {
-        const loaded = await readJson<PersistedCheckpointState>(checkpointToRead);
-        this.state = this.hydrateLoadedState(loaded);
-        this.prepareForResume(this.state);
-        this.state.resumeCount += 1;
-        this.logger.info(`Loaded checkpoint: Phase ${this.state.currentPhase}, ${this.state.completedTasks.length} tasks completed, resume #${this.state.resumeCount}`);
-        await this.save(this.state);
-        return this.state;
-      } catch (err) {
-        this.logger.warn(`Failed to read checkpoint, trying backup: ${(err as Error).message}`);
-        if (backupToRead) {
-          try {
-            const loaded = await readJson<PersistedCheckpointState>(backupToRead);
-            this.state = this.hydrateLoadedState(loaded);
-            this.prepareForResume(this.state);
-            this.state.resumeCount += 1;
-            this.logger.info(`Loaded backup checkpoint: Phase ${this.state.currentPhase}`);
-            await this.save(this.state);
-            return this.state;
-          } catch {
+    if (await fileExists(this.checkpointPath)) {
+      const candidates: Array<{ path: string; isBackup: boolean }> = [
+        { path: this.checkpointPath, isBackup: false },
+        ...(await fileExists(this.backupPath) ? [{ path: this.backupPath, isBackup: true }] : []),
+      ];
+      for (const { path, isBackup } of candidates) {
+        try {
+          const loaded = await readJson<PersistedCheckpointState>(path);
+          this.state = this.hydrateLoadedState(loaded);
+          this.prepareForResume(this.state);
+          this.state.resumeCount += 1;
+          this.logger.info(
+            isBackup
+              ? `Loaded backup checkpoint: Phase ${this.state.currentPhase}`
+              : `Loaded checkpoint: Phase ${this.state.currentPhase}, ${this.state.completedTasks.length} tasks completed, resume #${this.state.resumeCount}`,
+          );
+          await this.save(this.state);
+          return this.state;
+        } catch (err) {
+          if (!isBackup) {
+            this.logger.warn(`Failed to read checkpoint, trying backup: ${(err as Error).message}`);
+          } else {
             this.logger.error('Backup checkpoint also corrupted, creating fresh state');
           }
         }
@@ -779,12 +777,7 @@ export class CheckpointManager {
     const state = this.getState();
     const boundaryNode = PHASE_BOUNDARY_NODE_IDS[phase];
     if (boundaryNode) {
-      const snapshot = this.ensureFlowSnapshot(state);
-      const executionId = `${snapshot.flowId}/${boundaryNode}`;
-      if (!snapshot.completedExecutionIds.includes(executionId)) {
-        snapshot.completedExecutionIds.push(executionId);
-      }
-      snapshot.updatedAt = new Date().toISOString();
+      this.recordTopLevelNodeCompletion(state, boundaryNode);
     }
     state.phaseOutputs[phase] = outputPath;
     state.currentTask = null;
@@ -891,12 +884,7 @@ export class CheckpointManager {
    */
   async completePhase3a(): Promise<void> {
     const state = this.getState();
-    const snapshot = this.ensureFlowSnapshot(state);
-    const executionId = `${snapshot.flowId}/${PHASE3A_EXECUTION_NODE}`;
-    if (!snapshot.completedExecutionIds.includes(executionId)) {
-      snapshot.completedExecutionIds.push(executionId);
-    }
-    snapshot.updatedAt = new Date().toISOString();
+    this.recordTopLevelNodeCompletion(state, PHASE3A_EXECUTION_NODE);
     await this.save(state);
   }
 
@@ -906,12 +894,7 @@ export class CheckpointManager {
    */
   async completeScaffold(): Promise<void> {
     const state = this.getState();
-    const snapshot = this.ensureFlowSnapshot(state);
-    const executionId = `${snapshot.flowId}/${SCAFFOLD_EXECUTION_NODE}`;
-    if (!snapshot.completedExecutionIds.includes(executionId)) {
-      snapshot.completedExecutionIds.push(executionId);
-    }
-    snapshot.updatedAt = new Date().toISOString();
+    this.recordTopLevelNodeCompletion(state, SCAFFOLD_EXECUTION_NODE);
     await this.save(state);
   }
 
@@ -966,21 +949,8 @@ export class CheckpointManager {
 
     state.currentTask = null;
     state.invalidatedFromPhase = undefined;
-
-    for (const key of Object.keys(state.phaseOutputs)) {
-      if (Number(key) >= fromPhase) {
-        delete state.phaseOutputs[Number(key)];
-      }
-    }
-
     if (fromPhase <= 4) {
-      state.completedTasks = [];
-      state.failedTasks = [];
-      state.blockedTasks = [];
-      state.completedTaskDurationsMs = [];
       state.terminalExhaustion = undefined;
-      state.parityResults = undefined;
-      state.__phase4FlowCheckpoint = undefined;
     }
 
     // Explicit reset starts a new accounting window. Per-agent totals cannot
@@ -989,16 +959,7 @@ export class CheckpointManager {
     state.metricsCount = 0;
     state.cumulativeDurationMs = 0;
 
-    // Filter the top-level Cadre snapshot — all derived views (completedPhases,
-    // currentPhase, phase3aComplete, scaffoldComplete, phaseCursors 5-7)
-    // immediately reflect the rolled-back snapshot.
-    if (state.__flowCheckpoint && typeof state.__flowCheckpoint === 'object') {
-      filterFlowCheckpointFromPhase(
-        state.__flowCheckpoint as unknown as Record<string, unknown>,
-        fromPhase,
-        nodeIdToPhase,
-      );
-    }
+    this.clearPhaseStateFrom(state, fromPhase, nodeIdToPhase);
 
     this.logger.info(`Reset checkpoint from phase ${fromPhase} onward — preserving phases [${state.completedPhases.join(', ')}]`);
     await this.save(state);
@@ -1012,25 +973,7 @@ export class CheckpointManager {
   ): Promise<void> {
     const state = this.getState();
     state.invalidatedFromPhase = Math.min(state.invalidatedFromPhase ?? fromPhase, fromPhase);
-    for (const key of Object.keys(state.phaseOutputs)) {
-      if (Number(key) >= fromPhase) delete state.phaseOutputs[Number(key)];
-    }
-    if (fromPhase <= 4) {
-      state.completedTasks = [];
-      state.failedTasks = [];
-      state.blockedTasks = [];
-      state.completedTaskDurationsMs = [];
-      state.parityResults = undefined;
-      state.__phase4FlowCheckpoint = undefined;
-    }
-
-    if (state.__flowCheckpoint && typeof state.__flowCheckpoint === 'object') {
-      filterFlowCheckpointFromPhase(
-        state.__flowCheckpoint as unknown as Record<string, unknown>,
-        fromPhase,
-        nodeIdToPhase,
-      );
-    }
+    this.clearPhaseStateFrom(state, fromPhase, nodeIdToPhase);
     await this.save(state);
   }
 
@@ -1069,23 +1012,13 @@ export class CheckpointManager {
     }
 
     if (isFlowCheckpointSnapshot(state.__phase4FlowCheckpoint)) {
-      const snapshot = state.__phase4FlowCheckpoint;
-      const shouldRemove = (id: string): boolean =>
-        exactIds.has(id) || prefixes.some(prefix => id.startsWith(prefix));
-      snapshot.completedExecutionIds = snapshot.completedExecutionIds.filter(
-        (id): id is string => typeof id === 'string' && !shouldRemove(id),
+      this.prunePhase4Snapshot(
+        state.__phase4FlowCheckpoint,
+        exactIds,
+        prefixes,
+        taskId => !affected.has(taskId),
+        true,
       );
-      if (snapshot.executionOutputs && typeof snapshot.executionOutputs === 'object') {
-        for (const id of Object.keys(snapshot.executionOutputs)) {
-          if (shouldRemove(id)) delete snapshot.executionOutputs[id];
-        }
-      }
-      const retainedTasks = filterPhase4TasksMetadata(snapshot.outputs, taskId => !affected.has(taskId));
-      snapshot.outputs = Object.keys(retainedTasks).length > 0
-        ? { [PHASE4_TASKS_OUTPUT_KEY]: retainedTasks }
-        : {};
-      snapshot.status = 'running';
-      snapshot.error = undefined;
     }
 
     state.invalidatedFromPhase = Math.min(state.invalidatedFromPhase ?? 4, 4);
@@ -1122,15 +1055,96 @@ export class CheckpointManager {
     return this.getState().tokenUsage.total > budget;
   }
 
-  private ensureFlowSnapshot(state: PersistedCheckpointState): SerialisableFlowSnapshot {
-    if (isFlowCheckpointSnapshot(state.__flowCheckpoint)) {
-      state.__flowCheckpoint.outputs ??= {};
-      state.__flowCheckpoint.executionOutputs ??= {};
-      return state.__flowCheckpoint;
+  private recordTopLevelNodeCompletion(state: PersistedCheckpointState, nodeId: string): void {
+    const snapshot = this.ensureFlowSnapshot(state);
+    const executionId = `${snapshot.flowId}/${nodeId}`;
+    if (!snapshot.completedExecutionIds.includes(executionId)) {
+      snapshot.completedExecutionIds.push(executionId);
+    }
+    snapshot.updatedAt = new Date().toISOString();
+  }
+
+  private clearPhaseStateFrom(
+    state: PersistedCheckpointState,
+    fromPhase: number,
+    nodeIdToPhase: (id: string) => number,
+  ): void {
+    for (const key of Object.keys(state.phaseOutputs)) {
+      if (Number(key) >= fromPhase) delete state.phaseOutputs[Number(key)];
+    }
+    if (fromPhase <= 4) {
+      state.completedTasks = [];
+      state.failedTasks = [];
+      state.blockedTasks = [];
+      state.completedTaskDurationsMs = [];
+      state.parityResults = undefined;
+      state.__phase4FlowCheckpoint = undefined;
+    }
+    if (state.__flowCheckpoint && typeof state.__flowCheckpoint === 'object') {
+      filterFlowCheckpointFromPhase(
+        state.__flowCheckpoint as unknown as Record<string, unknown>,
+        fromPhase,
+        nodeIdToPhase,
+      );
+    }
+  }
+
+  private prunePhase4Snapshot(
+    snapshot: SerialisableFlowSnapshot,
+    exactIdsToRemove: ReadonlySet<string>,
+    scopePrefixesToRemove: readonly string[],
+    keepTask: (taskId: string) => boolean,
+    alwaysResetOutputs: boolean,
+  ): number {
+    const shouldRemove = (id: string): boolean =>
+      exactIdsToRemove.has(id) || scopePrefixesToRemove.some(prefix => id.startsWith(prefix));
+    const beforeCount = snapshot.completedExecutionIds.length;
+    const filtered = snapshot.completedExecutionIds.filter(
+      (id): id is string => typeof id === 'string' && !shouldRemove(id),
+    );
+    const removed = beforeCount - filtered.length;
+
+    if (removed > 0) {
+      snapshot.completedExecutionIds = filtered;
+    }
+    if ((alwaysResetOutputs || removed > 0) && snapshot.executionOutputs && typeof snapshot.executionOutputs === 'object') {
+      for (const key of Object.keys(snapshot.executionOutputs)) {
+        if (shouldRemove(key)) delete snapshot.executionOutputs[key];
+      }
+    }
+
+    const retainedMeta = filterPhase4TasksMetadata(snapshot.outputs, keepTask);
+    if (alwaysResetOutputs || removed > 0) {
+      snapshot.outputs = Object.keys(retainedMeta).length > 0
+        ? { [PHASE4_TASKS_OUTPUT_KEY]: retainedMeta }
+        : {};
+      snapshot.status = 'running';
+      snapshot.error = undefined;
+    } else if (snapshot.outputs && PHASE4_TASKS_OUTPUT_KEY in snapshot.outputs) {
+      if (Object.keys(retainedMeta).length > 0) {
+        snapshot.outputs[PHASE4_TASKS_OUTPUT_KEY] = retainedMeta;
+      } else {
+        delete snapshot.outputs[PHASE4_TASKS_OUTPUT_KEY];
+      }
+    }
+
+    return removed;
+  }
+
+  private ensureSnapshot(
+    state: PersistedCheckpointState,
+    key: '__flowCheckpoint' | '__phase4FlowCheckpoint',
+    defaultFlowId: string,
+  ): SerialisableFlowSnapshot {
+    const existing = state[key];
+    if (isFlowCheckpointSnapshot(existing)) {
+      existing.outputs ??= {};
+      existing.executionOutputs ??= {};
+      return existing;
     }
     const now = new Date().toISOString();
     const snapshot: SerialisableFlowSnapshot = {
-      flowId: MIGRATION_FLOW_ID,
+      flowId: defaultFlowId,
       status: 'running',
       startedAt: state.startedAt || now,
       updatedAt: now,
@@ -1138,28 +1152,16 @@ export class CheckpointManager {
       outputs: {},
       executionOutputs: {},
     };
-    state.__flowCheckpoint = snapshot;
+    state[key] = snapshot;
     return snapshot;
   }
 
+  private ensureFlowSnapshot(state: PersistedCheckpointState): SerialisableFlowSnapshot {
+    return this.ensureSnapshot(state, '__flowCheckpoint', MIGRATION_FLOW_ID);
+  }
+
   private ensurePhase4FlowSnapshot(state: PersistedCheckpointState): SerialisableFlowSnapshot {
-    if (isFlowCheckpointSnapshot(state.__phase4FlowCheckpoint)) {
-      state.__phase4FlowCheckpoint.outputs ??= {};
-      state.__phase4FlowCheckpoint.executionOutputs ??= {};
-      return state.__phase4FlowCheckpoint;
-    }
-    const now = new Date().toISOString();
-    const snapshot: SerialisableFlowSnapshot = {
-      flowId: '',
-      status: 'running',
-      startedAt: state.startedAt || now,
-      updatedAt: now,
-      completedExecutionIds: [],
-      outputs: {},
-      executionOutputs: {},
-    };
-    state.__phase4FlowCheckpoint = snapshot;
-    return snapshot;
+    return this.ensureSnapshot(state, '__phase4FlowCheckpoint', '');
   }
 
   private buildInitialState(projectName: string): CheckpointState {
@@ -1264,42 +1266,21 @@ export class CheckpointManager {
       return;
     }
 
-    const shouldRemove = (id: string): boolean =>
-      exactIdsToRemove.has(id) || scopePrefixesToRemove.some(prefix => id.startsWith(prefix));
-    const beforeCount = snapshot.completedExecutionIds.length;
-    const filtered = snapshot.completedExecutionIds.filter(
-      (id): id is string => typeof id === 'string' && !shouldRemove(id),
+    const hadTasksMeta = Boolean(snapshot.outputs && PHASE4_TASKS_OUTPUT_KEY in snapshot.outputs);
+    const removed = this.prunePhase4Snapshot(
+      snapshot,
+      exactIdsToRemove,
+      scopePrefixesToRemove,
+      taskId => completedSet.has(taskId),
+      false,
     );
-    const removed = beforeCount - filtered.length;
 
     if (removed > 0) {
-      snapshot.completedExecutionIds = filtered;
-      if (snapshot.executionOutputs && typeof snapshot.executionOutputs === 'object') {
-        for (const key of Object.keys(snapshot.executionOutputs)) {
-          if (shouldRemove(key)) delete snapshot.executionOutputs[key];
-        }
-      }
-    }
-
-    const retainedMeta = filterPhase4TasksMetadata(snapshot.outputs, taskId => completedSet.has(taskId));
-    if (removed > 0) {
-      // Loop/conditional outputs are addressed by local node ID and can retain
-      // stale validation data; retain only completed-task metadata.
-      snapshot.outputs = Object.keys(retainedMeta).length > 0
-        ? { [PHASE4_TASKS_OUTPUT_KEY]: retainedMeta }
-        : {};
-      snapshot.status = 'running';
-      snapshot.error = undefined;
       this.logger.info(
         `Removed ${removed} Phase 4 execution ID(s) for non-completed tasks ` +
-        `(keeping ${filtered.length} for ${completedSet.size} completed task(s))`,
+        `(keeping ${snapshot.completedExecutionIds.length} for ${completedSet.size} completed task(s))`,
       );
-    } else if (snapshot.outputs && PHASE4_TASKS_OUTPUT_KEY in snapshot.outputs) {
-      if (Object.keys(retainedMeta).length > 0) {
-        snapshot.outputs[PHASE4_TASKS_OUTPUT_KEY] = retainedMeta;
-      } else {
-        delete snapshot.outputs[PHASE4_TASKS_OUTPUT_KEY];
-      }
+    } else if (hadTasksMeta) {
       this.logger.info(`Cleared Phase 4 metadata for ${incompleteEntries.length} non-completed task(s)`);
     }
   }
@@ -1329,25 +1310,10 @@ export class CheckpointManager {
     return attachDerivedViews(state);
   }
 
-  private async resolveCheckpointReadPath(): Promise<string | undefined> {
-    if (await fileExists(this.checkpointPath)) {
-      return this.checkpointPath;
-    }
-    return undefined;
-  }
-
-  private async resolveBackupReadPath(): Promise<string | undefined> {
-    if (await fileExists(this.backupPath)) {
-      return this.backupPath;
-    }
-    return undefined;
-  }
-
   /** Read primary or backup state and attach derived views without writing. */
   private async readStoredState(): Promise<CheckpointState | undefined> {
-    const paths = [await this.resolveCheckpointReadPath(), await this.resolveBackupReadPath()]
-      .filter((path): path is string => !!path);
-    for (const path of paths) {
+    for (const path of [this.checkpointPath, this.backupPath]) {
+      if (!(await fileExists(path))) continue;
       try {
         const state = await readJson<PersistedCheckpointState>(path);
         return this.hydrateLoadedState(state);
@@ -1369,28 +1335,42 @@ export function filterFlowCheckpointFromPhase(
   fromPhase: number,
   nodeIdToPhase: (id: string) => number,
 ): void {
-  const executionPhase = (executionId: string): number => {
-    for (const segment of executionId.split('/')) {
-      const phase = nodeIdToPhase(segment);
-      if (phase >= 0) return phase;
-    }
-    return -1;
+  const normalized: SerialisableFlowSnapshot = {
+    flowId: typeof snapshot.flowId === 'string' ? snapshot.flowId : '',
+    status: (typeof snapshot.status === 'string' ? snapshot.status : 'running') as SerialisableFlowSnapshot['status'],
+    startedAt: typeof snapshot.startedAt === 'string' ? snapshot.startedAt : '',
+    updatedAt: typeof snapshot.updatedAt === 'string' ? snapshot.updatedAt : '',
+    completedExecutionIds: Array.isArray(snapshot.completedExecutionIds)
+      ? snapshot.completedExecutionIds.filter((id): id is string => typeof id === 'string')
+      : [],
+    outputs: snapshot.outputs && typeof snapshot.outputs === 'object'
+      ? snapshot.outputs as Record<string, unknown>
+      : {},
+    executionOutputs: snapshot.executionOutputs && typeof snapshot.executionOutputs === 'object'
+      ? snapshot.executionOutputs as Record<string, unknown>
+      : {},
   };
-  const completed = Array.isArray(snapshot.completedExecutionIds)
-    ? snapshot.completedExecutionIds.filter((id): id is string =>
-        typeof id === 'string' && executionPhase(id) < fromPhase)
-    : [];
-  const retained = new Set(completed);
-  snapshot.completedExecutionIds = completed;
+
+  const invalidated = invalidateFlowSnapshot(
+    normalized,
+    (seg) => {
+      const phase = nodeIdToPhase(seg);
+      return phase >= 0 && phase >= fromPhase;
+    },
+    { forceResetStatus: true },
+  );
+
+  snapshot.completedExecutionIds = invalidated.completedExecutionIds;
   if (snapshot.executionOutputs && typeof snapshot.executionOutputs === 'object') {
-    for (const id of Object.keys(snapshot.executionOutputs as Record<string, unknown>)) {
-      if (!retained.has(id)) delete (snapshot.executionOutputs as Record<string, unknown>)[id];
+    const retainedIds = new Set(invalidated.completedExecutionIds);
+    const filteredExecOutputs: Record<string, unknown> = {};
+    for (const [id, value] of Object.entries(invalidated.executionOutputs)) {
+      if (retainedIds.has(id)) filteredExecOutputs[id] = value;
     }
+    snapshot.executionOutputs = filteredExecOutputs;
   }
   if (snapshot.outputs && typeof snapshot.outputs === 'object') {
-    for (const id of Object.keys(snapshot.outputs as Record<string, unknown>)) {
-      if (executionPhase(id) >= fromPhase) delete (snapshot.outputs as Record<string, unknown>)[id];
-    }
+    snapshot.outputs = invalidated.outputs;
   }
   snapshot.status = 'running';
   snapshot.error = undefined;

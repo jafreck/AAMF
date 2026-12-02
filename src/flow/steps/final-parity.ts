@@ -6,22 +6,20 @@
  * fixes via code-migrator, and reports whether more fixes are needed.
  */
 
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
-import type { AgentResult, CompilationUnit, PhaseResult } from '../../agents/types.js';
+import type { AgentResult, PhaseResult } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import { FinalParityCheckerSchema } from '../../agents/registry.js';
-import { ParallelExecutor } from '../../execution/parallel-executor.js';
-import { fileExists, readJson } from '../../util/fs.js';
+import { isPathInsideRoot } from '../../util/fs.js';
 import {
-  buildInvocation, launchAgentWithEvents, recordTokens,
-  commitForPhase, buildRemediationContext, runPhaseVerificationGates,
-  getPhase5Cursor, savePhase5Cursor,
-  assertPhaseSuccess,
+  buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
+  commitForPhase, buildRemediationContext, rollbackPhaseCandidate, runParallelInvocations,
+  runPhaseVerificationGates, getPhase5Cursor, savePhase5Cursor,
+  assertPhaseSuccess, updateTargetIndex,
 } from './shared.js';
 import { PHASE } from '../phases.js';
-import { nodeIdToPhase } from '../phase-registry.js';
 
 export interface FinalParityIterationResult {
   detected: number;
@@ -42,17 +40,6 @@ interface FinalParityFix {
 
 const FINAL_PARITY_CHANGE_SCOPE = 'phase-5-final-parity-fixes';
 
-async function loadCompilationUnits(ctx: MigrationFlowContext): Promise<CompilationUnit[]> {
-  const cuPath = join(ctx.paths.artifactsPlanningDir, 'compilation-units.json');
-  if (!(await fileExists(cuPath))) return [];
-  try {
-    const parsed = await readJson<unknown>(cuPath);
-    return Array.isArray(parsed) ? (parsed as CompilationUnit[]) : [];
-  } catch {
-    return [];
-  }
-}
-
 function deduplicateFixes(fixes: FinalParityFix[]): FinalParityFix[] {
   const seen = new Set<string>();
   const unique: FinalParityFix[] = [];
@@ -66,14 +53,7 @@ function deduplicateFixes(fixes: FinalParityFix[]): FinalParityFix[] {
 }
 
 async function rollbackFinalParityCandidate(ctx: MigrationFlowContext): Promise<void> {
-  if (!(await ctx.targetChanges.has(FINAL_PARITY_CHANGE_SCOPE))) return;
-  if (ctx.targetKbServer) {
-    await ctx.targetKbServer.stop();
-    ctx.targetKbServer = undefined;
-  }
-  await ctx.targetChanges.rollback(FINAL_PARITY_CHANGE_SCOPE);
-  if (ctx.targetIndexer) await ctx.targetIndexer.invalidate();
-  await ctx.checkpoint.invalidateExecutionFromPhase(PHASE.FINAL_PARITY, nodeIdToPhase);
+  await rollbackPhaseCandidate(ctx, FINAL_PARITY_CHANGE_SCOPE, PHASE.FINAL_PARITY, { onlyIfPending: true });
 }
 
 function isUsableFinalParityResult(result: AgentResult): boolean {
@@ -100,8 +80,7 @@ function resolveFixTargetFile(ctx: MigrationFlowContext, targetFile: string): st
   if (isAbsolute(targetFile)) return resolve(targetFile);
   const targetRoot = resolve(ctx.config.target.outputPath);
   const fromProject = resolve(ctx.projectRoot, targetFile);
-  const relFromTarget = relative(targetRoot, fromProject);
-  if (relFromTarget !== '..' && !relFromTarget.startsWith(`..${sep}`) && !isAbsolute(relFromTarget)) {
+  if (isPathInsideRoot(targetRoot, fromProject)) {
     return fromProject;
   }
   return resolve(targetRoot, targetFile);
@@ -145,12 +124,6 @@ async function collectFinalParityFixes(
     `Phase 5 chunked parity check: ${units.length} compilation unit(s) with concurrency ${concurrency}`,
   );
 
-  const executor = new ParallelExecutor(
-    concurrency,
-    inv => launchAgentWithEvents(ctx, inv, flowCtx.signal),
-    ctx.logger,
-  );
-
   const invocations = await Promise.all(
     units.map(async (unit) => {
       const unitCtx = await ctx.contextBuilder.buildContext(
@@ -170,12 +143,10 @@ async function collectFinalParityFixes(
     }),
   );
 
-  const results = await executor.executeAll(invocations);
-  ctx.peakConcurrency = Math.max(ctx.peakConcurrency, executor.peakConcurrency);
-
-  for (const result of results) {
-    recordTokens(ctx, result, PHASE.FINAL_PARITY);
-  }
+  const results = await runParallelInvocations(ctx, PHASE.FINAL_PARITY, invocations, {
+    concurrency,
+    signal: flowCtx.signal,
+  });
 
   const allFixes: FinalParityFix[] = [];
   for (let i = 0; i < results.length; i++) {
@@ -332,18 +303,7 @@ export async function runFinalParityIteration(
       throw error;
     }
 
-    if (ctx.targetIndexer && modifiedFiles.size > 0) {
-      const filesToIndex = [...modifiedFiles];
-      await ctx.gitLimiter(async () => {
-        try {
-          await ctx.targetIndexer!.updateForFiles(filesToIndex);
-        } catch (err) {
-          ctx.logger.warn(
-            `Phase 5 target index update failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      });
-    }
+    await updateTargetIndex(ctx, [...modifiedFiles], 'Phase 5 target index update');
   }
 
   await savePhase5Cursor(ctx, {

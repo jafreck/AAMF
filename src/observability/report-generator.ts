@@ -7,7 +7,7 @@
 
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ensureDir } from '../util/fs.js';
+import { ensureDir, writeJson } from '../util/fs.js';
 import type { InvocationMetric } from '../agents/types.js';
 import type { MetricsAggregate } from './metrics-collector.js';
 
@@ -30,9 +30,7 @@ export class ReportGenerator {
 
     const md = this.buildMarkdown(metrics, aggregates);
     await writeFile(join(reportDir, 'index.md'), md, 'utf-8');
-
-    const json = JSON.stringify({ metrics, aggregates }, null, 2) + '\n';
-    await writeFile(join(reportDir, 'metrics.json'), json, 'utf-8');
+    await writeJson(join(reportDir, 'metrics.json'), { metrics, aggregates });
   }
 
   // ─── Markdown builder ──────────────────────────────────────────────────

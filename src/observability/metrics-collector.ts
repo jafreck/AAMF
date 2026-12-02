@@ -7,7 +7,7 @@
 
 import { readFile, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ensureDir, fileExists } from '../util/fs.js';
+import { ensureDir, fileExists, writeJson } from '../util/fs.js';
 import type { InvocationMetric } from '../agents/types.js';
 
 // ─── Aggregate Types ─────────────────────────────────────────────────────────
@@ -144,12 +144,8 @@ export class MetricsCollector {
    *   If provided, it overrides the time-series–derived peak.
    */
   async writeSummary(dir: string, peakConcurrency?: number): Promise<void> {
-    const metricsDir = join(dir, 'metrics');
-    await ensureDir(metricsDir);
     const agg = this.getAggregates(peakConcurrency);
-    const filePath = join(metricsDir, SUMMARY_FILE);
-    const { writeFile } = await import('node:fs/promises');
-    await writeFile(filePath, JSON.stringify(agg, null, 2) + '\n', 'utf-8');
+    await writeJson(join(dir, 'metrics', SUMMARY_FILE), agg);
   }
 
   /**

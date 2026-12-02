@@ -33,7 +33,7 @@ $RECYCLE.BIN/
 *.bak
 *.orig
 *.rej
-\#*\#
+#*#
 .#*
 *.sublime-workspace
 *.sublime-project

@@ -17,6 +17,7 @@ import type { MigrationFlowContext } from '../context.js';
 import { assertAgentPhase, type PhaseId } from '../phases.js';
 import { hasScenarioCapability } from '../../agents/registry.js';
 import { RetryExecutor } from '../../execution/retry.js';
+import { classifyTransientFailure } from '../../core/output-artifact-tracker.js';
 
 /** Hardcoded average token estimate per migration task for cost projections. */
 export const AVG_TOKENS_PER_TASK = 100_000;
@@ -49,16 +50,14 @@ function getRoutingConfig(ctx: MigrationFlowContext) {
   return ctx.config.models?.routing;
 }
 
-function getRoutingHeavyModel(routing: ReturnType<typeof getRoutingConfig>): string | undefined {
-  return routing?.heavy;
-}
-
-function getRoutingCriticalModel(routing: ReturnType<typeof getRoutingConfig>): string | undefined {
-  return routing?.critical;
-}
-
-function getRoutingMaxEscalatedTasks(routing: ReturnType<typeof getRoutingConfig>): number {
-  return routing?.maxEscalatedTasks ?? 0;
+export function computeEscalationIncrementalCost(
+  ctx: MigrationFlowContext,
+  selectedModel: string,
+): number {
+  const defaultModel = getDefaultRoutingModel(ctx);
+  const projectedCost = ctx.costEstimator.projectCost(selectedModel, AVG_TOKENS_PER_TASK).total;
+  const baseCost = ctx.costEstimator.projectCost(defaultModel, AVG_TOKENS_PER_TASK).total;
+  return Math.max(0, projectedCost - baseCost);
 }
 
 export function isTransientModelFailure(errorText: string, result?: AgentResult): boolean {
@@ -66,8 +65,7 @@ export function isTransientModelFailure(errorText: string, result?: AgentResult)
   if (kind === 'rate-limit' || kind === 'transport') {
     return true;
   }
-  return /\b(?:429|502|503|504)\b|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit|HTTP\/2 GOAWAY|\bGOAWAY\b|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up|connection_error|Failed to get response from the AI model|service unavailable|bad gateway|gateway timeout/i
-    .test(errorText);
+  return classifyTransientFailure({ text: errorText }) !== undefined;
 }
 
 // ─── Model Routing ─────────────────────────────────────────────────────
@@ -107,18 +105,18 @@ export function selectModelForInvocation(
   if (task && routing.criticalTaskPatterns?.length) {
     for (const pattern of routing.criticalTaskPatterns) {
       if (globToRegex(pattern).test(task.id)) {
-        return { tier: 'critical', selectedModel: getRoutingCriticalModel(routing) ?? defaultModel, reason: 'critical-task-pattern', score, escalated: false };
+        return { tier: 'critical', selectedModel: routing.critical ?? defaultModel, reason: 'critical-task-pattern', score, escalated: false };
       }
     }
   }
   if (routing.criticalAgents?.length && routing.criticalAgents.includes(agent)) {
-    return { tier: 'critical', selectedModel: getRoutingCriticalModel(routing) ?? defaultModel, reason: 'critical-agent', score, escalated: false };
+    return { tier: 'critical', selectedModel: routing.critical ?? defaultModel, reason: 'critical-agent', score, escalated: false };
   }
   if (score >= routing.criticalThreshold) {
-    return { tier: 'critical', selectedModel: getRoutingCriticalModel(routing) ?? defaultModel, reason: 'score-critical', score, escalated: false };
+    return { tier: 'critical', selectedModel: routing.critical ?? defaultModel, reason: 'score-critical', score, escalated: false };
   }
   if (score >= routing.heavyThreshold) {
-    return { tier: 'heavy', selectedModel: getRoutingHeavyModel(routing) ?? defaultModel, reason: 'score-heavy', score, escalated: false };
+    return { tier: 'heavy', selectedModel: routing.heavy ?? defaultModel, reason: 'score-heavy', score, escalated: false };
   }
   return { tier: 'normal', selectedModel: defaultModel, reason: 'score-normal', score, escalated: false };
 }
@@ -135,14 +133,12 @@ export function applyRoutingCaps(
 
   const isNewRoutedTask = Boolean(taskId && !ctx.routedTaskIds.has(taskId));
   const routedTaskCountAfterDecision = ctx.routedTaskIds.size + (isNewRoutedTask ? 1 : 0);
-  const maxEscalatedTasks = getRoutingMaxEscalatedTasks(routing);
+  const maxEscalatedTasks = routing.maxEscalatedTasks ?? 0;
   if (maxEscalatedTasks > 0 && routedTaskCountAfterDecision > maxEscalatedTasks) {
     return { ...decision, tier: 'normal', selectedModel: defaultModel, reason: `${decision.reason}:capped-max-tasks` };
   }
   if (routing.maxEscalationCostUsd > 0) {
-    const projectedCost = ctx.costEstimator.projectCost(decision.selectedModel, AVG_TOKENS_PER_TASK).total;
-    const baseCost = ctx.costEstimator.projectCost(defaultModel, AVG_TOKENS_PER_TASK).total;
-    const incrementalCost = Math.max(0, projectedCost - baseCost);
+    const incrementalCost = computeEscalationIncrementalCost(ctx, decision.selectedModel);
     if (ctx.escalationCostUsd + incrementalCost > routing.maxEscalationCostUsd) {
       return { ...decision, tier: 'normal', selectedModel: defaultModel, reason: `${decision.reason}:capped-cost` };
     }
@@ -189,10 +185,7 @@ export function buildInvocation(
     if (decision.tier !== 'normal') {
       modelOverride = decision.selectedModel;
       if (taskId) ctx.routedTaskIds.add(taskId);
-      const defaultModel = getDefaultRoutingModel(ctx);
-      const projectedCost = ctx.costEstimator.projectCost(decision.selectedModel, AVG_TOKENS_PER_TASK).total;
-      const baseCost = ctx.costEstimator.projectCost(defaultModel, AVG_TOKENS_PER_TASK).total;
-      ctx.escalationCostUsd += Math.max(0, projectedCost - baseCost);
+      ctx.escalationCostUsd += computeEscalationIncrementalCost(ctx, decision.selectedModel);
 
       ctx.logger.info(
         `Model routing: ${taskId ?? agent} → ${decision.tier} (${decision.selectedModel}), ` +
@@ -281,13 +274,8 @@ export async function launchAgentWithEvents(
   const routingTier = invocation.extensions?.routingTier;
   const routingReason = invocation.extensions?.routingReason;
   const routing = getRoutingConfig(ctx);
-  const routingDecision = routing?.enabled && routingTier
-    ? (() => {
-        const defaultModel = getDefaultRoutingModel(ctx);
-        const projectedCost = ctx.costEstimator.projectCost(model, AVG_TOKENS_PER_TASK).total;
-        const baseCost = ctx.costEstimator.projectCost(defaultModel, AVG_TOKENS_PER_TASK).total;
-        return { incrementalCost: Math.max(0, projectedCost - baseCost) };
-      })()
+  const escalationCostUsd = routing?.enabled && routingTier
+    ? computeEscalationIncrementalCost(ctx, model)
     : undefined;
   const attemptNumber = invocation.extensions?.attemptNumber ?? 1;
   const maxAttempts = invocation.extensions?.maxAttempts ?? 1;
@@ -307,7 +295,7 @@ export async function launchAgentWithEvents(
     ...(result.tokenUsage?.cacheWriteInput != null ? { cacheWriteTokens: result.tokenUsage.cacheWriteInput } : {}),
     ...(result.extensions?.premiumRequests != null ? { premiumRequests: result.extensions.premiumRequests } : {}),
     ...(routingTier ? { routingTier, routingReason } : {}),
-    ...(routingDecision ? { escalationCostUsd: routingDecision.incrementalCost } : {}),
+    ...(escalationCostUsd !== undefined ? { escalationCostUsd } : {}),
     ...(result.extensions.tokenUsageSource ? { tokenUsageSource: result.extensions.tokenUsageSource } : {}),
     ...(result.extensions.scenarioPromptSha256 ? { scenarioPromptSha256: result.extensions.scenarioPromptSha256 } : {}),
     ...(result.extensions.scenarioPromptByteLength != null ? { scenarioPromptByteLength: result.extensions.scenarioPromptByteLength } : {}),
