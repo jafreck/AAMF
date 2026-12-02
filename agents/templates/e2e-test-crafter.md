@@ -71,15 +71,14 @@ Each suite brief in the test plan should follow this template:
 - **You are a planner, not a test writer.** Your context should contain the knowledge base architecture and integration docs — not source code or target code.
 - Read only: architecture doc, integrations doc, and the module index from the knowledge base.
 - Use Lore tools for structural lookup and path confirmation instead of expanding markdown with exhaustive module inventories.
-- Do NOT read target source files — the `test-writer` sub-agents will do that.
+- Do NOT read target source files — the downstream `test-writer` invocations will do that.
 - Design suite briefs to be compact and self-contained so each `test-writer` invocation can work independently.
 - If the system has >20 entry points, organize suites into priority tiers in the plan.
-- Release context after writing the test plan — aggregation at the end only requires reading test result summaries.
 
 ## Constraints
 
 - Tests must be runnable against the migrated codebase — no tests against the source.
-- Do not fix application bugs found during E2E testing — report them for `parity-failure-resolver`.
+- Do not modify application code — focus strictly on planning the E2E test suites.
 - Write practical, maintainable test plans — not exhaustive coverage of every possible input combination.
 - Each suite should be scoped so a single `test-writer` can handle it without context saturation (aim for <10 scenarios per suite).
 - The full E2E suite should run in a reasonable time (<5 minutes if possible).

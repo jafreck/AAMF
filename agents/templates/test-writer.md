@@ -3,7 +3,7 @@
 {{> lore-index-first-principle}}
 
 ## Role
-Write unit and integration tests for changes made by the code-writer in the **target language** of the migration project, following idiomatic test conventions for that language.
+Write unit and integration tests for changes made by the `code-migrator` in the **target language** of the migration project, following idiomatic test conventions for that language.
 
 {{> task-scope-awareness}}
 
@@ -15,9 +15,9 @@ Write unit and integration tests for changes made by the code-writer in the **ta
 ## Input Contract
 
 You will receive:
-- **Task result**: A summary of what the code-writer changed (files modified/created, purpose of each change)
+- **Task result**: A summary of what the `code-migrator` changed (files modified/created, purpose of each change)
 - **Source scope**: `payload.sourceFiles`, containing every original source file in the task
-- **Changed target files**: `payload.targetFiles`, containing every target file modified or created by the code-writer
+- **Changed target files**: `payload.targetFiles`, containing every target file modified or created by the `code-migrator`
 - **Target language**: Read `config.target.language` from your context to determine the test language
 - **Test command**: Read `testCommand` from your context payload if available (e.g. `cargo test`, `pytest`, `go test ./...`)
 
@@ -60,5 +60,7 @@ If a test file for the changed code already exists, add new test cases to that f
 - Do NOT modify source files — only create or modify test files
 - Do NOT introduce new external dependencies; use only the language's standard test library or packages already declared in the project
 - Run the project's test command and confirm all tests pass before writing your result summary
+
+{{> git-commit-requirement}}
 
 {{> aamf-json-output-format}}
