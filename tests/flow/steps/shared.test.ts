@@ -489,7 +489,7 @@ describe('buildRemediationContext', () => {
 // ─── Parity Helpers ──────────────────────────────────────────────────────────
 
 describe('storeParityResult', () => {
-  it('should store parity result in context map', () => {
+  it('should store parity result in context map', async () => {
     const ctx = mockContext();
     const agentResult = {
       extensions: {
@@ -501,14 +501,14 @@ describe('storeParityResult', () => {
         },
       },
     };
-    storeParityResult(ctx, agentResult as any, 'task-001');
+    await storeParityResult(ctx, agentResult as any, 'task-001');
     expect(ctx.parityResults.get('task-001')).toBeDefined();
     expect(ctx.parityResults.get('task-001')!.parity).toBe('partial');
   });
 
-  it('should not store when outputParsed is false', () => {
+  it('should not store when outputParsed is false', async () => {
     const ctx = mockContext();
-    storeParityResult(ctx, { extensions: { outputParsed: false } } as any, 'task-001');
+    await storeParityResult(ctx, { extensions: { outputParsed: false } } as any, 'task-001');
     expect(ctx.parityResults.has('task-001')).toBe(false);
   });
 });

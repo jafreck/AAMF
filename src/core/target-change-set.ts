@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { atomicWrite } from '../util/fs.js';
 
@@ -96,9 +96,10 @@ interface ChangeSetManifest {
   version: 1;
   scopeId: string;
   createdAt: string;
-  mode: 'full' | 'tracked';
+  mode: 'full' | 'tracked' | 'git-tree';
   trackedFiles: string[];
   taskIds: string[];
+  treeHash?: string;
   git?: {
     head?: string;
     indexExists: boolean;
@@ -167,15 +168,25 @@ export class TargetChangeSetManager {
     if (await this.has(scopeId)) return;
 
     const directory = this.scopeDirectory(scopeId);
-    const tree = join(directory, 'tree');
-    const mode = options.mode ?? 'full';
+    const requestedMode = options.mode ?? 'full';
     const trackedFiles = this.normalizeTrackedFiles(options.files ?? []);
     await rm(directory, { recursive: true, force: true });
-    await mkdir(tree, { recursive: true });
+    await mkdir(directory, { recursive: true });
 
-    if (mode === 'full') {
+    const ownGitRepo = await this.isOwnGitRepository();
+    const git = ownGitRepo ? await this.captureGitState(directory) : undefined;
+    let mode: ChangeSetManifest['mode'] = requestedMode;
+    let treeHash: string | undefined;
+
+    if (requestedMode === 'full' && ownGitRepo) {
+      mode = 'git-tree';
+      treeHash = await this.captureGitTree(directory, git);
+    } else if (requestedMode === 'full') {
+      const tree = join(directory, 'tree');
       await copyTreeFiltered(this.targetRoot, tree);
     } else {
+      const tree = join(directory, 'tree');
+      await mkdir(tree, { recursive: true });
       for (const trackedFile of trackedFiles) {
         const sourcePath = join(this.targetRoot, trackedFile);
         const snapshotPath = join(tree, trackedFile);
@@ -203,7 +214,8 @@ export class TargetChangeSetManager {
         .filter(([, boundScope]) => boundScope === scopeId)
         .map(([taskId]) => taskId)
         .sort(),
-      git: await this.captureGitState(directory),
+      ...(treeHash !== undefined ? { treeHash } : {}),
+      git,
     };
     await atomicWrite(this.manifestPath(scopeId), `${JSON.stringify(manifest, null, 2)}\n`);
     this.logger.info(`Captured target change set ${scopeId}`);
@@ -236,7 +248,12 @@ export class TargetChangeSetManager {
     const manifest = await this.readManifest(scopeId);
     await mkdir(this.targetRoot, { recursive: true });
 
-    if (manifest.mode === 'full') {
+    if (manifest.mode === 'git-tree') {
+      if (!manifest.treeHash) {
+        throw new Error(`Target change-set ${scopeId} is missing treeHash for git-tree rollback`);
+      }
+      await this.restoreGitTree(directory, manifest.treeHash);
+    } else if (manifest.mode === 'full') {
       await cleanTreeFiltered(this.targetRoot);
       await copyTreeFiltered(tree, this.targetRoot);
     } else {
@@ -318,7 +335,9 @@ export class TargetChangeSetManager {
 
     manifests.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
     const outermost = manifests[0]!;
-    const oldestFullSnapshot = manifests.find(manifest => manifest.mode === 'full');
+    const oldestFullSnapshot = manifests.find(
+      manifest => manifest.mode === 'full' || manifest.mode === 'git-tree',
+    );
     if (oldestFullSnapshot) {
       await this.rollback(oldestFullSnapshot.scopeId);
     } else {
@@ -366,11 +385,97 @@ export class TargetChangeSetManager {
     }))].sort();
   }
 
+  private async isOwnGitRepository(): Promise<boolean> {
+    try {
+      const inside = (await this.runGit(['rev-parse', '--is-inside-work-tree'])).trim();
+      if (inside !== 'true') return false;
+      const toplevel = (await this.runGit(['rev-parse', '--show-toplevel'])).trim();
+      const [realTop, realTarget] = await Promise.all([
+        realpath(toplevel),
+        realpath(this.targetRoot),
+      ]);
+      return realTop === realTarget;
+    } catch {
+      return false;
+    }
+  }
+
+  private async captureGitTree(
+    directory: string,
+    git: ChangeSetManifest['git'] | undefined,
+  ): Promise<string> {
+    const tempIndex = join(directory, 'snapshot.index');
+    try {
+      if (git?.indexExists) {
+        await cp(join(directory, 'git-index'), tempIndex, { force: true });
+      }
+      const env = { GIT_INDEX_FILE: tempIndex };
+      // Stage all working-tree changes and non-ignored untracked files while excluding .aamf.
+      await this.runGit(['add', '-A', '--', '.', ':!.aamf'], env);
+      return (await this.runGit(['write-tree'], env)).trim();
+    } finally {
+      await rm(tempIndex, { force: true });
+    }
+  }
+
+  private async restoreGitTree(directory: string, treeHash: string): Promise<void> {
+    const tempIndex = join(directory, 'restore.index');
+    const env = { GIT_INDEX_FILE: tempIndex };
+    try {
+      await rm(tempIndex, { force: true });
+      await this.runGit(['read-tree', treeHash], env);
+      try {
+        await this.runGit(['checkout-index', '-a', '-f'], env);
+      } catch {
+        // Handle file/directory path-type swaps by clearing conflicting extras first.
+        await this.removeUntrackedSinceSnapshot(env);
+        await this.runGit(['checkout-index', '-a', '-f'], env);
+      }
+      await this.removeUntrackedSinceSnapshot(env);
+    } finally {
+      await rm(tempIndex, { force: true });
+    }
+  }
+
+  private async removeUntrackedSinceSnapshot(env: NodeJS.ProcessEnv): Promise<void> {
+    const raw = await this.runGit(['ls-files', '--others', '--exclude-standard', '-z'], env);
+    if (!raw) return;
+    const targetRoot = resolve(this.targetRoot);
+    for (const relPath of raw.split('\0')) {
+      if (!relPath) continue;
+      if (
+        relPath === '.git' || relPath.startsWith('.git/') ||
+        relPath === '.aamf' || relPath.startsWith('.aamf/')
+      ) {
+        continue;
+      }
+      const absPath = resolve(targetRoot, relPath);
+      const rel = relative(targetRoot, absPath);
+      if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) continue;
+      await rm(absPath, { recursive: true, force: true });
+      await this.pruneEmptyParentDirs(dirname(absPath), targetRoot);
+    }
+  }
+
+  private async pruneEmptyParentDirs(dir: string, stopAt: string): Promise<void> {
+    let current = dir;
+    while (current !== stopAt) {
+      const rel = relative(stopAt, current);
+      if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) break;
+      try {
+        const entries = await readdir(current);
+        if (entries.length > 0) break;
+        await rm(current, { recursive: true, force: true });
+      } catch {
+        break;
+      }
+      current = dirname(current);
+    }
+  }
+
   private async captureGitState(
     directory: string,
   ): Promise<ChangeSetManifest['git'] | undefined> {
-    const inside = await this.runGit(['rev-parse', '--is-inside-work-tree']).catch(() => '');
-    if (inside.trim() !== 'true') return undefined;
     const head = await this.runGit(['rev-parse', '--verify', 'HEAD']).catch(() => undefined);
     const indexPath = await this.gitIndexPath();
     let indexExists = false;
@@ -419,12 +524,22 @@ export class TargetChangeSetManager {
     });
   }
 
-  private runGit(args: string[]): Promise<string> {
+  private runGit(args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
     return new Promise((resolveCommand, rejectCommand) => {
-      execFile('git', args, { cwd: this.targetRoot, encoding: 'utf-8' }, (error, stdout) => {
-        if (error) rejectCommand(error);
-        else resolveCommand(stdout);
-      });
+      execFile(
+        'git',
+        args,
+        {
+          cwd: this.targetRoot,
+          encoding: 'utf-8',
+          maxBuffer: 64 * 1024 * 1024,
+          ...(env ? { env: { ...process.env, ...env } } : {}),
+        },
+        (error, stdout) => {
+          if (error) rejectCommand(error);
+          else resolveCommand(stdout);
+        },
+      );
     });
   }
 

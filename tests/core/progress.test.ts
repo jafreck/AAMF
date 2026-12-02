@@ -27,27 +27,36 @@ describe('ProgressWriter', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it('should create progress.md on initialize', async () => {
+  it('should create progress.md on initialize with all phases 0 through 8', async () => {
     await writer.initialize(config);
 
     expect(await fileExists(progressFile)).toBe(true);
     const content = await readFile(progressFile, 'utf-8');
     expect(content).toContain('test-project');
-    // Should have phase table with 6 rows
-    expect(content).toContain('Knowledge Base Construction');
-    expect(content).toContain('Migration Planning');
-    expect(content).toContain('Iterative Migration');
-    expect(content).toContain('Final Parity Verification');
-    expect(content).toContain('E2E Testing & Documentation');
-    expect(content).toContain('Completion');
+    // Should have phase table with all 9 phases (0..8)
+    expect(content).toContain('| 0 | KB Indexing |');
+    expect(content).toContain('| 1 | Task Graph Construction |');
+    expect(content).toContain('| 2 | Knowledge Base Construction |');
+    expect(content).toContain('| 3 | Migration Planning |');
+    expect(content).toContain('| 4 | Iterative Migration |');
+    expect(content).toContain('| 5 | Final Parity Verification |');
+    expect(content).toContain('| 6 | E2E Testing & Documentation |');
+    expect(content).toContain('| 7 | Idiomatic Refactor |');
+    expect(content).toContain('| 8 | Completion |');
   });
 
-  it('should update phase status', async () => {
+  it('should update status for phases 0, 1, 2, and 7', async () => {
     await writer.initialize(config);
+    await writer.updatePhase(0, 'completed');
+    await writer.updatePhase(1, 'completed');
     await writer.updatePhase(2, 'completed');
+    await writer.updatePhase(7, 'in-progress');
 
     const content = await readFile(progressFile, 'utf-8');
-    expect(content).toContain('✅');
+    expect(content).toContain('| 0 | KB Indexing | ✅ completed |');
+    expect(content).toContain('| 1 | Task Graph Construction | ✅ completed |');
+    expect(content).toContain('| 2 | Knowledge Base Construction | ✅ completed |');
+    expect(content).toContain('| 7 | Idiomatic Refactor | 🔄 in-progress |');
   });
 
   it('should persist exitCode and stderr in phase record when provided', async () => {
@@ -190,36 +199,6 @@ describe('ProgressWriter', () => {
     expect(content).toContain('build command failed after retries');
   });
 
-  it('should render adjudication events for auditability', async () => {
-    await writer.initialize(config);
-    await writer.appendAdjudicationEvent({
-      decision: 'false_positive',
-      issueFingerprint: 'fp-123',
-      scope: 'task',
-      expiresAt: '2099-01-01T00:00:00.000Z',
-      taskId: 'task-001',
-      createdAt: '2026-01-01T00:00:00.000Z',
-    });
-
-    const content = await readFile(progressFile, 'utf-8');
-    expect(content).toContain('Adjudication Events');
-    expect(content).toContain('false_positive');
-    expect(content).toContain('fp-123');
-    expect(content).toContain('2099-01-01T00:00:00.000Z');
-  });
-
-  it('should render adjudication events with blank optional metadata', async () => {
-    await writer.initialize(config);
-    await writer.appendAdjudicationEvent({
-      decision: 'inconclusive',
-      createdAt: '2026-01-02T00:00:00.000Z',
-    });
-
-    const content = await readFile(progressFile, 'utf-8');
-    expect(content).toContain('Adjudication Events');
-    expect(content).toContain('| 2026-01-02T00:00:00.000Z | inconclusive |  |  |  |  |');
-  });
-
   it('should not show cumulative duration line on a fresh run (equal to elapsed)', async () => {
     await writer.initialize(config);
     // cumulativeDurationMs is 0 by default; elapsed is also ~0, so no cumulative line
@@ -249,9 +228,9 @@ describe('ProgressWriter', () => {
       await writer.initialize(config);
 
       const content = await readFile(progressFile, 'utf-8');
-      // All phases should be back to pending (⬜)
+      // All 9 phases (0..8) should be back to pending (⬜)
       const pendingCount = (content.match(/⬜/g) || []).length;
-      expect(pendingCount).toBe(6);
+      expect(pendingCount).toBe(9);
       // No completed markers
       expect(content).not.toContain('✅');
     });
@@ -447,14 +426,14 @@ describe('ProgressWriter', () => {
       expect(content).toContain('🔄');
     });
 
-    it('should restore and render adjudication events from checkpoint state', async () => {
-      await writer.initialize(config);
+    it('should include and reconstruct status for Phases 0, 1, and 7 without prior initialize', async () => {
+      const freshWriter = new ProgressWriter(progressFile);
       const state: CheckpointState = {
         projectName: 'test-project',
         version: 1,
-        currentPhase: 4,
+        currentPhase: 7,
         currentTask: null,
-        completedPhases: [2, 3],
+        completedPhases: [0, 1, 2, 3, 4, 5, 6],
         completedTasks: [],
         failedTasks: [],
         blockedTasks: [],
@@ -466,28 +445,19 @@ describe('ProgressWriter', () => {
         cumulativeDurationMs: 0,
         completedTaskDurationsMs: [],
         metricsCount: 0,
-        phase3aComplete: false,
-        scaffoldComplete: false,
+        phase3aComplete: true,
+        scaffoldComplete: true,
         phaseCursors: {},
-        adjudicationEvents: [
-          {
-            decision: 'false_positive',
-            issueFingerprint: 'fp-xyz',
-            scope: 'task',
-            expiresAt: '2099-01-01T00:00:00.000Z',
-            taskId: 'task-007',
-            createdAt: '2026-01-01T00:00:00.000Z',
-          },
-        ],
       };
 
-      writer.reconstructFromCheckpoint(state);
-      await writer.appendEvent('resumed');
+      freshWriter.reconstructFromCheckpoint(state);
+      await freshWriter.appendEvent('resumed at phase 7');
 
       const content = await readFile(progressFile, 'utf-8');
-      expect(content).toContain('Adjudication Events');
-      expect(content).toContain('fp-xyz');
-      expect(content).toContain('task-007');
+      expect(content).toContain('| 0 | KB Indexing | ✅ completed |');
+      expect(content).toContain('| 1 | Task Graph Construction | ✅ completed |');
+      expect(content).toContain('| 7 | Idiomatic Refactor | 🔄 in-progress |');
+      expect(content).toContain('| 8 | Completion | ⬜ pending |');
     });
 
     it('should restore terminal exhaustion metadata from checkpoint state', async () => {
