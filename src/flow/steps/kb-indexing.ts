@@ -5,10 +5,10 @@
  * Includes retry logic, fingerprint caching, and embedding setup.
  */
 
-import { delimiter, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { constants, createReadStream } from 'node:fs';
+import { constants, createReadStream, realpathSync, statSync } from 'node:fs';
 import { access, readFile, realpath, rename, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -484,10 +484,160 @@ async function collectToolchainIdentities(
   return identities;
 }
 
-function executableCandidates(
+export interface CollectHoistedBinDirsOptions {
+  /** Override starting directories to walk upward from. Defaults to @jafreck/lore, AAMF package root, and process.cwd(). */
+  startDirs?: readonly string[];
+  /** When true (default), only return `node_modules/.bin` directories that exist on disk. */
+  existingOnly?: boolean;
+}
+
+function isExistingDirectory(candidate: string): boolean {
+  try {
+    return statSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function canonicalDirKey(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+function defaultHoistedBinStartDirs(): string[] {
+  const dirs: string[] = [];
+  try {
+    const loreEntryPath = fileURLToPath(import.meta.resolve('@jafreck/lore'));
+    dirs.push(resolve(dirname(loreEntryPath), '..'));
+  } catch {
+    // Fall back to AAMF root and cwd if @jafreck/lore cannot be resolved.
+  }
+  // Both src/flow/steps/kb-indexing.ts and dist/flow/steps/kb-indexing.js sit 3 levels below the package root.
+  dirs.push(resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..'));
+  dirs.push(process.cwd());
+  return dirs;
+}
+
+/**
+ * Walk upward from each starting directory and collect every ancestor
+ * `<dir>/node_modules/.bin` directory in priority order, deduplicated by
+ * canonical path.
+ */
+export function collectHoistedBinDirs(options: CollectHoistedBinDirsOptions = {}): string[] {
+  const startDirs = options.startDirs ?? defaultHoistedBinStartDirs();
+  const existingOnly = options.existingOnly ?? true;
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  const walkUpward = (start: string): void => {
+    let current = resolve(start);
+    while (true) {
+      if (basename(current) !== 'node_modules') {
+        const candidate = resolve(current, 'node_modules', '.bin');
+        if (!existingOnly || isExistingDirectory(candidate)) {
+          const key = canonicalDirKey(candidate);
+          if (!seen.has(key)) {
+            seen.add(key);
+            result.push(candidate);
+          }
+        }
+      }
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  };
+
+  for (const startDir of startDirs) {
+    const resolvedStart = resolve(startDir);
+    walkUpward(resolvedStart);
+    const canonicalStart = canonicalDirKey(resolvedStart);
+    if (canonicalStart !== resolvedStart) {
+      walkUpward(canonicalStart);
+    }
+  }
+
+  return result;
+}
+
+interface PathAugmentationEntry {
+  dirs: readonly string[];
+}
+
+const activePathAugmentations: PathAugmentationEntry[] = [];
+let savedBasePath: string | undefined;
+
+function buildAugmentedPath(basePath: string | undefined, extraDirs: readonly string[]): string {
+  const extraKeys = new Set<string>();
+  const dedupedExtra: string[] = [];
+  for (const dir of extraDirs) {
+    if (!dir) continue;
+    const key = canonicalDirKey(dir);
+    if (!extraKeys.has(key)) {
+      extraKeys.add(key);
+      dedupedExtra.push(dir);
+    }
+  }
+  const existingEntries = (basePath ?? '')
+    .split(delimiter)
+    .filter(Boolean)
+    .filter(entry => !extraKeys.has(canonicalDirKey(entry)));
+  return [...dedupedExtra, ...existingEntries].join(delimiter);
+}
+
+function applyActivePathAugmentations(): void {
+  if (activePathAugmentations.length === 0) {
+    if (savedBasePath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = savedBasePath;
+    }
+    savedBasePath = undefined;
+    return;
+  }
+  const allDirs = activePathAugmentations.flatMap(entry => entry.dirs);
+  process.env.PATH = buildAugmentedPath(savedBasePath, allDirs);
+}
+
+/**
+ * Temporarily prepend hoisted `node_modules/.bin` directories to `process.env.PATH`
+ * while `fn` executes, restoring the exact previous `PATH` in `finally`.
+ * Safe under overlapping async calls and failures.
+ */
+export async function withHoistedBinDirsOnPath<T>(
+  binDirs: readonly string[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (binDirs.length === 0) {
+    return fn();
+  }
+
+  if (activePathAugmentations.length === 0) {
+    savedBasePath = process.env.PATH;
+  }
+  const entry: PathAugmentationEntry = { dirs: binDirs };
+  activePathAugmentations.push(entry);
+  applyActivePathAugmentations();
+
+  try {
+    return await fn();
+  } finally {
+    const idx = activePathAugmentations.indexOf(entry);
+    if (idx >= 0) {
+      activePathAugmentations.splice(idx, 1);
+    }
+    applyActivePathAugmentations();
+  }
+}
+
+export function executableCandidates(
   command: string,
   workingDirectory: string,
   includeLoreLocations: boolean,
+  hoistedBinDirs?: readonly string[],
 ): string[] {
   if (isAbsolute(command) || command.includes('/') || command.includes('\\')) {
     return [isAbsolute(command) ? command : resolve(workingDirectory, command)];
@@ -498,7 +648,7 @@ function executableCandidates(
   const directories = [
     ...(includeLoreLocations ? [
       resolve(homedir(), '.lore', 'bin'),
-      resolve(dirname(fileURLToPath(import.meta.resolve('@jafreck/lore'))), '..', 'node_modules', '.bin'),
+      ...(hoistedBinDirs ?? collectHoistedBinDirs()),
     ] : []),
     ...(process.env.PATH ?? '').split(delimiter).filter(Boolean),
   ];
@@ -1075,16 +1225,26 @@ export async function buildKbIndex(
         `scope=${JSON.stringify(effective.scipScope)}, ` +
         `execution=${JSON.stringify(effective.execution)}`,
       );
-      await runKbBuildAttempt(
-        () => builder.build(),
-        timeout,
-        false,
-        () => {
-        ctx.logger.warn(
-          `KB index build still running after ${Math.round(halfTimeout / 1000)}s ` +
-          `(timeout: ${Math.round(timeout / 1000)}s)`,
+      const hoistedBinDirs = execution.allowSubprocessExecution === true
+        ? collectHoistedBinDirs()
+        : [];
+      if (hoistedBinDirs.length > 0) {
+        ctx.logger.debug(
+          `Augmenting PATH with hoisted node_modules/.bin directories: ${hoistedBinDirs.join(delimiter)}`,
         );
-        },
+      }
+      await withHoistedBinDirsOnPath(hoistedBinDirs, () =>
+        runKbBuildAttempt(
+          () => builder.build(),
+          timeout,
+          false,
+          () => {
+          ctx.logger.warn(
+            `KB index build still running after ${Math.round(halfTimeout / 1000)}s ` +
+            `(timeout: ${Math.round(timeout / 1000)}s)`,
+          );
+          },
+        ),
       );
       const postBuildFingerprints = await computeKbInputFingerprints(
         sourceRoot,

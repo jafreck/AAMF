@@ -5,7 +5,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { join } from 'node:path';
 import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { AamfFlowCheckpointAdapter } from '../../src/flow/checkpoint-adapter.js';
+import { AamfFlowCheckpointAdapter, Phase4CheckpointAdapter } from '../../src/flow/checkpoint-adapter.js';
 import { CheckpointManager } from '../../src/core/checkpoint.js';
 import { Logger } from '../../src/logging/logger.js';
 import {
@@ -154,6 +154,104 @@ describe('AamfFlowCheckpointAdapter', () => {
       executionOutputs: {},
     } as any);
     expect(cm.getState().completedPhases).toEqual([0, 1]);
+  });
+
+  it('returns null on mismatched flowId and filters invalidated phases on load and save', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-ckpt-'));
+    await mkdir(tempDir, { recursive: true });
+    const logger = new Logger({ logDir: join(tempDir, 'logs'), level: 'error', console: false });
+    const cm = new CheckpointManager(tempDir, logger);
+    await cm.load('test');
+    const adapter = new AamfFlowCheckpointAdapter(cm);
+
+    await adapter.save({
+      flowId: 'aamf-migration',
+      status: 'running' as const,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: [
+        'aamf-migration/kb-index',
+        'aamf-migration/task-graph-construction',
+        'aamf-migration/kb-construction',
+      ],
+      outputs: {},
+      executionOutputs: {},
+    } as any);
+
+    expect(await adapter.load('different-flow')).toBeNull();
+
+    const state = cm.getState();
+    state.invalidatedFromPhase = 2;
+    await cm.save(state);
+
+    const filtered = await adapter.load('aamf-migration');
+    expect(filtered?.completedExecutionIds).toEqual([
+      'aamf-migration/kb-index',
+      'aamf-migration/task-graph-construction',
+    ]);
+    expect(cm.getState().invalidatedFromPhase).toBeUndefined();
+
+    // Save with invalidatedFromPhase active filters before persisting
+    cm.getState().invalidatedFromPhase = 1;
+    await adapter.save({
+      flowId: 'aamf-migration',
+      status: 'running' as const,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: [
+        'aamf-migration/kb-index',
+        'aamf-migration/task-graph-construction',
+      ],
+      outputs: {},
+      executionOutputs: {},
+    } as any);
+    const saved = cm.getState().__flowCheckpoint as { completedExecutionIds: string[] };
+    expect(saved.completedExecutionIds).toEqual(['aamf-migration/kb-index']);
+  });
+});
+
+describe('Phase4CheckpointAdapter', () => {
+  it('handles missing, mismatched, round-trip, and invalidated Phase 4 snapshots', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-ckpt-p4-'));
+    await mkdir(tempDir, { recursive: true });
+    const logger = new Logger({ logDir: join(tempDir, 'logs'), level: 'error', console: false });
+    const cm = new CheckpointManager(tempDir, logger);
+    await cm.load('test');
+    const adapter = new Phase4CheckpointAdapter(cm);
+
+    expect(await adapter.load('phase-4-per-task')).toBeNull();
+
+    await adapter.save({
+      flowId: 'phase-4-per-task',
+      status: 'completed' as const,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: ['phase-4-per-task/task-1'],
+      outputs: { 'task-1': { ok: true } },
+      executionOutputs: {},
+    } as any);
+
+    expect(await adapter.load('other-flow')).toBeNull();
+    const loaded = await adapter.load('phase-4-per-task');
+    expect(loaded?.completedExecutionIds).toEqual(['phase-4-per-task/task-1']);
+
+    // Invalidation at phase <= 4 resets the persisted Phase 4 snapshot
+    cm.getState().invalidatedFromPhase = 4;
+    await adapter.save({
+      flowId: 'phase-4-per-task',
+      status: 'failed' as const,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: ['phase-4-per-task/task-1'],
+      outputs: { 'task-1': { ok: true } },
+      executionOutputs: { 'task-1': { ok: true } },
+      error: 'boom',
+    } as any);
+
+    const reset = await adapter.load('phase-4-per-task');
+    expect(reset?.completedExecutionIds).toEqual([]);
+    expect(reset?.status).toBe('running');
+    expect(reset?.error).toBeUndefined();
   });
 });
 
