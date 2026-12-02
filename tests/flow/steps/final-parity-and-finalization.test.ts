@@ -109,6 +109,67 @@ describe('runFinalParityIteration', () => {
     expect(fixTaskIds).toContain('fix-0-1');
     expect(fixTaskIds).not.toContain('fix-0-0');
   });
+
+  it('should apply actionable fixes when final-parity-checker reports status needs-review', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          success: false,
+          exitCode: 0,
+          error: 'Agent reported status "needs-review"',
+          extensions: {
+            outputParsed: true,
+            structuredStatus: 'needs-review',
+            failureKind: 'review-required',
+            structuredOutput: {
+              status: 'needs-review',
+              outputFiles: [],
+              fixes: [{
+                description: 'Missing type: module in package.json',
+                details: 'Set "type": "module".',
+                sourceFile: 'src/main.py',
+                targetFile: 'target/package.json',
+                sourceLocation: 'main.py:1',
+              }],
+            },
+          },
+        };
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn);
+
+    const result = await runFinalParityIteration(env.flowCtx);
+
+    expect(result).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
+    expect(env.mockLauncher.invocations.filter(i => i.agent === 'code-migrator' && i.phase === 5)).toHaveLength(1);
+  });
+
+  it('should still fail when final-parity-checker reports needs-review with no actionable fixes', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          success: false,
+          exitCode: 0,
+          error: 'Agent reported status "needs-review"',
+          extensions: {
+            outputParsed: true,
+            structuredStatus: 'needs-review',
+            failureKind: 'review-required',
+            structuredOutput: {
+              status: 'needs-review',
+              outputFiles: [],
+              fixes: [],
+            },
+          },
+        };
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn);
+
+    await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/Phase 5.*failed/);
+  });
 });
 
 describe('noFixesNeeded', () => {
