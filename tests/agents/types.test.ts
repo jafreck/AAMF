@@ -5,7 +5,6 @@ import type {
   AgentContext,
   MigrationTask,
   MigrationResult,
-  PhaseResult,
   FailedTask,
   TaskDetails,
   McpServerConfig,

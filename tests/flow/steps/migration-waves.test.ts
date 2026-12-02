@@ -6,7 +6,7 @@
  * on convergence failure, and completed-task invariant.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { writeFile, mkdir, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { buildPhase4Subflow, computePhase4Concurrency, computeTopologicalWaves } from '../../../src/flow/steps/migration.js';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
@@ -16,7 +16,6 @@ import {
   createMockLauncher,
   DEFAULT_PLANNING_TASKS,
   SINGLE_AUTH_TASK,
-  withParityPassOutput,
   withParityOutput,
   makeTask,
 } from '../../helpers/flow-mocks.js';
@@ -325,7 +324,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
 
     let buildCallCount = 0;
     const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args) => {
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async () => {
       buildCallCount++;
       if (buildCallCount <= 1) {
         // First build call fails (wave validation)
@@ -412,7 +411,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
     });
 
     try {
-      const result = await runPhase4(env);
+      await runPhase4(env);
 
       // task-001's migrate substep was checkpointed as complete,
       // so no code-migrator invocations should occur for task-001.

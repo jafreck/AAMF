@@ -143,9 +143,10 @@ program
     console.log(JSON.stringify(cfg, null, 2));
 
     // Keep the CLI alive until the user sends SIGINT.
-    process.on('SIGINT', async () => {
-      await srv.stop();
-      process.exit(0);
+    process.on('SIGINT', () => {
+      void srv.stop().finally(() => {
+        process.exit(0);
+      });
     });
   });
 

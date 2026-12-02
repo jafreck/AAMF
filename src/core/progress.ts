@@ -333,8 +333,8 @@ export class ProgressWriter {
       }
 
       // Failed/blocked tasks
-      const failed = [...this.tasks.entries()].filter(([_, t]) => t.status === 'failed');
-      const blocked = [...this.tasks.entries()].filter(([_, t]) => t.status === 'blocked');
+      const failed = [...this.tasks.entries()].filter(([, t]) => t.status === 'failed');
+      const blocked = [...this.tasks.entries()].filter(([, t]) => t.status === 'blocked');
 
       if (failed.length > 0) {
         md += `### Failed Tasks\n`;

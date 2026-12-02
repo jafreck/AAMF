@@ -21,7 +21,7 @@ export class ReportGenerator {
    * @param aggregates - pre-computed aggregate summary.
    */
   async generate(
-    metricsDir: string,
+    _metricsDir: string,
     reportDir: string,
     metrics: InvocationMetric[],
     aggregates: MetricsAggregate,

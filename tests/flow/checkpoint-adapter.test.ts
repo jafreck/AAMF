@@ -3,7 +3,7 @@
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import { join } from 'node:path';
-import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { AamfFlowCheckpointAdapter, Phase4CheckpointAdapter } from '../../src/flow/checkpoint-adapter.js';
 import { CheckpointManager } from '../../src/core/checkpoint.js';

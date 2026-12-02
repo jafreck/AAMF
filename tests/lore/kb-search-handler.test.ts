@@ -3,10 +3,7 @@
  * fallback branches, sanitiseFts5Query, and error handling.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { join } from 'node:path';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { handler, type SearchArgs, type SearchResult } from '@jafreck/lore/server/tools/search';
+import { handler } from '@jafreck/lore/server/tools/search';
 import { openDb, type Database, type EmbeddingProvider } from '@jafreck/lore';
 
 /**

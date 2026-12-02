@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { join } from 'node:path';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { RetryExecutor, RetryOptions } from '../../src/execution/retry.js';
+import { RetryExecutor } from '../../src/execution/retry.js';
 import { AgentInvocation, AgentResult } from '../../src/agents/types.js';
 import {
   createMockLauncher,

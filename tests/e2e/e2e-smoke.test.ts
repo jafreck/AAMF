@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { rm, readdir, readFile, stat } from 'node:fs/promises';
+import { rm, readdir, readFile } from 'node:fs/promises';
 import { MigrationRuntime } from '../../src/core/runtime.js';
 import { fileExists } from '../../src/util/fs.js';
 import { e2eRuntimePaths, keepE2eArtifacts, validateE2ePreflight } from '../helpers/e2e.js';
@@ -12,7 +12,6 @@ const configPath = join(fixtureDir, 'migration.config.json');
 const aamfRoot = join(fixtureDir, '.aamf');
 const runtimePaths = e2eRuntimePaths(fixtureDir, 'tiny-calc-migration');
 const tmpRoot = join(fixtureDir, 'tmp');
-const outputDir = join(tmpRoot, 'e2e-output');
 
 /**
  * End-to-end smoke test that exercises the full pipeline with a real

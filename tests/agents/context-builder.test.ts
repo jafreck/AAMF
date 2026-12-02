@@ -1,10 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { ContextBuilder } from '../../src/agents/context-builder.js';
 import { AgentContext } from '../../src/agents/types.js';
-import { createMockConfig, createSilentLogger } from '../helpers/mocks.js';
+import { createMockConfig } from '../helpers/mocks.js';
 import { ensureDir, fileExists, readJson } from '../../src/util/fs.js';
 import type { RuntimePaths } from '../../src/core/runtime-paths.js';
 import { AGENT_REGISTRY, ALL_AGENT_NAMES } from '../../src/agents/registry.js';

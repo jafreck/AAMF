@@ -15,7 +15,6 @@ import type { MigrationFlowContext } from '../../../src/flow/context.js';
 import {
   setupFlowTestWithTasks,
   createMockLauncher,
-  createFailingLauncher,
   DEFAULT_PLANNING_TASKS,
   SINGLE_AUTH_TASK,
   makeTask,
@@ -202,7 +201,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       });
 
       // Phase 4 itself completes — the budget gate runs after via the flow DSL
-      const result = await runPhase4(env);
+      await runPhase4(env);
 
       // Tokens should have been recorded
       expect(env.ctx.tokenTracker.getTotal()).toBeGreaterThan(0);
@@ -670,8 +669,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         options: { maxRetriesPerTask: 2 },
       });
 
-      // Mock runCommand to always fail builds
-      const { runCommand } = await import('../../../src/flow/steps/shared.js');
+      // Mock spawnWithTimeout to always fail builds
       const spawnMod = await import('../../../src/util/process.js');
       const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
         exitCode: 1, stdout: '', stderr: 'build failed', killed: false, duration: 0,

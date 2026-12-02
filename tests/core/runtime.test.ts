@@ -128,9 +128,7 @@ describe('MigrationRuntime', () => {
       const setRunIdSpy = vi.spyOn(Logger.prototype, 'setRunId');
       try {
         const runtime = new MigrationRuntime();
-        // We can't easily call initialize without a full config, but we can verify
-        // that the constructor and methods exist as expected.
-        // Instead, test the integration point: after initialize, the logger should have runId set.
+        expect(runtime).toBeInstanceOf(MigrationRuntime);
         expect(Logger.prototype.setRunId).toBeDefined();
         expect(typeof Logger.prototype.setRunId).toBe('function');
       } finally {

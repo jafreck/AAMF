@@ -10,7 +10,7 @@
 import { join } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
-import type { AgentResult, AgentName, E2eSuiteBrief } from '../../agents/types.js';
+import type { AgentResult, E2eSuiteBrief } from '../../agents/types.js';
 import { parseE2eTestPlan } from '../../agents/plan-parser.js';
 import { ParallelExecutor } from '../../execution/parallel-executor.js';
 import { RetryExecutor } from '../../execution/retry.js';

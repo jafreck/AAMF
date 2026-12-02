@@ -132,7 +132,7 @@ describe('buildTaskGraph', () => {
     const f = insertFile(db, 'src/lib.c');
     const fnInit = insertSymbol(db, f, 'init', 'function', 1, 30);
     const fnProcess = insertSymbol(db, f, 'process', 'function', 31, 80);
-    const fnCleanup = insertSymbol(db, f, 'cleanup', 'function', 81, 100);
+    insertSymbol(db, f, 'cleanup', 'function', 81, 100);
     // init ↔ process (bidirectional, 2 edges → qualifies for merge)
     insertRef(db, fnInit, 'process', 10, fnProcess);
     insertRef(db, fnProcess, 'init', 40, fnInit);
@@ -416,7 +416,7 @@ describe('buildTaskGraph', () => {
     const dbPath = join(tempDir, 'kb.db');
     const db = createTestDb(dbPath);
     const f = insertFile(db, 'src/lib.c');
-    const fnA = insertSymbol(db, f, 'helper', 'function', 1, 60);
+    insertSymbol(db, f, 'helper', 'function', 1, 60);
     const fnB = insertSymbol(db, f, 'caller', 'function', 61, 120);
     // Insert ref without calleeId — must fall back to name-based resolution
     insertRef(db, fnB, 'helper', 70);
@@ -432,7 +432,7 @@ describe('buildTaskGraph', () => {
     const dbPath = join(tempDir, 'kb.db');
     const db = createTestDb(dbPath);
     const f1 = insertFile(db, 'src/a.c');
-    const fnInit1 = insertSymbol(db, f1, 'init', 'function', 1, 80);
+    insertSymbol(db, f1, 'init', 'function', 1, 80);
     const f2 = insertFile(db, 'src/b.c');
     insertSymbol(db, f2, 'init', 'function', 1, 80);
     const f3 = insertFile(db, 'src/c.c');
@@ -795,7 +795,7 @@ describe('buildTaskGraph', () => {
     const dbPath = join(tempDir, 'kb.db');
     const db = createTestDb(dbPath);
     const f1 = insertFile(db, 'src/unique_helper.c');
-    const fnHelper = insertSymbol(db, f1, 'unique_helper_fn', 'function', 1, 80);
+    insertSymbol(db, f1, 'unique_helper_fn', 'function', 1, 80);
     const f2 = insertFile(db, 'src/caller.c');
     const fnCaller = insertSymbol(db, f2, 'caller_fn', 'function', 1, 80);
     // Name-based resolution with globally unique name (no calleeId)

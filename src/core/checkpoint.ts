@@ -144,7 +144,7 @@ export class CheckpointManager {
   private readonly backupPath: string;
   private readonly stateDir: string;
 
-  constructor(private readonly progressDir: string, private readonly logger: Logger) {
+  constructor(progressDir: string, private readonly logger: Logger) {
     this.stateDir = `${progressDir}/state`;
     this.checkpointPath = `${this.stateDir}/checkpoint.json`;
     this.backupPath = `${this.stateDir}/checkpoint.backup.json`;
