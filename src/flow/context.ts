@@ -6,7 +6,7 @@
 
 import type pLimit from 'p-limit';
 import type { MigrationConfig } from '../config/schema.js';
-import type { CheckpointManager } from '../core/checkpoint.js';
+import type { CheckpointManager, ParityResultData } from '../core/checkpoint.js';
 import type { AgentLauncher } from '../core/agent-launcher.js';
 import type { ProgressWriter } from '../core/progress.js';
 import type { Logger } from '../logging/logger.js';
@@ -21,19 +21,7 @@ import type { EmbeddingProvider, LoreHttpServer } from '@jafreck/lore';
 import type { TargetIndexer } from '../core/target-indexer.js';
 import type { TargetChangeSetManager } from '../core/target-change-set.js';
 
-/** Parity result data extracted from parity-verifier aamf-json output. */
-export interface ParityResultData {
-  status?: 'completed' | 'failed' | 'needs-review';
-  parity: 'pass' | 'partial' | 'fail';
-  issues: Array<{
-    severity: 'critical' | 'major' | 'minor';
-    description: string;
-    details: string;
-    sourceLocation: string;
-    targetLocation?: string;
-    suggestedFix?: string;
-  }>;
-}
+export type { ParityResultData };
 
 export interface RetryTargetDetails {
   scope: 'task' | 'parity' | 'command' | 'wave';

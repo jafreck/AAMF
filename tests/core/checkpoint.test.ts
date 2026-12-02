@@ -561,90 +561,6 @@ describe('CheckpointManager', () => {
     expect(loaded.phase0Fingerprint).toBeUndefined();
   });
 
-  it('should initialize adjudication waiver and event lists on fresh state', async () => {
-    const state = await manager.load('test-project');
-    expect(state.adjudicationWaivers).toEqual([]);
-    expect(state.adjudicationEvents).toEqual([]);
-  });
-
-  it('should persist adjudication waiver and event records across reload', async () => {
-    await manager.load('test-project');
-    await manager.recordAdjudicationWaiver({
-      issueFingerprint: 'fp-123',
-      decision: 'false_positive',
-      scope: 'task',
-      expiresAt: '2099-01-01T00:00:00.000Z',
-      taskId: 'task-001',
-    });
-    await manager.appendAdjudicationEvent({
-      decision: 'false_positive',
-      issueFingerprint: 'fp-123',
-      scope: 'task',
-      expiresAt: '2099-01-01T00:00:00.000Z',
-      taskId: 'task-001',
-      rationale: 'Known test harness mismatch',
-      confidence: 'high',
-      evidence: ['parity diff isolated to generated timestamps'],
-    });
-
-    const manager2 = new CheckpointManager(tempDir, logger);
-    const reloaded = await manager2.load('test-project');
-    expect(reloaded.adjudicationWaivers).toHaveLength(1);
-    expect(reloaded.adjudicationWaivers?.[0]?.issueFingerprint).toBe('fp-123');
-    expect(reloaded.adjudicationWaivers?.[0]?.scope).toBe('task');
-    expect(reloaded.adjudicationWaivers?.[0]?.expiresAt).toBe('2099-01-01T00:00:00.000Z');
-    expect(reloaded.adjudicationEvents).toHaveLength(1);
-    expect(reloaded.adjudicationEvents?.[0]?.decision).toBe('false_positive');
-    expect(reloaded.adjudicationEvents?.[0]?.evidence).toEqual(['parity diff isolated to generated timestamps']);
-  });
-
-  it('should assign createdAt timestamps when adjudication records omit them', async () => {
-    await manager.load('test-project');
-    await manager.recordAdjudicationWaiver({
-      issueFingerprint: 'fp-no-created-at',
-      decision: 'false_positive',
-    });
-    await manager.appendAdjudicationEvent({
-      decision: 'inconclusive',
-    });
-
-    const state = manager.getState();
-    expect(state.adjudicationWaivers?.[0]?.createdAt).toBeDefined();
-    expect(new Date(state.adjudicationWaivers?.[0]?.createdAt ?? '').toString()).not.toBe('Invalid Date');
-    expect(state.adjudicationEvents?.[0]?.createdAt).toBeDefined();
-    expect(new Date(state.adjudicationEvents?.[0]?.createdAt ?? '').toString()).not.toBe('Invalid Date');
-  });
-
-  it('should default adjudication fields for old checkpoints (backward compat)', async () => {
-    const { writeJson } = await import('../../src/util/fs.js');
-    const oldState = {
-      projectName: 'old-project',
-      version: 1,
-      currentPhase: 2,
-      currentTask: null,
-      completedPhases: [1],
-      completedTasks: ['task-001'],
-      failedTasks: [],
-      blockedTasks: [],
-      phaseOutputs: {},
-      tokenUsage: { total: 0, byPhase: {}, byAgent: {} },
-      startedAt: new Date().toISOString(),
-      lastCheckpoint: new Date().toISOString(),
-      resumeCount: 1,
-      cumulativeDurationMs: 0,
-      completedTaskDurationsMs: [],
-      metricsCount: 0,
-      // adjudicationWaivers/adjudicationEvents intentionally omitted
-    };
-    await ensureDir(join(tempDir, 'state'));
-    await writeJson(join(tempDir, 'state', 'checkpoint.json'), oldState);
-
-    const manager3 = new CheckpointManager(tempDir, logger);
-    const loaded = await manager3.load('old-project');
-    expect(loaded.adjudicationWaivers).toEqual([]);
-    expect(loaded.adjudicationEvents).toEqual([]);
-  });
-
   // ─── resetFromPhase ─────────────────────────────────────────────
 
   const testNodeIdToPhase = registryNodeIdToPhase;
@@ -901,25 +817,26 @@ describe('CheckpointManager', () => {
     expect(reloaded.completedPhases).not.toContain(3);
   });
 
-  it('resetFromPhase should clear adjudication state when resetting from phase <= 4', async () => {
+  it('resetFromPhase should clear parityResults and terminalExhaustion when resetting from phase <= 4', async () => {
     await manager.load('test-project');
     for (let p = 0; p <= 4; p++) {
       await manager.completePhase(p, `/out/${p}`);
     }
-    await manager.recordAdjudicationWaiver({
-      issueFingerprint: 'fp-1',
-      decision: 'false_positive',
+    await manager.setParityResult('task-001', {
+      status: 'completed',
+      parity: 'partial',
+      issues: [{ severity: 'major', description: 'mismatch', details: 'd', sourceLocation: 'a.py:1' }],
     });
-    await manager.appendAdjudicationEvent({
-      decision: 'false_positive',
-      issueFingerprint: 'fp-1',
+    await manager.setTerminalExhaustion({
+      reasonCode: 'task-retries-exhausted',
+      taskId: 'task-001',
     });
 
     await manager.resetFromPhase(4, testNodeIdToPhase);
 
     const reset = manager.getState();
-    expect(reset.adjudicationWaivers).toEqual([]);
-    expect(reset.adjudicationEvents).toEqual([]);
+    expect(reset.parityResults).toBeUndefined();
+    expect(manager.getParityResult('task-001')).toBeUndefined();
     expect(reset.terminalExhaustion).toBeUndefined();
   });
 
@@ -1476,6 +1393,101 @@ describe('CheckpointManager', () => {
       expect(resumedManager.isPhase3aComplete()).toBe(false);
       expect(resumedManager.isScaffoldComplete()).toBe(false);
       expect(resumedManager.getCompletedPhases()).toEqual([0, 1, 2]);
+    });
+  });
+
+  describe('concurrent save serialization', () => {
+    it('serializes 20 concurrent markPhase4Substep and save calls without losing substeps or corrupting JSON', async () => {
+      await manager.load('test-project');
+
+      await Promise.all(
+        Array.from({ length: 20 }, (_, i) => {
+          const taskId = `task-${String(i + 1).padStart(3, '0')}`;
+          return manager.markPhase4Substep(taskId, 'migrate', `phase-4-per-task/${taskId}/migrate`);
+        }),
+      );
+
+      // Verify on-disk JSON is valid and contains all 20 substeps
+      const raw = await readJson<Record<string, unknown>>(join(tempDir, 'state', 'checkpoint.json'));
+      const p4 = raw.__phase4FlowCheckpoint as { completedExecutionIds: string[] };
+      expect(p4.completedExecutionIds).toHaveLength(20);
+      for (let i = 1; i <= 20; i++) {
+        const taskId = `task-${String(i).padStart(3, '0')}`;
+        expect(p4.completedExecutionIds).toContain(`phase-4-per-task/${taskId}/migrate`);
+        expect(manager.getPhase4TaskState(taskId).completedSubsteps).toContain('migrate');
+      }
+
+      // Backup file should also be valid JSON
+      const backupRaw = await readJson<Record<string, unknown>>(join(tempDir, 'state', 'checkpoint.backup.json'));
+      expect(backupRaw.projectName).toBe('test-project');
+    });
+
+    it('does not poison subsequent saves after a failed save', async () => {
+      await manager.load('test-project');
+      const checkpointPath = join(tempDir, 'state', 'checkpoint.json');
+
+      // Cause a save failure by replacing checkpoint.json with a directory (rename over non-empty dir fails)
+      await rm(checkpointPath, { force: true });
+      await ensureDir(join(checkpointPath, 'blocker'));
+      await expect(manager.setCurrentTask('task-fail')).rejects.toThrow();
+
+      // Restore normal path and verify subsequent save succeeds
+      await rm(checkpointPath, { recursive: true, force: true });
+      await manager.setCurrentTask('task-recovered');
+      const reloaded = await new CheckpointManager(tempDir, logger).load('test-project');
+      expect(reloaded.currentTask).toBe('task-recovered');
+    });
+  });
+
+  describe('structured parityResults persistence', () => {
+    it('persists structured parity results across reload and prunes them on task completion', async () => {
+      await manager.load('test-project');
+      const result1 = {
+        status: 'completed' as const,
+        parity: 'partial' as const,
+        issues: [{
+          severity: 'minor' as const,
+          description: 'minor naming difference',
+          details: 'camelCase vs snake_case',
+          sourceLocation: 'src/a.py:10',
+          targetLocation: 'src/a.ts:12',
+        }],
+      };
+      const result2 = {
+        status: 'completed' as const,
+        parity: 'pass' as const,
+        issues: [],
+      };
+
+      await manager.setParityResult('task-001', result1);
+      await manager.setParityResult('task-002', result2);
+
+      // Reload into a fresh manager — parity results must survive without any log files
+      const reloadedManager = new CheckpointManager(tempDir, logger);
+      await reloadedManager.load('test-project');
+      expect(reloadedManager.getParityResult('task-001')).toEqual(result1);
+      expect(reloadedManager.getParityResult('task-002')).toEqual(result2);
+
+      // Completing task-001 prunes only task-001
+      await reloadedManager.completeTask('task-001');
+      expect(reloadedManager.getParityResult('task-001')).toBeUndefined();
+      expect(reloadedManager.getParityResult('task-002')).toEqual(result2);
+
+      // Completing task-002 prunes the last entry and omits empty parityResults on disk
+      await reloadedManager.completeTask('task-002');
+      expect(reloadedManager.getParityResult('task-002')).toBeUndefined();
+      const rawDisk = await readJson<Record<string, unknown>>(join(tempDir, 'state', 'checkpoint.json'));
+      expect(rawDisk).not.toHaveProperty('parityResults');
+    });
+
+    it('clears parityResults for invalidated Phase 4 tasks', async () => {
+      await manager.load('test-project');
+      await manager.setParityResult('task-001', { status: 'completed', parity: 'pass', issues: [] });
+      await manager.setParityResult('task-002', { status: 'completed', parity: 'pass', issues: [] });
+
+      await manager.invalidatePhase4Tasks(['task-001'], testNodeIdToPhase);
+      expect(manager.getParityResult('task-001')).toBeUndefined();
+      expect(manager.getParityResult('task-002')).toEqual({ status: 'completed', parity: 'pass', issues: [] });
     });
   });
 });

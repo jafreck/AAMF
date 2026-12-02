@@ -373,7 +373,7 @@ export async function runParitySubstep(
     buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id),
   ]);
   ctx.peakConcurrency = Math.max(ctx.peakConcurrency, parallelExec.peakConcurrency);
-  if (parityResult) { recordTokens(ctx, parityResult, PHASE.MIGRATION); storeParityResult(ctx, parityResult, task.id); }
+  if (parityResult) { recordTokens(ctx, parityResult, PHASE.MIGRATION); await storeParityResult(ctx, parityResult, task.id); }
   if (testResult) recordTokens(ctx, testResult, PHASE.MIGRATION);
   if (testResult) {
     await ctx.targetChanges.trackFiles(
@@ -463,7 +463,7 @@ export async function runParityGateSubstep(
           stderr: reParityResult.stderr,
         });
       }
-      storeParityResult(ctx, reParityResult, task.id);
+      await storeParityResult(ctx, reParityResult, task.id);
       parityPassed = checkParityResult(ctx, task.id);
       if (parityPassed) { ctx.logger.info(`Parity recovered for ${task.id} on attempt ${attempt}`); break; }
       const storedResult = ctx.parityResults.get(task.id);
@@ -536,7 +536,7 @@ export async function runMinorRepassSubstep(
           stderr: reParityResult.stderr,
         });
       }
-      storeParityResult(ctx, reParityResult, task.id);
+      await storeParityResult(ctx, reParityResult, task.id);
       const repassParity = ctx.parityResults.get(task.id);
       if (reParityResult.success && (repassParity?.parity === 'pass' || (repassParity && repassParity.issues.length === 0))) {
         ctx.logger.info(`Minor parity issues fully resolved for ${task.id}`);
