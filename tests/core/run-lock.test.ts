@@ -1,0 +1,174 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { ActiveMigrationRunError, MigrationRunLock } from '../../src/core/run-lock.js';
+import { createSilentLogger } from '../helpers/mocks.js';
+
+let tempDir: string | undefined;
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  if (tempDir) {
+    await rm(tempDir, { recursive: true, force: true });
+    tempDir = undefined;
+  }
+});
+
+describe('ActiveMigrationRunError', () => {
+  it('formats error message with partial and omitted metadata', () => {
+    const withoutMeta = new ActiveMigrationRunError('/tmp/run.lock');
+    expect(withoutMeta.name).toBe('ActiveMigrationRunError');
+    expect(withoutMeta.message).toContain('unknown owner');
+
+    const withPartialMeta = new ActiveMigrationRunError('/tmp/run.lock', {});
+    expect(withPartialMeta.message).toContain('runId=unknown');
+    expect(withPartialMeta.message).toContain('pid=unknown');
+    expect(withPartialMeta.message).toContain('host=unknown');
+    expect(withPartialMeta.message).toContain('acquiredAt=unknown');
+  });
+});
+
+describe('MigrationRunLock', () => {
+  it('acquires, ignores redundant acquire, and releases owned lock', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-run-lock-'));
+    const lockPath = join(tempDir, 'state', 'run.lock');
+    const logger = createSilentLogger(tempDir);
+    const lock = new MigrationRunLock(lockPath, logger, 'proj', 'run-1', process.pid, 'host-a');
+
+    await lock.acquire();
+    // Second acquire is a no-op
+    await lock.acquire();
+
+    const metadata = JSON.parse(await readFile(lockPath, 'utf-8'));
+    expect(metadata.runId).toBe('run-1');
+    expect(metadata.pid).toBe(process.pid);
+    expect(metadata.hostname).toBe('host-a');
+
+    await lock.release();
+    // Second release is a no-op
+    await lock.release();
+    await expect(readFile(lockPath, 'utf-8')).rejects.toThrow();
+  });
+
+  it('rejects when another active process or host holds the lock', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-run-lock-'));
+    const lockPath = join(tempDir, 'run.lock');
+    const logger = createSilentLogger(tempDir);
+
+    const first = new MigrationRunLock(lockPath, logger, 'proj', 'run-1', process.pid, 'host-a');
+    await first.acquire();
+
+    // Same host, live PID
+    const secondSameHost = new MigrationRunLock(lockPath, logger, 'proj', 'run-2', process.pid, 'host-a');
+    await expect(secondSameHost.acquire()).rejects.toBeInstanceOf(ActiveMigrationRunError);
+
+    // Different host (always treated as active without calling process.kill)
+    const secondOtherHost = new MigrationRunLock(lockPath, logger, 'proj', 'run-3', process.pid, 'host-b');
+    await expect(secondOtherHost.acquire()).rejects.toBeInstanceOf(ActiveMigrationRunError);
+
+    await first.release();
+  });
+
+  it('treats EPERM from process.kill as an active lock', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-run-lock-'));
+    const lockPath = join(tempDir, 'run.lock');
+    const logger = createSilentLogger(tempDir);
+    await writeFile(lockPath, JSON.stringify({
+      version: 1,
+      projectName: 'proj',
+      runId: 'other-run',
+      pid: 999999,
+      hostname: 'host-a',
+      acquiredAt: new Date().toISOString(),
+    }));
+
+    vi.spyOn(process, 'kill').mockImplementation(() => {
+      const err = new Error('operation not permitted') as NodeJS.ErrnoException;
+      err.code = 'EPERM';
+      throw err;
+    });
+
+    const lock = new MigrationRunLock(lockPath, logger, 'proj', 'run-2', process.pid, 'host-a');
+    await expect(lock.acquire()).rejects.toBeInstanceOf(ActiveMigrationRunError);
+  });
+
+  it('removes stale lock with dead or invalid PID and acquires on retry', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-run-lock-'));
+    const lockPath = join(tempDir, 'run.lock');
+    const logger = createSilentLogger(tempDir);
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    // Invalid PID (<= 0)
+    await writeFile(lockPath, JSON.stringify({ hostname: 'host-a', pid: 0 }));
+    const lock1 = new MigrationRunLock(lockPath, logger, 'proj', 'run-1', process.pid, 'host-a');
+    await lock1.acquire();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Removing stale migration run lock'));
+    await lock1.release();
+
+    // Dead PID (ESRCH)
+    await writeFile(lockPath, JSON.stringify({ hostname: 'host-a', pid: 999999, runId: 'dead-run' }));
+    vi.spyOn(process, 'kill').mockImplementation(() => {
+      const err = new Error('no such process') as NodeJS.ErrnoException;
+      err.code = 'ESRCH';
+      throw err;
+    });
+    const lock2 = new MigrationRunLock(lockPath, logger, 'proj', 'run-2', process.pid, 'host-a');
+    await lock2.acquire();
+    await lock2.release();
+  });
+
+  it('removes unreadable corrupt lock file and acquires on retry', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-run-lock-'));
+    const lockPath = join(tempDir, 'run.lock');
+    const logger = createSilentLogger(tempDir);
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    await writeFile(lockPath, '{not-valid-json');
+    const lock = new MigrationRunLock(lockPath, logger, 'proj', 'run-1', process.pid, 'host-a');
+    await lock.acquire();
+
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Removing unreadable migration run lock'));
+    await lock.release();
+  });
+
+  it('release and releaseSync skip deleting a lock owned by another run and handle missing files', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-run-lock-'));
+    const lockPath = join(tempDir, 'run.lock');
+    const logger = createSilentLogger(tempDir);
+
+    const lockA = new MigrationRunLock(lockPath, logger, 'proj', 'run-a', process.pid, 'host-a');
+    await lockA.acquire();
+
+    // Overwrite lock file as if another run took ownership
+    const otherPayload = JSON.stringify({ runId: 'run-other', pid: process.pid + 1, hostname: 'host-a' });
+    await writeFile(lockPath, otherPayload);
+
+    await lockA.release();
+    // Must preserve the other owner's lock file
+    expect(await readFile(lockPath, 'utf-8')).toBe(otherPayload);
+
+    // Also verify releaseSync preserves another owner's lock file
+    await rm(lockPath, { force: true });
+    const lockB = new MigrationRunLock(lockPath, logger, 'proj', 'run-b', process.pid, 'host-a');
+    await lockB.acquire();
+    await writeFile(lockPath, otherPayload);
+    lockB.releaseSync();
+    expect(await readFile(lockPath, 'utf-8')).toBe(otherPayload);
+
+    // releaseSync when not acquired is a no-op
+    lockB.releaseSync();
+
+    // releaseSync deletes owned lock file and tolerates unreadable/missing file
+    await rm(lockPath, { force: true });
+    const lockC = new MigrationRunLock(lockPath, logger, 'proj', 'run-c', process.pid, 'host-a');
+    await lockC.acquire();
+    lockC.releaseSync();
+    await expect(readFile(lockPath, 'utf-8')).rejects.toThrow();
+
+    const lockD = new MigrationRunLock(lockPath, logger, 'proj', 'run-d', process.pid, 'host-a');
+    await lockD.acquire();
+    await rm(lockPath, { force: true });
+    expect(() => lockD.releaseSync()).not.toThrow();
+  });
+});
