@@ -179,8 +179,6 @@ async function createSubprocessFixture(options: {
       maxLinesPerTask: 500,
       invocationDelayMs: 0,
       buildConcurrency: 1,
-      continueOnBlocked: false,
-      maxBlockedTasks: 0,
       executionMode: 'per-task',
       reuseKb: false,
       git: {

@@ -229,7 +229,8 @@ export function buildSyncEpochFlow(
     const prevDep = e > 0 ? [`epoch-${e - 1}-commit`] : undefined;
     const epochTaskIds = epochTasks.map(t => t.id);
     const targetChangeScope = `phase-4-epoch-${e}`;
-    const epochBatches = splitWaveIntoNonOverlappingBatches(epochTasks);
+    const subLevels = computeTopologicalWaves(epochTasks);
+    const epochStages = subLevels.flatMap(level => splitWaveIntoNonOverlappingBatches(level));
     const isLastEpoch = e === epochs.length - 1;
     const runTestsThisEpoch = isLastEpoch || ((e + 1) % testEveryN === 0);
 
@@ -243,9 +244,9 @@ export function buildSyncEpochFlow(
         c.context.logger.info(
           `Epoch ${e}: migrating ${epochTasks.length} task(s) spanning level(s) [${epoch.levels.join(', ')}]`,
         );
-        if (epochBatches.length > 1) {
+        if (epochStages.length > 1) {
           c.context.logger.info(
-            `Epoch ${e}: split into ${epochBatches.length} non-overlapping batch(es)`,
+            `Epoch ${e}: split into ${epochStages.length} sequential stage(s) across ${subLevels.length} dependency level(s)`,
           );
         }
         c.context.logger.event({ type: 'epoch-started', epoch: e, taskIds: epochTaskIds, levels: epoch.levels });
@@ -253,20 +254,20 @@ export function buildSyncEpochFlow(
       },
     }));
 
-    // Epoch task execution (parallel branches, batched by target-file overlap)
-    if (epochBatches.length === 1) {
+    // Epoch task execution (parallel branches per dependency level, batched by target-file overlap)
+    if (epochStages.length === 1) {
       nodes.push(parallel<MigrationFlowContext>({
         id: `epoch-${e}-tasks`,
         dependsOn: [`epoch-${e}-start`],
-        branches: Object.fromEntries(epochTasks.map(task => [
+        branches: Object.fromEntries(epochStages[0]!.map(task => [
           task.id,
           buildWaveTaskBranch(task, gateMode),
         ])),
       }));
     } else {
       let batchDep = `epoch-${e}-start`;
-      for (let bi = 0; bi < epochBatches.length; bi++) {
-        const batch = epochBatches[bi]!;
+      for (let bi = 0; bi < epochStages.length; bi++) {
+        const batch = epochStages[bi]!;
         const batchId = `epoch-${e}-tasks-batch-${bi}`;
         nodes.push(parallel<MigrationFlowContext>({
           id: batchId,

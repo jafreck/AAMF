@@ -1,29 +1,30 @@
 /**
- * Phase 4 per-task substep execution: migrate, commit, parity verification,
- * parity gate & recovery, minor re-pass, format/build/test, target indexing,
- * candidate rollback, and wave/epoch validation failure recovery.
+ * Phase 4 per-task substep execution: migrate, format/build/lint, parity verification,
+ * parity gate & recovery, minor re-pass, unit test generation & execution,
+ * target indexing, candidate rollback, and wave/epoch validation failure recovery.
  */
 
+import { join } from 'node:path';
 import { step, type FlowExecutionContext, type FlowNode } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext, WaveValidationResult } from '../context.js';
 import type {
   AgentResult,
+  CompilationUnit,
   MigrationTask,
   PriorRecoveryAttempt,
   RemediationContext,
 } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
-import { ParallelExecutor } from '../../execution/parallel-executor.js';
 import { TaskQueue } from '../../execution/task-queue.js';
 import { RetryExecutor } from '../../execution/retry.js';
+import { fileExists, readJson } from '../../util/fs.js';
 import {
   AVG_TOKENS_PER_TASK,
   buildInvocation,
   launchAgentWithEvents,
   launchAgentWithInfraRetry,
   recordTokens,
-  commitForAgent,
   runCommand,
   runCommandWithRecovery,
   buildRemediationContext,
@@ -146,6 +147,50 @@ export async function runTrackedPhase4TaskSubstep<T>(
   }
 }
 
+export function isStubsTask(task: MigrationTask): boolean {
+  return task.name.startsWith('[stubs]');
+}
+
+async function resolveCompilationUnitPath(
+  ctx: MigrationFlowContext,
+  unitId: string,
+): Promise<string> {
+  const fromGraph = ctx.phase1TaskGraphResult?.extensions.structuredOutput?.['compilationUnits'];
+  if (Array.isArray(fromGraph)) {
+    const match = (fromGraph as CompilationUnit[]).find(u => u.id === unitId);
+    if (match?.targetPath) return match.targetPath;
+  }
+  const cuPath = join(ctx.paths.artifactsPlanningDir, 'compilation-units.json');
+  if (await fileExists(cuPath)) {
+    try {
+      const units = await readJson<CompilationUnit[]>(cuPath);
+      const match = units.find(u => u.id === unitId);
+      if (match?.targetPath) return match.targetPath;
+    } catch { /* fall back to unitId */ }
+  }
+  return unitId;
+}
+
+export async function resolveTaskCommand(
+  ctx: MigrationFlowContext,
+  kind: 'build' | 'test',
+  task: MigrationTask,
+): Promise<string | undefined> {
+  const unitTemplate = kind === 'build'
+    ? ctx.config.target.unitBuildCommand
+    : ctx.config.target.unitTestCommand;
+  const fallback = kind === 'build'
+    ? ctx.config.target.buildCommand
+    : ctx.config.target.testCommand;
+  if (!unitTemplate || !task.compilationUnit) return fallback;
+  let command = unitTemplate.replaceAll('{unit}', task.compilationUnit);
+  if (command.includes('{unitPath}')) {
+    const unitPath = await resolveCompilationUnitPath(ctx, task.compilationUnit);
+    command = command.replaceAll('{unitPath}', unitPath);
+  }
+  return command;
+}
+
 export function buildWaveTaskBranch(
   task: MigrationTask,
   gateMode: ReturnType<typeof getQualityGateMode>,
@@ -156,36 +201,42 @@ export function buildWaveTaskBranch(
       run: (c) => runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
         runMigrateSubstep(c.context, task, c.signal)),
     }),
-    step<MigrationFlowContext>({
-      id: `${task.id}/commit`,
-      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'commit', () =>
-        runCommitSubstep(c.context, task)),
-    }),
-    step<MigrationFlowContext>({
-      id: `${task.id}/parity`,
-      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
-        runParitySubstep(c.context, task, c.signal)),
-    }),
   ];
-  if (gateMode !== 'skip') {
+  if (!isStubsTask(task)) {
     branchSteps.push(
       step<MigrationFlowContext>({
-        id: `${task.id}/parity-gate`,
-        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-          runParityGateSubstep(c.context, task, c.signal)),
-      }),
-      step<MigrationFlowContext>({
-        id: `${task.id}/minor-repass`,
-        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
-          runMinorRepassSubstep(c.context, task, c.signal)),
+        id: `${task.id}/parity`,
+        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
+          runParitySubstep(c.context, task, c.signal)),
       }),
     );
+    if (gateMode !== 'skip') {
+      branchSteps.push(
+        step<MigrationFlowContext>({
+          id: `${task.id}/parity-gate`,
+          run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
+            runParityGateSubstep(c.context, task, c.signal)),
+        }),
+        step<MigrationFlowContext>({
+          id: `${task.id}/minor-repass`,
+          run: (c) => runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
+            runMinorRepassSubstep(c.context, task, c.signal)),
+        }),
+      );
+    }
   }
-  branchSteps.push(step<MigrationFlowContext>({
-    id: `${task.id}/target-index`,
-    run: (c) => runTrackedPhase4TaskSubstep(c, task, 'target-index', () =>
-      runTargetIndexSubstep(c.context, task)),
-  }));
+  branchSteps.push(
+    step<MigrationFlowContext>({
+      id: `${task.id}/test-writer`,
+      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'test-writer', () =>
+        runTestWriterSubstep(c.context, task, c.signal)),
+    }),
+    step<MigrationFlowContext>({
+      id: `${task.id}/target-index`,
+      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'target-index', () =>
+        runTargetIndexSubstep(c.context, task)),
+    }),
+  );
   return branchSteps;
 }
 
@@ -198,8 +249,12 @@ export async function runMigrateSubstep(
   remediationContext?: RemediationContext,
 ): Promise<{ durationMs: number }> {
   const changeScope = ctx.targetChanges.scopeForTask(task.id);
+  const executionMode = ctx.config.options.executionMode ?? 'per-task';
+  const changeMode = executionMode === 'per-task' && ctx.config.options.maxParallelAgents > 1
+    ? 'tracked'
+    : 'full';
   await ctx.targetChanges.begin(changeScope, {
-    mode: 'full',
+    mode: changeMode,
     files: task.targetFiles,
   });
   const migratorCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
@@ -318,13 +373,6 @@ export async function runMigrateSubstep(
   return { durationMs: migratorResult.duration };
 }
 
-export async function runCommitSubstep(
-  ctx: MigrationFlowContext,
-  task: MigrationTask,
-): Promise<void> {
-  await commitForAgent(ctx, 'code-migrator', PHASE.MIGRATION, task.id, task.name);
-}
-
 export async function runTargetIndexSubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,
@@ -361,35 +409,48 @@ export async function runParitySubstep(
   const parityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
   });
+  const parityResult = await launchAgentWithInfraRetry(
+    ctx,
+    buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id),
+    signal,
+  );
+  recordTokens(ctx, parityResult, PHASE.MIGRATION);
+  await storeParityResult(ctx, parityResult, task.id);
+  if (!isUsableParityResult(parityResult)) {
+    assertPhaseSuccess({
+      phase: 4, name: 'Iterative Migration', success: false, duration: 0,
+      error: parityResult.error ?? `Required parity verification failed for ${task.id}`,
+      exitCode: parityResult.exitCode ?? undefined,
+      stderr: parityResult.stderr,
+    });
+  }
+}
+
+export async function runTestWriterSubstep(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  signal: AbortSignal,
+): Promise<void> {
   const testCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, kbEntry: task.knowledgeBaseRef,
     testType: 'unit', ...taskScopePayload(task),
   });
-  const parallelExec = new ParallelExecutor(
-    2, invocation => launchAgentWithInfraRetry(ctx, invocation, signal), ctx.logger,
-  );
-  const [parityResult, testResult] = await parallelExec.executeAll([
-    buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id),
+  const testResult = await launchAgentWithInfraRetry(
+    ctx,
     buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id),
-  ]);
-  ctx.peakConcurrency = Math.max(ctx.peakConcurrency, parallelExec.peakConcurrency);
-  if (parityResult) { recordTokens(ctx, parityResult, PHASE.MIGRATION); await storeParityResult(ctx, parityResult, task.id); }
-  if (testResult) recordTokens(ctx, testResult, PHASE.MIGRATION);
-  if (testResult) {
-    await ctx.targetChanges.trackFiles(
-      ctx.targetChanges.scopeForTask(task.id),
-      testResult.extensions.outputFiles ?? [],
-    );
-  }
-  if (testResult?.success) await commitForAgent(ctx, 'test-writer', PHASE.MIGRATION, task.id, task.name);
-  const parityUsable = isUsableParityResult(parityResult);
-  if (!parityUsable || !testResult?.success) {
-    const failed = !parityUsable ? parityResult : testResult;
+    signal,
+  );
+  recordTokens(ctx, testResult, PHASE.MIGRATION);
+  await ctx.targetChanges.trackFiles(
+    ctx.targetChanges.scopeForTask(task.id),
+    testResult.extensions.outputFiles ?? [],
+  );
+  if (!testResult.success) {
     assertPhaseSuccess({
       phase: 4, name: 'Iterative Migration', success: false, duration: 0,
-      error: failed?.error ?? `Required parity/test work failed for ${task.id}`,
-      exitCode: failed?.exitCode ?? undefined,
-      stderr: failed?.stderr,
+      error: testResult.error ?? `Required test-writer failed for ${task.id}`,
+      exitCode: testResult.exitCode ?? undefined,
+      stderr: testResult.stderr,
     });
   }
 }
@@ -444,7 +505,6 @@ export async function runParityGateSubstep(
         ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
         parityPassed = true; break;
       }
-      await commitForAgent(ctx, 'parity-failure-resolver', PHASE.MIGRATION, task.id, task.name);
 
       const reParityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
@@ -573,15 +633,16 @@ export async function runBuildSubstep(
   task: MigrationTask,
   signal: AbortSignal,
 ): Promise<void> {
-  if (!ctx.config.target.buildCommand) return;
+  const command = await resolveTaskCommand(ctx, 'build', task);
+  if (!command) return;
   const gateMode = getQualityGateMode(ctx);
   if (gateMode === 'enforce') {
     await runCommandWithRecovery(
-      ctx, 'build', ctx.config.target.buildCommand, task, { signal },
+      ctx, 'build', command, task, { signal },
     );
   } else if (gateMode === 'advisory') {
     const buildResult = await runCommand(
-      ctx, 'build', ctx.config.target.buildCommand, task.id, signal,
+      ctx, 'build', command, task.id, signal,
     );
     if (!buildResult.success) ctx.logger.warn(`Build check failed for ${task.id}, deferring enforcement`);
   }
@@ -611,15 +672,16 @@ export async function runTestSubstep(
   task: MigrationTask,
   signal: AbortSignal,
 ): Promise<void> {
-  if (!ctx.config.target.testCommand) return;
+  const command = await resolveTaskCommand(ctx, 'test', task);
+  if (!command) return;
   const gateMode = getQualityGateMode(ctx);
   if (gateMode === 'enforce') {
     await runCommandWithRecovery(
-      ctx, 'test', ctx.config.target.testCommand, task, { signal },
+      ctx, 'test', command, task, { signal },
     );
   } else if (gateMode === 'advisory') {
     const testResult = await runCommand(
-      ctx, 'test', ctx.config.target.testCommand, task.id, signal,
+      ctx, 'test', command, task.id, signal,
     );
     if (!testResult.success) ctx.logger.warn(`Test check failed for ${task.id}, deferring enforcement`);
   }
@@ -664,6 +726,7 @@ export async function recoverWaveValidationFailure(
   const artifactPaths = Array.from(new Set(waveCandidates.flatMap(t => [...t.sourceFiles, ...t.targetFiles])));
   return runCommandWithRecovery(ctx, failedLabel, failedCommand, waveTask, {
     initialFailure: failure, wave, retryScope: 'wave', artifactPaths,
+    maxAttempts: 1,
     suppressTerminalOnExhaustion: true,
     signal,
     failureSummary: failure.error ?? `Wave ${wave} ${failedLabel} failed`,

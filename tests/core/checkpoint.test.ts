@@ -1078,20 +1078,19 @@ describe('CheckpointManager', () => {
         '4': {
           tasks: {
             'task-ok-0': {
-              completedSubsteps: ['migrate', 'commit', 'parity', 'parity-gate', 'minor-repass', 'complete'],
+              completedSubsteps: ['migrate', 'parity', 'parity-gate', 'minor-repass', 'test-writer', 'complete'],
               executionIds: {
                 migrate: 'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/migrate',
-                commit: 'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/commit',
                 parity: 'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/parity',
                 'parity-gate': 'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/parity-gate',
                 'minor-repass': 'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/minor-repass',
+                'test-writer': 'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/test-writer',
               },
             },
             'task-bad-0': {
-              completedSubsteps: ['migrate', 'commit', 'parity'],
+              completedSubsteps: ['migrate', 'parity'],
               executionIds: {
                 migrate: 'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-bad-0/task-bad-0/migrate',
-                commit: 'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-bad-0/task-bad-0/commit',
                 parity: 'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-bad-0/task-bad-0/parity',
               },
             },
@@ -1123,13 +1122,12 @@ describe('CheckpointManager', () => {
           'phase-4-sync-epoch/epoch-0-start',
           // Completed task — all substeps present
           'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/migrate',
-          'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/commit',
           'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/parity',
           'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/parity-gate',
           'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/minor-repass',
-          // Failed task — only migrate/commit completed before parity-gate blew up
+          'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/test-writer',
+          // Failed task — only migrate/parity completed before parity-gate blew up
           'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-bad-0/task-bad-0/migrate',
-          'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-bad-0/task-bad-0/commit',
           'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-bad-0/task-bad-0/parity',
           // Blocked task
           'phase-4-sync-epoch/epoch-0-tasks-batch-0/task-blocked-0/task-blocked-0/migrate',

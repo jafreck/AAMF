@@ -91,6 +91,8 @@ export const MigrationConfigSchema = z.object({
     outputPath: z.string(),
     buildCommand: z.string().optional(),
     testCommand: z.string().optional(),
+    unitBuildCommand: z.string().optional(),
+    unitTestCommand: z.string().optional(),
     formatCommand: z.string().optional(),
     lintCommand: z.string().optional(),
   }),
@@ -215,18 +217,6 @@ export const MigrationConfigSchema = z.object({
       preferCompilationUnitClosure: true,
       maxConvergenceIterations: 3,
     }),
-    /**
-     * Whether to continue executing independent tasks when one is blocked.
-     * When `true` (default), the orchestrator skips blocked tasks and their
-     * dependents, continuing with any remaining ready tasks.
-     * When `false`, Phase 4 halts on the first blocked task.
-     */
-    continueOnBlocked: z.boolean().default(true),
-    /**
-     * Maximum number of blocked tasks before Phase 4 is halted.
-     * Only applies when `continueOnBlocked` is `true`. Default: unlimited (0).
-     */
-    maxBlockedTasks: z.number().int().min(0).default(0),
     qualityPolicy: z.enum(['strict', 'balanced', 'deferred-strict']).default('strict'),
     /**
      * Global rate-limit and transport-failure backoff settings for AgentLauncher
@@ -379,8 +369,6 @@ export const MigrationConfigSchema = z.object({
       preferCompilationUnitClosure: true,
       maxConvergenceIterations: 3,
     },
-    continueOnBlocked: true,
-    maxBlockedTasks: 0,
     qualityPolicy: 'strict',
     rateLimitBackoff: {
       initialDelayMs: 60_000,

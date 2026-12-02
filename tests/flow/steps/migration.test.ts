@@ -9,6 +9,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { join } from 'node:path';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { buildPhase4Subflow, computePhase4Concurrency } from '../../../src/flow/steps/migration.js';
+import { resolveTaskCommand } from '../../../src/flow/steps/phase4-substeps.js';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
@@ -173,7 +174,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect((task002Migrate as { dependsOn?: string[] }).dependsOn).toContain('task-001/complete');
     });
 
-    it('should serialize distinct per-task targets at transaction boundaries', async () => {
+    it('should allow distinct non-overlapping per-task targets to run in parallel when maxParallelAgents > 1', async () => {
       const tasks: MigrationTask[] = [
         { ...SINGLE_AUTH_TASK, id: 'task-001', targetFiles: ['src/one.ts'] },
         { ...makeTask('task-002'), targetFiles: ['src/two.ts'] },
@@ -182,11 +183,152 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         options: { maxParallelAgents: 2, qualityPolicy: 'balanced' },
       });
 
+      expect(computePhase4Concurrency(env.ctx)).toBe(2);
+      const flow = await buildPhase4Subflow(env.flowCtx);
+      const task002Migrate = flow.nodes.find(node => node.id === 'task-002/migrate');
+
+      expect(task002Migrate).toBeDefined();
+      expect((task002Migrate as { dependsOn?: string[] }).dependsOn ?? []).not.toContain('task-001/complete');
+
+      // Concurrent per-task execution uses tracked rollback scopes so a failing task
+      // cannot revert a sibling task's files.
+      const beginSpy = vi.spyOn(env.ctx.targetChanges, 'begin');
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(beginSpy).toHaveBeenCalledWith('task-001', { mode: 'tracked', files: ['src/one.ts'] });
+      expect(beginSpy).toHaveBeenCalledWith('task-002', { mode: 'tracked', files: ['src/two.ts'] });
+    });
+
+    it('should serialize distinct per-task targets when maxParallelAgents is 1', async () => {
+      const tasks: MigrationTask[] = [
+        { ...SINGLE_AUTH_TASK, id: 'task-001', targetFiles: ['src/one.ts'] },
+        { ...makeTask('task-002'), targetFiles: ['src/two.ts'] },
+      ];
+      env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+        options: { maxParallelAgents: 1, qualityPolicy: 'balanced' },
+      });
+
+      expect(computePhase4Concurrency(env.ctx)).toBe(1);
       const flow = await buildPhase4Subflow(env.flowCtx);
       const task002Migrate = flow.nodes.find(node => node.id === 'task-002/migrate');
 
       expect(task002Migrate).toBeDefined();
       expect((task002Migrate as { dependsOn?: string[] }).dependsOn ?? []).toContain('task-001/complete');
+    });
+
+    it('should run deterministic format/build/lint before parity-verifier and test-writer after parity', async () => {
+      const order: string[] = [];
+      const baseLauncher = createMockLauncher();
+      const launcherFn = async (inv: AgentInvocation): Promise<AgentResult> => {
+        order.push(`agent:${inv.agent}`);
+        return baseLauncher(inv);
+      };
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+        target: {
+          language: 'typescript',
+          outputPath: '/tmp/target',
+          formatCommand: 'npm run format',
+          buildCommand: 'npm run build',
+          lintCommand: 'npm run lint',
+          testCommand: 'npm test',
+        },
+        options: { qualityPolicy: 'strict' },
+      });
+
+      const spawnMod = await import('../../../src/util/process.js');
+      const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+        const cmdStr = (args ?? []).join(' ');
+        if (cmdStr.includes('format')) order.push('cmd:format');
+        else if (cmdStr.includes('build')) order.push('cmd:build');
+        else if (cmdStr.includes('lint')) order.push('cmd:lint');
+        else if (cmdStr.includes('test')) order.push('cmd:test');
+        return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+      });
+
+      try {
+        const result = await runPhase4(env);
+        expect(result.status).toBe('completed');
+        expect(order).toEqual([
+          'agent:code-migrator',
+          'cmd:format',
+          'cmd:build',
+          'cmd:lint',
+          'agent:parity-verifier',
+          'agent:test-writer',
+          'cmd:test',
+        ]);
+      } finally {
+        spawnSpy.mockRestore();
+      }
+    });
+
+    it('should skip parity-verifier, parity-gate, and minor-repass on [stubs] tasks', async () => {
+      const stubsTask: MigrationTask = {
+        ...SINGLE_AUTH_TASK,
+        id: 'task-stubs',
+        name: '[stubs] auth_init, auth_verify',
+      };
+      env = await setupFlowTestWithTasks(createMockLauncher(), [stubsTask], {
+        options: { qualityPolicy: 'strict' },
+      });
+
+      const result = await runPhase4(env);
+
+      expect(result.status).toBe('completed');
+      const agents = env.mockLauncher.invocations.map(i => i.agent);
+      expect(agents).toContain('code-migrator');
+      expect(agents).toContain('test-writer');
+      expect(agents).not.toContain('parity-verifier');
+      expect(agents).not.toContain('parity-failure-resolver');
+    });
+
+    it('should resolve unitBuildCommand and unitTestCommand with {unit} and {unitPath} templates and fallback', async () => {
+      const unitTask: MigrationTask = {
+        ...SINGLE_AUTH_TASK,
+        compilationUnit: 'crate-core',
+      };
+      const noUnitTask: MigrationTask = { ...makeTask('task-plain') };
+      env = await setupFlowTestWithTasks(createMockLauncher(), [unitTask, noUnitTask], {
+        target: {
+          language: 'rust',
+          outputPath: '/tmp/target',
+          buildCommand: 'cargo check --workspace',
+          testCommand: 'cargo test --workspace',
+          unitBuildCommand: 'cargo check -p {unit} --manifest-path {unitPath}/Cargo.toml',
+          unitTestCommand: 'cargo test -p {unit}',
+        },
+        options: { qualityPolicy: 'balanced' },
+      });
+      env.ctx.phase1TaskGraphResult!.extensions.structuredOutput!['compilationUnits'] = [
+        { id: 'crate-core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/auth.py'], dependsOn: [] },
+      ];
+
+      expect(await resolveTaskCommand(env.ctx, 'build', unitTask))
+        .toBe('cargo check -p crate-core --manifest-path crates/core/Cargo.toml');
+      expect(await resolveTaskCommand(env.ctx, 'test', unitTask))
+        .toBe('cargo test -p crate-core');
+      expect(await resolveTaskCommand(env.ctx, 'build', noUnitTask))
+        .toBe('cargo check --workspace');
+      expect(await resolveTaskCommand(env.ctx, 'test', noUnitTask))
+        .toBe('cargo test --workspace');
+
+      const executedCommands: string[] = [];
+      const spawnMod = await import('../../../src/util/process.js');
+      const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+        executedCommands.push((args ?? []).join(' '));
+        return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+      });
+
+      try {
+        const result = await runPhase4(env);
+        expect(result.status).toBe('completed');
+        expect(executedCommands.some(c => c.includes('cargo check -p crate-core --manifest-path crates/core/Cargo.toml'))).toBe(true);
+        expect(executedCommands.some(c => c.includes('cargo test -p crate-core'))).toBe(true);
+        expect(executedCommands.some(c => c.includes('cargo check --workspace'))).toBe(true);
+        expect(executedCommands.some(c => c.includes('cargo test --workspace'))).toBe(true);
+      } finally {
+        spawnSpy.mockRestore();
+      }
     });
   });
 
@@ -422,17 +564,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
     it.each([
       { failureKind: 'process', exitCode: 1 },
       { failureKind: 'review-required', exitCode: 0 },
-    ] as const)('should reject test-writer $failureKind failures alongside actionable parity review', async ({ failureKind, exitCode }) => {
+    ] as const)('should reject test-writer $failureKind failures after parity passes', async ({ failureKind, exitCode }) => {
       env = await setupFlowTestWithTasks(createMockLauncher({
-        'parity-verifier': {
-          success: false,
-          extensions: {
-            outputParsed: true, structuredStatus: 'needs-review', failureKind: 'review-required',
-            structuredOutput: ParityVerifierSchema.parse({
-              status: 'needs-review', outputFiles: [], parity: 'fail', issues: [],
-            }),
-          },
-        },
         'test-writer': { success: false, exitCode, error: 'test-writer failed', extensions: { failureKind } },
       }), [SINGLE_AUTH_TASK], {
         options: { executionMode: 'wave-barrier', qualityPolicy: 'strict', maxRetriesPerTask: 2 },
@@ -450,22 +583,37 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         sourceFiles: ['src/auth.py', 'src/session.py', 'src/token.py'],
         targetFiles: ['src/auth.ts', 'src/session.ts', 'src/token.ts'],
       };
-      const launcherFn = withParityOutput(createMockLauncher(), {
-        'task-001': {
-          parity: 'fail',
-          issues: [{
-            severity: 'critical', description: 'multi-file failure', details: 'test recovery scope',
-            sourceLocation: 'src/session.py:1', targetLocation: 'src/session.ts:1',
-          }],
-        },
-      });
+      let parityCalls = 0;
+      const baseLauncher = createMockLauncher();
+      const launcherFn = async (inv: AgentInvocation): Promise<AgentResult> => {
+        const result = await baseLauncher(inv);
+        if (inv.agent === 'parity-verifier' && ++parityCalls === 1) {
+          return {
+            ...result,
+            extensions: {
+              ...result.extensions,
+              outputParsed: true,
+              structuredOutput: ParityVerifierSchema.parse({
+                status: 'completed',
+                parity: 'fail',
+                issues: [{
+                  severity: 'critical', description: 'multi-file failure', details: 'test recovery scope',
+                  sourceLocation: 'src/session.py:1', targetLocation: 'src/session.ts:1',
+                }],
+              }),
+            },
+          };
+        }
+        return result;
+      };
       env = await setupFlowTestWithTasks(launcherFn, [task], {
         options: { maxRetriesPerTask: 1 },
       });
 
-      await expect(runPhase4(env)).rejects.toThrow();
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
 
-      for (const agent of ['code-migrator', 'parity-verifier', 'test-writer', 'parity-failure-resolver'] as const) {
+      for (const agent of ['code-migrator', 'parity-verifier', 'parity-failure-resolver', 'test-writer'] as const) {
         const invocation = env.mockLauncher.invocations.find(candidate => candidate.agent === agent);
         expect(invocation, `missing ${agent} invocation`).toBeDefined();
         const context = JSON.parse(await readFile(invocation!.contextPath, 'utf-8')) as AgentContext;
@@ -884,7 +1032,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         updatedAt: new Date().toISOString(),
         completedExecutionIds: [
           'phase-4-per-task/task-001/migrate',
-          'phase-4-per-task/task-001/commit',
           'phase-4-per-task/task-001/parity',
         ],
         outputs: {},
@@ -895,7 +1042,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       const result = await runPhase4(env);
 
       expect(result.status).toBe('completed');
-      // The migrate, commit, and parity substeps were checkpointed as complete,
+      // The migrate and parity substeps were checkpointed as complete,
       // so no code-migrator invocations should occur for task-001.
       const task001MigratorInvocations = env.mockLauncher.invocations.filter(
         inv => inv.phase === 4 && inv.workItemId === 'task-001' && inv.agent === 'code-migrator',

@@ -135,10 +135,7 @@ async function sortTasksSccAware(
  * Compute Phase 4 concurrency from config and execution mode.
  */
 export function computePhase4Concurrency(ctx: MigrationFlowContext): number {
-  const executionMode = ctx.config.options.executionMode ?? 'per-task';
-  return executionMode === 'per-task'
-    ? 1
-    : ctx.config.options.maxParallelAgents;
+  return ctx.config.options.maxParallelAgents;
 }
 
 /**

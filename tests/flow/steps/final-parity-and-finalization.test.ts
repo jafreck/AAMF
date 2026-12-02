@@ -4,7 +4,7 @@
  * Phase 7 — Idiomatic Refactor (step-level tests)
  * Phase 8 — Completion (step-level tests)
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { join } from 'node:path';
 import { writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -159,6 +159,92 @@ describe('runFinalParityIteration', () => {
     env = await setupFlowTestWithTasks(launcherFn);
 
     await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/Phase 5.*failed/);
+  });
+
+  it('should run format/build/lint/test gates and refresh targetIndexer after applying fixes', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              fixes: [{ description: 'Fix bug', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+            },
+          },
+        };
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        formatCommand: 'npm run format',
+        buildCommand: 'npm run build',
+        lintCommand: 'npm run lint',
+        testCommand: 'npm test',
+      },
+    });
+    const updateForFiles = vi.fn().mockResolvedValue(undefined);
+    env.ctx.targetIndexer = { updateForFiles, invalidate: vi.fn() } as any;
+
+    const ranCommands: string[] = [];
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      ranCommands.push((args ?? []).join(' '));
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runFinalParityIteration(env.flowCtx);
+      expect(result).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
+      expect(ranCommands.some(c => c.includes('format'))).toBe(true);
+      expect(ranCommands.some(c => c.includes('build'))).toBe(true);
+      expect(ranCommands.some(c => c.includes('lint'))).toBe(true);
+      expect(ranCommands.some(c => c.includes('test'))).toBe(true);
+      expect(updateForFiles).toHaveBeenCalledTimes(1);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should roll back Phase 5 candidate when build/lint/test gate fails after fixes', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              fixes: [{ description: 'Fix bug', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+            },
+          },
+        };
+      }
+      if (inv.agent === 'code-migrator') {
+        mkdirSync(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
+        writeFileSync(join(env.ctx.config.target.outputPath, 'src', 'a.ts'), 'broken fix\n');
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+      },
+    });
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 1, stdout: '', stderr: 'compile error', killed: false, duration: 0,
+    });
+
+    try {
+      await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/Phase 5 build gate failed/);
+      expect(await env.ctx.targetChanges.has('phase-5-final-parity-fixes')).toBe(false);
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src', 'a.ts'))).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
   });
 });
 
@@ -347,6 +433,45 @@ describe('launchDocWriter', () => {
     expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(false);
     expect(await fileExists(join(env.ctx.config.target.outputPath, 'e2e', 'partial.md'))).toBe(false);
   });
+  it('rolls back Phase 6 target changes when verification gate fails in promotePhase6Changes', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'test-writer') {
+        mkdirSync(join(env.ctx.config.target.outputPath, 'e2e'), { recursive: true });
+        writeFileSync(join(env.ctx.config.target.outputPath, 'e2e', 'broken.test.ts'), 'broken\n');
+      }
+      return {};
+    });
+    env = await setupFlowTest(launcherFn, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        testCommand: 'npm test',
+      },
+    });
+    const targetDir = env.ctx.config.target.outputPath;
+    await launchE2eTestCrafter(env.flowCtx);
+    await writeE2eTestPlan(targetDir, [{ id: 'suite-001', name: 'Auth E2E' }]);
+    await launchE2eSuiteWriters(env.flowCtx);
+    await launchDocWriter(env.flowCtx);
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('test')) {
+        return { exitCode: 1, stdout: '', stderr: 'e2e test failed', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      await expect(promotePhase6Changes(env.flowCtx)).rejects.toThrow(/Phase 6 test gate failed/);
+      expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(false);
+      expect(await fileExists(join(targetDir, 'e2e', 'broken.test.ts'))).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
 });
 
 // ─── Phase 7 — Idiomatic Refactor ───────────────────────────────────────────
@@ -445,6 +570,108 @@ describe('runIdiomaticRefactorPipeline', () => {
 
     const refactorerInvocations = env.mockLauncher.invocations.filter(i => i.agent === 'idiomatic-refactorer');
     expect(refactorerInvocations).toHaveLength(1);
+  });
+
+  it('should roll back Phase 7 changes when build/lint/test gate fails after refactoring', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'idiomatic-reviewer') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              issues: [{ file: 'src/a.ts', location: '1', issue: 'use const', suggestion: 'const', details: 'd' }],
+            },
+          },
+        };
+      }
+      if (inv.agent === 'idiomatic-planner') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              tasks: [{
+                id: 'idiomatic-1', name: 'Refactor', description: 'd', files: ['src/a.ts'],
+                issues: [{ file: 'src/a.ts', location: '1', issue: 'use const', suggestion: 'const' }],
+                dependencies: [],
+              }],
+            },
+          },
+        };
+      }
+      if (inv.agent === 'idiomatic-refactorer') {
+        mkdirSync(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
+        writeFileSync(join(env.ctx.config.target.outputPath, 'src', 'a.ts'), 'broken refactor\n');
+      }
+      return {};
+    });
+    env = await setupFlowTest(launcherFn, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        testCommand: 'npm test',
+      },
+    });
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      if ((args ?? []).join(' ').includes('test')) {
+        return { exitCode: 1, stdout: '', stderr: 'regression', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      await expect(runIdiomaticRefactorPipeline(env.flowCtx)).rejects.toThrow(/Phase 7 test gate failed/);
+      expect(await env.ctx.targetChanges.has('phase-7-idiomatic-refactor')).toBe(false);
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src', 'a.ts'))).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should loop up to idiomaticRefactor.maxIterations and stop early when issues clear', async () => {
+    let reviewCalls = 0;
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'idiomatic-reviewer') {
+        reviewCalls++;
+        if (reviewCalls === 1) {
+          return {
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                issues: [{ file: 'src/a.ts', location: '1', issue: 'nit', suggestion: 'fix', details: 'd' }],
+              },
+            },
+          };
+        }
+        return { extensions: { outputParsed: true, structuredOutput: { issues: [] } } };
+      }
+      if (inv.agent === 'idiomatic-planner') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              tasks: [{
+                id: 'idiomatic-1', name: 'Fix nit', description: 'd', files: ['src/a.ts'],
+                issues: [{ file: 'src/a.ts', location: '1', issue: 'nit', suggestion: 'fix' }],
+                dependencies: [],
+              }],
+            },
+          },
+        };
+      }
+      return {};
+    });
+    env = await setupFlowTest(launcherFn, {
+      options: { idiomaticRefactor: { enabled: true, maxIterations: 3 } },
+    });
+
+    const result = await runIdiomaticRefactorPipeline(env.flowCtx);
+
+    expect(result).toEqual({ tasksCompleted: 1 });
+    expect(reviewCalls).toBe(2);
+    expect(env.mockLauncher.invocations.filter(i => i.agent === 'idiomatic-refactorer')).toHaveLength(1);
   });
 });
 

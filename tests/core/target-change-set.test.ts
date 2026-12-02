@@ -89,6 +89,33 @@ describe('TargetChangeSetManager', () => {
     expect(await fileExists(join(target, 'b.ts'))).toBe(false);
   });
 
+  it('does not revert concurrent Git commits when rolling back a tracked scope', async () => {
+    await rm(join(target, '.git'), { recursive: true, force: true });
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: target, encoding: 'utf-8' }).trim();
+    git('init', '--quiet');
+    git('config', 'user.name', 'AAMF Test');
+    git('config', 'user.email', 'aamf-test@local.invalid');
+    git('add', '-A');
+    git('commit', '--quiet', '-m', 'baseline');
+
+    const changes = manager();
+    await changes.begin('task-a', { mode: 'tracked', files: ['a.ts'] });
+    await writeFile(join(target, 'a.ts'), 'candidate a\n');
+
+    // Concurrent task-b commits while task-a is in flight
+    await writeFile(join(target, 'b.ts'), 'committed b\n');
+    git('add', 'b.ts');
+    git('commit', '--quiet', '-m', 'task-b complete');
+    const headAfterB = git('rev-parse', 'HEAD');
+
+    await changes.rollback('task-a');
+
+    expect(await fileExists(join(target, 'a.ts'))).toBe(false);
+    expect(git('rev-parse', 'HEAD')).toBe(headAfterB);
+    expect(await readFile(join(target, 'b.ts'), 'utf-8')).toBe('committed b\n');
+  });
+
   it('fails closed for corrupt persisted state', async () => {
     await mkdir(join(state, 'target-change-sets', 'broken'), { recursive: true });
     await writeFile(join(state, 'target-change-sets', 'broken', 'manifest.json'), '{broken');

@@ -10,6 +10,8 @@ import type { PhaseResult } from '../../agents/types.js';
 import type { MigrationFlowContext, QualityGateMode } from '../context.js';
 import type { Phase4TaskSubstepState, Phase5Cursor, Phase7Cursor } from '../../core/checkpoint.js';
 import type { Phase4TaskSubstep } from '../phase4-substeps.js';
+import type { PhaseId } from '../phases.js';
+import { runCommand } from './command-runner.js';
 
 export {
   AVG_TOKENS_PER_TASK,
@@ -31,7 +33,6 @@ export {
 export {
   isGitAutomationEnabled,
   ensureGitRepositoryReady,
-  commitForAgent,
   commitForPhase,
   commitForTask,
   commitForWave,
@@ -79,6 +80,44 @@ export class MigrationError extends Error {
 export function assertPhaseSuccess(result: PhaseResult): void {
   if (!result.success) {
     throw new MigrationError(result.phase, result.name, result);
+  }
+}
+
+/**
+ * Run mandatory deterministic build/lint/test gates (plus optional best-effort
+ * format) for Phases 5–7 before promoting changes.
+ */
+export async function runPhaseVerificationGates(
+  ctx: MigrationFlowContext,
+  phase: PhaseId,
+  phaseName: string,
+  taskId: string,
+  signal: AbortSignal,
+  options?: { includeFormat?: boolean },
+): Promise<void> {
+  if (options?.includeFormat && ctx.config.target.formatCommand) {
+    const fmt = await runCommand(ctx, 'format', ctx.config.target.formatCommand, taskId, signal);
+    if (!fmt.success) {
+      ctx.logger.warn(`Phase ${phase} format failed: ${fmt.error ?? 'unknown'}`);
+    }
+  }
+  const checks: Array<{ label: 'build' | 'lint' | 'test'; command?: string }> = [
+    { label: 'build', command: ctx.config.target.buildCommand },
+    { label: 'lint', command: ctx.config.target.lintCommand },
+    { label: 'test', command: ctx.config.target.testCommand },
+  ];
+  for (const check of checks) {
+    if (!check.command) continue;
+    const result = await runCommand(ctx, check.label, check.command, taskId, signal);
+    if (!result.success) {
+      assertPhaseSuccess({
+        phase,
+        name: phaseName,
+        success: false,
+        duration: 0,
+        error: `Phase ${phase} ${check.label} gate failed: ${result.error ?? 'unknown'}`,
+      });
+    }
   }
 }
 

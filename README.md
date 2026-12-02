@@ -314,7 +314,7 @@ In both modes, the runtime:
      - Computes topological waves from the task graph and splits each wave into non-overlapping target-file batches
      - Runs build/test once per wave
     - If validation fails, runs targeted fix waves and retries until convergence or `waveControl.maxConvergenceIterations`
-7. Tasks that fail all retries/recovery or exceed convergence policy are marked **blocked** (with `continueOnBlocked`/`maxBlockedTasks` policy enforcement)
+7. Tasks that fail all retries/recovery or exceed convergence policy halt Phase 4 fail-fast with terminal exhaustion diagnostics
 8. Optionally commits migrated code per-task or per-wave via the git automation subsystem
 9. Emits wave lifecycle and convergence telemetry
 

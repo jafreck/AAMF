@@ -73,8 +73,6 @@ async function createFixture(options: { git?: boolean; executionMode?: 'per-task
       maxLinesPerTask: 500,
       invocationDelayMs: 0,
       buildConcurrency: 1,
-      continueOnBlocked: true,
-      maxBlockedTasks: 0,
       executionMode: options.executionMode ?? 'per-task',
       reuseKb: false,
       git: {

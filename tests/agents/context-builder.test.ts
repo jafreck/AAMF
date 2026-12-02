@@ -169,8 +169,6 @@ describe('ContextBuilder', () => {
           resume: false,
           invocationDelayMs: 0,
           buildConcurrency: 1,
-          continueOnBlocked: true,
-          maxBlockedTasks: 0,
           maxInfraRetries: 3,
           qualityPolicy: 'strict' as const,
           executionMode: 'wave-barrier' as const,
