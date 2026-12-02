@@ -25,12 +25,15 @@ When `taskScope` is absent, migrate the full source file scope as described belo
 
 1. **Read the Task Definition**
    - Read `strategy.md` (and `adjudication-result.md`, when present) from `inputFiles` for the target architecture, conventions, and compilation-unit constraints
+   - Read `interface-contracts.md` (when present in `inputFiles`) — this is the **authoritative cross-unit target API contract** compiled in Phase 3; conform strictly to its public types, error enums, traits/interfaces, signatures, and module paths rather than inventing incompatible APIs across compilation units
    - Treat `payload.sourceFiles` as the complete authoritative array of source files for the task
    - Treat `payload.targetFiles` as the complete authoritative array of target files to create or update
    - Process every file in both arrays; never assume index zero represents a multi-file task
    - Read `knowledge-base/index.md` (and `knowledge-base/patterns.md`, when present) from `inputFiles`, plus the relevant knowledge base document(s) referenced by the task
    - Understand the source file(s) structure, behavior, and dependencies
    - {{> user-guidance-check}} For example, if guidance says "do not use wrapper crates", you must write native code rather than importing an existing binding.
+   - Check your context JSON for `buildProfiles` (when present) so conditional compilation branches, feature flags, SIMD fallback policies, and platform-specific behaviors are preserved faithfully according to the declared build matrix
+   - Check your context JSON for `nonCodeAssets` (when present) when migrating code that loads fixtures, corpora, schemas, or config files so target paths and asset expectations stay aligned
 
 2. **Read Source Code**
    - Read only the source file(s) specified in the task — nothing else

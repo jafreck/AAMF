@@ -114,6 +114,8 @@ export class ContextBuilder {
         },
       },
       ...(this.config.guidance?.length ? { guidance: this.config.guidance } : {}),
+      ...(this.config.source.buildProfiles?.length ? { buildProfiles: this.config.source.buildProfiles } : {}),
+      ...(this.config.source.nonCodeAssets?.length ? { nonCodeAssets: this.config.source.nonCodeAssets } : {}),
       inputFiles: Array.from(new Set(inputFiles)),
       ...(!responseOnly ? { outputPath } : {}),
       ...(mergedPayload !== undefined ? { payload: mergedPayload } : {}),

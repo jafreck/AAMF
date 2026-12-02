@@ -2,9 +2,11 @@
  * @module agents/scenarios/planning-scenarios
  *
  * Self-contained scenario definitions for Phases 2 and 3:
- * `knowledge-builder`, `migration-planner`, and `adjudicator`.
+ * `knowledge-builder`, `migration-planner`, `adjudicator`,
+ * and `interface-contract-designer`.
  */
 
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { AamfOutputBase } from '../agent-output-schemas.js';
@@ -19,6 +21,47 @@ import {
 
 export const KnowledgeBuilderSchema = AamfOutputBase;
 export const MigrationPlannerSchema = AamfOutputBase;
+
+export const InterfaceContractExportSchema = z.object({
+  name: z.string().trim().min(1).describe('Public type, struct, enum, error, trait, interface, or function name'),
+  kind: z.enum(['type', 'struct', 'enum', 'error', 'trait', 'interface', 'function', 'constant', 'module', 'other']).default('other'),
+  modulePath: z.string().trim().min(1).describe('Target module or file path exposing this symbol'),
+  signature: z.string().trim().min(1).describe('Compiled target-language declaration or signature'),
+  notes: z.string().optional(),
+});
+
+export type InterfaceContractExport = z.infer<typeof InterfaceContractExportSchema>;
+
+export const UnitInterfaceContractSchema = z.object({
+  unitId: z.string().trim().min(1),
+  unitName: z.string().trim().min(1),
+  targetPath: z.string().trim().min(1),
+  dependsOn: z.array(z.string().min(1)).default([]),
+  outputFiles: z.array(z.string().min(1)).default([]),
+  contracts: z.array(InterfaceContractExportSchema).default([]),
+  errorTypes: z.array(z.string().trim().min(1)).default([]),
+  notes: z.string().optional(),
+});
+
+export type UnitInterfaceContract = z.infer<typeof UnitInterfaceContractSchema>;
+
+export const InterfaceContractDesignerSchema = AamfOutputBase.extend({
+  contracts: z.array(InterfaceContractExportSchema).default([]).describe(
+    'Exported public target interface contracts (types, error enums, traits/interfaces, signatures, module paths) compiled for this compilation unit.',
+  ),
+  errorTypes: z.array(z.string().trim().min(1)).default([]).describe(
+    'Primary public error types or enums defined for this compilation unit.',
+  ),
+});
+
+export const CompilationUnitPayloadSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  targetPath: z.string().min(1),
+  sourceFiles: z.array(z.string().min(1)),
+  dependsOn: z.array(z.string().min(1)).default([]),
+  rationale: z.string().optional(),
+}).passthrough();
 
 export const AdjudicatorDecisionSchema = z.object({
   selectedOption: z.string().trim().min(1),
@@ -135,4 +178,40 @@ export const adjudicatorScenario = defineScenario({
     outputPath: helpers.paths.adjudicationResultFile,
     agentPayload: { decisionType: payload?.decisionType ?? 'migration-strategy' },
   }),
+});
+
+export const interfaceContractDesignerScenario = defineScenario({
+  name: 'interface-contract-designer',
+  description: 'Designs and compiles public target-language interface contracts (types, error enums, traits/interfaces, and module paths) for a compilation unit before Phase 4 fan-out.',
+  payloadSchema: z.object({
+    unit: CompilationUnitPayloadSchema,
+    upstreamContracts: z.array(UnitInterfaceContractSchema).default([]),
+    dependencySummaryPath: z.string().min(1),
+  }).passthrough(),
+  outputSchema: InterfaceContractDesignerSchema,
+  artifactPolicy: 'required',
+  phases: [3],
+  capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
+  buildContext: ({ payload, helpers }) => {
+    const unit = helpers.isRecord(payload?.unit) ? payload.unit : undefined;
+    const unitTargetPath = typeof unit?.targetPath === 'string' && unit.targetPath.length > 0
+      ? helpers.resolveTargetPath(unit.targetPath)
+      : helpers.config.target.outputPath;
+    const inputFiles = [
+      helpers.paths.strategyFile,
+      join(helpers.paths.knowledgeBaseDir, 'index.md'),
+      helpers.paths.dependencySummaryFile,
+    ];
+    if (existsSync(helpers.paths.adjudicationResultFile)) {
+      inputFiles.push(helpers.paths.adjudicationResultFile);
+    }
+    return {
+      inputFiles,
+      outputPath: unitTargetPath,
+      agentPayload: {
+        dependencySummaryPath: helpers.paths.dependencySummaryFile,
+        upstreamContracts: Array.isArray(payload?.upstreamContracts) ? payload.upstreamContracts : [],
+      },
+    };
+  },
 });

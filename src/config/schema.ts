@@ -56,6 +56,24 @@ const KbValidationSchema = z.object({
   maxDirtyFiles: z.number().int().min(0).optional(),
 }).strict();
 
+export const SourceBuildProfileSchema = z.object({
+  name: z.string().min(1),
+  defines: z.array(z.string().min(1)).default([]),
+  platform: z.string().optional(),
+  notes: z.string().optional(),
+}).strict();
+
+export type SourceBuildProfile = z.infer<typeof SourceBuildProfileSchema>;
+
+export const SourceNonCodeAssetSchema = z.object({
+  path: z.string().min(1),
+  kind: z.enum(['fixture', 'corpus', 'config', 'build', 'schema', 'asset', 'other']).default('asset'),
+  targetPath: z.string().optional(),
+  notes: z.string().optional(),
+}).strict();
+
+export type SourceNonCodeAsset = z.infer<typeof SourceNonCodeAssetSchema>;
+
 export const MigrationConfigSchema = z.object({
   projectName: z.string().min(1).regex(/^[a-z0-9-]+$/),
   /**
@@ -84,6 +102,17 @@ export const MigrationConfigSchema = z.object({
     excludePatterns: z.array(z.string()).default([
       'node_modules', '.git', 'dist', 'build', '__pycache__'
     ]).transform(normalizeSourceExcludePatterns),
+    /**
+     * Optional preprocessor/feature-flag build profiles (`#ifdef` branches,
+     * SIMD fallback policy, OS-specific I/O) not captured by a single SCIP
+     * compilation database.
+     */
+    buildProfiles: z.array(SourceBuildProfileSchema).optional(),
+    /**
+     * Optional non-code assets (test corpora, CLI fixtures, config schemas,
+     * build scripts) that must be preserved or referenced during migration.
+     */
+    nonCodeAssets: z.array(SourceNonCodeAssetSchema).optional(),
   }),
   target: z.object({
     language: z.string(),
@@ -268,6 +297,15 @@ export const MigrationConfigSchema = z.object({
      */
     commandTimeout: z.number().int().min(0).default(300_000),
 
+    /**
+     * Options for the optional Phase 3.5 target interface contract step.
+     * When enabled, `interface-contract-designer` runs per compilation unit
+     * in topological dependency order right after scaffolding to define and
+     * compile shared public API contracts before Phase 4 parallel fan-out.
+     */
+    interfaceContracts: z.object({
+      enabled: z.boolean().default(false),
+    }).strict().optional(),
     /**
      * Options for the optional idiomatic refactor phase (Phase 7).
      * When enabled, the idiomatic-reviewer and idiomatic-refactorer agents

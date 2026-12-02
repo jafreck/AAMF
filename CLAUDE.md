@@ -45,7 +45,7 @@ migration.config.json → MigrationRuntime (run locks + preflight)
 - `src/index.ts` — CLI entry point (`migrate`, `preflight`, `status`, `reset`).
 - `src/config/` — Zod configuration schema (`schema.ts`), deep-freezing loader (`loader.ts`), and source scope normalization (`source-scope.ts`).
 - `src/flow/` — Declarative Cadre pipeline (`migration-flow.ts`), phase registry (`phase-registry.ts`), checkpoint adapters (`checkpoint-adapter.ts`), and step implementations (`src/flow/steps/`).
-- `src/agents/` — Authoritative registry (`registry.ts`) composing 13 self-contained scenario modules (`scenarios/*.ts`), Zod output parsing (`agent-output-schemas.ts`), typed context assembly (`context-builder.ts`), and immutable in-memory prompt compilation with SHA-256 metadata (`prompt-catalog.ts`).
+- `src/agents/` — Authoritative registry (`registry.ts`) composing 14 self-contained scenario modules (`scenarios/*.ts`), Zod output parsing (`agent-output-schemas.ts`), typed context assembly (`context-builder.ts`), and immutable in-memory prompt compilation with SHA-256 metadata (`prompt-catalog.ts`).
 - `src/core/runtime.ts` — Config loading, prompt validation, run/target locking, crash-recovery rollback, Cadre `FlowRunner` execution, and graceful shutdown.
 - `src/core/agent-launcher.ts`, `copilot-backend.ts`, `claude-backend.ts`, `output-artifact-tracker.ts` — Backend adapters, capability-to-tool/MCP translation, rate-limit backoff, live `.live.log` streaming, and strict `aamf-json` validation.
 - `src/core/task-graph-builder.ts`, `graph-clustering.ts`, `scc-splitter.ts`, `task-projector.ts` — Lore-backed deterministic task graph construction, SCC splitting, and compilation-unit projection.
@@ -55,7 +55,7 @@ migration.config.json → MigrationRuntime (run locks + preflight)
 - `src/core/preflight.ts`, `oracle.ts`, `scaffold.ts`, `run-lock.ts`, `run-provenance.ts`, `replay-backend.ts` — `$0` pre-flight readiness checks, executable golden/differential oracle runner, target repo scaffolder, run/target locks, fresh-run provenance cleanup, and record/replay test backend.
 - `src/execution/` — Shared DAG traversal (`task-graph.ts`), `p-limit` concurrency (`parallel-executor.ts`), and retry helper (`retry.ts`).
 - `src/budget/`, `src/observability/`, `src/logging/` — Token/cost tracking (wrapping Cadre), JSONL invocation metrics, Markdown/JSON observability reports, and structured logging.
-- `agents/templates/` — Bundled Markdown templates for all 13 active scenarios and shared fragments in `_partials/`.
+- `agents/templates/` — Bundled Markdown templates for all 14 active scenarios and shared fragments in `_partials/`.
 
 ## Pipeline Phases
 
@@ -64,7 +64,7 @@ migration.config.json → MigrationRuntime (run locks + preflight)
 | 0 | KB Indexing | *(runtime — Lore)* | SCIP-only (LSP disabled), v3 fingerprint, starts `aamf-kb` MCP server |
 | 1 | Task Graph Construction | *(runtime — Lore)* | Deterministic DAG + dependency summary; optional `oracle.captureCommand` |
 | 2 | Knowledge Base Construction | `knowledge-builder` | Single run for small repos; chunked parallel workers + synthesis for large repos |
-| 3 | Migration Strategy | `migration-planner`, `adjudicator` | Strategy + `compilation-units.json`, optional adjudication, task-graph re-projection, target scaffolding |
+| 3 | Migration Strategy | `migration-planner`, `adjudicator`, `interface-contract-designer` | Strategy + `compilation-units.json`, optional adjudication, task-graph re-projection, target scaffolding, optional compiled per-unit interface contracts |
 | 4 | Iterative Migration | `code-migrator`, `parity-verifier`, `test-writer`, `parity-failure-resolver` | `sync-epoch` (default) or serial `per-task` mode; shadow-Git transactions; incremental `aamf-kb-target` |
 | 5 | Final Parity Verification | `final-parity-checker`, `code-migrator`, `parity-failure-resolver` | Convergence loop (max 3 iterations) + optional `oracle.verifyCommand` / `oracle.differentialCommand` |
 | 6 | E2E Testing & Documentation | `e2e-test-crafter`, `test-writer`, `documentation-writer` | Suite plan → bounded `test-writer` batches → documentation |

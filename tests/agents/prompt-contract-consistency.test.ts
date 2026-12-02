@@ -26,6 +26,7 @@ interface JsonSchemaObject {
  */
 const RUNTIME_CONSUMED_OUTPUT_FIELDS: Partial<Record<AgentName, readonly string[]>> = {
   adjudicator: ['decision'],
+  'interface-contract-designer': ['contracts', 'errorTypes'],
   'parity-verifier': ['parity', 'issues'],
   'parity-failure-resolver': ['scopeReduced', 'strategyApplied', 'failureType', 'attempts'],
   'final-parity-checker': ['fixes'],
@@ -215,8 +216,21 @@ describe('Prompt ↔ contract static consistency', () => {
     const body = stripOutputSchemaSection(catalog.get('code-migrator').instructions);
 
     expect(body).toContain('payload.targetFiles');
+    expect(body).toContain('interface-contracts.md');
+    expect(body).toContain('buildProfiles');
+    expect(body).toContain('nonCodeAssets');
     expect(body).toMatch(/Phase 7/);
     expect(body).toMatch(/lib\.rs.*mod\.rs/i);
     expect(body).not.toMatch(/single C file with 20 functions may become multiple Rust modules/i);
+  });
+
+  it('references interface-contracts.md in parity-verifier and profiles/assets in planners', () => {
+    expect(stripOutputSchemaSection(catalog.get('parity-verifier').instructions)).toContain('interface-contracts.md');
+    const plannerBody = stripOutputSchemaSection(catalog.get('migration-planner').instructions);
+    expect(plannerBody).toContain('buildProfiles');
+    expect(plannerBody).toContain('nonCodeAssets');
+    const e2eBody = stripOutputSchemaSection(catalog.get('e2e-test-crafter').instructions);
+    expect(e2eBody).toContain('buildProfiles');
+    expect(e2eBody).toContain('nonCodeAssets');
   });
 });

@@ -569,6 +569,58 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     errors.push(msg);
   }
 
+  // 1b. Declared source build profiles & non-code assets
+  const buildProfiles = config.source.buildProfiles ?? [];
+  if (buildProfiles.length > 0) {
+    checks.push({
+      name: 'source.buildProfiles',
+      category: 'source',
+      status: 'ok',
+      message: `Configured ${buildProfiles.length} build profile(s): ${buildProfiles.map(p => p.name).join(', ')}`,
+    });
+  }
+
+  const nonCodeAssets = config.source.nonCodeAssets ?? [];
+  if (nonCodeAssets.length > 0) {
+    if (!sourceOk) {
+      checks.push({
+        name: 'source.nonCodeAssets',
+        category: 'source',
+        status: 'skipped',
+        message: `Skipped validating ${nonCodeAssets.length} declared non-code asset(s) because source path is unavailable`,
+      });
+    } else {
+      const missingAssets: string[] = [];
+      for (const asset of nonCodeAssets) {
+        const resolvedAsset = isAbsolute(asset.path)
+          ? asset.path
+          : resolve(config.source.path, asset.path);
+        try {
+          await stat(resolvedAsset);
+        } catch {
+          missingAssets.push(`${asset.path} (${asset.kind})`);
+        }
+      }
+      if (missingAssets.length === 0) {
+        checks.push({
+          name: 'source.nonCodeAssets',
+          category: 'source',
+          status: 'ok',
+          message: `Verified ${nonCodeAssets.length} declared non-code asset(s)`,
+        });
+      } else {
+        const msg = `Missing ${missingAssets.length} of ${nonCodeAssets.length} declared non-code asset(s): ${missingAssets.join(', ')}`;
+        checks.push({
+          name: 'source.nonCodeAssets',
+          category: 'source',
+          status: 'error',
+          message: msg,
+        });
+        errors.push(msg);
+      }
+    }
+  }
+
   // Resolve effective PATH from config.environment
   const resolvedPath = await (deps.resolvePath ?? resolveCommandPath)(config.environment);
   const effectivePath = resolvedPath ?? process.env.PATH ?? '';

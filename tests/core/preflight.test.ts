@@ -33,7 +33,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -509,4 +509,97 @@ describe('runPreflight', () => {
     expect(formatted).toContain('Migration Readiness Report');
     expect(formatted).toContain('n/a');
   }, 30_000);
+
+  it('reports configured buildProfiles and validates declared nonCodeAssets paths', async () => {
+    const projectRoot = await makeTempDir('aamf-preflight-assets-');
+    const sourceDir = join(projectRoot, 'src');
+    const corpusDir = join(sourceDir, 'tests', 'corpus');
+    await mkdir(corpusDir, { recursive: true });
+    await writeFile(join(corpusDir, 'sample.bin'), 'abc', 'utf-8');
+    await writeFile(join(sourceDir, 'schema.json'), '{}', 'utf-8');
+
+    const baseConfig = {
+      projectName: 'preflight-assets',
+      target: { language: 'rust', outputPath: join(projectRoot, 'target') },
+      agentBackend: { runtime: 'copilot' as const, cliCommand: 'echo', timeout: 300_000 },
+      options: {
+        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+      },
+    };
+
+    // Valid assets (both directory and file) + buildProfiles
+    const okReport = await runPreflight({
+      config: createMockConfig({
+        ...baseConfig,
+        source: {
+          path: sourceDir,
+          language: 'c',
+          buildProfiles: [
+            { name: 'avx2', defines: ['HAVE_AVX2=1'], platform: 'x86_64' },
+            { name: 'scalar', defines: ['DISABLE_SIMD=1'] },
+          ],
+          nonCodeAssets: [
+            { path: 'tests/corpus', kind: 'corpus' },
+            { path: 'schema.json', kind: 'schema' },
+          ],
+        },
+      }),
+      projectRoot,
+      skipIndexing: true,
+      writeReport: false,
+    });
+    expect(okReport.ready).toBe(true);
+    expect(okReport.checks.find(c => c.name === 'source.buildProfiles')).toMatchObject({
+      category: 'source',
+      status: 'ok',
+      message: expect.stringContaining('2 build profile(s)'),
+    });
+    expect(okReport.checks.find(c => c.name === 'source.nonCodeAssets')).toMatchObject({
+      category: 'source',
+      status: 'ok',
+      message: expect.stringContaining('2 declared non-code asset(s)'),
+    });
+
+    // Missing declared non-code asset -> error check and ready=false
+    const missingReport = await runPreflight({
+      config: createMockConfig({
+        ...baseConfig,
+        source: {
+          path: sourceDir,
+          language: 'c',
+          nonCodeAssets: [
+            { path: 'schema.json', kind: 'schema' },
+            { path: 'tests/missing-corpus.bin', kind: 'corpus' },
+          ],
+        },
+      }),
+      projectRoot,
+      skipIndexing: true,
+      writeReport: false,
+    });
+    expect(missingReport.ready).toBe(false);
+    expect(missingReport.checks.find(c => c.name === 'source.nonCodeAssets')).toMatchObject({
+      category: 'source',
+      status: 'error',
+      message: expect.stringContaining('tests/missing-corpus.bin (corpus)'),
+    });
+    expect(missingReport.errors.some(e => e.includes('tests/missing-corpus.bin'))).toBe(true);
+
+    // Unavailable source path -> nonCodeAssets check skipped
+    const skippedAssetsReport = await runPreflight({
+      config: createMockConfig({
+        ...baseConfig,
+        source: {
+          path: join(projectRoot, 'nonexistent-source'),
+          language: 'c',
+          nonCodeAssets: [{ path: 'schema.json', kind: 'schema' }],
+        },
+      }),
+      projectRoot,
+      skipIndexing: true,
+      writeReport: false,
+    });
+    expect(skippedAssetsReport.ready).toBe(false);
+    expect(skippedAssetsReport.checks.find(c => c.name === 'source.nonCodeAssets')?.status).toBe('skipped');
+  });
 });

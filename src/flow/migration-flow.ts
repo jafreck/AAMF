@@ -36,6 +36,8 @@ import {
   runPhase3Adjudication,
   runPhase3Reproject,
   runPhase3Scaffold,
+  shouldRunPhase3Contracts,
+  runPhase3Contracts,
 } from './steps/planning.js';
 import { buildPhase4Subflow, computePhase4RunnerOptions } from './steps/migration.js';
 import {
@@ -153,9 +155,20 @@ export function createMigrationFlow(
       dependsOn: ['phase-3-reproject'],
       run: runPhase3Scaffold,
     }),
+    conditional<MigrationFlowContext>({
+      id: 'phase-3-contracts',
+      dependsOn: ['phase-3-scaffold'],
+      when: shouldRunPhase3Contracts,
+      then: [
+        step<MigrationFlowContext>({
+          id: 'phase-3-contracts-run',
+          run: runPhase3Contracts,
+        }),
+      ],
+    }),
     gate<MigrationFlowContext>({
       id: 'budget-check-3',
-      dependsOn: ['phase-3-scaffold'],
+      dependsOn: ['phase-3-contracts'],
       evaluate: budgetOk,
     }),
 

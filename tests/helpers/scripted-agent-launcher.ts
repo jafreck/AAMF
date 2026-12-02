@@ -85,6 +85,13 @@ export class ScriptedAgentLauncher {
       case 'migration-planner':
         await write(join(context.outputPath, 'strategy.md'), '# Migration Strategy\n');
         break;
+      case 'interface-contract-designer': {
+        const unit = this.record(context.payload?.unit);
+        const unitId = typeof unit?.id === 'string' ? unit.id : 'unit';
+        const safeId = unitId.replace(/[^a-zA-Z0-9_$]/g, '_');
+        await write(join(context.outputPath, `${safeId}-contract.ts`), `export interface ${safeId}_Contract { ok: boolean; }\n`);
+        break;
+      }
       case 'code-migrator': {
         const targetFiles = this.stringArray(context.payload?.targetFiles);
         for (const targetFile of targetFiles) {
@@ -144,6 +151,23 @@ export class ScriptedAgentLauncher {
           tradeOffs: ['Later complete CLI usability'],
           risks: [{ description: 'Integration defects', mitigation: 'Independent interoperability fixtures' }],
         },
+      };
+    }
+    if (context.agent === 'interface-contract-designer') {
+      const unit = this.record(context.payload?.unit);
+      const unitId = typeof unit?.id === 'string' ? unit.id : 'unit';
+      const safeId = unitId.replace(/[^a-zA-Z0-9_$]/g, '_');
+      return {
+        ...base,
+        contracts: [
+          {
+            name: `${safeId}_Contract`,
+            kind: 'interface',
+            modulePath: `${safeId}-contract.ts`,
+            signature: `export interface ${safeId}_Contract { ok: boolean; }`,
+          },
+        ],
+        errorTypes: [],
       };
     }
     if (context.agent === 'parity-verifier') {

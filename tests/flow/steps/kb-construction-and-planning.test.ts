@@ -12,7 +12,12 @@ import { openDb, presentationLineToStorage } from '@jafreck/lore';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { launchKnowledgeBuilder, buildKbChunks, shouldUseChunkedKb } from '../../../src/flow/steps/kb-construction.js';
 import type { DependencySummary } from '../../../src/core/task-projector.js';
-import { launchMigrationPlanner } from '../../../src/flow/steps/planning.js';
+import {
+  launchMigrationPlanner,
+  runPhase3Contracts,
+  shouldRunPhase3Contracts,
+  renderInterfaceContractsMarkdown,
+} from '../../../src/flow/steps/planning.js';
 import { buildPhase4Subflow, computePhase4Concurrency } from '../../../src/flow/steps/migration.js';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
@@ -737,5 +742,255 @@ describe('launchMigrationPlanner', () => {
     const resumedSubflow = await buildPhase4Subflow(env.flowCtx);
     const resumedTaskIds = [...new Set(resumedSubflow.nodes.map(n => n.id.split('/')[0]))].sort();
     expect(resumedTaskIds).toEqual(persistedTasks.map(t => t.id).sort());
+  });
+});
+
+// ─── Phase 3.5 — Compiled Per-Unit Target Interface Contracts ───────────────
+
+describe('runPhase3Contracts', () => {
+  it('shouldRunPhase3Contracts reflects options.interfaceContracts.enabled (default false)', async () => {
+    env = await setupFlowTest(createMockLauncher());
+    expect(shouldRunPhase3Contracts(env.flowCtx)).toBe(false);
+    await env.cleanup();
+
+    env = await setupFlowTest(createMockLauncher(), {
+      options: { interfaceContracts: { enabled: false } },
+    });
+    expect(shouldRunPhase3Contracts(env.flowCtx)).toBe(false);
+    await env.cleanup();
+
+    env = await setupFlowTest(createMockLauncher(), {
+      options: { interfaceContracts: { enabled: true } },
+    });
+    expect(shouldRunPhase3Contracts(env.flowCtx)).toBe(true);
+  });
+
+  it('skips cleanly when compilation-units.json is absent or empty', async () => {
+    env = await setupFlowTest(createMockLauncher(), {
+      options: { interfaceContracts: { enabled: true } },
+    });
+
+    const absent = await runPhase3Contracts(env.flowCtx);
+    expect(absent).toEqual({ unitCount: 0, contractCount: 0 });
+    expect(env.mockLauncher.invocations).toHaveLength(0);
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), '[]');
+    const empty = await runPhase3Contracts(env.flowCtx);
+    expect(empty).toEqual({ unitCount: 0, contractCount: 0 });
+    expect(env.mockLauncher.invocations).toHaveLength(0);
+  });
+
+  it('runs interface-contract-designer in topological order, passes transitive upstreamContracts, verifies build, indexes accepted files, and persists artifacts', async () => {
+    const unitOrder: string[] = [];
+    const seenUpstreamByUnit = new Map<string, string[]>();
+    const indexedBatches: string[][] = [];
+
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent !== 'interface-contract-designer') return {};
+      const unitId = inv.workItemId.replace(/^contract-/, '');
+      unitOrder.push(unitId);
+      const relFile = `crates/${unitId}/src/contract.rs`;
+      return {
+        extensions: {
+          outputParsed: true,
+          outputFiles: [relFile],
+          structuredOutput: {
+            status: 'completed',
+            outputFiles: [relFile],
+            contracts: [
+              {
+                name: `${unitId}_Api`,
+                kind: 'trait',
+                modulePath: relFile,
+                signature: `pub trait ${unitId}_Api {}`,
+                notes: `Public API for ${unitId}`,
+              },
+            ],
+            errorTypes: [`${unitId}Error`],
+            notes: `Compiled contract for ${unitId}`,
+          },
+        },
+      };
+    });
+
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'interface-contract-designer') {
+        const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
+        const unit = ctxJson.payload?.unit as CompilationUnit;
+        const upstream = (ctxJson.payload?.upstreamContracts as Array<{ unitId: string }>) ?? [];
+        seenUpstreamByUnit.set(unit.id, upstream.map(u => u.unitId));
+
+        // Write a real target file so shadow-Git records changedPaths
+        const contractFile = join(env.ctx.config.target.outputPath, 'crates', unit.id, 'src', 'contract.rs');
+        await mkdir(join(contractFile, '..'), { recursive: true });
+        await writeFile(contractFile, `pub trait ${unit.id}_Api {}\n`, 'utf-8');
+      }
+      return launcherFn(inv);
+    }, {
+      target: {
+        language: 'rust',
+        buildCommand: 'true',
+      },
+      options: {
+        interfaceContracts: { enabled: true },
+      },
+    });
+
+    env.ctx.targetIndexer = {
+      updateForFiles: async (files: string[]) => {
+        indexedBatches.push([...files]);
+      },
+      invalidate: async () => {},
+    } as unknown as MigrationFlowContext['targetIndexer'];
+
+    // Intentionally list units in reverse dependency order: app -> mid -> core
+    const units: CompilationUnit[] = [
+      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['mid'] },
+      { id: 'mid', name: 'Mid', targetPath: 'crates/mid', sourceFiles: ['src/mid.c'], dependsOn: ['core'] },
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units, null, 2));
+
+    const result = await runPhase3Contracts(env.flowCtx);
+
+    expect(unitOrder).toEqual(['core', 'mid', 'app']);
+    expect(seenUpstreamByUnit.get('core')).toEqual([]);
+    expect(seenUpstreamByUnit.get('mid')).toEqual(['core']);
+    expect(seenUpstreamByUnit.get('app')).toEqual(['core', 'mid']);
+    expect(result.unitCount).toBe(3);
+    expect(result.contractCount).toBe(3);
+    expect(result.contractsJsonPath).toBe(join(env.ctx.paths.artifactsPlanningDir, 'interface-contracts.json'));
+    expect(result.contractsMarkdownPath).toBe(join(env.ctx.paths.artifactsPlanningDir, 'interface-contracts.md'));
+
+    // Persisted JSON & Markdown contracts exist and contain all units
+    const persistedJson = JSON.parse(await readFile(result.contractsJsonPath!, 'utf-8')) as Array<{ unitId: string }>;
+    expect(persistedJson.map(c => c.unitId)).toEqual(['core', 'mid', 'app']);
+    const persistedMd = await readFile(result.contractsMarkdownPath!, 'utf-8');
+    expect(persistedMd).toContain('# Target Interface Contracts');
+    expect(persistedMd).toContain('core_Api');
+    expect(persistedMd).toContain('mid_Api');
+    expect(persistedMd).toContain('app_Api');
+    expect(persistedMd).toContain('coreError');
+
+    // Target index was updated both between units and with accepted changedPaths
+    expect(indexedBatches.length).toBeGreaterThanOrEqual(3);
+    const finalIndexed = indexedBatches[indexedBatches.length - 1]!;
+    expect(finalIndexed.some(f => f.endsWith(join('crates', 'core', 'src', 'contract.rs')))).toBe(true);
+    expect(finalIndexed.some(f => f.endsWith(join('crates', 'app', 'src', 'contract.rs')))).toBe(true);
+    expect(await env.ctx.targetChanges.has('phase-3-contracts')).toBe(false);
+
+    // Phase 4 code-migrator context automatically includes interface-contracts.md
+    const migratorCtx = env.ctx.contextBuilder.assembleContext('code-migrator', 4, 'task-001', {
+      sourceFiles: ['src/core.c'],
+      targetFiles: ['crates/core/src/core.rs'],
+    });
+    expect(migratorCtx.context.inputFiles).toContain(result.contractsMarkdownPath);
+  });
+
+  it('rolls back shadow-Git transaction cleanly when build verification or agent output fails', async () => {
+    const units: CompilationUnit[] = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    // Case 1: buildCommand failure rolls back written contract file
+    env = await setupFlowTest(async (inv) => {
+      const contractFile = join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'contract.rs');
+      await mkdir(join(contractFile, '..'), { recursive: true });
+      await writeFile(contractFile, 'broken rust syntax !!!\n', 'utf-8');
+      return createMockLauncher(() => ({
+        extensions: {
+          outputParsed: true,
+          outputFiles: ['crates/core/src/contract.rs'],
+          structuredOutput: { status: 'completed', outputFiles: ['crates/core/src/contract.rs'], contracts: [], errorTypes: [] },
+        },
+      }))(inv);
+    }, {
+      target: { language: 'rust', buildCommand: 'false' },
+      options: { interfaceContracts: { enabled: true } },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
+
+    await expect(runPhase3Contracts(env.flowCtx)).rejects.toThrow(/Interface contract build verification failed/);
+    expect(await env.ctx.targetChanges.has('phase-3-contracts')).toBe(false);
+    expect(await fileExists(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'contract.rs'))).toBe(false);
+    expect(await fileExists(join(env.ctx.paths.artifactsPlanningDir, 'interface-contracts.json'))).toBe(false);
+    await env.cleanup();
+
+    // Case 2: invalid structured output rolls back cleanly
+    env = await setupFlowTest(createMockLauncher(() => ({
+      extensions: {
+        outputParsed: true,
+        structuredOutput: { status: 'completed', contracts: [{ name: '' }] },
+      },
+    })), {
+      options: { interfaceContracts: { enabled: true } },
+    });
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
+
+    await expect(runPhase3Contracts(env.flowCtx)).rejects.toThrow(/Invalid interface-contract-designer output/);
+    expect(await env.ctx.targetChanges.has('phase-3-contracts')).toBe(false);
+    await env.cleanup();
+
+    // Case 3: non-completed status rolls back cleanly
+    env = await setupFlowTest(createMockLauncher(() => ({
+      extensions: {
+        outputParsed: true,
+        structuredOutput: { status: 'needs-review', outputFiles: [], contracts: [], errorTypes: [] },
+      },
+    })), {
+      options: { interfaceContracts: { enabled: true } },
+    });
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
+
+    await expect(runPhase3Contracts(env.flowCtx)).rejects.toThrow(/did not complete for unit core/);
+    expect(await env.ctx.targetChanges.has('phase-3-contracts')).toBe(false);
+    await env.cleanup();
+
+    // Case 4: agent process failure rolls back cleanly
+    env = await setupFlowTest(createFailingLauncher(['interface-contract-designer'], 'agent boom'), {
+      options: { interfaceContracts: { enabled: true } },
+    });
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
+
+    await expect(runPhase3Contracts(env.flowCtx)).rejects.toThrow(/agent boom/);
+    expect(await env.ctx.targetChanges.has('phase-3-contracts')).toBe(false);
+    await env.cleanup();
+
+    // Case 5: cyclic compilation units roll back cleanly with MigrationError
+    env = await setupFlowTest(createMockLauncher(), {
+      options: { interfaceContracts: { enabled: true } },
+    });
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'a', name: 'A', targetPath: 'crates/a', sourceFiles: ['a.c'], dependsOn: ['b'] },
+      { id: 'b', name: 'B', targetPath: 'crates/b', sourceFiles: ['b.c'], dependsOn: ['a'] },
+    ]));
+
+    await expect(runPhase3Contracts(env.flowCtx)).rejects.toThrow(/Circular dependency/);
+    expect(await env.ctx.targetChanges.has('phase-3-contracts')).toBe(false);
+  });
+
+  it('renderInterfaceContractsMarkdown handles empty lists and notes cleanly', () => {
+    const md = renderInterfaceContractsMarkdown([
+      {
+        unitId: 'core',
+        unitName: 'Core',
+        targetPath: 'crates/core',
+        dependsOn: [],
+        outputFiles: [],
+        contracts: [],
+        errorTypes: [],
+      },
+    ]);
+    expect(md).toContain('## Unit: Core (`core`)');
+    expect(md).toContain('**Depends on:** none');
+    expect(md).toContain('**Error types:** none');
   });
 });

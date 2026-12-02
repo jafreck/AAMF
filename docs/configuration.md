@@ -124,6 +124,8 @@ Relative paths in `source.path` and `target.outputPath` are resolved relative to
 | `source.includePatterns` | `string[]` | `['**/*']` | Source globs intersected with the Lore walker and SCIP scope. |
 | `source.entryPoints` | `string[]` | — | Top-level entry files verified at startup and used to guide analysis. |
 | `source.excludePatterns` | `string[]` | `['node_modules', '.git', 'dist', 'build', '__pycache__']` | Patterns excluded from walking and SCIP indexing (normalized once for both Lore and task projection). |
+| `source.buildProfiles` | `Array<{ name, defines?, platform?, notes? }>` | — | Explicit preprocessor/feature-flag build profiles (`#ifdef` matrices, SIMD fallback policy, OS-specific I/O) not captured by a single SCIP compilation database. Reported in preflight and injected into agent contexts. |
+| `source.nonCodeAssets` | `Array<{ path, kind?, targetPath?, notes? }>` | — | Declared non-code assets (`fixture`, `corpus`, `config`, `build`, `schema`, `asset`, `other`) validated during preflight and injected into agent contexts so test corpora, CLI fixtures, and schemas are not silently dropped. |
 
 #### Target (`target`)
 
@@ -236,6 +238,12 @@ AAMF publishes commits only after a transaction is durably accepted in its shado
 | `options.git.allowEmptyTaskCommits` | `boolean` | `true` | Allow empty commits when an accepted task produces no file diffs. |
 | `options.git.authorName` | `string` | `'AAMF Migration Bot'` | Fallback Git author name when repository identity is unset. |
 | `options.git.authorEmail` | `string` | `'aamf@local.invalid'` | Fallback Git author email when repository identity is unset. |
+
+#### Interface Contracts (`options.interfaceContracts`)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `options.interfaceContracts.enabled` | `boolean` | `false` | Enable optional Phase 3.5 compiled per-unit target interface contracts (`interface-contract-designer`) after target scaffolding. Compiles public types, error enums, traits/interfaces, and module paths per compilation unit in topological order, persists `artifacts/planning/interface-contracts.{json,md}`, and threads `interface-contracts.md` into Phase 4 contexts. |
 
 #### Idiomatic Refactor (`options.idiomaticRefactor`)
 
