@@ -209,14 +209,26 @@ export async function buildPhase4Subflow(
   if (executionMode === 'sync-epoch') {
     for (let epochIndex = 0; epochIndex < plannedEpochs.length; epochIndex++) {
       const epochPrefix = `${SYNC_EPOCH_FLOW_ID}/epoch-${epochIndex}-`;
+      const completionRef = {
+        executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-${epochIndex}-commit`,
+        flowId: SYNC_EPOCH_FLOW_ID,
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+      };
       for (const task of plannedEpochs[epochIndex]!.tasks) {
-        ctx.targetChanges.bindTask(task.id, `phase-4-epoch-${epochIndex}`, epochPrefix);
+        ctx.targetChanges.bindTask(task.id, `phase-4-epoch-${epochIndex}`, epochPrefix, completionRef);
       }
     }
   } else {
     for (const task of sortedTasks) {
       const taskPrefix = `${PER_TASK_FLOW_ID}/${task.id}/`;
-      ctx.targetChanges.bindTask(task.id, `phase-4-task-${task.id}`, taskPrefix);
+      const completionRef = {
+        executionId: `${PER_TASK_FLOW_ID}/${task.id}/complete`,
+        flowId: PER_TASK_FLOW_ID,
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+      };
+      ctx.targetChanges.bindTask(task.id, `phase-4-task-${task.id}`, taskPrefix, completionRef);
     }
   }
 

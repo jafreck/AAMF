@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -204,5 +204,72 @@ describe('MigrationRunLock', () => {
     // Once project A releases, project B can acquire cleanly
     await projectBLock.acquire();
     await projectBLock.release();
+  });
+
+  it('acquires atomically under concurrent contention with exactly one winner and zero leaked temp files', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-run-lock-concurrent-'));
+    const lockDir = join(tempDir, 'state');
+    const lockPath = join(lockDir, 'run.lock');
+    const logger = createSilentLogger(tempDir);
+
+    const contenders = Array.from({ length: 16 }, (_, idx) =>
+      new MigrationRunLock(lockPath, logger, 'proj', `run-${idx}`, process.pid, 'host-a'),
+    );
+
+    const results = await Promise.allSettled(contenders.map(lock => lock.acquire()));
+    const winners = results.filter(r => r.status === 'fulfilled');
+    const losers = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(contenders.length - 1);
+    for (const loser of losers) {
+      expect(loser.reason).toBeInstanceOf(ActiveMigrationRunError);
+    }
+
+    // Lock file must contain complete, valid JSON owned by the winning contender
+    const winnerIndex = results.findIndex(r => r.status === 'fulfilled');
+    const metadata = JSON.parse(await readFile(lockPath, 'utf-8'));
+    expect(metadata.runId).toBe(`run-${winnerIndex}`);
+    expect(metadata.pid).toBe(process.pid);
+
+    // No temp files may remain in the lock directory
+    const entries = await readdir(lockDir);
+    expect(entries).toEqual(['run.lock']);
+
+    await contenders[winnerIndex]!.release();
+    expect(await readdir(lockDir)).toEqual([]);
+  });
+
+  it('waits past grace period before deleting a freshly created empty lock file that populates with an active owner', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-run-lock-grace-'));
+    const lockPath = join(tempDir, 'run.lock');
+    const logger = createSilentLogger(tempDir);
+
+    // Simulate a non-atomic external writer creating an empty lock file and populating it shortly after
+    await writeFile(lockPath, '', 'utf-8');
+    const populateTimer = setTimeout(() => {
+      void writeFile(
+        lockPath,
+        JSON.stringify({
+          version: 1,
+          projectName: 'proj',
+          runId: 'external-active',
+          pid: process.pid,
+          hostname: 'host-a',
+          acquiredAt: new Date().toISOString(),
+        }),
+        'utf-8',
+      );
+    }, 15);
+
+    try {
+      const contender = new MigrationRunLock(lockPath, logger, 'proj', 'run-new', process.pid, 'host-a');
+      await expect(contender.acquire()).rejects.toBeInstanceOf(ActiveMigrationRunError);
+
+      const metadata = JSON.parse(await readFile(lockPath, 'utf-8'));
+      expect(metadata.runId).toBe('external-active');
+    } finally {
+      clearTimeout(populateTimer);
+    }
   });
 });

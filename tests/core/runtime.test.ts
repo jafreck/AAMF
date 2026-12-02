@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hostname, tmpdir } from 'node:os';
@@ -6,7 +7,10 @@ import { MigrationRuntime, validateSourceAvailability } from '../../src/core/run
 import type { MigrationResult } from '../../src/agents/types.js';
 import type { FlowRunResult } from '@cadre-dev/framework/flow';
 import { Logger } from '../../src/logging/logger.js';
-import { CheckpointManager } from '../../src/core/checkpoint.js';
+import { CheckpointManager, MigrationIdentityMismatchError } from '../../src/core/checkpoint.js';
+import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
+import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
+import { SYNC_EPOCH_FLOW_ID } from '../../src/flow/steps/phase4-sync-epoch.js';
 import { ACTIVE_AGENT_NAMES } from '../../src/agents/registry.js';
 import { formatDuration } from '../../src/util/format.js';
 
@@ -958,6 +962,200 @@ describe('MigrationRuntime', () => {
       expect(runtime.flowContext.targetKbServer).toBeUndefined();
       expect(runtime.flowContext.kbServer).toBeUndefined();
       expect(runtime.flowContext.embedder).toBeUndefined();
+    });
+
+    it('fails fast during initialize when git.enabled=true and commitPerTask=false in per-task mode', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'aamf-invalid-git-cfg-'));
+      const sourceDir = join(root, 'source');
+      const configPath = join(root, 'migration.config.json');
+      await mkdir(sourceDir, { recursive: true });
+      await writeFile(join(sourceDir, 'main.py'), 'print("ok")\n', 'utf-8');
+      await writeFile(configPath, JSON.stringify({
+        projectName: 'bad-git-cfg',
+        source: { path: './source', language: 'python', entryPoints: ['main.py'] },
+        target: { language: 'typescript', outputPath: './target' },
+        options: {
+          executionMode: 'per-task',
+          git: { enabled: true, commitPerTask: false },
+        },
+      }));
+
+      const runtime = new MigrationRuntime();
+      await expect(
+        runtime.initialize({ configPath, logLevel: 'error', silentConsole: true }),
+      ).rejects.toThrow(/commitPerTask=false/);
+
+      await rm(root, { recursive: true, force: true });
+    });
+
+    it('rejects resume and --from-phase when migrationIdentity does not match stored checkpoint', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'aamf-identity-runtime-'));
+      const sourceDir = join(root, 'source');
+      const targetA = join(root, 'target-a');
+      const targetB = join(root, 'target-b');
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(targetA, { recursive: true });
+      await mkdir(targetB, { recursive: true });
+      await writeFile(join(sourceDir, 'main.py'), 'print("ok")\n', 'utf-8');
+
+      const configPathA = join(root, 'config-a.json');
+      const configPathB = join(root, 'config-b.json');
+      await writeFile(configPathA, JSON.stringify({
+        projectName: 'id-check',
+        source: { path: './source', language: 'python', entryPoints: ['main.py'] },
+        target: { language: 'typescript', outputPath: './target-a' },
+        options: { git: { enabled: false } },
+      }));
+      await writeFile(configPathB, JSON.stringify({
+        projectName: 'id-check',
+        source: { path: './source', language: 'python', entryPoints: ['main.py'] },
+        target: { language: 'typescript', outputPath: './target-b' },
+        options: { git: { enabled: false } },
+      }));
+
+      const noopLauncher = () => ({
+        init: vi.fn().mockResolvedValue(undefined),
+        launchAgent: vi.fn(),
+        getResolvedPath: vi.fn().mockReturnValue(undefined),
+      });
+
+      // Seed checkpoint with config A via dry-run
+      const first = new MigrationRuntime({ createAgentLauncher: noopLauncher });
+      await first.initialize({ configPath: configPathA, dryRun: true, logLevel: 'error', silentConsole: true });
+      await first.run();
+
+      // Resume with config B (different targetOutputPath) must fail fast with MigrationIdentityMismatchError
+      const second = new MigrationRuntime({ createAgentLauncher: noopLauncher });
+      await second.initialize({ configPath: configPathB, resume: true, dryRun: true, logLevel: 'error', silentConsole: true });
+      await expect(second.run()).rejects.toBeInstanceOf(MigrationIdentityMismatchError);
+
+      // --from-phase with config B must also fail fast with MigrationIdentityMismatchError
+      const third = new MigrationRuntime({ createAgentLauncher: noopLauncher });
+      await third.initialize({ configPath: configPathB, fromPhase: 2, dryRun: true, logLevel: 'error', silentConsole: true });
+      await expect(third.run()).rejects.toBeInstanceOf(MigrationIdentityMismatchError);
+
+      await rm(root, { recursive: true, force: true });
+    });
+
+    it('reconciles Cadre completedExecutionIds and publishes idempotently on startup recovery of accepted and published journals', async () => {
+      const { FlowRunner } = await import('@cadre-dev/framework/flow');
+      const flowRunnerRunSpy = vi.spyOn(FlowRunner.prototype, 'run')
+        .mockResolvedValue(makeCompletedFlowResult());
+
+      const root = await mkdtemp(join(tmpdir(), 'aamf-startup-reconcile-'));
+      try {
+        const sourceDir = join(root, 'source');
+        const targetDir = join(root, 'target');
+        await mkdir(sourceDir, { recursive: true });
+        await mkdir(targetDir, { recursive: true });
+        await writeFile(join(sourceDir, 'main.py'), 'print("ok")\n', 'utf-8');
+
+        execFileSync('git', ['init', '--quiet'], { cwd: targetDir });
+        execFileSync('git', ['config', 'user.name', 'AAMF Test'], { cwd: targetDir });
+        execFileSync('git', ['config', 'user.email', 'aamf-test@local.invalid'], { cwd: targetDir });
+        await writeFile(join(targetDir, 'base.txt'), 'base\n', 'utf-8');
+        execFileSync('git', ['add', '-A'], { cwd: targetDir });
+        execFileSync('git', ['commit', '--quiet', '-m', 'initial'], { cwd: targetDir });
+
+        const configPath = join(root, 'migration.config.json');
+        await writeFile(configPath, JSON.stringify({
+          projectName: 'reconcile-test',
+          source: { path: './source', language: 'python', entryPoints: ['main.py'] },
+          target: { language: 'typescript', outputPath: './target' },
+          options: {
+            executionMode: 'sync-epoch',
+            git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false },
+          },
+        }));
+
+        const paths = buildRuntimePaths(root, 'reconcile-test');
+        const logger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
+
+        // Seed checkpoint (phases 0-3 complete) and an accepted-pending-publish journal for epoch-0
+        const seedCheckpoint = new CheckpointManager(paths.root, logger);
+        await seedCheckpoint.load('reconcile-test', { fresh: true });
+        const changes = new TargetChangeSetManager(targetDir, paths.stateDir, logger);
+        const completionRef = {
+          executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`,
+          flowId: SYNC_EPOCH_FLOW_ID,
+          ownerPhase: 4,
+          subflowKey: 'phase-4',
+        };
+        await changes.begin('phase-4-epoch-0', {
+          taskIds: ['task-1'],
+          executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-0-`,
+          completionRef,
+        });
+        await writeFile(join(targetDir, 'epoch0.ts'), 'export const e0 = true;\n', 'utf-8');
+        await changes.accept('phase-4-epoch-0', {
+          publish: { commitMessage: 'aamf: epoch 0 — 1 task(s) [task-1]', allowEmpty: false },
+          completionRef,
+        });
+
+        const noopLauncher = () => ({
+          init: vi.fn().mockResolvedValue(undefined),
+          launchAgent: vi.fn(),
+          getResolvedPath: vi.fn().mockReturnValue(undefined),
+        });
+
+        // Resume: startup recovery must publish commit, mark task-1 complete, record completionRef, and release journal
+        const runtime = new MigrationRuntime({ createAgentLauncher: noopLauncher });
+        await runtime.initialize({ configPath, resume: true, logLevel: 'error', silentConsole: true });
+        vi.spyOn(runtime as any, 'printSummary').mockImplementation(() => {});
+        const result = await runtime.run();
+        expect(result.success).toBe(true);
+
+        const afterCheckpoint = new CheckpointManager(paths.root, logger);
+        await afterCheckpoint.load('reconcile-test', { readOnly: true });
+        expect(afterCheckpoint.getState().completedTasks).toContain('task-1');
+        expect(afterCheckpoint.hasCompletedExecution(completionRef)).toBe(true);
+        expect(await changes.has('phase-4-epoch-0')).toBe(false);
+        expect(execFileSync('git', ['log', '-1', '--pretty=%s'], { cwd: targetDir, encoding: 'utf-8' }).trim())
+          .toBe('aamf: epoch 0 — 1 task(s) [task-1]');
+        expect(execFileSync('git', ['status', '--porcelain'], { cwd: targetDir, encoding: 'utf-8' }).trim()).toBe('');
+
+        // Now test published-pending-release recovery: commit already exists, no duplicate commit, execution ID recorded
+        const commitCountBefore = Number(execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: targetDir, encoding: 'utf-8' }).trim());
+        const completionRef1 = {
+          executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-1-commit`,
+          flowId: SYNC_EPOCH_FLOW_ID,
+          ownerPhase: 4,
+          subflowKey: 'phase-4',
+        };
+        await changes.begin('phase-4-epoch-1', {
+          taskIds: ['task-2'],
+          executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-1-`,
+          completionRef: completionRef1,
+        });
+        await writeFile(join(targetDir, 'epoch1.ts'), 'export const e1 = true;\n', 'utf-8');
+        await changes.accept('phase-4-epoch-1', {
+          publish: { commitMessage: 'aamf: epoch 1 — 1 task(s) [task-2]', allowEmpty: false },
+          completionRef: completionRef1,
+        });
+        execFileSync('git', ['add', 'epoch1.ts'], { cwd: targetDir });
+        execFileSync('git', ['commit', '--quiet', '-m', 'aamf: epoch 1 — 1 task(s) [task-2]'], { cwd: targetDir });
+        const publishedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: targetDir, encoding: 'utf-8' }).trim();
+        await changes.markPublished('phase-4-epoch-1', publishedSha);
+
+        const runtime2 = new MigrationRuntime({ createAgentLauncher: noopLauncher });
+        await runtime2.initialize({ configPath, resume: true, logLevel: 'error', silentConsole: true });
+        vi.spyOn(runtime2 as any, 'printSummary').mockImplementation(() => {});
+        const result2 = await runtime2.run();
+        expect(result2.success).toBe(true);
+
+        const commitCountAfter = Number(execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: targetDir, encoding: 'utf-8' }).trim());
+        expect(commitCountAfter).toBe(commitCountBefore + 1);
+        const afterCheckpoint2 = new CheckpointManager(paths.root, logger);
+        await afterCheckpoint2.load('reconcile-test', { readOnly: true });
+        expect(afterCheckpoint2.getState().completedTasks).toContain('task-2');
+        expect(afterCheckpoint2.hasCompletedExecution(completionRef1)).toBe(true);
+        expect(await changes.has('phase-4-epoch-1')).toBe(false);
+
+        await logger.flush();
+      } finally {
+        flowRunnerRunSpy.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
     });
   });
 });

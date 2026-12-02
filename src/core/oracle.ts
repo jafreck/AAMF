@@ -314,6 +314,7 @@ export async function runOracleVerify(
 export async function runOracleVerifyWithRecovery(
   ctx: MigrationFlowContext,
   signal: AbortSignal = ctx.signal,
+  completionRef?: import('./target-change-set.js').TransactionCompletionRef,
 ): Promise<OracleVerifyResult> {
   const start = Date.now();
   let verifyResult = await runOracleVerify(ctx, signal);
@@ -322,7 +323,7 @@ export async function runOracleVerifyWithRecovery(
   const maxAttempts = ctx.config.options.maxRetriesPerTask;
   const priorAttempts: PriorRecoveryAttempt[] = [];
   const oracleScope = 'phase-5-oracle-recovery';
-  await ctx.targetChanges.begin(oracleScope);
+  await ctx.targetChanges.begin(oracleScope, completionRef ? { completionRef } : undefined);
 
   try {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -396,7 +397,14 @@ export async function runOracleVerifyWithRecovery(
 
       verifyResult = await runOracleVerify(ctx, signal);
       if (verifyResult.passed) {
-        await finalizePhaseTransaction(ctx, oracleScope, PHASE.FINAL_PARITY, 'oracle verification fixes');
+        await finalizePhaseTransaction(
+          ctx,
+          oracleScope,
+          PHASE.FINAL_PARITY,
+          'oracle verification fixes',
+          undefined,
+          completionRef,
+        );
         ctx.logger.info(`Oracle verification recovered on attempt ${attempt}/${maxAttempts}`);
         return verifyResult;
       }

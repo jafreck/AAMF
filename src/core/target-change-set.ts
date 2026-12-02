@@ -108,6 +108,17 @@ export interface TransactionPublicationPlan {
   publishedCommitSha?: string;
 }
 
+export interface TransactionCompletionRef {
+  /** Cadre execution ID of the step node that commits/completes this transaction. */
+  executionId: string;
+  /** Cadre flowId owning that execution ID. */
+  flowId: string;
+  /** Owning pipeline phase (0-8). */
+  ownerPhase: number;
+  /** Subflow checkpoint key when the node belongs to a dynamic subflow; omit for top-level flow. */
+  subflowKey?: string;
+}
+
 export interface TransactionJournalEntry {
   version: 2;
   scopeId: string;
@@ -118,6 +129,7 @@ export interface TransactionJournalEntry {
   changedPaths?: string[];
   taskIds: string[];
   executionScopePrefix?: string;
+  completionRef?: TransactionCompletionRef;
   gitFingerprint?: TargetGitFingerprint;
   publication?: TransactionPublicationPlan;
 }
@@ -282,6 +294,7 @@ export class TargetChangeSetManager {
   private readonly tempDir: string;
   private readonly taskScopes = new Map<string, string>();
   private readonly scopePrefixes = new Map<string, string>();
+  private readonly scopeCompletionRefs = new Map<string, TransactionCompletionRef>();
   private shadowStoreInitialized = false;
 
   constructor(
@@ -294,10 +307,18 @@ export class TargetChangeSetManager {
     this.tempDir = join(stateDir, 'shadow-tmp');
   }
 
-  bindTask(taskId: string, scopeId: string, executionScopePrefix?: string): void {
+  bindTask(
+    taskId: string,
+    scopeId: string,
+    executionScopePrefix?: string,
+    completionRef?: TransactionCompletionRef,
+  ): void {
     this.taskScopes.set(taskId, scopeId);
     if (executionScopePrefix) {
       this.scopePrefixes.set(scopeId, executionScopePrefix);
+    }
+    if (completionRef) {
+      this.scopeCompletionRefs.set(scopeId, completionRef);
     }
   }
 
@@ -330,7 +351,11 @@ export class TargetChangeSetManager {
    */
   async begin(
     scopeId: string,
-    options: { taskIds?: string[]; executionScopePrefix?: string } = {},
+    options: {
+      taskIds?: string[];
+      executionScopePrefix?: string;
+      completionRef?: TransactionCompletionRef;
+    } = {},
   ): Promise<TransactionJournalEntry> {
     const existing = await this.readJournal(scopeId);
     if (existing) {
@@ -357,6 +382,7 @@ export class TargetChangeSetManager {
       .map(([taskId]) => taskId);
     const taskIds = [...new Set([...(options.taskIds ?? []), ...boundTaskIds])].sort();
     const executionScopePrefix = options.executionScopePrefix ?? this.scopePrefixes.get(scopeId);
+    const completionRef = options.completionRef ?? this.scopeCompletionRefs.get(scopeId);
 
     const entry: TransactionJournalEntry = {
       version: 2,
@@ -366,6 +392,7 @@ export class TargetChangeSetManager {
       baselineTree,
       taskIds,
       ...(executionScopePrefix ? { executionScopePrefix } : {}),
+      ...(completionRef ? { completionRef } : {}),
       gitFingerprint,
     };
 
@@ -384,6 +411,7 @@ export class TargetChangeSetManager {
     scopeId: string,
     options: {
       publish?: { commitMessage: string; allowEmpty?: boolean };
+      completionRef?: TransactionCompletionRef;
       releaseImmediately?: boolean;
     } = {},
   ): Promise<TransactionAcceptResult> {
@@ -391,6 +419,8 @@ export class TargetChangeSetManager {
     if (!entry) {
       throw new Error(`Cannot accept unknown target transaction "${scopeId}"`);
     }
+
+    const completionRef = options.completionRef ?? entry.completionRef ?? this.scopeCompletionRefs.get(scopeId);
 
     if (entry.status === 'active') {
       await this.assertGitMetadataUnchanged(scopeId, entry.gitFingerprint);
@@ -402,6 +432,7 @@ export class TargetChangeSetManager {
         status: 'accepted',
         candidateTree,
         changedPaths: diff.allChanged,
+        ...(completionRef ? { completionRef } : {}),
         publication: options.publish
           ? {
               required: true,
@@ -429,6 +460,10 @@ export class TargetChangeSetManager {
         candidateTree,
         changedPaths: diff.allChanged,
       };
+    }
+
+    if (completionRef && !entry.completionRef) {
+      await writeJson(this.journalPath(scopeId), { ...entry, completionRef });
     }
 
     const candidateTree = entry.candidateTree ?? entry.baselineTree;
@@ -987,6 +1022,7 @@ export class TargetChangeSetManager {
 
   private deleteBindings(scopeId: string): void {
     this.scopePrefixes.delete(scopeId);
+    this.scopeCompletionRefs.delete(scopeId);
     for (const [taskId, boundScope] of this.taskScopes.entries()) {
       if (boundScope === scopeId) this.taskScopes.delete(taskId);
     }

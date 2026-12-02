@@ -37,6 +37,7 @@ export {
 
 export {
   GitPublicationError,
+  assertValidGitConfiguration,
   isGitAutomationEnabled,
   ensureGitRepositoryReady,
   publishAcceptedTransaction,

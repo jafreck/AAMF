@@ -231,12 +231,22 @@ export function buildSyncEpochFlow(
     const fixId = `${idPrefix}-fix`;
     const checkId = `${idPrefix}-check`;
     const commitId = `${idPrefix}-commit`;
+    const epochCompletionRef = {
+      executionId: `${SYNC_EPOCH_FLOW_ID}/${commitId}`,
+      flowId: SYNC_EPOCH_FLOW_ID,
+      ownerPhase: 4,
+      subflowKey: 'phase-4',
+    };
 
     nodes.push(step<MigrationFlowContext>({
       id: startId,
       dependsOn: e > 0 ? [`epoch-${e - 1}-commit`] : undefined,
       run: async (c) => {
-        await c.context.targetChanges.begin(targetChangeScope, { taskIds: epochTaskIds });
+        await c.context.targetChanges.begin(targetChangeScope, {
+          taskIds: epochTaskIds,
+          executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-${e}-`,
+          completionRef: epochCompletionRef,
+        });
         if (c.context.phase4Snapshot) c.context.phase4Snapshot.epochCount++;
         c.context.logger.info(
           `Epoch ${e}: migrating ${epochTasks.length} task(s) spanning level(s) [${epoch.levels.join(', ')}]`,
@@ -399,6 +409,12 @@ export function buildSyncEpochFlow(
                 `Target index SCIP rebuild after epoch ${e} completed unit(s) [${completedUnits.join(', ')}]`,
               );
             }
+          },
+          {
+            executionId: c.executionId,
+            flowId: c.flowId,
+            ownerPhase: 4,
+            subflowKey: 'phase-4',
           },
         );
         c.context.logger.event({ type: 'epoch-sync-released', epoch: e, duration: 0 });

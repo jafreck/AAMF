@@ -3,7 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
+  CheckpointCorruptionError,
   CheckpointManager,
+  MigrationIdentityMismatchError,
   deriveCompletedPhases,
   deriveCurrentPhase,
 } from '../../src/core/checkpoint.js';
@@ -294,5 +296,129 @@ describe('CheckpointManager (native-flow execution authority)', () => {
     await manager.completePhase(0, '/out/0');
     await manager.resetFromPhase(0, nodeIdToPhase);
     expect(manager.getCompletedPhases()).toEqual([]);
+  });
+
+  it('recovers from checkpoint.backup.json when primary checkpoint.json is missing on resume', async () => {
+    await manager.load('test-project');
+    await manager.completePhase(0, '/out/0');
+    await manager.completePhase(1, '/out/1');
+
+    // Remove primary checkpoint.json while checkpoint.backup.json still holds prior valid state
+    await rm(join(tempDir, 'state', 'checkpoint.json'));
+
+    const resumedManager = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    const resumed = await resumedManager.load('test-project');
+    expect(resumedManager.getCompletedPhases()).toEqual([0]);
+    expect(resumed.resumeCount).toBe(1);
+  });
+
+  it('fails closed with CheckpointCorruptionError when all existing checkpoint files are corrupt', async () => {
+    await manager.load('test-project');
+    await manager.completePhase(0, '/out/0');
+
+    // Case 1: Both primary and backup are corrupt
+    await writeFile(join(tempDir, 'state', 'checkpoint.json'), '{corrupt-primary', 'utf-8');
+    await writeFile(join(tempDir, 'state', 'checkpoint.backup.json'), '{corrupt-backup', 'utf-8');
+
+    const resumedBoth = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    await expect(resumedBoth.load('test-project')).rejects.toBeInstanceOf(CheckpointCorruptionError);
+
+    // Case 2: Primary missing and backup is corrupt
+    await rm(join(tempDir, 'state', 'checkpoint.json'));
+    const resumedBackupOnly = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    await expect(resumedBackupOnly.load('test-project')).rejects.toBeInstanceOf(CheckpointCorruptionError);
+
+    // Case 3: Primary is corrupt and backup is missing
+    await writeFile(join(tempDir, 'state', 'checkpoint.json'), '{corrupt-primary', 'utf-8');
+    await rm(join(tempDir, 'state', 'checkpoint.backup.json'));
+    const resumedPrimaryOnly = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    await expect(resumedPrimaryOnly.load('test-project')).rejects.toBeInstanceOf(CheckpointCorruptionError);
+
+    // Explicit fresh=true is still allowed to overwrite corrupt files
+    const freshManager = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    const fresh = await freshManager.load('test-project', { fresh: true });
+    expect(fresh.resumeCount).toBe(0);
+    expect(freshManager.getCompletedPhases()).toEqual([]);
+  });
+
+  it('persists migrationIdentity and rejects resume when source, target, language, or executionMode differ', async () => {
+    const baseIdentity = {
+      sourcePath: '/canonical/src',
+      targetOutputPath: '/canonical/out',
+      targetLanguage: 'rust',
+      executionMode: 'sync-epoch',
+    };
+    const initial = await manager.load('test-project', { fresh: true, expectedIdentity: baseIdentity });
+    expect(initial.migrationIdentity).toEqual(baseIdentity);
+
+    // Resuming with matching identity succeeds
+    const matching = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    const resumed = await matching.load('test-project', { expectedIdentity: baseIdentity });
+    expect(resumed.resumeCount).toBe(1);
+
+    // Mismatched targetOutputPath fails fast (without silently falling back to backup)
+    const wrongTarget = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    await expect(
+      wrongTarget.load('test-project', {
+        expectedIdentity: { ...baseIdentity, targetOutputPath: '/canonical/other-out' },
+      }),
+    ).rejects.toBeInstanceOf(MigrationIdentityMismatchError);
+
+    // Mismatched sourcePath fails fast
+    const wrongSource = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    await expect(
+      wrongSource.load('test-project', {
+        expectedIdentity: { ...baseIdentity, sourcePath: '/canonical/other-src' },
+      }),
+    ).rejects.toThrow(/sourcePath/);
+
+    // Mismatched targetLanguage fails fast
+    const wrongLang = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    await expect(
+      wrongLang.load('test-project', {
+        expectedIdentity: { ...baseIdentity, targetLanguage: 'typescript' },
+      }),
+    ).rejects.toThrow(/targetLanguage/);
+
+    // Mismatched executionMode fails fast
+    const wrongMode = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    await expect(
+      wrongMode.load('test-project', {
+        expectedIdentity: { ...baseIdentity, executionMode: 'per-task' },
+      }),
+    ).rejects.toThrow(/executionMode/);
+  });
+
+  it('reconciles completed execution IDs durably in top-level and subflow snapshots', async () => {
+    await manager.load('test-project');
+    const subflowRef = {
+      executionId: 'phase-4-per-task/task-1/complete',
+      flowId: 'phase-4-per-task',
+      ownerPhase: 4,
+      subflowKey: 'phase-4',
+    };
+    expect(manager.hasCompletedExecution(subflowRef)).toBe(false);
+
+    await manager.recordCompletedExecution(subflowRef);
+    expect(manager.hasCompletedExecution(subflowRef)).toBe(true);
+    // Calling again is idempotent (no duplicates)
+    await manager.recordCompletedExecution(subflowRef);
+    expect(manager.getState().subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds).toEqual([
+      'phase-4-per-task/task-1/complete',
+    ]);
+
+    const topLevelRef = {
+      executionId: `${MIGRATION_FLOW_ID}/phase-3-scaffold`,
+      flowId: MIGRATION_FLOW_ID,
+      ownerPhase: 3,
+    };
+    await manager.recordCompletedExecution(topLevelRef);
+    expect(manager.hasCompletedExecution(topLevelRef)).toBe(true);
+
+    // Verify persistence across reload
+    const reloaded = new CheckpointManager(tempDir, createSilentLogger(tempDir));
+    await reloaded.load('test-project', { readOnly: true });
+    expect(reloaded.hasCompletedExecution(subflowRef)).toBe(true);
+    expect(reloaded.hasCompletedExecution(topLevelRef)).toBe(true);
   });
 });

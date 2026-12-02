@@ -1,10 +1,22 @@
-import { createHash } from 'node:crypto';
-import { open, readFile, realpath, rm } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { link, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { hostname, tmpdir } from 'node:os';
 import type { Logger } from '../logging/logger.js';
 import { ensureDir } from '../util/fs.js';
+
+const CORRUPT_LOCK_GRACE_MS = 50;
+const MAX_ACQUIRE_ATTEMPTS = 3;
+
+type LockReadResult =
+  | { kind: 'missing' }
+  | { kind: 'valid'; metadata: Partial<MigrationRunLockMetadata>; dev?: number; ino?: number }
+  | { kind: 'corrupt'; raw: string; mtimeMs?: number; dev?: number; ino?: number };
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolvePromise => setTimeout(resolvePromise, ms));
+}
 
 export interface MigrationRunLockMetadata {
   version: 1;
@@ -84,39 +96,61 @@ export class MigrationRunLock {
     if (this.acquired) return;
 
     await ensureDir(dirname(this.lockPath));
+    const tmpPath = `${this.lockPath}.${this.pid}.${randomUUID()}.tmp`;
+    const payload = JSON.stringify(this.buildMetadata(), null, 2) + '\n';
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const handle = await open(this.lockPath, 'wx');
+    await writeFile(tmpPath, payload, { encoding: 'utf-8', flag: 'wx' });
+    try {
+      for (let attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt++) {
         try {
-          await handle.writeFile(JSON.stringify(this.buildMetadata(), null, 2) + '\n', 'utf-8');
-        } finally {
-          await handle.close();
-        }
-        this.acquired = true;
-        return;
-      } catch (err) {
-        const error = err as NodeJS.ErrnoException;
-        if (error.code !== 'EEXIST') throw err;
+          await link(tmpPath, this.lockPath);
+          this.acquired = true;
+          return;
+        } catch (err) {
+          const error = err as NodeJS.ErrnoException;
+          if (error.code !== 'EEXIST') throw err;
 
-        const existing = await this.readLockFile();
-        if (existing && this.isActiveLock(existing)) {
-          throw new ActiveMigrationRunError(this.lockPath, existing);
-        }
+          let inspected = await this.inspectLockFile();
 
-        if (attempt === 1) {
-          throw new Error(`Failed to acquire migration run lock at ${this.lockPath}`);
-        }
+          if (inspected.kind === 'missing') {
+            // Lock vanished between EEXIST and inspection; retry without unlinking.
+            continue;
+          }
 
-        if (existing) {
-          this.logger.warn(
-            `Removing stale migration run lock held by runId=${existing.runId ?? 'unknown'} pid=${existing.pid ?? 'unknown'} at ${this.lockPath}`,
-          );
-        } else {
-          this.logger.warn(`Removing unreadable migration run lock at ${this.lockPath}`);
+          if (inspected.kind === 'corrupt') {
+            const ageMs = inspected.mtimeMs !== undefined ? Date.now() - inspected.mtimeMs : Infinity;
+            if (inspected.raw.trim().length === 0 || ageMs < CORRUPT_LOCK_GRACE_MS) {
+              await sleep(CORRUPT_LOCK_GRACE_MS);
+              inspected = await this.inspectLockFile();
+              if (inspected.kind === 'missing') {
+                continue;
+              }
+            }
+          }
+
+          if (inspected.kind === 'valid' && this.isActiveLock(inspected.metadata)) {
+            throw new ActiveMigrationRunError(this.lockPath, inspected.metadata);
+          }
+
+          if (attempt === MAX_ACQUIRE_ATTEMPTS - 1) {
+            throw new Error(`Failed to acquire migration run lock at ${this.lockPath}`);
+          }
+
+          if (inspected.kind === 'valid') {
+            this.logger.warn(
+              `Removing stale migration run lock held by runId=${inspected.metadata.runId ?? 'unknown'} pid=${inspected.metadata.pid ?? 'unknown'} at ${this.lockPath}`,
+            );
+          } else {
+            this.logger.warn(`Removing unreadable migration run lock at ${this.lockPath}`);
+          }
+          if (await this.isSameLockInode(inspected.dev, inspected.ino)) {
+            await rm(this.lockPath, { force: true });
+          }
         }
-        await rm(this.lockPath, { force: true });
       }
+      throw new Error(`Failed to acquire migration run lock at ${this.lockPath}`);
+    } finally {
+      await unlink(tmpPath).catch(() => undefined);
     }
   }
 
@@ -177,19 +211,60 @@ export class MigrationRunLock {
     return metadata.runId === this.runId && metadata.pid === this.pid;
   }
 
-  private async readLockFile(): Promise<Partial<MigrationRunLockMetadata> | undefined> {
+  private async isSameLockInode(dev?: number, ino?: number): Promise<boolean> {
+    if (dev === undefined || ino === undefined) return true;
     try {
-      const raw = await readFile(this.lockPath, 'utf-8');
-      return JSON.parse(raw) as Partial<MigrationRunLockMetadata>;
-    } catch {
-      return undefined;
+      const current = await stat(this.lockPath);
+      return current.dev === dev && current.ino === ino;
+    } catch (err) {
+      const error = err as NodeJS.ErrnoException;
+      return error.code !== 'ENOENT';
     }
+  }
+
+  private async inspectLockFile(): Promise<LockReadResult> {
+    let raw: string;
+    let mtimeMs: number | undefined;
+    let dev: number | undefined;
+    let ino: number | undefined;
+    try {
+      const st = await stat(this.lockPath);
+      mtimeMs = st.mtimeMs;
+      dev = st.dev;
+      ino = st.ino;
+      raw = await readFile(this.lockPath, 'utf-8');
+    } catch (err) {
+      const error = err as NodeJS.ErrnoException;
+      if (error.code === 'ENOENT') {
+        return { kind: 'missing' };
+      }
+      return { kind: 'corrupt', raw: '', mtimeMs, dev, ino };
+    }
+
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { kind: 'valid', metadata: parsed as Partial<MigrationRunLockMetadata>, dev, ino };
+      }
+      return { kind: 'corrupt', raw, mtimeMs, dev, ino };
+    } catch {
+      return { kind: 'corrupt', raw, mtimeMs, dev, ino };
+    }
+  }
+
+  private async readLockFile(): Promise<Partial<MigrationRunLockMetadata> | undefined> {
+    const result = await this.inspectLockFile();
+    return result.kind === 'valid' ? result.metadata : undefined;
   }
 
   private readLockFileSync(): Partial<MigrationRunLockMetadata> | undefined {
     try {
       const raw = readFileSync(this.lockPath, 'utf-8');
-      return JSON.parse(raw) as Partial<MigrationRunLockMetadata>;
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Partial<MigrationRunLockMetadata>;
+      }
+      return undefined;
     } catch {
       return undefined;
     }

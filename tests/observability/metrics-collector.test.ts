@@ -196,8 +196,26 @@ describe('MetricsCollector', () => {
       const metricsDir = join(tmpDir, 'metrics');
       await mkdir(metricsDir, { recursive: true });
       await writeFile(join(metricsDir, 'invocations.jsonl'), '', 'utf-8');
-      await collector.loadFromJsonl(tmpDir);
+      const result = await collector.loadFromJsonl(tmpDir);
       expect(collector.getMetrics()).toEqual([]);
+      expect(result).toEqual({ totalLines: 0, loaded: 0, skippedMalformed: 0 });
+    });
+
+    it('should load cleanly when skipCount lags invocations.jsonl and skip truncated/corrupt trailing lines', async () => {
+      const metricsDir = join(tmpDir, 'metrics');
+      await mkdir(metricsDir, { recursive: true });
+      const lines = [
+        JSON.stringify(makeMetric({ invocationId: 'inv-1' })),
+        JSON.stringify(makeMetric({ invocationId: 'inv-2' })),
+        JSON.stringify(makeMetric({ invocationId: 'inv-3' })),
+        '{"invocationId":"inv-truncated"',
+      ].join('\n') + '\n';
+      await writeFile(join(metricsDir, 'invocations.jsonl'), lines, 'utf-8');
+
+      // Checkpoint metricsCount lagged behind at 1 while 3 valid + 1 truncated line exist
+      const result = await collector.loadFromJsonl(tmpDir, 1);
+      expect(collector.getMetrics().map(m => m.invocationId)).toEqual(['inv-2', 'inv-3']);
+      expect(result).toEqual({ totalLines: 4, loaded: 2, skippedMalformed: 1 });
     });
   });
 

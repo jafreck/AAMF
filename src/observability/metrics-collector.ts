@@ -152,19 +152,40 @@ export class MetricsCollector {
 
   /**
    * Load metrics from an existing JSONL file, populating the in-memory array.
+   * Tolerates truncated/corrupt trailing lines left by a crash and lagging or
+   * ahead `skipCount` values so resume never fails on metrics log drift.
    *
    * @param dir - progress directory (the file is at `<dir>/metrics/invocations.jsonl`).
    * @param skipCount - number of leading records to skip (for checkpoint resume).
    */
-  async loadFromJsonl(dir: string, skipCount?: number): Promise<void> {
+  async loadFromJsonl(
+    dir: string,
+    skipCount?: number,
+  ): Promise<{ totalLines: number; loaded: number; skippedMalformed: number }> {
     const filePath = join(dir, 'metrics', JSONL_FILE);
-    if (!(await fileExists(filePath))) return;
+    if (!(await fileExists(filePath))) {
+      return { totalLines: 0, loaded: 0, skippedMalformed: 0 };
+    }
     const raw = await readFile(filePath, 'utf-8');
     const lines = raw.split('\n').filter((l) => l.trim().length > 0);
-    const skip = skipCount ?? 0;
+    const skip = Number.isFinite(skipCount) ? Math.max(0, Math.floor(skipCount!)) : 0;
+    let loaded = 0;
+    let skippedMalformed = 0;
     for (let i = skip; i < lines.length; i++) {
-      this.metrics.push(JSON.parse(lines[i]!) as InvocationMetric);
+      try {
+        const parsed: unknown = JSON.parse(lines[i]!);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          this.metrics.push(parsed as InvocationMetric);
+          loaded++;
+        } else {
+          skippedMalformed++;
+        }
+      } catch {
+        // Ignore truncated/corrupt JSONL line from an interrupted append
+        skippedMalformed++;
+      }
     }
+    return { totalLines: lines.length, loaded, skippedMalformed };
   }
 
   /**

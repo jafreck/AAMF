@@ -214,7 +214,12 @@ export async function runPhase3Scaffold(
     };
   }
 
-  await ctx.targetChanges.begin(PHASE3_SCAFFOLD_SCOPE);
+  const scaffoldCompletionRef = {
+    executionId: flowCtx.executionId,
+    flowId: flowCtx.flowId,
+    ownerPhase: PHASE.PLANNING,
+  };
+  await ctx.targetChanges.begin(PHASE3_SCAFFOLD_SCOPE, { completionRef: scaffoldCompletionRef });
   try {
     const units = await readJson<CompilationUnit[]>(compilationUnitsFile);
     if (units.length > 0) {
@@ -246,7 +251,14 @@ export async function runPhase3Scaffold(
       }
     }
 
-    await finalizePhaseTransaction(ctx, PHASE3_SCAFFOLD_SCOPE, PHASE.PLANNING, 'validated migration scaffold');
+    await finalizePhaseTransaction(
+      ctx,
+      PHASE3_SCAFFOLD_SCOPE,
+      PHASE.PLANNING,
+      'validated migration scaffold',
+      undefined,
+      scaffoldCompletionRef,
+    );
     return {
       phase: 3, name: 'Migration Strategy', success: true,
       outputPath: ctx.paths.strategyFile, duration: Date.now() - start,

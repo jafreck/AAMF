@@ -9,6 +9,31 @@ import {
   PHASE_BOUNDARY_NODE_IDS,
   nodeIdToPhase as defaultNodeIdToPhase,
 } from '../flow/phase-registry.js';
+import type { TransactionCompletionRef } from './target-change-set.js';
+
+export interface MigrationIdentity {
+  sourcePath: string;
+  targetOutputPath: string;
+  targetLanguage: string;
+  executionMode: string;
+}
+
+export class CheckpointCorruptionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CheckpointCorruptionError';
+  }
+}
+
+export class MigrationIdentityMismatchError extends Error {
+  constructor(public readonly mismatches: string[]) {
+    super(
+      `Cannot resume migration: checkpoint identity does not match the current configuration (${mismatches.join('; ')}). ` +
+      'Point to the original source/target configuration or start a fresh run with resume=false.',
+    );
+    this.name = 'MigrationIdentityMismatchError';
+  }
+}
 
 export interface TerminalExhaustionState {
   reasonCode: TerminalReasonCode;
@@ -75,6 +100,7 @@ export interface CheckpointState {
   completedTaskDurationsMs: number[];
   metricsCount: number;
   phase0Fingerprint?: string;
+  migrationIdentity?: MigrationIdentity;
   terminalExhaustion?: TerminalExhaustionState;
   parityResults?: Record<string, ParityResultData>;
   /** Top-level Cadre flow checkpoint snapshot. */
@@ -142,6 +168,7 @@ function toPersistedState(state: CheckpointState): CheckpointState {
     metricsCount: state.metricsCount,
   };
   if (state.phase0Fingerprint !== undefined) persisted.phase0Fingerprint = state.phase0Fingerprint;
+  if (state.migrationIdentity !== undefined) persisted.migrationIdentity = state.migrationIdentity;
   if (state.terminalExhaustion !== undefined) persisted.terminalExhaustion = state.terminalExhaustion;
   if (state.parityResults !== undefined && Object.keys(state.parityResults).length > 0) {
     persisted.parityResults = state.parityResults;
@@ -170,11 +197,16 @@ export class CheckpointManager {
   /** Read the current checkpoint, or create initial state. */
   async load(
     projectName: string,
-    options: { fresh?: boolean; reuseKb?: boolean; readOnly?: boolean } = {},
+    options: {
+      fresh?: boolean;
+      reuseKb?: boolean;
+      readOnly?: boolean;
+      expectedIdentity?: MigrationIdentity;
+    } = {},
   ): Promise<CheckpointState> {
     if (options.readOnly) {
       const stored = await this.readStoredState();
-      this.state = stored ?? this.buildInitialState(projectName);
+      this.state = stored ?? this.buildInitialState(projectName, options.expectedIdentity);
       return this.state;
     }
 
@@ -183,7 +215,7 @@ export class CheckpointManager {
     if (options.fresh) {
       const previousState = options.reuseKb ? await this.readStoredState() : undefined;
       this.logger.info('Fresh start requested (resume=false) — ignoring prior checkpoint state');
-      this.state = this.buildInitialState(projectName);
+      this.state = this.buildInitialState(projectName, options.expectedIdentity);
       if (previousState?.phase0Fingerprint) {
         this.state.phase0Fingerprint = previousState.phase0Fingerprint;
         this.logger.info('Preserved prior KB fingerprint for validated reuse');
@@ -193,15 +225,26 @@ export class CheckpointManager {
       return this.state;
     }
 
-    if (await fileExists(this.checkpointPath)) {
-      const candidates: Array<{ path: string; isBackup: boolean }> = [
-        { path: this.checkpointPath, isBackup: false },
-        ...(await fileExists(this.backupPath) ? [{ path: this.backupPath, isBackup: true }] : []),
-      ];
+    const hasPrimary = await fileExists(this.checkpointPath);
+    const hasBackup = await fileExists(this.backupPath);
+    const candidates: Array<{ path: string; isBackup: boolean }> = [
+      ...(hasPrimary ? [{ path: this.checkpointPath, isBackup: false }] : []),
+      ...(hasBackup ? [{ path: this.backupPath, isBackup: true }] : []),
+    ];
+
+    if (candidates.length > 0) {
+      const failures: string[] = [];
       for (const { path, isBackup } of candidates) {
         try {
           const loaded = await readJson<CheckpointState>(path);
-          this.state = this.hydrateLoadedState(loaded);
+          if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded) || typeof loaded.projectName !== 'string') {
+            throw new Error('Checkpoint JSON is not a valid checkpoint state object');
+          }
+          const hydrated = this.hydrateLoadedState(loaded);
+          if (options.expectedIdentity) {
+            this.validateMigrationIdentity(hydrated, options.expectedIdentity);
+          }
+          this.state = hydrated;
           this.prepareForResume(this.state);
           this.state.resumeCount += 1;
           this.logger.info(
@@ -212,16 +255,26 @@ export class CheckpointManager {
           await this.save(this.state);
           return this.state;
         } catch (err) {
-          if (!isBackup) {
-            this.logger.warn(`Failed to read checkpoint, trying backup: ${(err as Error).message}`);
+          if (err instanceof MigrationIdentityMismatchError) {
+            throw err;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          failures.push(`${isBackup ? 'backup' : 'primary'} (${path}): ${message}`);
+          if (!isBackup && hasBackup) {
+            this.logger.warn(`Failed to read checkpoint, trying backup: ${message}`);
           } else {
-            this.logger.error('Backup checkpoint also corrupted, creating fresh state');
+            this.logger.error(`Failed to read ${isBackup ? 'backup ' : ''}checkpoint: ${message}`);
           }
         }
       }
+
+      throw new CheckpointCorruptionError(
+        `Failed to resume migration: all existing checkpoint files are corrupt or unreadable (${failures.join('; ')}). ` +
+        'Inspect the checkpoint files or explicitly reset/start fresh before retrying.',
+      );
     }
 
-    this.state = this.buildInitialState(projectName);
+    this.state = this.buildInitialState(projectName, options.expectedIdentity);
     await this.save(this.state);
     return this.state;
   }
@@ -256,9 +309,13 @@ export class CheckpointManager {
       if (await fileExists(this.checkpointPath)) {
         try {
           const existing = await readFile(this.checkpointPath, 'utf-8');
-          await atomicWrite(this.backupPath, existing);
+          // Never overwrite a good backup with a corrupt primary checkpoint.
+          const parsed: unknown = JSON.parse(existing);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            await atomicWrite(this.backupPath, existing);
+          }
         } catch {
-          // Best-effort backup
+          // Best-effort backup; preserve prior valid backup if primary is unreadable.
         }
       }
       await atomicWrite(this.checkpointPath, serialized);
@@ -548,8 +605,71 @@ export class CheckpointManager {
     }
   }
 
+  /**
+   * Durably record a completed Cadre execution ID into `__flowCheckpoint` or
+   * `subflowCheckpoints[ref.subflowKey]` BEFORE releasing a transaction journal,
+   * preventing replay from re-entering a commit/complete node with a missing journal.
+   */
+  async recordCompletedExecution(ref: TransactionCompletionRef): Promise<void> {
+    if (!ref.executionId || !ref.flowId) return;
+    const state = this.getState();
+    const now = new Date().toISOString();
+
+    if (ref.subflowKey) {
+      state.subflowCheckpoints ??= {};
+      const existing = state.subflowCheckpoints[ref.subflowKey];
+      if (!existing || existing.snapshot.flowId !== ref.flowId) {
+        state.subflowCheckpoints[ref.subflowKey] = {
+          ownerPhase: ref.ownerPhase,
+          snapshot: {
+            flowId: ref.flowId,
+            status: 'running',
+            startedAt: state.startedAt || now,
+            updatedAt: now,
+            completedExecutionIds: [ref.executionId],
+            outputs: {},
+            executionOutputs: {},
+          },
+        };
+      } else {
+        existing.snapshot.outputs ??= {};
+        existing.snapshot.executionOutputs ??= {};
+        if (!existing.snapshot.completedExecutionIds.includes(ref.executionId)) {
+          existing.snapshot.completedExecutionIds.push(ref.executionId);
+        }
+        existing.snapshot.updatedAt = now;
+      }
+    } else {
+      const snapshot = this.ensureFlowSnapshot(state);
+      if (snapshot.flowId === ref.flowId) {
+        if (!snapshot.completedExecutionIds.includes(ref.executionId)) {
+          snapshot.completedExecutionIds.push(ref.executionId);
+        }
+        snapshot.updatedAt = now;
+      }
+    }
+
+    await this.save(state);
+  }
+
+  /** Check whether a Cadre execution ID is already durably recorded in checkpoint snapshots. */
+  hasCompletedExecution(ref: TransactionCompletionRef): boolean {
+    if (!ref.executionId || !ref.flowId) return false;
+    const state = this.getState();
+    if (ref.subflowKey) {
+      const record = state.subflowCheckpoints?.[ref.subflowKey];
+      if (!record || record.snapshot.flowId !== ref.flowId) return false;
+      return record.snapshot.completedExecutionIds.includes(ref.executionId);
+    }
+    if (!isFlowCheckpointSnapshot(state.__flowCheckpoint) || state.__flowCheckpoint.flowId !== ref.flowId) {
+      return false;
+    }
+    return state.__flowCheckpoint.completedExecutionIds.includes(ref.executionId);
+  }
+
   async resetAll(projectName = this.getState().projectName): Promise<void> {
-    this.state = this.buildInitialState(projectName);
+    const existingIdentity = this.state?.migrationIdentity;
+    this.state = this.buildInitialState(projectName, existingIdentity);
     this.logger.info('Reset all migration state');
     await this.save(this.state);
     await this.syncBackupToCurrent();
@@ -631,7 +751,10 @@ export class CheckpointManager {
     return snapshot;
   }
 
-  private buildInitialState(projectName: string): CheckpointState {
+  private buildInitialState(
+    projectName: string,
+    migrationIdentity?: MigrationIdentity,
+  ): CheckpointState {
     const now = new Date().toISOString();
     return {
       projectName,
@@ -648,8 +771,36 @@ export class CheckpointManager {
       cumulativeDurationMs: 0,
       completedTaskDurationsMs: [],
       metricsCount: 0,
+      ...(migrationIdentity ? { migrationIdentity: { ...migrationIdentity } } : {}),
       terminalExhaustion: undefined,
     };
+  }
+
+  private validateMigrationIdentity(
+    state: CheckpointState,
+    expected: MigrationIdentity,
+  ): void {
+    if (!state.migrationIdentity) {
+      state.migrationIdentity = { ...expected };
+      return;
+    }
+    const stored = state.migrationIdentity;
+    const mismatches: string[] = [];
+    if (stored.sourcePath !== expected.sourcePath) {
+      mismatches.push(`sourcePath: checkpoint="${stored.sourcePath}" vs config="${expected.sourcePath}"`);
+    }
+    if (stored.targetOutputPath !== expected.targetOutputPath) {
+      mismatches.push(`targetOutputPath: checkpoint="${stored.targetOutputPath}" vs config="${expected.targetOutputPath}"`);
+    }
+    if (stored.targetLanguage.toLowerCase() !== expected.targetLanguage.toLowerCase()) {
+      mismatches.push(`targetLanguage: checkpoint="${stored.targetLanguage}" vs config="${expected.targetLanguage}"`);
+    }
+    if (stored.executionMode !== expected.executionMode) {
+      mismatches.push(`executionMode: checkpoint="${stored.executionMode}" vs config="${expected.executionMode}"`);
+    }
+    if (mismatches.length > 0) {
+      throw new MigrationIdentityMismatchError(mismatches);
+    }
   }
 
   private prepareForResume(state: CheckpointState): void {
@@ -692,6 +843,7 @@ export class CheckpointManager {
     state.completedTaskDurationsMs ??= [];
     state.metricsCount ??= 0;
     state.phase0Fingerprint ??= undefined;
+    state.migrationIdentity ??= undefined;
     state.terminalExhaustion ??= undefined;
     state.invalidatedFromPhase ??= undefined;
     return state;
