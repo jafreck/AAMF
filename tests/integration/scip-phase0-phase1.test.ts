@@ -257,17 +257,21 @@ describe('Real SCIP Phase 0 -> Phase 1 integration', () => {
 
       const phase1 = await buildTaskGraphStep(env.flowCtx);
       expect(phase1.success).toBe(true);
-      expect(phase1.tasks.length).toBeGreaterThanOrEqual(2);
-      const totalDeps = phase1.tasks.reduce((sum, task) => sum + task.dependencies.length, 0);
+      expect(phase1.taskGraph).toBeDefined();
+      const persistedTasks = JSON.parse(await readFile(phase1.outputPath!, 'utf8')) as Array<{
+        dependencies: string[];
+        sourceFiles: string[];
+      }>;
+      expect(persistedTasks.length).toBeGreaterThanOrEqual(2);
+      expect(phase1.taskGraph!.taskCount).toBe(persistedTasks.length);
+      const totalDeps = persistedTasks.reduce((sum, task) => sum + task.dependencies.length, 0);
       expect(totalDeps).toBeGreaterThan(0);
 
-      const allTaskFiles = new Set(phase1.tasks.flatMap(task => task.sourceFiles));
+      const allTaskFiles = new Set(persistedTasks.flatMap(task => task.sourceFiles));
       expect(allTaskFiles).toContain(join(canonicalSourceRoot, 'src', 'types.ts'));
       expect(allTaskFiles).toContain(join(canonicalSourceRoot, 'src', 'formatter.ts'));
       expect(allTaskFiles).toContain(join(canonicalSourceRoot, 'src', 'pipeline.ts'));
 
-      const persistedTasks = JSON.parse(await readFile(phase1.outputPath!, 'utf8')) as unknown[];
-      expect(persistedTasks).toHaveLength(phase1.tasks.length);
       const depSummary = JSON.parse(await readFile(env.ctx.paths.dependencySummaryFile, 'utf8')) as {
         fileCount: number;
       };
@@ -436,17 +440,20 @@ describe('Real SCIP Phase 0 -> Phase 1 integration', () => {
 
       const phase1 = await buildTaskGraphStep(env.flowCtx);
       expect(phase1.success).toBe(true);
-      expect(phase1.tasks.length).toBeGreaterThanOrEqual(2);
-      const totalDeps = phase1.tasks.reduce((sum, task) => sum + task.dependencies.length, 0);
+      expect(phase1.taskGraph).toBeDefined();
+      const persistedTasks = JSON.parse(await readFile(phase1.outputPath!, 'utf8')) as Array<{
+        dependencies: string[];
+        sourceFiles: string[];
+      }>;
+      expect(persistedTasks.length).toBeGreaterThanOrEqual(2);
+      expect(phase1.taskGraph!.taskCount).toBe(persistedTasks.length);
+      const totalDeps = persistedTasks.reduce((sum, task) => sum + task.dependencies.length, 0);
       expect(totalDeps).toBeGreaterThan(0);
 
-      const allTaskFiles = new Set(phase1.tasks.flatMap(task => task.sourceFiles));
+      const allTaskFiles = new Set(persistedTasks.flatMap(task => task.sourceFiles));
       expect(allTaskFiles).toContain(join(canonicalSourceRoot, 'pkg', 'models.py'));
       expect(allTaskFiles).toContain(join(canonicalSourceRoot, 'pkg', 'pricing.py'));
       expect(allTaskFiles).toContain(join(canonicalSourceRoot, 'pkg', 'service.py'));
-
-      const persistedTasks = JSON.parse(await readFile(phase1.outputPath!, 'utf8')) as unknown[];
-      expect(persistedTasks).toHaveLength(phase1.tasks.length);
     },
   );
 });

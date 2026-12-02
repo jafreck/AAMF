@@ -155,8 +155,8 @@ export interface AgentResultExtensions {
   queueDelay?: number;
   /** Time in milliseconds from process spawn to the first output file being detected. */
   spawnToFirstOutput?: number;
-  /** Source used for the authoritative token count. */
-  tokenUsageSource?: 'backend' | 'copilot-jsonl' | 'cli-parsed' | 'agent-reported' | 'estimated';
+  /** Source used for the authoritative token count, or `'unavailable'` when missing. */
+  tokenUsageSource?: 'backend' | 'copilot-jsonl' | 'agent-reported' | 'unavailable';
   /** SHA-256 digest of the stable scenario instructions. */
   scenarioPromptSha256?: string;
   /** UTF-8 byte length of the stable scenario instructions. */

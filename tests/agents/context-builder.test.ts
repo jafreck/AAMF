@@ -863,7 +863,7 @@ describe('ContextBuilder', () => {
 
       expect(context.inputFiles.some((f: string) => f.includes('architecture.md'))).toBe(true);
       expect(context.inputFiles.some((f: string) => f.includes('integrations.md'))).toBe(true);
-      expect(context.outputPath).toContain('e2e');
+      expect(context.outputPath).toBeUndefined();
     });
 
     it('should route documentation-writer to KB + plan', async () => {

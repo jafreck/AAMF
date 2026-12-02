@@ -10,7 +10,7 @@ import {
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
-import { commitForTask, getQualityGateMode } from './shared.js';
+import { commitForTask } from './shared.js';
 import {
   completePhase4Tasks,
   isStubsTask,
@@ -59,7 +59,6 @@ export function buildPerTaskFlow(
   tasks: MigrationTask[],
 ): FlowDefinition<MigrationFlowContext> {
   const taskSet = new Set(tasks.map(t => t.id));
-  const gateMode = getQualityGateMode(ctx);
   const overlapPredecessors = computeTargetOverlapPredecessors(tasks);
   const overlapDependencyCount = [...overlapPredecessors.values()].reduce((sum, deps) => sum + deps.length, 0);
 
@@ -134,24 +133,22 @@ export function buildPerTaskFlow(
       }));
       lastId = parityId;
 
-      if (gateMode !== 'skip') {
-        const parityGateId = `${task.id}/parity-gate`;
-        nodes.push(step<MigrationFlowContext>({
-          id: parityGateId,
-          dependsOn: [lastId],
-          run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-            runParityGateSubstep(c.context, task, c.signal)),
-        }));
+      const parityGateId = `${task.id}/parity-gate`;
+      nodes.push(step<MigrationFlowContext>({
+        id: parityGateId,
+        dependsOn: [lastId],
+        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
+          runParityGateSubstep(c.context, task, c.signal)),
+      }));
 
-        const repassId = `${task.id}/minor-repass`;
-        nodes.push(step<MigrationFlowContext>({
-          id: repassId,
-          dependsOn: [parityGateId],
-          run: (c) => runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
-            runMinorRepassSubstep(c.context, task, c.signal)),
-        }));
-        lastId = repassId;
-      }
+      const repassId = `${task.id}/minor-repass`;
+      nodes.push(step<MigrationFlowContext>({
+        id: repassId,
+        dependsOn: [parityGateId],
+        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
+          runMinorRepassSubstep(c.context, task, c.signal)),
+      }));
+      lastId = repassId;
     }
 
     // 4. Write unit tests against compiled, parity-verified code

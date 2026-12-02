@@ -120,7 +120,11 @@ export class ReportGenerator {
     const lines: string[] = [
       '## Cost & Token Breakdown by Agent Type\n',
       `**Total tokens:** ${aggregates.totalTokens.toLocaleString()}  `,
-      `**Total cost:** $${aggregates.totalCost.toFixed(4)}\n`,
+      `**Total cost:** $${aggregates.totalCost.toFixed(4)}`,
+      ...(aggregates.missingUsageCount > 0
+        ? [`**Invocations with unavailable usage:** ${aggregates.missingUsageCount}`]
+        : []),
+      '',
       '| Agent | Invocations | Tokens | Cost (USD) |',
       '|---|---|---|---|',
     ];

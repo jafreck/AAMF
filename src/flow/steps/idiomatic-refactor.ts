@@ -15,6 +15,10 @@ import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult, CompilationUnit } from '../../agents/types.js';
 import { readJson, writeJson, fileExists } from '../../util/fs.js';
 import {
+  splitIntoNonOverlappingBatches,
+  topologicalSort as sortTaskDag,
+} from '../../execution/task-graph.js';
+import {
   buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
   commitForPhase, rollbackPhaseCandidate, runCommand, runParallelInvocations,
   runPhaseVerificationGates, getPhase7Cursor, savePhase7Cursor,
@@ -258,7 +262,15 @@ async function runIdiomaticRefactorPipelineCandidate(
         break;
       }
 
-      tasks = topologicalSort(tasks, ctx);
+      try {
+        tasks = sortTaskDag(tasks, { missingDependencyPolicy: 'ignore' });
+      } catch (err) {
+        assertPhaseSuccess({
+          phase: 7, name: 'Idiomatic Refactor', success: false,
+          duration: Date.now() - start,
+          error: `Invalid idiomatic task graph: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
       ctx.logger.info(`Idiomatic planner constructed ${tasks.length} task(s) in dependency order`);
 
       await writeJson(taskArtifactPath(ctx), tasks);
@@ -307,9 +319,9 @@ async function runIdiomaticRefactorPipelineCandidate(
         break;
       }
 
-      const batches = splitIntoNonOverlappingFileBatches(
+      const batches = splitIntoNonOverlappingBatches(
         ready,
-        ctx.config.target.outputPath,
+        task => task.files.map(file => resolve(ctx.config.target.outputPath, file)),
       );
       ctx.logger.info(
         `Idiomatic wave: ${ready.length} task(s) in ${batches.length} non-overlapping batch(es)`,
@@ -400,80 +412,4 @@ async function runIdiomaticRefactorPipelineCandidate(
 
   ctx.logger.info(`Phase 7 complete: ${cumulativeCompleted} idiomatic refactoring task(s) executed`);
   return { tasksCompleted: cumulativeCompleted };
-}
-
-function splitIntoNonOverlappingFileBatches(
-  tasks: IdiomaticTask[],
-  targetRoot: string,
-): IdiomaticTask[][] {
-  const pending = [...tasks];
-  const batches: IdiomaticTask[][] = [];
-  while (pending.length > 0) {
-    const files = new Set<string>();
-    const batch: IdiomaticTask[] = [];
-    for (let index = 0; index < pending.length;) {
-      const task = pending[index]!;
-      const canonicalFiles = task.files.map(file => resolve(targetRoot, file));
-      if (canonicalFiles.some(file => files.has(file))) {
-        index++;
-        continue;
-      }
-      batch.push(task);
-      canonicalFiles.forEach(file => files.add(file));
-      pending.splice(index, 1);
-    }
-    batches.push(batch);
-  }
-  return batches;
-}
-
-// ─── Topological Sort ───────────────────────────────────────────────────────
-
-/**
- * Sort tasks in topological order based on their declared dependencies.
- * Tasks with unknown dependency IDs have those dependencies silently dropped.
- * If a cycle is detected, tasks are returned in declaration order with a warning.
- */
-function topologicalSort(
-  tasks: IdiomaticTask[],
-  ctx: MigrationFlowContext,
-): IdiomaticTask[] {
-  const taskMap = new Map(tasks.map(t => [t.id, t]));
-  const visited = new Set<string>();
-  const visiting = new Set<string>();
-  const sorted: IdiomaticTask[] = [];
-
-  function visit(id: string): boolean {
-    if (visited.has(id)) return true;
-    if (visiting.has(id)) return false; // cycle
-    visiting.add(id);
-    const task = taskMap.get(id);
-    if (!task) return true;
-    for (const dep of task.dependencies) {
-      if (!taskMap.has(dep)) continue; // unknown dep — skip
-      if (!visit(dep)) {
-        ctx.logger.warn(`Cycle detected in idiomatic task graph involving ${id} → ${dep}`);
-        return false;
-      }
-    }
-    visiting.delete(id);
-    visited.add(id);
-    sorted.push(task);
-    return true;
-  }
-
-  let hasCycle = false;
-  for (const task of tasks) {
-    if (!visit(task.id)) {
-      hasCycle = true;
-      break;
-    }
-  }
-
-  if (hasCycle) {
-    ctx.logger.warn('Cycle in idiomatic task graph — falling back to declaration order');
-    return tasks;
-  }
-
-  return sorted;
 }

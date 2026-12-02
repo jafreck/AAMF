@@ -15,15 +15,20 @@ import {
 import { atomicWrite, ensureDir, fileExists, readJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
-import { persistTaskGraphArtifacts } from './task-graph.js';
+import { persistTaskGraphArtifacts, type TaskGraphArtifactRef } from './task-graph.js';
 import { PHASE } from '../phases.js';
 import { recordAdvisoryFailure } from '../failure-policy.js';
 
 const PHASE3_CHANGE_SCOPE = 'phase-3-scaffold';
 
+/** Phase 3 step output, carrying an explicit reprojected task-graph reference when produced. */
+export interface PlanningOutput extends PhaseResult {
+  reprojectedTaskGraph?: TaskGraphArtifactRef;
+}
+
 export async function launchMigrationPlanner(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
-): Promise<PhaseResult> {
+): Promise<PlanningOutput> {
   const ctx = flowCtx.context;
   await ctx.targetChanges.begin(PHASE3_CHANGE_SCOPE, { mode: 'full' });
   try {
@@ -39,11 +44,12 @@ export async function launchMigrationPlanner(
 
 async function launchMigrationPlannerCandidate(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
-): Promise<PhaseResult> {
+): Promise<PlanningOutput> {
   const ctx = flowCtx.context;
   const start = Date.now();
   const planningDir = ctx.paths.artifactsPlanningDir;
   await ensureDir(planningDir);
+  let reprojectedTaskGraph: TaskGraphArtifactRef | undefined;
 
   // Step 4a: migration-planner + optional adjudicator
   if (!ctx.checkpoint.isPhase3aComplete()) {
@@ -141,7 +147,7 @@ async function launchMigrationPlannerCandidate(
               compilationUnits: units,
             });
             units = graphResult.compilationUnits;
-            await persistTaskGraphArtifacts(ctx, graphResult, Date.now() - start);
+            reprojectedTaskGraph = await persistTaskGraphArtifacts(ctx, graphResult);
             ctx.logger.info(
               `Re-projected task graph: ${graphResult.tasks.length} task(s), ` +
               `${graphResult.sccs.length} SCC(s), ${units.length} compilation unit(s)`,
@@ -191,5 +197,6 @@ async function launchMigrationPlannerCandidate(
   return {
     phase: 3, name: 'Migration Strategy', success: true,
     outputPath: ctx.paths.strategyFile, duration: Date.now() - start,
+    ...(reprojectedTaskGraph ? { reprojectedTaskGraph } : {}),
   };
 }

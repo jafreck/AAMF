@@ -395,7 +395,7 @@ describe('MigrationConfigSchema', () => {
   });
 
     it('should accept valid qualityPolicy values', () => {
-      for (const qualityPolicy of ['strict', 'balanced', 'deferred-strict'] as const) {
+      for (const qualityPolicy of ['strict', 'advisory'] as const) {
         const result = MigrationConfigSchema.parse({
           ...validConfig,
           options: { qualityPolicy },
@@ -404,12 +404,14 @@ describe('MigrationConfigSchema', () => {
       }
     });
 
-    it('should reject invalid qualityPolicy values', () => {
-      const result = MigrationConfigSchema.safeParse({
-        ...validConfig,
-        options: { qualityPolicy: 'lenient' },
-      });
-      expect(result.success).toBe(false);
+    it('should reject invalid or removed qualityPolicy values', () => {
+      for (const qualityPolicy of ['lenient', 'balanced', 'deferred-strict']) {
+        const result = MigrationConfigSchema.safeParse({
+          ...validConfig,
+          options: { qualityPolicy },
+        });
+        expect(result.success).toBe(false);
+      }
     });
 
     it('should reject maxInfraRetries above 10', () => {

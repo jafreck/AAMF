@@ -2,7 +2,7 @@
  * Phase 6 — E2E Testing & Documentation
  *
  * Split into three exported functions for the flow DSL:
- * - launchE2eTestCrafter: step() — creates e2e-test-plan.md
+ * - launchE2eTestCrafter: step() — returns validated E2E suites and persists e2e-test-plan.json
  * - launchE2eSuiteWriters: step() inside parallel() e2e branch
  * - launchDocWriter: step() inside parallel() docs branch
  */
@@ -11,9 +11,9 @@ import { join } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { AgentResult, E2eSuiteBrief } from '../../agents/types.js';
-import { parseE2eTestPlan } from '../../agents/plan-parser.js';
+import { E2eSuiteBriefSchema, E2eTestCrafterSchema } from '../../agents/registry.js';
 import { RetryExecutor } from '../../execution/retry.js';
-import { ensureDir, fileExists } from '../../util/fs.js';
+import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens,
   commitForPhase, rollbackPhaseCandidate, runParallelInvocations, runPhaseVerificationGates,
@@ -23,6 +23,10 @@ import {
 import { PHASE } from '../phases.js';
 
 const PHASE6_CHANGE_SCOPE = 'phase-6-finalization';
+
+export function e2ePlanArtifactPath(ctx: MigrationFlowContext): string {
+  return join(ctx.paths.artifactsPlanningDir, 'e2e-test-plan.json');
+}
 
 async function rollbackPhase6Candidate(ctx: MigrationFlowContext): Promise<void> {
   await rollbackPhaseCandidate(ctx, PHASE6_CHANGE_SCOPE, PHASE.FINALIZATION, { onlyIfPending: true });
@@ -51,22 +55,57 @@ export async function launchE2eTestCrafter(
     buildInvocation(ctx, 'e2e-test-crafter', e2eCtx, PHASE.FINALIZATION),
     flowCtx.signal,
   );
-    recordTokens(ctx, crafterResult, PHASE.FINALIZATION);
+  recordTokens(ctx, crafterResult, PHASE.FINALIZATION);
 
-  if (crafterResult.success) {
-    completedAgents.add('e2e-test-crafter');
-    await savePhase6Cursor(ctx, {
-      completedAgents: Array.from(completedAgents),
-      completedSuites: Array.from(getPhase6Cursor(ctx).completedSuites),
-      lastSuccessfulStep: 'completed-e2e-test-crafter',
-    });
-  } else {
+  if (!crafterResult.success) {
     await rollbackPhase6Candidate(ctx);
     assertPhaseSuccess({
       phase: 6, name: 'E2E Testing & Documentation', success: false,
       duration: 0, error: crafterResult.error ?? 'e2e-test-crafter failed',
     });
   }
+
+  const parsedPlan = E2eTestCrafterSchema.safeParse(crafterResult.extensions.structuredOutput);
+  if (!parsedPlan.success) {
+    await rollbackPhase6Candidate(ctx);
+    assertPhaseSuccess({
+      phase: 6, name: 'E2E Testing & Documentation', success: false,
+      duration: 0, error: `Invalid e2e-test-crafter structured output: ${parsedPlan.error.message}`,
+    });
+  }
+
+  const suites: E2eSuiteBrief[] = parsedPlan.success ? parsedPlan.data.suites : [];
+  if (suites.length === 0) {
+    await rollbackPhase6Candidate(ctx);
+    assertPhaseSuccess({
+      phase: 6, name: 'E2E Testing & Documentation', success: false,
+      duration: 0, error: 'E2E plan contains zero suites',
+    });
+  }
+
+  const seenSuiteIds = new Set<string>();
+  const duplicateSuiteIds = new Set<string>();
+  for (const suite of suites) {
+    if (seenSuiteIds.has(suite.id)) duplicateSuiteIds.add(suite.id);
+    seenSuiteIds.add(suite.id);
+  }
+  if (duplicateSuiteIds.size > 0) {
+    await rollbackPhase6Candidate(ctx);
+    assertPhaseSuccess({
+      phase: 6, name: 'E2E Testing & Documentation', success: false,
+      duration: 0, error: `E2E plan contains duplicate suite ID(s): ${[...duplicateSuiteIds].join(', ')}`,
+    });
+  }
+
+  await ensureDir(ctx.paths.artifactsPlanningDir);
+  await writeJson(e2ePlanArtifactPath(ctx), suites);
+
+  completedAgents.add('e2e-test-crafter');
+  await savePhase6Cursor(ctx, {
+    completedAgents: Array.from(completedAgents),
+    completedSuites: Array.from(getPhase6Cursor(ctx).completedSuites),
+    lastSuccessfulStep: 'completed-e2e-test-crafter',
+  });
 
   return crafterResult;
 }
@@ -82,14 +121,23 @@ export async function launchE2eSuiteWriters(
   const completedSuites = new Set(phase6Cursor.completedSuites);
   const results: AgentResult[] = [];
 
-  const planPath = join(ctx.config.target.outputPath, 'e2e', 'e2e-test-plan.md');
+  const planPath = e2ePlanArtifactPath(ctx);
   let suites: E2eSuiteBrief[] = [];
   if (await fileExists(planPath)) {
-    suites = await parseE2eTestPlan(planPath);
+    const raw = await readJson<unknown>(planPath);
+    const parsed = E2eSuiteBriefSchema.array().safeParse(raw);
+    if (!parsed.success) {
+      assertPhaseSuccess({
+        phase: 6, name: 'E2E Testing & Documentation', success: false,
+        duration: 0, error: `Invalid persisted e2e-test-plan.json: ${parsed.error.message}`,
+      });
+    } else {
+      suites = parsed.data;
+    }
   } else {
     assertPhaseSuccess({
       phase: 6, name: 'E2E Testing & Documentation', success: false,
-      duration: 0, error: 'Required e2e-test-plan.md was not produced',
+      duration: 0, error: 'Required e2e-test-plan.json was not produced',
     });
   }
 

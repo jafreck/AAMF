@@ -6,7 +6,8 @@
  * on convergence failure, and completed-task invariant.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
 import { buildPhase4Subflow, computePhase4Concurrency, computeTopologicalWaves } from '../../../src/flow/steps/migration.js';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
@@ -51,7 +52,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
       options: {
         executionMode: 'wave-barrier',
         waveControl: { maxConvergenceIterations: 2 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -94,7 +95,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
         'task-b': minorIssue,
       }),
       tasks,
-      { options: { executionMode: 'wave-barrier', qualityPolicy: 'balanced' } },
+      { options: { executionMode: 'wave-barrier', qualityPolicy: 'advisory' } },
     );
     const begin = vi.spyOn(env.ctx.targetChanges, 'begin');
 
@@ -116,7 +117,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
       options: {
         executionMode: 'wave-barrier',
         waveControl: { maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
     const spawnMod = await import('../../../src/util/process.js');
@@ -177,7 +178,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
       options: {
         executionMode: 'wave-barrier',
         waveControl: { maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -209,7 +210,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
       options: {
         executionMode: 'wave-barrier',
         waveControl: { maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -235,7 +236,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
       options: {
         executionMode: 'wave-barrier',
         waveControl: { maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
         git: { enabled: true, autoInit: false, commitPerTask: true },
       },
     });
@@ -285,7 +286,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
         executionMode: 'wave-barrier',
         waveControl: { maxConvergenceIterations: 1 },
         maxParallelAgents: 2,
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -385,7 +386,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
       options: {
         executionMode: 'wave-barrier',
         waveControl: { maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -442,7 +443,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
         testCommand: 'npm test',
       },
       options: {
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -548,7 +549,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
         lintCommand: 'npm run lint',
       },
       options: {
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -577,7 +578,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
         formatCommand: 'prettier --write .',
       },
       options: {
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -602,19 +603,13 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
     const { setupFlowTest } = await import('../../helpers/flow-mocks.js');
     env = await setupFlowTest(launcherFn);
 
-    // Clear the phase1TaskGraphResult so no plan data is available
-    env.ctx.phase1TaskGraphResult = undefined;
-
-    // Neither planPath nor tasks-merged.json exist → error
+    // tasks-merged.json does not exist → error
     await expect(runPhase4(env)).rejects.toThrow(/not found/i);
   });
 
-  it('should fallback to tasks-merged.json when structured output unavailable', async () => {
+  it('should discover tasks from tasks-merged.json when no step output ref is passed', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK]);
-
-    // Clear structured output but keep the tasks-merged.json file (written by setupFlowTestWithTasks)
-    env.ctx.phase1TaskGraphResult = undefined;
 
     const result = await runPhase4(env);
     expect(result.status).toBe('completed');
@@ -632,7 +627,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
         testCommand: 'npm test',
       },
       options: {
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -731,7 +726,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
         executionMode: 'wave-barrier',
         waveControl: { maxConvergenceIterations: 1 },
         maxRetriesPerTask: 1,
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -767,7 +762,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
     env = await setupFlowTestWithTasks(launcherFn, tasks, {
       options: {
         maxRetriesPerTask: 1,
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -784,8 +779,11 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, tasks);
 
-    // Inject SCCs into structured output
-    env.ctx.phase1TaskGraphResult!.extensions.structuredOutput!['sccs'] = [['task-a', 'task-b']];
+    // Persist SCCs in planning artifacts
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'sccs.json'),
+      JSON.stringify([['task-a', 'task-b']]),
+    );
 
     const result = await runPhase4(env);
     expect(result.status).toBe('completed');
@@ -823,12 +821,15 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
         options: {
           executionMode: 'wave-barrier',
           waveControl: { maxConvergenceIterations: 1 },
-          qualityPolicy: 'balanced',
+          qualityPolicy: 'advisory',
         },
       });
 
-      // Inject SCC so sortTasksSccAware strips the A↔B cycle
-      env.ctx.phase1TaskGraphResult!.extensions.structuredOutput!['sccs'] = [['task-A', 'task-B']];
+      // Persist SCC so sortTasksSccAware strips the A↔B cycle
+      await writeFile(
+        join(env.ctx.paths.artifactsPlanningDir, 'sccs.json'),
+        JSON.stringify([['task-A', 'task-B']]),
+      );
 
       const infoMessages: string[] = [];
       vi.spyOn(env.logger, 'info').mockImplementation((message: string) => {
@@ -874,14 +875,17 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
         options: {
           executionMode: 'wave-barrier',
           waveControl: { maxConvergenceIterations: 1 },
-          qualityPolicy: 'balanced',
+          qualityPolicy: 'advisory',
         },
       });
 
-      env.ctx.phase1TaskGraphResult!.extensions.structuredOutput!['sccs'] = [
-        ['t-1', 't-2', 't-3'],
-        ['t-5', 't-6'],
-      ];
+      await writeFile(
+        join(env.ctx.paths.artifactsPlanningDir, 'sccs.json'),
+        JSON.stringify([
+          ['t-1', 't-2', 't-3'],
+          ['t-5', 't-6'],
+        ]),
+      );
 
       const infoMessages: string[] = [];
       vi.spyOn(env.logger, 'info').mockImplementation((message: string) => {

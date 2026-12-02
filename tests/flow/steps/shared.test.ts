@@ -25,6 +25,7 @@ import {
   buildInvocation,
   AVG_TOKENS_PER_TASK,
   RETRY_OVERHEAD_MULTIPLIER,
+  RoutingBudgetTracker,
 } from '../../../src/flow/steps/shared.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
 import type { MigrationTask } from '../../../src/agents/types.js';
@@ -63,8 +64,7 @@ function mockContext(overrides: Record<string, unknown> = {}): MigrationFlowCont
     costEstimator: {
       projectCost: (_model: string, _tokens: number) => ({ total: 0.01 }),
     },
-    routedTaskIds: new Set<string>(),
-    escalationCostUsd: 0,
+    routingBudget: new RoutingBudgetTracker(),
     parityResults: new Map(),
     checkpoint: { getState: () => ({}), save: async () => {} },
     paths: { root: '/tmp/test', kbDbFile: '/tmp/test/kb.db' },
@@ -298,19 +298,9 @@ describe('getQualityGateMode', () => {
     expect(getQualityGateMode(ctx)).toBe('enforce');
   });
 
-  it('should return advisory for balanced policy', () => {
-    const ctx = mockContext({ options: { qualityPolicy: 'balanced' } });
+  it('should return advisory for advisory policy', () => {
+    const ctx = mockContext({ options: { qualityPolicy: 'advisory' } });
     expect(getQualityGateMode(ctx)).toBe('advisory');
-  });
-
-  it('should return advisory for deferred-strict policy', () => {
-    const ctx = mockContext({ options: { qualityPolicy: 'deferred-strict' } });
-    expect(getQualityGateMode(ctx)).toBe('advisory');
-  });
-
-  it('should return skip for unknown policy', () => {
-    const ctx = mockContext({ options: { qualityPolicy: 'off' } });
-    expect(getQualityGateMode(ctx)).toBe('skip');
   });
 });
 
@@ -421,7 +411,7 @@ describe('applyRoutingCaps', () => {
     };
     const ctx = mockContext({ models: { default: 'base', routing } });
     // Already have one routed task
-    ctx.routedTaskIds.add('task-existing');
+    ctx.routingBudget.recordEscalation(0.01, 'task-existing');
     const decision = { tier: 'critical' as const, selectedModel: 'opus', reason: 'score-critical', score: 70, escalated: false };
     const result = applyRoutingCaps(ctx, decision, 'task-new');
     expect(result.tier).toBe('normal');

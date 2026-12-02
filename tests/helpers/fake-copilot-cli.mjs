@@ -304,18 +304,22 @@ export function runFakeCopilotCli(scenarioConfigPath) {
 
     case 'e2e-test-crafter': {
       const testPath = join(targetRoot, 'tests', 'e2e', 'calculator.test.ts');
-      // Copilot CLI's create tool fails if parent directories do not pre-exist.
-      strictCreateFile(
-        join(context.outputPath, 'e2e-test-plan.md'),
-        '# E2E Test Plan\n\n' +
-        '### Suite: suite-001 - Calculator workflow\n\n' +
-        '**Purpose:** Verify the migrated calculator workflow.\n\n' +
-        '**Target Files:**\n- calculator.ts\n\n' +
-        '**KB References:**\n- calculator\n\n' +
-        '**Framework:** vitest\n\n' +
-        `**Output Location:** ${testPath}\n\n` +
-        '**Scenarios:**\n- adds two numbers\n',
-      );
+      structuredOutput = {
+        ...structuredOutput,
+        outputFiles: [],
+        suites: [
+          {
+            id: 'suite-001',
+            name: 'Calculator workflow',
+            purpose: 'Verify the migrated calculator workflow.',
+            targetFiles: ['calculator.ts'],
+            kbReferences: ['calculator'],
+            framework: 'vitest',
+            outputLocation: testPath,
+            scenarios: ['adds two numbers'],
+          },
+        ],
+      };
       break;
     }
 

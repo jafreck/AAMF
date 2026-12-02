@@ -135,11 +135,11 @@ describe('Config Loader', () => {
     const configPath = join(tempDir, 'migration.config.json');
     await writeFile(configPath, JSON.stringify({
       ...validConfig,
-      options: { qualityPolicy: 'balanced' },
+      options: { qualityPolicy: 'advisory' },
     }));
 
     const config = await loadConfig(configPath);
-    expect(config.options.qualityPolicy).toBe('balanced');
+    expect(config.options.qualityPolicy).toBe('advisory');
   });
 
   it('deeply freezes normalized configuration and CLI overrides', async () => {

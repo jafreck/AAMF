@@ -143,8 +143,7 @@ describe('launchE2eSuiteWriters — budget and retry', () => {
     // Record tokens past budget
     env.ctx.tokenTracker.record('code-migrator', 5, 200);
 
-    const outputPath = env.ctx.config.target.outputPath;
-    await writeE2eTestPlan(outputPath, [
+    await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [
       { id: 'suite-001', name: 'Auth E2E' },
     ]);
 
@@ -163,8 +162,7 @@ describe('launchE2eSuiteWriters — budget and retry', () => {
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 
-    const outputPath = env.ctx.config.target.outputPath;
-    await writeE2eTestPlan(outputPath, [
+    await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [
       { id: 'suite-001', name: 'Auth E2E' },
     ]);
 
@@ -177,11 +175,8 @@ describe('launchE2eSuiteWriters — budget and retry', () => {
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 
-    // Write a plan file that has a header but no parseable suites
-    const outputPath = env.ctx.config.target.outputPath;
-    const e2eDir = join(outputPath, 'e2e');
-    await mkdir(e2eDir, { recursive: true });
-    await writeFile(join(e2eDir, 'e2e-test-plan.md'), '# E2E Test Plan\n\nNo suites here.\n');
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'e2e-test-plan.json'), '[]');
 
     await expect(launchE2eSuiteWriters(env.flowCtx)).rejects.toThrow(/Phase 6.*failed/);
   });
@@ -192,8 +187,7 @@ describe('launchE2eSuiteWriters — budget and retry', () => {
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 
-    const outputPath = env.ctx.config.target.outputPath;
-    await writeE2eTestPlan(outputPath, [
+    await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [
       { id: 'suite-001', name: 'Auth E2E' },
     ]);
 

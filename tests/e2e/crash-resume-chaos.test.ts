@@ -409,7 +409,6 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
     expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase5Head);
     expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await fileExists(brokenE2ePath)).toBe(false);
-    expect(await fileExists(join(fixture.targetDir, 'e2e', 'e2e-test-plan.md'))).toBe(false);
 
     const resumeLauncher = new CompiledScriptedLauncher();
     const resumedRun = new MigrationRuntime({ createAgentLauncher: () => resumeLauncher });

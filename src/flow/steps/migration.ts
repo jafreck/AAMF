@@ -15,9 +15,14 @@ import {
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult, MigrationTask } from '../../agents/types.js';
-import type { TaskGraphOutput } from './task-graph.js';
-import { parseMigrationPlan } from '../../agents/plan-parser.js';
-import { TaskQueue } from '../../execution/task-queue.js';
+import {
+  loadTaskGraphArtifact,
+  type TaskGraphArtifactRef,
+} from './task-graph.js';
+import {
+  stripSccInternalDependencies,
+  topologicalSort,
+} from '../../execution/task-graph.js';
 import { CostEstimator } from '../../budget/cost-estimator.js';
 import { Phase4CheckpointAdapter } from '../checkpoint-adapter.js';
 import { fileExists, readJson, countFileLines } from '../../util/fs.js';
@@ -46,32 +51,38 @@ export { computeTopologicalWaves, computeEpochs, type Epoch };
 // ─── Task Discovery & SCC-Aware Ordering ─────────────────────────────
 
 /**
- * Resolve migration tasks from the latest task-graph context (updated by
- * Phase 3 when compilation units trigger re-projection), persisted
- * `tasks-merged.json` on disk (preferred over stale Phase 1 step output on
- * resume), Phase 1 step output, or legacy `migration-plan.md`.
+ * Resolve migration tasks and SCCs from the explicit task-graph artifact
+ * reference (Phase 3's reprojected graph when present, otherwise Phase 1's),
+ * or from persisted `tasks-merged.json` / `sccs.json` on disk (e.g. when
+ * resuming from Phase 4).
  */
-async function discoverTasks(
+async function discoverTaskGraph(
   ctx: MigrationFlowContext,
-  input?: TaskGraphOutput,
-): Promise<MigrationTask[] | null> {
-  if (ctx.phase1TaskGraphResult?.extensions.outputParsed && Array.isArray(ctx.phase1TaskGraphResult.extensions.structuredOutput?.['tasks'])) {
-    return normalizeTaskDependencies(
-      ctx,
-      ctx.phase1TaskGraphResult.extensions.structuredOutput['tasks'] as MigrationTask[],
-    );
+  taskGraphRef?: TaskGraphArtifactRef,
+): Promise<{ tasks: MigrationTask[]; sccs: string[][] } | null> {
+  if (taskGraphRef && await fileExists(taskGraphRef.tasksPath)) {
+    const loaded = await loadTaskGraphArtifact(taskGraphRef);
+    return {
+      tasks: normalizeTaskDependencies(ctx, loaded.tasks),
+      sccs: loaded.sccs,
+    };
   }
   const mergedPlanPath = join(ctx.paths.artifactsPlanningDir, 'tasks-merged.json');
-  if (await fileExists(mergedPlanPath)) {
-    return normalizeTaskDependencies(ctx, await readJson<MigrationTask[]>(mergedPlanPath));
+  if (!(await fileExists(mergedPlanPath))) {
+    return null;
   }
-  if (input?.tasks && Array.isArray(input.tasks)) return normalizeTaskDependencies(ctx, input.tasks);
-  const planPath = ctx.paths.migrationPlanFile;
-  if (!(await fileExists(planPath))) {
-    return null; // No plan found
+  const tasks = normalizeTaskDependencies(ctx, await readJson<MigrationTask[]>(mergedPlanPath));
+  const sccsFile = join(ctx.paths.artifactsPlanningDir, 'sccs.json');
+  let sccs: string[][] = [];
+  if (await fileExists(sccsFile)) {
+    try {
+      sccs = await readJson<string[][]>(sccsFile);
+      ctx.logger.info(`Recovered ${sccs.length} SCC(s) from ${sccsFile}`);
+    } catch (err) {
+      ctx.logger.warn(`Failed to parse sccs.json: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-  ctx.logger.warn('Task graph step output unavailable — falling back to parseMigrationPlan');
-  return parseMigrationPlan(planPath);
+  return { tasks, sccs };
 }
 
 function normalizeTaskDependencies(
@@ -91,42 +102,13 @@ function normalizeTaskDependencies(
 }
 
 /**
- * Sort tasks topologically with SCC-aware dependency filtering.
+ * Sort tasks topologically after intentionally stripping SCC-internal edges.
  */
-async function sortTasksSccAware(
-  ctx: MigrationFlowContext,
+function sortTasksSccAware(
   tasks: MigrationTask[],
-  input?: TaskGraphOutput,
-): Promise<MigrationTask[]> {
-  let sccs: string[][] | undefined;
-  const structuredSccs = ctx.phase1TaskGraphResult?.extensions.outputParsed
-    ? ctx.phase1TaskGraphResult.extensions.structuredOutput?.['sccs']
-    : undefined;
-  if (Array.isArray(structuredSccs)) {
-    sccs = structuredSccs as string[][];
-  }
-  if (!sccs) {
-    const sccsFile = join(ctx.paths.artifactsPlanningDir, 'sccs.json');
-    if (await fileExists(sccsFile)) {
-      try {
-        sccs = await readJson<string[][]>(sccsFile);
-        ctx.logger.info(`Recovered ${sccs.length} SCC(s) from ${sccsFile}`);
-      } catch (err) {
-        ctx.logger.warn(`Failed to parse sccs.json: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-  }
-  sccs ??= input?.sccs ?? [];
-  if (sccs.length === 0) return TaskQueue.topologicalSort(tasks);
-  const sccMembership = new Map<string, string[]>();
-  for (const scc of sccs) for (const id of scc) sccMembership.set(id, scc);
-  const tasksForSort = tasks.map(t => {
-    const myScc = sccMembership.get(t.id);
-    if (!myScc) return t;
-    const sccSet = new Set(myScc);
-    return { ...t, dependencies: t.dependencies.filter(d => !sccSet.has(d)) };
-  });
-  return TaskQueue.topologicalSort(tasksForSort);
+  sccs: readonly (readonly string[])[],
+): MigrationTask[] {
+  return topologicalSort(stripSccInternalDependencies(tasks, sccs));
 }
 
 // ─── Subflow Entry Point ─────────────────────────────────────────────
@@ -158,22 +140,23 @@ export function computePhase4RunnerOptions(ctx: MigrationFlowContext): FlowRunne
  */
 export async function buildPhase4Subflow(
   parentCtx: FlowExecutionContext<MigrationFlowContext>,
-  taskGraphInput?: TaskGraphOutput,
+  taskGraphRef?: TaskGraphArtifactRef,
 ): Promise<FlowDefinition<MigrationFlowContext>> {
   const ctx = parentCtx.context;
   const start = Date.now();
 
   // 1. Task discovery
-  const tasks = await discoverTasks(ctx, taskGraphInput);
-  if (tasks === null) {
+  const discovered = await discoverTaskGraph(ctx, taskGraphRef);
+  if (discovered === null) {
     const failResult: PhaseResult = {
       phase: 4, name: 'Iterative Migration', success: false, duration: Date.now() - start,
-      error: 'migration-plan.md and tasks-merged.json not found — Phase 1 may not have completed',
+      error: 'tasks-merged.json not found — Phase 1 may not have completed',
     };
     assertPhaseSuccess(failResult);
   }
-  if (!tasks || tasks.length === 0) {
-    ctx.logger.warn('No tasks found in migration plan');
+  const tasks = discovered!.tasks;
+  if (tasks.length === 0) {
+    ctx.logger.warn('No tasks found in task graph');
     // Return an empty flow — the subflow completes immediately as a no-op.
     return defineFlow('phase-4-empty', []);
   }
@@ -214,7 +197,7 @@ export async function buildPhase4Subflow(
   }
 
   // 2. Topological sort — SCC-aware
-  const sortedTasks = await sortTasksSccAware(ctx, tasks, taskGraphInput);
+  const sortedTasks = sortTasksSccAware(tasks, discovered!.sccs);
 
   // 3. Build the nested Phase 4 flow
   const executionMode = ctx.config.options.executionMode ?? 'per-task';

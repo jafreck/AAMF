@@ -29,58 +29,18 @@ import {
   splitWaveIntoNonOverlappingBatches,
 } from './phase4-substeps.js';
 
+import { computeTopologicalLayers } from '../../execution/task-graph.js';
+
 export const WAVE_BARRIER_FLOW_ID = 'phase-4-wave-barrier';
 
 /**
- * Group tasks into topological waves using Kahn's algorithm.
- * Each wave contains tasks whose dependencies are all in prior waves.
+ * Group tasks into deterministic topological waves using the shared DAG traversal.
+ * Each wave contains tasks whose in-subgraph dependencies are all in prior waves.
  *
- * @throws {Error} if any tasks cannot be scheduled (e.g. unresolved cyclic deps)
+ * @throws {Error} if duplicate task IDs or unresolved cyclic dependencies exist.
  */
 export function computeTopologicalWaves(tasks: MigrationTask[]): MigrationTask[][] {
-  const taskMap = new Map(tasks.map(t => [t.id, t]));
-  const taskSet = new Set(tasks.map(t => t.id));
-  const inDegree = new Map<string, number>();
-  const adj = new Map<string, string[]>();
-
-  for (const t of tasks) {
-    const deps = t.dependencies.filter(d => taskSet.has(d));
-    inDegree.set(t.id, deps.length);
-    for (const d of deps) {
-      if (!adj.has(d)) adj.set(d, []);
-      adj.get(d)!.push(t.id);
-    }
-  }
-
-  const waves: MigrationTask[][] = [];
-  let ready = tasks.filter(t => (inDegree.get(t.id) ?? 0) === 0);
-
-  while (ready.length > 0) {
-    waves.push(ready);
-    const nextReady: MigrationTask[] = [];
-    for (const t of ready) {
-      for (const dep of adj.get(t.id) ?? []) {
-        const newDeg = (inDegree.get(dep) ?? 1) - 1;
-        inDegree.set(dep, newDeg);
-        if (newDeg === 0) nextReady.push(taskMap.get(dep)!);
-      }
-    }
-    ready = nextReady;
-  }
-
-  const scheduledCount = waves.reduce((sum, w) => sum + w.length, 0);
-  if (scheduledCount !== tasks.length) {
-    const scheduled = new Set(waves.flat().map(t => t.id));
-    const unscheduled = tasks.filter(t => !scheduled.has(t.id));
-    const ids = unscheduled.map(t => t.id).slice(0, 20);
-    throw new Error(
-      `computeTopologicalWaves: scheduled ${scheduledCount}/${tasks.length} tasks. ` +
-      `${tasks.length - scheduledCount} task(s) have unresolvable dependencies ` +
-      `(likely SCC-internal cycles not stripped). Unscheduled: [${ids.join(', ')}]`,
-    );
-  }
-
-  return waves;
+  return computeTopologicalLayers(tasks, { missingDependencyPolicy: 'ignore' });
 }
 
 export async function runBarrierValidation(

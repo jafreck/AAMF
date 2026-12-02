@@ -8,14 +8,13 @@ import { step, type FlowExecutionContext, type FlowNode } from '@cadre-dev/frame
 import type { MigrationFlowContext, WaveValidationResult } from '../context.js';
 import type {
   AgentResult,
-  CompilationUnit,
   MigrationTask,
   PriorRecoveryAttempt,
   RemediationContext,
 } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
-import { TaskQueue } from '../../execution/task-queue.js';
+import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import {
   computeEscalationIncrementalCost,
@@ -98,22 +97,7 @@ export async function completePhase4Tasks(
 }
 
 export function splitWaveIntoNonOverlappingBatches(tasks: MigrationTask[]): MigrationTask[][] {
-  const pending = [...tasks];
-  const batches: MigrationTask[][] = [];
-
-  while (pending.length > 0) {
-    const batch = TaskQueue.selectNonOverlappingBatch(pending, pending.length);
-    if (batch.length === 0) {
-      throw new Error('Failed to build a non-overlapping task batch for wave execution');
-    }
-    batches.push(batch);
-    const batchIds = new Set(batch.map(task => task.id));
-    for (let i = pending.length - 1; i >= 0; i--) {
-      if (batchIds.has(pending[i]!.id)) pending.splice(i, 1);
-    }
-  }
-
-  return batches;
+  return splitIntoNonOverlappingBatches(tasks, task => task.targetFiles);
 }
 
 export async function runTrackedPhase4TaskSubstep<T>(
@@ -144,11 +128,6 @@ async function resolveCompilationUnitPath(
   ctx: MigrationFlowContext,
   unitId: string,
 ): Promise<string> {
-  const fromGraph = ctx.phase1TaskGraphResult?.extensions.structuredOutput?.['compilationUnits'];
-  if (Array.isArray(fromGraph)) {
-    const match = (fromGraph as CompilationUnit[]).find(u => u.id === unitId);
-    if (match?.targetPath) return match.targetPath;
-  }
   const units = await loadCompilationUnits(ctx);
   const match = units.find(u => u.id === unitId);
   return match?.targetPath ?? unitId;
@@ -176,7 +155,7 @@ export async function resolveTaskCommand(
 
 export function buildWaveTaskBranch(
   task: MigrationTask,
-  gateMode: ReturnType<typeof getQualityGateMode>,
+  _gateMode?: ReturnType<typeof getQualityGateMode>,
 ): FlowNode<MigrationFlowContext>[] {
   const branchSteps: FlowNode<MigrationFlowContext>[] = [
     step<MigrationFlowContext>({
@@ -192,21 +171,17 @@ export function buildWaveTaskBranch(
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
           runParitySubstep(c.context, task, c.signal)),
       }),
+      step<MigrationFlowContext>({
+        id: `${task.id}/parity-gate`,
+        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
+          runParityGateSubstep(c.context, task, c.signal)),
+      }),
+      step<MigrationFlowContext>({
+        id: `${task.id}/minor-repass`,
+        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
+          runMinorRepassSubstep(c.context, task, c.signal)),
+      }),
     );
-    if (gateMode !== 'skip') {
-      branchSteps.push(
-        step<MigrationFlowContext>({
-          id: `${task.id}/parity-gate`,
-          run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-            runParityGateSubstep(c.context, task, c.signal)),
-        }),
-        step<MigrationFlowContext>({
-          id: `${task.id}/minor-repass`,
-          run: (c) => runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
-            runMinorRepassSubstep(c.context, task, c.signal)),
-        }),
-      );
-    }
   }
   branchSteps.push(
     step<MigrationFlowContext>({
@@ -302,8 +277,10 @@ export async function runMigrateSubstep(
                 routingTier: retryDecision.tier,
                 routingReason: retryDecision.reason,
               };
-              if (!ctx.routedTaskIds.has(task.id)) ctx.routedTaskIds.add(task.id);
-              ctx.escalationCostUsd += computeEscalationIncrementalCost(ctx, retryDecision.selectedModel);
+              ctx.routingBudget.recordEscalation(
+                computeEscalationIncrementalCost(ctx, retryDecision.selectedModel),
+                task.id,
+              );
               ctx.logger.warn(`Escalating ${task.id} to ${retryDecision.selectedModel} after ${attempt} retries`);
             }
           }
@@ -441,8 +418,6 @@ export async function runParityGateSubstep(
   signal: AbortSignal,
 ): Promise<void> {
   const gateMode = getQualityGateMode(ctx);
-  if (gateMode === 'skip') return;
-
   const maxParityRetries = ctx.config.options.maxRetriesPerTask;
   let parityPassed = checkParityResult(ctx, task.id);
 
@@ -521,9 +496,6 @@ export async function runMinorRepassSubstep(
   task: MigrationTask,
   signal: AbortSignal,
 ): Promise<void> {
-  const gateMode = getQualityGateMode(ctx);
-  if (gateMode === 'skip') return;
-
   const currentResult = ctx.parityResults.get(task.id);
   if (currentResult && currentResult.status !== 'needs-review' &&
     currentResult.issues.length > 0 && currentResult.issues.every(i => i.severity === 'minor')) {

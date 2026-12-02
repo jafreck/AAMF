@@ -207,14 +207,15 @@ describe('readiness metrics helpers', () => {
       maxParallelism: 3,
     });
 
-    // Defensive cycle handling
+    // Uncontracted cycles throw an explicit error; SCC preprocessing is explicit
     const cyclic: MigrationTask[] = [
       task('x', { dependencies: ['y'] }),
       task('y', { dependencies: ['x'] }),
     ];
-    expect(computeDagMetrics(cyclic)).toEqual({
+    expect(() => computeDagMetrics(cyclic)).toThrow(/Circular dependency/);
+    expect(computeDagMetrics(cyclic, [['x', 'y']])).toEqual({
       taskCount: 2,
-      dependencyEdgeCount: 2,
+      dependencyEdgeCount: 0,
       criticalPathDepth: 1,
       maxParallelism: 2,
     });

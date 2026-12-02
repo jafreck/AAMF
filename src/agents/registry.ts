@@ -99,7 +99,20 @@ export const FinalParityCheckerSchema = AamfOutputBase.extend({
     targetLocation: z.string().optional(),
   })).default([]),
 });
-export const E2eTestCrafterSchema = AamfOutputBase;
+export const E2eSuiteBriefSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  purpose: z.string().default(''),
+  targetFiles: z.array(z.string().min(1)).default([]),
+  kbReferences: z.array(z.string().min(1)).default([]),
+  framework: z.string().default(''),
+  outputLocation: z.string().default(''),
+  scenarios: z.array(z.string().min(1)).default([]),
+});
+export const E2eTestCrafterSchema = AamfOutputBase.extend({
+  outputFiles: z.array(z.string().min(1)).max(0).default([]),
+  suites: z.array(E2eSuiteBriefSchema).default([]),
+});
 export const DocumentationWriterSchema = AamfOutputBase;
 export const IdiomaticReviewerSchema = AamfOutputBase.extend({
   issues: z.array(z.object({
@@ -232,9 +245,9 @@ export const AGENT_REGISTRY: Record<AgentName, AgentRegistryEntry> = {
     name: 'e2e-test-crafter',
     description: 'Produces a validated end-to-end suite plan for the fully migrated codebase.',
     ...contractFields('e2e-test-crafter', E2eTestCrafterSchema),
-    artifactPolicy: 'required',
+    artifactPolicy: 'structured-only',
     phases: [6],
-    capabilities: capabilities('read', 'search', 'write', 'source-kb', 'target-kb'),
+    capabilities: capabilities('read', 'search', 'source-kb', 'target-kb'),
   },
   'documentation-writer': {
     name: 'documentation-writer',

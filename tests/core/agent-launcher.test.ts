@@ -272,7 +272,7 @@ describe('AgentLauncher token usage post-processing', () => {
     vi.useRealTimers();
   });
 
-  it('should estimate token usage when the framework reports zero tokens', async () => {
+  it('should mark token usage as unavailable instead of silently zeroing or estimating when structured usage is missing', async () => {
     const { launcher, contextPath } = await createHarness();
     const launchAgent = vi.fn().mockResolvedValue({
       exitCode: 0,
@@ -295,9 +295,8 @@ describe('AgentLauncher token usage post-processing', () => {
       workItemId: '',
     });
 
-    expect(result.tokenUsage).not.toBeNull();
-    expect(result.tokenUsage?.input).toBeGreaterThan(0);
-    expect(result.tokenUsage?.output).toBe(0);
+    expect(result.tokenUsage).toBeNull();
+    expect(result.extensions.tokenUsageSource).toBe('unavailable');
   });
 
   it('should extract token usage from Copilot JSONL result events', async () => {
@@ -432,7 +431,7 @@ describe('AgentLauncher token usage post-processing', () => {
     expect(result.extensions.tokenUsageSource).toBe('backend');
   });
 
-  it('should prefer Copilot CLI summaries over conflicting structured usage', async () => {
+  it('should ignore legacy plain-text CLI token summaries and use structured agent-reported usage instead', async () => {
     const { launcher, contextPath } = await createHarness();
     const launchAgent = vi.fn().mockResolvedValue({
       exitCode: 0,
@@ -457,12 +456,11 @@ describe('AgentLauncher token usage post-processing', () => {
       agent: 'knowledge-builder', contextPath, outputPath: '', phase: 2, workItemId: '',
     });
 
-    expect(result.tokenUsage).toEqual({ input: 1200, output: 300, cachedInput: 100 });
-    expect(result.extensions.tokenUsageSource).toBe('cli-parsed');
-    expect(result.extensions.premiumRequests).toBe(2);
+    expect(result.tokenUsage).toEqual({ input: 1, output: 2 });
+    expect(result.extensions.tokenUsageSource).toBe('agent-reported');
   });
 
-  it('should parse Claude CLI usage when the Claude backend is selected', async () => {
+  it('should not regex-scrape stderr for Claude usage when structured envelope usage is absent', async () => {
     const { launcher, contextPath } = await createHarness({
       agentBackend: { runtime: 'claude-code', cliCommand: 'claude' },
     });
@@ -471,7 +469,7 @@ describe('AgentLauncher token usage post-processing', () => {
       success: true,
       timedOut: false,
       duration: 100,
-      stdout: '```aamf-json\n{"status":"completed","tokenUsage":{"prompt":1,"completion":2,"total":3}}\n```',
+      stdout: '```aamf-json\n{"status":"completed"}\n```',
       stderr: '{"usage":{"input_tokens":321,"output_tokens":45,"cache_read_input_tokens":12}}',
       tokenUsage: null,
       outputPath: '',
@@ -483,8 +481,8 @@ describe('AgentLauncher token usage post-processing', () => {
       agent: 'knowledge-builder', contextPath, outputPath: '', phase: 2, workItemId: '',
     });
 
-    expect(result.tokenUsage).toEqual({ input: 321, output: 45, cachedInput: 12 });
-    expect(result.extensions.tokenUsageSource).toBe('cli-parsed');
+    expect(result.tokenUsage).toBeNull();
+    expect(result.extensions.tokenUsageSource).toBe('unavailable');
   });
 
   it('should unwrap Claude JSON results for validation while preserving the raw envelope in results and logs', async () => {
