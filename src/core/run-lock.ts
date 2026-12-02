@@ -1,7 +1,8 @@
-import { open, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { open, readFile, realpath, rm } from 'node:fs/promises';
 import { readFileSync, rmSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { hostname } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { hostname, tmpdir } from 'node:os';
 import type { Logger } from '../logging/logger.js';
 import { ensureDir } from '../util/fs.js';
 
@@ -12,14 +13,56 @@ export interface MigrationRunLockMetadata {
   pid: number;
   hostname: string;
   acquiredAt: string;
+  targetPath?: string;
+}
+
+/**
+ * Resolve a path to a canonical form even when the leaf directory does not
+ * exist yet by resolving the deepest existing ancestor via `realpath()`.
+ */
+export async function canonicalizeTargetPath(targetPath: string): Promise<string> {
+  const abs = resolve(targetPath);
+  const tail: string[] = [];
+  let current = abs;
+  while (true) {
+    try {
+      const real = await realpath(current);
+      return tail.length === 0 ? real : join(real, ...tail.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      tail.push(current.slice(parent.length).replace(/^[/\\]+/, ''));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Compute the shared canonical lock file path for a target directory so
+ * different AAMF projects/runs cannot mutate the same target concurrently.
+ */
+export async function resolveCanonicalTargetLockPath(
+  targetPath: string,
+  lockRootDir?: string,
+): Promise<{ canonicalTargetPath: string; lockPath: string }> {
+  const canonicalTargetPath = await canonicalizeTargetPath(targetPath);
+  const root = lockRootDir
+    ?? process.env['AAMF_TARGET_LOCK_DIR']
+    ?? join(tmpdir(), 'aamf-target-locks');
+  const hash = createHash('sha256').update(canonicalTargetPath).digest('hex').slice(0, 32);
+  return {
+    canonicalTargetPath,
+    lockPath: join(root, `${hash}.lock`),
+  };
 }
 
 export class ActiveMigrationRunError extends Error {
   constructor(lockPath: string, metadata?: Partial<MigrationRunLockMetadata>) {
     const owner = metadata
-      ? `runId=${metadata.runId ?? 'unknown'}, pid=${metadata.pid ?? 'unknown'}, host=${metadata.hostname ?? 'unknown'}, acquiredAt=${metadata.acquiredAt ?? 'unknown'}`
+      ? `project=${metadata.projectName ?? 'unknown'}, runId=${metadata.runId ?? 'unknown'}, pid=${metadata.pid ?? 'unknown'}, host=${metadata.hostname ?? 'unknown'}, acquiredAt=${metadata.acquiredAt ?? 'unknown'}`
       : 'unknown owner';
-    super(`Migration directory is already locked by another active runtime (${owner}). Lock file: ${lockPath}`);
+    const targetNote = metadata?.targetPath ? ` for target ${metadata.targetPath}` : '';
+    super(`Migration directory${targetNote} is already locked by another active runtime (${owner}). Lock file: ${lockPath}`);
     this.name = 'ActiveMigrationRunError';
   }
 }
@@ -34,6 +77,7 @@ export class MigrationRunLock {
     private readonly runId: string,
     private readonly pid: number = process.pid,
     private readonly host: string = hostname(),
+    private readonly targetPath?: string,
   ) {}
 
   async acquire(): Promise<void> {
@@ -108,6 +152,7 @@ export class MigrationRunLock {
       pid: this.pid,
       hostname: this.host,
       acquiredAt: new Date().toISOString(),
+      ...(this.targetPath ? { targetPath: this.targetPath } : {}),
     };
   }
 

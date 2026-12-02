@@ -15,7 +15,7 @@ import { FinalParityCheckerSchema } from '../../agents/registry.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 import {
   buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
-  commitForPhase, buildRemediationContext, rollbackPhaseCandidate, runParallelInvocations,
+  finalizePhaseTransaction, buildRemediationContext, rollbackPhaseCandidate, runParallelInvocations,
   runPhaseVerificationGates, getPhase5Cursor, savePhase5Cursor,
   assertPhaseSuccess, updateTargetIndex,
 } from './shared.js';
@@ -38,7 +38,9 @@ interface FinalParityFix {
   targetLocation?: string;
 }
 
-const FINAL_PARITY_CHANGE_SCOPE = 'phase-5-final-parity-fixes';
+function phase5BatchScope(iteration: number): string {
+  return `phase-5-iter-${iteration}-fixes`;
+}
 
 function deduplicateFixes(fixes: FinalParityFix[]): FinalParityFix[] {
   const seen = new Set<string>();
@@ -52,8 +54,8 @@ function deduplicateFixes(fixes: FinalParityFix[]): FinalParityFix[] {
   return unique;
 }
 
-async function rollbackFinalParityCandidate(ctx: MigrationFlowContext): Promise<void> {
-  await rollbackPhaseCandidate(ctx, FINAL_PARITY_CHANGE_SCOPE, PHASE.FINAL_PARITY, { onlyIfPending: true });
+async function rollbackFinalParityCandidate(ctx: MigrationFlowContext, scopeId: string): Promise<void> {
+  await rollbackPhaseCandidate(ctx, scopeId, PHASE.FINAL_PARITY, { onlyIfPending: true });
 }
 
 function isUsableFinalParityResult(result: AgentResult): boolean {
@@ -194,10 +196,6 @@ export async function runFinalParityIteration(
 
   if (fixes.length === 0) {
     ctx.logger.info('Final parity check passed — no fixes needed');
-    if (await ctx.targetChanges.has(FINAL_PARITY_CHANGE_SCOPE)) {
-      await commitForPhase(ctx, PHASE.FINAL_PARITY, 'validated final parity fixes');
-      await ctx.targetChanges.accept(FINAL_PARITY_CHANGE_SCOPE);
-    }
     await savePhase5Cursor(ctx, {
       iteration: phase5Cursor.iteration + 1, fixIndex: 0,
       lastSuccessfulStep: 'no-fixes',
@@ -205,10 +203,11 @@ export async function runFinalParityIteration(
     return { detected: 0, applied: 0, failed: 0, remaining: 0 };
   }
 
-  ctx.logger.info(`Final parity found ${fixes.length} issue(s), applying fixes`);
-  await ctx.targetChanges.begin(FINAL_PARITY_CHANGE_SCOPE, { mode: 'full' });
+  const batchScope = phase5BatchScope(phase5Cursor.iteration);
+  ctx.logger.info(`Final parity found ${fixes.length} issue(s), applying bounded fix batch (${batchScope})`);
+  await ctx.targetChanges.begin(batchScope);
 
-  // Apply fixes
+  // Apply fixes inside the bounded fix-batch transaction
   const resumeFixIndex = Math.max(0, phase5Cursor.fixIndex);
   let applied = 0;
   const modifiedFiles = new Set<string>();
@@ -251,14 +250,7 @@ export async function runFinalParityIteration(
         ...(phase5Cursor.failedFixes ?? []),
         { taskId: fixTaskId, description: fix.description, error },
       ];
-      await savePhase5Cursor(ctx, {
-        iteration: phase5Cursor.iteration,
-        fixIndex,
-        lastSuccessfulStep: `fix-failed:${fixTaskId}`,
-        hadUnresolvedFixes: true,
-        failedFixes,
-      });
-      await rollbackFinalParityCandidate(ctx);
+      await rollbackFinalParityCandidate(ctx, batchScope);
       await savePhase5Cursor(ctx, {
         iteration: 0,
         fixIndex: 0,
@@ -299,19 +291,27 @@ export async function runFinalParityIteration(
         { includeFormat: true },
       );
     } catch (error) {
-      await rollbackFinalParityCandidate(ctx);
+      await rollbackFinalParityCandidate(ctx, batchScope);
       throw error;
     }
 
     await updateTargetIndex(ctx, [...modifiedFiles], 'Phase 5 target index update');
   }
 
-  await savePhase5Cursor(ctx, {
-    iteration: phase5Cursor.iteration + 1, fixIndex: 0,
-    lastSuccessfulStep: 'iteration-complete',
-    hadUnresolvedFixes: true,
-    failedFixes: phase5Cursor.failedFixes,
-  });
+  await finalizePhaseTransaction(
+    ctx,
+    batchScope,
+    PHASE.FINAL_PARITY,
+    `validated final parity fixes (iteration ${phase5Cursor.iteration})`,
+    async () => {
+      await savePhase5Cursor(ctx, {
+        iteration: phase5Cursor.iteration + 1, fixIndex: 0,
+        lastSuccessfulStep: 'iteration-complete',
+        hadUnresolvedFixes: true,
+        failedFixes: phase5Cursor.failedFixes,
+      });
+    },
+  );
 
   return { detected: fixes.length, applied, failed: 0, remaining: fixes.length };
 }
@@ -323,7 +323,6 @@ export async function runFinalParityIteration(
 export function noFixesNeeded(
   ctx: FlowExecutionContext<MigrationFlowContext>,
 ): boolean {
-  // The loop's last iteration output is available via the step output
   const lastOutput = ctx.getStepOutput<FinalParityIterationResult>('final-parity-iteration');
   return lastOutput != null && lastOutput.remaining === 0 && lastOutput.failed === 0;
 }
@@ -332,7 +331,5 @@ export function noFixesNeeded(
 export async function finalParityConverged(
   ctx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<boolean> {
-  const converged = noFixesNeeded(ctx);
-  if (!converged) await rollbackFinalParityCandidate(ctx.context);
-  return converged;
+  return noFixesNeeded(ctx);
 }

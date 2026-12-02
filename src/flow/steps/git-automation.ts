@@ -1,16 +1,37 @@
 /**
- * Git automation helpers for target repository initialization and
- * validated phase/task/wave commits.
+ * User-visible Git publication helpers, strictly separated from durable
+ * transaction acceptance.
+ *
+ * Only the runtime publishes commits, and only after a validation unit's
+ * transaction has been durably accepted in the shadow-Git journal. Commits
+ * stage ONLY the exact accepted change set (`baselineTree -> candidateTree`).
+ * Publication failures preserve accepted work and block advancement rather
+ * than rolling back accepted code.
  */
 
-import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { join } from 'node:path';
 import type { MigrationTask } from '../../agents/types.js';
 import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
 import { ensureDir, atomicWrite, fileExists } from '../../util/fs.js';
+import { resolveCanonicalPath } from '../../core/target-change-set.js';
 import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseId } from '../phases.js';
 import { getRuntimeTimeout } from './model-routing.js';
+
+export class GitPublicationError extends Error {
+  constructor(
+    public readonly scopeId: string,
+    message: string,
+  ) {
+    super(
+      `Git publication failed for already-accepted transaction "${scopeId}": ${message}. ` +
+      'Accepted changes are preserved on disk; resolve the Git repository issue and resume to complete publication.',
+    );
+    this.name = 'GitPublicationError';
+  }
+}
 
 export function isGitAutomationEnabled(ctx: MigrationFlowContext): boolean {
   return ctx.config.options.git?.enabled === true;
@@ -33,95 +54,277 @@ async function runGit(
     });
     return {
       success: result.exitCode === 0 && !result.killed,
-      stdout: result.stdout, stderr: result.stderr,
+      stdout: result.stdout,
+      stderr: result.stderr,
       exitCode: result.exitCode,
     };
   } catch (err) {
     return {
-      success: false, stdout: '',
+      success: false,
+      stdout: '',
       stderr: err instanceof Error ? err.message : String(err),
       exitCode: -1,
     };
   }
 }
 
-async function commitIfDirty(
+async function filterIgnoredPaths(
   ctx: MigrationFlowContext,
-  message: string,
-  allowEmpty = false,
-): Promise<void> {
-  await ctx.gitLimiter(async () => {
-    await ensureGitRepositoryReady(ctx);
-    const status = await runGit(ctx, ['status', '--porcelain']);
-    if (!status.success) {
-      throw new Error(`Unable to inspect git status: ${status.stderr || status.stdout}`);
-    }
-    const hasChanges = !!status.stdout.trim();
-    if (!hasChanges && !allowEmpty) return;
-    if (hasChanges) {
-      const add = await runGit(ctx, ['add', '-A']);
-      if (!add.success) throw new Error(`Unable to stage target changes: ${add.stderr || add.stdout}`);
-    }
-    const staged = await runGit(ctx, ['diff', '--cached', '--name-only']);
-    if (!staged.success) throw new Error(`Unable to inspect staged target changes: ${staged.stderr || staged.stdout}`);
-    const stagedCount = staged.stdout.split('\n').filter(Boolean).length;
-    if (stagedCount === 0 && !allowEmpty) return;
-    const commitArgs = allowEmpty
-      ? ['commit', '--allow-empty', '-m', message]
-      : ['commit', '-m', message];
-    const commit = await runGit(ctx, commitArgs);
-    if (!commit.success) {
-      throw new Error(`Git commit failed: ${commit.stderr || commit.stdout}`);
-    }
-    ctx.logger.info(`Created git commit (${stagedCount} file(s)): ${message}`);
+  relPaths: readonly string[],
+): Promise<string[]> {
+  if (relPaths.length === 0) return [];
+  const resolvedPath = ctx.launcher.getResolvedPath()
+    ?? await resolveCommandPath(ctx.config.environment);
+
+  const ignored = await new Promise<Set<string>>((resolvePromise) => {
+    const child = spawn('git', ['check-ignore', '-z', '--stdin'], {
+      cwd: ctx.config.target.outputPath,
+      env: {
+        ...process.env,
+        ...(resolvedPath ? { PATH: resolvedPath } : {}),
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const chunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.on('error', () => resolvePromise(new Set()));
+    child.on('close', (code) => {
+      // git check-ignore exits 0 when matches found, 1 when none ignored.
+      if (code !== 0) {
+        resolvePromise(new Set());
+        return;
+      }
+      const names = Buffer.concat(chunks).toString('utf-8').split('\0').filter(Boolean);
+      resolvePromise(new Set(names));
+    });
+    child.stdin.end(relPaths.join('\0') + '\0');
   });
+
+  return relPaths.filter(path => !ignored.has(path));
 }
 
-export async function ensureGitRepositoryReady(ctx: MigrationFlowContext): Promise<void> {
+export async function ensureGitRepositoryReady(
+  ctx: MigrationFlowContext,
+  options: { requireCleanExisting?: boolean } = {},
+): Promise<void> {
   if (!isGitAutomationEnabled(ctx)) return;
   const gitCfg = ctx.config.options.git;
-  if (!gitCfg?.autoInit) return;
   await ensureDir(ctx.config.target.outputPath);
-  const outputPath = resolve(ctx.config.target.outputPath);
+  const outputPath = await resolveCanonicalPath(ctx.config.target.outputPath);
   const probe = await runGit(ctx, ['rev-parse', '--show-toplevel']);
-  const alreadyInitialized = probe.success && resolve(probe.stdout.trim()) === outputPath;
+  const alreadyInitialized = probe.success && (await resolveCanonicalPath(probe.stdout.trim())) === outputPath;
+
   if (!alreadyInitialized) {
+    if (!gitCfg?.autoInit) {
+      throw new Error(
+        `Automatic Git publication is enabled for ${ctx.config.target.outputPath}, ` +
+        'but it is not a Git repository and options.git.autoInit is false.',
+      );
+    }
     const init = await runGit(ctx, ['init']);
     if (!init.success) {
       throw new Error(`Failed to initialize target Git repository: ${init.stderr || init.stdout}`);
     }
     const userName = await runGit(ctx, ['config', 'user.name', gitCfg.authorName]);
-    if (!userName.success) throw new Error(`Failed to configure target Git user.name: ${userName.stderr || userName.stdout}`);
+    if (!userName.success) {
+      throw new Error(`Failed to configure target Git user.name: ${userName.stderr || userName.stdout}`);
+    }
     const userEmail = await runGit(ctx, ['config', 'user.email', gitCfg.authorEmail]);
-    if (!userEmail.success) throw new Error(`Failed to configure target Git user.email: ${userEmail.stderr || userEmail.stdout}`);
+    if (!userEmail.success) {
+      throw new Error(`Failed to configure target Git user.email: ${userEmail.stderr || userEmail.stdout}`);
+    }
     ctx.logger.info(`Initialized git repository at ${ctx.config.target.outputPath}`);
+
+    const gitignorePath = join(outputPath, '.gitignore');
+    if (!(await fileExists(gitignorePath))) {
+      const content = gitignoreForLanguage(ctx.config.target.language);
+      await atomicWrite(gitignorePath, content);
+      ctx.logger.info(`Wrote .gitignore for "${ctx.config.target.language}"`);
+      const addIgnore = await runGit(ctx, ['add', '--', '.gitignore']);
+      if (addIgnore.success) {
+        await runGit(ctx, ['commit', '-m', 'aamf: initialize target repository']);
+      }
+    }
+    return;
   }
-  const gitignorePath = join(outputPath, '.gitignore');
-  if (!(await fileExists(gitignorePath))) {
-    const content = gitignoreForLanguage(ctx.config.target.language);
-    await atomicWrite(gitignorePath, content);
-    ctx.logger.info(`Wrote .gitignore for "${ctx.config.target.language}"`);
+
+  if (options.requireCleanExisting) {
+    const status = await runGit(ctx, ['status', '--porcelain']);
+    if (!status.success) {
+      throw new Error(`Unable to inspect target Git status: ${status.stderr || status.stdout}`);
+    }
+    if (status.stdout.trim().length > 0) {
+      throw new Error(
+        `Automatic Git publication requires a clean initial working tree and index in ${ctx.config.target.outputPath}. ` +
+        'Commit or stash existing target changes, or set options.git.enabled=false (shadow-Git snapshots will still protect dirty files).',
+      );
+    }
   }
 }
 
-export async function commitForPhase(
+/**
+ * Publish a durably accepted transaction as a user-visible Git commit
+ * containing ONLY the accepted transaction's exact change set.
+ *
+ * Idempotent across crash recovery: if the journal already records
+ * `status === 'published'` or `HEAD` already holds the exact commit with no
+ * remaining accepted diff, no duplicate commit is created.
+ */
+export async function publishAcceptedTransaction(
   ctx: MigrationFlowContext,
+  scopeId: string,
+  options?: { commitMessage?: string; allowEmpty?: boolean },
+): Promise<string | undefined> {
+  if (!isGitAutomationEnabled(ctx)) return undefined;
+
+  return ctx.gitLimiter(async () => {
+    const entry = await ctx.targetChanges.getJournalEntry(scopeId);
+    if (!entry) {
+      throw new GitPublicationError(scopeId, 'transaction journal entry not found');
+    }
+    if (entry.status === 'active') {
+      throw new GitPublicationError(scopeId, 'refusing to publish an unaccepted transaction');
+    }
+    if (entry.status === 'published') {
+      return entry.publication?.publishedCommitSha;
+    }
+
+    const commitMessage = options?.commitMessage ?? entry.publication?.commitMessage;
+    if (!commitMessage) {
+      throw new GitPublicationError(scopeId, 'missing commit message for accepted publication');
+    }
+    const allowEmpty = options?.allowEmpty ?? entry.publication?.allowEmpty ?? false;
+    const changedPaths = entry.changedPaths ?? [];
+
+    try {
+      await ensureGitRepositoryReady(ctx);
+    } catch (err) {
+      throw new GitPublicationError(scopeId, err instanceof Error ? err.message : String(err));
+    }
+
+    // Stage ONLY the exact paths in the accepted transaction diff (excluding .gitignore'd paths).
+    const stageablePaths = await filterIgnoredPaths(ctx, changedPaths);
+    const chunkSize = 200;
+    for (let i = 0; i < stageablePaths.length; i += chunkSize) {
+      const chunk = stageablePaths.slice(i, i + chunkSize);
+      const add = await runGit(ctx, ['add', '-A', '--', ...chunk]);
+      if (!add.success) {
+        throw new GitPublicationError(scopeId, `unable to stage accepted change set: ${add.stderr || add.stdout}`);
+      }
+    }
+
+    const staged = await runGit(ctx, ['diff', '--cached', '--name-only']);
+    if (!staged.success) {
+      throw new GitPublicationError(scopeId, `unable to inspect staged accepted changes: ${staged.stderr || staged.stdout}`);
+    }
+    const stagedCount = staged.stdout.split('\n').filter(Boolean).length;
+
+    // Crash-recovery idempotency: if a crash occurred immediately after `git commit`
+    // succeeded but before `markPublished` wrote to the journal, avoid duplicating the commit.
+    if (stagedCount === 0) {
+      const headSubject = await runGit(ctx, ['log', '-1', '--pretty=%s']);
+      if (headSubject.success && headSubject.stdout.trim() === commitMessage) {
+        const headSha = await runGit(ctx, ['rev-parse', 'HEAD']);
+        const sha = headSha.success ? headSha.stdout.trim() : undefined;
+        await ctx.targetChanges.markPublished(scopeId, sha);
+        return sha;
+      }
+      if (!allowEmpty) {
+        await ctx.targetChanges.markPublished(scopeId, undefined);
+        return undefined;
+      }
+    }
+
+    const commitArgs = allowEmpty && stagedCount === 0
+      ? ['commit', '--allow-empty', '-m', commitMessage]
+      : ['commit', '-m', commitMessage];
+    const commit = await runGit(ctx, commitArgs);
+    if (!commit.success) {
+      throw new GitPublicationError(scopeId, `git commit failed: ${commit.stderr || commit.stdout}`);
+    }
+
+    const headSha = await runGit(ctx, ['rev-parse', 'HEAD']);
+    const sha = headSha.success ? headSha.stdout.trim() : undefined;
+    await ctx.targetChanges.markPublished(scopeId, sha);
+    ctx.logger.info(`Published accepted git commit (${stagedCount} file(s)): ${commitMessage}`);
+    return sha;
+  });
+}
+
+/**
+ * Complete the acceptance -> optional publication -> completion checkpoint ->
+ * release protocol for a validated transaction.
+ */
+export async function finalizeAcceptedTransaction(
+  ctx: MigrationFlowContext,
+  scopeId: string,
+  options: {
+    commitMessage: string;
+    allowEmpty?: boolean;
+    publish?: boolean;
+    onBeforeRelease?: () => Promise<void>;
+  },
+): Promise<void> {
+  const shouldPublish = options.publish ?? isGitAutomationEnabled(ctx);
+  await ctx.targetChanges.accept(
+    scopeId,
+    shouldPublish
+      ? { publish: { commitMessage: options.commitMessage, allowEmpty: options.allowEmpty ?? false } }
+      : undefined,
+  );
+  if (shouldPublish) {
+    await publishAcceptedTransaction(ctx, scopeId, {
+      commitMessage: options.commitMessage,
+      allowEmpty: options.allowEmpty ?? false,
+    });
+  }
+  if (options.onBeforeRelease) {
+    await options.onBeforeRelease();
+  }
+  await ctx.targetChanges.release(scopeId);
+}
+
+export async function finalizePhaseTransaction(
+  ctx: MigrationFlowContext,
+  scopeId: string,
   phase: PhaseId,
   description: string,
+  onBeforeRelease?: () => Promise<void>,
 ): Promise<void> {
-  if (!isGitAutomationEnabled(ctx)) return;
-  await commitIfDirty(ctx, `aamf: phase ${phase} - ${description}`);
+  await finalizeAcceptedTransaction(ctx, scopeId, {
+    commitMessage: `aamf: phase ${phase} - ${description}`,
+    allowEmpty: false,
+    onBeforeRelease,
+  });
 }
 
-export async function commitForTask(ctx: MigrationFlowContext, task: MigrationTask): Promise<void> {
-  if (!isGitAutomationEnabled(ctx) || !ctx.config.options.git?.commitPerTask) return;
-  if (ctx.deferGitCommits) return;
+export async function finalizeTaskTransaction(
+  ctx: MigrationFlowContext,
+  scopeId: string,
+  task: MigrationTask,
+  onBeforeRelease?: () => Promise<void>,
+): Promise<void> {
+  const publish = isGitAutomationEnabled(ctx) && ctx.config.options.git?.commitPerTask !== false;
   const allowEmpty = ctx.config.options.git?.allowEmptyTaskCommits ?? true;
-  await commitIfDirty(ctx, `aamf: complete ${task.id} - ${task.name}`, allowEmpty);
+  await finalizeAcceptedTransaction(ctx, scopeId, {
+    commitMessage: `aamf: complete ${task.id} - ${task.name}`,
+    allowEmpty,
+    publish,
+    onBeforeRelease,
+  });
 }
 
-export async function commitForWave(ctx: MigrationFlowContext, wave: number, taskIds: string[]): Promise<void> {
-  if (!isGitAutomationEnabled(ctx)) return;
+export async function finalizeEpochTransaction(
+  ctx: MigrationFlowContext,
+  scopeId: string,
+  epochIndex: number,
+  taskIds: string[],
+  onBeforeRelease?: () => Promise<void>,
+): Promise<void> {
   const taskList = taskIds.join(', ');
-  await commitIfDirty(ctx, `aamf: wave ${wave} — ${taskIds.length} task(s) [${taskList}]`);
+  await finalizeAcceptedTransaction(ctx, scopeId, {
+    commitMessage: `aamf: epoch ${epochIndex} — ${taskIds.length} task(s) [${taskList}]`,
+    allowEmpty: false,
+    onBeforeRelease,
+  });
 }

@@ -233,14 +233,17 @@ export type AgentContext = TypedAgentContext;
  */
 export interface ExecutionStrategy {
   /** Phase 4 execution mode. */
-  executionMode: 'per-task' | 'wave-barrier' | 'sync-epoch';
+  executionMode: 'per-task' | 'sync-epoch';
 
   /** Maximum number of agent subprocesses running in parallel. */
   maxParallelAgents: number;
 
-  /** Wave-barrier settings (only meaningful when `executionMode === 'wave-barrier'`). */
-  waveControl: {
-    /** Maximum build/test convergence iterations per wave before giving up. 0 = unlimited. */
+  /** Sync-epoch settings (only meaningful when `executionMode === 'sync-epoch'`). */
+  epochControl: {
+    levelsPerSync: number;
+    testEveryNEpochs: number;
+    preferCompilationUnitClosure: boolean;
+    /** Maximum build/test convergence iterations per epoch before giving up. 0 = unlimited. */
     maxConvergenceIterations: number;
   };
 

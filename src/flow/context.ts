@@ -49,12 +49,15 @@ export type CommandExecutionResult = {
   logPath?: string;
 };
 
-export interface WaveValidationResult {
+export interface EpochValidationResult {
   success: boolean;
   failedLabel?: 'build' | 'lint' | 'test';
   failedCommand?: string;
   failure?: CommandExecutionResult;
 }
+
+/** @deprecated Alias kept during internal migration; prefer EpochValidationResult. */
+export type WaveValidationResult = EpochValidationResult;
 
 export type QualityGateMode = 'enforce' | 'advisory';
 
@@ -103,6 +106,4 @@ export interface MigrationFlowContext {
   readonly routingBudget: RoutingBudgetTracker;
   /** Phase 4 observability counters */
   phase4Snapshot?: Phase4MetricsSnapshot;
-  /** When true, per-task/per-agent git commits are suppressed (wave-barrier mode) */
-  deferGitCommits: boolean;
 }

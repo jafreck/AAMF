@@ -423,27 +423,27 @@ describe('RuntimeEvent — existing agent events with correlation fields', () =>
   });
 });
 
-describe('RuntimeEvent — wave lifecycle variants', () => {
-  it('should construct wave-started and wave-completed events', () => {
-    const started: RuntimeEvent = { type: 'wave-started', wave: 1, taskIds: ['task-001', 'task-002'] };
-    const completed: RuntimeEvent = { type: 'wave-completed', wave: 1, taskIds: ['task-001', 'task-002'], duration: 3200 };
-    expect(started.wave).toBe(1);
+describe('RuntimeEvent — epoch lifecycle variants', () => {
+  it('should construct epoch-started and epoch-completed events', () => {
+    const started: RuntimeEvent = { type: 'epoch-started', epoch: 1, taskIds: ['task-001', 'task-002'], levels: [0, 1] };
+    const completed: RuntimeEvent = { type: 'epoch-completed', epoch: 1, taskIds: ['task-001', 'task-002'], duration: 3200 };
+    expect(started.epoch).toBe(1);
     expect(started.taskIds).toEqual(['task-001', 'task-002']);
     expect(completed.duration).toBe(3200);
   });
 
-  it('should construct barrier and convergence events', () => {
-    const entered: RuntimeEvent = { type: 'wave-barrier-entered', wave: 2 };
-    const released: RuntimeEvent = { type: 'wave-barrier-released', wave: 2, duration: 900 };
+  it('should construct sync barrier and convergence events', () => {
+    const entered: RuntimeEvent = { type: 'epoch-sync-entered', epoch: 2 };
+    const released: RuntimeEvent = { type: 'epoch-sync-released', epoch: 2, duration: 900 };
     const status: RuntimeEvent = {
-      type: 'wave-convergence-status',
-      wave: 2,
+      type: 'epoch-convergence-status',
+      epoch: 2,
       iteration: 1,
       converged: false,
       remainingFailures: 3,
     };
-    const limit: RuntimeEvent = { type: 'wave-convergence-limit-reached', wave: 2, maxIterations: 3, remainingFailures: 1 };
-    expect(entered.wave).toBe(2);
+    const limit: RuntimeEvent = { type: 'epoch-convergence-limit-reached', epoch: 2, maxIterations: 3, remainingFailures: 1 };
+    expect(entered.epoch).toBe(2);
     expect(released.duration).toBe(900);
     expect(status.converged).toBe(false);
     expect(limit.maxIterations).toBe(3);

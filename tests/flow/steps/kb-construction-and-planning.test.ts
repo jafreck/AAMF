@@ -496,6 +496,7 @@ describe('launchMigrationPlanner', () => {
     env = await setupFlowTest(launcherFn, {
       source: { path: '/repo', language: 'c' },
       target: { language: 'rust' },
+      options: { executionMode: 'per-task' },
     });
 
     // Populate a real Lore SQLite KB with cross-unit dependency app -> core

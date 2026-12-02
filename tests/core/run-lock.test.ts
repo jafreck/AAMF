@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { ActiveMigrationRunError, MigrationRunLock } from '../../src/core/run-lock.js';
+import {
+  ActiveMigrationRunError,
+  MigrationRunLock,
+  resolveCanonicalTargetLockPath,
+} from '../../src/core/run-lock.js';
 import { createSilentLogger } from '../helpers/mocks.js';
 
 let tempDir: string | undefined;
@@ -170,5 +174,35 @@ describe('MigrationRunLock', () => {
     await lockD.acquire();
     await rm(lockPath, { force: true });
     expect(() => lockD.releaseSync()).not.toThrow();
+  });
+
+  it('prevents different projects from mutating the same canonical target directory concurrently (including via symlinks)', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-target-lock-'));
+    const lockRoot = join(tempDir, 'locks');
+    const realTarget = join(tempDir, 'real-target');
+    const symlinkTarget = join(tempDir, 'link-target');
+    await mkdir(realTarget, { recursive: true });
+    await symlink(realTarget, symlinkTarget);
+
+    const logger = createSilentLogger(tempDir);
+    const resolvedA = await resolveCanonicalTargetLockPath(realTarget, lockRoot);
+    const resolvedB = await resolveCanonicalTargetLockPath(symlinkTarget, lockRoot);
+    expect(resolvedA.lockPath).toBe(resolvedB.lockPath);
+    expect(resolvedA.canonicalTargetPath).toBe(resolvedB.canonicalTargetPath);
+
+    const projectALock = new MigrationRunLock(
+      resolvedA.lockPath, logger, 'project-alpha', 'run-a', process.pid, 'host-a', resolvedA.canonicalTargetPath,
+    );
+    const projectBLock = new MigrationRunLock(
+      resolvedB.lockPath, logger, 'project-beta', 'run-b', process.pid, 'host-a', resolvedB.canonicalTargetPath,
+    );
+
+    await projectALock.acquire();
+    await expect(projectBLock.acquire()).rejects.toThrow(/project=project-alpha/);
+    await projectALock.release();
+
+    // Once project A releases, project B can acquire cleanly
+    await projectBLock.acquire();
+    await projectBLock.release();
   });
 });

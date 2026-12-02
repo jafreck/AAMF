@@ -146,16 +146,16 @@ describe('ProgressWriter', () => {
     expect(content).toContain('completed successfully');
   });
 
-  it('should render wave lifecycle milestones', async () => {
+  it('should render epoch lifecycle milestones', async () => {
     await writer.initialize(config);
-    await writer.setWavePlan([
+    await writer.setEpochPlan([
       ['task-001', 'task-002'],
       ['task-003'],
       ['task-004'],
     ]);
-    await writer.appendWaveLifecycle({ wave: 1, milestone: 'started' });
-    await writer.appendWaveLifecycle({
-      wave: 1,
+    await writer.appendEpochLifecycle({ epoch: 1, milestone: 'started' });
+    await writer.appendEpochLifecycle({
+      epoch: 1,
       milestone: 'convergence',
       iteration: 2,
       converged: false,
@@ -163,12 +163,12 @@ describe('ProgressWriter', () => {
     });
 
     const content = await readFile(progressFile, 'utf-8');
-    expect(content).toContain('Wave Plan');
-    expect(content).toContain('Planned waves:** 3');
-    expect(content).toContain('Started waves:** 1');
+    expect(content).toContain('Epoch Plan');
+    expect(content).toContain('Planned epochs:** 3');
+    expect(content).toContain('Started epochs:** 1');
     expect(content).toContain('| 0 | 2 | task-001, task-002 |');
     expect(content).toContain('| 1 | 1 | task-003 |');
-    expect(content).toContain('Wave Lifecycle');
+    expect(content).toContain('Epoch Lifecycle');
     expect(content).toContain('| 1 | started |  |');
     expect(content).toContain('iteration=2');
     expect(content).toContain('remainingFailures=1');

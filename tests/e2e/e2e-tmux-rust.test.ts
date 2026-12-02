@@ -271,14 +271,14 @@ describe.skipIf(!runE2E)('E2E tmux C → Rust Migration', () => {
     expect(progressMd).toContain('Completion');
   });
 
-  it('should record wave-barrier execution in metrics output', async () => {
+  it('should record sync-epoch execution in metrics output', async () => {
     const summaryPath = runtimePaths.metricsSummaryFile;
     expect(await fileExists(summaryPath)).toBe(true);
 
     const summary = JSON.parse(await readFile(summaryPath, 'utf-8'));
-    expect(summary.phase4ExecutionMode).toBe('wave-barrier');
+    expect(summary.phase4ExecutionMode).toBe('sync-epoch');
     expect(summary.completedPhase4Tasks).toBeGreaterThan(0);
-    expect(summary.waveCount).toBeGreaterThan(0);
+    expect(summary.epochCount).toBeGreaterThan(0);
   });
 
   it('should produce log files', async () => {

@@ -1,5 +1,9 @@
 /**
  * Phase 4 per-task execution mode & nested flow builder.
+ *
+ * Per-task mutation transactions run serially against the shared target
+ * working tree so no two independently rollbackable transactions ever
+ * mutate the same directory concurrently.
  */
 
 import {
@@ -10,7 +14,7 @@ import {
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
-import { commitForTask } from './shared.js';
+import { finalizeTaskTransaction } from './shared.js';
 import {
   completePhase4Tasks,
   isStubsTask,
@@ -29,62 +33,29 @@ import {
 
 export const PER_TASK_FLOW_ID = 'phase-4-per-task';
 
-function computeTargetOverlapPredecessors(tasks: MigrationTask[]): Map<string, string[]> {
-  const predecessors = new Map<string, Set<string>>();
-  const lastWriterByTarget = new Map<string, string>();
-
-  for (const task of tasks) {
-    for (const targetFile of new Set(task.targetFiles)) {
-      const previousTaskId = lastWriterByTarget.get(targetFile);
-      if (previousTaskId && previousTaskId !== task.id) {
-        const deps = predecessors.get(task.id) ?? new Set<string>();
-        deps.add(previousTaskId);
-        predecessors.set(task.id, deps);
-      }
-      lastWriterByTarget.set(targetFile, task.id);
-    }
-  }
-
-  return new Map(
-    [...predecessors.entries()].map(([taskId, deps]) => [taskId, [...deps]]),
-  );
-}
-
 /**
- * Build a per-task nested flow where each task is a sequence of substeps
- * and tasks are ordered by their dependency edges.
+ * Build a per-task nested flow where each task is a serial transaction and
+ * validation unit chained in dependency order.
  */
 export function buildPerTaskFlow(
   ctx: MigrationFlowContext,
   tasks: MigrationTask[],
 ): FlowDefinition<MigrationFlowContext> {
   const taskSet = new Set(tasks.map(t => t.id));
-  const overlapPredecessors = computeTargetOverlapPredecessors(tasks);
-  const overlapDependencyCount = [...overlapPredecessors.values()].reduce((sum, deps) => sum + deps.length, 0);
-
   const nodes: FlowNode<MigrationFlowContext>[] = [];
-  const serializeTasks = ctx.config.options.maxParallelAgents <= 1;
   let previousTaskCompleteId: string | undefined;
 
-  if (overlapDependencyCount > 0) {
-    ctx.logger.info(
-      `Per-task mode: added ${overlapDependencyCount} target-overlap ordering edge(s) across ` +
-      `${overlapPredecessors.size} task(s)`,
-    );
-  }
-
   for (const task of tasks) {
-    const deps = new Set(task.dependencies.filter(d => taskSet.has(d)));
-    for (const overlapDep of overlapPredecessors.get(task.id) ?? []) deps.add(overlapDep);
-    if (serializeTasks && previousTaskCompleteId) {
-      deps.add(previousTaskCompleteId.replace(/\/complete$/, ''));
+    const deps = new Set(task.dependencies.filter(d => taskSet.has(d)).map(d => `${d}/complete`));
+    if (previousTaskCompleteId) {
+      deps.add(previousTaskCompleteId);
     }
 
-    // 1. Migrate
+    // 1. Migrate (begins the exclusive task transaction)
     const migrateId = `${task.id}/migrate`;
     nodes.push(step<MigrationFlowContext>({
       id: migrateId,
-      dependsOn: deps.size > 0 ? [...deps].map(d => `${d}/complete`) : undefined,
+      dependsOn: deps.size > 0 ? [...deps] : undefined,
       run: (c) => runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
         runMigrateSubstep(c.context, task, c.signal)),
     }));
@@ -183,16 +154,22 @@ export function buildPerTaskFlow(
     }));
     lastId = targetIndexId;
 
-    // 7. Completion marker for dependency tracking
+    // 7. Durably accept -> optionally publish commit -> record completion -> release
     const completeId = `${task.id}/complete`;
     nodes.push(step<MigrationFlowContext>({
       id: completeId,
       dependsOn: [lastId],
       run: async (c) => {
         if (c.context.checkpoint.getState().completedTasks.includes(task.id)) return;
-        await commitForTask(c.context, task);
-        await completePhase4Tasks(c.context, [task], c.executionPath.join('/'));
-        await c.context.targetChanges.accept(c.context.targetChanges.scopeForTask(task.id));
+        const scopeId = c.context.targetChanges.scopeForTask(task.id);
+        await finalizeTaskTransaction(
+          c.context,
+          scopeId,
+          task,
+          async () => {
+            await completePhase4Tasks(c.context, [task], c.executionPath.join('/'));
+          },
+        );
       },
     }));
     previousTaskCompleteId = completeId;

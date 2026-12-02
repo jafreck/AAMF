@@ -16,7 +16,7 @@ const LOCAL_TSC_BIN = resolve(REPO_ROOT, 'node_modules', '.bin', 'tsc');
 
 export interface CompiledFixtureOptions {
   projectName?: string;
-  executionMode?: 'per-task' | 'wave-barrier' | 'sync-epoch';
+  executionMode?: 'per-task' | 'sync-epoch';
   maxParallelAgents?: number;
   maxRetriesPerTask?: number;
   git?: boolean;

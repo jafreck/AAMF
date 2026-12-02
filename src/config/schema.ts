@@ -185,33 +185,23 @@ export const MigrationConfigSchema = z.object({
      */
     maxE2eSuiteConcurrency: z.number().int().min(1).max(10).optional(),
     /**
-     * Phase 4 execution strategy.
-     * - `per-task`: existing behavior (migrate + validate task-by-task).
-     * - `wave-barrier`: migrate in waves, then validate between waves.
-     * - `sync-epoch`: migrate in dependency-closed epochs formed from
-     *   consecutive topological levels, preferring compilation-unit
-     *   boundaries.  Build runs every epoch; tests run every N epochs.
+     * Phase 4 execution & validation policy.
+     * - `sync-epoch` (default): throughput-oriented policy — parallel generation
+     *   inside dependency-ordered epoch transactions followed by an exclusive
+     *   quiescent validation barrier. Set `levelsPerSync: 1`, `testEveryNEpochs: 1`,
+     *   and `preferCompilationUnitClosure: false` for per-level validation.
+     * - `per-task`: fine-grained execution/debugging policy — one serial
+     *   transaction and validation boundary per task.
      */
-    executionMode: z.enum(['per-task', 'wave-barrier', 'sync-epoch']).default('per-task'),
-    /**
-     * Controls for Phase 4 wave/barrier execution mode.
-     * These values are ignored in `per-task` mode.
-     */
-    waveControl: z.object({
-      /** Maximum validation/fix iterations per wave. 0 = unlimited. */
-      maxConvergenceIterations: z.number().int().min(0).default(3),
-    }).default({
-      maxConvergenceIterations: 3,
-    }),
+    executionMode: z.enum(['per-task', 'sync-epoch']).default('sync-epoch'),
     /**
      * Controls for Phase 4 sync-epoch execution mode.
-     * These values are ignored in `per-task` and `wave-barrier` modes.
+     * These values are ignored in `per-task` mode.
      */
     epochControl: z.object({
       /**
        * Number of consecutive topological levels to merge into one epoch.
-       * Higher values increase throughput but delay sync points.
-       * Default: 2.
+       * Set to 1 for single-level barriers. Default: 2.
        */
       levelsPerSync: z.number().int().min(1).max(10).default(2),
       /**
@@ -222,7 +212,7 @@ export const MigrationConfigSchema = z.object({
       /**
        * When true, expand epoch boundaries to avoid splitting compilation
        * units (crates, packages, projects) when possible without violating
-       * dependency order.  Default: true.
+       * dependency order. Set to false for strict level boundaries. Default: true.
        */
       preferCompilationUnitClosure: z.boolean().default(true),
       /** Maximum validation/fix iterations per epoch sync point. 0 = unlimited. */
@@ -384,10 +374,7 @@ export const MigrationConfigSchema = z.object({
     reuseKb: false,
     invocationDelayMs: 0,
     buildConcurrency: 1,
-    executionMode: 'per-task',
-    waveControl: {
-      maxConvergenceIterations: 3,
-    },
+    executionMode: 'sync-epoch',
     epochControl: {
       levelsPerSync: 2,
       testEveryNEpochs: 2,

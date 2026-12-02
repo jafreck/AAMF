@@ -10,7 +10,7 @@ import type { PhaseResult, CompilationUnit } from '../../agents/types.js';
 import { AdjudicatorSchema } from '../../agents/registry.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens, runCommand,
-  assertPhaseSuccess, commitForPhase, rollbackPhaseCandidate,
+  assertPhaseSuccess, finalizePhaseTransaction, rollbackPhaseCandidate,
 } from './shared.js';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
@@ -30,14 +30,16 @@ export async function launchMigrationPlanner(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<PlanningOutput> {
   const ctx = flowCtx.context;
-  await ctx.targetChanges.begin(PHASE3_CHANGE_SCOPE, { mode: 'full' });
+  await ctx.targetChanges.begin(PHASE3_CHANGE_SCOPE);
   try {
     const result = await launchMigrationPlannerCandidate(flowCtx);
-    await commitForPhase(ctx, PHASE.PLANNING, 'validated migration scaffold');
-    await ctx.targetChanges.accept(PHASE3_CHANGE_SCOPE);
+    await finalizePhaseTransaction(ctx, PHASE3_CHANGE_SCOPE, PHASE.PLANNING, 'validated migration scaffold');
     return result;
   } catch (error) {
-    await rollbackPhaseCandidate(ctx, PHASE3_CHANGE_SCOPE, PHASE.PLANNING, { stopTargetKbServer: false });
+    const entry = await ctx.targetChanges.getJournalEntry(PHASE3_CHANGE_SCOPE);
+    if (entry?.status === 'active') {
+      await rollbackPhaseCandidate(ctx, PHASE3_CHANGE_SCOPE, PHASE.PLANNING, { stopTargetKbServer: false });
+    }
     throw error;
   }
 }

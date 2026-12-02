@@ -217,7 +217,10 @@ export async function setupFlowTest(
     ...configOverrides,
     target: {
       ...configOverrides?.target,
-      outputPath: configOverrides?.target?.outputPath ?? join(tempDir, 'target'),
+      outputPath:
+        !configOverrides?.target?.outputPath || configOverrides.target.outputPath === '/tmp/target'
+          ? join(tempDir, 'target')
+          : configOverrides.target.outputPath,
     },
   });
   const logger = createSilentLogger(tempDir);
@@ -274,7 +277,6 @@ export async function setupFlowTest(
     parityResults: new Map(),
     routingBudget: new RoutingBudgetTracker(),
     phase4Snapshot: undefined,
-    deferGitCommits: false,
   };
 
   // Wrap in a FlowExecutionContext

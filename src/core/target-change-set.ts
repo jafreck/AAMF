@@ -1,11 +1,22 @@
-import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { cp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  readlink,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { isPathInsideRoot, writeJson } from '../util/fs.js';
 
 /** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
-const ALWAYS_EXCLUDED_DIRS = new Set([
+export const ALWAYS_EXCLUDED_DIRS = new Set([
   '.git',
   '.aamf',
   'node_modules',
@@ -27,8 +38,25 @@ const ALWAYS_EXCLUDED_DIRS = new Set([
 ]);
 
 const BUILD_TARGET_MARKERS = ['Cargo.toml', 'pom.xml'] as const;
+const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
-function isExcludedSnapshotDir(entryName: string, siblingNames: ReadonlySet<string>): boolean {
+const SHADOW_GIT_CONFIG_ARGS = [
+  '-c', 'core.autocrlf=false',
+  '-c', 'core.safecrlf=false',
+  '-c', 'core.eol=lf',
+  '-c', 'core.quotePath=false',
+  '-c', 'core.symlinks=true',
+  '-c', 'core.fileMode=true',
+  '-c', 'core.precomposeUnicode=false',
+  '-c', `core.attributesfile=${NULL_DEVICE}`,
+  '-c', `core.excludesfile=${NULL_DEVICE}`,
+] as const;
+
+export function isExcludedManagedDir(
+  entryName: string,
+  siblingNames: ReadonlySet<string>,
+): boolean {
   if (ALWAYS_EXCLUDED_DIRS.has(entryName)) return true;
   if (entryName === 'target' && BUILD_TARGET_MARKERS.some(marker => siblingNames.has(marker))) {
     return true;
@@ -36,106 +64,241 @@ function isExcludedSnapshotDir(entryName: string, siblingNames: ReadonlySet<stri
   return false;
 }
 
-async function copyTreeFiltered(sourceDir: string, destDir: string): Promise<void> {
-  await mkdir(destDir, { recursive: true });
-  let entries;
-  try {
-    entries = await readdir(sourceDir, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw error;
-  }
-  const siblingNames = new Set(entries.map(entry => entry.name));
-  for (const entry of entries) {
-    if (entry.isDirectory() && isExcludedSnapshotDir(entry.name, siblingNames)) continue;
-    const srcPath = join(sourceDir, entry.name);
-    const dstPath = join(destDir, entry.name);
-    if (entry.isDirectory()) {
-      await copyTreeFiltered(srcPath, dstPath);
-    } else {
-      await cp(srcPath, dstPath, {
-        force: true,
-        preserveTimestamps: true,
-        verbatimSymlinks: true,
-      });
-    }
+export class UnsupportedTargetEntryError extends Error {
+  constructor(relPath: string, reason: string) {
+    super(`Unsupported target filesystem entry "${relPath}": ${reason}`);
+    this.name = 'UnsupportedTargetEntryError';
   }
 }
 
-async function cleanTreeFiltered(dir: string): Promise<boolean> {
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
-    throw error;
+export class UnexpectedGitMutationError extends Error {
+  constructor(scopeId: string, details: string) {
+    super(
+      `Unexpected target Git metadata mutation detected during transaction "${scopeId}": ${details}. ` +
+      'Agents must not run git add/commit/reset/checkout; stopping execution without rewriting Git history.',
+    );
+    this.name = 'UnexpectedGitMutationError';
   }
-  const siblingNames = new Set(entries.map(entry => entry.name));
-  let preservedAny = false;
-  for (const entry of entries) {
-    if (entry.isDirectory() && isExcludedSnapshotDir(entry.name, siblingNames)) {
-      preservedAny = true;
-      continue;
-    }
-    const entryPath = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      const childEmpty = await cleanTreeFiltered(entryPath);
-      if (childEmpty) {
-        await rm(entryPath, { recursive: true, force: true });
-      } else {
-        preservedAny = true;
-      }
-    } else {
-      await rm(entryPath, { force: true });
-    }
-  }
-  return !preservedAny;
 }
 
-interface ChangeSetManifest {
-  version: 1;
+export class ActiveTransactionError extends Error {
+  constructor(requestedScopeId: string, activeScopeId: string) {
+    super(
+      `Cannot begin target transaction "${requestedScopeId}" while transaction "${activeScopeId}" is still active. ` +
+      'Only one transaction may own mutations in the target working tree at a time.',
+    );
+    this.name = 'ActiveTransactionError';
+  }
+}
+
+export interface TargetGitFingerprint {
+  isGitRepo: boolean;
+  headFile?: string | null;
+  headSha?: string | null;
+  indexSha256?: string | null;
+  refsSha256?: string | null;
+}
+
+export type TransactionStatus = 'active' | 'accepted' | 'published';
+
+export interface TransactionPublicationPlan {
+  required: boolean;
+  commitMessage: string;
+  allowEmpty: boolean;
+  publishedCommitSha?: string;
+}
+
+export interface TransactionJournalEntry {
+  version: 2;
   scopeId: string;
   createdAt: string;
-  mode: 'full' | 'tracked' | 'git-tree';
-  trackedFiles: string[];
+  status: TransactionStatus;
+  baselineTree: string;
+  candidateTree?: string;
+  changedPaths?: string[];
   taskIds: string[];
-  treeHash?: string;
-  git?: {
-    head?: string;
-    indexExists: boolean;
-  };
+  executionScopePrefix?: string;
+  gitFingerprint?: TargetGitFingerprint;
+  publication?: TransactionPublicationPlan;
 }
 
-export interface TargetChangeRecovery {
+export interface TransactionAcceptResult {
   scopeId: string;
-  taskIds: string[];
+  baselineTree: string;
+  candidateTree: string;
+  changedPaths: string[];
 }
+
+export interface TreeDiffResult {
+  added: string[];
+  modified: string[];
+  deleted: string[];
+  allChanged: string[];
+}
+
+export type TargetChangeRecovery =
+  | {
+      outcome: 'rolled-back';
+      scopeId: string;
+      taskIds: string[];
+      executionScopePrefix?: string;
+    }
+  | {
+      outcome: 'accepted-pending-publish';
+      scopeId: string;
+      taskIds: string[];
+      executionScopePrefix?: string;
+      entry: TransactionJournalEntry;
+    }
+  | {
+      outcome: 'published-pending-release';
+      scopeId: string;
+      taskIds: string[];
+      executionScopePrefix?: string;
+      entry: TransactionJournalEntry;
+    };
 
 export interface TargetChangeSetLogger {
   info(message: string): void;
   warn(message: string): void;
 }
 
+interface ManagedEntry {
+  relPath: string;
+  absPath: string;
+  kind: 'file' | 'symlink';
+  mode: '100644' | '100755' | '120000';
+}
+
+interface TreeEntry {
+  mode: '100644' | '100755' | '120000';
+  sha: string;
+}
+
+function sha256Buffer(buf: Buffer | string): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function runGitProcess(
+  args: string[],
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    stdin?: Buffer | string;
+  } = {},
+): Promise<{ stdout: Buffer; stderr: string; exitCode: number }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn('git', args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    child.on('error', rejectPromise);
+    child.on('close', (code) => {
+      resolvePromise({
+        stdout: Buffer.concat(stdoutChunks),
+        stderr: Buffer.concat(stderrChunks).toString('utf-8'),
+        exitCode: code ?? -1,
+      });
+    });
+    if (options.stdin !== undefined) {
+      child.stdin.end(options.stdin);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+async function walkManagedTree(
+  targetRoot: string,
+  relPrefix = '',
+  out: ManagedEntry[] = [],
+): Promise<ManagedEntry[]> {
+  const dirPath = relPrefix ? join(targetRoot, relPrefix) : targetRoot;
+  let names: string[];
+  try {
+    names = await readdir(dirPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return out;
+    throw error;
+  }
+
+  names.sort();
+  const siblingNames = new Set(names);
+
+  for (const name of names) {
+    const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+    const absPath = join(dirPath, name);
+    const stat = await lstat(absPath);
+
+    if (name === '.git') {
+      if (relPrefix === '') {
+        continue;
+      }
+      throw new UnsupportedTargetEntryError(
+        relPath,
+        'nested .git repository or submodule inside managed target tree is not supported',
+      );
+    }
+
+    if (stat.isDirectory()) {
+      if (isExcludedManagedDir(name, siblingNames)) continue;
+      await walkManagedTree(targetRoot, relPath, out);
+    } else if (stat.isSymbolicLink()) {
+      out.push({ relPath, absPath, kind: 'symlink', mode: '120000' });
+    } else if (stat.isFile()) {
+      const isExecutable = process.platform !== 'win32' && (stat.mode & 0o111) !== 0;
+      out.push({
+        relPath,
+        absPath,
+        kind: 'file',
+        mode: isExecutable ? '100755' : '100644',
+      });
+    } else {
+      throw new UnsupportedTargetEntryError(
+        relPath,
+        'special filesystem entries (FIFO, socket, or device nodes) are not supported',
+      );
+    }
+  }
+
+  return out;
+}
+
 /**
- * Runtime-owned, persisted filesystem transaction for target mutations.
- * Snapshots use ordinary files rather than Git so rejected work can be
- * restored without changing Git HEAD or invoking destructive Git commands.
+ * Single shadow-Git transaction engine for AAMF target mutations.
+ *
+ * Uses a private bare Git object store under AAMF's state directory so
+ * snapshots, diffs, and rollbacks work identically with or without a user
+ * Git repository and never touch the target repository's index or refs.
  */
 export class TargetChangeSetManager {
-  private readonly storageDir: string;
+  private readonly shadowGitDir: string;
+  private readonly journalDir: string;
+  private readonly tempDir: string;
   private readonly taskScopes = new Map<string, string>();
-  private manifestUpdateTail: Promise<void> = Promise.resolve();
+  private readonly scopePrefixes = new Map<string, string>();
+  private shadowStoreInitialized = false;
 
   constructor(
     private readonly targetRoot: string,
     stateDir: string,
     private readonly logger: TargetChangeSetLogger,
   ) {
-    this.storageDir = join(stateDir, 'target-change-sets');
+    this.shadowGitDir = join(stateDir, 'shadow-git');
+    this.journalDir = join(stateDir, 'transaction-journal');
+    this.tempDir = join(stateDir, 'shadow-tmp');
   }
 
-  bindTask(taskId: string, scopeId: string): void {
+  bindTask(taskId: string, scopeId: string, executionScopePrefix?: string): void {
     this.taskScopes.set(taskId, scopeId);
+    if (executionScopePrefix) {
+      this.scopePrefixes.set(scopeId, executionScopePrefix);
+    }
   }
 
   scopeForTask(taskId: string): string {
@@ -153,395 +316,690 @@ export class TargetChangeSetManager {
   }
 
   async has(scopeId: string): Promise<boolean> {
-    try {
-      await readFile(this.manifestPath(scopeId), 'utf-8');
-      return true;
-    } catch {
-      return false;
-    }
+    return (await this.readJournal(scopeId)) !== undefined;
   }
 
+  async getJournalEntry(scopeId: string): Promise<TransactionJournalEntry | undefined> {
+    return this.readJournal(scopeId);
+  }
+
+  /**
+   * Begin a target-mutating transaction for `scopeId`.
+   * Captures the managed baseline tree into the private shadow-Git store and
+   * fingerprints target Git metadata to detect unexpected agent Git mutations.
+   */
   async begin(
     scopeId: string,
-    options: { mode?: 'full' | 'tracked'; files?: string[] } = {},
-  ): Promise<void> {
-    if (await this.has(scopeId)) return;
-
-    const directory = this.scopeDirectory(scopeId);
-    const requestedMode = options.mode ?? 'full';
-    const trackedFiles = this.normalizeTrackedFiles(options.files ?? []);
-    await rm(directory, { recursive: true, force: true });
-    await mkdir(directory, { recursive: true });
-
-    const ownGitRepo = await this.isOwnGitRepository();
-    const git = ownGitRepo ? await this.captureGitState(directory) : undefined;
-    let mode: ChangeSetManifest['mode'] = requestedMode;
-    let treeHash: string | undefined;
-
-    if (requestedMode === 'full' && ownGitRepo) {
-      mode = 'git-tree';
-      treeHash = await this.captureGitTree(directory);
-    } else if (requestedMode === 'full') {
-      const tree = join(directory, 'tree');
-      await copyTreeFiltered(this.targetRoot, tree);
-    } else {
-      const tree = join(directory, 'tree');
-      await mkdir(tree, { recursive: true });
-      for (const trackedFile of trackedFiles) {
-        const sourcePath = join(this.targetRoot, trackedFile);
-        const snapshotPath = join(tree, trackedFile);
-        try {
-          await mkdir(dirname(snapshotPath), { recursive: true });
-          await cp(sourcePath, snapshotPath, {
-            recursive: true,
-            force: true,
-            preserveTimestamps: true,
-            verbatimSymlinks: true,
-          });
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        }
+    options: { taskIds?: string[]; executionScopePrefix?: string } = {},
+  ): Promise<TransactionJournalEntry> {
+    const existing = await this.readJournal(scopeId);
+    if (existing) {
+      if (existing.status !== 'active') {
+        throw new ActiveTransactionError(scopeId, `${existing.scopeId} (${existing.status})`);
       }
+      return existing;
     }
 
-    const manifest: ChangeSetManifest = {
-      version: 1,
+    const activeEntries = await this.listJournals();
+    if (activeEntries.length > 0) {
+      throw new ActiveTransactionError(scopeId, activeEntries[0]!.scopeId);
+    }
+
+    await this.ensureShadowStore();
+    await mkdir(this.targetRoot, { recursive: true });
+    await mkdir(this.journalDir, { recursive: true });
+
+    const baselineTree = await this.captureSnapshotTree();
+    const gitFingerprint = await this.captureGitMetadataFingerprint();
+
+    const boundTaskIds = [...this.taskScopes.entries()]
+      .filter(([, boundScope]) => boundScope === scopeId)
+      .map(([taskId]) => taskId);
+    const taskIds = [...new Set([...(options.taskIds ?? []), ...boundTaskIds])].sort();
+    const executionScopePrefix = options.executionScopePrefix ?? this.scopePrefixes.get(scopeId);
+
+    const entry: TransactionJournalEntry = {
+      version: 2,
       scopeId,
       createdAt: new Date().toISOString(),
-      mode,
-      trackedFiles,
-      taskIds: [...this.taskScopes.entries()]
-        .filter(([, boundScope]) => boundScope === scopeId)
-        .map(([taskId]) => taskId)
-        .sort(),
-      ...(treeHash !== undefined ? { treeHash } : {}),
-      git,
+      status: 'active',
+      baselineTree,
+      taskIds,
+      ...(executionScopePrefix ? { executionScopePrefix } : {}),
+      gitFingerprint,
     };
-    await writeJson(this.manifestPath(scopeId), manifest);
-    this.logger.info(`Captured target change set ${scopeId}`);
+
+    await writeJson(this.journalPath(scopeId), entry);
+    this.logger.info(`Captured target transaction baseline ${scopeId} (tree=${baselineTree.slice(0, 12)})`);
+    return entry;
   }
 
-  async trackFiles(scopeId: string, files: readonly string[]): Promise<void> {
-    const update = this.manifestUpdateTail.then(async () => {
-      if (!(await this.has(scopeId))) return;
-      const manifest = await this.readManifest(scopeId);
-      manifest.trackedFiles = [...new Set([
-        ...manifest.trackedFiles,
-        ...this.normalizeTrackedFiles(files),
-      ])].sort();
-      await writeJson(this.manifestPath(scopeId), manifest);
-    });
-    this.manifestUpdateTail = update.catch(() => undefined);
-    await update;
-  }
+  /**
+   * Durably accept a validated candidate transaction.
+   * Verifies that target Git metadata was not mutated by an agent, captures
+   * the candidate tree in the shadow-Git store, computes the exact managed
+   * change set, and persists the `'accepted'` journal state.
+   */
+  async accept(
+    scopeId: string,
+    options: {
+      publish?: { commitMessage: string; allowEmpty?: boolean };
+      releaseImmediately?: boolean;
+    } = {},
+  ): Promise<TransactionAcceptResult> {
+    const entry = await this.readJournal(scopeId);
+    if (!entry) {
+      throw new Error(`Cannot accept unknown target transaction "${scopeId}"`);
+    }
 
-  async accept(scopeId: string): Promise<void> {
-    await rm(this.scopeDirectory(scopeId), { recursive: true, force: true });
-    this.deleteBindings(scopeId);
-    this.logger.info(`Accepted target change set ${scopeId}`);
-  }
+    if (entry.status === 'active') {
+      await this.assertGitMetadataUnchanged(scopeId, entry.gitFingerprint);
+      const candidateTree = await this.captureSnapshotTree();
+      const diff = await this.diffTrees(entry.baselineTree, candidateTree);
 
-  async rollback(scopeId: string): Promise<void> {
-    if (!(await this.has(scopeId))) return;
-    const directory = this.scopeDirectory(scopeId);
-    const tree = join(directory, 'tree');
-    const manifest = await this.readManifest(scopeId);
-    await mkdir(this.targetRoot, { recursive: true });
-
-    if (manifest.mode === 'git-tree') {
-      if (!manifest.treeHash) {
-        throw new Error(`Target change-set ${scopeId} is missing treeHash for git-tree rollback`);
-      }
-      await this.restoreGitTree(directory, manifest.treeHash);
-    } else if (manifest.mode === 'full') {
-      await cleanTreeFiltered(this.targetRoot);
-      await copyTreeFiltered(tree, this.targetRoot);
-    } else {
-      for (const trackedFile of manifest.trackedFiles) {
-        const currentPath = join(this.targetRoot, trackedFile);
-        const snapshotPath = join(tree, trackedFile);
-        await rm(currentPath, { recursive: true, force: true });
-        try {
-          await mkdir(dirname(currentPath), { recursive: true });
-          await cp(snapshotPath, currentPath, {
-            recursive: true,
-            force: true,
-            preserveTimestamps: true,
-            verbatimSymlinks: true,
-          });
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-          // Late-tracked files added after begin() may have pre-existed in Git HEAD.
-          if (manifest.git?.head) {
-            const restored = await this.readGitObject(manifest.git.head, trackedFile);
-            if (restored !== undefined) {
-              await mkdir(dirname(currentPath), { recursive: true });
-              await writeFile(currentPath, restored);
+      const updated: TransactionJournalEntry = {
+        ...entry,
+        status: 'accepted',
+        candidateTree,
+        changedPaths: diff.allChanged,
+        publication: options.publish
+          ? {
+              required: true,
+              commitMessage: options.publish.commitMessage,
+              allowEmpty: options.publish.allowEmpty ?? false,
             }
-          }
-        }
+          : {
+              required: false,
+              commitMessage: '',
+              allowEmpty: false,
+            },
+      };
+      await writeJson(this.journalPath(scopeId), updated);
+      this.logger.info(
+        `Durably accepted target transaction ${scopeId} (${diff.allChanged.length} changed path(s), tree=${candidateTree.slice(0, 12)})`,
+      );
+
+      if (options.releaseImmediately) {
+        await this.release(scopeId);
       }
+
+      return {
+        scopeId,
+        baselineTree: entry.baselineTree,
+        candidateTree,
+        changedPaths: diff.allChanged,
+      };
     }
 
-    if (manifest.mode !== 'tracked') {
-      await this.restoreGitState(directory, manifest.git);
+    const candidateTree = entry.candidateTree ?? entry.baselineTree;
+    const changedPaths = entry.changedPaths ?? [];
+    if (options.releaseImmediately) {
+      await this.release(scopeId);
     }
+    return {
+      scopeId,
+      baselineTree: entry.baselineTree,
+      candidateTree,
+      changedPaths,
+    };
+  }
 
-    await rm(this.scopeDirectory(scopeId), { recursive: true, force: true });
+  /** Record successful user-visible Git publication on an accepted journal entry. */
+  async markPublished(scopeId: string, publishedCommitSha?: string): Promise<void> {
+    const entry = await this.readJournal(scopeId);
+    if (!entry) return;
+    const updated: TransactionJournalEntry = {
+      ...entry,
+      status: 'published',
+      publication: {
+        required: entry.publication?.required ?? true,
+        commitMessage: entry.publication?.commitMessage ?? '',
+        allowEmpty: entry.publication?.allowEmpty ?? false,
+        ...(publishedCommitSha ? { publishedCommitSha } : {}),
+      },
+    };
+    await writeJson(this.journalPath(scopeId), updated);
+  }
+
+  /**
+   * Release the journal entry once durable completion checkpointing and any
+   * required Git publication are acknowledged.
+   */
+  async release(scopeId: string): Promise<void> {
+    await rm(this.journalPath(scopeId), { force: true });
     this.deleteBindings(scopeId);
-    this.logger.warn(`Rolled back target change set ${scopeId}`);
+  }
+
+  /**
+   * Roll back an unaccepted (`'active'`) transaction, restoring exact managed
+   * files and attributes from its baseline tree without touching target `.git`.
+   */
+  async rollback(scopeId: string): Promise<void> {
+    const entry = await this.readJournal(scopeId);
+    if (!entry) return;
+    if (entry.status !== 'active') {
+      throw new Error(
+        `Refusing to roll back already-${entry.status} target transaction "${scopeId}". ` +
+        'Accepted work is preserved across publication or checkpoint failures.',
+      );
+    }
+
+    await this.ensureShadowStore();
+    await mkdir(this.targetRoot, { recursive: true });
+    await this.restoreSnapshotTree(entry.baselineTree);
+    await rm(this.journalPath(scopeId), { force: true });
+    this.deleteBindings(scopeId);
+    this.logger.warn(`Rolled back target transaction ${scopeId} to baseline tree ${entry.baselineTree.slice(0, 12)}`);
   }
 
   async rollbackTask(taskId: string): Promise<boolean> {
     const scopeId = this.scopeForTask(taskId);
-    if (!(await this.has(scopeId))) return false;
+    const entry = await this.readJournal(scopeId);
+    if (!entry || entry.status !== 'active') return false;
     await this.rollback(scopeId);
     return true;
   }
 
-  /** Restore the oldest pending snapshot and discard nested snapshots. */
+  /**
+   * Recover any pending transaction left by a crash:
+   * - `'active'` (unaccepted candidate): restores baseline and deletes journal.
+   * - `'accepted'` (durably accepted, publication/checkpoint pending): retains
+   *   accepted candidate tree and returns it so the runtime can finish
+   *   publication and completion idempotently.
+   * - `'published'` (accepted and published, checkpoint/release pending):
+   *   retains accepted work and commit without duplicating commits.
+   */
   async recoverPending(): Promise<TargetChangeRecovery | undefined> {
-    let directories: string[];
+    let files: string[];
     try {
-      directories = await readdir(this.storageDir);
+      files = (await readdir(this.journalDir)).filter(name => name.endsWith('.json'));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     }
 
-    const manifests: ChangeSetManifest[] = [];
-    for (const directory of directories) {
+    if (files.length === 0) return undefined;
+
+    const entries: TransactionJournalEntry[] = [];
+    for (const file of files) {
       try {
-        const raw = await readFile(join(this.storageDir, directory, 'manifest.json'), 'utf-8');
-        const manifest = JSON.parse(raw) as ChangeSetManifest;
-        if (manifest.version === 1 && manifest.scopeId) {
-          manifests.push(this.normalizeManifest(manifest));
+        const raw = await readFile(join(this.journalDir, file), 'utf-8');
+        const parsed = JSON.parse(raw) as TransactionJournalEntry;
+        if (parsed.version === 2 && parsed.scopeId && parsed.baselineTree) {
+          entries.push(parsed);
+        } else {
+          throw new Error(`Unsupported journal format in ${file}`);
         }
-      } catch {
-        // Corrupt/partial snapshots fail closed: remove them only after a valid
-        // outer snapshot has restored the target, otherwise surface the error.
-      }
-    }
-    if (manifests.length === 0) {
-      if (directories.length > 0) {
+      } catch (err) {
         throw new Error(
-          `Target change-set recovery failed: no valid manifest in ${this.storageDir}. ` +
+          `Target transaction recovery failed: corrupt journal file ${join(this.journalDir, file)} ` +
+          `(${err instanceof Error ? err.message : String(err)}). ` +
           'Inspect the target and remove the corrupt state directory before resuming.',
         );
       }
-      return undefined;
     }
 
-    manifests.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
-    const outermost = manifests[0]!;
-    const oldestFullSnapshot = manifests.find(
-      manifest => manifest.mode === 'full' || manifest.mode === 'git-tree',
+    entries.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+    const entry = entries[0]!;
+
+    if (entry.status === 'active') {
+      await this.rollback(entry.scopeId);
+      return {
+        outcome: 'rolled-back',
+        scopeId: entry.scopeId,
+        taskIds: entry.taskIds,
+        executionScopePrefix: entry.executionScopePrefix,
+      };
+    }
+
+    if (entry.status === 'accepted') {
+      if (entry.candidateTree) {
+        await this.ensureShadowStore();
+        await this.restoreSnapshotTree(entry.candidateTree);
+      }
+      this.logger.warn(
+        `Recovered durably accepted target transaction ${entry.scopeId}; preserving candidate work for pending publication/completion`,
+      );
+      return {
+        outcome: 'accepted-pending-publish',
+        scopeId: entry.scopeId,
+        taskIds: entry.taskIds,
+        executionScopePrefix: entry.executionScopePrefix,
+        entry,
+      };
+    }
+
+    this.logger.warn(
+      `Recovered published target transaction ${entry.scopeId}; preserving committed work for pending checkpoint release`,
     );
-    if (oldestFullSnapshot) {
-      await this.rollback(oldestFullSnapshot.scopeId);
-    } else {
-      for (const manifest of [...manifests].reverse()) {
-        await this.rollback(manifest.scopeId);
+    return {
+      outcome: 'published-pending-release',
+      scopeId: entry.scopeId,
+      taskIds: entry.taskIds,
+      executionScopePrefix: entry.executionScopePrefix,
+      entry,
+    };
+  }
+
+  /** Compute exact managed-file diff between two shadow-Git tree OIDs. */
+  async diffTrees(fromTree: string, toTree: string): Promise<TreeDiffResult> {
+    if (fromTree === toTree) {
+      return { added: [], modified: [], deleted: [], allChanged: [] };
+    }
+    await this.ensureShadowStore();
+    const out = await this.runShadowGit([
+      'diff-tree', '-r', '--no-commit-id', '--name-status', '-z', fromTree, toTree,
+    ]);
+    const added: string[] = [];
+    const modified: string[] = [];
+    const deleted: string[] = [];
+    const tokens = out.toString('utf-8').split('\0');
+    for (let i = 0; i + 1 < tokens.length; i += 2) {
+      const status = tokens[i]!;
+      const relPath = tokens[i + 1]!;
+      if (!status || !relPath) continue;
+      if (status.startsWith('A')) added.push(relPath);
+      else if (status.startsWith('D')) deleted.push(relPath);
+      else modified.push(relPath);
+    }
+    const allChanged = [...new Set([...added, ...modified, ...deleted])].sort();
+    return { added: added.sort(), modified: modified.sort(), deleted: deleted.sort(), allChanged };
+  }
+
+  /** Capture the current managed target working tree into the shadow-Git store. */
+  async captureSnapshotTree(): Promise<string> {
+    await this.ensureShadowStore();
+    const entries = await walkManagedTree(this.targetRoot);
+    if (entries.length === 0) {
+      return EMPTY_TREE_OID;
+    }
+
+    const fileEntries = entries.filter(e => e.kind === 'file');
+    const symlinkEntries = entries.filter(e => e.kind === 'symlink');
+    const hashed = new Map<string, { mode: ManagedEntry['mode']; sha: string }>();
+
+    if (fileEntries.length > 0) {
+      const chunkSize = 500;
+      for (let i = 0; i < fileEntries.length; i += chunkSize) {
+        const chunk = fileEntries.slice(i, i + chunkSize);
+        const stdin = chunk.map(e => e.absPath).join('\n') + '\n';
+        const out = await this.runShadowGit(
+          ['hash-object', '-w', '--no-filters', '--stdin-paths'],
+          { stdin },
+        );
+        const shas = out.toString('utf-8').trim().split('\n').filter(Boolean);
+        if (shas.length !== chunk.length) {
+          throw new Error(`Shadow-Git hash-object returned ${shas.length} OIDs for ${chunk.length} files`);
+        }
+        for (let j = 0; j < chunk.length; j++) {
+          const entry = chunk[j]!;
+          hashed.set(entry.relPath, { mode: entry.mode, sha: shas[j]!.trim() });
+        }
       }
     }
-    await rm(this.storageDir, { recursive: true, force: true });
-    this.taskScopes.clear();
-    this.logger.warn(`Recovered pending target change set ${outermost.scopeId}`);
-    return {
-      scopeId: outermost.scopeId,
-      taskIds: [...new Set(manifests.flatMap(manifest => manifest.taskIds))].sort(),
-    };
-  }
 
-  private scopeDirectory(scopeId: string): string {
-    const key = createHash('sha256').update(scopeId).digest('hex').slice(0, 24);
-    return join(this.storageDir, key);
-  }
-
-  private manifestPath(scopeId: string): string {
-    return join(this.scopeDirectory(scopeId), 'manifest.json');
-  }
-
-  private normalizeManifest(manifest: ChangeSetManifest): ChangeSetManifest {
-    return {
-      ...manifest,
-      mode: manifest.mode ?? 'full',
-      trackedFiles: manifest.trackedFiles ?? [],
-      taskIds: manifest.taskIds ?? [],
-    };
-  }
-
-  private async readManifest(scopeId: string): Promise<ChangeSetManifest> {
-    const raw = await readFile(this.manifestPath(scopeId), 'utf-8');
-    return this.normalizeManifest(JSON.parse(raw) as ChangeSetManifest);
-  }
-
-  private normalizeTrackedFiles(files: readonly string[]): string[] {
-    const targetRoot = resolve(this.targetRoot);
-    return [...new Set(files.flatMap(file => {
-      const absolute = resolve(isAbsolute(file) ? file : join(targetRoot, file));
-      const path = relative(targetRoot, absolute).replaceAll('\\', '/');
-      if (!path || path === '..' || path.startsWith('../')) return [];
-      if (path === '.git' || path.startsWith('.git/') || path === '.aamf' || path.startsWith('.aamf/')) return [];
-      return [path];
-    }))].sort();
-  }
-
-  private async isOwnGitRepository(): Promise<boolean> {
-    try {
-      const inside = (await this.runGit(['rev-parse', '--is-inside-work-tree'])).trim();
-      if (inside !== 'true') return false;
-      const toplevel = (await this.runGit(['rev-parse', '--show-toplevel'])).trim();
-      const [realTop, realTarget] = await Promise.all([
-        realpath(toplevel),
-        realpath(this.targetRoot),
-      ]);
-      return realTop === realTarget;
-    } catch {
-      return false;
+    for (const sym of symlinkEntries) {
+      const target = await readlink(sym.absPath);
+      const out = await this.runShadowGit(['hash-object', '-w', '--stdin'], {
+        stdin: Buffer.from(target, 'utf-8'),
+      });
+      hashed.set(sym.relPath, { mode: '120000', sha: out.toString('utf-8').trim() });
     }
-  }
 
-  private async captureGitTree(directory: string): Promise<string> {
-    const tempIndex = join(directory, 'snapshot.index');
+    await mkdir(this.tempDir, { recursive: true });
+    const tempIndex = join(this.tempDir, `index-${randomUUID()}`);
     try {
-      // Build a fresh index from the working tree so copied stat-cache entries
-      // cannot hide same-length, same-mtime edits (racy-git).
-      await rm(tempIndex, { force: true });
-      const env = { GIT_INDEX_FILE: tempIndex };
-      // Stage all working-tree changes and non-ignored untracked files while excluding .aamf.
-      await this.runGit(['add', '-A', '--', '.', ':!.aamf'], env);
-      return (await this.runGit(['write-tree'], env)).trim();
+      const indexChunks: Buffer[] = [];
+      for (const entry of entries) {
+        const info = hashed.get(entry.relPath)!;
+        indexChunks.push(Buffer.from(`${info.mode} ${info.sha}\t${entry.relPath}\0`, 'utf-8'));
+      }
+      await this.runShadowGit(['update-index', '-z', '--index-info'], {
+        env: { GIT_INDEX_FILE: tempIndex },
+        stdin: Buffer.concat(indexChunks),
+      });
+      const treeOut = await this.runShadowGit(['write-tree'], {
+        env: { GIT_INDEX_FILE: tempIndex },
+      });
+      return treeOut.toString('utf-8').trim();
     } finally {
       await rm(tempIndex, { force: true });
     }
   }
 
-  private async restoreGitTree(directory: string, treeHash: string): Promise<void> {
-    const tempIndex = join(directory, 'restore.index');
-    const env = { GIT_INDEX_FILE: tempIndex };
-    try {
-      await rm(tempIndex, { force: true });
-      await this.runGit(['read-tree', treeHash], env);
+  /** Restore managed files & supported attributes in targetRoot to match `treeHash`. */
+  async restoreSnapshotTree(treeHash: string): Promise<void> {
+    await this.ensureShadowStore();
+    const targetEntries = await this.readTreeEntries(treeHash);
+    const currentEntries = await walkManagedTree(this.targetRoot);
+    const currentByPath = new Map(currentEntries.map(e => [e.relPath, e]));
+
+    const requiredDirs = new Set<string>();
+    for (const relPath of targetEntries.keys()) {
+      const parts = relPath.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        requiredDirs.add(parts.slice(0, i).join('/'));
+      }
+    }
+
+    const targetRootAbs = resolve(this.targetRoot);
+    for (const current of currentEntries) {
+      const desired = targetEntries.get(current.relPath);
+      if (!desired || desired.mode !== current.mode || requiredDirs.has(current.relPath)) {
+        await rm(current.absPath, { recursive: true, force: true });
+        currentByPath.delete(current.relPath);
+      }
+    }
+
+    for (const relPath of targetEntries.keys()) {
+      const absPath = join(this.targetRoot, relPath);
       try {
-        await this.runGit(['checkout-index', '-a', '-f'], env);
-      } catch {
-        // Handle file/directory path-type swaps by clearing conflicting extras first.
-        await this.removeUntrackedSinceSnapshot(env);
-        await this.runGit(['checkout-index', '-a', '-f'], env);
+        const st = await lstat(absPath);
+        if (st.isDirectory()) {
+          await rm(absPath, { recursive: true, force: true });
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
-      await this.removeUntrackedSinceSnapshot(env);
-    } finally {
-      await rm(tempIndex, { force: true });
+    }
+
+    for (const [relPath, desired] of targetEntries) {
+      const absPath = join(this.targetRoot, relPath);
+      const existing = currentByPath.get(relPath);
+
+      if (existing) {
+        const existingSha = await this.hashExistingEntry(existing);
+        if (existingSha === desired.sha && existing.mode === desired.mode) {
+          continue;
+        }
+        await rm(absPath, { recursive: true, force: true });
+      }
+
+      await this.ensureParentDirsClean(relPath);
+      const blob = await this.runShadowGit(['cat-file', 'blob', desired.sha]);
+      if (desired.mode === '120000') {
+        await symlink(blob.toString('utf-8'), absPath);
+      } else {
+        await writeFile(absPath, blob);
+        if (process.platform !== 'win32') {
+          await chmod(absPath, desired.mode === '100755' ? 0o755 : 0o644);
+        }
+      }
+    }
+
+    await this.pruneUnmanagedEmptyDirs(targetRootAbs, '', requiredDirs);
+  }
+
+  /** Capture a fingerprint of the target repo's Git metadata (without mutating it). */
+  async captureGitMetadataFingerprint(): Promise<TargetGitFingerprint> {
+    const gitEntryPath = join(this.targetRoot, '.git');
+    let gitDir: string;
+    try {
+      const st = await lstat(gitEntryPath);
+      if (st.isDirectory()) {
+        gitDir = gitEntryPath;
+      } else if (st.isFile()) {
+        const content = (await readFile(gitEntryPath, 'utf-8')).trim();
+        const match = content.match(/^gitdir:\s*(.+)$/);
+        if (!match) return { isGitRepo: false };
+        gitDir = resolve(this.targetRoot, match[1]!.trim());
+      } else {
+        return { isGitRepo: false };
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { isGitRepo: false };
+      }
+      throw error;
+    }
+
+    const headFile = await readFile(join(gitDir, 'HEAD'), 'utf-8').then(s => s.trim()).catch(() => null);
+    const headResult = await runGitProcess(['--git-dir', gitDir, 'rev-parse', '--verify', 'HEAD']);
+    const headSha = headResult.exitCode === 0 ? headResult.stdout.toString('utf-8').trim() : null;
+    const indexBytes = await readFile(join(gitDir, 'index')).catch(() => null);
+    const indexSha256 = indexBytes ? sha256Buffer(indexBytes) : null;
+    const refsResult = await runGitProcess(['--git-dir', gitDir, 'show-ref']);
+    const refsSha256 = refsResult.exitCode === 0 ? sha256Buffer(refsResult.stdout) : null;
+
+    return {
+      isGitRepo: true,
+      headFile,
+      headSha,
+      indexSha256,
+      refsSha256,
+    };
+  }
+
+  /** Verify target Git metadata did not change unexpectedly during an active transaction. */
+  async assertGitMetadataUnchanged(
+    scopeId: string,
+    baseline: TargetGitFingerprint | undefined,
+  ): Promise<void> {
+    if (!baseline) return;
+    const current = await this.captureGitMetadataFingerprint();
+    const diffs: string[] = [];
+    if (baseline.isGitRepo !== current.isGitRepo) {
+      diffs.push(`isGitRepo changed (${baseline.isGitRepo} -> ${current.isGitRepo})`);
+    } else if (baseline.isGitRepo) {
+      if (baseline.headFile !== current.headFile) {
+        diffs.push(`HEAD ref changed (${baseline.headFile} -> ${current.headFile})`);
+      }
+      if (baseline.headSha !== current.headSha) {
+        diffs.push(`HEAD commit changed (${baseline.headSha} -> ${current.headSha})`);
+      }
+      if (baseline.indexSha256 !== current.indexSha256) {
+        diffs.push('Git index was modified');
+      }
+      if (baseline.refsSha256 !== current.refsSha256) {
+        diffs.push('Git refs were modified');
+      }
+    }
+    if (diffs.length > 0) {
+      throw new UnexpectedGitMutationError(scopeId, diffs.join('; '));
     }
   }
 
-  private async removeUntrackedSinceSnapshot(env: NodeJS.ProcessEnv): Promise<void> {
-    const raw = await this.runGit(['ls-files', '--others', '--exclude-standard', '-z'], env);
-    if (!raw) return;
-    const targetRoot = resolve(this.targetRoot);
-    for (const relPath of raw.split('\0')) {
-      if (!relPath) continue;
-      if (
-        relPath === '.git' || relPath.startsWith('.git/') ||
-        relPath === '.aamf' || relPath.startsWith('.aamf/')
-      ) {
+  // ─── Internal Helpers ──────────────────────────────────────────────────────
+
+  private async ensureShadowStore(): Promise<void> {
+    if (this.shadowStoreInitialized) return;
+    const versionCheck = await runGitProcess(['--version']);
+    if (versionCheck.exitCode !== 0) {
+      throw new Error(
+        'Git is required for AAMF target-mutating execution (shadow-Git transaction store), ' +
+        `but "git --version" failed: ${versionCheck.stderr || 'git not found'}`,
+      );
+    }
+
+    const headPath = join(this.shadowGitDir, 'HEAD');
+    try {
+      await readFile(headPath, 'utf-8');
+    } catch {
+      await mkdir(this.shadowGitDir, { recursive: true });
+      const init = await runGitProcess(['init', '--bare', this.shadowGitDir], {
+        env: this.buildShadowEnv(),
+      });
+      if (init.exitCode !== 0) {
+        throw new Error(`Failed to initialize private shadow-Git store: ${init.stderr}`);
+      }
+    }
+    this.shadowStoreInitialized = true;
+  }
+
+  private buildShadowEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    return {
+      ...process.env,
+      GIT_DIR: this.shadowGitDir,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: NULL_DEVICE,
+      ...extra,
+    };
+  }
+
+  private async runShadowGit(
+    args: string[],
+    options: { env?: NodeJS.ProcessEnv; stdin?: Buffer | string } = {},
+  ): Promise<Buffer> {
+    const result = await runGitProcess(
+      [...SHADOW_GIT_CONFIG_ARGS, ...args],
+      {
+        env: this.buildShadowEnv(options.env),
+        stdin: options.stdin,
+      },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Shadow-Git command "git ${args.join(' ')}" failed (exit ${result.exitCode}): ${result.stderr.trim()}`,
+      );
+    }
+    return result.stdout;
+  }
+
+  private async readTreeEntries(treeHash: string): Promise<Map<string, TreeEntry>> {
+    const entries = new Map<string, TreeEntry>();
+    if (treeHash === EMPTY_TREE_OID) return entries;
+    const out = await this.runShadowGit(['ls-tree', '-r', '-z', treeHash]);
+    const records = out.toString('utf-8').split('\0');
+    for (const record of records) {
+      if (!record) continue;
+      const tabIdx = record.indexOf('\t');
+      if (tabIdx === -1) continue;
+      const meta = record.slice(0, tabIdx).split(' ');
+      const relPath = record.slice(tabIdx + 1);
+      const mode = meta[0] as TreeEntry['mode'];
+      const sha = meta[2]!;
+      entries.set(relPath, { mode, sha });
+    }
+    return entries;
+  }
+
+  private async hashExistingEntry(entry: ManagedEntry): Promise<string> {
+    if (entry.kind === 'symlink') {
+      const target = await readlink(entry.absPath);
+      const out = await this.runShadowGit(['hash-object', '--stdin'], {
+        stdin: Buffer.from(target, 'utf-8'),
+      });
+      return out.toString('utf-8').trim();
+    }
+    const out = await this.runShadowGit(['hash-object', '--no-filters', entry.absPath]);
+    return out.toString('utf-8').trim();
+  }
+
+  private async ensureParentDirsClean(relPath: string): Promise<void> {
+    const parts = relPath.split('/');
+    let current = this.targetRoot;
+    for (let i = 0; i < parts.length - 1; i++) {
+      current = join(current, parts[i]!);
+      try {
+        const st = await lstat(current);
+        if (!st.isDirectory()) {
+          await rm(current, { force: true });
+          await mkdir(current, { recursive: true });
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          await mkdir(current, { recursive: true });
+        } else {
+          throw error;
+        }
+      }
+    }
+  }
+
+  private async pruneUnmanagedEmptyDirs(
+    dirAbs: string,
+    relPrefix: string,
+    requiredDirs: ReadonlySet<string>,
+  ): Promise<boolean> {
+    let names: string[];
+    try {
+      names = await readdir(dirAbs);
+    } catch {
+      return true;
+    }
+    const siblingNames = new Set(names);
+    let keptAny = false;
+
+    for (const name of names) {
+      if (relPrefix === '' && name === '.git') {
+        keptAny = true;
         continue;
       }
-      const absPath = resolve(targetRoot, relPath);
-      if (absPath === targetRoot || !isPathInsideRoot(targetRoot, absPath)) continue;
-      await rm(absPath, { recursive: true, force: true });
-      await this.pruneEmptyParentDirs(dirname(absPath), targetRoot);
-    }
-  }
-
-  private async pruneEmptyParentDirs(dir: string, stopAt: string): Promise<void> {
-    let current = dir;
-    while (current !== stopAt && isPathInsideRoot(stopAt, current)) {
+      const childAbs = join(dirAbs, name);
+      const childRel = relPrefix ? `${relPrefix}/${name}` : name;
+      let st;
       try {
-        const entries = await readdir(current);
-        if (entries.length > 0) break;
-        await rm(current, { recursive: true, force: true });
+        st = await lstat(childAbs);
       } catch {
-        break;
+        continue;
       }
-      current = dirname(current);
+      if (st.isDirectory()) {
+        if (isExcludedManagedDir(name, siblingNames)) {
+          keptAny = true;
+          continue;
+        }
+        const childEmpty = await this.pruneUnmanagedEmptyDirs(childAbs, childRel, requiredDirs);
+        if (childEmpty && !requiredDirs.has(childRel)) {
+          await rm(childAbs, { recursive: true, force: true });
+        } else {
+          keptAny = true;
+        }
+      } else {
+        keptAny = true;
+      }
     }
+
+    return !keptAny;
   }
 
-  private async captureGitState(
-    directory: string,
-  ): Promise<ChangeSetManifest['git'] | undefined> {
-    const head = await this.runGit(['rev-parse', '--verify', 'HEAD']).catch(() => undefined);
-    const indexPath = await this.gitIndexPath();
-    let indexExists = false;
+  private journalPath(scopeId: string): string {
+    const key = createHash('sha256').update(scopeId).digest('hex').slice(0, 24);
+    return join(this.journalDir, `${key}.json`);
+  }
+
+  private async readJournal(scopeId: string): Promise<TransactionJournalEntry | undefined> {
     try {
-      await cp(indexPath, join(directory, 'git-index'), { force: true });
-      indexExists = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-    return { head: head?.trim() || undefined, indexExists };
-  }
-
-  private async restoreGitState(
-    directory: string,
-    git: ChangeSetManifest['git'] | undefined,
-  ): Promise<void> {
-    if (!git) return;
-    if (git.head) await this.runGit(['update-ref', 'HEAD', git.head]);
-    else await this.runGit(['update-ref', '-d', 'HEAD']);
-    const indexPath = await this.gitIndexPath();
-    await mkdir(dirname(indexPath), { recursive: true });
-    if (git.indexExists) {
-      const bytes = await readFile(join(directory, 'git-index'));
-      await writeFile(indexPath, bytes);
-    } else {
-      await rm(indexPath, { force: true });
+      const raw = await readFile(this.journalPath(scopeId), 'utf-8');
+      return JSON.parse(raw) as TransactionJournalEntry;
+    } catch {
+      return undefined;
     }
   }
 
-  private async gitIndexPath(): Promise<string> {
-    const path = (await this.runGit(['rev-parse', '--git-path', 'index'])).trim();
-    return isAbsolute(path) ? path : resolve(this.targetRoot, path);
-  }
-
-  private readGitObject(revision: string, relativePath: string): Promise<Buffer | undefined> {
-    return new Promise((resolveObject) => {
-      execFile(
-        'git',
-        ['show', `${revision}:${relativePath}`],
-        { cwd: this.targetRoot, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 },
-        (error, stdout) => {
-          if (error) resolveObject(undefined);
-          else resolveObject(stdout);
-        },
-      );
-    });
-  }
-
-  private runGit(args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
-    return new Promise((resolveCommand, rejectCommand) => {
-      execFile(
-        'git',
-        args,
-        {
-          cwd: this.targetRoot,
-          encoding: 'utf-8',
-          maxBuffer: 64 * 1024 * 1024,
-          ...(env ? { env: { ...process.env, ...env } } : {}),
-        },
-        (error, stdout) => {
-          if (error) rejectCommand(error);
-          else resolveCommand(stdout);
-        },
-      );
-    });
+  private async listJournals(): Promise<TransactionJournalEntry[]> {
+    let files: string[];
+    try {
+      files = (await readdir(this.journalDir)).filter(name => name.endsWith('.json'));
+    } catch {
+      return [];
+    }
+    const entries: TransactionJournalEntry[] = [];
+    for (const file of files) {
+      try {
+        const raw = await readFile(join(this.journalDir, file), 'utf-8');
+        entries.push(JSON.parse(raw) as TransactionJournalEntry);
+      } catch {
+        // Ignored here; recoverPending fails closed on corrupt journals
+      }
+    }
+    return entries;
   }
 
   private deleteBindings(scopeId: string): void {
-    for (const [taskId, boundScope] of this.taskScopes) {
+    this.scopePrefixes.delete(scopeId);
+    for (const [taskId, boundScope] of this.taskScopes.entries()) {
       if (boundScope === scopeId) this.taskScopes.delete(taskId);
     }
   }
 }
+
+/** Resolve realpath safely for comparing target directories. */
+export async function resolveCanonicalPath(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+export { isPathInsideRoot };

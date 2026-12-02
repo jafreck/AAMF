@@ -469,7 +469,6 @@ async function defaultRunPhase0And1(
     peakConcurrency: 0,
     parityResults: new Map(),
     routingBudget: new RoutingBudgetTracker(),
-    deferGitCommits: false,
   } as unknown as MigrationFlowContext;
 
   const flowExecCtx = {

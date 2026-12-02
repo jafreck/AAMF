@@ -1,38 +1,56 @@
 /**
  * Phase 6 — E2E Testing & Documentation
  *
- * Split into three exported functions for the flow DSL:
- * - launchE2eTestCrafter: step() — returns validated E2E suites and persists e2e-test-plan.json
- * - launchE2eSuiteWriters: step() inside parallel() e2e branch
- * - launchDocWriter: step() inside parallel() docs branch
+ * - launchE2eTestCrafter: read-only planner emitting validated `suites` persisted to e2e-test-plan.json
+ * - launchE2eSuiteWriters: bounded transactions per non-overlapping E2E suite batch
+ * - launchDocWriter: bounded transaction for documentation generation
  */
 
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { AgentResult, E2eSuiteBrief } from '../../agents/types.js';
 import { E2eSuiteBriefSchema, E2eTestCrafterSchema } from '../../agents/registry.js';
+import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens,
-  commitForPhase, rollbackPhaseCandidate, runParallelInvocations, runPhaseVerificationGates,
+  finalizePhaseTransaction, rollbackPhaseCandidate, runParallelInvocations, runPhaseVerificationGates,
   getPhase6Cursor, savePhase6Cursor,
   assertPhaseSuccess,
 } from './shared.js';
 import { PHASE } from '../phases.js';
 
-const PHASE6_CHANGE_SCOPE = 'phase-6-finalization';
-
 export function e2ePlanArtifactPath(ctx: MigrationFlowContext): string {
   return join(ctx.paths.artifactsPlanningDir, 'e2e-test-plan.json');
 }
 
-async function rollbackPhase6Candidate(ctx: MigrationFlowContext): Promise<void> {
-  await rollbackPhaseCandidate(ctx, PHASE6_CHANGE_SCOPE, PHASE.FINALIZATION, { onlyIfPending: true });
+function partitionSuitesIntoSafeBatches(
+  suites: E2eSuiteBrief[],
+  targetRoot: string,
+  maxConcurrency: number,
+): E2eSuiteBrief[][] {
+  const knownLocation = suites.filter(s => s.outputLocation.trim().length > 0);
+  const unknownLocation = suites.filter(s => s.outputLocation.trim().length === 0);
+  const disjointBatches = splitIntoNonOverlappingBatches(
+    knownLocation,
+    suite => [resolve(targetRoot, suite.outputLocation)],
+  );
+  // Chunk each disjoint batch by maxConcurrency so every bounded transaction stays small.
+  const bounded: E2eSuiteBrief[][] = [];
+  for (const batch of disjointBatches) {
+    for (let i = 0; i < batch.length; i += maxConcurrency) {
+      bounded.push(batch.slice(i, i + maxConcurrency));
+    }
+  }
+  for (const exclusive of unknownLocation) {
+    bounded.push([exclusive]);
+  }
+  return bounded;
 }
 
-// ─── Stage 1: E2E Test Plan ──────────────────────────────────────────
+// ─── Stage 1: E2E Test Plan (read-only) ──────────────────────────────
 
 export async function launchE2eTestCrafter(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
@@ -41,13 +59,9 @@ export async function launchE2eTestCrafter(
   const phase6Cursor = getPhase6Cursor(ctx);
   const completedAgents = new Set(phase6Cursor.completedAgents);
 
-  await ctx.targetChanges.begin(PHASE6_CHANGE_SCOPE, { mode: 'full' });
-
   if (completedAgents.has('e2e-test-crafter')) {
     return { agent: 'e2e-test-crafter', workItemId: '', exitCode: 0, success: true, timedOut: false, duration: 0, stdout: '', stderr: '', tokenUsage: null, outputPath: '', outputExists: false, extensions: {} };
   }
-
-  await ensureDir(join(ctx.config.target.outputPath, 'e2e'));
 
   const e2eCtx = await ctx.contextBuilder.buildContext('e2e-test-crafter', PHASE.FINALIZATION, undefined, { planOnly: true });
   const crafterResult = await launchAgentWithEvents(
@@ -58,7 +72,6 @@ export async function launchE2eTestCrafter(
   recordTokens(ctx, crafterResult, PHASE.FINALIZATION);
 
   if (!crafterResult.success) {
-    await rollbackPhase6Candidate(ctx);
     assertPhaseSuccess({
       phase: 6, name: 'E2E Testing & Documentation', success: false,
       duration: 0, error: crafterResult.error ?? 'e2e-test-crafter failed',
@@ -67,7 +80,6 @@ export async function launchE2eTestCrafter(
 
   const parsedPlan = E2eTestCrafterSchema.safeParse(crafterResult.extensions.structuredOutput);
   if (!parsedPlan.success) {
-    await rollbackPhase6Candidate(ctx);
     assertPhaseSuccess({
       phase: 6, name: 'E2E Testing & Documentation', success: false,
       duration: 0, error: `Invalid e2e-test-crafter structured output: ${parsedPlan.error.message}`,
@@ -76,7 +88,6 @@ export async function launchE2eTestCrafter(
 
   const suites: E2eSuiteBrief[] = parsedPlan.success ? parsedPlan.data.suites : [];
   if (suites.length === 0) {
-    await rollbackPhase6Candidate(ctx);
     assertPhaseSuccess({
       phase: 6, name: 'E2E Testing & Documentation', success: false,
       duration: 0, error: 'E2E plan contains zero suites',
@@ -90,7 +101,6 @@ export async function launchE2eTestCrafter(
     seenSuiteIds.add(suite.id);
   }
   if (duplicateSuiteIds.size > 0) {
-    await rollbackPhase6Candidate(ctx);
     assertPhaseSuccess({
       phase: 6, name: 'E2E Testing & Documentation', success: false,
       duration: 0, error: `E2E plan contains duplicate suite ID(s): ${[...duplicateSuiteIds].join(', ')}`,
@@ -110,7 +120,7 @@ export async function launchE2eTestCrafter(
   return crafterResult;
 }
 
-// ─── Stage 2+3: Suite Writers (parallel branch) ──────────────────────
+// ─── Stage 2: Bounded E2E Suite Batch Transactions ───────────────────
 
 export async function launchE2eSuiteWriters(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
@@ -119,7 +129,6 @@ export async function launchE2eSuiteWriters(
   const phase6Cursor = getPhase6Cursor(ctx);
   const completedAgents = new Set(phase6Cursor.completedAgents);
   const completedSuites = new Set(phase6Cursor.completedSuites);
-  const results: AgentResult[] = [];
 
   const planPath = e2ePlanArtifactPath(ctx);
   let suites: E2eSuiteBrief[] = [];
@@ -154,34 +163,64 @@ export async function launchE2eSuiteWriters(
     return { suites: suites.length };
   }
 
-  // Git commits are deferred until promotePhase6Changes, so suites can always fan out.
-  if (pendingSuites.length === 1) {
-    for (const suite of pendingSuites) {
-      assertSuiteBudgetAvailable(ctx, suite.id);
-      const result = await executeSuiteWithRetry(
-        ctx, suite, completedAgents, completedSuites, flowCtx.signal,
-      );
-      results.push(result);
-    }
-  } else {
-    await executeParallelSuiteFanOut(
-      ctx, pendingSuites, suites, results, completedAgents, completedSuites, flowCtx.signal,
-    );
-  }
+  const maxConcurrency = ctx.config.options.maxE2eSuiteConcurrency ?? ctx.config.options.maxParallelAgents;
+  const batches = partitionSuitesIntoSafeBatches(pendingSuites, ctx.config.target.outputPath, maxConcurrency);
 
-  const allSuccess = results.every(r => r.success);
-  if (!allSuccess) {
-    const errors = results.filter(r => !r.success).map(r => r.error);
-    assertPhaseSuccess({
-      phase: 6, name: 'E2E Testing & Documentation', success: false,
-      duration: 0, error: errors.join('; '),
-    });
+  for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+    const batch = batches[batchIdx]!;
+    for (const suite of batch) {
+      assertSuiteBudgetAvailable(ctx, suite.id);
+    }
+    const batchScope = `phase-6-e2e-${batch.map(s => s.id).join('-')}`;
+    await ctx.targetChanges.begin(batchScope);
+    try {
+      await ensureDir(join(ctx.config.target.outputPath, 'e2e'));
+      const batchResults = batch.length === 1
+        ? [await executeSingleSuite(ctx, batch[0]!, flowCtx.signal)]
+        : await executeParallelSuiteBatch(ctx, batch, flowCtx.signal);
+
+      const failed = batchResults.filter(r => !r.success);
+      if (failed.length > 0) {
+        assertPhaseSuccess({
+          phase: 6, name: 'E2E Testing & Documentation', success: false,
+          duration: 0, error: failed.map(r => r.error ?? 'test-writer failed').join('; '),
+        });
+      }
+
+      await runPhaseVerificationGates(
+        ctx,
+        PHASE.FINALIZATION,
+        'E2E Testing & Documentation',
+        batchScope,
+        flowCtx.signal,
+      );
+
+      for (const suite of batch) completedSuites.add(suite.id);
+      await finalizePhaseTransaction(
+        ctx,
+        batchScope,
+        PHASE.FINALIZATION,
+        `validated E2E suite(s) [${batch.map(s => s.id).join(', ')}]`,
+        async () => {
+          await savePhase6Cursor(ctx, {
+            completedAgents: Array.from(completedAgents),
+            completedSuites: Array.from(completedSuites),
+            lastSuccessfulStep: completedSuites.size === suites.length
+              ? 'all-suites-complete'
+              : `completed-${completedSuites.size}-of-${suites.length}-suites`,
+          });
+        },
+      );
+    } catch (error) {
+      await rollbackPhaseCandidate(ctx, batchScope, PHASE.FINALIZATION, { onlyIfPending: true });
+      throw error;
+    }
   }
 
   return { suites: suites.length, completed: completedSuites.size };
 }
 
-// ─── Stage 4: Documentation Writer (parallel branch) ─────────────────
+// ─── Stage 3: Bounded Documentation Transaction ──────────────────────
 
 export async function launchDocWriter(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
@@ -194,50 +233,52 @@ export async function launchDocWriter(
     return { agent: 'documentation-writer', workItemId: '', exitCode: 0, success: true, timedOut: false, duration: 0, stdout: '', stderr: '', tokenUsage: null, outputPath: '', outputExists: false, extensions: {} };
   }
 
-  await ensureDir(join(ctx.config.target.outputPath, 'docs'));
-
-  const docCtx = await ctx.contextBuilder.buildContext('documentation-writer', PHASE.FINALIZATION);
-  const docResult = await launchAgentWithEvents(
-    ctx,
-    buildInvocation(ctx, 'documentation-writer', docCtx, PHASE.FINALIZATION),
-    flowCtx.signal,
-  );
-  recordTokens(ctx, docResult, PHASE.FINALIZATION);
-
-  if (docResult.success) {
-    completedAgents.add('documentation-writer');
-    await savePhase6Cursor(ctx, {
-      completedAgents: Array.from(completedAgents),
-      completedSuites: Array.from(getPhase6Cursor(ctx).completedSuites),
-      lastSuccessfulStep: 'completed-documentation-writer',
-    });
-  } else {
-    assertPhaseSuccess({
-      phase: 6, name: 'E2E Testing & Documentation', success: false,
-      duration: 0, error: docResult.error ?? 'documentation-writer failed',
-    });
-  }
-
-  return docResult;
-}
-
-/** Promote Phase 6 artifacts only after suite, docs, and verification gates pass. */
-export async function promotePhase6Changes(
-  flowCtx: FlowExecutionContext<MigrationFlowContext>,
-): Promise<void> {
-  const ctx = flowCtx.context;
+  const docsScope = 'phase-6-docs';
+  await ctx.targetChanges.begin(docsScope);
   try {
+    await ensureDir(join(ctx.config.target.outputPath, 'docs'));
+
+    const docCtx = await ctx.contextBuilder.buildContext('documentation-writer', PHASE.FINALIZATION);
+    const docResult = await launchAgentWithEvents(
+      ctx,
+      buildInvocation(ctx, 'documentation-writer', docCtx, PHASE.FINALIZATION),
+      flowCtx.signal,
+    );
+    recordTokens(ctx, docResult, PHASE.FINALIZATION);
+
+    if (!docResult.success) {
+      assertPhaseSuccess({
+        phase: 6, name: 'E2E Testing & Documentation', success: false,
+        duration: 0, error: docResult.error ?? 'documentation-writer failed',
+      });
+    }
+
     await runPhaseVerificationGates(
       ctx,
       PHASE.FINALIZATION,
       'E2E Testing & Documentation',
-      'phase-6-promote',
+      docsScope,
       flowCtx.signal,
     );
-    await commitForPhase(ctx, PHASE.FINALIZATION, 'validated E2E suites and documentation');
-    await ctx.targetChanges.accept(PHASE6_CHANGE_SCOPE);
+
+    completedAgents.add('documentation-writer');
+    await finalizePhaseTransaction(
+      ctx,
+      docsScope,
+      PHASE.FINALIZATION,
+      'validated migration documentation',
+      async () => {
+        await savePhase6Cursor(ctx, {
+          completedAgents: Array.from(completedAgents),
+          completedSuites: Array.from(getPhase6Cursor(ctx).completedSuites),
+          lastSuccessfulStep: 'completed-documentation-writer',
+        });
+      },
+    );
+
+    return docResult;
   } catch (error) {
-    await rollbackPhase6Candidate(ctx);
+    await rollbackPhaseCandidate(ctx, docsScope, PHASE.FINALIZATION, { onlyIfPending: true });
     throw error;
   }
 }
@@ -261,23 +302,14 @@ async function buildSuiteInvocation(ctx: MigrationFlowContext, suite: E2eSuiteBr
   return buildInvocation(ctx, 'test-writer', suiteCtx, PHASE.FINALIZATION, suite.id);
 }
 
-async function executeSuiteWithRetry(
-  ctx: MigrationFlowContext, suite: E2eSuiteBrief,
-  completedAgents: Set<string>, completedSuites: Set<string>,
+async function executeSingleSuite(
+  ctx: MigrationFlowContext,
+  suite: E2eSuiteBrief,
   signal: AbortSignal,
 ): Promise<AgentResult> {
-  assertSuiteBudgetAvailable(ctx, suite.id);
   const runWithRetry = createSuiteRetryRunner(ctx, signal);
   const suiteResult = await runWithRetry(await buildSuiteInvocation(ctx, suite));
   recordTokens(ctx, suiteResult, PHASE.FINALIZATION);
-  if (suiteResult.success) {
-    completedSuites.add(suite.id);
-    await savePhase6Cursor(ctx, {
-      completedAgents: Array.from(completedAgents),
-      completedSuites: Array.from(completedSuites),
-      lastSuccessfulStep: `completed-suite-${suite.id}`,
-    });
-  }
   return suiteResult;
 }
 
@@ -295,33 +327,15 @@ function assertSuiteBudgetAvailable(ctx: MigrationFlowContext, suiteId: string):
   }
 }
 
-async function executeParallelSuiteFanOut(
-  ctx: MigrationFlowContext, pendingSuites: E2eSuiteBrief[],
-  allSuites: E2eSuiteBrief[], results: AgentResult[],
-  completedAgents: Set<string>, completedSuites: Set<string>,
+async function executeParallelSuiteBatch(
+  ctx: MigrationFlowContext,
+  batch: E2eSuiteBrief[],
   signal: AbortSignal,
-): Promise<void> {
-  pendingSuites.forEach(suite => assertSuiteBudgetAvailable(ctx, suite.id));
-  const invocations = [];
-  for (const suite of pendingSuites) {
-    invocations.push(await buildSuiteInvocation(ctx, suite));
-  }
-  const parallelResults = await runParallelInvocations(ctx, PHASE.FINALIZATION, invocations, {
-    concurrency: Math.min(ctx.config.options.maxE2eSuiteConcurrency ?? ctx.config.options.maxParallelAgents, pendingSuites.length),
+): Promise<AgentResult[]> {
+  const invocations = await Promise.all(batch.map(suite => buildSuiteInvocation(ctx, suite)));
+  return runParallelInvocations(ctx, PHASE.FINALIZATION, invocations, {
+    concurrency: batch.length,
     launcher: createSuiteRetryRunner(ctx, signal),
     signal,
-  });
-  for (let i = 0; i < parallelResults.length; i++) {
-    const suite = pendingSuites[i]!;
-    const result = parallelResults[i]!;
-    results.push(result);
-    if (result.success) completedSuites.add(suite.id);
-  }
-  await savePhase6Cursor(ctx, {
-    completedAgents: Array.from(completedAgents),
-    completedSuites: Array.from(completedSuites),
-    lastSuccessfulStep: completedSuites.size === allSuites.length
-      ? 'all-suites-complete'
-      : `completed-${completedSuites.size}-of-${allSuites.length}-suites`,
   });
 }

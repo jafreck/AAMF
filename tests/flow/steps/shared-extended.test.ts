@@ -18,8 +18,8 @@ import {
   raiseTerminalExhaustion,
   recordRetryTarget,
   TerminalExhaustionError,
-  commitForTask,
-  commitForWave,
+  finalizeTaskTransaction,
+  finalizeEpochTransaction,
   ensureGitRepositoryReady,
   getPhase4TaskState,
   hasPhase4Substep,
@@ -205,9 +205,9 @@ describe('runCommand', () => {
 
     env.ctx.phase4Snapshot = {
       executionMode: 'per-task', phase4DurationMs: 0,
-      completedTaskCount: 0, plannedWaveCount: 0, waveCount: 0,
-      waveValidationRuns: 0, waveConvergenceIterations: 0,
-      waveConvergenceFailures: 0, waveConvergenceLimitHits: 0,
+      completedTaskCount: 0, plannedEpochCount: 0, epochCount: 0,
+      epochValidationRuns: 0, epochConvergenceIterations: 0,
+      epochConvergenceFailures: 0, epochConvergenceLimitHits: 0,
       buildCommandRuns: 0, testCommandRuns: 0,
       formatCommandRuns: 0, lintCommandRuns: 0,
       commandRecoveryAttempts: 0, commandInfraRetries: 0,
@@ -700,30 +700,32 @@ describe('Phase cursor helpers', () => {
 // ─── Git Automation ──────────────────────────────────────────────────────────
 
 describe('Git automation helpers', () => {
-  it('commitForTask should be no-op when git is disabled', async () => {
+  it('finalizeTaskTransaction should not invoke user-visible git commit when git is disabled', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
+    await env.ctx.targetChanges.begin('phase-4-task-task-001');
 
     const spawnMod = await import('../../../src/util/process.js');
     const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout');
 
     try {
-      await commitForTask(env.ctx, makeTask('task-001'));
+      await finalizeTaskTransaction(env.ctx, 'phase-4-task-task-001', makeTask('task-001'));
       expect(spawnSpy).not.toHaveBeenCalled();
     } finally {
       spawnSpy.mockRestore();
     }
   });
 
-  it('commitForWave should be no-op when git is disabled', async () => {
+  it('finalizeEpochTransaction should not invoke user-visible git commit when git is disabled', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
+    await env.ctx.targetChanges.begin('phase-4-epoch-1');
 
     const spawnMod = await import('../../../src/util/process.js');
     const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout');
 
     try {
-      await commitForWave(env.ctx, 1, ['task-001']);
+      await finalizeEpochTransaction(env.ctx, 'phase-4-epoch-1', 1, ['task-001']);
       expect(spawnSpy).not.toHaveBeenCalled();
     } finally {
       spawnSpy.mockRestore();

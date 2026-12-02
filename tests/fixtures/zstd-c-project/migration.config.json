@@ -64,8 +64,11 @@
     "reuseKb": false,
     "maxLinesPerTask": 2000,
     "tokenBudget": 400000000,
-    "executionMode": "wave-barrier",
-    "waveControl": {
+    "executionMode": "sync-epoch",
+    "epochControl": {
+      "levelsPerSync": 1,
+      "testEveryNEpochs": 1,
+      "preferCompilationUnitClosure": false,
       "maxConvergenceIterations": 3
     },
     "dryRun": false,
