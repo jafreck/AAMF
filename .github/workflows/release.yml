@@ -16,19 +16,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use Node.js 22.x
+      - name: Use Node.js 24.x
         uses: actions/setup-node@v7
         with:
-          node-version: 22.x
+          node-version: 24.x
 
       - name: Cache node_modules
         uses: actions/cache@v6
         with:
           path: |
             node_modules
-          key: ${{ runner.os }}-node-22.x-${{ hashFiles('package-lock.json') }}
+          key: ${{ runner.os }}-node-24.x-${{ hashFiles('package-lock.json') }}
           restore-keys: |
-            ${{ runner.os }}-node-22.x-
+            ${{ runner.os }}-node-24.x-
 
       - name: Install dependencies
         run: npm ci

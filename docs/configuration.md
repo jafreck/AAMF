@@ -4,7 +4,7 @@ The AAMF runtime is the execution harness for the Autonomous Agent Migration Fra
 
 ## Prerequisites
 
-- **Node.js 22+** (the repository pins Node 22 in `.nvmrc`)
+- **Node.js 24+** (the repository pins Node 24 in `.nvmrc`)
 - An authenticated Copilot CLI or Claude Code installation on `PATH`
 - No custom-agent definitions or CLI agent directory are required; AAMF bundles its scenario templates
 
