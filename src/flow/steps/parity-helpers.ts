@@ -1,0 +1,177 @@
+/**
+ * Parity result inspection/rehydration, remediation context builders,
+ * retry target recording, and terminal exhaustion handling.
+ */
+
+import { join } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import type {
+  AgentResult,
+  MigrationTask,
+  RemediationContext,
+} from '../../agents/types.js';
+import type {
+  MigrationFlowContext,
+  ParityResultData,
+  RetryTargetDetails,
+  TerminalExhaustionDetails,
+} from '../context.js';
+import { ParityVerifierSchema } from '../../agents/registry.js';
+
+export class TerminalExhaustionError extends Error {
+  constructor(public readonly details: TerminalExhaustionDetails) {
+    const locationParts = [
+      details.taskId ? `task=${details.taskId}` : undefined,
+      details.wave !== undefined ? `wave=${details.wave}` : undefined,
+      details.check ? `check=${details.check}` : undefined,
+    ].filter((part): part is string => !!part);
+    const location = locationParts.length > 0 ? ` (${locationParts.join(', ')})` : '';
+    super(`Phase 4 terminal exhaustion: ${details.reasonCode}${location} - ${details.summary}`);
+    this.name = 'TerminalExhaustionError';
+  }
+}
+
+export function normalizeFailureSummary(summary: string): string {
+  return summary.replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
+// ─── Remediation & Retry ───────────────────────────────────────────────
+
+export function buildRemediationContext(input: {
+  failureKind: string;
+  failureSummary: string;
+  taskId?: string;
+  wave?: number;
+  check?: string;
+  artifactPaths: string[];
+  expectedSuccessCondition: string;
+}): RemediationContext {
+  return {
+    failureKind: input.failureKind,
+    failureSummary: normalizeFailureSummary(input.failureSummary),
+    failureTarget: { taskId: input.taskId, wave: input.wave, check: input.check },
+    artifactPaths: Array.from(new Set(input.artifactPaths.filter(Boolean))),
+    expectedSuccessCondition: input.expectedSuccessCondition,
+  };
+}
+
+export function taskScopePayload(task: MigrationTask): Record<string, unknown> {
+  return {
+    taskScope: {
+      description: task.description,
+      acceptanceCriteria: task.acceptanceCriteria,
+      parityChecks: task.parityChecks,
+      ...(task.lineRange ? { lineRange: task.lineRange } : {}),
+      ...(task.symbols ? { symbols: task.symbols } : {}),
+      ...(task.knowledgeBaseRef ? { knowledgeBaseRef: task.knowledgeBaseRef } : {}),
+    },
+  };
+}
+
+export async function recordRetryTarget(ctx: MigrationFlowContext, details: RetryTargetDetails): Promise<void> {
+  const normalizedSummary = normalizeFailureSummary(details.summary);
+  const parts = [
+    details.taskId ? `task=${details.taskId}` : undefined,
+    details.wave !== undefined ? `wave=${details.wave}` : undefined,
+    details.check ? `check=${details.check}` : undefined,
+  ].filter((part): part is string => !!part);
+  const target = parts.length > 0 ? parts.join(', ') : 'unscoped';
+  ctx.logger.warn(
+    `Recovery retry ${details.attempt}/${details.maxAttempts} targeting ${details.scope} (${target}): ${normalizedSummary}`,
+  );
+  await ctx.progress.appendRetryTarget({ ...details, summary: normalizedSummary });
+}
+
+export async function raiseTerminalExhaustion(ctx: MigrationFlowContext, details: TerminalExhaustionDetails): Promise<never> {
+  const normalizedSummary = normalizeFailureSummary(details.summary);
+  const normalized: TerminalExhaustionDetails = { ...details, summary: normalizedSummary };
+  ctx.logger.event({
+    type: 'terminal-exhaustion', reasonCode: normalized.reasonCode,
+    wave: normalized.wave, taskId: normalized.taskId, check: normalized.check,
+  });
+  await ctx.checkpoint.setTerminalExhaustion(normalized);
+  await ctx.progress.setTerminalExhaustion(normalized);
+  await ctx.progress.appendEvent(`Terminal exhaustion (${normalized.reasonCode}): ${normalizedSummary}`);
+  throw new TerminalExhaustionError(normalized);
+}
+
+// ─── Parity Helpers ────────────────────────────────────────────────────
+
+export function storeParityResult(ctx: MigrationFlowContext, agentResult: AgentResult, taskId: string): void {
+  if (!agentResult.extensions.outputParsed) return;
+  const parsed = ParityVerifierSchema.safeParse(agentResult.extensions.structuredOutput);
+  if (!parsed.success) return;
+  const { status, parity, issues } = parsed.data;
+  ctx.parityResults.set(taskId, { status, parity, issues });
+}
+
+export function checkParityResult(ctx: MigrationFlowContext, taskId: string): boolean {
+  const result = ctx.parityResults.get(taskId) ?? rehydrateParityFromLog(ctx, taskId);
+  if (!result) {
+    ctx.logger.warn(`Parity result missing for ${taskId} — treating as failed`);
+    return false;
+  }
+  if (result.status && result.status !== 'completed') return false;
+  if (result.parity === 'pass') return true;
+  if (result.parity === 'partial') return result.issues.every(i => i.severity === 'minor');
+  return false;
+}
+
+export function hasNonMinorParityIssues(ctx: MigrationFlowContext, taskId: string): boolean {
+  const result = ctx.parityResults.get(taskId) ?? rehydrateParityFromLog(ctx, taskId);
+  if (!result) {
+    ctx.logger.warn(`Parity result missing for ${taskId} — assuming blocking`);
+    return true;
+  }
+  if (result.status && result.status !== 'completed') return true;
+  return result.issues.some(i => i.severity !== 'minor');
+}
+
+export function getParityIssueSummary(ctx: MigrationFlowContext, taskId: string): string | undefined {
+  const result = ctx.parityResults.get(taskId) ?? rehydrateParityFromLog(ctx, taskId);
+  if (!result || result.issues.length === 0) return undefined;
+  const bySeverity = { critical: 0, major: 0, minor: 0 };
+  for (const issue of result.issues) bySeverity[issue.severity] = (bySeverity[issue.severity] ?? 0) + 1;
+  const counts = Object.entries(bySeverity).filter(([, n]) => n > 0).map(([sev, n]) => `${n} ${sev}`).join(', ');
+  const nonMinor = result.issues
+    .filter(i => i.severity !== 'minor')
+    .map(i => {
+      let s = i.description;
+      if (i.sourceLocation) s += ` [source: ${i.sourceLocation}]`;
+      if (i.targetLocation) s += ` [target: ${i.targetLocation}]`;
+      return s;
+    })
+    .slice(0, 5);
+  return `${counts}: ${nonMinor.join('; ')}`;
+}
+
+export function resolverReducedScope(result: AgentResult): boolean {
+  if (!result.extensions.outputParsed || !result.extensions.structuredOutput) return false;
+  return (result.extensions.structuredOutput as Record<string, unknown>).scopeReduced === true;
+}
+
+function rehydrateParityFromLog(ctx: MigrationFlowContext, taskId: string): ParityResultData | undefined {
+  try {
+    const taskLogDir = join(ctx.paths.logsAgentsDir, 'parity-verifier', taskId);
+    let entries: string[];
+    try { entries = readdirSync(taskLogDir); } catch { return undefined; }
+    const logFiles = entries.filter(f => f.endsWith('.log') && !f.endsWith('.live.log')).sort();
+    if (logFiles.length === 0) return undefined;
+    const latestLog = readFileSync(join(taskLogDir, logFiles[logFiles.length - 1]!), 'utf-8');
+    const blockRegex = /```aamf-json\r?\n([\s\S]*?)```/g;
+    let lastMatch: RegExpExecArray | null = null;
+    let match: RegExpExecArray | null;
+    while ((match = blockRegex.exec(latestLog)) !== null) lastMatch = match;
+    if (!lastMatch) return undefined;
+    const parsed = ParityVerifierSchema.safeParse(JSON.parse(lastMatch[1]!.trim()));
+    if (!parsed.success) return undefined;
+    const { status, parity, issues } = parsed.data;
+    const data: ParityResultData = { status, parity, issues };
+    ctx.parityResults.set(taskId, data);
+    ctx.logger.info(`Rehydrated parity result for ${taskId} (${parity}, ${issues.length} issues)`);
+    return data;
+  } catch (err) {
+    ctx.logger.warn(`Failed to rehydrate parity for ${taskId}: ${(err as Error).message}`);
+    return undefined;
+  }
+}
