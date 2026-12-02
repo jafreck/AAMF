@@ -134,10 +134,14 @@ export const MigrationConfigSchema = z.object({
   oracle: z.object({
     /** Command run in source.path (before migration) to capture golden fixtures/vectors. */
     captureCommand: z.string().min(1).optional(),
+    /** Optional deterministic policy verification command run in target.outputPath during oracle verification. */
+    policyCommand: z.string().min(1).optional(),
     /** Command run in target.outputPath (after migration/parity) to verify against golden fixtures. */
     verifyCommand: z.string().min(1).optional(),
     /** Command run in projectRoot comparing source vs target directly (exits 0 on match). */
     differentialCommand: z.string().min(1).optional(),
+    /** Optional map from compilation-unit ID to a verification command executed in target.outputPath when all tasks in that unit complete in Phase 4. */
+    unitVerifyCommands: z.record(z.string().min(1), z.string().min(1)).optional(),
     /** Timeout in ms for oracle commands (defaults to options.commandTimeout). */
     timeout: z.number().int().min(1).optional(),
   }).strict().optional(),

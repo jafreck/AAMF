@@ -180,7 +180,7 @@ export const parityFailureResolverScenario = defineScenario({
   outputSchema: ParityFailureResolverSchema,
   artifactPolicy: 'structured-only',
   requireTaskId: true,
-  phases: [4, 5],
+  phases: [4, 5, 7],
   capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
   buildContext: ({ taskId, payload, helpers }) => {
     const { sourceFiles, targetFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, false);

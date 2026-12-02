@@ -1,21 +1,27 @@
 /**
- * Executable differential & golden oracle execution and recovery.
+ * Executable differential, policy, unit-milestone & golden oracle execution and recovery.
  *
  * Grounds migration parity in real legacy-vs-target execution:
  *   - Phase 1 (`runOracleCapture`): runs `oracle.captureCommand` in `source.path`
  *     before migration to capture golden fixtures/vectors.
- *   - Phase 5 (`runOracleVerify` / `runOracleVerifyWithRecovery`): runs
- *     `oracle.verifyCommand` in `target.outputPath` and/or
- *     `oracle.differentialCommand` in `projectRoot`, invoking
- *     `parity-failure-resolver` on mismatches before failing Phase 5.
+ *   - Phase 4 (`runUnitOracleVerify` / `runUnitOracleVerifyWithRecovery`): runs
+ *     `oracle.unitVerifyCommands[unitId]` (and `oracle.policyCommand` if set) in
+ *     `target.outputPath` when all tasks for a compilation unit complete.
+ *   - Phase 5 & post-Phase-7 (`runOracleVerify` / `runOracleVerifyWithRecovery`):
+ *     runs `oracle.policyCommand` and `oracle.verifyCommand` in `target.outputPath`
+ *     and/or `oracle.differentialCommand` in `projectRoot`, invoking
+ *     `parity-failure-resolver` on mismatches and re-verifying build/lint/test
+ *     gates before accepting any recovery transaction.
  */
 
 import { join } from 'node:path';
-import type { PhaseResult, PriorRecoveryAttempt } from '../agents/types.js';
+import type { MigrationTask, PhaseResult, PriorRecoveryAttempt } from '../agents/types.js';
 import { toAgentRemediationContext } from '../agents/types.js';
+import type { MigrationConfig } from '../config/schema.js';
 import type { MigrationFlowContext } from '../flow/context.js';
-import { PHASE } from '../flow/phases.js';
+import { PHASE, type PhaseId } from '../flow/phases.js';
 import {
+  MigrationError,
   assertPhaseSuccess,
   buildInvocation,
   buildRemediationContext,
@@ -23,10 +29,14 @@ import {
   getRuntimeTimeout,
   launchAgentWithInfraRetry,
   recordRetryTarget,
+  resolveIndexedTargetFiles,
   rollbackPhaseCandidate,
+  runPhaseVerificationGates,
+  updateTargetIndex,
 } from '../flow/steps/shared.js';
 import { atomicWrite, ensureDir } from '../util/fs.js';
 import { resolveCommandPath, spawnWithTimeout } from '../util/process.js';
+import type { TransactionCompletionRef } from './target-change-set.js';
 
 export interface OracleVerifyResult {
   passed: boolean;
@@ -35,10 +45,34 @@ export interface OracleVerifyResult {
   diffSummary?: string;
 }
 
+export interface OracleVerifyRecoveryOptions {
+  phase?: PhaseId;
+  phaseName?: string;
+  scopeId?: string;
+  taskId?: string;
+}
+
+export interface UnitOracleRecoveryOptions {
+  /** Tasks belonging to the completed compilation unit (for remediation context scoping). */
+  tasks?: readonly MigrationTask[];
+  /** Post-recovery deterministic verification gate hook run inside the active Phase 4 transaction. */
+  revalidateAfterFix?: () => Promise<void>;
+}
+
+/** Return true when any whole-target oracle verification command is configured. */
+export function hasOracleVerification(oracle: MigrationConfig['oracle']): boolean {
+  return Boolean(
+    oracle?.policyCommand ||
+    oracle?.verifyCommand ||
+    oracle?.differentialCommand,
+  );
+}
+
 interface OracleCommandSpec {
-  label: 'capture' | 'verify' | 'differential';
+  label: 'capture' | 'policy' | 'verify' | 'differential' | 'unit-verify';
   command: string;
   cwd: string;
+  unitId?: string;
 }
 
 interface OracleCommandOutcome {
@@ -70,6 +104,7 @@ function buildOracleEnv(
   ctx: MigrationFlowContext,
   oracleDir: string,
   resolvedPath?: string,
+  extraEnv?: Record<string, string>,
 ): NodeJS.ProcessEnv {
   return {
     ...process.env,
@@ -77,6 +112,7 @@ function buildOracleEnv(
     AAMF_SOURCE_PATH: ctx.config.source.path,
     AAMF_TARGET_PATH: ctx.config.target.outputPath,
     AAMF_ORACLE_DIR: oracleDir,
+    ...extraEnv,
   };
 }
 
@@ -230,7 +266,8 @@ export async function runOracleCapture(
 }
 
 /**
- * Run configured `oracle.verifyCommand` (in `target.outputPath`) and/or
+ * Run configured `oracle.policyCommand` (in `target.outputPath`),
+ * `oracle.verifyCommand` (in `target.outputPath`), and/or
  * `oracle.differentialCommand` (in `projectRoot`), writing full output and
  * diff logs under `logs/commands/oracle/`.
  */
@@ -239,7 +276,7 @@ export async function runOracleVerify(
   signal: AbortSignal = ctx.signal,
 ): Promise<OracleVerifyResult> {
   const oracle = ctx.config.oracle;
-  if (!oracle?.verifyCommand && !oracle?.differentialCommand) {
+  if (!hasOracleVerification(oracle)) {
     return { passed: true };
   }
 
@@ -253,14 +290,21 @@ export async function runOracleVerify(
   const timeout = resolveOracleTimeout(ctx);
 
   const specs: OracleCommandSpec[] = [];
-  if (oracle.verifyCommand) {
+  if (oracle?.policyCommand) {
+    specs.push({
+      label: 'policy',
+      command: oracle.policyCommand,
+      cwd: ctx.config.target.outputPath,
+    });
+  }
+  if (oracle?.verifyCommand) {
     specs.push({
       label: 'verify',
       command: oracle.verifyCommand,
       cwd: ctx.config.target.outputPath,
     });
   }
-  if (oracle.differentialCommand) {
+  if (oracle?.differentialCommand) {
     specs.push({
       label: 'differential',
       command: oracle.differentialCommand,
@@ -306,27 +350,278 @@ export async function runOracleVerify(
 }
 
 /**
+ * Run configured `oracle.unitVerifyCommands[unitId]` (plus `oracle.policyCommand`
+ * when configured) in `target.outputPath` with `AAMF_UNIT_ID=<unitId>`.
+ *
+ * Returns `{ passed: true }` immediately when no unit oracle command is
+ * configured for `unitId`.
+ */
+export async function runUnitOracleVerify(
+  ctx: MigrationFlowContext,
+  unitId: string,
+  signal: AbortSignal = ctx.signal,
+): Promise<OracleVerifyResult> {
+  const oracle = ctx.config.oracle;
+  const unitCommand = oracle?.unitVerifyCommands?.[unitId];
+  if (!unitCommand) {
+    return { passed: true };
+  }
+
+  const { oracleDir, oracleLogDir } = getOraclePaths(ctx);
+  await ensureDir(oracleDir);
+  await ensureDir(oracleLogDir);
+
+  const resolvedPath = ctx.launcher.getResolvedPath()
+    ?? await resolveCommandPath(ctx.config.environment);
+  const env = buildOracleEnv(ctx, oracleDir, resolvedPath, { AAMF_UNIT_ID: unitId });
+  const timeout = resolveOracleTimeout(ctx);
+
+  const specs: OracleCommandSpec[] = [];
+  if (oracle.policyCommand) {
+    specs.push({
+      label: 'policy',
+      command: oracle.policyCommand,
+      cwd: ctx.config.target.outputPath,
+      unitId,
+    });
+  }
+  specs.push({
+    label: 'unit-verify',
+    command: unitCommand,
+    cwd: ctx.config.target.outputPath,
+    unitId,
+  });
+
+  const outcomes: OracleCommandOutcome[] = [];
+  for (const spec of specs) {
+    ctx.logger.info(
+      `Running oracle ${spec.label} command for unit "${unitId}" in ${spec.cwd}: ${spec.command}`,
+    );
+    const outcome = await executeOracleCommand(spec, env, timeout, signal);
+    outcomes.push(outcome);
+  }
+
+  const failedOutcomes = outcomes.filter(outcome => !outcome.passed);
+  const diffParts = failedOutcomes.map(outcome => {
+    const summary = summarizeOracleDiff(outcome.stdout, outcome.stderr);
+    return `[${outcome.spec.label}:${unitId}] ${outcome.error}\n${summary}`;
+  });
+  const diffSummary = diffParts.length > 0 ? diffParts.join('\n\n') : undefined;
+
+  const safeUnitId = unitId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const logPath = join(oracleLogDir, `unit-${safeUnitId}-${timestamp}.log`);
+  const logSections = outcomes.map(formatOutcomeLogSection);
+  if (diffSummary) {
+    logSections.push(`=== DIFF SUMMARY ===\n${diffSummary}\n`);
+  }
+  await atomicWrite(logPath, logSections.join('\n'));
+
+  if (failedOutcomes.length === 0) {
+    ctx.logger.info(`Unit oracle verification passed for "${unitId}" (log: ${logPath})`);
+    return { passed: true, outputPath: logPath };
+  }
+
+  const error = `${failedOutcomes.map(o => o.error).join('; ')} (unit: ${unitId}). See full output: ${logPath}`;
+  ctx.logger.error(error);
+  return {
+    passed: false,
+    outputPath: logPath,
+    error,
+    diffSummary,
+  };
+}
+
+/**
+ * Run compilation-unit oracle verification inside an active Phase 4 transaction
+ * with bounded `parity-failure-resolver` recovery.
+ *
+ * The caller owns the Phase 4 transaction and is responsible for rolling it back
+ * if this function throws {@link MigrationError}.
+ */
+export async function runUnitOracleVerifyWithRecovery(
+  ctx: MigrationFlowContext,
+  unitId: string,
+  signal: AbortSignal = ctx.signal,
+  options?: UnitOracleRecoveryOptions,
+): Promise<OracleVerifyResult> {
+  const start = Date.now();
+  let verifyResult = await runUnitOracleVerify(ctx, unitId, signal);
+  if (verifyResult.passed) return verifyResult;
+
+  const maxAttempts = ctx.config.options.maxRetriesPerTask;
+  const priorAttempts: PriorRecoveryAttempt[] = [];
+  const unitTaskId = `unit-oracle-${unitId}`;
+  const unitSourceFiles = options?.tasks && options.tasks.length > 0
+    ? [...new Set(options.tasks.flatMap(t => t.sourceFiles))]
+    : [ctx.config.source.path];
+  const unitTargetFiles = options?.tasks && options.tasks.length > 0
+    ? [...new Set(options.tasks.flatMap(t => t.targetFiles))]
+    : [ctx.config.target.outputPath];
+
+  let failureKind = 'oracle';
+  let checkLabel = `unit-oracle:${unitId}`;
+  let failureReport: string | undefined = verifyResult.outputPath ?? verifyResult.error;
+  let failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? `Unit oracle verification failed for ${unitId}`;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    ctx.logger.warn(
+      `Unit oracle verification failed for "${unitId}"; invoking parity-failure-resolver ` +
+      `(attempt ${attempt}/${maxAttempts})`,
+    );
+
+    await recordRetryTarget(ctx, {
+      scope: 'parity',
+      attempt,
+      maxAttempts,
+      taskId: unitTaskId,
+      check: checkLabel,
+      summary: failureSummary,
+    });
+
+    const remediation = buildRemediationContext({
+      failureKind,
+      failureSummary,
+      taskId: unitTaskId,
+      check: checkLabel,
+      artifactPaths: [
+        ...(verifyResult.outputPath ? [verifyResult.outputPath] : []),
+        ...unitSourceFiles,
+        ...unitTargetFiles,
+      ],
+      expectedSuccessCondition:
+        `Unit oracle for compilation unit "${unitId}" (and post-recovery build/lint/test checks) exit 0`,
+    });
+    if (priorAttempts.length > 0) {
+      remediation.priorAttempts = [...priorAttempts];
+    }
+
+    const recoveryCtx = await ctx.contextBuilder.buildContext(
+      'parity-failure-resolver',
+      PHASE.MIGRATION,
+      unitTaskId,
+      {
+        failureReport,
+        failureType: 'oracle',
+        compilationUnit: unitId,
+        sourceFiles: unitSourceFiles,
+        targetFiles: unitTargetFiles,
+        attemptNumber: attempt,
+        remediationContext: toAgentRemediationContext(remediation),
+      },
+    );
+    const recoveryInv = buildInvocation(
+      ctx,
+      'parity-failure-resolver',
+      recoveryCtx,
+      PHASE.MIGRATION,
+      unitTaskId,
+    );
+    const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
+
+    priorAttempts.push({
+      attempt,
+      issueCount: 1,
+      unresolvedIssues: [failureSummary.slice(0, 240)],
+    });
+
+    if (!recoveryResult.success) {
+      ctx.logger.warn(
+        `parity-failure-resolver failed during unit oracle recovery for "${unitId}" ` +
+        `attempt ${attempt}/${maxAttempts}: ${recoveryResult.error ?? 'unknown error'}`,
+      );
+      continue;
+    }
+
+    verifyResult = await runUnitOracleVerify(ctx, unitId, signal);
+    if (!verifyResult.passed) {
+      failureKind = 'oracle';
+      checkLabel = `unit-oracle:${unitId}`;
+      failureReport = verifyResult.outputPath ?? verifyResult.error;
+      failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? `Unit oracle verification failed for ${unitId}`;
+      continue;
+    }
+
+    if (options?.revalidateAfterFix) {
+      try {
+        await options.revalidateAfterFix();
+      } catch (gateError) {
+        if (gateError instanceof MigrationError) {
+          const gateSummary = gateError.result.error ?? gateError.message;
+          ctx.logger.warn(
+            `Unit oracle for "${unitId}" passed on attempt ${attempt}/${maxAttempts}, ` +
+            `but post-recovery validation failed: ${gateSummary}`,
+          );
+          verifyResult = {
+            passed: false,
+            outputPath: gateError.result.outputPath ?? verifyResult.outputPath,
+            error: gateSummary,
+            diffSummary: gateSummary,
+          };
+          failureKind = 'verification-gate';
+          checkLabel = 'verification-gate';
+          failureReport = gateError.result.outputPath ?? gateSummary;
+          failureSummary = gateSummary;
+          continue;
+        }
+        throw gateError;
+      }
+    }
+
+    ctx.logger.info(
+      `Unit oracle verification for "${unitId}" recovered on attempt ${attempt}/${maxAttempts}`,
+    );
+    return verifyResult;
+  }
+
+  const failResult: PhaseResult = {
+    phase: PHASE.MIGRATION,
+    name: 'Iterative Migration',
+    success: false,
+    duration: Date.now() - start,
+    outputPath: verifyResult.outputPath,
+    error: `Unit oracle verification for "${unitId}" failed after ${maxAttempts} recovery attempt(s): ${verifyResult.error ?? 'mismatch'}`,
+    stderr: verifyResult.diffSummary,
+  };
+  assertPhaseSuccess(failResult);
+  return verifyResult; // unreachable
+}
+
+/**
  * Run oracle verification and, on failure, invoke `parity-failure-resolver`
- * up to `options.maxRetriesPerTask` times with the exact oracle diff log and
- * re-verify. Throws {@link MigrationError} (Phase 5) if still failing.
+ * up to `options.maxRetriesPerTask` times with the exact oracle diff log,
+ * re-verify BOTH the oracle and mandatory target build/lint/test gates before
+ * accepting the recovery transaction. Throws {@link MigrationError} if still failing.
  */
 export async function runOracleVerifyWithRecovery(
   ctx: MigrationFlowContext,
   signal: AbortSignal = ctx.signal,
-  completionRef?: import('./target-change-set.js').TransactionCompletionRef,
+  completionRef?: TransactionCompletionRef,
+  options?: OracleVerifyRecoveryOptions,
 ): Promise<OracleVerifyResult> {
   const start = Date.now();
+  const phase: PhaseId = options?.phase ?? PHASE.FINAL_PARITY;
+  const phaseName = options?.phaseName
+    ?? (phase === PHASE.IDIOMATIC ? 'Idiomatic Refactor' : 'Final Parity Verification');
+  const oracleScope = options?.scopeId
+    ?? (phase === PHASE.IDIOMATIC ? 'phase-7-oracle-recovery' : 'phase-5-oracle-recovery');
+  const taskId = options?.taskId
+    ?? (phase === PHASE.IDIOMATIC ? 'post-refactor-oracle-verify' : 'oracle-verify');
+
   let verifyResult = await runOracleVerify(ctx, signal);
   if (verifyResult.passed) return verifyResult;
 
   const maxAttempts = ctx.config.options.maxRetriesPerTask;
   const priorAttempts: PriorRecoveryAttempt[] = [];
-  const oracleScope = 'phase-5-oracle-recovery';
   await ctx.targetChanges.begin(oracleScope, completionRef ? { completionRef } : undefined);
+
+  let failureKind = 'oracle';
+  let checkLabel = 'oracle';
+  let failureReport: string | undefined = verifyResult.outputPath ?? verifyResult.error;
+  let failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? 'Oracle verification failed';
 
   try {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? 'Oracle verification failed';
       ctx.logger.warn(
         `Oracle verification failed; invoking parity-failure-resolver ` +
         `(attempt ${attempt}/${maxAttempts})`,
@@ -336,22 +631,23 @@ export async function runOracleVerifyWithRecovery(
         scope: 'parity',
         attempt,
         maxAttempts,
-        taskId: 'oracle-verify',
-        check: 'oracle',
+        taskId,
+        check: checkLabel,
         summary: failureSummary,
       });
 
       const remediation = buildRemediationContext({
-        failureKind: 'oracle',
+        failureKind,
         failureSummary,
-        taskId: 'oracle-verify',
-        check: 'oracle',
+        taskId,
+        check: checkLabel,
         artifactPaths: [
           ...(verifyResult.outputPath ? [verifyResult.outputPath] : []),
           ctx.config.source.path,
           ctx.config.target.outputPath,
         ],
-        expectedSuccessCondition: 'Configured oracle verifyCommand and differentialCommand exit 0 with matching output',
+        expectedSuccessCondition:
+          'Configured oracle policyCommand, verifyCommand, differentialCommand, and target build/lint/test gates all exit 0',
       });
       if (priorAttempts.length > 0) {
         remediation.priorAttempts = [...priorAttempts];
@@ -359,10 +655,10 @@ export async function runOracleVerifyWithRecovery(
 
       const recoveryCtx = await ctx.contextBuilder.buildContext(
         'parity-failure-resolver',
-        PHASE.FINAL_PARITY,
-        'oracle-verify',
+        phase,
+        taskId,
         {
-          failureReport: verifyResult.outputPath ?? verifyResult.error,
+          failureReport,
           failureType: 'oracle',
           sourceFiles: [ctx.config.source.path],
           targetFiles: [ctx.config.target.outputPath],
@@ -374,8 +670,8 @@ export async function runOracleVerifyWithRecovery(
         ctx,
         'parity-failure-resolver',
         recoveryCtx,
-        PHASE.FINAL_PARITY,
-        'oracle-verify',
+        phase,
+        taskId,
       );
       const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
 
@@ -394,24 +690,66 @@ export async function runOracleVerifyWithRecovery(
       }
 
       verifyResult = await runOracleVerify(ctx, signal);
-      if (verifyResult.passed) {
-        await finalizePhaseTransaction(
-          ctx,
-          oracleScope,
-          PHASE.FINAL_PARITY,
-          'oracle verification fixes',
-          undefined,
-          completionRef,
-        );
-        ctx.logger.info(`Oracle verification recovered on attempt ${attempt}/${maxAttempts}`);
-        return verifyResult;
+      if (!verifyResult.passed) {
+        failureKind = 'oracle';
+        checkLabel = 'oracle';
+        failureReport = verifyResult.outputPath ?? verifyResult.error;
+        failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? 'Oracle verification failed';
+        continue;
       }
+
+      try {
+        await runPhaseVerificationGates(
+          ctx,
+          phase,
+          phaseName,
+          oracleScope,
+          signal,
+          { includeFormat: true },
+        );
+      } catch (gateError) {
+        if (gateError instanceof MigrationError) {
+          const gateSummary = gateError.result.error ?? gateError.message;
+          ctx.logger.warn(
+            `Oracle verification passed on attempt ${attempt}/${maxAttempts}, ` +
+            `but post-recovery verification gate failed: ${gateSummary}`,
+          );
+          verifyResult = {
+            passed: false,
+            outputPath: gateError.result.outputPath ?? verifyResult.outputPath,
+            error: gateSummary,
+            diffSummary: gateSummary,
+          };
+          failureKind = 'verification-gate';
+          checkLabel = 'verification-gate';
+          failureReport = gateError.result.outputPath ?? gateSummary;
+          failureSummary = gateSummary;
+          continue;
+        }
+        throw gateError;
+      }
+
+      await finalizePhaseTransaction(
+        ctx,
+        oracleScope,
+        phase,
+        phase === PHASE.IDIOMATIC
+          ? 'post-refactor oracle verification fixes'
+          : 'oracle verification fixes',
+        async (accepted) => {
+          const indexedFiles = resolveIndexedTargetFiles(ctx, accepted.changedPaths);
+          await updateTargetIndex(ctx, indexedFiles, `Target index update (${oracleScope})`);
+        },
+        completionRef,
+      );
+      ctx.logger.info(`Oracle verification recovered on attempt ${attempt}/${maxAttempts}`);
+      return verifyResult;
     }
 
-    await rollbackPhaseCandidate(ctx, oracleScope, PHASE.FINAL_PARITY, { onlyIfPending: true });
+    await rollbackPhaseCandidate(ctx, oracleScope, phase, { onlyIfPending: true });
     const failResult: PhaseResult = {
-      phase: PHASE.FINAL_PARITY,
-      name: 'Final Parity Verification',
+      phase,
+      name: phaseName,
       success: false,
       duration: Date.now() - start,
       outputPath: verifyResult.outputPath,
@@ -420,7 +758,7 @@ export async function runOracleVerifyWithRecovery(
     };
     assertPhaseSuccess(failResult);
   } catch (error) {
-    await rollbackPhaseCandidate(ctx, oracleScope, PHASE.FINAL_PARITY, { onlyIfPending: true });
+    await rollbackPhaseCandidate(ctx, oracleScope, phase, { onlyIfPending: true });
     throw error;
   }
   return verifyResult; // unreachable

@@ -23,8 +23,13 @@ import type { TaskGraphOutput } from './steps/task-graph.js';
 import type { Phase3ReprojectOutput } from './steps/planning.js';
 import { checkBudget } from './steps/shared.js';
 import { PHASE_BOUNDARY_NODE_IDS, nodeIdToPhase } from './phase-registry.js';
+import { PHASE } from './phases.js';
 import { resolveLoopMaxIterations } from './iteration-policy.js';
-import { runOracleCapture, runOracleVerifyWithRecovery } from '../core/oracle.js';
+import {
+  hasOracleVerification,
+  runOracleCapture,
+  runOracleVerifyWithRecovery,
+} from '../core/oracle.js';
 
 // Step implementations
 import { buildKbIndex } from './steps/kb-indexing.js';
@@ -225,17 +230,14 @@ export function createMigrationFlow(
     conditional<MigrationFlowContext>({
       id: 'oracle-verify',
       dependsOn: ['final-parity-convergence-gate'],
-      when: (ctx) => Boolean(
-        ctx.context.config.oracle?.verifyCommand ||
-        ctx.context.config.oracle?.differentialCommand,
-      ),
+      when: (ctx) => hasOracleVerification(ctx.context.config.oracle),
       then: [
         step<MigrationFlowContext>({
           id: 'oracle-verify-run',
           run: async (ctx) => runOracleVerifyWithRecovery(ctx.context, ctx.signal, {
             executionId: ctx.executionId,
             flowId: ctx.flowId,
-            ownerPhase: 5,
+            ownerPhase: PHASE.FINAL_PARITY,
           }),
         }),
       ],
@@ -300,6 +302,31 @@ export function createMigrationFlow(
             }),
           ],
           until: idiomaticConverged,
+        }),
+        conditional<MigrationFlowContext>({
+          id: 'post-refactor-oracle-verify',
+          dependsOn: ['idiomatic-refactor-loop'],
+          when: (ctx) => hasOracleVerification(ctx.context.config.oracle),
+          then: [
+            step<MigrationFlowContext>({
+              id: 'post-refactor-oracle-verify-run',
+              run: async (ctx) => runOracleVerifyWithRecovery(
+                ctx.context,
+                ctx.signal,
+                {
+                  executionId: ctx.executionId,
+                  flowId: ctx.flowId,
+                  ownerPhase: PHASE.IDIOMATIC,
+                },
+                {
+                  phase: PHASE.IDIOMATIC,
+                  phaseName: 'Idiomatic Refactor',
+                  scopeId: 'phase-7-oracle-recovery',
+                  taskId: 'post-refactor-oracle-verify',
+                },
+              ),
+            }),
+          ],
         }),
       ],
     }),

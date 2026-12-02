@@ -1413,4 +1413,68 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-002')).toBe(false);
     });
   });
+
+  // ─── Compilation-Unit Milestone Oracles (per-task mode) ───────────────
+
+  describe('Compilation-Unit Milestone Oracles', () => {
+    it('runs oracle.unitVerifyCommands only on the final task of a unit in per-task mode and recovers before acceptance', async () => {
+      const tasks: MigrationTask[] = [
+        { ...makeTask('task-1'), compilationUnit: 'huf', targetFiles: ['src/huf_a.rs'] },
+        { ...makeTask('task-2', ['task-1']), compilationUnit: 'huf', targetFiles: ['src/huf_b.rs'] },
+      ];
+
+      const baseLauncher = createMockLauncher();
+      const launcherFn = async (inv: AgentInvocation) => {
+        if (inv.agent === 'parity-failure-resolver' && inv.workItemId === 'unit-oracle-huf') {
+          await writeFile(join(env.ctx.config.target.outputPath, 'huf.ok'), 'ok\n', 'utf-8');
+        }
+        return baseLauncher(inv);
+      };
+
+      env = await setupFlowTestWithTasks(launcherFn, tasks, {
+        oracle: {
+          unitVerifyCommands: {
+            huf: 'echo "$AAMF_UNIT_ID" >> huf-runs.log && test -f huf.ok || (echo "huf mismatch" >&2; exit 1)',
+          },
+        },
+        options: {
+          executionMode: 'per-task',
+          qualityPolicy: 'advisory',
+          maxRetriesPerTask: 2,
+        },
+      });
+      await mkdir(env.ctx.config.target.outputPath, { recursive: true });
+
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(env.checkpoint.getState().completedTasks).toEqual(['task-1', 'task-2']);
+      const runs = (await readFile(join(env.ctx.config.target.outputPath, 'huf-runs.log'), 'utf-8'))
+        .trim()
+        .split('\n');
+      expect(runs).toEqual(['huf', 'huf']);
+    });
+
+    it('rolls back the completing task transaction when its unit milestone oracle fails', async () => {
+      const tasks: MigrationTask[] = [
+        { ...makeTask('task-1'), compilationUnit: 'core', targetFiles: ['src/core.rs'] },
+      ];
+
+      env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+        oracle: {
+          unitVerifyCommands: {
+            core: 'echo "core mismatch" >&2; exit 1',
+          },
+        },
+        options: {
+          executionMode: 'per-task',
+          qualityPolicy: 'advisory',
+          maxRetriesPerTask: 1,
+        },
+      });
+      await mkdir(env.ctx.config.target.outputPath, { recursive: true });
+
+      await expect(runPhase4(env)).rejects.toThrow(/Unit oracle verification for "core" failed/);
+      expect(env.checkpoint.getState().completedTasks).toEqual([]);
+    });
+  });
 });

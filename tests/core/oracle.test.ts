@@ -1,18 +1,25 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import { FlowRunner, defineFlow, conditional, step } from '@cadre-dev/framework/flow';
+import { loadConfig } from '../../src/config/loader.js';
 import {
+  hasOracleVerification,
   runOracleCapture,
   runOracleVerify,
   runOracleVerifyWithRecovery,
+  runUnitOracleVerify,
+  runUnitOracleVerifyWithRecovery,
   summarizeOracleDiff,
 } from '../../src/core/oracle.js';
 import { MigrationError } from '../../src/flow/steps/shared.js';
+import { PHASE } from '../../src/flow/phases.js';
 import type { MigrationFlowContext } from '../../src/flow/context.js';
 import {
   setupFlowTest,
   makeAgentResult,
+  makeTask,
   type FlowTestEnv,
 } from '../helpers/flow-mocks.js';
 
@@ -29,11 +36,13 @@ async function createOracleEnv(
   oracle: NonNullable<Parameters<typeof setupFlowTest>[1]>['oracle'],
   launcherFn?: Parameters<typeof setupFlowTest>[0],
   maxRetriesPerTask = 2,
+  targetOverrides?: Partial<NonNullable<Parameters<typeof setupFlowTest>[1]>['target']>,
 ): Promise<{ env: FlowTestEnv; sourceDir: string; targetDir: string }> {
   const created = await setupFlowTest(
     launcherFn ?? (async inv => makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId })),
     {
       oracle,
+      ...(targetOverrides ? { target: targetOverrides } : {}),
       options: { maxRetriesPerTask, git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' } },
     },
   );
@@ -311,5 +320,302 @@ describe('flow conditional integration', () => {
     expect(flowResult.status).toBe('completed');
     expect(testEnv.mockLauncher.invocations).toHaveLength(1);
     expect(testEnv.mockLauncher.invocations[0]!.agent).toBe('parity-failure-resolver');
+  });
+});
+
+describe('oracle.policyCommand and post-recovery verification gates', () => {
+  it('detects configured whole-target oracle verification commands via hasOracleVerification', () => {
+    expect(hasOracleVerification(undefined)).toBe(false);
+    expect(hasOracleVerification({ captureCommand: 'echo cap' })).toBe(false);
+    expect(hasOracleVerification({ policyCommand: 'echo policy' })).toBe(true);
+    expect(hasOracleVerification({ verifyCommand: 'echo verify' })).toBe(true);
+    expect(hasOracleVerification({ differentialCommand: 'echo diff' })).toBe(true);
+  });
+
+  it('runs oracle.policyCommand in target.outputPath and fails when policy is violated', async () => {
+    const { env: testEnv, targetDir } = await createOracleEnv({
+      policyCommand: 'test ! -f unsafe.flag || (echo "POLICY: unsafe forbidden" >&2; exit 1)',
+    });
+
+    const cleanResult = await runOracleVerify(testEnv.ctx);
+    expect(cleanResult.passed).toBe(true);
+    expect(cleanResult.outputPath).toContain(join('logs', 'commands', 'oracle'));
+
+    await writeFile(join(targetDir, 'unsafe.flag'), 'unsafe {}', 'utf-8');
+    const failedResult = await runOracleVerify(testEnv.ctx);
+    expect(failedResult.passed).toBe(false);
+    expect(failedResult.error).toContain('oracle policy command failed');
+    expect(failedResult.diffSummary).toContain('POLICY: unsafe forbidden');
+  });
+
+  it('feeds post-recovery build/lint/test gate failures into the next recovery attempt before accepting', async () => {
+    let attemptCount = 0;
+    const { env: testEnv, targetDir } = await createOracleEnv(
+      {
+        verifyCommand: 'test -f oracle.ok || (echo "oracle missing" >&2; exit 1)',
+      },
+      async (inv) => {
+        attemptCount++;
+        await writeFile(join(targetDir, 'oracle.ok'), 'ok\n', 'utf-8');
+        if (attemptCount === 1) {
+          // Attempt 1 fixes oracle but breaks testCommand!
+          await writeFile(join(targetDir, 'broken-test.flag'), 'broken\n', 'utf-8');
+        } else {
+          // Attempt 2 fixes testCommand while preserving oracle.ok
+          await writeFile(join(targetDir, 'test.ok'), 'ok\n', 'utf-8');
+        }
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      2,
+      {
+        buildCommand: 'test -f oracle.ok',
+        lintCommand: 'echo lint-ok',
+        testCommand: 'test -f test.ok || (echo "unit test regression" >&2; exit 1)',
+      },
+    );
+
+    const completionRef = {
+      executionId: 'aamf-migration/oracle-verify-run',
+      flowId: 'aamf-migration',
+      ownerPhase: PHASE.FINAL_PARITY,
+    };
+    const result = await runOracleVerifyWithRecovery(testEnv.ctx, testEnv.ctx.signal, completionRef);
+
+    expect(result.passed).toBe(true);
+    expect(attemptCount).toBe(2);
+    expect(testEnv.mockLauncher.invocations).toHaveLength(2);
+    // Second invocation received the verification-gate remediation context & log artifact
+    const secondCtx = JSON.parse(await readFile(testEnv.mockLauncher.invocations[1]!.contextPath, 'utf-8')) as {
+      payload?: {
+        failureReport?: string;
+        remediationContext?: {
+          failureKind?: string;
+          failureTarget?: { check?: string };
+          priorAttempts?: Array<{ attempt: number }>;
+        };
+      };
+    };
+    expect(secondCtx.payload?.remediationContext?.failureKind).toBe('verification-gate');
+    expect(secondCtx.payload?.remediationContext?.failureTarget?.check).toBe('verification-gate');
+    expect(secondCtx.payload?.remediationContext?.priorAttempts).toHaveLength(1);
+    expect(secondCtx.payload?.failureReport).toBeDefined();
+    // completionRef was durably recorded in checkpoint
+    expect(testEnv.checkpoint.hasCompletedExecution(completionRef)).toBe(true);
+  });
+
+  it('rolls back target edits and throws MigrationError when post-recovery build/test gate stays failing', async () => {
+    const { env: testEnv, targetDir } = await createOracleEnv(
+      {
+        verifyCommand: 'test -f oracle.ok || (echo "oracle missing" >&2; exit 1)',
+      },
+      async (inv) => {
+        // Resolver fixes oracle.ok but breaks buildCommand permanently
+        await writeFile(join(targetDir, 'oracle.ok'), 'ok\n', 'utf-8');
+        await writeFile(join(targetDir, 'src.txt'), 'broken-edit\n', 'utf-8');
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      1,
+      {
+        buildCommand: 'echo "compile error" >&2; exit 1',
+      },
+    );
+
+    await writeFile(join(targetDir, 'src.txt'), 'original\n', 'utf-8');
+
+    let caught: unknown;
+    try {
+      await runOracleVerifyWithRecovery(testEnv.ctx, testEnv.ctx.signal, {
+        executionId: 'aamf-migration/post-refactor-oracle-verify-run',
+        flowId: 'aamf-migration',
+        ownerPhase: PHASE.IDIOMATIC,
+      }, {
+        phase: PHASE.IDIOMATIC,
+        phaseName: 'Idiomatic Refactor',
+        scopeId: 'phase-7-oracle-recovery',
+        taskId: 'post-refactor-oracle-verify',
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(MigrationError);
+    const migrationErr = caught as MigrationError;
+    expect(migrationErr.phaseId).toBe(PHASE.IDIOMATIC);
+    expect(migrationErr.phaseName).toBe('Idiomatic Refactor');
+    expect(migrationErr.message).toContain('build gate failed');
+    // Shadow-Git rolled back broken resolver changes
+    expect(await readFile(join(targetDir, 'src.txt'), 'utf-8')).toBe('original\n');
+  });
+});
+
+describe('runUnitOracleVerify and runUnitOracleVerifyWithRecovery', () => {
+  it('is a no-op when unitId is not configured in unitVerifyCommands', async () => {
+    const { env: testEnv } = await createOracleEnv({
+      unitVerifyCommands: { xxhash: 'echo xxhash-ok' },
+    });
+
+    const result = await runUnitOracleVerify(testEnv.ctx, 'fse');
+    expect(result).toEqual({ passed: true });
+  });
+
+  it('runs unitVerifyCommands[unitId] and policyCommand in target.outputPath with AAMF_UNIT_ID', async () => {
+    const { env: testEnv, targetDir } = await createOracleEnv({
+      policyCommand: 'echo "policy-for-$AAMF_UNIT_ID" > policy.out',
+      unitVerifyCommands: {
+        xxhash: 'printf "%s|%s" "$(pwd -P)" "$AAMF_UNIT_ID" > unit.out && echo "xxhash-ok"',
+      },
+    });
+
+    const result = await runUnitOracleVerify(testEnv.ctx, 'xxhash');
+    expect(result.passed).toBe(true);
+    expect(result.outputPath).toContain('unit-xxhash-');
+
+    const unitOut = await readFile(join(targetDir, 'unit.out'), 'utf-8');
+    expect(unitOut).toContain('|xxhash');
+    expect(await readFile(join(targetDir, 'policy.out'), 'utf-8')).toBe('policy-for-xxhash\n');
+  });
+
+  it('recovers unit oracle failure with parity-failure-resolver and runs revalidateAfterFix', async () => {
+    let revalidated = 0;
+    const { env: testEnv, targetDir } = await createOracleEnv(
+      {
+        unitVerifyCommands: {
+          xxhash: 'test -f xxhash.ok || (echo "xxhash mismatch" >&2; exit 1)',
+        },
+      },
+      async (inv) => {
+        await writeFile(join(targetDir, 'xxhash.ok'), 'ok\n', 'utf-8');
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      2,
+    );
+
+    const task = { ...makeTask('task-xxh'), compilationUnit: 'xxhash', sourceFiles: ['lib/common/xxhash.c'], targetFiles: ['crates/xxhash/src/lib.rs'] };
+    const result = await runUnitOracleVerifyWithRecovery(testEnv.ctx, 'xxhash', testEnv.ctx.signal, {
+      tasks: [task],
+      revalidateAfterFix: async () => {
+        revalidated++;
+      },
+    });
+
+    expect(result.passed).toBe(true);
+    expect(revalidated).toBe(1);
+    expect(testEnv.mockLauncher.invocations).toHaveLength(1);
+    expect(testEnv.mockLauncher.invocations[0]!.phase).toBe(PHASE.MIGRATION);
+    expect(testEnv.mockLauncher.invocations[0]!.workItemId).toBe('unit-oracle-xxhash');
+  });
+});
+
+describe('zstd executable policy harness (verify-zstd-rust.mjs)', () => {
+  const fixtureDir = resolve(import.meta.dirname ?? new URL('.', import.meta.url).pathname, '../fixtures/zstd-c-project');
+  const harnessScript = join(fixtureDir, 'verify-zstd-rust.mjs');
+
+  it('passes --policy on a clean safe-Rust workspace (including #![forbid(unsafe_code)] and package name zstd)', async () => {
+    const { targetDir } = await createOracleEnv(undefined);
+    await mkdir(join(targetDir, 'src'), { recursive: true });
+    await mkdir(join(targetDir, 'target', 'debug'), { recursive: true });
+    await writeFile(
+      join(targetDir, 'Cargo.toml'),
+      [
+        '[package]',
+        'name = "zstd"',
+        'version = "0.1.0"',
+        'edition = "2021"',
+        '',
+        '[dependencies]',
+        'thiserror = "1"',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    await writeFile(
+      join(targetDir, 'src', 'lib.rs'),
+      [
+        '#![forbid(unsafe_code)]',
+        '// Never use unsafe { ... }, *const u8, extern "C", or std::ffi here.',
+        '/* Nested /* unsafe fn ignored() */ comment */',
+        'pub fn parse<\'a>(input: &\'a [u8]) -> u32 {',
+        '    let _note = "unsafe { } extern \\"C\\" *mut u8 std::ffi";',
+        '    let _raw = r#"unsafe fn nope() {}"#;',
+        '    u32::from_le_bytes([input[0], input[1], input[2], input[3]])',
+        '}',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    // Files under target/ must be ignored by --policy
+    await writeFile(join(targetDir, 'target', 'debug', 'generated.rs'), 'unsafe fn ignored() {}\n', 'utf-8');
+
+    const res = spawnSync(process.execPath, [harnessScript, '--policy'], {
+      cwd: targetDir,
+      env: { ...process.env, AAMF_TARGET_PATH: targetDir },
+      encoding: 'utf-8',
+    });
+
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain('Policy check passed');
+    expect(res.stdout).toContain('0 violations');
+  });
+
+  it('fails --policy on unsafe Rust, raw pointers, extern "C", std::ffi/core::ffi, and prohibited crates', async () => {
+    const { targetDir } = await createOracleEnv(undefined);
+    await mkdir(join(targetDir, 'src'), { recursive: true });
+    await writeFile(
+      join(targetDir, 'Cargo.toml'),
+      [
+        '[package]',
+        'name = "zstd-port"',
+        'version = "0.1.0"',
+        '',
+        '[dependencies]',
+        'zstd-sys = "2.0"',
+        'libc = "0.2"',
+        'my_alias = { package = "zstd-safe", version = "7" }',
+        '',
+        '[build-dependencies]',
+        'cc = "1.0"',
+        'bindgen = "0.69"',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    await writeFile(
+      join(targetDir, 'src', 'bad.rs'),
+      [
+        'use std::ffi::c_void;',
+        'use core::ffi::c_int;',
+        'extern "C" { fn foo(p: *const u8) -> *mut c_void; }',
+        'pub unsafe fn bar(x: c_int) -> i32 {',
+        '    unsafe { x as i32 }',
+        '}',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+
+    const res = spawnSync(process.execPath, [harnessScript, '--policy'], {
+      cwd: targetDir,
+      env: { ...process.env, AAMF_TARGET_PATH: targetDir },
+      encoding: 'utf-8',
+    });
+
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain('Policy check failed');
+    expect(res.stderr).toContain('prohibited `unsafe` Rust construct');
+    expect(res.stderr).toContain('prohibited raw pointer type');
+    expect(res.stderr).toContain('prohibited extern "C" ABI declaration');
+    expect(res.stderr).toContain('prohibited FFI import/usage');
+    expect(res.stderr).toContain('prohibited dependency crate "zstd-sys"');
+    expect(res.stderr).toContain('prohibited dependency crate "libc"');
+    expect(res.stderr).toContain('prohibited renamed dependency crate "zstd-safe"');
+    expect(res.stderr).toContain('prohibited dependency crate "cc"');
+    expect(res.stderr).toContain('prohibited dependency crate "bindgen"');
+  });
+
+  it('loads migration.live.config.json cleanly with oracle policyCommand and differentialCommand', async () => {
+    const loaded = await loadConfig(join(fixtureDir, 'migration.live.config.json'));
+    expect(loaded.options.dryRun).toBe(false);
+    expect(loaded.oracle?.policyCommand).toContain('verify-zstd-rust.mjs --policy');
+    expect(loaded.oracle?.differentialCommand).toContain('verify-zstd-rust.mjs --differential');
   });
 });

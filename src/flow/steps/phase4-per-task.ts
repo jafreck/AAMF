@@ -14,18 +14,23 @@ import {
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
+import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { PHASE } from '../phases.js';
 import {
   assertBudgetAvailable,
+  assertPhaseSuccess,
   finalizeTaskTransaction,
   findCompletedCompilationUnits,
   rebuildTargetIndexWithScip,
   resolveIndexedTargetFiles,
+  runCommand,
   updateTargetIndex,
 } from './shared.js';
 import {
   completePhase4Tasks,
   isStubsTask,
+  resolveTaskCommand,
+  rollbackTaskCandidate,
   runBuildSubstep,
   runFormatSubstep,
   runLintSubstep,
@@ -154,7 +159,8 @@ export function buildPerTaskFlow(
       lastId = testId;
     }
 
-    // 6. Durably accept -> optionally publish commit -> index accepted diff &
+    // 6. Unit milestone oracle (when completing a compilation unit) ->
+    //    durably accept -> optionally publish commit -> index accepted diff &
     //    record completion (+ unit-boundary SCIP rebuild) -> release
     const completeId = `${task.id}/complete`;
     nodes.push(step<MigrationFlowContext>({
@@ -162,6 +168,71 @@ export function buildPerTaskFlow(
       dependsOn: [lastId],
       run: async (c) => {
         const scopeId = c.context.targetChanges.scopeForTask(task.id);
+        const existingCompleted = new Set(c.context.checkpoint.getState().completedTasks);
+        const alreadyFinalized = existingCompleted.has(task.id)
+          && !(await c.context.targetChanges.getJournalEntry(scopeId));
+        const unitVerifyCommands = c.context.config.oracle?.unitVerifyCommands;
+        if (!alreadyFinalized && unitVerifyCommands) {
+          const prospectiveCompleted = new Set<string>([...existingCompleted, task.id]);
+          const completingUnits = findCompletedCompilationUnits(
+            tasks,
+            [task],
+            prospectiveCompleted,
+          );
+          const milestoneUnits = completingUnits.filter(unitId => Boolean(unitVerifyCommands[unitId]));
+          if (milestoneUnits.length > 0) {
+            try {
+              for (const unitId of milestoneUnits) {
+                const unitTasks = tasks.filter(t => t.compilationUnit === unitId);
+                await runUnitOracleVerifyWithRecovery(c.context, unitId, c.signal, {
+                  tasks: unitTasks,
+                  revalidateAfterFix: async () => {
+                    const recheckId = `${task.id}-unit-oracle-${unitId}`;
+                    if (c.context.config.target.formatCommand) {
+                      const fmt = await runCommand(
+                        c.context,
+                        'format',
+                        c.context.config.target.formatCommand,
+                        recheckId,
+                        c.signal,
+                      );
+                      if (!fmt.success) {
+                        c.context.logger.warn(
+                          `Unit "${unitId}" post-recovery format failed: ${fmt.error ?? 'unknown'}`,
+                        );
+                      }
+                    }
+                    const buildCmd = await resolveTaskCommand(c.context, 'build', task);
+                    const testCmd = await resolveTaskCommand(c.context, 'test', task);
+                    const checks: Array<{ label: 'build' | 'lint' | 'test'; command?: string }> = [
+                      { label: 'build', command: buildCmd },
+                      { label: 'lint', command: c.context.config.target.lintCommand },
+                      { label: 'test', command: testCmd },
+                    ];
+                    for (const check of checks) {
+                      if (!check.command) continue;
+                      const res = await runCommand(c.context, check.label, check.command, recheckId, c.signal);
+                      if (!res.success) {
+                        assertPhaseSuccess({
+                          phase: PHASE.MIGRATION,
+                          name: 'Iterative Migration',
+                          success: false,
+                          duration: 0,
+                          outputPath: res.logPath,
+                          error: `Unit "${unitId}" post-recovery ${check.label} failed: ${res.error ?? 'unknown'}`,
+                          stderr: res.rawError,
+                        });
+                      }
+                    }
+                  },
+                });
+              }
+            } catch (error) {
+              await rollbackTaskCandidate(c.context, task.id);
+              throw error;
+            }
+          }
+        }
         await finalizeTaskTransaction(
           c.context,
           scopeId,
