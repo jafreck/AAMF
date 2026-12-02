@@ -928,4 +928,179 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(env.ctx.tokenTracker.toCheckpointData().byPhase[5]).toBeUndefined();
     });
   });
+
+  // ─── Rate-Limit & Transport Failure Resilience ────────────────────────
+
+  describe('Rate-Limit & Transport Resilience', () => {
+    it('should not burn maxRetriesPerTask on rate-limit/transport errors across Phase 4 agents', async () => {
+      let migratorCalls = 0;
+      let parityCalls = 0;
+      let testWriterCalls = 0;
+      let resolverCalls = 0;
+
+      const launcherFn = createMockLauncher((inv) => {
+        if (inv.agent === 'code-migrator') {
+          migratorCalls++;
+          // 3 transient failures + 1 genuine failure + 1 success (maxRetriesPerTask=2!)
+          if (migratorCalls <= 2) {
+            return {
+              exitCode: 1,
+              success: false,
+              error: "Sorry, you've hit a rate limit. Please try again in 2 hours.",
+              extensions: { failureKind: 'rate-limit', retryAfterMs: 0 },
+            };
+          }
+          if (migratorCalls === 3) {
+            return {
+              exitCode: 1,
+              success: false,
+              error: 'Genuine syntax error in generated code',
+              extensions: { failureKind: 'structured-output' },
+            };
+          }
+          if (migratorCalls === 4) {
+            return {
+              exitCode: 1,
+              success: false,
+              error: 'HTTP/2 GOAWAY connection terminated',
+              extensions: { failureKind: 'transport' },
+            };
+          }
+          return {};
+        }
+
+        if (inv.agent === 'test-writer') {
+          testWriterCalls++;
+          if (testWriterCalls <= 2) {
+            return {
+              exitCode: 1,
+              success: false,
+              error: '429 rate limit exceeded',
+              extensions: { failureKind: 'rate-limit' },
+            };
+          }
+          return {};
+        }
+
+        if (inv.agent === 'parity-verifier') {
+          parityCalls++;
+          if (parityCalls === 1) {
+            return {
+              exitCode: 1,
+              success: false,
+              error: '503 service unavailable',
+              extensions: { failureKind: 'transport' },
+            };
+          }
+          if (parityCalls === 2) {
+            // Genuine parity failure triggers parity-gate recovery
+            return {
+              success: false,
+              exitCode: 0,
+              error: 'Agent reported status "needs-review"',
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'needs-review',
+                failureKind: 'review-required',
+                reviewRequired: true,
+                structuredOutput: ParityVerifierSchema.parse({
+                  status: 'needs-review',
+                  outputFiles: [],
+                  taskId: inv.workItemId,
+                  parity: 'fail',
+                  issues: [{
+                    severity: 'major',
+                    description: 'Missing edge case',
+                    details: 'Handle empty input',
+                    sourceLocation: 'src/auth.py:1',
+                    targetLocation: 'src/auth.ts:1',
+                  }],
+                }),
+              },
+            };
+          }
+          if (parityCalls === 3) {
+            // Transient rate limit on re-verification must not crash Phase 4
+            return {
+              exitCode: 1,
+              success: false,
+              error: '429 rate limit exceeded',
+              extensions: { failureKind: 'rate-limit' },
+            };
+          }
+          return {};
+        }
+
+        if (inv.agent === 'parity-failure-resolver') {
+          resolverCalls++;
+          // 2 rate-limit hits must NOT burn parity maxRetriesPerTask=1!
+          if (resolverCalls <= 2) {
+            return {
+              exitCode: 1,
+              success: false,
+              error: '429 rate_limit',
+              extensions: { failureKind: 'rate-limit' },
+            };
+          }
+          return {};
+        }
+
+        return {};
+      });
+
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+        options: {
+          maxRetriesPerTask: 2,
+          qualityPolicy: 'strict',
+          rateLimitBackoff: {
+            initialDelayMs: 0,
+            maxDelayMs: 0,
+            backoffMultiplier: 2,
+            maxInfraRetries: 5,
+          },
+        },
+      });
+
+      const result = await runPhase4(env);
+
+      expect(result.status).toBe('completed');
+      expect(env.checkpoint.getState().completedTasks).toEqual(['task-001']);
+      expect(migratorCalls).toBe(5);
+      expect(testWriterCalls).toBe(3);
+      expect(parityCalls).toBe(4);
+      expect(resolverCalls).toBe(3);
+    });
+
+    it('should fail the task once independent maxInfraRetries budget is exhausted', async () => {
+      let migratorCalls = 0;
+      const launcherFn = createMockLauncher((inv) => {
+        if (inv.agent === 'code-migrator') {
+          migratorCalls++;
+          return {
+            exitCode: 1,
+            success: false,
+            error: '429 rate_limit persistent outage',
+            extensions: { failureKind: 'rate-limit' },
+          };
+        }
+        return {};
+      });
+
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+        options: {
+          maxRetriesPerTask: 3,
+          rateLimitBackoff: {
+            initialDelayMs: 0,
+            maxDelayMs: 0,
+            backoffMultiplier: 2,
+            maxInfraRetries: 3,
+          },
+        },
+      });
+
+      await expect(runPhase4(env)).rejects.toThrow(/429 rate_limit persistent outage/);
+      expect(migratorCalls).toBe(4); // 1 initial + 3 infra retries
+      expect(env.mockLauncher.invocations.filter(i => i.agent === 'parity-failure-resolver')).toHaveLength(0);
+    });
+  });
 });

@@ -12,7 +12,18 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { AgentLauncher, buildBackendRuntimeConfig, buildScenarioInvocationRequest, getCopilotExcludedTools, toFrameworkInvocation, registerAamfAgentBackends } from '../../src/core/agent-launcher.js';
+import {
+  AgentLauncher,
+  RateLimitGate,
+  buildBackendRuntimeConfig,
+  buildScenarioInvocationRequest,
+  classifyTransientFailure,
+  getCopilotExcludedTools,
+  parseCopilotJsonl,
+  parseRetryAfterMs,
+  toFrameworkInvocation,
+  registerAamfAgentBackends,
+} from '../../src/core/agent-launcher.js';
 import { createMockConfig, createSilentLogger } from '../helpers/mocks.js';
 import type { AgentInvocation } from '../../src/agents/types.js';
 import { TokenTracker } from '../../src/budget/token-tracker.js';
@@ -718,8 +729,36 @@ describe('AgentLauncher token usage post-processing', () => {
     });
 
     expect(result.success).toBe(false);
-    expect(result.extensions.failureKind).toBe('process');
+    expect(result.extensions.failureKind).toBe('transport');
     expect(result.error).toContain('503 service unavailable');
+    expect(result.error).toContain('aamf-json parse failed');
+  });
+
+  it('classifies non-transient process failures without structured output as process', async () => {
+    const { launcher, contextPath } = await createHarness();
+    (launcher as any).frameworkLauncher = {
+      init: vi.fn(),
+      launchAgent: vi.fn().mockResolvedValue({
+        exitCode: 1,
+        success: false,
+        timedOut: false,
+        duration: 1,
+        stdout: '',
+        stderr: 'fatal: unexpected internal crash',
+        tokenUsage: { input: 1, output: 1 },
+        outputPath: '',
+        outputExists: false,
+        error: 'fatal: unexpected internal crash',
+      }),
+    };
+
+    const result = await launcher.launchAgent({
+      agent: 'code-migrator', contextPath, outputPath: '', phase: 4, workItemId: 'task-001',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.extensions.failureKind).toBe('process');
+    expect(result.error).toContain('fatal: unexpected internal crash');
     expect(result.error).toContain('aamf-json parse failed');
   });
 
@@ -1083,6 +1122,497 @@ describe('AgentLauncher token usage post-processing', () => {
     const result = await second;
     expect(launchAgent).toHaveBeenCalledTimes(2);
     expect(result.extensions.queueDelay).toBe(100);
+  });
+});
+
+describe('Copilot JSONL session.error & Retry-After parsing', () => {
+  it('parses session.error rate_limit events with statusCode 429 and human duration', () => {
+    const stdout = [
+      JSON.stringify({
+        type: 'session.error',
+        data: {
+          errorType: 'rate_limit',
+          message: "Sorry, you've hit a rate limit... Please try again in 2 hours.",
+          statusCode: 429,
+        },
+      }),
+      JSON.stringify({ type: 'result', data: { exitCode: 1 } }),
+    ].join('\n');
+
+    const parsed = parseCopilotJsonl(stdout);
+
+    expect(parsed.failureKind).toBe('rate-limit');
+    expect(parsed.retryAfterMs).toBe(7_200_000);
+    expect(parsed.primaryErrorMessage).toContain('hit a rate limit');
+    expect(parsed.errorEvents).toHaveLength(1);
+    expect(parsed.sessionErrors).toEqual([
+      {
+        eventType: 'session.error',
+        errorType: 'rate_limit',
+        message: "Sorry, you've hit a rate limit... Please try again in 2 hours.",
+        statusCode: 429,
+        retryAfterMs: 7_200_000,
+        failureKind: 'rate-limit',
+      },
+    ]);
+  });
+
+  it.each([
+    {
+      name: '503 statusCode',
+      event: { type: 'session.error', data: { statusCode: 503, message: 'Service temporarily unavailable' } },
+      expected: 'transport',
+    },
+    {
+      name: '502 bad gateway',
+      event: { type: 'session.error', data: { statusCode: 502, message: 'Bad Gateway' } },
+      expected: 'transport',
+    },
+    {
+      name: '504 gateway timeout',
+      event: { type: 'session.error', data: { statusCode: 504, message: 'Gateway Timeout' } },
+      expected: 'transport',
+    },
+    {
+      name: 'HTTP/2 GOAWAY message',
+      event: { type: 'session.error', data: { errorType: 'connection_error', message: 'HTTP/2 GOAWAY connection terminated' } },
+      expected: 'transport',
+    },
+    {
+      name: 'ECONNRESET error event',
+      event: { type: 'error', data: { message: 'read ECONNRESET' } },
+      expected: 'transport',
+    },
+    {
+      name: 'ETIMEDOUT error event',
+      event: { type: 'session.error', data: { message: 'connect ETIMEDOUT 1.2.3.4:443' } },
+      expected: 'transport',
+    },
+  ])('classifies $name as transport failure', ({ event, expected }) => {
+    const parsed = parseCopilotJsonl(JSON.stringify(event));
+    expect(parsed.failureKind).toBe(expected);
+  });
+
+  it.each([
+    { label: 'retryAfterMs numeric field', input: { data: { retryAfterMs: 45_000 } }, expected: 45_000 },
+    { label: 'retry_after_ms string field', input: { data: { retry_after_ms: '12500' } }, expected: 12_500 },
+    { label: 'retryAfter numeric seconds', input: { data: { retryAfter: 120 } }, expected: 120_000 },
+    { label: 'retry_after numeric seconds', input: { data: { retry_after: 90 } }, expected: 90_000 },
+    { label: 'retry_after duration string', input: { data: { retry_after: '5 minutes' } }, expected: 300_000 },
+    { label: 'Retry-After header in text', input: { text: 'HTTP 429\nRetry-After: 120' }, expected: 120_000 },
+    { label: 'human duration 2 hours', input: { text: 'Please try again in 2 hours.' }, expected: 7_200_000 },
+    { label: 'human duration 45 seconds', input: { text: 'Rate limited, try again in 45 seconds.' }, expected: 45_000 },
+    { label: 'human duration 5 minutes', input: { text: 'Please try again in 5 minutes' }, expected: 300_000 },
+    { label: 'compound duration 1 hour and 30 minutes', input: { text: 'Please try again in 1 hour and 30 minutes.' }, expected: 5_400_000 },
+    { label: 'no retry hint', input: { text: 'Unknown internal error' }, expected: undefined },
+  ])('parseRetryAfterMs handles $label', ({ input, expected }) => {
+    expect(parseRetryAfterMs(input)).toBe(expected);
+  });
+
+  it('gives rate-limit precedence over transport when both markers appear', () => {
+    expect(classifyTransientFailure({
+      statusCode: 429,
+      errorType: 'connection_error',
+      text: 'HTTP/2 GOAWAY',
+    })).toBe('rate-limit');
+  });
+});
+
+describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
+  async function createGateHarness(
+    configOverrides?: Parameters<typeof createMockConfig>[0],
+    options?: { transportStormThreshold?: number },
+  ) {
+    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-rate-gate-'));
+    const contextPath = join(tempDir, 'context.json');
+    await writeFile(contextPath, JSON.stringify({ outputPath: join(tempDir, 'out') }), 'utf-8');
+
+    const config = createMockConfig({
+      projectName: 'rate-gate-test',
+      source: { path: tempDir },
+      target: { outputPath: join(tempDir, 'target') },
+      ...configOverrides,
+    });
+    const logger = createSilentLogger(tempDir);
+    const catalog = await ScenarioPromptCatalog.load();
+
+    let currentTime = 1_000;
+    const sleepCalls: number[] = [];
+    const launcher = new AgentLauncher(config, tempDir, logger, catalog, {
+      now: () => currentTime,
+      sleep: async (ms: number, signal?: AbortSignal) => {
+        if (signal?.aborted) throw new Error('Aborted');
+        sleepCalls.push(ms);
+        currentTime += ms;
+      },
+      transportStormThreshold: options?.transportStormThreshold,
+    });
+
+    return {
+      launcher,
+      logger,
+      contextPath,
+      sleepCalls,
+      getNow: () => currentTime,
+      advanceTime: (ms: number) => { currentTime += ms; },
+    };
+  }
+
+  it('clamps extracted retryAfterMs to configured maxDelayMs and propagates failureKind on AgentResult', async () => {
+    const { launcher, contextPath } = await createGateHarness({
+      options: {
+        rateLimitBackoff: {
+          initialDelayMs: 60_000,
+          maxDelayMs: 3_600_000,
+          backoffMultiplier: 2,
+          maxInfraRetries: 10,
+        },
+      },
+    });
+    const rateLimitStdout = JSON.stringify({
+      type: 'session.error',
+      data: {
+        errorType: 'rate_limit',
+        message: "Sorry, you've hit a rate limit. Please try again in 2 hours.",
+        statusCode: 429,
+      },
+    });
+    (launcher as any).frameworkLauncher = {
+      init: vi.fn(),
+      launchAgent: vi.fn().mockResolvedValue({
+        exitCode: 1,
+        success: false,
+        timedOut: false,
+        duration: 50,
+        stdout: rateLimitStdout,
+        stderr: '',
+        tokenUsage: null,
+        outputPath: '',
+        outputExists: false,
+        error: 'Exit code: 1',
+      }),
+    };
+
+    const result = await launcher.launchAgent({
+      agent: 'adjudicator',
+      contextPath,
+      outputPath: '',
+      phase: 3,
+      workItemId: 'task-rl',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.extensions.failureKind).toBe('rate-limit');
+    expect(result.extensions.retryAfterMs).toBe(3_600_000);
+    expect(result.error).toContain("hit a rate limit");
+  });
+
+  it('detects non-JSONL rate-limit markers on nonzero exit without aamf-json', async () => {
+    const { launcher, contextPath } = await createGateHarness();
+    (launcher as any).frameworkLauncher = {
+      init: vi.fn(),
+      launchAgent: vi.fn().mockResolvedValue({
+        exitCode: 1,
+        success: false,
+        timedOut: false,
+        duration: 20,
+        stdout: 'HTTP 429 Too Many Requests. Please try again in 45 seconds.',
+        stderr: '',
+        tokenUsage: null,
+        outputPath: '',
+        outputExists: false,
+        error: 'Exit code: 1',
+      }),
+    };
+
+    const result = await launcher.launchAgent({
+      agent: 'adjudicator',
+      contextPath,
+      outputPath: '',
+      phase: 3,
+      workItemId: 'task-plain-429',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.extensions.failureKind).toBe('rate-limit');
+    expect(result.extensions.retryAfterMs).toBe(45_000);
+  });
+
+  it('pauses concurrent workers when one hits 429, honors retryAfterMs, and logs warning', async () => {
+    const { launcher, logger, contextPath } = await createGateHarness({
+      options: {
+        rateLimitBackoff: {
+          initialDelayMs: 60_000,
+          maxDelayMs: 7_200_000,
+          backoffMultiplier: 2,
+          maxInfraRetries: 10,
+        },
+      },
+    });
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    let gateSleepResolve: (() => void) | undefined;
+    let recordedSleepMs = 0;
+    let fakeNow = 10_000;
+    const controlledGate = new RateLimitGate(
+      { initialDelayMs: 60_000, maxDelayMs: 7_200_000, backoffMultiplier: 2 },
+      {
+        now: () => fakeNow,
+        sleep: async (ms: number) => {
+          recordedSleepMs = ms;
+          await new Promise<void>(resolve => {
+            gateSleepResolve = () => {
+              fakeNow += ms;
+              resolve();
+            };
+          });
+        },
+      },
+    );
+    (launcher as any).rateLimitGate = controlledGate;
+    (launcher as any).now = () => fakeNow;
+
+    let callIndex = 0;
+    const launchAgent = vi.fn().mockImplementation(async () => {
+      callIndex++;
+      if (callIndex === 1) {
+        return {
+          exitCode: 1,
+          success: false,
+          timedOut: false,
+          duration: 10,
+          stdout: JSON.stringify({
+            type: 'session.error',
+            data: {
+              errorType: 'rate_limit',
+              message: 'Hit rate limit. Please try again in 5 minutes.',
+              statusCode: 429,
+            },
+          }),
+          stderr: '',
+          tokenUsage: null,
+          outputPath: '',
+          outputExists: false,
+          error: 'Exit code: 1',
+        };
+      }
+      return {
+        exitCode: 0,
+        success: true,
+        timedOut: false,
+        duration: 10,
+        stdout: COMPLETED_ADJUDICATION,
+        stderr: '',
+        tokenUsage: { input: 10, output: 10 },
+        outputPath: '',
+        outputExists: false,
+      };
+    });
+    (launcher as any).frameworkLauncher = { init: vi.fn(), launchAgent };
+
+    const inv: AgentInvocation = {
+      agent: 'adjudicator',
+      contextPath,
+      outputPath: '',
+      phase: 3,
+      workItemId: 'worker-1',
+    };
+
+    // Worker 1 hits 429 with "try again in 5 minutes" (300_000ms)
+    const first = await launcher.launchAgent(inv);
+    expect(first.extensions.failureKind).toBe('rate-limit');
+    expect(first.extensions.retryAfterMs).toBe(300_000);
+    expect(warnSpy).toHaveBeenCalledWith(
+      'Rate limit detected — pausing all agent launches for 300s',
+      expect.objectContaining({ delayMs: 300_000, consecutiveHits: 1 }),
+    );
+
+    // Worker 2 attempts to launch — must block on the shared gate!
+    const secondPromise = launcher.launchAgent({ ...inv, workItemId: 'worker-2' });
+    await Promise.resolve();
+    expect(launchAgent).toHaveBeenCalledTimes(1);
+    expect(recordedSleepMs).toBe(300_000);
+
+    // Release the gate sleep — worker 2 now launches and succeeds
+    gateSleepResolve!();
+    const second = await secondPromise;
+    expect(launchAgent).toHaveBeenCalledTimes(2);
+    expect(second.success).toBe(true);
+    expect(second.extensions.queueDelay).toBe(300_000);
+    // Success resets consecutive streak
+    expect(launcher.getRateLimitGateState().consecutiveHits).toBe(0);
+  });
+
+  it('escalates exponential backoff across consecutive hits and resets on success', async () => {
+    const { launcher, logger, contextPath, sleepCalls } = await createGateHarness({
+      options: {
+        rateLimitBackoff: {
+          initialDelayMs: 60_000,
+          maxDelayMs: 200_000,
+          backoffMultiplier: 2,
+          maxInfraRetries: 10,
+        },
+      },
+    });
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    const rateLimitNoHint = {
+      exitCode: 1,
+      success: false,
+      timedOut: false,
+      duration: 5,
+      stdout: JSON.stringify({
+        type: 'session.error',
+        data: { errorType: 'rate_limit', message: 'Too many requests', statusCode: 429 },
+      }),
+      stderr: '',
+      tokenUsage: null,
+      outputPath: '',
+      outputExists: false,
+      error: 'Exit code: 1',
+    };
+    const okResult = {
+      exitCode: 0,
+      success: true,
+      timedOut: false,
+      duration: 5,
+      stdout: COMPLETED_ADJUDICATION,
+      stderr: '',
+      tokenUsage: { input: 5, output: 5 },
+      outputPath: '',
+      outputExists: false,
+    };
+
+    const launchAgent = vi.fn()
+      .mockResolvedValueOnce(rateLimitNoHint) // hit 1 -> 60s
+      .mockResolvedValueOnce(rateLimitNoHint) // waits 60s, hit 2 -> 120s
+      .mockResolvedValueOnce(rateLimitNoHint) // waits 120s, hit 3 -> capped at 200s
+      .mockResolvedValueOnce(okResult)        // waits 200s, succeeds -> resets streak!
+      .mockResolvedValueOnce(rateLimitNoHint) // hit 1 again -> back to 60s
+      .mockResolvedValueOnce(okResult);       // waits 60s, succeeds
+
+    (launcher as any).frameworkLauncher = { init: vi.fn(), launchAgent };
+    const inv: AgentInvocation = {
+      agent: 'adjudicator',
+      contextPath,
+      outputPath: '',
+      phase: 3,
+      workItemId: 'task-exp',
+    };
+
+    for (let i = 0; i < 6; i++) {
+      await launcher.launchAgent(inv);
+    }
+
+    expect(sleepCalls).toEqual([60_000, 120_000, 200_000, 60_000]);
+    const warnMessages = warnSpy.mock.calls.map(c => c[0]);
+    expect(warnMessages).toContain('Rate limit detected — pausing all agent launches for 60s');
+    expect(warnMessages).toContain('Rate limit detected — pausing all agent launches for 120s');
+    expect(warnMessages).toContain('Rate limit detected — pausing all agent launches for 200s');
+  });
+
+  it('activates shared gate on transport failure storm and ignores isolated single 503', async () => {
+    const { launcher, contextPath, sleepCalls } = await createGateHarness(
+      {
+        options: {
+          rateLimitBackoff: {
+            initialDelayMs: 30_000,
+            maxDelayMs: 120_000,
+            backoffMultiplier: 2,
+            maxInfraRetries: 10,
+          },
+        },
+      },
+      { transportStormThreshold: 3 },
+    );
+    const transportErr = {
+      exitCode: 1,
+      success: false,
+      timedOut: false,
+      duration: 5,
+      stdout: JSON.stringify({
+        type: 'session.error',
+        data: { statusCode: 503, message: 'HTTP/2 GOAWAY connection terminated' },
+      }),
+      stderr: '',
+      tokenUsage: null,
+      outputPath: '',
+      outputExists: false,
+      error: 'Exit code: 1',
+    };
+    const okResult = {
+      exitCode: 0,
+      success: true,
+      timedOut: false,
+      duration: 5,
+      stdout: COMPLETED_ADJUDICATION,
+      stderr: '',
+      tokenUsage: { input: 5, output: 5 },
+      outputPath: '',
+      outputExists: false,
+    };
+
+    (launcher as any).frameworkLauncher = {
+      init: vi.fn(),
+      launchAgent: vi.fn()
+        .mockResolvedValueOnce(transportErr) // 1/3 - no pause
+        .mockResolvedValueOnce(transportErr) // 2/3 - no pause
+        .mockResolvedValueOnce(transportErr) // 3/3 - storm trips gate for 30s
+        .mockResolvedValueOnce(okResult),    // waits 30s, then succeeds and resets
+    };
+    const inv: AgentInvocation = {
+      agent: 'adjudicator',
+      contextPath,
+      outputPath: '',
+      phase: 3,
+      workItemId: 'task-storm',
+    };
+
+    await launcher.launchAgent(inv);
+    expect(sleepCalls).toEqual([]);
+    await launcher.launchAgent(inv);
+    expect(sleepCalls).toEqual([]);
+    await launcher.launchAgent(inv);
+    expect(launcher.getRateLimitGateState().remainingMs).toBe(30_000);
+    await launcher.launchAgent(inv);
+    expect(sleepCalls).toEqual([30_000]);
+    expect(launcher.getRateLimitGateState().consecutiveTransportFailures).toBe(0);
+  });
+
+  it('cancels waiting workers immediately when AbortSignal aborts', async () => {
+    const { launcher, contextPath } = await createGateHarness();
+    const rateLimitErr = {
+      exitCode: 1,
+      success: false,
+      timedOut: false,
+      duration: 5,
+      stdout: JSON.stringify({
+        type: 'session.error',
+        data: { errorType: 'rate_limit', message: 'Rate limited', statusCode: 429 },
+      }),
+      stderr: '',
+      tokenUsage: null,
+      outputPath: '',
+      outputExists: false,
+      error: 'Exit code: 1',
+    };
+    (launcher as any).frameworkLauncher = {
+      init: vi.fn(),
+      launchAgent: vi.fn().mockResolvedValue(rateLimitErr),
+    };
+    const inv: AgentInvocation = {
+      agent: 'adjudicator',
+      contextPath,
+      outputPath: '',
+      phase: 3,
+      workItemId: 'task-abort',
+    };
+
+    await launcher.launchAgent(inv);
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(launcher.launchAgent(inv, controller.signal)).rejects.toThrow(/cancelled/i);
   });
 });
 

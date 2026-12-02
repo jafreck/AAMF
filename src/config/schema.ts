@@ -229,6 +229,25 @@ export const MigrationConfigSchema = z.object({
     maxBlockedTasks: z.number().int().min(0).default(0),
     qualityPolicy: z.enum(['strict', 'balanced', 'deferred-strict']).default('strict'),
     /**
+     * Global rate-limit and transport-failure backoff settings for AgentLauncher
+     * and independent infrastructure retry budgets.
+     */
+    rateLimitBackoff: z.object({
+      /** Initial backoff delay in milliseconds when a rate limit is hit. Default: 60000 (60s). */
+      initialDelayMs: z.number().int().min(0).default(60_000),
+      /** Maximum backoff delay in milliseconds (also clamps extracted Retry-After). Default: 7200000 (2h). */
+      maxDelayMs: z.number().int().min(0).default(7_200_000),
+      /** Exponential backoff multiplier for consecutive rate-limit hits. Default: 2. */
+      backoffMultiplier: z.number().min(1).default(2),
+      /** Maximum transient rate-limit / transport retries per invocation, independent of maxRetriesPerTask. Default: 10. */
+      maxInfraRetries: z.number().int().min(0).default(10),
+    }).strict().default({
+      initialDelayMs: 60_000,
+      maxDelayMs: 7_200_000,
+      backoffMultiplier: 2,
+      maxInfraRetries: 10,
+    }),
+    /**
      * Maximum infrastructure-error retries before invoking parity-failure-resolver.
      * Infrastructure errors (file locks, timeouts, disk-full, OOM) are
      * retried with simple backoff — they don't consume `maxRetriesPerTask`
@@ -363,6 +382,12 @@ export const MigrationConfigSchema = z.object({
     continueOnBlocked: true,
     maxBlockedTasks: 0,
     qualityPolicy: 'strict',
+    rateLimitBackoff: {
+      initialDelayMs: 60_000,
+      maxDelayMs: 7_200_000,
+      backoffMultiplier: 2,
+      maxInfraRetries: 10,
+    },
     maxInfraRetries: 3,
     commandTimeout: 300_000,
     git: {

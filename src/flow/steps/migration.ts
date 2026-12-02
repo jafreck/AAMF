@@ -29,7 +29,7 @@ import { fileExists, readJson, countFileLines } from '../../util/fs.js';
 
 import {
   AVG_TOKENS_PER_TASK, RETRY_OVERHEAD_MULTIPLIER,
-  buildInvocation, launchAgentWithEvents, recordTokens,
+  buildInvocation, launchAgentWithEvents, launchAgentWithInfraRetry, recordTokens,
   commitForAgent, commitForTask, commitForWave,
   runCommand, runCommandWithRecovery,
   buildRemediationContext, taskScopePayload,
@@ -233,6 +233,7 @@ async function runMigrateSubstep(
   const initialRoutingDecision = routing?.enabled
     ? selectModelForInvocation(ctx, task, 'code-migrator') : undefined;
 
+  const backoff = ctx.config.options.rateLimitBackoff;
   const retryExec = new RetryExecutor(
     invocation => launchAgentWithEvents(ctx, invocation, signal),
     ctx.logger,
@@ -240,6 +241,17 @@ async function runMigrateSubstep(
 
   const migratorResult = await retryExec.executeWithRetry(migratorInv, {
     maxAttempts: ctx.config.options.maxRetriesPerTask,
+    maxInfraRetries: backoff.maxInfraRetries,
+    initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
+    maxDelayMs: backoff.maxDelayMs,
+    signal,
+    onInfraRetry: async (_infraAttempt, error, failedResult) => {
+      recordTokens(ctx, failedResult, PHASE.MIGRATION);
+      if (fallbackModel && isTransientModelFailure(error, failedResult) && migratorInv.modelOverride !== fallbackModel) {
+        migratorInv.modelOverride = fallbackModel;
+        ctx.logger.warn(`Switching ${task.id} code-migrator to fallback model: ${fallbackModel}`);
+      }
+    },
     onRetry: async (attempt, error) => {
       await recordRetryTarget(ctx, {
         scope: remediationContext?.failureKind === 'wave-convergence' ? 'wave' : 'task',
@@ -370,7 +382,7 @@ async function runParitySubstep(
     testType: 'unit', ...taskScopePayload(task),
   });
   const parallelExec = new ParallelExecutor(
-    2, invocation => launchAgentWithEvents(ctx, invocation, signal), ctx.logger,
+    2, invocation => launchAgentWithInfraRetry(ctx, invocation, signal), ctx.logger,
   );
   const [parityResult, testResult] = await parallelExec.executeAll([
     buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id),
@@ -435,7 +447,7 @@ async function runParityGateSubstep(
         ...taskScopePayload(task), remediationContext: toAgentRemediationContext(parityRemediation),
       });
       const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id);
-      const recoveryResult = await launchAgentWithEvents(ctx, recoveryInv, signal);
+      const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
       recordTokens(ctx, recoveryResult, PHASE.MIGRATION);
       await ctx.targetChanges.trackFiles(
         ctx.targetChanges.scopeForTask(task.id),
@@ -451,7 +463,7 @@ async function runParityGateSubstep(
       const reParityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
       });
-      const reParityResult = await launchAgentWithEvents(
+      const reParityResult = await launchAgentWithInfraRetry(
         ctx,
         buildInvocation(ctx, 'parity-verifier', reParityCtx, PHASE.MIGRATION, task.id),
         signal,
@@ -511,7 +523,7 @@ async function runMinorRepassSubstep(
     });
     const repassScope = `${ctx.targetChanges.scopeForTask(task.id)}/${task.id}/minor-repass`;
     await ctx.targetChanges.begin(repassScope, { mode: 'tracked', files: task.targetFiles });
-    const repassResult = await launchAgentWithEvents(
+    const repassResult = await launchAgentWithInfraRetry(
       ctx,
       buildInvocation(ctx, 'code-migrator', repassCtx, PHASE.MIGRATION, task.id),
       signal,
@@ -522,7 +534,7 @@ async function runMinorRepassSubstep(
       const reParityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
       });
-      const reParityResult = await launchAgentWithEvents(
+      const reParityResult = await launchAgentWithInfraRetry(
         ctx,
         buildInvocation(ctx, 'parity-verifier', reParityCtx, PHASE.MIGRATION, task.id),
         signal,
@@ -1696,7 +1708,7 @@ async function runWaveEndQualityGates(
           kbEntry: task.knowledgeBaseRef, attemptNumber: attempt,
           ...taskScopePayload(task), remediationContext: toAgentRemediationContext(parityRemediation),
         });
-        const recoveryResult = await launchAgentWithEvents(ctx, buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id));
+        const recoveryResult = await launchAgentWithInfraRetry(ctx, buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id));
         recordTokens(ctx, recoveryResult, PHASE.MIGRATION);
         if (!recoveryResult.success) return;
 
@@ -1705,14 +1717,14 @@ async function runWaveEndQualityGates(
           kbEntry: task.knowledgeBaseRef, ...taskScopePayload(task),
           remediationContext: toAgentRemediationContext(parityRemediation),
         });
-        const reMigrateResult = await launchAgentWithEvents(ctx, buildInvocation(ctx, 'code-migrator', reMigrateCtx, PHASE.MIGRATION, task.id));
+        const reMigrateResult = await launchAgentWithInfraRetry(ctx, buildInvocation(ctx, 'code-migrator', reMigrateCtx, PHASE.MIGRATION, task.id));
         recordTokens(ctx, reMigrateResult, PHASE.MIGRATION);
         if (!reMigrateResult.success) return;
 
         const reParityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
           sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
         });
-        const reParityResult = await launchAgentWithEvents(ctx, buildInvocation(ctx, 'parity-verifier', reParityCtx, PHASE.MIGRATION, task.id));
+        const reParityResult = await launchAgentWithInfraRetry(ctx, buildInvocation(ctx, 'parity-verifier', reParityCtx, PHASE.MIGRATION, task.id));
         recordTokens(ctx, reParityResult, PHASE.MIGRATION);
         storeParityResult(ctx, reParityResult, task.id);
       }));

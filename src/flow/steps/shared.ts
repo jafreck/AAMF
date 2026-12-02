@@ -25,6 +25,7 @@ import type {
 } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import { CostEstimator } from '../../budget/cost-estimator.js';
+import { RetryExecutor } from '../../execution/retry.js';
 import { spawnWithTimeout } from '../../util/process.js';
 import { ensureDir, atomicWrite } from '../../util/fs.js';
 import type {
@@ -51,6 +52,7 @@ export const RETRY_OVERHEAD_MULTIPLIER = 1.25;
 // ─── Infrastructure Error Detection ──────────────────────────────────────
 
 const INFRASTRUCTURE_ERROR_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
+  { pattern: /\b429\b|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit/i, label: 'rate-limit' },
   { pattern: /blocking waiting for file lock/i, label: 'file-lock' },
   { pattern: /could not acquire lock/i, label: 'file-lock' },
   { pattern: /lock file .* is locked/i, label: 'file-lock' },
@@ -59,10 +61,10 @@ const INFRASTRUCTURE_ERROR_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: str
   { pattern: /out of memory|OOM|Cannot allocate memory/i, label: 'oom' },
   { pattern: /no space left on device|ENOSPC/i, label: 'disk-full' },
   { pattern: /read-only file system|EROFS/i, label: 'fs-readonly' },
-  { pattern: /network error|connection (refused|reset|timed out)/i, label: 'network' },
+  { pattern: /network error|connection (refused|reset|timed out|terminated|closed)/i, label: 'network' },
   { pattern: /could not resolve host|DNS resolution failed/i, label: 'network' },
   { pattern: /failed to download|registry .* unavailable/i, label: 'network' },
-  { pattern: /HTTP\/2 GOAWAY|connection_error|\b503\b|service unavailable/i, label: 'network' },
+  { pattern: /HTTP\/2 GOAWAY|\bGOAWAY\b|connection_error|\b(?:502|503|504)\b|service unavailable|bad gateway|gateway timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up/i, label: 'network' },
   { pattern: /timed? ?out|deadline exceeded/i, label: 'timeout' },
   { pattern: /command hung|timed out.*command/i, label: 'hung' },
   { pattern: /permission denied|EACCES/i, label: 'permission' },
@@ -164,8 +166,12 @@ function getRoutingMaxEscalatedTasks(routing: ReturnType<typeof getRoutingConfig
   return routing?.maxEscalatedTasks ?? 0;
 }
 
-export function isTransientModelFailure(errorText: string): boolean {
-  return /\b503\b|HTTP\/2 GOAWAY|connection_error|Failed to get response from the AI model|service unavailable/i
+export function isTransientModelFailure(errorText: string, result?: AgentResult): boolean {
+  const kind = result?.extensions?.failureKind;
+  if (kind === 'rate-limit' || kind === 'transport') {
+    return true;
+  }
+  return /\b(?:429|502|503|504)\b|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit|HTTP\/2 GOAWAY|\bGOAWAY\b|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up|connection_error|Failed to get response from the AI model|service unavailable|bad gateway|gateway timeout/i
     .test(errorText);
 }
 
@@ -357,7 +363,7 @@ export async function launchAgentWithEvents(
 
   let result: AgentResult;
   try {
-    result = await ctx.launcher.launchAgent(taggedInvocation);
+    result = await ctx.launcher.launchAgent(taggedInvocation, signal);
   } finally {
     signal.removeEventListener('abort', onAbort);
   }
@@ -442,6 +448,33 @@ export function recordTokens(ctx: MigrationFlowContext, result: AgentResult, pha
     const state = ctx.checkpoint.getState();
     state.tokenUsage = ctx.tokenTracker.toCheckpointData();
   }
+}
+
+/**
+ * Launch an agent invocation with transparent retries for transient
+ * infrastructure failures (`rate-limit` / `transport`) using the independent
+ * `rateLimitBackoff.maxInfraRetries` budget, without retrying logical failures.
+ */
+export async function launchAgentWithInfraRetry(
+  ctx: MigrationFlowContext,
+  invocation: AgentInvocation,
+  signal: AbortSignal = ctx.signal,
+): Promise<AgentResult> {
+  const backoff = ctx.config.options.rateLimitBackoff;
+  const retryExec = new RetryExecutor(
+    inv => launchAgentWithEvents(ctx, inv, signal),
+    ctx.logger,
+  );
+  return retryExec.executeWithRetry(invocation, {
+    maxAttempts: 1,
+    maxInfraRetries: backoff.maxInfraRetries,
+    initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
+    maxDelayMs: backoff.maxDelayMs,
+    signal,
+    onInfraRetry: async (_attempt, _error, failedResult) => {
+      recordTokens(ctx, failedResult, invocation.phase as PhaseId);
+    },
+  });
 }
 
 // ─── Budget Gate ───────────────────────────────────────────────────────
@@ -734,7 +767,7 @@ export async function runCommandWithRecovery(
       },
     );
     const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id);
-    const recoveryResult = await launchAgentWithEvents(ctx, recoveryInv, signal);
+    const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
     recordTokens(ctx, recoveryResult, PHASE.MIGRATION);
     await ctx.targetChanges.trackFiles(
       ctx.targetChanges.scopeForTask(task.id),
@@ -755,7 +788,7 @@ export async function runCommandWithRecovery(
       },
     );
     const reMigrateInv = buildInvocation(ctx, 'code-migrator', reMigrateCtx, PHASE.MIGRATION, task.id);
-    const reMigrateResult = await launchAgentWithEvents(ctx, reMigrateInv, signal);
+    const reMigrateResult = await launchAgentWithInfraRetry(ctx, reMigrateInv, signal);
     recordTokens(ctx, reMigrateResult, PHASE.MIGRATION);
     await ctx.targetChanges.trackFiles(
       ctx.targetChanges.scopeForTask(task.id),

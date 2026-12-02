@@ -207,12 +207,50 @@ describe('normalizeFailureSummary', () => {
 describe('isTransientModelFailure', () => {
   it.each([
     '503 Service Unavailable',
+    '502 Bad Gateway',
+    '504 Gateway Timeout',
+    '429 Too Many Requests',
+    "Sorry, you've hit a rate limit",
+    'rate_limit',
     'HTTP/2 GOAWAY received',
+    'read ECONNRESET',
+    'connect ETIMEDOUT',
     'connection_error',
     'Failed to get response from the AI model',
     'service unavailable',
   ])('should detect "%s" as transient', (input) => {
     expect(isTransientModelFailure(input)).toBe(true);
+  });
+
+  it('should detect structured rate-limit and transport failureKind on AgentResult', () => {
+    expect(isTransientModelFailure('Exit code: 1', {
+      agent: 'code-migrator',
+      workItemId: 'task-1',
+      exitCode: 1,
+      success: false,
+      timedOut: false,
+      duration: 10,
+      stdout: '',
+      stderr: '',
+      tokenUsage: null,
+      outputPath: '',
+      outputExists: false,
+      extensions: { failureKind: 'rate-limit' },
+    })).toBe(true);
+    expect(isTransientModelFailure('Exit code: 1', {
+      agent: 'code-migrator',
+      workItemId: 'task-1',
+      exitCode: 1,
+      success: false,
+      timedOut: false,
+      duration: 10,
+      stdout: '',
+      stderr: '',
+      tokenUsage: null,
+      outputPath: '',
+      outputExists: false,
+      extensions: { failureKind: 'transport' },
+    })).toBe(true);
   });
 
   it('should return false for non-transient errors', () => {

@@ -123,20 +123,225 @@ function getTokenUsageRuntime(runtime: MigrationConfig['agentBackend']['runtime'
   return undefined;
 }
 
+// ─── Transient error classification & Retry-After parsing ────────────────────
+
+const RATE_LIMIT_ERROR_TYPE_RE = /rate[_ -]?limit|too[_ -]?many[_ -]?requests|quota[_ -]?exceeded/i;
+const RATE_LIMIT_TEXT_RE = /\b429\b|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit/i;
+
+const TRANSPORT_ERROR_TYPE_RE = /connection[_ -]?error|transport|network|service[_ -]?unavailable|bad[_ -]?gateway|gateway[_ -]?timeout/i;
+const TRANSPORT_TEXT_RE = /\b(?:502|503|504)\b|HTTP\/2 GOAWAY|\bGOAWAY\b|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|connection_error|service unavailable|bad gateway|gateway timeout|socket hang up|network error|connection (?:refused|reset|timed out|terminated|closed)|deadline exceeded|Failed to get response from the AI model/i;
+
+const UNIT_MS: Record<string, number> = {
+  ms: 1,
+  millisecond: 1,
+  milliseconds: 1,
+  s: 1_000,
+  sec: 1_000,
+  secs: 1_000,
+  second: 1_000,
+  seconds: 1_000,
+  m: 60_000,
+  min: 60_000,
+  mins: 60_000,
+  minute: 60_000,
+  minutes: 60_000,
+  h: 3_600_000,
+  hr: 3_600_000,
+  hrs: 3_600_000,
+  hour: 3_600_000,
+  hours: 3_600_000,
+  d: 86_400_000,
+  day: 86_400_000,
+  days: 86_400_000,
+};
+
+function parseHumanDurationMs(text: string): number | undefined {
+  const segmentRe = /(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/gi;
+  let totalMs = 0;
+  let matched = false;
+  let match: RegExpExecArray | null;
+  while ((match = segmentRe.exec(text)) !== null) {
+    const value = Number(match[1]);
+    const unit = match[2]!.toLowerCase();
+    const mult = UNIT_MS[unit];
+    if (Number.isFinite(value) && value >= 0 && mult !== undefined) {
+      totalMs += value * mult;
+      matched = true;
+    }
+  }
+  return matched ? Math.round(totalMs) : undefined;
+}
+
+/**
+ * Extract a retry-after delay in milliseconds from structured error data or text.
+ * Supports `retryAfterMs` / `retry_after_ms` (ms), `retryAfter` / `retry_after`
+ * (seconds, numeric string, human duration, or HTTP date), `Retry-After: <seconds>`,
+ * and phrases like `"try again in 2 hours"`, `"try again in 30 seconds"`, `"try again in 5 minutes"`.
+ */
+export function parseRetryAfterMs(input: {
+  data?: Record<string, unknown>;
+  text?: string;
+  now?: () => number;
+}): number | undefined {
+  const now = input.now ?? (() => Date.now());
+  const data = input.data;
+
+  if (data) {
+    // Explicit millisecond fields
+    for (const key of ['retryAfterMs', 'retry_after_ms']) {
+      const val = data[key];
+      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        return Math.round(val);
+      }
+      if (typeof val === 'string' && /^\s*\d+(?:\.\d+)?\s*$/.test(val)) {
+        const parsed = Number(val.trim());
+        if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed);
+      }
+    }
+
+    // Standard retry-after fields (seconds when numeric, or duration / HTTP date string)
+    for (const key of ['retryAfter', 'retry_after']) {
+      const val = data[key];
+      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        return Math.round(val * 1_000);
+      }
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          const parsed = Number(trimmed);
+          if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed * 1_000);
+        }
+        const durationMs = parseHumanDurationMs(trimmed);
+        if (durationMs !== undefined) return durationMs;
+        const dateMs = Date.parse(trimmed);
+        if (Number.isFinite(dateMs)) {
+          return Math.max(0, Math.round(dateMs - now()));
+        }
+      }
+    }
+  }
+
+  const text = input.text;
+  if (!text) return undefined;
+
+  // Explicit retry_after_ms in text/JSON
+  const msHeaderMatch = /retry[_ -]?after[_ -]?ms\s*[:=]\s*"?(\d+(?:\.\d+)?)"?/i.exec(text);
+  if (msHeaderMatch) {
+    const val = Number(msHeaderMatch[1]);
+    if (Number.isFinite(val) && val >= 0) return Math.round(val);
+  }
+
+  // Standard Retry-After: <seconds> header or JSON field
+  const secHeaderMatch = /retry[-_]after\s*[:=]\s*"?(\d+(?:\.\d+)?)"?/i.exec(text);
+  if (secHeaderMatch) {
+    const val = Number(secHeaderMatch[1]);
+    if (Number.isFinite(val) && val >= 0) return Math.round(val * 1_000);
+  }
+
+  // Human-readable duration phrase ("try again in 2 hours", "wait 30 seconds", "try again in 1 hour and 30 minutes")
+  const phraseMatch = /(?:try again|retry|wait|resets?|available)\s+(?:in\s+|for\s+)?(?:about\s+|approximately\s+)?((?:\d+(?:\.\d+)?\s*(?:milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)(?:\s*(?:,|and)?\s*)?)+)/i.exec(text);
+  if (phraseMatch?.[1]) {
+    const durationMs = parseHumanDurationMs(phraseMatch[1]);
+    if (durationMs !== undefined) return durationMs;
+  }
+
+  return undefined;
+}
+
+/**
+ * Classify structured error metadata or raw error text as `'rate-limit'`,
+ * `'transport'`, or `undefined`. Rate-limit takes precedence over transport.
+ */
+export function classifyTransientFailure(input: {
+  errorType?: string;
+  statusCode?: number;
+  text?: string;
+}): 'rate-limit' | 'transport' | undefined {
+  const { errorType, statusCode, text } = input;
+
+  if (
+    statusCode === 429 ||
+    (errorType && RATE_LIMIT_ERROR_TYPE_RE.test(errorType)) ||
+    (text && RATE_LIMIT_TEXT_RE.test(text))
+  ) {
+    return 'rate-limit';
+  }
+
+  if (
+    statusCode === 502 ||
+    statusCode === 503 ||
+    statusCode === 504 ||
+    (errorType && TRANSPORT_ERROR_TYPE_RE.test(errorType)) ||
+    (text && TRANSPORT_TEXT_RE.test(text))
+  ) {
+    return 'transport';
+  }
+
+  return undefined;
+}
+
+/** Structured error extracted from a Copilot CLI `session.error` or `error` JSONL event. */
+export interface CopilotSessionError {
+  eventType: string;
+  errorType?: string;
+  message?: string;
+  statusCode?: number;
+  retryAfterMs?: number;
+  failureKind?: 'rate-limit' | 'transport';
+}
+
+function parseCopilotErrorEvent(event: CopilotEvent): CopilotSessionError {
+  const data = (event.data && typeof event.data === 'object')
+    ? event.data
+    : (event as Record<string, unknown>);
+
+  const errorType = typeof data.errorType === 'string'
+    ? data.errorType
+    : typeof data.error_type === 'string'
+      ? data.error_type
+      : typeof data.code === 'string'
+        ? data.code
+        : undefined;
+
+  const message = typeof data.message === 'string'
+    ? data.message
+    : typeof data.error === 'string'
+      ? data.error
+      : undefined;
+
+  const statusCode = readNumericField(data, ['statusCode', 'status_code', 'status']);
+  const failureKind = classifyTransientFailure({ errorType, statusCode, text: message });
+  const retryAfterMs = parseRetryAfterMs({ data, text: message });
+
+  return {
+    eventType: event.type,
+    ...(errorType !== undefined ? { errorType } : {}),
+    ...(message !== undefined ? { message } : {}),
+    ...(statusCode !== undefined ? { statusCode } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(failureKind !== undefined ? { failureKind } : {}),
+  };
+}
+
 /**
  * Parse copilot JSONL stdout into structured events and reconstruct the
  * text content the agent produced (for backward-compatible aamf-json parsing).
  */
-function parseCopilotJsonl(stdout: string): {
+export function parseCopilotJsonl(stdout: string): {
   events: CopilotEvent[];
   textContent: string;
   toolCalls: Array<{ name: string; status: string }>;
   resultSummary: CopilotResultSummary | undefined;
   errorEvents: CopilotEvent[];
+  sessionErrors: CopilotSessionError[];
+  failureKind?: 'rate-limit' | 'transport';
+  retryAfterMs?: number;
+  primaryErrorMessage?: string;
 } {
   const events: CopilotEvent[] = [];
   const toolCalls: Array<{ name: string; status: string }> = [];
   const errorEvents: CopilotEvent[] = [];
+  const sessionErrors: CopilotSessionError[] = [];
   let resultSummary: CopilotResultSummary | undefined;
   let textContent = '';
   let accumulatedOutputTokens = 0;
@@ -211,8 +416,10 @@ function parseCopilotJsonl(stdout: string): {
           };
           break;
         }
-        case 'error': {
+        case 'error':
+        case 'session.error': {
           errorEvents.push(event);
+          sessionErrors.push(parseCopilotErrorEvent(event));
           break;
         }
       }
@@ -221,7 +428,37 @@ function parseCopilotJsonl(stdout: string): {
     }
   }
 
-  return { events, textContent, toolCalls, resultSummary, errorEvents };
+  const rateLimitError = sessionErrors.find(e => e.failureKind === 'rate-limit');
+  const transportError = sessionErrors.find(e => e.failureKind === 'transport');
+  const failureKind = rateLimitError
+    ? 'rate-limit'
+    : transportError
+      ? 'transport'
+      : undefined;
+
+  let retryAfterMs: number | undefined;
+  for (const err of sessionErrors) {
+    if (err.retryAfterMs !== undefined) {
+      retryAfterMs = retryAfterMs === undefined ? err.retryAfterMs : Math.max(retryAfterMs, err.retryAfterMs);
+    }
+  }
+
+  const primaryErrorMessage =
+    rateLimitError?.message ??
+    transportError?.message ??
+    sessionErrors.find(e => e.message)?.message;
+
+  return {
+    events,
+    textContent,
+    toolCalls,
+    resultSummary,
+    errorEvents,
+    sessionErrors,
+    ...(failureKind !== undefined ? { failureKind } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(primaryErrorMessage !== undefined ? { primaryErrorMessage } : {}),
+  };
 }
 
 /** Produce a human-readable summary of tool calls for logging. */
@@ -969,6 +1206,195 @@ function toAamfResult(
   };
 }
 
+// ─── Shared Rate-Limit / Transport-Storm Launch Gate ────────────────────────
+
+export interface RateLimitGateConfig {
+  initialDelayMs: number;
+  maxDelayMs: number;
+  backoffMultiplier: number;
+  /** Number of consecutive transport failures without a success before activating global backoff. Default: 3. */
+  transportStormThreshold?: number;
+}
+
+export interface AgentLauncherOptions {
+  /** Clock provider for deterministic testing (default: Date.now). */
+  now?: () => number;
+  /** Sleep implementation for deterministic testing (default: abortable setTimeout). */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Consecutive transport failures required to trip the shared gate (default: 3). */
+  transportStormThreshold?: number;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Agent launch cancelled while waiting for backoff'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error('Agent launch cancelled while waiting for backoff'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function formatPauseSeconds(ms: number): string {
+  const seconds = ms / 1_000;
+  if (Number.isInteger(seconds)) return String(seconds);
+  if (seconds >= 10) return String(Math.round(seconds));
+  return String(Number(seconds.toFixed(1)));
+}
+
+/**
+ * Shared circuit-breaker / launch gate used by `AgentLauncher`.
+ *
+ * When any parallel worker hits a rate limit (or sustained transport storm),
+ * all concurrent workers pause before spawning new agent processes until the
+ * shared backoff window expires. Consecutive hits escalate exponentially until
+ * an invocation succeeds.
+ */
+export class RateLimitGate {
+  private pausedUntil = 0;
+  private consecutiveHits = 0;
+  private consecutiveTransportFailures = 0;
+  private readonly transportStormThreshold: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+
+  constructor(
+    private readonly config: RateLimitGateConfig,
+    deps?: {
+      now?: () => number;
+      sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+    },
+  ) {
+    this.transportStormThreshold = config.transportStormThreshold ?? 3;
+    this.now = deps?.now ?? (() => Date.now());
+    this.sleep = deps?.sleep ?? abortableSleep;
+  }
+
+  /** Wait until any active pause window expires. Returns total ms waited. */
+  async waitIfPaused(signal?: AbortSignal): Promise<number> {
+    const start = this.now();
+    while (true) {
+      if (signal?.aborted) {
+        throw new Error('Agent launch cancelled while waiting for rate-limit backoff');
+      }
+      const remaining = this.pausedUntil - this.now();
+      if (remaining <= 0) break;
+      await this.sleep(remaining, signal);
+    }
+    return Math.max(0, this.now() - start);
+  }
+
+  /** Reset consecutive backoff streaks after any successful invocation. */
+  recordSuccess(): void {
+    this.consecutiveHits = 0;
+    this.consecutiveTransportFailures = 0;
+  }
+
+  /** Record a rate-limit hit and activate/extend the global launch pause. */
+  recordRateLimit(
+    retryAfterMs: number | undefined,
+    logger: { warn(msg: string, ctx?: Record<string, unknown>): void },
+  ): number {
+    const currentTime = this.now();
+    const alreadyPaused = currentTime < this.pausedUntil;
+    this.consecutiveTransportFailures = 0;
+
+    let delayMs: number;
+    if (!alreadyPaused) {
+      this.consecutiveHits++;
+      delayMs = this.computeBackoffMs(retryAfterMs);
+    } else if (retryAfterMs !== undefined && retryAfterMs > 0) {
+      delayMs = Math.min(retryAfterMs, this.config.maxDelayMs);
+    } else {
+      return Math.max(0, this.pausedUntil - currentTime);
+    }
+
+    const targetUntil = currentTime + delayMs;
+    if (delayMs > 0 && targetUntil > this.pausedUntil) {
+      this.pausedUntil = targetUntil;
+      const durationSec = formatPauseSeconds(delayMs);
+      logger.warn(`Rate limit detected — pausing all agent launches for ${durationSec}s`, {
+        delayMs,
+        consecutiveHits: this.consecutiveHits,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      });
+    }
+    return Math.max(0, this.pausedUntil - currentTime);
+  }
+
+  /** Record a transport failure; activates global pause on explicit Retry-After or sustained storm. */
+  recordTransportFailure(
+    retryAfterMs: number | undefined,
+    logger: { warn(msg: string, ctx?: Record<string, unknown>): void },
+  ): number {
+    const currentTime = this.now();
+    this.consecutiveTransportFailures++;
+
+    const hasRetryAfter = retryAfterMs !== undefined && retryAfterMs > 0;
+    const isStorm = this.consecutiveTransportFailures >= this.transportStormThreshold;
+    if (!hasRetryAfter && !isStorm) {
+      return Math.max(0, this.pausedUntil - currentTime);
+    }
+
+    const alreadyPaused = currentTime < this.pausedUntil;
+    let delayMs: number;
+    if (!alreadyPaused) {
+      this.consecutiveHits++;
+      delayMs = this.computeBackoffMs(retryAfterMs);
+    } else if (hasRetryAfter) {
+      delayMs = Math.min(retryAfterMs, this.config.maxDelayMs);
+    } else {
+      return Math.max(0, this.pausedUntil - currentTime);
+    }
+
+    const targetUntil = currentTime + delayMs;
+    if (delayMs > 0 && targetUntil > this.pausedUntil) {
+      this.pausedUntil = targetUntil;
+      const durationSec = formatPauseSeconds(delayMs);
+      logger.warn(`Rate limit detected — pausing all agent launches for ${durationSec}s`, {
+        reason: isStorm ? 'transport-storm' : 'transport-retry-after',
+        delayMs,
+        consecutiveHits: this.consecutiveHits,
+        consecutiveTransportFailures: this.consecutiveTransportFailures,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      });
+    }
+    return Math.max(0, this.pausedUntil - currentTime);
+  }
+
+  /** Inspect current gate state (for observability and testing). */
+  getState(): {
+    pausedUntil: number;
+    consecutiveHits: number;
+    consecutiveTransportFailures: number;
+    remainingMs: number;
+  } {
+    return {
+      pausedUntil: this.pausedUntil,
+      consecutiveHits: this.consecutiveHits,
+      consecutiveTransportFailures: this.consecutiveTransportFailures,
+      remainingMs: Math.max(0, this.pausedUntil - this.now()),
+    };
+  }
+
+  private computeBackoffMs(retryAfterMs: number | undefined): number {
+    if (retryAfterMs !== undefined && retryAfterMs > 0) {
+      return Math.min(retryAfterMs, this.config.maxDelayMs);
+    }
+    const exponent = Math.max(0, this.consecutiveHits - 1);
+    const computed = this.config.initialDelayMs * Math.pow(this.config.backoffMultiplier, exponent);
+    return Math.min(Math.round(computed), this.config.maxDelayMs);
+  }
+}
+
 // ─── AAMF post-processing ────────────────────────────────────────────────────
 
 /** Finalise an AgentResult by parsing aamf-json output and estimating tokens. */
@@ -978,10 +1404,16 @@ function finaliseResult(
   stderr: string,
   runtime: MigrationConfig['agentBackend']['runtime'],
   logger: Logger,
+  rawStdout: string,
+  maxDelayMs: number,
+  now: () => number,
 ): AgentResult {
   const schema = getOutputSchema(agentResult.agent);
   const parseResult = parseAamfOutput(stdout, schema);
   let structuredTokenUsage: AgentResult['tokenUsage'] = null;
+  const isTransient = agentResult.extensions.failureKind === 'rate-limit'
+    || agentResult.extensions.failureKind === 'transport';
+
   if (parseResult.parsed) {
     const parsedData = parseResult.data as Record<string, unknown>;
     const status = parsedData.status as 'completed' | 'failed' | 'needs-review';
@@ -1000,7 +1432,9 @@ function finaliseResult(
       agentResult.extensions.reviewRequired = true;
       agentResult.error = 'Agent reported status "needs-review"';
     } else if (!agentResult.success) {
-      agentResult.extensions.failureKind = 'process';
+      if (!isTransient) {
+        agentResult.extensions.failureKind = 'process';
+      }
     } else if (
       AGENT_REGISTRY[agentResult.agent].artifactPolicy === 'required' &&
       (agentResult.extensions.outputFiles?.length ?? 0) === 0
@@ -1013,7 +1447,36 @@ function finaliseResult(
     agentResult.extensions.outputParsed = false;
     agentResult.extensions.parseError = parseResult.error;
     agentResult.success = false;
-    if (agentResult.exitCode !== 0 || agentResult.timedOut || agentResult.extensions.failureKind === 'process') {
+
+    const failedProcess = agentResult.exitCode !== 0
+      || agentResult.timedOut
+      || agentResult.extensions.failureKind === 'process';
+
+    // Fallback text classification when no structured aamf-json was produced and
+    // either the process failed or stderr/stdout contains rate-limit/transport markers.
+    if (!isTransient && (failedProcess || Boolean(stderr.trim()))) {
+      const combinedText = [agentResult.error, stderr, stdout, rawStdout].filter(Boolean).join('\n');
+      const inferredKind = classifyTransientFailure({ text: combinedText });
+      if (inferredKind) {
+        agentResult.extensions.failureKind = inferredKind;
+        if (agentResult.extensions.retryAfterMs === undefined) {
+          const inferredRetryAfter = parseRetryAfterMs({ text: combinedText, now });
+          if (inferredRetryAfter !== undefined) {
+            agentResult.extensions.retryAfterMs = Math.min(inferredRetryAfter, maxDelayMs);
+          }
+        }
+      }
+    }
+
+    const effectiveTransient = agentResult.extensions.failureKind === 'rate-limit'
+      || agentResult.extensions.failureKind === 'transport';
+
+    if (effectiveTransient) {
+      const processError = agentResult.error ?? stderr.trim();
+      agentResult.error = processError
+        ? `${processError}; aamf-json parse failed: ${parseResult.error}`
+        : `Transient ${agentResult.extensions.failureKind} failure; aamf-json parse failed: ${parseResult.error}`;
+    } else if (failedProcess) {
       agentResult.extensions.failureKind = 'process';
       const processError = agentResult.error ?? stderr.trim();
       agentResult.error = processError
@@ -1067,24 +1530,40 @@ function finaliseResult(
  * The critical bridge between the AAMF runtime and bundled scenario prompts.
  * Delegates to the framework's `AgentLauncher` for CLI process spawning,
  * then applies AAMF-specific post-processing (aamf-json parsing, copilot
- * event extraction, output file detection).
+ * event extraction, output file detection, rate-limit circuit breaking).
  */
 export class AgentLauncher {
   private lastInvocationTime = 0;
   private initialized = false;
   private readonly frameworkLauncher: FrameworkAgentLauncher;
   private readonly logDir: string;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly rateLimitGate: RateLimitGate;
 
   constructor(
     private readonly config: MigrationConfig,
     private readonly projectRoot: string,
     private readonly logger: Logger,
     private readonly promptCatalog: ScenarioPromptCatalog,
+    options?: AgentLauncherOptions,
   ) {
     registerAamfAgentBackends(promptCatalog);
     const runtimeConfig = buildBackendRuntimeConfig(config);
     this.frameworkLauncher = new FrameworkAgentLauncher(runtimeConfig, adaptLogger(logger));
     this.logDir = buildRuntimePaths(projectRoot, config.projectName).logsAgentsDir;
+    this.now = options?.now ?? (() => Date.now());
+    this.sleep = options?.sleep ?? abortableSleep;
+    const backoff = config.options.rateLimitBackoff;
+    this.rateLimitGate = new RateLimitGate(
+      {
+        initialDelayMs: backoff.initialDelayMs,
+        maxDelayMs: backoff.maxDelayMs,
+        backoffMultiplier: backoff.backoffMultiplier,
+        transportStormThreshold: options?.transportStormThreshold,
+      },
+      { now: this.now, sleep: this.sleep },
+    );
   }
 
   /** Return the resolved PATH (after init), or undefined if not resolved. */
@@ -1093,6 +1572,11 @@ export class AgentLauncher {
     // We no longer expose it; callers that need PATH for git/build commands
     // can resolve it themselves from config.environment.
     return undefined;
+  }
+
+  /** Inspect the shared rate-limit gate state (primarily for observability/testing). */
+  getRateLimitGateState() {
+    return this.rateLimitGate.getState();
   }
 
   /**
@@ -1106,16 +1590,21 @@ export class AgentLauncher {
   }
 
   /** Launch an agent invocation and return the result. */
-  async launchAgent(invocation: AgentInvocation): Promise<AgentResult> {
-    const queueStart = Date.now();
+  async launchAgent(invocation: AgentInvocation, signal?: AbortSignal): Promise<AgentResult> {
+    const queueStart = this.now();
+    const gateWaitMs = await this.rateLimitGate.waitIfPaused(signal);
+
     const delay = this.config.options.invocationDelayMs;
     if (delay > 0) {
-      const elapsed = Date.now() - this.lastInvocationTime;
+      const elapsed = this.now() - this.lastInvocationTime;
       if (elapsed < delay) {
-        await new Promise(resolve => setTimeout(resolve, delay - elapsed));
+        await this.sleep(delay - elapsed, signal);
+        // Re-check shared gate in case another worker hit a rate limit during invocationDelayMs
+        await this.rateLimitGate.waitIfPaused(signal);
       }
     }
-    this.lastInvocationTime = Date.now();
+    this.lastInvocationTime = this.now();
+    const queueDelay = this.now() - queueStart;
 
     const invLogger = this.logger.child('agent-launcher');
     if (invocation.invocationId) invLogger.setInvocationId(invocation.invocationId);
@@ -1137,9 +1626,9 @@ export class AgentLauncher {
       : 'copilot-user-prompt';
     const agentResult = toAamfResult(fwResult, invocation, scenarioPrompt, promptDeliveryMode);
 
-    // Measure queue delay
-    if (delay > 0) {
-      agentResult.extensions.queueDelay = Date.now() - queueStart;
+    // Measure queue delay (when invocationDelayMs is configured or gate paused launch)
+    if (delay > 0 || gateWaitMs > 0) {
+      agentResult.extensions.queueDelay = queueDelay;
     }
 
     // ── AAMF post-processing ──────────────────────────────────────
@@ -1207,7 +1696,58 @@ export class AgentLauncher {
       agentResult.extensions.tokenUsageSource = 'backend';
     }
 
+    // Propagate rate-limit / transport diagnostics from structured events or backend errors
+    const maxDelayMs = this.config.options.rateLimitBackoff.maxDelayMs;
+    const preFailureKind = parsedCopilot?.failureKind ?? (
+      (!fwResult.success || fwResult.exitCode !== 0 || parsedClaude?.isError)
+        ? classifyTransientFailure({
+            text: [fwResult.stderr, fwResult.error, parsedClaude?.error].filter(Boolean).join('\n'),
+          })
+        : undefined
+    );
+    if (preFailureKind) {
+      agentResult.extensions.failureKind = preFailureKind;
+      if (
+        parsedCopilot?.primaryErrorMessage &&
+        (!agentResult.error || agentResult.error === `Exit code: ${agentResult.exitCode}`)
+      ) {
+        agentResult.error = parsedCopilot.primaryErrorMessage;
+      }
+    }
+
+    const rawRetryAfterMs = parsedCopilot?.retryAfterMs ?? (
+      preFailureKind
+        ? parseRetryAfterMs({
+            text: [fwResult.stderr, fwResult.error, parsedClaude?.error, stdoutForParsing].filter(Boolean).join('\n'),
+            now: this.now,
+          })
+        : undefined
+    );
+    if (rawRetryAfterMs !== undefined) {
+      agentResult.extensions.retryAfterMs = Math.min(rawRetryAfterMs, maxDelayMs);
+    }
+
     // Parse aamf-json structured output and fill in token usage fallback
-    return finaliseResult(agentResult, stdoutForParsing, fwResult.stderr, this.config.agentBackend.runtime, invLogger);
+    const finalResult = finaliseResult(
+      agentResult,
+      stdoutForParsing,
+      fwResult.stderr,
+      this.config.agentBackend.runtime,
+      invLogger,
+      stdout,
+      maxDelayMs,
+      this.now,
+    );
+
+    // Update shared launch gate based on invocation outcome
+    if (finalResult.success) {
+      this.rateLimitGate.recordSuccess();
+    } else if (finalResult.extensions.failureKind === 'rate-limit') {
+      this.rateLimitGate.recordRateLimit(finalResult.extensions.retryAfterMs, this.logger);
+    } else if (finalResult.extensions.failureKind === 'transport') {
+      this.rateLimitGate.recordTransportFailure(finalResult.extensions.retryAfterMs, this.logger);
+    }
+
+    return finalResult;
   }
 }
