@@ -6,9 +6,10 @@
  */
 
 import { realpathSync } from 'node:fs';
+import type { CodebaseSummary } from '@jafreck/lore';
 import type { MigrationTask, CompilationUnit } from '../agents/types.js';
 import { computeClusterLines, type Cluster } from './scc-splitter.js';
-import { findConnectedComponents, findSCCs } from './graph-clustering.js';
+import { findSCCs } from './graph-clustering.js';
 
 /** A module in the condensed dependency summary for the planner agent. */
 export interface CondensedModule {
@@ -212,74 +213,45 @@ function validateCompilationUnits(
 }
 
 /**
- * Project clusters and Lore file/symbol rows into a condensed DependencySummary.
+ * Project Lore's `CodebaseSummary` directly into AAMF's `DependencySummary`.
  */
-export function projectDependencySummary(
-  files: Array<{ id: number; path: string }>,
-  allSymbols: Array<{ file_id: number; end_line: number }>,
-  clusters: Cluster[],
-  fileIdToPath: Map<number, string>,
-): DependencySummary {
-  const modules: CondensedModule[] = [];
-  for (const cluster of clusters) {
-    const clusterFiles = new Set<string>();
-    for (const sym of cluster.symbols) {
-      const path = fileIdToPath.get(sym.fileId);
-      if (path) clusterFiles.add(path);
-    }
-    modules.push({
-      id: cluster.id,
-      files: [...clusterFiles].sort(),
-      lines: cluster.totalLines,
-      symbolCount: cluster.symbols.length,
-      symbols: cluster.symbols.slice(0, 20).map(s => s.name),
-      dependsOn: [...cluster.dependencies].sort(),
-    });
-  }
-
-  // File metrics
-  const symbolsByFileId = new Map<number, Array<{ endLine: number }>>();
-  for (const s of allSymbols) {
-    const list = symbolsByFileId.get(s.file_id) ?? [];
-    list.push({ endLine: s.end_line });
-    symbolsByFileId.set(s.file_id, list);
-  }
-  const fileMetrics: Record<string, { lines: number; symbolCount: number }> = {};
-  let totalLines = 0;
-  for (const f of files) {
-    const syms = symbolsByFileId.get(f.id) ?? [];
-    const maxLine = syms.length > 0 ? Math.max(...syms.map(s => s.endLine)) : 0;
-    totalLines += maxLine;
-    fileMetrics[f.path] = { lines: maxLine, symbolCount: syms.length };
-  }
-
-  // Module-level connected components and SCCs
-  const moduleAdj = new Map<string, string[]>();
-  for (const m of modules) moduleAdj.set(m.id, m.dependsOn);
-  const moduleSCCs = findSCCs(modules.map(m => m.id), moduleAdj);
-
-  const undirAdj = new Map<string, Set<string>>();
-  for (const m of modules) undirAdj.set(m.id, new Set());
-  for (const m of modules) {
-    for (const dep of m.dependsOn) {
-      undirAdj.get(m.id)?.add(dep);
-      undirAdj.get(dep)?.add(m.id);
-    }
-  }
-  const ccs = findConnectedComponents(modules.map(m => m.id), undirAdj);
-  const moduleMap = new Map(modules.map(m => [m.id, m]));
-  const ccResults = ccs.map(cc => ({
-    moduleIds: cc,
-    totalLines: cc.reduce((sum, id) => sum + (moduleMap.get(id)?.lines ?? 0), 0),
+export function projectLoreCodebaseSummary(summary: CodebaseSummary): DependencySummary {
+  const modules: CondensedModule[] = summary.modules.map(m => ({
+    id: `c${m.id}`,
+    files: m.files,
+    lines: m.totalLines,
+    symbolCount: m.symbolCount,
+    symbols: m.symbols,
+    dependsOn: m.dependsOn.map(depId => `c${depId}`),
   }));
 
+  const moduleLinesById = new Map<number, number>(summary.modules.map(m => [m.id, m.totalLines]));
+  const inMultiCc = new Set<number>();
+  const connectedComponents: Array<{ moduleIds: string[]; totalLines: number }> = [];
+
+  for (const cc of summary.connectedComponents) {
+    for (const id of cc) inMultiCc.add(id);
+    connectedComponents.push({
+      moduleIds: cc.map(id => `c${id}`),
+      totalLines: cc.reduce((sum, id) => sum + (moduleLinesById.get(id) ?? 0), 0),
+    });
+  }
+  for (const m of summary.modules) {
+    if (!inMultiCc.has(m.id)) {
+      connectedComponents.push({
+        moduleIds: [`c${m.id}`],
+        totalLines: m.totalLines,
+      });
+    }
+  }
+
   return {
-    fileCount: files.length,
-    totalLines,
+    fileCount: summary.totalFiles,
+    totalLines: summary.totalLines,
     modules,
-    connectedComponents: ccResults,
-    sccs: moduleSCCs,
-    fileMetrics,
+    connectedComponents,
+    sccs: summary.cyclicGroups.map(group => group.map(id => `c${id}`)),
+    fileMetrics: summary.fileMetrics,
   };
 }
 

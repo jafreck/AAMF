@@ -60,7 +60,7 @@ function insertRef(db: Database.Database, callerId: number, calleeName: string, 
 
 function insertTypeRef(db: Database.Database, fileId: number, typeName: string, refLine: number, symbolId?: number, typeId?: number): void {
   db.prepare(
-    'INSERT INTO type_refs (file_id, symbol_id, type_id, type_name, type_name_bare, ref_kind, ref_line) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO type_refs (file_id, symbol_id, type_id, type_name, type_name_bare, ref_kind, ref_line, resolution_method) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
   ).run(
     fileId,
     symbolId ?? null,
@@ -69,6 +69,7 @@ function insertTypeRef(db: Database.Database, fileId: number, typeName: string, 
     typeName,
     'usage',
     presentationLineToStorage(refLine),
+    typeId === undefined ? 'unresolved' : 'name_unique',
   );
 }
 
@@ -196,10 +197,10 @@ describe('buildTaskGraph', () => {
     const dbPath = join(tempDir, 'kb.db');
     const db = createTestDb(dbPath);
     const f1 = insertFile(db, 'src/types.c');
-    insertSymbol(db, f1, 'Config', 'struct', 1, 60);
+    const configType = insertSymbol(db, f1, 'Config', 'struct', 1, 60);
     const f2 = insertFile(db, 'src/app.c');
     const appFn = insertSymbol(db, f2, 'run', 'function', 1, 80);
-    insertTypeRef(db, f2, 'Config', 5, appFn);
+    insertTypeRef(db, f2, 'Config', 5, appFn, configType);
     db.close();
 
     const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath });
@@ -447,22 +448,21 @@ describe('buildTaskGraph', () => {
     expect(mainTask.sourceFiles).toEqual(['src/c.c']);
   });
 
-  it('should resolve type refs by line-range fallback when symbolId is null', async () => {
+  it('should ignore unresolved type refs when Lore did not resolve symbolId or typeId', async () => {
     const dbPath = join(tempDir, 'kb.db');
     const db = createTestDb(dbPath);
     const f1 = insertFile(db, 'src/types.c');
     insertSymbol(db, f1, 'Config', 'struct', 1, 60);
     const f2 = insertFile(db, 'src/app.c');
     insertSymbol(db, f2, 'run', 'function', 1, 80);
-    // Type ref without symbolId — falls back to line-range lookup
+    // Unresolved type ref without symbolId/typeId — Lore owns edge resolution
     insertTypeRef(db, f2, 'Config', 40);
     db.close();
 
     const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath });
     expect(result.tasks).toHaveLength(2);
     const appTask = result.tasks.find(t => t.sourceFiles.includes('src/app.c'))!;
-    const typesTask = result.tasks.find(t => t.sourceFiles.includes('src/types.c'))!;
-    expect(appTask.dependencies).toContain(typesTask.id);
+    expect(appTask.dependencies).toEqual([]);
   });
 
   it('should elide micro-tasks (< 30 lines) into their consumers', async () => {
