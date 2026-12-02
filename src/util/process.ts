@@ -1,5 +1,6 @@
 import { spawn, execFile, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { platform, homedir } from 'node:os';
+import { delimiter } from 'node:path';
 import {
   ProcessTracker,
   trackProcess,
@@ -221,8 +222,12 @@ export async function resolveLoginPath(options: {
 
   try {
     const result = await spawnWithTimeout(shell, ['-l', '-c', 'echo "$PATH"'], { timeout });
-    const output = result.stdout.trim();
-    if (result.exitCode === 0 && output.length > 0) {
+    const output = result.stdout
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean)
+      .at(-1) ?? '';
+    if (!result.killed && result.exitCode === 0 && output.length > 0) {
       resolvedPath = output;
     }
   } catch {
@@ -236,4 +241,74 @@ export async function resolveLoginPath(options: {
   }
 
   return resolvedPath;
+}
+
+export interface CommandPathEnvironment {
+  inheritShellPath?: boolean;
+  shell?: string;
+  extraPath?: string[];
+}
+
+const loginPathCache = new Map<string, Promise<string>>();
+
+/** Clear cached login-shell PATH lookups (intended for tests). */
+export function clearCommandPathCache(): void {
+  loginPathCache.clear();
+}
+
+function mergePathEntries(extraEntries: string[], basePath: string): string {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const entry of [...extraEntries, ...basePath.split(delimiter)]) {
+    if (!entry || seen.has(entry)) continue;
+    seen.add(entry);
+    merged.push(entry);
+  }
+  return merged.join(delimiter);
+}
+
+/**
+ * Resolve the effective PATH for build/test/format/lint and git subprocesses
+ * from `config.environment`.
+ *
+ * - Returns `undefined` when no shell inheritance or `extraPath` is configured.
+ * - Expands leading `~` in `extraPath` entries using `homedir()`.
+ * - When `inheritShellPath` is true, resolves the login shell PATH once per
+ *   shell binary and caches the result with a short timeout and fallback to
+ *   `process.env.PATH`.
+ * - Prepends deduplicated `extraPath` entries ahead of the base PATH.
+ */
+export async function resolveCommandPath(
+  environment?: CommandPathEnvironment,
+  options: { timeout?: number } = {},
+): Promise<string | undefined> {
+  if (!environment) return undefined;
+
+  const inheritShellPath = environment.inheritShellPath ?? true;
+  const extraPath = environment.extraPath ?? [];
+
+  if (!inheritShellPath && extraPath.length === 0) {
+    return undefined;
+  }
+
+  let basePath: string;
+  if (inheritShellPath) {
+    const shell = environment.shell ?? process.env.SHELL ?? '/bin/sh';
+    let pending = loginPathCache.get(shell);
+    if (!pending) {
+      pending = resolveLoginPath({ shell, timeout: options.timeout ?? 5_000 });
+      loginPathCache.set(shell, pending);
+    }
+    basePath = await pending;
+  } else {
+    basePath = process.env.PATH ?? '';
+  }
+
+  if (extraPath.length === 0) {
+    return basePath;
+  }
+
+  const home = homedir();
+  const expanded = extraPath.map(p => p.replace(/^~(?=\/|$)/, home));
+  return mergePathEntries(expanded, basePath);
 }

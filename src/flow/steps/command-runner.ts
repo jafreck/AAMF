@@ -6,7 +6,7 @@
 import { join } from 'node:path';
 import type { MigrationTask } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
-import { spawnWithTimeout } from '../../util/process.js';
+import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
 import { ensureDir, atomicWrite } from '../../util/fs.js';
 import type {
   MigrationFlowContext,
@@ -30,27 +30,57 @@ import {
 
 // ─── Infrastructure Error Detection ──────────────────────────────────────
 
-const INFRASTRUCTURE_ERROR_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
-  { pattern: /\b429\b|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit/i, label: 'rate-limit' },
+export interface ClassifyErrorOptions {
+  /** Command label (e.g. 'build', 'test', 'format', 'lint'). */
+  label?: string;
+  /** True when the process was killed due to timeout or abort. */
+  killed?: boolean;
+}
+
+/**
+ * Unambiguous OS, filesystem, process, or toolchain infrastructure failures.
+ * Matched across all commands including test runs.
+ */
+const UNAMBIGUOUS_INFRA_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
   { pattern: /blocking waiting for file lock/i, label: 'file-lock' },
   { pattern: /could not acquire lock/i, label: 'file-lock' },
   { pattern: /lock file .* is locked/i, label: 'file-lock' },
-  { pattern: /ELOCK|ELOCKED/i, label: 'file-lock' },
-  { pattern: /signal:\s*killed|SIGKILL|killed by signal 9/i, label: 'process-killed' },
-  { pattern: /out of memory|OOM|Cannot allocate memory/i, label: 'oom' },
-  { pattern: /no space left on device|ENOSPC/i, label: 'disk-full' },
-  { pattern: /read-only file system|EROFS/i, label: 'fs-readonly' },
-  { pattern: /network error|connection (refused|reset|timed out|terminated|closed)/i, label: 'network' },
+  { pattern: /\b(?:ELOCK|ELOCKED)\b/i, label: 'file-lock' },
+  { pattern: /signal:\s*killed|\bSIGKILL\b|killed by signal 9/i, label: 'process-killed' },
+  { pattern: /Cannot allocate memory|\bOOM[- ]?killer\b|fatal error:\s*out of memory|JavaScript heap out of memory/i, label: 'oom' },
+  { pattern: /no space left on device|\bENOSPC\b/i, label: 'disk-full' },
+  { pattern: /read-only file system|\bEROFS\b/i, label: 'fs-readonly' },
   { pattern: /could not resolve host|DNS resolution failed/i, label: 'network' },
   { pattern: /failed to download|registry .* unavailable/i, label: 'network' },
-  { pattern: /HTTP\/2 GOAWAY|\bGOAWAY\b|connection_error|\b(?:502|503|504)\b|service unavailable|bad gateway|gateway timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up/i, label: 'network' },
-  { pattern: /timed? ?out|deadline exceeded/i, label: 'timeout' },
+  { pattern: /HTTP\/2 GOAWAY/i, label: 'network' },
   { pattern: /command hung|timed out.*command/i, label: 'hung' },
-  { pattern: /permission denied|EACCES/i, label: 'permission' },
 ];
 
-export function classifyError(errorOutput: string): string | undefined {
-  for (const { pattern, label } of INFRASTRUCTURE_ERROR_PATTERNS) {
+/**
+ * Additional infrastructure/transport patterns for non-test commands or
+ * unscoped error text. Skipped when `label === 'test'` because unit-test output
+ * routinely includes test names or assertions mentioning timeouts, 429s,
+ * connection refused, permission denied, or OOM.
+ */
+const GENERAL_INFRA_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
+  { pattern: /(?:HTTP(?:\/[\d.]+)?|Error)\s+429\b|\b429\s+Too Many Requests|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit/i, label: 'rate-limit' },
+  { pattern: /\bout of memory\b/i, label: 'oom' },
+  { pattern: /network error|connection (?:refused|reset|timed out|terminated|closed)/i, label: 'network' },
+  { pattern: /\bGOAWAY\b|connection_error|(?:HTTP(?:\/[\d.]+)?|Error|API returned)\s+(?:502|503|504)\b|\b(?:502|503|504)\s+(?:bad gateway|service (?:temporarily )?unavailable|gateway timeout)|service (?:temporarily )?unavailable|bad gateway|gateway timeout|\bECONNRESET\b|\bETIMEDOUT\b|\bECONNREFUSED\b|socket hang up/i, label: 'network' },
+  { pattern: /\btimed?\s+out\b|\btimeout\b|deadline exceeded/i, label: 'timeout' },
+  { pattern: /\bpermission denied\b|\bEACCES\b/i, label: 'permission' },
+];
+
+export function classifyError(
+  errorOutput: string,
+  options?: ClassifyErrorOptions,
+): string | undefined {
+  for (const { pattern, label } of UNAMBIGUOUS_INFRA_PATTERNS) {
+    if (pattern.test(errorOutput)) return label;
+  }
+  if (options?.killed) return 'hung';
+  if (options?.label === 'test') return undefined;
+  for (const { pattern, label } of GENERAL_INFRA_PATTERNS) {
     if (pattern.test(errorOutput)) return label;
   }
   return undefined;
@@ -76,7 +106,8 @@ export async function runCommand(
     const timeout = commandTimeout > 0 ? commandTimeout : getRuntimeTimeout(ctx);
     ctx.logger.info(`Running ${label} command for task ${taskId}: ${command}`);
     try {
-      const resolvedPath = ctx.launcher.getResolvedPath();
+      const resolvedPath = ctx.launcher.getResolvedPath()
+        ?? await resolveCommandPath(ctx.config.environment);
       const result = await spawnWithTimeout('sh', ['-c', command], {
         cwd: ctx.config.target.outputPath,
         timeout,
@@ -102,7 +133,7 @@ export async function runCommand(
           ? `${label} command hung (timed out after ${timeout}ms). See full output: ${logPath}`
           : `${label} failed (exit code ${result.exitCode}). See full output: ${logPath}`;
         ctx.logger.error(errorText);
-        const infraLabel = classifyError(combinedOutput);
+        const infraLabel = classifyError(combinedOutput, { label, killed: result.killed });
         return { success: false, error: errorText, infraError: infraLabel, rawError: combinedOutput, logPath };
       }
 
@@ -166,17 +197,24 @@ export async function runCommandWithRecovery(
   // Code-quality recovery loop
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (ctx.phase4Snapshot) ctx.phase4Snapshot.commandRecoveryAttempts++;
+    const attemptSummary = (attempt === 1 ? options?.failureSummary : undefined)
+      ?? cmdResult.error
+      ?? `${label} command failed`;
+    const attemptArtifactPaths = cmdResult.logPath
+      ? [...artifactPaths, cmdResult.logPath]
+      : artifactPaths;
+
     await recordRetryTarget(ctx, {
       scope: retryScope, attempt, maxAttempts,
       taskId: task.id, wave: options?.wave, check: label,
-      summary: options?.failureSummary ?? cmdResult.error ?? `${label} command failed`,
+      summary: attemptSummary,
     });
 
     const remediationContext = buildRemediationContext({
       failureKind: label,
-      failureSummary: options?.failureSummary ?? cmdResult.error ?? `${label} command failed`,
+      failureSummary: attemptSummary,
       taskId: task.id, wave: options?.wave, check: label,
-      artifactPaths, expectedSuccessCondition,
+      artifactPaths: attemptArtifactPaths, expectedSuccessCondition,
     });
 
     const recoveryCtx = await ctx.contextBuilder.buildContext(
@@ -202,6 +240,35 @@ export async function runCommandWithRecovery(
       ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`);
       continue;
     }
+    await commitForAgent(ctx, 'parity-failure-resolver', PHASE.MIGRATION, task.id, task.name);
+
+    // Re-verify immediately — skip redundant code-migrator when the resolver fixed it.
+    cmdResult = await runCommand(ctx, label, command, task.id, signal);
+    if (cmdResult.success) {
+      if (ctx.phase4Snapshot) ctx.phase4Snapshot.recoveryLoopTimeMs += Date.now() - recoveryLoopStartedAt;
+      ctx.logger.info(`${label} recovered for ${task.id} on attempt ${attempt} via parity-failure-resolver`);
+      return true;
+    }
+
+    const rawNotes = recoveryResult.extensions.structuredOutput?.['notes'];
+    const resolverNotes = typeof rawNotes === 'string' && rawNotes.trim().length > 0
+      ? rawNotes.trim()
+      : undefined;
+    const reMigrateRemediation = buildRemediationContext({
+      failureKind: label,
+      failureSummary: cmdResult.error ?? `${label} command failed after parity-failure-resolver`,
+      taskId: task.id, wave: options?.wave, check: label,
+      artifactPaths: cmdResult.logPath ? [...artifactPaths, cmdResult.logPath] : artifactPaths,
+      expectedSuccessCondition,
+    });
+    reMigrateRemediation.priorAttempts = [{
+      attempt,
+      issueCount: 1,
+      unresolvedIssues: [reMigrateRemediation.failureSummary],
+    }];
+    if (resolverNotes) {
+      reMigrateRemediation.resolverNotes = resolverNotes;
+    }
 
     const reMigrateCtx = await ctx.contextBuilder.buildContext(
       'code-migrator', PHASE.MIGRATION, task.id,
@@ -209,7 +276,7 @@ export async function runCommandWithRecovery(
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
         kbEntry: task.knowledgeBaseRef,
         ...taskScopePayload(task),
-        remediationContext: toAgentRemediationContext(remediationContext),
+        remediationContext: toAgentRemediationContext(reMigrateRemediation),
       },
     );
     const reMigrateInv = buildInvocation(ctx, 'code-migrator', reMigrateCtx, PHASE.MIGRATION, task.id);

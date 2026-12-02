@@ -461,6 +461,113 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
     }
   });
 
+  it('should execute lintCommand in wave-barrier validation and recover on failure', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        lintCommand: 'npm run lint',
+      },
+      options: {
+        executionMode: 'wave-barrier',
+        waveControl: { maxConvergenceIterations: 3 },
+        qualityPolicy: 'strict',
+        maxRetriesPerTask: 2,
+      },
+    });
+
+    let lintAttempts = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('lint')) {
+        lintAttempts++;
+        if (lintAttempts === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'lint error: unused variable', killed: false, duration: 0 };
+        }
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(lintAttempts).toBeGreaterThanOrEqual(2);
+      expect(env.ctx.phase4Snapshot?.lintCommandRuns).toBeGreaterThanOrEqual(2);
+      expect(env.mockLauncher.invocations.some(i => i.agent === 'parity-failure-resolver')).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should run lintCommand per-task in enforce mode with recovery', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        lintCommand: 'npm run lint',
+      },
+      options: {
+        qualityPolicy: 'strict',
+        maxRetriesPerTask: 2,
+      },
+    });
+
+    let lintCalls = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('lint')) {
+        lintCalls++;
+        if (lintCalls === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'lint warning treated as error', killed: false, duration: 0 };
+        }
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(lintCalls).toBe(2);
+      expect(env.mockLauncher.invocations.some(i => i.agent === 'parity-failure-resolver')).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should warn without failing when per-task lintCommand fails in advisory mode', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        lintCommand: 'npm run lint',
+      },
+      options: {
+        qualityPolicy: 'balanced',
+      },
+    });
+
+    const warnSpy = vi.spyOn(env.logger, 'warn');
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 1, stdout: '', stderr: 'advisory lint warning', killed: false, duration: 0,
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Lint check failed'));
+      expect(env.mockLauncher.invocations.some(i => i.agent === 'parity-failure-resolver')).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
   it('should run format command per-task when configured', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {

@@ -16,6 +16,7 @@ import {
   runBuildSubstep,
   runCommitSubstep,
   runFormatSubstep,
+  runLintSubstep,
   runMigrateSubstep,
   runMinorRepassSubstep,
   runParityGateSubstep,
@@ -143,6 +144,16 @@ export function buildPerTaskFlow(
           runBuildSubstep(c.context, task, c.signal)),
       }));
       lastId = buildId;
+    }
+    if (ctx.config.target.lintCommand) {
+      const lintId = `${task.id}/lint`;
+      nodes.push(step<MigrationFlowContext>({
+        id: lintId,
+        dependsOn: [lastId],
+        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'lint', () =>
+          runLintSubstep(c.context, task, c.signal)),
+      }));
+      lastId = lintId;
     }
     if (ctx.config.target.testCommand) {
       const testId = `${task.id}/test`;

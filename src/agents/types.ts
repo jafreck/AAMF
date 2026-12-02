@@ -298,6 +298,8 @@ export interface AgentRemediationContext {
   expectedSuccessCondition: string;
   /** Path to the parity-failure-resolver's analysis output, if available. */
   adjudicationReportPath?: string;
+  /** Diagnostic notes from parity-failure-resolver when handing off to code-migrator. */
+  resolverNotes?: string;
   /** Structured parity issues from the parity-verifier, if the failure is parity-related. */
   parityIssues?: Array<{
     severity: string;

@@ -587,6 +587,25 @@ export async function runBuildSubstep(
   }
 }
 
+export async function runLintSubstep(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  signal: AbortSignal,
+): Promise<void> {
+  if (!ctx.config.target.lintCommand) return;
+  const gateMode = getQualityGateMode(ctx);
+  if (gateMode === 'enforce') {
+    await runCommandWithRecovery(
+      ctx, 'lint', ctx.config.target.lintCommand, task, { signal },
+    );
+  } else if (gateMode === 'advisory') {
+    const lintResult = await runCommand(
+      ctx, 'lint', ctx.config.target.lintCommand, task.id, signal,
+    );
+    if (!lintResult.success) ctx.logger.warn(`Lint check failed for ${task.id}, deferring enforcement`);
+  }
+}
+
 export async function runTestSubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,

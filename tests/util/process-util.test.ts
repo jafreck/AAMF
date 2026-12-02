@@ -1,8 +1,15 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import { mkdtemp, rm, realpath } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
-import { spawnWithTimeout, resolveLoginPath, killProcessTree, killAllActiveProcesses } from '../../src/util/process.js';
+import {
+  spawnWithTimeout,
+  resolveLoginPath,
+  resolveCommandPath,
+  clearCommandPathCache,
+  killProcessTree,
+  killAllActiveProcesses,
+} from '../../src/util/process.js';
 
 describe('spawnWithTimeout', () => {
   let tempDir: string;
@@ -82,6 +89,56 @@ describe('spawnWithTimeout', () => {
       extraPath: ['/tmp/aamf-extra'],
     });
     expect(result).toBe(`/tmp/aamf-extra:${baseline}`);
+  });
+
+  describe('resolveCommandPath', () => {
+    beforeEach(() => {
+      clearCommandPathCache();
+    });
+
+    it('should return undefined when environment is omitted or has no PATH customization', async () => {
+      expect(await resolveCommandPath(undefined)).toBeUndefined();
+      expect(await resolveCommandPath({ inheritShellPath: false, extraPath: [] })).toBeUndefined();
+    });
+
+    it('should expand ~ and prepend deduplicated extraPath without spawning a login shell when inheritShellPath is false', async () => {
+      const result = await resolveCommandPath({
+        inheritShellPath: false,
+        shell: '/definitely/not/a/shell',
+        extraPath: ['~/aamf-custom-bin', '/opt/aamf-tools', '~/aamf-custom-bin'],
+      });
+      expect(result).toBeDefined();
+      const entries = result!.split(delimiter);
+      expect(entries[0]).toBe(`${homedir()}/aamf-custom-bin`);
+      expect(entries[1]).toBe('/opt/aamf-tools');
+      expect(entries.filter(e => e === `${homedir()}/aamf-custom-bin`)).toHaveLength(1);
+    });
+
+    it('should resolve login shell PATH, cache it, and prepend expanded extraPath', async () => {
+      const first = await resolveCommandPath({
+        inheritShellPath: true,
+        shell: '/bin/sh',
+        extraPath: ['~/aamf-login-bin'],
+      });
+      const second = await resolveCommandPath({
+        inheritShellPath: true,
+        shell: '/bin/sh',
+        extraPath: ['~/aamf-login-bin'],
+      });
+      expect(first).toBeDefined();
+      expect(first).toBe(second);
+      expect(first!.startsWith(`${homedir()}/aamf-login-bin${delimiter}`)).toBe(true);
+    });
+
+    it('should fall back to process PATH when inheritShellPath shell is unavailable', async () => {
+      const result = await resolveCommandPath({
+        inheritShellPath: true,
+        shell: '/definitely/not/a/shell',
+        extraPath: ['/opt/fallback-bin'],
+      });
+      expect(result).toBeDefined();
+      expect(result!.startsWith(`/opt/fallback-bin${delimiter}`)).toBe(true);
+    });
   });
 
   it('killProcessTree should not throw for a non-existent pid', async () => {
