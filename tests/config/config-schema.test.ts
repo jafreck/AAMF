@@ -655,6 +655,73 @@ describe('MigrationConfigSchema', () => {
 
     });
 
+    describe('rateLimitBackoff option', () => {
+      it('should apply sensible defaults when omitted', () => {
+        const result = MigrationConfigSchema.parse(validConfig);
+        expect(result.options.rateLimitBackoff).toEqual({
+          initialDelayMs: 60_000,
+          maxDelayMs: 7_200_000,
+          backoffMultiplier: 2,
+          maxInfraRetries: 10,
+        });
+      });
+
+      it('should apply defaults when rateLimitBackoff is {}', () => {
+        const result = MigrationConfigSchema.parse({
+          ...validConfig,
+          options: { rateLimitBackoff: {} },
+        });
+        expect(result.options.rateLimitBackoff).toEqual({
+          initialDelayMs: 60_000,
+          maxDelayMs: 7_200_000,
+          backoffMultiplier: 2,
+          maxInfraRetries: 10,
+        });
+      });
+
+      it('should accept partial and full rateLimitBackoff overrides', () => {
+        const result = MigrationConfigSchema.parse({
+          ...validConfig,
+          options: {
+            rateLimitBackoff: {
+              initialDelayMs: 15_000,
+              maxDelayMs: 600_000,
+              backoffMultiplier: 1.5,
+              maxInfraRetries: 6,
+            },
+          },
+        });
+        expect(result.options.rateLimitBackoff).toEqual({
+          initialDelayMs: 15_000,
+          maxDelayMs: 600_000,
+          backoffMultiplier: 1.5,
+          maxInfraRetries: 6,
+        });
+      });
+
+      it('should reject invalid rateLimitBackoff values and unknown keys', () => {
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          options: { rateLimitBackoff: { initialDelayMs: -1 } },
+        }).success).toBe(false);
+
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          options: { rateLimitBackoff: { backoffMultiplier: 0.5 } },
+        }).success).toBe(false);
+
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          options: { rateLimitBackoff: { maxInfraRetries: -1 } },
+        }).success).toBe(false);
+
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          options: { rateLimitBackoff: { unknownKey: 123 } },
+        }).success).toBe(false);
+      });
+    });
+
     describe('kbIndex option', () => {
       it('should leave kbIndex undefined when omitted', () => {
         const result = MigrationConfigSchema.parse(validConfig);

@@ -205,10 +205,17 @@ async function executeSuiteWithRetry(
 ): Promise<AgentResult> {
   assertSuiteBudgetAvailable(ctx, suite.id);
   const suiteCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.FINALIZATION, suite.id, { e2eSuiteBrief: suite });
+  const backoff = ctx.config.options.rateLimitBackoff;
   const retryExec = new RetryExecutor(inv => launchAgentWithEvents(ctx, inv, signal), ctx.logger);
   const suiteResult = await retryExec.executeWithRetry(
     buildInvocation(ctx, 'test-writer', suiteCtx, PHASE.FINALIZATION, suite.id),
-    { maxAttempts: ctx.config.options.maxRetriesPerTask },
+    {
+      maxAttempts: ctx.config.options.maxRetriesPerTask,
+      maxInfraRetries: backoff.maxInfraRetries,
+      initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
+      maxDelayMs: backoff.maxDelayMs,
+      signal,
+    },
   );
   recordTokens(ctx, suiteResult, PHASE.FINALIZATION);
   if (suiteResult.success) {
@@ -249,10 +256,17 @@ async function executeParallelSuiteFanOut(
     const suiteCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.FINALIZATION, suite.id, { e2eSuiteBrief: suite });
     invocations.push(buildInvocation(ctx, 'test-writer', suiteCtx, PHASE.FINALIZATION, suite.id));
   }
+  const backoff = ctx.config.options.rateLimitBackoff;
   const retryExec = new RetryExecutor(inv => launchAgentWithEvents(ctx, inv, signal), ctx.logger);
   const parallel = new ParallelExecutor(
     Math.min(ctx.config.options.maxE2eSuiteConcurrency ?? ctx.config.options.maxParallelAgents, budgetFiltered.length),
-    inv => retryExec.executeWithRetry(inv, { maxAttempts: ctx.config.options.maxRetriesPerTask }),
+    inv => retryExec.executeWithRetry(inv, {
+      maxAttempts: ctx.config.options.maxRetriesPerTask,
+      maxInfraRetries: backoff.maxInfraRetries,
+      initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
+      maxDelayMs: backoff.maxDelayMs,
+      signal,
+    }),
     ctx.logger,
   );
   const parallelResults = await parallel.executeAll(invocations);

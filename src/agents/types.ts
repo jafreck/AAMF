@@ -109,6 +109,15 @@ export interface AgentInvocation {
   extensions?: AgentInvocationExtensions;
 }
 
+/** Canonical classification for why an agent invocation failed or was rejected. */
+export type AgentFailureKind =
+  | 'process'
+  | 'structured-output'
+  | 'required-artifact'
+  | 'review-required'
+  | 'rate-limit'
+  | 'transport';
+
 /** AAMF-specific extensions on AgentResult (not in the framework). */
 export interface AgentResultExtensions {
   /** Files created or modified by the agent during execution. */
@@ -121,8 +130,10 @@ export interface AgentResultExtensions {
   parseError?: string;
   /** Parsed domain status reported by the agent. */
   structuredStatus?: 'completed' | 'failed' | 'needs-review';
-  /** Why an invocation that may have exited successfully was rejected. */
-  failureKind?: 'process' | 'structured-output' | 'required-artifact' | 'review-required';
+  /** Why an invocation failed or was rejected. */
+  failureKind?: AgentFailureKind;
+  /** Retry-after hint in milliseconds extracted from rate-limit or transport errors. */
+  retryAfterMs?: number;
   /** Signals that Cadre must route this result through review or recovery. */
   reviewRequired?: boolean;
   /** Estimated premium requests consumed (Copilot only). */

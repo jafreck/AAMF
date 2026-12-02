@@ -494,4 +494,199 @@ describe('RetryExecutor', () => {
       expect(result.wasRetry).toBe(true);
     });
   });
+
+  // ─── Independent Infrastructure Retry Budget ───────────────────────
+
+  describe('Independent Infrastructure Retry Budget', () => {
+    const noSleep = async () => {};
+
+    it('should not consume maxAttempts on repeated rate-limit failures', async () => {
+      let calls = 0;
+      const launcher = async (inv: AgentInvocation): Promise<AgentResult> => {
+        calls++;
+        if (calls <= 4) {
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            exitCode: 1,
+            success: false,
+            outputPath: inv.outputPath,
+            error: "Sorry, you've hit a rate limit. Please try again in 2 hours.",
+            extensions: { failureKind: 'rate-limit', retryAfterMs: 7_200_000 },
+          });
+        }
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          exitCode: 0,
+          success: true,
+          outputPath: inv.outputPath,
+        });
+      };
+
+      const onRetry = vi.fn();
+      const onInfraRetry = vi.fn();
+      const logger = createSilentLogger(tempDir);
+      const executor = new RetryExecutor(launcher, logger, { sleep: noSleep });
+
+      const result = await executor.executeWithRetry(makeInvocation(), {
+        maxAttempts: 2,
+        maxInfraRetries: 5,
+        onRetry,
+        onInfraRetry,
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.attempts).toBe(5);
+      expect(result.infraRetries).toBe(4);
+      expect(result.wasRetry).toBe(true);
+      expect(onRetry).not.toHaveBeenCalled();
+      expect(onInfraRetry).toHaveBeenCalledTimes(4);
+    });
+
+    it('should preserve full maxAttempts budget for genuine failures interspersed with rate-limit/transport errors', async () => {
+      const outcomes: Array<Partial<AgentResult>> = [
+        { exitCode: 1, success: false, error: 'HTTP 429 rate_limit', extensions: { failureKind: 'rate-limit' } },
+        { exitCode: 1, success: false, error: 'HTTP/2 GOAWAY', extensions: { failureKind: 'transport' } },
+        { exitCode: 1, success: false, error: 'Compilation error: mismatched types', extensions: { failureKind: 'structured-output' } },
+        { exitCode: 1, success: false, error: '503 Service Unavailable', extensions: { failureKind: 'transport' } },
+        { exitCode: 1, success: false, error: 'Rate limit exceeded', extensions: { failureKind: 'rate-limit' } },
+        { exitCode: 0, success: true },
+      ];
+      let idx = 0;
+      const launcher = async (inv: AgentInvocation): Promise<AgentResult> => makeAgentResult({
+        agent: inv.agent,
+        workItemId: inv.workItemId,
+        outputPath: inv.outputPath,
+        ...outcomes[idx++]!,
+      });
+
+      const onRetry = vi.fn();
+      const logger = createSilentLogger(tempDir);
+      const executor = new RetryExecutor(launcher, logger, { sleep: noSleep });
+
+      const result = await executor.executeWithRetry(makeInvocation(), {
+        maxAttempts: 2,
+        maxInfraRetries: 10,
+        onRetry,
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.attempts).toBe(6);
+      expect(result.infraRetries).toBe(4);
+      // Only the 1 genuine failure consumed a logical attempt and triggered onRetry
+      expect(onRetry).toHaveBeenCalledTimes(1);
+      expect(onRetry).toHaveBeenCalledWith(1, 'Compilation error: mismatched types');
+    });
+
+    it('should fail without invoking onExhausted when independent infra retry budget is exhausted', async () => {
+      const launcher = async (inv: AgentInvocation): Promise<AgentResult> => makeAgentResult({
+        agent: inv.agent,
+        workItemId: inv.workItemId,
+        exitCode: 1,
+        success: false,
+        outputPath: inv.outputPath,
+        error: '429 rate limit exceeded',
+        extensions: { failureKind: 'rate-limit' },
+      });
+
+      const onRetry = vi.fn();
+      const onExhausted = vi.fn();
+      const logger = createSilentLogger(tempDir);
+      const executor = new RetryExecutor(launcher, logger, { sleep: noSleep });
+
+      const result = await executor.executeWithRetry(makeInvocation(), {
+        maxAttempts: 3,
+        maxInfraRetries: 4,
+        onRetry,
+        onExhausted,
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.attempts).toBe(5); // 1 initial + 4 infra retries
+      expect(result.infraRetries).toBe(4);
+      expect(result.recoveryAttempted).toBe(false);
+      expect(onRetry).not.toHaveBeenCalled();
+      expect(onExhausted).not.toHaveBeenCalled();
+    });
+
+    it('should retry transient rate-limit failures during onExhausted recovery without losing recovery', async () => {
+      let resolverCalls = 0;
+      let migratorCalls = 0;
+      const launcher = async (inv: AgentInvocation): Promise<AgentResult> => {
+        if (inv.agent === 'parity-failure-resolver') {
+          resolverCalls++;
+          if (resolverCalls === 1) {
+            return makeAgentResult({
+              agent: inv.agent,
+              workItemId: inv.workItemId,
+              exitCode: 1,
+              success: false,
+              outputPath: inv.outputPath,
+              error: '429 rate_limit',
+              extensions: { failureKind: 'rate-limit' },
+            });
+          }
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            exitCode: 0,
+            success: true,
+            outputPath: inv.outputPath,
+          });
+        }
+        migratorCalls++;
+        // First 2 logical attempts fail with genuine code error; post-recovery hits 1 transport error then succeeds
+        if (migratorCalls <= 2) {
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            exitCode: 1,
+            success: false,
+            outputPath: inv.outputPath,
+            error: 'Parity mismatch',
+          });
+        }
+        if (migratorCalls === 3) {
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            exitCode: 1,
+            success: false,
+            outputPath: inv.outputPath,
+            error: 'ECONNRESET',
+            extensions: { failureKind: 'transport' },
+          });
+        }
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          exitCode: 0,
+          success: true,
+          outputPath: inv.outputPath,
+        });
+      };
+
+      const logger = createSilentLogger(tempDir);
+      const executor = new RetryExecutor(launcher, logger, { sleep: noSleep });
+
+      const result = await executor.executeWithRetry(makeInvocation(), {
+        maxAttempts: 2,
+        maxInfraRetries: 5,
+        onExhausted: async () => ({
+          agent: 'parity-failure-resolver',
+          contextPath: '/tmp/recovery.json',
+          outputPath: '',
+          phase: 4,
+          workItemId: 'task-001',
+        }),
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.recoveryAttempted).toBe(true);
+      expect(result.infraRetries).toBe(2);
+      expect(resolverCalls).toBe(2);
+      expect(migratorCalls).toBe(4);
+    });
+  });
 });

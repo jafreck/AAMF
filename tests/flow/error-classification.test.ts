@@ -61,6 +61,19 @@ describe('classifyError', () => {
     expect(classifyError('API returned 503 temporarily')).toBe('network');
     expect(classifyError('Error: Service Unavailable')).toBe('network');
     expect(classifyError('Service Unavailable')).toBe('network');
+    expect(classifyError('HTTP 502 Bad Gateway')).toBe('network');
+    expect(classifyError('HTTP 504 Gateway Timeout')).toBe('network');
+    expect(classifyError('read ECONNRESET')).toBe('network');
+    expect(classifyError('connect ETIMEDOUT')).toBe('network');
+  });
+
+  // ─── Rate Limit Errors ───────────────────────────────────────────
+
+  it('should detect rate limit and HTTP 429 errors as rate-limit', () => {
+    expect(classifyError('HTTP 429 Too Many Requests')).toBe('rate-limit');
+    expect(classifyError("Sorry, you've hit a rate limit... Please try again in 2 hours.")).toBe('rate-limit');
+    expect(classifyError('errorType: rate_limit')).toBe('rate-limit');
+    expect(classifyError('API quota exceeded for current window')).toBe('rate-limit');
   });
 
   // ─── Timeout ─────────────────────────────────────────────────────
