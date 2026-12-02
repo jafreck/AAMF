@@ -252,4 +252,47 @@ describe('CheckpointManager (native-flow execution authority)', () => {
     expect(raw).not.toHaveProperty('currentPhase');
     expect(PHASE_BOUNDARY_NODE_IDS).toHaveLength(9);
   });
+
+  it('supports clearFailedTask, setCurrentTask, invalidatePhase4Tasks, and resetAll cleanly', async () => {
+    await manager.load('test-project');
+    await manager.setCurrentTask('task-1');
+    expect(manager.getState().currentTask).toBe('task-1');
+
+    await manager.failTask('task-1', 'first error', 1, false);
+    await manager.failTask('task-1', 'second error', 2, true);
+    expect(manager.getState().failedTasks[0]?.attempts).toBe(2);
+    await manager.clearFailedTask('task-1');
+    expect(manager.getState().failedTasks).toEqual([]);
+
+    const state = manager.getState();
+    state.subflowCheckpoints = {
+      'phase-4': {
+        ownerPhase: 4,
+        snapshot: {
+          flowId: 'phase-4-per-task',
+          status: 'running',
+          startedAt: state.startedAt,
+          updatedAt: state.startedAt,
+          completedExecutionIds: ['phase-4-per-task/task-1/migrate', 'phase-4-per-task/task-2/migrate'],
+          outputs: {},
+          executionOutputs: {},
+        },
+      },
+    };
+    await manager.completeTask('task-1', 100);
+    await manager.completeTask('task-2', 200);
+
+    await manager.invalidatePhase4Tasks(['task-1'], nodeIdToPhase);
+    expect(manager.getState().completedTasks).toEqual(['task-2']);
+    expect(manager.getState().subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds).toEqual([
+      'phase-4-per-task/task-2/migrate',
+    ]);
+
+    await manager.invalidatePhase4Tasks([], nodeIdToPhase);
+    expect(manager.getState().completedTasks).toEqual([]);
+
+    await manager.completePhase(0, '/out/0');
+    await manager.resetFromPhase(0, nodeIdToPhase);
+    expect(manager.getCompletedPhases()).toEqual([]);
+  });
 });
