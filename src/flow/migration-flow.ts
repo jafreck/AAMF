@@ -22,7 +22,8 @@ import {
 import type { MigrationFlowContext } from './context.js';
 import type { TaskGraphOutput } from './steps/task-graph.js';
 import { checkBudget } from './steps/shared.js';
-import { PHASE_BOUNDARY_NODE_IDS } from './phase-registry.js';
+import { PHASE_BOUNDARY_NODE_IDS, nodeIdToPhase } from './phase-registry.js';
+import { runOracleCapture, runOracleVerifyWithRecovery } from '../core/oracle.js';
 
 // Step implementations
 import { buildKbIndex } from './steps/kb-indexing.js';
@@ -85,11 +86,22 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       dependsOn: ['kb-index'],
       run: buildTaskGraphStep,
     }),
+    conditional<MigrationFlowContext>({
+      id: 'oracle-capture',
+      dependsOn: ['task-graph-construction'],
+      when: (ctx) => Boolean(ctx.context.config.oracle?.captureCommand),
+      then: [
+        step<MigrationFlowContext>({
+          id: 'oracle-capture-run',
+          run: async (ctx) => runOracleCapture(ctx.context, ctx.signal),
+        }),
+      ],
+    }),
 
     // ── Phase 2 — Knowledge Base Construction + budget gate ──
     step<MigrationFlowContext>({
       id: 'kb-construction',
-      dependsOn: ['task-graph-construction'],
+      dependsOn: ['oracle-capture'],
       run: launchKnowledgeBuilder,
     }),
     gate<MigrationFlowContext>({
@@ -151,11 +163,25 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       dependsOn: ['final-parity-loop'],
       evaluate: finalParityConverged,
     }),
+    conditional<MigrationFlowContext>({
+      id: 'oracle-verify',
+      dependsOn: ['final-parity-convergence-gate'],
+      when: (ctx) => Boolean(
+        ctx.context.config.oracle?.verifyCommand ||
+        ctx.context.config.oracle?.differentialCommand,
+      ),
+      then: [
+        step<MigrationFlowContext>({
+          id: 'oracle-verify-run',
+          run: async (ctx) => runOracleVerifyWithRecovery(ctx.context, ctx.signal),
+        }),
+      ],
+    }),
 
     // ── Phase 6 — E2E Testing & Documentation (parallel) ──
     step<MigrationFlowContext>({
       id: 'e2e-test-plan',
-      dependsOn: ['final-parity-convergence-gate'],
+      dependsOn: ['oracle-verify'],
       run: launchE2eTestCrafter,
     }),
     parallel<MigrationFlowContext>({
@@ -224,8 +250,9 @@ export function buildFlowUpToPhase(
 
   const truncated: FlowNode<MigrationFlowContext>[] = [];
   for (const node of sourceFlow.nodes) {
+    const phase = nodeIdToPhase(node.id);
+    if (phase > maxPhase) break;
     truncated.push(node);
-    if (node.id === lastNodeId) break;
   }
 
   return defineFlow<MigrationFlowContext>(

@@ -1,6 +1,7 @@
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { MigrationRuntime } from './core/runtime.js';
+import { formatPreflightReport } from './core/preflight.js';
 
 const program = new Command()
   .name('aamf')
@@ -34,6 +35,37 @@ program
       if (err instanceof Error && err.stack) {
         console.error(chalk.gray(err.stack));
       }
+      process.exit(1);
+    }
+  });
+
+program
+  .command('preflight')
+  .description('Run deterministic $0 pre-flight readiness checks and print a Migration Readiness Report')
+  .requiredOption('-c, --config <path>', 'Path to migration.config.json')
+  .option('--json', 'Output structured preflight report as JSON')
+  .option('--skip-index', 'Skip Phase 0 indexing and Phase 1 task graph construction')
+  .option('--log-level <level>', 'Log level (debug|info|warn|error)', 'warn')
+  .action(async (opts) => {
+    try {
+      const runtime = new MigrationRuntime();
+      await runtime.initialize({
+        configPath: opts.config,
+        stateOnly: true,
+        logLevel: opts.json ? 'error' : opts.logLevel,
+        silentConsole: Boolean(opts.json),
+      });
+      const report = await runtime.preflight({
+        skipIndexing: Boolean(opts.skipIndex),
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatPreflightReport(report));
+      }
+      process.exit(report.ready ? 0 : 1);
+    } catch (err) {
+      console.error(chalk.red(`Error: ${err instanceof Error ? err.message : String(err)}`));
       process.exit(1);
     }
   });

@@ -97,6 +97,22 @@ export const MigrationConfigSchema = z.object({
     lintCommand: z.string().optional(),
   }),
   /**
+   * Optional executable differential / golden oracle configuration.
+   *
+   * Lets operators ground migration parity in real legacy-vs-target
+   * execution instead of LLM review alone.
+   */
+  oracle: z.object({
+    /** Command run in source.path (before migration) to capture golden fixtures/vectors. */
+    captureCommand: z.string().min(1).optional(),
+    /** Command run in target.outputPath (after migration/parity) to verify against golden fixtures. */
+    verifyCommand: z.string().min(1).optional(),
+    /** Command run in projectRoot comparing source vs target directly (exits 0 on match). */
+    differentialCommand: z.string().min(1).optional(),
+    /** Timeout in ms for oracle commands (defaults to options.commandTimeout). */
+    timeout: z.number().int().min(1).optional(),
+  }).strict().optional(),
+  /**
    * Model-selection policy shared across all runtimes.
    *
    * This is the single authoritative location for baseline model choice,

@@ -217,7 +217,7 @@ export const AGENT_REGISTRY: Record<AgentName, AgentRegistryEntry> = {
     description: 'Diagnoses migration failures, evaluates competing fix strategies, and selects/executes the best recovery path.',
     ...contractFields('parity-failure-resolver', ParityFailureResolverSchema),
     artifactPolicy: 'structured-only',
-    phases: [4],
+    phases: [4, 5],
     capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
   },
   'final-parity-checker': {
