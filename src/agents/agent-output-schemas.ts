@@ -62,16 +62,18 @@ export function parseAamfOutput<T extends z.ZodTypeAny>(
   let raw: unknown;
 
   if (lastMatch) {
-    try {
-      raw = JSON.parse(lastMatch[1]!.trim());
-    } catch (err) {
-      return { parsed: false, error: `malformed JSON in aamf-json block: ${String(err)}` };
+    // Delegate to @cadre-dev/framework's extractor so native aamf-json blocks
+    // also benefit from unescaped-quote recovery (normalizing CRLF for the extractor).
+    const normalizedBlock = `\`\`\`aamf-json\n${lastMatch[1]!.replace(/\r\n/g, '\n').trim()}\n\`\`\``;
+    const extracted = extractCadreJsonWithError(normalizedBlock, 'aamf-json');
+    if (extracted.parsed !== null) {
+      raw = extracted.parsed;
+    } else {
+      return { parsed: false, error: `malformed JSON in aamf-json block: ${extracted.parseError}` };
     }
   } else {
     // Fallback: try cadre-json block via the framework's extractor.
-    // This enables forward-compatibility with agents that emit cadre-json
-    // blocks and benefits from the framework's unescaped-quote recovery.
-    const cadreResult = extractCadreJsonWithError(stdout);
+    const cadreResult = extractCadreJsonWithError(stdout.replace(/\r\n/g, '\n'));
     if (cadreResult.parsed !== null) {
       raw = cadreResult.parsed;
     } else {

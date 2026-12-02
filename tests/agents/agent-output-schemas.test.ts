@@ -175,4 +175,35 @@ describe('Per-agent output schemas', () => {
     });
   });
 
+  describe('parseAamfOutput recovery via framework extractor', () => {
+    it('recovers unescaped double quotes inside native aamf-json blocks', () => {
+      const stdout = [
+        'Some narrative text',
+        '```aamf-json',
+        '{"status": "completed", "outputFiles": [], "notes": "Migrated "zstd" decoder cleanly"}',
+        '```',
+      ].join('\n');
+
+      const parsed = parseAamfOutput(stdout, CodeMigratorSchema);
+      expect(parsed.parsed).toBe(true);
+      if (parsed.parsed) {
+        expect(parsed.data.notes).toBe('Migrated "zstd" decoder cleanly');
+      }
+    });
+
+    it('extracts the last aamf-json block with CRLF line endings', () => {
+      const stdout = [
+        '```aamf-json\r\n{"status": "failed", "outputFiles": []}\r\n```',
+        '```aamf-json\r\n{"status": "completed", "outputFiles": ["src/lib.rs"]}\r\n```',
+      ].join('\r\n');
+
+      const parsed = parseAamfOutput(stdout, CodeMigratorSchema);
+      expect(parsed.parsed).toBe(true);
+      if (parsed.parsed) {
+        expect(parsed.data.status).toBe('completed');
+        expect(parsed.data.outputFiles).toEqual(['src/lib.rs']);
+      }
+    });
+  });
+
 });

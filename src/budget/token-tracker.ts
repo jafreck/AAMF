@@ -3,6 +3,15 @@
  * Tracks token usage across agents and phases for budget management.
  */
 
+/** Serialized token usage checkpoint snapshot. */
+export interface TokenCheckpointData {
+  total: number;
+  byPhase: Record<number, number>;
+  byAgent: Record<string, number>;
+  byTask?: Record<string, number>;
+  cachedInput?: number;
+}
+
 /**
  * Tracks cumulative token usage broken down by agent, phase, and task,
  * with budget threshold checking and checkpoint serialization support.
@@ -16,6 +25,13 @@ export class TokenTracker {
 
   /** Record token usage for a given agent and phase. */
   record(agent: string, phase: number, tokens: number, cachedInput?: number, taskId?: string): void {
+    if (!Number.isFinite(tokens) || tokens < 0) {
+      throw new RangeError(`tokens must be a finite non-negative number (received ${tokens})`);
+    }
+    if (cachedInput !== undefined && (!Number.isFinite(cachedInput) || cachedInput < 0)) {
+      throw new RangeError(`cachedInput must be a finite non-negative number (received ${cachedInput})`);
+    }
+
     this.total += tokens;
     this.byAgent[agent] = (this.byAgent[agent] ?? 0) + tokens;
     this.byPhase[phase] = (this.byPhase[phase] ?? 0) + tokens;
@@ -56,17 +72,19 @@ export class TokenTracker {
     return { ...this.byTask };
   }
 
-  /** Check whether total usage is within the given budget. */
+  /** Check whether total usage is within the given budget (non-positive budget disables enforcement). */
   isWithinBudget(budget: number): boolean {
+    if (!Number.isFinite(budget) || budget <= 0) return true;
     return this.total <= budget;
   }
 
   /**
    * Check budget threshold status.
    *
-   * @returns `'ok'` when usage is below 80 %, `'warning'` between 80–100 %, `'exceeded'` above 100 %.
+   * @returns `'ok'` when budget is unset/non-positive or usage is below 80 %, `'warning'` between 80–100 %, `'exceeded'` above 100 %.
    */
   checkThreshold(budget: number): 'ok' | 'warning' | 'exceeded' {
+    if (!Number.isFinite(budget) || budget <= 0) return 'ok';
     const ratio = this.total / budget;
     if (ratio > 1) return 'exceeded';
     if (ratio >= 0.8) return 'warning';
@@ -83,26 +101,22 @@ export class TokenTracker {
   }
 
   /** Restore tracker state from checkpoint data. */
-  loadFromCheckpoint(data: {
-    total: number;
-    byPhase: Record<number, number>;
-    byAgent: Record<string, number>;
-  }): void {
+  loadFromCheckpoint(data: TokenCheckpointData): void {
     this.total = data.total;
     this.byPhase = { ...data.byPhase };
     this.byAgent = { ...data.byAgent };
+    this.byTask = data.byTask ? { ...data.byTask } : {};
+    this.totalCachedInput = data.cachedInput ?? 0;
   }
 
   /** Export current state for checkpoint serialization. */
-  toCheckpointData(): {
-    total: number;
-    byPhase: Record<number, number>;
-    byAgent: Record<string, number>;
-  } {
+  toCheckpointData(): TokenCheckpointData {
     return {
       total: this.total,
       byPhase: this.getByPhase(),
       byAgent: this.getByAgent(),
+      ...(Object.keys(this.byTask).length > 0 ? { byTask: this.getByTask() } : {}),
+      ...(this.totalCachedInput > 0 ? { cachedInput: this.totalCachedInput } : {}),
     };
   }
 }

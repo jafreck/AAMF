@@ -107,4 +107,37 @@ describe('TokenTracker', () => {
     expect(tracker.getByPhase()[2]).toBe(4000);
     expect(tracker.getByPhase()[3]).toBe(500);
   });
+
+  it('should preserve byTask and cachedInput across checkpoint serialization and restore', () => {
+    const tracker = new TokenTracker();
+    tracker.record('code-migrator', 4, 1500, 600, 'task-001');
+    tracker.record('parity-verifier', 4, 500, 100, 'task-001');
+    tracker.record('code-migrator', 4, 900, 200, 'task-002');
+
+    const snapshot = tracker.toCheckpointData();
+    expect(snapshot.cachedInput).toBe(900);
+    expect(snapshot.byTask).toEqual({ 'task-001': 2000, 'task-002': 900 });
+
+    const restored = new TokenTracker();
+    restored.loadFromCheckpoint(snapshot);
+    expect(restored.getTotal()).toBe(2900);
+    expect(restored.getCachedInput()).toBe(900);
+    expect(restored.getByTask()).toEqual({ 'task-001': 2000, 'task-002': 900 });
+  });
+
+  it('should treat zero or non-positive budgets safely without dividing by zero', () => {
+    const tracker = new TokenTracker();
+    tracker.record('agent-a', 1, 1000);
+
+    expect(tracker.checkThreshold(0)).toBe('ok');
+    expect(tracker.checkThreshold(-100)).toBe('ok');
+    expect(tracker.isWithinBudget(0)).toBe(true);
+  });
+
+  it('should reject negative or non-finite token counts', () => {
+    const tracker = new TokenTracker();
+    expect(() => tracker.record('agent-a', 1, -1)).toThrow(RangeError);
+    expect(() => tracker.record('agent-a', 1, Number.NaN)).toThrow(RangeError);
+    expect(() => tracker.record('agent-a', 1, 100, -5)).toThrow(RangeError);
+  });
 });
