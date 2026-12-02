@@ -107,7 +107,8 @@ export function splitOversizedSCC(
     }
   }
 
-  // DFS ordering — gives us a usable sequence even with cycles
+  // DFS post-order — pushes dependencies (callees) before callers so chunks
+  // are ordered bottom-up for migration even when internal cycles exist.
   const visited = new Set<number>();
   const ordered: SymbolInfo[] = [];
   const symMap = new Map(symbols.map(s => [s.id, s]));
@@ -123,10 +124,9 @@ export function splitOversizedSCC(
 
   // Start from symbols with the most outbound edges (likely entry points)
   const sortedByOutDegree = [...symbols].sort((a, b) =>
-    (internalAdj.get(b.id)?.length ?? 0) - (internalAdj.get(a.id)?.length ?? 0),
+    (internalAdj.get(b.id)?.length ?? 0) - (internalAdj.get(a.id)?.length ?? 0) || a.id - b.id,
   );
   for (const sym of sortedByOutDegree) dfs(sym.id);
-  ordered.reverse(); // DFS post-order reversed → approximate topo order
 
   // Stubs cluster — all symbols, but marked as stubs (small estimated size)
   const stubsId = `c${counterStart}`;
@@ -205,6 +205,7 @@ export function consolidateSameFileClusters(
 ): void {
   const fileToClusters = new Map<number, string[]>();
   for (const [cid, cluster] of clusterMap) {
+    if (cluster.isStubs || cluster.sccGroup !== undefined) continue;
     const fileIds = clusterFileIds(cluster);
     if (fileIds.size !== 1) continue; // skip multi-file clusters
     const fid = [...fileIds][0]!;
@@ -245,6 +246,134 @@ export function consolidateSameFileClusters(
 }
 
 /**
+ * Split a single oversized symbol cluster into sequential line-range chunks.
+ * Preserves any existing `sccGroup` (or creates a dedicated `line-split-*`
+ * group) so dependency recomputation keeps the chunk chain intact, and rewires
+ * any existing structural dependants of the original cluster to the final chunk.
+ */
+function splitSingleSymbolByLineRange(
+  oversizedId: string,
+  cluster: Cluster,
+  clusterMap: Map<string, Cluster>,
+  symbolToCluster: Map<number, string>,
+  maxLines: number,
+  nextCounter: number,
+): number {
+  const sym = cluster.symbols[0]!;
+  const totalSpan = sym.endLine - sym.startLine + 1;
+  if (totalSpan <= maxLines) return nextCounter;
+
+  const numChunks = Math.ceil(totalSpan / maxLines);
+  const linesPerChunk = Math.ceil(totalSpan / numChunks);
+  const groupId = cluster.sccGroup ?? `line-split-${oversizedId}`;
+
+  clusterMap.delete(oversizedId);
+  let prevChunkId: string | undefined;
+  let lastChunkId = oversizedId;
+
+  for (let i = 0; i < numChunks; i++) {
+    const chunkStart = sym.startLine + i * linesPerChunk;
+    const chunkEnd = Math.min(sym.startLine + (i + 1) * linesPerChunk - 1, sym.endLine);
+    const chunkId = `c${nextCounter++}`;
+    const chunkSym: SymbolInfo = {
+      ...sym,
+      startLine: chunkStart,
+      endLine: chunkEnd,
+    };
+    const deps = new Set<string>();
+    if (i === 0) {
+      // First chunk inherits original external / structural deps
+      for (const dep of cluster.dependencies) deps.add(dep);
+    }
+    if (prevChunkId) deps.add(prevChunkId);
+    const chunk: Cluster = {
+      id: chunkId,
+      symbols: [chunkSym],
+      totalLines: chunkEnd - chunkStart + 1,
+      dependencies: deps,
+      sccGroup: groupId,
+    };
+    clusterMap.set(chunkId, chunk);
+    symbolToCluster.set(sym.id, chunkId); // last chunk "owns" the symbol for inbound callers
+    prevChunkId = chunkId;
+    lastChunkId = chunkId;
+  }
+
+  for (const other of clusterMap.values()) {
+    if (other.dependencies.has(oversizedId)) {
+      other.dependencies.delete(oversizedId);
+      other.dependencies.add(lastChunkId);
+    }
+  }
+
+  return nextCounter;
+}
+
+/**
+ * Recompute directed inter-cluster dependencies from symbol edges while:
+ *  - preserving structural intra-group dependencies created by `splitOversizedSCC`
+ *    and line-range splitting,
+ *  - attaching outbound external dependencies of line-range-split symbols to
+ *    their first chunk (`chunk[0]`) while inbound callers depend on their last
+ *    chunk (`symbolToCluster`), and
+ *  - skipping intra-`sccGroup` symbol edges so split SCCs never re-inject cycles.
+ */
+export function recomputeInterClusterDependencies(
+  clusterMap: Map<string, Cluster>,
+  symbolToCluster: Map<number, string>,
+  edges: Map<number, Set<number>>,
+): void {
+  for (const cluster of clusterMap.values()) {
+    const structuralDeps = new Set<string>();
+    for (const dep of cluster.dependencies) {
+      if (
+        dep !== cluster.id &&
+        clusterMap.has(dep) &&
+        cluster.sccGroup !== undefined &&
+        clusterMap.get(dep)?.sccGroup === cluster.sccGroup
+      ) {
+        structuralDeps.add(dep);
+      }
+    }
+    cluster.dependencies.clear();
+    for (const dep of structuralDeps) cluster.dependencies.add(dep);
+  }
+
+  // Map each symbol to its earliest-startLine non-stub cluster so line-range
+  // split symbols attach external outbound dependencies to chunk 0.
+  const symbolToOutboundCluster = new Map<number, { clusterId: string; startLine: number }>();
+  for (const [cid, cluster] of clusterMap) {
+    if (cluster.isStubs) continue;
+    for (const sym of cluster.symbols) {
+      const existing = symbolToOutboundCluster.get(sym.id);
+      if (!existing || sym.startLine < existing.startLine) {
+        symbolToOutboundCluster.set(sym.id, { clusterId: cid, startLine: sym.startLine });
+      }
+    }
+  }
+
+  for (const [fromSym, toSyms] of edges) {
+    const fromClusterId = symbolToOutboundCluster.get(fromSym)?.clusterId ?? symbolToCluster.get(fromSym);
+    if (!fromClusterId) continue;
+    const fromCluster = clusterMap.get(fromClusterId);
+    if (!fromCluster) continue;
+
+    for (const toSym of toSyms) {
+      const toClusterId = symbolToCluster.get(toSym);
+      if (!toClusterId || toClusterId === fromClusterId) continue;
+      const toCluster = clusterMap.get(toClusterId);
+      if (!toCluster) continue;
+
+      if (fromCluster.sccGroup !== undefined && fromCluster.sccGroup === toCluster.sccGroup) {
+        continue;
+      }
+
+      fromCluster.dependencies.add(toClusterId);
+    }
+  }
+}
+
+/**
  * Split any oversized clusters that grew past `maxLines` during merging,
  * including line-range splitting for single oversized symbols.
  */
@@ -258,49 +387,30 @@ export function splitOversizedClusters(
 ): number {
   let nextCounter = clusterCounter;
   const oversizedIds = [...clusterMap.entries()]
-    .filter(([, c]) => computeLineSpan(c.symbols) > maxLines)
+    .filter(([, c]) => !c.isStubs && computeLineSpan(c.symbols) > maxLines)
     .map(([id]) => id);
 
   for (const oversizedId of oversizedIds) {
     const cluster = clusterMap.get(oversizedId);
-    if (!cluster) continue;
+    if (!cluster || cluster.isStubs) continue;
 
     // Single-symbol clusters can't be split by symbol — split by line range instead
-    if (cluster.symbols.length <= 1 && cluster.symbols.length > 0) {
-      const sym = cluster.symbols[0]!;
-      const totalSpan = sym.endLine - sym.startLine + 1;
-      if (totalSpan <= maxLines) continue; // actual lines fit, span was inflated
-      const numChunks = Math.ceil(totalSpan / maxLines);
-      const linesPerChunk = Math.ceil(totalSpan / numChunks);
+    if (cluster.symbols.length === 1) {
+      nextCounter = splitSingleSymbolByLineRange(
+        oversizedId,
+        cluster,
+        clusterMap,
+        symbolToCluster,
+        maxLines,
+        nextCounter,
+      );
+      continue;
+    }
 
-      clusterMap.delete(oversizedId);
-      let prevChunkId: string | undefined;
-
-      for (let i = 0; i < numChunks; i++) {
-        const chunkStart = sym.startLine + i * linesPerChunk;
-        const chunkEnd = Math.min(sym.startLine + (i + 1) * linesPerChunk - 1, sym.endLine);
-        const chunkId = `c${nextCounter++}`;
-        const chunkSym: SymbolInfo = {
-          ...sym,
-          startLine: chunkStart,
-          endLine: chunkEnd,
-        };
-        const deps = new Set<string>();
-        if (i === 0) {
-          // First chunk inherits original external deps
-          for (const dep of cluster.dependencies) deps.add(dep);
-        }
-        if (prevChunkId) deps.add(prevChunkId);
-        const chunk: Cluster = {
-          id: chunkId,
-          symbols: [chunkSym],
-          totalLines: chunkEnd - chunkStart + 1,
-          dependencies: deps,
-        };
-        clusterMap.set(chunkId, chunk);
-        symbolToCluster.set(sym.id, chunkId); // last chunk "owns" the symbol
-        prevChunkId = chunkId;
-      }
+    if (cluster.symbols.length === 0) continue;
+    // Skip clusters already split by splitOversizedSCC or whose actual symbol
+    // lines already fit within maxLines (span inflated by non-contiguous lines).
+    if (cluster.sccGroup !== undefined || computeClusterLines(cluster.symbols) <= maxLines) {
       continue;
     }
 
@@ -317,8 +427,10 @@ export function splitOversizedClusters(
         if (!sub.dependencies.has(dep)) sub.dependencies.add(dep);
       }
       clusterMap.set(sub.id, sub);
-      for (const sym of sub.symbols) {
-        symbolToCluster.set(sym.id, sub.id);
+      if (!sub.isStubs) {
+        for (const sym of sub.symbols) {
+          symbolToCluster.set(sym.id, sub.id);
+        }
       }
     }
     nextCounter += subClusters.length;
@@ -341,31 +453,63 @@ export function splitTaskLevelSCCs(
   linesPerStub: number,
 ): number {
   let nextCounter = clusterCounter;
+  let didSplit = false;
 
   for (const scc of taskLevelSCCs) {
-    const sccSet = new Set(scc);
-    // Collect all symbols across the SCC
-    const sccSymbols: SymbolInfo[] = [];
-    for (const cid of scc) {
-      const c = clusterMap.get(cid);
-      if (c) sccSymbols.push(...c.symbols);
+    const liveIds = scc.filter(cid => clusterMap.has(cid));
+    if (liveIds.length <= 1) continue;
+
+    // Expand to include any live clusters sharing an sccGroup with a member
+    // so we never leave half-split SCC or line-split groups behind.
+    const touchedGroups = new Set<string>();
+    for (const cid of liveIds) {
+      const g = clusterMap.get(cid)?.sccGroup;
+      if (g !== undefined) touchedGroups.add(g);
     }
+
+    const sccSet = new Set(liveIds);
+    if (touchedGroups.size > 0) {
+      for (const [cid, c] of clusterMap) {
+        if (c.sccGroup !== undefined && touchedGroups.has(c.sccGroup)) {
+          sccSet.add(cid);
+        }
+      }
+    }
+
+    // Collect unique symbols across the SCC, merging line ranges for any
+    // previously line-range-split symbol so no lines are lost.
+    const mergedSyms = new Map<number, SymbolInfo>();
+    for (const cid of sccSet) {
+      const c = clusterMap.get(cid);
+      if (!c || c.isStubs) continue;
+      for (const sym of c.symbols) {
+        const existing = mergedSyms.get(sym.id);
+        if (existing) {
+          existing.startLine = Math.min(existing.startLine, sym.startLine);
+          existing.endLine = Math.max(existing.endLine, sym.endLine);
+        } else {
+          mergedSyms.set(sym.id, { ...sym });
+        }
+      }
+    }
+    const sccSymbols = [...mergedSyms.values()];
     const sccLines = computeClusterLines(sccSymbols);
 
-    // Only split if the SCC is large enough to warrant it
-    if (sccLines <= maxLines && scc.length <= 10) continue;
+    // Only split if the SCC is large enough to warrant it, or if it touches
+    // an existing split group (so split SCCs never participate in cycles).
+    if (touchedGroups.size === 0 && sccLines <= maxLines && sccSet.size <= 10) continue;
 
     // Collect external dependencies (deps pointing outside the SCC)
     const externalDeps = new Set<string>();
-    for (const cid of scc) {
+    for (const cid of sccSet) {
       const c = clusterMap.get(cid)!;
       for (const dep of c.dependencies) {
-        if (!sccSet.has(dep)) externalDeps.add(dep);
+        if (!sccSet.has(dep) && clusterMap.has(dep)) externalDeps.add(dep);
       }
     }
 
     // Remove all SCC member clusters
-    for (const cid of scc) {
+    for (const cid of sccSet) {
       clusterMap.delete(cid);
     }
 
@@ -374,37 +518,34 @@ export function splitTaskLevelSCCs(
     for (const sub of subClusters) {
       for (const dep of externalDeps) sub.dependencies.add(dep);
       clusterMap.set(sub.id, sub);
-      for (const sym of sub.symbols) {
-        symbolToCluster.set(sym.id, sub.id);
+      if (!sub.isStubs) {
+        for (const sym of sub.symbols) {
+          symbolToCluster.set(sym.id, sub.id);
+        }
       }
     }
     nextCounter += subClusters.length;
+
+    // Line-range split any single-symbol non-stub chunk that still exceeds maxLines
+    for (const sub of subClusters) {
+      if (!sub.isStubs && sub.symbols.length === 1) {
+        nextCounter = splitSingleSymbolByLineRange(
+          sub.id,
+          sub,
+          clusterMap,
+          symbolToCluster,
+          maxLines,
+          nextCounter,
+        );
+      }
+    }
+
+    didSplit = true;
   }
 
   // Recompute final inter-cluster dependencies after SCC splitting
-  if (taskLevelSCCs.length > 0) {
-    for (const cluster of clusterMap.values()) {
-      // Preserve stubs/sequential deps from splitOversizedSCC, only
-      // clear non-structural deps and re-derive from symbol edges.
-      const structuralDeps = new Set<string>();
-      for (const dep of cluster.dependencies) {
-        // Keep deps to stubs clusters and sequential chain deps
-        if (cluster.sccGroup && clusterMap.get(dep)?.sccGroup === cluster.sccGroup) {
-          structuralDeps.add(dep);
-        }
-      }
-      cluster.dependencies.clear();
-      for (const dep of structuralDeps) cluster.dependencies.add(dep);
-    }
-    for (const [fromSym, toSyms] of edges) {
-      const fromCluster = symbolToCluster.get(fromSym)!;
-      for (const toSym of toSyms) {
-        const toCluster = symbolToCluster.get(toSym)!;
-        if (fromCluster !== toCluster) {
-          clusterMap.get(fromCluster)?.dependencies.add(toCluster);
-        }
-      }
-    }
+  if (didSplit) {
+    recomputeInterClusterDependencies(clusterMap, symbolToCluster, edges);
   }
 
   return nextCounter;
