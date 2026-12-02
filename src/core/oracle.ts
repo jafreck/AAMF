@@ -23,7 +23,6 @@ import {
   getRuntimeTimeout,
   launchAgentWithInfraRetry,
   recordRetryTarget,
-  recordTokens,
   rollbackPhaseCandidate,
 } from '../flow/steps/shared.js';
 import { atomicWrite, ensureDir } from '../util/fs.js';
@@ -379,7 +378,6 @@ export async function runOracleVerifyWithRecovery(
         'oracle-verify',
       );
       const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
-      recordTokens(ctx, recoveryResult, PHASE.FINAL_PARITY);
 
       priorAttempts.push({
         attempt,

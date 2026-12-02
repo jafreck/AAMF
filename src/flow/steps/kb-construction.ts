@@ -13,7 +13,7 @@ import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult } from '../../agents/types.js';
 import type { CondensedModule, DependencySummary } from '../../core/task-projector.js';
 import {
-  buildInvocation, launchAgentWithEvents, recordTokens,
+  buildInvocation, launchAgentWithEvents,
   runParallelInvocations, assertPhaseSuccess,
 } from './shared.js';
 import { ensureDir, fileExists, readJson } from '../../util/fs.js';
@@ -404,7 +404,6 @@ export async function launchKnowledgeBuilder(
     const kbContext = await ctx.contextBuilder.buildContext('knowledge-builder', PHASE.KB_CONSTRUCTION);
     const kbInv = buildInvocation(ctx, 'knowledge-builder', kbContext, PHASE.KB_CONSTRUCTION);
     const kbResult = await launchAgentWithEvents(ctx, kbInv, flowCtx.signal);
-    recordTokens(ctx, kbResult, PHASE.KB_CONSTRUCTION);
 
     if (!kbResult.success) {
       const failResult: PhaseResult = {
@@ -478,7 +477,6 @@ export async function launchKnowledgeBuilder(
   );
   const synthInv = buildInvocation(ctx, 'knowledge-builder', synthCtx, PHASE.KB_CONSTRUCTION, 'kb-synthesis');
   const synthResult = await launchAgentWithEvents(ctx, synthInv, flowCtx.signal);
-  recordTokens(ctx, synthResult, PHASE.KB_CONSTRUCTION);
 
   if (!synthResult.success) {
     assertPhaseSuccess({

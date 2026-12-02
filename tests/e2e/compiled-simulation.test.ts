@@ -26,13 +26,27 @@ afterEach(async () => {
 function assertDagExecutionOrder(
   tasks: readonly MigrationTask[],
   traces: readonly InvocationTrace[],
+  executionMode: 'per-task' | 'sync-epoch' = 'per-task',
 ): void {
   const firstStartByTask = new Map<string, number>();
   const lastEndByTask = new Map<string, number>();
+  const testWriterStartByTask = new Map<string, number>();
+  const testWriterEndByTask = new Map<string, number>();
 
   for (const trace of traces) {
     if (trace.invocation.phase !== 4 || !trace.invocation.workItemId) continue;
     const taskId = trace.invocation.workItemId;
+    if (executionMode === 'sync-epoch' && trace.invocation.agent === 'test-writer') {
+      const prevTwStart = testWriterStartByTask.get(taskId);
+      if (prevTwStart === undefined || trace.startSeq < prevTwStart) {
+        testWriterStartByTask.set(taskId, trace.startSeq);
+      }
+      const prevTwEnd = testWriterEndByTask.get(taskId);
+      if (prevTwEnd === undefined || trace.endSeq > prevTwEnd) {
+        testWriterEndByTask.set(taskId, trace.endSeq);
+      }
+      continue;
+    }
     const prevStart = firstStartByTask.get(taskId);
     if (prevStart === undefined || trace.startSeq < prevStart) {
       firstStartByTask.set(taskId, trace.startSeq);
@@ -53,6 +67,13 @@ function assertDagExecutionOrder(
         taskStart!,
         `DAG violation: task ${task.id} started (seq=${taskStart}) before dependency ${depId} finished (seq=${depEnd})`,
       ).toBeGreaterThan(depEnd!);
+    }
+    if (executionMode === 'sync-epoch') {
+      const twStart = testWriterStartByTask.get(task.id);
+      const genEnd = lastEndByTask.get(task.id);
+      if (twStart !== undefined && genEnd !== undefined) {
+        expect(twStart).toBeGreaterThan(genEnd);
+      }
     }
   }
 }
@@ -136,7 +157,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
         expect.arrayContaining(['is_even', 'is_odd']),
       );
       expect(tasks.some(t => t.dependencies.length > 0)).toBe(true);
-      assertDagExecutionOrder(tasks, launcher.traces);
+      assertDagExecutionOrder(tasks, launcher.traces, executionMode);
 
       // 5. Verify chunked multi-unit Phase 5 final-parity-checker (once per compilation unit)
       const phase5Checkers = launcher.invocations.filter(i => i.agent === 'final-parity-checker');

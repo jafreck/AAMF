@@ -373,6 +373,8 @@ export async function launchAgentWithEvents(
     ...(result.extensions.promptDeliveryMode ? { promptDeliveryMode: result.extensions.promptDeliveryMode } : {}),
   };
 
+  recordTokens(ctx, result, invocation.phase as PhaseId);
+
   ctx.metricsCollector.record(metric);
   try {
     await ctx.metricsCollector.writeJsonl(ctx.paths.root);
@@ -416,8 +418,5 @@ export async function launchAgentWithInfraRetry(
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,
-    onInfraRetry: async (_attempt, _error, failedResult) => {
-      recordTokens(ctx, failedResult, invocation.phase as PhaseId);
-    },
   });
 }

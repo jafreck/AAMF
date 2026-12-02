@@ -27,7 +27,7 @@ import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
 import type { AgentContext, AgentInvocation, AgentResult, MigrationTask } from '../../../src/agents/types.js';
 import { PHASE4_TASK_SUBSTEPS } from '../../../src/flow/phase4-substeps.js';
 import { ParityVerifierSchema } from '../../../src/agents/registry.js';
-import { checkParityResult } from '../../../src/flow/steps/shared.js';
+import { checkParityResult, MigrationError } from '../../../src/flow/steps/shared.js';
 
 let env: FlowTestEnv;
 
@@ -261,7 +261,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         name: '[stubs] auth_init, auth_verify',
       };
       env = await setupFlowTestWithTasks(createMockLauncher(), [stubsTask], {
-        options: { qualityPolicy: 'strict' },
+        options: { executionMode: 'per-task', qualityPolicy: 'strict' },
       });
 
       const result = await runPhase4(env);
@@ -1300,6 +1300,117 @@ describe('buildPhase4Subflow (Phase 4)', () => {
 
       // SCIP rebuild fired once when task-2 completed unit-core (not after task-1)
       expect(rebuildSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ─── Token Accounting on Retries & Intra-Phase-4 Budget Gating ────────────
+
+  describe('Token Accounting & Budget Gating', () => {
+    it('records tokens exactly once per completed invocation across infra retries, logical retries, and onExhausted recovery', async () => {
+      let migratorAttempt = 0;
+      const launcherFn = createMockLauncher((inv) => {
+        if (inv.agent === 'code-migrator') {
+          migratorAttempt++;
+          if (migratorAttempt === 1) {
+            return {
+              exitCode: 1,
+              success: false,
+              error: '429 rate_limit transient error',
+              tokenUsage: { input: 100, output: 50 }, // 150
+              extensions: { failureKind: 'rate-limit' },
+            };
+          }
+          if (migratorAttempt === 2) {
+            return {
+              exitCode: 1,
+              success: false,
+              error: 'logical failure attempt 1',
+              tokenUsage: { input: 200, output: 100 }, // 300
+            };
+          }
+          if (migratorAttempt === 3) {
+            return {
+              exitCode: 1,
+              success: false,
+              error: 'logical failure attempt 2',
+              tokenUsage: { input: 250, output: 150 }, // 400
+            };
+          }
+          // Attempt 4: post-recovery retry succeeds
+          return {
+            tokenUsage: { input: 300, output: 200 }, // 500
+          };
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          return {
+            tokenUsage: { input: 500, output: 250 }, // 750
+          };
+        }
+        if (inv.agent === 'parity-verifier') {
+          return {
+            tokenUsage: { input: 120, output: 80 }, // 200
+            extensions: {
+              outputParsed: true,
+              structuredOutput: { status: 'completed', parity: 'pass', issues: [] },
+            },
+          };
+        }
+        if (inv.agent === 'test-writer') {
+          return {
+            tokenUsage: { input: 160, output: 40 }, // 200
+          };
+        }
+        return {};
+      });
+
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+        options: {
+          executionMode: 'per-task',
+          qualityPolicy: 'strict',
+          maxRetriesPerTask: 2,
+          rateLimitBackoff: {
+            initialDelayMs: 0,
+            maxDelayMs: 0,
+            backoffMultiplier: 2,
+            maxInfraRetries: 2,
+          },
+        },
+      });
+
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      // 150 (infra) + 300 (logical 1) + 400 (logical 2) + 750 (resolver) + 500 (post-recovery) + 200 (parity) + 200 (test-writer) = 2500
+      expect(env.ctx.tokenTracker.getTotal()).toBe(2500);
+      expect(env.checkpoint.getState().tokenUsage?.total).toBe(2500);
+    });
+
+    it('halts per-task Phase 4 before starting the next task when options.tokenBudget is exceeded', async () => {
+      const tasks: MigrationTask[] = [
+        makeTask('task-001'),
+        makeTask('task-002', ['task-001']),
+      ];
+      const launcherFn = createMockLauncher(() => ({
+        tokenUsage: { input: 600, output: 400 }, // 1000 per invocation -> 3000 for task-001
+      }));
+      env = await setupFlowTestWithTasks(launcherFn, tasks, {
+        options: {
+          executionMode: 'per-task',
+          qualityPolicy: 'advisory',
+          tokenBudget: 1500,
+        },
+      });
+
+      let caught: unknown;
+      try {
+        await runPhase4(env);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toMatch(/Token budget exceeded before task task-002/);
+      expect((caught as Error).cause).toBeInstanceOf(MigrationError);
+      expect(env.checkpoint.getState().completedTasks).toEqual(['task-001']);
+      expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-002')).toBe(false);
     });
   });
 });

@@ -31,15 +31,15 @@ Produce test files that:
 - Are written in the **target language** (e.g. Rust tests for a Rust target, Python tests for a Python target)
 - Pass when run with the project's test command
 
-Place test files using idiomatic conventions for the target language:
-- **Rust**: Add `#[cfg(test)] mod tests { ... }` inline in the source file, or create files under `tests/` for integration tests
+Place test files using idiomatic conventions for the target language, scoped to `payload.targetFiles` so each task's tests remain isolated:
+- **Rust**: Prefer inline `#[cfg(test)] mod tests { ... }` inside the assigned target file, or a task-dedicated file under `tests/` rather than editing shared catch-all test files
 - **Python**: Create `test_*.py` files mirroring the source path under `tests/`
 - **Go**: Create `*_test.go` files alongside the source files
 - **TypeScript/JavaScript**: Create `*.test.ts` files under `tests/` mirroring the source path
 - **C#**: Create `*Tests.cs` files under a test project directory
 - For other languages, follow the language's standard test placement conventions
 
-If a test file for the changed code already exists, add new test cases to that file rather than creating a duplicate.
+If a dedicated test file for the changed code already exists, add new test cases to that file rather than creating a duplicate.
 
 ## Tool Permissions
 

@@ -4,8 +4,13 @@
  * target indexing, candidate rollback, and wave/epoch validation failure recovery.
  */
 
+import { isAbsolute, relative, resolve } from 'node:path';
 import { step, type FlowExecutionContext, type FlowNode } from '@cadre-dev/framework/flow';
-import type { MigrationFlowContext, WaveValidationResult } from '../context.js';
+import type {
+  CommandExecutionResult,
+  MigrationFlowContext,
+  WaveValidationResult,
+} from '../context.js';
 import type {
   AgentResult,
   MigrationTask,
@@ -22,7 +27,6 @@ import {
   launchAgentWithEvents,
   launchAgentWithInfraRetry,
   loadCompilationUnits,
-  recordTokens,
   runCommand,
   runCommandWithRecovery,
   buildRemediationContext,
@@ -184,8 +188,10 @@ export async function resolveTaskCommand(
 
 /**
  * Build the per-task branch inside an epoch's parallel generation stage.
- * Speculative minor repasses are deliberately excluded from concurrent branches
- * and run at the exclusive post-quiescence barrier before epoch validation.
+ * Speculative minor repasses and test-writer invocations are deliberately
+ * excluded from concurrent branches: minor repasses run at the exclusive
+ * post-quiescence barrier, and test-writer runs serially only after the
+ * epoch builds and lints cleanly.
  */
 export function buildEpochTaskBranch(
   task: MigrationTask,
@@ -211,13 +217,6 @@ export function buildEpochTaskBranch(
       }),
     );
   }
-  branchSteps.push(
-    step<MigrationFlowContext>({
-      id: `${task.id}/test-writer`,
-      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'test-writer', () =>
-        runTestWriterSubstep(c.context, task, c.signal)),
-    }),
-  );
   return branchSteps;
 }
 
@@ -258,7 +257,6 @@ export async function runMigrateSubstep(
     maxDelayMs: backoff.maxDelayMs,
     signal,
     onInfraRetry: async (_infraAttempt, error, failedResult) => {
-      recordTokens(ctx, failedResult, PHASE.MIGRATION);
       if (fallbackModel && isTransientModelFailure(error, failedResult) && migratorInv.modelOverride !== fallbackModel) {
         migratorInv.modelOverride = fallbackModel;
         ctx.logger.warn(`Switching ${task.id} code-migrator to fallback model: ${fallbackModel}`);
@@ -332,7 +330,6 @@ export async function runMigrateSubstep(
     },
   });
 
-  recordTokens(ctx, migratorResult, PHASE.MIGRATION);
   if (!migratorResult.success) {
     await raiseTerminalExhaustion(ctx, {
       reasonCode: 'task-retries-exhausted', taskId: task.id,
@@ -369,7 +366,6 @@ async function invokeParityVerifier(
     buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id),
     signal,
   );
-  recordTokens(ctx, parityResult, PHASE.MIGRATION);
   return parityResult;
 }
 
@@ -404,7 +400,6 @@ export async function runTestWriterSubstep(
     buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id),
     signal,
   );
-  recordTokens(ctx, testResult, PHASE.MIGRATION);
   if (!testResult.success) {
     assertPhaseSuccess({
       phase: 4, name: 'Iterative Migration', success: false, duration: 0,
@@ -453,7 +448,6 @@ export async function runParityGateSubstep(
       });
       const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id);
       const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
-      recordTokens(ctx, recoveryResult, PHASE.MIGRATION);
       if (!recoveryResult.success) { ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`); continue; }
       if (resolverReducedScope(recoveryResult)) {
         ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
@@ -517,7 +511,6 @@ export async function runMinorRepassSubstep(
       buildInvocation(ctx, 'code-migrator', repassCtx, PHASE.MIGRATION, task.id),
       signal,
     );
-    recordTokens(ctx, repassResult, PHASE.MIGRATION);
     if (repassResult.success) {
       const reParityResult = await invokeParityVerifier(ctx, task, signal);
       if (!isUsableParityResult(reParityResult)) {
@@ -605,19 +598,114 @@ export async function runTestSubstep(
 
 // ─── Shared Wave / Epoch Validation Failure Recovery ───────────────────
 
-function buildWaveRecoveryTask(wave: number, waveCandidates: MigrationTask[]): MigrationTask {
-  const sourceFiles = Array.from(new Set(waveCandidates.flatMap(t => t.sourceFiles)));
-  const targetFiles = Array.from(new Set(waveCandidates.flatMap(t => t.targetFiles)));
-  const representative = waveCandidates[0];
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function diagnosticMentionsPath(normalizedText: string, candidatePath: string): boolean {
+  if (!candidatePath) return false;
+  const escaped = escapeRegExp(candidatePath);
+  const pattern = new RegExp(
+    `(?:^|[\\s"'\`(\\[<>=,])(?:\\.\\/)?${escaped}(?=$|[\\s"'\`()\\]>:,;?#])`,
+    'm',
+  );
+  return pattern.test(normalizedText);
+}
+
+function collectCandidateMatchPaths(targetFile: string, targetRoot?: string): {
+  exact: string[];
+  suffixes: string[];
+} {
+  const normalized = targetFile.replaceAll('\\', '/').replace(/^\.\//, '');
+  const exact = new Set<string>();
+  if (normalized) exact.add(normalized);
+
+  if (targetRoot) {
+    const resolvedRoot = resolve(targetRoot);
+    if (isAbsolute(targetFile)) {
+      const rel = relative(resolvedRoot, targetFile).replaceAll('\\', '/').replace(/^\.\//, '');
+      if (rel && !rel.startsWith('..')) exact.add(rel);
+      exact.add(resolve(targetFile).replaceAll('\\', '/'));
+    } else {
+      exact.add(resolve(resolvedRoot, targetFile).replaceAll('\\', '/'));
+    }
+  }
+
+  // Fallback suffixes with at least one directory separator (e.g., `src/bar.rs`
+  // when a sub-crate command emits crate-relative paths for `crates/foo/src/bar.rs`).
+  const suffixes = new Set<string>();
+  for (const pathStr of exact) {
+    const parts = pathStr.split('/').filter(Boolean);
+    for (let i = 1; i <= parts.length - 2; i++) {
+      suffixes.add(parts.slice(i).join('/'));
+    }
+  }
+
+  return { exact: [...exact], suffixes: [...suffixes] };
+}
+
+/**
+ * Narrow epoch recovery candidates using target file paths referenced in
+ * compiler/lint/test diagnostics. Falls back to all candidates when diagnostics
+ * do not identify a specific subset.
+ */
+export function selectFailingEpochCandidates(
+  epochCandidates: MigrationTask[],
+  failureText: string,
+  targetRoot?: string,
+): MigrationTask[] {
+  if (epochCandidates.length <= 1 || !failureText.trim()) {
+    return epochCandidates;
+  }
+
+  const normalizedText = failureText.replaceAll('\\', '/');
+  const candidatePaths = epochCandidates.map(task => ({
+    task,
+    paths: task.targetFiles.map(file => collectCandidateMatchPaths(file, targetRoot)),
+  }));
+
+  const exactMatches = candidatePaths
+    .filter(({ paths }) => paths.some(p => p.exact.some(candidate => diagnosticMentionsPath(normalizedText, candidate))))
+    .map(({ task }) => task);
+  if (exactMatches.length > 0) {
+    return exactMatches;
+  }
+
+  const suffixMatches = candidatePaths
+    .filter(({ paths }) => paths.some(p => p.suffixes.some(candidate => diagnosticMentionsPath(normalizedText, candidate))))
+    .map(({ task }) => task);
+  if (suffixMatches.length > 0) {
+    return suffixMatches;
+  }
+
+  return epochCandidates;
+}
+
+export function buildWaveRecoveryTask(
+  wave: number,
+  waveCandidates: MigrationTask[],
+  failure?: Pick<CommandExecutionResult, 'error' | 'rawError'>,
+  targetRoot?: string,
+): MigrationTask {
+  const failureText = [failure?.rawError, failure?.error].filter(Boolean).join('\n');
+  const scopedCandidates = selectFailingEpochCandidates(waveCandidates, failureText, targetRoot);
+  const sourceFiles = Array.from(new Set(scopedCandidates.flatMap(t => t.sourceFiles)));
+  const targetFiles = Array.from(new Set(scopedCandidates.flatMap(t => t.targetFiles)));
+  const representative = scopedCandidates[0];
   return {
-    id: `wave-${wave}`, name: `Wave ${wave} validation recovery`,
-    sourceFiles, targetFiles,
+    id: `wave-${wave}`,
+    name: `Wave ${wave} validation recovery`,
+    sourceFiles,
+    targetFiles,
     knowledgeBaseRef: representative?.knowledgeBaseRef ?? `wave-${wave}`,
-    dependencies: [], complexity: 'moderate',
+    dependencies: [],
+    complexity: 'moderate',
     description: `Recover wave ${wave} validation failure`,
     acceptanceCriteria: [`Wave ${wave} build/test passes`],
     parityChecks: ['wave-validation'],
-    lineRange: representative?.lineRange,
+    ...(scopedCandidates.length === 1 && representative?.lineRange
+      ? { lineRange: representative.lineRange }
+      : {}),
   };
 }
 
@@ -637,8 +725,8 @@ export async function recoverEpochValidationFailure(
     );
   }
   if (failure.success) return true;
-  const epochTask = buildWaveRecoveryTask(epoch, epochCandidates);
-  const artifactPaths = Array.from(new Set(epochCandidates.flatMap(t => [...t.sourceFiles, ...t.targetFiles])));
+  const epochTask = buildWaveRecoveryTask(epoch, epochCandidates, failure, ctx.config.target.outputPath);
+  const artifactPaths = Array.from(new Set([...epochTask.sourceFiles, ...epochTask.targetFiles]));
   return runCommandWithRecovery(ctx, failedLabel, failedCommand, epochTask, {
     initialFailure: failure, wave: epoch, retryScope: 'wave', artifactPaths,
     maxAttempts: 1,

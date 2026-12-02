@@ -25,7 +25,7 @@ import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import {
-  buildInvocation, launchAgentWithEvents, recordTokens,
+  buildInvocation, launchAgentWithEvents,
   finalizePhaseTransaction, rollbackPhaseCandidate, runParallelInvocations, runPhaseVerificationGates,
   assertPhaseSuccess,
 } from './shared.js';
@@ -78,7 +78,6 @@ export async function launchE2eTestCrafter(
     buildInvocation(ctx, 'e2e-test-crafter', e2eCtx, PHASE.FINALIZATION),
     flowCtx.signal,
   );
-  recordTokens(ctx, crafterResult, PHASE.FINALIZATION);
 
   if (!crafterResult.success) {
     assertPhaseSuccess({
@@ -279,7 +278,6 @@ export async function launchDocWriter(
       buildInvocation(ctx, 'documentation-writer', docCtx, PHASE.FINALIZATION),
       flowCtx.signal,
     );
-    recordTokens(ctx, docResult, PHASE.FINALIZATION);
 
     if (!docResult.success) {
       assertPhaseSuccess({
@@ -344,9 +342,7 @@ async function executeSingleSuite(
   signal: AbortSignal,
 ): Promise<AgentResult> {
   const runWithRetry = createSuiteRetryRunner(ctx, signal);
-  const suiteResult = await runWithRetry(await buildSuiteInvocation(ctx, suite));
-  recordTokens(ctx, suiteResult, PHASE.FINALIZATION);
-  return suiteResult;
+  return runWithRetry(await buildSuiteInvocation(ctx, suite));
 }
 
 function assertSuiteBudgetAvailable(ctx: MigrationFlowContext, suiteId: string): void {

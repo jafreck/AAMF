@@ -17,9 +17,12 @@ import type { MigrationFlowContext, EpochValidationResult } from '../context.js'
 import type { MigrationTask } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
+import { PHASE } from '../phases.js';
 import {
+  assertBudgetAvailable,
   finalizeEpochTransaction,
   findCompletedCompilationUnits,
+  loadCompilationUnits,
   raiseTerminalExhaustion,
   rebuildTargetIndexWithScip,
   resolveIndexedTargetFiles,
@@ -33,6 +36,7 @@ import {
   recoverEpochValidationFailure,
   rollbackScopeCandidate,
   runMinorRepassSubstep,
+  runTestWriterSubstep,
   runTrackedPhase4TaskSubstep,
   splitTasksIntoSafeParallelBatches,
 } from './phase4-substeps.js';
@@ -156,30 +160,104 @@ export function computeEpochs(
   return epochs;
 }
 
+function resolveUnitCommand(
+  template: string,
+  unitId: string,
+  unitPathsById: ReadonlyMap<string, string>,
+): string {
+  let command = template.replaceAll('{unit}', unitId);
+  if (command.includes('{unitPath}')) {
+    command = command.replaceAll('{unitPath}', unitPathsById.get(unitId) ?? unitId);
+  }
+  return command;
+}
+
 export async function runEpochValidation(
   ctx: MigrationFlowContext,
   options: {
     label: string;
     taskId: string;
     runTests: boolean;
+    runBuild?: boolean;
+    runLint?: boolean;
+    tasks?: MigrationTask[];
+    totalCompilationUnits?: number;
+    fullWorkspace?: boolean;
   },
   signal: AbortSignal,
 ): Promise<EpochValidationResult> {
   if (ctx.phase4Snapshot) ctx.phase4Snapshot.epochValidationRuns++;
-  if (ctx.config.target.formatCommand) {
+
+  const runBuild = options.runBuild ?? true;
+  const runLint = options.runLint ?? true;
+  const runTests = options.runTests;
+
+  if (runBuild && ctx.config.target.formatCommand) {
     const format = await runCommand(
       ctx, 'format', ctx.config.target.formatCommand, options.taskId, signal,
     );
     if (!format.success) ctx.logger.warn(`${options.label} format failed: ${format.error ?? 'unknown'}`);
   }
-  const checks: Array<{ label: 'build' | 'lint' | 'test'; command?: string }> = [
-    { label: 'build', command: ctx.config.target.buildCommand },
-    { label: 'lint', command: ctx.config.target.lintCommand },
-    ...(options.runTests ? [{ label: 'test' as const, command: ctx.config.target.testCommand }] : []),
-  ];
+
+  const tasks = options.tasks ?? [];
+  const allTasksHaveUnit = tasks.length > 0 && tasks.every(t => Boolean(t.compilationUnit));
+  const affectedUnits = allTasksHaveUnit
+    ? [...new Set(tasks.map(t => t.compilationUnit!))]
+    : [];
+
+  let useUnitScoped = false;
+  let unitPathsById = new Map<string, string>();
+  const hasUnitCommands = Boolean(
+    (runBuild && ctx.config.target.unitBuildCommand) ||
+    (runTests && ctx.config.target.unitTestCommand),
+  );
+  if (!options.fullWorkspace && affectedUnits.length > 0 && hasUnitCommands) {
+    const persistedUnits = await loadCompilationUnits(ctx);
+    unitPathsById = new Map(persistedUnits.map(u => [u.id, u.targetPath]));
+    const knownUnitIds = new Set<string>([
+      ...persistedUnits.map(u => u.id),
+      ...affectedUnits,
+    ]);
+    const totalUnits = Math.max(knownUnitIds.size, options.totalCompilationUnits ?? 0);
+    useUnitScoped = totalUnits > affectedUnits.length;
+  }
+
+  const checks: Array<{ label: 'build' | 'lint' | 'test'; command: string; taskId: string }> = [];
+
+  if (runBuild) {
+    if (useUnitScoped && ctx.config.target.unitBuildCommand) {
+      for (const unitId of affectedUnits) {
+        checks.push({
+          label: 'build',
+          command: resolveUnitCommand(ctx.config.target.unitBuildCommand, unitId, unitPathsById),
+          taskId: `${options.taskId}-${unitId}`,
+        });
+      }
+    } else if (ctx.config.target.buildCommand) {
+      checks.push({ label: 'build', command: ctx.config.target.buildCommand, taskId: options.taskId });
+    }
+  }
+
+  if (runLint && ctx.config.target.lintCommand) {
+    checks.push({ label: 'lint', command: ctx.config.target.lintCommand, taskId: options.taskId });
+  }
+
+  if (runTests) {
+    if (useUnitScoped && ctx.config.target.unitTestCommand) {
+      for (const unitId of affectedUnits) {
+        checks.push({
+          label: 'test',
+          command: resolveUnitCommand(ctx.config.target.unitTestCommand, unitId, unitPathsById),
+          taskId: `${options.taskId}-${unitId}`,
+        });
+      }
+    } else if (ctx.config.target.testCommand) {
+      checks.push({ label: 'test', command: ctx.config.target.testCommand, taskId: options.taskId });
+    }
+  }
+
   for (const check of checks) {
-    if (!check.command) continue;
-    const result = await runCommand(ctx, check.label, check.command, options.taskId, signal);
+    const result = await runCommand(ctx, check.label, check.command, check.taskId, signal);
     if (!result.success) {
       return { success: false, failedLabel: check.label, failedCommand: check.command, failure: result };
     }
@@ -191,8 +269,9 @@ export async function runEpochValidation(
  * Build a sync-epoch nested flow from pre-computed epochs.
  *
  * Each epoch owns a single shadow-Git transaction:
- *   snapshot -> parallel non-overlapping generation batches -> quiesce ->
- *   exclusive minor repasses -> validation/convergence -> durable accept ->
+ *   budget gate + snapshot -> parallel non-overlapping generation batches ->
+ *   quiesce -> exclusive minor repasses -> build/lint convergence ->
+ *   serial per-task test-writer -> optional test convergence -> durable accept ->
  *   optional Git publication -> target index & completion checkpoint -> release.
  */
 export function buildSyncEpochFlow(
@@ -208,6 +287,9 @@ export function buildSyncEpochFlow(
     : String(configuredMaxConvergence ?? 3);
   const testEveryN = epochConfig?.testEveryNEpochs ?? 2;
   const allEpochTasks = epochs.flatMap(ep => ep.tasks);
+  const totalCompilationUnits = new Set(
+    allEpochTasks.map(t => t.compilationUnit).filter((u): u is string => Boolean(u)),
+  ).size;
 
   for (let e = 0; e < epochs.length; e++) {
     const epoch = epochs[e]!;
@@ -217,10 +299,15 @@ export function buildSyncEpochFlow(
     const epochStages = subLevels.flatMap(level => splitTasksIntoSafeParallelBatches(level));
     const isLastEpoch = e === epochs.length - 1;
     const runTestsThisEpoch = isLastEpoch || ((e + 1) % testEveryN === 0);
+    // Periodic full-test epochs (when testEveryN > 1) and the final epoch always
+    // validate against the full workspace; other non-final epochs may use
+    // unit-scoped build/test commands when tasks touch a strict subset of units.
+    const fullWorkspaceValidation = isLastEpoch || (testEveryN > 1 && runTestsThisEpoch);
 
     const idPrefix = `epoch-${e}`;
     const label = `Epoch ${e}`;
     const targetChangeScope = `phase-4-epoch-${e}`;
+    const executionPrefix = `${SYNC_EPOCH_FLOW_ID}/epoch-${e}-`;
     const startId = `${idPrefix}-start`;
     const tasksId = `${idPrefix}-tasks`;
     const minorRepassId = `${idPrefix}-minor-repass`;
@@ -230,6 +317,12 @@ export function buildSyncEpochFlow(
     const recoveryId = `${idPrefix}-recovery`;
     const fixId = `${idPrefix}-fix`;
     const checkId = `${idPrefix}-check`;
+    const testWritersId = `${idPrefix}-test-writers`;
+    const testConvergenceId = `${idPrefix}-test-convergence`;
+    const testValidateId = `${idPrefix}-test-validate`;
+    const testRecoveryId = `${idPrefix}-test-recovery`;
+    const testFixId = `${idPrefix}-test-fix`;
+    const testCheckId = `${idPrefix}-test-check`;
     const commitId = `${idPrefix}-commit`;
     const epochCompletionRef = {
       executionId: `${SYNC_EPOCH_FLOW_ID}/${commitId}`,
@@ -242,9 +335,10 @@ export function buildSyncEpochFlow(
       id: startId,
       dependsOn: e > 0 ? [`epoch-${e - 1}-commit`] : undefined,
       run: async (c) => {
+        assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `epoch ${e}`);
         await c.context.targetChanges.begin(targetChangeScope, {
           taskIds: epochTaskIds,
-          executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-${e}-`,
+          executionScopePrefix: executionPrefix,
           completionRef: epochCompletionRef,
         });
         if (c.context.phase4Snapshot) c.context.phase4Snapshot.epochCount++;
@@ -298,10 +392,15 @@ export function buildSyncEpochFlow(
       id: minorRepassId,
       dependsOn: [tasksId],
       run: async (c) => {
-        for (const task of epochTasks) {
-          if (isStubsTask(task)) continue;
-          await runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
-            runMinorRepassSubstep(c.context, task, c.signal));
+        try {
+          for (const task of epochTasks) {
+            if (isStubsTask(task)) continue;
+            await runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
+              runMinorRepassSubstep(c.context, task, c.signal));
+          }
+        } catch (error) {
+          await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
+          throw error;
         }
       },
     }));
@@ -317,6 +416,8 @@ export function buildSyncEpochFlow(
       },
     }));
 
+    // Build & lint convergence runs before test-writer so tests are only authored
+    // and executed against code that already compiles cleanly.
     nodes.push(loop<MigrationFlowContext>({
       id: convergenceId,
       dependsOn: [syncEnterId],
@@ -326,7 +427,16 @@ export function buildSyncEpochFlow(
           id: validateId,
           run: async (c) => runEpochValidation(
             c.context,
-            { label, taskId: idPrefix, runTests: runTestsThisEpoch },
+            {
+              label,
+              taskId: idPrefix,
+              runBuild: true,
+              runLint: true,
+              runTests: false,
+              tasks: epochTasks,
+              totalCompilationUnits,
+              fullWorkspace: fullWorkspaceValidation,
+            },
             c.signal,
           ),
         }),
@@ -362,14 +472,25 @@ export function buildSyncEpochFlow(
       id: checkId,
       dependsOn: [convergenceId],
       run: async (c) => {
-        const result = c.getStepOutput<EpochValidationResult>(validateId);
-        if (result && !result.success) {
-          await rollbackScopeCandidate(
+        let result = c.getStepOutput<EpochValidationResult>(validateId);
+        if (result && !result.success && c.getStepOutput<boolean>(fixId) === true) {
+          result = await runEpochValidation(
             c.context,
-            targetChangeScope,
-            epochTaskIds,
-            `${SYNC_EPOCH_FLOW_ID}/epoch-${e}-`,
+            {
+              label,
+              taskId: idPrefix,
+              runBuild: true,
+              runLint: true,
+              runTests: false,
+              tasks: epochTasks,
+              totalCompilationUnits,
+              fullWorkspace: fullWorkspaceValidation,
+            },
+            c.signal,
           );
+        }
+        if (result && !result.success) {
+          await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
           await raiseTerminalExhaustion(c.context, {
             reasonCode: 'wave-convergence-exhausted',
             wave: e,
@@ -380,9 +501,116 @@ export function buildSyncEpochFlow(
       },
     }));
 
+    // Exclusive post-compilation test-writer stage: runs serially per non-stub
+    // task to avoid concurrent build-tool lock contention and shared test races.
+    nodes.push(step<MigrationFlowContext>({
+      id: testWritersId,
+      dependsOn: [checkId],
+      run: async (c) => {
+        try {
+          for (const task of epochTasks) {
+            if (isStubsTask(task)) continue;
+            await runTrackedPhase4TaskSubstep(c, task, 'test-writer', () =>
+              runTestWriterSubstep(c.context, task, c.signal));
+          }
+        } catch (error) {
+          await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
+          throw error;
+        }
+      },
+    }));
+
+    if (runTestsThisEpoch) {
+      nodes.push(loop<MigrationFlowContext>({
+        id: testConvergenceId,
+        dependsOn: [testWritersId],
+        maxIterations: maxConvergence,
+        do: [
+          step<MigrationFlowContext>({
+            id: testValidateId,
+            run: async (c) => {
+              const hasPriorTestFix = c.getStepOutput<boolean>(testFixId) !== undefined;
+              return runEpochValidation(
+                c.context,
+                {
+                  label,
+                  taskId: `${idPrefix}-test`,
+                  runBuild: hasPriorTestFix,
+                  runLint: hasPriorTestFix,
+                  runTests: true,
+                  tasks: epochTasks,
+                  totalCompilationUnits,
+                  fullWorkspace: fullWorkspaceValidation,
+                },
+                c.signal,
+              );
+            },
+          }),
+          conditional<MigrationFlowContext>({
+            id: testRecoveryId,
+            when: (c) => {
+              const result = c.getStepOutput<EpochValidationResult>(testValidateId);
+              return result?.success === false;
+            },
+            then: [step<MigrationFlowContext>({
+              id: testFixId,
+              run: async (c) => {
+                const validation = c.getStepOutput<EpochValidationResult>(testValidateId);
+                if (!validation) {
+                  throw new Error(
+                    `${label} test recovery triggered but no validation result found for step ${testValidateId}.`,
+                  );
+                }
+                return recoverEpochValidationFailure(
+                  c.context, e, epochTasks, validation, c.signal,
+                );
+              },
+            })],
+          }),
+        ],
+        until: (c) => {
+          const result = c.getStepOutput<EpochValidationResult>(testValidateId);
+          return result?.success === true;
+        },
+      }));
+
+      nodes.push(step<MigrationFlowContext>({
+        id: testCheckId,
+        dependsOn: [testConvergenceId],
+        run: async (c) => {
+          let result = c.getStepOutput<EpochValidationResult>(testValidateId);
+          if (result && !result.success && c.getStepOutput<boolean>(testFixId) === true) {
+            result = await runEpochValidation(
+              c.context,
+              {
+                label,
+                taskId: `${idPrefix}-test`,
+                runBuild: true,
+                runLint: true,
+                runTests: true,
+                tasks: epochTasks,
+                totalCompilationUnits,
+                fullWorkspace: fullWorkspaceValidation,
+              },
+              c.signal,
+            );
+          }
+          if (result && !result.success) {
+            await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
+            await raiseTerminalExhaustion(c.context, {
+              reasonCode: 'wave-convergence-exhausted',
+              wave: e,
+              check: 'epoch-validation',
+              summary: `${label} failed to converge after ${maxConvergenceLabel} iteration(s)`,
+            });
+          }
+        },
+      }));
+    }
+
     nodes.push(step<MigrationFlowContext>({
       id: commitId,
-      dependsOn: [checkId],
+      dependsOn: [runTestsThisEpoch ? testCheckId : testWritersId],
       run: async (c) => {
         const plannedTargetFiles = [...new Set(epochTasks.flatMap(t => t.targetFiles))];
         await finalizeEpochTransaction(

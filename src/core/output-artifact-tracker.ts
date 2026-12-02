@@ -6,7 +6,8 @@ import {
 } from '@cadre-dev/framework/runtime';
 import type { AgentName, AgentResult } from '../agents/types.js';
 import type { MigrationConfig } from '../config/schema.js';
-import { ensureDir, atomicWrite, fileExists, isPathInsideRoot } from '../util/fs.js';
+import { ensureDir, atomicWrite, isPathInsideRoot } from '../util/fs.js';
+import { isExcludedManagedDir } from './target-change-set.js';
 import { parseAamfOutput, MISSING_BLOCK_ERROR } from '../agents/agent-output-schemas.js';
 import { AGENT_REGISTRY, getOutputSchema } from '../agents/registry.js';
 import type { Logger } from '../logging/logger.js';
@@ -303,34 +304,64 @@ async function resolveContextOutputScope(contextPath: string, projectRoot?: stri
   return targetFiles.flatMap(path => normalizeInsideRoot(targetRoot, path, projectRoot) ?? []);
 }
 
+function isDisappearedEntryError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 async function listFilesRecursively(directory: string): Promise<OutputSnapshot> {
   const files = new Map<string, string>();
-  const entries = await readdir(directory, { withFileTypes: true });
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (err) {
+    if (isDisappearedEntryError(err)) return files;
+    throw err;
+  }
+  const siblingNames = new Set(entries.map(entry => entry.name));
   for (const entry of entries) {
     const path = join(directory, entry.name);
     if (entry.isDirectory()) {
+      if (isExcludedManagedDir(entry.name, siblingNames)) continue;
       for (const [nestedPath, signature] of await listFilesRecursively(path)) {
         files.set(nestedPath, signature);
       }
     } else if (entry.isFile()) {
-      files.set(path, await fileSignature(path));
+      const signature = await fileSignature(path);
+      if (signature !== undefined) {
+        files.set(path, signature);
+      }
     }
   }
   return files;
 }
 
-async function fileSignature(path: string): Promise<string> {
-  const metadata = await stat(path, { bigint: true });
-  return `${metadata.size}:${metadata.mtimeNs}`;
+async function fileSignature(path: string): Promise<string | undefined> {
+  try {
+    const metadata = await stat(path, { bigint: true });
+    return `${metadata.size}:${metadata.mtimeNs}`;
+  } catch (err) {
+    if (isDisappearedEntryError(err)) return undefined;
+    throw err;
+  }
 }
 
 export async function snapshotOutputFiles(contextPath: string, projectRoot?: string): Promise<OutputSnapshot> {
   const files = new Map<string, string>();
   for (const outputPath of await resolveContextOutputScope(contextPath, projectRoot)) {
-    if (!(await fileExists(outputPath))) continue;
-    const metadata = await stat(outputPath);
-    if (metadata.isFile()) files.set(outputPath, await fileSignature(outputPath));
-    if (metadata.isDirectory()) {
+    let metadata;
+    try {
+      metadata = await stat(outputPath);
+    } catch (err) {
+      if (isDisappearedEntryError(err)) continue;
+      throw err;
+    }
+    if (metadata.isFile()) {
+      const signature = await fileSignature(outputPath);
+      if (signature !== undefined) {
+        files.set(outputPath, signature);
+      }
+    } else if (metadata.isDirectory()) {
       for (const [path, signature] of await listFilesRecursively(outputPath)) {
         files.set(path, signature);
       }
