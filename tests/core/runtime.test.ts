@@ -746,7 +746,15 @@ describe('MigrationRuntime', () => {
       state.failedTasks = [{ taskId: 'failed', attempts: 3, lastError: 'boom', recoveryAttempted: true }];
       state.blockedTasks = ['blocked'];
       state.terminalExhaustion = { reasonCode: 'task-retries-exhausted', taskId: 'failed' };
-      state.__flowCheckpoint = { flowId: 'aamf-migration', status: 'failed', completedExecutionIds: [] };
+      state.__flowCheckpoint = {
+        flowId: 'aamf-migration',
+        status: 'failed',
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        completedExecutionIds: [],
+        outputs: {},
+        executionOutputs: {},
+      };
       await checkpoint.save(state);
       const checkpointPath = join(root, 'state', 'checkpoint.json');
       const before = await readFile(checkpointPath);
@@ -839,8 +847,9 @@ describe('MigrationRuntime', () => {
       const logger = new Logger({ logDir: join(root, 'logs'), level: 'error', console: false });
       const checkpoint = new CheckpointManager(root, logger);
       const state = await checkpoint.load('demo');
-      state.completedPhases = [0, 1, 2, 3, 4, 5, 6];
-      state.currentPhase = 6;
+      for (let p = 0; p <= 6; p++) {
+        await checkpoint.completePhase(p, `/out/${p}`);
+      }
       state.tokenUsage = { total: 321, byPhase: { 4: 321 }, byAgent: { 'code-migrator': 321 } };
       state.metricsCount = 12;
       state.cumulativeDurationMs = 45_000;

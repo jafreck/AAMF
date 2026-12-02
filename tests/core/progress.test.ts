@@ -393,6 +393,9 @@ describe('ProgressWriter', () => {
         cumulativeDurationMs: 0,
         completedTaskDurationsMs: [],
         metricsCount: 0,
+        phase3aComplete: false,
+        scaffoldComplete: false,
+        phaseCursors: {},
       };
 
       writer.reconstructFromCheckpoint(state);
@@ -428,6 +431,9 @@ describe('ProgressWriter', () => {
         cumulativeDurationMs: 0,
         completedTaskDurationsMs: [],
         metricsCount: 0,
+        phase3aComplete: false,
+        scaffoldComplete: false,
+        phaseCursors: {},
       };
 
       writer.reconstructFromCheckpoint(state);
@@ -460,6 +466,9 @@ describe('ProgressWriter', () => {
         cumulativeDurationMs: 0,
         completedTaskDurationsMs: [],
         metricsCount: 0,
+        phase3aComplete: false,
+        scaffoldComplete: false,
+        phaseCursors: {},
         adjudicationEvents: [
           {
             decision: 'false_positive',
@@ -500,6 +509,9 @@ describe('ProgressWriter', () => {
         cumulativeDurationMs: 0,
         completedTaskDurationsMs: [],
         metricsCount: 0,
+        phase3aComplete: false,
+        scaffoldComplete: false,
+        phaseCursors: {},
         terminalExhaustion: {
           reasonCode: 'wave-convergence-exhausted',
           wave: 3,

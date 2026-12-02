@@ -54,9 +54,7 @@ describe('launchKnowledgeBuilder', () => {
     env = await setupFlowTest(launcherFn);
 
     // Mark phase 2 as complete in checkpoint
-    const state = env.checkpoint.getState();
-    state.completedPhases.push(2);
-    await env.checkpoint.save(state);
+    await env.checkpoint.completePhase(2, env.ctx.paths.knowledgeBaseDir);
 
     const result = await launchKnowledgeBuilder(env.flowCtx);
 
@@ -104,9 +102,7 @@ describe('launchMigrationPlanner', () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
 
-    const state = env.checkpoint.getState();
-    state.phase3aComplete = true;
-    await env.checkpoint.save(state);
+    await env.checkpoint.completePhase3a();
 
     const result = await launchMigrationPlanner(env.flowCtx);
 

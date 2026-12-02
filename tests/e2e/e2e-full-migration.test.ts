@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rm, readdir, readFile } from 'node:fs/promises';
 import { MigrationRuntime } from '../../src/core/runtime.js';
+import { deriveCompletedPhases } from '../../src/core/checkpoint.js';
 import { fileExists } from '../../src/util/fs.js';
 import { e2eRuntimePaths, keepE2eArtifacts, validateE2ePreflight } from '../helpers/e2e.js';
 
@@ -154,7 +155,7 @@ describe.skipIf(!runE2E)('E2E Full Migration', () => {
 
     const checkpoint = JSON.parse(await readFile(checkpointPath, 'utf-8'));
     expect(checkpoint.projectName).toBe('tiny-calc-migration');
-    expect(checkpoint.completedPhases).toEqual(expect.arrayContaining([0, 1, 2, 3, 4, 5, 6, 7, 8]));
+    expect(deriveCompletedPhases(checkpoint.__flowCheckpoint)).toEqual(expect.arrayContaining([0, 1, 2, 3, 4, 5, 6, 7, 8]));
   });
 
   it('should create progress.md covering every phase', async () => {

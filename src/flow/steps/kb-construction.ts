@@ -17,8 +17,7 @@ export async function launchKnowledgeBuilder(
   const start = Date.now();
   const outputPath = ctx.paths.knowledgeBaseDir;
 
-  const checkpointState = ctx.checkpoint.getState();
-  if (checkpointState.completedPhases.includes(2)) {
+  if (ctx.checkpoint.getCompletedPhases().includes(2)) {
     ctx.logger.info('Phase 2 skipped on resume — knowledge base already built');
     return { phase: 2, name: 'Knowledge Base Construction', success: true, outputPath, duration: Date.now() - start };
   }

@@ -198,14 +198,11 @@ describe('launchE2eSuiteWriters — budget and retry', () => {
     ]);
 
     // Mark suite as completed
-    const state = env.checkpoint.getState();
-    state.phaseCursors ??= {};
-    state.phaseCursors['6'] = {
+    await env.checkpoint.setPhaseCursor('6', {
       completedAgents: [],
       completedSuites: ['suite-001'],
       lastSuccessfulStep: 'completed-suite-suite-001',
-    };
-    await env.checkpoint.save(state);
+    });
 
     await launchE2eSuiteWriters(env.flowCtx);
     // Should report the total suite count but not invoke any writers
@@ -498,8 +495,9 @@ describe('runIdiomaticRefactorPipeline — failure paths', () => {
     env = await setupFlowTest(launcherFn);
 
     await expect(runIdiomaticRefactorPipeline(env.flowCtx)).rejects.toThrow(/Phase 7.*failed/);
-    expect(env.checkpoint.getState().phaseCursors?.['7']?.completedTaskIds ?? []).not.toContain('idiomatic-1');
-    expect(env.checkpoint.getState().phaseCursors?.['7']).toEqual({ iteration: 0, issueIndex: 0 });
+    expect(env.checkpoint.getState().phaseCursors['7']?.completedTaskIds ?? []).not.toContain('idiomatic-1');
+    expect(env.checkpoint.getState().phaseCursors['7']).toBeUndefined();
+    expect(env.checkpoint.getPhaseCursor('7')).toEqual({ iteration: 0, issueIndex: 0 });
   });
 
   it('serializes otherwise-independent idiomatic tasks that edit the same file', async () => {

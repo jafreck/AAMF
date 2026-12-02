@@ -954,22 +954,12 @@ function rehydrateParityFromLog(ctx: MigrationFlowContext, taskId: string): Pari
 
 // ─── Phase 4 Checkpoint Helpers ──────────────────────────────────────────
 
-function getPhaseCursors(ctx: MigrationFlowContext) {
-  const state = ctx.checkpoint.getState();
-  state.phaseCursors ??= {};
-  return state.phaseCursors;
-}
-
 export function getPhase4TaskState(ctx: MigrationFlowContext, taskId: string): Phase4TaskSubstepState {
-  const phaseCursors = getPhaseCursors(ctx);
-  phaseCursors['4'] ??= { tasks: {} };
-  phaseCursors['4'].tasks ??= {};
-  phaseCursors['4'].tasks[taskId] ??= { completedSubsteps: [] };
-  return phaseCursors['4'].tasks[taskId];
+  return ctx.checkpoint.getPhase4TaskState(taskId);
 }
 
 export function hasPhase4Substep(ctx: MigrationFlowContext, taskId: string, substep: Phase4TaskSubstep): boolean {
-  return getPhase4TaskState(ctx, taskId).completedSubsteps.includes(substep);
+  return ctx.checkpoint.getPhase4TaskState(taskId).completedSubsteps.includes(substep);
 }
 
 export function registerPhase4TaskScope(
@@ -977,17 +967,15 @@ export function registerPhase4TaskScope(
   taskId: string,
   scopeExecutionPrefix: string,
 ): void {
-  getPhase4TaskState(ctx, taskId).scopeExecutionPrefix = scopeExecutionPrefix;
+  ctx.checkpoint.registerPhase4TaskScope(taskId, scopeExecutionPrefix);
 }
 
 export async function markPhase4TaskStarted(ctx: MigrationFlowContext, taskId: string): Promise<void> {
-  const taskState = getPhase4TaskState(ctx, taskId);
-  taskState.startedAtMs = Date.now();
-  await ctx.checkpoint.save(ctx.checkpoint.getState());
+  await ctx.checkpoint.markPhase4TaskStarted(taskId);
 }
 
 export function getPhase4TaskDuration(ctx: MigrationFlowContext, taskId: string): number | undefined {
-  const startedAtMs = getPhase4TaskState(ctx, taskId).startedAtMs;
+  const startedAtMs = ctx.checkpoint.getPhase4TaskState(taskId).startedAtMs;
   return startedAtMs === undefined ? undefined : Math.max(0, Date.now() - startedAtMs);
 }
 
@@ -997,60 +985,31 @@ export async function markPhase4Substep(
   substep: Phase4TaskSubstep,
   executionId?: string,
 ): Promise<void> {
-  const taskState = getPhase4TaskState(ctx, taskId);
-  if (!taskState.completedSubsteps.includes(substep)) taskState.completedSubsteps.push(substep);
-  taskState.lastSuccessfulStep = substep;
-  if (executionId) {
-    taskState.executionIds ??= {};
-    taskState.executionIds[substep] = executionId;
-  }
-  await ctx.checkpoint.save(ctx.checkpoint.getState());
+  await ctx.checkpoint.markPhase4Substep(taskId, substep, executionId);
 }
 
 // Phase 5/6/7 cursors
 
 export function getPhase5Cursor(ctx: MigrationFlowContext): import('../../core/checkpoint.js').Phase5Cursor {
-  const phaseCursors = getPhaseCursors(ctx);
-  phaseCursors['5'] ??= { iteration: 0, fixIndex: 0 };
-  phaseCursors['5'].iteration ??= 0;
-  phaseCursors['5'].fixIndex ??= 0;
-  phaseCursors['5'].hadUnresolvedFixes ??= false;
-  return phaseCursors['5'];
+  return ctx.checkpoint.getPhaseCursor('5');
 }
 
 export async function savePhase5Cursor(ctx: MigrationFlowContext, cursor: import('../../core/checkpoint.js').Phase5Cursor): Promise<void> {
-  getPhaseCursors(ctx)['5'] = cursor;
-  await ctx.checkpoint.save(ctx.checkpoint.getState());
+  await ctx.checkpoint.setPhaseCursor('5', cursor);
 }
 
 export function getPhase6Cursor(ctx: MigrationFlowContext): { completedAgents: string[]; completedSuites: string[]; lastSuccessfulStep?: string } {
-  const phaseCursors = getPhaseCursors(ctx);
-  phaseCursors['6'] ??= { completedAgents: [] };
-  phaseCursors['6'].completedAgents ??= [];
-  phaseCursors['6'].completedSuites ??= [];
-  return phaseCursors['6'] as { completedAgents: string[]; completedSuites: string[]; lastSuccessfulStep?: string };
+  return ctx.checkpoint.getPhaseCursor('6');
 }
 
 export async function savePhase6Cursor(ctx: MigrationFlowContext, cursor: { completedAgents: string[]; completedSuites?: string[]; lastSuccessfulStep?: string }): Promise<void> {
-  getPhaseCursors(ctx)['6'] = cursor;
-  await ctx.checkpoint.save(ctx.checkpoint.getState());
+  await ctx.checkpoint.setPhaseCursor('6', cursor);
 }
 
-export function getPhase7Cursor(ctx: MigrationFlowContext): {
-  iteration: number; issueIndex: number; currentFile?: string; lastSuccessfulStep?: string;
-  reviewArtifact?: string; taskArtifact?: string; taskIndex?: number; completedTaskIds?: string[];
-} {
-  const phaseCursors = getPhaseCursors(ctx);
-  phaseCursors['7'] ??= { iteration: 0, issueIndex: 0 };
-  phaseCursors['7'].iteration ??= 0;
-  phaseCursors['7'].issueIndex ??= 0;
-  return phaseCursors['7'];
+export function getPhase7Cursor(ctx: MigrationFlowContext): import('../../core/checkpoint.js').Phase7Cursor {
+  return ctx.checkpoint.getPhaseCursor('7');
 }
 
-export async function savePhase7Cursor(ctx: MigrationFlowContext, cursor: {
-  iteration: number; issueIndex: number; currentFile?: string; lastSuccessfulStep?: string;
-  reviewArtifact?: string; taskArtifact?: string; taskIndex?: number; completedTaskIds?: string[];
-}): Promise<void> {
-  getPhaseCursors(ctx)['7'] = cursor;
-  await ctx.checkpoint.save(ctx.checkpoint.getState());
+export async function savePhase7Cursor(ctx: MigrationFlowContext, cursor: import('../../core/checkpoint.js').Phase7Cursor): Promise<void> {
+  await ctx.checkpoint.setPhaseCursor('7', cursor);
 }

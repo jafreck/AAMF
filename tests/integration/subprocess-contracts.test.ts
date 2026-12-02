@@ -6,6 +6,7 @@ import { join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listFiles, listSymbols, openReadOnly } from '@jafreck/lore';
 import { MigrationRuntime } from '../../src/core/runtime.js';
+import { deriveCompletedPhases } from '../../src/core/checkpoint.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
 import { AgentLauncher } from '../../src/core/agent-launcher.js';
 import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
@@ -455,9 +456,11 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(await fileExists(paths.checkpointFile)).toBe(true);
 
     const checkpointAfterPhase4 = JSON.parse(await readFile(paths.checkpointFile, 'utf-8')) as {
-      completedPhases: number[];
+      __flowCheckpoint?: Record<string, unknown>;
     };
-    expect(checkpointAfterPhase4.completedPhases).toEqual(expect.arrayContaining([0, 1, 2, 3, 4]));
+    expect(deriveCompletedPhases(checkpointAfterPhase4.__flowCheckpoint)).toEqual(
+      expect.arrayContaining([0, 1, 2, 3, 4]),
+    );
 
     const traceBeforeResume = await readTrace(fixture.traceFile);
     expect(traceBeforeResume.some(entry => entry.phase === 4)).toBe(true);
