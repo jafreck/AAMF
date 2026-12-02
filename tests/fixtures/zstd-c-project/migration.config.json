@@ -120,8 +120,8 @@
     }
   },
   "models": {
-    "default": "gpt-6-astra",
-    "failureRecovery": "gpt-6-astra"
+    "default": "gpt-6.2-astra",
+    "failureRecovery": "gpt-6.2-astra"
   },
   "agentBackend": {
     "runtime": "copilot",

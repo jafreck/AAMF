@@ -41,7 +41,7 @@
     }
   },
   "models": {
-    "default": "claude-sonnet-4.6"
+    "default": "claude-sonnet-5.5"
   },
   "agentBackend": {
     "runtime": "copilot",

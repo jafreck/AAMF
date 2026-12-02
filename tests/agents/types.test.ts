@@ -193,7 +193,7 @@ describe('AgentInvocation', () => {
       phase: 4,
       workItemId: 'task-001',
       timeout: 60_000,
-      modelOverride: 'gpt-4.1',
+      modelOverride: 'gpt-6.2-sol',
       invocationId: 'inv-123',
       extensions: {
         progressDir: '/tmp/progress',
@@ -413,7 +413,7 @@ describe('InvocationMetric', () => {
       maxAttempts: 3,
       wasRetry: false,
       status: 'success',
-      model: 'claude-opus-4',
+      model: 'claude-opus-5.5',
       tokensPrompt: 1000,
       tokensCompletion: 500,
       tokensTotal: 1500,
@@ -436,7 +436,7 @@ describe('InvocationMetric', () => {
     expect(metric.maxAttempts).toBe(3);
     expect(metric.wasRetry).toBe(false);
     expect(metric.status).toBe('success');
-    expect(metric.model).toBe('claude-opus-4');
+    expect(metric.model).toBe('claude-opus-5.5');
     expect(metric.tokensPrompt).toBe(1000);
     expect(metric.tokensCompletion).toBe(500);
     expect(metric.tokensTotal).toBe(1500);
@@ -585,13 +585,13 @@ describe('RoutingDecision', () => {
   it('should construct with all required fields', () => {
     const decision: RoutingDecision = {
       tier: 'heavy',
-      selectedModel: 'claude-opus-4.5',
+      selectedModel: 'claude-opus-5.5',
       reason: 'complexity score exceeded heavy threshold',
       score: 55,
       escalated: false,
     };
     expect(decision.tier).toBe('heavy');
-    expect(decision.selectedModel).toBe('claude-opus-4.5');
+    expect(decision.selectedModel).toBe('claude-opus-5.5');
     expect(decision.reason).toBe('complexity score exceeded heavy threshold');
     expect(decision.score).toBe(55);
     expect(decision.escalated).toBe(false);
@@ -600,7 +600,7 @@ describe('RoutingDecision', () => {
   it('should represent an escalated decision', () => {
     const decision: RoutingDecision = {
       tier: 'critical',
-      selectedModel: 'claude-opus-4.6',
+      selectedModel: 'gpt-6.2-sol',
       reason: 'retry escalation at attempt 2',
       score: 80,
       escalated: true,

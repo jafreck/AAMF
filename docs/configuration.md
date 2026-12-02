@@ -82,12 +82,12 @@ Create a `migration.config.json` file in your project root. Below is a full refe
     }
   },
   "models": {
-    "default": "claude-sonnet-4.6",
-    "failureRecovery": "claude-opus-4.6",
+    "default": "claude-sonnet-5.5",
+    "failureRecovery": "claude-opus-5.5",
     "routing": {
       "enabled": true,
-      "heavy": "claude-opus-4.6",
-      "critical": "claude-opus-4.6",
+      "heavy": "claude-opus-5.5",
+      "critical": "claude-opus-5.5",
       "heavyThreshold": 40,
       "criticalThreshold": 70,
       "escalateOnRetryAttempt": 2

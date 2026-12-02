@@ -38,7 +38,7 @@ function mockContext(overrides: Record<string, unknown> = {}): MigrationFlowCont
       projectName: 'test-project',
       source: { path: '/src', language: 'python' },
       target: { language: 'typescript', outputPath: '/out', framework: 'node' },
-      models: { default: 'claude-sonnet-4', routing: { enabled: false } },
+      models: { default: 'claude-sonnet-5.5', routing: { enabled: false } },
       agentBackend: { runtime: 'copilot', timeout: 300_000 },
       options: {
         git: { enabled: false },
@@ -226,7 +226,7 @@ describe('isTransientModelFailure', () => {
 describe('getConfiguredRuntimeModel', () => {
   it('should return config model', () => {
     const ctx = mockContext();
-    expect(getConfiguredRuntimeModel(ctx)).toBe('claude-sonnet-4');
+    expect(getConfiguredRuntimeModel(ctx)).toBe('claude-sonnet-5.5');
   });
 
   it('should label an unconfigured backend model as cli-default', () => {
@@ -296,20 +296,20 @@ describe('getFailureRecoveryModel', () => {
   });
 
   it('should return the configured model', () => {
-    const ctx = mockContext({ models: { default: 'claude-sonnet-4', failureRecovery: 'claude-opus-4' } });
-    expect(getFailureRecoveryModel(ctx)).toBe('claude-opus-4');
+    const ctx = mockContext({ models: { default: 'claude-sonnet-5.5', failureRecovery: 'claude-opus-5.5' } });
+    expect(getFailureRecoveryModel(ctx)).toBe('claude-opus-5.5');
   });
 });
 
 describe('getDefaultRoutingModel', () => {
   it('should use models.default when routing is configured', () => {
-    const ctx = mockContext({ models: { default: 'gpt-4o', routing: { enabled: true } } });
-    expect(getDefaultRoutingModel(ctx)).toBe('gpt-4o');
+    const ctx = mockContext({ models: { default: 'gpt-6.2-sol', routing: { enabled: true } } });
+    expect(getDefaultRoutingModel(ctx)).toBe('gpt-6.2-sol');
   });
 
   it('should fall back to models.default', () => {
     const ctx = mockContext();
-    expect(getDefaultRoutingModel(ctx)).toBe('claude-sonnet-4');
+    expect(getDefaultRoutingModel(ctx)).toBe('claude-sonnet-5.5');
   });
 });
 
@@ -606,9 +606,9 @@ describe('buildInvocation', () => {
   });
 
   it('should apply failureRecoveryModel for parity-failure-resolver', () => {
-    const ctx = mockContext({ models: { default: 'claude-sonnet-4', failureRecovery: 'gpt-4o-fallback' } });
+    const ctx = mockContext({ models: { default: 'claude-sonnet-5.5', failureRecovery: 'gpt-6.2-astra' } });
     const inv = buildInvocation(ctx, 'parity-failure-resolver', { contextPath: '/tmp/ctx.json', outputPath: '/tmp/out' }, 4);
-    expect(inv.modelOverride).toBe('gpt-4o-fallback');
+    expect(inv.modelOverride).toBe('gpt-6.2-astra');
   });
 
   it('should not set mcpConfig when kbServer is undefined', () => {

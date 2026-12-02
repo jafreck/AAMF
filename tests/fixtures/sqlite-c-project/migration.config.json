@@ -45,11 +45,11 @@
     }
   },
   "models": {
-    "default": "claude-sonnet-4.6",
+    "default": "claude-sonnet-5.5",
     "routing": {
       "enabled": true,
-      "heavy": "claude-opus-4.6",
-      "critical": "claude-opus-4.6",
+      "heavy": "claude-opus-5.5",
+      "critical": "claude-opus-5.5",
       "heavyThreshold": 30,
       "criticalThreshold": 55
     }

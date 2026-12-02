@@ -21,7 +21,7 @@ function makeMetric(overrides?: Partial<InvocationMetric>): InvocationMetric {
     maxAttempts: 3,
     wasRetry: false,
     status: 'success',
-    model: 'claude-opus-4',
+    model: 'claude-opus-5.5',
     tokensPrompt: 1000,
     tokensCompletion: 500,
     tokensTotal: 1500,
