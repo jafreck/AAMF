@@ -24,6 +24,8 @@ export interface TargetIndexerOptions {
   execution?: IndexExecutionOptions;
   /** Additional exclude globs merged with default target build-cache exclusions. */
   excludeGlobs?: readonly string[];
+  /** Enable SCIP semantic indexing when constructing a builder. */
+  scip?: boolean;
 }
 
 export const DEFAULT_TARGET_EXCLUDE_GLOBS = [
@@ -47,6 +49,7 @@ export type TargetIndexBuilderFactory = (
 interface PendingIndexRequest {
   files: string[];
   forceBuild: boolean;
+  useScip: boolean;
   resolve: () => void;
   reject: (error: unknown) => void;
 }
@@ -63,6 +66,7 @@ const createLoreBuilder: TargetIndexBuilderFactory = async (dbPath, rootDir, opt
     undefined,
     {
       lsp: false,
+      ...(options?.scip ? { scip: true } : {}),
       ...(options?.execution ? { execution: options.execution } : {}),
     },
   );
@@ -100,8 +104,18 @@ export class TargetIndexer {
   }
 
   /** Full build of the target index from scratch. */
-  async build(): Promise<void> {
-    return this.enqueue([], true);
+  async build(options?: { scip?: boolean }): Promise<void> {
+    return this.enqueue([], true, options?.scip === true);
+  }
+
+  /**
+   * Perform a full semantic rebuild using SCIP (for compilation-unit boundaries)
+   * when `options.execution.allowSubprocessExecution === true`. Falls back
+   * gracefully to a tree-sitter build if subprocess execution is disabled or
+   * SCIP fails so target indexing never blocks a migration.
+   */
+  async rebuildWithScip(): Promise<void> {
+    return this.enqueue([], true, true);
   }
 
   /**
@@ -110,7 +124,7 @@ export class TargetIndexer {
    */
   async updateForFiles(changedFiles: string[]): Promise<void> {
     if (changedFiles.length === 0) return;
-    return this.enqueue(changedFiles, false);
+    return this.enqueue(changedFiles, false, false);
   }
 
   /** Whether the target index DB has been built at least once. */
@@ -134,9 +148,9 @@ export class TargetIndexer {
     ]);
   }
 
-  private enqueue(files: string[], forceBuild: boolean): Promise<void> {
+  private enqueue(files: string[], forceBuild: boolean, useScip: boolean): Promise<void> {
     const request = new Promise<void>((resolve, reject) => {
-      this.pending.push({ files: [...new Set(files)], forceBuild, resolve, reject });
+      this.pending.push({ files: [...new Set(files)], forceBuild, useScip, resolve, reject });
     });
     this.ensureDrain();
     return request;
@@ -157,9 +171,10 @@ export class TargetIndexer {
       const requests = this.pending.splice(0);
       const files = [...new Set(requests.flatMap(request => request.files))].sort();
       const forceBuild = requests.some(request => request.forceBuild);
+      const useScip = requests.some(request => request.useScip);
 
       try {
-        await this.applyUpdate(files, forceBuild);
+        await this.applyUpdate(files, forceBuild, useScip);
         for (const request of requests) request.resolve();
       } catch (error) {
         for (const request of requests) request.reject(error);
@@ -167,7 +182,40 @@ export class TargetIndexer {
     }
   }
 
-  private async applyUpdate(files: string[], forceBuild: boolean): Promise<void> {
+  private async applyUpdate(files: string[], forceBuild: boolean, useScip: boolean): Promise<void> {
+    if (useScip) {
+      if (this.options.execution?.allowSubprocessExecution === true) {
+        try {
+          const scipBuilder = await this.createBuilder(
+            this.dbPath,
+            this.rootDir,
+            { ...this.options, scip: true },
+          );
+          await scipBuilder.build();
+          // Clear cached tree-sitter builder so future incremental updates open fresh state.
+          this.builder = undefined;
+          const wasInitialBuild = !this.built;
+          this.built = true;
+          this.logger.info('Target index rebuilt with SCIP');
+          if (wasInitialBuild && this.onFirstBuild) {
+            const callback = this.onFirstBuild;
+            this.onFirstBuild = undefined;
+            await callback();
+          }
+          return;
+        } catch (error) {
+          this.builder = undefined;
+          this.logger.warn(
+            `Target index SCIP rebuild failed; falling back to tree-sitter build: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      } else {
+        this.logger.debug(
+          'Target index SCIP rebuild skipped (allowSubprocessExecution disabled); using tree-sitter build',
+        );
+      }
+    }
+
     const builder = await this.getBuilder();
     if (!this.built || forceBuild) {
       try {

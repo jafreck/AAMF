@@ -20,6 +20,13 @@ The runtime provides a pre-computed **dependency summary** at the path given by 
 
 **Read this file early** and use its module and component data to organize your knowledge base documents. Connected components define natural module boundaries — use them to decide which files to document together. SCCs identify tightly coupled code that downstream agents will need to handle as a unit.
 
+## Scoped Chunk & Synthesis Modes
+
+For large multi-component codebases, the runtime invokes you in two stages:
+
+- **Chunk worker mode** (`payload.moduleGroups` / `payload.chunkScope` present): Document **only** the modules and files assigned to your chunk, writing their per-module files under `knowledge-base/modules/{module-name}.md`. Do **not** write top-level overview files (`index.md`, `architecture.md`, `patterns.md`, `data-models.md`, `integrations.md`) — a separate synthesis step handles those.
+- **Synthesis mode** (`payload.synthesisOnly` is `true`): Read the already-written module documents listed in `payload.moduleDocs` together with `payload.dependencySummaryPath`, and synthesize the top-level documents (`index.md`, `architecture.md`, `patterns.md`, `data-models.md`, `integrations.md`) linking to each module doc. Do **not** rewrite existing module docs.
+
 ## Responsibilities
 
 1. **Architecture Documentation**
