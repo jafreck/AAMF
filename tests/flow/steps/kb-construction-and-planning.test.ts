@@ -8,8 +8,14 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { join } from 'node:path';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
+import { openDb, presentationLineToStorage } from '@jafreck/lore';
+import { FlowRunner } from '@cadre-dev/framework/flow';
 import { launchKnowledgeBuilder } from '../../../src/flow/steps/kb-construction.js';
 import { launchMigrationPlanner } from '../../../src/flow/steps/planning.js';
+import { buildPhase4Subflow, computePhase4Concurrency } from '../../../src/flow/steps/migration.js';
+import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
+import type { MigrationFlowContext } from '../../../src/flow/context.js';
+import type { AgentContext, CompilationUnit, MigrationTask } from '../../../src/agents/types.js';
 import { ScenarioPromptCatalog } from '../../../src/agents/prompt-catalog.js';
 import { buildScenarioInvocationRequest, toFrameworkInvocation } from '../../../src/core/agent-launcher.js';
 import { fileExists } from '../../../src/util/fs.js';
@@ -227,5 +233,118 @@ describe('launchMigrationPlanner', () => {
     // Scaffold should have been marked complete
     const state = env.checkpoint.getState();
     expect(state.scaffoldComplete).toBe(true);
+  });
+
+  it('re-projects tasks-merged.json and compilation-units.json and feeds re-projected tasks into Phase 4', async () => {
+    const baseLauncher = createMockLauncher();
+    const launcherFn = async (invocation: Parameters<typeof baseLauncher>[0]) => {
+      if (invocation.agent === 'migration-planner') {
+        const planningDir = env.ctx.paths.artifactsPlanningDir;
+        await mkdir(planningDir, { recursive: true });
+        await writeFile(env.ctx.paths.strategyFile, '# Strategy\n');
+        await writeFile(join(planningDir, 'compilation-units.json'), JSON.stringify([
+          {
+            id: 'core', name: 'Core', targetPath: 'crates/core',
+            sourceFiles: ['src/core.c'], dependsOn: [],
+          },
+          {
+            id: 'app', name: 'App', targetPath: 'crates/app',
+            sourceFiles: ['src/app.c'], dependsOn: [],
+          },
+        ] satisfies CompilationUnit[], null, 2));
+      }
+      return baseLauncher(invocation);
+    };
+
+    env = await setupFlowTest(launcherFn, {
+      source: { path: '/repo', language: 'c' },
+      target: { language: 'rust' },
+    });
+
+    // Populate a real Lore SQLite KB with cross-unit dependency app -> core
+    const db = openDb(env.ctx.paths.kbDbFile);
+    db.prepare(`INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES ('', 0)`).run();
+    const coreFileId = Number(db.prepare('INSERT INTO files (path, language) VALUES (?, ?)').run('/repo/src/core.c', 'c').lastInsertRowid);
+    const appFileId = Number(db.prepare('INSERT INTO files (path, language) VALUES (?, ?)').run('/repo/src/app.c', 'c').lastInsertRowid);
+    const coreSymId = Number(db.prepare(
+      'INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)',
+    ).run(coreFileId, 'core_fn', 'function', presentationLineToStorage(1), presentationLineToStorage(80)).lastInsertRowid);
+    const appSymId = Number(db.prepare(
+      'INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)',
+    ).run(appFileId, 'app_fn', 'function', presentationLineToStorage(1), presentationLineToStorage(80)).lastInsertRowid);
+    db.prepare(
+      `INSERT INTO symbol_refs (caller_id, callee_id, callee_name, call_line, file_id, resolution_method)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(appSymId, coreSymId, 'core_fn', presentationLineToStorage(10), appFileId, 'name_unique');
+    db.close();
+
+    // Simulate stale Phase 1 output (before compilation units existed)
+    const stalePhase1Output = {
+      phase: 1,
+      name: 'Task Graph Construction',
+      success: true,
+      duration: 10,
+      tasks: [{
+        id: 'stale-task-0',
+        name: 'stale',
+        sourceFiles: ['/repo/src/core.c'],
+        targetFiles: [join(env.ctx.config.target.outputPath, 'src/core.rs')],
+        knowledgeBaseRef: 'kb/core',
+        dependencies: [],
+        complexity: 'simple' as const,
+        description: 'Stale Phase 1 task',
+        acceptanceCriteria: [],
+        parityChecks: [],
+      }],
+      sccs: [],
+      compilationUnits: [],
+    };
+
+    const planResult = await launchMigrationPlanner(env.flowCtx);
+    expect(planResult.success).toBe(true);
+    expect(planResult.outputPath).toBe(env.ctx.paths.strategyFile);
+
+    // Persisted tasks-merged.json and compilation-units.json reflect re-projection
+    const persistedTasks = JSON.parse(
+      await readFile(join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'), 'utf-8'),
+    ) as MigrationTask[];
+    const persistedUnits = JSON.parse(
+      await readFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), 'utf-8'),
+    ) as CompilationUnit[];
+
+    expect(persistedTasks).toHaveLength(2);
+    const coreTask = persistedTasks.find(t => t.sourceFiles.includes('/repo/src/core.c'))!;
+    const appTask = persistedTasks.find(t => t.sourceFiles.includes('/repo/src/app.c'))!;
+    expect(coreTask.compilationUnit).toBe('core');
+    expect(coreTask.targetFiles).toEqual([join(env.ctx.config.target.outputPath, 'crates/core/src/core.rs')]);
+    expect(appTask.compilationUnit).toBe('app');
+    expect(appTask.targetFiles).toEqual([join(env.ctx.config.target.outputPath, 'crates/app/src/app.rs')]);
+    expect(persistedUnits.find(u => u.id === 'app')!.dependsOn).toContain('core');
+
+    // Phase 4 receives re-projected tasks even when stale Phase 1 TaskGraphOutput is passed
+    const subflow = await buildPhase4Subflow(env.flowCtx, stalePhase1Output);
+    const runner = new FlowRunner<MigrationFlowContext>();
+    const runResult = await runner.run(subflow, env.ctx, {
+      checkpoint: new Phase4CheckpointAdapter(env.checkpoint),
+      concurrency: computePhase4Concurrency(env.ctx),
+    });
+    expect(runResult.status).toBe('completed');
+
+    const migratorInvs = env.mockLauncher.invocations.filter(i => i.agent === 'code-migrator');
+    expect(migratorInvs).toHaveLength(2);
+    const contexts = await Promise.all(
+      migratorInvs.map(async inv => JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext),
+    );
+    const unitIds = contexts
+      .map(c => String((c.payload?.taskScope as Record<string, unknown> | undefined)?.compilationUnit))
+      .sort((a, b) => a.localeCompare(b));
+    expect(unitIds).toEqual(['app', 'core']);
+    expect(contexts.every(c => c.inputFiles.includes(env.ctx.paths.strategyFile))).toBe(true);
+
+    // On resume (no in-memory phase1TaskGraphResult), Phase 4 still prefers re-projected tasks-merged.json over stale input
+    env.ctx.phase1TaskGraphResult = undefined;
+    const resumedSubflow = await buildPhase4Subflow(env.flowCtx, stalePhase1Output);
+    const resumedTaskIds = [...new Set(resumedSubflow.nodes.map(n => n.id.split('/')[0]))].sort();
+    expect(resumedTaskIds).toEqual(persistedTasks.map(t => t.id).sort());
   });
 });

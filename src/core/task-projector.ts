@@ -6,6 +6,7 @@
  */
 
 import { realpathSync } from 'node:fs';
+import { join, posix } from 'node:path';
 import type { CodebaseSummary } from '@jafreck/lore';
 import type { MigrationTask, CompilationUnit } from '../agents/types.js';
 import { computeClusterLines, type Cluster } from './scc-splitter.js';
@@ -41,23 +42,20 @@ export interface DependencySummary {
 }
 
 const LANGUAGE_EXTENSIONS: Record<string, string> = {
-  rust: '.rs', typescript: '.ts', javascript: '.js', csharp: '.cs',
-  python: '.py', go: '.go', java: '.java', kotlin: '.kt',
+  rust: '.rs', typescript: '.ts', javascript: '.js', csharp: '.cs', 'c#': '.cs',
+  python: '.py', go: '.go', golang: '.go', java: '.java', kotlin: '.kt',
   swift: '.swift', cpp: '.cpp', c: '.c',
 };
 
-function mapSourceToTarget(
-  sourcePath: string,
-  targetLanguage: string,
-  outputPath: string,
-  sourceRoot: string,
-): string {
-  const ext = LANGUAGE_EXTENSIONS[targetLanguage.toLowerCase()] ?? `.${targetLanguage}`;
-  let relativePath = sourcePath;
-  const candidateRoots = [sourceRoot];
+const SRC_SUBDIR_LANGUAGES = new Set(['rust', 'typescript', 'javascript']);
+
+export function normalizeSourcePath(sourcePath: string, sourceRoot: string): string {
+  let relativePath = sourcePath.replace(/\\/g, '/');
+  const rawRoot = sourceRoot.replace(/\\/g, '/');
+  const candidateRoots = [rawRoot];
   try {
-    const canonicalRoot = realpathSync(sourceRoot);
-    if (canonicalRoot !== sourceRoot) candidateRoots.push(canonicalRoot);
+    const canonicalRoot = realpathSync(sourceRoot).replace(/\\/g, '/');
+    if (canonicalRoot !== rawRoot) candidateRoots.push(canonicalRoot);
   } catch {
     // Non-existent synthetic sourceRoot in unit tests — use raw sourceRoot only.
   }
@@ -72,9 +70,45 @@ function mapSourceToTarget(
       break;
     }
   }
+  const normalized = posix.normalize(relativePath).replace(/^\.\//, '');
+  return normalized === '.' ? '' : normalized;
+}
+
+function normalizeUnitTargetPath(targetPath: string): string {
+  const cleaned = targetPath.replace(/\\/g, '/').trim();
+  const normalized = posix.normalize(cleaned).replace(/\/+$/, '');
+  return normalized === '' || normalized === '.' ? '.' : normalized.replace(/^\.\//, '');
+}
+
+export function mapSourceToTargetForUnit(
+  sourcePath: string,
+  targetLanguage: string,
+  outputPath: string,
+  sourceRoot: string,
+  unit?: CompilationUnit,
+): string {
+  const lang = targetLanguage.toLowerCase();
+  const ext = LANGUAGE_EXTENSIONS[lang] ?? `.${targetLanguage}`;
+  const relativePath = normalizeSourcePath(sourcePath, sourceRoot);
   const dotIdx = relativePath.lastIndexOf('.');
-  const stem = dotIdx >= 0 ? relativePath.slice(0, dotIdx) : relativePath;
-  return `${outputPath}/${stem}${ext}`.replace(/\/\//g, '/');
+  const lastSlash = relativePath.lastIndexOf('/');
+  const stem = dotIdx > lastSlash ? relativePath.slice(0, dotIdx) : relativePath;
+
+  if (!unit) {
+    return `${outputPath}/${stem}${ext}`.replace(/\/\//g, '/');
+  }
+
+  const normalizedTargetPath = normalizeUnitTargetPath(unit.targetPath);
+  const unitDir = normalizedTargetPath === '.'
+    ? outputPath
+    : join(outputPath, normalizedTargetPath);
+
+  if (SRC_SUBDIR_LANGUAGES.has(lang)) {
+    const srcRelativeStem = stem.startsWith('src/') ? stem.slice('src/'.length) : stem;
+    return join(unitDir, 'src', `${srcRelativeStem}${ext}`);
+  }
+
+  return join(unitDir, `${stem}${ext}`);
 }
 
 function fileBaseName(path: string): string {
@@ -158,8 +192,11 @@ function buildParityChecks(cluster: Cluster): string[] {
 function validateCompilationUnits(
   tasks: MigrationTask[],
   units: CompilationUnit[],
+  sourceRoot: string,
 ): CompilationUnit[] {
   if (units.length === 0) return [];
+
+  const clonedUnits = units.map(u => ({ ...u, dependsOn: [...u.dependsOn] }));
 
   const taskToUnit = new Map<string, string>();
   for (const task of tasks) {
@@ -180,7 +217,7 @@ function validateCompilationUnits(
     }
   }
 
-  const unitMap = new Map(units.map(u => [u.id, u]));
+  const unitMap = new Map(clonedUnits.map(u => [u.id, u]));
   for (const [unitId, actualDeps] of actualCrossUnitDeps) {
     const unit = unitMap.get(unitId);
     if (!unit) continue;
@@ -193,14 +230,18 @@ function validateCompilationUnits(
 
   // Detect source files from tasks not covered by any compilation unit
   const coveredFiles = new Set<string>();
-  for (const unit of units) {
-    for (const sf of unit.sourceFiles) coveredFiles.add(sf);
+  for (const unit of clonedUnits) {
+    for (const sf of unit.sourceFiles) {
+      coveredFiles.add(normalizeSourcePath(sf, sourceRoot));
+    }
   }
   const allTaskFiles = new Set<string>();
   for (const task of tasks) {
     for (const sf of task.sourceFiles) allTaskFiles.add(sf);
   }
-  const uncoveredFiles = [...allTaskFiles].filter(f => !coveredFiles.has(f));
+  const uncoveredFiles = [...allTaskFiles].filter(
+    f => !coveredFiles.has(normalizeSourcePath(f, sourceRoot)),
+  );
   if (uncoveredFiles.length > 0) {
     console.warn(
       `[task-graph-builder] ${uncoveredFiles.length} source file(s) appear in tasks but are not ` +
@@ -209,7 +250,7 @@ function validateCompilationUnits(
     );
   }
 
-  return units;
+  return clonedUnits;
 }
 
 /**
@@ -264,10 +305,13 @@ export function projectEmptySymbolTasks(
   outputPath: string,
   sourceRoot: string,
   fileToUnit: Map<string, string>,
+  compilationUnits?: CompilationUnit[],
 ): MigrationTask[] {
+  const unitById = new Map((compilationUnits ?? []).map(u => [u.id, u]));
   return files.map((f, idx) => {
-    const targetFile = mapSourceToTarget(f.path, targetLanguage, outputPath, sourceRoot);
-    const unitId = fileToUnit.get(f.path);
+    const unitId = fileToUnit.get(f.path) ?? fileToUnit.get(normalizeSourcePath(f.path, sourceRoot));
+    const unit = unitId ? unitById.get(unitId) : undefined;
+    const targetFile = mapSourceToTargetForUnit(f.path, targetLanguage, outputPath, sourceRoot, unit);
     return {
       id: `task-${idx}-0`,
       name: fileBaseName(f.path),
@@ -310,6 +354,9 @@ export function projectClustersToTasks(options: {
 
   const tasks: MigrationTask[] = [];
   const clusterIdToTaskId = new Map<string, string>();
+  const unitById = new Map((compilationUnits ?? []).map(u => [u.id, u]));
+  const lookupUnitId = (sf: string): string | undefined =>
+    fileToUnit.get(sf) ?? fileToUnit.get(normalizeSourcePath(sf, sourceRoot));
 
   for (let i = 0; i < clusters.length; i++) {
     const cluster = clusters[i]!;
@@ -323,9 +370,11 @@ export function projectClustersToTasks(options: {
     }
     const sourceFiles = [...clusterFiles].sort();
 
-    const targetFiles = sourceFiles.map(sf =>
-      mapSourceToTarget(sf, targetLanguage, outputPath, sourceRoot),
-    );
+    const targetFiles = sourceFiles.map(sf => {
+      const sfUnitId = lookupUnitId(sf);
+      const sfUnit = sfUnitId ? unitById.get(sfUnitId) : undefined;
+      return mapSourceToTargetForUnit(sf, targetLanguage, outputPath, sourceRoot, sfUnit);
+    });
     const uniqueTargets = [...new Set(targetFiles)];
 
     // Determine compilation unit (majority vote if cluster spans multiple files)
@@ -333,7 +382,7 @@ export function projectClustersToTasks(options: {
     if (compilationUnits) {
       const unitCounts = new Map<string, number>();
       for (const sf of sourceFiles) {
-        const u = fileToUnit.get(sf);
+        const u = lookupUnitId(sf);
         if (u) unitCounts.set(u, (unitCounts.get(u) ?? 0) + 1);
       }
       if (unitCounts.size > 0) {
@@ -431,7 +480,7 @@ export function projectClustersToTasks(options: {
     task.dependencies = [...deps].sort();
   }
 
-  const validatedUnits = validateCompilationUnits(tasks, compilationUnits ?? []);
+  const validatedUnits = validateCompilationUnits(tasks, compilationUnits ?? [], sourceRoot);
 
   // Assert task ID uniqueness
   const seenIds = new Set<string>();

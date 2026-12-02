@@ -257,6 +257,115 @@ describe('buildTaskGraph', () => {
     const utilTask = result.tasks.find(t => t.sourceFiles.includes('src/util.c'))!;
     expect(coreTask.compilationUnit).toBe('core');
     expect(utilTask.compilationUnit).toBe('util');
+    expect(coreTask.targetFiles).toEqual([join('target/src', 'crates/core', 'src', 'core.rs')]);
+    expect(utilTask.targetFiles).toEqual([join('target/src', 'crates/util', 'src', 'util.rs')]);
+  });
+
+  it('should map targetFiles cleanly inside compilation unit targetPaths across languages and avoid src/src/', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const f1 = insertFile(db, '/repo/src/core.c');
+    insertSymbol(db, f1, 'core_fn', 'function', 1, 80);
+    const f2 = insertFile(db, '/repo/lib/util.c');
+    insertSymbol(db, f2, 'util_fn', 'function', 1, 80);
+    const f3 = insertFile(db, '/repo/src/main.c');
+    insertSymbol(db, f3, 'main_fn', 'function', 1, 80);
+    db.close();
+
+    // Rust: crates/core -> <output>/crates/core/src/core.rs (no src/src/),
+    // lib/util.c -> <output>/crates/util/src/lib/util.rs, root '.' -> <output>/src/main.rs
+    const rustUnits: CompilationUnit[] = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      { id: 'util', name: 'Util', targetPath: 'crates/util', sourceFiles: ['lib/util.c'], dependsOn: [] },
+      { id: 'root', name: 'Root', targetPath: '.', sourceFiles: ['src/main.c'], dependsOn: [] },
+    ];
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const rustResult = await buildTaskGraph({
+        kbDbPath: dbPath,
+        sourceRoot: '/repo',
+        maxLinesPerTask: 500,
+        targetLanguage: 'rust',
+        outputPath: '/out',
+        compilationUnits: rustUnits,
+      });
+      expect(warnSpy).not.toHaveBeenCalled();
+      const rustCore = rustResult.tasks.find(t => t.sourceFiles.includes('/repo/src/core.c'))!;
+      const rustUtil = rustResult.tasks.find(t => t.sourceFiles.includes('/repo/lib/util.c'))!;
+      const rustRoot = rustResult.tasks.find(t => t.sourceFiles.includes('/repo/src/main.c'))!;
+      expect(rustCore.compilationUnit).toBe('core');
+      expect(rustCore.targetFiles).toEqual(['/out/crates/core/src/core.rs']);
+      expect(rustUtil.compilationUnit).toBe('util');
+      expect(rustUtil.targetFiles).toEqual(['/out/crates/util/src/lib/util.rs']);
+      expect(rustRoot.compilationUnit).toBe('root');
+      expect(rustRoot.targetFiles).toEqual(['/out/src/main.rs']);
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    // C#: places files directly under <unitDir>/<relative>.cs (no extra src/ nesting)
+    const csharpUnits: CompilationUnit[] = [
+      { id: 'core', name: 'Core', targetPath: 'src/Core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      { id: 'util', name: 'Util', targetPath: 'src/Util', sourceFiles: ['lib/util.c'], dependsOn: [] },
+      { id: 'root', name: 'Root', targetPath: '.', sourceFiles: ['src/main.c'], dependsOn: [] },
+    ];
+    const csharpResult = await buildTaskGraph({
+      kbDbPath: dbPath,
+      sourceRoot: '/repo',
+      maxLinesPerTask: 500,
+      targetLanguage: 'csharp',
+      outputPath: '/out',
+      compilationUnits: csharpUnits,
+    });
+    expect(csharpResult.tasks.find(t => t.sourceFiles.includes('/repo/src/core.c'))!.targetFiles)
+      .toEqual(['/out/src/Core/src/core.cs']);
+    expect(csharpResult.tasks.find(t => t.sourceFiles.includes('/repo/lib/util.c'))!.targetFiles)
+      .toEqual(['/out/src/Util/lib/util.cs']);
+    expect(csharpResult.tasks.find(t => t.sourceFiles.includes('/repo/src/main.c'))!.targetFiles)
+      .toEqual(['/out/src/main.cs']);
+
+    // TypeScript: packages/core -> <output>/packages/core/src/core.ts
+    const tsUnits: CompilationUnit[] = [
+      { id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      { id: 'util', name: 'Util', targetPath: 'packages/util', sourceFiles: ['lib/util.c'], dependsOn: [] },
+      { id: 'root', name: 'Root', targetPath: '', sourceFiles: ['src/main.c'], dependsOn: [] },
+    ];
+    const tsResult = await buildTaskGraph({
+      kbDbPath: dbPath,
+      sourceRoot: '/repo',
+      maxLinesPerTask: 500,
+      targetLanguage: 'typescript',
+      outputPath: '/out',
+      compilationUnits: tsUnits,
+    });
+    expect(tsResult.tasks.find(t => t.sourceFiles.includes('/repo/src/core.c'))!.targetFiles)
+      .toEqual(['/out/packages/core/src/core.ts']);
+    expect(tsResult.tasks.find(t => t.sourceFiles.includes('/repo/lib/util.c'))!.targetFiles)
+      .toEqual(['/out/packages/util/src/lib/util.ts']);
+    expect(tsResult.tasks.find(t => t.sourceFiles.includes('/repo/src/main.c'))!.targetFiles)
+      .toEqual(['/out/src/main.ts']);
+  });
+
+  it('should map empty-symbol files into their compilation unit targetPath', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    insertFile(db, '/repo/src/empty.c');
+    db.close();
+
+    const units: CompilationUnit[] = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/empty.c'], dependsOn: [] },
+    ];
+    const result = await buildTaskGraph({
+      kbDbPath: dbPath,
+      sourceRoot: '/repo',
+      maxLinesPerTask: 500,
+      targetLanguage: 'rust',
+      outputPath: '/out',
+      compilationUnits: units,
+    });
+    expect(result.tasks).toHaveLength(1);
+    expect(result.tasks[0]!.compilationUnit).toBe('core');
+    expect(result.tasks[0]!.targetFiles).toEqual(['/out/crates/core/src/empty.rs']);
   });
 
   it('should validate and add missing cross-unit dependencies', async () => {

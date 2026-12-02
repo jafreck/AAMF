@@ -3,7 +3,7 @@
  */
 
 import { join } from 'node:path';
-import { readdir } from 'node:fs/promises';
+import { readdir, realpath } from 'node:fs/promises';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult, CompilationUnit } from '../../agents/types.js';
@@ -14,6 +14,7 @@ import {
 } from './shared.js';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
+import { buildTaskGraph } from '../../core/task-graph-builder.js';
 import { PHASE } from '../phases.js';
 import { recordAdvisoryFailure } from '../failure-policy.js';
 import { nodeIdToPhase } from '../phase-registry.js';
@@ -123,13 +124,60 @@ async function launchMigrationPlannerCandidate(
     ctx.logger.info('Resuming Phase 3 — strategy already complete');
   }
 
-  // Step 4b: scaffold
+  // Step 3b: re-project task graph with compilation units + scaffold
   if (!ctx.checkpoint.isScaffoldComplete()) {
     const compilationUnitsFile = join(planningDir, 'compilation-units.json');
     if (await fileExists(compilationUnitsFile)) {
       try {
-        const units = await readJson<CompilationUnit[]>(compilationUnitsFile);
+        let units = await readJson<CompilationUnit[]>(compilationUnitsFile);
         if (units.length > 0) {
+          if (await fileExists(ctx.paths.kbDbFile)) {
+            ctx.logger.info(`Re-projecting task graph with ${units.length} compilation unit(s)…`);
+            const canonicalSourceRoot = await realpath(ctx.config.source.path).catch(() => ctx.config.source.path);
+            const graphResult = await buildTaskGraph({
+              kbDbPath: ctx.paths.kbDbFile,
+              sourceRoot: canonicalSourceRoot,
+              maxLinesPerTask: ctx.config.options.maxLinesPerTask,
+              targetLanguage: ctx.config.target.language,
+              outputPath: ctx.config.target.outputPath,
+              compilationUnits: units,
+            });
+            units = graphResult.compilationUnits;
+
+            const mergedTasksFile = join(planningDir, 'tasks-merged.json');
+            const sccsFile = join(planningDir, 'sccs.json');
+            await atomicWrite(mergedTasksFile, JSON.stringify(graphResult.tasks, null, 2));
+            await atomicWrite(sccsFile, JSON.stringify(graphResult.sccs, null, 2));
+            await atomicWrite(compilationUnitsFile, JSON.stringify(units, null, 2));
+
+            ctx.phase1TaskGraphResult = {
+              agent: 'migration-planner',
+              exitCode: 0,
+              success: true,
+              workItemId: '',
+              timedOut: false,
+              duration: Date.now() - start,
+              stdout: '',
+              stderr: '',
+              tokenUsage: null,
+              outputPath: mergedTasksFile,
+              outputExists: true,
+              extensions: {
+                outputFiles: [mergedTasksFile],
+                outputParsed: true,
+                structuredOutput: {
+                  tasks: graphResult.tasks,
+                  sccs: graphResult.sccs,
+                  compilationUnits: units,
+                },
+              },
+            };
+            ctx.logger.info(
+              `Re-projected task graph: ${graphResult.tasks.length} task(s), ` +
+              `${graphResult.sccs.length} SCC(s), ${units.length} compilation unit(s)`,
+            );
+          }
+
           ctx.logger.info(`Scaffolding target repo from ${units.length} compilation unit(s)…`);
           const scaffoldResult = await generateScaffold({
             outputPath: ctx.config.target.outputPath,
@@ -172,6 +220,6 @@ async function launchMigrationPlannerCandidate(
 
   return {
     phase: 3, name: 'Migration Strategy', success: true,
-    outputPath: join(planningDir, 'strategy.md'), duration: Date.now() - start,
+    outputPath: ctx.paths.strategyFile, duration: Date.now() - start,
   };
 }

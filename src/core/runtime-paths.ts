@@ -31,6 +31,8 @@ export interface RuntimePaths {
   kbTargetDbFile: string;
   knowledgeBaseDir: string;
   dependencySummaryFile: string;
+  strategyFile: string;
+  adjudicationResultFile: string;
   migrationPlanFile: string;
   competingStrategiesFile: string;
   finalParityReportFile: string;
@@ -82,6 +84,8 @@ export function buildRuntimePaths(projectRoot: string, projectName: string): Run
     kbTargetDbFile: join(root, 'kb-target.db'),
     knowledgeBaseDir: join(root, 'knowledge-base'),
     dependencySummaryFile: join(artifactsPlanningDir, 'dependency-summary.json'),
+    strategyFile: join(artifactsPlanningDir, 'strategy.md'),
+    adjudicationResultFile: join(artifactsDir, 'adjudication', 'adjudication-result.md'),
     migrationPlanFile: join(artifactsPlanningDir, 'migration-plan.md'),
     competingStrategiesFile: join(artifactsPlanningDir, 'competing-strategies.md'),
     finalParityReportFile: join(artifactsParityDir, 'final-parity-report.md'),

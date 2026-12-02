@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { AgentName, AgentContext, type AgentPayloadByName } from './types.js';
 import { AGENT_CONTEXT_SCHEMAS } from './contracts.js';
@@ -179,20 +180,23 @@ export class ContextBuilder {
           inputFiles: payload?.competingStrategiesFile
             ? [String(payload.competingStrategiesFile)]
             : [],
-          outputPath: join(this.progressDir, 'artifacts', 'adjudication', 'adjudication-result.md'),
+          outputPath: this.paths.adjudicationResultFile,
           agentPayload: { decisionType: payload?.decisionType ?? 'migration-strategy' },
         };
 
       case 'code-migrator': {
         const sourceFiles = this.getStringArray(payload?.sourceFiles);
         const targetFiles = this.getStringArray(payload?.targetFiles);
+        const taskPlanSlice = typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
+          ? payload.taskPlanSlice
+          : undefined;
         // kbEntry is a structured reference string (e.g. "kb/file#L10-L50"),
         // not a file path — pass it in the payload, not inputFiles.
         return {
           inputFiles: [
             ...sourceFiles,
             ...targetFiles,
-            ...(payload?.taskPlanSlice ? [String(payload.taskPlanSlice)] : [migrationPlan]),
+            ...this.getPhase4ContextFiles(taskPlanSlice),
           ],
           outputPath: out,
           agentPayload: {
@@ -208,11 +212,14 @@ export class ContextBuilder {
       case 'parity-verifier': {
         const sourceFiles = this.getStringArray(payload?.sourceFiles);
         const targetFiles = this.getStringArray(payload?.targetFiles);
+        const taskPlanSlice = typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
+          ? payload.taskPlanSlice
+          : undefined;
         return {
           inputFiles: [
             ...sourceFiles,
             ...targetFiles,
-            ...(payload?.taskPlanSlice ? [String(payload.taskPlanSlice)] : [migrationPlan]),
+            ...this.getPhase4ContextFiles(taskPlanSlice),
           ],
           outputPath: out,
           agentPayload: {
@@ -246,6 +253,7 @@ export class ContextBuilder {
             ...sourceFiles,
             ...targetFiles,
             ...(payload?.parityReport ? [String(payload.parityReport)] : []),
+            ...this.getPhase4ContextFiles(),
           ],
           outputPath: out,
           agentPayload: {
@@ -268,6 +276,7 @@ export class ContextBuilder {
           inputFiles: [
             ...sourceFiles,
             ...targetFiles,
+            ...this.getPhase4ContextFiles(),
           ],
           outputPath: out,
           agentPayload: {
@@ -336,6 +345,25 @@ export class ContextBuilder {
         throw new Error(`Unhandled agent context mapping: ${exhaustive}`);
       }
     }
+  }
+
+  private getPhase4ContextFiles(taskPlanSlice?: string): string[] {
+    const files: string[] = [];
+    if (taskPlanSlice) {
+      files.push(taskPlanSlice);
+    }
+    const candidates = [
+      this.paths.strategyFile,
+      this.paths.adjudicationResultFile,
+      join(this.paths.knowledgeBaseDir, 'index.md'),
+      join(this.paths.knowledgeBaseDir, 'patterns.md'),
+    ];
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) {
+        files.push(candidate);
+      }
+    }
+    return files;
   }
 
   private getStringArray(value: unknown): string[] {

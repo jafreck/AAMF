@@ -532,6 +532,8 @@ describe('MigrationRuntime', () => {
         reportsObservabilityDir: '/tmp/.aamf/test-project/reports/observability',
         progressReportFile: '/tmp/.aamf/test-project/progress.md',
         kbDbFile: '/tmp/.aamf/test-project/kb.db',
+        strategyFile: '/tmp/.aamf/test-project/artifacts/planning/strategy.md',
+        adjudicationResultFile: '/tmp/.aamf/test-project/artifacts/adjudication/adjudication-result.md',
         competingStrategiesFile: '/tmp/.aamf/test-project/artifacts/planning/competing-strategies.md',
         migrationPlanFile: '/tmp/.aamf/test-project/artifacts/planning/migration-plan.md',
       };

@@ -25,6 +25,8 @@ describe('buildRuntimePaths', () => {
     expect(paths.progressReportFile).toBe(join(root, 'reports', 'progress.md'));
     expect(paths.metricsSummaryFile).toBe(join(root, 'metrics', 'summary.json'));
     expect(paths.kbDbFile).toBe(join(root, 'kb.db'));
+    expect(paths.strategyFile).toBe(join(root, 'artifacts', 'planning', 'strategy.md'));
+    expect(paths.adjudicationResultFile).toBe(join(root, 'artifacts', 'adjudication', 'adjudication-result.md'));
   });
 
   it('matches the artifact locations used by checkpoint and progress writers', async () => {
