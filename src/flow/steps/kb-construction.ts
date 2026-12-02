@@ -199,11 +199,6 @@ export async function launchKnowledgeBuilder(
   const start = Date.now();
   const outputPath = ctx.paths.knowledgeBaseDir;
 
-  if (ctx.checkpoint.getCompletedPhases().includes(2)) {
-    ctx.logger.info('Phase 2 skipped on resume — knowledge base already built');
-    return { phase: 2, name: 'Knowledge Base Construction', success: true, outputPath, duration: Date.now() - start };
-  }
-
   // Pre-create output directories because knowledge-builder has write without execute.
   const modulesDir = join(outputPath, 'modules');
   await ensureDir(modulesDir);

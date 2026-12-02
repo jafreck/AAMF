@@ -89,27 +89,18 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         spawnSpy.mockRestore();
       }
 
-      const taskState = env.checkpoint.getState().phaseCursors?.['4']?.tasks['task-001'];
-      expect(new Set(taskState?.completedSubsteps)).toEqual(new Set(PHASE4_TASK_SUBSTEPS));
-      expect(Object.keys(taskState?.executionIds ?? {}).sort()).toEqual([...PHASE4_TASK_SUBSTEPS].sort());
-      for (const [substep, executionId] of Object.entries(taskState?.executionIds ?? {})) {
-        expect(executionId).toBe(`phase-4-per-task/task-001/${substep}`);
+      const completedIds = env.checkpoint.getState().subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds ?? [];
+      for (const substep of PHASE4_TASK_SUBSTEPS) {
+        expect(completedIds).toContain(`phase-4-per-task/task-001/${substep}`);
       }
     });
 
-    it('registers fully qualified task scopes when built through the production subflow', async () => {
+    it('binds per-task shadow-Git scopes when built through the production subflow', async () => {
       env = await setupFlowTestWithTasks(createMockLauncher(), [SINGLE_AUTH_TASK], {
         options: { executionMode: 'per-task' },
       });
-      (env.flowCtx as unknown as { executionPath: string[] }).executionPath = [
-        'aamf-migration', 'iterative-migration',
-      ];
-
       await buildPhase4Subflow(env.flowCtx);
-
-      expect(
-        env.checkpoint.getState().phaseCursors?.['4']?.tasks['task-001']?.scopeExecutionPrefix,
-      ).toBe('aamf-migration/iterative-migration/phase-4-per-task/task-001/');
+      expect(env.ctx.targetChanges.scopeForTask('task-001')).toBe('phase-4-task-task-001');
     });
 
     it('should clear stale failure and blocked state when a task later succeeds', async () => {
@@ -1028,17 +1019,22 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       // Pre-populate the Phase 4 nested flow checkpoint with completed execution IDs.
       // The framework skips nodes whose execution ID is already in completedExecutionIds.
       const state = env.checkpoint.getState();
-      state.__phase4FlowCheckpoint = {
-        flowId: 'phase-4-per-task',
-        status: 'completed',
-        startedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        completedExecutionIds: [
-          'phase-4-per-task/task-001/migrate',
-          'phase-4-per-task/task-001/parity',
-        ],
-        outputs: {},
-        executionOutputs: {},
+      state.subflowCheckpoints = {
+        'phase-4': {
+          ownerPhase: 4,
+          snapshot: {
+            flowId: 'phase-4-per-task',
+            status: 'running',
+            startedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            completedExecutionIds: [
+              'phase-4-per-task/task-001/migrate',
+              'phase-4-per-task/task-001/parity',
+            ],
+            outputs: {},
+            executionOutputs: {},
+          },
+        },
       };
       await env.checkpoint.save(state);
 

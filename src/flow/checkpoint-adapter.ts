@@ -1,6 +1,7 @@
 /**
- * FlowCheckpointAdapter — bridges AAMF's CheckpointManager to the
- * @cadre-dev/framework FlowCheckpointAdapter interface.
+ * FlowCheckpointAdapter — thin bridge between Cadre's native flow snapshots
+ * and AAMF's CheckpointManager. No custom cursor extraction, no synthetic
+ * completion-ID merging.
  */
 
 import {
@@ -8,17 +9,9 @@ import {
   type FlowCheckpointAdapter,
   type FlowCheckpointSnapshot,
 } from '@cadre-dev/framework/flow';
-import {
-  extractInternalCursorOutputs,
-  extractPhase4TasksOutput,
-  mergePhase3SubstepExecutionIds,
-  mergePhase4CompletionIds,
-  stripInternalCursorOutputs,
-  stripPhase4InternalOutputs,
-  type CheckpointManager,
-} from '../core/checkpoint.js';
+import type { CheckpointManager, SerialisableFlowSnapshot } from '../core/checkpoint.js';
 import type { MigrationFlowContext } from './context.js';
-import { nodeIdToPhase, PHASE4_TASKS_OUTPUT_KEY } from './phase-registry.js';
+import { nodeIdToPhase } from './phase-registry.js';
 
 function invalidateSnapshotFromPhase<TContext>(
   snapshot: FlowCheckpointSnapshot<TContext>,
@@ -26,25 +19,34 @@ function invalidateSnapshotFromPhase<TContext>(
 ): FlowCheckpointSnapshot<TContext> {
   return invalidateFlowSnapshot(snapshot, (seg) => {
     const phase = nodeIdToPhase(seg);
-    return phase !== undefined && phase >= fromPhase;
+    return phase >= 0 && phase >= fromPhase;
   });
 }
 
-/**
- * Wraps AAMF's {@link CheckpointManager} to satisfy the framework's
- * {@link FlowCheckpointAdapter} contract.
- *
- * The persisted Cadre snapshot under `__flowCheckpoint` is the single source of
- * truth for phase completion, Phase 3 substeps, and Phase 5–7 cursors.
- */
+function toSerialisable(
+  snapshot: FlowCheckpointSnapshot<MigrationFlowContext>,
+): SerialisableFlowSnapshot {
+  return {
+    flowId: snapshot.flowId,
+    status: snapshot.status,
+    startedAt: snapshot.startedAt,
+    updatedAt: snapshot.updatedAt,
+    completedExecutionIds: [...snapshot.completedExecutionIds],
+    outputs: { ...snapshot.outputs },
+    executionOutputs: { ...snapshot.executionOutputs },
+    ...(snapshot.metadata !== undefined ? { metadata: { ...snapshot.metadata } } : {}),
+    error: snapshot.error,
+  };
+}
+
+/** Top-level native Cadre flow checkpoint adapter. */
 export class AamfFlowCheckpointAdapter implements FlowCheckpointAdapter<MigrationFlowContext> {
   constructor(private readonly checkpoint: CheckpointManager) {}
 
   async load(flowId: string): Promise<FlowCheckpointSnapshot<MigrationFlowContext> | null> {
     const state = this.checkpoint.getState();
     let stored = state.__flowCheckpoint;
-    if (!stored || typeof stored !== 'object') return null;
-    if (stored.flowId !== flowId) return null;
+    if (!stored || typeof stored !== 'object' || stored.flowId !== flowId) return null;
     if (state.invalidatedFromPhase !== undefined) {
       stored = invalidateSnapshotFromPhase(stored, state.invalidatedFromPhase);
       state.__flowCheckpoint = stored;
@@ -54,7 +56,7 @@ export class AamfFlowCheckpointAdapter implements FlowCheckpointAdapter<Migratio
     return {
       ...stored,
       completedExecutionIds: [...stored.completedExecutionIds],
-      outputs: stripInternalCursorOutputs(stored.outputs),
+      outputs: { ...stored.outputs },
       executionOutputs: { ...stored.executionOutputs },
       ...(stored.metadata !== undefined ? { metadata: { ...stored.metadata } } : {}),
     } as FlowCheckpointSnapshot<MigrationFlowContext>;
@@ -62,33 +64,7 @@ export class AamfFlowCheckpointAdapter implements FlowCheckpointAdapter<Migratio
 
   async save(snapshot: FlowCheckpointSnapshot<MigrationFlowContext>): Promise<void> {
     const state = this.checkpoint.getState();
-    const prev = state.__flowCheckpoint;
-    // Preserve internal phase cursor outputs, consumer metadata, and Phase 3 mid-step
-    // execution IDs from the previous snapshot so Cadre's in-memory snapshot does not
-    // clobber them; invalidation filtering below strips any entries at/after rollback.
-    const mergedMetadata = prev?.metadata || snapshot.metadata
-      ? { ...prev?.metadata, ...snapshot.metadata }
-      : undefined;
-    let serialisable: FlowCheckpointSnapshot<Record<string, unknown>> = {
-      flowId: snapshot.flowId,
-      status: snapshot.status,
-      startedAt: snapshot.startedAt,
-      updatedAt: snapshot.updatedAt,
-      completedExecutionIds: mergePhase3SubstepExecutionIds(
-        snapshot.completedExecutionIds,
-        prev?.completedExecutionIds,
-        snapshot.flowId,
-      ),
-      outputs: {
-        ...extractInternalCursorOutputs(prev?.outputs),
-        ...snapshot.outputs,
-      },
-      executionOutputs: { ...snapshot.executionOutputs },
-      ...(mergedMetadata !== undefined ? { metadata: mergedMetadata } : {}),
-      error: snapshot.error,
-      // Do not persist context — it contains non-serialisable service references.
-      // The context is reconstructed from the runtime on resume.
-    };
+    let serialisable = toSerialisable(snapshot);
     if (state.invalidatedFromPhase !== undefined) {
       serialisable = invalidateSnapshotFromPhase(serialisable, state.invalidatedFromPhase);
     }
@@ -97,58 +73,52 @@ export class AamfFlowCheckpointAdapter implements FlowCheckpointAdapter<Migratio
   }
 }
 
-// ─── Phase 4 Nested Flow Checkpoint ─────────────────────────────────
-
 /**
- * Checkpoint adapter for Phase 4's nested flow.
- * Stores checkpoint state under `__phase4FlowCheckpoint`, which is the single
- * source of truth for Phase 4 task execution and substep progress.
+ * Reusable native Cadre checkpoint adapter for dynamic subflows (Phases 4, 5, 6, 7).
+ * Each subflow stores its own native snapshot under `state.subflowCheckpoints[scopeKey]`.
  */
-export class Phase4CheckpointAdapter implements FlowCheckpointAdapter<MigrationFlowContext> {
-  constructor(private readonly checkpoint: CheckpointManager) {}
+export class SubflowCheckpointAdapter implements FlowCheckpointAdapter<MigrationFlowContext> {
+  constructor(
+    private readonly checkpoint: CheckpointManager,
+    private readonly scopeKey: string,
+    private readonly ownerPhase: number,
+  ) {}
 
   async load(flowId: string): Promise<FlowCheckpointSnapshot<MigrationFlowContext> | null> {
     const state = this.checkpoint.getState();
-    const stored = state.__phase4FlowCheckpoint;
-    if (!stored || typeof stored !== 'object') return null;
-    if (stored.flowId !== flowId) return null;
+    const record = state.subflowCheckpoints?.[this.scopeKey];
+    if (!record || record.snapshot.flowId !== flowId) return null;
+    const stored = record.snapshot;
     return {
       ...stored,
       completedExecutionIds: [...stored.completedExecutionIds],
-      outputs: stripPhase4InternalOutputs(stored.outputs),
+      outputs: { ...stored.outputs },
       executionOutputs: { ...stored.executionOutputs },
+      ...(stored.metadata !== undefined ? { metadata: { ...stored.metadata } } : {}),
     } as FlowCheckpointSnapshot<MigrationFlowContext>;
   }
 
   async save(snapshot: FlowCheckpointSnapshot<MigrationFlowContext>): Promise<void> {
     const state = this.checkpoint.getState();
-    const prev = state.__phase4FlowCheckpoint;
-    const prevTasks = extractPhase4TasksOutput(prev?.outputs);
-    const serialisable: FlowCheckpointSnapshot<Record<string, unknown>> = {
-      flowId: snapshot.flowId,
-      status: snapshot.status,
-      startedAt: snapshot.startedAt,
-      updatedAt: snapshot.updatedAt,
-      completedExecutionIds: mergePhase4CompletionIds(
-        snapshot.completedExecutionIds,
-        prev?.completedExecutionIds,
-        prevTasks,
-      ),
-      outputs: {
-        ...snapshot.outputs,
-        ...(prevTasks ? { [PHASE4_TASKS_OUTPUT_KEY]: prevTasks } : {}),
-      },
-      executionOutputs: { ...snapshot.executionOutputs },
-      error: snapshot.error,
-    };
-    if (state.invalidatedFromPhase !== undefined && state.invalidatedFromPhase <= 4) {
-      serialisable.completedExecutionIds = [];
-      serialisable.outputs = {};
-      serialisable.executionOutputs = {};
-      serialisable.status = 'running';
-      serialisable.error = undefined;
+    if (state.invalidatedFromPhase !== undefined && state.invalidatedFromPhase <= this.ownerPhase) {
+      if (state.subflowCheckpoints) {
+        delete state.subflowCheckpoints[this.scopeKey];
+      }
+      await this.checkpoint.save(state);
+      return;
     }
-    state.__phase4FlowCheckpoint = serialisable;
+    state.subflowCheckpoints ??= {};
+    state.subflowCheckpoints[this.scopeKey] = {
+      ownerPhase: this.ownerPhase,
+      snapshot: toSerialisable(snapshot),
+    };
     await this.checkpoint.save(state);
+  }
+}
+
+/** Phase 4 nested subflow checkpoint adapter (backed by `SubflowCheckpointAdapter`). */
+export class Phase4CheckpointAdapter extends SubflowCheckpointAdapter {
+  constructor(checkpoint: CheckpointManager) {
+    super(checkpoint, 'phase-4', 4);
   }
 }

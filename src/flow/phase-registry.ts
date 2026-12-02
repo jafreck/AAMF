@@ -3,25 +3,6 @@ import { MAX_PHASE } from './phases.js';
 /** Top-level Cadre migration flow identifier. */
 export const MIGRATION_FLOW_ID = 'aamf-migration';
 
-/** Sub-execution node identifiers recorded under Phase 3 (`migration-planning`). */
-export const PHASE3A_EXECUTION_NODE = 'migration-planning/phase-3a';
-export const SCAFFOLD_EXECUTION_NODE = 'migration-planning/scaffold';
-
-/**
- * Phase-scoped keys inside `__flowCheckpoint.outputs` that store mid-phase
- * resume cursors for Phases 5–7. Each key begins with a registered phase node
- * ID so `filterFlowCheckpointFromPhase` clears it automatically on reset or
- * rollback.
- */
-export const PHASE_CURSOR_OUTPUT_KEYS = {
-  '5': 'final-parity-loop/__cursor',
-  '6': 'e2e-suite-writers/__cursor',
-  '7': 'idiomatic-refactor-pipeline/__cursor',
-} as const;
-
-/** Key inside `__phase4FlowCheckpoint.outputs` storing per-task scheduling metadata. */
-export const PHASE4_TASKS_OUTPUT_KEY = '__phase4Tasks';
-
 /** Stable node-to-phase metadata shared without importing any flow definition. */
 export const NODE_PHASES: Readonly<Record<string, number>> = {
   'kb-index': 0,
@@ -30,20 +11,31 @@ export const NODE_PHASES: Readonly<Record<string, number>> = {
   'oracle-capture-run': 1,
   'kb-construction': 2,
   'budget-check-2': 2,
-  'migration-planning': 3,
+  'phase-3-strategy': 3,
+  'phase-3-adjudication': 3,
+  'phase-3-adjudicate': 3,
+  'phase-3-reproject': 3,
+  'phase-3-scaffold': 3,
   'budget-check-3': 3,
   'iterative-migration': 4,
   'budget-check-4': 4,
   'final-parity-loop': 5,
-  'final-parity-iteration': 5,
+  'final-parity-check': 5,
+  'final-parity-fix-gate': 5,
+  'final-parity-fix-batches': 5,
   'final-parity-convergence-gate': 5,
   'oracle-verify': 5,
   'oracle-verify-run': 5,
   'e2e-test-plan': 6,
-  'e2e-suite-writers': 6,
+  'e2e-suite-batches': 6,
   'documentation-writer': 6,
   'idiomatic-refactor-gate': 7,
-  'idiomatic-refactor-pipeline': 7,
+  'idiomatic-refactor-loop': 7,
+  'idiomatic-review': 7,
+  'idiomatic-plan-gate': 7,
+  'idiomatic-plan': 7,
+  'idiomatic-execute-gate': 7,
+  'idiomatic-batches': 7,
   completion: 8,
 };
 

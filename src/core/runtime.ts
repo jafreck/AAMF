@@ -3,7 +3,7 @@ import { resolve, join, dirname } from 'node:path';
 import pLimit from 'p-limit';
 import { loadConfig, applyOverrides } from '../config/loader.js';
 import { MigrationConfig } from '../config/schema.js';
-import { CheckpointManager } from './checkpoint.js';
+import { CheckpointManager, deriveCompletedPhases, deriveCurrentPhase } from './checkpoint.js';
 import { AgentLauncher } from './agent-launcher.js';
 import { ProgressWriter } from './progress.js';
 import { Logger } from '../logging/logger.js';
@@ -397,7 +397,9 @@ export class MigrationRuntime {
     let flowTerminalStatus: 'completed' | 'failed' | 'cancelled' | 'timed-out' = 'completed';
 
     // Select the flow definition — truncate if --phase was specified
-    const fullFlow = createMigrationFlow();
+    const fullFlow = createMigrationFlow({
+      idiomaticMaxIterations: this.config.options.idiomaticRefactor?.maxIterations,
+    });
     const flow = this.phase != null
       ? buildFlowUpToPhase(this.phase, fullFlow)
       : fullFlow;
@@ -603,9 +605,11 @@ export class MigrationRuntime {
     const state = await this.checkpoint.peek();
     if (!state) return `\nNo checkpoint found for project: ${this.config.projectName}\n`;
     // Format status from checkpoint state
+    const completedPhases = deriveCompletedPhases(state.__flowCheckpoint);
+    const currentPhase = deriveCurrentPhase(state.__flowCheckpoint);
     let status = `\nProject: ${state.projectName}\n`;
-    status += `Phase: ${state.currentPhase}/${MAX_PHASE}\n`;
-    status += `Completed Phases: ${state.completedPhases.join(', ') || 'none'}\n`;
+    status += `Phase: ${currentPhase}/${MAX_PHASE}\n`;
+    status += `Completed Phases: ${completedPhases.join(', ') || 'none'}\n`;
     status += `Completed Tasks: ${state.completedTasks.length}\n`;
     status += `Failed Tasks: ${state.failedTasks.length}\n`;
     status += `Blocked Tasks: ${state.blockedTasks.length}\n`;
@@ -841,7 +845,11 @@ export class MigrationRuntime {
   ): Promise<void> {
     const { scopeId } = recovery;
     if (scopeId.startsWith('phase-4-') || recovery.taskIds.length > 0) {
-      await this.checkpoint.invalidatePhase4Tasks(recovery.taskIds, nodeIdToPhase);
+      await this.checkpoint.invalidatePhase4Tasks(
+        recovery.taskIds,
+        nodeIdToPhase,
+        recovery.executionScopePrefix,
+      );
       return;
     }
     const match = /^phase-([3-7])-/.exec(scopeId);

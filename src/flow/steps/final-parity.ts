@@ -1,35 +1,37 @@
 /**
- * Phase 5 — Final Parity Verification
+ * Phase 5 — Final Parity Verification (native resumable flow nodes)
  *
- * Exported as a single-iteration step for the `loop()` DSL node in
- * migration-flow.ts.  Each iteration runs final-parity-checker, applies
- * fixes via code-migrator, and reports whether more fixes are needed.
+ *   final-parity-check       → read-only parity audit (chunked by unit or whole-repo)
+ *   final-parity-fix-batches → dynamic subflow with bounded transactions per fix batch
+ *   loop until fixCount === 0 (next iteration runs a fresh final-parity-check)
  */
 
-import { isAbsolute, resolve } from 'node:path';
-import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
+import { isAbsolute, join, resolve } from 'node:path';
+import {
+  defineFlow,
+  step,
+  type FlowDefinition,
+  type FlowExecutionContext,
+  type FlowNode,
+  type FlowRunnerOptions,
+} from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { AgentResult, PhaseResult } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import { FinalParityCheckerSchema } from '../../agents/registry.js';
-import { isPathInsideRoot } from '../../util/fs.js';
+import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
+import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
+import { ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import {
   buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
   finalizePhaseTransaction, buildRemediationContext, rollbackPhaseCandidate, runParallelInvocations,
-  runPhaseVerificationGates, getPhase5Cursor, savePhase5Cursor,
-  assertPhaseSuccess, updateTargetIndex,
+  runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex,
 } from './shared.js';
 import { PHASE } from '../phases.js';
 
-export interface FinalParityIterationResult {
-  detected: number;
-  applied: number;
-  failed: number;
-  /** Blocking fixes still requiring a fresh successful parity check. */
-  remaining: number;
-}
+export const FINAL_PARITY_FIXES_FLOW_ID = 'phase-5-fix-batches';
 
-interface FinalParityFix {
+export interface FinalParityFix {
   description: string;
   details?: string;
   sourceFile: string;
@@ -38,8 +40,20 @@ interface FinalParityFix {
   targetLocation?: string;
 }
 
-function phase5BatchScope(iteration: number): string {
-  return `phase-5-iter-${iteration}-fixes`;
+export interface FinalParityCheckResult {
+  fixCount: number;
+  fixesPath: string;
+}
+
+export interface FinalParityIterationResult {
+  detected: number;
+  applied: number;
+  failed: number;
+  remaining: number;
+}
+
+export function finalParityFixesArtifactPath(ctx: MigrationFlowContext): string {
+  return join(ctx.paths.artifactsPlanningDir, 'final-parity-fixes.json');
 }
 
 function deduplicateFixes(fixes: FinalParityFix[]): FinalParityFix[] {
@@ -52,10 +66,6 @@ function deduplicateFixes(fixes: FinalParityFix[]): FinalParityFix[] {
     unique.push(fix);
   }
   return unique;
-}
-
-async function rollbackFinalParityCandidate(ctx: MigrationFlowContext, scopeId: string): Promise<void> {
-  await rollbackPhaseCandidate(ctx, scopeId, PHASE.FINAL_PARITY, { onlyIfPending: true });
 }
 
 function isUsableFinalParityResult(result: AgentResult): boolean {
@@ -94,7 +104,6 @@ async function collectFinalParityFixes(
   const ctx = flowCtx.context;
   const units = await loadCompilationUnits(ctx);
 
-  // Fast path: single unit or no compilation units — run one whole-repo check.
   if (units.length <= 1) {
     const ctxFile = await ctx.contextBuilder.buildContext('final-parity-checker', PHASE.FINAL_PARITY);
     const inv = buildInvocation(ctx, 'final-parity-checker', ctxFile, PHASE.FINAL_PARITY);
@@ -110,17 +119,16 @@ async function collectFinalParityFixes(
     }
 
     if (result.extensions.outputParsed && Array.isArray(result.extensions.structuredOutput?.['fixes'])) {
-      return result.extensions.structuredOutput['fixes'] as FinalParityFix[];
+      return deduplicateFixes(result.extensions.structuredOutput['fixes'] as FinalParityFix[]);
     }
     ctx.logger.warn('Final-parity-checker structured output unavailable');
     assertPhaseSuccess({
       phase: 5, name: 'Final Parity Verification', success: false,
       duration: 0, error: 'No structured output with fixes array',
     });
-    return []; // unreachable
+    return [];
   }
 
-  // Chunked path: run one scoped final-parity-checker per compilation unit in parallel.
   const concurrency = ctx.config.options.maxParallelAgents ?? 3;
   ctx.logger.info(
     `Phase 5 chunked parity check: ${units.length} compilation unit(s) with concurrency ${concurrency}`,
@@ -182,149 +190,179 @@ async function collectFinalParityFixes(
   return deduplicateFixes(allFixes);
 }
 
-/**
- * Run a single iteration of the final-parity-checker → code-migrator fix loop.
- * Called by `loop({ id: 'final-parity-loop', ... })` in the flow definition.
- */
-export async function runFinalParityIteration(
+/** Step 5.1: Run read-only final parity check and persist fixes artifact. */
+export async function runFinalParityCheck(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
-): Promise<FinalParityIterationResult> {
+): Promise<FinalParityCheckResult> {
   const ctx = flowCtx.context;
-  const phase5Cursor = getPhase5Cursor(ctx);
-
   const fixes = await collectFinalParityFixes(flowCtx);
-
+  const fixesPath = finalParityFixesArtifactPath(ctx);
+  await ensureDir(ctx.paths.artifactsPlanningDir);
+  await writeJson(fixesPath, fixes);
   if (fixes.length === 0) {
     ctx.logger.info('Final parity check passed — no fixes needed');
-    await savePhase5Cursor(ctx, {
-      iteration: phase5Cursor.iteration + 1, fixIndex: 0,
-      lastSuccessfulStep: 'no-fixes',
-    });
-    return { detected: 0, applied: 0, failed: 0, remaining: 0 };
+  } else {
+    ctx.logger.info(`Final parity found ${fixes.length} issue(s) requiring fix batches`);
   }
+  return { fixCount: fixes.length, fixesPath };
+}
 
-  const batchScope = phase5BatchScope(phase5Cursor.iteration);
-  ctx.logger.info(`Final parity found ${fixes.length} issue(s), applying bounded fix batch (${batchScope})`);
-  await ctx.targetChanges.begin(batchScope);
+/** Conditional predicate for `final-parity-fix-gate`. */
+export function hasFinalParityFixes(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): boolean {
+  const out = flowCtx.getStepOutput<FinalParityCheckResult>('final-parity-check');
+  return (out?.fixCount ?? 0) > 0;
+}
 
-  // Apply fixes inside the bounded fix-batch transaction
-  const resumeFixIndex = Math.max(0, phase5Cursor.fixIndex);
-  let applied = 0;
-  const modifiedFiles = new Set<string>();
-  for (let fixIndex = resumeFixIndex; fixIndex < fixes.length; fixIndex++) {
-    const fix = fixes[fixIndex]!;
-    const fixTaskId = `fix-${phase5Cursor.iteration}-${fixIndex}`;
-    await savePhase5Cursor(ctx, {
-      iteration: phase5Cursor.iteration, fixIndex,
-      lastSuccessfulStep: 'fix-started',
-    });
+/** Compute runner options for the dynamic Phase 5 fix-batches subflow (serial bounded batches). */
+export function computePhase5FixRunnerOptions(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): FlowRunnerOptions<MigrationFlowContext> {
+  const scopeKey = `phase-5-fixes:${flowCtx.executionPath.join('/')}`;
+  return {
+    checkpoint: new SubflowCheckpointAdapter(flowCtx.context.checkpoint, scopeKey, PHASE.FINAL_PARITY),
+    concurrency: 1,
+  };
+}
 
-    const resolvedTargetFile = fix.targetFile ? resolveFixTargetFile(ctx, fix.targetFile) : '';
-    const fixRemediation = buildRemediationContext({
-      failureKind: 'parity', failureSummary: fix.description, taskId: fixTaskId,
-      check: 'final-parity-checker',
-      artifactPaths: [
-        ...(fix.sourceFile ? [fix.sourceFile] : []),
-        ...(resolvedTargetFile ? [resolvedTargetFile] : []),
-      ],
-      expectedSuccessCondition: `Parity issue resolved: ${fix.description}`,
-    });
-
-    const fixCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.FINAL_PARITY, fixTaskId, {
-      sourceFiles: fix.sourceFile ? [fix.sourceFile] : [],
-      targetFiles: resolvedTargetFile ? [resolvedTargetFile] : [],
-      taskScope: {
-        description: `Fix parity issue: ${fix.description}`,
-        acceptanceCriteria: [fix.description],
-        parityChecks: [fix.description],
-      },
-      remediationContext: toAgentRemediationContext(fixRemediation),
-    });
-    const fixInv = buildInvocation(ctx, 'code-migrator', fixCtx, PHASE.FINAL_PARITY, fixTaskId);
-    const fixResult = await launchAgentWithEvents(ctx, fixInv, flowCtx.signal);
-    recordTokens(ctx, fixResult, PHASE.FINAL_PARITY);
-
-    if (!fixResult.success) {
-      const error = fixResult.error ?? `Required final-parity fix ${fixTaskId} failed`;
-      const failedFixes = [
-        ...(phase5Cursor.failedFixes ?? []),
-        { taskId: fixTaskId, description: fix.description, error },
-      ];
-      await rollbackFinalParityCandidate(ctx, batchScope);
-      await savePhase5Cursor(ctx, {
-        iteration: 0,
-        fixIndex: 0,
-        lastSuccessfulStep: `fix-failed:${fixTaskId}`,
-        hadUnresolvedFixes: true,
-        failedFixes,
-      });
-      assertPhaseSuccess({
-        phase: 5, name: 'Final Parity Verification', success: false,
-        duration: 0, error,
-        exitCode: fixResult.exitCode ?? undefined,
-        stderr: fixResult.stderr,
-      });
-    }
-
-    for (const file of fixResult.extensions.outputFiles ?? []) {
-      if (file) modifiedFiles.add(file);
-    }
-    if (resolvedTargetFile) modifiedFiles.add(resolvedTargetFile);
-
-    applied++;
-    await savePhase5Cursor(ctx, {
-      iteration: phase5Cursor.iteration, fixIndex: fixIndex + 1,
-      lastSuccessfulStep: 'fix-applied',
-      hadUnresolvedFixes: true,
-      failedFixes: phase5Cursor.failedFixes,
-    });
+function partitionFixesIntoSafeBatches(
+  ctx: MigrationFlowContext,
+  fixes: FinalParityFix[],
+): Array<Array<{ index: number; fix: FinalParityFix; resolvedTargetFile: string }>> {
+  const indexed = fixes.map((fix, index) => ({
+    index,
+    fix,
+    resolvedTargetFile: fix.targetFile ? resolveFixTargetFile(ctx, fix.targetFile) : '',
+  }));
+  const known = indexed.filter(item => item.resolvedTargetFile.length > 0);
+  const unknown = indexed.filter(item => item.resolvedTargetFile.length === 0);
+  const batches = splitIntoNonOverlappingBatches(known, item => [item.resolvedTargetFile]);
+  for (const exclusive of unknown) {
+    batches.push([exclusive]);
   }
-
-  if (applied > 0) {
-    try {
-      await runPhaseVerificationGates(
-        ctx,
-        PHASE.FINAL_PARITY,
-        'Final Parity Verification',
-        `phase5-iter-${phase5Cursor.iteration}`,
-        flowCtx.signal,
-        { includeFormat: true },
-      );
-    } catch (error) {
-      await rollbackFinalParityCandidate(ctx, batchScope);
-      throw error;
-    }
-
-    await updateTargetIndex(ctx, [...modifiedFiles], 'Phase 5 target index update');
-  }
-
-  await finalizePhaseTransaction(
-    ctx,
-    batchScope,
-    PHASE.FINAL_PARITY,
-    `validated final parity fixes (iteration ${phase5Cursor.iteration})`,
-    async () => {
-      await savePhase5Cursor(ctx, {
-        iteration: phase5Cursor.iteration + 1, fixIndex: 0,
-        lastSuccessfulStep: 'iteration-complete',
-        hadUnresolvedFixes: true,
-        failedFixes: phase5Cursor.failedFixes,
-      });
-    },
-  );
-
-  return { detected: fixes.length, applied, failed: 0, remaining: fixes.length };
+  return batches;
 }
 
 /**
- * `until` predicate for the Phase 5 loop — returns true when no fixes
- * were found in the last iteration (the loop node output).
+ * Step 5.2 (dynamic subflow): Build explicitly checkpointed bounded-transaction
+ * fix batch nodes from the latest `final-parity-fixes.json`.
+ */
+export async function buildFinalParityFixSubflow(
+  parentCtx: FlowExecutionContext<MigrationFlowContext>,
+): Promise<FlowDefinition<MigrationFlowContext>> {
+  const ctx = parentCtx.context;
+  const fixesPath = parentCtx.getStepOutput<FinalParityCheckResult>('final-parity-check')?.fixesPath
+    ?? finalParityFixesArtifactPath(ctx);
+  if (!(await fileExists(fixesPath))) {
+    return defineFlow(FINAL_PARITY_FIXES_FLOW_ID, []);
+  }
+  const fixes = await readJson<FinalParityFix[]>(fixesPath);
+  if (fixes.length === 0) {
+    return defineFlow(FINAL_PARITY_FIXES_FLOW_ID, []);
+  }
+
+  const subflowKey = `phase-5-fixes:${parentCtx.executionPath.join('/')}`;
+  const batches = partitionFixesIntoSafeBatches(ctx, fixes);
+  const nodes: FlowNode<MigrationFlowContext>[] = [];
+  let prevId: string | undefined;
+
+  for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+    const batch = batches[batchIdx]!;
+    const nodeId = `fix-batch-${batchIdx}`;
+    const batchScope = `phase-5-${nodeId}`;
+
+    nodes.push(step<MigrationFlowContext>({
+      id: nodeId,
+      dependsOn: prevId ? [prevId] : undefined,
+      run: async (c) => {
+        const innerCtx = c.context;
+        await innerCtx.targetChanges.begin(batchScope);
+        const modifiedFiles = new Set<string>();
+        try {
+          for (const { index, fix, resolvedTargetFile } of batch) {
+            const fixTaskId = `fix-${index}`;
+            const fixRemediation = buildRemediationContext({
+              failureKind: 'parity', failureSummary: fix.description, taskId: fixTaskId,
+              check: 'final-parity-checker',
+              artifactPaths: [
+                ...(fix.sourceFile ? [fix.sourceFile] : []),
+                ...(resolvedTargetFile ? [resolvedTargetFile] : []),
+              ],
+              expectedSuccessCondition: `Parity issue resolved: ${fix.description}`,
+            });
+
+            const fixCtx = await innerCtx.contextBuilder.buildContext('code-migrator', PHASE.FINAL_PARITY, fixTaskId, {
+              sourceFiles: fix.sourceFile ? [fix.sourceFile] : [],
+              targetFiles: resolvedTargetFile ? [resolvedTargetFile] : [],
+              taskScope: {
+                description: `Fix parity issue: ${fix.description}`,
+                acceptanceCriteria: [fix.description],
+                parityChecks: [fix.description],
+              },
+              remediationContext: toAgentRemediationContext(fixRemediation),
+            });
+            const fixInv = buildInvocation(innerCtx, 'code-migrator', fixCtx, PHASE.FINAL_PARITY, fixTaskId);
+            const fixResult = await launchAgentWithEvents(innerCtx, fixInv, c.signal);
+            recordTokens(innerCtx, fixResult, PHASE.FINAL_PARITY);
+
+            if (!fixResult.success) {
+              assertPhaseSuccess({
+                phase: 5, name: 'Final Parity Verification', success: false,
+                duration: 0, error: fixResult.error ?? `Required final-parity fix ${fixTaskId} failed`,
+                exitCode: fixResult.exitCode ?? undefined,
+                stderr: fixResult.stderr,
+              });
+            }
+
+            for (const file of fixResult.extensions.outputFiles ?? []) {
+              if (file) modifiedFiles.add(file);
+            }
+            if (resolvedTargetFile) modifiedFiles.add(resolvedTargetFile);
+          }
+
+          await runPhaseVerificationGates(
+            innerCtx,
+            PHASE.FINAL_PARITY,
+            'Final Parity Verification',
+            batchScope,
+            c.signal,
+            { includeFormat: true },
+          );
+          await updateTargetIndex(innerCtx, [...modifiedFiles], `Phase 5 target index update (${batchScope})`);
+
+          await finalizePhaseTransaction(
+            innerCtx,
+            batchScope,
+            PHASE.FINAL_PARITY,
+            `validated final parity ${nodeId}`,
+          );
+          return { applied: batch.length };
+        } catch (error) {
+          await rollbackPhaseCandidate(innerCtx, batchScope, PHASE.FINAL_PARITY, {
+            onlyIfPending: true,
+            subflowKey,
+            executionPrefix: `${FINAL_PARITY_FIXES_FLOW_ID}/${nodeId}`,
+          });
+          throw error;
+        }
+      },
+    }));
+    prevId = nodeId;
+  }
+
+  return defineFlow(FINAL_PARITY_FIXES_FLOW_ID, nodes);
+}
+
+/**
+ * `until` predicate for the Phase 5 loop — returns true when the fresh
+ * `final-parity-check` found zero fixes remaining.
  */
 export function noFixesNeeded(
   ctx: FlowExecutionContext<MigrationFlowContext>,
 ): boolean {
-  const lastOutput = ctx.getStepOutput<FinalParityIterationResult>('final-parity-iteration');
-  return lastOutput != null && lastOutput.remaining === 0 && lastOutput.failed === 0;
+  const lastCheck = ctx.getStepOutput<FinalParityCheckResult>('final-parity-check');
+  return lastCheck != null && lastCheck.fixCount === 0;
 }
 
 /** Required post-loop gate: loop exhaustion with blocking fixes is failure. */
@@ -332,4 +370,26 @@ export async function finalParityConverged(
   ctx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<boolean> {
   return noFixesNeeded(ctx);
+}
+
+/** Convenience helper executing one full Phase 5 check + fix-batches iteration (for direct step tests). */
+export async function runFinalParityIteration(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): Promise<FinalParityIterationResult> {
+  const { FlowRunner } = await import('@cadre-dev/framework/flow');
+  const check = await runFinalParityCheck(flowCtx);
+  if (check.fixCount === 0) {
+    return { detected: 0, applied: 0, failed: 0, remaining: 0 };
+  }
+  const subflowDef = await buildFinalParityFixSubflow(flowCtx);
+  const runner = new FlowRunner<MigrationFlowContext>();
+  const runResult = await runner.run(subflowDef, flowCtx.context, {
+    checkpoint: new SubflowCheckpointAdapter(flowCtx.context.checkpoint, 'phase-5-fixes:direct', PHASE.FINAL_PARITY),
+    concurrency: 1,
+    signal: flowCtx.signal,
+  });
+  if (runResult.status !== 'completed') {
+    throw runResult.error ?? new Error('Phase 5 fix subflow failed');
+  }
+  return { detected: check.fixCount, applied: check.fixCount, failed: 0, remaining: check.fixCount };
 }

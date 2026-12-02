@@ -189,12 +189,9 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       expect(env.checkpoint.getState().completedTasks).toEqual(['task-001', 'task-002']);
       expect(env.checkpoint.getState().completedTaskDurationsMs).toHaveLength(2);
       expect(env.ctx.phase4Snapshot?.completedTaskCount).toBe(2);
-      const taskState = env.checkpoint.getState().phaseCursors?.['4']?.tasks['task-001'];
-      expect(taskState?.scopeExecutionPrefix).toBe('phase-4-sync-epoch/epoch-0-');
-      expect(Object.values(taskState?.executionIds ?? {}).length).toBeGreaterThan(0);
-      expect(Object.values(taskState?.executionIds ?? {}).every(id =>
-        id?.startsWith('phase-4-sync-epoch/epoch-0-'),
-      )).toBe(true);
+      const completedIds = env.checkpoint.getState().subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds ?? [];
+      expect(completedIds.length).toBeGreaterThan(0);
+      expect(completedIds.every(id => id.startsWith('phase-4-sync-epoch/epoch-0-'))).toBe(true);
     } finally {
       spawnSpy.mockRestore();
     }

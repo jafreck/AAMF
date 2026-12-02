@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { atomicWrite, ensureDir } from '../util/fs.js';
 import { MigrationConfig } from '../config/schema.js';
-import type { CheckpointState, TerminalExhaustionState } from './checkpoint.js';
+import { deriveCompletedPhases, deriveCurrentPhase, type CheckpointState, type TerminalExhaustionState } from './checkpoint.js';
 import type { TaskDetails } from '../agents/types.js';
 import { formatDuration } from '../util/format.js';
 
@@ -76,15 +76,14 @@ export class ProgressWriter {
   reconstructFromCheckpoint(
     state: Pick<
       CheckpointState,
-      | 'completedPhases'
-      | 'currentPhase'
+      | '__flowCheckpoint'
       | 'completedTasks'
       | 'blockedTasks'
       | 'failedTasks'
       | 'tokenUsage'
       | 'resumeCount'
       | 'terminalExhaustion'
-    >,
+    > & { completedPhases?: number[]; currentPhase?: number },
   ): void {
     // Ensure all phase definitions (0–8) exist with clean baseline status
     this.phases.clear();
@@ -92,15 +91,18 @@ export class ProgressWriter {
       this.phases.set(id, { name, status: 'pending' });
     }
 
+    const completedPhases = state.completedPhases ?? deriveCompletedPhases(state.__flowCheckpoint);
+    const currentPhase = state.currentPhase ?? deriveCurrentPhase(state.__flowCheckpoint);
+
     // Mark completed phases
-    for (const phaseId of state.completedPhases) {
+    for (const phaseId of completedPhases) {
       const phase = this.phases.get(phaseId);
       if (phase) phase.status = 'completed';
     }
 
     // Mark current phase as in-progress
-    if (state.currentPhase >= 0 && state.currentPhase <= 8) {
-      const current = this.phases.get(state.currentPhase);
+    if (currentPhase >= 0 && currentPhase <= 8) {
+      const current = this.phases.get(currentPhase);
       if (current) current.status = 'in-progress';
     }
 

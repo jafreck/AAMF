@@ -122,9 +122,7 @@ describe('runFinalParityIteration — failure paths', () => {
     env = await setupFlowTestWithTasks(launcherFn);
 
     await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/Phase 5.*failed/);
-    expect(env.checkpoint.getState().phaseCursors?.['5']?.failedFixes).toEqual([
-      expect.objectContaining({ taskId: 'fix-0-0', error: 'fix failed' }),
-    ]);
+    expect(await env.ctx.targetChanges.has('phase-5-fix-batch-0')).toBe(false);
   });
 });
 
@@ -191,15 +189,25 @@ describe('launchE2eSuiteWriters — budget and retry', () => {
       { id: 'suite-001', name: 'Auth E2E' },
     ]);
 
-    // Mark suite as completed
-    await env.checkpoint.setPhaseCursor('6', {
-      completedAgents: [],
-      completedSuites: ['suite-001'],
-      lastSuccessfulStep: 'completed-suite-suite-001',
-    });
+    // Mark suite batch completed in native Phase 6 subflow checkpoint
+    const state = env.checkpoint.getState();
+    state.subflowCheckpoints = {
+      'phase-6-e2e': {
+        ownerPhase: 6,
+        snapshot: {
+          flowId: 'phase-6-e2e-suites',
+          status: 'running',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          completedExecutionIds: ['phase-6-e2e-suites/suite-batch-suite-001'],
+          outputs: {},
+          executionOutputs: {},
+        },
+      },
+    };
+    await env.checkpoint.save(state);
 
     await launchE2eSuiteWriters(env.flowCtx);
-    // Should report the total suite count but not invoke any writers
     expect(env.mockLauncher.invocations.filter(i => i.agent === 'test-writer')).toHaveLength(0);
   });
 });
@@ -233,7 +241,7 @@ describe('launchMigrationPlanner — extended', () => {
     await writeFile(env.ctx.paths.competingStrategiesFile, '# Competing strategies');
 
     await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow(/Phase 3.*failed/);
-    expect(env.checkpoint.getState().phase3aComplete).toBe(false);
+    expect(env.checkpoint.getCompletedPhases()).not.toContain(3);
   });
 
   it('should detect strategy-* variant artifacts and log warning', async () => {
@@ -281,7 +289,7 @@ describe('launchMigrationPlanner — extended', () => {
     await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow(
       /Failed to generate required scaffold/,
     );
-    expect(env.checkpoint.getState().scaffoldComplete).toBe(false);
+    expect(await env.ctx.targetChanges.has('phase-3-scaffold')).toBe(false);
   });
 
   it('should verify scaffold builds when buildCommand is configured', async () => {
@@ -489,9 +497,9 @@ describe('runIdiomaticRefactorPipeline — failure paths', () => {
     env = await setupFlowTest(launcherFn);
 
     await expect(runIdiomaticRefactorPipeline(env.flowCtx)).rejects.toThrow(/Phase 7.*failed/);
-    expect(env.checkpoint.getState().phaseCursors['7']?.completedTaskIds ?? []).not.toContain('idiomatic-1');
-    expect(env.checkpoint.getState().phaseCursors['7']).toBeUndefined();
-    expect(env.checkpoint.getPhaseCursor('7')).toEqual({ iteration: 0, issueIndex: 0 });
+    expect(
+      env.checkpoint.getState().subflowCheckpoints?.['phase-7-refactor:iter-0']?.snapshot.completedExecutionIds ?? [],
+    ).not.toContain('phase-7-idiomatic-batches/batch-0-idiomatic-1');
   });
 
   it('serializes otherwise-independent idiomatic tasks that edit the same file', async () => {

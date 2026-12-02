@@ -102,6 +102,8 @@ export interface MigrationFlowContext {
   peakConcurrency: number;
   /** In-memory cache of parity-verifier results */
   parityResults: Map<string, ParityResultData>;
+  /** Transient in-memory start timestamps for in-flight Phase 4 tasks (for duration metrics) */
+  taskStartedAtMs?: Map<string, number>;
   /** Enforces model-routing escalation task and cost caps across invocations */
   readonly routingBudget: RoutingBudgetTracker;
   /** Phase 4 observability counters */

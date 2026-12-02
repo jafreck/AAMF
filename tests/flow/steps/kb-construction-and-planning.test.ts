@@ -5,7 +5,7 @@
  * Tests the individual step functions that replaced the orchestrator's
  * executePhase3() and executePhase4() methods.
  */
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { join } from 'node:path';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { openDb, presentationLineToStorage } from '@jafreck/lore';
@@ -56,18 +56,32 @@ describe('launchKnowledgeBuilder', () => {
     await expect(launchKnowledgeBuilder(env.flowCtx)).rejects.toThrow(/Phase 2.*failed/);
   });
 
-  it('should skip when phase 2 is already completed (checkpoint resume)', async () => {
+  it('should skip kb-construction on resume via native Cadre flow checkpoint', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
 
-    // Mark phase 2 as complete in checkpoint
-    await env.checkpoint.completePhase(2, env.ctx.paths.knowledgeBaseDir);
+    const { FlowRunner, defineFlow, step } = await import('@cadre-dev/framework/flow');
+    const { AamfFlowCheckpointAdapter } = await import('../../../src/flow/checkpoint-adapter.js');
 
-    const result = await launchKnowledgeBuilder(env.flowCtx);
+    const state = env.checkpoint.getState();
+    state.__flowCheckpoint = {
+      flowId: 'aamf-migration',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: ['aamf-migration/kb-construction'],
+      outputs: {},
+      executionOutputs: {},
+    };
+    await env.checkpoint.save(state);
 
-    expect(result.phase).toBe(2);
-    expect(result.success).toBe(true);
-    // Agent should not have been invoked (skipped on resume)
+    const miniFlow = defineFlow('aamf-migration', [
+      step({ id: 'kb-construction', run: launchKnowledgeBuilder }),
+    ]);
+    const runner = new FlowRunner<MigrationFlowContext>();
+    const res = await runner.run(miniFlow, env.ctx, { checkpoint: new AamfFlowCheckpointAdapter(env.checkpoint) });
+
+    expect(res.status).toBe('completed');
     expect(env.mockLauncher.invocations).toHaveLength(0);
   });
 
@@ -341,16 +355,34 @@ describe('launchMigrationPlanner', () => {
     await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow(/Phase 3.*failed/);
   });
 
-  it('should skip phase 4a when already completed in checkpoint', async () => {
+  it('skips phase-3-strategy on resume via native Cadre flow checkpoint', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
 
-    await env.checkpoint.completePhase3a();
+    const { FlowRunner, defineFlow, step } = await import('@cadre-dev/framework/flow');
+    const { AamfFlowCheckpointAdapter } = await import('../../../src/flow/checkpoint-adapter.js');
+    const { runPhase3Strategy, runPhase3Scaffold } = await import('../../../src/flow/steps/planning.js');
 
-    const result = await launchMigrationPlanner(env.flowCtx);
+    const state = env.checkpoint.getState();
+    state.__flowCheckpoint = {
+      flowId: 'aamf-migration',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: ['aamf-migration/phase-3-strategy'],
+      outputs: { 'phase-3-strategy': { strategyPath: env.ctx.paths.strategyFile, hasCompetingStrategies: false } },
+      executionOutputs: {},
+    };
+    await env.checkpoint.save(state);
 
-    expect(result.success).toBe(true);
-    // migration-planner should be skipped, but scaffold step may still run
+    const miniFlow = defineFlow('aamf-migration', [
+      step({ id: 'phase-3-strategy', run: runPhase3Strategy }),
+      step({ id: 'phase-3-scaffold', dependsOn: ['phase-3-strategy'], run: runPhase3Scaffold }),
+    ]);
+    const runner = new FlowRunner<MigrationFlowContext>();
+    const res = await runner.run(miniFlow, env.ctx, { checkpoint: new AamfFlowCheckpointAdapter(env.checkpoint) });
+
+    expect(res.status).toBe('completed');
     const plannerInvocations = env.mockLauncher.invocations.filter(i => i.agent === 'migration-planner');
     expect(plannerInvocations).toHaveLength(0);
   });
@@ -379,24 +411,17 @@ describe('launchMigrationPlanner', () => {
     });
     await writeFile(env.ctx.paths.competingStrategiesFile, '# Strategy A\n\n# Strategy B\n');
 
-    const completePhase3a = env.checkpoint.completePhase3a.bind(env.checkpoint);
-    vi.spyOn(env.checkpoint, 'completePhase3a').mockImplementation(async () => {
-      const report = await readFile(join(env.ctx.paths.artifactsAdjudicationDir, 'adjudication-result.md'), 'utf-8');
-      expect(report).toContain('## Selected Option\n\nStrategy A');
-      expect(report).toContain('Dependency-led migration preserves shared-state contracts.');
-      expect(report).toContain('Later complete CLI usability');
-      expect(report).toContain('Integration defects');
-      expect(report).toContain('Independent interoperability fixtures');
-      await completePhase3a();
-    });
-
     const result = await launchMigrationPlanner(env.flowCtx);
 
     const adjudicatorInvocations = env.mockLauncher.invocations.filter(i => i.agent === 'adjudicator');
     expect(adjudicatorInvocations).toHaveLength(1);
     expect(result.success).toBe(true);
-    expect(env.checkpoint.completePhase3a).toHaveBeenCalledOnce();
-    expect(env.checkpoint.getState().phase3aComplete).toBe(true);
+    const report = await readFile(join(env.ctx.paths.artifactsAdjudicationDir, 'adjudication-result.md'), 'utf-8');
+    expect(report).toContain('## Selected Option\n\nStrategy A');
+    expect(report).toContain('Dependency-led migration preserves shared-state contracts.');
+    expect(report).toContain('Later complete CLI usability');
+    expect(report).toContain('Integration defects');
+    expect(report).toContain('Independent interoperability fixtures');
   });
 
   it.each([
@@ -408,12 +433,9 @@ describe('launchMigrationPlanner', () => {
       ? { extensions: { outputParsed: true, structuredOutput } }
       : {}));
     await writeFile(env.ctx.paths.competingStrategiesFile, '# Strategy A\n\n# Strategy B\n');
-    const rollback = vi.spyOn(env.ctx.targetChanges, 'rollback');
 
     await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow('Invalid adjudicator decision');
 
-    expect(rollback).toHaveBeenCalledWith('phase-3-scaffold');
-    expect(env.checkpoint.getState().phase3aComplete).toBe(false);
     expect(await fileExists(join(env.ctx.paths.artifactsAdjudicationDir, 'adjudication-result.md'))).toBe(false);
   });
 
@@ -432,7 +454,6 @@ describe('launchMigrationPlanner', () => {
 
     await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow('Agent reported status "failed"');
 
-    expect(env.checkpoint.getState().phase3aComplete).toBe(false);
     expect(await fileExists(join(env.ctx.paths.artifactsAdjudicationDir, 'adjudication-result.md'))).toBe(false);
   });
 
@@ -441,12 +462,8 @@ describe('launchMigrationPlanner', () => {
     env = await setupFlowTest(invocation => scripted.launchAgent(invocation));
     await writeFile(env.ctx.paths.competingStrategiesFile, '# Competing strategies\n');
     await mkdir(join(env.ctx.paths.artifactsAdjudicationDir, 'adjudication-result.md'), { recursive: true });
-    const rollback = vi.spyOn(env.ctx.targetChanges, 'rollback');
 
     await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow();
-
-    expect(rollback).toHaveBeenCalledWith('phase-3-scaffold');
-    expect(env.checkpoint.getState().phase3aComplete).toBe(false);
   });
 
   it('should generate scaffold when compilation-units.json exists', async () => {
@@ -467,9 +484,7 @@ describe('launchMigrationPlanner', () => {
     const result = await launchMigrationPlanner(env.flowCtx);
 
     expect(result.success).toBe(true);
-    // Scaffold should have been marked complete
-    const state = env.checkpoint.getState();
-    expect(state.scaffoldComplete).toBe(true);
+    expect(await env.ctx.targetChanges.has('phase-3-scaffold')).toBe(false);
   });
 
   it('re-projects tasks-merged.json and compilation-units.json and feeds re-projected tasks into Phase 4', async () => {

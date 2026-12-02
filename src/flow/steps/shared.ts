@@ -9,8 +9,6 @@
 import { join } from 'node:path';
 import type { AgentInvocation, AgentResult, CompilationUnit, PhaseResult } from '../../agents/types.js';
 import type { MigrationFlowContext, QualityGateMode } from '../context.js';
-import type { Phase4TaskSubstepState, Phase5Cursor, Phase7Cursor } from '../../core/checkpoint.js';
-import type { Phase4TaskSubstep } from '../phase4-substeps.js';
 import type { PhaseId } from '../phases.js';
 import { nodeIdToPhase } from '../phase-registry.js';
 import { ParallelExecutor } from '../../execution/parallel-executor.js';
@@ -151,7 +149,13 @@ export async function rollbackPhaseCandidate(
   ctx: MigrationFlowContext,
   scopeId: string,
   phase: PhaseId,
-  options?: { onlyIfPending?: boolean; stopTargetKbServer?: boolean },
+  options?: {
+    onlyIfPending?: boolean;
+    stopTargetKbServer?: boolean;
+    subflowKey?: string;
+    executionPrefix?: string;
+    topLevelNodeId?: string;
+  },
 ): Promise<void> {
   const entry = await ctx.targetChanges.getJournalEntry(scopeId);
   if (!entry || entry.status !== 'active') return;
@@ -161,7 +165,19 @@ export async function rollbackPhaseCandidate(
   }
   await ctx.targetChanges.rollback(scopeId);
   if (ctx.targetIndexer) await ctx.targetIndexer.invalidate();
-  await ctx.checkpoint.invalidateExecutionFromPhase(phase, nodeIdToPhase);
+  if (options?.subflowKey || options?.topLevelNodeId) {
+    await ctx.checkpoint.invalidateExecutionScope(
+      {
+        ownerPhase: phase,
+        subflowKey: options.subflowKey,
+        executionPrefix: options.executionPrefix,
+        topLevelNodeId: options.topLevelNodeId,
+      },
+      nodeIdToPhase,
+    );
+  } else {
+    await ctx.checkpoint.invalidateExecutionFromPhase(phase, nodeIdToPhase);
+  }
 }
 
 /** Incrementally re-index changed target files under the serialized git/DB limiter. */
@@ -239,62 +255,14 @@ export function checkBudget(ctx: MigrationFlowContext): boolean {
   return true;
 }
 
-// ─── Phase 4/5/6/7 Checkpoint Cursor Helpers ───────────────────────────
+// ─── Transient In-Memory Phase 4 Task Timing ───────────────────────────
 
-export function getPhase4TaskState(ctx: MigrationFlowContext, taskId: string): Phase4TaskSubstepState {
-  return ctx.checkpoint.getPhase4TaskState(taskId);
-}
-
-export function hasPhase4Substep(ctx: MigrationFlowContext, taskId: string, substep: Phase4TaskSubstep): boolean {
-  return ctx.checkpoint.getPhase4TaskState(taskId).completedSubsteps.includes(substep);
-}
-
-export function registerPhase4TaskScope(
-  ctx: MigrationFlowContext,
-  taskId: string,
-  scopeExecutionPrefix: string,
-): void {
-  ctx.checkpoint.registerPhase4TaskScope(taskId, scopeExecutionPrefix);
-}
-
-export async function markPhase4TaskStarted(ctx: MigrationFlowContext, taskId: string): Promise<void> {
-  await ctx.checkpoint.markPhase4TaskStarted(taskId);
+export function recordPhase4TaskStart(ctx: MigrationFlowContext, taskId: string): void {
+  ctx.taskStartedAtMs ??= new Map();
+  ctx.taskStartedAtMs.set(taskId, Date.now());
 }
 
 export function getPhase4TaskDuration(ctx: MigrationFlowContext, taskId: string): number | undefined {
-  const startedAtMs = ctx.checkpoint.getPhase4TaskState(taskId).startedAtMs;
+  const startedAtMs = ctx.taskStartedAtMs?.get(taskId);
   return startedAtMs === undefined ? undefined : Math.max(0, Date.now() - startedAtMs);
-}
-
-export async function markPhase4Substep(
-  ctx: MigrationFlowContext,
-  taskId: string,
-  substep: Phase4TaskSubstep,
-  executionId?: string,
-): Promise<void> {
-  await ctx.checkpoint.markPhase4Substep(taskId, substep, executionId);
-}
-
-export function getPhase5Cursor(ctx: MigrationFlowContext): Phase5Cursor {
-  return ctx.checkpoint.getPhaseCursor('5');
-}
-
-export async function savePhase5Cursor(ctx: MigrationFlowContext, cursor: Phase5Cursor): Promise<void> {
-  await ctx.checkpoint.setPhaseCursor('5', cursor);
-}
-
-export function getPhase6Cursor(ctx: MigrationFlowContext): { completedAgents: string[]; completedSuites: string[]; lastSuccessfulStep?: string } {
-  return ctx.checkpoint.getPhaseCursor('6');
-}
-
-export async function savePhase6Cursor(ctx: MigrationFlowContext, cursor: { completedAgents: string[]; completedSuites?: string[]; lastSuccessfulStep?: string }): Promise<void> {
-  await ctx.checkpoint.setPhaseCursor('6', cursor);
-}
-
-export function getPhase7Cursor(ctx: MigrationFlowContext): Phase7Cursor {
-  return ctx.checkpoint.getPhaseCursor('7');
-}
-
-export async function savePhase7Cursor(ctx: MigrationFlowContext, cursor: Phase7Cursor): Promise<void> {
-  await ctx.checkpoint.setPhaseCursor('7', cursor);
 }

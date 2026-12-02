@@ -71,14 +71,14 @@ describe('runFinalParityIteration', () => {
     expect(codeMigratorInPhase6).toHaveLength(2);
   });
 
-  it('should resume from checkpoint fix index', async () => {
+  it('should resume from native Phase 5 subflow checkpoint skipping completed fix batches', async () => {
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'final-parity-checker') {
         return {
           extensions: { outputParsed: true, structuredOutput: {
             fixes: [
-              { description: 'fix a', sourceFile: 'src/a.py', targetFile: 'src/a.ts' },
-              { description: 'fix b', sourceFile: 'src/b.py', targetFile: 'src/b.ts' },
+              { description: 'fix a', sourceFile: 'src/a.py', targetFile: 'src/shared.ts' },
+              { description: 'fix b', sourceFile: 'src/b.py', targetFile: 'src/shared.ts' },
             ],
           } },
         };
@@ -87,17 +87,32 @@ describe('runFinalParityIteration', () => {
     });
     env = await setupFlowTestWithTasks(launcherFn);
 
-    // Set cursor to indicate fix 0 was already done
-    await env.checkpoint.setPhaseCursor('5', { iteration: 0, fixIndex: 1, lastSuccessfulStep: 'fix-started' });
+    // Pre-populate native Phase 5 subflow checkpoint marking fix-batch-0 complete
+    const state = env.checkpoint.getState();
+    state.subflowCheckpoints = {
+      'phase-5-fixes:direct': {
+        ownerPhase: 5,
+        snapshot: {
+          flowId: 'phase-5-fix-batches',
+          status: 'running',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          completedExecutionIds: ['phase-5-fix-batches/fix-batch-0'],
+          outputs: {},
+          executionOutputs: {},
+        },
+      },
+    };
+    await env.checkpoint.save(state);
 
     await runFinalParityIteration(env.flowCtx);
 
-    // Should only apply fix at index 1 (index 0 was already done)
+    // Only fix-batch-1 (fix-1) runs; fix-batch-0 (fix-0) is natively skipped!
     const fixTaskIds = env.mockLauncher.invocations
       .filter(i => i.agent === 'code-migrator' && i.phase === 5)
       .map(i => i.workItemId);
-    expect(fixTaskIds).toContain('fix-0-1');
-    expect(fixTaskIds).not.toContain('fix-0-0');
+    expect(fixTaskIds).toContain('fix-1');
+    expect(fixTaskIds).not.toContain('fix-0');
   });
 
   it('should apply actionable fixes when final-parity-checker reports status needs-review', async () => {
@@ -410,18 +425,17 @@ describe('runFinalParityIteration', () => {
 });
 
 describe('noFixesNeeded', () => {
-  it('should return true when last iteration had zero fixes', async () => {
+  it('should return true when last check had zero fixes', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
-    // Mock getStepOutput to simulate framework providing the last iteration result
-    (env.flowCtx as any).getStepOutput = () => ({ detected: 0, applied: 0, failed: 0, remaining: 0 });
+    (env.flowCtx as any).getStepOutput = () => ({ fixCount: 0, fixesPath: '/tmp/fixes.json' });
     expect(noFixesNeeded(env.flowCtx)).toBe(true);
   });
 
-  it('should return false when last iteration had fixes', async () => {
+  it('should return false when last check had fixes', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
-    (env.flowCtx as any).getStepOutput = () => ({ detected: 3, applied: 3, failed: 0, remaining: 3 });
+    (env.flowCtx as any).getStepOutput = () => ({ fixCount: 3, fixesPath: '/tmp/fixes.json' });
     expect(noFixesNeeded(env.flowCtx)).toBe(false);
   });
 
@@ -436,25 +450,16 @@ describe('noFixesNeeded', () => {
 // ─── Phase 6 — E2E Testing & Documentation ──────────────────────────────────
 
 describe('launchE2eTestCrafter', () => {
-  it('should invoke e2e-test-crafter agent', async () => {
+  it('should invoke e2e-test-crafter agent and persist e2e-test-plan.json', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
 
-    await launchE2eTestCrafter(env.flowCtx);
+    const out = await launchE2eTestCrafter(env.flowCtx);
 
     const crafterInvocations = env.mockLauncher.invocations.filter(i => i.agent === 'e2e-test-crafter');
     expect(crafterInvocations).toHaveLength(1);
-  });
-
-  it('should skip when e2e-test-crafter is already completed in checkpoint', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    await env.checkpoint.setPhaseCursor('6', { completedAgents: ['e2e-test-crafter'], lastSuccessfulStep: 'completed-e2e-test-crafter' });
-
-    await launchE2eTestCrafter(env.flowCtx);
-
-    expect(env.mockLauncher.invocations.filter(i => i.agent === 'e2e-test-crafter')).toHaveLength(0);
+    expect(out.suiteCount).toBe(1);
+    expect(await fileExists(out.planPath)).toBe(true);
   });
 });
 
@@ -479,9 +484,10 @@ describe('launchE2eSuiteWriters', () => {
     expect(suiteIds).toEqual(expect.arrayContaining(['suite-001', 'suite-002', 'suite-003']));
   });
 
-  it('should skip completed suites on checkpoint resume', async () => {
+  it('should skip completed suite batches via native subflow checkpoint on resume', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
+      options: { maxE2eSuiteConcurrency: 1 },
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 
@@ -490,7 +496,22 @@ describe('launchE2eSuiteWriters', () => {
       { id: 'suite-002', name: 'API E2E' },
     ]);
 
-    await env.checkpoint.setPhaseCursor('6', { completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-001'], lastSuccessfulStep: 'completed-suite-suite-001' });
+    const state = env.checkpoint.getState();
+    state.subflowCheckpoints = {
+      'phase-6-e2e': {
+        ownerPhase: 6,
+        snapshot: {
+          flowId: 'phase-6-e2e-suites',
+          status: 'running',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          completedExecutionIds: ['phase-6-e2e-suites/suite-batch-suite-001'],
+          outputs: {},
+          executionOutputs: {},
+        },
+      },
+    };
+    await env.checkpoint.save(state);
 
     await launchE2eSuiteWriters(env.flowCtx);
 
@@ -521,17 +542,6 @@ describe('launchDocWriter', () => {
 
     const docInvocations = env.mockLauncher.invocations.filter(i => i.agent === 'documentation-writer');
     expect(docInvocations).toHaveLength(1);
-  });
-
-  it('should skip when documentation-writer is already completed', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    await env.checkpoint.setPhaseCursor('6', { completedAgents: ['documentation-writer'], completedSuites: [], lastSuccessfulStep: 'completed-documentation-writer' });
-
-    await launchDocWriter(env.flowCtx);
-
-    expect(env.mockLauncher.invocations.filter(i => i.agent === 'documentation-writer')).toHaveLength(0);
   });
 
   it('defers Phase 6 Git commits until promotePhase6Changes', async () => {
@@ -688,37 +698,57 @@ describe('runIdiomaticRefactorPipeline', () => {
     expect(refactorerInvocations).toHaveLength(1);
   });
 
-  it('should resume from checkpoint with completed tasks', async () => {
-    const launcherFn = createMockLauncher(() => {
+  it('should resume Phase 7 refactor batches via native subflow checkpoint skipping completed batches', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'idiomatic-reviewer') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              issues: [{ file: 'a.ts', location: '1', issue: 'x', suggestion: 'y', details: 'd' }],
+            },
+          },
+        };
+      }
+      if (inv.agent === 'idiomatic-planner') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              tasks: [
+                { id: 'idiomatic-1', name: 'Task A', description: 'A', files: ['a.ts'], issues: [{ file: 'a.ts', location: '1', issue: 'x', suggestion: 'y' }], dependencies: [] },
+                { id: 'idiomatic-2', name: 'Task B', description: 'B', files: ['a.ts'], issues: [{ file: 'a.ts', location: '2', issue: 'x', suggestion: 'y' }], dependencies: ['idiomatic-1'] },
+              ],
+            },
+          },
+        };
+      }
       return {};
     });
     env = await setupFlowTest(launcherFn);
 
-    const tasks = [
-      { id: 'idiomatic-1', name: 'Task A', description: 'A', files: ['a.ts'], issues: [{ file: 'a.ts', location: '1', issue: 'x', suggestion: 'y' }], dependencies: [] },
-      { id: 'idiomatic-2', name: 'Task B', description: 'B', files: ['b.ts'], issues: [{ file: 'b.ts', location: '1', issue: 'x', suggestion: 'y' }], dependencies: [] },
-    ];
-    const issues = [{ file: 'a.ts', issue: 'x', suggestion: 'y' }];
-
-    // Write sidecar artifacts
-    const { writeJson } = await import('../../../src/util/fs.js');
-    const { join } = await import('node:path');
-    const planningDir = env.ctx.paths.artifactsPlanningDir;
-    await writeJson(join(planningDir, 'idiomatic-review.json'), issues);
-    await writeJson(join(planningDir, 'idiomatic-tasks.json'), tasks);
-
-    await env.checkpoint.setPhaseCursor('7', {
-      iteration: 0, issueIndex: 1,
-      lastSuccessfulStep: 'task-complete',
-      reviewArtifact: join(planningDir, 'idiomatic-review.json'),
-      taskArtifact: join(planningDir, 'idiomatic-tasks.json'),
-      completedTaskIds: ['idiomatic-1'],
-    });
+    const state = env.checkpoint.getState();
+    state.subflowCheckpoints = {
+      'phase-7-refactor:iter-0': {
+        ownerPhase: 7,
+        snapshot: {
+          flowId: 'phase-7-idiomatic-batches',
+          status: 'running',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          completedExecutionIds: ['phase-7-idiomatic-batches/batch-0-idiomatic-1'],
+          outputs: {},
+          executionOutputs: {},
+        },
+      },
+    };
+    await env.checkpoint.save(state);
 
     await runIdiomaticRefactorPipeline(env.flowCtx);
 
     const refactorerInvocations = env.mockLauncher.invocations.filter(i => i.agent === 'idiomatic-refactorer');
     expect(refactorerInvocations).toHaveLength(1);
+    expect(refactorerInvocations[0]!.workItemId).toBe('idiomatic-2');
   });
 
   it('should roll back Phase 7 changes when build/lint/test gate fails after refactoring', async () => {

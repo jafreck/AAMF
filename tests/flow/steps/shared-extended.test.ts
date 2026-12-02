@@ -21,15 +21,6 @@ import {
   finalizeTaskTransaction,
   finalizeEpochTransaction,
   ensureGitRepositoryReady,
-  getPhase4TaskState,
-  hasPhase4Substep,
-  markPhase4Substep,
-  getPhase5Cursor,
-  savePhase5Cursor,
-  getPhase6Cursor,
-  savePhase6Cursor,
-  getPhase7Cursor,
-  savePhase7Cursor,
   launchAgentWithEvents,
   recordTokens,
   checkBudget,
@@ -592,108 +583,6 @@ describe('launchAgentWithEvents', () => {
     });
 
     expect(events.some(e => e.type === 'agent-failed')).toBe(true);
-  });
-});
-
-// ─── Phase 4 Checkpoint Cursors ──────────────────────────────────────────────
-
-describe('Phase 4 checkpoint cursors', () => {
-  it('should initialize empty substeps for new task', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    const state = getPhase4TaskState(env.ctx, 'task-001');
-    expect(state.completedSubsteps).toEqual([]);
-  });
-
-  it('should mark and check substeps', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    expect(hasPhase4Substep(env.ctx, 'task-001', 'migrate')).toBe(false);
-    await markPhase4Substep(env.ctx, 'task-001', 'migrate');
-    expect(hasPhase4Substep(env.ctx, 'task-001', 'migrate')).toBe(true);
-  });
-
-  it('should not duplicate substeps on repeated markings', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    await markPhase4Substep(env.ctx, 'task-001', 'migrate');
-    await markPhase4Substep(env.ctx, 'task-001', 'migrate');
-    const state = getPhase4TaskState(env.ctx, 'task-001');
-    expect(state.completedSubsteps.filter(s => s === 'migrate')).toHaveLength(1);
-  });
-});
-
-// ─── Phase 5/6/7 Cursor Helpers ──────────────────────────────────────────────
-
-describe('Phase cursor helpers', () => {
-  it('should initialize Phase 5 cursor with defaults', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    const cursor = getPhase5Cursor(env.ctx);
-    expect(cursor.iteration).toBe(0);
-    expect(cursor.fixIndex).toBe(0);
-  });
-
-  it('should save and retrieve Phase 5 cursor', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    await savePhase5Cursor(env.ctx, { iteration: 2, fixIndex: 3, lastSuccessfulStep: 'fix-applied' });
-    const cursor = getPhase5Cursor(env.ctx);
-    expect(cursor.iteration).toBe(2);
-    expect(cursor.fixIndex).toBe(3);
-    expect(cursor.lastSuccessfulStep).toBe('fix-applied');
-  });
-
-  it('should initialize Phase 6 cursor with defaults', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    const cursor = getPhase6Cursor(env.ctx);
-    expect(cursor.completedAgents).toEqual([]);
-    expect(cursor.completedSuites).toEqual([]);
-  });
-
-  it('should save and retrieve Phase 6 cursor', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    await savePhase6Cursor(env.ctx, {
-      completedAgents: ['e2e-test-crafter'],
-      completedSuites: ['suite-001'],
-      lastSuccessfulStep: 'completed-suite-suite-001',
-    });
-    const cursor = getPhase6Cursor(env.ctx);
-    expect(cursor.completedAgents).toContain('e2e-test-crafter');
-    expect(cursor.completedSuites).toContain('suite-001');
-  });
-
-  it('should initialize Phase 7 cursor with defaults', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    const cursor = getPhase7Cursor(env.ctx);
-    expect(cursor.iteration).toBe(0);
-    expect(cursor.issueIndex).toBe(0);
-  });
-
-  it('should save and retrieve Phase 7 cursor', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    await savePhase7Cursor(env.ctx, {
-      iteration: 1, issueIndex: 2,
-      currentFile: 'src/main.ts',
-      lastSuccessfulStep: 'refactor-started',
-    });
-    const cursor = getPhase7Cursor(env.ctx);
-    expect(cursor.iteration).toBe(1);
-    expect(cursor.issueIndex).toBe(2);
-    expect(cursor.currentFile).toBe('src/main.ts');
   });
 });
 

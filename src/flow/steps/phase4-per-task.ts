@@ -160,14 +160,13 @@ export function buildPerTaskFlow(
       id: completeId,
       dependsOn: [lastId],
       run: async (c) => {
-        if (c.context.checkpoint.getState().completedTasks.includes(task.id)) return;
         const scopeId = c.context.targetChanges.scopeForTask(task.id);
         await finalizeTaskTransaction(
           c.context,
           scopeId,
           task,
           async () => {
-            await completePhase4Tasks(c.context, [task], c.executionPath.join('/'));
+            await completePhase4Tasks(c.context, [task]);
           },
         );
       },
