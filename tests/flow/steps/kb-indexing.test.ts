@@ -1,6 +1,7 @@
 import { chmod, mkdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMockLauncher, setupFlowTest, type FlowTestEnv } from '../../helpers/flow-mocks.js';
 
@@ -216,8 +217,10 @@ async function fingerprintFor(env: FlowTestEnv): Promise<string> {
     : undefined;
   const walkerConfig = walkerConfigFor(env);
   const scipScope = scipScopeFor(env);
+  const lorePkgPath = resolve(dirname(fileURLToPath(import.meta.resolve('@jafreck/lore'))), '..', 'package.json');
+  const loreVersion = (JSON.parse(await readFile(lorePkgPath, 'utf8')) as { version: string }).version;
   return computeKbInputFingerprint(sourceRoot, walkerConfig, {
-    loreVersion: '0.4.2',
+    loreVersion,
     sourceLanguage: env.ctx.config.source.language,
     sourceLanguages: scipScope.languages,
     scipScope,
