@@ -41,18 +41,15 @@ describe('CI workflow (.github/workflows/ci.yml)', () => {
     expect(text).toMatch(/branches:\s*\[main\]/);
   });
 
-  it('should not include Node.js 20.x in the build matrix (Lore requires >=22)', async () => {
+  it('should target Node.js 24.x in the build matrix', async () => {
     const text = await loadContent();
-    // The build matrix should only contain 22.x.
-    // A "Node.js 20.x" compat shim job may exist for branch protection,
-    // but node-version: [20.x] must not appear in the matrix.
-    expect(text).toMatch(/node-version:\s*\[22\.x\]/);
-    expect(text).not.toMatch(/node-version:\s*\[.*20\.x/);
+    expect(text).toMatch(/node-version:\s*\[24\.x\]/);
+    expect(text).not.toMatch(/node-version:\s*\[.*(20|22)\.x/);
   });
 
-  it('should include Node.js 22.x in matrix', async () => {
+  it('should include Node.js 24.x in matrix', async () => {
     const text = await loadContent();
-    expect(text).toContain('22.x');
+    expect(text).toContain('24.x');
   });
 
   it('should cache node_modules', async () => {
@@ -139,5 +136,14 @@ describe('package.json devDependencies', () => {
   it('should include vitest in devDependencies', async () => {
     const p = await loadPkg();
     expect(p.devDependencies).toHaveProperty('vitest');
+  });
+
+  it('should align @types/node major version with engines.node and .nvmrc', async () => {
+    const p = await loadPkg();
+    const nvmrcMajor = (await readFile(join(repoRoot, '.nvmrc'), 'utf-8')).trim();
+    const enginesMatch = /^>=(\d+)\./.exec(p.engines?.node ?? '');
+    const typesMatch = /^\^?(\d+)\./.exec(p.devDependencies?.['@types/node'] ?? '');
+    expect(enginesMatch?.[1]).toBe(nvmrcMajor);
+    expect(typesMatch?.[1]).toBe(nvmrcMajor);
   });
 });

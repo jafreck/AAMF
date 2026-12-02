@@ -4,7 +4,7 @@
 
 <p align="center">
      <a href="https://github.com/jafreck/AAMF/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jafreck/AAMF/actions/workflows/ci.yml/badge.svg"></a>
-     <img alt="Node.js 22+" src="https://img.shields.io/badge/node-22%2B-5FA04E?logo=node.js&logoColor=white">
+     <img alt="Node.js 24+" src="https://img.shields.io/badge/node-24%2B-5FA04E?logo=node.js&logoColor=white">
      <img alt="TypeScript 5.9" src="https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white">
      <a href="docs/configuration.md#coverage"><img alt="Coverage thresholds" src="https://img.shields.io/badge/coverage-L%2FB%2FF%2FS%2086%2F70%2F88%2F85-0A7F5A"></a>
      <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
@@ -518,7 +518,7 @@ In `wave-barrier` mode, commits are created per-wave rather than per-task.
 
 ### Prerequisites
 
-- **Node.js 22+**
+- **Node.js 24+**
 - An authenticated Copilot CLI or Claude Code installation on `PATH`
 - No custom-agent registration or agent prompt directory is required
 

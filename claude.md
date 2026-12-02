@@ -85,7 +85,7 @@ Scenarios run in fresh out-of-process CLI processes without custom-agent registr
 
 ### Prerequisites
 
-- Node.js 22 (pinned in `.nvmrc`)
+- Node.js 24 (pinned in `.nvmrc`)
 - An agent CLI: Copilot CLI or Claude Code CLI on `PATH`
 
 ### Setup
@@ -130,6 +130,6 @@ npm run lint     # tsc --noEmit
 
 ## Troubleshooting
 
-- Native module failures after switching Node → rerun `npm install` on Node 22.
+- Native module failures after switching Node → rerun `npm install` on Node 24.
 - `npx aamf` not found → run `npm run build` first.
 - Agent invocations fail immediately → verify the selected CLI is installed and on `PATH`.
