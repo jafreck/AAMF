@@ -5,9 +5,7 @@
  * emitted by AAMF agents.
  * Per-agent schema extensions live in the AGENT_REGISTRY (registry.ts).
  */
-import { join } from 'node:path';
 import { z } from 'zod';
-import { fileExists, readJson } from '../util/fs.js';
 import { extractCadreJsonWithError } from '@cadre-dev/framework/runtime';
 
 /**
@@ -27,33 +25,6 @@ export const AamfOutputBase = z.object({
 }).passthrough();
 
 export type AamfOutputBaseType = z.infer<typeof AamfOutputBase>;
-
-/**
- * JSON schema for structured agent task results.
- * @deprecated Parity results are now extracted from aamf-json output directly.
- * Retained for backward compatibility with readTaskResultJson.
- */
-export const TaskResultSchema = z.object({
-  taskId: z.string().min(1),
-  status: z.enum(['completed', 'failed', 'needs-review']),
-  outputFiles: z.array(z.string()).default([]),
-  parity: z.enum(['pass', 'partial', 'fail']).optional(),
-  issues: z.array(z.object({
-    severity: z.enum(['critical', 'major', 'minor']),
-    description: z.string(),
-    details: z.string(),
-    sourceLocation: z.string(),
-    targetLocation: z.string().optional(),
-  })).default([]),
-  metrics: z.object({
-    linesOfCode: z.number().int().optional(),
-    tokensUsed: z.number().int().optional(),
-    durationMs: z.number().int().optional(),
-  }).optional(),
-  notes: z.string().optional(),
-});
-
-export type TaskResult = z.infer<typeof TaskResultSchema>;
 
 export const MISSING_BLOCK_ERROR = 'missing aamf-json block';
 
@@ -114,25 +85,4 @@ export function parseAamfOutput<T extends z.ZodTypeAny>(
   }
 
   return { data: result.data, parsed: true };
-}
-
-/**
- * Read a sidecar `.result.json` file for a task.
- * @deprecated Sidecar files are no longer used. Parity results are
- * extracted from the aamf-json output block. Retained for backward
- * compatibility only.
- */
-export async function readTaskResultJson(
-  progressDir: string,
-  agent: string,
-  taskId: string,
-): Promise<TaskResult | undefined> {
-  const sidecarPath = join(progressDir, 'artifacts', 'results', `${agent}-${taskId}.result.json`);
-  if (!(await fileExists(sidecarPath))) return undefined;
-  try {
-    const raw = await readJson<unknown>(sidecarPath);
-    return TaskResultSchema.parse(raw);
-  } catch {
-    return undefined;
-  }
 }

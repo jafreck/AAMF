@@ -177,11 +177,3 @@ async function launchMigrationPlannerCandidate(
     outputPath: join(planningDir, 'strategy.md'), duration: Date.now() - start,
   };
 }
-
-/** Predicate: competing strategies file exists. */
-export function hasCompetingStrategies(
-  flowCtx: FlowExecutionContext<MigrationFlowContext>,
-): boolean {
-  // This is checked within launchMigrationPlanner; kept here for flow DSL reference.
-  return false;
-}

@@ -35,8 +35,21 @@ type LoreModule = Awaited<ReturnType<typeof loadLore>>;
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_INDEX_TIMEOUT_MS = 5 * 60_000;
-const LORE_VERSION = '0.4.2';
 const AAMF_INDEX_FINGERPRINT_KEY = 'aamf_index_fingerprint_v3';
+
+let cachedLoreVersion: string | undefined;
+
+async function getInstalledLoreVersion(): Promise<string> {
+  if (cachedLoreVersion) return cachedLoreVersion;
+  const loreEntryPath = fileURLToPath(import.meta.resolve('@jafreck/lore'));
+  const packageJsonPath = resolve(dirname(loreEntryPath), '..', 'package.json');
+  const pkg = JSON.parse(await readFile(packageJsonPath, 'utf8')) as { version?: unknown };
+  if (typeof pkg.version !== 'string' || pkg.version.length === 0) {
+    throw new Error(`Unable to determine installed @jafreck/lore version from ${packageJsonPath}`);
+  }
+  cachedLoreVersion = pkg.version;
+  return cachedLoreVersion;
+}
 const COMPILATION_DATABASE_PATHS = [
   'compile_commands.json',
   'build/compile_commands.json',
@@ -181,48 +194,67 @@ export async function runKbBuildAttempt(
   }
 }
 
-export async function computeKbInputFingerprint(
+export interface KbInputFingerprints {
+  current: string;
+  stable: string;
+}
+
+/**
+ * Compute both the full (`current`) and build/auto-install-tolerant (`stable`)
+ * KB input fingerprints in a single pass over the source tree.
+ */
+export async function computeKbInputFingerprints(
   rootDir: string,
   walkerConfig: WalkerConfig,
   indexConfiguration: unknown,
-  options: KbFingerprintOptions = {},
-): Promise<string> {
+): Promise<KbInputFingerprints> {
   const lore = await loadLore();
   const canonicalRoot = await realpath(rootDir);
   const normalizedWalkerConfig = { ...walkerConfig, rootDir: canonicalRoot };
   const execution = fingerprintExecution(indexConfiguration);
-  const ignoreGeneratedCompdb = options.stabilityCheck === true &&
-    execution.allowBuildExecution === true;
-  const ignoreInstalledIndexers = options.stabilityCheck === true &&
-    execution.allowAutoInstall === true;
+  const ignoreGeneratedCompdb = execution.allowBuildExecution === true;
+  const ignoreInstalledIndexers = execution.allowAutoInstall === true;
   const approvedExternalRoots = await Promise.all(
     (execution.allowedCwdRoots ?? []).map(async root => {
       const absoluteRoot = resolve(root);
       return await fileExists(absoluteRoot) ? realpath(absoluteRoot) : absoluteRoot;
     }),
   );
-  const hash = createHash('sha256');
-  hash.update('aamf-lore-index-v3\0');
-  hash.update(stableJson({
+  const sourceRevision = await resolveSourceRevision(canonicalRoot);
+
+  const currentHash = createHash('sha256');
+  const stableHash = createHash('sha256');
+  currentHash.update('aamf-lore-index-v3\0');
+  stableHash.update('aamf-lore-index-v3\0');
+  currentHash.update(stableJson({
     rootDir: canonicalRoot,
-    sourceRevision: await resolveSourceRevision(canonicalRoot),
+    sourceRevision,
     walkerConfig: normalizedWalkerConfig,
     indexConfiguration,
-    stabilityCheck: options.stabilityCheck === true,
+    stabilityCheck: false,
+  }));
+  stableHash.update(stableJson({
+    rootDir: canonicalRoot,
+    sourceRevision,
+    walkerConfig: normalizedWalkerConfig,
+    indexConfiguration,
+    stabilityCheck: true,
   }));
 
-  const indexedInputs = new Map<string, string>();
+  const sharedInputs = new Map<string, string>();
+  const compdbInputs = new Map<string, string>();
   const addInput = async (
+    target: Map<string, string>,
     candidate: string,
-    options: { rejectExternalTarget?: boolean; allowApprovedExternalTarget?: boolean } = {},
+    opts: { rejectExternalTarget?: boolean; allowApprovedExternalTarget?: boolean } = {},
   ): Promise<void> => {
     if (!(await fileExists(candidate))) return;
     const canonicalPath = await realpath(candidate);
     const insideRoot = isPathWithin(canonicalRoot, canonicalPath);
-    const insideApprovedRoot = options.allowApprovedExternalTarget &&
+    const insideApprovedRoot = opts.allowApprovedExternalTarget &&
       approvedExternalRoots.some(root => isPathWithin(root, canonicalPath));
     if (!insideRoot && !insideApprovedRoot) {
-      if (options.rejectExternalTarget) {
+      if (opts.rejectExternalTarget) {
         throw new Error(
           `Compilation database must resolve inside the source root: ${candidate} -> ${canonicalPath}`,
         );
@@ -232,53 +264,59 @@ export async function computeKbInputFingerprint(
     const inputKey = insideRoot
       ? relative(canonicalRoot, canonicalPath).replaceAll('\\', '/')
       : `@external/${canonicalPath.replaceAll('\\', '/')}`;
-    indexedInputs.set(inputKey, canonicalPath);
+    target.set(inputKey, canonicalPath);
   };
 
   const discoveredFiles = await lore.walkFiles(normalizedWalkerConfig);
-  for (const file of discoveredFiles) await addInput(file.path);
+  for (const file of discoveredFiles) await addInput(sharedInputs, file.path);
 
   const compilationDatabase = lore.discoverCompilationDatabase(canonicalRoot, undefined, {
     approvedExternalRoots,
   });
-  const toolchains = !ignoreGeneratedCompdb && compilationDatabase.database
+  const toolchains = compilationDatabase.database
     ? await collectToolchainIdentities(compilationDatabase.database.entries)
     : [];
-  const indexers = ignoreInstalledIndexers
-    ? []
-    : await collectIndexerIdentities(lore, canonicalRoot, indexConfiguration);
-  hash.update(stableJson({
-    compilationDatabase: !ignoreGeneratedCompdb && compilationDatabase.database ? {
-      path: isPathWithin(canonicalRoot, compilationDatabase.database.path)
-        ? relative(canonicalRoot, compilationDatabase.database.path)
-        : compilationDatabase.database.path,
-      sha256: compilationDatabase.database.sha256,
-      validation: compilationDatabase.database.validation,
-      entries: compilationDatabase.database.entries.map(entry => ({
-        filePath: entry.filePath,
-        workingDirectory: entry.workingDirectory,
-        arguments: entry.arguments,
-        includePaths: entry.includePaths,
-        language: entry.language,
-        responseFiles: entry.responseFiles,
-      })),
-    } : null,
-    candidates: ignoreGeneratedCompdb ? [] : compilationDatabase.candidates,
+  const indexers = await collectIndexerIdentities(lore, canonicalRoot, indexConfiguration);
+  const fullCompilationDatabaseMeta = compilationDatabase.database ? {
+    path: isPathWithin(canonicalRoot, compilationDatabase.database.path)
+      ? relative(canonicalRoot, compilationDatabase.database.path)
+      : compilationDatabase.database.path,
+    sha256: compilationDatabase.database.sha256,
+    validation: compilationDatabase.database.validation,
+    entries: compilationDatabase.database.entries.map(entry => ({
+      filePath: entry.filePath,
+      workingDirectory: entry.workingDirectory,
+      arguments: entry.arguments,
+      includePaths: entry.includePaths,
+      language: entry.language,
+      responseFiles: entry.responseFiles,
+    })),
+  } : null;
+
+  currentHash.update(stableJson({
+    compilationDatabase: fullCompilationDatabaseMeta,
+    candidates: compilationDatabase.candidates,
     toolchains,
     indexers,
   }));
-  if (!ignoreGeneratedCompdb && compilationDatabase.database) {
-    await addInput(compilationDatabase.database.path, {
+  stableHash.update(stableJson({
+    compilationDatabase: ignoreGeneratedCompdb ? null : fullCompilationDatabaseMeta,
+    candidates: ignoreGeneratedCompdb ? [] : compilationDatabase.candidates,
+    toolchains: ignoreGeneratedCompdb ? [] : toolchains,
+    indexers: ignoreInstalledIndexers ? [] : indexers,
+  }));
+
+  if (compilationDatabase.database) {
+    await addInput(compdbInputs, compilationDatabase.database.path, {
       rejectExternalTarget: true,
       allowApprovedExternalTarget: true,
     });
   }
   for (const relativePath of SCIP_CONFIGURATION_PATHS) {
-    await addInput(resolve(canonicalRoot, relativePath), { rejectExternalTarget: true });
+    await addInput(sharedInputs, resolve(canonicalRoot, relativePath), { rejectExternalTarget: true });
   }
   for (const relativePath of COMPILATION_DATABASE_PATHS) {
-    if (ignoreGeneratedCompdb) continue;
-    await addInput(resolve(canonicalRoot, relativePath), {
+    await addInput(compdbInputs, resolve(canonicalRoot, relativePath), {
       rejectExternalTarget: true,
       allowApprovedExternalTarget: true,
     });
@@ -304,7 +342,7 @@ export async function computeKbInputFingerprint(
         followSymbolicLinks: true,
       });
       for (const indexPath of precomputedIndexes) {
-        await addInput(indexPath, {
+        await addInput(sharedInputs, indexPath, {
           rejectExternalTarget: true,
           allowApprovedExternalTarget: true,
         });
@@ -312,12 +350,37 @@ export async function computeKbInputFingerprint(
     }
   }
 
-  for (const [relativePath, absolutePath] of [...indexedInputs].sort(([a], [b]) => a.localeCompare(b))) {
+  const allKeys = new Set<string>([...sharedInputs.keys(), ...compdbInputs.keys()]);
+  for (const relativePath of [...allKeys].sort((a, b) => a.localeCompare(b))) {
+    const inShared = sharedInputs.has(relativePath);
+    const inCompdb = compdbInputs.has(relativePath);
+    const absolutePath = sharedInputs.get(relativePath) ?? compdbInputs.get(relativePath)!;
     const contents = await readFile(absolutePath);
-    hash.update(`\0${relativePath.length}:${relativePath}:${contents.byteLength}:`);
-    hash.update(contents);
+    const header = `\0${relativePath.length}:${relativePath}:${contents.byteLength}:`;
+    if (inShared || inCompdb) {
+      currentHash.update(header);
+      currentHash.update(contents);
+    }
+    if (inShared || (!ignoreGeneratedCompdb && inCompdb)) {
+      stableHash.update(header);
+      stableHash.update(contents);
+    }
   }
-  return hash.digest('hex');
+
+  return {
+    current: currentHash.digest('hex'),
+    stable: stableHash.digest('hex'),
+  };
+}
+
+export async function computeKbInputFingerprint(
+  rootDir: string,
+  walkerConfig: WalkerConfig,
+  indexConfiguration: unknown,
+  options: KbFingerprintOptions = {},
+): Promise<string> {
+  const fingerprints = await computeKbInputFingerprints(rootDir, walkerConfig, indexConfiguration);
+  return options.stabilityCheck === true ? fingerprints.stable : fingerprints.current;
 }
 
 interface ToolchainIdentity {
@@ -758,7 +821,7 @@ async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<KbIndexI
     ...(requiredGlobs.length > 0 ? { requiredGlobs } : {}),
   };
   const fingerprintConfiguration = {
-    loreVersion: LORE_VERSION,
+    loreVersion: await getInstalledLoreVersion(),
     sourceLanguage: ctx.config.source.language,
     sourceLanguages: scipScope.languages,
     scipScope,
@@ -768,17 +831,12 @@ async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<KbIndexI
     execution,
     validation: validationPolicy,
   };
-  const currentFingerprint = await computeKbInputFingerprint(
-    sourceRoot,
-    walkerConfig,
-    fingerprintConfiguration,
-  );
-  const stableFingerprint = await computeKbInputFingerprint(
-    sourceRoot,
-    walkerConfig,
-    fingerprintConfiguration,
-    { stabilityCheck: true },
-  );
+  const { current: currentFingerprint, stable: stableFingerprint } =
+    await computeKbInputFingerprints(
+      sourceRoot,
+      walkerConfig,
+      fingerprintConfiguration,
+    );
   return {
     sourceRoot,
     sourceRevision,
@@ -1027,40 +1085,29 @@ export async function buildKbIndex(
         );
         },
       );
-      const postBuildStableFingerprint = await computeKbInputFingerprint(
+      const postBuildFingerprints = await computeKbInputFingerprints(
         sourceRoot,
         walkerConfig,
         inputs.fingerprintConfiguration,
-        { stabilityCheck: true },
       );
-      if (postBuildStableFingerprint !== inputs.stableFingerprint) {
+      if (postBuildFingerprints.stable !== inputs.stableFingerprint) {
         throw new Error('KB immutable source, revision, configuration, or tool inputs changed during indexing');
       }
-      const postBuildFingerprint = await computeKbInputFingerprint(
-        sourceRoot,
-        walkerConfig,
-        inputs.fingerprintConfiguration,
-      );
       const report = validateKbIndex(lore, candidateDbPath, inputs);
       logIndexHealth(ctx, report, 'Lore index validation');
       if (!report.ok) throw qualityError(lore, report);
-      const certifiedFingerprint = await computeKbInputFingerprint(
+      const certifiedFingerprints = await computeKbInputFingerprints(
         sourceRoot,
         walkerConfig,
         inputs.fingerprintConfiguration,
       );
-      if (certifiedFingerprint !== postBuildFingerprint) {
+      if (certifiedFingerprints.current !== postBuildFingerprints.current) {
         throw new Error('KB indexing inputs changed during post-build certification');
       }
-      const certifiedStableFingerprint = await computeKbInputFingerprint(
-        sourceRoot,
-        walkerConfig,
-        inputs.fingerprintConfiguration,
-        { stabilityCheck: true },
-      );
-      if (certifiedStableFingerprint !== inputs.stableFingerprint) {
+      if (certifiedFingerprints.stable !== inputs.stableFingerprint) {
         throw new Error('KB immutable inputs changed during post-build certification');
       }
+      const certifiedFingerprint = certifiedFingerprints.current;
 
       const db = lore.openDb(candidateDbPath);
       try {

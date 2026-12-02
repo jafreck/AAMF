@@ -275,7 +275,8 @@ export async function setupFlowTest(
   };
 
   const cleanup = async () => {
-    await rm(tempDir, { recursive: true, force: true });
+    await logger.flush();
+    await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
   };
 
   return { tempDir, progressDir: paths.root, ctx, flowCtx, mockLauncher, logger, checkpoint, progress, cleanup };

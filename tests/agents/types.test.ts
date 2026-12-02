@@ -4,7 +4,6 @@ import type {
   AgentInvocation,
   AgentContext,
   MigrationTask,
-  ModuleGroup,
   MigrationResult,
   PhaseResult,
   FailedTask,
@@ -305,32 +304,6 @@ describe('MigrationTask', () => {
       };
       expect(task.complexity).toBe(complexity);
     }
-  });
-});
-
-// ─── ModuleGroup ──────────────────────────────────────────────────────────────
-
-describe('ModuleGroup', () => {
-  it('should construct with required fields', () => {
-    const group: ModuleGroup = {
-      id: 'core',
-      name: 'Core Modules',
-      analysisFiles: ['/tmp/progress/knowledge-base/core.md'],
-    };
-    expect(group.id).toBe('core');
-    expect(group.name).toBe('Core Modules');
-    expect(group.analysisFiles).toEqual(['/tmp/progress/knowledge-base/core.md']);
-    expect(group.description).toBeUndefined();
-  });
-
-  it('should support an optional description field', () => {
-    const group: ModuleGroup = {
-      id: 'api',
-      name: 'API',
-      analysisFiles: ['/tmp/progress/knowledge-base/api.md'],
-      description: 'External API surface modules',
-    };
-    expect(group.description).toBe('External API surface modules');
   });
 });
 
