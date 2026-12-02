@@ -1014,10 +1014,6 @@ export async function savePhase6Cursor(ctx: MigrationFlowContext, cursor: { comp
 export function getPhase7Cursor(ctx: MigrationFlowContext): {
   iteration: number; issueIndex: number; currentFile?: string; lastSuccessfulStep?: string;
   reviewArtifact?: string; taskArtifact?: string; taskIndex?: number; completedTaskIds?: string[];
-  /** @deprecated Inline data — replaced by sidecar artifacts. Retained for resume compat. */
-  reviewIssues?: unknown[];
-  /** @deprecated Inline data — replaced by sidecar artifacts. Retained for resume compat. */
-  tasks?: unknown[];
 } {
   const phaseCursors = getPhaseCursors(ctx);
   phaseCursors['7'] ??= { iteration: 0, issueIndex: 0 };
@@ -1029,7 +1025,6 @@ export function getPhase7Cursor(ctx: MigrationFlowContext): {
 export async function savePhase7Cursor(ctx: MigrationFlowContext, cursor: {
   iteration: number; issueIndex: number; currentFile?: string; lastSuccessfulStep?: string;
   reviewArtifact?: string; taskArtifact?: string; taskIndex?: number; completedTaskIds?: string[];
-  reviewIssues?: unknown[]; tasks?: unknown[];
 }): Promise<void> {
   getPhaseCursors(ctx)['7'] = cursor;
   await ctx.checkpoint.save(ctx.checkpoint.getState());

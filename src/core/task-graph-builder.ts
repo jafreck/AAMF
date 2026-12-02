@@ -81,7 +81,11 @@ export async function buildDependencySummary(
     const allSymbols = lore.listSymbols(db, { limit: 100_000 });
 
     const fileIdToPath = new Map<number, string>();
-    for (const f of files) fileIdToPath.set(f.id, f.path);
+    const filePathToId = new Map<string, number>();
+    for (const f of files) {
+      fileIdToPath.set(f.id, f.path);
+      filePathToId.set(f.path, f.id);
+    }
 
     // Build symbol graph
     const symInfos = allSymbols.map(s => ({
@@ -89,7 +93,7 @@ export async function buildDependencySummary(
       fileId: s.file_id, startLine: s.start_line, endLine: s.end_line,
     }));
     const callRefs = convertResolvedEdges(lore.listResolvedEdges(db, { resolvedOnly: true }));
-    const typeRefs = queryTypeRefs(db, lore.storageLineToPresentation);
+    const typeRefs = convertTypeRefs(lore.listTypeRefs(db), filePathToId);
 
     // Cluster symbols
     const clusters = clusterSymbols(symInfos, callRefs, typeRefs, maxLinesPerModule, fileIdToPath);
@@ -177,7 +181,11 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
     }
 
     const fileIdToPath = new Map<number, string>();
-    for (const f of files) fileIdToPath.set(f.id, f.path);
+    const filePathToId = new Map<string, number>();
+    for (const f of files) {
+      fileIdToPath.set(f.id, f.path);
+      filePathToId.set(f.path, f.id);
+    }
 
     // File → compilation unit mapping
     const fileToUnit = new Map<string, string>();
@@ -216,7 +224,7 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
     }
 
     const callRefs = convertResolvedEdges(lore.listResolvedEdges(db, { resolvedOnly: true }));
-    const typeRefs = queryTypeRefs(db, lore.storageLineToPresentation);
+    const typeRefs = convertTypeRefs(lore.listTypeRefs(db), filePathToId);
 
     // Cluster symbols into tasks
     const linesPerStub = estimateLinesPerStub(targetLanguage);
@@ -664,6 +672,18 @@ function clusterSymbols(
       }
     }
     if (userSymId == null) continue;
+
+    if (
+      ref.typeId != null &&
+      !LOW_CONFIDENCE_METHODS.has(ref.resolutionMethod ?? '') &&
+      symMap.has(ref.typeId)
+    ) {
+      if (ref.typeId !== userSymId) {
+        ensureEdges(userSymId);
+        edges.get(userSymId)!.add(ref.typeId);
+      }
+      continue;
+    }
 
     const definerIds = nameToIds.get(ref.typeName) ?? [];
     // Prefer same-file type definitions; for cross-file, only link when the
@@ -1460,7 +1480,9 @@ interface CallRefRow {
 
 interface TypeRefRow {
   fileId: number; symbolId: number | null;
+  typeId: number | null;
   typeName: string; refLine: number;
+  resolutionMethod?: string;
 }
 
 /** Low-confidence resolution methods to exclude from the call graph. */
@@ -1503,21 +1525,33 @@ function estimateLinesPerStub(targetLanguage: string): number {
   }
 }
 
-function queryTypeRefs(
-  db: import('better-sqlite3').Database,
-  storageLineToPresentation: (line: number) => number,
+function convertTypeRefs(
+  edges: Array<{
+    symbol_id: number | null;
+    symbol_file_id: number | null;
+    symbol_file_path: string | null;
+    type_id: number | null;
+    type_name: string;
+    ref_line: number;
+    resolution_method: string;
+  }>,
+  filePathToId: Map<string, number>,
 ): TypeRefRow[] {
-  const rows = db.prepare(`
-    SELECT file_id, symbol_id, type_name, ref_line FROM effective_type_refs
-  `).all() as Array<{
-    file_id: number; symbol_id: number | null;
-    type_name: string; ref_line: number;
-  }>;
-  return rows.map(r => ({
-    fileId: r.file_id, symbolId: r.symbol_id,
-    typeName: r.type_name,
-    refLine: storageLineToPresentation(r.ref_line),
-  }));
+  const rows: TypeRefRow[] = [];
+  for (const edge of edges) {
+    const fileId = edge.symbol_file_id
+      ?? (edge.symbol_file_path ? filePathToId.get(edge.symbol_file_path) : undefined);
+    if (fileId == null) continue;
+    rows.push({
+      fileId,
+      symbolId: edge.symbol_id,
+      typeId: edge.type_id,
+      typeName: edge.type_name,
+      refLine: edge.ref_line,
+      resolutionMethod: edge.resolution_method,
+    });
+  }
+  return rows;
 }
 
 // ─── Compilation Unit Validation ─────────────────────────────────────────────

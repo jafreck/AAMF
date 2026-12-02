@@ -93,6 +93,7 @@ vi.mock('../../../src/flow/steps/kb-server-lifecycle.js', () => ({
 import {
   buildKbIndex,
   computeKbInputFingerprint,
+  computeKbInputFingerprints,
   KbIndexTimeoutError,
   prepareExistingKbForUse,
   runKbBuildAttempt,
@@ -750,6 +751,46 @@ describe('buildKbIndex', () => {
     const changed = await computeKbInputFingerprint(sourceRoot, { rootDir: sourceRoot }, { scip: true });
 
     expect(changed).not.toBe(initial);
+  });
+
+  it('computes current and stable fingerprints in one pass identically to separate calls', async () => {
+    const env = await createKbHarness();
+    const sourceRoot = join(env.tempDir, 'source');
+    const compdbPath = join(sourceRoot, 'compile_commands.json');
+    await writeFile(compdbPath, JSON.stringify([{
+      directory: sourceRoot,
+      file: join(sourceRoot, 'calculator.py'),
+      arguments: ['clang', '-c', 'calculator.py'],
+    }]));
+    loreMocks.discoverCompilationDatabase.mockReturnValue({
+      database: {
+        path: compdbPath,
+        sha256: 'compdb-sha',
+        validation: { ok: true },
+        entries: [{
+          filePath: join(sourceRoot, 'calculator.py'),
+          workingDirectory: sourceRoot,
+          arguments: ['clang', '-c', 'calculator.py'],
+          includePaths: [],
+          language: 'c',
+          responseFiles: [],
+        }],
+      },
+      candidates: [compdbPath],
+    });
+    const config = {
+      scip: true,
+      execution: { allowBuildExecution: true, allowAutoInstall: true },
+    };
+
+    const paired = await computeKbInputFingerprints(sourceRoot, { rootDir: sourceRoot }, config);
+    const current = await computeKbInputFingerprint(sourceRoot, { rootDir: sourceRoot }, config);
+    const stable = await computeKbInputFingerprint(sourceRoot, { rootDir: sourceRoot }, config, {
+      stabilityCheck: true,
+    });
+
+    expect(paired).toEqual({ current, stable });
+    expect(paired.current).not.toBe(paired.stable);
   });
 
   it('reuses an existing KB only when its content fingerprint and validation match', async () => {

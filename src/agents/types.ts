@@ -481,32 +481,6 @@ export interface CompilationUnit {
   rationale?: string;
 }
 
-// ─── Module Groups ──────────────────────────────────────────────────────────
-
-/**
- * @deprecated Use {@link CompilationUnit} instead.
- * A logical grouping of related source modules, emitted by `migration-planner`
- * in `planning/groups.json`.
- */
-export interface ModuleGroup {
-  /**
-   * Stable, filesystem-safe identifier (e.g. `"core"`, `"api"`, `"utils-1"`).
-   */
-  id: string;
-
-  /** Human-readable name shown in logs and progress output. */
-  name: string;
-
-  /**
-   * Absolute paths to the knowledge-base analysis files that are relevant to
-   * this group.
-   */
-  analysisFiles: string[];
-
-  /** Optional prose description of what the group contains. */
-  description?: string;
-}
-
 // ─── Migration-Level Results ─────────────────────────────────────────────────
 
 /**

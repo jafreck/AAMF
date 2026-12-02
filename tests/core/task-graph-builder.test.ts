@@ -705,6 +705,30 @@ describe('buildTaskGraph', () => {
     expect(taskA.dependencies).not.toContain(taskB.id);
   });
 
+  it('should use Lore-resolved type_id via listTypeRefs even when type names collide across files', async () => {
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const f1 = insertFile(db, 'src/types_a.c');
+    const typeA = insertSymbol(db, f1, 'Config', 'struct', 1, 80);
+    const f2 = insertFile(db, 'src/types_b.c');
+    insertSymbol(db, f2, 'Config', 'struct', 1, 80);
+    const f3 = insertFile(db, 'src/consumer.c');
+    const fnConsume = insertSymbol(db, f3, 'consume_config', 'function', 1, 80);
+    // Two structs share the name "Config", so name-only fallback would skip;
+    // Lore's resolved type_id should still create the exact dependency edge.
+    db.prepare(
+      'INSERT INTO type_refs (file_id, symbol_id, type_id, type_name, type_name_bare, ref_kind, ref_line, resolution_method) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(f3, fnConsume, typeA, 'Config', 'Config', 'usage', presentationLineToStorage(10), 'scip_definition');
+    db.close();
+
+    const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath });
+    const consumerTask = result.tasks.find(t => t.sourceFiles.includes('src/consumer.c'))!;
+    const typeATask = result.tasks.find(t => t.sourceFiles.includes('src/types_a.c'))!;
+    const typeBTask = result.tasks.find(t => t.sourceFiles.includes('src/types_b.c'))!;
+    expect(consumerTask.dependencies).toContain(typeATask.id);
+    expect(consumerTask.dependencies).not.toContain(typeBTask.id);
+  });
+
   it('should handle task-level SCCs from greedy merging', async () => {
     const dbPath = join(tempDir, 'kb.db');
     const db = createTestDb(dbPath);
