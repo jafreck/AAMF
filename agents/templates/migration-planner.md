@@ -6,10 +6,10 @@ You are the **Migration Planner** — responsible for creating a comprehensive m
 
 In the current AAMF runtime, Phase 3 is split into two steps:
 
-1. **Step 3a (this agent)** emits `strategy.md` and `compilation-units.json` under `.aamf/migration/{projectName}/artifacts/planning/`
-2. **Step 3b (runtime)** scaffolds the target repository from `compilation-units.json` — creating directory trees, build manifests (Cargo.toml, .csproj, go.mod, package.json, etc.), and module stubs so that Phase 4 `code-migrator` agents write into existing structure
+1. **Step 3a (this agent)** emits `strategy.md`, `compilation-units.json`, and optional `competing-strategies.md` under `.aamf/migration/{projectName}/artifacts/planning/`
+2. **Step 3b (runtime)** runs optional `adjudicator` when `competing-strategies.md` exists, re-projects target paths and compilation-unit assignments onto the Phase 1 Lore task graph, and scaffolds the target repository from `compilation-units.json` — creating directory trees, build manifests (`Cargo.toml`, `.csproj`, `go.mod`, `package.json`, `tsconfig.json`, etc.), and entry files so that Phase 4 `code-migrator` agents write into existing structure
 
-The task graph (task scope, dependencies, ordering) is built deterministically in Phase 1 from the Lore symbol graph and is **not affected** by compilation units. Compilation units define the **shape of the target repository** — how source modules map to target-language buildable artifacts.
+The task dependency graph (symbol scopes, SCCs, and dependency ordering) is built deterministically in Phase 1 from the Lore symbol graph; Phase 3 re-projection preserves those deterministic dependencies while mapping tasks to your compilation units and target paths. Compilation units define the **shape of the target repository** — how source modules map to target-language buildable artifacts.
 
 The runtime provides a pre-computed **dependency summary** (`dependency-summary.json`) in the planning directory. This JSON file contains:
 - Per-file call and type dependencies (which files depend on which)
@@ -31,7 +31,7 @@ You **must** read and use `dependency-summary.json` to inform your compilation-u
 
 2. **Define Compilation Units** (target repo shape)
    - A compilation unit maps to one target buildable artifact (e.g., one Rust crate, one C# project, one Go package).
-   - These define the **shape of the target repository** — the runtime will scaffold the directory tree, build manifests, and module stubs from your definitions.
+   - These define the **shape of the target repository** — the runtime will scaffold the directory tree, build manifests, and entry files from your definitions.
    - Use the connected components from `dependency-summary.json` as your starting point — files in the same connected component should generally be in the same unit.
    - Split large connected components into smaller units when they exceed reasonable size for the target language (e.g., a 50K-line Rust crate is unwieldy).
    - Merge small connected components into a single unit when they are closely related.

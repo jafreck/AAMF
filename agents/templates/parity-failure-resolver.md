@@ -21,8 +21,8 @@ Resolve the failing task quickly and safely by:
 
 ## Input File Contract
 
-- `payload.sourceFiles`: every source file in the failed task or wave.
-- `payload.targetFiles`: every target file in the failed task or wave.
+- `payload.sourceFiles`: every source file in the failed task or epoch.
+- `payload.targetFiles`: every target file in the failed task or epoch.
 - `inputFiles`: the union of both complete arrays.
 
 Diagnose and repair the full file scope. Never assume index zero represents a

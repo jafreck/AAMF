@@ -79,7 +79,7 @@ This agent inevitably needs to scan a large codebase. Manage context aggressivel
 
 - This is a **read-only** agent. Do not fix any issues — only report them.
 - Be thorough but systematic — use automated scanning (grep, find, compiler) before manual inspection.
-- The orchestrator will route any failures back through `code-migrator` + `parity-failure-resolver` for fixes.
+- The runtime will route reported fixes into bounded `code-migrator` fix batches and re-run verification.
 - Prioritize issues by severity: missing functionality > stubs > pattern inconsistency.
 
 {{> aamf-json-output-format}}

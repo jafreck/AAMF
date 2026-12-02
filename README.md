@@ -3,14 +3,14 @@
 <p align="center"><strong>Autonomous Agent Migration Framework</strong></p>
 
 <p align="center">
-     <a href="https://github.com/jafreck/AAMF/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jafreck/AAMF/actions/workflows/ci.yml/badge.svg"></a>
-     <img alt="Node.js 24+" src="https://img.shields.io/badge/node-24%2B-5FA04E?logo=node.js&logoColor=white">
-     <img alt="TypeScript 5.9" src="https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white">
-     <a href="docs/configuration.md#coverage"><img alt="Coverage thresholds" src="https://img.shields.io/badge/coverage-L%2FB%2FF%2FS%2086%2F70%2F88%2F85-0A7F5A"></a>
-     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <a href="https://github.com/jafreck/AAMF/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jafreck/AAMF/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Node.js 24+" src="https://img.shields.io/badge/node-24%2B-5FA04E?logo=node.js&logoColor=white">
+  <img alt="TypeScript 7" src="https://img.shields.io/badge/TypeScript-7-3178C6?logo=typescript&logoColor=white">
+  <a href="docs/configuration.md#coverage"><img alt="Coverage thresholds" src="https://img.shields.io/badge/coverage-L%2FB%2FF%2FS%2090%2F76%2F90%2F89-0A7F5A"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
-AAMF is a legacy code base deleter: translate any code base of any size into any other language. A fleet of purpose built AI agents iterative migrate based on a deterministically computed DAG of tasks that decompose a code base of any size down to a small enough slice of work for a single agent to perform and verify.
+AAMF is a TypeScript runtime that orchestrates purpose-built AI agents to migrate large legacy codebases between languages and frameworks. It deterministically indexes the source repository, computes a dependency-ordered task DAG sized for single-agent context windows, and executes migration, verification, and convergence inside transactional, resumable checkpoints.
 
 ## Projects Ported Using AAMF
 
@@ -22,502 +22,254 @@ AAMF is a legacy code base deleter: translate any code base of any size into any
 
 ## How It Works
 
-AAMF treats migration as a deterministic pipeline of **9 phases** (0-8). The flow itself is defined with Cadre's flow DSL, and each phase either runs deterministic runtime logic or launches a purpose-built scenario compiled from AAMF's bundled Markdown templates.
+AAMF models codebase migration as a deterministic **9-phase** pipeline (Phases 0–8) defined with the [`@cadre-dev/framework`](https://github.com/jafreck/CADRE) flow DSL. Each phase runs either deterministic runtime machinery or purpose-built agent scenarios compiled from AAMF's bundled Markdown templates.
 
-AAMF uses [Lore](#from-lore-graph-to-executable-tasks) to index the source code base entirely ahead of migration, construct a full call graph, and derive a dependency graph of tasks that enables progressive migration, determinsitic synchronization points (including builds, tests and lints mid migration). With the iterative task graph constructed, AAMF uses the [CADRE agent orchestration framework](#cadre-orchestrated-runtime) to coordinate a fleet of agents which progressively perform migration, verify parity, fix errors to converge on correctness, and provide an auditable migraiton history with checkpointing so that migrations can be resumed in the event of failure.
-
-
-The following diagram visualizes AAMF's 9-stage pipeline and iterative migration:
+Before any code-writing agent runs, AAMF uses [`@jafreck/lore`](https://github.com/jafreck/lore) to build a SCIP structural knowledge base of the source repository, construct the symbol call/type graph, and derive a dependency-ordered task graph. Cadre then drives progressive migration, verification, convergence loops, and durable checkpointing so migrations remain buildable and resumable across interruptions.
 
 ```mermaid
 flowchart LR
-     classDef phase fill:#E8F1FF,stroke:#2C5BFF,stroke-width:2px,color:#0F172A;
-     classDef optional fill:#F5F3FF,stroke:#7C3AED,stroke-width:2px,color:#4C1D95;
-     classDef task fill:#E8FFF4,stroke:#059669,stroke-width:1.5px,color:#064E3B;
-     classDef gate fill:#FFF4D6,stroke:#D97706,stroke-width:2px,color:#7C2D12;
-     classDef done fill:#EEFCE7,stroke:#65A30D,stroke-width:2px,color:#365314;
+  classDef phase fill:#E8F1FF,stroke:#2C5BFF,stroke-width:2px,color:#0F172A;
+  classDef optional fill:#F5F3FF,stroke:#7C3AED,stroke-width:2px,color:#4C1D95;
+  classDef task fill:#E8FFF4,stroke:#059669,stroke-width:1.5px,color:#064E3B;
+  classDef gate fill:#FFF4D6,stroke:#D97706,stroke-width:2px,color:#7C2D12;
+  classDef done fill:#EEFCE7,stroke:#65A30D,stroke-width:2px,color:#365314;
 
-     phase0["Phase 0<br/>Lore indexing"]:::phase --> phase1["Phase 1<br/>Task graph derivation"]:::phase
-     phase1 --> phase2["Phase 2<br/>Knowledge base"]:::phase
-     phase2 --> phase3["Phase 3<br/>Planning + adjudication"]:::phase
-     phase3 --> p4entry
+  phase0["Phase 0<br/>Lore SCIP indexing"]:::phase --> phase1["Phase 1<br/>Task graph + optional oracle capture"]:::phase
+  phase1 --> phase2["Phase 2<br/>Knowledge base"]:::phase
+  phase2 --> phase3["Phase 3<br/>Strategy, re-project & scaffold"]:::phase
+  phase3 --> p4entry
 
-     subgraph phase4Cluster["Phase 4"]
-          direction TB
-          p4entry["Iterative migration<br/>DAG-ordered tasks"]:::phase
+  subgraph phase4Cluster["Phase 4 — Iterative Migration (sync-epoch)"]
+    direction TB
+    p4entry["DAG-ordered tasks<br/>grouped into epochs"]:::phase
 
-          subgraph wave0["Wave 0"]
-               direction LR
-               t0["task-0<br/>Core types"]:::task
-               t1["task-1<br/>Tokenizer"]:::task
-               t2["task-2<br/>AST reader"]:::task
-          end
+    subgraph epoch0["Epoch 0 (parallel non-overlapping batches)"]
+      direction LR
+      t0["task-0<br/>Core types"]:::task
+      t1["task-1<br/>Tokenizer"]:::task
+      t2["task-2<br/>AST reader"]:::task
+    end
 
-          g0{"Deterministic gate<br/>build + parity"}:::gate
+    g0{"Quiescent barrier<br/>format · build · lint · test · shadow-Git accept"}:::gate
 
-          subgraph wave1["Wave 1"]
-               direction LR
-               t3["task-3<br/>Parser API"]:::task
-               t4["task-4<br/>Schema mapper"]:::task
-               t5["task-5<br/>Planner"]:::task
-          end
+    subgraph epoch1["Epoch 1 (parallel non-overlapping batches)"]
+      direction LR
+      t3["task-3<br/>Parser API"]:::task
+      t4["task-4<br/>Schema mapper"]:::task
+      t5["task-5<br/>Planner"]:::task
+    end
 
-          g1{"Deterministic gate<br/>build + test"}:::gate
+    g1{"Quiescent barrier<br/>format · build · lint · test · shadow-Git accept"}:::gate
 
-          subgraph wave2["Wave 2"]
-               direction LR
-               t6["task-6<br/>Command surface"]:::task
-               t7["task-7<br/>State persistence"]:::task
-               t8["task-8<br/>Integration fixes"]:::task
-          end
+    p4done["Accepted tree + target KB updated"]:::done
 
-          p4done["Validated checkpoint"]:::done
+    p4entry --> t0
+    p4entry --> t1
+    p4entry --> t2
 
-          p4entry --> t0
-          p4entry --> t1
-          p4entry --> t2
+    t0 -.-> t3
+    t1 -.-> t3
+    t1 -.-> t4
+    t2 -.-> t5
 
-          t0 -.-> t3
-          t1 -.-> t3
-          t1 -.-> t4
-          t2 -.-> t5
-          t3 -.-> t6
-          t4 -.-> t7
-          t5 -.-> t7
-          t5 -.-> t8
+    t0 --> g0
+    t1 --> g0
+    t2 --> g0
+    g0 --> t3
+    g0 --> t4
+    g0 --> t5
+    t3 --> g1
+    t4 --> g1
+    t5 --> g1
+    g1 --> p4done
+  end
 
-          t0 --> g0
-          t1 --> g0
-          t2 --> g0
-          g0 --> t3
-          g0 --> t4
-          g0 --> t5
-          t3 --> g1
-          t4 --> g1
-          t5 --> g1
-          g1 --> t6
-          g1 --> t7
-          g1 --> t8
-          t6 --> p4done
-          t7 --> p4done
-          t8 --> p4done
-     end
-
-     p4done --> phase5["Phase 5<br/>Final parity"]:::phase
-     phase5 --> phase6["Phase 6<br/>E2E + documentation"]:::phase
-     phase6 --> phase7["Phase 7<br/>Idiomatic refactor<br/>optional"]:::optional
-     phase7 --> phase8["Phase 8<br/>Completion + reports"]:::phase
+  p4done --> phase5["Phase 5<br/>Final parity + optional oracle verify"]:::phase
+  phase5 --> phase6["Phase 6<br/>E2E suites & documentation"]:::phase
+  phase6 --> phase7["Phase 7<br/>Idiomatic refactor (optional)"]:::optional
+  phase7 --> phase8["Phase 8<br/>Completion & reports"]:::phase
 ```
 
 ### Cadre-Orchestrated Runtime
 
-AAMF uses the CADRE framework to:
-- express phase ordering, gates, loops, parallel branches, and nested subflows;
-- drive resumable execution through checkpoint adapters that persist flow state into AAMF's checkpoint format; and
-- enforce concurrency and execution boundaries while AAMF provides the migration-specific step implementations.
+AAMF delegates flow orchestration and process primitives to `@cadre-dev/framework`:
 
-At runtime, `MigrationRuntime` constructs a `MigrationFlowContext`, wires AAMF's checkpoint manager into Cadre via `AamfFlowCheckpointAdapter`, and executes the top-level `migrationFlow` with `FlowRunner`.
+- **Declarative pipeline:** `createMigrationFlow()` expresses phase ordering (`step`), budget and convergence checks (`gate`), optional paths (`conditional`), convergence cycles (`loop`), and dynamic Phase 4–7 fan-out (`subflow`, `parallel`).
+- **Native execution state:** `MigrationRuntime` wires `CheckpointManager` into Cadre via `AamfFlowCheckpointAdapter` and `SubflowCheckpointAdapter`. Native Cadre snapshots (`__flowCheckpoint` and `subflowCheckpoints`) are the sole execution-state authority for resume.
+- **Backend & pricing infrastructure:** Cadre owns CLI subprocess lifecycle, cancellation propagation, rate-limit gating, JSONL/JSON envelope parsing, fenced `aamf-json` extraction, and pricing math. AAMF owns scenario prompts, capability policies, model pricing definitions, and migration retry/recovery policy.
 
-For scenario backends, Cadre 0.4 owns subprocess lifecycle, streaming/cancellation,
-fenced-output extraction, and pricing arithmetic. AAMF retains scenario prompts and capability
-restrictions, its model pricing catalog, and migration-specific retry policy.
-Its token tracker deliberately persists aggregate task/phase/agent counters rather
-than retaining every invocation record, keeping checkpoint and memory growth bounded
-by the migration graph.
+### From Lore Graph to Executable Tasks
 
-That flow uses Cadre primitives to model the migration lifecycle:
+Migration units are derived deterministically from Lore's indexed symbol graph before any code-writing agent runs:
 
-- `step` for deterministic runtime work and agent launches;
-- `gate` for budget enforcement between phases;
-- `parallel` for concurrent finalization work such as E2E and documentation;
-- `loop` for final-parity and idiomatic-refactor convergence; and
-- `subflow` for Phase 4, where per-task and wave-barrier execution are built dynamically from the migration plan.
+1. **Structural indexing (Phase 0):** `@jafreck/lore` builds a SCIP-only SQLite index (`kb.db`) containing files, symbols, resolved call edges, and type-reference edges. LSP is explicitly disabled.
+2. **Clustering & SCC handling (Phase 1):** Lore's `clusterSymbols` and `buildCodebaseSummary` contract strongly connected components (mutually dependent symbols) and greedily merge neighboring clusters up to `options.maxLinesPerTask`. Oversized cyclic regions are split into `[stubs]` tasks followed by sequential implementation chunks.
+3. **Compilation-unit projection (Phase 3):** After `migration-planner` defines target `compilation-units.json`, AAMF deterministically re-projects target paths and compilation-unit boundaries onto the Phase 1 task graph while preserving Lore dependency edges, then scaffolds target directories and build manifests.
+4. **Incremental target KB (Phases 4–7):** As tasks and epochs are accepted, `TargetIndexer` incrementally indexes `target.outputPath` into `kb-target.db`, served alongside `kb.db` so downstream agents inspect already-migrated target symbols directly.
 
-### From Lore Graph To Executable Tasks
+### Phase 4 Execution Modes & Shadow-Git Transactions
 
-The core planning strategy in AAMF is that migration work is derived from Lore's indexed symbol graph before any code-writing agent starts modifying the target.
+All target mutations run inside AAMF's shadow-Git transaction engine (`TargetChangeSetManager`), which snapshots the managed baseline tree into a private Git store, validates candidate changes, rolls back cleanly on failure or crash recovery, and separates durable acceptance from optional user-visible Git commits.
 
-Phase 0 uses `@jafreck/lore` to index the source tree into a SQLite knowledge base containing files, symbols, resolved call edges, and type-reference edges. Phase 1 then turns that indexed graph into a deterministic task graph:
+Phase 4 supports two scheduler policies via `options.executionMode`:
 
-1. load symbol and dependency edges from Lore;
-2. contract strongly connected components so mutually dependent symbols stay in the same migration unit;
-3. greedily merge neighboring clusters by edge weight, but stop whenever a merge would exceed `maxLinesPerTask`;
-4. split oversized cyclic regions into stubs plus sequential implementation chunks when needed; and
-5. emit `MigrationTask[]` plus explicit dependency edges, SCC metadata, and compilation-unit annotations.
+- **`sync-epoch` (default):** Groups consecutive topological levels into epochs (`epochControl.levelsPerSync`), optionally expanding boundaries to keep compilation units intact (`preferCompilationUnitClosure`). Inside each epoch:
+  1. Snapshot baseline into the shadow-Git store.
+  2. Run non-overlapping task batches in parallel (up to `maxParallelAgents`).
+  3. At the exclusive quiescent barrier, run minor parity repasses, formatting, build/lint, and tests (every `testEveryNEpochs` epochs and on the final epoch).
+  4. On validation failure, run bounded recovery iterations up to `epochControl.maxConvergenceIterations` (`0` = unlimited).
+  5. Durably accept the validated tree, update `kb-target.db`, optionally publish a Git commit of only the accepted change set, and checkpoint completion.
+  - Set `levelsPerSync: 1`, `testEveryNEpochs: 1`, and `preferCompilationUnitClosure: false` for strict single-level barrier validation.
+- **`per-task`:** Runs one serial transaction and validation boundary per task (format → build → lint → parity → unit tests → target re-index → accept/commit) in topological order. Useful for fine-grained debugging.
 
-That gives AAMF bounded tasks with intentionally limited scope. Each task is small enough to fit inside an agent context budget, but large enough to preserve the dependency structure needed for a coherent migration.
+---
 
-Determinism matters here. Because the graph is derived from Lore rather than ad-hoc planner output, the same indexed codebase produces the same dependency-ordered task inventory, which makes retries, resume, and partial reruns predictable.
-
-### Progressive Ordering And Buildable Checkpoints
-
-Task derivation is only half the problem. The runtime also has to order execution so the target repository can keep moving through states that are actually buildable.
-
-In `per-task` mode, AAMF topologically sorts the Lore-derived task graph, then adds extra ordering edges whenever two tasks would write the same target file. Each task runs through a controlled sequence such as migrate, commit, target re-index, parity verification, and optional format/build/test gates before it is marked complete. That prevents later tasks from racing ahead of prerequisite work or trampling the same output files.
-
-In `wave-barrier` mode, AAMF groups the topological frontier into waves. Tasks inside a wave can run in parallel when they do not overlap on target files, but the runtime inserts a barrier between waves. At that barrier it runs shared validation, including build and test commands, and if validation fails it executes targeted recovery loops until the wave converges or hits the configured limit. Only after the wave passes does AAMF release the next wave.
-
-The practical effect is that AAMF does not just generate tasks in dependency order. It generates tasks in a form that can be executed progressively, with explicit ordering and validation points that preserve usable repository states throughout the migration.
-
-### The Pipeline Phases
+## Pipeline Phases
 
 | Phase | Name | Agents | Optional | Critical |
 |-------|------|--------|----------|----------|
-| 0 | **KB Indexing** | *(runtime logic - Lore)* | No | Yes |
-| 1 | **Task Graph Construction** | *(runtime logic - Lore)* | No | Yes |
+| 0 | **KB Indexing** | *(runtime — Lore)* | No | Yes |
+| 1 | **Task Graph Construction** | *(runtime — Lore)* | No | Yes |
 | 2 | **Knowledge Base Construction** | `knowledge-builder` | No | Yes |
-| 3 | **Migration Planning** | `migration-planner`, `adjudicator` | No | Yes |
+| 3 | **Migration Strategy** | `migration-planner`, `adjudicator` | No | Yes |
 | 4 | **Iterative Migration** | `code-migrator`, `parity-verifier`, `test-writer`, `parity-failure-resolver` | No | Yes |
-| 5 | **Final Parity Verification** | `final-parity-checker` | No | Yes |
-| 6 | **E2E Testing & Documentation** | `e2e-test-crafter`, `documentation-writer` | No | Yes |
+| 5 | **Final Parity Verification** | `final-parity-checker`, `code-migrator`, `parity-failure-resolver` | No | Yes |
+| 6 | **E2E Testing & Documentation** | `e2e-test-crafter`, `test-writer`, `documentation-writer` | No | Yes |
 | 7 | **Idiomatic Refactor** | `idiomatic-reviewer`, `idiomatic-planner`, `idiomatic-refactorer` | Yes | Yes |
-| 8 | **Completion** | *(none - summary only)* | No | Yes |
+| 8 | **Completion** | *(runtime summary)* | No | Yes |
 
-> Phase 7 requires `options.idiomaticRefactor.enabled`. Execution order is 0→1→2→3→4→5→6→7→8. All phases are critical; failure in any phase halts the flow.
+Execution order is 0→1→2→3→4→5→6→7→8. Phase 7 requires `options.idiomaticRefactor.enabled`. All active phases are critical — failure in any phase halts the flow.
+
+### Execution Details by Phase
+
+- **Phase 0 — KB Indexing:** Derives a host-owned SCIP scope from `source.languages`, `source.includePatterns`, and `source.excludePatterns`; builds a migration-grade structural index with explicit execution grants (`kbIndex.execution`); validates required facts and v3 content/config/toolchain identity before reuse (rebuilding in a candidate database to preserve the last valid KB); optionally initializes embeddings; and starts an in-process `LoreHttpServer` (`aamf-kb`) for the duration of the run.
+- **Phase 1 — Task Graph Construction:** Builds `dependency-summary.json`, `tasks-merged.json`, `sccs.json`, and initial `compilation-units.json` from `kb.db`. When `oracle.captureCommand` is configured, executes it in `source.path` to capture golden reference fixtures.
+- **Phase 2 — Knowledge Base Construction:** Invokes `knowledge-builder` to author concise, decision-oriented documentation under `knowledge-base/`. Small or single-component repositories (≤12 files and ≤2,000 lines, or 1 connected component) run in a single invocation; larger multi-component codebases run balanced parallel chunk workers followed by a synthesis pass.
+- **Phase 3 — Migration Strategy:** Runs four native steps:
+  1. `phase-3-strategy`: `migration-planner` reads `dependency-summary.json` and `knowledge-base/index.md` and writes `strategy.md`, `compilation-units.json`, and optionally `competing-strategies.md`.
+  2. `phase-3-adjudication` *(conditional)*: When `competing-strategies.md` exists, the read-only `adjudicator` returns a structured `decision` in `aamf-json`, and AAMF persists `artifacts/adjudication/adjudication-result.md`.
+  3. `phase-3-reproject`: Re-projects the Lore task graph with compilation-unit assignments and target paths.
+  4. `phase-3-scaffold`: Generates target directories and build manifests (Rust, C#, Go, TypeScript/JavaScript, or generic directories) inside a bounded shadow-Git transaction and runs optional build verification.
+- **Phase 4 — Iterative Migration:** Executes the task graph in `sync-epoch` or `per-task` mode with deterministic checks (`formatCommand`, `buildCommand`/`unitBuildCommand`, `lintCommand`, `testCommand`/`unitTestCommand`), `parity-verifier` checks (skipped on `[stubs]` tasks), `test-writer` unit tests, `parity-failure-resolver` escalation on exhausted retries, and optional difficulty-based model routing (`normal`, `heavy`, `critical` tiers capped by `maxEscalatedTasks` and `maxEscalationCostUsd`).
+- **Phase 5 — Final Parity Verification:** Loops up to 3 iterations (`requireConvergence: true`) running `final-parity-checker` (whole-repo or parallel per compilation unit) followed by bounded `code-migrator` fix batches until zero fixes remain. When `oracle.verifyCommand` or `oracle.differentialCommand` is configured, executes the oracle checks after parity convergence with `parity-failure-resolver` recovery on mismatch.
+- **Phase 6 — E2E Testing & Documentation:** Runs sequentially: `e2e-test-crafter` emits a validated suite plan (`e2e-test-plan.json`), AAMF executes non-overlapping `test-writer` suite batches bounded by `options.maxE2eSuiteConcurrency`, and `documentation-writer` produces target repository guides and inline docs.
+- **Phase 7 — Idiomatic Refactor *(optional)*:** Runs up to `idiomaticRefactor.maxIterations` cycles (`0` = unlimited): chunked read-only `idiomatic-reviewer` per compilation unit → `idiomatic-planner` dependency-ordered refactoring DAG → bounded `idiomatic-refactorer` batches with verification and commits.
+- **Phase 8 — Completion:** Writes the final progress summary and generates the observability report.
 
 ---
+
+## Agent Architecture
+
+### Scenario Catalog
+
+AAMF defines 13 self-contained scenarios in `AGENT_REGISTRY` (`src/agents/scenarios/*.ts`), each paired with a bundled template in `agents/templates/` compiled into the immutable `ScenarioPromptCatalog`:
+
+| Scenario | Phase(s) | Mode | Purpose |
+|----------|----------|------|---------|
+| `knowledge-builder` | 2 | Write | Documents modules, architecture, patterns, data models, and integrations |
+| `migration-planner` | 3 | Write | Produces `strategy.md`, `compilation-units.json`, and optional `competing-strategies.md` |
+| `adjudicator` | 3 | Read-only | Evaluates competing strategies and returns a structured `decision` |
+| `code-migrator` | 4, 5 | Write + Exec | Translates source tasks and applies Phase 5 parity fixes |
+| `parity-verifier` | 4 | Read-only + Exec | Evaluates behavioral equivalence and reports structured parity issues |
+| `test-writer` | 4, 6 | Write + Exec | Writes unit tests (Phase 4) and planned E2E suites (Phase 6) |
+| `parity-failure-resolver` | 4, 5 | Write + Exec | Diagnoses exhausted task/epoch/oracle failures and applies targeted fixes |
+| `final-parity-checker` | 5 | Read-only + Exec | Audits the full migrated codebase (or per compilation unit) for remaining gaps |
+| `e2e-test-crafter` | 6 | Read-only | Plans end-to-end test suites for runtime-owned `test-writer` fan-out |
+| `documentation-writer` | 6 | Write | Authors architecture/API/developer guides and inline target documentation |
+| `idiomatic-reviewer` | 7 | Read-only | Reviews migrated code for non-idiomatic target-language patterns |
+| `idiomatic-planner` | 7 | Read-only | Builds a dependency-ordered refactoring task graph from review findings |
+| `idiomatic-refactorer` | 7 | Write | Applies multi-file idiomatic refactoring tasks |
 
 ### Agent Runtime Support
 
-AAMF supports two agent runtimes, selected by `agentBackend.runtime` in the config:
+Selected via `agentBackend.runtime`:
 
-| Runtime | Stable scenario instructions | Dynamic invocation request | MCP Config Flag |
-|---------|------------------------------|----------------------------|-----------------|
-| **Copilot** (default) | Combined into `-p` | Appended in the same `-p` value | `--additional-mcp-config` |
+| Runtime | Stable scenario instructions | Dynamic invocation request | MCP Config Flags |
+|---------|------------------------------|----------------------------|------------------|
+| **Copilot** (default) | Combined into `-p` | Appended in `-p` | `--additional-mcp-config` |
 | **Claude Code** | `--append-system-prompt` | `-p` | `--mcp-config` + `--strict-mcp-config` |
 
-Both runtimes follow the same lifecycle. AAMF compiles and validates every active scenario once into an immutable in-memory catalog, then registers AAMF-owned Cadre backends that inject those instructions directly. No CLI custom-agent definitions are generated, installed, or selected.
+AAMF compiles and validates every active scenario once into memory with SHA-256 metadata and injects instructions directly at launch time — no CLI custom-agent files are generated or installed. Backend-neutral capabilities (`read`, `search`, `write`, `execute`, `source-kb`, `target-kb`) are translated into CLI tool restrictions, delegation denials, and MCP server authorizations per invocation.
 
-### Invocation Lifecycle
+### Invocation Lifecycle & Structured Output
 
-```
-1. ContextBuilder writes a minimal JSON context file
-     └─ Contains file paths (not contents), config, phase/task metadata
-     └─ Phase 3 context includes ExecutionStrategy for planner awareness
-
-2. AgentLauncher spawns the agent
-     └─ Injects stable scenario instructions and a dynamic context-path request
-     └─ Never selects a CLI custom agent or writes provider agent configuration
-     └─ MCP config injected for KB server access when available
-     └─ Scenario capabilities translated into built-in and MCP tool policy
-     └─ VS Code environment variables stripped from child process
-
-3. Invocation metadata is delivered in the dynamic request:
-     context path, project root, phase, work item, and scenario-specific output contract
-
-4. The agent reads its context, returns structured output, and writes files only when permitted
-     └─ stdout/stderr streamed live to .live.log files
-     └─ 30s heartbeat logs agent activity
-     └─ 10s output directory polling detects new files
-
-5. AgentLauncher collects:
-     ├─ Exit code (0 = success)
-     ├─ stdout/stderr → log file
-     ├─ Output files detected in the progress directory
-     ├─ Token usage parsed from output (including cached tokens and premium requests)
-     └─ Timing metrics (spawn-to-first-output, queue delay)
-
-6. ResultParser structures the output for the next phase
-     └─ Metrics recorded to JSONL observability log
-```
-
-### Context Window Management
-
-Context saturation is the primary constraint when migrating large codebases. AAMF minimizes context usage through several mechanisms:
-
-- **File paths, not contents.** Context files contain paths to source files, not their full text. Agents read only what they need.
-- **Per-agent scoping.** Each agent type receives a tailored context with only the inputs relevant to its task. The impact assessor sees the source tree, and the code migrator sees one task's files plus its knowledge-base entry.
-- **Single-purpose scenarios.** Each of the 13 live scenarios has one runtime-assigned responsibility, keeping its instructions and working set focused.
+1. **Context assembly:** `ContextBuilder` validates and writes a minimal JSON context file containing file paths (never raw file contents), project `guidance`, phase/work-item metadata, and scoped payload.
+2. **Launch & streaming:** `AgentLauncher` spawns the selected CLI in a clean environment (with VS Code env vars stripped and login/`extraPath` resolved), attaches authorized Lore MCP servers (`aamf-kb` and/or `aamf-kb-target`), streams output to `.live.log`, and enforces per-phase timeouts and global rate-limit backoff.
+3. **Structured `aamf-json` validation:** Every scenario response must end with a fenced `aamf-json` block matching the scenario's canonical Zod schema (automatically appended to its compiled prompt). Missing, malformed, or schema-invalid output fails the invocation.
+4. **Metrics & tracking:** Token usage (including cached input and cache-write tokens), premium requests, timing, and prompt hashes are persisted to `metrics/invocations.jsonl`.
 
 ### Knowledge Base Access via MCP
 
-When Phase 0 (KB Indexing) is enabled, the runtime builds a SQLite knowledge-base index from source code using `@jafreck/lore`. After indexing, it starts an in-process HTTP MCP server (`LoreHttpServer` from `@jafreck/lore`) on a random local port. The MCP server exposes the knowledge base for agent queries via the Model Context Protocol.
+AAMF runs up to two in-process `LoreHttpServer` instances on random local ports:
 
-Agent invocations receive the server's URL through MCP config injection, giving every agent efficient access to the indexed codebase (file content, symbols, dependencies, and optional semantic/embedding search) without saturating its context window.
+- **`aamf-kb`** (source codebase, `kb.db`): Available from Phase 0 onward for symbol lookup, call/type graphs, architecture summaries, snippets, complexity metrics, and optional vector search.
+- **`aamf-kb-target`** (migrated target codebase, `kb-target.db`): Updated incrementally as Phase 4–7 changes are accepted so agents inspect how prior dependencies were ported.
 
----
-
-## Agent Catalog
-
-AAMF defines 13 specialized scenarios. Each is compiled from a bundled template into the immutable `ScenarioPromptCatalog`; canonical output schemas and backend-neutral capabilities come from the registry.
-
-| Agent | Phase | Purpose |
-|-------|-------|---------|
-| `knowledge-builder` | 2 | Documents all modules, dependencies, and patterns |
-| `migration-planner` | 3 | Creates the task-level migration plan with dependency ordering |
-| `adjudicator` | 3 | Decides between competing migration strategies |
-| `code-migrator` | 4 | Translates source code to the target language/framework |
-| `parity-verifier` | 4 | Checks behavioral equivalence between source and migrated code |
-| `test-writer` | 4 | Generates unit tests for migrated code |
-| `parity-failure-resolver` | 4 | Decides whether exhausted retries are fixed, false positives, real gaps, or inconclusive |
-| `final-parity-checker` | 5 | Full-codebase parity sweep with loop-back fix capability |
-| `e2e-test-crafter` | 6 | Plans end-to-end suites for runtime-owned writer fan-out |
-| `documentation-writer` | 6 | Produces migration documentation and guides |
-| `idiomatic-reviewer` | 7 | Reviews migrated code for target-language idiom violations |
-| `idiomatic-planner` | 7 | Builds a dependency-ordered refactoring task graph from review findings |
-| `idiomatic-refactorer` | 7 | Refactors flagged non-idiomatic code patterns |
+Both servers shut down cleanly in a `finally` block when the run finishes or aborts.
 
 ---
 
-## Execution Details by Phase
+## Resilience, Budget & Observability
 
-### Phase 0: KB Indexing
+### Checkpointing, Crash Recovery & Locking
 
-The runtime always uses `@jafreck/lore` in Phase 0 to build a SQLite knowledge-base index from the source codebase. This phase:
+- **Native Cadre snapshots:** Execution state is persisted to `state/checkpoint.json` (with `state/checkpoint.backup.json` fallback) after phase, epoch, and task boundaries. Resume with `npx aamf migrate -c migration.config.json --resume` or restart selectively with `--from-phase N`.
+- **Shadow-Git crash recovery:** On startup, any uncommitted/unaccepted shadow-Git transaction left by an abrupt crash is automatically rolled back and its target KB invalidated before resuming.
+- **Run & target locks:** AAMF acquires both a project lock (`state/run.lock.json`) and a canonical target-directory lock to prevent concurrent runs from corrupting the same workspace.
+- **Graceful shutdown:** On `SIGINT`/`SIGTERM`, active child processes are terminated, the checkpoint is saved, and MCP servers and locks are released cleanly.
 
-1. Derives a trusted SCIP scope from `source.languages`, `source.includePatterns`, and `source.excludePatterns`, intersected with the Lore walker.
-2. Runs structural indexing with LSP explicitly disabled and only the execution capabilities granted in `kbIndex.execution`.
-3. Enforces a migration-grade policy, including configured required symbols and calls, then repeats the same walker, branch, scope, and policy during revalidation.
-4. Reuses a KB only when its v3 content/configuration/toolchain identity matches and revalidation succeeds. Rebuilds use a candidate database so failure preserves the last valid KB.
-5. Optionally initializes embeddings (requires Python + sentence-transformers) when `kbIndex.embeddings.enabled` is set.
-6. Starts an HTTP MCP server on a random local port, making the KB queryable by all downstream agents.
+### Retries & Failure Recovery
 
-The MCP server runs for the lifetime of the migration and is shut down in a `finally` block.
+- **Agent retries:** Task failures retry up to `options.maxRetriesPerTask` (default: `3`), escalating model tier when configured and invoking `parity-failure-resolver` on exhaustion.
+- **Infrastructure & rate-limit retries:** Transport/rate-limit errors (`options.rateLimitBackoff`, default up to 10 retries with exponential backoff and `Retry-After` handling) and command infrastructure errors (`options.maxInfraRetries`, default: `3` for file locks, OOM, disk-full, network, timeout, permissions) retry independently without consuming `maxRetriesPerTask`.
 
-### Phase 1: Task Graph Construction
+### Token Budget & Cost Estimation
 
-The runtime uses `@jafreck/lore` to build a deterministic task graph from the indexed symbol graph: SCC contraction, weighted greedy merge under `maxLinesPerTask`, SCC-aware re-splitting for oversized cycles, and finally a dependency-ordered `MigrationTask[]` with persisted `tasks-merged.json`, `sccs.json`, and compilation-unit metadata.
+When `options.tokenBudget` is configured, `TokenTracker` records aggregate token usage per phase, agent, and task and enforces thresholds at inter-phase gates:
 
-### Phase 2: Knowledge Base Construction
+| Budget Usage | Action |
+|--------------|--------|
+| `< 80%` | Continue normally |
+| `80–100%` | Log a warning |
+| `> 100%` | Halt at the next budget gate (resumable after raising budget) |
 
-The `knowledge-builder` agent documents all modules, producing a structured knowledge base under `.aamf/migration/{project}/knowledge-base/`.
+`CostEstimator` estimates USD cost using Cadre's pricing engine with a built-in table of 26 models across Claude 5.x, GPT 5.6/6.x, Gemini 3.8/4.x, Grok 4.6/4.7, and MAI Code 2 (with a default fallback for unrecognized models and a 50% discount on cached input tokens).
 
-### Phase 3: Migration Planning
+### Observability & Artifact Layout
 
-Phase 3 is a multi-step flow:
-
-1. **Step 3a:** `migration-planner` reads the knowledge base + impact assessment and writes planning artifacts under `artifacts/planning/` (notably `groups.json` and `strategy.md`). The planner's context includes the `ExecutionStrategy` so it can produce dependency-safe module groups compatible with the configured execution mode.
-2. **Adjudication:** If the planner writes `competing-strategies.md`, the runtime spawns the read-only `adjudicator` to select the best strategy. It returns a `decision` with the selected option, rationale, trade-offs, and risks in its final `aamf-json` response, with `outputFiles: []`. AAMF validates the decision and atomically saves `artifacts/adjudication/adjudication-result.md` under the runtime root before completing planning; the agent does not write the report.
-3. **Step 3b:** `task-decomposer` is launched in parallel per module group (via `ParallelExecutor` + `RetryExecutor`). Outputs are validated against a Zod schema and merged into `artifacts/planning/tasks-merged.json`.
-
-### Phase 4: Iterative Migration
-
-This is the core phase. The runtime supports three scheduler behaviors:
-
-- **`per-task` (default):** migrate a batch of non-overlapping tasks, then run validation for each.
-- **`wave-barrier`:** run migration waves, then validate at a barrier with optional fix-wave convergence loops.
-- **`sync-epoch`:** merge dependency levels into epochs and run configurable build/test synchronization points.
-
-Both modes start from the same Lore-derived task graph, but they differ in where they place the "must still build here" checkpoints.
-
-In both modes, the runtime:
-
-1. Parses the task list and projects estimated token cost against the budget
-2. Topologically sorts tasks by dependency, with SCC-aware filtering when cycles were split during graph construction
-3. Uses a dependency-aware `TaskQueue` to select only ready tasks and adds target-overlap ordering where multiple tasks would otherwise write the same output file
-4. Executes migration work:
-    - Spawns `code-migrator` with retry (up to `maxRetriesPerTask` attempts)
-          - On exhaustion, invokes `parity-failure-resolver` with the full source and target file scope
-          - Applies the resolver's repair and reruns the targeted verification signal
-5. Classifies infrastructure errors (file-lock, OOM, disk-full, network, timeout, permission) separately from agent failures, retrying infra errors independently (up to `maxInfraRetries`)
-6. In `wave-barrier`, enforces a quiescent barrier before validation:
-     - Computes topological waves from the task graph and splits each wave into non-overlapping target-file batches
-     - Runs build/test once per wave
-    - If validation fails, runs targeted fix waves and retries until convergence or `waveControl.maxConvergenceIterations`
-7. Tasks that fail all retries/recovery or exceed convergence policy halt Phase 4 fail-fast with terminal exhaustion diagnostics
-8. Optionally commits migrated code per-task or per-wave via the git automation subsystem
-9. Emits wave lifecycle and convergence telemetry
-
-#### Model Routing
-
-When `models.routing.enabled` is set, Phase 4 automatically escalates tasks to heavier models based on complexity score and retry behavior:
-
-| Tier | Trigger | Model Config Key |
-|------|---------|------------------|
-| `normal` | Default | `models.default` |
-| `heavy` | Complexity score ≥ `heavyThreshold` | `models.routing.heavy` |
-| `critical` | Complexity ≥ `criticalThreshold`, or agent in `criticalAgents`, or retry attempt ≥ `escalateOnRetryAttempt` | `models.routing.critical` |
-
-Escalation cost is tracked and capped by `models.routing.maxEscalationCostUsd`.
-
-### Phase 5: Final Parity Verification
-
-The `final-parity-checker` performs a codebase-wide parity sweep. If issues are found, the runtime spawns `code-migrator` to fix each issue, with up to 2 loopback iterations before proceeding. Resumable via per-phase cursor.
-
-### Phase 6: E2E Testing & Documentation
-
-`e2e-test-crafter` first writes a plan-only suite breakdown. The runtime parses that plan, fans suites out to `test-writer` invocations, and runs the suite-writer branch alongside `documentation-writer` (serialized when git automation is enabled).
-
-### Phase 7: Idiomatic Refactor (Optional)
-
-When `options.idiomaticRefactor.enabled` is set, Phase 7 runs up to `maxIterations` (default: 2, `0` = unlimited) review-and-refactor cycles:
-
-1. `idiomatic-reviewer` scans the migrated codebase for non-idiomatic patterns.
-2. `idiomatic-planner` converts findings into a dependency-ordered task graph.
-3. The runtime fans those tasks out to `idiomatic-refactorer` invocations and applies git commits.
-
-### Phase 8: Completion
-
-The runtime writes a final summary to the progress file and returns a `MigrationResult` with per-phase outcomes, token usage, and lists of failed/blocked tasks.
-
----
-
-## Resilience
-
-### Checkpointing & Deterministic Resume
-
-All state is persisted to `.aamf/migration/{projectName}/state/checkpoint.json` after every phase completion and task completion. The checkpoint records:
-
-- Current phase and per-phase cursors for deterministic resume (Phases 4, 5, 6, 7)
-- Completed phases and tasks (with per-task wall-clock durations)
-- Failed/blocked tasks with error details
-- Phase output file paths
-- Cumulative token usage (by phase and by agent)
-- Phase 0 source fingerprint (skip KB rebuild if unchanged)
-- Phase 2 knowledge-builder progress (per-module-group completion)
-- Adjudication waivers and auditable event history
-- Terminal exhaustion metadata for fail-fast policy
-- Metrics record count for JSONL resume alignment
-
-To resume an interrupted migration:
-
-```bash
-npx aamf migrate -c migration.config.json --resume
-```
-
-The orchestrator skips completed phases and resumes each phase from its saved cursor. A backup checkpoint (`state/checkpoint.backup.json`) is maintained for corruption recovery.
-
-### Retry & Failure Recovery
-
-Failed agent invocations are retried up to `maxRetriesPerTask` times (default: 3). Infrastructure errors (file-lock, OOM, network, etc.) are retried separately up to `maxInfraRetries` without consuming agent-level retries.
-
-When retries are exhausted, `parity-failure-resolver` receives the complete
-task file arrays, failure artifacts, and prior-attempt context. A successful
-repair is followed by the relevant parity/build/test signal; unresolved work
-terminates according to the configured strictness and convergence limits.
-
-### Graceful Shutdown
-
-On `SIGINT` or `SIGTERM`, the runtime saves the current checkpoint and writes an event to the progress file before exiting. The migration can be resumed from this point.
-
----
-
-## Token Budget Management
-
-An optional `tokenBudget` cap can be set in the config. The `TokenTracker` records usage after every agent invocation, including cached input tokens and premium requests, and checks thresholds:
-
-| Threshold | Action |
-|-----------|--------|
-| < 80% | Continue normally |
-| 80–100% | Log a warning |
-| > 100% | Pause the migration (can be resumed later) |
-
-The `CostEstimator` provides approximate USD cost estimates using a built-in pricing table covering 48 models across Claude, Gemini, and OpenAI families. Pricing resolution is three-tier:
-
-1. User-provided `costOverrides` (per-model `{ input, output }` in config)
-2. Built-in pricing table
-3. Default fallback with a warning for unknown models
-
-Cached tokens are billed at 50% of the input rate.
-
----
-
-## Observability
-
-### Metrics Collection
-
-Every scenario invocation is recorded as an `InvocationMetric` including scenario type, phase, timing, token counts, cost, routing tier, cached tokens, premium requests, prompt SHA-256, prompt byte length, and delivery mode.
-
-Metrics are persisted two ways:
-- **`metrics/invocations.jsonl`**: append-only JSONL log (one record per invocation, survives resume)
-- **`metrics/summary.json`**: full aggregate snapshot with per-agent/per-phase breakdowns
-
-### Observability Report
-
-After all phases complete, the runtime generates `reports/observability/index.md` containing:
-
-- **Mermaid Gantt chart** of the agent invocation timeline (by agent type, with active/critical status)
-- **Parallelism over time** table (epoch-second × concurrency)
-- **Cost and token breakdown** by agent type
-- **Retry summary** with chain analysis (attempts, final status)
-- **Wave lifecycle and efficiency** summary (execution mode, wave count, convergence stats, build/test runs, recovery metrics)
-
-A machine-readable `reports/observability/metrics.json` is written alongside.
-
-### Runtime Log
-
-A unified structured log at `logs/runtime/migration.log` captures all runtime events: phase transitions, task completions, errors, timing, and agent output lines.
-
----
-
-## Artifact Layout
-
-All migration state is organized under `.aamf/migration/{projectName}/`:
+All migration state is written under `.aamf/migration/{projectName}/` and **never deleted automatically** (including `target.outputPath`). `aamf reset` clears checkpoint execution state only.
 
 ```mermaid
 flowchart TD
-     root[".aamf/migration/projectName"] --> state["state/"]
-     root --> logs["logs/"]
-     root --> artifacts["artifacts/"]
-     root --> reports["reports/"]
-     root --> metrics["metrics/"]
-     root --> kbDir["knowledge-base/"]
-     root --> kbdb["kb.db - SQLite knowledge-base index"]
+  root[".aamf/migration/{projectName}"] --> state["state/"]
+  root --> logs["logs/"]
+  root --> artifacts["artifacts/"]
+  root --> reports["reports/"]
+  root --> metrics["metrics/"]
+  root --> kbDir["knowledge-base/"]
+  root --> kbdb["kb.db & kb-target.db"]
 
-     state --> checkpoint["checkpoint.json - full pipeline state"]
-     state --> checkpointBackup["checkpoint.backup.json - previous checkpoint"]
-     state --> manifest["run-manifest.json - run metadata"]
+  state --> checkpoint["checkpoint.json & checkpoint.backup.json"]
+  state --> manifest["run-manifest.json & run.lock.json"]
 
-     logs --> runtimeLogs["runtime/"]
-     logs --> agentLogs["agents/agent/taskId/"]
-     logs --> commandLogs["commands/"]
-     runtimeLogs --> migrationLog["migration.log - unified structured log"]
-     agentLogs --> liveLogs["*.live.log - streamed stdout and stderr"]
-     commandLogs --> buildLogs["build/"]
-     commandLogs --> testLogs["test/"]
+  logs --> runtimeLogs["runtime/ (migration.log, lore.log, lore-target.log)"]
+  logs --> agentLogs["agents/{agent}/{taskId}/*.live.log"]
+  logs --> commandLogs["commands/{build,test,format,lint,oracle}/"]
 
-     artifacts --> contexts["contexts/ - context JSON per invocation"]
-     artifacts --> results["results/ - agent result files"]
-     artifacts --> planning["planning/"]
-     artifacts --> parity["parity/"]
-     artifacts --> adjudication["adjudication/ - failure records"]
-     artifacts --> impact["impact-assessment.md - Phase 2 output"]
-     planning --> migrationPlan["migration-plan.md"]
-     planning --> groups["groups.json"]
-     planning --> strategy["strategy.md"]
-     planning --> mergedTasks["tasks-merged.json"]
-     planning --> competing["competing-strategies.md"]
-     parity --> finalParity["final-parity-report.md"]
-     parity --> idiomaticReview["idiomatic-review-report.md"]
+  artifacts --> contexts["contexts/ & results/"]
+  artifacts --> preflight["preflight-report.json"]
+  artifacts --> oracle["oracle/"]
+  artifacts --> planning["planning/"]
+  artifacts --> parity["parity/"]
+  artifacts --> adjudication["adjudication/adjudication-result.md"]
 
-     reports --> progress["progress.md - human-readable status"]
-     reports --> observability["observability/"]
-     observability --> observabilityIndex["index.md - report with Gantt chart"]
-     observability --> observabilityMetrics["metrics.json - machine-readable metrics"]
+  planning --> planFiles["dependency-summary.json · strategy.md · compilation-units.json<br/>tasks-merged.json · sccs.json · competing-strategies.md<br/>e2e-test-plan.json · final-parity-fixes.json<br/>idiomatic-review.json · idiomatic-tasks.json"]
 
-     metrics --> invocations["invocations.jsonl - per-invocation log"]
-     metrics --> summary["summary.json - aggregate snapshot"]
+  reports --> progress["progress.md"]
+  reports --> obs["observability/ (index.md Gantt report + metrics.json)"]
+
+  metrics --> invLog["invocations.jsonl & summary.json"]
 ```
-
-The `reports/progress.md` file is updated in real-time with a phase table, task-level progress, token usage, wave lifecycle data, and a timestamped event log.
-
----
-
-## Artifact Retention
-
-AAMF always retains both `.aamf/migration/{projectName}/` and
-`target.outputPath`. The runtime never deletes migration state, logs, reports,
-knowledge-base files, or migrated output automatically. This preserves the
-checkpoint required by `--resume` and keeps the migration deliverable
-available for inspection. Cleanup is an explicit user operation; `aamf reset`
-resets checkpoint state but does not delete migrated output.
-
----
-
-## Git Automation
-
-AAMF can automatically initialize and commit to a git repository in the output directory. Controlled by the `options.git` config section:
-
-| Field | Default | Description |
-|-------|---------|-------------|
-| `enabled` | `true` | Enable git commit automation |
-| `autoInit` | `true` | Auto-initialize a git repo in `target.outputPath` if not already one |
-| `commitPerTask` | `true` | Create a commit after each Phase 4 task completes |
-| `allowEmptyTaskCommits` | `true` | Allow empty commits for tasks that produce no file changes |
-| `authorName` | `'AAMF Migration Bot'` | Git author name |
-| `authorEmail` | `'aamf@local.invalid'` | Git author email |
-
-In `wave-barrier` mode, commits are created per-wave rather than per-task.
 
 ---
 
@@ -525,53 +277,53 @@ In `wave-barrier` mode, commits are created per-wave rather than per-task.
 
 ### Prerequisites
 
-- **Node.js 24+**
-- An authenticated Copilot CLI or Claude Code installation on `PATH`
-- No custom-agent registration or agent prompt directory is required
+- **Node.js 24+** (pinned in `.nvmrc`)
+- An authenticated **Copilot CLI** or **Claude Code** installation on `PATH`
 
 ### Installation
 
 ```bash
-cd runtime
+nvm use
 npm install
 npm run build
 ```
 
-### Configuration
+### Quick Start
 
-Create a `migration.config.json` in your project root. See [docs/configuration.md](docs/configuration.md) for the full field reference.
-
-### Usage
+1. Create a `migration.config.json` (see [docs/configuration.md](docs/configuration.md) for the complete schema and defaults).
+2. Run a `$0` pre-flight check to verify source scope, CLI/toolchain availability, Lore indexing, task graph metrics, and cost forecast:
 
 ```bash
-# Run a full migration
+npx aamf preflight -c migration.config.json
+```
+
+3. Run the migration:
+
+```bash
+# Full migration
 npx aamf migrate -c migration.config.json
 
-# Dry run (validate config, no migration)
+# Validate config & toolchain without running agents
 npx aamf migrate -c migration.config.json --dry-run
 
-# Resume from last checkpoint
+# Resume from the last checkpoint
 npx aamf migrate -c migration.config.json --resume
 
-# Run a single phase
+# Run up to and including a specific phase (0-8)
 npx aamf migrate -c migration.config.json --phase 4
 
-# Set log level
-npx aamf migrate -c migration.config.json --log-level debug
+# Restart from a specific phase (0-8), preserving earlier phases
+npx aamf migrate -c migration.config.json --from-phase 4
 
-# Check migration status
+# Inspect status or reset checkpoint state
 npx aamf status -c migration.config.json
+npx aamf reset -c migration.config.json [--phase 4]
 
-# Reset migration state
-npx aamf reset -c migration.config.json
-
-# Build/update the KB index manually
-npx aamf index build --root ./src --db ./kb.db
-npx aamf index update --root ./src --db ./kb.db src/new-file.ts
-
-# Start a standalone KB MCP server (via Lore)
-npx lore mcp --db ./kb.db --http
+# Inspect a KB database directly via Lore MCP
+npx lore mcp --db .aamf/migration/<project>/kb.db --http
 ```
+
+See [docs/configuration.md](docs/configuration.md) for the complete configuration field reference, CLI options, troubleshooting guide, and contributor testing/coverage details.
 
 ---
 
