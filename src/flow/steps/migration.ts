@@ -13,11 +13,12 @@ import {
 } from '@cadre-dev/framework/flow';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext, WaveValidationResult } from '../context.js';
-import type { PhaseResult, MigrationTask } from '../../agents/types.js';
+import type { AgentResult, PhaseResult, MigrationTask } from '../../agents/types.js';
 import type { TaskGraphOutput } from './task-graph.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import type { PriorRecoveryAttempt } from '../../agents/types.js';
 import { parseMigrationPlan } from '../../agents/plan-parser.js';
+import { ParityVerifierSchema } from '../../agents/registry.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { ParallelExecutor } from '../../execution/parallel-executor.js';
 import { TaskQueue } from '../../execution/task-queue.js';
@@ -346,6 +347,18 @@ async function runTargetIndexSubstep(
   });
 }
 
+function isUsableParityResult(result: AgentResult | undefined): boolean {
+  if (!result || result.agent !== 'parity-verifier' || result.exitCode !== 0 || result.timedOut || !result.extensions.outputParsed) {
+    return false;
+  }
+  const parsed = ParityVerifierSchema.safeParse(result.extensions.structuredOutput);
+  return parsed.success && (
+    (parsed.data.status === 'completed' && result.success) ||
+    (parsed.data.status === 'needs-review' && !result.success &&
+      result.extensions.structuredStatus === 'needs-review' && result.extensions.failureKind === 'review-required')
+  );
+}
+
 async function runParitySubstep(
   ctx: MigrationFlowContext, task: MigrationTask, signal: AbortSignal,
 ): Promise<void> {
@@ -373,8 +386,9 @@ async function runParitySubstep(
     );
   }
   if (testResult?.success) await commitForAgent(ctx, 'test-writer', PHASE.MIGRATION, task.id, task.name);
-  if (!parityResult?.success || !testResult?.success) {
-    const failed = [parityResult, testResult].find(result => !result?.success);
+  const parityUsable = isUsableParityResult(parityResult);
+  if (!parityUsable || !testResult?.success) {
+    const failed = !parityUsable ? parityResult : testResult;
     assertPhaseSuccess({
       phase: 4, name: 'Iterative Migration', success: false, duration: 0,
       error: failed?.error ?? `Required parity/test work failed for ${task.id}`,
@@ -443,6 +457,14 @@ async function runParityGateSubstep(
         signal,
       );
       recordTokens(ctx, reParityResult, PHASE.MIGRATION);
+      if (!isUsableParityResult(reParityResult)) {
+        assertPhaseSuccess({
+          phase: 4, name: 'Iterative Migration', success: false, duration: 0,
+          error: reParityResult.error ?? `Parity re-verification failed for ${task.id}`,
+          exitCode: reParityResult.exitCode ?? undefined,
+          stderr: reParityResult.stderr,
+        });
+      }
       storeParityResult(ctx, reParityResult, task.id);
       parityPassed = checkParityResult(ctx, task.id);
       if (parityPassed) { ctx.logger.info(`Parity recovered for ${task.id} on attempt ${attempt}`); break; }
@@ -454,7 +476,7 @@ async function runParityGateSubstep(
       if (hasNonMinorParityIssues(ctx, task.id)) {
         await raiseTerminalExhaustion(ctx, {
           reasonCode: 'parity-non-minor-exhausted', taskId: task.id, check: 'parity-verifier',
-          summary: `Parity still has non-minor issues after ${maxParityRetries} attempt(s)`,
+          summary: `Parity still has blocking issues after ${maxParityRetries} attempt(s)`,
         });
       }
       ctx.logger.info(`Parity for ${task.id} has only minor issues after retries, proceeding`);
@@ -472,7 +494,8 @@ async function runMinorRepassSubstep(
   if (gateMode === 'skip') return;
 
   const currentResult = ctx.parityResults.get(task.id);
-  if (currentResult && currentResult.issues.length > 0 && currentResult.issues.every(i => i.severity === 'minor')) {
+  if (currentResult && currentResult.status !== 'needs-review' &&
+    currentResult.issues.length > 0 && currentResult.issues.every(i => i.severity === 'minor')) {
     ctx.logger.info(`${task.id} has ${currentResult.issues.length} minor parity issue(s) — running code-migrator once more`);
     const minorDescriptions = currentResult.issues.map(i => i.description).join('; ');
     const minorRemediation = buildRemediationContext({
@@ -505,7 +528,7 @@ async function runMinorRepassSubstep(
         signal,
       );
       recordTokens(ctx, reParityResult, PHASE.MIGRATION);
-      if (!reParityResult.success) {
+      if (!isUsableParityResult(reParityResult)) {
         await ctx.targetChanges.rollback(repassScope);
         assertPhaseSuccess({
           phase: 4, name: 'Iterative Migration', success: false, duration: 0,
@@ -516,14 +539,14 @@ async function runMinorRepassSubstep(
       }
       storeParityResult(ctx, reParityResult, task.id);
       const repassParity = ctx.parityResults.get(task.id);
-      if (repassParity?.parity === 'pass' || (repassParity && repassParity.issues.length === 0)) {
+      if (reParityResult.success && (repassParity?.parity === 'pass' || (repassParity && repassParity.issues.length === 0))) {
         ctx.logger.info(`Minor parity issues fully resolved for ${task.id}`);
         await ctx.targetChanges.accept(repassScope);
-      } else if (repassParity && repassParity.issues.every(i => i.severity === 'minor')) {
+      } else if (reParityResult.success && repassParity && repassParity.issues.every(i => i.severity === 'minor')) {
         ctx.logger.info(`${task.id} still has ${repassParity.issues.length} minor issue(s) — accepting`);
         await ctx.targetChanges.accept(repassScope);
       } else {
-        ctx.logger.warn(`${task.id} re-pass introduced non-minor issues — reverting`);
+        ctx.logger.warn(`${task.id} re-pass left unresolved parity issues - reverting`);
         await ctx.targetChanges.rollback(repassScope);
         ctx.parityResults.set(task.id, currentResult);
       }

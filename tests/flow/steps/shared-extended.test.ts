@@ -35,6 +35,7 @@ import {
   checkBudget,
   getParityIssueSummary,
   checkParityResult,
+  hasNonMinorParityIssues,
 } from '../../../src/flow/steps/shared.js';
 import {
   setupFlowTest,
@@ -684,7 +685,12 @@ describe('checkBudget (warning threshold)', () => {
 // ─── Parity rehydration from log files ───────────────────────────────────────
 
 describe('checkParityResult rehydration', () => {
-  it('should rehydrate from parity-verifier log when result is missing from context', async () => {
+  it.each([
+    { status: 'completed', parity: 'pass', passed: true },
+    { status: 'needs-review', parity: 'pass', passed: false },
+    { status: 'needs-review', parity: 'partial', passed: false },
+    { status: 'failed', parity: 'pass', passed: false },
+  ] as const)('should preserve $status status when rehydrating $parity parity', async ({ status, parity, passed }) => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
 
@@ -692,15 +698,30 @@ describe('checkParityResult rehydration', () => {
     const logDir = join(env.ctx.paths.logsAgentsDir, 'parity-verifier', 'task-001');
     await mkdir(logDir, { recursive: true });
     const logContent = `Some output\n\`\`\`aamf-json\n${JSON.stringify({
-      parity: 'pass',
+      status, parity,
       issues: [],
     })}\n\`\`\`\n`;
     await writeFile(join(logDir, '001.log'), logContent);
 
     // Should rehydrate from log
     const result = checkParityResult(env.ctx, 'task-001');
-    expect(result).toBe(true);
+    expect(result).toBe(passed);
     // Should now be cached in parityResults
-    expect(env.ctx.parityResults.has('task-001')).toBe(true);
+    expect(env.ctx.parityResults.get('task-001')).toMatchObject({ status, parity });
+    expect(hasNonMinorParityIssues(env.ctx, 'task-001')).toBe(!passed);
+  });
+
+  it.each([
+    { parity: 'pass', issues: [] },
+    { status: 'completed', parity: 'pass', issues: [{ severity: 'invalid' }] },
+  ])('should reject malformed cached parity output %j', async output => {
+    env = await setupFlowTest(createMockLauncher());
+    const logDir = join(env.ctx.paths.logsAgentsDir, 'parity-verifier', 'task-001');
+    await mkdir(logDir, { recursive: true });
+    await writeFile(join(logDir, '001.log'), `\`\`\`aamf-json\n${JSON.stringify(output)}\n\`\`\`\n`);
+
+    expect(checkParityResult(env.ctx, 'task-001')).toBe(false);
+    expect(hasNonMinorParityIssues(env.ctx, 'task-001')).toBe(true);
+    expect(env.ctx.parityResults.has('task-001')).toBe(false);
   });
 });

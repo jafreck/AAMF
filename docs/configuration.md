@@ -189,7 +189,7 @@ that widens process execution from one of the secondary grants. When embeddings
 are configured, provider initialization failure is fatal rather than silently
 producing a differently configured KB.
 
-Reusable KBs carry an AAMF v2 identity over Lore 0.4.2, source content and Git
+Reusable KBs carry an AAMF v3 identity over Lore 0.4.2, source content and Git
 revision, walker and scope selection, validation requirements, embeddings,
 execution policy, compilation database, and compiler/indexer executable content
 identities. Schema compatibility alone is insufficient. Immutable source,
@@ -200,6 +200,14 @@ around validation. A matching KB is revalidated before reuse, and replacements
 are built in a candidate database so failure leaves the last valid KB intact.
 Fresh runs retain that rollback baseline even when `reuseKb` is false; disabling
 reuse forces a certified rebuild but does not delete the previous KB first.
+
+Git revision checks apply to source repository roots (including worktrees and
+submodules) and source directories that are committed subtrees of a repository.
+Extracted, untracked, or ignored source directories do not inherit an enclosing
+repository's `HEAD`; their content and indexing inputs are still fingerprinted.
+Committed subtrees retain the owning repository's strict revision checks.
+Older cache identities, including v2, require a certified Phase 0 rebuild before
+reuse or resume. AAMF does not relabel them or bypass validation.
 
 #### Model Policy
 

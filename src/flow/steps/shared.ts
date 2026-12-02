@@ -39,7 +39,7 @@ import { formatDuration } from '../../util/format.js';
 import type { Phase4TaskSubstepState } from '../../core/checkpoint.js';
 import type { Phase4TaskSubstep } from '../phase4-substeps.js';
 import { assertAgentPhase, PHASE, type PhaseId } from '../phases.js';
-import { hasScenarioCapability } from '../../agents/registry.js';
+import { hasScenarioCapability, ParityVerifierSchema } from '../../agents/registry.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────
 
@@ -849,12 +849,11 @@ export async function raiseTerminalExhaustion(ctx: MigrationFlowContext, details
 // ─── Parity Helpers ────────────────────────────────────────────────────
 
 export function storeParityResult(ctx: MigrationFlowContext, agentResult: AgentResult, taskId: string): void {
-  if (!agentResult.extensions.outputParsed || !agentResult.extensions.structuredOutput) return;
-  const out = agentResult.extensions.structuredOutput as Record<string, unknown>;
-  const parity = out.parity;
-  if (parity !== 'pass' && parity !== 'partial' && parity !== 'fail') return;
-  const issues = Array.isArray(out.issues) ? out.issues as ParityResultData['issues'] : [];
-  ctx.parityResults.set(taskId, { parity, issues });
+  if (!agentResult.extensions.outputParsed) return;
+  const parsed = ParityVerifierSchema.safeParse(agentResult.extensions.structuredOutput);
+  if (!parsed.success) return;
+  const { status, parity, issues } = parsed.data;
+  ctx.parityResults.set(taskId, { status, parity, issues });
 }
 
 export function checkParityResult(ctx: MigrationFlowContext, taskId: string): boolean {
@@ -863,6 +862,7 @@ export function checkParityResult(ctx: MigrationFlowContext, taskId: string): bo
     ctx.logger.warn(`Parity result missing for ${taskId} — treating as failed`);
     return false;
   }
+  if (result.status && result.status !== 'completed') return false;
   if (result.parity === 'pass') return true;
   if (result.parity === 'partial') return result.issues.every(i => i.severity === 'minor');
   return false;
@@ -874,6 +874,7 @@ export function hasNonMinorParityIssues(ctx: MigrationFlowContext, taskId: strin
     ctx.logger.warn(`Parity result missing for ${taskId} — assuming blocking`);
     return true;
   }
+  if (result.status && result.status !== 'completed') return true;
   return result.issues.some(i => i.severity !== 'minor');
 }
 
@@ -913,11 +914,10 @@ function rehydrateParityFromLog(ctx: MigrationFlowContext, taskId: string): Pari
     let match: RegExpExecArray | null;
     while ((match = blockRegex.exec(latestLog)) !== null) lastMatch = match;
     if (!lastMatch) return undefined;
-    const raw = JSON.parse(lastMatch[1]!.trim()) as Record<string, unknown>;
-    const parity = raw.parity;
-    if (parity !== 'pass' && parity !== 'partial' && parity !== 'fail') return undefined;
-    const issues = Array.isArray(raw.issues) ? raw.issues as ParityResultData['issues'] : [];
-    const data: ParityResultData = { parity, issues };
+    const parsed = ParityVerifierSchema.safeParse(JSON.parse(lastMatch[1]!.trim()));
+    if (!parsed.success) return undefined;
+    const { status, parity, issues } = parsed.data;
+    const data: ParityResultData = { status, parity, issues };
     ctx.parityResults.set(taskId, data);
     ctx.logger.info(`Rehydrated parity result for ${taskId} (${parity}, ${issues.length} issues)`);
     return data;

@@ -7,11 +7,12 @@ import { readdir } from 'node:fs/promises';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult, CompilationUnit } from '../../agents/types.js';
+import { AdjudicatorSchema } from '../../agents/registry.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens, runCommand,
   assertPhaseSuccess, commitForPhase,
 } from './shared.js';
-import { ensureDir, fileExists, readJson } from '../../util/fs.js';
+import { atomicWrite, ensureDir, fileExists, readJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
 import { PHASE } from '../phases.js';
 import { recordAdvisoryFailure } from '../failure-policy.js';
@@ -80,6 +81,28 @@ async function launchMigrationPlannerCandidate(
           stderr: adjResult.stderr,
         });
       }
+
+      const adjudication = AdjudicatorSchema.safeParse(adjResult.extensions.structuredOutput);
+      if (!adjudication.success) {
+        throw new Error(`Invalid adjudicator decision: ${adjudication.error.message}`);
+      }
+      const { status, decision } = adjudication.data;
+      if (status !== 'completed' || !decision) {
+        throw new Error('Adjudicator did not return a completed decision');
+      }
+      await atomicWrite(adjCtx.outputPath, [
+        '# Adjudication', '',
+        '## Selected Option', '', decision.selectedOption, '',
+        '## Rationale', '', decision.rationale, '',
+        '## Trade-offs Accepted', '',
+        ...(decision.tradeOffs.length > 0 ? decision.tradeOffs.map(tradeOff => `- ${tradeOff}`) : ['None.']),
+        '', '## Risks', '',
+        ...(decision.risks.length > 0
+          ? decision.risks.map(risk => `- ${risk.description} Mitigation: ${risk.mitigation}`)
+          : ['None.']),
+        '',
+      ].join('\n'));
+      ctx.logger.info(`Persisted adjudicator decision: ${adjCtx.outputPath}`);
     } else {
       try {
         const planningEntries = await readdir(planningDir);

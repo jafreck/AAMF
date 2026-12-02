@@ -50,7 +50,22 @@ function contractFields(agent: AgentName, outputSchema: z.ZodTypeAny): Pick<
 
 export const KnowledgeBuilderSchema = AamfOutputBase;
 export const MigrationPlannerSchema = AamfOutputBase;
-export const AdjudicatorSchema = AamfOutputBase;
+export const AdjudicatorDecisionSchema = z.object({
+  selectedOption: z.string().trim().min(1),
+  rationale: z.string().trim().min(1),
+  tradeOffs: z.array(z.string().trim().min(1)).default([]),
+  risks: z.array(z.object({
+    description: z.string().trim().min(1),
+    mitigation: z.string().trim().min(1),
+  })).default([]),
+});
+export const AdjudicatorSchema = AamfOutputBase.extend({
+  outputFiles: z.array(z.string().min(1)).max(0).default([]),
+  decision: AdjudicatorDecisionSchema.optional().describe('Required when status is completed. AAMF persists this decision; do not write files.'),
+}).refine(result => result.status !== 'completed' || result.decision !== undefined, {
+  message: 'Completed adjudication requires a decision',
+  path: ['decision'],
+});
 export const CodeMigratorSchema = AamfOutputBase;
 export const ParityVerifierSchema = AamfOutputBase.extend({
   parity: z.enum(['pass', 'partial', 'fail']),

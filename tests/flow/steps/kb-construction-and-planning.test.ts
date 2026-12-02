@@ -10,6 +10,10 @@ import { join } from 'node:path';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { launchKnowledgeBuilder } from '../../../src/flow/steps/kb-construction.js';
 import { launchMigrationPlanner } from '../../../src/flow/steps/planning.js';
+import { ScenarioPromptCatalog } from '../../../src/agents/prompt-catalog.js';
+import { buildScenarioInvocationRequest, toFrameworkInvocation } from '../../../src/core/agent-launcher.js';
+import { fileExists } from '../../../src/util/fs.js';
+import { ScriptedAgentLauncher } from '../../helpers/scripted-agent-launcher.js';
 import {
   setupFlowTest,
   createMockLauncher,
@@ -111,19 +115,98 @@ describe('launchMigrationPlanner', () => {
     expect(plannerInvocations).toHaveLength(0);
   });
 
-  it('should invoke adjudicator when competing-strategies.md exists', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    // Write competing-strategies file to trigger adjudicator
-    const strategiesDir = env.ctx.paths.artifactsPlanningDir;
-    await mkdir(strategiesDir, { recursive: true });
+  it('persists a read-only adjudicator response before completing planning', async () => {
+    const scripted = new ScriptedAgentLauncher();
+    const catalog = await ScenarioPromptCatalog.load();
+    env = await setupFlowTest(async invocation => {
+      const result = await scripted.launchAgent(invocation);
+      if (invocation.agent === 'adjudicator') {
+        const context = JSON.parse(await readFile(invocation.contextPath, 'utf-8'));
+        const prompt = catalog.get('adjudicator');
+        const request = buildScenarioInvocationRequest(toFrameworkInvocation(invocation), env.tempDir);
+        expect(context).not.toHaveProperty('outputPath');
+        expect(prompt.capabilities).not.toContain('write');
+        expect(prompt.capabilities).not.toContain('execute');
+        expect(prompt.instructions).toContain('AAMF validates your decision and persists the report itself');
+        expect(request).toContain('Do not create or modify files. Set outputFiles to []');
+        expect(request).not.toContain(invocation.outputPath);
+        expect(result.success).toBe(true);
+        expect(result.outputExists).toBe(false);
+        expect(result.extensions.outputFiles).toEqual([]);
+        expect(await fileExists(invocation.outputPath)).toBe(false);
+      }
+      return result;
+    });
     await writeFile(env.ctx.paths.competingStrategiesFile, '# Strategy A\n\n# Strategy B\n');
 
-    await launchMigrationPlanner(env.flowCtx);
+    const completePhase3a = env.checkpoint.completePhase3a.bind(env.checkpoint);
+    vi.spyOn(env.checkpoint, 'completePhase3a').mockImplementation(async () => {
+      const report = await readFile(join(env.ctx.paths.artifactsAdjudicationDir, 'adjudication-result.md'), 'utf-8');
+      expect(report).toContain('## Selected Option\n\nStrategy A');
+      expect(report).toContain('Dependency-led migration preserves shared-state contracts.');
+      expect(report).toContain('Later complete CLI usability');
+      expect(report).toContain('Integration defects');
+      expect(report).toContain('Independent interoperability fixtures');
+      await completePhase3a();
+    });
+
+    const result = await launchMigrationPlanner(env.flowCtx);
 
     const adjudicatorInvocations = env.mockLauncher.invocations.filter(i => i.agent === 'adjudicator');
-    expect(adjudicatorInvocations.length).toBeGreaterThanOrEqual(1);
+    expect(adjudicatorInvocations).toHaveLength(1);
+    expect(result.success).toBe(true);
+    expect(env.checkpoint.completePhase3a).toHaveBeenCalledOnce();
+    expect(env.checkpoint.getState().phase3aComplete).toBe(true);
+  });
+
+  it.each([
+    undefined,
+    { status: 'completed', outputFiles: [] },
+    { status: 'completed', outputFiles: [], decision: { selectedOption: 'Strategy A' } },
+  ])('rejects missing or malformed adjudicator decisions: %j', async (structuredOutput) => {
+    env = await setupFlowTest(createMockLauncher(invocation => invocation.agent === 'adjudicator'
+      ? { extensions: { outputParsed: true, structuredOutput } }
+      : {}));
+    await writeFile(env.ctx.paths.competingStrategiesFile, '# Strategy A\n\n# Strategy B\n');
+    const rollback = vi.spyOn(env.ctx.targetChanges, 'rollback');
+
+    await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow('Invalid adjudicator decision');
+
+    expect(rollback).toHaveBeenCalledWith('phase-3-scaffold');
+    expect(env.checkpoint.getState().phase3aComplete).toBe(false);
+    expect(await fileExists(join(env.ctx.paths.artifactsAdjudicationDir, 'adjudication-result.md'))).toBe(false);
+  });
+
+  it('does not treat a failed adjudication as completed when it includes a decision', async () => {
+    const scripted = new ScriptedAgentLauncher();
+    env = await setupFlowTest(async invocation => {
+      const result = await scripted.launchAgent(invocation);
+      if (invocation.agent === 'adjudicator') {
+        result.success = false;
+        result.error = 'Agent reported status "failed"';
+        result.extensions.structuredOutput!.status = 'failed';
+      }
+      return result;
+    });
+    await writeFile(env.ctx.paths.competingStrategiesFile, '# Competing strategies\n');
+
+    await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow('Agent reported status "failed"');
+
+    expect(env.checkpoint.getState().phase3aComplete).toBe(false);
+    expect(await fileExists(join(env.ctx.paths.artifactsAdjudicationDir, 'adjudication-result.md'))).toBe(false);
+  });
+
+  it('does not complete planning when the runtime cannot persist the decision', async () => {
+    const scripted = new ScriptedAgentLauncher();
+    env = await setupFlowTest(invocation => scripted.launchAgent(invocation));
+    await writeFile(env.ctx.paths.competingStrategiesFile, '# Competing strategies\n');
+    await mkdir(join(env.ctx.paths.artifactsAdjudicationDir, 'adjudication-result.md'), { recursive: true });
+    const rollback = vi.spyOn(env.ctx.targetChanges, 'rollback');
+
+    await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow();
+
+    expect(rollback).toHaveBeenCalledWith('phase-3-scaffold');
+    expect(env.checkpoint.getState().phase3aComplete).toBe(false);
   });
 
   it('should generate scaffold when compilation-units.json exists', async () => {

@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, realpath, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { delimiter, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -187,6 +187,12 @@ function validationOptionsFor(env: FlowTestEnv) {
 
 function candidatePathFor(env: FlowTestEnv): string {
   return `${env.ctx.paths.kbDbFile}.rebuild`;
+}
+
+function initializeGitRepository(directory: string): void {
+  execFileSync('git', ['init', '--quiet'], { cwd: directory });
+  execFileSync('git', ['config', 'user.name', 'AAMF Test'], { cwd: directory });
+  execFileSync('git', ['config', 'user.email', 'aamf-test@local.invalid'], { cwd: directory });
 }
 
 async function createKbHarness(overrides: Record<string, unknown> = {}): Promise<FlowTestEnv> {
@@ -397,15 +403,120 @@ describe('buildKbIndex', () => {
     ])).toHaveLength(6);
   });
 
+  it.each(['untracked', 'ignored'])('ignores parent Git revisions when resuming %s source', async (sourceKind) => {
+    const env = await createKbHarness();
+    const sourceFile = join(env.tempDir, 'source', 'main.py');
+    await writeFile(sourceFile, 'def main():\n    return 0\n');
+    loreMocks.walkFiles.mockResolvedValue([{ path: sourceFile, language: 'python' }]);
+    initializeGitRepository(env.tempDir);
+    await writeFile(join(env.tempDir, 'parent.txt'), 'parent repository\n');
+    if (sourceKind === 'ignored') {
+      await writeFile(join(env.tempDir, '.gitignore'), '/source/\n');
+    }
+    execFileSync('git', ['add', 'parent.txt'], { cwd: env.tempDir });
+    execFileSync('git', ['commit', '--quiet', '-m', 'initial'], { cwd: env.tempDir });
+    const baselineHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: env.tempDir, encoding: 'utf8',
+    }).trim();
+    const initial = await fingerprintFor(env);
+    loreMocks.getLoreMeta.mockReturnValue(initial);
+    loreMocks.validateIndex.mockReturnValue({ ...healthyReport(), freshness: { baselineHeadSha } });
+    await writeFile(env.ctx.paths.kbDbFile, 'existing KB');
+
+    execFileSync('git', ['commit', '--quiet', '--allow-empty', '-m', 'different parent revision'], { cwd: env.tempDir });
+
+    expect(await fingerprintFor(env)).toBe(initial);
+    await writeFile(join(env.tempDir, 'parent.txt'), 'changed parent content\n');
+    execFileSync('git', ['add', 'parent.txt'], { cwd: env.tempDir });
+    execFileSync('git', ['commit', '--quiet', '-m', 'changed parent content'], { cwd: env.tempDir });
+    expect(await fingerprintFor(env)).toBe(initial);
+    await prepareExistingKbForUse(env.ctx);
+    expect(lifecycleMocks.startKbServer).toHaveBeenCalledOnce();
+    expect(loreMocks.build).not.toHaveBeenCalled();
+
+    await writeFile(sourceFile, 'def main():\n    return 1\n');
+
+    expect(await fingerprintFor(env)).not.toBe(initial);
+    await expect(prepareExistingKbForUse(env.ctx)).rejects.toThrow('knowledge-base inputs changed');
+    expect(lifecycleMocks.startKbServer).toHaveBeenCalledOnce();
+  });
+
+  it('retains Git revision checks for committed monorepo source subdirectories', async () => {
+    const env = await createKbHarness();
+    const sourceFile = join(env.tempDir, 'source', 'main.py');
+    await writeFile(sourceFile, 'def main():\n    return 0\n');
+    loreMocks.walkFiles.mockResolvedValue([{ path: sourceFile, language: 'python' }]);
+    initializeGitRepository(env.tempDir);
+    execFileSync('git', ['add', 'source/main.py'], { cwd: env.tempDir });
+    execFileSync('git', ['commit', '--quiet', '-m', 'initial'], { cwd: env.tempDir });
+    const baselineHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: env.tempDir, encoding: 'utf8',
+    }).trim();
+    const initial = await fingerprintFor(env);
+
+    execFileSync('git', ['commit', '--quiet', '--allow-empty', '-m', 'new source revision'], { cwd: env.tempDir });
+
+    const changed = await fingerprintFor(env);
+    expect(changed).not.toBe(initial);
+    loreMocks.getLoreMeta.mockReturnValue(changed);
+    loreMocks.validateIndex.mockReturnValue({ ...healthyReport(), freshness: { baselineHeadSha } });
+    await writeFile(env.ctx.paths.kbDbFile, 'existing KB');
+    await expect(prepareExistingKbForUse(env.ctx)).rejects.toThrow('does not match source HEAD');
+    expect(lifecycleMocks.startKbServer).not.toHaveBeenCalled();
+  });
+
+  it.each(['worktree', 'submodule'])('uses the owned Git revision for a source %s', async (sourceKind) => {
+    const env = await createKbHarness();
+    const sourceRoot = join(env.tempDir, 'source');
+    const originRoot = join(env.tempDir, 'source-origin');
+    initializeGitRepository(env.tempDir);
+    execFileSync('git', ['commit', '--quiet', '--allow-empty', '-m', 'parent baseline'], { cwd: env.tempDir });
+    await mkdir(originRoot);
+    initializeGitRepository(originRoot);
+    await writeFile(join(originRoot, 'main.py'), 'def main():\n    return 0\n');
+    execFileSync('git', ['add', 'main.py'], { cwd: originRoot });
+    execFileSync('git', ['commit', '--quiet', '-m', 'source baseline'], { cwd: originRoot });
+    await rm(sourceRoot, { recursive: true });
+    if (sourceKind === 'worktree') {
+      execFileSync('git', ['worktree', 'add', '--quiet', '--detach', sourceRoot, 'HEAD'], { cwd: originRoot });
+    } else {
+      execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', originRoot, 'source'], { cwd: env.tempDir });
+      execFileSync('git', ['commit', '--quiet', '-m', 'record source submodule'], { cwd: env.tempDir });
+    }
+    expect((await stat(join(sourceRoot, '.git'))).isFile()).toBe(true);
+    const sourceFile = join(sourceRoot, 'main.py');
+    loreMocks.walkFiles.mockResolvedValue([{ path: sourceFile, language: 'python' }]);
+    const baselineHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: sourceRoot, encoding: 'utf8',
+    }).trim();
+    const initial = await fingerprintFor(env);
+    loreMocks.getLoreMeta.mockReturnValue(initial);
+    loreMocks.validateIndex.mockReturnValue({ ...healthyReport(), freshness: { baselineHeadSha } });
+    await writeFile(env.ctx.paths.kbDbFile, 'existing KB');
+
+    execFileSync('git', ['commit', '--quiet', '--allow-empty', '-m', 'different parent revision'], { cwd: env.tempDir });
+
+    expect(await fingerprintFor(env)).toBe(initial);
+    await prepareExistingKbForUse(env.ctx);
+    expect(lifecycleMocks.startKbServer).toHaveBeenCalledOnce();
+
+    execFileSync('git', [
+      '-c', 'user.name=AAMF Test', '-c', 'user.email=aamf-test@local.invalid',
+      'commit', '--quiet', '--allow-empty', '-m', 'new source revision',
+    ], { cwd: sourceRoot });
+
+    expect(await fingerprintFor(env)).not.toBe(initial);
+    await expect(prepareExistingKbForUse(env.ctx)).rejects.toThrow('knowledge-base inputs changed');
+    expect(lifecycleMocks.startKbServer).toHaveBeenCalledOnce();
+  });
+
   it('invalidates fingerprints when the source Git revision changes without content changes', async () => {
     const env = await createKbHarness();
     const sourceRoot = join(env.tempDir, 'source');
     const sourceFile = join(sourceRoot, 'main.c');
     await writeFile(sourceFile, 'int main(void) { return 0; }\n');
     loreMocks.walkFiles.mockResolvedValue([{ path: sourceFile, language: 'c' }]);
-    execFileSync('git', ['init', '--quiet'], { cwd: sourceRoot });
-    execFileSync('git', ['config', 'user.name', 'AAMF Test'], { cwd: sourceRoot });
-    execFileSync('git', ['config', 'user.email', 'aamf-test@local.invalid'], { cwd: sourceRoot });
+    initializeGitRepository(sourceRoot);
     execFileSync('git', ['add', 'main.c'], { cwd: sourceRoot });
     execFileSync('git', ['commit', '--quiet', '-m', 'initial'], { cwd: sourceRoot });
     const initial = await computeKbInputFingerprint(
@@ -657,7 +768,7 @@ describe('buildKbIndex', () => {
     });
     expect(loreMocks.getLoreMeta).toHaveBeenCalledWith(
       expect.objectContaining({ close: loreMocks.closeDb }),
-      'aamf_index_fingerprint_v2',
+      'aamf_index_fingerprint_v3',
     );
     expect(loreMocks.validateIndex).toHaveBeenCalledWith(
       expect.anything(),
@@ -679,7 +790,7 @@ describe('buildKbIndex', () => {
     await writeFile(env.ctx.paths.kbDbFile, 'existing-kb');
     const expectedFingerprint = await fingerprintFor(env);
     loreMocks.getLoreMeta.mockImplementation((_db, key) => {
-      if (key === 'aamf_index_fingerprint_v2') return expectedFingerprint;
+      if (key === 'aamf_index_fingerprint_v3') return expectedFingerprint;
       if (key === 'embedding_model') return 'test/cache-model';
       if (key === 'embedding_dims') return '768';
       return undefined;
@@ -704,7 +815,7 @@ describe('buildKbIndex', () => {
     await writeFile(env.ctx.paths.kbDbFile, 'existing-kb');
     const expectedFingerprint = await fingerprintFor(env);
     loreMocks.getLoreMeta.mockImplementation((_db, key) =>
-      key === 'aamf_index_fingerprint_v2' ? expectedFingerprint : undefined);
+      key === 'aamf_index_fingerprint_v3' ? expectedFingerprint : undefined);
 
     await expect(buildKbIndex(env.flowCtx)).resolves.toMatchObject({ success: true });
 
@@ -712,10 +823,12 @@ describe('buildKbIndex', () => {
     expect(loreMocks.validateIndex).toHaveBeenCalledOnce();
   });
 
-  it('rebuilds a schema-compatible legacy cache without the v2 scope identity', async () => {
+  it.each(['missing', 'v2'])('rebuilds a schema-compatible cache with a %s identity', async (identityKind) => {
     const env = await createKbHarness({ options: { reuseKb: true } });
     await writeFile(env.ctx.paths.kbDbFile, 'legacy-kb');
-    loreMocks.getLoreMeta.mockReturnValue(undefined);
+    const currentFingerprint = await fingerprintFor(env);
+    loreMocks.getLoreMeta.mockImplementation((_db, key) =>
+      identityKind === 'v2' && key === 'aamf_index_fingerprint_v2' ? currentFingerprint : undefined);
 
     await expect(buildKbIndex(env.flowCtx)).resolves.toMatchObject({ success: true });
 
@@ -724,6 +837,9 @@ describe('buildKbIndex', () => {
       expect.anything(),
     );
     expect(loreMocks.build).toHaveBeenCalledOnce();
+    expect(loreMocks.setLoreMeta).toHaveBeenCalledWith(
+      expect.anything(), 'aamf_index_fingerprint_v3', currentFingerprint,
+    );
     await expect(readFile(env.ctx.paths.kbDbFile, 'utf8')).resolves.toBe('candidate-kb');
   });
 
@@ -758,10 +874,10 @@ describe('buildKbIndex', () => {
       compdbReady = true;
     });
     loreMocks.setLoreMeta.mockImplementation((_db, key, value) => {
-      if (key === 'aamf_index_fingerprint_v2') storedFingerprint = value;
+      if (key === 'aamf_index_fingerprint_v3') storedFingerprint = value;
     });
     loreMocks.getLoreMeta.mockImplementation((_db, key) =>
-      key === 'aamf_index_fingerprint_v2' ? storedFingerprint : undefined);
+      key === 'aamf_index_fingerprint_v3' ? storedFingerprint : undefined);
     const preBuildFingerprint = await fingerprintFor(env);
 
     await expect(buildKbIndex(env.flowCtx)).resolves.toMatchObject({ success: true });
@@ -772,6 +888,24 @@ describe('buildKbIndex', () => {
     expect(storedFingerprint).not.toBe(preBuildFingerprint);
     expect(env.checkpoint.getState().phase0Fingerprint).toBe(postBuildFingerprint);
     expect(loreMocks.build).toHaveBeenCalledOnce();
+  });
+
+  it.each(['missing', 'v2'])('rejects resuming a %s cache identity without modifying it', async (identityKind) => {
+    const env = await createKbHarness();
+    await writeFile(env.ctx.paths.kbDbFile, 'existing-kb');
+    const currentFingerprint = await fingerprintFor(env);
+    loreMocks.getLoreMeta.mockImplementation((_db, key) =>
+      identityKind === 'v2' && key === 'aamf_index_fingerprint_v2' ? currentFingerprint : undefined);
+
+    await expect(prepareExistingKbForUse(env.ctx)).rejects.toThrow(
+      'knowledge base lacks the current AAMF cache identity (v3); a certified rebuild is required',
+    );
+
+    expect(loreMocks.validateIndex).not.toHaveBeenCalled();
+    expect(loreMocks.setLoreMeta).not.toHaveBeenCalled();
+    expect(loreMocks.build).not.toHaveBeenCalled();
+    expect(lifecycleMocks.startKbServer).not.toHaveBeenCalled();
+    await expect(readFile(env.ctx.paths.kbDbFile, 'utf8')).resolves.toBe('existing-kb');
   });
 
   it('rejects stale resume identity before validating or starting the KB server', async () => {
@@ -906,7 +1040,7 @@ describe('buildKbIndex', () => {
     });
     expect(loreMocks.setLoreMeta).toHaveBeenCalledWith(
       expect.anything(),
-      'aamf_index_fingerprint_v2',
+      'aamf_index_fingerprint_v3',
       expect.stringMatching(/^[a-f0-9]{64}$/),
     );
     expect(lifecycleMocks.startKbServer).toHaveBeenCalledOnce();

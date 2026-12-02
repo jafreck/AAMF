@@ -36,6 +36,7 @@ import type { TargetChangeSetManager } from '../core/target-change-set.js';
 
 /** Parity result data extracted from parity-verifier aamf-json output. */
 export interface ParityResultData {
+  status?: 'completed' | 'failed' | 'needs-review';
   parity: 'pass' | 'partial' | 'fail';
   issues: Array<{
     severity: 'critical' | 'major' | 'minor';

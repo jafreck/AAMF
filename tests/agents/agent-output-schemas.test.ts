@@ -16,10 +16,17 @@ import {
 import { parseAamfOutput } from '../../src/agents/agent-output-schemas.js';
 
 const VALID_STATUS = 'completed' as const;
+const VALID_DECISION = {
+  selectedOption: 'Strategy A',
+  rationale: 'Dependency-led migration preserves shared-state contracts.',
+  tradeOffs: ['Later complete CLI usability'],
+  risks: [{ description: 'Integration defects', mitigation: 'Independent interoperability fixtures' }],
+};
 
 describe('Per-agent output schemas', () => {
   it.each(ALL_AGENT_NAMES)('round-trips a generated %s example through the runtime parser', agent => {
     const example: Record<string, unknown> = { status: 'completed', outputFiles: [] };
+    if (agent === 'adjudicator') Object.assign(example, { decision: VALID_DECISION });
     if (agent === 'parity-verifier') Object.assign(example, { parity: 'pass', issues: [] });
     if (agent === 'final-parity-checker') Object.assign(example, { fixes: [] });
     if (agent === 'idiomatic-reviewer') Object.assign(example, { issues: [] });
@@ -48,10 +55,35 @@ describe('Per-agent output schemas', () => {
   });
 
   describe('AdjudicatorSchema', () => {
-    it('accepts valid output', () => {
-      expect(() =>
-        AdjudicatorSchema.parse({ status: VALID_STATUS }),
-      ).not.toThrow();
+    it('accepts a complete decision without any files', () => {
+      const result = AdjudicatorSchema.parse({ status: VALID_STATUS, decision: VALID_DECISION });
+      expect(result.decision).toEqual(VALID_DECISION);
+      expect(result.outputFiles).toEqual([]);
+    });
+
+    it('rejects completed output without a decision', () => {
+      expect(() => AdjudicatorSchema.parse({ status: VALID_STATUS }))
+        .toThrow('Completed adjudication requires a decision');
+    });
+
+    it.each([
+      { ...VALID_DECISION, selectedOption: ' ' },
+      { ...VALID_DECISION, rationale: '' },
+      { ...VALID_DECISION, tradeOffs: [''] },
+      { ...VALID_DECISION, risks: [{ description: 'Integration defects' }] },
+      { ...VALID_DECISION, risks: [{ description: 'Integration defects', mitigation: ' ' }] },
+    ])('rejects incomplete decision fields: %j', (decision) => {
+      expect(AdjudicatorSchema.safeParse({ status: VALID_STATUS, decision }).success).toBe(false);
+    });
+
+    it('rejects file declarations from the read-only adjudicator', () => {
+      expect(AdjudicatorSchema.safeParse({
+        status: VALID_STATUS, decision: VALID_DECISION, outputFiles: ['decision.md'],
+      }).success).toBe(false);
+    });
+
+    it.each(['failed', 'needs-review'])('allows %s without inventing a decision', (status) => {
+      expect(AdjudicatorSchema.parse({ status, notes: 'Options are incomplete' }).status).toBe(status);
     });
   });
 

@@ -25,6 +25,8 @@ import {
 import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
 import type { AgentContext, AgentInvocation, AgentResult, MigrationTask } from '../../../src/agents/types.js';
 import { PHASE4_TASK_SUBSTEPS } from '../../../src/flow/phase4-substeps.js';
+import { ParityVerifierSchema } from '../../../src/agents/registry.js';
+import { checkParityResult } from '../../../src/flow/steps/shared.js';
 
 let env: FlowTestEnv;
 
@@ -210,6 +212,238 @@ describe('buildPhase4Subflow (Phase 4)', () => {
   // ─── Parity Verification ─────────────────────────────────────────────
 
   describe('Parity Verification', () => {
+    it.each([
+      { executionMode: 'per-task', qualityPolicy: 'strict', parity: 'partial', reviewAttempts: 1 },
+      { executionMode: 'per-task', qualityPolicy: 'strict', parity: 'fail', reviewAttempts: 2 },
+      { executionMode: 'wave-barrier', qualityPolicy: 'strict', parity: 'partial', reviewAttempts: 2 },
+      { executionMode: 'wave-barrier', qualityPolicy: 'strict', parity: 'fail', reviewAttempts: 1 },
+      { executionMode: 'sync-epoch', qualityPolicy: 'strict', parity: 'partial', reviewAttempts: 1 },
+      { executionMode: 'sync-epoch', qualityPolicy: 'strict', parity: 'fail', reviewAttempts: 2 },
+    ] as const)('should recover a schema-parsed needs-review report under $qualityPolicy in $executionMode mode with $parity parity', async ({ executionMode, qualityPolicy, parity, reviewAttempts }) => {
+      let parityCalls = 0;
+      const issue = {
+        severity: 'major', description: 'Clock fallback behavior differs', details: 'Preserve UTC and CPU clock fallback',
+        sourceLocation: 'src/auth.py:1', targetLocation: 'src/auth.ts:1',
+      };
+      const launcherFn = createMockLauncher(invocation => {
+        if (invocation.agent !== 'parity-verifier' || ++parityCalls > reviewAttempts) return {};
+        return {
+          success: false, exitCode: 0, timedOut: false,
+          error: 'Agent reported status "needs-review"',
+          extensions: {
+            outputParsed: true, structuredStatus: 'needs-review',
+            failureKind: 'review-required', reviewRequired: true,
+            structuredOutput: ParityVerifierSchema.parse({
+              status: 'needs-review', outputFiles: [], taskId: invocation.workItemId,
+              parity, issues: [issue],
+            }),
+          },
+        };
+      });
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+        options: { executionMode, qualityPolicy, maxRetriesPerTask: 2 },
+      });
+
+      const result = await runPhase4(env);
+
+      expect(result.status).toBe('completed');
+      expect(parityCalls).toBe(reviewAttempts + 1);
+      const recoveryInvocations = env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-failure-resolver');
+      expect(recoveryInvocations).toHaveLength(reviewAttempts);
+      const recoveryContext = JSON.parse(await readFile(recoveryInvocations.at(-1)!.contextPath, 'utf-8')) as AgentContext;
+      expect(recoveryContext.payload?.remediationContext).toMatchObject({
+        failureKind: 'parity', parityIssues: [issue],
+      });
+      if (reviewAttempts > 1 && qualityPolicy === 'strict') {
+        expect(recoveryContext.payload?.remediationContext).toMatchObject({
+          priorAttempts: [{ attempt: 1, issueCount: 1, unresolvedIssues: [issue.description], fullIssues: [issue] }],
+        });
+      }
+      expect(env.checkpoint.getState().completedTasks).toEqual([SINGLE_AUTH_TASK.id]);
+      expect(env.ctx.parityResults.get(SINGLE_AUTH_TASK.id)?.parity).toBe('pass');
+    });
+
+    it.each([
+      { qualityPolicy: 'strict', parity: 'partial', severity: 'major', maxRetriesPerTask: 2 },
+      { qualityPolicy: 'strict', parity: 'fail', severity: 'major', maxRetriesPerTask: 2 },
+      { qualityPolicy: 'strict', parity: 'partial', severity: 'minor', maxRetriesPerTask: 1 },
+      { qualityPolicy: 'strict', parity: 'partial', severity: undefined, maxRetriesPerTask: 2 },
+      { qualityPolicy: 'strict', parity: 'fail', severity: undefined, maxRetriesPerTask: 2 },
+      { qualityPolicy: 'strict', parity: 'pass', severity: undefined, maxRetriesPerTask: 2 },
+    ] as const)('should exhaust unresolved needs-review under $qualityPolicy with $parity parity and $severity issues', async ({ qualityPolicy, parity, severity, maxRetriesPerTask }) => {
+      const launcherFn = createMockLauncher({
+        'parity-verifier': {
+          success: false, exitCode: 0, timedOut: false,
+          error: 'Agent reported status "needs-review"',
+          extensions: {
+            outputParsed: true, structuredStatus: 'needs-review', failureKind: 'review-required',
+            structuredOutput: ParityVerifierSchema.parse({
+              status: 'needs-review', outputFiles: [], parity,
+              issues: severity ? [{ severity, description: 'Unresolved review', details: 'Review remains open', sourceLocation: 'src/auth.py:1' }] : [],
+            }),
+          },
+        },
+      });
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+        options: { executionMode: 'wave-barrier', qualityPolicy, maxRetriesPerTask },
+      });
+      const eventSpy = vi.spyOn(env.logger, 'event');
+
+      await expect(runPhase4(env)).rejects.toThrow('parity-non-minor-exhausted');
+
+      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-verifier')).toHaveLength(maxRetriesPerTask + 1);
+      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-failure-resolver')).toHaveLength(maxRetriesPerTask);
+      expect(eventSpy).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'terminal-exhaustion', reasonCode: 'parity-non-minor-exhausted', taskId: SINGLE_AUTH_TASK.id,
+      }));
+      expect(env.checkpoint.getState().completedTasks).toEqual([]);
+      expect(env.ctx.parityResults.get(SINGLE_AUTH_TASK.id)?.status).toBe('needs-review');
+    });
+
+    it.each(['per-task', 'wave-barrier', 'sync-epoch'] as const)('should defer balanced-policy review in %s mode without marking parity passed', async executionMode => {
+      env = await setupFlowTestWithTasks(createMockLauncher({
+        'parity-verifier': {
+          success: false,
+          extensions: {
+            outputParsed: true, structuredStatus: 'needs-review', failureKind: 'review-required',
+            structuredOutput: ParityVerifierSchema.parse({
+              status: 'needs-review', outputFiles: [], parity: 'partial',
+              issues: [{ severity: 'minor', description: 'Review needed', details: 'Unresolved review', sourceLocation: 'src/auth.py:1' }],
+            }),
+          },
+        },
+      }), [SINGLE_AUTH_TASK], { options: { executionMode, qualityPolicy: 'balanced' } });
+      const warnSpy = vi.spyOn(env.logger, 'warn');
+
+      const result = await runPhase4(env);
+
+      expect(result.status).toBe('completed');
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('deferring enforcement'));
+      expect(checkParityResult(env.ctx, SINGLE_AUTH_TASK.id)).toBe(false);
+      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-failure-resolver')).toHaveLength(0);
+      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-verifier')).toHaveLength(1);
+    });
+
+    it.each(['minor', 'major'] as const)('should honor resolver scope reduction for needs-review with %s issues', async severity => {
+      env = await setupFlowTestWithTasks(createMockLauncher({
+        'parity-verifier': {
+          success: false,
+          extensions: {
+            outputParsed: true, structuredStatus: 'needs-review', failureKind: 'review-required',
+            structuredOutput: ParityVerifierSchema.parse({
+              status: 'needs-review', outputFiles: [], parity: 'partial',
+              issues: [{ severity, description: 'Outside task scope', details: 'Resolver must adjudicate', sourceLocation: 'src/auth.py:1' }],
+            }),
+          },
+        },
+        'parity-failure-resolver': {
+          extensions: { outputParsed: true, structuredOutput: { status: 'completed', scopeReduced: true } },
+        },
+      }), [SINGLE_AUTH_TASK], { options: { qualityPolicy: 'strict', maxRetriesPerTask: 2 } });
+
+      const result = await runPhase4(env);
+
+      expect(result.status).toBe('completed');
+      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-failure-resolver')).toHaveLength(1);
+      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-verifier')).toHaveLength(1);
+      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'code-migrator')).toHaveLength(1);
+      expect(env.ctx.parityResults.get(SINGLE_AUTH_TASK.id)?.status).toBe('needs-review');
+      expect(env.checkpoint.getState().completedTasks).toEqual([SINGLE_AUTH_TASK.id]);
+    });
+
+    const unusableParityResults: Array<{ label: string; overrides: Partial<AgentResult> }> = [
+      { label: 'nonzero exit with review output', overrides: { exitCode: 1 } },
+      { label: 'timeout with review output', overrides: { timedOut: true } },
+      { label: 'terminated process', overrides: { exitCode: null } },
+      {
+        label: 'process failure with a pass report',
+        overrides: { extensions: {
+          failureKind: 'process', structuredStatus: 'completed',
+          structuredOutput: { status: 'completed', parity: 'pass', issues: [] },
+        } },
+      },
+      {
+        label: 'explicit failed output',
+        overrides: { extensions: {
+          failureKind: 'structured-output', structuredStatus: 'failed',
+          structuredOutput: { status: 'failed', parity: 'pass', issues: [] },
+        } },
+      },
+      { label: 'unparsed output', overrides: { extensions: { outputParsed: false } } },
+      { label: 'missing structured output', overrides: { extensions: { structuredOutput: undefined } } },
+      {
+        label: 'malformed structured output',
+        overrides: { extensions: { structuredOutput: { status: 'needs-review', parity: 'partial', issues: [{ severity: 'invalid' }] } } },
+      },
+      { label: 'inconsistent review status', overrides: { extensions: { structuredStatus: 'completed' } } },
+      { label: 'unclassified review result', overrides: { extensions: { failureKind: undefined } } },
+      { label: 'successful process without a report', overrides: { success: true, extensions: { structuredOutput: undefined } } },
+    ];
+
+    describe.each(['initial', 'recovery', 'minor-repass'] as const)('unusable verifier result during %s verification', stage => {
+      it.each(unusableParityResults)('should reject $label', async ({ label, overrides }) => {
+        let parityCalls = 0;
+        env = await setupFlowTestWithTasks(withParityOutput(createMockLauncher(), {
+          [SINGLE_AUTH_TASK.id]: {
+            parity: 'partial',
+            issues: [{
+              severity: stage === 'recovery' ? 'major' : 'minor',
+              description: 'Parity difference', details: 'Requires a follow-up', sourceLocation: 'src/auth.py:1',
+            }],
+          },
+        }), [SINGLE_AUTH_TASK], { options: { qualityPolicy: 'strict', maxRetriesPerTask: 2 } });
+        const baseLauncher = env.mockLauncher.fn;
+        env.mockLauncher.fn = async invocation => {
+          const result = await baseLauncher(invocation);
+          if (invocation.agent !== 'parity-verifier') return result;
+          parityCalls++;
+          if (stage !== 'initial' && parityCalls === 1) return result;
+          return makeAgentResult({
+            ...result, success: false, error: label, ...overrides,
+            extensions: {
+              ...result.extensions, outputParsed: true,
+              structuredStatus: 'needs-review', failureKind: 'review-required',
+              structuredOutput: ParityVerifierSchema.parse({
+                status: 'needs-review', outputFiles: [], parity: 'pass', issues: [],
+              }),
+              ...overrides.extensions,
+            },
+          });
+        };
+
+        await expect(runPhase4(env)).rejects.toThrow(label);
+
+        expect(parityCalls).toBe(stage === 'initial' ? 1 : 2);
+        expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-failure-resolver')).toHaveLength(stage === 'recovery' ? 1 : 0);
+        expect(env.checkpoint.getState().completedTasks).toEqual([]);
+      });
+    });
+
+    it.each([
+      { failureKind: 'process', exitCode: 1 },
+      { failureKind: 'review-required', exitCode: 0 },
+    ] as const)('should reject test-writer $failureKind failures alongside actionable parity review', async ({ failureKind, exitCode }) => {
+      env = await setupFlowTestWithTasks(createMockLauncher({
+        'parity-verifier': {
+          success: false,
+          extensions: {
+            outputParsed: true, structuredStatus: 'needs-review', failureKind: 'review-required',
+            structuredOutput: ParityVerifierSchema.parse({
+              status: 'needs-review', outputFiles: [], parity: 'fail', issues: [],
+            }),
+          },
+        },
+        'test-writer': { success: false, exitCode, error: 'test-writer failed', extensions: { failureKind } },
+      }), [SINGLE_AUTH_TASK], {
+        options: { executionMode: 'wave-barrier', qualityPolicy: 'strict', maxRetriesPerTask: 2 },
+      });
+
+      await expect(runPhase4(env)).rejects.toThrow('test-writer failed');
+
+      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-failure-resolver')).toHaveLength(0);
+      expect(env.checkpoint.getState().completedTasks).toEqual([]);
+    });
+
     it('should give every task-scoped agent all files in a multi-file task', async () => {
       const task: MigrationTask = {
         ...SINGLE_AUTH_TASK,
@@ -342,7 +576,12 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(parityRuns.length).toBeGreaterThanOrEqual(2);
     });
 
-    it('should restore target files when a minor re-pass introduces a major regression', async () => {
+    it.each([
+      { status: 'completed', parity: 'partial', severity: 'major' },
+      { status: 'needs-review', parity: 'partial', severity: 'major' },
+      { status: 'needs-review', parity: 'partial', severity: 'minor' },
+      { status: 'needs-review', parity: 'pass', severity: undefined },
+    ] as const)('should restore target files after a minor re-pass reports $status with $parity parity and $severity issues', async ({ status, parity, severity: repassSeverity }) => {
       let targetFile = '';
       let migratorCalls = 0;
       let parityCalls = 0;
@@ -359,22 +598,25 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         }
         if (invocation.agent === 'parity-verifier') {
           parityCalls++;
-          const severity = parityCalls === 1 ? 'minor' : 'major';
+          const severity = parityCalls === 1 ? 'minor' : repassSeverity;
+          const structuredStatus = parityCalls === 1 ? 'completed' : status;
           return makeAgentResult({
             agent: invocation.agent,
             workItemId: invocation.workItemId,
+            success: structuredStatus === 'completed',
             extensions: {
-              outputParsed: true,
-              structuredOutput: {
-                status: 'completed', parity: 'partial',
-                issues: [{
+              outputParsed: true, structuredStatus,
+              failureKind: structuredStatus === 'needs-review' ? 'review-required' : undefined,
+              structuredOutput: ParityVerifierSchema.parse({
+                status: structuredStatus, parity: parityCalls === 1 ? 'partial' : parity,
+                issues: severity ? [{
                   severity,
                   description: `${severity} issue`,
                   details: 'details',
                   sourceLocation: 'src/auth.py:1',
                   targetLocation: 'src/auth.ts:1',
-                }],
-              },
+                }] : [],
+              }),
             },
           });
         }
@@ -390,6 +632,10 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(env.ctx.parityResults.get('task-001')?.issues).toEqual([
         expect.objectContaining({ severity: 'minor' }),
       ]);
+      expect(env.ctx.parityResults.get('task-001')?.status).toBe('completed');
+      expect(migratorCalls).toBe(2);
+      expect(parityCalls).toBe(2);
+      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-failure-resolver')).toHaveLength(0);
     });
   });
 

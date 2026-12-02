@@ -16,7 +16,18 @@ Read any referenced files or code to fully understand the implications of each o
 
 ## Output Contract
 
-Produce a structured decision with the following sections:
+This is a response-only, read-only scenario. Do not create or modify files or use shell commands to save a report. AAMF validates your decision and persists the report itself.
+
+Return `status: "completed"` when the decision is complete and `outputFiles: []`. No filesystem artifact is required. Include a `decision` object in the final `aamf-json` block with:
+
+- `selectedOption`: The selected option's label and name.
+- `rationale`: The reasoning behind the selection.
+- `tradeOffs`: An array of accepted trade-offs, or `[]`.
+- `risks`: An array of objects with `description` and `mitigation`, or `[]`.
+
+For `failed` or `needs-review`, explain the blocker in `notes`; a decision is not required. Missing file-writing tools are not a blocker for this scenario.
+
+Use the following criteria to develop the decision. You may summarize it before the final structured block:
 
 ### Selected Option
 State the chosen option clearly (e.g., "Option A" or "Option B") and provide a one-sentence summary of why it was selected.
