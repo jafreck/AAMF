@@ -707,7 +707,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         return {};
       });
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        models: { failureRecovery: 'gpt-4.1-mini' },
+        models: { failureRecovery: 'claude-haiku-5.5' },
         agentBackend: { runtime: 'copilot' },
       });
 
@@ -717,7 +717,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         i => i.agent === 'code-migrator' && i.workItemId === 'task-001',
       );
       expect(migratorRetries.length).toBeGreaterThanOrEqual(2);
-      expect(migratorRetries[1]?.modelOverride).toBe('gpt-4.1-mini');
+      expect(migratorRetries[1]?.modelOverride).toBe('claude-haiku-5.5');
     });
   });
 
@@ -728,11 +728,11 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       const launcherFn = createMockLauncher();
       env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
         models: {
-          default: 'gpt-5-mini',
+          default: 'claude-haiku-5.5',
           routing: {
             enabled: true,
-            heavy: 'gpt-4.1',
-            critical: 'claude-opus-4.6',
+            heavy: 'gpt-6.2-sol',
+            critical: 'claude-opus-5.5',
             heavyThreshold: 40,
             criticalThreshold: 70,
             criticalTaskPatterns: ['task-001'],
@@ -746,18 +746,18 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         i => i.agent === 'code-migrator' && i.workItemId === 'task-001',
       );
       expect(task001Migrators.length).toBeGreaterThan(0);
-      expect(task001Migrators[0]!.modelOverride).toBe('claude-opus-4.6');
+      expect(task001Migrators[0]!.modelOverride).toBe('claude-opus-5.5');
     });
 
     it('should downgrade to normal when maxCriticalTasks is reached', async () => {
       const launcherFn = createMockLauncher();
       env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
         models: {
-          default: 'gpt-5-mini',
+          default: 'claude-haiku-5.5',
           routing: {
             enabled: true,
-            heavy: 'gpt-4.1',
-            critical: 'claude-opus-4.6',
+            heavy: 'gpt-6.2-sol',
+            critical: 'claude-opus-5.5',
             heavyThreshold: 40,
             criticalThreshold: 70,
             criticalTaskPatterns: ['task-*'],
@@ -771,8 +771,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       const migratorInvocations = env.mockLauncher.invocations.filter(
         i => i.agent === 'code-migrator',
       );
-      const withOverride = migratorInvocations.filter(i => i.modelOverride === 'claude-opus-4.6');
-      const withoutOverride = migratorInvocations.filter(i => !i.modelOverride || i.modelOverride !== 'claude-opus-4.6');
+      const withOverride = migratorInvocations.filter(i => i.modelOverride === 'claude-opus-5.5');
+      const withoutOverride = migratorInvocations.filter(i => !i.modelOverride || i.modelOverride !== 'claude-opus-5.5');
       expect(withOverride).toHaveLength(1);
       expect(withoutOverride.length).toBeGreaterThanOrEqual(1);
     });
@@ -781,7 +781,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       const launcherFn = createMockLauncher();
       env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
         models: {
-          default: 'gpt-5-mini',
+          default: 'claude-haiku-5.5',
           routing: {
             enabled: false,
             criticalTaskPatterns: ['task-*'],

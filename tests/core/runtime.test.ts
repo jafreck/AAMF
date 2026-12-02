@@ -205,7 +205,7 @@ describe('MigrationRuntime', () => {
       // Inject a minimal config so formatDuration and CostEstimator work
       (runtime as any).config = {
         projectName: 'test-project',
-        models: { default: 'claude-sonnet-4' },
+        models: { default: 'claude-sonnet-5.5' },
         agentBackend: { runtime: 'copilot' },
       };
       consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -289,7 +289,7 @@ describe('MigrationRuntime', () => {
       const runtime = new MigrationRuntime() as any;
       runtime.config = {
         projectName: 'test-project',
-        models: { default: 'claude-sonnet-4' },
+        models: { default: 'claude-sonnet-5.5' },
         options: { resume: false, dryRun: true },
       };
       runtime.paths = {
@@ -579,7 +579,7 @@ describe('MigrationRuntime', () => {
 
       runtime.config = {
         projectName: 'test-project',
-        models: { default: 'claude-sonnet-4' },
+        models: { default: 'claude-sonnet-5.5' },
         options: {
           resume: false, dryRun: false,
           maxParallelAgents: 1, buildConcurrency: 1,
@@ -659,7 +659,7 @@ describe('MigrationRuntime', () => {
 
       runtime.config = {
         projectName: 'test-project',
-        models: { default: 'claude-sonnet-4' },
+        models: { default: 'claude-sonnet-5.5' },
         options: {
           resume: false, dryRun: false,
           maxParallelAgents: 1, buildConcurrency: 1,

@@ -42,9 +42,9 @@ describe('buildBackendRuntimeConfig', () => {
   });
 
   it('should pass through model', () => {
-    const config = createMockConfig({ models: { default: 'gpt-4.1' }, agentBackend: { runtime: 'copilot', timeout: 300_000 } });
+    const config = createMockConfig({ models: { default: 'gpt-6.2-sol' }, agentBackend: { runtime: 'copilot', timeout: 300_000 } });
     const rtConfig = buildBackendRuntimeConfig(config);
-    expect(rtConfig.agent.model).toBe('gpt-4.1');
+    expect(rtConfig.agent.model).toBe('gpt-6.2-sol');
   });
 
   it('should include copilot cliCommand for copilot backend', () => {
@@ -187,8 +187,8 @@ describe('toFrameworkInvocation', () => {
   });
 
   it('should preserve a per-invocation model override', () => {
-    const fw = toFrameworkInvocation(baseInvocation({ modelOverride: 'gpt-5.6' }));
-    expect(fw.modelOverride).toBe('gpt-5.6');
+    const fw = toFrameworkInvocation(baseInvocation({ modelOverride: 'gpt-6.2-sol' }));
+    expect(fw.modelOverride).toBe('gpt-6.2-sol');
   });
 });
 
@@ -354,8 +354,8 @@ describe('AgentLauncher token usage post-processing', () => {
     expect(tracker.checkThreshold(500)).toBe('exceeded');
 
     const estimator = new CostEstimator();
-    const measuredCost = estimator.estimate('gpt-5', result.tokenUsage!.input, result.tokenUsage!.output).total;
-    const selfReportedCost = estimator.estimate('gpt-5', 1, 2).total;
+    const measuredCost = estimator.estimate('gpt-6.2-sol', result.tokenUsage!.input, result.tokenUsage!.output).total;
+    const selfReportedCost = estimator.estimate('gpt-6.2-sol', 1, 2).total;
     expect(measuredCost).toBeGreaterThan(selfReportedCost);
   });
 
@@ -394,7 +394,7 @@ describe('AgentLauncher token usage post-processing', () => {
         '{"status":"completed","tokenUsage":{"prompt":1,"completion":2,"total":3}}',
         '```',
         'Breakdown by AI model:',
-        'gpt-5.6: 1.2k in, 300 out, 100 cached (Est. 2 Premium requests)',
+        'gpt-6.2-sol: 1.2k in, 300 out, 100 cached (Est. 2 Premium requests)',
       ].join('\n'),
       stderr: '',
       tokenUsage: null,
@@ -1206,7 +1206,7 @@ describe('registerAamfAgentBackends', () => {
     process.env.ORIGINAL_XDG_CURRENT_DESKTOP = 'vscode';
 
     const config = createMockConfig({
-      models: { default: 'gpt-6-astra' },
+      models: { default: 'gpt-6.2-astra' },
       agentBackend: {
         runtime: 'copilot',
         cliCommand: 'copilot-cli',
@@ -1238,7 +1238,7 @@ describe('registerAamfAgentBackends', () => {
       phase: 5,
       contextPath,
       outputPath,
-      modelOverride: 'gpt-5.6',
+      modelOverride: 'gpt-6.2-sol',
       mcpServers: {
         'aamf-kb': { type: 'http', url: 'http://localhost:3000/mcp' },
       },
@@ -1327,7 +1327,7 @@ describe('registerAamfAgentBackends', () => {
       '--allow-all-tools',
       '--allow-all-paths',
       '--excluded-tools=task,list_agents,read_agent,write_agent',
-      '--model', 'gpt-5.6',
+      '--model', 'gpt-6.2-sol',
       '--effort', 'max',
       '--context', 'long_context',
     ]));
@@ -1359,7 +1359,7 @@ describe('registerAamfAgentBackends', () => {
     expect(options.env.ORIGINAL_XDG_CURRENT_DESKTOP).toBeUndefined();
 
     const defaultArgs = spawnMock.mock.calls[1]![1];
-    expect(defaultArgs).toEqual(expect.arrayContaining(['--model', 'gpt-6-astra']));
+    expect(defaultArgs).toEqual(expect.arrayContaining(['--model', 'gpt-6.2-astra']));
 
     const invocationErrorOptions = spawnMock.mock.calls[2]![2];
     expect(invocationErrorOptions.env.CADRE_SESSION_ID).toBe('session-123');
@@ -1389,24 +1389,24 @@ describe('registerAamfAgentBackends', () => {
   it('maps Copilot CLI tool exclusions to supported built-in tool names across models and platforms', () => {
     const readOnlyCaps = AGENT_REGISTRY.adjudicator.capabilities;
 
-    const codexUnix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-5.3-codex', platform: 'darwin' });
-    expect(codexUnix).toEqual([
+    const gpt62Unix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-6.2-sol', platform: 'darwin' });
+    expect(gpt62Unix).toEqual([
       'task', 'list_agents', 'read_agent', 'write_agent',
       'apply_patch',
       'bash', 'read_bash', 'stop_bash', 'list_bash',
     ]);
-    expect(codexUnix).not.toContain('create');
-    expect(codexUnix).not.toContain('edit');
-    expect(codexUnix).not.toContain('shell');
-    expect(codexUnix).not.toContain('shell_session');
-    expect(codexUnix).not.toContain('write_bash');
+    expect(gpt62Unix).not.toContain('create');
+    expect(gpt62Unix).not.toContain('edit');
+    expect(gpt62Unix).not.toContain('shell');
+    expect(gpt62Unix).not.toContain('shell_session');
+    expect(gpt62Unix).not.toContain('write_bash');
 
-    const gpt6Unix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-6-astra', platform: 'linux' });
-    expect(gpt6Unix).toContain('apply_patch');
-    expect(gpt6Unix).not.toContain('create');
-    expect(gpt6Unix).not.toContain('edit');
+    const gpt62AstraUnix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-6.2-astra', platform: 'linux' });
+    expect(gpt62AstraUnix).toContain('apply_patch');
+    expect(gpt62AstraUnix).not.toContain('create');
+    expect(gpt62AstraUnix).not.toContain('edit');
 
-    const claudeWin = getCopilotExcludedTools(readOnlyCaps, { model: 'claude-sonnet-4.6', platform: 'win32' });
+    const claudeWin = getCopilotExcludedTools(readOnlyCaps, { model: 'claude-sonnet-5.5', platform: 'win32' });
     expect(claudeWin).toEqual([
       'task', 'list_agents', 'read_agent', 'write_agent',
       'create', 'edit',
@@ -1421,12 +1421,12 @@ describe('registerAamfAgentBackends', () => {
     expect(unknownModel).not.toContain('shell');
     expect(unknownModel).not.toContain('shell_session');
 
-    const noSearchCodex = getCopilotExcludedTools(['read'], { model: 'gpt-5.4', platform: 'linux' });
-    expect(noSearchCodex).toContain('glob');
-    expect(noSearchCodex).toContain('rg');
-    expect(noSearchCodex).not.toContain('grep');
+    const noSearchGpt = getCopilotExcludedTools(['read'], { model: 'gpt-6.2-sol', platform: 'linux' });
+    expect(noSearchGpt).toContain('glob');
+    expect(noSearchGpt).toContain('rg');
+    expect(noSearchGpt).not.toContain('grep');
 
-    const noSearchClaude = getCopilotExcludedTools(['read'], { model: 'claude-opus-4.6', platform: 'linux' });
+    const noSearchClaude = getCopilotExcludedTools(['read'], { model: 'claude-haiku-5.5', platform: 'linux' });
     expect(noSearchClaude).toContain('glob');
     expect(noSearchClaude).toContain('grep');
     expect(noSearchClaude).not.toContain('rg');

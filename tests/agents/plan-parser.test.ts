@@ -551,7 +551,7 @@ intermediate text
   1 Premium request
 
 Breakdown by AI model:
-  claude-sonnet-4-20250514:
+  claude-sonnet-5.5:
     tokens_in: 5000, tokens_out: 1200, tokens_cached: 800, premium_requests_est: 1
 `;
       const usage = parseCopilotCliUsage(output);
@@ -563,9 +563,9 @@ Breakdown by AI model:
   3 Premium requests
 
 Breakdown by AI model:
-  claude-sonnet-4-20250514:
+  claude-sonnet-5.5:
     tokens_in: 4000, tokens_out: 1000, tokens_cached: 500, premium_requests_est: 2
-  gpt-4o:
+  gpt-6.2-sol:
     tokens_in: 2000, tokens_out: 600, premium_requests_est: 1
 `;
       const usage = parseCopilotCliUsage(output);
@@ -574,7 +574,7 @@ Breakdown by AI model:
 
     it('should parse numeric shorthand suffixes (k)', () => {
       const output = `Breakdown by AI model:
-  claude-sonnet-4-20250514:
+  claude-sonnet-5.5:
     tokens_in: 41.3k, tokens_out: 2.1k, tokens_cached: 13.1k, premium_requests_est: 2
 `;
       const usage = parseCopilotCliUsage(output);
@@ -595,7 +595,7 @@ Breakdown by AI model:
   1 Premium request
 
 Breakdown by AI model:
-  gpt-4o:
+  gpt-6.2-sol:
     tokens_in: 3000, tokens_out: 500, premium_requests_est: 1
 `;
       const usage = parseCopilotCliUsage(output);
@@ -607,7 +607,7 @@ Breakdown by AI model:
   5 Premium requests
 
 Breakdown by AI model:
-  gpt-4o:
+  gpt-6.2-sol:
     tokens_in: 10000, tokens_out: 2000, tokens_cached: 500, premium_requests_est: 5
 `;
       const usage = parseCopilotCliUsage(output);
@@ -616,7 +616,7 @@ Breakdown by AI model:
 
     it('should return undefined for cachedInput when tokens_cached is absent', () => {
       const output = `Breakdown by AI model:
-  gpt-4o:
+  gpt-6.2-sol:
     tokens_in: 2000, tokens_out: 800, premium_requests_est: 1
 `;
       const usage = parseCopilotCliUsage(output);
@@ -655,7 +655,7 @@ API time spent:         12s
 Total session time:     16s
 Total code changes:     +0 -0
 Breakdown by AI model:
- claude-sonnet-4.6       87.6k in, 486 out, 43.0k cached (Est. 1 Premium request)
+ claude-sonnet-5.5       87.6k in, 486 out, 43.0k cached (Est. 1 Premium request)
 `;
       const usage = parseCopilotCliUsage(output);
       expect(usage).toEqual({ input: 87600, output: 486, cachedInput: 43000, premiumRequests: 1 });
@@ -663,7 +663,7 @@ Breakdown by AI model:
 
     it('should parse latest footer format when cached is absent', () => {
       const output = `Breakdown by AI model:
- gpt-5-mini              1.2k in, 210 out (Est. 1 Premium request)
+ claude-haiku-5.5        1.2k in, 210 out (Est. 1 Premium request)
 `;
       const usage = parseCopilotCliUsage(output);
       expect(usage).toEqual({ input: 1200, output: 210, premiumRequests: 1 });
@@ -671,7 +671,7 @@ Breakdown by AI model:
 
     it('should be case-insensitive for the breakdown header', () => {
       const output = `breakdown by ai model:
-  gpt-4o:
+  gpt-6.2-sol:
     tokens_in: 1000, tokens_out: 200, premium_requests_est: 1
 `;
       const usage = parseCopilotCliUsage(output);
@@ -698,7 +698,7 @@ Breakdown by AI model:
   describe('parseTokenUsage (copilot-cli dispatch)', () => {
     it('should route to parseCopilotCliUsage when runtime is copilot-cli', () => {
       const output = `Breakdown by AI model:
-  gpt-4o:
+  gpt-6.2-sol:
     tokens_in: 3000, tokens_out: 500, premium_requests_est: 1
 `;
       const usage = parseTokenUsage(output, 'copilot-cli');
@@ -712,7 +712,7 @@ Breakdown by AI model:
 
     it('should preserve cachedInput through copilot-cli dispatch', () => {
       const output = `Breakdown by AI model:
-  claude-sonnet-4-20250514:
+  claude-sonnet-5.5:
     tokens_in: 5000, tokens_out: 1200, tokens_cached: 800, premium_requests_est: 1
 `;
       const usage = parseTokenUsage(output, 'copilot-cli') as { input: number; output: number; cachedInput?: number; premiumRequests?: number };
@@ -729,7 +729,7 @@ Breakdown by AI model:
 
     it('should parse latest footer format via copilot-cli dispatch', () => {
       const output = `Breakdown by AI model:
- claude-sonnet-4.6       2.4k in, 100 out, 1.1k cached (Est. 1 Premium request)
+ claude-sonnet-5.5       2.4k in, 100 out, 1.1k cached (Est. 1 Premium request)
 `;
       const usage = parseTokenUsage(output, 'copilot-cli');
       expect(usage).toEqual({ input: 2400, output: 100, cachedInput: 1100, premiumRequests: 1 });

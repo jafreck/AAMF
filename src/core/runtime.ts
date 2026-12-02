@@ -655,7 +655,7 @@ export class MigrationRuntime {
     }
     console.log(`Token Usage: ${result.tokenUsage.total.toLocaleString()}`);
     
-    const model = this.config.models?.default ?? 'claude-sonnet-4';
+    const model = this.config.models?.default ?? 'claude-sonnet-5.5';
     const estimator = new CostEstimator();
     const cost = estimator.estimateFromTotal(model, result.tokenUsage.total);
     console.log(`Estimated Cost: ${CostEstimator.formatCost(cost.total)}`);

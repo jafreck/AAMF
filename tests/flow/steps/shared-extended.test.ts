@@ -415,14 +415,14 @@ describe('launchAgentWithEvents', () => {
       phase: 4,
       workItemId: 'task-001',
       timeout: 300_000,
-      modelOverride: 'gpt-5.6',
+      modelOverride: 'gpt-6.2-sol',
     });
 
     expect(result.success).toBe(true);
     expect(events.some(e => e.type === 'agent-launched')).toBe(true);
     expect(events.some(e => e.type === 'agent-completed')).toBe(true);
     expect(env.ctx.metricsCollector.getMetrics()[0]).toMatchObject({
-      model: 'gpt-5.6',
+      model: 'gpt-6.2-sol',
       scenarioPromptSha256: 'a'.repeat(64),
       scenarioPromptByteLength: 4096,
       promptDeliveryMode: 'copilot-user-prompt',

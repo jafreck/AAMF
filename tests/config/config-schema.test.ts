@@ -220,7 +220,7 @@ describe('MigrationConfigSchema', () => {
       source: { ...validConfig.source, entryPoints: ['main.py'], excludePatterns: ['venv'] },
       target: { ...validConfig.target, framework: 'express' },
       options: { maxParallelAgents: 5, tokenBudget: 1000000 },
-      models: { default: 'gpt-4o' },
+      models: { default: 'gpt-6.2-sol' },
       agentBackend: { runtime: 'copilot', cliCommand: 'copilot', timeout: 300000 },
     };
     const result = MigrationConfigSchema.safeParse(full);
@@ -268,15 +268,15 @@ describe('MigrationConfigSchema', () => {
     it('should accept models.failureRecovery override', () => {
       const result = MigrationConfigSchema.parse({
         ...validConfig,
-        models: { failureRecovery: 'gpt-4.1' },
+        models: { failureRecovery: 'gpt-6.2-astra' },
       });
-      expect(result.models.failureRecovery).toBe('gpt-4.1');
+      expect(result.models.failureRecovery).toBe('gpt-6.2-astra');
     });
 
     it('should reject agentBackend.failureRecoveryModel compatibility configuration', () => {
       const result = MigrationConfigSchema.safeParse({
         ...validConfig,
-        agentBackend: { runtime: 'claude-code', failureRecoveryModel: 'claude-sonnet-4.5' },
+        agentBackend: { runtime: 'claude-code', failureRecoveryModel: 'claude-sonnet-5.5' },
       });
       expect(result.success).toBe(false);
     });
@@ -510,7 +510,7 @@ describe('MigrationConfigSchema', () => {
     it('should accept explicit agentBackend config', () => {
       const result = MigrationConfigSchema.parse({
         ...validConfig,
-        models: { default: 'claude-sonnet-4-5' },
+        models: { default: 'claude-sonnet-5-5' },
         agentBackend: {
           runtime: 'claude-code',
           cliCommand: 'claude',
@@ -518,7 +518,7 @@ describe('MigrationConfigSchema', () => {
           phaseTimeouts: { 4: 120000 },
         },
       });
-      expect(result.models.default).toBe('claude-sonnet-4-5');
+      expect(result.models.default).toBe('claude-sonnet-5-5');
       expect(result.agentBackend.timeout).toBe(600000);
     });
 
@@ -613,10 +613,10 @@ describe('MigrationConfigSchema', () => {
       it('should accept models.routing with enabled: true and heavy', () => {
         const result = MigrationConfigSchema.parse({
           ...validConfig,
-          models: { routing: { enabled: true, heavy: 'claude-opus-4.5' } },
+          models: { routing: { enabled: true, heavy: 'claude-opus-5.5' } },
         });
         expect(result.models.routing?.enabled).toBe(true);
-        expect(result.models.routing?.heavy).toBe('claude-opus-4.5');
+        expect(result.models.routing?.heavy).toBe('claude-opus-5.5');
       });
 
       it('should accept criticalAgents as an array of strings', () => {
@@ -638,7 +638,7 @@ describe('MigrationConfigSchema', () => {
       it('should reject options.modelRouting compatibility configuration', () => {
         const result = MigrationConfigSchema.safeParse({
           ...validConfig,
-          options: { modelRouting: { enabled: true, heavyModel: 'claude-opus-4.5' } },
+          options: { modelRouting: { enabled: true, heavyModel: 'claude-opus-5.5' } },
         });
         expect(result.success).toBe(false);
       });
@@ -646,7 +646,7 @@ describe('MigrationConfigSchema', () => {
       it('should reject mixed canonical and legacy model configuration', () => {
         const result = MigrationConfigSchema.safeParse({
           ...validConfig,
-          models: { default: 'gpt-5', routing: { enabled: true } },
+          models: { default: 'gpt-6.2-sol', routing: { enabled: true } },
           agentBackend: { runtime: 'copilot', model: 'legacy-model' },
           options: { modelRouting: { enabled: true } },
         });

@@ -508,14 +508,14 @@ describe('RuntimeEvent — model-routing-decision', () => {
       type: 'model-routing-decision',
       taskId: 'task-001',
       tier: 'heavy',
-      selectedModel: 'claude-opus-4.5',
+      selectedModel: 'claude-opus-5.5',
       reason: 'complexity score 55 >= heavyThreshold 40',
       score: 55,
     };
     expect(event.type).toBe('model-routing-decision');
     expect(event.taskId).toBe('task-001');
     expect(event.tier).toBe('heavy');
-    expect(event.selectedModel).toBe('claude-opus-4.5');
+    expect(event.selectedModel).toBe('claude-opus-5.5');
     expect(event.reason).toBe('complexity score 55 >= heavyThreshold 40');
     expect(event.score).toBe(55);
   });
