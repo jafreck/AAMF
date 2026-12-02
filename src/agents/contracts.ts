@@ -41,6 +41,7 @@ const RemediationContextSchema = z.object({
   artifactPaths: StringArraySchema,
   expectedSuccessCondition: z.string(),
   adjudicationReportPath: z.string().optional(),
+  resolverNotes: z.string().optional(),
   parityIssues: z.array(LooseObjectSchema).optional(),
   priorAttempts: z.array(LooseObjectSchema).optional(),
 }).passthrough();

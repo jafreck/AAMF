@@ -102,6 +102,12 @@ async function runWaveValidation(
     );
     if (!build.success) return { success: false, failedLabel: 'build', failedCommand: ctx.config.target.buildCommand, failure: build };
   }
+  if (ctx.config.target.lintCommand) {
+    const lint = await runCommand(
+      ctx, 'lint', ctx.config.target.lintCommand, waveTaskId, signal,
+    );
+    if (!lint.success) return { success: false, failedLabel: 'lint', failedCommand: ctx.config.target.lintCommand, failure: lint };
+  }
   if (ctx.config.target.testCommand) {
     const test = await runCommand(
       ctx, 'test', ctx.config.target.testCommand, waveTaskId, signal,

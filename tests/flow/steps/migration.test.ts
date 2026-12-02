@@ -72,6 +72,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           outputPath: '/tmp/target',
           formatCommand: 'format',
           buildCommand: 'build',
+          lintCommand: 'lint',
           testCommand: 'test',
         },
         options: { qualityPolicy: 'balanced' },

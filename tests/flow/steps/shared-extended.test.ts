@@ -9,8 +9,9 @@
  * - phase cursor helpers (6, 7, 8)
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { join } from 'node:path';
-import { writeFile, mkdir } from 'node:fs/promises';
+import { join, delimiter } from 'node:path';
+import { homedir } from 'node:os';
+import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import {
   runCommand,
   runCommandWithRecovery,
@@ -137,6 +138,61 @@ describe('runCommand', () => {
       const result = await runCommand(env.ctx, 'build', 'npm run build', 'task-001');
       expect(result.success).toBe(false);
       expect(result.error).toContain('timed out');
+      expect(result.infraError).toBe('hung');
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should propagate config.environment extraPath to spawned commands and respect launcher override', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTest(launcherFn, {
+      environment: {
+        inheritShellPath: false,
+        extraPath: ['~/aamf-test-bin', '/opt/custom-toolchain'],
+      },
+    });
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0,
+    });
+
+    try {
+      await runCommand(env.ctx, 'build', 'cargo build', 'task-001');
+      const firstEnvPath = spawnSpy.mock.calls[0]?.[2]?.env?.PATH ?? '';
+      expect(firstEnvPath.startsWith(`${homedir()}/aamf-test-bin${delimiter}/opt/custom-toolchain`)).toBe(true);
+
+      // Explicit launcher.getResolvedPath() takes precedence
+      const getResolvedSpy = vi.spyOn(env.ctx.launcher, 'getResolvedPath').mockReturnValue('/explicit/override');
+      try {
+        await runCommand(env.ctx, 'build', 'cargo build', 'task-001');
+        expect(spawnSpy.mock.calls[1]?.[2]?.env?.PATH).toBe('/explicit/override');
+      } finally {
+        getResolvedSpy.mockRestore();
+      }
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should not classify deterministic unit-test failures as infra errors', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTest(launcherFn);
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 1,
+      stdout: 'FAIL test_timeout_handling\nAssertionError: expected status 429 got 200 (connection refused)',
+      stderr: 'OOM error message mismatch',
+      killed: false,
+      duration: 0,
+    });
+
+    try {
+      const result = await runCommand(env.ctx, 'test', 'npm test', 'task-001');
+      expect(result.success).toBe(false);
+      expect(result.infraError).toBeUndefined();
     } finally {
       spawnSpy.mockRestore();
     }
@@ -299,6 +355,97 @@ describe('runCommandWithRecovery', () => {
         suppressTerminalOnExhaustion: true,
       });
       expect(result).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should skip code-migrator when parity-failure-resolver already fixes the command', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTest(launcherFn, {
+      options: { maxRetriesPerTask: 2, maxInfraRetries: 0 },
+    });
+
+    let callCount = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async () => {
+      callCount++;
+      if (callCount === 1) {
+        return { exitCode: 1, stdout: '', stderr: 'missing import', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    const task = makeTask('task-001');
+
+    try {
+      const result = await runCommandWithRecovery(env.ctx, 'build', 'npm run build', task);
+      expect(result).toBe(true);
+      expect(callCount).toBe(2);
+      expect(env.mockLauncher.invocations.map(i => i.agent)).toEqual(['parity-failure-resolver']);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should invoke code-migrator with fresh logPath, failure summary, and resolver notes when command still fails after resolver', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'parity-failure-resolver') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              outputFiles: ['src/task-001.ts'],
+              notes: 'Narrowed issue to missing Trait implementation in module foo',
+            },
+          },
+        };
+      }
+      return {};
+    });
+    env = await setupFlowTest(launcherFn, {
+      options: { maxRetriesPerTask: 1, maxInfraRetries: 0 },
+    });
+
+    let callCount = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async () => {
+      callCount++;
+      if (callCount === 1) {
+        return { exitCode: 1, stdout: '', stderr: 'initial compile error', killed: false, duration: 0 };
+      }
+      if (callCount === 2) {
+        return { exitCode: 1, stdout: '', stderr: 'post-resolver compile error', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    const task = makeTask('task-001');
+
+    try {
+      const result = await runCommandWithRecovery(env.ctx, 'build', 'npm run build', task);
+      expect(result).toBe(true);
+      expect(callCount).toBe(3);
+      expect(env.mockLauncher.invocations.map(i => i.agent)).toEqual([
+        'parity-failure-resolver',
+        'code-migrator',
+      ]);
+
+      const migratorInv = env.mockLauncher.invocations[1]!;
+      const migratorContext = JSON.parse(await readFile(migratorInv.contextPath, 'utf-8')) as {
+        payload?: {
+          remediationContext?: {
+            artifactPaths?: string[];
+            resolverNotes?: string;
+            priorAttempts?: Array<{ unresolvedIssues?: string[] }>;
+          };
+        };
+      };
+      const remediation = migratorContext.payload?.remediationContext;
+      expect(remediation?.resolverNotes).toBe('Narrowed issue to missing Trait implementation in module foo');
+      expect(remediation?.artifactPaths?.some(p => p.endsWith('.log'))).toBe(true);
+      expect(remediation?.priorAttempts?.[0]?.unresolvedIssues?.[0]).toContain('build failed (exit code 1)');
     } finally {
       spawnSpy.mockRestore();
     }
@@ -625,6 +772,31 @@ describe('Git automation helpers', () => {
     try {
       await ensureGitRepositoryReady(env.ctx);
       expect(spawnSpy).not.toHaveBeenCalled();
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('runGit should propagate config.environment extraPath to git subprocesses', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTest(launcherFn, {
+      options: { git: { enabled: true, autoInit: true } },
+      environment: {
+        inheritShellPath: false,
+        extraPath: ['~/aamf-git-bin'],
+      },
+    });
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 0, stdout: env.ctx.config.target.outputPath, stderr: '', killed: false, duration: 0,
+    });
+
+    try {
+      await ensureGitRepositoryReady(env.ctx);
+      expect(spawnSpy).toHaveBeenCalled();
+      const gitEnvPath = spawnSpy.mock.calls[0]?.[2]?.env?.PATH ?? '';
+      expect(gitEnvPath.startsWith(`${homedir()}/aamf-git-bin${delimiter}`)).toBe(true);
     } finally {
       spawnSpy.mockRestore();
     }

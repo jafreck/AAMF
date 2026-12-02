@@ -5,7 +5,7 @@
 
 import { join, resolve } from 'node:path';
 import type { AgentName, MigrationTask } from '../../agents/types.js';
-import { spawnWithTimeout } from '../../util/process.js';
+import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
 import { ensureDir, atomicWrite, fileExists } from '../../util/fs.js';
 import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
 import type { MigrationFlowContext } from '../context.js';
@@ -21,7 +21,8 @@ async function runGit(
   args: string[],
 ): Promise<{ success: boolean; stdout: string; stderr: string; exitCode: number }> {
   try {
-    const resolvedPath = ctx.launcher.getResolvedPath();
+    const resolvedPath = ctx.launcher.getResolvedPath()
+      ?? await resolveCommandPath(ctx.config.environment);
     const result = await spawnWithTimeout('git', args, {
       cwd: ctx.config.target.outputPath,
       timeout: getRuntimeTimeout(ctx),

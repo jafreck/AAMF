@@ -8,6 +8,7 @@ export const PHASE4_TASK_SUBSTEPS = [
   'minor-repass',
   'format',
   'build',
+  'lint',
   'test',
   'complete',
 ] as const;
