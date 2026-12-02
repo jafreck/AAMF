@@ -62,28 +62,16 @@ const AAMF_DEFAULT_INPUT_RATIO = 0.8;
  * Delegates to @cadre-dev/framework's CostEstimator for the core math,
  * supplying AAMF's pricing table via `models` (replacing framework defaults)
  * along with AAMF's 80/20 input ratio and 50% cache discount.
- * The framework uses per-1K pricing; AAMF's table is per-1M — converted on construction.
+ * Prices remain in USD per million tokens throughout the adapter.
  */
 export class CostEstimator {
   private readonly inner: FrameworkCostEstimator;
 
   constructor(costOverrides?: Record<string, CostOverride>) {
-    const models: Record<string, { input: number; output: number }> = {};
-    for (const [model, pricing] of Object.entries(MODEL_PRICING)) {
-      models[model] = { input: pricing.input / 1000, output: pricing.output / 1000 };
-    }
-    const overrides: Record<string, { input: number; output: number }> | undefined = costOverrides
-      ? Object.fromEntries(
-          Object.entries(costOverrides).map(([model, pricing]) => [
-            model,
-            { input: pricing.input / 1000, output: pricing.output / 1000 },
-          ]),
-        )
-      : undefined;
-
     this.inner = new FrameworkCostEstimator({
-      models,
-      costOverrides: overrides,
+      models: MODEL_PRICING,
+      costOverrides,
+      pricingUnit: 'per-1m',
       defaultInputRatio: AAMF_DEFAULT_INPUT_RATIO,
       cacheDiscount: AAMF_CACHE_DISCOUNT,
     });
@@ -105,10 +93,15 @@ export class CostEstimator {
       // Ensure effectivePrompt >= cachedInputTokens so non-cached prompt tokens never go negative
       const effectivePrompt = Math.max(promptTokens, cachedInputTokens);
       const est = this.inner.estimateWithCache(effectivePrompt, completionTokens, cachedInputTokens, model);
-      const savings = est.cacheSavings ?? 0;
-      const cached = savings * ((1 - AAMF_CACHE_DISCOUNT) / AAMF_CACHE_DISCOUNT);
-      const input = Math.max(0, est.inputCost - cached);
-      return { input, output: est.outputCost, cached, total: est.totalCost };
+      if (est.freshInputCost === undefined || est.cachedInputCost === undefined) {
+        throw new Error('Cadre CostEstimator did not return the required cached-input cost breakdown');
+      }
+      return {
+        input: est.freshInputCost,
+        output: est.outputCost,
+        cached: est.cachedInputCost,
+        total: est.totalCost,
+      };
     }
 
     const est = this.inner.estimateDetailed(promptTokens, completionTokens, model);
@@ -131,18 +124,18 @@ export class CostEstimator {
    * Project the cost of a single invocation given a model and average token count.
    */
   projectCost(model: string, avgTokensPerTask: number): { total: number } {
-    return { total: this.estimateFromTotal(model, avgTokensPerTask).total };
+    return { total: this.inner.projectCost(avgTokensPerTask, model).totalCost };
   }
 
   /** Return the list of model identifiers with known pricing. */
   getSupportedModels(): string[] {
-    return Object.keys(MODEL_PRICING).filter(k => k !== 'default');
+    return this.inner.getSupportedModels();
   }
 
   /**
    * Format a numeric cost value as a USD string (four decimal places).
    */
   static formatCost(cost: number): string {
-    return `$${cost.toFixed(4)}`;
+    return FrameworkCostEstimator.formatCost(cost);
   }
 }
