@@ -12,6 +12,7 @@
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run",
+    "test:cli-compat": "AAMF_CLI_COMPAT=1 vitest run tests/e2e/copilot-cli-compat.test.ts --reporter=verbose",
     "test:zstd-scip": "node tests/fixtures/zstd-c-project/prepare-scip-index.mjs && RUN_ZSTD_SCIP_INDEXING=1 vitest run tests/e2e/zstd-scip-indexing.test.ts --reporter=verbose",
     "test:watch": "vitest",
     "typecheck:prod": "tsc --noEmit",
