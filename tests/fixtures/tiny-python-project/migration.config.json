@@ -4,7 +4,7 @@
     "path": ".",
     "language": "python",
     "entryPoints": ["main.py"],
-    "excludePatterns": ["__pycache__"]
+    "excludePatterns": [".aamf/**", "tmp/**", "__pycache__/**"]
   },
   "target": {
     "language": "typescript",
@@ -16,12 +16,15 @@
     "maxParallelAgents": 1,
     "maxRetriesPerTask": 1,
     "maxLinesPerTask": 500,
-    "tokenBudget": 100000,
+    "tokenBudget": 2000000,
     "dryRun": false,
     "resume": false,
     "kbIndex": {
       "embeddings": {
         "enabled": true
+      },
+      "execution": {
+        "allowSubprocessExecution": true
       }
     }
   },

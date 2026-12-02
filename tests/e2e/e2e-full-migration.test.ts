@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rm, readdir, readFile } from 'node:fs/promises';
@@ -24,7 +25,7 @@ const outputDir = join(tmpRoot, 'e2e-output');
  * - A valid Copilot subscription
  *
  * Run with:
- *   AAMF_E2E=1 npx vitest run tests/e2e-full-migration.test.ts
+ *   AAMF_E2E=1 npx vitest run tests/e2e/e2e-full-migration.test.ts
  */
 const runE2E = process.env.AAMF_E2E === '1';
 
@@ -62,7 +63,7 @@ describe.skipIf(!runE2E)('E2E Full Migration', () => {
 
   it('should execute all configured phases from the fixture config', () => {
     const phaseIds = result.phases.map(phase => phase.phase).sort((left, right) => left - right);
-    expect(phaseIds).toEqual([0, 2, 3, 4, 5, 6, 8]);
+    expect(phaseIds).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
   });
 
   it('should have non-zero total duration', () => {
@@ -89,6 +90,13 @@ describe.skipIf(!runE2E)('E2E Full Migration', () => {
     expect(phase!.name).toBe('KB Indexing');
   });
 
+  it('Phase 1 (Task Graph Construction) should succeed', () => {
+    const phase = result.phases.find(p => p.phase === 1);
+    expect(phase).toBeDefined();
+    expect(phase!.success).toBe(true);
+    expect(phase!.name).toBe('Task Graph Construction');
+  });
+
   it('Phase 2 (Knowledge Base Construction) should succeed', () => {
     const phase = result.phases.find(p => p.phase === 2);
     expect(phase).toBeDefined();
@@ -96,11 +104,11 @@ describe.skipIf(!runE2E)('E2E Full Migration', () => {
     expect(phase!.name).toBe('Knowledge Base Construction');
   });
 
-  it('Phase 3 (Migration Planning) should succeed', () => {
+  it('Phase 3 (Migration Strategy) should succeed', () => {
     const phase = result.phases.find(p => p.phase === 3);
     expect(phase).toBeDefined();
     expect(phase!.success).toBe(true);
-    expect(phase!.name).toBe('Migration Planning');
+    expect(phase!.name).toBe('Migration Strategy');
   });
 
   it('Phase 4 (Iterative Migration) should succeed', () => {
@@ -124,6 +132,13 @@ describe.skipIf(!runE2E)('E2E Full Migration', () => {
     expect(phase!.name).toBe('E2E Testing & Documentation');
   });
 
+  it('Phase 7 (Idiomatic Refactor gate) should complete cleanly', () => {
+    const phase = result.phases.find(p => p.phase === 7);
+    expect(phase).toBeDefined();
+    expect(phase!.success).toBe(true);
+    expect(phase!.name).toBe('Idiomatic Refactor');
+  });
+
   it('Phase 8 (Completion) should succeed', () => {
     const phase = result.phases.find(p => p.phase === 8);
     expect(phase).toBeDefined();
@@ -139,7 +154,7 @@ describe.skipIf(!runE2E)('E2E Full Migration', () => {
 
     const checkpoint = JSON.parse(await readFile(checkpointPath, 'utf-8'));
     expect(checkpoint.projectName).toBe('tiny-calc-migration');
-    expect(checkpoint.completedPhases).toEqual(expect.arrayContaining([0, 2, 3, 4, 5, 6, 8]));
+    expect(checkpoint.completedPhases).toEqual(expect.arrayContaining([0, 1, 2, 3, 4, 5, 6, 7, 8]));
   });
 
   it('should create progress.md covering every phase', async () => {
@@ -156,7 +171,7 @@ describe.skipIf(!runE2E)('E2E Full Migration', () => {
     expect(logs.length).toBeGreaterThan(0);
   });
 
-  // ── Output artefacts ─────────────────────────────────────────────────────
+  // ── Output artefacts & behavioral parity ─────────────────────────────────
 
   it('should produce TypeScript output files', async () => {
     expect(await fileExists(outputDir)).toBe(true);
@@ -167,29 +182,57 @@ describe.skipIf(!runE2E)('E2E Full Migration', () => {
     expect(tsFiles.length).toBeGreaterThan(0);
   });
 
-  it('should produce a calculator module in the output', async () => {
-    // The migrator should create some TypeScript equivalent of calculator.py
+  it('should execute migrated TypeScript entry point with exact stdout parity against python3 main.py', async () => {
+    const pyRun = spawnSync('python3', ['main.py'], {
+      cwd: fixtureDir,
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+    expect(pyRun.status).toBe(0);
+    expect(pyRun.stdout.trim().length).toBeGreaterThan(0);
+
     const outputFiles = (await readdir(outputDir, { recursive: true })) as string[];
-    const fileNames = outputFiles.map(f => f.toLowerCase());
+    const entryCandidate = outputFiles
+      .filter(f =>
+        !f.includes('node_modules') &&
+        !f.includes('.test.') &&
+        !f.includes('.spec.') &&
+        /(?:^|[\\/])main\.ts$/i.test(f),
+      )
+      .sort((a, b) => a.length - b.length)[0];
+    expect(entryCandidate).toBeDefined();
 
-    const hasCalculator = fileNames.some(
-      f => f.includes('calculator') && f.endsWith('.ts'),
-    );
-    expect(hasCalculator).toBe(true);
-
-    // Read it and verify it contains class/function definitions
-    const calcFile = fileNames.find(
-      f => f.includes('calculator') && f.endsWith('.ts'),
-    )!;
-    const calcContent = await readFile(join(outputDir, calcFile), 'utf-8');
-    expect(calcContent.length).toBeGreaterThan(0);
-    // Should contain TypeScript constructs
-    expect(calcContent).toMatch(/class|function|export/);
+    const tsRun = spawnSync('npx', ['tsx', entryCandidate!], {
+      cwd: outputDir,
+      encoding: 'utf-8',
+      timeout: 60_000,
+    });
+    expect(tsRun.status, `tsx ${entryCandidate} stderr:\n${tsRun.stderr}`).toBe(0);
+    expect(tsRun.stdout.trim()).toBe(pyRun.stdout.trim());
   });
 
-  it('should produce test files in the output', async () => {
+  it('should produce and pass the generated test suite', async () => {
     const outputFiles = (await readdir(outputDir, { recursive: true })) as string[];
-    const testFiles = outputFiles.filter(f => f.includes('.test.') || f.includes('.spec.'));
+    const testFiles = outputFiles.filter(
+      f => !f.includes('node_modules') && (f.includes('.test.') || f.includes('.spec.')),
+    );
     expect(testFiles.length).toBeGreaterThan(0);
+
+    const pkgPath = join(outputDir, 'package.json');
+    let hasPackageTestScript = false;
+    if (await fileExists(pkgPath)) {
+      const pkg = JSON.parse(await readFile(pkgPath, 'utf-8')) as {
+        scripts?: Record<string, string>;
+      };
+      hasPackageTestScript = typeof pkg.scripts?.test === 'string' && pkg.scripts.test.trim().length > 0;
+    }
+
+    const testRun = hasPackageTestScript
+      ? spawnSync('npm', ['test'], { cwd: outputDir, encoding: 'utf-8', timeout: 120_000 })
+      : spawnSync('npx', ['vitest', 'run'], { cwd: outputDir, encoding: 'utf-8', timeout: 120_000 });
+    expect(
+      testRun.status,
+      `Generated test suite failed:\nSTDOUT:\n${testRun.stdout}\nSTDERR:\n${testRun.stderr}`,
+    ).toBe(0);
   });
 });

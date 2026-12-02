@@ -155,4 +155,22 @@ describe('Config Loader', () => {
     expect(Object.isFrozen(overridden)).toBe(true);
     expect(Object.isFrozen(overridden.options)).toBe(true);
   });
+
+  it('loads and validates the checked-in tiny-python-project fixture config', async () => {
+    const fixtureConfigPath = join(
+      import.meta.dirname,
+      '..',
+      'fixtures',
+      'tiny-python-project',
+      'migration.config.json',
+    );
+    const config = await loadConfig(fixtureConfigPath);
+
+    expect(config.projectName).toBe('tiny-calc-migration');
+    expect(config.source.excludePatterns).toEqual(
+      expect.arrayContaining(['.aamf/**', 'tmp/**', '__pycache__/**']),
+    );
+    expect(config.options.kbIndex?.execution.allowSubprocessExecution).toBe(true);
+    expect(config.options.tokenBudget).toBeGreaterThanOrEqual(2_000_000);
+  });
 });
