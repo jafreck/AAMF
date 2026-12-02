@@ -79,7 +79,16 @@ export const ParityVerifierSchema = AamfOutputBase.extend({
   })).default([]),
 });
 export const TestWriterSchema = AamfOutputBase;
-export const ParityFailureResolverSchema = AamfOutputBase;
+export const ParityFailureResolverSchema = AamfOutputBase.extend({
+  failureType: z.enum(['parity', 'build', 'test', 'blocked', 'lint']).optional()
+    .describe('Category of failure resolved during this attempt.'),
+  strategyApplied: z.string().optional()
+    .describe('Concise description of the recovery strategy applied.'),
+  attempts: z.number().int().min(1).optional()
+    .describe('Recovery attempt number (>= 1).'),
+  scopeReduced: z.boolean().optional()
+    .describe('Set to true only when remaining parity issues are out-of-scope or idiomatic target equivalents.'),
+});
 export const FinalParityCheckerSchema = AamfOutputBase.extend({
   fixes: z.array(z.object({
     description: z.string().min(1),

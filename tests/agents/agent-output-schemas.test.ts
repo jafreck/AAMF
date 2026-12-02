@@ -144,10 +144,44 @@ describe('Per-agent output schemas', () => {
   });
 
   describe('ParityFailureResolverSchema', () => {
-    it('accepts valid output', () => {
+    it('accepts minimal valid output', () => {
       expect(() =>
         ParityFailureResolverSchema.parse({ status: VALID_STATUS }),
       ).not.toThrow();
+    });
+
+    it('accepts full recovery metadata fields', () => {
+      const result = ParityFailureResolverSchema.parse({
+        status: VALID_STATUS,
+        outputFiles: ['src/codec.rs'],
+        taskId: 'task-001',
+        failureType: 'parity',
+        strategyApplied: 'Direct fix for return code mapping',
+        attempts: 2,
+        scopeReduced: true,
+        notes: 'Idiomatic Result<T, E> preserves observable error behavior',
+      });
+      expect(result.failureType).toBe('parity');
+      expect(result.strategyApplied).toBe('Direct fix for return code mapping');
+      expect(result.attempts).toBe(2);
+      expect(result.scopeReduced).toBe(true);
+    });
+
+    it.each(['parity', 'build', 'test', 'blocked', 'lint'] as const)(
+      'accepts failureType %s',
+      (failureType) => {
+        expect(ParityFailureResolverSchema.parse({ status: VALID_STATUS, failureType }).failureType)
+          .toBe(failureType);
+      },
+    );
+
+    it('rejects invalid failureType, non-positive attempts, and non-boolean scopeReduced', () => {
+      expect(ParityFailureResolverSchema.safeParse({ status: VALID_STATUS, failureType: 'unknown' }).success)
+        .toBe(false);
+      expect(ParityFailureResolverSchema.safeParse({ status: VALID_STATUS, attempts: 0 }).success)
+        .toBe(false);
+      expect(ParityFailureResolverSchema.safeParse({ status: VALID_STATUS, scopeReduced: 'yes' }).success)
+        .toBe(false);
     });
   });
 

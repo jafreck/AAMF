@@ -100,7 +100,10 @@ Do NOT flag idiomatic target-language patterns as parity issues. A Rust `Result<
 
 Do NOT write any markdown report file. All analysis goes into the `aamf-json` output block.
 
+Set `parity` to `"pass"`, `"partial"`, or `"fail"`.
+
 For each issue in the `issues` array:
+- `severity`: `"critical"`, `"major"`, or `"minor"`
 - `description`: one-line summary of the gap
 - `details`: 1-3 sentences explaining what the source does vs. what the target does (or fails to do). Be concise — do not exceed 3 sentences.
 - `sourceLocation` (required): the source file path and line range where the correct behavior is defined (e.g., `legacy/zstd_v04.c:342-358`). Use just the file path if the issue spans the entire file.
@@ -118,7 +121,6 @@ For each issue in the `issues` array:
   1. First pass: API surface (signatures only, lightweight)
   2. Second pass: Behavioral logic (function bodies, heavier)
   3. Third pass: Edge cases and static analysis
-- Write each section of the report as you complete it.
 
 ## Constraints
 
