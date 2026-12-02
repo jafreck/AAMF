@@ -18,6 +18,7 @@ import {
   computeClusterLines,
   computeLineSpan,
   consolidateSameFileClusters,
+  recomputeInterClusterDependencies,
   splitOversizedClusters,
   splitOversizedSCC,
   splitTaskLevelSCCs,
@@ -152,8 +153,10 @@ export function buildMigrationClusters(
       );
       for (const sub of subClusters) {
         clusterMap.set(sub.id, sub);
-        for (const sym of sub.symbols) {
-          symbolToCluster.set(sym.id, sub.id);
+        if (!sub.isStubs) {
+          for (const sym of sub.symbols) {
+            symbolToCluster.set(sym.id, sub.id);
+          }
         }
       }
       clusterCounter += subClusters.length;
@@ -204,7 +207,7 @@ export function buildMigrationClusters(
   while (folded) {
     folded = false;
     for (const [cid, cluster] of clusterMap) {
-      if (cluster.isStubs || computeLineSpan(cluster.symbols) > MICRO_TASK_LINES) continue;
+      if (cluster.isStubs || cluster.sccGroup !== undefined || computeLineSpan(cluster.symbols) > MICRO_TASK_LINES) continue;
       const myDirs = new Set(cluster.symbols.map(s => getFileDir(s.fileId)));
       const neighborCounts = new Map<string, number>();
       for (const [fromSym, toSyms] of edges) {
@@ -226,7 +229,7 @@ export function buildMigrationClusters(
       }
       if (!bestNeighbor || bestCount <= totalEdges * 0.5) continue;
       const target = clusterMap.get(bestNeighbor)!;
-      if (target.isStubs) continue;
+      if (target.isStubs || target.sccGroup !== undefined) continue;
       const sharesDir = target.symbols.some(s => myDirs.has(getFileDir(s.fileId)));
       if (sharesDir && computeLineSpan([...cluster.symbols, ...target.symbols]) <= maxLines) {
         mergeClusters(bestNeighbor, cid);
@@ -247,49 +250,32 @@ export function buildMigrationClusters(
   );
 
   // Step 4: Recompute directed inter-cluster dependencies while preserving
-  // stub/sequential ordering created by splitOversizedSCC
-  for (const cluster of clusterMap.values()) {
-    const structuralDeps = new Set<string>();
-    for (const dep of cluster.dependencies) {
-      if (
-        clusterMap.has(dep) &&
-        cluster.sccGroup &&
-        clusterMap.get(dep)?.sccGroup === cluster.sccGroup
-      ) {
-        structuralDeps.add(dep);
-      }
-    }
-    cluster.dependencies.clear();
-    for (const dep of structuralDeps) cluster.dependencies.add(dep);
-  }
-  for (const [fromSym, toSyms] of edges) {
-    const fromCluster = symbolToCluster.get(fromSym);
-    if (!fromCluster || !clusterMap.has(fromCluster)) continue;
-    for (const toSym of toSyms) {
-      const toCluster = symbolToCluster.get(toSym);
-      if (toCluster && toCluster !== fromCluster && clusterMap.has(toCluster)) {
-        clusterMap.get(fromCluster)?.dependencies.add(toCluster);
-      }
-    }
-  }
+  // stub/sequential ordering created by splitOversizedSCC and line-range splitting
+  recomputeInterClusterDependencies(clusterMap, symbolToCluster, edges);
 
-  // Step 5: Split any oversized task-level SCCs that emerged from same-file packing
-  const finalIds = [...clusterMap.keys()];
-  const finalAdj = new Map<string, string[]>();
-  for (const c of clusterMap.values()) {
-    finalAdj.set(c.id, [...c.dependencies]);
-  }
-  const taskLevelSCCs = findSCCs(finalIds, finalAdj);
+  // Step 5: Split any oversized task-level SCCs (or SCCs touching split groups)
+  // that emerged from same-file packing, iterating to a fixed point.
+  while (true) {
+    const finalIds = [...clusterMap.keys()];
+    const finalAdj = new Map<string, string[]>();
+    for (const c of clusterMap.values()) {
+      finalAdj.set(c.id, [...c.dependencies]);
+    }
+    const taskLevelSCCs = findSCCs(finalIds, finalAdj);
+    if (taskLevelSCCs.length === 0) break;
 
-  splitTaskLevelSCCs(
-    clusterMap,
-    symbolToCluster,
-    edges,
-    taskLevelSCCs,
-    maxLines,
-    clusterCounter,
-    linesPerStub,
-  );
+    const updatedCounter = splitTaskLevelSCCs(
+      clusterMap,
+      symbolToCluster,
+      edges,
+      taskLevelSCCs,
+      maxLines,
+      clusterCounter,
+      linesPerStub,
+    );
+    if (updatedCounter === clusterCounter) break;
+    clusterCounter = updatedCounter;
+  }
 
   return [...clusterMap.values()];
 }
