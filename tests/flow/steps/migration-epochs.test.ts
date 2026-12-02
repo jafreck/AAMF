@@ -452,6 +452,57 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     }
   });
 
+  it('should never run dependent tasks concurrently within the same multi-level epoch', async () => {
+    // Levels 0 and 1 are merged into epoch 0 (levelsPerSync = 2):
+    // a and b are at level 0 (independent, distinct files); c depends on a at level 1.
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
+      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
+      { ...makeTask('task-c', ['task-a']), targetFiles: ['src/c.ts'] },
+    ];
+
+    const completedSet = new Set<string>();
+    const active = new Set<string>();
+    let cSawARunningOrIncomplete = false;
+    let maxLevel0Concurrency = 0;
+
+    const baseLauncher = createMockLauncher();
+    const launcherFn = async (inv: AgentInvocation) => {
+      if (inv.agent === 'code-migrator') {
+        if (inv.workItemId === 'task-c' && (!completedSet.has('task-a') || active.has('task-a'))) {
+          cSawARunningOrIncomplete = true;
+        }
+        active.add(inv.workItemId);
+        if (inv.workItemId === 'task-a' || inv.workItemId === 'task-b') {
+          maxLevel0Concurrency = Math.max(maxLevel0Concurrency, active.size);
+        }
+        await new Promise(resolve => setTimeout(resolve, 25));
+        active.delete(inv.workItemId);
+      }
+      const res = await baseLauncher(inv);
+      if (inv.agent === 'test-writer') {
+        completedSet.add(inv.workItemId);
+      }
+      return res;
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, tasks, {
+      options: {
+        executionMode: 'sync-epoch',
+        maxParallelAgents: 3,
+        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        qualityPolicy: 'balanced',
+      },
+    });
+
+    const result = await runPhase4(env);
+
+    expect(result.status).toBe('completed');
+    expect(cSawARunningOrIncomplete).toBe(false);
+    expect(maxLevel0Concurrency).toBe(2);
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-a', 'task-b', 'task-c']);
+  });
+
   it('should throw when epoch convergence is exhausted', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {

@@ -4,7 +4,7 @@
  */
 
 import { join, resolve } from 'node:path';
-import type { AgentName, MigrationTask } from '../../agents/types.js';
+import type { MigrationTask } from '../../agents/types.js';
 import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
 import { ensureDir, atomicWrite, fileExists } from '../../util/fs.js';
 import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
@@ -102,21 +102,6 @@ export async function ensureGitRepositoryReady(ctx: MigrationFlowContext): Promi
     await atomicWrite(gitignorePath, content);
     ctx.logger.info(`Wrote .gitignore for "${ctx.config.target.language}"`);
   }
-}
-
-export async function commitForAgent(
-  ctx: MigrationFlowContext,
-  agent: AgentName,
-  phase: PhaseId,
-  taskId?: string,
-  detail?: string,
-): Promise<void> {
-  // Intentionally retained as a compatibility no-op while phase call sites
-  // move to validated task/wave boundaries. Agents and individual attempts
-  // must never make target changes durable before their quality gates pass.
-  ctx.logger.debug(
-    `Deferred commit for ${agent} (${taskId ? `task ${taskId}` : `phase ${phase}`}${detail ? `: ${detail}` : ''})`,
-  );
 }
 
 export async function commitForPhase(

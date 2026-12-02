@@ -681,10 +681,42 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
     }
   });
 
+  it('should cap wave recovery to 1 inner attempt per outer convergence iteration (no nested retry explosion)', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+      },
+      options: {
+        executionMode: 'wave-barrier',
+        waveControl: { maxConvergenceIterations: 2 },
+        qualityPolicy: 'strict',
+        maxRetriesPerTask: 3,
+      },
+    });
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 1, stdout: '', stderr: 'build always fails', killed: false, duration: 0,
+    });
+
+    try {
+      await expect(runPhase4(env)).rejects.toThrow();
+      // Without the cap, 2 outer iterations × 3 inner retries = 6 resolver calls.
+      // With maxAttempts: 1 inside recoverWaveValidationFailure, at most 2 resolver calls run.
+      const resolverCalls = env.mockLauncher.invocations.filter(i => i.agent === 'parity-failure-resolver');
+      expect(resolverCalls).toHaveLength(2);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
   // ─── Blocked Tasks ────────────────────────────────────────────────
 
-  it('should halt when continueOnBlocked is false and tasks are blocked', async () => {
-    // Make code-migrator fail for task-001 so it becomes blocked
+  it('should halt when a task exhausts retries in wave-barrier mode', async () => {
+    // Make code-migrator fail for task-001 so it exhausts retries
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'code-migrator' && inv.workItemId === 'task-001') {
         return { exitCode: 1, success: false, error: 'Migration failed' };
@@ -698,7 +730,6 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
       options: {
         executionMode: 'wave-barrier',
         waveControl: { maxConvergenceIterations: 1 },
-        continueOnBlocked: false,
         maxRetriesPerTask: 1,
         qualityPolicy: 'balanced',
       },
@@ -718,7 +749,7 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
 
   // ─── Deadlock Detection ────────────────────────────────────────────
 
-  it('should detect deadlock when all remaining tasks are blocked', async () => {
+  it('should fail fast when an upstream task fails before dependents run', async () => {
     // Create tasks where task-002 depends on task-001, and task-001 always fails
     const tasks = [
       makeTask('task-001'),
@@ -736,7 +767,6 @@ describe('buildPhase4Subflow — wave-barrier mode', () => {
     env = await setupFlowTestWithTasks(launcherFn, tasks, {
       options: {
         maxRetriesPerTask: 1,
-        continueOnBlocked: true,
         qualityPolicy: 'balanced',
       },
     });

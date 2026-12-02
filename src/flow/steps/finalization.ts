@@ -17,7 +17,7 @@ import { RetryExecutor } from '../../execution/retry.js';
 import { ensureDir, fileExists } from '../../util/fs.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens,
-  commitForPhase,
+  commitForPhase, runPhaseVerificationGates,
   getPhase6Cursor, savePhase6Cursor,
   assertPhaseSuccess,
 } from './shared.js';
@@ -182,12 +182,19 @@ export async function launchDocWriter(
   return docResult;
 }
 
-/** Promote Phase 6 artifacts only after suite and documentation branches pass. */
+/** Promote Phase 6 artifacts only after suite, docs, and verification gates pass. */
 export async function promotePhase6Changes(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<void> {
   const ctx = flowCtx.context;
   try {
+    await runPhaseVerificationGates(
+      ctx,
+      PHASE.FINALIZATION,
+      'E2E Testing & Documentation',
+      'phase-6-promote',
+      flowCtx.signal,
+    );
     await commitForPhase(ctx, PHASE.FINALIZATION, 'validated E2E suites and documentation');
     await ctx.targetChanges.accept(PHASE6_CHANGE_SCOPE);
   } catch (error) {

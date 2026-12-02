@@ -52,8 +52,6 @@ Create a `migration.config.json` file in your project root. Below is a full refe
     "waveControl": {
       "maxConvergenceIterations": 3
     },
-    "continueOnBlocked": true,
-    "maxBlockedTasks": 0,
     "qualityPolicy": "strict",
     "maxInfraRetries": 3,
     "kbIndex": {
@@ -134,6 +132,8 @@ Create a `migration.config.json` file in your project root. Below is a full refe
 | `target.outputPath` | `string` | *required* | Directory where migrated code is written. |
 | `target.buildCommand` | `string` | — | Command the runtime executes to verify the build succeeds. |
 | `target.testCommand` | `string` | — | Command the runtime executes to run tests. |
+| `target.unitBuildCommand` | `string` | — | Optional unit-scoped build command for per-task Phase 4 verification. Supports `{unit}` and `{unitPath}` placeholders; falls back to `target.buildCommand`. |
+| `target.unitTestCommand` | `string` | — | Optional unit-scoped test command for per-task Phase 4 verification. Supports `{unit}` and `{unitPath}` placeholders; falls back to `target.testCommand`. |
 
 #### Options
 
@@ -148,9 +148,7 @@ Create a `migration.config.json` file in your project root. Below is a full refe
 | `options.invocationDelayMs` | `integer (≥0)` | `0` | Delay in ms between agent invocations. |
 | `options.buildConcurrency` | `integer (0–10)` | `1` | Max concurrent build/test commands. 0 = uses `maxParallelAgents`. |
 | `options.executionMode` | `'per-task' \| 'wave-barrier' \| 'sync-epoch'` | `'per-task'` | Phase 4 scheduler mode. |
-| `options.waveControl.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix iterations per wave before blocking. `0` = unlimited. |
-| `options.continueOnBlocked` | `boolean` | `true` | Continue migration when tasks are blocked. |
-| `options.maxBlockedTasks` | `integer (≥0)` | `0` | Max blocked tasks before halting. 0 = unlimited. |
+| `options.waveControl.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix iterations per wave before halting. `0` = unlimited. |
 | `options.qualityPolicy` | `'strict' \| 'balanced' \| 'deferred-strict'` | `'strict'` | Quality gating policy for wave-end validation. |
 | `options.maxInfraRetries` | `integer (0–10)` | `3` | Max retries for infrastructure errors (OOM, network, etc.). Does not consume `maxRetriesPerTask`. |
 
@@ -341,8 +339,6 @@ In `wave-barrier` mode, each cycle is:
 1. **Migration wave** — run the dependency-ready tasks in non-overlapping parallel batches.
 2. **Validation wave** — after migration settles, run build/test at the barrier (no migration/validation overlap).
 3. **Fix wave (if needed)** — rerun targeted migration tasks for failed validation and repeat validation until convergence or `waveControl.maxConvergenceIterations` is reached (`0` = unlimited).
-
-Blocked-task policy (`continueOnBlocked`, `maxBlockedTasks`) is enforced after each wave.
 
 When migration/parity retries are exhausted, Phase 4 invokes `parity-failure-resolver` and applies the recovery outcome:
 

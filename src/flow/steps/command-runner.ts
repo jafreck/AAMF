@@ -20,7 +20,6 @@ import {
   launchAgentWithInfraRetry,
   recordTokens,
 } from './model-routing.js';
-import { commitForAgent } from './git-automation.js';
 import {
   buildRemediationContext,
   raiseTerminalExhaustion,
@@ -159,11 +158,12 @@ export async function runCommandWithRecovery(
     artifactPaths?: string[];
     failureSummary?: string;
     expectedSuccessCondition?: string;
+    maxAttempts?: number;
     suppressTerminalOnExhaustion?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<boolean> {
-  const maxAttempts = ctx.config.options.maxRetriesPerTask;
+  const maxAttempts = options?.maxAttempts ?? ctx.config.options.maxRetriesPerTask;
   const maxInfraRetries = ctx.config.options.maxInfraRetries ?? 3;
   const retryScope = options?.retryScope ?? 'command';
   const artifactPaths = options?.artifactPaths ?? [...task.sourceFiles, ...task.targetFiles];
@@ -240,7 +240,6 @@ export async function runCommandWithRecovery(
       ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`);
       continue;
     }
-    await commitForAgent(ctx, 'parity-failure-resolver', PHASE.MIGRATION, task.id, task.name);
 
     // Re-verify immediately — skip redundant code-migrator when the resolver fixed it.
     cmdResult = await runCommand(ctx, label, command, task.id, signal);
@@ -290,7 +289,6 @@ export async function runCommandWithRecovery(
       ctx.logger.warn(`Re-migration failed for ${task.id} on ${label} recovery attempt ${attempt}`);
       continue;
     }
-    await commitForAgent(ctx, 'code-migrator', PHASE.MIGRATION, task.id, task.name);
 
     cmdResult = await runCommand(ctx, label, command, task.id, signal);
     if (cmdResult.success) {

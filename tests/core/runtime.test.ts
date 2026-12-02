@@ -466,8 +466,6 @@ describe('MigrationRuntime', () => {
           maxLinesPerTask: 200,
           invocationDelayMs: 0,
           buildConcurrency: 1,
-          continueOnBlocked: true,
-          maxBlockedTasks: 0,
           maxInfraRetries: 1,
           git: { enabled: false },
         },

@@ -132,8 +132,6 @@ describe('MigrationConfigSchema', () => {
     expect(result.options.buildConcurrency).toBe(1);
     expect(result.options.executionMode).toBe('per-task');
     expect(result.options.waveControl?.maxConvergenceIterations).toBe(3);
-    expect(result.options.continueOnBlocked).toBe(true);
-    expect(result.options.maxBlockedTasks).toBe(0);
     expect(result.options.qualityPolicy).toBe('strict');
     expect(result.options.maxInfraRetries).toBe(3);
     expect(result.options.git?.enabled).toBe(true);
@@ -372,21 +370,29 @@ describe('MigrationConfigSchema', () => {
       expect(result.success).toBe(false);
     });
 
-    it('should accept continueOnBlocked as false', () => {
-      const result = MigrationConfigSchema.parse({
-        ...validConfig,
-        options: { continueOnBlocked: false },
-      });
-      expect(result.options.continueOnBlocked).toBe(false);
+  it('should accept optional unitBuildCommand and unitTestCommand', () => {
+    const result = MigrationConfigSchema.parse({
+      ...validConfig,
+      target: {
+        ...validConfig.target,
+        unitBuildCommand: 'cargo check -p {unit}',
+        unitTestCommand: 'cargo test -p {unit}',
+      },
     });
+    expect(result.target.unitBuildCommand).toBe('cargo check -p {unit}');
+    expect(result.target.unitTestCommand).toBe('cargo test -p {unit}');
+  });
 
-    it('should accept maxBlockedTasks', () => {
-      const result = MigrationConfigSchema.parse({
-        ...validConfig,
-        options: { maxBlockedTasks: 5 },
-      });
-      expect(result.options.maxBlockedTasks).toBe(5);
-    });
+  it('should reject removed continueOnBlocked and maxBlockedTasks options', () => {
+    expect(MigrationConfigSchema.safeParse({
+      ...validConfig,
+      options: { continueOnBlocked: false },
+    }).success).toBe(false);
+    expect(MigrationConfigSchema.safeParse({
+      ...validConfig,
+      options: { maxBlockedTasks: 5 },
+    }).success).toBe(false);
+  });
 
     it('should accept valid qualityPolicy values', () => {
       for (const qualityPolicy of ['strict', 'balanced', 'deferred-strict'] as const) {

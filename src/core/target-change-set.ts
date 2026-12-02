@@ -283,7 +283,9 @@ export class TargetChangeSetManager {
       }
     }
 
-    await this.restoreGitState(directory, manifest.git);
+    if (manifest.mode !== 'tracked') {
+      await this.restoreGitState(directory, manifest.git);
+    }
 
     await rm(this.scopeDirectory(scopeId), { recursive: true, force: true });
     this.deleteBindings(scopeId);

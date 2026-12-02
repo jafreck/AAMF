@@ -137,8 +137,6 @@ export function createMockConfig(overrides?: MockConfigOverrides): MigrationConf
       resume: false,
       invocationDelayMs: 0,
       buildConcurrency: 1,
-      continueOnBlocked: true,
-      maxBlockedTasks: 0,
       qualityPolicy: 'strict',
       maxInfraRetries: 3,
       git: {

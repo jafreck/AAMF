@@ -14,7 +14,7 @@ import { toAgentRemediationContext } from '../../agents/types.js';
 import { FinalParityCheckerSchema } from '../../agents/registry.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens,
-  commitForPhase, buildRemediationContext,
+  commitForPhase, buildRemediationContext, runPhaseVerificationGates,
   getPhase5Cursor, savePhase5Cursor,
   assertPhaseSuccess,
 } from './shared.js';
@@ -130,6 +130,7 @@ export async function runFinalParityIteration(
   // Apply fixes
   const resumeFixIndex = Math.max(0, phase5Cursor.fixIndex);
   let applied = 0;
+  const modifiedFiles = new Set<string>();
   for (let fixIndex = resumeFixIndex; fixIndex < fixes.length; fixIndex++) {
     const fix = fixes[fixIndex]!;
     const fixTaskId = `fix-${phase5Cursor.iteration}-${fixIndex}`;
@@ -192,6 +193,11 @@ export async function runFinalParityIteration(
       });
     }
 
+    for (const file of fixResult.extensions.outputFiles ?? []) {
+      if (file) modifiedFiles.add(file);
+    }
+    if (resolvedTargetFile) modifiedFiles.add(resolvedTargetFile);
+
     applied++;
     await savePhase5Cursor(ctx, {
       iteration: phase5Cursor.iteration, fixIndex: fixIndex + 1,
@@ -199,6 +205,35 @@ export async function runFinalParityIteration(
       hadUnresolvedFixes: true,
       failedFixes: phase5Cursor.failedFixes,
     });
+  }
+
+  if (applied > 0) {
+    try {
+      await runPhaseVerificationGates(
+        ctx,
+        PHASE.FINAL_PARITY,
+        'Final Parity Verification',
+        `phase5-iter-${phase5Cursor.iteration}`,
+        flowCtx.signal,
+        { includeFormat: true },
+      );
+    } catch (error) {
+      await rollbackFinalParityCandidate(ctx);
+      throw error;
+    }
+
+    if (ctx.targetIndexer && modifiedFiles.size > 0) {
+      const filesToIndex = [...modifiedFiles];
+      await ctx.gitLimiter(async () => {
+        try {
+          await ctx.targetIndexer!.updateForFiles(filesToIndex);
+        } catch (err) {
+          ctx.logger.warn(
+            `Phase 5 target index update failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      });
+    }
   }
 
   await savePhase5Cursor(ctx, {

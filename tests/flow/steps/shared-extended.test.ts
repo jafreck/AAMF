@@ -18,7 +18,6 @@ import {
   raiseTerminalExhaustion,
   recordRetryTarget,
   TerminalExhaustionError,
-  commitForAgent,
   commitForTask,
   commitForWave,
   ensureGitRepositoryReady,
@@ -701,21 +700,6 @@ describe('Phase cursor helpers', () => {
 // ─── Git Automation ──────────────────────────────────────────────────────────
 
 describe('Git automation helpers', () => {
-  it('commitForAgent should be no-op when git is disabled', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
-
-    const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout');
-
-    try {
-      await commitForAgent(env.ctx, 'code-migrator', 5, 'task-001');
-      expect(spawnSpy).not.toHaveBeenCalled();
-    } finally {
-      spawnSpy.mockRestore();
-    }
-  });
-
   it('commitForTask should be no-op when git is disabled', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
@@ -740,24 +724,6 @@ describe('Git automation helpers', () => {
 
     try {
       await commitForWave(env.ctx, 1, ['task-001']);
-      expect(spawnSpy).not.toHaveBeenCalled();
-    } finally {
-      spawnSpy.mockRestore();
-    }
-  });
-
-  it('commitForAgent should be no-op when deferGitCommits is true', async () => {
-    const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn, {
-      options: { git: { enabled: true, autoInit: false, commitPerTask: true } },
-    });
-    env.ctx.deferGitCommits = true;
-
-    const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout');
-
-    try {
-      await commitForAgent(env.ctx, 'code-migrator', 5, 'task-001');
       expect(spawnSpy).not.toHaveBeenCalled();
     } finally {
       spawnSpy.mockRestore();
