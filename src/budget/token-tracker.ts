@@ -1,7 +1,9 @@
 /**
  * @module token-tracker
- * Tracks token usage across agents and phases for budget management.
+ * Thin AAMF adapter over `@cadre-dev/framework/runtime`'s `TokenTracker`.
  */
+
+import { TokenTracker as FrameworkTokenTracker } from '@cadre-dev/framework/runtime';
 
 /** Serialized token usage checkpoint snapshot. */
 export interface TokenCheckpointData {
@@ -14,68 +16,46 @@ export interface TokenCheckpointData {
 
 /**
  * Tracks cumulative token usage broken down by agent, phase, and task,
- * with budget threshold checking and checkpoint serialization support.
+ * delegating all accounting, threshold checks, and aggregate restoration
+ * to `@cadre-dev/framework/runtime`'s `TokenTracker`.
  */
 export class TokenTracker {
-  private total = 0;
-  private byAgent: Record<string, number> = {};
-  private byPhase: Record<number, number> = {};
-  private byTask: Record<string, number> = {};
-  private totalCachedInput = 0;
+  private inner = new FrameworkTokenTracker();
 
   /** Record token usage for a given agent and phase. */
   record(agent: string, phase: number, tokens: number, cachedInput?: number, taskId?: string): void {
-    if (!Number.isFinite(tokens) || tokens < 0) {
-      throw new RangeError(`tokens must be a finite non-negative number (received ${tokens})`);
-    }
-    if (cachedInput !== undefined && (!Number.isFinite(cachedInput) || cachedInput < 0)) {
-      throw new RangeError(`cachedInput must be a finite non-negative number (received ${cachedInput})`);
-    }
-
-    this.total += tokens;
-    this.byAgent[agent] = (this.byAgent[agent] ?? 0) + tokens;
-    this.byPhase[phase] = (this.byPhase[phase] ?? 0) + tokens;
-    if (taskId) {
-      this.byTask[taskId] = (this.byTask[taskId] ?? 0) + tokens;
-    }
-    if (cachedInput !== undefined) {
-      this.totalCachedInput += cachedInput;
-    }
+    this.inner.record(taskId, agent, phase, tokens, undefined, undefined, cachedInput, taskId);
   }
 
   /** Return the total number of cached input tokens accumulated. */
   getCachedInput(): number {
-    return this.totalCachedInput;
+    return this.inner.getCachedInput();
   }
 
   /** Return the total number of tokens consumed. */
   getTotal(): number {
-    return this.total;
+    return this.inner.getTotal();
   }
 
   /** Return token usage keyed by agent name. */
   getByAgent(): Record<string, number> {
-    return { ...this.byAgent };
+    return this.inner.getByAgent();
   }
 
   /** Return token usage keyed by phase number. */
   getByPhase(): Record<number, number> {
-    return { ...this.byPhase };
+    return this.inner.getByPhase();
   }
 
-  /**
-   * Return token usage keyed by task ID.
-   * Only contains entries for invocations where a taskId was provided
-   * (typically Phase 4 migration tasks).
-   */
+  /** Return token usage keyed by task ID. */
   getByTask(): Record<string, number> {
-    return { ...this.byTask };
+    return this.inner.getByTask();
   }
 
   /** Check whether total usage is within the given budget (non-positive budget disables enforcement). */
   isWithinBudget(budget: number): boolean {
     if (!Number.isFinite(budget) || budget <= 0) return true;
-    return this.total <= budget;
+    return this.inner.isWithinBudget(budget);
   }
 
   /**
@@ -85,16 +65,11 @@ export class TokenTracker {
    */
   checkThreshold(budget: number): 'ok' | 'warning' | 'exceeded' {
     if (!Number.isFinite(budget) || budget <= 0) return 'ok';
-    const ratio = this.total / budget;
-    if (ratio > 1) return 'exceeded';
-    if (ratio >= 0.8) return 'warning';
-    return 'ok';
+    return this.inner.checkThreshold(budget);
   }
 
   /**
-   * Estimate the number of tokens in a text string.
-   *
-   * Uses the rough heuristic of 1 token ≈ 4 characters.
+   * Estimate the number of tokens in a text string (rough heuristic: 1 token ≈ 4 chars).
    */
   static estimateTokens(text: string): number {
     return Math.ceil(text.length / 4);
@@ -102,21 +77,26 @@ export class TokenTracker {
 
   /** Restore tracker state from checkpoint data. */
   loadFromCheckpoint(data: TokenCheckpointData): void {
-    this.total = data.total;
-    this.byPhase = { ...data.byPhase };
-    this.byAgent = { ...data.byAgent };
-    this.byTask = data.byTask ? { ...data.byTask } : {};
-    this.totalCachedInput = data.cachedInput ?? 0;
+    this.inner = new FrameworkTokenTracker();
+    this.inner.loadFromAggregates({
+      total: data.total,
+      byPhase: data.byPhase,
+      byAgent: data.byAgent,
+      byTask: data.byTask,
+      byWorkItem: data.byTask,
+      cachedInput: data.cachedInput,
+    });
   }
 
   /** Export current state for checkpoint serialization. */
   toCheckpointData(): TokenCheckpointData {
+    const snap = this.inner.toCheckpointData();
     return {
-      total: this.total,
-      byPhase: this.getByPhase(),
-      byAgent: this.getByAgent(),
-      ...(Object.keys(this.byTask).length > 0 ? { byTask: this.getByTask() } : {}),
-      ...(this.totalCachedInput > 0 ? { cachedInput: this.totalCachedInput } : {}),
+      total: snap.total,
+      byPhase: snap.byPhase ?? {},
+      byAgent: snap.byAgent ?? {},
+      ...(snap.byTask && Object.keys(snap.byTask).length > 0 ? { byTask: snap.byTask } : {}),
+      ...(snap.cachedInput && snap.cachedInput > 0 ? { cachedInput: snap.cachedInput } : {}),
     };
   }
 }

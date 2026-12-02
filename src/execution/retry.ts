@@ -1,3 +1,7 @@
+import {
+  RetryExecutor as FrameworkRetryExecutor,
+  type RateLimitGate,
+} from '@cadre-dev/framework/runtime';
 import { AgentInvocation, AgentResult, AgentLauncherFn } from '../agents/types.js';
 import {
   isRateLimitErrorText,
@@ -18,6 +22,8 @@ export interface LoggerLike {
 export interface RetryExecutorOptions {
   /** Custom sleep function (default: abortable setTimeout). */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Optional shared RateLimitGate from AgentLauncher. */
+  rateLimitGate?: RateLimitGate;
 }
 
 /** Configuration options for retry behaviour. */
@@ -75,239 +81,221 @@ export function isTransientInfraResult(result: AgentResult): boolean {
   return isRateLimitErrorText(errorText) || isTransportErrorText(errorText);
 }
 
+class FailedInvocationError extends Error {
+  constructor(
+    readonly result: AgentResult,
+    readonly infra: boolean,
+  ) {
+    super(result.error ?? 'unknown error');
+    this.name = 'FailedInvocationError';
+  }
+}
+
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return abortableSleep(ms, signal, 'Retry cancelled while waiting for backoff');
 }
 
 /**
- * Compute delay for next logical retry attempt using standard exponential backoff.
- */
-function computeLogicalDelay(
-  attempt: number,
-  baseDelayMs: number,
-  maxDelayMs: number,
-): number {
-  if (baseDelayMs <= 0) return 0;
-  const exponential = baseDelayMs * Math.pow(2, attempt - 1);
-  const jitter = Math.random() * baseDelayMs * 0.5;
-  return Math.min(exponential + jitter, maxDelayMs);
-}
-
-/**
- * Compute delay for next transient infrastructure retry attempt.
- * Uses a fast profile (250ms–2s) so transport hiccups recover quickly while
- * rate-limit pauses are coordinated globally by AgentLauncher's shared gate.
- */
-function computeInfraDelay(
-  infraAttempt: number,
-  baseDelayMs: number,
-  maxDelayMs: number,
-): number {
-  if (baseDelayMs <= 0 || maxDelayMs <= 0) return 0;
-  const exponential = 250 * Math.pow(2, infraAttempt - 1);
-  const jitter = Math.random() * 100;
-  return Math.min(exponential + jitter, 2_000, maxDelayMs);
-}
-
-/**
- * Executes agent invocations with retry logic and optional recovery escalation.
+ * Thin AAMF adapter over `@cadre-dev/framework/runtime`'s dual-budget
+ * `RetryExecutor`.
  *
- * Transient infrastructure failures (`rate-limit` / `transport`) are tracked
- * with an independent `maxInfraRetries` counter so they never consume a task's
- * `maxAttempts` (`maxRetriesPerTask`) budget. Genuine logical/parity failures
- * use standard exponential backoff and escalate to `onExhausted` once
- * `maxAttempts` is reached.
+ * Delegates independent infrastructure vs. logical retry budgeting, backoff
+ * calculation, and recovery escalation to Cadre while keeping AAMF's
+ * `AgentResult` contract and `parity-failure-resolver` escalation local.
  */
 export class RetryExecutor {
+  private readonly frameworkRetry: FrameworkRetryExecutor;
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly rateLimitGate?: RateLimitGate;
 
   constructor(
     private launcher: AgentLauncherFn,
     private logger: LoggerLike,
     options?: RetryExecutorOptions,
   ) {
+    this.frameworkRetry = new FrameworkRetryExecutor({
+      debug: () => {},
+      info: (msg, ctx) => logger.info(msg, ctx as Record<string, unknown> | undefined),
+      warn: (msg, ctx) => logger.warn(msg, ctx as Record<string, unknown> | undefined),
+      error: (msg, ctx) => logger.error(msg, ctx as Record<string, unknown> | undefined),
+    });
     this.sleepFn = options?.sleep ?? defaultSleep;
+    this.rateLimitGate = options?.rateLimitGate;
   }
 
   /** Execute with retries and exponential backoff. Returns the result of the last attempt. */
   async executeWithRetry(invocation: AgentInvocation, options: RetryOptions): Promise<RetryResult> {
     let lastResult: AgentResult | null = null;
+    let totalAttempts = 0;
+    let totalInfraRetries = 0;
     let recoveryAttempted = false;
+
     const taskId = invocation.workItemId || undefined;
     const label = `${invocation.agent}${taskId ? ` (${taskId})` : ''}`;
     const baseDelayMs = options.initialDelayMs ?? 1_000;
     const maxDelayMs = options.maxDelayMs ?? 30_000;
     const maxInfraRetries = options.maxInfraRetries ?? 10;
 
-    let totalAttempts = 0;
-    let logicalAttempts = 0;
-    let infraRetries = 0;
+    if (options.signal?.aborted) {
+      throw new Error(`Retry cancelled before attempt 1 for ${label}`);
+    }
 
-    /** Run a single invocation with transparent retries against the shared infra budget. */
-    const runWithInfraBudget = async (
-      buildInv: () => AgentInvocation,
-      invLabel: string,
-    ): Promise<{ result: AgentResult; infraExhausted: boolean }> => {
-      while (true) {
-        if (options.signal?.aborted) {
-          throw new Error(`Retry cancelled before launching ${invLabel}`);
-        }
-        totalAttempts++;
-        const result = await this.launcher(buildInv());
-        lastResult = result;
-
-        if (result.success || !isTransientInfraResult(result)) {
-          return { result, infraExhausted: false };
-        }
-
-        if (options.signal?.aborted) {
-          throw new Error(`Retry cancelled after failed attempt for ${invLabel}`);
-        }
-
-        const errorText = result.error ?? 'unknown error';
-        if (infraRetries >= maxInfraRetries) {
-          this.logger.error(
-            `Infrastructure retry budget exhausted (${infraRetries}/${maxInfraRetries}) for ${invLabel}: ${errorText}`,
-          );
-          return { result, infraExhausted: true };
-        }
-
-        infraRetries++;
-        const kind = result.extensions?.failureKind
-          ?? (isRateLimitErrorText(errorText) ? 'rate-limit' : 'transport');
-        this.logger.warn(
-          `Transient ${kind} failure for ${invLabel} — infra retry ${infraRetries}/${maxInfraRetries} ` +
-          `(not consuming task retry budget ${logicalAttempts}/${options.maxAttempts}): ${errorText}`,
-        );
-        if (options.onInfraRetry) {
-          await options.onInfraRetry(infraRetries, errorText, result);
-        }
-        const delay = computeInfraDelay(infraRetries, baseDelayMs, maxDelayMs);
-        if (delay > 0) {
-          await this.sleepFn(delay, options.signal);
-        }
+    const runInvocation = async (inv: AgentInvocation): Promise<AgentResult> => {
+      if (options.signal?.aborted) {
+        throw new Error(`Retry cancelled before launching ${label}`);
       }
+      totalAttempts += 1;
+      const result = await this.launcher(inv);
+      lastResult = result;
+      if (result.success) {
+        return result;
+      }
+      if (options.signal?.aborted) {
+        throw new Error(`Retry cancelled after failed attempt for ${label}`);
+      }
+      throw new FailedInvocationError(result, isTransientInfraResult(result));
     };
 
-    while (logicalAttempts < options.maxAttempts) {
-      if (options.signal?.aborted) {
-        throw new Error(`Retry cancelled before attempt ${logicalAttempts + 1} for ${label}`);
-      }
-      const currentLogicalAttempt = logicalAttempts + 1;
-      this.logger.info(`Attempt ${currentLogicalAttempt}/${options.maxAttempts} for ${label}`);
-
-      const { result, infraExhausted } = await runWithInfraBudget(
-        () => ({
-          ...invocation,
-          extensions: {
-            ...invocation.extensions,
-            attemptNumber: currentLogicalAttempt,
-            maxAttempts: options.maxAttempts,
-          },
-        }),
-        label,
-      );
-      lastResult = result;
-
-      if (result.success) {
-        return {
-          ...result,
-          attempts: totalAttempts,
-          infraRetries,
-          recoveryAttempted,
-          wasRetry: totalAttempts > 1,
-        };
-      }
-
-      if (infraExhausted) {
-        return {
-          ...result,
-          attempts: totalAttempts,
-          infraRetries,
-          recoveryAttempted: false,
-          wasRetry: totalAttempts > 1,
-        };
-      }
-
-      logicalAttempts++;
-      const errorText = result.error ?? 'unknown error';
-
-      // Notify caller of retry (e.g. for checkpoint writes)
-      if (logicalAttempts < options.maxAttempts && options.onRetry) {
-        await options.onRetry(logicalAttempts, errorText);
-      }
-
-      // Wait before next attempt (skip delay after last attempt)
-      if (logicalAttempts < options.maxAttempts) {
-        const delay = computeLogicalDelay(logicalAttempts, baseDelayMs, maxDelayMs);
-        if (delay > 0) {
-          await this.sleepFn(delay, options.signal);
+    const fwResult = await this.frameworkRetry.execute<AgentResult>({
+      description: label,
+      maxAttempts: options.maxAttempts,
+      maxInfraRetries,
+      baseDelayMs,
+      maxDelayMs,
+      signal: options.signal,
+      sleep: this.sleepFn,
+      rateLimitGate: this.rateLimitGate,
+      isInfraFailure: (err) => err instanceof FailedInvocationError && err.infra,
+      computeDelay: (attempt, _err, defaults) => {
+        if (defaults.baseDelayMs <= 0) return 0;
+        const exponential = defaults.baseDelayMs * Math.pow(2, attempt - 1);
+        const jitter = Math.random() * defaults.baseDelayMs * 0.5;
+        return Math.min(exponential + jitter, defaults.maxDelayMs);
+      },
+      computeInfraDelay: (infraAttempt, _err, defaults) => {
+        if (defaults.baseDelayMs <= 0 || defaults.maxDelayMs <= 0) return 0;
+        const exponential = 250 * Math.pow(2, infraAttempt - 1);
+        const jitter = Math.random() * 100;
+        return Math.min(exponential + jitter, 2_000, defaults.maxDelayMs);
+      },
+      onRetry: async (attempt, err) => {
+        const msg = err instanceof FailedInvocationError ? (err.result.error ?? 'unknown error') : String(err);
+        await options.onRetry?.(attempt, msg);
+      },
+      onInfraRetry: async (infraAttempt, err) => {
+        totalInfraRetries += 1;
+        if (err instanceof FailedInvocationError && options.onInfraRetry) {
+          await options.onInfraRetry(infraAttempt, err.result.error ?? 'unknown error', err.result);
         }
-      }
-    }
+      },
+      fn: async (attempt) => runInvocation({
+        ...invocation,
+        extensions: {
+          ...invocation.extensions,
+          attemptNumber: attempt,
+          maxAttempts: options.maxAttempts,
+        },
+      }),
+      onExhausted: options.onExhausted && taskId
+        ? async (err) => {
+            const errorStr = err instanceof FailedInvocationError
+              ? (err.result.error ?? 'unknown')
+              : (lastResult?.error ?? 'unknown');
+            const recoveryInvocation = await options.onExhausted!(taskId, errorStr);
+            if (!recoveryInvocation) return null;
 
-    // All non-infrastructure retries exhausted — attempt recovery escalation
-    if (options.onExhausted && taskId) {
-      const errorStr = lastResult?.error ?? 'unknown';
-      const recoveryInvocation = await options.onExhausted(taskId, errorStr);
+            this.logger.info(`Attempting parity-failure-resolver for ${taskId}`);
+            recoveryAttempted = true;
 
-      if (recoveryInvocation) {
-        this.logger.info(`Attempting parity-failure-resolver for ${taskId}`);
-        recoveryAttempted = true;
-        const { result: recoveryResult } = await runWithInfraBudget(
-          () => recoveryInvocation,
-          `${recoveryInvocation.agent} (${taskId})`,
-        );
-
-        if (recoveryResult.success) {
-          // Recovery succeeded — retry original once more
-          this.logger.info(`Recovery succeeded, retrying original task ${taskId}`);
-          const { result: retryResult } = await runWithInfraBudget(
-            () => ({
-              ...invocation,
-              extensions: {
-                ...invocation.extensions,
-                attemptNumber: logicalAttempts + 1,
-                maxAttempts: options.maxAttempts,
+            const remainingInfra = Math.max(0, maxInfraRetries - totalInfraRetries);
+            const recOutcome = await this.frameworkRetry.execute<AgentResult>({
+              description: `${recoveryInvocation.agent} (${taskId})`,
+              maxAttempts: 1,
+              maxInfraRetries: remainingInfra,
+              baseDelayMs,
+              maxDelayMs,
+              signal: options.signal,
+              sleep: this.sleepFn,
+              rateLimitGate: this.rateLimitGate,
+              isInfraFailure: (e) => e instanceof FailedInvocationError && e.infra,
+              computeInfraDelay: (infraAttempt, _e, defaults) => {
+                if (defaults.baseDelayMs <= 0 || defaults.maxDelayMs <= 0) return 0;
+                return Math.min(250 * Math.pow(2, infraAttempt - 1) + Math.random() * 100, 2_000, defaults.maxDelayMs);
               },
-            }),
-            label,
-          );
-          lastResult = retryResult;
+              onInfraRetry: async (_n, e) => {
+                totalInfraRetries += 1;
+                if (e instanceof FailedInvocationError && options.onInfraRetry) {
+                  await options.onInfraRetry(totalInfraRetries, e.result.error ?? 'unknown error', e.result);
+                }
+              },
+              fn: async () => runInvocation(recoveryInvocation),
+            });
 
-          return {
-            ...retryResult,
-            attempts: totalAttempts,
-            infraRetries,
-            recoveryAttempted: true,
-            wasRetry: true,
-          };
-        }
+            if (recOutcome.success) {
+              this.logger.info(`Recovery succeeded, retrying original task ${taskId}`);
+              const retryRemainingInfra = Math.max(0, maxInfraRetries - totalInfraRetries);
+              const postRecoveryOutcome = await this.frameworkRetry.execute<AgentResult>({
+                description: label,
+                maxAttempts: 1,
+                maxInfraRetries: retryRemainingInfra,
+                baseDelayMs,
+                maxDelayMs,
+                signal: options.signal,
+                sleep: this.sleepFn,
+                rateLimitGate: this.rateLimitGate,
+                isInfraFailure: (e) => e instanceof FailedInvocationError && e.infra,
+                computeInfraDelay: (infraAttempt, _e, defaults) => {
+                  if (defaults.baseDelayMs <= 0 || defaults.maxDelayMs <= 0) return 0;
+                  return Math.min(250 * Math.pow(2, infraAttempt - 1) + Math.random() * 100, 2_000, defaults.maxDelayMs);
+                },
+                onInfraRetry: async (_n, e) => {
+                  totalInfraRetries += 1;
+                  if (e instanceof FailedInvocationError && options.onInfraRetry) {
+                    await options.onInfraRetry(totalInfraRetries, e.result.error ?? 'unknown error', e.result);
+                  }
+                },
+                fn: async () => runInvocation({
+                  ...invocation,
+                  extensions: {
+                    ...invocation.extensions,
+                    attemptNumber: options.maxAttempts + 1,
+                    maxAttempts: options.maxAttempts,
+                  },
+                }),
+              });
+              return postRecoveryOutcome.success ? (postRecoveryOutcome.result ?? null) : null;
+            }
+            return null;
+          }
+        : undefined,
+    });
 
-        lastResult = recoveryResult;
-      }
+    if (options.signal?.aborted && !fwResult.success) {
+      throw new Error(fwResult.error ?? `Retry cancelled for ${label}`);
     }
+
+    const baseResult: AgentResult = fwResult.result ?? lastResult ?? {
+      agent: invocation.agent,
+      workItemId: invocation.workItemId,
+      exitCode: 1,
+      success: false,
+      timedOut: false,
+      duration: 0,
+      stdout: '',
+      stderr: '',
+      tokenUsage: null,
+      outputPath: invocation.outputPath,
+      outputExists: false,
+      error: fwResult.error ?? 'all retries exhausted',
+      extensions: {},
+    };
 
     return {
-      ...(lastResult ?? {
-        agent: invocation.agent,
-        workItemId: invocation.workItemId,
-        exitCode: 1,
-        success: false,
-        timedOut: false,
-        duration: 0,
-        stdout: '',
-        stderr: '',
-        tokenUsage: null,
-        outputPath: invocation.outputPath,
-        outputExists: false,
-        error: 'all retries exhausted',
-        extensions: {},
-      }),
+      ...baseResult,
       attempts: totalAttempts,
-      infraRetries,
+      infraRetries: totalInfraRetries,
       recoveryAttempted,
       wasRetry: totalAttempts > 1,
-    } as RetryResult;
+    };
   }
 }

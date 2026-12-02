@@ -304,7 +304,11 @@ export async function launchDocWriter(
 
 function createSuiteRetryRunner(ctx: MigrationFlowContext, signal: AbortSignal) {
   const backoff = ctx.config.options.rateLimitBackoff;
-  const retryExec = new RetryExecutor(inv => launchAgentWithEvents(ctx, inv, signal), ctx.logger);
+  const retryExec = new RetryExecutor(
+    inv => launchAgentWithEvents(ctx, inv, signal),
+    ctx.logger,
+    { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
+  );
   return (inv: ReturnType<typeof buildInvocation>) => retryExec.executeWithRetry(inv, {
     maxAttempts: ctx.config.options.maxRetriesPerTask,
     maxInfraRetries: backoff.maxInfraRetries,

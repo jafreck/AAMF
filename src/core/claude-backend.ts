@@ -1,19 +1,19 @@
-import type {
-  AgentInvocationOptions,
-  BackendRuntimeConfig,
-  BackendLoggerLike,
-  AgentBackend,
-  AgentInvocation as FrameworkInvocation,
-  AgentResult as FrameworkResult,
+import {
+  ClaudeBackend as FrameworkClaudeBackend,
+  parseClaudeJsonEnvelope as frameworkParseClaudeJsonEnvelope,
+  type AgentInvocationOptions,
+  type BackendRuntimeConfig,
+  type BackendLoggerLike,
+  type AgentBackend,
+  type AgentInvocation as FrameworkInvocation,
+  type AgentResult as FrameworkResult,
 } from '@cadre-dev/framework/runtime';
 import type { AgentResult, ScenarioCapability } from '../agents/types.js';
 import type { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
-import { extractTokenUsageFields } from './output-artifact-tracker.js';
 import {
   buildScenarioInvocationRequest,
   getAuthorizedMcpServers,
   requireAgentName,
-  runBackendInvocation,
 } from './copilot-backend.js';
 
 const CLAUDE_DELEGATION_TOOLS = ['Task', 'TaskOutput', 'Agent'] as const;
@@ -25,46 +25,26 @@ export interface ClaudeJsonEnvelope {
   error?: string;
 }
 
-function extractClaudeText(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value)) return value.map(extractClaudeText).filter(Boolean).join('');
-  if (!value || typeof value !== 'object') return '';
-
-  const record = value as Record<string, unknown>;
-  if (typeof record.text === 'string') return record.text;
-  if (typeof record.content === 'string') return record.content;
-  if (Array.isArray(record.content)) return extractClaudeText(record.content);
-  return '';
-}
-
-/** Unwrap Claude Code's JSON result while retaining stdout unchanged for logs. */
+/** Unwrap Claude Code's JSON result via `@cadre-dev/framework/runtime`. */
 export function parseClaudeJsonEnvelope(stdout: string): ClaudeJsonEnvelope {
-  try {
-    const parsed = JSON.parse(stdout.trim()) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { textContent: stdout, tokenUsage: null, isError: false };
-    }
-
-    const envelope = parsed as Record<string, unknown>;
-    const textContent = typeof envelope.result === 'string'
-      ? envelope.result
-      : extractClaudeText(envelope.message ?? envelope.content);
-    const usage = envelope.usage && typeof envelope.usage === 'object'
-      ? envelope.usage as Record<string, unknown>
-      : undefined;
-    const tokenUsage = extractTokenUsageFields(usage) ?? null;
-    const isError = envelope.is_error === true || envelope.subtype === 'error';
-    const error = isError
-      ? (typeof envelope.error === 'string'
-          ? envelope.error
-          : typeof envelope.result === 'string'
-            ? envelope.result
-            : 'Claude Code returned an error result')
-      : undefined;
-    return { textContent: textContent || stdout, tokenUsage, isError, error };
-  } catch {
+  const parsed = frameworkParseClaudeJsonEnvelope(stdout);
+  if (!parsed) {
     return { textContent: stdout, tokenUsage: null, isError: false };
   }
+  const tokenUsage: AgentResult['tokenUsage'] = parsed.tokenUsage
+    ? {
+        input: parsed.tokenUsage.input,
+        output: parsed.tokenUsage.output,
+        ...(parsed.tokenUsage.cachedInput !== undefined ? { cachedInput: parsed.tokenUsage.cachedInput } : {}),
+        ...(parsed.tokenUsage.cacheWriteInput !== undefined ? { cacheWriteInput: parsed.tokenUsage.cacheWriteInput } : {}),
+      }
+    : null;
+  return {
+    textContent: parsed.result ?? stdout,
+    tokenUsage,
+    isError: parsed.isError,
+    error: parsed.isError ? (parsed.errorMessage ?? 'Claude Code returned an error result') : undefined,
+  };
 }
 
 function getClaudeBuiltInTools(capabilityList: readonly ScenarioCapability[]): string[] {
@@ -77,28 +57,41 @@ function getClaudeBuiltInTools(capabilityList: readonly ScenarioCapability[]): s
   ];
 }
 
-/** Claude Code backend with appended-system instructions and JSON envelopes. */
+/**
+ * Thin AAMF adapter over `@cadre-dev/framework/runtime`'s `ClaudeBackend`.
+ *
+ * Maps scenario instructions, invocation requests, and capability-derived
+ * tool/MCP policies into a framework `AgentInvocation`, delegating CLI spawning,
+ * JSON envelope parsing, and transient-error normalization to Cadre.
+ */
 export class AamfClaudeBackend implements AgentBackend {
   readonly name = 'claude';
-  private readonly cliCommand: string;
-  private readonly defaultTimeout: number;
-  private readonly defaultModel: string | undefined;
-  private readonly extraPath: string[];
+  private readonly inner: FrameworkClaudeBackend;
 
   constructor(
     config: BackendRuntimeConfig,
-    private readonly logger: BackendLoggerLike,
+    logger: BackendLoggerLike,
     private readonly catalog: ScenarioPromptCatalog,
   ) {
-    const options = config.agent.claude as Record<string, unknown> | undefined;
-    this.cliCommand = (typeof options?.cliCommand === 'string' && options.cliCommand.trim()) || 'claude';
-    this.defaultTimeout = config.agent.timeout ?? 120_000;
-    this.defaultModel = config.agent.model;
-    this.extraPath = config.environment.extraPath ?? [];
+    const claudeConfig: BackendRuntimeConfig = {
+      ...config,
+      environment: {
+        extraPath: config.environment?.extraPath ?? [],
+      },
+      agent: {
+        ...config.agent,
+        claude: {
+          ...config.agent.claude,
+          mcpConfigFormat: 'wrapped',
+          structuredUsageOnly: true,
+        },
+      },
+    };
+    this.inner = new FrameworkClaudeBackend(claudeConfig, logger);
   }
 
   async init(): Promise<void> {
-    this.logger.debug(`AamfClaudeBackend initialized (cli: ${this.cliCommand}, promptDelivery: appended-system, outputFormat: json)`);
+    await this.inner.init();
   }
 
   async invoke(
@@ -113,37 +106,18 @@ export class AamfClaudeBackend implements AgentBackend {
       ...builtInTools,
       ...Object.keys(mcpServers ?? {}).map(name => `mcp__${name}__*`),
     ];
-    const args: string[] = [
-      '-p', buildScenarioInvocationRequest(invocation, worktreePath),
-      '--append-system-prompt', scenario.instructions,
-      '--output-format', 'json',
-      '--tools', builtInTools.join(','),
-      '--allowedTools', allowedTools.join(','),
-      '--disallowedTools', CLAUDE_DELEGATION_TOOLS.join(','),
-    ];
-    const model = invocation.modelOverride ?? this.defaultModel;
-    if (model) args.push('--model', model);
-    if (mcpServers) {
-      args.push('--mcp-config', JSON.stringify({ mcpServers }));
-      args.push('--strict-mcp-config');
-    }
 
-    return runBackendInvocation({
-      backendName: 'claude',
-      cliCommand: this.cliCommand,
-      args,
-      invocation,
-      worktreePath,
-      timeout: invocation.timeout ?? this.defaultTimeout,
-      extraPath: this.extraPath,
-      logger: this.logger,
-      model,
-      controls,
-      detectBackendError: result => {
-        const envelope = parseClaudeJsonEnvelope(result.stdout);
-        return envelope.isError ? envelope.error : undefined;
-      },
-      extractTokenUsage: stdout => parseClaudeJsonEnvelope(stdout).tokenUsage,
-    });
+    const enrichedInvocation: FrameworkInvocation = {
+      ...invocation,
+      systemPrompt: scenario.instructions,
+      prompt: buildScenarioInvocationRequest(invocation, worktreePath),
+      builtInTools,
+      allowedTools,
+      disallowedTools: [...CLAUDE_DELEGATION_TOOLS],
+      mcpServers,
+      strictMcpConfig: Boolean(mcpServers),
+    };
+
+    return this.inner.invoke(enrichedInvocation, worktreePath, controls);
   }
 }

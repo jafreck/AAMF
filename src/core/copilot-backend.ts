@@ -1,14 +1,7 @@
-import { join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
-import { readFile, unlink } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import {
-  isCopilotCliInvocationError,
+  CopilotBackend as FrameworkCopilotBackend,
   parseCopilotJsonl as frameworkParseCopilotJsonl,
-  parseCopilotUsageFile,
-  spawnProcess,
-  stripVSCodeEnv,
-  trackProcess,
   type AgentInvocationOptions,
   type BackendRuntimeConfig,
   type BackendLoggerLike,
@@ -17,11 +10,9 @@ import {
   type AgentResult as FrameworkResult,
   type CopilotJsonlEvent,
 } from '@cadre-dev/framework/runtime';
-import type { AgentName, AgentResult, ScenarioCapability } from '../agents/types.js';
+import type { AgentName, ScenarioCapability } from '../agents/types.js';
 import { AGENT_REGISTRY } from '../agents/registry.js';
 import type { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
-import { fileExists } from '../util/fs.js';
-import { trackActiveProcess } from '../util/process.js';
 import {
   classifyTransientFailure,
   parseRetryAfterMs,
@@ -54,7 +45,7 @@ export interface CopilotSessionError {
 
 /**
  * Parse copilot JSONL stdout via `@cadre-dev/framework/runtime`'s message-ID-aware
- * parser and enrich session errors with AAMF transient-failure classification and
+ * parser and enrich session errors with transient-failure classification and
  * Retry-After extraction.
  */
 export function parseCopilotJsonl(stdout: string): {
@@ -156,31 +147,7 @@ export function summarizeToolCalls(toolCalls: Array<{ name: string; status: stri
   return [...counts.entries()].map(([name, count]) => `${name}(${count})`).join(', ');
 }
 
-// ─── Shared CLI backend process execution & prompt helpers ───────────────────
-
-export interface SpawnResult {
-  stdout: string;
-  stderr: string;
-  exitCode: number | null;
-  timedOut: boolean;
-}
-
-function buildBackendEnv(
-  invocation: FrameworkInvocation,
-  worktreePath: string,
-  extraPath: string[],
-): Record<string, string | undefined> {
-  const env = stripVSCodeEnv({ ...process.env });
-  env['CADRE_WORK_ITEM_ID'] = invocation.workItemId;
-  env['CADRE_WORKTREE_PATH'] = worktreePath;
-  env['CADRE_PHASE'] = String(invocation.phase);
-  if (invocation.sessionId) env['CADRE_SESSION_ID'] = invocation.sessionId;
-  if (extraPath.length > 0) {
-    const separator = process.platform === 'win32' ? ';' : ':';
-    env['PATH'] = [...extraPath, env['PATH'] ?? ''].join(separator);
-  }
-  return env;
-}
+// ─── Scenario prompt & capability policy helpers ─────────────────────────────
 
 export function requireAgentName(value: string): AgentName {
   if (!Object.hasOwn(AGENT_REGISTRY, value)) {
@@ -242,113 +209,7 @@ export function getAuthorizedMcpServers(
   return Object.keys(authorized).length > 0 ? authorized : undefined;
 }
 
-export interface RunBackendInvocationOptions {
-  readonly backendName: 'copilot' | 'claude';
-  readonly cliCommand: string;
-  readonly args: string[];
-  readonly invocation: FrameworkInvocation;
-  readonly worktreePath: string;
-  readonly timeout: number;
-  readonly extraPath: readonly string[];
-  readonly logger: BackendLoggerLike;
-  readonly model: string | undefined;
-  readonly controls?: AgentInvocationOptions;
-  readonly detectBackendError?: (result: SpawnResult) => string | undefined;
-  readonly extractTokenUsage?: (stdout: string) => AgentResult['tokenUsage'];
-  readonly usageFilePath?: string;
-}
-
-/** Shared process, environment, timeout, logging, and result construction path. */
-export async function runBackendInvocation(options: RunBackendInvocationOptions): Promise<FrameworkResult> {
-  const startTime = Date.now();
-  const { invocation } = options;
-  options.logger.info(`Launching agent (${options.backendName}): ${invocation.agent}`, {
-    workItemId: invocation.workItemId,
-    phase: invocation.phase,
-  });
-
-  const { promise, process: child } = spawnProcess(options.cliCommand, options.args, {
-    cwd: options.worktreePath,
-    env: buildBackendEnv(invocation, options.worktreePath, [...options.extraPath]),
-    timeout: options.timeout,
-    exitCloseGraceMs: 1200,
-    signal: options.controls?.signal,
-    onData: options.controls?.onData,
-  });
-  trackProcess(child);
-  trackActiveProcess(child);
-  const result = await promise;
-  const cancelled = options.controls?.signal?.aborted === true;
-  const backendError = options.detectBackendError?.(result);
-  const success = result.exitCode === 0 && !result.timedOut && !cancelled && !backendError;
-  const duration = Date.now() - startTime;
-  const outputExists = await fileExists(invocation.outputPath);
-
-  let usageFileResult: ReturnType<typeof parseCopilotUsageFile> = null;
-  if (options.usageFilePath) {
-    try {
-      const usageJson = await readFile(options.usageFilePath, 'utf-8');
-      usageFileResult = parseCopilotUsageFile(usageJson, options.model);
-    } catch {
-      // Usage file may not exist on older CLIs, mocked spawns, or killed processes
-    } finally {
-      try {
-        await unlink(options.usageFilePath);
-      } catch {
-        // Best-effort cleanup
-      }
-    }
-  }
-
-  const fallbackUsage = usageFileResult ? null : (options.extractTokenUsage?.(result.stdout) ?? null);
-  const tokenUsage = usageFileResult
-    ? usageFileResult.tokenUsage
-    : fallbackUsage
-      ? { ...fallbackUsage, model: options.model ?? 'cli-default' }
-      : null;
-
-  if (success) {
-    options.logger.info(`Agent ${invocation.agent} completed in ${duration}ms`, {
-      workItemId: invocation.workItemId,
-      phase: invocation.phase,
-      data: {
-        tokenUsage,
-        outputExists,
-        ...(usageFileResult?.premiumRequests !== undefined ? { premiumRequests: usageFileResult.premiumRequests } : {}),
-      },
-    });
-  } else {
-    options.logger.error(
-      `Agent ${invocation.agent} failed (exit: ${result.exitCode}, timeout: ${result.timedOut})`,
-      {
-        workItemId: invocation.workItemId,
-        phase: invocation.phase,
-        data: { stderr: result.stderr.slice(0, 500) },
-      },
-    );
-  }
-
-  return {
-    agent: invocation.agent,
-    success,
-    exitCode: result.exitCode,
-    timedOut: result.timedOut,
-    duration,
-    stdout: result.stdout,
-    stderr: result.stderr,
-    tokenUsage,
-    ...(usageFileResult?.premiumRequests !== undefined ? { premiumRequests: usageFileResult.premiumRequests } : {}),
-    outputPath: invocation.outputPath,
-    outputExists,
-    error: success
-      ? undefined
-      : cancelled
-        ? 'Agent invocation cancelled'
-        : (backendError ?? (result.stderr.trim() || (result.timedOut ? 'Agent invocation timed out' : `Exit code: ${result.exitCode}`))),
-  };
-}
-
-// ─── Copilot CLI tool restrictions & backend ─────────────────────────────────
+// ─── Copilot CLI tool restrictions & thin Cadre backend adapter ──────────────
 
 const COPILOT_DELEGATION_TOOLS = ['task', 'list_agents', 'read_agent', 'write_agent'] as const;
 const COPILOT_UNIX_SHELL_TOOLS = ['bash', 'read_bash', 'stop_bash', 'list_bash'] as const;
@@ -394,73 +255,46 @@ export function getCopilotExcludedTools(
   return excluded;
 }
 
-/** Copilot backend with direct user-prompt injection and JSONL output. */
+/**
+ * Thin AAMF adapter over `@cadre-dev/framework/runtime`'s `CopilotBackend`.
+ *
+ * Translates scenario instructions, invocation requests, and capability-derived
+ * tool/MCP restrictions into a framework `AgentInvocation`, delegating all CLI
+ * spawning, usage-file collection, JSONL parsing, and transient-error
+ * normalization to Cadre.
+ */
 export class AamfCopilotBackend implements AgentBackend {
   readonly name = 'copilot';
-  private readonly cliCommand: string;
-  private readonly defaultTimeout: number;
+  private readonly inner: FrameworkCopilotBackend;
   private readonly defaultModel: string | undefined;
-  private readonly allowAllTools: boolean;
-  private readonly allowAllPaths: boolean;
-  private readonly effort: string | undefined;
-  private readonly context: string | undefined;
-  private readonly extraPath: string[];
-  private supportsUsageOutputFile = true;
 
   constructor(
     config: BackendRuntimeConfig,
-    private readonly logger: BackendLoggerLike,
+    logger: BackendLoggerLike,
     private readonly catalog: ScenarioPromptCatalog,
   ) {
-    const options = config.agent.copilot as Record<string, unknown> | undefined;
-    this.cliCommand = (typeof options?.cliCommand === 'string' && options.cliCommand.trim()) || 'copilot';
-    this.defaultTimeout = config.agent.timeout ?? 120_000;
     this.defaultModel = config.agent.model;
-    this.allowAllTools = (options?.allowAllTools as boolean) ?? false;
-    this.allowAllPaths = (options?.allowAllPaths as boolean) ?? false;
-    this.effort = options?.effort as string | undefined;
-    this.context = options?.context as string | undefined;
-    this.extraPath = config.environment.extraPath ?? [];
+    const copilotConfig: BackendRuntimeConfig = {
+      ...config,
+      environment: {
+        extraPath: config.environment?.extraPath ?? [],
+      },
+      agent: {
+        ...config.agent,
+        copilot: {
+          ...config.agent.copilot,
+          noCustomInstructions: true,
+          disableBuiltinMcps: true,
+          excludedToolsFormat: 'csv',
+          structuredUsageOnly: true,
+        },
+      },
+    };
+    this.inner = new FrameworkCopilotBackend(copilotConfig, logger);
   }
 
   async init(): Promise<void> {
-    this.logger.debug(`AamfCopilotBackend initialized (cli: ${this.cliCommand}, promptDelivery: user, outputFormat: json)`);
-  }
-
-  private buildArgs(
-    invocation: FrameworkInvocation,
-    worktreePath: string,
-    model: string | undefined,
-    usageFilePath?: string,
-  ): string[] {
-    const scenario = this.catalog.get(requireAgentName(invocation.agent));
-    const request = buildScenarioInvocationRequest(invocation, worktreePath);
-    const args: string[] = [
-      '-p', `${scenario.instructions}\n\n---\n\n${request}`,
-      '--no-ask-user',
-      '--no-custom-instructions',
-      '--disable-builtin-mcps',
-      '--output-format', 'json',
-    ];
-    if (usageFilePath) {
-      args.push('--usage-output-file', usageFilePath);
-    }
-    if (this.allowAllTools) args.push('--allow-all-tools');
-    if (this.allowAllPaths) args.push('--allow-all-paths');
-    args.push(`--excluded-tools=${getCopilotExcludedTools(scenario.capabilities, { model }).join(',')}`);
-    if (!scenario.capabilities.includes('write')) args.push('--deny-tool=write');
-    if (!scenario.capabilities.includes('execute')) args.push('--deny-tool=shell');
-
-    if (model) args.push('--model', model);
-    if (this.effort) args.push('--effort', this.effort);
-    if (this.context) args.push('--context', this.context);
-    const mcpServers = getAuthorizedMcpServers(scenario.capabilities, invocation.mcpServers);
-    if (mcpServers) {
-      for (const [name, config] of Object.entries(mcpServers)) {
-        args.push('--additional-mcp-config', JSON.stringify({ mcpServers: { [name]: config } }));
-      }
-    }
-    return args;
+    await this.inner.init();
   }
 
   async invoke(
@@ -468,40 +302,23 @@ export class AamfCopilotBackend implements AgentBackend {
     worktreePath: string,
     controls?: AgentInvocationOptions,
   ): Promise<FrameworkResult> {
+    const scenario = this.catalog.get(requireAgentName(invocation.agent));
     const model = invocation.modelOverride ?? this.defaultModel;
-    const usageFilePath = this.supportsUsageOutputFile
-      ? join(tmpdir(), `aamf-copilot-usage-${randomUUID()}.json`)
-      : undefined;
+    const denyTools: string[] = [];
+    if (!scenario.capabilities.includes('write')) denyTools.push('write');
+    if (!scenario.capabilities.includes('execute')) denyTools.push('shell');
 
-    const runWith = (uPath?: string): Promise<FrameworkResult> =>
-      runBackendInvocation({
-        backendName: 'copilot',
-        cliCommand: this.cliCommand,
-        args: this.buildArgs(invocation, worktreePath, model, uPath),
-        invocation,
-        worktreePath,
-        timeout: invocation.timeout ?? this.defaultTimeout,
-        extraPath: this.extraPath,
-        logger: this.logger,
-        model,
-        controls,
-        usageFilePath: uPath,
-        detectBackendError: result => isCopilotCliInvocationError(result.stderr)
-          ? result.stderr.trim() || 'Copilot CLI invocation failed'
-          : undefined,
-      });
+    const mcpServers = getAuthorizedMcpServers(scenario.capabilities, invocation.mcpServers);
+    const enrichedInvocation: FrameworkInvocation = {
+      ...invocation,
+      systemPrompt: scenario.instructions,
+      prompt: buildScenarioInvocationRequest(invocation, worktreePath),
+      promptSeparator: '\n\n---\n\n',
+      excludedTools: getCopilotExcludedTools(scenario.capabilities, { model }),
+      ...(denyTools.length > 0 ? { denyTools } : {}),
+      mcpServers,
+    };
 
-    const result = await runWith(usageFilePath);
-    if (
-      usageFilePath &&
-      !result.success &&
-      result.stderr.toLowerCase().includes('--usage-output-file') &&
-      isCopilotCliInvocationError(result.stderr)
-    ) {
-      this.supportsUsageOutputFile = false;
-      this.logger.warn('Copilot CLI does not support --usage-output-file; retrying without it');
-      return runWith(undefined);
-    }
-    return result;
+    return this.inner.invoke(enrichedInvocation, worktreePath, controls);
   }
 }
