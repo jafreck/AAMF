@@ -1393,12 +1393,13 @@ describe('registerAamfAgentBackends', () => {
     expect(codexUnix).toEqual([
       'task', 'list_agents', 'read_agent', 'write_agent',
       'apply_patch',
-      'bash', 'read_bash', 'write_bash', 'stop_bash', 'list_bash',
+      'bash', 'read_bash', 'stop_bash', 'list_bash',
     ]);
     expect(codexUnix).not.toContain('create');
     expect(codexUnix).not.toContain('edit');
     expect(codexUnix).not.toContain('shell');
     expect(codexUnix).not.toContain('shell_session');
+    expect(codexUnix).not.toContain('write_bash');
 
     const gpt6Unix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-6-astra', platform: 'linux' });
     expect(gpt6Unix).toContain('apply_patch');
@@ -1409,10 +1410,11 @@ describe('registerAamfAgentBackends', () => {
     expect(claudeWin).toEqual([
       'task', 'list_agents', 'read_agent', 'write_agent',
       'create', 'edit',
-      'powershell', 'read_powershell', 'write_powershell', 'stop_powershell', 'list_powershell',
+      'powershell', 'read_powershell', 'stop_powershell', 'list_powershell',
     ]);
     expect(claudeWin).not.toContain('apply_patch');
     expect(claudeWin).not.toContain('bash');
+    expect(claudeWin).not.toContain('write_powershell');
 
     const unknownModel = getCopilotExcludedTools(readOnlyCaps, { platform: 'linux' });
     expect(unknownModel).toEqual(expect.arrayContaining(['apply_patch', 'create', 'edit', 'bash']));
@@ -1551,5 +1553,56 @@ describe('buildBackendRuntimeConfig Copilot option passthrough', () => {
     const rtConfig = buildBackendRuntimeConfig(config);
     expect((rtConfig.agent.copilot as any)?.effort).toBeUndefined();
     expect((rtConfig.agent.copilot as any)?.context).toBeUndefined();
+  });
+});
+
+describe('AgentLauncher output file detection edge cases', () => {
+  it('detects project-relative targetFiles without doubling outputPath and detects deleted files', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-launcher-outputs-'));
+    const targetDir = join(tempDir, 'target');
+    const pkgPath = join(targetDir, 'package.json');
+    const stubPath = join(targetDir, 'stub.ts');
+    const contextPath = join(tempDir, 'context.json');
+    const fakeCli = join(tempDir, 'fake-claude.cjs');
+    await mkdir(targetDir, { recursive: true });
+    await writeFile(pkgPath, '{"name":"demo"}\n');
+    await writeFile(stubPath, '// leftover stub\n');
+    await writeFile(contextPath, JSON.stringify({
+      agent: 'code-migrator',
+      outputPath: targetDir,
+      config: { target: { outputPath: targetDir } },
+      payload: { targetFiles: ['target/package.json', 'target/stub.ts'] },
+    }));
+    await writeFile(fakeCli, [
+      '#!/usr/bin/env node',
+      "const fs = require('node:fs');",
+      `fs.writeFileSync(${JSON.stringify(pkgPath)}, '{"name":"demo","type":"module"}\\n');`,
+      `fs.unlinkSync(${JSON.stringify(stubPath)});`,
+      'process.stdout.write(JSON.stringify({',
+      "  type: 'result', subtype: 'success', is_error: false,",
+      "  result: '```aamf-json\\n{\"status\":\"completed\",\"outputFiles\":[\"target/package.json\"]}\\n```',",
+      '  usage: { input_tokens: 10, output_tokens: 5 }',
+      '}));',
+    ].join('\n'));
+    await chmod(fakeCli, 0o755);
+
+    const catalog = await ScenarioPromptCatalog.load();
+    const config = createMockConfig({
+      target: { language: 'typescript', outputPath: targetDir },
+      agentBackend: { runtime: 'claude-code', cliCommand: fakeCli, timeout: 30_000 },
+    });
+    const launcher = new AgentLauncher(config, tempDir, createSilentLogger(tempDir), catalog);
+    await launcher.init();
+
+    const result = await launcher.launchAgent({
+      agent: 'code-migrator',
+      workItemId: 'fix-1-0',
+      phase: 5,
+      contextPath,
+      outputPath: targetDir,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.extensions.outputFiles).toEqual([pkgPath, stubPath].sort());
   });
 });

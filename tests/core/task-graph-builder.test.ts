@@ -729,6 +729,31 @@ describe('buildTaskGraph', () => {
     expect(consumerTask.dependencies).not.toContain(typeBTask.id);
   });
 
+  it('should strip canonicalized symlinked sourceRoot when mapping target file paths', async () => {
+    const { mkdir, realpath, symlink } = await import('node:fs/promises');
+    const realSource = join(tempDir, 'real-source');
+    const linkedSource = join(tempDir, 'linked-source');
+    await mkdir(realSource, { recursive: true });
+    await symlink(realSource, linkedSource);
+    const canonicalSource = await realpath(realSource);
+
+    const dbPath = join(tempDir, 'kb.db');
+    const db = createTestDb(dbPath);
+    const f1 = insertFile(db, join(canonicalSource, 'calculator.py'), 'python');
+    insertSymbol(db, f1, 'add', 'function', 1, 20);
+    db.close();
+
+    const result = await buildTaskGraph({
+      kbDbPath: dbPath,
+      sourceRoot: linkedSource,
+      maxLinesPerTask: 500,
+      targetLanguage: 'typescript',
+      outputPath: '/out/target',
+    });
+    expect(result.tasks).toHaveLength(1);
+    expect(result.tasks[0]!.targetFiles).toEqual(['/out/target/calculator.ts']);
+  });
+
   it('should handle task-level SCCs from greedy merging', async () => {
     const dbPath = join(tempDir, 'kb.db');
     const db = createTestDb(dbPath);

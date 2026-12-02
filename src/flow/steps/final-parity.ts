@@ -6,11 +6,12 @@
  * fixes via code-migrator, and reports whether more fixes are needed.
  */
 
-import { join } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
-import type { PhaseResult } from '../../agents/types.js';
+import type { AgentResult, PhaseResult } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
+import { FinalParityCheckerSchema } from '../../agents/registry.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens,
   commitForPhase, buildRemediationContext,
@@ -41,6 +42,37 @@ async function rollbackFinalParityCandidate(ctx: MigrationFlowContext): Promise<
   await ctx.checkpoint.invalidateExecutionFromPhase(PHASE.FINAL_PARITY, nodeIdToPhase);
 }
 
+function isUsableFinalParityResult(result: AgentResult): boolean {
+  if (
+    result.agent !== 'final-parity-checker' ||
+    result.exitCode !== 0 ||
+    result.timedOut ||
+    !result.extensions.outputParsed
+  ) {
+    return false;
+  }
+  const parsed = FinalParityCheckerSchema.safeParse(result.extensions.structuredOutput);
+  return parsed.success && (
+    (parsed.data.status === 'completed' && result.success) ||
+    (parsed.data.status === 'needs-review' && !result.success &&
+      result.extensions.structuredStatus === 'needs-review' &&
+      result.extensions.failureKind === 'review-required' &&
+      parsed.data.fixes.length > 0)
+  );
+}
+
+function resolveFixTargetFile(ctx: MigrationFlowContext, targetFile: string): string {
+  if (!targetFile) return targetFile;
+  if (isAbsolute(targetFile)) return resolve(targetFile);
+  const targetRoot = resolve(ctx.config.target.outputPath);
+  const fromProject = resolve(ctx.projectRoot, targetFile);
+  const relFromTarget = relative(targetRoot, fromProject);
+  if (relFromTarget !== '..' && !relFromTarget.startsWith(`..${sep}`) && !isAbsolute(relFromTarget)) {
+    return fromProject;
+  }
+  return resolve(targetRoot, targetFile);
+}
+
 /**
  * Run a single iteration of the final-parity-checker → code-migrator fix loop.
  * Called by `loop({ id: 'final-parity-loop', ... })` in the flow definition.
@@ -57,7 +89,7 @@ export async function runFinalParityIteration(
   const result = await launchAgentWithEvents(ctx, inv, flowCtx.signal);
   recordTokens(ctx, result, PHASE.FINAL_PARITY);
 
-  if (!result.success) {
+  if (!result.success && !isUsableFinalParityResult(result)) {
     const failResult: PhaseResult = {
       phase: 5, name: 'Final Parity Verification', success: false,
       duration: 0, error: result.error, exitCode: result.exitCode ?? undefined, stderr: result.stderr,
@@ -106,19 +138,20 @@ export async function runFinalParityIteration(
       lastSuccessfulStep: 'fix-started',
     });
 
+    const resolvedTargetFile = fix.targetFile ? resolveFixTargetFile(ctx, fix.targetFile) : '';
     const fixRemediation = buildRemediationContext({
       failureKind: 'parity', failureSummary: fix.description, taskId: fixTaskId,
       check: 'final-parity-checker',
       artifactPaths: [
         ...(fix.sourceFile ? [fix.sourceFile] : []),
-        ...(fix.targetFile ? [fix.targetFile] : []),
+        ...(resolvedTargetFile ? [resolvedTargetFile] : []),
       ],
       expectedSuccessCondition: `Parity issue resolved: ${fix.description}`,
     });
 
     const fixCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.FINAL_PARITY, fixTaskId, {
       sourceFiles: fix.sourceFile ? [fix.sourceFile] : [],
-      targetFiles: fix.targetFile ? [fix.targetFile] : [],
+      targetFiles: resolvedTargetFile ? [resolvedTargetFile] : [],
       taskScope: {
         description: `Fix parity issue: ${fix.description}`,
         acceptanceCriteria: [fix.description],

@@ -318,21 +318,32 @@ async function readArtifactContext(contextPath: string): Promise<ArtifactContext
   }
 }
 
-function normalizeInsideRoot(root: string, path: string): string | undefined {
-  const absoluteRoot = resolve(root);
-  const absolutePath = isAbsolute(path) ? resolve(path) : resolve(absoluteRoot, path);
+function isPathInsideRoot(absoluteRoot: string, absolutePath: string): boolean {
   const relativePath = relative(absoluteRoot, absolutePath);
-  if (
+  return !(
     relativePath === '..' ||
     relativePath.startsWith(`..${sep}`) ||
     isAbsolute(relativePath)
-  ) {
-    return undefined;
-  }
-  return absolutePath;
+  );
 }
 
-async function resolveContextOutputScope(contextPath: string): Promise<string[]> {
+function normalizeInsideRoot(root: string, path: string, projectRoot?: string): string | undefined {
+  const absoluteRoot = resolve(root);
+  if (isAbsolute(path)) {
+    const absolutePath = resolve(path);
+    return isPathInsideRoot(absoluteRoot, absolutePath) ? absolutePath : undefined;
+  }
+  if (projectRoot) {
+    const projectRelative = resolve(projectRoot, path);
+    if (isPathInsideRoot(absoluteRoot, projectRelative)) {
+      return projectRelative;
+    }
+  }
+  const targetRelative = resolve(absoluteRoot, path);
+  return isPathInsideRoot(absoluteRoot, targetRelative) ? targetRelative : undefined;
+}
+
+async function resolveContextOutputScope(contextPath: string, projectRoot?: string): Promise<string[]> {
   const context = await readArtifactContext(contextPath);
   if (!context) return [];
 
@@ -345,7 +356,7 @@ async function resolveContextOutputScope(contextPath: string): Promise<string[]>
       ? context.payload.task.files.filter((path): path is string => typeof path === 'string')
       : [];
     return targetRoot
-      ? files.flatMap(path => normalizeInsideRoot(targetRoot, path) ?? [])
+      ? files.flatMap(path => normalizeInsideRoot(targetRoot, path, projectRoot) ?? [])
       : [];
   }
 
@@ -354,12 +365,12 @@ async function resolveContextOutputScope(contextPath: string): Promise<string[]>
     : [];
   if (targetFiles.length === 0) return context.outputPath ? [context.outputPath] : [];
   if (!targetRoot) return [];
-  return targetFiles.flatMap(path => normalizeInsideRoot(targetRoot, path) ?? []);
+  return targetFiles.flatMap(path => normalizeInsideRoot(targetRoot, path, projectRoot) ?? []);
 }
 
-async function snapshotOutputFiles(contextPath: string): Promise<OutputSnapshot> {
+async function snapshotOutputFiles(contextPath: string, projectRoot?: string): Promise<OutputSnapshot> {
   const files = new Map<string, string>();
-  for (const outputPath of await resolveContextOutputScope(contextPath)) {
+  for (const outputPath of await resolveContextOutputScope(contextPath, projectRoot)) {
     if (!(await fileExists(outputPath))) continue;
     const metadata = await stat(outputPath);
     if (metadata.isFile()) files.set(outputPath, await fileSignature(outputPath));
@@ -372,16 +383,18 @@ async function snapshotOutputFiles(contextPath: string): Promise<OutputSnapshot>
   return files;
 }
 
-/** Detect only files created or modified by this invocation. */
+/** Detect files created, modified, or deleted by this invocation. */
 async function detectOutputFiles(
   contextPath: string,
   baseline: OutputSnapshot,
+  projectRoot?: string,
 ): Promise<string[]> {
-  const current = await snapshotOutputFiles(contextPath);
-  return [...current.entries()]
+  const current = await snapshotOutputFiles(contextPath, projectRoot);
+  const changed = [...current.entries()]
     .filter(([path, signature]) => baseline.get(path) !== signature)
-    .map(([path]) => path)
-    .sort();
+    .map(([path]) => path);
+  const deleted = [...baseline.keys()].filter(path => !current.has(path));
+  return [...new Set([...changed, ...deleted])].sort();
 }
 
 async function attributeDeclaredTestOutputs(
@@ -389,6 +402,7 @@ async function attributeDeclaredTestOutputs(
   agent: AgentName,
   stdout: string,
   changedFiles: string[],
+  projectRoot?: string,
 ): Promise<string[]> {
   if (agent !== 'test-writer') return changedFiles;
 
@@ -404,7 +418,7 @@ async function attributeDeclaredTestOutputs(
   const declaredFiles = new Set(
     outputFiles
       .filter((path): path is string => typeof path === 'string')
-      .flatMap(path => normalizeInsideRoot(targetRoot, path) ?? []),
+      .flatMap(path => normalizeInsideRoot(targetRoot, path, projectRoot) ?? []),
   );
   return changedFiles.filter(path => declaredFiles.has(resolve(path)));
 }
@@ -502,8 +516,8 @@ function spawnAgent(command: string, args: string[], opts: { cwd: string; env: R
 }
 
 const COPILOT_DELEGATION_TOOLS = ['task', 'list_agents', 'read_agent', 'write_agent'] as const;
-const COPILOT_UNIX_SHELL_TOOLS = ['bash', 'read_bash', 'write_bash', 'stop_bash', 'list_bash'] as const;
-const COPILOT_WINDOWS_SHELL_TOOLS = ['powershell', 'read_powershell', 'write_powershell', 'stop_powershell', 'list_powershell'] as const;
+const COPILOT_UNIX_SHELL_TOOLS = ['bash', 'read_bash', 'stop_bash', 'list_bash'] as const;
+const COPILOT_WINDOWS_SHELL_TOOLS = ['powershell', 'read_powershell', 'stop_powershell', 'list_powershell'] as const;
 const CLAUDE_DELEGATION_TOOLS = ['Task', 'TaskOutput', 'Agent'] as const;
 
 type CopilotToolProfile = 'apply-patch' | 'split-edit' | 'unknown';
@@ -1110,7 +1124,7 @@ export class AgentLauncher {
     if (invocation.workItemId) invLogger.setTaskId(invocation.workItemId);
     invLogger.setPhase(invocation.phase);
 
-    const outputBaseline = await snapshotOutputFiles(invocation.contextPath);
+    const outputBaseline = await snapshotOutputFiles(invocation.contextPath, this.projectRoot);
 
     // Delegate to framework launcher
     const fwInvocation = toFrameworkInvocation(invocation);
@@ -1160,12 +1174,14 @@ export class AgentLauncher {
     const detectedOutputFiles = await detectOutputFiles(
       invocation.contextPath,
       outputBaseline,
+      this.projectRoot,
     );
     agentResult.extensions.outputFiles = await attributeDeclaredTestOutputs(
       invocation.contextPath,
       invocation.agent,
       stdoutForParsing,
       detectedOutputFiles,
+      this.projectRoot,
     );
 
     // Copilot event summary

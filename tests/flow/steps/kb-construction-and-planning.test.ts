@@ -39,6 +39,7 @@ describe('launchKnowledgeBuilder', () => {
     expect(result.phase).toBe(2);
     expect(result.name).toBe('Knowledge Base Construction');
     expect(result.success).toBe(true);
+    expect(await fileExists(join(env.ctx.paths.knowledgeBaseDir, 'modules'))).toBe(true);
   });
 
   it('should throw MigrationError when knowledge-builder fails', async () => {

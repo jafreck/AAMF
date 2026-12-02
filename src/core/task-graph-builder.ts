@@ -16,6 +16,7 @@
  * @module core/task-graph-builder
  */
 
+import { realpathSync } from 'node:fs';
 import type { MigrationTask, CompilationUnit } from '../agents/types.js';
 
 // ─── Public Types ────────────────────────────────────────────────────────────
@@ -1690,9 +1691,23 @@ function mapSourceToTarget(
 ): string {
   const ext = LANGUAGE_EXTENSIONS[targetLanguage.toLowerCase()] ?? `.${targetLanguage}`;
   let relativePath = sourcePath;
-  if (relativePath.startsWith(sourceRoot)) {
-    relativePath = relativePath.slice(sourceRoot.length);
-    if (relativePath.startsWith('/')) relativePath = relativePath.slice(1);
+  const candidateRoots = [sourceRoot];
+  try {
+    const canonicalRoot = realpathSync(sourceRoot);
+    if (canonicalRoot !== sourceRoot) candidateRoots.push(canonicalRoot);
+  } catch {
+    // Non-existent synthetic sourceRoot in unit tests — use raw sourceRoot only.
+  }
+  for (const root of candidateRoots) {
+    const normalizedRoot = root.endsWith('/') ? root.slice(0, -1) : root;
+    if (relativePath === normalizedRoot) {
+      relativePath = '';
+      break;
+    }
+    if (relativePath.startsWith(`${normalizedRoot}/`)) {
+      relativePath = relativePath.slice(normalizedRoot.length + 1);
+      break;
+    }
   }
   const dotIdx = relativePath.lastIndexOf('.');
   const stem = dotIdx >= 0 ? relativePath.slice(0, dotIdx) : relativePath;
