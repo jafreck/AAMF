@@ -36,6 +36,7 @@ import type { MigrationFlowContext } from '../flow/index.js';
 import { ACTIVE_AGENT_NAMES } from '../agents/registry.js';
 import { clearFreshRunArtifacts } from './run-provenance.js';
 import { TargetChangeSetManager } from './target-change-set.js';
+import { runPreflight, type PreflightReport } from './preflight.js';
 
 export interface RuntimeOptions {
   configPath: string;
@@ -46,6 +47,8 @@ export interface RuntimeOptions {
   logLevel?: 'debug' | 'info' | 'warn' | 'error';
   /** Initialize only checkpoint inspection/reset services; never launch scenarios or compile prompts. */
   stateOnly?: boolean;
+  /** Suppress console logger output (e.g. when printing machine-readable JSON). */
+  silentConsole?: boolean;
 }
 
 export interface RuntimeAgentLauncher {
@@ -181,7 +184,7 @@ export class MigrationRuntime {
     this.logger = new Logger({
       logDir,
       level: options.logLevel ?? 'info',
-      console: true,
+      console: !options.silentConsole,
     });
 
     // 3a. Generate a stable runId for this execution
@@ -278,9 +281,22 @@ export class MigrationRuntime {
       this.progress.reconstructFromCheckpoint(state);
     }
 
-    // Dry run: just validate and log
+    // Dry run: validate config (+ lightweight toolchain check when fully initialized)
     if (this.config.options.dryRun) {
       this.logger.info('Dry run mode — config validated, no migration will be performed');
+      if (this.projectRoot && this.config.source && this.config.target && this.config.agentBackend) {
+        const preflight = await runPreflight({
+          config: this.config,
+          projectRoot: this.projectRoot,
+          paths: this.paths,
+          logger: this.logger,
+          skipIndexing: true,
+          writeReport: false,
+        });
+        for (const err of preflight.errors) {
+          this.logger.warn(`Dry-run preflight issue: ${err}`);
+        }
+      }
       await this.progress.appendEvent('Dry run — validation only');
       return {
         success: true,
@@ -591,6 +607,17 @@ export class MigrationRuntime {
     this.disposeShutdownHandlers();
     await this.releaseRunLock();
     try { await this.logger?.flush(); } catch { /* best effort */ }
+  }
+
+  async preflight(options: { skipIndexing?: boolean; writeReport?: boolean } = {}): Promise<PreflightReport> {
+    return runPreflight({
+      config: this.config,
+      projectRoot: this.projectRoot,
+      paths: this.paths,
+      logger: this.logger,
+      skipIndexing: options.skipIndexing,
+      writeReport: options.writeReport ?? true,
+    });
   }
 
   async getStatus(): Promise<string> {

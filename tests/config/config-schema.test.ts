@@ -853,4 +853,63 @@ describe('MigrationConfigSchema', () => {
       expect(result.success).toBe(false);
     });
   });
+
+  describe('oracle', () => {
+    it('should leave oracle undefined when omitted', () => {
+      const result = MigrationConfigSchema.parse(validConfig);
+      expect(result.oracle).toBeUndefined();
+    });
+
+    it('should accept empty oracle object and all configured commands', () => {
+      expect(MigrationConfigSchema.parse({ ...validConfig, oracle: {} }).oracle).toEqual({});
+
+      const full = MigrationConfigSchema.parse({
+        ...validConfig,
+        oracle: {
+          captureCommand: 'python3 capture_golden.py',
+          verifyCommand: 'cargo test --test golden',
+          differentialCommand: './scripts/diff_oracle.sh',
+          timeout: 60_000,
+        },
+      });
+      expect(full.oracle).toEqual({
+        captureCommand: 'python3 capture_golden.py',
+        verifyCommand: 'cargo test --test golden',
+        differentialCommand: './scripts/diff_oracle.sh',
+        timeout: 60_000,
+      });
+    });
+
+    it('should reject empty command strings, invalid timeout, and unknown keys', () => {
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        oracle: { captureCommand: '' },
+      }).success).toBe(false);
+
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        oracle: { verifyCommand: '' },
+      }).success).toBe(false);
+
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        oracle: { differentialCommand: '' },
+      }).success).toBe(false);
+
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        oracle: { timeout: 0 },
+      }).success).toBe(false);
+
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        oracle: { timeout: 12.5 },
+      }).success).toBe(false);
+
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        oracle: { unknownOption: true },
+      }).success).toBe(false);
+    });
+  });
 });

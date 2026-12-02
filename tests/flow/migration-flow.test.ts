@@ -72,8 +72,10 @@ describe('nodeIdToPhase', () => {
     expect(nodeIdToPhase('kb-index')).toBe(0);
   });
 
-  it('should return 1 for task-graph-construction', () => {
+  it('should return 1 for task-graph-construction and oracle-capture', () => {
     expect(nodeIdToPhase('task-graph-construction')).toBe(1);
+    expect(nodeIdToPhase('oracle-capture')).toBe(1);
+    expect(nodeIdToPhase('oracle-capture-run')).toBe(1);
   });
 
   it('should return 2 for kb-construction and its budget-check', () => {
@@ -91,9 +93,11 @@ describe('nodeIdToPhase', () => {
     expect(nodeIdToPhase('budget-check-4')).toBe(4);
   });
 
-  it('should return 5 for final-parity-loop and final-parity-iteration', () => {
+  it('should return 5 for final-parity-loop, final-parity-iteration, and oracle-verify', () => {
     expect(nodeIdToPhase('final-parity-loop')).toBe(5);
     expect(nodeIdToPhase('final-parity-iteration')).toBe(5);
+    expect(nodeIdToPhase('oracle-verify')).toBe(5);
+    expect(nodeIdToPhase('oracle-verify-run')).toBe(5);
   });
 
   it('should return 6 for all phase-6 nodes', () => {
@@ -141,12 +145,22 @@ describe('buildFlowUpToPhase', () => {
     expect(ids).not.toContain('task-graph-construction');
   });
 
-  it('should truncate to phase 1 (kb-index + task-graph)', () => {
+  it('should truncate to phase 1 (kb-index + task-graph + oracle-capture)', () => {
     const flow = buildFlowUpToPhase(1);
     const ids = flow.nodes.map((n) => n.id);
     expect(ids).toContain('kb-index');
     expect(ids).toContain('task-graph-construction');
+    expect(ids).toContain('oracle-capture');
     expect(ids).not.toContain('kb-construction');
+  });
+
+  it('should truncate to phase 5 (up through oracle-verify)', () => {
+    const flow = buildFlowUpToPhase(5);
+    const ids = flow.nodes.map((n) => n.id);
+    expect(ids).toContain('final-parity-loop');
+    expect(ids).toContain('final-parity-convergence-gate');
+    expect(ids).toContain('oracle-verify');
+    expect(ids).not.toContain('e2e-test-plan');
   });
 
   it('should truncate to phase 2 (up through budget-check-2)', () => {

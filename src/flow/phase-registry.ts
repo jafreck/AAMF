@@ -26,6 +26,8 @@ export const PHASE4_TASKS_OUTPUT_KEY = '__phase4Tasks';
 export const NODE_PHASES: Readonly<Record<string, number>> = {
   'kb-index': 0,
   'task-graph-construction': 1,
+  'oracle-capture': 1,
+  'oracle-capture-run': 1,
   'kb-construction': 2,
   'budget-check-2': 2,
   'migration-planning': 3,
@@ -36,6 +38,8 @@ export const NODE_PHASES: Readonly<Record<string, number>> = {
   'final-parity-loop': 5,
   'final-parity-iteration': 5,
   'final-parity-convergence-gate': 5,
+  'oracle-verify': 5,
+  'oracle-verify-run': 5,
   'e2e-test-plan': 6,
   finalization: 6,
   'e2e-suite-writers': 6,

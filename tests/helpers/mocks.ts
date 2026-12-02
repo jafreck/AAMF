@@ -126,6 +126,7 @@ export function createMockConfig(overrides?: MockConfigOverrides): MigrationConf
       outputPath: '/tmp/target',
       ...(overrides?.target ?? {}),
     },
+    ...(overrides?.oracle !== undefined ? { oracle: overrides.oracle } : {}),
     models: {
       ...(overrides?.models ?? {}),
     },
