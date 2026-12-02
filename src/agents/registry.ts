@@ -1,287 +1,145 @@
 /**
  * @module agents/registry
  *
- * Canonical single source of truth for all scenario metadata in the AAMF system.
- * Combines context/output contracts, artifact policy, phase membership, and
- * backend-neutral capabilities into a single registry.
+ * Canonical single source of truth composing all self-contained scenario
+ * modules. Every scenario's context schema, payload schema, output schema,
+ * capabilities, phase membership, artifact policy, and context-construction
+ * function are defined once in its scenario module and inferred here.
  */
+
 import { z } from 'zod';
 import {
-  AamfOutputBase,
-} from './agent-output-schemas.js';
-import { AGENT_CONTEXT_SCHEMAS, AGENT_NAMES, type AgentName } from './contracts.js';
-import type { JsonSchema, ScenarioCapability } from './types.js';
+  knowledgeBuilderScenario,
+  migrationPlannerScenario,
+  adjudicatorScenario,
+  KnowledgeBuilderSchema,
+  MigrationPlannerSchema,
+  AdjudicatorDecisionSchema,
+  AdjudicatorSchema,
+} from './scenarios/planning-scenarios.js';
+import {
+  codeMigratorScenario,
+  parityVerifierScenario,
+  testWriterScenario,
+  parityFailureResolverScenario,
+  CodeMigratorSchema,
+  ParityVerifierSchema,
+  TestWriterSchema,
+  ParityFailureResolverSchema,
+} from './scenarios/migration-scenarios.js';
+import {
+  finalParityCheckerScenario,
+  e2eTestCrafterScenario,
+  documentationWriterScenario,
+  FinalParityCheckerSchema,
+  E2eSuiteBriefSchema,
+  E2eTestCrafterSchema,
+  DocumentationWriterSchema,
+} from './scenarios/finalization-scenarios.js';
+import {
+  idiomaticReviewerScenario,
+  idiomaticPlannerScenario,
+  idiomaticRefactorerScenario,
+  IdiomaticReviewerSchema,
+  IdiomaticPlannerSchema,
+  IdiomaticRefactorerSchema,
+} from './scenarios/refactor-scenarios.js';
+import type { ScenarioCapability, ScenarioDefinition, JsonSchema } from './scenarios/common.js';
 
-// ─── Registry Entry ──────────────────────────────────────────────────────────
+export {
+  KnowledgeBuilderSchema,
+  MigrationPlannerSchema,
+  AdjudicatorDecisionSchema,
+  AdjudicatorSchema,
+  CodeMigratorSchema,
+  ParityVerifierSchema,
+  TestWriterSchema,
+  ParityFailureResolverSchema,
+  FinalParityCheckerSchema,
+  E2eSuiteBriefSchema,
+  E2eTestCrafterSchema,
+  DocumentationWriterSchema,
+  IdiomaticReviewerSchema,
+  IdiomaticPlannerSchema,
+  IdiomaticRefactorerSchema,
+  type ScenarioDefinition,
+};
 
-export interface AgentRegistryEntry {
-  /** Canonical agent name (must match the AgentName union). */
-  name: AgentName;
-  /** Human-readable description of the agent's purpose. */
-  description: string;
-  /** Zod schema for validating the agent's aamf-json output block. */
-  outputSchema: z.ZodTypeAny;
-  /** Zod schema for the exact JSON context serialized for this agent. */
-  contextSchema: z.ZodTypeAny;
-  /** Whether successful execution must produce at least one filesystem artifact. */
-  artifactPolicy: 'required' | 'structured-only';
-  /** JSON Schema describing the agent's expected aamf-json output contract. */
-  outputJsonSchema: JsonSchema;
-  /** Phase IDs where this agent participates. */
-  phases: readonly number[];
-  /** Backend-neutral operations available to this scenario. */
-  capabilities: readonly ScenarioCapability[];
-}
+// ─── Composed Scenario Registry ──────────────────────────────────────────────
 
-function contractFields(agent: AgentName, outputSchema: z.ZodTypeAny): Pick<
-  AgentRegistryEntry,
-  'contextSchema' | 'outputSchema' | 'outputJsonSchema'
-> {
-  const contextSchema = AGENT_CONTEXT_SCHEMAS[agent];
-  return {
-    contextSchema,
-    outputSchema,
-    outputJsonSchema: z.toJSONSchema(outputSchema, { io: 'input' }) as JsonSchema,
-  };
-}
+export const AGENT_REGISTRY = {
+  'knowledge-builder': knowledgeBuilderScenario,
+  'migration-planner': migrationPlannerScenario,
+  adjudicator: adjudicatorScenario,
+  'code-migrator': codeMigratorScenario,
+  'parity-verifier': parityVerifierScenario,
+  'test-writer': testWriterScenario,
+  'parity-failure-resolver': parityFailureResolverScenario,
+  'final-parity-checker': finalParityCheckerScenario,
+  'e2e-test-crafter': e2eTestCrafterScenario,
+  'documentation-writer': documentationWriterScenario,
+  'idiomatic-reviewer': idiomaticReviewerScenario,
+  'idiomatic-planner': idiomaticPlannerScenario,
+  'idiomatic-refactorer': idiomaticRefactorerScenario,
+} as const;
 
-// ─── Per-Agent Output Schema Extensions ──────────────────────────────────────
-// These extend AamfOutputBase with agent-specific fields.
+export type AgentName = keyof typeof AGENT_REGISTRY;
 
-export const KnowledgeBuilderSchema = AamfOutputBase;
-export const MigrationPlannerSchema = AamfOutputBase;
-export const AdjudicatorDecisionSchema = z.object({
-  selectedOption: z.string().trim().min(1),
-  rationale: z.string().trim().min(1),
-  tradeOffs: z.array(z.string().trim().min(1)).default([]),
-  risks: z.array(z.object({
-    description: z.string().trim().min(1),
-    mitigation: z.string().trim().min(1),
-  })).default([]),
-});
-export const AdjudicatorSchema = AamfOutputBase.extend({
-  outputFiles: z.array(z.string().min(1)).max(0).default([]),
-  decision: AdjudicatorDecisionSchema.optional().describe('Required when status is completed. AAMF persists this decision; do not write files.'),
-}).refine(result => result.status !== 'completed' || result.decision !== undefined, {
-  message: 'Completed adjudication requires a decision',
-  path: ['decision'],
-});
-export const CodeMigratorSchema = AamfOutputBase;
-export const ParityVerifierSchema = AamfOutputBase.extend({
-  parity: z.enum(['pass', 'partial', 'fail']),
-  issues: z.array(z.object({
-    severity: z.enum(['critical', 'major', 'minor']),
-    description: z.string(),
-    details: z.string(),
-    sourceLocation: z.string(),
-    targetLocation: z.string().optional(),
-    suggestedFix: z.string().optional(),
-  })).default([]),
-});
-export const TestWriterSchema = AamfOutputBase;
-export const ParityFailureResolverSchema = AamfOutputBase.extend({
-  failureType: z.enum(['parity', 'build', 'test', 'blocked', 'lint']).optional()
-    .describe('Category of failure resolved during this attempt.'),
-  strategyApplied: z.string().optional()
-    .describe('Concise description of the recovery strategy applied.'),
-  attempts: z.number().int().min(1).optional()
-    .describe('Recovery attempt number (>= 1).'),
-  scopeReduced: z.boolean().optional()
-    .describe('Set to true only when remaining parity issues are out-of-scope or idiomatic target equivalents.'),
-});
-export const FinalParityCheckerSchema = AamfOutputBase.extend({
-  fixes: z.array(z.object({
-    description: z.string().min(1),
-    details: z.string(),
-    sourceFile: z.string().min(1),
-    targetFile: z.string().min(1),
-    sourceLocation: z.string(),
-    targetLocation: z.string().optional(),
-  })).default([]),
-});
-export const E2eSuiteBriefSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  purpose: z.string().default(''),
-  targetFiles: z.array(z.string().min(1)).default([]),
-  kbReferences: z.array(z.string().min(1)).default([]),
-  framework: z.string().default(''),
-  outputLocation: z.string().default(''),
-  scenarios: z.array(z.string().min(1)).default([]),
-});
-export const E2eTestCrafterSchema = AamfOutputBase.extend({
-  outputFiles: z.array(z.string().min(1)).max(0).default([]),
-  suites: z.array(E2eSuiteBriefSchema).default([]),
-});
-export const DocumentationWriterSchema = AamfOutputBase;
-export const IdiomaticReviewerSchema = AamfOutputBase.extend({
-  issues: z.array(z.object({
-    file: z.string().min(1),
-    location: z.string(),
-    category: z.string().optional(),
-    issue: z.string().min(1),
-    suggestion: z.string().min(1),
-    details: z.string(),
-    relatedFiles: z.array(z.string()).optional(),
-  })).default([]),
-});
-export const IdiomaticPlannerSchema = AamfOutputBase.extend({
-  tasks: z.array(z.object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    description: z.string(),
-    files: z.array(z.string().min(1)),
-    issues: z.array(z.object({
-      file: z.string().min(1),
-      location: z.string(),
-      issue: z.string().min(1),
-      suggestion: z.string().min(1),
-    })),
-    dependencies: z.array(z.string()).default([]),
-  })).default([]),
-});
-export const IdiomaticRefactorerSchema = AamfOutputBase;
+export type AgentRegistryEntry<A extends AgentName = AgentName> = (typeof AGENT_REGISTRY)[A];
+
+export const AGENT_NAMES = Object.keys(AGENT_REGISTRY) as [AgentName, ...AgentName[]];
+
+export const AgentNameSchema = z.enum(AGENT_NAMES);
+
+export const AGENT_CONTEXT_SCHEMAS = {
+  'knowledge-builder': AGENT_REGISTRY['knowledge-builder'].contextSchema,
+  'migration-planner': AGENT_REGISTRY['migration-planner'].contextSchema,
+  adjudicator: AGENT_REGISTRY.adjudicator.contextSchema,
+  'code-migrator': AGENT_REGISTRY['code-migrator'].contextSchema,
+  'parity-verifier': AGENT_REGISTRY['parity-verifier'].contextSchema,
+  'test-writer': AGENT_REGISTRY['test-writer'].contextSchema,
+  'parity-failure-resolver': AGENT_REGISTRY['parity-failure-resolver'].contextSchema,
+  'final-parity-checker': AGENT_REGISTRY['final-parity-checker'].contextSchema,
+  'e2e-test-crafter': AGENT_REGISTRY['e2e-test-crafter'].contextSchema,
+  'documentation-writer': AGENT_REGISTRY['documentation-writer'].contextSchema,
+  'idiomatic-reviewer': AGENT_REGISTRY['idiomatic-reviewer'].contextSchema,
+  'idiomatic-planner': AGENT_REGISTRY['idiomatic-planner'].contextSchema,
+  'idiomatic-refactorer': AGENT_REGISTRY['idiomatic-refactorer'].contextSchema,
+} as const;
 
 export const AGENT_OUTPUT_SCHEMAS = {
-  'knowledge-builder': KnowledgeBuilderSchema,
-  'migration-planner': MigrationPlannerSchema,
-  adjudicator: AdjudicatorSchema,
-  'code-migrator': CodeMigratorSchema,
-  'parity-verifier': ParityVerifierSchema,
-  'test-writer': TestWriterSchema,
-  'parity-failure-resolver': ParityFailureResolverSchema,
-  'final-parity-checker': FinalParityCheckerSchema,
-  'e2e-test-crafter': E2eTestCrafterSchema,
-  'documentation-writer': DocumentationWriterSchema,
-  'idiomatic-reviewer': IdiomaticReviewerSchema,
-  'idiomatic-planner': IdiomaticPlannerSchema,
-  'idiomatic-refactorer': IdiomaticRefactorerSchema,
-} satisfies Record<AgentName, z.ZodTypeAny>;
+  'knowledge-builder': AGENT_REGISTRY['knowledge-builder'].outputSchema,
+  'migration-planner': AGENT_REGISTRY['migration-planner'].outputSchema,
+  adjudicator: AGENT_REGISTRY.adjudicator.outputSchema,
+  'code-migrator': AGENT_REGISTRY['code-migrator'].outputSchema,
+  'parity-verifier': AGENT_REGISTRY['parity-verifier'].outputSchema,
+  'test-writer': AGENT_REGISTRY['test-writer'].outputSchema,
+  'parity-failure-resolver': AGENT_REGISTRY['parity-failure-resolver'].outputSchema,
+  'final-parity-checker': AGENT_REGISTRY['final-parity-checker'].outputSchema,
+  'e2e-test-crafter': AGENT_REGISTRY['e2e-test-crafter'].outputSchema,
+  'documentation-writer': AGENT_REGISTRY['documentation-writer'].outputSchema,
+  'idiomatic-reviewer': AGENT_REGISTRY['idiomatic-reviewer'].outputSchema,
+  'idiomatic-planner': AGENT_REGISTRY['idiomatic-planner'].outputSchema,
+  'idiomatic-refactorer': AGENT_REGISTRY['idiomatic-refactorer'].outputSchema,
+} as const;
+
+// ─── Exact Per-Scenario Inferred Types ───────────────────────────────────────
+
+export type AgentPayloadByName = {
+  [A in AgentName]: z.input<(typeof AGENT_REGISTRY)[A]['payloadSchema']>;
+};
+
+export type TypedAgentContextByName = {
+  [A in AgentName]: z.infer<(typeof AGENT_REGISTRY)[A]['contextSchema']>;
+};
+
+export type TypedAgentContext = TypedAgentContextByName[AgentName];
 
 export type AgentOutputByName = {
-  [A in AgentName]: z.infer<(typeof AGENT_OUTPUT_SCHEMAS)[A]>;
+  [A in AgentName]: z.infer<(typeof AGENT_REGISTRY)[A]['outputSchema']>;
 };
 
-// ─── The Registry ────────────────────────────────────────────────────────────
-
-/**
- * Single source of truth for all agent metadata.
- *
- * Usage:
- * - Derive `AgentName` union values: `Object.keys(AGENT_REGISTRY)`
- * - Derive per-phase agent lists: `getAgentsForPhase(phaseId)`
- * - Look up output schemas: `AGENT_REGISTRY['code-migrator'].outputSchema`
- */
-function capabilities(...values: ScenarioCapability[]): readonly ScenarioCapability[] {
-  return Object.freeze(values);
-}
-
-export const AGENT_REGISTRY: Record<AgentName, AgentRegistryEntry> = {
-  'knowledge-builder': {
-    name: 'knowledge-builder',
-    description: 'Investigates a legacy codebase and builds a structured knowledge base documenting its architecture, patterns, and behaviors.',
-    ...contractFields('knowledge-builder', KnowledgeBuilderSchema),
-    artifactPolicy: 'required',
-    phases: [2],
-    capabilities: capabilities('read', 'search', 'write', 'source-kb'),
-  },
-  'migration-planner': {
-    name: 'migration-planner',
-    description: 'Creates a detailed, ordered migration plan by analyzing the knowledge base and producing task breakdowns for code migration.',
-    ...contractFields('migration-planner', MigrationPlannerSchema),
-    artifactPolicy: 'required',
-    phases: [3],
-    capabilities: capabilities('read', 'search', 'write', 'source-kb'),
-  },
-  'adjudicator': {
-    name: 'adjudicator',
-    description: 'Evaluates competing implementation plans or design decisions and selects the best option.',
-    ...contractFields('adjudicator', AdjudicatorSchema),
-    artifactPolicy: 'structured-only',
-    phases: [3],
-    capabilities: capabilities('read', 'search', 'source-kb'),
-  },
-  'code-migrator': {
-    name: 'code-migrator',
-    description: 'Migrates source code from legacy to target platform according to a specific task in the migration plan.',
-    ...contractFields('code-migrator', CodeMigratorSchema),
-    artifactPolicy: 'required',
-    phases: [4, 5],
-    capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
-  },
-  'parity-verifier': {
-    name: 'parity-verifier',
-    description: 'Verifies behavioral parity between original source code and migrated target code.',
-    ...contractFields('parity-verifier', ParityVerifierSchema),
-    artifactPolicy: 'structured-only',
-    phases: [4],
-    capabilities: capabilities('read', 'search', 'execute', 'source-kb', 'target-kb'),
-  },
-  'test-writer': {
-    name: 'test-writer',
-    description: 'Writes unit and integration tests for changes made by the code-migrator.',
-    ...contractFields('test-writer', TestWriterSchema),
-    artifactPolicy: 'required',
-    phases: [4, 6],
-    capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
-  },
-  'parity-failure-resolver': {
-    name: 'parity-failure-resolver',
-    description: 'Diagnoses migration failures, evaluates competing fix strategies, and selects/executes the best recovery path.',
-    ...contractFields('parity-failure-resolver', ParityFailureResolverSchema),
-    artifactPolicy: 'structured-only',
-    phases: [4, 5],
-    capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
-  },
-  'final-parity-checker': {
-    name: 'final-parity-checker',
-    description: 'Performs a comprehensive post-migration audit to ensure the entire migrated codebase is complete with no gaps, stubs, or behavioral differences.',
-    ...contractFields('final-parity-checker', FinalParityCheckerSchema),
-    artifactPolicy: 'structured-only',
-    phases: [5],
-    capabilities: capabilities('read', 'search', 'execute', 'source-kb', 'target-kb'),
-  },
-  'e2e-test-crafter': {
-    name: 'e2e-test-crafter',
-    description: 'Produces a validated end-to-end suite plan for the fully migrated codebase.',
-    ...contractFields('e2e-test-crafter', E2eTestCrafterSchema),
-    artifactPolicy: 'structured-only',
-    phases: [6],
-    capabilities: capabilities('read', 'search', 'source-kb', 'target-kb'),
-  },
-  'documentation-writer': {
-    name: 'documentation-writer',
-    description: 'Produces comprehensive documentation for the migrated codebase including architecture guides, API docs, and migration notes.',
-    ...contractFields('documentation-writer', DocumentationWriterSchema),
-    artifactPolicy: 'required',
-    phases: [6],
-    capabilities: capabilities('read', 'search', 'write', 'source-kb', 'target-kb'),
-  },
-  'idiomatic-reviewer': {
-    name: 'idiomatic-reviewer',
-    description: 'Reviews the migrated codebase for idiomatic patterns in the target language, producing a report of issues and suggestions.',
-    ...contractFields('idiomatic-reviewer', IdiomaticReviewerSchema),
-    artifactPolicy: 'structured-only',
-    phases: [7],
-    capabilities: capabilities('read', 'search', 'target-kb'),
-  },
-  'idiomatic-planner': {
-    name: 'idiomatic-planner',
-    description: 'Analyzes holistic idiomatic review findings and constructs a dependency-ordered task graph for refactoring.',
-    ...contractFields('idiomatic-planner', IdiomaticPlannerSchema),
-    artifactPolicy: 'structured-only',
-    phases: [7],
-    capabilities: capabilities('read', 'search', 'target-kb'),
-  },
-  'idiomatic-refactorer': {
-    name: 'idiomatic-refactorer',
-    description: 'Applies idiomatic improvements from a refactoring task to one or more files in the migrated codebase.',
-    ...contractFields('idiomatic-refactorer', IdiomaticRefactorerSchema),
-    artifactPolicy: 'required',
-    phases: [7],
-    capabilities: capabilities('read', 'search', 'write', 'target-kb'),
-  },
-};
+// ─── Registry Query Helpers ──────────────────────────────────────────────────
 
 /** All registered agent names (derived from the registry). */
 export const ALL_AGENT_NAMES = Object.freeze([...AGENT_NAMES]);
@@ -296,8 +154,8 @@ export function getAgentsForPhase(phaseId: number): AgentName[] {
   return ALL_AGENT_NAMES.filter(name => AGENT_REGISTRY[name].phases.includes(phaseId));
 }
 
-/** Get the output schema for a given agent. */
-export function getOutputSchema(agent: AgentName): z.ZodTypeAny {
+/** Get the exact typed output schema for a given scenario. */
+export function getOutputSchema<A extends AgentName>(agent: A): (typeof AGENT_OUTPUT_SCHEMAS)[A] {
   return AGENT_OUTPUT_SCHEMAS[agent];
 }
 
@@ -310,5 +168,7 @@ export function getScenarioCapabilities(agent: AgentName): readonly ScenarioCapa
 export function hasScenarioCapability(agent: AgentName, capability: ScenarioCapability): boolean {
   return AGENT_REGISTRY[agent].capabilities.includes(capability);
 }
+
+export type { JsonSchema };
 
 
