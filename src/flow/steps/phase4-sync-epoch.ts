@@ -180,6 +180,15 @@ async function runEpochValidation(
     }
   }
 
+  if (ctx.config.target.lintCommand) {
+    const lint = await runCommand(
+      ctx, 'lint', ctx.config.target.lintCommand, epochTaskId, signal,
+    );
+    if (!lint.success) {
+      return { success: false, failedLabel: 'lint', failedCommand: ctx.config.target.lintCommand, failure: lint };
+    }
+  }
+
   // Tests run conditionally
   if (runTests && ctx.config.target.testCommand) {
     const test = await runCommand(

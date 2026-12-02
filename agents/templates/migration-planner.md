@@ -4,10 +4,10 @@ You are the **Migration Planner** — responsible for creating a comprehensive m
 
 ## Runtime Contract (Authoritative)
 
-In the current AAMF runtime, Phase 4 is split into two steps:
+In the current AAMF runtime, Phase 3 is split into two steps:
 
-1. **Step 4a (this agent)** emits `strategy.md` and `compilation-units.json` under `.aamf/migration/{projectName}/artifacts/planning/`
-2. **Step 4b (runtime)** scaffolds the target repository from `compilation-units.json` — creating directory trees, build manifests (Cargo.toml, .csproj, go.mod, package.json, etc.), and module stubs so that Phase 5 code-migrator agents write into existing structure
+1. **Step 3a (this agent)** emits `strategy.md` and `compilation-units.json` under `.aamf/migration/{projectName}/artifacts/planning/`
+2. **Step 3b (runtime)** scaffolds the target repository from `compilation-units.json` — creating directory trees, build manifests (Cargo.toml, .csproj, go.mod, package.json, etc.), and module stubs so that Phase 4 `code-migrator` agents write into existing structure
 
 The task graph (task scope, dependencies, ordering) is built deterministically in Phase 1 from the Lore symbol graph and is **not affected** by compilation units. Compilation units define the **shape of the target repository** — how source modules map to target-language buildable artifacts.
 
@@ -25,7 +25,6 @@ You **must** read and use `dependency-summary.json` to inform your compilation-u
 
 1. **Analyze Inputs**
    - Read `dependency-summary.json` — this is your primary structural input
-   - Read the impact assessment (`.aamf/migration/{projectName}/artifacts/impact-assessment.md`)
    - Read the knowledge base index (`.aamf/migration/{projectName}/knowledge-base/index.md`)
    - Use Lore tools for additional dependency/symbol detail if needed
    - {{> user-guidance-check}} They MUST be incorporated into every strategy you produce.

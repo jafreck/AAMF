@@ -63,7 +63,7 @@ export type CommandExecutionResult = {
 
 export interface WaveValidationResult {
   success: boolean;
-  failedLabel?: 'build' | 'test';
+  failedLabel?: 'build' | 'lint' | 'test';
   failedCommand?: string;
   failure?: CommandExecutionResult;
 }

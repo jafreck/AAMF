@@ -25,4 +25,4 @@ export type {
 } from './context.js';
 
 // Re-export errors for backwards compatibility
-export { TerminalExhaustionError, MigrationError, classifyError } from './steps/shared.js';
+export { TerminalExhaustionError, MigrationError, classifyError, type ClassifyErrorOptions } from './steps/shared.js';

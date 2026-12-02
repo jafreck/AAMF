@@ -411,6 +411,47 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     }
   });
 
+  it('should execute lintCommand in sync-epoch validation and recover on failure', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        lintCommand: 'npm run lint',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 3 },
+        qualityPolicy: 'strict',
+        maxRetriesPerTask: 2,
+      },
+    });
+
+    let lintAttempts = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('lint')) {
+        lintAttempts++;
+        if (lintAttempts === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'clippy lint failure', killed: false, duration: 0 };
+        }
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(lintAttempts).toBeGreaterThanOrEqual(2);
+      expect(env.ctx.phase4Snapshot?.lintCommandRuns).toBeGreaterThanOrEqual(2);
+      expect(env.mockLauncher.invocations.some(i => i.agent === 'parity-failure-resolver')).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
   it('should throw when epoch convergence is exhausted', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {

@@ -39,6 +39,7 @@ export {
 
 export {
   classifyError,
+  type ClassifyErrorOptions,
   runCommand,
   runCommandWithRecovery,
 } from './command-runner.js';

@@ -125,4 +125,36 @@ describe('classifyError', () => {
   it('should return undefined for wave validation convergence errors', () => {
     expect(classifyError('wave validation failed to converge')).toBeUndefined();
   });
+
+  // ─── Unit-test false-positive regressions ───────────────────────
+
+  it('should not misclassify unit-test failures mentioning timeout, 429, permission denied, OOM, or connection refused', () => {
+    expect(classifyError('FAIL test_timeout_handling', { label: 'test' })).toBeUndefined();
+    expect(classifyError('AssertionError: request timed out after 50ms', { label: 'test' })).toBeUndefined();
+    expect(classifyError('FAIL test_rate_limit: expected status 429 got 200', { label: 'test' })).toBeUndefined();
+    expect(classifyError('FAIL test_rate_limit: HTTP 429 Too Many Requests', { label: 'test' })).toBeUndefined();
+    expect(classifyError('test_permission_denied ... FAILED\npermission denied', { label: 'test' })).toBeUndefined();
+    expect(classifyError('AssertionError: OOM error message mismatch (expected out of memory)', { label: 'test' })).toBeUndefined();
+    expect(classifyError('FAIL test_retry: connection refused on 127.0.0.1:8080', { label: 'test' })).toBeUndefined();
+    expect(classifyError('FAIL test_gateway: expected 503 Service Unavailable', { label: 'test' })).toBeUndefined();
+  });
+
+  it('should not misclassify test-name or assertion substrings even without label', () => {
+    expect(classifyError('FAIL test_timeout_handling')).toBeUndefined();
+    expect(classifyError('expected status 429 got 200')).toBeUndefined();
+    expect(classifyError('test_permission_denied ... FAILED')).toBeUndefined();
+    expect(classifyError('AssertionError: OOM error message mismatch')).toBeUndefined();
+    expect(classifyError('line 503: error[E0308]: mismatched types')).toBeUndefined();
+  });
+
+  it('should still classify unambiguous OS/harness infra errors during test runs', () => {
+    expect(classifyError('', { label: 'test', killed: true })).toBe('hung');
+    expect(classifyError('ENOSPC: no space left on device', { label: 'test' })).toBe('disk-full');
+    expect(classifyError('EROFS: read-only file system', { label: 'test' })).toBe('fs-readonly');
+    expect(classifyError('process killed by signal 9 (SIGKILL)', { label: 'test' })).toBe('process-killed');
+    expect(classifyError('Cannot allocate memory', { label: 'test' })).toBe('oom');
+    expect(classifyError('OOM killer invoked', { label: 'test' })).toBe('oom');
+    expect(classifyError('Blocking waiting for file lock on build directory', { label: 'test' })).toBe('file-lock');
+    expect(classifyError('registry https://registry.npmjs.org unavailable', { label: 'test' })).toBe('network');
+  });
 });
