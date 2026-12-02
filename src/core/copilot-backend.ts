@@ -1,8 +1,10 @@
 import { resolve } from 'node:path';
-import { spawn } from 'node:child_process';
 import {
   isCopilotCliInvocationError,
+  spawnProcess,
+  stripVSCodeEnv,
   trackProcess,
+  type AgentInvocationOptions,
   type BackendRuntimeConfig,
   type BackendLoggerLike,
   type AgentBackend,
@@ -234,77 +236,11 @@ export function summarizeToolCalls(toolCalls: Array<{ name: string; status: stri
 
 // ─── Shared CLI backend process execution & prompt helpers ───────────────────
 
-/**
- * Strip VS Code / Electron env vars that leak through when launched from
- * the VS Code integrated terminal — mirrors the framework's stripVSCodeEnv.
- */
-function stripVSCodeEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
-  const stripped = { ...env };
-  for (const key of Object.keys(stripped)) {
-    if (key.startsWith('VSCODE_') || key.startsWith('ELECTRON_') || key === 'TERM_PROGRAM_VERSION' || key === 'ORIGINAL_XDG_CURRENT_DESKTOP') {
-      delete stripped[key];
-    }
-  }
-  return stripped;
-}
-
 export interface SpawnResult {
   stdout: string;
   stderr: string;
   exitCode: number | null;
   timedOut: boolean;
-}
-
-function spawnAgent(
-  command: string,
-  args: string[],
-  opts: { cwd: string; env: Record<string, string | undefined>; timeout: number },
-): Promise<SpawnResult> {
-  return new Promise((resolve) => {
-    const child = spawn(command, args, {
-      cwd: opts.cwd,
-      env: opts.env as NodeJS.ProcessEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      detached: true,
-    });
-    trackProcess(child);
-    trackActiveProcess(child);
-    child.unref();
-
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    if (opts.timeout > 0) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        try { process.kill(-child.pid!, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
-        setTimeout(() => { if (!child.killed) { try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); } } }, 5000);
-      }, opts.timeout);
-    }
-
-    child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
-    child.on('close', (code) => {
-      if (timer) clearTimeout(timer);
-      resolve({
-        stdout: Buffer.concat(stdoutChunks).toString(),
-        stderr: Buffer.concat(stderrChunks).toString(),
-        exitCode: code,
-        timedOut,
-      });
-    });
-    child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
-      resolve({
-        stdout: Buffer.concat(stdoutChunks).toString(),
-        stderr: err.message,
-        exitCode: null,
-        timedOut: false,
-      });
-    });
-  });
 }
 
 function buildBackendEnv(
@@ -394,6 +330,7 @@ export interface RunBackendInvocationOptions {
   readonly extraPath: readonly string[];
   readonly logger: BackendLoggerLike;
   readonly model: string | undefined;
+  readonly controls?: AgentInvocationOptions;
   readonly detectBackendError?: (result: SpawnResult) => string | undefined;
   readonly extractTokenUsage?: (stdout: string) => AgentResult['tokenUsage'];
 }
@@ -407,13 +344,20 @@ export async function runBackendInvocation(options: RunBackendInvocationOptions)
     phase: invocation.phase,
   });
 
-  const result = await spawnAgent(options.cliCommand, options.args, {
+  const { promise, process: child } = spawnProcess(options.cliCommand, options.args, {
     cwd: options.worktreePath,
     env: buildBackendEnv(invocation, options.worktreePath, [...options.extraPath]),
     timeout: options.timeout,
+    exitCloseGraceMs: 1200,
+    signal: options.controls?.signal,
+    onData: options.controls?.onData,
   });
+  trackProcess(child);
+  trackActiveProcess(child);
+  const result = await promise;
+  const cancelled = options.controls?.signal?.aborted === true;
   const backendError = options.detectBackendError?.(result);
-  const success = result.exitCode === 0 && !result.timedOut && !backendError;
+  const success = result.exitCode === 0 && !result.timedOut && !cancelled && !backendError;
   const duration = Date.now() - startTime;
   const outputExists = await fileExists(invocation.outputPath);
   const usage = options.extractTokenUsage?.(result.stdout) ?? null;
@@ -448,7 +392,9 @@ export async function runBackendInvocation(options: RunBackendInvocationOptions)
     outputExists,
     error: success
       ? undefined
-      : (backendError ?? (result.stderr.trim() || (result.timedOut ? 'Agent invocation timed out' : `Exit code: ${result.exitCode}`))),
+      : cancelled
+        ? 'Agent invocation cancelled'
+        : (backendError ?? (result.stderr.trim() || (result.timedOut ? 'Agent invocation timed out' : `Exit code: ${result.exitCode}`))),
   };
 }
 
@@ -530,7 +476,11 @@ export class AamfCopilotBackend implements AgentBackend {
     this.logger.debug(`AamfCopilotBackend initialized (cli: ${this.cliCommand}, promptDelivery: user, outputFormat: json)`);
   }
 
-  async invoke(invocation: FrameworkInvocation, worktreePath: string): Promise<FrameworkResult> {
+  async invoke(
+    invocation: FrameworkInvocation,
+    worktreePath: string,
+    controls?: AgentInvocationOptions,
+  ): Promise<FrameworkResult> {
     const scenario = this.catalog.get(requireAgentName(invocation.agent));
     const request = buildScenarioInvocationRequest(invocation, worktreePath);
     const args: string[] = [
@@ -567,6 +517,7 @@ export class AamfCopilotBackend implements AgentBackend {
       extraPath: this.extraPath,
       logger: this.logger,
       model,
+      controls,
       detectBackendError: result => isCopilotCliInvocationError(result.stderr)
         ? result.stderr.trim() || 'Copilot CLI invocation failed'
         : undefined,

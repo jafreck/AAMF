@@ -48,6 +48,7 @@ describe('CostEstimator', () => {
     expect(result.input).toBe(1.00);
     expect(result.output).toBe(2.00);
     expect(result.total).toBe(3.00);
+    expect(est.getSupportedModels()).toContain('my-custom-model');
   });
 
   it('should prefer costOverrides over built-in pricing', () => {

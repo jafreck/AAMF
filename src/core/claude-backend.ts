@@ -1,4 +1,5 @@
 import type {
+  AgentInvocationOptions,
   BackendRuntimeConfig,
   BackendLoggerLike,
   AgentBackend,
@@ -100,7 +101,11 @@ export class AamfClaudeBackend implements AgentBackend {
     this.logger.debug(`AamfClaudeBackend initialized (cli: ${this.cliCommand}, promptDelivery: appended-system, outputFormat: json)`);
   }
 
-  async invoke(invocation: FrameworkInvocation, worktreePath: string): Promise<FrameworkResult> {
+  async invoke(
+    invocation: FrameworkInvocation,
+    worktreePath: string,
+    controls?: AgentInvocationOptions,
+  ): Promise<FrameworkResult> {
     const scenario = this.catalog.get(requireAgentName(invocation.agent));
     const builtInTools = getClaudeBuiltInTools(scenario.capabilities);
     const mcpServers = getAuthorizedMcpServers(scenario.capabilities, invocation.mcpServers);
@@ -133,6 +138,7 @@ export class AamfClaudeBackend implements AgentBackend {
       extraPath: this.extraPath,
       logger: this.logger,
       model,
+      controls,
       detectBackendError: result => {
         const envelope = parseClaudeJsonEnvelope(result.stdout);
         return envelope.isError ? envelope.error : undefined;

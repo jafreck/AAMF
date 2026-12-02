@@ -176,6 +176,37 @@ describe('Per-agent output schemas', () => {
   });
 
   describe('parseAamfOutput recovery via framework extractor', () => {
+    it('does not terminate a block at backticks inside a JSON string', () => {
+      const notes = 'Example:\n```ts\nconst answer = 42;\n```';
+      const stdout = `\`\`\`aamf-json\n${JSON.stringify({
+        status: 'completed', outputFiles: [], notes,
+      })}\n\`\`\``;
+      const parsed = parseAamfOutput(stdout, CodeMigratorSchema);
+      expect(parsed.parsed).toBe(true);
+      if (parsed.parsed) expect(parsed.data.notes).toBe(notes);
+    });
+
+    it('selects the final cadre-json fallback block rather than an earlier example', () => {
+      const stdout = [
+        '```cadre-json\n{"status":"failed","outputFiles":[]}\n```',
+        '```cadre-json\n{"status":"completed","outputFiles":[]}\n```',
+      ].join('\n');
+      const parsed = parseAamfOutput(stdout, CodeMigratorSchema);
+      expect(parsed.parsed).toBe(true);
+      if (parsed.parsed) expect(parsed.data.status).toBe('completed');
+    });
+
+    it('reports malformed native output instead of accepting a fallback example', () => {
+      const stdout = [
+        '```cadre-json\n{"status":"completed","outputFiles":[]}\n```',
+        '```aamf-json\n{broken}\n```',
+      ].join('\n');
+      expect(parseAamfOutput(stdout, CodeMigratorSchema)).toEqual({
+        parsed: false,
+        error: expect.stringContaining('malformed JSON in aamf-json block'),
+      });
+    });
+
     it('recovers unescaped double quotes inside native aamf-json blocks', () => {
       const stdout = [
         'Some narrative text',

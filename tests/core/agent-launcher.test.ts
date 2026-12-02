@@ -9,6 +9,7 @@
  *   - Invocation delay logic
  */
 import { chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -30,12 +31,50 @@ import { TokenTracker } from '../../src/budget/token-tracker.js';
 import { CostEstimator } from '../../src/budget/cost-estimator.js';
 import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
 import { AGENT_REGISTRY } from '../../src/agents/registry.js';
+import { runBackendInvocation } from '../../src/core/copilot-backend.js';
 
 const COMPLETED_ADJUDICATION = `\`\`\`aamf-json\n${JSON.stringify({
   status: 'completed',
   outputFiles: [],
   decision: { selectedOption: 'Strategy A', rationale: 'Preserves dependency order', tradeOffs: [], risks: [] },
 })}\n\`\`\``;
+
+describe('backend process controls', () => {
+  it('streams output and cancels an active process through Cadre', async () => {
+    const controller = new AbortController();
+    const chunks: string[] = [];
+    const result = await runBackendInvocation({
+      backendName: 'copilot',
+      cliCommand: process.execPath,
+      args: ['-e', 'console.log("ready"); setInterval(() => {}, 1000);'],
+      invocation: {
+        agent: 'code-migrator',
+        workItemId: 'cancel-test',
+        phase: 4,
+        contextPath: 'unused-context.json',
+        outputPath: join(tmpdir(), 'aamf-cancel-test-output.json'),
+      },
+      worktreePath: process.cwd(),
+      timeout: 10_000,
+      extraPath: [],
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      model: undefined,
+      controls: {
+        signal: controller.signal,
+        onData: (chunk, stream) => {
+          if (stream === 'stdout') {
+            chunks.push(chunk);
+            if (chunks.join('').includes('ready')) controller.abort();
+          }
+        },
+      },
+    });
+    expect(chunks.join('')).toContain('ready');
+    expect(result.success).toBe(false);
+    expect(result.timedOut).toBe(false);
+    expect(result.error).toBe('Agent invocation cancelled');
+  });
+});
 
 describe('buildBackendRuntimeConfig', () => {
   it('should map copilot runtime to "copilot" backend', () => {
@@ -1625,7 +1664,7 @@ describe('registerAamfAgentBackends', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    vi.doUnmock('node:child_process');
+    vi.doUnmock('@cadre-dev/framework/runtime');
     vi.resetModules();
     const { resetAgentBackendFactories } = await import('@cadre-dev/framework/runtime');
     resetAgentBackendFactories();
@@ -1656,68 +1695,37 @@ describe('registerAamfAgentBackends', () => {
       _options: {
         cwd: string;
         env: Record<string, string | undefined>;
-        detached: boolean;
-        stdio: string[];
+        timeout: number;
       },
     ) => {
-      const stdoutHandlers: Array<(chunk: Buffer) => void> = [];
-      const stderrHandlers: Array<(chunk: Buffer) => void> = [];
-      const closeHandlers: Array<(code: number | null) => void> = [];
-      const errorHandlers: Array<(error: Error) => void> = [];
       const outcome = spawnOutcomes.shift() ?? { exitCode: 0 };
-      const child = {
-        pid: 12345,
-        killed: false,
-        unref: vi.fn(),
-        kill: vi.fn(() => true),
-        stdout: {
-          on: vi.fn((_event: string, handler: (chunk: Buffer) => void) => {
-            stdoutHandlers.push(handler);
-            return child.stdout;
-          }),
-        },
-        stderr: {
-          on: vi.fn((_event: string, handler: (chunk: Buffer) => void) => {
-            stderrHandlers.push(handler);
-            return child.stderr;
-          }),
-        },
-        on: vi.fn((event: string, handler: ((code: number | null) => void) | ((error: Error) => void)) => {
-          if (event === 'close') {
-            closeHandlers.push(handler as (code: number | null) => void);
-          } else if (event === 'error') {
-            errorHandlers.push(handler as (error: Error) => void);
-          }
-          return child;
+      const child = new ChildProcess();
+      const exitCode = outcome.error ? 1 : (outcome.exitCode ?? 0);
+      queueMicrotask(() => {
+        child.emit('exit', exitCode, null);
+        child.emit('close', exitCode, null);
+      });
+      return {
+        process: child,
+        promise: Promise.resolve({
+          stdout: outcome.stdout ?? '',
+          stderr: outcome.error?.message ?? outcome.stderr ?? '',
+          exitCode,
+          timedOut: false,
+          signal: null,
+          duration: 0,
         }),
       };
-
-      queueMicrotask(() => {
-        if (outcome.error) {
-          for (const handler of errorHandlers) handler(outcome.error);
-          return;
-        }
-        for (const handler of stdoutHandlers) {
-          handler(Buffer.from(outcome.stdout ?? ''));
-        }
-        for (const handler of stderrHandlers) {
-          handler(Buffer.from(outcome.stderr ?? ''));
-        }
-        for (const handler of closeHandlers) {
-          handler(outcome.exitCode ?? 0);
-        }
-      });
-
-      return child;
     });
 
-    vi.doMock('node:child_process', async (importOriginal) => {
-      const original = await importOriginal<typeof import('node:child_process')>();
+    vi.doMock('@cadre-dev/framework/runtime', async (importOriginal) => {
+      const original = await importOriginal<typeof import('@cadre-dev/framework/runtime')>();
       return {
         ...original,
-        spawn: spawnMock,
+        spawnProcess: spawnMock,
       };
     });
+    vi.resetModules();
 
     const { resetAgentBackendFactories, createAgentBackend } = await import('@cadre-dev/framework/runtime');
     resetAgentBackendFactories();
@@ -1837,7 +1845,7 @@ describe('registerAamfAgentBackends', () => {
     });
     expect(spawnErrorResult).toMatchObject({
       success: false,
-      exitCode: null,
+      exitCode: 1,
       stderr: 'spawn ENOENT',
       error: 'spawn ENOENT',
     });
@@ -1877,8 +1885,7 @@ describe('registerAamfAgentBackends', () => {
     }));
 
     expect(options.cwd).toBe(tempDir);
-    expect(options.detached).toBe(true);
-    expect(options.stdio).toEqual(['pipe', 'pipe', 'pipe']);
+    expect(options.timeout).toBe(300_000);
     expect(options.env.CADRE_WORK_ITEM_ID).toBe('task-187-0');
     expect(options.env.CADRE_WORKTREE_PATH).toBe(tempDir);
     expect(options.env.CADRE_PHASE).toBe('5');

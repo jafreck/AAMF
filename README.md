@@ -118,6 +118,13 @@ AAMF uses the CADRE framework to:
 
 At runtime, `MigrationRuntime` constructs a `MigrationFlowContext`, wires AAMF's checkpoint manager into Cadre via `AamfFlowCheckpointAdapter`, and executes the top-level `migrationFlow` with `FlowRunner`.
 
+For scenario backends, Cadre 0.4 owns subprocess lifecycle, streaming/cancellation,
+fenced-output extraction, and pricing arithmetic. AAMF retains scenario prompts and capability
+restrictions, its model pricing catalog, and migration-specific retry policy.
+Its token tracker deliberately persists aggregate task/phase/agent counters rather
+than retaining every invocation record, keeping checkpoint and memory growth bounded
+by the migration graph.
+
 That flow uses Cadre primitives to model the migration lifecycle:
 
 - `step` for deterministic runtime work and agent launches;

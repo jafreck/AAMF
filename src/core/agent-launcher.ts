@@ -444,7 +444,7 @@ export class AgentLauncher {
 
     // Delegate to framework launcher
     const fwInvocation = toFrameworkInvocation(invocation);
-    const fwResult = await this.frameworkLauncher.launchAgent(fwInvocation, this.projectRoot);
+    const fwResult = await this.frameworkLauncher.launchAgent(fwInvocation, this.projectRoot, { signal });
 
     // Map back to AAMF result
     const scenarioPrompt = this.promptCatalog.get(invocation.agent);
