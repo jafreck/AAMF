@@ -180,7 +180,7 @@ export class TargetChangeSetManager {
 
     if (requestedMode === 'full' && ownGitRepo) {
       mode = 'git-tree';
-      treeHash = await this.captureGitTree(directory, git);
+      treeHash = await this.captureGitTree(directory);
     } else if (requestedMode === 'full') {
       const tree = join(directory, 'tree');
       await copyTreeFiltered(this.targetRoot, tree);
@@ -402,15 +402,12 @@ export class TargetChangeSetManager {
     }
   }
 
-  private async captureGitTree(
-    directory: string,
-    git: ChangeSetManifest['git'] | undefined,
-  ): Promise<string> {
+  private async captureGitTree(directory: string): Promise<string> {
     const tempIndex = join(directory, 'snapshot.index');
     try {
-      if (git?.indexExists) {
-        await cp(join(directory, 'git-index'), tempIndex, { force: true });
-      }
+      // Build a fresh index from the working tree so copied stat-cache entries
+      // cannot hide same-length, same-mtime edits (racy-git).
+      await rm(tempIndex, { force: true });
       const env = { GIT_INDEX_FILE: tempIndex };
       // Stage all working-tree changes and non-ignored untracked files while excluding .aamf.
       await this.runGit(['add', '-A', '--', '.', ':!.aamf'], env);
