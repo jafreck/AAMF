@@ -7,9 +7,11 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { join } from 'node:path';
 import { writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { runFinalParityIteration, noFixesNeeded } from '../../../src/flow/steps/final-parity.js';
-import { launchE2eTestCrafter, launchE2eSuiteWriters, launchDocWriter } from '../../../src/flow/steps/finalization.js';
+import { launchE2eTestCrafter, launchE2eSuiteWriters, launchDocWriter, promotePhase6Changes } from '../../../src/flow/steps/finalization.js';
+import { execFileSync } from 'node:child_process';
 import { runIdiomaticRefactorPipeline } from '../../../src/flow/steps/idiomatic-refactor.js';
 import { finalizeAndReport } from '../../../src/flow/steps/completion.js';
 import { fileExists } from '../../../src/util/fs.js';
@@ -244,6 +246,64 @@ describe('launchDocWriter', () => {
     await launchDocWriter(env.flowCtx);
 
     expect(env.mockLauncher.invocations.filter(i => i.agent === 'documentation-writer')).toHaveLength(0);
+  });
+
+  it('defers Phase 6 Git commits until promotePhase6Changes', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      const targetDir = env.ctx.config.target.outputPath;
+      if (inv.agent === 'test-writer') {
+        mkdirSync(join(targetDir, 'e2e'), { recursive: true });
+        writeFileSync(join(targetDir, 'e2e', 'auth.test.ts'), 'export const ok = true;\n');
+      } else if (inv.agent === 'documentation-writer') {
+        mkdirSync(join(targetDir, 'docs'), { recursive: true });
+        writeFileSync(join(targetDir, 'docs', 'guide.md'), '# Guide\n');
+      }
+      return {};
+    });
+    env = await setupFlowTest(launcherFn, {
+      options: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
+    });
+    const targetDir = env.ctx.config.target.outputPath;
+    await mkdir(targetDir, { recursive: true });
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: targetDir, encoding: 'utf-8' }).trim();
+    git('init', '--quiet');
+    git('config', 'user.name', 'AAMF Test');
+    git('config', 'user.email', 'aamf-test@local.invalid');
+    await writeFile(join(targetDir, 'baseline.ts'), 'export const base = 1;\n');
+    git('add', '-A');
+    git('commit', '--quiet', '-m', 'baseline');
+    const baselineHead = git('rev-parse', 'HEAD');
+
+    await launchE2eTestCrafter(env.flowCtx);
+    await writeE2eTestPlan(targetDir, [{ id: 'suite-001', name: 'Auth E2E' }]);
+    await launchE2eSuiteWriters(env.flowCtx);
+    await launchDocWriter(env.flowCtx);
+
+    // No premature commits before promotion
+    expect(git('rev-parse', 'HEAD')).toBe(baselineHead);
+    expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(true);
+
+    await promotePhase6Changes(env.flowCtx);
+
+    expect(git('rev-parse', 'HEAD')).not.toBe(baselineHead);
+    expect(git('status', '--porcelain')).toBe('');
+    expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(false);
+  });
+
+  it('rolls back Phase 6 target changes immediately when e2e-test-crafter fails', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'e2e-test-crafter') {
+        mkdirSync(join(env.ctx.config.target.outputPath, 'e2e'), { recursive: true });
+        writeFileSync(join(env.ctx.config.target.outputPath, 'e2e', 'partial.md'), 'partial\n');
+        return { success: false, exitCode: 1, error: 'crafter exploded' };
+      }
+      return {};
+    });
+    env = await setupFlowTest(launcherFn);
+
+    await expect(launchE2eTestCrafter(env.flowCtx)).rejects.toThrow(/Phase 6.*failed/);
+    expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(false);
+    expect(await fileExists(join(env.ctx.config.target.outputPath, 'e2e', 'partial.md'))).toBe(false);
   });
 });
 

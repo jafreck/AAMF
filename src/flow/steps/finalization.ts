@@ -17,13 +17,25 @@ import { RetryExecutor } from '../../execution/retry.js';
 import { fileExists } from '../../util/fs.js';
 import {
   buildInvocation, launchAgentWithEvents, recordTokens,
-  commitForAgent, commitForPhase, isGitAutomationEnabled,
+  commitForPhase,
   getPhase6Cursor, savePhase6Cursor,
   assertPhaseSuccess,
 } from './shared.js';
 import { PHASE } from '../phases.js';
+import { nodeIdToPhase } from '../phase-registry.js';
 
 const PHASE6_CHANGE_SCOPE = 'phase-6-finalization';
+
+async function rollbackPhase6Candidate(ctx: MigrationFlowContext): Promise<void> {
+  if (!(await ctx.targetChanges.has(PHASE6_CHANGE_SCOPE))) return;
+  if (ctx.targetKbServer) {
+    await ctx.targetKbServer.stop();
+    ctx.targetKbServer = undefined;
+  }
+  await ctx.targetChanges.rollback(PHASE6_CHANGE_SCOPE);
+  if (ctx.targetIndexer) await ctx.targetIndexer.invalidate();
+  await ctx.checkpoint.invalidateExecutionFromPhase(PHASE.FINALIZATION, nodeIdToPhase);
+}
 
 // ─── Stage 1: E2E Test Plan ──────────────────────────────────────────
 
@@ -49,7 +61,6 @@ export async function launchE2eTestCrafter(
     recordTokens(ctx, crafterResult, PHASE.FINALIZATION);
 
   if (crafterResult.success) {
-    if (isGitAutomationEnabled(ctx)) await commitForAgent(ctx, 'e2e-test-crafter', PHASE.FINALIZATION);
     completedAgents.add('e2e-test-crafter');
     await savePhase6Cursor(ctx, {
       completedAgents: Array.from(completedAgents),
@@ -57,6 +68,7 @@ export async function launchE2eTestCrafter(
       lastSuccessfulStep: 'completed-e2e-test-crafter',
     });
   } else {
+    await rollbackPhase6Candidate(ctx);
     assertPhaseSuccess({
       phase: 6, name: 'E2E Testing & Documentation', success: false,
       duration: 0, error: crafterResult.error ?? 'e2e-test-crafter failed',
@@ -101,8 +113,8 @@ export async function launchE2eSuiteWriters(
     return { suites: suites.length };
   }
 
-  // When git is enabled, run suites sequentially to avoid concurrent git ops
-  if (isGitAutomationEnabled(ctx) || suites.length === 1) {
+  // Git commits are deferred until promotePhase6Changes, so suites can always fan out.
+  if (pendingSuites.length === 1) {
     for (const suite of pendingSuites) {
       assertSuiteBudgetAvailable(ctx, suite.id);
       const result = await executeSuiteWithRetry(
@@ -150,7 +162,6 @@ export async function launchDocWriter(
   recordTokens(ctx, docResult, PHASE.FINALIZATION);
 
   if (docResult.success) {
-    if (isGitAutomationEnabled(ctx)) await commitForAgent(ctx, 'documentation-writer', PHASE.FINALIZATION);
     completedAgents.add('documentation-writer');
     await savePhase6Cursor(ctx, {
       completedAgents: Array.from(completedAgents),
@@ -172,8 +183,13 @@ export async function promotePhase6Changes(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<void> {
   const ctx = flowCtx.context;
-  await commitForPhase(ctx, PHASE.FINALIZATION, 'validated E2E suites and documentation');
-  await ctx.targetChanges.accept(PHASE6_CHANGE_SCOPE);
+  try {
+    await commitForPhase(ctx, PHASE.FINALIZATION, 'validated E2E suites and documentation');
+    await ctx.targetChanges.accept(PHASE6_CHANGE_SCOPE);
+  } catch (error) {
+    await rollbackPhase6Candidate(ctx);
+    throw error;
+  }
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────
@@ -192,7 +208,6 @@ async function executeSuiteWithRetry(
   );
   recordTokens(ctx, suiteResult, PHASE.FINALIZATION);
   if (suiteResult.success) {
-    if (isGitAutomationEnabled(ctx)) await commitForAgent(ctx, 'test-writer', PHASE.FINALIZATION, suite.id, suite.name);
     completedSuites.add(suite.id);
     await savePhase6Cursor(ctx, {
       completedAgents: Array.from(completedAgents),
