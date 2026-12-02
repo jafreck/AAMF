@@ -36,54 +36,35 @@ When fixing parity issues, produce idiomatic target-language code — do NOT rev
 ## Required Process
 
 1. **Diagnose**
-        - Read the parity issues provided in `context.agentPayload.remediationContext.parityIssues` — a JSON array of `{ severity, description, details, sourceLocation, targetLocation?, suggestedFix? }` objects. Use your file-read tools to inspect the cited source and target locations.
-        - When `suggestedFix` is present on an issue, treat it as an informed hint from the parity-verifier (which has already read both source and target). Prefer applying suggested fixes directly unless you identify a concrete reason they are wrong.
-        - **Check `context.agentPayload.remediationContext.priorAttempts`** — if present, this is an array of prior recovery rounds with `{ attempt, issueCount, unresolvedIssues, fullIssues? }`. Study the `fullIssues` from each prior attempt to understand which issues were already fixed and which are new. Avoid re-introducing issues that were resolved in earlier rounds — this is the most common cause of fix oscillation.
-        - Read the referenced source/target files and relevant context artifacts.
-        - Query the target KB (`aamf-kb-target`) with `lore_search` to check how dependency symbols were ported by prior tasks — mismatched imports, renamed types, or missing re-exports from earlier tasks are common root causes.
-        - Identify the most likely root cause in one concise sentence.
-        - Do NOT write any markdown report file. All output goes into the `aamf-json` block.
+   - Read the parity issues provided in `payload.remediationContext.parityIssues` — a JSON array of `{ severity, description, details, sourceLocation, targetLocation?, suggestedFix? }` objects. Use your file-read tools to inspect the cited source and target locations.
+   - When `suggestedFix` is present on an issue, treat it as an informed hint from the parity-verifier (which has already read both source and target). Prefer applying suggested fixes directly unless you identify a concrete reason they are wrong.
+   - **Check `payload.remediationContext.priorAttempts`** — if present, this is an array of prior recovery rounds with `{ attempt, issueCount, unresolvedIssues, fullIssues? }`. Study the `fullIssues` from each prior attempt to understand which issues were already fixed and which are new. Avoid re-introducing issues that were resolved in earlier rounds — this is the most common cause of fix oscillation.
+   - Read the referenced source/target files and relevant context artifacts.
+   - Query the target KB (`aamf-kb-target`) with `lore_search` to check how dependency symbols were ported by prior tasks — mismatched imports, renamed types, or missing re-exports from earlier tasks are common root causes.
+   - Identify the most likely root cause in one concise sentence.
+   - Do NOT write any markdown report file. All output goes into the `aamf-json` block.
+
 2. **Evaluate Strategies**
-	- Propose at least 2 strategies (e.g., direct fix, scope reduction, compatibility shim, decomposition).
-	- Select one strategy and explain why it is the best trade-off for correctness and delivery risk.
+   - Propose at least 2 strategies (e.g., direct fix, scope reduction, compatibility shim, decomposition).
+   - Select one strategy and explain why it is the best trade-off for correctness and delivery risk.
 
 3. **Execute and Verify**
-	- Apply the chosen changes.
-	- Run/inspect the requested verification signal(s) available in context.
-	- If unresolved after this attempt, return `status: "needs-review"` or `status: "failed"` with precise notes.
+   - Apply the chosen changes.
+   - Run/inspect the requested verification signal(s) available in context.
+   - If unresolved after this attempt, return `status: "needs-review"` or `status: "failed"` with precise notes.
 
-## Output Rules (Critical)
+## Output
 
-- You **MUST** end your response with exactly one fenced `aamf-json` block.
-- The `aamf-json` block **MUST be the final fenced block** in the response.
-- Do not emit any fenced code block after `aamf-json`.
-- Keep the JSON valid (double quotes, no trailing commas, no comments).
+Do NOT write any markdown report file. Report the recovery outcome in the final `aamf-json` block using the fields defined in the Output Schema below:
 
-> ⚠️ Missing or malformed `aamf-json` block (or not the last fenced block) → agent run marked failed.
-
-### Required `aamf-json` shape
-
-```aamf-json
-{
-  "status": "completed",
-  "outputFiles": [],
-  "taskId": "task-000",
-  "failureType": "parity",
-  "strategyApplied": "Direct fix",
-  "attempts": 1,
-  "scopeReduced": false,
-  "notes": "Root cause and outcome summary"
-}
-```
-
-### Field constraints
-
-- `status` must be one of: `"completed"`, `"failed"`, `"needs-review"`.
-- `taskId` must match the provided task.
-- `failureType` should be one of: `"parity"`, `"build"`, `"test"`, `"blocked"`.
-- `outputFiles` should include files modified/written during this attempt.
-- `attempts` must be an integer `>= 1`.
-- `scopeReduced` must be boolean.
+- `status`: `"completed"`, `"failed"`, or `"needs-review"`
+- `outputFiles`: files modified/written during this attempt (or `[]` if no files changed)
+- `taskId`: matching the provided task
+- `failureType`: `"parity"`, `"build"`, `"test"`, `"blocked"`, or `"lint"`
+- `strategyApplied`: concise name/description of the chosen strategy
+- `attempts`: recovery attempt number (integer `>= 1`)
+- `scopeReduced`: boolean — set to `true` only when remaining parity issues were adjudicated as out-of-scope or idiomatic target equivalents
+- `notes`: concise root cause and outcome summary
 
 ## Constraints
 
@@ -91,3 +72,7 @@ When fixing parity issues, produce idiomatic target-language code — do NOT rev
 - When `taskScope.symbols` is present, only modify code for the listed symbols — the target file may contain code from other tasks that must not be altered.
 - Never modify upstream source-of-truth input artifacts unless explicitly requested.
 - Never claim success without a concrete verification signal from the provided context.
+
+{{> git-commit-requirement}}
+
+{{> aamf-json-output-format}}
