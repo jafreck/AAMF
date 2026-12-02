@@ -14,7 +14,9 @@ import {
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
+import { PHASE } from '../phases.js';
 import {
+  assertBudgetAvailable,
   finalizeTaskTransaction,
   findCompletedCompilationUnits,
   rebuildTargetIndexWithScip,
@@ -61,8 +63,11 @@ export function buildPerTaskFlow(
     nodes.push(step<MigrationFlowContext>({
       id: migrateId,
       dependsOn: deps.size > 0 ? [...deps] : undefined,
-      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
-        runMigrateSubstep(c.context, task, c.signal)),
+      run: (c) => {
+        assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `task ${task.id}`);
+        return runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
+          runMigrateSubstep(c.context, task, c.signal));
+      },
     }));
     let lastId = migrateId;
 

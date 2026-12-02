@@ -28,7 +28,7 @@ import {
 } from '../../execution/task-graph.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import {
-  buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
+  buildInvocation, launchAgentWithEvents, loadCompilationUnits,
   finalizePhaseTransaction, rollbackPhaseCandidate, runCommand, runParallelInvocations,
   runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex, resolveIndexedTargetFiles,
 } from './shared.js';
@@ -179,7 +179,6 @@ export async function runIdiomaticPlan(
   });
   const planInv = buildInvocation(ctx, 'idiomatic-planner', planCtx, PHASE.IDIOMATIC);
   const planResult = await launchAgentWithEvents(ctx, planInv, flowCtx.signal);
-  recordTokens(ctx, planResult, PHASE.IDIOMATIC);
 
   if (!planResult.success) {
     const failResult: PhaseResult = {

@@ -6,7 +6,7 @@
  * build/test at epoch boundaries, and convergence recovery.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import {
@@ -14,6 +14,8 @@ import {
   computePhase4Concurrency,
   computeEpochs,
 } from '../../../src/flow/steps/migration.js';
+import { buildWaveRecoveryTask } from '../../../src/flow/steps/phase4-substeps.js';
+import { MigrationError } from '../../../src/flow/steps/shared.js';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
@@ -477,7 +479,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         active.delete(inv.workItemId);
       }
       const res = await baseLauncher(inv);
-      if (inv.agent === 'test-writer') {
+      if (inv.agent === 'parity-verifier') {
         completedSet.add(inv.workItemId);
       }
       return res;
@@ -663,5 +665,434 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     const result = await runPhase4(env);
     expect(result.status).toBe('completed');
     expect(rebuildSpy).not.toHaveBeenCalled();
+  });
+
+  // ─── Item 1: Final-Iteration Convergence Re-Validation ────────────
+
+  it('should accept a repaired epoch when build fix succeeds on the final convergence iteration', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        qualityPolicy: 'strict',
+        maxRetriesPerTask: 1,
+      },
+    });
+
+    let buildCalls = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async () => {
+      buildCalls++;
+      // Call 1: initial validateId fails; Call 2 (inside recovery fixId): passes; Call 3 (post-fix re-validate in checkId): passes
+      if (buildCalls === 1) {
+        return { exitCode: 1, stdout: '', stderr: 'src/auth.ts(10,5): error TS2304', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(buildCalls).toBe(3);
+      expect(env.checkpoint.getState().completedTasks).toEqual(['task-001']);
+      expect(env.mockLauncher.invocations.some(i => i.agent === 'parity-failure-resolver')).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should still roll back when final-iteration build fix passes build but post-fix re-validation fails lint', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        lintCommand: 'npm run lint',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        qualityPolicy: 'strict',
+        maxRetriesPerTask: 1,
+      },
+    });
+
+    let buildCalls = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('build')) {
+        buildCalls++;
+        if (buildCalls === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'build error', killed: false, duration: 0 };
+        }
+        return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+      }
+      // lint always fails during final re-validation
+      return { exitCode: 1, stdout: '', stderr: 'lint error', killed: false, duration: 0 };
+    });
+
+    try {
+      await expect(runPhase4(env)).rejects.toThrow();
+      expect(env.checkpoint.getState().completedTasks).toEqual([]);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should accept a repaired epoch when test fix succeeds on the final test-convergence iteration', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        testCommand: 'npm test',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        qualityPolicy: 'strict',
+        maxRetriesPerTask: 1,
+      },
+    });
+
+    let testCalls = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('test')) {
+        testCalls++;
+        if (testCalls === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'FAIL src/auth.ts', killed: false, duration: 0 };
+        }
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(testCalls).toBe(3); // initial fail + recovery pass + post-fix re-validate pass
+      expect(env.checkpoint.getState().completedTasks).toEqual(['task-001']);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  // ─── Item 2: Post-Compilation Serial test-writer Ordering ─────────
+
+  it('should run test-writer serially only after build+lint convergence and skip [stubs] tasks', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-stubs'), name: '[stubs] types', targetFiles: ['src/types.ts'] },
+      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
+      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
+    ];
+
+    const timeline: string[] = [];
+    let activeTestWriters = 0;
+    let maxTestWriterConcurrency = 0;
+    let testWriterSawActiveMigrator = false;
+    let activeMigrators = 0;
+
+    const baseLauncher = createMockLauncher();
+    const launcherFn = async (inv: AgentInvocation) => {
+      if (inv.agent === 'code-migrator') activeMigrators++;
+      if (inv.agent === 'test-writer') {
+        if (activeMigrators > 0) testWriterSawActiveMigrator = true;
+        activeTestWriters++;
+        maxTestWriterConcurrency = Math.max(maxTestWriterConcurrency, activeTestWriters);
+        timeline.push(`test-writer:${inv.workItemId}`);
+        await new Promise(resolve => setTimeout(resolve, 15));
+        activeTestWriters--;
+      } else {
+        timeline.push(`${inv.agent}:${inv.workItemId}`);
+      }
+      const res = await baseLauncher(inv);
+      if (inv.agent === 'code-migrator') activeMigrators--;
+      return res;
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, tasks, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        lintCommand: 'npm run lint',
+        testCommand: 'npm test',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        maxParallelAgents: 3,
+        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        qualityPolicy: 'strict',
+      },
+    });
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('build')) timeline.push('cmd:build');
+      else if (cmdStr.includes('lint')) timeline.push('cmd:lint');
+      else if (cmdStr.includes('test')) timeline.push('cmd:test');
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(maxTestWriterConcurrency).toBe(1);
+      expect(testWriterSawActiveMigrator).toBe(false);
+
+      const testWriterTasks = env.mockLauncher.invocations
+        .filter(i => i.agent === 'test-writer')
+        .map(i => i.workItemId);
+      expect(testWriterTasks).toEqual(['task-a', 'task-b']);
+      expect(testWriterTasks).not.toContain('task-stubs');
+
+      const buildIdx = timeline.indexOf('cmd:build');
+      const lintIdx = timeline.indexOf('cmd:lint');
+      const firstTestWriterIdx = timeline.findIndex(e => e.startsWith('test-writer:'));
+      const lastTestWriterIdx = timeline.findLastIndex(e => e.startsWith('test-writer:'));
+      const testIdx = timeline.indexOf('cmd:test');
+
+      expect(buildIdx).toBeGreaterThan(-1);
+      expect(lintIdx).toBeGreaterThan(buildIdx);
+      expect(firstTestWriterIdx).toBeGreaterThan(lintIdx);
+      expect(testIdx).toBeGreaterThan(lastTestWriterIdx);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  // ─── Item 4: Diagnostic-Driven Recovery & Unit-Scoped Validation ──
+
+  it('should narrow buildWaveRecoveryTask to failing tasks from diagnostics and omit lineRange for multi-task recovery', () => {
+    const taskA: MigrationTask = {
+      ...makeTask('task-a'),
+      sourceFiles: ['src/a.c'],
+      targetFiles: ['crates/core/src/a.rs'],
+      lineRange: { start: 1, end: 50 },
+    };
+    const taskB: MigrationTask = {
+      ...makeTask('task-b'),
+      sourceFiles: ['src/b.c'],
+      targetFiles: ['crates/core/src/b.rs'],
+      lineRange: { start: 51, end: 120 },
+    };
+    const taskC: MigrationTask = {
+      ...makeTask('task-c'),
+      sourceFiles: ['src/c.c'],
+      targetFiles: ['crates/util/src/c.rs'],
+      lineRange: { start: 1, end: 30 },
+    };
+
+    // Single failing file diagnostic -> narrows to taskB only
+    const singleMatch = buildWaveRecoveryTask(0, [taskA, taskB, taskC], {
+      rawError: 'error[E0425]: cannot find value `x`\n --> crates/core/src/b.rs:14:9',
+      error: 'build failed',
+    }, '/repo/target');
+    expect(singleMatch.sourceFiles).toEqual(['src/b.c']);
+    expect(singleMatch.targetFiles).toEqual(['crates/core/src/b.rs']);
+    expect(singleMatch.lineRange).toEqual({ start: 51, end: 120 });
+
+    // Multi-file diagnostic (strict subset of 2 tasks) -> narrows to [taskA, taskC] and NEVER attaches lineRange
+    const multiMatch = buildWaveRecoveryTask(0, [taskA, taskB, taskC], {
+      rawError: ' --> crates/core/src/a.rs:10:1\n --> crates/util/src/c.rs:22:3',
+      error: 'build failed',
+    }, '/repo/target');
+    expect(multiMatch.sourceFiles).toEqual(['src/a.c', 'src/c.c']);
+    expect(multiMatch.targetFiles).toEqual(['crates/core/src/a.rs', 'crates/util/src/c.rs']);
+    expect(multiMatch.lineRange).toBeUndefined();
+
+    // Sub-crate relative path fallback -> matches crates/core/src/b.rs via src/b.rs
+    const suffixMatch = buildWaveRecoveryTask(0, [taskA, taskB, taskC], {
+      rawError: ' --> src/b.rs:42:5\n',
+      error: 'build failed',
+    }, '/repo/target');
+    expect(suffixMatch.sourceFiles).toEqual(['src/b.c']);
+    expect(suffixMatch.targetFiles).toEqual(['crates/core/src/b.rs']);
+
+    // Generic error with no matching file -> falls back to all epoch tasks with NO lineRange
+    const fallback = buildWaveRecoveryTask(0, [taskA, taskB, taskC], {
+      rawError: 'error: linking with `cc` failed: undefined symbol _foo',
+      error: 'build failed',
+    }, '/repo/target');
+    expect(fallback.sourceFiles).toEqual(['src/a.c', 'src/b.c', 'src/c.c']);
+    expect(fallback.targetFiles).toEqual(['crates/core/src/a.rs', 'crates/core/src/b.rs', 'crates/util/src/c.rs']);
+    expect(fallback.lineRange).toBeUndefined();
+  });
+
+  it('should scope parity-failure-resolver recovery context to the failing epoch task identified by compiler diagnostics', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), sourceFiles: ['src/a.c'], targetFiles: ['src/a.ts'], lineRange: { start: 1, end: 20 } },
+      { ...makeTask('task-b'), sourceFiles: ['src/b.c'], targetFiles: ['src/b.ts'], lineRange: { start: 1, end: 40 } },
+    ];
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTestWithTasks(launcherFn, tasks, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
+        qualityPolicy: 'strict',
+        maxRetriesPerTask: 1,
+      },
+    });
+
+    let buildCalls = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async () => {
+      buildCalls++;
+      if (buildCalls === 1) {
+        return { exitCode: 1, stdout: '', stderr: 'src/b.ts(12,4): error TS2322: Type mismatch', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      const resolverInv = env.mockLauncher.invocations.find(i => i.agent === 'parity-failure-resolver');
+      expect(resolverInv).toBeDefined();
+      const ctxJson = JSON.parse(await readFile(resolverInv!.contextPath, 'utf-8')) as {
+        payload?: { sourceFiles?: string[]; targetFiles?: string[] };
+      };
+      expect(ctxJson.payload?.sourceFiles).toEqual(['src/b.c']);
+      expect(ctxJson.payload?.targetFiles).toEqual(['src/b.ts']);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should use unitBuildCommand on non-final non-full epochs and full workspace commands on periodic test and final epochs', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('a'), compilationUnit: 'crate-a' },
+      { ...makeTask('b', ['a']), compilationUnit: 'crate-b' },
+      { ...makeTask('c', ['b']), compilationUnit: 'crate-c' },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      target: {
+        language: 'rust',
+        outputPath: '/tmp/target',
+        buildCommand: 'cargo build --workspace',
+        testCommand: 'cargo test --workspace',
+        unitBuildCommand: 'cargo build -p {unit}',
+        unitTestCommand: 'cargo test -p {unit}',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 2, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        qualityPolicy: 'strict',
+      },
+    });
+
+    const executedCommands: string[] = [];
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      executedCommands.push((args ?? [])[1] ?? '');
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      // Epoch 0 (non-final, non-test, strict subset crate-a): unitBuildCommand
+      // Epoch 1 (periodic full-test epoch): full workspace build + test
+      // Epoch 2 (final epoch): full workspace build + test
+      expect(executedCommands).toEqual([
+        'cargo build -p crate-a',
+        'cargo build --workspace',
+        'cargo test --workspace',
+        'cargo build --workspace',
+        'cargo test --workspace',
+      ]);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('should use unitBuildCommand and unitTestCommand on non-final epochs when testEveryNEpochs=1, then full workspace on final epoch', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('a'), compilationUnit: 'crate-a' },
+      { ...makeTask('b', ['a']), compilationUnit: 'crate-b' },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      target: {
+        language: 'rust',
+        outputPath: '/tmp/target',
+        buildCommand: 'cargo build --workspace',
+        testCommand: 'cargo test --workspace',
+        unitBuildCommand: 'cargo build -p {unit}',
+        unitTestCommand: 'cargo test -p {unit}',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        qualityPolicy: 'strict',
+      },
+    });
+
+    const executedCommands: string[] = [];
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      executedCommands.push((args ?? [])[1] ?? '');
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(executedCommands).toEqual([
+        'cargo build -p crate-a',
+        'cargo test -p crate-a',
+        'cargo build --workspace',
+        'cargo test --workspace',
+      ]);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  // ─── Item 5: Intra-Phase-4 Budget Gating in Sync-Epoch Mode ───────
+
+  it('should halt before starting the next epoch when options.tokenBudget is exceeded', async () => {
+    const tasks: MigrationTask[] = [
+      makeTask('task-001'),
+      makeTask('task-002', ['task-001']),
+    ];
+    const launcherFn = createMockLauncher(() => ({
+      tokenUsage: { input: 600, output: 400 }, // 1000 tokens per invocation (3 agents in epoch 0 = 3000 tokens)
+    }));
+    env = await setupFlowTestWithTasks(launcherFn, tasks, {
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        qualityPolicy: 'advisory',
+        tokenBudget: 1500,
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await runPhase4(env);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toMatch(/Token budget exceeded before epoch 1/);
+    expect((caught as Error).cause).toBeInstanceOf(MigrationError);
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-001']);
+    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-002')).toBe(false);
   });
 });

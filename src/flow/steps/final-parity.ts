@@ -23,7 +23,7 @@ import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import {
-  buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
+  buildInvocation, launchAgentWithEvents, loadCompilationUnits,
   finalizePhaseTransaction, buildRemediationContext, rollbackPhaseCandidate, runParallelInvocations,
   runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex,
   resolveIndexedTargetFiles, rebuildTargetIndexWithScip,
@@ -109,7 +109,6 @@ async function collectFinalParityFixes(
     const ctxFile = await ctx.contextBuilder.buildContext('final-parity-checker', PHASE.FINAL_PARITY);
     const inv = buildInvocation(ctx, 'final-parity-checker', ctxFile, PHASE.FINAL_PARITY);
     const result = await launchAgentWithEvents(ctx, inv, flowCtx.signal);
-    recordTokens(ctx, result, PHASE.FINAL_PARITY);
 
     if (!result.success && !isUsableFinalParityResult(result)) {
       const failResult: PhaseResult = {
@@ -314,7 +313,6 @@ export async function buildFinalParityFixSubflow(
             });
             const fixInv = buildInvocation(innerCtx, 'code-migrator', fixCtx, PHASE.FINAL_PARITY, fixTaskId);
             const fixResult = await launchAgentWithEvents(innerCtx, fixInv, c.signal);
-            recordTokens(innerCtx, fixResult, PHASE.FINAL_PARITY);
 
             if (!fixResult.success) {
               assertPhaseSuccess({

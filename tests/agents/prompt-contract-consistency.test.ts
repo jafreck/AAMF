@@ -210,4 +210,13 @@ describe('Prompt ↔ contract static consistency', () => {
       expect(body).not.toMatch(/\bRun any available linter or type-checker\b/i);
     },
   );
+
+  it('keeps code-migrator Phase 4 write-ownership contract aligned with payload.targetFiles', () => {
+    const body = stripOutputSchemaSection(catalog.get('code-migrator').instructions);
+
+    expect(body).toContain('payload.targetFiles');
+    expect(body).toMatch(/Phase 7/);
+    expect(body).toMatch(/lib\.rs.*mod\.rs/i);
+    expect(body).not.toMatch(/single C file with 20 functions may become multiple Rust modules/i);
+  });
 });

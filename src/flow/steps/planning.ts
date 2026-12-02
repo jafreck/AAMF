@@ -14,7 +14,7 @@ import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult, CompilationUnit } from '../../agents/types.js';
 import { AdjudicatorSchema } from '../../agents/registry.js';
 import {
-  buildInvocation, launchAgentWithEvents, recordTokens, runCommand,
+  buildInvocation, launchAgentWithEvents, runCommand,
   assertPhaseSuccess, finalizePhaseTransaction, rollbackPhaseCandidate,
 } from './shared.js';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../../util/fs.js';
@@ -52,7 +52,6 @@ export async function runPhase3Strategy(
   const planContext = await ctx.contextBuilder.buildContext('migration-planner', PHASE.PLANNING);
   const planInv = buildInvocation(ctx, 'migration-planner', planContext, PHASE.PLANNING);
   const planResult = await launchAgentWithEvents(ctx, planInv, flowCtx.signal);
-  recordTokens(ctx, planResult, PHASE.PLANNING);
 
   if (!planResult.success) {
     assertPhaseSuccess({
@@ -105,7 +104,6 @@ export async function runPhase3Adjudication(
   });
   const adjInv = buildInvocation(ctx, 'adjudicator', adjCtx, PHASE.PLANNING);
   const adjResult = await launchAgentWithEvents(ctx, adjInv, flowCtx.signal);
-  recordTokens(ctx, adjResult, PHASE.PLANNING);
 
   if (!adjResult.success) {
     assertPhaseSuccess({

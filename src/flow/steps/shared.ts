@@ -14,7 +14,7 @@ import { nodeIdToPhase } from '../phase-registry.js';
 import { ParallelExecutor } from '../../execution/parallel-executor.js';
 import { fileExists, readJson } from '../../util/fs.js';
 import { runCommand } from './command-runner.js';
-import { launchAgentWithEvents, recordTokens } from './model-routing.js';
+import { launchAgentWithEvents } from './model-routing.js';
 
 export {
   AVG_TOKENS_PER_TASK,
@@ -273,12 +273,12 @@ export async function rebuildTargetIndexWithScip(
 }
 
 /**
- * Execute a batch of agent invocations in parallel, updating peak concurrency
- * and recording token usage for every completed invocation.
+ * Execute a batch of agent invocations in parallel, updating peak concurrency.
+ * Token usage for every completed invocation is recorded inside {@link launchAgentWithEvents}.
  */
 export async function runParallelInvocations(
   ctx: MigrationFlowContext,
-  phase: PhaseId,
+  _phase: PhaseId,
   invocations: AgentInvocation[],
   options: {
     signal: AbortSignal;
@@ -291,9 +291,6 @@ export async function runParallelInvocations(
   const executor = new ParallelExecutor(concurrency, launcher, ctx.logger);
   const results = await executor.executeAll(invocations);
   ctx.peakConcurrency = Math.max(ctx.peakConcurrency, executor.peakConcurrency);
-  for (const result of results) {
-    recordTokens(ctx, result, phase);
-  }
   return results;
 }
 
@@ -327,6 +324,29 @@ export function checkBudget(ctx: MigrationFlowContext): boolean {
     });
   }
   return true;
+}
+
+/**
+ * Enforce the configured token budget immediately, failing the phase with a
+ * {@link MigrationError} if usage already exceeds `options.tokenBudget`.
+ */
+export function assertBudgetAvailable(
+  ctx: MigrationFlowContext,
+  phase: PhaseId,
+  phaseName: string,
+  scopeLabel: string,
+): void {
+  if (!checkBudget(ctx)) {
+    const usage = ctx.tokenTracker.getTotal();
+    const budget = ctx.config.options.tokenBudget ?? 0;
+    assertPhaseSuccess({
+      phase,
+      name: phaseName,
+      success: false,
+      duration: 0,
+      error: `Token budget exceeded before ${scopeLabel} (${usage.toLocaleString()} / ${budget.toLocaleString()} tokens)`,
+    });
+  }
 }
 
 // ─── Transient In-Memory Phase 4 Task Timing ───────────────────────────

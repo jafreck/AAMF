@@ -19,7 +19,6 @@ import {
   buildInvocation,
   getRuntimeTimeout,
   launchAgentWithInfraRetry,
-  recordTokens,
 } from './model-routing.js';
 import {
   buildRemediationContext,
@@ -185,7 +184,6 @@ export async function runCommandWithRecovery(
     );
     const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id);
     const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
-    recordTokens(ctx, recoveryResult, PHASE.MIGRATION);
     if (!recoveryResult.success) {
       ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`);
       continue;
@@ -230,7 +228,6 @@ export async function runCommandWithRecovery(
     );
     const reMigrateInv = buildInvocation(ctx, 'code-migrator', reMigrateCtx, PHASE.MIGRATION, task.id);
     const reMigrateResult = await launchAgentWithInfraRetry(ctx, reMigrateInv, signal);
-    recordTokens(ctx, reMigrateResult, PHASE.MIGRATION);
     if (!reMigrateResult.success) {
       ctx.logger.warn(`Re-migration failed for ${task.id} on ${label} recovery attempt ${attempt}`);
       continue;
