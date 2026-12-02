@@ -11,6 +11,8 @@ The Cadre flow assigns each planned suite to a separate `test-writer` node after
 ### 1. Identify E2E Test Scenarios
 - Read the knowledge base architecture document to understand system entry points
 - Read the knowledge base integration points document
+- Check your context JSON for `buildProfiles` (when present) and include scenarios exercising distinct feature-flag, platform, or fallback profiles where applicable
+- Check your context JSON for `nonCodeAssets` (when present — e.g., `fixture`, `corpus`, `config`, `schema`) and incorporate those declared test corpora, CLI fixtures, and schemas into your suite plans so they are tested rather than silently omitted
 - Identify the most critical user-facing workflows and system behaviors
 - Prioritize scenarios by business importance and risk
 - Use Lore tools to validate entry points and dependency paths.

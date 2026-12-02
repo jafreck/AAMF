@@ -336,11 +336,13 @@ describe('ContextBuilder', () => {
     it('should thread strategy.md, adjudication-result.md, and KB docs into Phase 4 contexts when present on disk', async () => {
       const kbIndex = join(paths.knowledgeBaseDir, 'index.md');
       const kbPatterns = join(paths.knowledgeBaseDir, 'patterns.md');
+      const interfaceContractsMd = join(paths.artifactsPlanningDir, 'interface-contracts.md');
       await ensureDir(paths.artifactsPlanningDir);
       await ensureDir(paths.artifactsAdjudicationDir);
       await ensureDir(paths.knowledgeBaseDir);
       await writeFile(paths.strategyFile, '# Strategy\n');
       await writeFile(paths.adjudicationResultFile, '# Adjudication\n');
+      await writeFile(interfaceContractsMd, '# Target Interface Contracts\n');
       await writeFile(kbIndex, '# KB Index\n');
       await writeFile(kbPatterns, '# KB Patterns\n');
 
@@ -362,6 +364,7 @@ describe('ContextBuilder', () => {
           'src/auth.ts',
           paths.strategyFile,
           paths.adjudicationResultFile,
+          interfaceContractsMd,
           kbIndex,
           kbPatterns,
         ]));
@@ -934,9 +937,59 @@ describe('ContextBuilder', () => {
       expect(context.payload?.scope).toEqual({ unitId: 'core', targetPath: 'src/core' });
     });
 
+    it('should route interface-contract-designer to unit targetPath with planning inputs and upstreamContracts', async () => {
+      await ensureDir(paths.artifactsAdjudicationDir);
+      await writeFile(paths.adjudicationResultFile, '# Adjudication\n');
+      const unit = {
+        id: 'dict',
+        name: 'Dictionary Builder',
+        targetPath: 'crates/zstd-dict',
+        sourceFiles: ['lib/dictBuilder/zdict.c'],
+        dependsOn: ['core'],
+      };
+      const upstreamContracts = [
+        {
+          unitId: 'core',
+          unitName: 'Core',
+          targetPath: 'crates/zstd-core',
+          dependsOn: [],
+          outputFiles: ['crates/zstd-core/src/lib.rs'],
+          contracts: [
+            {
+              name: 'ZstdError',
+              kind: 'error' as const,
+              modulePath: 'crates/zstd-core/src/error.rs',
+              signature: 'pub enum ZstdError { Corruption }',
+            },
+          ],
+          errorTypes: ['ZstdError'],
+        },
+      ];
+      const { contextPath, outputPath } = await builder.buildContext(
+        'interface-contract-designer',
+        3,
+        'contract-dict',
+        { unit, upstreamContracts },
+      );
+      const context = await readJson<AgentContext>(contextPath);
+
+      expect(outputPath).toBe('/tmp/target/crates/zstd-dict');
+      expect(context.outputPath).toBe('/tmp/target/crates/zstd-dict');
+      expect(context.inputFiles).toEqual(expect.arrayContaining([
+        paths.strategyFile,
+        join(paths.knowledgeBaseDir, 'index.md'),
+        paths.dependencySummaryFile,
+        paths.adjudicationResultFile,
+      ]));
+      expect(context.payload?.unit).toEqual(unit);
+      expect(context.payload?.upstreamContracts).toEqual(upstreamContracts);
+      expect(context.payload?.dependencySummaryPath).toBe(paths.dependencySummaryFile);
+    });
+
     it.each(ALL_AGENT_NAMES)('should preserve caller payload for explicit %s context mapping', async (agent) => {
       const phaseByAgent: Partial<Record<typeof agent, 0 | 2 | 3 | 4 | 5 | 6 | 7>> = {
         'knowledge-builder': 2, 'migration-planner': 3, adjudicator: 3,
+        'interface-contract-designer': 3,
         'code-migrator': 4, 'parity-verifier': 4, 'test-writer': 4,
         'parity-failure-resolver': 4, 'final-parity-checker': 5,
         'e2e-test-crafter': 6, 'documentation-writer': 6,
@@ -944,6 +997,9 @@ describe('ContextBuilder', () => {
       };
       const payload = {
         callerMarker: agent,
+        ...(agent === 'interface-contract-designer'
+          ? { unit: { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] } }
+          : {}),
         ...(agent === 'idiomatic-planner' ? { reviewFindings: { issues: [] } } : {}),
         ...(agent === 'idiomatic-refactorer' ? { task: { files: ['src/a.ts'] } } : {}),
       };
@@ -976,6 +1032,63 @@ describe('ContextBuilder', () => {
       const context = await readJson<AgentContext>(contextPath);
 
       expect(context.guidance).toEqual(['Do not use wrapper crates', 'Write native Rust port']);
+    });
+
+    it('should inject buildProfiles and nonCodeAssets into agent contexts when configured in config.source', async () => {
+      const config = createMockConfig({
+        source: {
+          path: '/tmp/source',
+          language: 'c',
+          buildProfiles: [
+            {
+              name: 'portable-scalar',
+              defines: ['ZSTD_DISABLE_ASM=1'],
+              platform: 'linux-x86_64',
+              notes: 'Fallback without AVX2 intrinsics',
+            },
+          ],
+          nonCodeAssets: [
+            {
+              path: 'tests/corpus',
+              kind: 'corpus',
+              targetPath: 'tests/fixtures/corpus',
+              notes: 'Golden compression vectors',
+            },
+          ],
+        },
+      });
+      const enrichedBuilder = new ContextBuilder(config, progressDir, paths);
+
+      for (const [agent, phase, taskId] of [
+        ['migration-planner', 3, undefined],
+        ['code-migrator', 4, 'task-001'],
+        ['e2e-test-crafter', 6, undefined],
+      ] as const) {
+        const { contextPath } = await enrichedBuilder.buildContext(agent, phase, taskId);
+        const context = await readJson<AgentContext>(contextPath);
+        expect(context.buildProfiles).toEqual([
+          {
+            name: 'portable-scalar',
+            defines: ['ZSTD_DISABLE_ASM=1'],
+            platform: 'linux-x86_64',
+            notes: 'Fallback without AVX2 intrinsics',
+          },
+        ]);
+        expect(context.nonCodeAssets).toEqual([
+          {
+            path: 'tests/corpus',
+            kind: 'corpus',
+            targetPath: 'tests/fixtures/corpus',
+            notes: 'Golden compression vectors',
+          },
+        ]);
+      }
+
+      // Omitted when not configured
+      const { contextPath: plainPath } = await builder.buildContext('migration-planner', 3);
+      const plainContext = await readJson<AgentContext>(plainPath);
+      expect(plainContext.buildProfiles).toBeUndefined();
+      expect(plainContext.nonCodeAssets).toBeUndefined();
     });
 
     it('should omit guidance from context when config has no guidance', async () => {

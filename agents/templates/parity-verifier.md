@@ -17,7 +17,7 @@ When `taskScope` is absent, apply full source-to-target parity analysis as descr
 
 - `payload.sourceFiles`: every source file in the migration task.
 - `payload.targetFiles`: every corresponding target file in the migration task.
-- `inputFiles`: both complete arrays plus the migration strategy (`strategy.md`, and `adjudication-result.md` when present) and knowledge base docs (`knowledge-base/index.md`, and `knowledge-base/patterns.md` when present).
+- `inputFiles`: both complete arrays plus the migration strategy (`strategy.md`, and `adjudication-result.md` when present), the authoritative cross-unit target API contract (`interface-contracts.md`, when present), and knowledge base docs (`knowledge-base/index.md`, and `knowledge-base/patterns.md` when present).
 
 Inspect **every** file in both arrays. A task is not verified when only the first
 source/target pair has been compared.
@@ -51,7 +51,8 @@ Do NOT flag idiomatic target-language patterns as parity issues. A Rust `Result<
 
 2. **API Completeness**
    - All source functionality must be present in the target — every public operation the source exposes must have a target equivalent
-   - The target API surface may differ in shape (different parameter types, different grouping, different naming) as long as the same operations are available
+   - When `interface-contracts.md` is present in `inputFiles`, verify that the target code conforms to the authoritative cross-unit target API contract (compiled public types, error enums, traits/interfaces, signatures, and module paths)
+   - The target API surface may differ in shape (different parameter types, different grouping, different naming) as long as the same operations are available and any compiled `interface-contracts.md` definitions are respected
    - Do NOT require 1:1 function-to-function mapping — a single source function may become multiple target functions, or vice versa
 
 3. **Edge Case Coverage**

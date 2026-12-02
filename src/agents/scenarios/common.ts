@@ -9,7 +9,11 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
-import type { MigrationConfig } from '../../config/schema.js';
+import {
+  SourceBuildProfileSchema,
+  SourceNonCodeAssetSchema,
+  type MigrationConfig,
+} from '../../config/schema.js';
 import type { RuntimePaths } from '../../core/runtime-paths.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 
@@ -92,6 +96,8 @@ export const AgentContextBaseSchema = z.object({
   inputFiles: PathArraySchema,
   outputPath: z.string().min(1),
   guidance: z.array(z.string().min(1)).optional(),
+  buildProfiles: z.array(SourceBuildProfileSchema).optional(),
+  nonCodeAssets: z.array(SourceNonCodeAssetSchema).optional(),
 });
 
 // ─── Shared Context-Construction Helpers ─────────────────────────────────────
@@ -182,6 +188,7 @@ export function createScenarioContextHelpers(
     const candidates = [
       paths.strategyFile,
       paths.adjudicationResultFile,
+      join(paths.artifactsPlanningDir, 'interface-contracts.md'),
       join(paths.knowledgeBaseDir, 'index.md'),
       join(paths.knowledgeBaseDir, 'patterns.md'),
     ];

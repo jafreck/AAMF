@@ -3,6 +3,7 @@ import {
   KnowledgeBuilderSchema,
   MigrationPlannerSchema,
   AdjudicatorSchema,
+  InterfaceContractDesignerSchema,
   CodeMigratorSchema,
   ParityVerifierSchema,
   TestWriterSchema,
@@ -84,6 +85,47 @@ describe('Per-agent output schemas', () => {
 
     it.each(['failed', 'needs-review'])('allows %s without inventing a decision', (status) => {
       expect(AdjudicatorSchema.parse({ status, notes: 'Options are incomplete' }).status).toBe(status);
+    });
+  });
+
+  describe('InterfaceContractDesignerSchema', () => {
+    it('accepts valid contracts and errorTypes with defaults', () => {
+      const minimal = InterfaceContractDesignerSchema.parse({ status: VALID_STATUS });
+      expect(minimal.contracts).toEqual([]);
+      expect(minimal.errorTypes).toEqual([]);
+
+      const full = InterfaceContractDesignerSchema.parse({
+        status: VALID_STATUS,
+        outputFiles: ['crates/core/src/lib.rs'],
+        contracts: [
+          {
+            name: 'CodecError',
+            kind: 'error',
+            modulePath: 'crates/core/src/error.rs',
+            signature: 'pub enum CodecError { InvalidInput, CorruptFrame }',
+            notes: 'Shared error enum across crates',
+          },
+        ],
+        errorTypes: ['CodecError'],
+      });
+      expect(full.contracts).toHaveLength(1);
+      expect(full.contracts[0]!.name).toBe('CodecError');
+      expect(full.errorTypes).toEqual(['CodecError']);
+    });
+
+    it('rejects contracts with empty name, modulePath, or signature', () => {
+      expect(InterfaceContractDesignerSchema.safeParse({
+        status: VALID_STATUS,
+        contracts: [{ name: ' ', modulePath: 'src/lib.rs', signature: 'pub struct A;' }],
+      }).success).toBe(false);
+      expect(InterfaceContractDesignerSchema.safeParse({
+        status: VALID_STATUS,
+        contracts: [{ name: 'A', modulePath: '', signature: 'pub struct A;' }],
+      }).success).toBe(false);
+      expect(InterfaceContractDesignerSchema.safeParse({
+        status: VALID_STATUS,
+        contracts: [{ name: 'A', modulePath: 'src/lib.rs', signature: ' ' }],
+      }).success).toBe(false);
     });
   });
 

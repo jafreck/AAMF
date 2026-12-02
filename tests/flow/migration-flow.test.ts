@@ -24,6 +24,7 @@ describe('migrationFlow', () => {
     expect(ids).toContain('phase-3-adjudication');
     expect(ids).toContain('phase-3-reproject');
     expect(ids).toContain('phase-3-scaffold');
+    expect(ids).toContain('phase-3-contracts');
     expect(ids).toContain('iterative-migration');
     expect(ids).toContain('final-parity-loop');
     expect(ids).toContain('e2e-suite-batches');
@@ -50,7 +51,9 @@ describe('migrationFlow', () => {
     expect(ids.indexOf('task-graph-construction')).toBeLessThan(ids.indexOf('kb-construction'));
     expect(ids.indexOf('kb-construction')).toBeLessThan(ids.indexOf('phase-3-strategy'));
     expect(ids.indexOf('phase-3-strategy')).toBeLessThan(ids.indexOf('phase-3-scaffold'));
-    expect(ids.indexOf('phase-3-scaffold')).toBeLessThan(ids.indexOf('iterative-migration'));
+    expect(ids.indexOf('phase-3-scaffold')).toBeLessThan(ids.indexOf('phase-3-contracts'));
+    expect(ids.indexOf('phase-3-contracts')).toBeLessThan(ids.indexOf('budget-check-3'));
+    expect(ids.indexOf('phase-3-contracts')).toBeLessThan(ids.indexOf('iterative-migration'));
     expect(ids.indexOf('iterative-migration')).toBeLessThan(ids.indexOf('final-parity-loop'));
     expect(ids.indexOf('final-parity-loop')).toBeLessThan(ids.indexOf('e2e-suite-batches'));
     expect(ids.indexOf('e2e-suite-batches')).toBeLessThan(ids.indexOf('documentation-writer'));
@@ -66,7 +69,8 @@ describe('migrationFlow', () => {
   it('should have budget gates depend on their corresponding step', () => {
     const nodeMap = new Map(migrationFlow.nodes.map(n => [n.id, n]));
     expect(nodeMap.get('budget-check-2')!.dependsOn).toContain('kb-construction');
-    expect(nodeMap.get('budget-check-3')!.dependsOn).toContain('phase-3-scaffold');
+    expect(nodeMap.get('phase-3-contracts')!.dependsOn).toContain('phase-3-scaffold');
+    expect(nodeMap.get('budget-check-3')!.dependsOn).toContain('phase-3-contracts');
     expect(nodeMap.get('budget-check-4')!.dependsOn).toContain('iterative-migration');
   });
 });
@@ -95,6 +99,8 @@ describe('nodeIdToPhase', () => {
     expect(nodeIdToPhase('phase-3-adjudicate')).toBe(3);
     expect(nodeIdToPhase('phase-3-reproject')).toBe(3);
     expect(nodeIdToPhase('phase-3-scaffold')).toBe(3);
+    expect(nodeIdToPhase('phase-3-contracts')).toBe(3);
+    expect(nodeIdToPhase('phase-3-contracts-run')).toBe(3);
     expect(nodeIdToPhase('budget-check-3')).toBe(3);
   });
 

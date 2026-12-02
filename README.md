@@ -131,7 +131,7 @@ Phase 4 supports two scheduler policies via `options.executionMode`:
 | 0 | **KB Indexing** | *(runtime — Lore)* | No | Yes |
 | 1 | **Task Graph Construction** | *(runtime — Lore)* | No | Yes |
 | 2 | **Knowledge Base Construction** | `knowledge-builder` | No | Yes |
-| 3 | **Migration Strategy** | `migration-planner`, `adjudicator` | No | Yes |
+| 3 | **Migration Strategy** | `migration-planner`, `adjudicator`, `interface-contract-designer` | No | Yes |
 | 4 | **Iterative Migration** | `code-migrator`, `parity-verifier`, `test-writer`, `parity-failure-resolver` | No | Yes |
 | 5 | **Final Parity Verification** | `final-parity-checker`, `code-migrator`, `parity-failure-resolver` | No | Yes |
 | 6 | **E2E Testing & Documentation** | `e2e-test-crafter`, `test-writer`, `documentation-writer` | No | Yes |
@@ -145,11 +145,12 @@ Execution order is 0→1→2→3→4→5→6→7→8. Phase 7 requires `options.
 - **Phase 0 — KB Indexing:** Derives a host-owned SCIP scope from `source.languages`, `source.includePatterns`, and `source.excludePatterns`; builds a migration-grade structural index with explicit execution grants (`kbIndex.execution`); validates required facts and v3 content/config/toolchain identity before reuse (rebuilding in a candidate database to preserve the last valid KB); optionally initializes embeddings; and starts an in-process `LoreHttpServer` (`aamf-kb`) for the duration of the run.
 - **Phase 1 — Task Graph Construction:** Builds `dependency-summary.json`, `tasks-merged.json`, `sccs.json`, and initial `compilation-units.json` from `kb.db`. When `oracle.captureCommand` is configured, executes it in `source.path` to capture golden reference fixtures.
 - **Phase 2 — Knowledge Base Construction:** Invokes `knowledge-builder` to author concise, decision-oriented documentation under `knowledge-base/`. Small or single-component repositories (≤12 files and ≤2,000 lines, or 1 connected component) run in a single invocation; larger multi-component codebases run balanced parallel chunk workers followed by a synthesis pass.
-- **Phase 3 — Migration Strategy:** Runs four native steps:
+- **Phase 3 — Migration Strategy:** Runs five native steps:
   1. `phase-3-strategy`: `migration-planner` reads `dependency-summary.json` and `knowledge-base/index.md` and writes `strategy.md`, `compilation-units.json`, and optionally `competing-strategies.md`.
   2. `phase-3-adjudication` *(conditional)*: When `competing-strategies.md` exists, the read-only `adjudicator` returns a structured `decision` in `aamf-json`, and AAMF persists `artifacts/adjudication/adjudication-result.md`.
   3. `phase-3-reproject`: Re-projects the Lore task graph with compilation-unit assignments and target paths.
   4. `phase-3-scaffold`: Generates target directories and build manifests (Rust, C#, Go, TypeScript/JavaScript, or generic directories) inside a bounded shadow-Git transaction and runs optional build verification.
+  5. `phase-3-contracts` *(conditional)*: When `options.interfaceContracts.enabled` is `true`, invokes `interface-contract-designer` per compilation unit in topological dependency order inside a shadow-Git transaction, verifies compilation with `buildCommand`, persists `artifacts/planning/interface-contracts.{json,md}`, and indexes compiled contract symbols into `aamf-kb-target`.
 - **Phase 4 — Iterative Migration:** Executes the task graph in `sync-epoch` or `per-task` mode with deterministic checks (`formatCommand`, `buildCommand`/`unitBuildCommand`, `lintCommand`, `testCommand`/`unitTestCommand`), `parity-verifier` checks (skipped on `[stubs]` tasks), `test-writer` unit tests, `parity-failure-resolver` escalation on exhausted retries, and optional difficulty-based model routing (`normal`, `heavy`, `critical` tiers capped by `maxEscalatedTasks` and `maxEscalationCostUsd`).
 - **Phase 5 — Final Parity Verification:** Loops up to 3 iterations (`requireConvergence: true`) running `final-parity-checker` (whole-repo or parallel per compilation unit) followed by bounded `code-migrator` fix batches until zero fixes remain. When `oracle.verifyCommand` or `oracle.differentialCommand` is configured, executes the oracle checks after parity convergence with `parity-failure-resolver` recovery on mismatch.
 - **Phase 6 — E2E Testing & Documentation:** Runs sequentially: `e2e-test-crafter` emits a validated suite plan (`e2e-test-plan.json`), AAMF executes non-overlapping `test-writer` suite batches bounded by `options.maxE2eSuiteConcurrency`, and `documentation-writer` produces target repository guides and inline docs.
@@ -162,13 +163,14 @@ Execution order is 0→1→2→3→4→5→6→7→8. Phase 7 requires `options.
 
 ### Scenario Catalog
 
-AAMF defines 13 self-contained scenarios in `AGENT_REGISTRY` (`src/agents/scenarios/*.ts`), each paired with a bundled template in `agents/templates/` compiled into the immutable `ScenarioPromptCatalog`:
+AAMF defines 14 self-contained scenarios in `AGENT_REGISTRY` (`src/agents/scenarios/*.ts`), each paired with a bundled template in `agents/templates/` compiled into the immutable `ScenarioPromptCatalog`:
 
 | Scenario | Phase(s) | Mode | Purpose |
 |----------|----------|------|---------|
 | `knowledge-builder` | 2 | Write | Documents modules, architecture, patterns, data models, and integrations |
 | `migration-planner` | 3 | Write | Produces `strategy.md`, `compilation-units.json`, and optional `competing-strategies.md` |
 | `adjudicator` | 3 | Read-only | Evaluates competing strategies and returns a structured `decision` |
+| `interface-contract-designer` | 3 | Write + Exec | Compiles per-unit public target API contracts (types, errors, traits/interfaces, module paths) before Phase 4 fan-out |
 | `code-migrator` | 4, 5 | Write + Exec | Translates source tasks and applies Phase 5 parity fixes |
 | `parity-verifier` | 4 | Read-only + Exec | Evaluates behavioral equivalence and reports structured parity issues |
 | `test-writer` | 4, 6 | Write + Exec | Writes unit tests (Phase 4) and planned E2E suites (Phase 6) |

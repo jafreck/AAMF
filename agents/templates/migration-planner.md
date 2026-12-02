@@ -28,6 +28,8 @@ You **must** read and use `dependency-summary.json` to inform your compilation-u
    - Read the knowledge base index (`.aamf/migration/{projectName}/knowledge-base/index.md`)
    - Use Lore tools for additional dependency/symbol detail if needed
    - {{> user-guidance-check}} They MUST be incorporated into every strategy you produce.
+   - Check your context JSON for `buildProfiles` (when present) to account for preprocessor/feature-flag matrices (`#ifdef` branches, SIMD fallback policies, platform-specific I/O) that a single SCIP compilation database does not capture — document how each profile maps to target feature flags or modules in `strategy.md`
+   - Check your context JSON for `nonCodeAssets` (when present) to account for declared test corpora, CLI fixtures, config schemas, and non-indexed build inputs so they are mapped cleanly into the target layout and not silently dropped
 
 2. **Define Compilation Units** (target repo shape)
    - A compilation unit maps to one target buildable artifact (e.g., one Rust crate, one C# project, one Go package).

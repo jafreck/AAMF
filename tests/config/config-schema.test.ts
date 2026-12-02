@@ -447,6 +447,78 @@ describe('MigrationConfigSchema', () => {
       })).toThrow();
     });
 
+    describe('interfaceContracts option', () => {
+      it('is omitted by default and defaults enabled to false when object is empty', () => {
+        const defaultParsed = MigrationConfigSchema.parse(validConfig);
+        expect(defaultParsed.options.interfaceContracts).toBeUndefined();
+
+        const emptyParsed = MigrationConfigSchema.parse({
+          ...validConfig,
+          options: { interfaceContracts: {} },
+        });
+        expect(emptyParsed.options.interfaceContracts).toEqual({ enabled: false });
+      });
+
+      it('accepts enabled: true and rejects unknown keys', () => {
+        const enabled = MigrationConfigSchema.parse({
+          ...validConfig,
+          options: { interfaceContracts: { enabled: true } },
+        });
+        expect(enabled.options.interfaceContracts).toEqual({ enabled: true });
+
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          options: { interfaceContracts: { enabled: true, extra: 1 } },
+        }).success).toBe(false);
+      });
+    });
+
+    describe('source.buildProfiles and source.nonCodeAssets', () => {
+      it('accepts valid buildProfiles and nonCodeAssets with defaults', () => {
+        const parsed = MigrationConfigSchema.parse({
+          ...validConfig,
+          source: {
+            ...validConfig.source,
+            buildProfiles: [
+              { name: 'default' },
+              { name: 'no-simd', defines: ['DISABLE_AVX2'], platform: 'linux', notes: 'Scalar fallback' },
+            ],
+            nonCodeAssets: [
+              { path: 'fixtures/input.bin' },
+              { path: 'schemas/config.json', kind: 'schema', targetPath: 'schemas/config.json', notes: 'CLI schema' },
+            ],
+          },
+        });
+        expect(parsed.source.buildProfiles).toEqual([
+          { name: 'default', defines: [] },
+          { name: 'no-simd', defines: ['DISABLE_AVX2'], platform: 'linux', notes: 'Scalar fallback' },
+        ]);
+        expect(parsed.source.nonCodeAssets).toEqual([
+          { path: 'fixtures/input.bin', kind: 'asset' },
+          { path: 'schemas/config.json', kind: 'schema', targetPath: 'schemas/config.json', notes: 'CLI schema' },
+        ]);
+      });
+
+      it('rejects malformed buildProfiles and nonCodeAssets', () => {
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          source: { ...validConfig.source, buildProfiles: [{ name: '' }] },
+        }).success).toBe(false);
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          source: { ...validConfig.source, buildProfiles: [{ name: 'ok', unknownKey: true }] },
+        }).success).toBe(false);
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          source: { ...validConfig.source, nonCodeAssets: [{ path: 'a.txt', kind: 'invalid' }] },
+        }).success).toBe(false);
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          source: { ...validConfig.source, nonCodeAssets: [{ path: '', kind: 'fixture' }] },
+        }).success).toBe(false);
+      });
+    });
+
     describe('idiomaticRefactor option', () => {
       it('should leave idiomaticRefactor undefined when omitted', () => {
         const result = MigrationConfigSchema.parse(validConfig);
