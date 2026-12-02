@@ -2,7 +2,21 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { CheckpointManager } from '../../src/core/checkpoint.js';
+import {
+  CheckpointManager,
+  deriveCompletedPhases,
+  deriveCurrentPhase,
+  derivePhase3aComplete,
+  deriveScaffoldComplete,
+  derivePhaseCursors,
+} from '../../src/core/checkpoint.js';
+import {
+  MIGRATION_FLOW_ID,
+  PHASE_BOUNDARY_NODE_IDS,
+  PHASE_CURSOR_OUTPUT_KEYS,
+  PHASE4_TASKS_OUTPUT_KEY,
+  nodeIdToPhase as registryNodeIdToPhase,
+} from '../../src/flow/phase-registry.js';
 import { Logger } from '../../src/logging/logger.js';
 import { ensureDir, fileExists, readJson } from '../../src/util/fs.js';
 
@@ -337,14 +351,12 @@ describe('CheckpointManager', () => {
     expect(loaded.metricsCount).toBe(0);
   });
 
-  it('should default phase cursors when loading legacy checkpoint without phaseCursors (backward compat)', async () => {
+  it('should provide default phase cursors via getPhaseCursor when no flow snapshot cursors exist', async () => {
     const { writeJson } = await import('../../src/util/fs.js');
-    const oldState = {
+    const storedState = {
       projectName: 'old-project',
       version: 1,
-      currentPhase: 4,
       currentTask: 'task-001',
-      completedPhases: [1, 2, 3],
       completedTasks: [],
       failedTasks: [],
       blockedTasks: [],
@@ -358,47 +370,55 @@ describe('CheckpointManager', () => {
       metricsCount: 0,
     };
     await ensureDir(join(tempDir, 'state'));
-    await writeJson(join(tempDir, 'state', 'checkpoint.json'), oldState);
+    await writeJson(join(tempDir, 'state', 'checkpoint.json'), storedState);
 
     const manager3 = new CheckpointManager(tempDir, logger);
     const loaded = await manager3.load('old-project');
-    expect(loaded.phaseCursors?.['4']?.tasks).toEqual({});
-    expect(loaded.phaseCursors?.['5']?.iteration).toBe(0);
-    expect(loaded.phaseCursors?.['6']?.completedAgents).toEqual([]);
-    expect(loaded.phaseCursors?.['6']?.completedSuites).toEqual([]);
-    expect(loaded.phaseCursors?.['7']?.issueIndex).toBe(0);
+    expect(loaded.phaseCursors).toEqual({});
+    expect(manager3.getPhaseCursor('4').tasks).toEqual({});
+    expect(manager3.getPhaseCursor('5').iteration).toBe(0);
+    expect(manager3.getPhaseCursor('6').completedAgents).toEqual([]);
+    expect(manager3.getPhaseCursor('6').completedSuites).toEqual([]);
+    expect(manager3.getPhaseCursor('7').issueIndex).toBe(0);
   });
 
-  it('should default completedSuites to [] when loading legacy Phase4Cursor without it (backward compat)', async () => {
+  it('should default completedSuites to [] when Phase 6 cursor in flow snapshot omits it', async () => {
     const { writeJson } = await import('../../src/util/fs.js');
-    const oldState = {
+    const now = new Date().toISOString();
+    const storedState = {
       projectName: 'old-project',
       version: 1,
-      currentPhase: 6,
       currentTask: null,
-      completedPhases: [1, 2, 3, 4, 5],
       completedTasks: [],
       failedTasks: [],
       blockedTasks: [],
       phaseOutputs: {},
       tokenUsage: { total: 0, byPhase: {}, byAgent: {} },
-      startedAt: new Date().toISOString(),
-      lastCheckpoint: new Date().toISOString(),
+      startedAt: now,
+      lastCheckpoint: now,
       resumeCount: 1,
       cumulativeDurationMs: 0,
       completedTaskDurationsMs: [],
       metricsCount: 0,
-      phaseCursors: {
-        '6': { completedAgents: ['e2e-test-crafter'] },
+      __flowCheckpoint: {
+        flowId: MIGRATION_FLOW_ID,
+        status: 'running',
+        startedAt: now,
+        updatedAt: now,
+        completedExecutionIds: PHASE_BOUNDARY_NODE_IDS.slice(0, 6).map(id => `${MIGRATION_FLOW_ID}/${id}`),
+        outputs: {
+          [PHASE_CURSOR_OUTPUT_KEYS['6']]: { completedAgents: ['e2e-test-crafter'] },
+        },
+        executionOutputs: {},
       },
     };
     await ensureDir(join(tempDir, 'state'));
-    await writeJson(join(tempDir, 'state', 'checkpoint.json'), oldState);
+    await writeJson(join(tempDir, 'state', 'checkpoint.json'), storedState);
 
     const manager3 = new CheckpointManager(tempDir, logger);
     const loaded = await manager3.load('old-project');
-    expect(loaded.phaseCursors?.['6']?.completedAgents).toEqual(['e2e-test-crafter']);
-    expect(loaded.phaseCursors?.['6']?.completedSuites).toEqual([]);
+    expect(loaded.phaseCursors['6']?.completedAgents).toEqual(['e2e-test-crafter']);
+    expect(loaded.phaseCursors['6']?.completedSuites).toEqual([]);
   });
 
   it('peek should leave a populated stopped-run checkpoint byte-for-byte unchanged', async () => {
@@ -407,7 +427,15 @@ describe('CheckpointManager', () => {
     state.blockedTasks = ['blocked'];
     state.terminalExhaustion = { reasonCode: 'task-retries-exhausted', taskId: 'failed' };
     state.resumeCount = 7;
-    state.__flowCheckpoint = { flowId: 'aamf-migration', status: 'failed', completedExecutionIds: ['aamf-migration/kb-index'] };
+    state.__flowCheckpoint = {
+      flowId: 'aamf-migration',
+      status: 'failed',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: ['aamf-migration/kb-index'],
+      outputs: {},
+      executionOutputs: {},
+    };
     await manager.save(state);
     const checkpointPath = join(tempDir, 'state', 'checkpoint.json');
     const before = await readFile(checkpointPath);
@@ -421,12 +449,14 @@ describe('CheckpointManager', () => {
     expect(inspected?.blockedTasks).toEqual(['blocked']);
     expect(inspected?.terminalExhaustion).toEqual(state.terminalExhaustion);
     expect(inspected?.resumeCount).toBe(7);
+    expect(inspected?.completedPhases).toEqual([0]);
+    expect(inspected?.currentPhase).toBe(1);
     expect(inspected?.__flowCheckpoint).toEqual(state.__flowCheckpoint);
   });
 
   it('should ignore existing checkpoint state on fresh load', async () => {
     const initial = await manager.load('test-project');
-    initial.currentPhase = 6;
+    await manager.completePhase(5, '/out/5');
     initial.completedTasks = ['task-001'];
     await manager.save(initial);
 
@@ -617,52 +647,28 @@ describe('CheckpointManager', () => {
 
   // ─── resetFromPhase ─────────────────────────────────────────────
 
-  /** Stub nodeIdToPhase mapper for tests */
-  const testNodeIdToPhase = (id: string): number => {
-    const map: Record<string, number> = {
-      'kb-index': 0,
-      'task-graph-construction': 1,
-      'kb-construction': 2,
-      'budget-check-2': 2,
-      'migration-planning': 3,
-      'budget-check-3': 3,
-      'iterative-migration': 4,
-      'phase-4-teardown': 4,
-      'budget-check-4': 4,
-      'final-parity-loop': 5,
-      'final-parity-iteration': 5,
-      'final-parity-convergence-gate': 5,
-      'e2e-test-plan': 6,
-      'finalization': 6,
-      'e2e-suite-writers': 6,
-      'documentation-writer': 6,
-      'idiomatic-refactor-gate': 7,
-      'idiomatic-refactor-pipeline': 7,
-      'completion': 8,
-    };
-    return map[id] ?? -1;
-  };
+  const testNodeIdToPhase = registryNodeIdToPhase;
 
   it('invalidates rolled-back phase execution while preserving accounting', async () => {
     const state = await manager.load('test-project');
-    state.completedPhases = [0, 1, 2, 3, 4, 5, 6, 7];
-    state.currentPhase = 8;
     state.tokenUsage.total = 123;
-    state.phaseCursors = {
-      '5': { iteration: 2, fixIndex: 3 },
-      '6': { completedAgents: ['documentation-writer'] },
-      '7': { iteration: 0, issueIndex: 1, completedTaskIds: ['idiomatic-1'] },
-    };
     state.__flowCheckpoint = {
       flowId: 'aamf-migration', status: 'failed',
       startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
       completedExecutionIds: [
-        'aamf-migration/budget-check-4',
+        ...PHASE_BOUNDARY_NODE_IDS.slice(0, 5).map(id => `${MIGRATION_FLOW_ID}/${id}`),
         'aamf-migration/final-parity-loop/iteration-1/final-parity-iteration',
         'aamf-migration/final-parity-convergence-gate',
         'aamf-migration/finalization',
+        'aamf-migration/phase-6-promote',
+        'aamf-migration/idiomatic-refactor-gate',
       ],
-      outputs: {}, executionOutputs: {},
+      outputs: {
+        [PHASE_CURSOR_OUTPUT_KEYS['5']]: { iteration: 2, fixIndex: 3 },
+        [PHASE_CURSOR_OUTPUT_KEYS['6']]: { completedAgents: ['documentation-writer'] },
+        [PHASE_CURSOR_OUTPUT_KEYS['7']]: { iteration: 0, issueIndex: 1, completedTaskIds: ['idiomatic-1'] },
+      },
+      executionOutputs: {},
     };
     await manager.save(state);
 
@@ -671,34 +677,24 @@ describe('CheckpointManager', () => {
     const invalidated = manager.getState();
     expect(invalidated.completedPhases).toEqual([0, 1, 2, 3, 4]);
     expect(invalidated.currentPhase).toBe(5);
-    expect(invalidated.phaseCursors?.['5']).toEqual({ iteration: 0, fixIndex: 0 });
-    expect(invalidated.phaseCursors?.['6']).toEqual({ completedAgents: [], completedSuites: [] });
-    expect(invalidated.phaseCursors?.['7']).toEqual({ iteration: 0, issueIndex: 0 });
+    expect(invalidated.phaseCursors['5']).toBeUndefined();
+    expect(invalidated.phaseCursors['6']).toBeUndefined();
+    expect(invalidated.phaseCursors['7']).toBeUndefined();
+    expect(manager.getPhaseCursor('5')).toEqual({ iteration: 0, fixIndex: 0, hadUnresolvedFixes: false });
+    expect(manager.getPhaseCursor('6')).toEqual({ completedAgents: [], completedSuites: [] });
+    expect(manager.getPhaseCursor('7')).toEqual({ iteration: 0, issueIndex: 0 });
     expect(invalidated.tokenUsage.total).toBe(123);
     expect(invalidated.invalidatedFromPhase).toBe(5);
-    expect((invalidated.__flowCheckpoint as { completedExecutionIds: string[] }).completedExecutionIds)
-      .toEqual(['aamf-migration/budget-check-4']);
+    expect(invalidated.__flowCheckpoint?.completedExecutionIds)
+      .toEqual(PHASE_BOUNDARY_NODE_IDS.slice(0, 5).map(id => `${MIGRATION_FLOW_ID}/${id}`));
   });
 
   it('selectively invalidates rolled-back Phase 4 tasks', async () => {
     const state = await manager.load('test-project');
-    state.completedPhases = [0, 1, 2, 3, 4];
-    state.currentPhase = 5;
+    for (let p = 0; p <= 4; p++) {
+      await manager.completePhase(p, `/out/${p}`);
+    }
     state.completedTasks = ['task-accepted', 'task-rolled-back'];
-    state.phaseCursors = {
-      '4': {
-        tasks: {
-          'task-accepted': {
-            completedSubsteps: ['complete'],
-            scopeExecutionPrefix: 'aamf-migration/iterative-migration/phase-4-per-task/task-accepted/',
-          },
-          'task-rolled-back': {
-            completedSubsteps: ['complete'],
-            scopeExecutionPrefix: 'aamf-migration/iterative-migration/phase-4-per-task/task-rolled-back/',
-          },
-        },
-      },
-    };
     state.__phase4FlowCheckpoint = {
       flowId: 'aamf-migration/iterative-migration/phase-4-per-task',
       status: 'completed', startedAt: '', updatedAt: '',
@@ -706,32 +702,45 @@ describe('CheckpointManager', () => {
         'aamf-migration/iterative-migration/phase-4-per-task/task-accepted/complete',
         'aamf-migration/iterative-migration/phase-4-per-task/task-rolled-back/complete',
       ],
-      outputs: {}, executionOutputs: {},
+      outputs: {
+        [PHASE4_TASKS_OUTPUT_KEY]: {
+          'task-accepted': {
+            scopeExecutionPrefix: 'aamf-migration/iterative-migration/phase-4-per-task/task-accepted/',
+            executionIds: { complete: 'aamf-migration/iterative-migration/phase-4-per-task/task-accepted/complete' },
+          },
+          'task-rolled-back': {
+            scopeExecutionPrefix: 'aamf-migration/iterative-migration/phase-4-per-task/task-rolled-back/',
+            executionIds: { complete: 'aamf-migration/iterative-migration/phase-4-per-task/task-rolled-back/complete' },
+          },
+        },
+      },
+      executionOutputs: {},
     };
     await manager.save(state);
 
     await manager.invalidatePhase4Tasks(['task-rolled-back'], testNodeIdToPhase);
 
     expect(manager.getState().completedTasks).toEqual(['task-accepted']);
-    expect(manager.getState().phaseCursors?.['4']?.tasks['task-accepted']).toBeDefined();
-    expect(manager.getState().phaseCursors?.['4']?.tasks['task-rolled-back']).toBeUndefined();
-    expect((manager.getState().__phase4FlowCheckpoint as { completedExecutionIds: string[] }).completedExecutionIds)
+    expect(manager.getState().completedPhases).toEqual([0, 1, 2, 3]);
+    expect(manager.getState().currentPhase).toBe(4);
+    expect(manager.getState().phaseCursors['4']?.tasks['task-accepted']).toBeDefined();
+    expect(manager.getState().phaseCursors['4']?.tasks['task-rolled-back']).toBeUndefined();
+    expect(manager.getState().__phase4FlowCheckpoint?.completedExecutionIds)
       .toEqual([
         'aamf-migration/iterative-migration/phase-4-per-task/task-accepted/complete',
       ]);
   });
 
   it('resetFromPhase should clear phases >= N and preserve earlier', async () => {
-    const state = await manager.load('test-project');
+    await manager.load('test-project');
     // Simulate phases 0-5 completed
     for (let p = 0; p <= 5; p++) {
       await manager.completePhase(p, `/out/${p}`);
     }
     await manager.completeTask('task-001', 1000);
     await manager.completeTask('task-002', 2000);
-    state.phase3aComplete = true;
-    state.scaffoldComplete = true;
-    await manager.save(state);
+    await manager.completePhase3a();
+    await manager.completeScaffold();
 
     await manager.resetFromPhase(4, testNodeIdToPhase);
 
@@ -758,7 +767,7 @@ describe('CheckpointManager', () => {
       await manager.completePhase(p, `/out/${p}`);
     }
     state.phase0Fingerprint = 'abc123';
-    state.phase3aComplete = true;
+    await manager.completePhase3a();
     await manager.save(state);
 
     await manager.resetFromPhase(0, testNodeIdToPhase);
@@ -772,7 +781,8 @@ describe('CheckpointManager', () => {
     const backup = await readJson<Record<string, unknown>>(join(tempDir, 'state', 'checkpoint.backup.json'));
     expect(backup.__flowCheckpoint).toBeUndefined();
     expect(backup.__phase4FlowCheckpoint).toBeUndefined();
-    expect(backup.completedPhases).toEqual([]);
+    expect(backup.completedPhases).toBeUndefined();
+    expect(deriveCompletedPhases(backup.__flowCheckpoint)).toEqual([]);
   });
 
   it('resetFromPhase should throw if prerequisite phases are missing', async () => {
@@ -787,9 +797,6 @@ describe('CheckpointManager', () => {
 
   it('resetFromPhase should filter flow checkpoint completedExecutionIds', async () => {
     const state = await manager.load('test-project');
-    for (let p = 0; p <= 5; p++) {
-      await manager.completePhase(p, `/out/${p}`);
-    }
     // Simulate a flow checkpoint with namespaced completed execution IDs
     state.__flowCheckpoint = {
       flowId: 'aamf-migration',
@@ -816,9 +823,9 @@ describe('CheckpointManager', () => {
     await manager.resetFromPhase(4, testNodeIdToPhase);
 
     const reset = manager.getState();
-    const fc = reset.__flowCheckpoint as { completedExecutionIds: string[] };
+    const fc = reset.__flowCheckpoint;
     // Should keep phases 0-3 execution IDs, remove 4+
-    expect(fc.completedExecutionIds).toEqual([
+    expect(fc?.completedExecutionIds).toEqual([
       'aamf-migration/kb-index',
       'aamf-migration/task-graph-construction',
       'aamf-migration/kb-construction',
@@ -826,6 +833,7 @@ describe('CheckpointManager', () => {
       'aamf-migration/migration-planning',
       'aamf-migration/budget-check-3',
     ]);
+    expect(reset.completedPhases).toEqual([0, 1, 2, 3]);
   });
 
   it('resetFromPhase should clear phase4FlowCheckpoint when resetting from phase <= 4', async () => {
@@ -833,7 +841,15 @@ describe('CheckpointManager', () => {
     for (let p = 0; p <= 4; p++) {
       await manager.completePhase(p, `/out/${p}`);
     }
-    state.__phase4FlowCheckpoint = { flowId: 'phase4', status: 'completed' };
+    state.__phase4FlowCheckpoint = {
+      flowId: 'phase4',
+      status: 'completed',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: [],
+      outputs: {},
+      executionOutputs: {},
+    };
     await manager.save(state);
 
     await manager.resetFromPhase(4, testNodeIdToPhase);
@@ -843,27 +859,28 @@ describe('CheckpointManager', () => {
   });
 
   it('resetFromPhase should clear phase-specific cursors', async () => {
-    const state = await manager.load('test-project');
+    await manager.load('test-project');
     for (let p = 0; p <= 6; p++) {
       await manager.completePhase(p, `/out/${p}`);
     }
-    state.phaseCursors = {
-      '4': { tasks: { 'task-1': { completedSubsteps: ['migrate', 'parity'] } } },
-      '5': { iteration: 2, fixIndex: 3 },
-      '6': { completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-a'] },
-      '7': { iteration: 1, issueIndex: 5 },
-    };
-    await manager.save(state);
+    await manager.markPhase4Substep('task-1', 'migrate', 'phase-4-per-task/task-1/migrate');
+    await manager.markPhase4Substep('task-1', 'parity', 'phase-4-per-task/task-1/parity');
+    await manager.setPhaseCursor('5', { iteration: 2, fixIndex: 3 });
+    await manager.setPhaseCursor('6', { completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-a'] });
+    await manager.setPhaseCursor('7', { iteration: 1, issueIndex: 5 });
 
     await manager.resetFromPhase(5, testNodeIdToPhase);
 
     const reset = manager.getState();
     // Phase 4 cursor preserved (fromPhase=5 > 4)
-    expect(reset.phaseCursors?.['4']?.tasks['task-1']).toBeDefined();
-    // Phase 5+ cursors reset
-    expect(reset.phaseCursors?.['5']).toEqual({ iteration: 0, fixIndex: 0 });
-    expect(reset.phaseCursors?.['6']).toEqual({ completedAgents: [], completedSuites: [] });
-    expect(reset.phaseCursors?.['7']).toEqual({ iteration: 0, issueIndex: 0 });
+    expect(reset.phaseCursors['4']?.tasks['task-1']).toBeDefined();
+    // Phase 5+ cursors cleared from snapshot
+    expect(reset.phaseCursors['5']).toBeUndefined();
+    expect(reset.phaseCursors['6']).toBeUndefined();
+    expect(reset.phaseCursors['7']).toBeUndefined();
+    expect(manager.getPhaseCursor('5')).toEqual({ iteration: 0, fixIndex: 0, hadUnresolvedFixes: false });
+    expect(manager.getPhaseCursor('6')).toEqual({ completedAgents: [], completedSuites: [] });
+    expect(manager.getPhaseCursor('7')).toEqual({ iteration: 0, issueIndex: 0 });
   });
 
   it('resetFromPhase should persist the reset to disk', async () => {
@@ -909,34 +926,34 @@ describe('CheckpointManager', () => {
   it('resetFromPhase should reset executable state at every phase boundary from 0 through 8', async () => {
     for (let fromPhase = 0; fromPhase <= 8; fromPhase++) {
       const state = await manager.load('test-project', { fresh: true });
-      state.completedPhases = Array.from({ length: 9 }, (_, phase) => phase);
+      const now = new Date().toISOString();
       state.phaseOutputs = Object.fromEntries(Array.from({ length: 9 }, (_, phase) => [phase, `/out/${phase}`]));
       state.completedTasks = ['task-001'];
       state.completedTaskDurationsMs = [123];
       state.failedTasks = [{ taskId: 'failed', attempts: 2, lastError: 'boom', recoveryAttempted: true }];
       state.blockedTasks = ['blocked'];
       state.phase0Fingerprint = 'fingerprint';
-      state.phase3aComplete = true;
-      state.scaffoldComplete = true;
-      state.completedPhase2Groups = ['group'];
       state.metricsCount = 12;
       state.tokenUsage = { total: 100, byPhase: { 4: 100 }, byAgent: { agent: 100 } };
       state.cumulativeDurationMs = 500;
-      state.phaseCursors = {
-        '4': { tasks: { 'task-001': { completedSubsteps: ['migrate'] } } },
-        '5': { iteration: 2, fixIndex: 3 },
-        '6': { completedAgents: ['documentation-writer'], completedSuites: ['suite'] },
-        '7': { iteration: 2, issueIndex: 3 },
-      };
-      state.__phase4FlowCheckpoint = { flowId: 'phase-4-per-task', status: 'completed' };
-      state.__flowCheckpoint = {
-        flowId: 'aamf-migration',
+      state.__phase4FlowCheckpoint = {
+        flowId: 'phase-4-per-task',
         status: 'completed',
+        startedAt: now,
+        updatedAt: now,
+        completedExecutionIds: ['phase-4-per-task/task-001/migrate'],
+        outputs: {},
+        executionOutputs: {},
+      };
+      state.__flowCheckpoint = {
+        flowId: MIGRATION_FLOW_ID,
+        status: 'completed',
+        startedAt: now,
+        updatedAt: now,
         completedExecutionIds: [
-          ...Array.from({ length: 9 }, (_, phase) => {
-          const ids = ['kb-index', 'task-graph-construction', 'budget-check-2', 'budget-check-3', 'budget-check-4', 'final-parity-loop', 'finalization', 'idiomatic-refactor-gate', 'completion'];
-          return `aamf-migration/${ids[phase]}`;
-          }),
+          ...PHASE_BOUNDARY_NODE_IDS.map(id => `${MIGRATION_FLOW_ID}/${id}`),
+          'aamf-migration/migration-planning/phase-3a',
+          'aamf-migration/migration-planning/scaffold',
           'aamf-migration/final-parity-loop/0/final-parity-iteration',
           'aamf-migration/finalization/e2e/e2e-suite-writers',
           'aamf-migration/finalization/docs/documentation-writer',
@@ -945,6 +962,9 @@ describe('CheckpointManager', () => {
         outputs: {
           'finalization/e2e/e2e-suite-writers': { stale: true },
           'migration-planning': { retained: true },
+          [PHASE_CURSOR_OUTPUT_KEYS['5']]: { iteration: 2, fixIndex: 3 },
+          [PHASE_CURSOR_OUTPUT_KEYS['6']]: { completedAgents: ['documentation-writer'], completedSuites: ['suite'] },
+          [PHASE_CURSOR_OUTPUT_KEYS['7']]: { iteration: 2, issueIndex: 3 },
         },
         executionOutputs: {
           'aamf-migration/finalization/e2e/e2e-suite-writers': { stale: true },
@@ -961,11 +981,10 @@ describe('CheckpointManager', () => {
       expect(reset.metricsCount).toBe(0);
       expect(reset.tokenUsage).toEqual({ total: 0, byPhase: {}, byAgent: {} });
       expect(reset.cumulativeDurationMs).toBe(0);
+      expect(reset.phase3aComplete).toBe(fromPhase > 3);
+      expect(reset.scaffoldComplete).toBe(fromPhase > 3);
       if (fromPhase > 0) {
-        const flowCheckpoint = reset.__flowCheckpoint as {
-          completedExecutionIds: string[];
-          outputs: Record<string, unknown>;
-        };
+        const flowCheckpoint = reset.__flowCheckpoint!;
         if (fromPhase <= 6) {
           expect(flowCheckpoint.completedExecutionIds).not.toContain(
             'aamf-migration/finalization/e2e/e2e-suite-writers',
@@ -976,9 +995,26 @@ describe('CheckpointManager', () => {
       if (fromPhase <= 4) {
         expect(reset.completedTasks).toEqual([]);
         expect(reset.__phase4FlowCheckpoint).toBeUndefined();
+        expect(reset.phaseCursors['4']).toBeUndefined();
       } else {
         expect(reset.completedTasks).toEqual(['task-001']);
         expect(reset.__phase4FlowCheckpoint).toBeDefined();
+        expect(reset.phaseCursors['4']?.tasks['task-001']).toBeDefined();
+      }
+      if (fromPhase > 5) {
+        expect(reset.phaseCursors['5']).toBeDefined();
+      } else {
+        expect(reset.phaseCursors['5']).toBeUndefined();
+      }
+      if (fromPhase > 6) {
+        expect(reset.phaseCursors['6']).toBeDefined();
+      } else {
+        expect(reset.phaseCursors['6']).toBeUndefined();
+      }
+      if (fromPhase > 7) {
+        expect(reset.phaseCursors['7']).toBeDefined();
+      } else {
+        expect(reset.phaseCursors['7']).toBeUndefined();
       }
       if (fromPhase === 0) {
         expect(reset.phase0Fingerprint).toBeUndefined();
@@ -989,9 +1025,6 @@ describe('CheckpointManager', () => {
 
   it('resetFromPhase should reset flow checkpoint status and error', async () => {
     const state = await manager.load('test-project');
-    for (let p = 0; p <= 5; p++) {
-      await manager.completePhase(p, `/out/${p}`);
-    }
     state.__flowCheckpoint = {
       flowId: 'aamf-migration',
       status: 'failed',
@@ -1000,6 +1033,8 @@ describe('CheckpointManager', () => {
       completedExecutionIds: [
         'aamf-migration/kb-index',
         'aamf-migration/task-graph-construction',
+        'aamf-migration/budget-check-2',
+        'aamf-migration/budget-check-3',
         'aamf-migration/iterative-migration',
         'aamf-migration/final-parity-loop',
       ],
@@ -1012,13 +1047,15 @@ describe('CheckpointManager', () => {
     await manager.resetFromPhase(4, testNodeIdToPhase);
 
     const reset = manager.getState();
-    const fc = reset.__flowCheckpoint as Record<string, unknown>;
+    const fc = reset.__flowCheckpoint!;
     expect(fc.status).toBe('running');
     expect(fc.error).toBeUndefined();
     // Phase 4+ execution IDs removed, phases 0-3 kept
     expect(fc.completedExecutionIds).toEqual([
       'aamf-migration/kb-index',
       'aamf-migration/task-graph-construction',
+      'aamf-migration/budget-check-2',
+      'aamf-migration/budget-check-3',
     ]);
   });
 
@@ -1198,11 +1235,11 @@ describe('CheckpointManager', () => {
     const resumed = await manager3.load('test-flow-resume');
 
     // Status should be reset to 'running', errors cleared
-    const fc = resumed.__flowCheckpoint as Record<string, unknown>;
+    const fc = resumed.__flowCheckpoint!;
     expect(fc.status).toBe('running');
     expect(fc.error).toBeUndefined();
 
-    const p4fc = resumed.__phase4FlowCheckpoint as Record<string, unknown>;
+    const p4fc = resumed.__phase4FlowCheckpoint!;
     expect(p4fc.status).toBe('running');
     expect(p4fc.error).toBeUndefined();
 
@@ -1210,7 +1247,7 @@ describe('CheckpointManager', () => {
     expect(fc.completedExecutionIds).toEqual(['aamf-migration/kb-index', 'aamf-migration/task-graph-construction']);
 
     // Phase 4: only completed task substeps + non-task entries kept
-    const p4Ids = p4fc.completedExecutionIds as string[];
+    const p4Ids = p4fc.completedExecutionIds;
     expect(p4Ids).toContain('phase-4-sync-epoch/epoch-0-start');
     expect(p4Ids).toContain('phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/migrate');
     expect(p4Ids).toContain('phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/parity-gate');
@@ -1219,7 +1256,7 @@ describe('CheckpointManager', () => {
     expect(p4Ids).not.toContain('phase-4-sync-epoch/epoch-0-tasks-batch-0/task-blocked-0/task-blocked-0/migrate');
 
     // executionOutputs for non-completed tasks also cleaned
-    const p4execOutputs = p4fc.executionOutputs as Record<string, unknown>;
+    const p4execOutputs = p4fc.executionOutputs;
     expect(p4execOutputs).toHaveProperty('phase-4-sync-epoch/epoch-0-tasks-batch-0/task-ok-0/task-ok-0/migrate');
     expect(p4execOutputs).not.toHaveProperty('phase-4-sync-epoch/epoch-0-tasks-batch-0/task-bad-0/task-bad-0/migrate');
 
@@ -1230,19 +1267,18 @@ describe('CheckpointManager', () => {
 
   it('should not alter flow checkpoint when status is not failed', async () => {
     const { writeJson } = await import('../../src/util/fs.js');
+    const now = new Date().toISOString();
     const checkpoint = {
       projectName: 'test-running-resume',
       version: 1,
-      currentPhase: 4,
       currentTask: null,
-      completedPhases: [0, 1, 2, 3],
       completedTasks: [],
       failedTasks: [],
       blockedTasks: [],
       phaseOutputs: {},
       tokenUsage: { total: 0, byPhase: {}, byAgent: {} },
-      startedAt: new Date().toISOString(),
-      lastCheckpoint: new Date().toISOString(),
+      startedAt: now,
+      lastCheckpoint: now,
       resumeCount: 0,
       cumulativeDurationMs: 0,
       completedTaskDurationsMs: [],
@@ -1250,6 +1286,8 @@ describe('CheckpointManager', () => {
       __flowCheckpoint: {
         flowId: 'aamf-migration',
         status: 'completed',
+        startedAt: now,
+        updatedAt: now,
         completedExecutionIds: ['aamf-migration/kb-index'],
         outputs: {},
         executionOutputs: {},
@@ -1260,7 +1298,184 @@ describe('CheckpointManager', () => {
 
     const manager3 = new CheckpointManager(tempDir, logger);
     const resumed = await manager3.load('test-running-resume');
-    const fc = resumed.__flowCheckpoint as Record<string, unknown>;
-    expect(fc.status).toBe('completed');
+    expect(resumed.__flowCheckpoint?.status).toBe('completed');
+  });
+
+  // ─── Single source of truth (Cadre snapshot derivation) ───────────
+
+  describe('single source of truth in Cadre snapshots', () => {
+    it('omits duplicated parallel execution fields from persisted checkpoint.json', async () => {
+      await manager.load('test-project');
+      await manager.completePhase(0, '/out/0');
+      await manager.completePhase(1, '/out/1');
+      await manager.completePhase3a();
+      await manager.completeScaffold();
+      await manager.markPhase4Substep('task-001', 'migrate', 'phase-4-per-task/task-001/migrate');
+      await manager.setPhaseCursor('5', { iteration: 1, fixIndex: 2, lastSuccessfulStep: 'fix-applied' });
+      await manager.setPhaseCursor('6', { completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-1'] });
+      await manager.setPhaseCursor('7', { iteration: 1, issueIndex: 3, completedTaskIds: ['idiomatic-1'] });
+
+      const rawDisk = await readJson<Record<string, unknown>>(join(tempDir, 'state', 'checkpoint.json'));
+      expect(rawDisk).not.toHaveProperty('completedPhases');
+      expect(rawDisk).not.toHaveProperty('currentPhase');
+      expect(rawDisk).not.toHaveProperty('phase3aComplete');
+      expect(rawDisk).not.toHaveProperty('scaffoldComplete');
+      expect(rawDisk).not.toHaveProperty('phaseCursors');
+      expect(rawDisk).not.toHaveProperty('completedPhase2Groups');
+      expect(rawDisk.__flowCheckpoint).toBeDefined();
+      expect(rawDisk.__phase4FlowCheckpoint).toBeDefined();
+    });
+
+    it('faithfully derives completedPhases, phase3aComplete, scaffoldComplete, and phaseCursors across save/reload cycles', async () => {
+      await manager.load('test-project');
+      await manager.completePhase(0, '/out/0');
+      await manager.completePhase(1, '/out/1');
+      await manager.completePhase(2, '/out/2');
+      await manager.completePhase3a();
+      expect(manager.isPhase3aComplete()).toBe(true);
+      expect(manager.isScaffoldComplete()).toBe(false);
+
+      await manager.completeScaffold();
+      await manager.completePhase(3, '/out/3');
+      manager.registerPhase4TaskScope('task-1', 'phase-4-per-task/task-1/');
+      await manager.markPhase4Substep('task-1', 'migrate', 'phase-4-per-task/task-1/migrate');
+      await manager.completeTask('task-1', 250, 'phase-4-per-task/task-1/complete');
+      await manager.setPhaseCursor('5', { iteration: 1, fixIndex: 2, lastSuccessfulStep: 'fix-applied' });
+      await manager.setPhaseCursor('6', { completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-1'] });
+      await manager.setPhaseCursor('7', { iteration: 2, issueIndex: 1, completedTaskIds: ['id-1'] });
+
+      // Reload into a brand-new manager from disk
+      const manager2 = new CheckpointManager(tempDir, logger);
+      const reloaded = await manager2.load('test-project');
+
+      expect(reloaded.completedPhases).toEqual([0, 1, 2, 3]);
+      expect(manager2.getCompletedPhases()).toEqual([0, 1, 2, 3]);
+      expect(reloaded.currentPhase).toBe(4);
+      expect(manager2.getCurrentPhase()).toBe(4);
+      expect(reloaded.phase3aComplete).toBe(true);
+      expect(manager2.isPhase3aComplete()).toBe(true);
+      expect(reloaded.scaffoldComplete).toBe(true);
+      expect(manager2.isScaffoldComplete()).toBe(true);
+      expect(reloaded.phaseCursors['4']?.tasks['task-1']?.completedSubsteps).toEqual(['migrate', 'complete']);
+      expect(reloaded.phaseCursors['4']?.tasks['task-1']?.scopeExecutionPrefix).toBe('phase-4-per-task/task-1/');
+      expect(reloaded.phaseCursors['5']).toEqual({ iteration: 1, fixIndex: 2, lastSuccessfulStep: 'fix-applied' });
+      expect(reloaded.phaseCursors['6']).toEqual({ completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-1'] });
+      expect(reloaded.phaseCursors['7']).toEqual({ iteration: 2, issueIndex: 1, completedTaskIds: ['id-1'] });
+
+      // Pure derivation helpers agree with manager state
+      expect(deriveCompletedPhases(reloaded.__flowCheckpoint)).toEqual([0, 1, 2, 3]);
+      expect(deriveCurrentPhase(reloaded.__flowCheckpoint)).toBe(4);
+      expect(derivePhase3aComplete(reloaded.__flowCheckpoint)).toBe(true);
+      expect(deriveScaffoldComplete(reloaded.__flowCheckpoint)).toBe(true);
+      expect(derivePhaseCursors(reloaded.__flowCheckpoint, reloaded.__phase4FlowCheckpoint))
+        .toEqual(reloaded.phaseCursors);
+    });
+
+    it('ignores stale parallel fields on disk and derives solely from Cadre snapshots', async () => {
+      const { writeJson } = await import('../../src/util/fs.js');
+      const now = new Date().toISOString();
+      // Simulate a drifted file where legacy top-level fields contradict __flowCheckpoint
+      await ensureDir(join(tempDir, 'state'));
+      await writeJson(join(tempDir, 'state', 'checkpoint.json'), {
+        projectName: 'drifted-project',
+        version: 1,
+        currentPhase: 7,
+        completedPhases: [0, 1, 2, 3, 4, 5, 6],
+        phase3aComplete: true,
+        scaffoldComplete: true,
+        phaseCursors: {
+          '5': { iteration: 9, fixIndex: 9 },
+        },
+        currentTask: null,
+        completedTasks: [],
+        failedTasks: [],
+        blockedTasks: [],
+        phaseOutputs: {},
+        tokenUsage: { total: 0, byPhase: {}, byAgent: {} },
+        startedAt: now,
+        lastCheckpoint: now,
+        resumeCount: 0,
+        cumulativeDurationMs: 0,
+        completedTaskDurationsMs: [],
+        metricsCount: 0,
+        __flowCheckpoint: {
+          flowId: MIGRATION_FLOW_ID,
+          status: 'running',
+          startedAt: now,
+          updatedAt: now,
+          completedExecutionIds: [
+            `${MIGRATION_FLOW_ID}/kb-index`,
+            `${MIGRATION_FLOW_ID}/task-graph-construction`,
+          ],
+          outputs: {},
+          executionOutputs: {},
+        },
+      });
+
+      const reloaded = await manager.load('drifted-project');
+      expect(reloaded.completedPhases).toEqual([0, 1]);
+      expect(reloaded.currentPhase).toBe(2);
+      expect(reloaded.phase3aComplete).toBe(false);
+      expect(reloaded.scaffoldComplete).toBe(false);
+      expect(reloaded.phaseCursors).toEqual({});
+
+      // Re-saving strips the stale parallel fields from disk permanently
+      const cleanedDisk = await readJson<Record<string, unknown>>(join(tempDir, 'state', 'checkpoint.json'));
+      expect(cleanedDisk).not.toHaveProperty('completedPhases');
+      expect(cleanedDisk).not.toHaveProperty('phase3aComplete');
+      expect(cleanedDisk).not.toHaveProperty('phaseCursors');
+    });
+
+    it('keeps all derived state in sync across rollback/reset and subsequent resume at every phase', async () => {
+      await manager.load('test-project');
+      for (let p = 0; p <= 7; p++) {
+        await manager.completePhase(p, `/out/${p}`);
+      }
+      await manager.completePhase3a();
+      await manager.completeScaffold();
+      await manager.completeTask('task-001', 100, 'phase-4-per-task/task-001/complete');
+      await manager.setPhaseCursor('5', { iteration: 2, fixIndex: 1 });
+      await manager.setPhaseCursor('6', { completedAgents: ['e2e-test-crafter'], completedSuites: ['s1'] });
+      await manager.setPhaseCursor('7', { iteration: 1, issueIndex: 2, completedTaskIds: ['id-1'] });
+
+      // Roll back to Phase 3 — Phase 3a/scaffold and Phases 4-7 must all clear immediately
+      await manager.resetFromPhase(3, testNodeIdToPhase);
+      expect(manager.getCompletedPhases()).toEqual([0, 1, 2]);
+      expect(manager.getCurrentPhase()).toBe(3);
+      expect(manager.isPhase3aComplete()).toBe(false);
+      expect(manager.isScaffoldComplete()).toBe(false);
+      expect(manager.getState().phaseCursors).toEqual({});
+
+      // Reloading for resume sees the exact same rolled-back state
+      const resumedManager = new CheckpointManager(tempDir, logger);
+      const resumed = await resumedManager.load('test-project');
+      expect(resumed.completedPhases).toEqual([0, 1, 2]);
+      expect(resumed.currentPhase).toBe(3);
+      expect(resumed.phase3aComplete).toBe(false);
+      expect(resumed.scaffoldComplete).toBe(false);
+      expect(resumed.phaseCursors).toEqual({});
+      expect(resumedManager.getResumePoint()).toEqual({ phase: 3, taskId: null });
+    });
+
+    it('preserves Phase 3a progress across partial crash/resume while clearing it on Phase 3 rollback', async () => {
+      await manager.load('test-project');
+      await manager.completePhase(0, '/out/0');
+      await manager.completePhase(1, '/out/1');
+      await manager.completePhase(2, '/out/2');
+      await manager.completePhase3a();
+
+      // Simulate crash after 3a, before scaffold completes — resume sees 3a complete, scaffold incomplete
+      const resumedManager = new CheckpointManager(tempDir, logger);
+      const resumed = await resumedManager.load('test-project');
+      expect(resumed.completedPhases).toEqual([0, 1, 2]);
+      expect(resumed.phase3aComplete).toBe(true);
+      expect(resumed.scaffoldComplete).toBe(false);
+
+      // Now simulate scaffold failure + Phase 3 rollback — both 3a and scaffold clear immediately
+      await resumedManager.invalidateExecutionFromPhase(3, testNodeIdToPhase);
+      expect(resumedManager.isPhase3aComplete()).toBe(false);
+      expect(resumedManager.isScaffoldComplete()).toBe(false);
+      expect(resumedManager.getCompletedPhases()).toEqual([0, 1, 2]);
+    });
   });
 });

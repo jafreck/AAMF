@@ -46,10 +46,8 @@ async function launchMigrationPlannerCandidate(
   const planningDir = ctx.paths.artifactsPlanningDir;
   await ensureDir(planningDir);
 
-  const checkpointState = ctx.checkpoint.getState();
-
   // Step 4a: migration-planner + optional adjudicator
-  if (!checkpointState.phase3aComplete) {
+  if (!ctx.checkpoint.isPhase3aComplete()) {
     const planContext = await ctx.contextBuilder.buildContext('migration-planner', PHASE.PLANNING);
     const planInv = buildInvocation(ctx, 'migration-planner', planContext, PHASE.PLANNING);
     const planResult = await launchAgentWithEvents(ctx, planInv, flowCtx.signal);
@@ -126,7 +124,7 @@ async function launchMigrationPlannerCandidate(
   }
 
   // Step 4b: scaffold
-  if (!ctx.checkpoint.getState().scaffoldComplete) {
+  if (!ctx.checkpoint.isScaffoldComplete()) {
     const compilationUnitsFile = join(planningDir, 'compilation-units.json');
     if (await fileExists(compilationUnitsFile)) {
       try {

@@ -88,10 +88,7 @@ describe('runFinalParityIteration', () => {
     env = await setupFlowTestWithTasks(launcherFn);
 
     // Set cursor to indicate fix 0 was already done
-    const state = env.checkpoint.getState();
-    state.phaseCursors ??= {};
-    state.phaseCursors['5'] = { iteration: 0, fixIndex: 1, lastSuccessfulStep: 'fix-started' };
-    await env.checkpoint.save(state);
+    await env.checkpoint.setPhaseCursor('5', { iteration: 0, fixIndex: 1, lastSuccessfulStep: 'fix-started' });
 
     await runFinalParityIteration(env.flowCtx);
 
@@ -206,10 +203,7 @@ describe('launchE2eTestCrafter', () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
 
-    const state = env.checkpoint.getState();
-    state.phaseCursors ??= {};
-    state.phaseCursors['6'] = { completedAgents: ['e2e-test-crafter'], lastSuccessfulStep: 'completed-e2e-test-crafter' };
-    await env.checkpoint.save(state);
+    await env.checkpoint.setPhaseCursor('6', { completedAgents: ['e2e-test-crafter'], lastSuccessfulStep: 'completed-e2e-test-crafter' });
 
     await launchE2eTestCrafter(env.flowCtx);
 
@@ -252,10 +246,7 @@ describe('launchE2eSuiteWriters', () => {
       { id: 'suite-002', name: 'API E2E' },
     ]);
 
-    const state = env.checkpoint.getState();
-    state.phaseCursors ??= {};
-    state.phaseCursors['6'] = { completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-001'], lastSuccessfulStep: 'completed-suite-suite-001' };
-    await env.checkpoint.save(state);
+    await env.checkpoint.setPhaseCursor('6', { completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-001'], lastSuccessfulStep: 'completed-suite-suite-001' });
 
     await launchE2eSuiteWriters(env.flowCtx);
 
@@ -292,10 +283,7 @@ describe('launchDocWriter', () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn);
 
-    const state = env.checkpoint.getState();
-    state.phaseCursors ??= {};
-    state.phaseCursors['6'] = { completedAgents: ['documentation-writer'], completedSuites: [], lastSuccessfulStep: 'completed-documentation-writer' };
-    await env.checkpoint.save(state);
+    await env.checkpoint.setPhaseCursor('6', { completedAgents: ['documentation-writer'], completedSuites: [], lastSuccessfulStep: 'completed-documentation-writer' });
 
     await launchDocWriter(env.flowCtx);
 
@@ -445,16 +433,13 @@ describe('runIdiomaticRefactorPipeline', () => {
     await writeJson(join(planningDir, 'idiomatic-review.json'), issues);
     await writeJson(join(planningDir, 'idiomatic-tasks.json'), tasks);
 
-    const state = env.checkpoint.getState();
-    state.phaseCursors ??= {};
-    state.phaseCursors['7'] = {
+    await env.checkpoint.setPhaseCursor('7', {
       iteration: 0, issueIndex: 1,
       lastSuccessfulStep: 'task-complete',
       reviewArtifact: join(planningDir, 'idiomatic-review.json'),
       taskArtifact: join(planningDir, 'idiomatic-tasks.json'),
       completedTaskIds: ['idiomatic-1'],
-    };
-    await env.checkpoint.save(state);
+    });
 
     await runIdiomaticRefactorPipeline(env.flowCtx);
 

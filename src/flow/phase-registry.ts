@@ -1,5 +1,27 @@
 import { MAX_PHASE } from './phases.js';
 
+/** Top-level Cadre migration flow identifier. */
+export const MIGRATION_FLOW_ID = 'aamf-migration';
+
+/** Sub-execution node identifiers recorded under Phase 3 (`migration-planning`). */
+export const PHASE3A_EXECUTION_NODE = 'migration-planning/phase-3a';
+export const SCAFFOLD_EXECUTION_NODE = 'migration-planning/scaffold';
+
+/**
+ * Phase-scoped keys inside `__flowCheckpoint.outputs` that store mid-phase
+ * resume cursors for Phases 5–7. Each key begins with a registered phase node
+ * ID so `filterFlowCheckpointFromPhase` clears it automatically on reset or
+ * rollback.
+ */
+export const PHASE_CURSOR_OUTPUT_KEYS = {
+  '5': 'final-parity-loop/__cursor',
+  '6': 'finalization/__cursor',
+  '7': 'idiomatic-refactor-pipeline/__cursor',
+} as const;
+
+/** Key inside `__phase4FlowCheckpoint.outputs` storing per-task scheduling metadata. */
+export const PHASE4_TASKS_OUTPUT_KEY = '__phase4Tasks';
+
 /** Stable node-to-phase metadata shared without importing any flow definition. */
 export const NODE_PHASES: Readonly<Record<string, number>> = {
   'kb-index': 0,

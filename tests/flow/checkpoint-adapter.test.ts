@@ -208,6 +208,78 @@ describe('AamfFlowCheckpointAdapter', () => {
     const saved = cm.getState().__flowCheckpoint as { completedExecutionIds: string[] };
     expect(saved.completedExecutionIds).toEqual(['aamf-migration/kb-index']);
   });
+
+  it('preserves Phase 5-7 cursors and Phase 3 substeps across Cadre saves and strips cursors on load', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-ckpt-'));
+    await mkdir(tempDir, { recursive: true });
+    const logger = new Logger({ logDir: join(tempDir, 'logs'), level: 'error', console: false });
+    const cm = new CheckpointManager(tempDir, logger);
+    await cm.load('test');
+    const adapter = new AamfFlowCheckpointAdapter(cm);
+
+    await cm.completePhase3a();
+    await cm.setPhaseCursor('5', { iteration: 1, fixIndex: 2, lastSuccessfulStep: 'fix-applied' });
+    await cm.setPhaseCursor('6', { completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-1'] });
+
+    // Cadre saves a snapshot that only knows about Cadre node completions/outputs
+    await adapter.save({
+      flowId: 'aamf-migration',
+      status: 'running' as const,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: ['aamf-migration/kb-index', 'aamf-migration/task-graph-construction'],
+      outputs: { 'kb-index': { phase: 0 } },
+      executionOutputs: {},
+    } as any);
+
+    // Derived views retain both Cadre progress and internal cursors/substeps
+    expect(cm.getCompletedPhases()).toEqual([0, 1]);
+    expect(cm.isPhase3aComplete()).toBe(true);
+    expect(cm.isScaffoldComplete()).toBe(false);
+    expect(cm.getPhaseCursor('5')).toMatchObject({ iteration: 1, fixIndex: 2, lastSuccessfulStep: 'fix-applied' });
+    expect(cm.getPhaseCursor('6')).toMatchObject({ completedAgents: ['e2e-test-crafter'], completedSuites: ['suite-1'] });
+
+    // Loaded Cadre snapshot keeps real step outputs while stripping internal cursor keys
+    const loaded = await adapter.load('aamf-migration');
+    expect(loaded?.outputs).toEqual({ 'kb-index': { phase: 0 } });
+  });
+
+  it('clears invalidated phases, Phase 3 substeps, and cursors on save after rollback', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-ckpt-'));
+    await mkdir(tempDir, { recursive: true });
+    const logger = new Logger({ logDir: join(tempDir, 'logs'), level: 'error', console: false });
+    const cm = new CheckpointManager(tempDir, logger);
+    await cm.load('test');
+    const adapter = new AamfFlowCheckpointAdapter(cm);
+
+    await cm.completePhase3a();
+    await cm.setPhaseCursor('5', { iteration: 2, fixIndex: 1 });
+    await cm.invalidateExecutionFromPhase(3, nodeIdToPhase);
+
+    // A trailing Cadre save on failure must still respect invalidatedFromPhase
+    await adapter.save({
+      flowId: 'aamf-migration',
+      status: 'failed' as const,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: [
+        'aamf-migration/kb-index',
+        'aamf-migration/task-graph-construction',
+        'aamf-migration/budget-check-2',
+        'aamf-migration/migration-planning',
+        'aamf-migration/budget-check-3',
+      ],
+      outputs: { 'migration-planning': { phase: 3 } },
+      executionOutputs: {},
+      error: 'Phase 3 failed',
+    } as any);
+
+    expect(cm.getCompletedPhases()).toEqual([0, 1, 2]);
+    expect(cm.getCurrentPhase()).toBe(3);
+    expect(cm.isPhase3aComplete()).toBe(false);
+    expect(cm.isScaffoldComplete()).toBe(false);
+    expect(cm.getState().phaseCursors).toEqual({});
+  });
 });
 
 describe('Phase4CheckpointAdapter', () => {
@@ -252,6 +324,53 @@ describe('Phase4CheckpointAdapter', () => {
     expect(reset?.completedExecutionIds).toEqual([]);
     expect(reset?.status).toBe('running');
     expect(reset?.error).toBeUndefined();
+  });
+
+  it('preserves Phase 4 task metadata across Cadre saves, strips it on load, and clears on invalidation', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-ckpt-'));
+    await mkdir(tempDir, { recursive: true });
+    const logger = new Logger({ logDir: join(tempDir, 'logs'), level: 'error', console: false });
+    const cm = new CheckpointManager(tempDir, logger);
+    await cm.load('test');
+    const adapter = new Phase4CheckpointAdapter(cm);
+
+    cm.registerPhase4TaskScope('task-1', 'phase-4-per-task/task-1/');
+    await cm.markPhase4Substep('task-1', 'migrate', 'phase-4-per-task/task-1/migrate');
+
+    await adapter.save({
+      flowId: 'phase-4-per-task',
+      status: 'running' as const,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: ['phase-4-per-task/task-1/migrate'],
+      outputs: { 'task-1/migrate': { ok: true } },
+      executionOutputs: {},
+    } as any);
+
+    expect(cm.getPhase4TaskState('task-1')).toMatchObject({
+      completedSubsteps: ['migrate'],
+      lastSuccessfulStep: 'migrate',
+      scopeExecutionPrefix: 'phase-4-per-task/task-1/',
+    });
+
+    const loaded = await adapter.load('phase-4-per-task');
+    expect(loaded?.outputs).toEqual({ 'task-1/migrate': { ok: true } });
+
+    // Invalidate from Phase 4 and ensure trailing save clears Phase 4 state completely
+    await cm.invalidateExecutionFromPhase(4, nodeIdToPhase);
+    await adapter.save({
+      flowId: 'phase-4-per-task',
+      status: 'failed' as const,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: ['phase-4-per-task/task-1/migrate'],
+      outputs: { 'task-1/migrate': { ok: true } },
+      executionOutputs: {},
+      error: 'rolled back',
+    } as any);
+
+    expect(cm.getPhaseCursor('4')).toEqual({ tasks: {} });
+    expect(cm.getState().phaseCursors['4']).toBeUndefined();
   });
 });
 

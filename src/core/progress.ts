@@ -65,7 +65,20 @@ export class ProgressWriter {
   }
 
   /** Reconstruct progress state from a checkpoint (used on resume). */
-  reconstructFromCheckpoint(state: CheckpointState): void {
+  reconstructFromCheckpoint(
+    state: Pick<
+      CheckpointState,
+      | 'completedPhases'
+      | 'currentPhase'
+      | 'completedTasks'
+      | 'blockedTasks'
+      | 'failedTasks'
+      | 'tokenUsage'
+      | 'resumeCount'
+      | 'terminalExhaustion'
+      | 'adjudicationEvents'
+    >,
+  ): void {
     // Ensure phase definitions exist
     const phaseNames: [number, string][] = [
       [2, 'Knowledge Base Construction'], [3, 'Migration Planning'],
