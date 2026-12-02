@@ -39,7 +39,7 @@ export default defineConfig({
           functions: 86,
           statements: 88,
         },
-        'src/flow/steps/kb-indexing.ts': {
+        'src/flow/steps/kb-{indexing,fingerprint}.ts': {
           lines: 88,
           branches: 71,
           functions: 82,

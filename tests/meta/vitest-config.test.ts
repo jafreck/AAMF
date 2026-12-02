@@ -41,7 +41,7 @@ describe('vitest.config.ts', () => {
     });
     expect(thresholds['src/core/agent-launcher.ts'].branches).toBeGreaterThanOrEqual(78);
     expect(thresholds['src/core/checkpoint.ts'].branches).toBeGreaterThanOrEqual(78);
-    expect(thresholds['src/flow/steps/kb-indexing.ts'].branches).toBeGreaterThanOrEqual(71);
+    expect(thresholds['src/flow/steps/kb-{indexing,fingerprint}.ts'].branches).toBeGreaterThanOrEqual(71);
     expect(thresholds['src/flow/steps/migration.ts'].branches).toBeGreaterThanOrEqual(65);
   });
 
