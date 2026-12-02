@@ -294,8 +294,8 @@ npx aamf index build --root ./legacy-app --db ./kb.db
 # Incrementally update KB index for specific files
 npx aamf index update --root ./legacy-app --db ./kb.db src/changed-file.py
 
-# Start a standalone KB MCP server
-npx aamf kb-server --db ./kb.db
+# Start a standalone KB MCP server (via Lore)
+npx lore mcp --db ./kb.db --http
 ```
 
 ## Architecture
@@ -306,7 +306,7 @@ The runtime executes migration as a sequence of **9 phases** (0–8), each drive
 
 | Phase | Name | Description |
 |-------|------|-------------|
-| 0 | **KB Indexing** | Builds a SQLite knowledge-base index from the source codebase using `@jafreck/lore` with tree-sitter parsing and optional embeddings. Starts an HTTP MCP server for downstream agent access. |
+| 0 | **KB Indexing** | Builds a SQLite knowledge-base index from the source codebase using `@jafreck/lore` (SCIP + optional embeddings). Starts an HTTP MCP server (`LoreHttpServer`) for downstream agent access. |
 | 1 | **Task Graph Construction** | Builds a deterministic call-graph: SCC contraction → greedy merge → topologically-sorted task list. |
 | 2 | **Knowledge Base Construction** | Extracts patterns, idioms, and domain knowledge from the source code into a structured knowledge base that downstream agents reference. |
 | 3 | **Migration Planning** | Produces an ordered task list — module groups decomposed into granular tasks with dependency ordering. Optionally invokes adjudication for competing strategies. |

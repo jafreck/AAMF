@@ -95,7 +95,7 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
       }
     }
 
-    const allSymbols = lore.listSymbols(db, { limit: 100_000 });
+    const allSymbols = lore.listSymbols(db, { limit: null });
     const symInfos: SymbolInfo[] = allSymbols.map(s => ({
       id: s.id, name: s.name, kind: s.kind,
       fileId: s.file_id, startLine: s.start_line, endLine: s.end_line,

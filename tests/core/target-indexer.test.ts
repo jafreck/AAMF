@@ -210,4 +210,39 @@ describe('TargetIndexer', () => {
     expect(builder.build).toHaveBeenCalledTimes(1);
     expect(builder.update).toHaveBeenCalledWith(['b.ts']);
   });
+
+  it('excludes target build-cache directories by default and forwards execution options', async () => {
+    const logger = createSilentLogger(tempDir);
+    const rootDir = join(tempDir, 'target-proj');
+    await mkdir(join(rootDir, 'src'), { recursive: true });
+    await mkdir(join(rootDir, 'node_modules', 'dep'), { recursive: true });
+    await mkdir(join(rootDir, 'target', 'debug'), { recursive: true });
+    await mkdir(join(rootDir, 'dist'), { recursive: true });
+    await writeFile(join(rootDir, 'src', 'index.ts'), 'export const answer = 42;\n');
+    await writeFile(join(rootDir, 'node_modules', 'dep', 'index.ts'), 'export const dep = 1;\n');
+    await writeFile(join(rootDir, 'target', 'debug', 'gen.rs'), 'fn gen() {}\n');
+    await writeFile(join(rootDir, 'dist', 'index.js'), 'export const answer = 42;\n');
+
+    const dbPath = join(tempDir, 'target.db');
+    const indexer = new TargetIndexer(dbPath, rootDir, logger);
+    await indexer.build();
+
+    const { openReadOnly, listFiles } = await import('@jafreck/lore');
+    const db = openReadOnly(dbPath);
+    try {
+      const paths = listFiles(db).map(f => f.path);
+      expect(paths.some(p => p.endsWith('src/index.ts'))).toBe(true);
+      expect(paths.some(p => p.includes('node_modules/'))).toBe(false);
+      expect(paths.some(p => p.includes('target/debug/'))).toBe(false);
+      expect(paths.some(p => p.includes('dist/'))).toBe(false);
+    } finally {
+      db.close();
+    }
+
+    const factory = vi.fn().mockResolvedValue({ build: vi.fn(), update: vi.fn() });
+    const execOptions = { execution: { allowSubprocessExecution: true }, excludeGlobs: ['generated/**'] };
+    const withOpts = new TargetIndexer(join(tempDir, 't2.db'), rootDir, logger, factory, execOptions);
+    await withOpts.build();
+    expect(factory).toHaveBeenCalledWith(join(tempDir, 't2.db'), rootDir, execOptions);
+  });
 });

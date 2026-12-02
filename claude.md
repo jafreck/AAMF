@@ -8,7 +8,7 @@ This is a greenfield pre-release project. There are no backwards-compatibility c
 
 AAMF treats a codebase migration as a deterministic pipeline:
 
-1. **Index the source** — Tree-sitter parses every file, extracts symbols and call edges, and stores them in a SQLite knowledge base (`@jafreck/lore`). Optional LSP integration resolves cross-file references with full semantic accuracy.
+1. **Index the source** — `@jafreck/lore` indexes the codebase via SCIP (and optional LSP) into a SQLite knowledge base with resolved symbol, call, type, and import edges.
 2. **Build a call graph** — Strongly-connected components (mutually-dependent symbols) are contracted into clusters. A greedy merge step groups clusters by inter-cluster edge weight until `maxLinesPerTask` is reached, producing a dependency-ordered task list.
 3. **Plan** — Agents analyze the knowledge base and produce a migration strategy with module groups, task decomposition, and dependency ordering.
 4. **Migrate iteratively** — Code-migrator agents translate tasks in topological order with parity verification, retry, model routing, and failure adjudication. Infrastructure errors are retried separately from agent failures.

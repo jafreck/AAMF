@@ -444,18 +444,15 @@ describe.skipIf(!runE2E)('E2E lz4 C → Rust Migration with KB Index', () => {
     expect(await fileExists(kbDb)).toBe(true);
   });
 
-  it('Phase 0 KB database should have at least one row in kb_meta', async () => {
-    // Dynamically import better-sqlite3 to avoid hard dependency at test collection time
+  it('Phase 0 KB database should have at least one row in lore_meta', async () => {
     const kbDb = kbRuntimePaths.kbDbFile;
+    const { openReadOnly } = await import('@jafreck/lore');
+    const db = openReadOnly(kbDb);
     try {
-      const { default: Database } = await import('better-sqlite3');
-      const db = new Database(kbDb, { readonly: true });
-      const row = db.prepare('SELECT COUNT(*) AS cnt FROM kb_meta').get() as { cnt: number };
-      db.close();
+      const row = db.prepare('SELECT COUNT(*) AS cnt FROM lore_meta').get() as { cnt: number };
       expect(row.cnt).toBeGreaterThan(0);
-    } catch {
-      // If better-sqlite3 is unavailable in the test runner, skip gracefully
-      console.warn('better-sqlite3 not available, skipping kb_meta row check');
+    } finally {
+      db.close();
     }
   });
 
