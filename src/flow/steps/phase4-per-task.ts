@@ -14,7 +14,13 @@ import {
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
-import { finalizeTaskTransaction } from './shared.js';
+import {
+  finalizeTaskTransaction,
+  findCompletedCompilationUnits,
+  rebuildTargetIndexWithScip,
+  resolveIndexedTargetFiles,
+  updateTargetIndex,
+} from './shared.js';
 import {
   completePhase4Tasks,
   isStubsTask,
@@ -25,7 +31,6 @@ import {
   runMinorRepassSubstep,
   runParityGateSubstep,
   runParitySubstep,
-  runTargetIndexSubstep,
   runTestSubstep,
   runTestWriterSubstep,
   runTrackedPhase4TaskSubstep,
@@ -144,17 +149,8 @@ export function buildPerTaskFlow(
       lastId = testId;
     }
 
-    // 6. Publish to the target index only after every required quality gate.
-    const targetIndexId = `${task.id}/target-index`;
-    nodes.push(step<MigrationFlowContext>({
-      id: targetIndexId,
-      dependsOn: [lastId],
-      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'target-index', () =>
-        runTargetIndexSubstep(c.context, task)),
-    }));
-    lastId = targetIndexId;
-
-    // 7. Durably accept -> optionally publish commit -> record completion -> release
+    // 6. Durably accept -> optionally publish commit -> index accepted diff &
+    //    record completion (+ unit-boundary SCIP rebuild) -> release
     const completeId = `${task.id}/complete`;
     nodes.push(step<MigrationFlowContext>({
       id: completeId,
@@ -165,8 +161,25 @@ export function buildPerTaskFlow(
           c.context,
           scopeId,
           task,
-          async () => {
+          async (accepted) => {
+            const indexedFiles = resolveIndexedTargetFiles(
+              c.context,
+              accepted.changedPaths,
+              task.targetFiles,
+            );
+            await updateTargetIndex(c.context, indexedFiles, `Target index update for ${task.id}`);
             await completePhase4Tasks(c.context, [task]);
+            const completedUnits = findCompletedCompilationUnits(
+              tasks,
+              [task],
+              new Set(c.context.checkpoint.getState().completedTasks),
+            );
+            if (completedUnits.length > 0) {
+              await rebuildTargetIndexWithScip(
+                c.context,
+                `Target index SCIP rebuild after ${task.id} completed unit(s) [${completedUnits.join(', ')}]`,
+              );
+            }
           },
         );
       },

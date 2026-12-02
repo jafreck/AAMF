@@ -6,7 +6,8 @@
  * parity verification, model routing, and terminal exhaustion behavior.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { buildPhase4Subflow, computePhase4Concurrency } from '../../../src/flow/steps/migration.js';
 import { resolveTaskCommand } from '../../../src/flow/steps/phase4-substeps.js';
@@ -1246,6 +1247,59 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       await expect(runPhase4(env)).rejects.toThrow(/429 rate_limit persistent outage/);
       expect(migratorCalls).toBe(4); // 1 initial + 3 infra retries
       expect(env.mockLauncher.invocations.filter(i => i.agent === 'parity-failure-resolver')).toHaveLength(0);
+    });
+
+    it('indexes accepted diff paths and triggers SCIP rebuild at unit completion in per-task mode', async () => {
+      const tasks: MigrationTask[] = [
+        { ...makeTask('task-1'), compilationUnit: 'unit-core', targetFiles: ['src/core.rs'] },
+        { ...makeTask('task-2', ['task-1']), compilationUnit: 'unit-core', targetFiles: ['src/more.rs'] },
+      ];
+
+      const baseLauncher = createMockLauncher();
+      const launcherFn = async (inv: AgentInvocation) => {
+        if (inv.agent === 'code-migrator' && inv.workItemId === 'task-1') {
+          const outDir = env.ctx.config.target.outputPath;
+          await mkdir(join(outDir, 'src'), { recursive: true });
+          await writeFile(join(outDir, 'src/core.rs'), 'pub fn core() {}\n');
+          await writeFile(join(outDir, 'src/extra_helper.rs'), 'pub fn help() {}\n');
+        }
+        return baseLauncher(inv);
+      };
+
+      env = await setupFlowTestWithTasks(launcherFn, tasks, {
+        options: {
+          executionMode: 'per-task',
+          qualityPolicy: 'advisory',
+          kbIndex: { execution: { allowSubprocessExecution: true } },
+        },
+      });
+
+      const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+      const indexer = new TargetIndexer(
+        env.ctx.paths.kbTargetDbFile,
+        env.ctx.config.target.outputPath,
+        env.logger,
+        vi.fn().mockResolvedValue(builder),
+        { execution: { allowSubprocessExecution: true } },
+      );
+      const updateSpy = vi.spyOn(indexer, 'updateForFiles');
+      const rebuildSpy = vi.spyOn(indexer, 'rebuildWithScip');
+      env.ctx.targetIndexer = indexer;
+
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+
+      // task-1 indexed accepted diff paths (including extra_helper.rs), task-2 fell back to planned targetFiles
+      expect(updateSpy).toHaveBeenCalledTimes(2);
+      const outRoot = env.ctx.config.target.outputPath;
+      expect(updateSpy.mock.calls[0]![0]!.sort()).toEqual([
+        resolve(outRoot, 'src/core.rs'),
+        resolve(outRoot, 'src/extra_helper.rs'),
+      ].sort());
+      expect(updateSpy.mock.calls[1]![0]).toEqual(['src/more.rs']);
+
+      // SCIP rebuild fired once when task-2 completed unit-core (not after task-1)
+      expect(rebuildSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

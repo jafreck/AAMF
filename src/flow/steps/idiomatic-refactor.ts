@@ -30,7 +30,7 @@ import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import {
   buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
   finalizePhaseTransaction, rollbackPhaseCandidate, runCommand, runParallelInvocations,
-  runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex,
+  runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex, resolveIndexedTargetFiles,
 } from './shared.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
@@ -343,13 +343,23 @@ export async function buildIdiomaticBatchesSubflow(
               c.signal,
             );
 
-            await updateTargetIndex(innerCtx, [...batchModifiedFiles], `Phase 7 target index update (${batchScope})`);
-
             await finalizePhaseTransaction(
               innerCtx,
               batchScope,
               PHASE.IDIOMATIC,
               `validated idiomatic refactor batch [${batch.map(t => t.id).join(', ')}]`,
+              async (accepted) => {
+                const indexedFiles = resolveIndexedTargetFiles(
+                  innerCtx,
+                  accepted.changedPaths,
+                  [...batchModifiedFiles],
+                );
+                await updateTargetIndex(
+                  innerCtx,
+                  indexedFiles,
+                  `Phase 7 target index update (${batchScope})`,
+                );
+              },
             );
             return { tasksCompleted: batch.length };
           } catch (error) {

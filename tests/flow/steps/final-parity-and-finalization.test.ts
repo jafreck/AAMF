@@ -5,11 +5,12 @@
  * Phase 8 — Completion (step-level tests)
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { runFinalParityIteration, noFixesNeeded } from '../../../src/flow/steps/final-parity.js';
+import { runFinalParityCheck, runFinalParityIteration, noFixesNeeded } from '../../../src/flow/steps/final-parity.js';
+import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import { launchE2eTestCrafter, launchE2eSuiteWriters, launchDocWriter } from '../../../src/flow/steps/finalization.js';
 import { execFileSync } from 'node:child_process';
 import { runIdiomaticRefactorPipeline } from '../../../src/flow/steps/idiomatic-refactor.js';
@@ -421,6 +422,85 @@ describe('runFinalParityIteration', () => {
     ]));
 
     await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/No structured output with fixes array for unit app/);
+  });
+
+  it('triggers a single SCIP rebuild at Phase 5 entry when target index is not SCIP-fresh and skips when already fresh', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      options: {
+        kbIndex: { execution: { allowSubprocessExecution: true } },
+      },
+    });
+
+    const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+    const indexer = new TargetIndexer(
+      env.ctx.paths.kbTargetDbFile,
+      env.ctx.config.target.outputPath,
+      env.logger,
+      vi.fn().mockResolvedValue(builder),
+      { execution: { allowSubprocessExecution: true } },
+    );
+    const rebuildSpy = vi.spyOn(indexer, 'rebuildWithScip');
+    env.ctx.targetIndexer = indexer;
+
+    // First Phase 5 check: not SCIP-fresh -> triggers rebuildWithScip() once
+    await runFinalParityCheck(env.flowCtx);
+    expect(rebuildSpy).toHaveBeenCalledTimes(1);
+    expect(indexer.isScipFresh).toBe(true);
+
+    // Second check with no intervening changes -> already SCIP-fresh -> skipped
+    await runFinalParityCheck(env.flowCtx);
+    expect(rebuildSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('indexes actual accepted diff paths in Phase 5 fix batches', async () => {
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              fixes: [{ description: 'Fix auth helper', sourceFile: 'src/auth.py', targetFile: 'src/auth.ts' }],
+            },
+          },
+        };
+      }
+      return {};
+    });
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      if (inv.agent === 'code-migrator') {
+        const outDir = env.ctx.config.target.outputPath;
+        await mkdir(join(outDir, 'src'), { recursive: true });
+        await writeFile(join(outDir, 'src/auth.ts'), 'export const fixed = true;\n');
+        await writeFile(join(outDir, 'src/auth-helper.ts'), 'export const helper = true;\n');
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn);
+    const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+    const indexer = new TargetIndexer(
+      env.ctx.paths.kbTargetDbFile,
+      env.ctx.config.target.outputPath,
+      env.logger,
+      vi.fn().mockResolvedValue(builder),
+    );
+    const updateSpy = vi.spyOn(indexer, 'updateForFiles');
+    env.ctx.targetIndexer = indexer;
+
+    await runFinalParityIteration(env.flowCtx);
+
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    const outRoot = env.ctx.config.target.outputPath;
+    expect(updateSpy.mock.calls[0]![0]!.sort()).toEqual([
+      resolve(outRoot, 'src/auth-helper.ts'),
+      resolve(outRoot, 'src/auth.ts'),
+    ].sort());
   });
 });
 

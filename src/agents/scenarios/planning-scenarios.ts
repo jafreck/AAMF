@@ -48,6 +48,13 @@ export const knowledgeBuilderScenario = defineScenario({
       chunkId: z.string().min(1),
       moduleIds: StringArraySchema,
       files: StringArraySchema,
+      crossChunkDependencies: z.array(z.object({
+        moduleId: z.string().min(1),
+        dependsOn: z.array(z.object({
+          moduleId: z.string().min(1),
+          chunkId: z.string().min(1),
+        })),
+      })).optional(),
     }).passthrough().optional(),
     synthesisOnly: z.boolean().optional(),
     moduleDocs: StringArraySchema.optional(),

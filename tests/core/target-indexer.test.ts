@@ -319,9 +319,63 @@ describe('TargetIndexer', () => {
 
     await indexer.build({ scip: true });
     expect(indexer.isBuilt).toBe(true);
+    expect(indexer.isScipFresh).toBe(true);
     expect(factory).toHaveBeenCalledWith(dbPath, tempDir, {
       execution: { allowSubprocessExecution: true },
       scip: true,
     });
+  });
+
+  it('setOnBuildReady fires persistently after invalidate() + rebuild and on subsequent updates', async () => {
+    const logger = createSilentLogger(tempDir);
+    const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+    const factory = vi.fn().mockResolvedValue(builder);
+    const indexer = new TargetIndexer(join(tempDir, 'resurrect.db'), tempDir, logger, factory);
+
+    const onBuildReady = vi.fn().mockResolvedValue(undefined);
+    indexer.setOnBuildReady(onBuildReady);
+
+    // 1. Initial build fires onBuildReady
+    await indexer.updateForFiles(['src/a.ts']);
+    expect(onBuildReady).toHaveBeenCalledTimes(1);
+
+    // 2. Rollback invalidates the DB -> next rebuild fires onBuildReady again
+    await indexer.invalidate();
+    expect(indexer.isBuilt).toBe(false);
+    await indexer.updateForFiles(['src/a.ts']);
+    expect(onBuildReady).toHaveBeenCalledTimes(2);
+
+    // 3. Subsequent incremental update also invokes onBuildReady (for retrying failed server starts)
+    await indexer.updateForFiles(['src/b.ts']);
+    expect(onBuildReady).toHaveBeenCalledTimes(3);
+  });
+
+  it('tracks isScipFresh across SCIP rebuilds, incremental updates, invalidate, and markBuilt', async () => {
+    const logger = createSilentLogger(tempDir);
+    const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+    const factory = vi.fn().mockResolvedValue(builder);
+    const indexer = new TargetIndexer(join(tempDir, 'fresh.db'), tempDir, logger, factory, {
+      execution: { allowSubprocessExecution: true },
+    });
+
+    expect(indexer.isScipFresh).toBe(false);
+    await indexer.updateForFiles(['src/a.ts']);
+    expect(indexer.isScipFresh).toBe(false);
+
+    await indexer.rebuildWithScip();
+    expect(indexer.isScipFresh).toBe(true);
+
+    await indexer.updateForFiles(['src/b.ts']);
+    expect(indexer.isScipFresh).toBe(false);
+
+    await indexer.rebuildWithScip();
+    expect(indexer.isScipFresh).toBe(true);
+
+    await indexer.invalidate();
+    expect(indexer.isScipFresh).toBe(false);
+
+    indexer.markBuilt();
+    expect(indexer.isBuilt).toBe(true);
+    expect(indexer.isScipFresh).toBe(false);
   });
 });

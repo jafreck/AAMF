@@ -335,11 +335,11 @@ export const MigrationConfigSchema = z.object({
         /** Maximum buffered POST body size. Default: 4 MiB. */
         maxRequestBytes: z.number().int().min(1).default(4 * 1024 * 1024),
         /** Evict sessions idle for this many milliseconds; 0 disables expiry. */
-        sessionIdleTimeoutMs: z.number().int().min(0).default(30 * 60_000),
+        sessionIdleTimeoutMs: z.number().int().min(0).default(10 * 60_000),
         /** Frequency of idle-session scans; 0 disables the scanner. */
-        sessionSweepIntervalMs: z.number().int().min(0).default(60_000),
+        sessionSweepIntervalMs: z.number().int().min(0).default(30_000),
         /** Maximum number of retained MCP sessions. */
-        maxSessions: z.number().int().min(1).default(64),
+        maxSessions: z.number().int().min(1).default(256),
         /** Bound for session and HTTP-server shutdown. */
         stopTimeoutMs: z.number().int().min(1).default(5_000),
       }).optional(),

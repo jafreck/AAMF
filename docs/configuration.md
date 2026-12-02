@@ -211,9 +211,9 @@ Optional golden/differential verification commands that ground migration parity 
 | `options.kbIndex.embeddings.model` | `string` | `'Qwen/Qwen3-Embedding-0.6B'` | HuggingFace model name compatible with `sentence-transformers`. |
 | `options.kbIndex.embeddings.pythonBin` | `string` | `'python3'` | Path to the Python binary with `sentence-transformers` installed. |
 | `options.kbIndex.server.maxRequestBytes` | `integer (≥1)` | `4194304` | Maximum buffered MCP POST body size (4 MiB). |
-| `options.kbIndex.server.sessionIdleTimeoutMs` | `integer (≥0)` | `1800000` | Evict idle MCP sessions after this duration (`0` disables expiry). |
-| `options.kbIndex.server.sessionSweepIntervalMs` | `integer (≥0)` | `60000` | Idle-session scan interval (`0` disables scanning). |
-| `options.kbIndex.server.maxSessions` | `integer (≥1)` | `64` | Maximum retained MCP sessions. |
+| `options.kbIndex.server.sessionIdleTimeoutMs` | `integer (≥0)` | `600000` | Evict idle MCP sessions after this duration (`0` disables expiry). |
+| `options.kbIndex.server.sessionSweepIntervalMs` | `integer (≥0)` | `30000` | Idle-session scan interval (`0` disables scanning). |
+| `options.kbIndex.server.maxSessions` | `integer (≥1)` | `max(256, maxParallelAgents × 32)` | Maximum retained MCP sessions (`256` schema default when `server` is specified). |
 | `options.kbIndex.server.stopTimeoutMs` | `integer (≥1)` | `5000` | Shutdown timeout for sessions and the HTTP server. |
 
 **Trust boundary & KB certification:**

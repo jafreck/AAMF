@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { openDb, presentationLineToStorage } from '@jafreck/lore';
 import { FlowRunner } from '@cadre-dev/framework/flow';
-import { launchKnowledgeBuilder, buildKbChunks } from '../../../src/flow/steps/kb-construction.js';
+import { launchKnowledgeBuilder, buildKbChunks, shouldUseChunkedKb } from '../../../src/flow/steps/kb-construction.js';
 import type { DependencySummary } from '../../../src/core/task-projector.js';
 import { launchMigrationPlanner } from '../../../src/flow/steps/planning.js';
 import { buildPhase4Subflow, computePhase4Concurrency } from '../../../src/flow/steps/migration.js';
@@ -331,6 +331,164 @@ describe('launchKnowledgeBuilder', () => {
     expect(totalModules).toBe(20);
     // Balanced distribution across the 4 capped chunks (5 each)
     expect(chunks.map(c => c.moduleIds.length).sort((a, b) => a - b)).toEqual([5, 5, 5, 5]);
+  });
+
+  it('shouldUseChunkedKb enables chunking for a large single connected component with multiple modules', () => {
+    const singleComponentMultiModule: DependencySummary = {
+      fileCount: 106,
+      totalLines: 73305,
+      modules: [
+        { id: 'c0', files: ['lib/common/a.c'], lines: 40000, symbolCount: 100, symbols: [], dependsOn: ['c1'] },
+        { id: 'c1', files: ['lib/compress/b.c'], lines: 33305, symbolCount: 100, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [{ moduleIds: ['c0', 'c1'], totalLines: 73305 }],
+      sccs: [],
+      fileMetrics: {},
+    };
+    expect(shouldUseChunkedKb(singleComponentMultiModule)).toBe(true);
+
+    const singleModuleLarge: DependencySummary = {
+      fileCount: 40,
+      totalLines: 12000,
+      modules: [
+        { id: 'mono', files: Array.from({ length: 40 }, (_, i) => `src/f${i}.ts`), lines: 12000, symbolCount: 200, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [{ moduleIds: ['mono'], totalLines: 12000 }],
+      sccs: [],
+      fileMetrics: {},
+    };
+    expect(shouldUseChunkedKb(singleModuleLarge)).toBe(false);
+  });
+
+  it('buildKbChunks splits a Zstd-like giant single connected component into balanced unbounded chunks with cross-chunk dependencies', () => {
+    const dirSpecs = [
+      { dir: 'lib/common', count: 20, linesPerMod: 500 },
+      { dir: 'lib/compress', count: 45, linesPerMod: 850 },
+      { dir: 'lib/decompress', count: 18, linesPerMod: 700 },
+      { dir: 'lib/dictBuilder', count: 12, linesPerMod: 650 },
+      { dir: 'lib/legacy', count: 10, linesPerMod: 465 },
+    ];
+
+    const modules: DependencySummary['modules'] = [];
+    let modIdx = 0;
+    for (const spec of dirSpecs) {
+      for (let i = 0; i < spec.count; i++) {
+        const id = `c${modIdx}`;
+        const dependsOn = modIdx > 0 ? [`c0`, `c${modIdx - 1}`] : [];
+        modules.push({
+          id,
+          files: [`${spec.dir}/mod_${i}.c`],
+          lines: spec.linesPerMod,
+          symbolCount: 15,
+          symbols: [],
+          dependsOn,
+        });
+        modIdx++;
+      }
+    }
+
+    const totalLines = modules.reduce((sum, m) => sum + m.lines, 0);
+    expect(modules.length).toBe(105);
+    expect(totalLines).toBeGreaterThan(70000);
+
+    const summary: DependencySummary = {
+      fileCount: 105,
+      totalLines,
+      modules,
+      connectedComponents: [{ moduleIds: modules.map(m => m.id), totalLines }],
+      sccs: [],
+      fileMetrics: {},
+    };
+
+    expect(shouldUseChunkedKb(summary)).toBe(true);
+
+    const chunks = buildKbChunks(summary);
+
+    // Must not be capped at the old KB_MAX_CHUNKS = 12 ceiling
+    expect(chunks.length).toBeGreaterThan(20);
+
+    // Every module appears in exactly one chunk
+    const seenModules = new Set<string>();
+    for (const chunk of chunks) {
+      expect(chunk.files.length).toBeLessThanOrEqual(15);
+      expect(chunk.totalLines).toBeLessThanOrEqual(3000);
+      for (const id of chunk.moduleIds) {
+        expect(seenModules.has(id)).toBe(false);
+        seenModules.add(id);
+      }
+    }
+    expect(seenModules.size).toBe(105);
+
+    // Cross-chunk dependencies only reference other chunks and never self
+    const moduleToChunk = new Map<string, string>();
+    for (const chunk of chunks) {
+      for (const id of chunk.moduleIds) moduleToChunk.set(id, chunk.chunkId);
+    }
+    const chunksWithCrossDeps = chunks.filter(c => c.crossChunkDependencies.length > 0);
+    expect(chunksWithCrossDeps.length).toBeGreaterThan(0);
+    for (const chunk of chunksWithCrossDeps) {
+      for (const entry of chunk.crossChunkDependencies) {
+        expect(chunk.moduleIds).toContain(entry.moduleId);
+        expect(entry.dependsOn.length).toBeGreaterThan(0);
+        for (const dep of entry.dependsOn) {
+          expect(dep.chunkId).not.toBe(chunk.chunkId);
+          expect(moduleToChunk.get(dep.moduleId)).toBe(dep.chunkId);
+        }
+      }
+    }
+  });
+
+  it('launchKnowledgeBuilder passes crossChunkDependencies in chunkScope for a split single component', async () => {
+    const seenContexts: AgentContext[] = [];
+    const baseLauncher = createMockLauncher();
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
+      seenContexts.push(ctxJson);
+      if (ctxJson.payload?.synthesisOnly === true) {
+        await writeFile(join(env.ctx.paths.knowledgeBaseDir, 'index.md'), '# KB Index\n');
+      } else {
+        const scope = ctxJson.payload?.chunkScope as { moduleIds: string[] } | undefined;
+        for (const modId of scope?.moduleIds ?? []) {
+          await writeFile(join(env.ctx.paths.knowledgeBaseDir, 'modules', `${modId}.md`), `# Module: ${modId}\n`);
+        }
+      }
+      return baseLauncher(inv);
+    };
+    env = await setupFlowTest(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+
+    const summary: DependencySummary = {
+      fileCount: 16,
+      totalLines: 5200,
+      modules: [
+        { id: 'common-a', files: Array.from({ length: 4 }, (_, i) => `lib/common/a${i}.c`), lines: 1800, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'compress-a', files: Array.from({ length: 6 }, (_, i) => `lib/compress/c${i}.c`), lines: 1700, symbolCount: 25, symbols: [], dependsOn: ['common-a'] },
+        { id: 'decompress-a', files: Array.from({ length: 6 }, (_, i) => `lib/decompress/d${i}.c`), lines: 1700, symbolCount: 25, symbols: [], dependsOn: ['common-a'] },
+      ],
+      connectedComponents: [
+        { moduleIds: ['common-a', 'compress-a', 'decompress-a'], totalLines: 5200 },
+      ],
+      sccs: [],
+      fileMetrics: {},
+    };
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(summary));
+
+    const result = await launchKnowledgeBuilder(env.flowCtx);
+    expect(result.success).toBe(true);
+
+    const chunkContexts = seenContexts.filter(c => c.payload?.synthesisOnly !== true);
+    expect(chunkContexts.length).toBeGreaterThanOrEqual(2);
+
+    const allCrossDeps = chunkContexts.flatMap((c) => {
+      const scope = c.payload?.chunkScope as {
+        crossChunkDependencies?: Array<{ moduleId: string; dependsOn: Array<{ moduleId: string; chunkId: string }> }>;
+      } | undefined;
+      return scope?.crossChunkDependencies ?? [];
+    });
+    expect(allCrossDeps.some(dep =>
+      (dep.moduleId === 'compress-a' || dep.moduleId === 'decompress-a') &&
+      dep.dependsOn.some(d => d.moduleId === 'common-a'),
+    )).toBe(true);
   });
 });
 

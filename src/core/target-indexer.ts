@@ -79,10 +79,12 @@ export class TargetIndexer {
   private readonly createBuilder: TargetIndexBuilderFactory;
   private readonly options: TargetIndexerOptions;
   private built = false;
+  private scipFresh = false;
   private builder?: TargetIndexBuilder;
   private pending: PendingIndexRequest[] = [];
   private draining?: Promise<void>;
   private onFirstBuild?: () => Promise<void>;
+  private onBuildReady?: () => Promise<void>;
 
   constructor(
     dbPath: string,
@@ -98,9 +100,18 @@ export class TargetIndexer {
     this.options = options;
   }
 
-  /** Register a callback that fires once after the first build/update completes. */
+  /** Register a one-shot callback that fires once after the first build completes. */
   setOnFirstBuild(callback: () => Promise<void>): void {
     this.onFirstBuild = callback;
+  }
+
+  /**
+   * Register a persistent callback invoked after every completed build, rebuild,
+   * or incremental update so dependent services (such as the target KB server)
+   * can be started or resurrected after rollbacks or transient startup failures.
+   */
+  setOnBuildReady(callback: () => Promise<void>): void {
+    this.onBuildReady = callback;
   }
 
   /** Full build of the target index from scratch. */
@@ -132,15 +143,22 @@ export class TargetIndexer {
     return this.built;
   }
 
+  /** Whether a SCIP rebuild has completed since the last target index mutation. */
+  get isScipFresh(): boolean {
+    return this.scipFresh;
+  }
+
   /** Mark the index as already built (for resume scenarios). */
   markBuilt(): void {
     this.built = true;
+    this.scipFresh = false;
   }
 
   /** Discard index state after a target rollback so stale code is never served. */
   async invalidate(): Promise<void> {
     this.builder = undefined;
     this.built = false;
+    this.scipFresh = false;
     await Promise.all([
       rm(this.dbPath, { force: true }),
       rm(`${this.dbPath}-wal`, { force: true }),
@@ -194,6 +212,7 @@ export class TargetIndexer {
           await scipBuilder.build();
           // Clear cached tree-sitter builder so future incremental updates open fresh state.
           this.builder = undefined;
+          this.scipFresh = true;
           await this.markBuildComplete('Target index rebuilt with SCIP');
           return;
         } catch (error) {
@@ -216,8 +235,10 @@ export class TargetIndexer {
       } catch (error) {
         this.builder = undefined;
         this.built = false;
+        this.scipFresh = false;
         throw error;
       }
+      this.scipFresh = useScip;
       await this.markBuildComplete(
         !this.built
           ? `Target index initial build (triggered by ${files.length} file(s))`
@@ -227,7 +248,11 @@ export class TargetIndexer {
     }
 
     await builder.update(files);
+    this.scipFresh = false;
     this.logger.debug(`Target index updated for ${files.length} file(s)`);
+    if (this.onBuildReady) {
+      await this.onBuildReady();
+    }
   }
 
   private async markBuildComplete(logMessage: string): Promise<void> {
@@ -238,6 +263,9 @@ export class TargetIndexer {
       const callback = this.onFirstBuild;
       this.onFirstBuild = undefined;
       await callback();
+    }
+    if (this.onBuildReady) {
+      await this.onBuildReady();
     }
   }
 
