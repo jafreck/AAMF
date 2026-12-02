@@ -812,6 +812,51 @@ describe('ContextBuilder', () => {
       expect(context).not.toHaveProperty('outputPath');
     });
 
+    it('should scope final-parity-checker to unit sourceFiles and targetPath when payload.scope is provided', async () => {
+      const { contextPath } = await builder.buildContext('final-parity-checker', 5, 'core', {
+        scope: {
+          unitId: 'core',
+          unitName: 'Core Library',
+          targetPath: 'crates/core',
+          sourceFiles: ['src/core.c', '/tmp/source/src/util.c'],
+        },
+      });
+      const context = await readJson<AgentContext>(contextPath);
+
+      expect(context.taskId).toBe('core');
+      expect(context.inputFiles).toContain('/tmp/source/src/core.c');
+      expect(context.inputFiles).toContain('/tmp/source/src/util.c');
+      expect(context.inputFiles).toContain('/tmp/target/crates/core');
+      expect(context.inputFiles).not.toContain('/tmp/source');
+      expect(context.inputFiles).not.toContain('/tmp/target');
+      expect(context.payload?.scope).toEqual({
+        unitId: 'core',
+        unitName: 'Core Library',
+        targetPath: 'crates/core',
+        sourceFiles: ['src/core.c', '/tmp/source/src/util.c'],
+      });
+      expect(context).not.toHaveProperty('outputPath');
+    });
+
+    it('should route knowledge-builder chunkScope and synthesisOnly payloads with scoped inputFiles', async () => {
+      const { contextPath: chunkPath } = await builder.buildContext('knowledge-builder', 2, 'kb-chunk-0', {
+        moduleGroups: [{ id: 'auth', files: ['src/auth.py'], lines: 500, symbolCount: 10 }],
+        chunkScope: { chunkId: 'kb-chunk-0', moduleIds: ['auth'], files: ['src/auth.py'] },
+      });
+      const chunkCtx = await readJson<AgentContext>(chunkPath);
+      expect(chunkCtx.inputFiles).toContain('/tmp/source/src/auth.py');
+      expect(chunkCtx.inputFiles).toContain(paths.dependencySummaryFile);
+      expect(chunkCtx.inputFiles).not.toContain('/tmp/source');
+
+      const { contextPath: synthPath } = await builder.buildContext('knowledge-builder', 2, 'kb-synthesis', {
+        synthesisOnly: true,
+        moduleDocs: ['/tmp/kb/modules/auth.md'],
+      });
+      const synthCtx = await readJson<AgentContext>(synthPath);
+      expect(synthCtx.inputFiles).toEqual(['/tmp/kb/modules/auth.md', paths.dependencySummaryFile]);
+      expect(synthCtx.payload?.synthesisOnly).toBe(true);
+    });
+
     it('should route e2e-test-crafter to KB architecture docs', async () => {
       const { contextPath } = await builder.buildContext('e2e-test-crafter', 6);
       const context = await readJson<AgentContext>(contextPath);

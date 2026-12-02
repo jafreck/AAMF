@@ -245,4 +245,83 @@ describe('TargetIndexer', () => {
     await withOpts.build();
     expect(factory).toHaveBeenCalledWith(join(tempDir, 't2.db'), rootDir, execOptions);
   });
+
+  it('rebuildWithScip() creates a fresh SCIP builder when allowSubprocessExecution is true and keeps updateForFiles incremental', async () => {
+    const logger = createSilentLogger(tempDir);
+    const scipBuilder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn() };
+    const tsBuilder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+    const factory = vi.fn().mockImplementation(async (_db, _root, opts) => (
+      opts?.scip ? scipBuilder : tsBuilder
+    ));
+    const onFirstBuild = vi.fn().mockResolvedValue(undefined);
+    const dbPath = join(tempDir, 'scip.db');
+    const execOptions = { execution: { allowSubprocessExecution: true } };
+    const indexer = new TargetIndexer(dbPath, tempDir, logger, factory, execOptions);
+    indexer.setOnFirstBuild(onFirstBuild);
+
+    await indexer.rebuildWithScip();
+    expect(indexer.isBuilt).toBe(true);
+    expect(scipBuilder.build).toHaveBeenCalledTimes(1);
+    expect(tsBuilder.build).not.toHaveBeenCalled();
+    expect(onFirstBuild).toHaveBeenCalledTimes(1);
+    expect(factory).toHaveBeenCalledWith(dbPath, tempDir, { ...execOptions, scip: true });
+
+    // Subsequent intra-unit update uses tree-sitter incremental builder without scip
+    await indexer.updateForFiles(['src/mod.ts']);
+    expect(tsBuilder.update).toHaveBeenCalledWith(['src/mod.ts']);
+    expect(factory).toHaveBeenLastCalledWith(dbPath, tempDir, execOptions);
+  });
+
+  it('rebuildWithScip() uses tree-sitter build when allowSubprocessExecution is not enabled', async () => {
+    const logger = createSilentLogger(tempDir);
+    const tsBuilder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn() };
+    const factory = vi.fn().mockResolvedValue(tsBuilder);
+    const dbPath = join(tempDir, 'no-scip.db');
+    const indexer = new TargetIndexer(dbPath, tempDir, logger, factory, {
+      execution: { allowSubprocessExecution: false },
+    });
+
+    await indexer.rebuildWithScip();
+    expect(indexer.isBuilt).toBe(true);
+    expect(tsBuilder.build).toHaveBeenCalledTimes(1);
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(factory.mock.calls[0]![2]?.scip).toBeUndefined();
+  });
+
+  it('rebuildWithScip() falls back gracefully to tree-sitter build when SCIP fails', async () => {
+    const logger = createSilentLogger(tempDir);
+    const warnSpy = vi.spyOn(logger, 'warn');
+    const scipBuilder = { build: vi.fn().mockRejectedValue(new Error('scip-typescript not found')), update: vi.fn() };
+    const tsBuilder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn() };
+    const factory = vi.fn().mockImplementation(async (_db, _root, opts) => (
+      opts?.scip ? scipBuilder : tsBuilder
+    ));
+    const dbPath = join(tempDir, 'fallback.db');
+    const indexer = new TargetIndexer(dbPath, tempDir, logger, factory, {
+      execution: { allowSubprocessExecution: true },
+    });
+
+    await expect(indexer.rebuildWithScip()).resolves.toBeUndefined();
+    expect(indexer.isBuilt).toBe(true);
+    expect(scipBuilder.build).toHaveBeenCalledTimes(1);
+    expect(tsBuilder.build).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('SCIP rebuild failed'));
+  });
+
+  it('build({ scip: true }) triggers SCIP rebuild path', async () => {
+    const logger = createSilentLogger(tempDir);
+    const scipBuilder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn() };
+    const factory = vi.fn().mockResolvedValue(scipBuilder);
+    const dbPath = join(tempDir, 'build-scip.db');
+    const indexer = new TargetIndexer(dbPath, tempDir, logger, factory, {
+      execution: { allowSubprocessExecution: true },
+    });
+
+    await indexer.build({ scip: true });
+    expect(indexer.isBuilt).toBe(true);
+    expect(factory).toHaveBeenCalledWith(dbPath, tempDir, {
+      execution: { allowSubprocessExecution: true },
+      scip: true,
+    });
+  });
 });

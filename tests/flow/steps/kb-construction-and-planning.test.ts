@@ -10,7 +10,8 @@ import { join } from 'node:path';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { openDb, presentationLineToStorage } from '@jafreck/lore';
 import { FlowRunner } from '@cadre-dev/framework/flow';
-import { launchKnowledgeBuilder } from '../../../src/flow/steps/kb-construction.js';
+import { launchKnowledgeBuilder, buildKbChunks } from '../../../src/flow/steps/kb-construction.js';
+import type { DependencySummary } from '../../../src/core/task-projector.js';
 import { launchMigrationPlanner } from '../../../src/flow/steps/planning.js';
 import { buildPhase4Subflow, computePhase4Concurrency } from '../../../src/flow/steps/migration.js';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
@@ -80,6 +81,242 @@ describe('launchKnowledgeBuilder', () => {
 
     const total = env.ctx.tokenTracker.getTotal();
     expect(total).toBe(1500);
+  });
+
+  it('should take single-agent fast path for small or single-component dependency summaries', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTest(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+
+    // Small multi-component codebase (<= 12 files and <= 2000 lines)
+    const smallSummary: DependencySummary = {
+      fileCount: 6,
+      totalLines: 900,
+      modules: [
+        { id: 'mod-a', files: ['src/a1.ts', 'src/a2.ts', 'src/a3.ts'], lines: 450, symbolCount: 10, symbols: [], dependsOn: [] },
+        { id: 'mod-b', files: ['src/b1.ts', 'src/b2.ts', 'src/b3.ts'], lines: 450, symbolCount: 10, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [
+        { moduleIds: ['mod-a'], totalLines: 450 },
+        { moduleIds: ['mod-b'], totalLines: 450 },
+      ],
+      sccs: [],
+      fileMetrics: {},
+    };
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(smallSummary));
+
+    const result = await launchKnowledgeBuilder(env.flowCtx);
+
+    expect(result.success).toBe(true);
+    expect(env.mockLauncher.invocations).toHaveLength(1);
+    expect(env.mockLauncher.invocations[0]!.workItemId).toBe('');
+
+    // Large single-component codebase (connectedComponents.length === 1)
+    env.mockLauncher.invocations.length = 0;
+    const singleCompSummary: DependencySummary = {
+      fileCount: 40,
+      totalLines: 12000,
+      modules: [
+        { id: 'mono', files: Array.from({ length: 40 }, (_, i) => `src/f${i}.ts`), lines: 12000, symbolCount: 200, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [{ moduleIds: ['mono'], totalLines: 12000 }],
+      sccs: [],
+      fileMetrics: {},
+    };
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(singleCompSummary));
+
+    await launchKnowledgeBuilder(env.flowCtx);
+    expect(env.mockLauncher.invocations).toHaveLength(1);
+  });
+
+  it('should fall back to single-agent fast path if dependency summary is malformed JSON', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTest(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(env.ctx.paths.dependencySummaryFile, '{ not valid json');
+
+    const result = await launchKnowledgeBuilder(env.flowCtx);
+    expect(result.success).toBe(true);
+    expect(env.mockLauncher.invocations).toHaveLength(1);
+  });
+
+  it('should run parallel chunk workers then synthesis for large multi-component codebases', async () => {
+    const seenContexts: AgentContext[] = [];
+    const baseLauncher = createMockLauncher(() => ({ tokenUsage: { input: 200, output: 100 } }));
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
+      seenContexts.push(ctxJson);
+      if (ctxJson.payload?.synthesisOnly === true) {
+        await writeFile(join(env.ctx.paths.knowledgeBaseDir, 'index.md'), '# KB Index\n');
+        await writeFile(join(env.ctx.paths.knowledgeBaseDir, 'architecture.md'), '# Architecture\n');
+      } else {
+        const scope = ctxJson.payload?.chunkScope as { chunkId: string; moduleIds: string[] } | undefined;
+        for (const modId of scope?.moduleIds ?? []) {
+          await writeFile(join(env.ctx.paths.knowledgeBaseDir, 'modules', `${modId}.md`), `# Module: ${modId}\n`);
+        }
+      }
+      return baseLauncher(inv);
+    };
+    env = await setupFlowTest(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+
+    const summary: DependencySummary = {
+      fileCount: 24,
+      totalLines: 5400,
+      modules: [
+        { id: 'auth', files: Array.from({ length: 10 }, (_, i) => `src/auth/a${i}.ts`), lines: 2200, symbolCount: 40, symbols: [], dependsOn: [] },
+        { id: 'billing', files: Array.from({ length: 10 }, (_, i) => `src/billing/b${i}.ts`), lines: 2200, symbolCount: 40, symbols: [], dependsOn: [] },
+        { id: 'utils', files: ['src/utils/u1.ts', 'src/utils/u2.ts', 'src/utils/u3.ts', 'src/utils/u4.ts'], lines: 1000, symbolCount: 15, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [
+        { moduleIds: ['auth'], totalLines: 2200 },
+        { moduleIds: ['billing'], totalLines: 2200 },
+        { moduleIds: ['utils'], totalLines: 1000 },
+      ],
+      sccs: [],
+      fileMetrics: {},
+    };
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(summary));
+
+    const result = await launchKnowledgeBuilder(env.flowCtx);
+
+    expect(result.phase).toBe(2);
+    expect(result.success).toBe(true);
+    // 3 chunks (auth=2200, billing=2200, utils=1000 -> auth+utils=14 files & 3200 lines > 3000 -> 3 chunks) + 1 synthesis = 4 invocations
+    expect(env.mockLauncher.invocations).toHaveLength(4);
+    expect(env.ctx.peakConcurrency).toBeGreaterThanOrEqual(1);
+    expect(env.ctx.tokenTracker.getTotal()).toBe(1200);
+
+    const chunkContexts = seenContexts.filter(c => c.payload?.synthesisOnly !== true);
+    const synthContexts = seenContexts.filter(c => c.payload?.synthesisOnly === true);
+    expect(chunkContexts).toHaveLength(3);
+    expect(synthContexts).toHaveLength(1);
+
+    for (const chunkCtx of chunkContexts) {
+      expect(chunkCtx.taskId).toMatch(/^kb-chunk-\d+$/);
+      expect(Array.isArray(chunkCtx.payload?.moduleGroups)).toBe(true);
+      expect(chunkCtx.payload?.chunkScope).toBeDefined();
+    }
+
+    const synthCtx = synthContexts[0]!;
+    expect(synthCtx.taskId).toBe('kb-synthesis');
+    const moduleDocs = synthCtx.payload?.moduleDocs as string[];
+    expect(moduleDocs).toHaveLength(3);
+    expect(moduleDocs.some(p => p.endsWith('auth.md'))).toBe(true);
+    expect(moduleDocs.some(p => p.endsWith('billing.md'))).toBe(true);
+    expect(moduleDocs.some(p => p.endsWith('utils.md'))).toBe(true);
+  });
+
+  it('should fail Phase 2 without running synthesis if any chunk worker fails', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.workItemId === 'kb-chunk-1') {
+        return { success: false, exitCode: 1, error: 'worker crashed', tokenUsage: { input: 50, output: 10 } };
+      }
+      return { tokenUsage: { input: 100, output: 50 } };
+    });
+    env = await setupFlowTest(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+
+    const summary: DependencySummary = {
+      fileCount: 20,
+      totalLines: 4400,
+      modules: [
+        { id: 'm1', files: Array.from({ length: 10 }, (_, i) => `src/m1_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'm2', files: Array.from({ length: 10 }, (_, i) => `src/m2_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [
+        { moduleIds: ['m1'], totalLines: 2200 },
+        { moduleIds: ['m2'], totalLines: 2200 },
+      ],
+      sccs: [],
+      fileMetrics: {},
+    };
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(summary));
+
+    await expect(launchKnowledgeBuilder(env.flowCtx)).rejects.toThrow(/kb-chunk-1 failed: worker crashed/);
+    // Synthesis must NOT have run
+    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'kb-synthesis')).toBe(false);
+    // Tokens from both workers were still recorded
+    expect(env.ctx.tokenTracker.getTotal()).toBe(210);
+  });
+
+  it('should fail cleanly when synthesis succeeds but index.md is missing', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTest(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+
+    const summary: DependencySummary = {
+      fileCount: 20,
+      totalLines: 4400,
+      modules: [
+        { id: 'm1', files: Array.from({ length: 10 }, (_, i) => `src/m1_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'm2', files: Array.from({ length: 10 }, (_, i) => `src/m2_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [
+        { moduleIds: ['m1'], totalLines: 2200 },
+        { moduleIds: ['m2'], totalLines: 2200 },
+      ],
+      sccs: [],
+      fileMetrics: {},
+    };
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(summary));
+
+    await expect(launchKnowledgeBuilder(env.flowCtx)).rejects.toThrow(/synthesis did not produce index\.md/);
+  });
+
+  it('should fail cleanly when synthesis invocation itself fails', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.workItemId === 'kb-synthesis') {
+        return { success: false, exitCode: 1, error: 'synthesis error' };
+      }
+      return {};
+    });
+    env = await setupFlowTest(launcherFn);
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+
+    const summary: DependencySummary = {
+      fileCount: 20,
+      totalLines: 4400,
+      modules: [
+        { id: 'm1', files: Array.from({ length: 10 }, (_, i) => `src/m1_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'm2', files: Array.from({ length: 10 }, (_, i) => `src/m2_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [
+        { moduleIds: ['m1'], totalLines: 2200 },
+        { moduleIds: ['m2'], totalLines: 2200 },
+      ],
+      sccs: [],
+      fileMetrics: {},
+    };
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(summary));
+
+    await expect(launchKnowledgeBuilder(env.flowCtx)).rejects.toThrow(/Knowledge base synthesis failed: synthesis error/);
+  });
+
+  it('buildKbChunks packs small components and respects maxChunks cap', () => {
+    const modules = Array.from({ length: 20 }, (_, i) => ({
+      id: `mod-${i}`,
+      files: Array.from({ length: 10 }, (__, j) => `src/m${i}/f${j}.ts`),
+      lines: 2000,
+      symbolCount: 20,
+      symbols: [],
+      dependsOn: [],
+    }));
+    const summary: DependencySummary = {
+      fileCount: 200,
+      totalLines: 40000,
+      modules,
+      connectedComponents: modules.map(m => ({ moduleIds: [m.id], totalLines: m.lines })),
+      sccs: [],
+      fileMetrics: {},
+    };
+
+    const chunks = buildKbChunks(summary, { maxFilesPerChunk: 15, maxLinesPerChunk: 3000, maxChunks: 4 });
+    expect(chunks).toHaveLength(4);
+    const totalModules = chunks.reduce((sum, c) => sum + c.moduleIds.length, 0);
+    expect(totalModules).toBe(20);
+    // Balanced distribution across the 4 capped chunks (5 each)
+    expect(chunks.map(c => c.moduleIds.length).sort((a, b) => a - b)).toEqual([5, 5, 5, 5]);
   });
 });
 

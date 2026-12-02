@@ -156,12 +156,33 @@ export class ContextBuilder {
     const taskScope = this.getTaskScope(payload);
 
     switch (agent) {
-      case 'knowledge-builder':
+      case 'knowledge-builder': {
+        const chunkScope = this.isRecord(payload?.chunkScope) ? payload.chunkScope : undefined;
+        const chunkFiles = this.getStringArray(chunkScope?.files).filter(file => file.length > 0);
+        if (payload?.synthesisOnly === true) {
+          const moduleDocs = this.getStringArray(payload?.moduleDocs).filter(file => file.length > 0);
+          return {
+            inputFiles: [...moduleDocs, this.paths.dependencySummaryFile],
+            outputPath: kbDir,
+            agentPayload: { dependencySummaryPath: this.paths.dependencySummaryFile },
+          };
+        }
+        if (chunkFiles.length > 0) {
+          return {
+            inputFiles: [
+              ...chunkFiles.map(file => this.resolveSourcePath(file)),
+              this.paths.dependencySummaryFile,
+            ],
+            outputPath: kbDir,
+            agentPayload: { dependencySummaryPath: this.paths.dependencySummaryFile },
+          };
+        }
         return {
           inputFiles: [src],
           outputPath: kbDir,
           agentPayload: { dependencySummaryPath: this.paths.dependencySummaryFile },
         };
+      }
 
       case 'migration-planner': {
         const planningDir = join(this.progressDir, 'artifacts', 'planning');
@@ -292,11 +313,29 @@ export class ContextBuilder {
         };
       }
 
-      case 'final-parity-checker':
+      case 'final-parity-checker': {
+        const scope = this.isRecord(payload?.scope) ? payload.scope : undefined;
+        if (scope) {
+          const scopedSourceFiles = this.getStringArray(scope.sourceFiles)
+            .filter(file => file.length > 0)
+            .map(file => this.resolveSourcePath(file));
+          const targetPath = typeof scope.targetPath === 'string' && scope.targetPath.length > 0
+            ? this.resolveTargetPath(scope.targetPath)
+            : out;
+          return {
+            inputFiles: [
+              ...(scopedSourceFiles.length > 0 ? scopedSourceFiles : [src]),
+              targetPath,
+              migrationPlan,
+            ],
+            outputPath: out,
+          };
+        }
         return {
           inputFiles: [src, out, migrationPlan],
           outputPath: out,
         };
+      }
 
       case 'e2e-test-crafter':
         return {
@@ -368,6 +407,10 @@ export class ContextBuilder {
 
   private getStringArray(value: unknown): string[] {
     return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+  }
+
+  private resolveSourcePath(path: string): string {
+    return isAbsolute(path) ? path : join(this.config.source.path, path);
   }
 
   private resolveTargetPath(path: string): string {
