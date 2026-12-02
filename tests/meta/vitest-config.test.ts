@@ -18,20 +18,31 @@ describe('vitest.config.ts', () => {
     expect(testConfig.coverage.reporter).toContain('lcov');
   });
 
-  it('should set 86% threshold for lines', () => {
-    expect(testConfig.coverage.thresholds.lines).toBe(86);
+  it('should set raised global thresholds for lines, branches, functions, and statements', () => {
+    expect(testConfig.coverage.thresholds.lines).toBe(90);
+    expect(testConfig.coverage.thresholds.branches).toBe(76);
+    expect(testConfig.coverage.thresholds.functions).toBe(90);
+    expect(testConfig.coverage.thresholds.statements).toBe(89);
   });
 
-  it('should set 70% threshold for branches', () => {
-    expect(testConfig.coverage.thresholds.branches).toBe(70);
-  });
-
-  it('should set 88% threshold for functions', () => {
-    expect(testConfig.coverage.thresholds.functions).toBe(88);
-  });
-
-  it('should set 85% threshold for statements', () => {
-    expect(testConfig.coverage.thresholds.statements).toBe(85);
+  it('should enforce directory and critical-file coverage floors on src/core and src/flow', () => {
+    const thresholds = testConfig.coverage.thresholds;
+    expect(thresholds['src/core/**/*.ts']).toEqual({
+      lines: 90,
+      branches: 76,
+      functions: 88,
+      statements: 89,
+    });
+    expect(thresholds['src/flow/**/*.ts']).toEqual({
+      lines: 88,
+      branches: 72,
+      functions: 90,
+      statements: 86,
+    });
+    expect(thresholds['src/core/agent-launcher.ts'].branches).toBeGreaterThanOrEqual(78);
+    expect(thresholds['src/core/checkpoint.ts'].branches).toBeGreaterThanOrEqual(78);
+    expect(thresholds['src/flow/steps/kb-indexing.ts'].branches).toBeGreaterThanOrEqual(71);
+    expect(thresholds['src/flow/steps/migration.ts'].branches).toBeGreaterThanOrEqual(65);
   });
 
   it('should have exactly two reporters', () => {
