@@ -21,7 +21,7 @@ Query the **source** codebase index. All tools accept either repo-relative or ab
 
 ### Target KB — `aamf-kb-target`
 
-Query the **migrated target** codebase index. Updated after each task commit, so it reflects all code migrated by prior tasks. Use it to discover how dependency symbols were ported and check existing target code structure.
+Query the **migrated target** codebase index. Updated incrementally as tasks and epochs are accepted, so it reflects code migrated by prior tasks. Use it to discover how dependency symbols were ported and check existing target code structure.
 
 | Tool | Purpose |
 |------|---------|
@@ -32,6 +32,6 @@ Query the **migrated target** codebase index. Updated after each task commit, so
 | `aamf-kb-target(lore_graph)` | Query forward/inbound dependency relationships in the migrated code by name or ID |
 | `aamf-kb-target(lore_snippet)` | Extract a specific migrated code section by file path or `symbol_id` |
 
-> **Note:** The target KB is only available after the first task has been committed. If tools return empty results, the target index may not yet contain relevant code — fall back to reading target files directly with `view`.
+> **Note:** The target KB is only available after the first task or epoch has been accepted and indexed. If tools return empty results, the target index may not yet contain relevant code — fall back to reading target files directly with `view`.
 
 Fall back to `view` only when: (1) Lore cannot answer the query, (2) you are reading files you are actively writing in this session, or (3) the target KB has not yet indexed the file.

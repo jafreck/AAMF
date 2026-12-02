@@ -1,30 +1,19 @@
-# AAMF Runtime
+# AAMF Configuration & Operations Reference
 
-The AAMF runtime is the execution harness for the Autonomous Agent Migration Framework. It provides process management, checkpointing, parallelism, budget tracking, observability, and progress reporting — orchestrating AI agents to migrate large codebases between languages and frameworks.
-
-## Prerequisites
-
-- **Node.js 24+** (the repository pins Node 24 in `.nvmrc`)
-- An authenticated Copilot CLI or Claude Code installation on `PATH`
-- No custom-agent definitions or CLI agent directory are required; AAMF bundles its scenario templates
-
-## Installation
-
-```bash
-cd runtime
-npm install
-npm run build
-```
+This document is the authoritative reference for `migration.config.json`, CLI commands, troubleshooting, and local development/coverage gates. For the architecture and 9-phase pipeline overview, see [README.md](../README.md).
 
 ## Configuration
 
-Create a `migration.config.json` file in your project root. Below is a full reference with all available fields.
+Relative paths in `source.path` and `target.outputPath` are resolved relative to the directory containing `migration.config.json`. Configuration is validated with Zod and deeply frozen at load time.
 
-### Example Config
+### Example `migration.config.json`
 
 ```json
 {
   "projectName": "my-migration",
+  "guidance": [
+    "Write a pure native implementation with no FFI bindings or wrapper packages."
+  ],
   "source": {
     "path": "../legacy-app",
     "language": "python",
@@ -39,15 +28,35 @@ Create a `migration.config.json` file in your project root. Below is a full refe
     "framework": "express",
     "outputPath": "./migrated",
     "buildCommand": "npm run build",
-    "testCommand": "npm test"
+    "testCommand": "npm test",
+    "formatCommand": "npm run format",
+    "lintCommand": "npm run lint"
+  },
+  "oracle": {
+    "captureCommand": "python3 scripts/capture_golden.py",
+    "verifyCommand": "npm run verify:golden",
+    "timeout": 300000
+  },
+  "models": {
+    "default": "claude-sonnet-5.5",
+    "failureRecovery": "claude-opus-5.5",
+    "routing": {
+      "enabled": true,
+      "heavy": "claude-opus-5.5",
+      "critical": "claude-opus-5.5",
+      "heavyThreshold": 40,
+      "criticalThreshold": 70,
+      "escalateOnRetryAttempt": 2
+    }
   },
   "options": {
     "maxParallelAgents": 3,
     "maxRetriesPerTask": 3,
-    "maxLinesPerTask": 500,
+    "maxLinesPerTask": 1000,
     "tokenBudget": 2000000,
     "dryRun": false,
     "resume": false,
+    "reuseKb": false,
     "executionMode": "sync-epoch",
     "epochControl": {
       "levelsPerSync": 2,
@@ -57,6 +66,7 @@ Create a `migration.config.json` file in your project root. Below is a full refe
     },
     "qualityPolicy": "strict",
     "maxInfraRetries": 3,
+    "commandTimeout": 300000,
     "kbIndex": {
       "lsp": { "enabled": false },
       "execution": {
@@ -82,18 +92,6 @@ Create a `migration.config.json` file in your project root. Below is a full refe
       "maxIterations": 2
     }
   },
-  "models": {
-    "default": "claude-sonnet-5.5",
-    "failureRecovery": "claude-opus-5.5",
-    "routing": {
-      "enabled": true,
-      "heavy": "claude-opus-5.5",
-      "critical": "claude-opus-5.5",
-      "heavyThreshold": 40,
-      "criticalThreshold": 70,
-      "escalateOnRetryAttempt": 2
-    }
-  },
   "agentBackend": {
     "runtime": "copilot",
     "cliCommand": "copilot",
@@ -104,373 +102,253 @@ Create a `migration.config.json` file in your project root. Below is a full refe
 }
 ```
 
+---
+
 ### Field Reference
 
 #### Root
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `projectName` | `string` | *required* | Unique identifier for this migration (kebab-case). Used for checkpoint and log directories. |
-| `models.default` | `string` | — | Baseline model used for all invocations unless a routing or failure-recovery override applies. |
-| `models.failureRecovery` | `string` | — | Model used for transient-retry recovery and `parity-failure-resolver`. |
+| `projectName` | `string` (`/^[a-z0-9-]+$/`) | *required* | Unique kebab-case identifier for this migration. Used under `.aamf/migration/{projectName}/`. |
+| `guidance` | `string[]` | — | Freeform migration directives injected into every agent's context JSON (e.g. prohibited wrapper libraries, native-port constraints). Takes precedence over default heuristics. |
 
-#### Source
+#### Source (`source`)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `source.path` | `string` | *required* | Relative or absolute path to the source codebase. |
-| `source.language` | `string` | *required* | Source language (e.g. `python`, `java`, `c`, `ruby`). |
+| `source.language` | `string` | *required* | Primary source language (e.g. `c`, `python`, `java`, `ruby`). |
 | `source.branch` | `string` | `'main'` | Branch identity persisted in the Lore baseline and repeated during validation. |
-| `source.languages` | `string[]` | `[source.language]` | Lore language names allowed in the source SCIP scope. This is independent of `target.language`. |
-| `source.includePatterns` | `string[]` | `['**/*']` | Source globs intersected with the walker and SCIP scope. Scope cannot expand this selection. |
-| `source.entryPoints` | `string[]` | — | List of top-level entry files to begin analysis from. |
-| `source.excludePatterns` | `string[]` | `['node_modules', '.git', 'dist', 'build', '__pycache__']` | Glob patterns to exclude from scanning. |
+| `source.languages` | `string[]` | `[source.language]` | Lore language names allowed in the source SCIP scope (independent of `target.language`). |
+| `source.includePatterns` | `string[]` | `['**/*']` | Source globs intersected with the Lore walker and SCIP scope. |
+| `source.entryPoints` | `string[]` | — | Top-level entry files verified at startup and used to guide analysis. |
+| `source.excludePatterns` | `string[]` | `['node_modules', '.git', 'dist', 'build', '__pycache__']` | Patterns excluded from walking and SCIP indexing (normalized once for both Lore and task projection). |
 
-#### Target
+#### Target (`target`)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `target.language` | `string` | *required* | Target language for the migrated codebase. |
-| `target.framework` | `string` | — | Target framework (e.g. `express`, `actix-web`, `spring`). |
+| `target.framework` | `string` | — | Target framework hint (e.g. `express`, `actix-web`, `spring`). |
 | `target.outputPath` | `string` | *required* | Directory where migrated code is written. |
-| `target.buildCommand` | `string` | — | Command the runtime executes to verify the build succeeds. |
-| `target.testCommand` | `string` | — | Command the runtime executes to run tests. |
-| `target.unitBuildCommand` | `string` | — | Optional unit-scoped build command for per-task Phase 4 verification. Supports `{unit}` and `{unitPath}` placeholders; falls back to `target.buildCommand`. |
-| `target.unitTestCommand` | `string` | — | Optional unit-scoped test command for per-task Phase 4 verification. Supports `{unit}` and `{unitPath}` placeholders; falls back to `target.testCommand`. |
+| `target.buildCommand` | `string` | — | Command run in `target.outputPath` to verify compilation. |
+| `target.testCommand` | `string` | — | Command run in `target.outputPath` to execute the test suite. |
+| `target.unitBuildCommand` | `string` | — | Optional compilation-unit-scoped build command for Phase 4 verification. Supports `{unit}` and `{unitPath}` placeholders; falls back to `target.buildCommand`. |
+| `target.unitTestCommand` | `string` | — | Optional compilation-unit-scoped test command for Phase 4 verification. Supports `{unit}` and `{unitPath}` placeholders; falls back to `target.testCommand`. |
+| `target.formatCommand` | `string` | — | Optional formatter command run before build/lint checks. |
+| `target.lintCommand` | `string` | — | Optional linter command run after build checks. |
 
-#### Options
+#### Executable Oracle (`oracle`)
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `options.maxParallelAgents` | `integer (1–10)` | `3` | Maximum number of agent processes to run concurrently. |
-| `options.maxRetriesPerTask` | `integer (1–5)` | `3` | How many times to retry a failed agent task before escalating. |
-| `options.maxLinesPerTask` | `integer` | `500` | Maximum lines per migration task chunk. |
-| `options.tokenBudget` | `integer` | — | Total token budget across all LLM calls. |
-| `options.dryRun` | `boolean` | `false` | Validate config and plan work without executing agents. |
-| `options.resume` | `boolean` | `false` | Resume from the last checkpoint instead of starting fresh. |
-| `options.invocationDelayMs` | `integer (≥0)` | `0` | Delay in ms between agent invocations. |
-| `options.buildConcurrency` | `integer (0–10)` | `1` | Max concurrent build/test commands. 0 = uses `maxParallelAgents`. |
-| `options.executionMode` | `'per-task' \| 'sync-epoch'` | `'sync-epoch'` | Phase 4 validation & transaction policy (`sync-epoch` is throughput-oriented with parallel generation inside an epoch transaction; `per-task` runs serial task transactions for fine-grained debugging). |
-| `options.epochControl.levelsPerSync` | `integer (1–10)` | `2` | Topological levels merged per sync-epoch (`1` for per-level validation). |
-| `options.epochControl.testEveryNEpochs` | `integer (≥1)` | `2` | Run full tests every N epochs (`1` to test every epoch; final epoch always runs tests). |
-| `options.epochControl.preferCompilationUnitClosure` | `boolean` | `true` | Expand epoch boundaries to keep compilation units intact when dependency order allows (`false` for strict level barriers). |
-| `options.epochControl.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix iterations per epoch before halting. `0` = unlimited. |
-| `options.qualityPolicy` | `'strict' \| 'advisory'` | `'strict'` | Quality gating policy for Phase 4 intermediate checks (`strict` enforces per-task build/lint/test/parity recovery; `advisory` warns and defers intermediate checks). Final verification gates in Phases 5–7 are always mandatory. |
-| `options.maxInfraRetries` | `integer (0–10)` | `3` | Max retries for infrastructure errors (OOM, network, etc.). Does not consume `maxRetriesPerTask`. |
-
-#### KB Indexing (Phase 0)
+Optional golden/differential verification commands that ground migration parity in real legacy-vs-target execution. Oracle commands receive `AAMF_SOURCE_PATH`, `AAMF_TARGET_PATH`, and `AAMF_ORACLE_DIR` (`.aamf/migration/{projectName}/artifacts/oracle`) in their environment.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `options.kbIndex.logLevel` | `'debug' \| 'info' \| 'warn' \| 'error' \| 'silent'` | `'debug'` | Lore index/server logging level. KB indexing always runs in Phase 0. |
-| `options.kbIndex.lsp.enabled` | `false` | `false` | Documents that migration indexing is structural-only. LSP fallback cannot be enabled. |
-| `options.kbIndex.execution.allowSubprocessExecution` | `boolean` | `false` | Host authorization to start built-in SCIP indexers. Required for native indexing. |
-| `options.kbIndex.execution.allowBuildExecution` | `boolean` | `false` | Separate host authorization for configure/build tools that generate a compdb. |
-| `options.kbIndex.execution.allowCustomIndexerCommands` | `boolean` | `false` | Separate host authorization for custom SCIP commands and arguments. |
-| `options.kbIndex.execution.allowCustomLspCommands` | `boolean` | `false` | Separate host authorization for custom LSP commands; LSP remains disabled in Phase 0. |
-| `options.kbIndex.execution.allowAutoInstall` | `boolean` | `false` | Separate host authorization for indexer installation. |
-| `options.kbIndex.execution.allowedCwdRoots` | `string[]` | `[]` | Additional operator-approved command roots, resolved relative to the migration config. |
-| `options.kbIndex.validation` | `object` | migration-grade defaults | Targeted required globs, symbols, calls, language thresholds, and warning policy. `profile` cannot be downgraded. |
-| `options.kbIndex.embeddings.enabled` | `boolean` | `false` | Enable embedding-based semantic search (requires Python + sentence-transformers). |
-| `options.kbIndex.embeddings.model` | `string` | `'Qwen/Qwen3-Embedding-0.6B'` | Sentence-transformers model for embeddings. |
-| `options.kbIndex.embeddings.pythonBin` | `string` | `'python3'` | Path to Python binary. |
-| `options.kbIndex.server.maxRequestBytes` | `integer` | `4194304` | Maximum buffered MCP POST body size. |
-| `options.kbIndex.server.sessionIdleTimeoutMs` | `integer` | `1800000` | Evict abandoned sessions after this idle period; `0` disables expiry. |
-| `options.kbIndex.server.sessionSweepIntervalMs` | `integer` | `60000` | Idle-session scan interval; `0` disables scanning. |
-| `options.kbIndex.server.maxSessions` | `integer` | `64` | Maximum retained MCP sessions. |
-| `options.kbIndex.server.stopTimeoutMs` | `integer` | `5000` | Bound for session and server shutdown. |
+| `oracle.captureCommand` | `string` | — | Command executed in `source.path` at the end of Phase 1 to capture golden fixtures/vectors. |
+| `oracle.verifyCommand` | `string` | — | Command executed in `target.outputPath` at the end of Phase 5 to verify migrated code against golden fixtures. |
+| `oracle.differentialCommand` | `string` | — | Command executed in the config directory (`projectRoot`) at the end of Phase 5 comparing source vs. target directly (exits `0` on match). |
+| `oracle.timeout` | `integer (≥1)` | `options.commandTimeout` | Timeout in ms for oracle commands (falls back to `agentBackend.timeout` when `commandTimeout` is `0`). |
 
-The migration config is the trusted operator boundary for `source.languages`,
-source globs, validation facts, and execution grants. A repository-owned
-`.lore.config` cannot expand this scope or grant execution. AAMF passes the same
-walker, branch, SCIP scope, and policy to index creation and every reuse/resume
-validation.
-
-Build execution, custom commands, and installation are additional permissions;
-none authorizes an indexer process by itself. Set `allowSubprocessExecution`
-too when that process launch is intended. AAMF rejects an effective Lore policy
-that widens process execution from one of the secondary grants. When embeddings
-are configured, provider initialization failure is fatal rather than silently
-producing a differently configured KB.
-
-Reusable KBs carry an AAMF v3 identity over the installed Lore version, source content and Git
-revision, walker and scope selection, validation requirements, embeddings,
-execution policy, compilation database, and compiler/indexer executable content
-identities. Schema compatibility alone is insufficient. Immutable source,
-revision, configuration, and non-generated tool inputs must match before and
-after indexing. Explicitly authorized compdb generation and indexer installation
-may add their generated identities; AAMF then stabilizes the complete identity
-around validation. A matching KB is revalidated before reuse, and replacements
-are built in a candidate database so failure leaves the last valid KB intact.
-Fresh runs retain that rollback baseline even when `reuseKb` is false; disabling
-reuse forces a certified rebuild but does not delete the previous KB first.
-
-Git revision checks apply to source repository roots (including worktrees and
-submodules) and source directories that are committed subtrees of a repository.
-Extracted, untracked, or ignored source directories do not inherit an enclosing
-repository's `HEAD`; their content and indexing inputs are still fingerprinted.
-Committed subtrees retain the owning repository's strict revision checks.
-Older cache identities, including v2, require a certified Phase 0 rebuild before
-reuse or resume. AAMF does not relabel them or bypass validation.
-
-#### Model Policy
+#### Model Policy (`models`)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `models.routing.enabled` | `boolean` | `false` | Enable automatic model tier escalation. |
-| `models.routing.heavy` | `string` | — | Model for heavy-tier tasks. |
-| `models.routing.critical` | `string` | — | Model for critical-tier tasks. |
+| `models.default` | `string` | — | Baseline model used for all invocations unless routing or failure-recovery overrides apply. |
+| `models.failureRecovery` | `string` | — | Model used for transient-retry recovery and `parity-failure-resolver`. |
+| `models.routing.enabled` | `boolean` | `false` | Enable automatic difficulty-based model tier escalation. |
+| `models.routing.heavy` | `string` | — | Model for heavy-tier tasks (`score >= heavyThreshold`). |
+| `models.routing.critical` | `string` | — | Model for critical-tier tasks (`score >= criticalThreshold`, `criticalAgents`, `criticalTaskPatterns`, or retry escalation). |
 | `models.routing.heavyThreshold` | `integer (0–100)` | `40` | Complexity score threshold for heavy tier. |
 | `models.routing.criticalThreshold` | `integer (0–100)` | `70` | Complexity score threshold for critical tier. |
-| `models.routing.criticalAgents` | `string[]` | — | Agent names that always use the critical model. |
-| `models.routing.criticalTaskPatterns` | `string[]` | — | Task ID patterns that always use the critical model. |
-| `models.routing.maxEscalatedTasks` | `integer (≥0)` | `0` | Max tasks routed above the baseline model. 0 = unlimited. |
-| `models.routing.maxEscalationCostUsd` | `number (≥0)` | `0` | Cost cap for escalated invocations. 0 = unlimited. |
-| `models.routing.escalateOnRetryAttempt` | `integer (≥1)` | `2` | Retry attempt number that triggers escalation. |
+| `models.routing.criticalAgents` | `string[]` | — | Scenario names that always route to the critical model. |
+| `models.routing.criticalTaskPatterns` | `string[]` | — | Task ID glob patterns (`*`, `?`) that always route to the critical model. |
+| `models.routing.maxEscalatedTasks` | `integer (≥0)` | `0` | Max unique tasks escalated above `models.default` per run (`0` = unlimited). |
+| `models.routing.maxEscalationCostUsd` | `number (≥0)` | `0` | Cumulative incremental USD cost cap for escalated invocations (`0` = unlimited). |
+| `models.routing.escalateOnRetryAttempt` | `integer (≥1)` | `2` | Retry attempt number that triggers tier escalation. |
 
-#### Git Automation
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `options.git.enabled` | `boolean` | `true` | Enable git commit automation. |
-| `options.git.autoInit` | `boolean` | `true` | Auto-initialize a git repo in `target.outputPath`. |
-| `options.git.commitPerTask` | `boolean` | `true` | Create a commit after each Phase 4 task completes. |
-| `options.git.allowEmptyTaskCommits` | `boolean` | `true` | Allow empty commits for tasks that produce no file changes. |
-| `options.git.authorName` | `string` | `'AAMF Migration Bot'` | Git author name. |
-| `options.git.authorEmail` | `string` | `'aamf@local.invalid'` | Git author email. |
-
-#### Idiomatic Refactor (Phase 7)
+#### Execution Options (`options`)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `options.idiomaticRefactor.enabled` | `boolean` | `false` | Enable the optional idiomatic refactor phase. |
-| `options.idiomaticRefactor.maxIterations` | `integer (≥0)` | `2` | Max review-and-refactor cycles. `0` = unlimited. |
+| `options.maxParallelAgents` | `integer (≥1)` | `3` | Maximum concurrent agent subprocesses. |
+| `options.maxRetriesPerTask` | `integer (1–10)` | `3` | Agent-level retry attempts before escalating to `parity-failure-resolver`. |
+| `options.maxLinesPerTask` | `integer` | `1000` | Maximum source lines per clustered migration task. |
+| `options.tokenBudget` | `integer` | — | Total token budget across all invocations; enforced at inter-phase budget gates. |
+| `options.dryRun` | `boolean` | `false` | Validate config and run lightweight toolchain pre-flight without launching agents. |
+| `options.resume` | `boolean` | `false` | Resume from the saved checkpoint instead of starting fresh. |
+| `options.reuseKb` | `boolean` | `false` | On a fresh run (`resume: false`), reuse certified Phase 0–2 KB artifacts when the v3 fingerprint matches. |
+| `options.invocationDelayMs` | `integer (≥0)` | `0` | Delay in ms between agent invocations. |
+| `options.buildConcurrency` | `integer (0–10)` | `1` | Max concurrent build/test/format/lint commands per output path (`0` = `maxParallelAgents`). |
+| `options.maxE2eSuiteConcurrency` | `integer (1–10)` | `maxParallelAgents` | Max concurrent `test-writer` suites during Phase 6 E2E fan-out. |
+| `options.executionMode` | `'sync-epoch' \| 'per-task'` | `'sync-epoch'` | Phase 4 scheduler policy (`sync-epoch` for parallel generation + quiescent barriers; `per-task` for serial per-task transactions). |
+| `options.epochControl.levelsPerSync` | `integer (1–10)` | `2` | Topological levels merged per sync-epoch (`1` for per-level barriers). |
+| `options.epochControl.testEveryNEpochs` | `integer (≥1)` | `2` | Run full test command every N epochs (`1` to test every epoch; final epoch always runs tests). |
+| `options.epochControl.preferCompilationUnitClosure` | `boolean` | `true` | Expand epoch boundaries to keep compilation units intact when dependency order allows. |
+| `options.epochControl.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix cycles per epoch before halting (`0` = unlimited). |
+| `options.qualityPolicy` | `'strict' \| 'advisory'` | `'strict'` | Phase 4 intermediate quality gate policy (`strict` enforces recovery/blocking; `advisory` logs warnings and defers). Final verification gates in Phases 5–7 are always mandatory. |
+| `options.rateLimitBackoff.initialDelayMs` | `integer (≥0)` | `60000` | Initial delay in ms when an agent hits a rate limit. |
+| `options.rateLimitBackoff.maxDelayMs` | `integer (≥0)` | `7200000` | Maximum backoff delay in ms (also clamps `Retry-After` headers). |
+| `options.rateLimitBackoff.backoffMultiplier` | `number (≥1)` | `2` | Exponential backoff multiplier for consecutive rate-limit hits. |
+| `options.rateLimitBackoff.maxInfraRetries` | `integer (≥0)` | `10` | Max transient rate-limit/transport retries per invocation (independent of `maxRetriesPerTask`). |
+| `options.maxInfraRetries` | `integer (0–10)` | `3` | Max retries for command infrastructure failures (file locks, OOM, disk-full, network, timeout, permissions). |
+| `options.commandTimeout` | `integer (≥0)` | `300000` | Timeout in ms for build, test, format, and lint commands (`0` = fall back to `agentBackend.timeout`). |
 
-#### Agent Backend
+#### KB Indexing (`options.kbIndex`)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `agentBackend.runtime` | `'copilot' \| 'claude-code'` | `'copilot'` | Which agent CLI to use for invocations. |
-| `agentBackend.cliCommand` | `string` | `'copilot'` or `'claude'` | Path or name of the selected CLI binary. |
-| `agentBackend.timeout` | `integer` | `300000` | Per-agent invocation timeout in ms (5 minutes). |
-| `agentBackend.phaseTimeouts` | `Record<number, integer>` | — | Per-phase timeout overrides in ms, keyed by phase number. |
-| `agentBackend.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | — | Copilot reasoning effort level passed through `--effort`. |
-| `agentBackend.context` | `string` | — | Copilot context mode passed through `--context`, such as `long_context`. |
+| `options.kbIndex.logLevel` | `'debug' \| 'info' \| 'warn' \| 'error' \| 'silent'` | `'debug'` | Structured NDJSON log level for `LoreHttpServer` (`logs/runtime/lore.log`). |
+| `options.kbIndex.lsp.enabled` | `false` | `false` | Marker confirming Phase 0 is structural SCIP-only; LSP cannot be enabled. |
+| `options.kbIndex.execution.allowSubprocessExecution` | `boolean` | `false` | Host authorization to launch built-in SCIP indexers. Required for native indexing. |
+| `options.kbIndex.execution.allowBuildExecution` | `boolean` | `false` | Separate authorization for configure/build tools that generate a compilation database. |
+| `options.kbIndex.execution.allowCustomIndexerCommands` | `boolean` | `false` | Separate authorization for custom SCIP commands and arguments. |
+| `options.kbIndex.execution.allowCustomLspCommands` | `boolean` | `false` | Separate authorization for custom LSP commands (LSP remains disabled in Phase 0). |
+| `options.kbIndex.execution.allowAutoInstall` | `boolean` | `false` | Separate authorization for automatic indexer installation. |
+| `options.kbIndex.execution.allowedCwdRoots` | `string[]` | `[]` | Additional operator-approved command roots, resolved relative to the config file. |
+| `options.kbIndex.validation` | `object` | migration-grade defaults | Host-owned certification requirements (`profile: 'migration-grade'`, `requiredGlobs`, `requiredSymbols`, `requiredCalls`, `thresholds`, `languages`, `failOnWarnings`, `maxBaselineAgeSeconds`, `maxDirtyFiles`). |
+| `options.kbIndex.embeddings.enabled` | `boolean` | `false` | Enable vector embeddings for semantic search (requires Python + `sentence-transformers`; initialization failure is fatal). |
+| `options.kbIndex.embeddings.model` | `string` | `'Qwen/Qwen3-Embedding-0.6B'` | HuggingFace model name compatible with `sentence-transformers`. |
+| `options.kbIndex.embeddings.pythonBin` | `string` | `'python3'` | Path to the Python binary with `sentence-transformers` installed. |
+| `options.kbIndex.server.maxRequestBytes` | `integer (≥1)` | `4194304` | Maximum buffered MCP POST body size (4 MiB). |
+| `options.kbIndex.server.sessionIdleTimeoutMs` | `integer (≥0)` | `1800000` | Evict idle MCP sessions after this duration (`0` disables expiry). |
+| `options.kbIndex.server.sessionSweepIntervalMs` | `integer (≥0)` | `60000` | Idle-session scan interval (`0` disables scanning). |
+| `options.kbIndex.server.maxSessions` | `integer (≥1)` | `64` | Maximum retained MCP sessions. |
+| `options.kbIndex.server.stopTimeoutMs` | `integer (≥1)` | `5000` | Shutdown timeout for sessions and the HTTP server. |
 
-#### Environment
+**Trust boundary & KB certification:**
+
+- `migration.config.json` is the trusted operator boundary for `source.languages`, source globs, validation rules, and execution grants; a repository-owned `.lore.config` cannot widen scope or authorize execution.
+- Secondary execution grants (`allowBuildExecution`, `allowCustomIndexerCommands`, `allowAutoInstall`) do not authorize spawning an indexer process on their own — `allowSubprocessExecution` must also be `true`.
+- Certified KBs carry an AAMF **v3 fingerprint** (`aamf_index_fingerprint_v3`) over the Lore version, source content and Git revision, walker/scope selection, validation requirements, embeddings, execution policy, compilation database, and compiler/indexer executable identities.
+- Matching KBs are revalidated with the exact same walker, branch, scope, and policy before reuse. Rebuilds run in a candidate database and are atomically promoted only after certification passes, preserving the previous valid KB on failure (even when `reuseKb` is `false`).
+- Git revision checks apply to repository roots (including worktrees and submodules) and committed subtrees; extracted, untracked, or ignored source directories are still content-fingerprinted without inheriting an enclosing repo's `HEAD`.
+
+#### Git Automation (`options.git`)
+
+AAMF publishes commits only after a transaction is durably accepted in its shadow-Git journal, staging only the accepted change set.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `environment.inheritShellPath` | `boolean` | `true` | Inherit `$PATH` from the user's shell. |
-| `environment.shell` | `string` | — | Shell to use for child processes (falls back to `$SHELL` then `/bin/sh`). |
-| `environment.extraPath` | `string[]` | `[]` | Additional directories to prepend to `$PATH` in agent processes. |
+| `options.git.enabled` | `boolean` | `true` | Enable automatic Git init and commit publication in `target.outputPath`. |
+| `options.git.autoInit` | `boolean` | `true` | Initialize a Git repository in `target.outputPath` if one does not exist. |
+| `options.git.commitPerTask` | `boolean` | `true` | Commit after each accepted Phase 4 task (`per-task` mode) or epoch (`sync-epoch` mode). |
+| `options.git.allowEmptyTaskCommits` | `boolean` | `true` | Allow empty commits when an accepted task produces no file diffs. |
+| `options.git.authorName` | `string` | `'AAMF Migration Bot'` | Fallback Git author name when repository identity is unset. |
+| `options.git.authorEmail` | `string` | `'aamf@local.invalid'` | Fallback Git author email when repository identity is unset. |
 
-## Usage
+#### Idiomatic Refactor (`options.idiomaticRefactor`)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `options.idiomaticRefactor.enabled` | `boolean` | `false` | Enable optional Phase 7 idiomatic review, planning, and refactoring. |
+| `options.idiomaticRefactor.maxIterations` | `integer (≥0)` | `2` | Maximum review-plan-refactor cycles (`0` = unlimited). |
+
+#### Agent Backend (`agentBackend`)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `agentBackend.runtime` | `'copilot' \| 'claude-code'` | `'copilot'` | Agent CLI backend to invoke. |
+| `agentBackend.cliCommand` | `string` | `'copilot'` or `'claude'` | Path or binary name for the selected CLI. |
+| `agentBackend.timeout` | `integer` | `300000` | Default per-agent invocation timeout in ms (5 minutes). |
+| `agentBackend.phaseTimeouts` | `Record<number, integer>` | — | Per-phase timeout overrides in ms, keyed by phase number (`0`–`8`). |
+| `agentBackend.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | — | Copilot CLI reasoning effort level (`--effort`). Only applies when `runtime` is `'copilot'`. |
+| `agentBackend.context` | `string` | — | Copilot CLI context mode (`--context`), such as `long_context`. Only applies when `runtime` is `'copilot'`. |
+
+#### Environment (`environment`)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `environment.inheritShellPath` | `boolean` | `true` | Resolve `$PATH` from a login shell at startup. |
+| `environment.shell` | `string` | `$SHELL` or `/bin/sh` | Shell binary used for login-`$PATH` resolution. |
+| `environment.extraPath` | `string[]` | `[]` | Directories prepended to `$PATH` for agent and build/test subprocesses (supports `~` expansion; takes priority over login shell `$PATH`). |
+
+---
+
+## CLI Reference
 
 ```bash
-# Run a full migration
-npx aamf migrate -c migration.config.json
+# Deterministic $0 pre-flight readiness check (source, CLI, toolchain, Phase 0/1 indexing & cost forecast)
+npx aamf preflight -c migration.config.json [--json] [--skip-index] [--log-level warn]
 
-# Resume from the last checkpoint
-npx aamf migrate -c migration.config.json --resume
-
-# Validate configuration without executing (dry run)
-npx aamf migrate -c migration.config.json --dry-run
-
-# Run a specific phase only
-npx aamf migrate -c migration.config.json --phase 4
-
-# Set log level (default: info)
-npx aamf migrate -c migration.config.json --log-level debug
+# Run a migration
+npx aamf migrate -c migration.config.json \
+  [--resume] \
+  [--dry-run] \
+  [--phase <0-8>] \
+  [--from-phase <0-8>] \
+  [--log-level debug|info|warn|error]
 
 # Show current migration status
 npx aamf status -c migration.config.json
 
-# Reset all migration state
-npx aamf reset -c migration.config.json
-
-# Reset from a specific phase onward
-npx aamf reset -c migration.config.json --phase 4
-
-# Build the KB index from source
-npx aamf index build --root ./legacy-app --db ./kb.db
-
-# Incrementally update KB index for specific files
-npx aamf index update --root ./legacy-app --db ./kb.db src/changed-file.py
-
-# Start a standalone KB MCP server (via Lore)
-npx lore mcp --db ./kb.db --http
+# Reset checkpoint execution state (never deletes source, target, or artifact files)
+npx aamf reset -c migration.config.json [--phase <0-8>]
 ```
 
-## Architecture
+- `--phase N` runs up to and including phase `N` (`0`–`8`).
+- `--from-phase N` loads the existing checkpoint, invalidates phases `N..8`, and restarts from phase `N` while preserving earlier phases. Must be `<= --phase` when both are specified.
+- `preflight` exits `0` when ready and `1` otherwise, and writes `artifacts/preflight-report.json`. Pass `--skip-index` to check source/CLI/toolchain readiness without running Lore indexing.
 
-### Migration Phases
-
-The runtime executes migration as a sequence of **9 phases** (0–8), each driven by one or more specialized agents:
-
-| Phase | Name | Description |
-|-------|------|-------------|
-| 0 | **KB Indexing** | Builds a SQLite knowledge-base index from the source codebase using `@jafreck/lore` (SCIP + optional embeddings). Starts an HTTP MCP server (`LoreHttpServer`) for downstream agent access. |
-| 1 | **Task Graph Construction** | Builds a deterministic call-graph: SCC contraction → greedy merge → topologically-sorted task list. |
-| 2 | **Knowledge Base Construction** | Extracts patterns, idioms, and domain knowledge from the source code into a structured knowledge base that downstream agents reference. |
-| 3 | **Migration Planning** | Produces an ordered task list — module groups decomposed into granular tasks with dependency ordering. Optionally invokes adjudication for competing strategies. |
-| 4 | **Iterative Migration** | The main execution loop. Supports `sync-epoch` and serial `per-task` transaction policies with migration/validation cycles, infrastructure error classification, failure adjudication, model routing, and shadow-Git transactions with optional Git publication. |
-| 5 | **Final Parity Verification** | Compares the migrated codebase against the source to verify functional equivalence, with loopback fix capability. |
-| 6 | **E2E Testing & Documentation** | Generates end-to-end tests and migration documentation. |
-| 7 | **Idiomatic Refactor** *(optional)* | Reviews migrated code for non-idiomatic patterns and applies targeted refactoring with git commits. |
-| 8 | **Completion** | Finalizes artifacts, writes the summary report, generates the observability report, and cleans up. |
-
-Execution order is 0→1→2→3→4→5→6→7→8. Phase 7 requires `idiomaticRefactor.enabled`.
-
-### Runtime ↔ Agent Boundary
-
-The runtime and agents have a strict separation of concerns:
-
-- **Runtime** manages process lifecycle, file I/O, checkpointing, token budget enforcement, parallel execution, retry logic, model routing, git automation, observability, and progress reporting.
-- **Scenarios** perform all reasoning — code analysis, planning decisions, code generation, and verification. AAMF compiles active bundled templates and canonical output schemas into an immutable in-memory prompt catalog at startup.
-- **Prompt delivery** is backend-specific: Copilot receives stable instructions plus the dynamic invocation request in `-p`; Claude Code receives stable instructions with `--append-system-prompt` and the dynamic request in `-p`.
-- **Capabilities** are backend-neutral registry values translated into CLI built-in tool availability, unattended permissions, delegation denials, and AAMF Lore MCP permissions.
-- **Communication** is file-based IPC only. The runtime writes context files to disk, launches an agent, and reads the agent's output files when it exits. Agent stdout/stderr is streamed live to `.live.log` files. There are no sockets, no shared memory, and no streaming protocols between runtime and agents.
-- **KB Access** uses the Model Context Protocol (MCP). When Phase 0 is enabled, the runtime runs an in-process HTTP MCP server that agents connect to for knowledge-base queries.
-
-### Phase 4 Execution Modes
-
-Phase 4 supports two scheduler strategies:
-
-- **`sync-epoch` (default):** throughput-oriented policy. Runs parallel non-overlapping generation batches inside an epoch transaction, followed by an exclusive quiescent barrier for minor repasses, formatting, build/lint/test validation, durable acceptance, and optional Git publication. Set `levelsPerSync: 1`, `testEveryNEpochs: 1`, and `preferCompilationUnitClosure: false` for per-level barrier validation.
-- **`per-task`:** fine-grained execution/debugging policy. Runs one serial transaction and validation boundary per task against the shared target working tree.
-
-In `sync-epoch` mode, each epoch lifecycle is:
-
-1. **Snapshot** — capture the managed baseline tree into AAMF's private shadow-Git store.
-2. **Parallel generation** — run non-overlapping task batches inside the epoch transaction.
-3. **Exclusive barrier & validation** — after generation quiesces, run speculative minor repasses, formatting, build/lint, and tests (every `testEveryNEpochs` epochs and on the final epoch).
-4. **Convergence (if needed)** — recover failed validation and re-validate until convergence or `epochControl.maxConvergenceIterations` is reached (`0` = unlimited).
-5. **Durable acceptance & optional publication** — durably accept the validated tree, optionally publish a commit containing only the accepted change set, checkpoint completion, and release the journal.
-
-When migration/parity retries are exhausted, Phase 4 invokes `parity-failure-resolver` and applies the recovery outcome:
-
-- `fixed`: rerun targeted verifier checks after applying the adjudicated fix path.
-- `false_positive`: persist waiver/fingerprint evidence and unblock without repeating the identical parity failure loop.
-- `real_gap`: force remediation work before a task can complete.
-- `inconclusive`: preserve strict retry/block behavior.
-
-Infrastructure errors (file-lock, OOM, disk-full, network, timeout, permission) are classified and retried separately via `maxInfraRetries` without consuming agent-level retry attempts.
-
-## Progress Tracking
-
-The runtime writes several artifacts to track migration progress:
-
-- **`reports/progress.md`** — Human-readable progress report with phase table, task status, token usage, wave lifecycle data, and timestamped event log.
-- **`state/checkpoint.json`** — Machine-readable snapshot of migration state, enabling `--resume` (with `state/checkpoint.backup.json` backup).
-- **Per-agent logs** — Each agent invocation writes stdout/stderr to `logs/agents/{agent}/{taskId}/...` with live-streamed `.live.log` files.
-- **Command logs** — Build/test command output is written to `logs/commands/{build|test}/...`.
-- **`logs/runtime/migration.log`** — Unified log of all runtime events (phase transitions, task completions, errors, timing).
-- **`metrics/invocations.jsonl`** — Append-only per-invocation metrics log.
-- **`metrics/summary.json`** — Aggregate metrics snapshot.
-- **`reports/observability/index.md`** — Post-run observability report with Mermaid Gantt timeline, cost breakdown, retry analysis, and wave efficiency metrics.
-
-## Artifact Retention
-
-AAMF always retains migration state and output. It never automatically removes
-`.aamf/migration/{projectName}/` or `target.outputPath`. Retaining the runtime
-directory is required for `--resume`; retaining the target directory preserves
-the migration deliverable. Cleanup is the user's responsibility. The
-`aamf reset` command resets checkpoint execution state and does not delete the
-target codebase.
-
-| Directories affected | Description |
-|----------------------|-------------|
-| `.aamf/migration/{projectName}/` | State, progress, logs, knowledge base, metrics, and planning artifacts |
-| `target.outputPath` | Migrated output code |
+---
 
 ## Troubleshooting
 
 | Problem | Solution |
 |---------|----------|
-| **Config validation errors** | Check field names and types against the schema reference above. Run with `--dry-run` to validate without executing. |
-| **Agent timeout** | Increase `agentBackend.timeout` in your config. Use `agentBackend.phaseTimeouts` for per-phase overrides. Large files may need 600000 ms or more. |
-| **Budget exceeded** | Raise `options.tokenBudget` or resume from the last checkpoint with `--resume` after increasing the budget. |
-| **Checkpoint corruption** | The runtime automatically falls back to the most recent backup checkpoint. If both are corrupted, use `npx aamf reset` and restart. |
-| **CLI argument failure** | Verify the selected CLI supports AAMF's documented prompt, JSON output, tool-policy, and MCP flags. |
-| **Infrastructure errors** | File-lock, OOM, network, and permission errors are classified as infrastructure failures and retried separately (up to `maxInfraRetries`). |
-| **KB index stale** | The runtime computes a source fingerprint and automatically rebuilds Phase 0 when sources change. Or run `npx aamf index build` manually. |
+| **Config validation errors** | Verify field names and types against the schema reference above, or run `npx aamf migrate -c migration.config.json --dry-run`. |
+| **Missing CLI or target toolchain** | Run `npx aamf preflight -c migration.config.json --skip-index` and add missing binary directories to `environment.extraPath`. |
+| **Agent timeout** | Increase `agentBackend.timeout` or set per-phase overrides in `agentBackend.phaseTimeouts`. |
+| **Build/test command hung** | Adjust `options.commandTimeout` (separate from `agentBackend.timeout`). |
+| **Budget exceeded** | Raise `options.tokenBudget` and continue with `--resume`. |
+| **Active run lock error** | Confirm no other AAMF process is running against the same project or `target.outputPath`; stale locks from dead PIDs are cleaned up automatically on the same host. |
+| **Checkpoint corruption** | The runtime automatically falls back to `state/checkpoint.backup.json`. If both are corrupted, run `npx aamf reset -c migration.config.json` and restart. |
+| **Rate limits or infrastructure errors** | Rate limits/transport errors retry via `options.rateLimitBackoff`; command infra errors (file-lock, OOM, network, permissions) retry via `options.maxInfraRetries` without consuming `maxRetriesPerTask`. |
+| **KB index rebuilds or validation fails** | Check `options.kbIndex.execution.allowSubprocessExecution` and `logs/runtime/lore.log`. AAMF automatically rebuilds Phase 0 whenever the v3 fingerprint changes and preserves the prior valid KB if a rebuild fails. |
 
-## Structured Scenario Output
-
-Every scenario response must end with a fenced `aamf-json` block. The launcher extracts the last block from reconstructed assistant text, parses its JSON, and validates it with the scenario's canonical Zod schema. A malformed or schema-invalid block makes the invocation fail; raw Copilot JSONL or Claude JSON output remains in the invocation log for auditing.
-
-The base contract requires `status` (`completed`, `failed`, or `needs-review`) and supports task, output-file, notes, and token fields. Scenario-specific fields such as parity issues, final fixes, or idiomatic tasks are appended by `AGENT_REGISTRY` and included verbatim in the compiled instructions.
-
-### Scenario Template Authors
-
-Templates under `agents/templates/` must end responses with a fenced `aamf-json` block. The prompt catalog appends the registry's canonical output JSON Schema, and the launcher validates the extracted value with the scenario's Zod schema. Templates must not contain provider front matter or instructions to launch another AAMF scenario.
-
-## Project Structure
-
-```
-runtime/src/
-├── index.ts                          # CLI entry point (commander)
-├── agents/
-│   ├── context-builder.ts            # Assembles file-based context for agent invocations
-│   ├── result-parser.ts              # Parses structured output from agent responses
-│   └── types.ts                      # Scenario and migration type definitions (13 live scenarios)
-├── budget/
-│   ├── cost-estimator.ts             # USD cost estimation (48 models across Claude, Gemini, OpenAI)
-│   └── token-tracker.ts              # Tracks cumulative token usage against budget
-├── config/
-│   ├── loader.ts                     # Reads and validates migration.config.json
-│   └── schema.ts                     # Zod schemas for configuration validation
-├── core/
-│   ├── agent-launcher.ts             # Spawns agent subprocesses with live stdout/stderr streaming
-│   ├── checkpoint.ts                 # Saves and restores migration state with deterministic resume
-│   ├── kb-server-process.ts          # Manages in-process HTTP MCP server for KB access
-│   ├── orchestrator.ts               # Top-level phase sequencing and coordination (~3500 lines)
-│   ├── phase-registry.ts             # Maps phase numbers to handler implementations (9 phases)
-│   ├── progress.ts                   # Writes progress.md and status updates
-│   ├── runtime-paths.ts              # Canonical artifact directory builder (32 named paths)
-│   └── runtime.ts                    # Core runtime initialization and shutdown
-├── execution/
-│   ├── parallel-executor.ts          # Runs tasks concurrently up to maxParallelAgents
-│   ├── retry.ts                      # Retry with backoff and recovery escalation
-│   ├── serial-executor.ts            # Runs tasks sequentially for ordered dependencies
-│   └── task-queue.ts                 # Dependency-aware priority queue with topological sort
-├── logging/
-│   ├── events.ts                     # Structured event definitions
-│   └── logger.ts                     # Runtime logger (console + file output)
-├── observability/
-│   ├── metrics-collector.ts          # Records invocation metrics as JSONL + aggregates
-│   └── report-generator.ts           # Generates Markdown observability reports with Gantt charts
-└── util/
-    ├── fs.ts                         # Atomic writes, ensureDir, JSON helpers
-    └── process.ts                    # Child process spawn with timeout + tree kill
-```
+---
 
 ## Development
 
+Run all commands from the repository root on Node.js 24:
+
 ```bash
-# Run in development mode (tsx, no build step)
-npm run dev -- migrate -c path/to/config.json
-
-# Run tests
-npm test
-
-# Run tests in watch mode
-npm run test:watch
-
-# Lint / typecheck
-npm run lint
+npm run dev -- migrate -c path/to/config.json   # Run via tsx without building
+npm run build                                   # Compile TypeScript to dist/
+npm run typecheck                               # Check production & test tsconfigs
+npm run lint:static                             # Type-aware oxlint across src/ and tests/
+npm run lint                                    # typecheck + lint:static
+npm test                                        # Run unit & integration test suite
+npm run test:watch                              # Run Vitest in watch mode
+npm run ci:local                                # Full local CI gate (lint + build + CLI smoke + coverage)
+npm run hooks:install                           # Enable .githooks/pre-push (runs npm run ci:prepush)
 ```
+
+Optional gated test suites:
+
+- `npm run test:zstd-scip` — Native `scip-clang` indexing test against the zstd C fixture
+- `npm run test:cli-compat` — Live Copilot CLI compatibility verification (`AAMF_CLI_COMPAT=1`)
+- `AAMF_E2E=1 npx vitest run ...` — Live/paid end-to-end migration suites under `tests/e2e/`
 
 ## Coverage
 
-Run coverage locally from the `runtime/` directory:
+Run coverage locally from the repository root:
 
 ```bash
 npx vitest run --coverage
 ```
 
-Coverage thresholds are enforced at **90%** for lines, branches, functions, and statements. These thresholds apply globally (not per-file). The CI workflow runs tests with coverage enabled and will fail if any threshold is not met.
+Vitest (`v8` provider, `text` + `lcov` reporters) enforces the following minimum thresholds in CI:
+
+| Scope | Lines | Branches | Functions | Statements |
+|-------|-------|----------|-----------|------------|
+| Global | 90% | 76% | 90% | 89% |
+| `src/core/**/*.ts` | 90% | 76% | 88% | 89% |
+| `src/flow/**/*.ts` | 88% | 72% | 90% | 86% |
+| `src/core/agent-launcher.ts` | 92% | 78% | 90% | 90% |
+| `src/core/checkpoint.ts` | 90% | 78% | 86% | 88% |
+| `src/flow/steps/kb-{indexing,fingerprint}.ts` | 88% | 71% | 82% | 86% |
+| `src/flow/steps/migration.ts` | 82% | 65% | 90% | 80% |
 
 ## License
 
