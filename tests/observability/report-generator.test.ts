@@ -54,15 +54,15 @@ function makeAggregates(overrides?: Partial<MetricsAggregate>): MetricsAggregate
     escalationsByTier: {},
     totalEscalationCostUsd: 0,
     retriesAvoidedByRouting: 0,
-    phase4ExecutionMode: 'wave-barrier',
+    phase4ExecutionMode: 'sync-epoch',
     phase4DurationMs: 12000,
     completedPhase4Tasks: 2,
-    plannedWaveCount: 2,
-    waveCount: 1,
-    waveValidationRuns: 1,
-    waveConvergenceIterations: 1,
-    waveConvergenceFailures: 0,
-    waveConvergenceLimitHits: 0,
+    plannedEpochCount: 2,
+    epochCount: 1,
+    epochValidationRuns: 1,
+    epochConvergenceIterations: 1,
+    epochConvergenceFailures: 0,
+    epochConvergenceLimitHits: 0,
     buildCommandRuns: 1,
     testCommandRuns: 1,
     formatCommandRuns: 0,
@@ -157,15 +157,15 @@ describe('ReportGenerator', () => {
       expect(content).toContain('Retry Summary');
     });
 
-    it('should include wave lifecycle and efficiency section', async () => {
+    it('should include epoch lifecycle and efficiency section', async () => {
       const metrics = [makeMetric()];
       const aggregates = makeAggregates({
-        plannedWaveCount: 3,
-        waveCount: 2,
-        waveValidationRuns: 3,
-        waveConvergenceIterations: 4,
-        waveConvergenceFailures: 2,
-        waveConvergenceLimitHits: 1,
+        plannedEpochCount: 3,
+        epochCount: 2,
+        epochValidationRuns: 3,
+        epochConvergenceIterations: 4,
+        epochConvergenceFailures: 2,
+        epochConvergenceLimitHits: 1,
         buildCommandRuns: 3,
         testCommandRuns: 2,
         commandRecoveryAttempts: 1,
@@ -176,9 +176,9 @@ describe('ReportGenerator', () => {
       });
       await generator.generate(metricsDir, reportDir, metrics, aggregates);
       const content = await readFile(join(reportDir, 'index.md'), 'utf-8');
-      expect(content).toContain('Wave Lifecycle & Efficiency');
+      expect(content).toContain('Epoch Lifecycle & Efficiency');
       expect(content).toContain('Execution mode');
-      expect(content).toContain('Waves planned:** 3');
+      expect(content).toContain('Epochs planned:** 3');
       expect(content).toContain('Convergence iterations:** 4');
       expect(content).toContain('Convergence failures:** 2');
       expect(content).toContain('Convergence limit hits:** 1');
@@ -196,8 +196,8 @@ describe('ReportGenerator', () => {
       const raw = await readFile(join(reportDir, 'metrics.json'), 'utf-8');
       const parsed = JSON.parse(raw);
       expect(parsed.aggregates).toHaveProperty('phase4ExecutionMode', 'per-task');
-      expect(parsed.aggregates).toHaveProperty('plannedWaveCount');
-      expect(parsed.aggregates).toHaveProperty('waveCount');
+      expect(parsed.aggregates).toHaveProperty('plannedEpochCount');
+      expect(parsed.aggregates).toHaveProperty('epochCount');
       expect(parsed.aggregates).toHaveProperty('buildTestInvocationsPerCompletedTask');
     });
 

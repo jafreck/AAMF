@@ -48,8 +48,11 @@ Create a `migration.config.json` file in your project root. Below is a full refe
     "tokenBudget": 2000000,
     "dryRun": false,
     "resume": false,
-    "executionMode": "wave-barrier",
-    "waveControl": {
+    "executionMode": "sync-epoch",
+    "epochControl": {
+      "levelsPerSync": 2,
+      "testEveryNEpochs": 2,
+      "preferCompilationUnitClosure": true,
       "maxConvergenceIterations": 3
     },
     "qualityPolicy": "strict",
@@ -147,8 +150,11 @@ Create a `migration.config.json` file in your project root. Below is a full refe
 | `options.resume` | `boolean` | `false` | Resume from the last checkpoint instead of starting fresh. |
 | `options.invocationDelayMs` | `integer (≥0)` | `0` | Delay in ms between agent invocations. |
 | `options.buildConcurrency` | `integer (0–10)` | `1` | Max concurrent build/test commands. 0 = uses `maxParallelAgents`. |
-| `options.executionMode` | `'per-task' \| 'wave-barrier' \| 'sync-epoch'` | `'per-task'` | Phase 4 scheduler mode. |
-| `options.waveControl.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix iterations per wave before halting. `0` = unlimited. |
+| `options.executionMode` | `'per-task' \| 'sync-epoch'` | `'sync-epoch'` | Phase 4 validation & transaction policy (`sync-epoch` is throughput-oriented with parallel generation inside an epoch transaction; `per-task` runs serial task transactions for fine-grained debugging). |
+| `options.epochControl.levelsPerSync` | `integer (1–10)` | `2` | Topological levels merged per sync-epoch (`1` for per-level validation). |
+| `options.epochControl.testEveryNEpochs` | `integer (≥1)` | `2` | Run full tests every N epochs (`1` to test every epoch; final epoch always runs tests). |
+| `options.epochControl.preferCompilationUnitClosure` | `boolean` | `true` | Expand epoch boundaries to keep compilation units intact when dependency order allows (`false` for strict level barriers). |
+| `options.epochControl.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix iterations per epoch before halting. `0` = unlimited. |
 | `options.qualityPolicy` | `'strict' \| 'advisory'` | `'strict'` | Quality gating policy for Phase 4 intermediate checks (`strict` enforces per-task build/lint/test/parity recovery; `advisory` warns and defers intermediate checks). Final verification gates in Phases 5–7 are always mandatory. |
 | `options.maxInfraRetries` | `integer (0–10)` | `3` | Max retries for infrastructure errors (OOM, network, etc.). Does not consume `maxRetriesPerTask`. |
 
@@ -308,7 +314,7 @@ The runtime executes migration as a sequence of **9 phases** (0–8), each drive
 | 1 | **Task Graph Construction** | Builds a deterministic call-graph: SCC contraction → greedy merge → topologically-sorted task list. |
 | 2 | **Knowledge Base Construction** | Extracts patterns, idioms, and domain knowledge from the source code into a structured knowledge base that downstream agents reference. |
 | 3 | **Migration Planning** | Produces an ordered task list — module groups decomposed into granular tasks with dependency ordering. Optionally invokes adjudication for competing strategies. |
-| 4 | **Iterative Migration** | The main execution loop. Supports per-task and wave-barrier scheduling with migration/validation cycles, infrastructure error classification, failure adjudication, model routing, and git automation. |
+| 4 | **Iterative Migration** | The main execution loop. Supports `sync-epoch` and serial `per-task` transaction policies with migration/validation cycles, infrastructure error classification, failure adjudication, model routing, and shadow-Git transactions with optional Git publication. |
 | 5 | **Final Parity Verification** | Compares the migrated codebase against the source to verify functional equivalence, with loopback fix capability. |
 | 6 | **E2E Testing & Documentation** | Generates end-to-end tests and migration documentation. |
 | 7 | **Idiomatic Refactor** *(optional)* | Reviews migrated code for non-idiomatic patterns and applies targeted refactoring with git commits. |
@@ -331,14 +337,16 @@ The runtime and agents have a strict separation of concerns:
 
 Phase 4 supports two scheduler strategies:
 
-- **`per-task` (default):** batches non-overlapping tasks, validates each after migration.
-- **`wave-barrier`:** runs a migration wave of non-overlapping tasks first, then enforces a quiescent barrier before any build/test validation runs.
+- **`sync-epoch` (default):** throughput-oriented policy. Runs parallel non-overlapping generation batches inside an epoch transaction, followed by an exclusive quiescent barrier for minor repasses, formatting, build/lint/test validation, durable acceptance, and optional Git publication. Set `levelsPerSync: 1`, `testEveryNEpochs: 1`, and `preferCompilationUnitClosure: false` for per-level barrier validation.
+- **`per-task`:** fine-grained execution/debugging policy. Runs one serial transaction and validation boundary per task against the shared target working tree.
 
-In `wave-barrier` mode, each cycle is:
+In `sync-epoch` mode, each epoch lifecycle is:
 
-1. **Migration wave** — run the dependency-ready tasks in non-overlapping parallel batches.
-2. **Validation wave** — after migration settles, run build/test at the barrier (no migration/validation overlap).
-3. **Fix wave (if needed)** — rerun targeted migration tasks for failed validation and repeat validation until convergence or `waveControl.maxConvergenceIterations` is reached (`0` = unlimited).
+1. **Snapshot** — capture the managed baseline tree into AAMF's private shadow-Git store.
+2. **Parallel generation** — run non-overlapping task batches inside the epoch transaction.
+3. **Exclusive barrier & validation** — after generation quiesces, run speculative minor repasses, formatting, build/lint, and tests (every `testEveryNEpochs` epochs and on the final epoch).
+4. **Convergence (if needed)** — recover failed validation and re-validate until convergence or `epochControl.maxConvergenceIterations` is reached (`0` = unlimited).
+5. **Durable acceptance & optional publication** — durably accept the validated tree, optionally publish a commit containing only the accepted change set, checkpoint completion, and release the journal.
 
 When migration/parity retries are exhausted, Phase 4 invokes `parity-failure-resolver` and applies the recovery outcome:
 

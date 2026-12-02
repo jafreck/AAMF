@@ -10,7 +10,7 @@ import { writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { runFinalParityIteration, noFixesNeeded } from '../../../src/flow/steps/final-parity.js';
-import { launchE2eTestCrafter, launchE2eSuiteWriters, launchDocWriter, promotePhase6Changes } from '../../../src/flow/steps/finalization.js';
+import { launchE2eTestCrafter, launchE2eSuiteWriters, launchDocWriter } from '../../../src/flow/steps/finalization.js';
 import { execFileSync } from 'node:child_process';
 import { runIdiomaticRefactorPipeline } from '../../../src/flow/steps/idiomatic-refactor.js';
 import { finalizeAndReport } from '../../../src/flow/steps/completion.js';
@@ -563,24 +563,18 @@ describe('launchDocWriter', () => {
     await launchE2eTestCrafter(env.flowCtx);
     await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [{ id: 'suite-001', name: 'Auth E2E' }]);
     await launchE2eSuiteWriters(env.flowCtx);
-    await launchDocWriter(env.flowCtx);
-
-    // No premature commits before promotion
-    expect(git('rev-parse', 'HEAD')).toBe(baselineHead);
-    expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(true);
-
-    await promotePhase6Changes(env.flowCtx);
-
-    expect(git('rev-parse', 'HEAD')).not.toBe(baselineHead);
+    const afterE2eHead = git('rev-parse', 'HEAD');
+    expect(afterE2eHead).not.toBe(baselineHead);
     expect(git('status', '--porcelain')).toBe('');
-    expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(false);
+
+    await launchDocWriter(env.flowCtx);
+    expect(git('rev-parse', 'HEAD')).not.toBe(afterE2eHead);
+    expect(git('status', '--porcelain')).toBe('');
   });
 
-  it('rolls back Phase 6 target changes immediately when e2e-test-crafter fails', async () => {
+  it('fails cleanly when e2e-test-crafter fails without starting a target mutation transaction', async () => {
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'e2e-test-crafter') {
-        mkdirSync(join(env.ctx.config.target.outputPath, 'e2e'), { recursive: true });
-        writeFileSync(join(env.ctx.config.target.outputPath, 'e2e', 'partial.md'), 'partial\n');
         return { success: false, exitCode: 1, error: 'crafter exploded' };
       }
       return {};
@@ -589,9 +583,9 @@ describe('launchDocWriter', () => {
 
     await expect(launchE2eTestCrafter(env.flowCtx)).rejects.toThrow(/Phase 6.*failed/);
     expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(false);
-    expect(await fileExists(join(env.ctx.config.target.outputPath, 'e2e', 'partial.md'))).toBe(false);
   });
-  it('rolls back Phase 6 target changes when verification gate fails in promotePhase6Changes', async () => {
+
+  it('rolls back bounded E2E suite batch changes when verification gate fails', async () => {
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'test-writer') {
         mkdirSync(join(env.ctx.config.target.outputPath, 'e2e'), { recursive: true });
@@ -609,8 +603,6 @@ describe('launchDocWriter', () => {
     });
     await launchE2eTestCrafter(env.flowCtx);
     await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [{ id: 'suite-001', name: 'Auth E2E' }]);
-    await launchE2eSuiteWriters(env.flowCtx);
-    await launchDocWriter(env.flowCtx);
 
     const spawnMod = await import('../../../src/util/process.js');
     const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
@@ -622,8 +614,8 @@ describe('launchDocWriter', () => {
     });
 
     try {
-      await expect(promotePhase6Changes(env.flowCtx)).rejects.toThrow(/Phase 6 test gate failed/);
-      expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(false);
+      await expect(launchE2eSuiteWriters(env.flowCtx)).rejects.toThrow(/Phase 6 test gate failed/);
+      expect(await env.ctx.targetChanges.has('phase-6-e2e-suite-001')).toBe(false);
       expect(await fileExists(join(env.ctx.config.target.outputPath, 'e2e', 'broken.test.ts'))).toBe(false);
     } finally {
       spawnSpy.mockRestore();

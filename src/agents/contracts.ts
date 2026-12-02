@@ -48,9 +48,14 @@ const RemediationContextSchema = z.object({
 }).passthrough();
 
 const ExecutionStrategySchema = z.object({
-  executionMode: z.enum(['per-task', 'wave-barrier', 'sync-epoch']),
+  executionMode: z.enum(['per-task', 'sync-epoch']),
   maxParallelAgents: z.number().int().min(1),
-  waveControl: z.object({ maxConvergenceIterations: z.number().int().min(0) }),
+  epochControl: z.object({
+    levelsPerSync: z.number().int().min(1),
+    testEveryNEpochs: z.number().int().min(1),
+    preferCompilationUnitClosure: z.boolean(),
+    maxConvergenceIterations: z.number().int().min(0),
+  }),
   maxRetriesPerTask: z.number().int().min(1),
   buildCommand: z.string().optional(),
   testCommand: z.string().optional(),

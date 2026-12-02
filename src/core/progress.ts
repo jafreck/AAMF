@@ -17,9 +17,9 @@ const PROGRESS_PHASES: ReadonlyArray<readonly [number, string]> = [
   [8, 'Completion'],
 ];
 
-export interface WaveLifecycleEvent {
-  wave: number;
-  milestone: 'started' | 'completed' | 'barrier-entered' | 'barrier-released' | 'convergence';
+export interface EpochLifecycleEvent {
+  epoch: number;
+  milestone: 'started' | 'completed' | 'sync-entered' | 'sync-released' | 'convergence';
   iteration?: number;
   converged?: boolean;
   remainingFailures?: number;
@@ -35,8 +35,8 @@ export interface RetryTargetEvent {
   summary: string;
 }
 
-interface WavePlanEntry {
-  wave: number;
+interface EpochPlanEntry {
+  epoch: number;
   taskIds: string[];
 }
 
@@ -44,12 +44,12 @@ export class ProgressWriter {
   private phases: Map<number, { name: string; status: string; notes?: string; exitCode?: number; stderr?: string }> = new Map();
   private tasks: Map<string, { status: string; details?: TaskDetails }> = new Map();
   private events: string[] = [];
-  private waveLifecycle: WaveLifecycleEvent[] = [];
-  private wavePlan: WavePlanEntry[] = [];
+  private epochLifecycle: EpochLifecycleEvent[] = [];
+  private epochPlan: EpochPlanEntry[] = [];
   private retryTargets: RetryTargetEvent[] = [];
   private terminalExhaustion?: TerminalExhaustionState;
   private totalTasks: number = 0;
-  private totalWaves: number = 0;
+  private totalEpochs: number = 0;
   private tokenUsage: { total: number; byPhase: Record<number, number>; byAgent: Record<string, number> } = { total: 0, byPhase: {}, byAgent: {} };
   private startTime: Date = new Date();
   private agentStatuses: Map<string, string> = new Map();
@@ -62,8 +62,8 @@ export class ProgressWriter {
     this.startTime = new Date();
     this.retryTargets = [];
     this.terminalExhaustion = undefined;
-    this.wavePlan = [];
-    this.totalWaves = 0;
+    this.epochPlan = [];
+    this.totalEpochs = 0;
     this.phases.clear();
     for (const [id, name] of PROGRESS_PHASES) {
       this.phases.set(id, { name, status: 'pending' });
@@ -151,15 +151,15 @@ export class ProgressWriter {
     this.totalTasks = count;
   }
 
-  /** Set total precomputed wave count for Phase 4 wave-barrier mode. */
-  setTotalWaves(count: number): void {
-    this.totalWaves = count;
+  /** Set total precomputed epoch count for Phase 4 sync-epoch mode. */
+  setTotalEpochs(count: number): void {
+    this.totalEpochs = count;
   }
 
-  /** Persist the precomputed wave ordering for Phase 4 wave-barrier mode. */
-  async setWavePlan(waves: string[][]): Promise<void> {
-    this.wavePlan = waves.map((taskIds, wave) => ({ wave, taskIds: [...taskIds] }));
-    this.totalWaves = waves.length;
+  /** Persist the precomputed epoch ordering for Phase 4 sync-epoch mode. */
+  async setEpochPlan(epochs: string[][]): Promise<void> {
+    this.epochPlan = epochs.map((taskIds, epoch) => ({ epoch, taskIds: [...taskIds] }));
+    this.totalEpochs = epochs.length;
     await this.writeCurrentState();
   }
 
@@ -182,9 +182,9 @@ export class ProgressWriter {
     await this.writeCurrentState();
   }
 
-  /** Append a structured wave lifecycle event. */
-  async appendWaveLifecycle(event: WaveLifecycleEvent): Promise<void> {
-    this.waveLifecycle.push(event);
+  /** Append a structured epoch lifecycle event. */
+  async appendEpochLifecycle(event: EpochLifecycleEvent): Promise<void> {
+    this.epochLifecycle.push(event);
     await this.writeCurrentState();
   }
 
@@ -299,26 +299,26 @@ export class ProgressWriter {
       md += '\n';
     }
 
-    if (this.totalWaves > 0) {
-      const startedWaves = new Set(
-        this.waveLifecycle
+    if (this.totalEpochs > 0) {
+      const startedEpochs = new Set(
+        this.epochLifecycle
           .filter((event) => event.milestone === 'started')
-          .map((event) => event.wave),
+          .map((event) => event.epoch),
       );
-      const completedWaves = new Set(
-        this.waveLifecycle
+      const completedEpochs = new Set(
+        this.epochLifecycle
           .filter((event) => event.milestone === 'completed')
-          .map((event) => event.wave),
+          .map((event) => event.epoch),
       );
-      md += `## Wave Plan\n\n`;
-      md += `**Planned waves:** ${this.totalWaves}\n`;
-      md += `**Started waves:** ${startedWaves.size}\n`;
-      md += `**Completed waves:** ${completedWaves.size}\n\n`;
-      if (this.wavePlan.length > 0) {
-        md += `| Wave | Tasks | Ordered Task IDs |\n`;
-        md += `|------|-------|------------------|\n`;
-        for (const wave of this.wavePlan) {
-          md += `| ${wave.wave} | ${wave.taskIds.length} | ${wave.taskIds.join(', ')} |\n`;
+      md += `## Epoch Plan\n\n`;
+      md += `**Planned epochs:** ${this.totalEpochs}\n`;
+      md += `**Started epochs:** ${startedEpochs.size}\n`;
+      md += `**Completed epochs:** ${completedEpochs.size}\n\n`;
+      if (this.epochPlan.length > 0) {
+        md += `| Epoch | Tasks | Ordered Task IDs |\n`;
+        md += `|-------|-------|------------------|\n`;
+        for (const epoch of this.epochPlan) {
+          md += `| ${epoch.epoch} | ${epoch.taskIds.length} | ${epoch.taskIds.join(', ')} |\n`;
         }
         md += '\n';
       }
@@ -368,16 +368,16 @@ export class ProgressWriter {
       md += '\n';
     }
 
-    if (this.waveLifecycle.length > 0) {
-      md += `## Wave Lifecycle\n\n`;
-      md += `| Wave | Milestone | Details |\n`;
-      md += `|------|-----------|---------|\n`;
-      for (const ev of this.waveLifecycle) {
+    if (this.epochLifecycle.length > 0) {
+      md += `## Epoch Lifecycle\n\n`;
+      md += `| Epoch | Milestone | Details |\n`;
+      md += `|-------|-----------|---------|\n`;
+      for (const ev of this.epochLifecycle) {
         const details: string[] = [];
         if (ev.iteration !== undefined) details.push(`iteration=${ev.iteration}`);
         if (ev.converged !== undefined) details.push(`converged=${ev.converged}`);
         if (ev.remainingFailures !== undefined) details.push(`remainingFailures=${ev.remainingFailures}`);
-        md += `| ${ev.wave} | ${ev.milestone} | ${details.join(', ')} |\n`;
+        md += `| ${ev.epoch} | ${ev.milestone} | ${details.join(', ')} |\n`;
       }
       md += '\n';
     }

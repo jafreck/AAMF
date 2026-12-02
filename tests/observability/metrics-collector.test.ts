@@ -141,8 +141,8 @@ describe('MetricsCollector', () => {
       expect(summary).toHaveProperty('peakParallelInvocations');
       expect(summary).toHaveProperty('parallelismOverTime');
       expect(summary).toHaveProperty('phase4ExecutionMode');
-      expect(summary).toHaveProperty('plannedWaveCount');
-      expect(summary).toHaveProperty('waveCount');
+      expect(summary).toHaveProperty('plannedEpochCount');
+      expect(summary).toHaveProperty('epochCount');
       expect(summary).toHaveProperty('buildCommandRuns');
       expect(summary).toHaveProperty('testCommandRuns');
       expect(summary).toHaveProperty('recoveryLoopTimeMs');
@@ -212,8 +212,8 @@ describe('MetricsCollector', () => {
       expect(agg.totalCost).toBe(0);
       expect(agg.peakParallelInvocations).toBe(0);
       expect(agg.parallelismOverTime).toEqual([]);
-      expect(agg.plannedWaveCount).toBe(0);
-      expect(agg.waveCount).toBe(0);
+      expect(agg.plannedEpochCount).toBe(0);
+      expect(agg.epochCount).toBe(0);
       expect(agg.buildCommandRuns).toBe(0);
       expect(agg.buildTestInvocationsPerCompletedTask).toBe(0);
     });
@@ -356,19 +356,19 @@ describe('MetricsCollector', () => {
       expect(agg.retriesAvoidedByRouting).toBe(2);
     });
 
-    it('should incorporate orchestrator-provided phase 4 wave snapshot fields', () => {
+    it('should incorporate orchestrator-provided phase 4 epoch snapshot fields', () => {
       collector.record(makeMetric({ phase: 4, taskId: 'task-001', wasRetry: true }));
       collector.record(makeMetric({ phase: 4, taskId: 'task-002', wasRetry: false }));
       collector.setPhase4Snapshot({
-        executionMode: 'wave-barrier',
+        executionMode: 'sync-epoch',
         phase4DurationMs: 9000,
         completedTaskCount: 2,
-        plannedWaveCount: 3,
-        waveCount: 1,
-        waveValidationRuns: 2,
-        waveConvergenceIterations: 2,
-        waveConvergenceFailures: 1,
-        waveConvergenceLimitHits: 0,
+        plannedEpochCount: 3,
+        epochCount: 1,
+        epochValidationRuns: 2,
+        epochConvergenceIterations: 2,
+        epochConvergenceFailures: 1,
+        epochConvergenceLimitHits: 0,
         buildCommandRuns: 2,
         testCommandRuns: 1,
         formatCommandRuns: 1,
@@ -379,14 +379,14 @@ describe('MetricsCollector', () => {
       });
 
       const agg = collector.getAggregates();
-      expect(agg.phase4ExecutionMode).toBe('wave-barrier');
+      expect(agg.phase4ExecutionMode).toBe('sync-epoch');
       expect(agg.phase4DurationMs).toBe(9000);
       expect(agg.completedPhase4Tasks).toBe(2);
-      expect(agg.plannedWaveCount).toBe(3);
-      expect(agg.waveCount).toBe(1);
-      expect(agg.waveValidationRuns).toBe(2);
-      expect(agg.waveConvergenceIterations).toBe(2);
-      expect(agg.waveConvergenceFailures).toBe(1);
+      expect(agg.plannedEpochCount).toBe(3);
+      expect(agg.epochCount).toBe(1);
+      expect(agg.epochValidationRuns).toBe(2);
+      expect(agg.epochConvergenceIterations).toBe(2);
+      expect(agg.epochConvergenceFailures).toBe(1);
       expect(agg.buildCommandRuns).toBe(2);
       expect(agg.testCommandRuns).toBe(1);
       expect(agg.formatCommandRuns).toBe(1);
@@ -402,7 +402,7 @@ describe('MetricsCollector', () => {
       collector.record(makeMetric({ phase: 4, taskId: 'task-001', wasRetry: false }));
       collector.record(makeMetric({ phase: 4, taskId: 'task-001', wasRetry: true }));
       collector.record(makeMetric({ phase: 4, taskId: 'task-002', wasRetry: false }));
-      collector.record(makeMetric({ phase: 4, taskId: 'wave-1', wasRetry: false }));
+      collector.record(makeMetric({ phase: 4, taskId: 'epoch-1', wasRetry: false }));
       collector.record(makeMetric({ phase: 4, taskId: '   ', wasRetry: false }));
 
       const agg = collector.getAggregates();

@@ -19,11 +19,12 @@ import {
   assertPhaseSuccess,
   buildInvocation,
   buildRemediationContext,
-  commitForPhase,
+  finalizePhaseTransaction,
   getRuntimeTimeout,
   launchAgentWithInfraRetry,
   recordRetryTarget,
   recordTokens,
+  rollbackPhaseCandidate,
 } from '../flow/steps/shared.js';
 import { atomicWrite, ensureDir } from '../util/fs.js';
 import { resolveCommandPath, spawnWithTimeout } from '../util/process.js';
@@ -320,93 +321,101 @@ export async function runOracleVerifyWithRecovery(
 
   const maxAttempts = ctx.config.options.maxRetriesPerTask;
   const priorAttempts: PriorRecoveryAttempt[] = [];
+  const oracleScope = 'phase-5-oracle-recovery';
+  await ctx.targetChanges.begin(oracleScope);
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? 'Oracle verification failed';
-    ctx.logger.warn(
-      `Oracle verification failed; invoking parity-failure-resolver ` +
-      `(attempt ${attempt}/${maxAttempts})`,
-    );
-
-    await recordRetryTarget(ctx, {
-      scope: 'parity',
-      attempt,
-      maxAttempts,
-      taskId: 'oracle-verify',
-      check: 'oracle',
-      summary: failureSummary,
-    });
-
-    const remediation = buildRemediationContext({
-      failureKind: 'oracle',
-      failureSummary,
-      taskId: 'oracle-verify',
-      check: 'oracle',
-      artifactPaths: [
-        ...(verifyResult.outputPath ? [verifyResult.outputPath] : []),
-        ctx.config.source.path,
-        ctx.config.target.outputPath,
-      ],
-      expectedSuccessCondition: 'Configured oracle verifyCommand and differentialCommand exit 0 with matching output',
-    });
-    if (priorAttempts.length > 0) {
-      remediation.priorAttempts = [...priorAttempts];
-    }
-
-    const recoveryCtx = await ctx.contextBuilder.buildContext(
-      'parity-failure-resolver',
-      PHASE.FINAL_PARITY,
-      'oracle-verify',
-      {
-        failureReport: verifyResult.outputPath ?? verifyResult.error,
-        failureType: 'oracle',
-        sourceFiles: [ctx.config.source.path],
-        targetFiles: [ctx.config.target.outputPath],
-        attemptNumber: attempt,
-        remediationContext: toAgentRemediationContext(remediation),
-      },
-    );
-    const recoveryInv = buildInvocation(
-      ctx,
-      'parity-failure-resolver',
-      recoveryCtx,
-      PHASE.FINAL_PARITY,
-      'oracle-verify',
-    );
-    const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
-    recordTokens(ctx, recoveryResult, PHASE.FINAL_PARITY);
-
-    priorAttempts.push({
-      attempt,
-      issueCount: 1,
-      unresolvedIssues: [failureSummary.slice(0, 240)],
-    });
-
-    if (!recoveryResult.success) {
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? 'Oracle verification failed';
       ctx.logger.warn(
-        `parity-failure-resolver failed during oracle recovery attempt ${attempt}/${maxAttempts}: ` +
-        `${recoveryResult.error ?? 'unknown error'}`,
+        `Oracle verification failed; invoking parity-failure-resolver ` +
+        `(attempt ${attempt}/${maxAttempts})`,
       );
-      continue;
+
+      await recordRetryTarget(ctx, {
+        scope: 'parity',
+        attempt,
+        maxAttempts,
+        taskId: 'oracle-verify',
+        check: 'oracle',
+        summary: failureSummary,
+      });
+
+      const remediation = buildRemediationContext({
+        failureKind: 'oracle',
+        failureSummary,
+        taskId: 'oracle-verify',
+        check: 'oracle',
+        artifactPaths: [
+          ...(verifyResult.outputPath ? [verifyResult.outputPath] : []),
+          ctx.config.source.path,
+          ctx.config.target.outputPath,
+        ],
+        expectedSuccessCondition: 'Configured oracle verifyCommand and differentialCommand exit 0 with matching output',
+      });
+      if (priorAttempts.length > 0) {
+        remediation.priorAttempts = [...priorAttempts];
+      }
+
+      const recoveryCtx = await ctx.contextBuilder.buildContext(
+        'parity-failure-resolver',
+        PHASE.FINAL_PARITY,
+        'oracle-verify',
+        {
+          failureReport: verifyResult.outputPath ?? verifyResult.error,
+          failureType: 'oracle',
+          sourceFiles: [ctx.config.source.path],
+          targetFiles: [ctx.config.target.outputPath],
+          attemptNumber: attempt,
+          remediationContext: toAgentRemediationContext(remediation),
+        },
+      );
+      const recoveryInv = buildInvocation(
+        ctx,
+        'parity-failure-resolver',
+        recoveryCtx,
+        PHASE.FINAL_PARITY,
+        'oracle-verify',
+      );
+      const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
+      recordTokens(ctx, recoveryResult, PHASE.FINAL_PARITY);
+
+      priorAttempts.push({
+        attempt,
+        issueCount: 1,
+        unresolvedIssues: [failureSummary.slice(0, 240)],
+      });
+
+      if (!recoveryResult.success) {
+        ctx.logger.warn(
+          `parity-failure-resolver failed during oracle recovery attempt ${attempt}/${maxAttempts}: ` +
+          `${recoveryResult.error ?? 'unknown error'}`,
+        );
+        continue;
+      }
+
+      verifyResult = await runOracleVerify(ctx, signal);
+      if (verifyResult.passed) {
+        await finalizePhaseTransaction(ctx, oracleScope, PHASE.FINAL_PARITY, 'oracle verification fixes');
+        ctx.logger.info(`Oracle verification recovered on attempt ${attempt}/${maxAttempts}`);
+        return verifyResult;
+      }
     }
 
-    verifyResult = await runOracleVerify(ctx, signal);
-    if (verifyResult.passed) {
-      await commitForPhase(ctx, PHASE.FINAL_PARITY, 'oracle verification fixes');
-      ctx.logger.info(`Oracle verification recovered on attempt ${attempt}/${maxAttempts}`);
-      return verifyResult;
-    }
+    await rollbackPhaseCandidate(ctx, oracleScope, PHASE.FINAL_PARITY, { onlyIfPending: true });
+    const failResult: PhaseResult = {
+      phase: PHASE.FINAL_PARITY,
+      name: 'Final Parity Verification',
+      success: false,
+      duration: Date.now() - start,
+      outputPath: verifyResult.outputPath,
+      error: `Oracle verification failed after ${maxAttempts} recovery attempt(s): ${verifyResult.error ?? 'mismatch'}`,
+      stderr: verifyResult.diffSummary,
+    };
+    assertPhaseSuccess(failResult);
+  } catch (error) {
+    await rollbackPhaseCandidate(ctx, oracleScope, PHASE.FINAL_PARITY, { onlyIfPending: true });
+    throw error;
   }
-
-  const failResult: PhaseResult = {
-    phase: PHASE.FINAL_PARITY,
-    name: 'Final Parity Verification',
-    success: false,
-    duration: Date.now() - start,
-    outputPath: verifyResult.outputPath,
-    error: `Oracle verification failed after ${maxAttempts} recovery attempt(s): ${verifyResult.error ?? 'mismatch'}`,
-    stderr: verifyResult.diffSummary,
-  };
-  assertPhaseSuccess(failResult);
   return verifyResult; // unreachable
 }

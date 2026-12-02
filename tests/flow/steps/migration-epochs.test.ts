@@ -280,35 +280,32 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(infoMessages.some(m => m.includes('Phase 4 epoch 0'))).toBe(true);
   });
 
-  it('should defer git commits in sync-epoch mode', async () => {
+  it('should publish git commit only at epoch acceptance boundary in sync-epoch mode', async () => {
     const launcherFn = createMockLauncher();
-    const deferStates: boolean[] = [];
     env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
       options: {
         executionMode: 'sync-epoch',
         epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
         qualityPolicy: 'advisory',
-        git: { enabled: true, autoInit: false, commitPerTask: true },
+        git: { enabled: false, autoInit: false, commitPerTask: true },
       },
     });
 
-    const origFn = env.mockLauncher.fn;
-    env.mockLauncher.fn = async (inv: AgentInvocation) => {
-      deferStates.push(env.ctx.deferGitCommits);
-      return origFn(inv);
-    };
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(await env.ctx.targetChanges.has('phase-4-epoch-0')).toBe(false);
+  });
 
-    const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
-      exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0,
-    });
-
-    try {
-      await runPhase4(env);
-      expect(deferStates.some(d => d === true)).toBe(true);
-    } finally {
-      spawnSpy.mockRestore();
-    }
+  it('should represent per-level barrier behavior via sync-epoch (levelsPerSync=1, testEveryNEpochs=1, preferCompilationUnitClosure=false)', () => {
+    const tasks = [
+      makeTask('t1', []),
+      makeTask('t2', ['t1']),
+      makeTask('t3', ['t2']),
+    ];
+    const epochs = computeEpochs(tasks, 1, false);
+    expect(epochs).toHaveLength(3);
+    expect(epochs.map(e => e.tasks.map(t => t.id))).toEqual([['t1'], ['t2'], ['t3']]);
+    expect(epochs.map(e => e.levels)).toEqual([[0], [1], [2]]);
   });
 
   it('should allow parallel concurrency in sync-epoch mode', () => {

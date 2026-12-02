@@ -35,18 +35,13 @@ import {
 } from './shared.js';
 import { buildPerTaskFlow, PER_TASK_FLOW_ID } from './phase4-per-task.js';
 import {
-  buildWaveBarrierFlow,
-  computeTopologicalWaves,
-  WAVE_BARRIER_FLOW_ID,
-} from './phase4-wave-barrier.js';
-import {
   buildSyncEpochFlow,
   computeEpochs,
   SYNC_EPOCH_FLOW_ID,
   type Epoch,
 } from './phase4-sync-epoch.js';
 
-export { computeTopologicalWaves, computeEpochs, type Epoch };
+export { computeEpochs, type Epoch };
 
 // ─── Task Discovery & SCC-Aware Ordering ─────────────────────────────
 
@@ -115,9 +110,12 @@ function sortTasksSccAware(
 
 /**
  * Compute Phase 4 concurrency from config and execution mode.
+ * Per-task mutation transactions run serially against the shared target
+ * working tree; parallel generation happens inside sync-epoch transactions.
  */
 export function computePhase4Concurrency(ctx: MigrationFlowContext): number {
-  return ctx.config.options.maxParallelAgents;
+  const mode = ctx.config.options.executionMode ?? 'sync-epoch';
+  return mode === 'per-task' ? 1 : ctx.config.options.maxParallelAgents;
 }
 
 /**
@@ -200,13 +198,10 @@ export async function buildPhase4Subflow(
   const sortedTasks = sortTasksSccAware(tasks, discovered!.sccs);
 
   // 3. Build the nested Phase 4 flow
-  const executionMode = ctx.config.options.executionMode ?? 'per-task';
+  const executionMode = ctx.config.options.executionMode ?? 'sync-epoch';
   const nestedExecutionPrefix = parentCtx.executionPath.at(-1) === 'iterative-migration'
     ? `${parentCtx.executionPath.join('/')}/`
     : '';
-  const plannedWaves = executionMode === 'wave-barrier'
-    ? computeTopologicalWaves(sortedTasks)
-    : [];
   const plannedEpochs = executionMode === 'sync-epoch'
     ? computeEpochs(
         sortedTasks,
@@ -215,36 +210,19 @@ export async function buildPhase4Subflow(
       )
     : [];
 
-  if (executionMode === 'wave-barrier') {
-    for (let waveIndex = 0; waveIndex < plannedWaves.length; waveIndex++) {
-      for (const task of plannedWaves[waveIndex]!) {
-        registerPhase4TaskScope(
-          ctx,
-          task.id,
-          `${nestedExecutionPrefix}${WAVE_BARRIER_FLOW_ID}/wave-${waveIndex}-`,
-        );
-        ctx.targetChanges.bindTask(task.id, `phase-4-wave-${waveIndex}`);
-      }
-    }
-  } else if (executionMode === 'sync-epoch') {
+  if (executionMode === 'sync-epoch') {
     for (let epochIndex = 0; epochIndex < plannedEpochs.length; epochIndex++) {
+      const epochPrefix = `${nestedExecutionPrefix}${SYNC_EPOCH_FLOW_ID}/epoch-${epochIndex}-`;
       for (const task of plannedEpochs[epochIndex]!.tasks) {
-        registerPhase4TaskScope(
-          ctx,
-          task.id,
-          `${nestedExecutionPrefix}${SYNC_EPOCH_FLOW_ID}/epoch-${epochIndex}-`,
-        );
-        ctx.targetChanges.bindTask(task.id, `phase-4-epoch-${epochIndex}`);
+        registerPhase4TaskScope(ctx, task.id, epochPrefix);
+        ctx.targetChanges.bindTask(task.id, `phase-4-epoch-${epochIndex}`, epochPrefix);
       }
     }
   } else {
     for (const task of sortedTasks) {
-      registerPhase4TaskScope(
-        ctx,
-        task.id,
-        `${nestedExecutionPrefix}${PER_TASK_FLOW_ID}/${task.id}/`,
-      );
-      ctx.targetChanges.bindTask(task.id, task.id);
+      const taskPrefix = `${nestedExecutionPrefix}${PER_TASK_FLOW_ID}/${task.id}/`;
+      registerPhase4TaskScope(ctx, task.id, taskPrefix);
+      ctx.targetChanges.bindTask(task.id, `phase-4-task-${task.id}`, taskPrefix);
     }
   }
   await ctx.checkpoint.save(ctx.checkpoint.getState());
@@ -252,36 +230,18 @@ export async function buildPhase4Subflow(
   ctx.phase4Snapshot = {
     executionMode, phase4DurationMs: 0,
     completedTaskCount: sortedTasks.filter(task => ctx.checkpoint.getState().completedTasks.includes(task.id)).length,
-    plannedWaveCount: plannedWaves.length || plannedEpochs.length,
-    waveCount: 0, waveValidationRuns: 0, waveConvergenceIterations: 0,
-    waveConvergenceFailures: 0, waveConvergenceLimitHits: 0,
+    plannedEpochCount: plannedEpochs.length,
+    epochCount: 0, epochValidationRuns: 0, epochConvergenceIterations: 0,
+    epochConvergenceFailures: 0, epochConvergenceLimitHits: 0,
     buildCommandRuns: 0, testCommandRuns: 0, formatCommandRuns: 0,
     lintCommandRuns: 0, commandRecoveryAttempts: 0, commandInfraRetries: 0,
     recoveryLoopTimeMs: 0,
   };
   ctx.progress.setTotalTasks(sortedTasks.length);
 
-  if (plannedWaves.length > 0) {
-    const plannedWaveTaskIds = plannedWaves.map((wave) => wave.map((task) => task.id));
-    await ctx.progress.setWavePlan(plannedWaveTaskIds);
-    ctx.logger.info(
-      `Phase 4 wave plan: ${plannedWaves.length} wave(s) precomputed for ${sortedTasks.length} task(s)`,
-    );
-    await ctx.progress.appendEvent(
-      `Phase 4 wave plan published: ${plannedWaves.length} wave(s) precomputed ahead of execution`,
-    );
-    for (let waveIndex = 0; waveIndex < plannedWaveTaskIds.length; waveIndex++) {
-      const taskIds = plannedWaveTaskIds[waveIndex]!;
-      ctx.logger.info(
-        `Phase 4 wave ${waveIndex} (${waveIndex + 1}/${plannedWaveTaskIds.length}): ` +
-        `${taskIds.length} task(s) -> ${taskIds.join(', ')}`,
-      );
-    }
-  }
-
   if (plannedEpochs.length > 0) {
     const epochTaskIds = plannedEpochs.map(ep => ep.tasks.map(t => t.id));
-    await ctx.progress.setWavePlan(epochTaskIds);
+    await ctx.progress.setEpochPlan(epochTaskIds);
     const testEveryN = ctx.config.options.epochControl?.testEveryNEpochs ?? 2;
     ctx.logger.info(
       `Phase 4 epoch plan: ${plannedEpochs.length} epoch(s) for ${sortedTasks.length} task(s) ` +
@@ -302,14 +262,7 @@ export async function buildPhase4Subflow(
     }
   }
 
-  if (executionMode === 'wave-barrier' || executionMode === 'sync-epoch') {
-    ctx.deferGitCommits = true;
-  }
-
-  if (executionMode === 'sync-epoch') {
-    return buildSyncEpochFlow(ctx, plannedEpochs);
-  }
-  return executionMode === 'wave-barrier'
-    ? buildWaveBarrierFlow(ctx, plannedWaves)
+  return executionMode === 'sync-epoch'
+    ? buildSyncEpochFlow(ctx, plannedEpochs)
     : buildPerTaskFlow(ctx, sortedTasks);
 }

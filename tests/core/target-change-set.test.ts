@@ -1,484 +1,310 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { afterEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execFileSync } from 'node:child_process';
-import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
+import {
+  ActiveTransactionError,
+  TargetChangeSetManager,
+  UnexpectedGitMutationError,
+  UnsupportedTargetEntryError,
+} from '../../src/core/target-change-set.js';
+import {
+  ensureGitRepositoryReady,
+  finalizeAcceptedTransaction,
+  GitPublicationError,
+  publishAcceptedTransaction,
+} from '../../src/flow/steps/git-automation.js';
+import { createSilentLogger } from '../helpers/mocks.js';
+import { setupFlowTest } from '../helpers/flow-mocks.js';
 import { fileExists } from '../../src/util/fs.js';
 
-let root: string;
-let target: string;
-let state: string;
+const dirs: string[] = [];
 
-beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), 'aamf-target-change-set-'));
-  target = join(root, 'target');
-  state = join(root, 'state');
-  await mkdir(join(target, '.git'), { recursive: true });
-  await writeFile(join(target, '.git', 'HEAD'), 'unchanged-head\n');
-  await writeFile(join(target, 'existing.ts'), 'export const value = 1;\n');
-});
-
-afterEach(async () => {
-  await rm(root, { recursive: true, force: true });
-});
-
-function manager(): TargetChangeSetManager {
-  return new TargetChangeSetManager(target, state, {
-    info: vi.fn(),
-    warn: vi.fn(),
-  });
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
 }
 
-describe('TargetChangeSetManager', () => {
-  it('restores modified, deleted, and newly created files without changing Git HEAD', async () => {
-    const changes = manager();
-    await changes.begin('task-1');
-    await writeFile(join(target, 'existing.ts'), 'export const value = 2;\n');
-    await writeFile(join(target, 'created.ts'), 'created\n');
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf-8' }).trim();
+}
 
-    await changes.rollback('task-1');
+async function initRepo(targetDir: string): Promise<string> {
+  await mkdir(targetDir, { recursive: true });
+  git(targetDir, 'init', '--quiet');
+  git(targetDir, 'config', 'user.name', 'AAMF Test');
+  git(targetDir, 'config', 'user.email', 'aamf-test@local.invalid');
+  await writeFile(join(targetDir, 'base.txt'), 'baseline\n');
+  git(targetDir, 'add', '-A');
+  git(targetDir, 'commit', '--quiet', '-m', 'initial');
+  return git(targetDir, 'rev-parse', 'HEAD');
+}
 
-    expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
-    expect(await fileExists(join(target, 'created.ts'))).toBe(false);
-    expect(await readFile(join(target, '.git', 'HEAD'), 'utf-8')).toBe('unchanged-head\n');
+afterEach(async () => {
+  while (dirs.length > 0) {
+    await rm(dirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
+  it('snapshots and rolls back managed files, symlinks, executable bits, dirty/untracked files, and path-type swaps without a target .git repo', async () => {
+    const root = await makeTempDir('aamf-shadow-nogit-');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(targetDir, 'dir-to-file'), { recursive: true });
+    await mkdir(join(targetDir, 'node_modules', 'pkg'), { recursive: true });
+    await writeFile(join(targetDir, 'keep.txt'), 'original\r\nbytes\n');
+    await writeFile(join(targetDir, '.gitattributes'), '* text=auto eol=lf\n');
+    await writeFile(join(targetDir, 'script.sh'), '#!/bin/sh\necho hi\n');
+    await chmod(join(targetDir, 'script.sh'), 0o755);
+    await writeFile(join(targetDir, 'dir-to-file', 'nested.txt'), 'inside\n');
+    await writeFile(join(targetDir, 'file-to-dir'), 'was-a-file\n');
+    await symlink('keep.txt', join(targetDir, 'link.txt'));
+    await writeFile(join(targetDir, 'node_modules', 'pkg', 'dep.js'), 'cached\n');
+
+    const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
+    await mgr.begin('tx-1');
+
+    // Mutate everything: edit, delete, flip exec bit, swap file<->dir, swap symlink, add new file, mutate excluded cache
+    await writeFile(join(targetDir, 'keep.txt'), 'corrupted\n');
+    await rm(join(targetDir, 'script.sh'));
+    await writeFile(join(targetDir, 'script.sh'), 'not-exec\n');
+    await chmod(join(targetDir, 'script.sh'), 0o644);
+    await rm(join(targetDir, 'dir-to-file'), { recursive: true, force: true });
+    await writeFile(join(targetDir, 'dir-to-file'), 'now-a-file\n');
+    await rm(join(targetDir, 'file-to-dir'));
+    await mkdir(join(targetDir, 'file-to-dir'), { recursive: true });
+    await writeFile(join(targetDir, 'file-to-dir', 'child.txt'), 'child\n');
+    await rm(join(targetDir, 'link.txt'));
+    await writeFile(join(targetDir, 'link.txt'), 'regular-file-now\n');
+    await writeFile(join(targetDir, 'added.txt'), 'should-disappear\n');
+    await writeFile(join(targetDir, 'node_modules', 'pkg', 'dep.js'), 'cache-updated\n');
+
+    await mgr.rollback('tx-1');
+
+    // Exact raw bytes (CRLF preserved despite .gitattributes!), exec bit, symlinks, swaps restored
+    expect(await readFile(join(targetDir, 'keep.txt'), 'utf-8')).toBe('original\r\nbytes\n');
+    expect(await readFile(join(targetDir, 'script.sh'), 'utf-8')).toBe('#!/bin/sh\necho hi\n');
+    expect((await stat(join(targetDir, 'script.sh'))).mode & 0o111).not.toBe(0);
+    expect(await readFile(join(targetDir, 'dir-to-file', 'nested.txt'), 'utf-8')).toBe('inside\n');
+    expect((await lstat(join(targetDir, 'file-to-dir'))).isFile()).toBe(true);
+    expect(await readFile(join(targetDir, 'file-to-dir'), 'utf-8')).toBe('was-a-file\n');
+    expect((await lstat(join(targetDir, 'link.txt'))).isSymbolicLink()).toBe(true);
+    expect(await readlink(join(targetDir, 'link.txt'))).toBe('keep.txt');
+    expect(await fileExists(join(targetDir, 'added.txt'))).toBe(false);
+    // Excluded cache directory is preserved untouched across rollback
+    expect(await readFile(join(targetDir, 'node_modules', 'pkg', 'dep.js'), 'utf-8')).toBe('cache-updated\n');
   });
 
-  it('accepts successful changes and removes rollback state', async () => {
-    const changes = manager();
-    await changes.begin('task-1');
-    await writeFile(join(target, 'existing.ts'), 'accepted\n');
+  it('leaves target Git HEAD, index, and refs completely untouched across snapshot and rollback', async () => {
+    const root = await makeTempDir('aamf-shadow-git-untouched-');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    const initialHead = await initRepo(targetDir);
 
-    await changes.accept('task-1');
-    await changes.rollback('task-1');
+    // Leave dirty & untracked files in target (valid when Git publication is disabled)
+    await writeFile(join(targetDir, 'base.txt'), 'dirty-baseline\n');
+    await writeFile(join(targetDir, 'untracked-baseline.txt'), 'keep-me\n');
+    const indexBefore = await readFile(join(targetDir, '.git', 'index'));
+    const headBefore = await readFile(join(targetDir, '.git', 'HEAD'), 'utf-8');
 
-    expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('accepted\n');
-    expect(await changes.has('task-1')).toBe(false);
+    const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
+    await mgr.begin('tx-git');
+    await writeFile(join(targetDir, 'base.txt'), 'mutated\n');
+    await writeFile(join(targetDir, 'ephemeral.txt'), 'temp\n');
+    await mgr.rollback('tx-git');
+
+    expect(git(targetDir, 'rev-parse', 'HEAD')).toBe(initialHead);
+    expect(await readFile(join(targetDir, '.git', 'HEAD'), 'utf-8')).toBe(headBefore);
+    expect(await readFile(join(targetDir, '.git', 'index'))).toEqual(indexBefore);
+    expect(await readFile(join(targetDir, 'base.txt'), 'utf-8')).toBe('dirty-baseline\n');
+    expect(await readFile(join(targetDir, 'untracked-baseline.txt'), 'utf-8')).toBe('keep-me\n');
+    expect(await fileExists(join(targetDir, 'ephemeral.txt'))).toBe(false);
   });
 
-  it('recovers the outermost persisted snapshot after a crash', async () => {
-    const beforeCrash = manager();
-    beforeCrash.bindTask('task-1', 'task-1');
-    await beforeCrash.begin('task-1');
-    await writeFile(join(target, 'existing.ts'), 'partial attempt\n');
-    await beforeCrash.begin('task-1/minor-repass');
-    await writeFile(join(target, 'existing.ts'), 'regression\n');
+  it('rejects concurrent active transactions against the same target working tree', async () => {
+    const root = await makeTempDir('aamf-shadow-concurrent-');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
 
-    const afterCrash = manager();
-    await expect(afterCrash.recoverPending()).resolves.toEqual({
-      scopeId: 'task-1', taskIds: ['task-1'],
+    await mgr.begin('tx-a');
+    await expect(mgr.begin('tx-b')).rejects.toBeInstanceOf(ActiveTransactionError);
+    await mgr.rollback('tx-a');
+  });
+
+  it('detects unexpected agent Git metadata mutations on accept and refuses to rewrite history', async () => {
+    const root = await makeTempDir('aamf-shadow-git-mutate-');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await initRepo(targetDir);
+
+    const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
+    await mgr.begin('tx-rogue');
+
+    // Simulate a rogue agent running git add + git commit inside targetDir
+    await writeFile(join(targetDir, 'rogue.txt'), 'rogue\n');
+    git(targetDir, 'add', 'rogue.txt');
+    git(targetDir, 'commit', '--quiet', '-m', 'rogue agent commit');
+    const rogueHead = git(targetDir, 'rev-parse', 'HEAD');
+
+    await expect(mgr.accept('tx-rogue')).rejects.toBeInstanceOf(UnexpectedGitMutationError);
+    // Target HEAD was NOT automatically rewritten
+    expect(git(targetDir, 'rev-parse', 'HEAD')).toBe(rogueHead);
+  });
+
+  it('explicitly rejects nested .git repositories inside managed target tree', async () => {
+    const root = await makeTempDir('aamf-shadow-nested-git-');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(targetDir, 'subrepo', '.git'), { recursive: true });
+    await writeFile(join(targetDir, 'subrepo', '.git', 'HEAD'), 'ref: refs/heads/main\n');
+
+    const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
+    await expect(mgr.begin('tx-nested')).rejects.toBeInstanceOf(UnsupportedTargetEntryError);
+  });
+
+  it('distinguishes unaccepted vs accepted vs published crashes during recovery without losing accepted work or duplicating commits', async () => {
+    const env = await setupFlowTest(async () => ({
+      agent: 'code-migrator', workItemId: '', exitCode: 0, success: true,
+      timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
+      outputPath: '', outputExists: false, extensions: {},
+    }), {
+      options: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
 
-    expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
-    expect(await afterCrash.has('task-1')).toBe(false);
-    expect(await afterCrash.has('task-1/minor-repass')).toBe(false);
-  });
+    try {
+      const targetDir = env.ctx.config.target.outputPath;
+      const initialHead = await initRepo(targetDir);
 
-  it('rolls back concurrent tracked scopes without restoring sibling files', async () => {
-    const changes = manager();
-    await changes.begin('task-a', { mode: 'tracked', files: ['a.ts'] });
-    await writeFile(join(target, 'a.ts'), 'candidate a\n');
-    await changes.begin('task-b', { mode: 'tracked', files: ['b.ts'] });
-    await writeFile(join(target, 'b.ts'), 'candidate b\n');
+      // 1. Unaccepted crash ('active') -> rollback to baseline
+      await env.ctx.targetChanges.begin('tx-active', { taskIds: ['task-1'] });
+      await writeFile(join(targetDir, 'unaccepted.txt'), 'draft\n');
+      const activeRecovery = await env.ctx.targetChanges.recoverPending();
+      expect(activeRecovery).toMatchObject({ outcome: 'rolled-back', scopeId: 'tx-active', taskIds: ['task-1'] });
+      expect(await fileExists(join(targetDir, 'unaccepted.txt'))).toBe(false);
+      expect(git(targetDir, 'rev-parse', 'HEAD')).toBe(initialHead);
 
-    await changes.rollback('task-a');
-    expect(await fileExists(join(target, 'a.ts'))).toBe(false);
-    expect(await readFile(join(target, 'b.ts'), 'utf-8')).toBe('candidate b\n');
+      // 2. Crash after durable accept, BEFORE publication -> preserves accepted work, publishes idempotently
+      await env.ctx.targetChanges.begin('tx-accepted', { taskIds: ['task-2'] });
+      await writeFile(join(targetDir, 'accepted.txt'), 'validated\n');
+      await env.ctx.targetChanges.accept('tx-accepted', {
+        publish: { commitMessage: 'aamf: complete task-2', allowEmpty: false },
+      });
 
-    await changes.rollback('task-b');
-    expect(await fileExists(join(target, 'b.ts'))).toBe(false);
-  });
+      // Cannot roll back an accepted transaction
+      await expect(env.ctx.targetChanges.rollback('tx-accepted')).rejects.toThrow(/Refusing to roll back/);
 
-  it('does not revert concurrent Git commits when rolling back a tracked scope', async () => {
-    await rm(join(target, '.git'), { recursive: true, force: true });
-    const git = (...args: string[]): string =>
-      execFileSync('git', args, { cwd: target, encoding: 'utf-8' }).trim();
-    git('init', '--quiet');
-    git('config', 'user.name', 'AAMF Test');
-    git('config', 'user.email', 'aamf-test@local.invalid');
-    git('add', '-A');
-    git('commit', '--quiet', '-m', 'baseline');
+      // Recover after crash -> retains accepted candidate
+      const acceptedRecovery = await env.ctx.targetChanges.recoverPending();
+      expect(acceptedRecovery?.outcome).toBe('accepted-pending-publish');
+      expect(await readFile(join(targetDir, 'accepted.txt'), 'utf-8')).toBe('validated\n');
 
-    const changes = manager();
-    await changes.begin('task-a', { mode: 'tracked', files: ['a.ts'] });
-    await writeFile(join(target, 'a.ts'), 'candidate a\n');
+      // Finish publication + verify commit created once
+      const commitSha = await publishAcceptedTransaction(env.ctx, 'tx-accepted');
+      expect(commitSha).toBeTruthy();
+      expect(git(targetDir, 'log', '-1', '--pretty=%s')).toBe('aamf: complete task-2');
+      const countAfterFirstPublish = Number(git(targetDir, 'rev-list', '--count', 'HEAD'));
 
-    // Concurrent task-b commits while task-a is in flight
-    await writeFile(join(target, 'b.ts'), 'committed b\n');
-    git('add', 'b.ts');
-    git('commit', '--quiet', '-m', 'task-b complete');
-    const headAfterB = git('rev-parse', 'HEAD');
-
-    await changes.rollback('task-a');
-
-    expect(await fileExists(join(target, 'a.ts'))).toBe(false);
-    expect(git('rev-parse', 'HEAD')).toBe(headAfterB);
-    expect(await readFile(join(target, 'b.ts'), 'utf-8')).toBe('committed b\n');
-  });
-
-  it('fails closed for corrupt persisted state', async () => {
-    await mkdir(join(state, 'target-change-sets', 'broken'), { recursive: true });
-    await writeFile(join(state, 'target-change-sets', 'broken', 'manifest.json'), '{broken');
-
-    await expect(manager().recoverPending()).rejects.toThrow('no valid manifest');
-    expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toContain('value = 1');
-  });
-
-  it('restores Git HEAD and index after a committed candidate is rejected', async () => {
-    await rm(join(target, '.git'), { recursive: true, force: true });
-    const git = (...args: string[]): string =>
-      execFileSync('git', args, { cwd: target, encoding: 'utf-8' }).trim();
-    git('init', '--quiet');
-    git('config', 'user.name', 'AAMF Test');
-    git('config', 'user.email', 'aamf-test@local.invalid');
-    git('add', '-A');
-    git('commit', '--quiet', '-m', 'baseline');
-    const baselineHead = git('rev-parse', 'HEAD');
-
-    const changes = manager();
-    await changes.begin('committed-candidate', { mode: 'full' });
-    await writeFile(join(target, 'existing.ts'), 'committed candidate\n');
-    await writeFile(join(target, 'created.ts'), 'created\n');
-    git('add', '-A');
-    git('commit', '--quiet', '-m', 'candidate');
-
-    await changes.rollback('committed-candidate');
-
-    expect(git('rev-parse', 'HEAD')).toBe(baselineHead);
-    expect(git('status', '--porcelain')).toBe('');
-    expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
-    expect(await fileExists(join(target, 'created.ts'))).toBe(false);
-  });
-
-  it('skips heavy build/dependency directories during full snapshots and preserves them across rollback', async () => {
-    await writeFile(join(target, 'Cargo.toml'), '[package]\nname = "demo"\n');
-    await mkdir(join(target, 'target', 'debug'), { recursive: true });
-    await writeFile(join(target, 'target', 'debug', 'artifact.rlib'), 'cargo-cache\n');
-    await mkdir(join(target, 'node_modules', 'pkg'), { recursive: true });
-    await writeFile(join(target, 'node_modules', 'pkg', 'index.js'), 'dep\n');
-
-    const changes = manager();
-    await changes.begin('rust-wave', { mode: 'full' });
-
-    // Verify excluded directories were NOT copied into snapshot storage
-    const snapshotDirs = await (await import('node:fs/promises')).readdir(join(state, 'target-change-sets'));
-    const treeDir = join(state, 'target-change-sets', snapshotDirs[0]!, 'tree');
-    expect(await fileExists(join(treeDir, 'Cargo.toml'))).toBe(true);
-    expect(await fileExists(join(treeDir, 'target'))).toBe(false);
-    expect(await fileExists(join(treeDir, 'node_modules'))).toBe(false);
-
-    await writeFile(join(target, 'existing.ts'), 'mutated\n');
-    await writeFile(join(target, 'new-source.rs'), 'fn main() {}\n');
-
-    await changes.rollback('rust-wave');
-
-    expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
-    expect(await fileExists(join(target, 'new-source.rs'))).toBe(false);
-    expect(await readFile(join(target, 'target', 'debug', 'artifact.rlib'), 'utf-8')).toBe('cargo-cache\n');
-    expect(await readFile(join(target, 'node_modules', 'pkg', 'index.js'), 'utf-8')).toBe('dep\n');
-  });
-
-  it('still snapshots and rolls back a plain target/ directory when no Cargo.toml or pom.xml is present', async () => {
-    await mkdir(join(target, 'target'), { recursive: true });
-    await writeFile(join(target, 'target', 'module.ts'), 'export const original = true;\n');
-
-    const changes = manager();
-    await changes.begin('non-cargo-scope', { mode: 'full' });
-    await writeFile(join(target, 'target', 'module.ts'), 'export const original = false;\n');
-
-    await changes.rollback('non-cargo-scope');
-
-    expect(await readFile(join(target, 'target', 'module.ts'), 'utf-8')).toBe('export const original = true;\n');
-  });
-
-  it('snapshots only declared files in tracked mode and restores late-tracked Git files from HEAD', async () => {
-    await rm(join(target, '.git'), { recursive: true, force: true });
-    const git = (...args: string[]): string =>
-      execFileSync('git', args, { cwd: target, encoding: 'utf-8' }).trim();
-    git('init', '--quiet');
-    git('config', 'user.name', 'AAMF Test');
-    git('config', 'user.email', 'aamf-test@local.invalid');
-    await writeFile(join(target, 'unrelated.ts'), 'export const big = true;\n');
-    await writeFile(join(target, 'late.ts'), 'export const before = 1;\n');
-    git('add', '-A');
-    git('commit', '--quiet', '-m', 'baseline');
-
-    const changes = manager();
-    await changes.begin('repass-1', { mode: 'tracked', files: ['existing.ts'] });
-
-    const snapshotDirs = await (await import('node:fs/promises')).readdir(join(state, 'target-change-sets'));
-    const treeDir = join(state, 'target-change-sets', snapshotDirs[0]!, 'tree');
-    expect(await fileExists(join(treeDir, 'existing.ts'))).toBe(true);
-    expect(await fileExists(join(treeDir, 'unrelated.ts'))).toBe(false);
-
-    await writeFile(join(target, 'existing.ts'), 'export const value = 99;\n');
-    await writeFile(join(target, 'late.ts'), 'export const before = 2;\n');
-    await writeFile(join(target, 'created.ts'), 'new\n');
-    await changes.trackFiles('repass-1', ['late.ts', 'created.ts']);
-
-    await changes.rollback('repass-1');
-
-    expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
-    expect(await readFile(join(target, 'late.ts'), 'utf-8')).toBe('export const before = 1;\n');
-    expect(await fileExists(join(target, 'created.ts'))).toBe(false);
-    expect(await readFile(join(target, 'unrelated.ts'), 'utf-8')).toBe('export const big = true;\n');
-  });
-
-  describe('git-tree snapshot mode', () => {
-    function initGitRepo(dir: string): (...args: string[]) => string {
-      const git = (...args: string[]): string =>
-        execFileSync('git', args, { cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
-      git('init', '--quiet');
-      git('config', 'user.name', 'AAMF Test');
-      git('config', 'user.email', 'aamf-test@local.invalid');
-      return git;
+      // 3. Crash after publication BEFORE release -> idempotent recovery does NOT duplicate commit
+      const publishedRecovery = await env.ctx.targetChanges.recoverPending();
+      expect(publishedRecovery?.outcome).toBe('published-pending-release');
+      const secondSha = await publishAcceptedTransaction(env.ctx, 'tx-accepted');
+      expect(secondSha).toBe(commitSha);
+      expect(Number(git(targetDir, 'rev-list', '--count', 'HEAD'))).toBe(countAfterFirstPublish);
+      await env.ctx.targetChanges.release('tx-accepted');
+      expect(await env.ctx.targetChanges.has('tx-accepted')).toBe(false);
+    } finally {
+      await env.cleanup();
     }
+  });
 
-    it('uses git-tree mode without copying files to disk and preserves HEAD, dirty, untracked, ignored caches, and .aamf on rollback', async () => {
-      await rm(join(target, '.git'), { recursive: true, force: true });
-      const git = initGitRepo(target);
-
-      await writeFile(join(target, '.gitignore'), 'target/\nnode_modules/\n');
-      await writeFile(join(target, 'tracked-clean.ts'), 'export const clean = 1;\n');
-      await writeFile(join(target, 'tracked-dirty.ts'), 'export const dirty = 1;\n');
-      await writeFile(join(target, 'tracked-deleted.ts'), 'export const gone = true;\n');
-      git('add', '-A');
-      git('commit', '--quiet', '-m', 'baseline');
-      const baselineHead = git('rev-parse', 'HEAD');
-
-      // Mutate working tree before snapshot: dirty tracked, deleted tracked, untracked baseline, ignored caches, .aamf
-      await writeFile(join(target, 'tracked-dirty.ts'), 'export const dirty = 2;\n');
-      await rm(join(target, 'tracked-deleted.ts'));
-      await writeFile(join(target, 'untracked-baseline.ts'), 'export const baseline = true;\n');
-      await mkdir(join(target, 'target', 'debug'), { recursive: true });
-      await writeFile(join(target, 'target', 'debug', 'artifact.rlib'), 'cargo-cache\n');
-      await mkdir(join(target, 'node_modules', 'pkg'), { recursive: true });
-      await writeFile(join(target, 'node_modules', 'pkg', 'index.js'), 'dep-cache\n');
-      await mkdir(join(target, '.aamf'), { recursive: true });
-      await writeFile(join(target, '.aamf', 'state.json'), '{"keep":true}\n');
-
-      const changes = manager();
-      await changes.begin('git-wave', { mode: 'full' });
-
-      // Verify manifest uses git-tree mode with treeHash and NO full-tree copy on disk
-      const scopeDirs = await readdir(join(state, 'target-change-sets'));
-      expect(scopeDirs).toHaveLength(1);
-      const scopeDir = join(state, 'target-change-sets', scopeDirs[0]!);
-      const manifest = JSON.parse(await readFile(join(scopeDir, 'manifest.json'), 'utf-8')) as {
-        mode: string;
-        treeHash?: string;
-      };
-      expect(manifest.mode).toBe('git-tree');
-      expect(manifest.treeHash).toMatch(/^[0-9a-f]{40}$/);
-      expect(await fileExists(join(scopeDir, 'tree'))).toBe(false);
-      expect(await fileExists(join(scopeDir, 'snapshot.index'))).toBe(false);
-
-      // Candidate modifies baseline files, deletes baseline files, creates nested files, tampers with .gitignore, and commits
-      await writeFile(join(target, 'tracked-clean.ts'), 'export const clean = 999;\n');
-      await rm(join(target, 'tracked-dirty.ts'));
-      await writeFile(join(target, 'tracked-deleted.ts'), 'recreated by candidate\n');
-      await writeFile(join(target, 'untracked-baseline.ts'), 'corrupted\n');
-      await mkdir(join(target, 'nested', 'deep'), { recursive: true });
-      await writeFile(join(target, 'nested', 'deep', 'candidate.ts'), 'candidate\n');
-      await writeFile(join(target, '.gitignore'), '# emptied by candidate\n');
-      git('add', 'tracked-clean.ts', 'tracked-deleted.ts', 'nested/deep/candidate.ts');
-      git('commit', '--quiet', '-m', 'candidate commit');
-
-      await changes.rollback('git-wave');
-
-      expect(git('rev-parse', 'HEAD')).toBe(baselineHead);
-      expect(await readFile(join(target, '.gitignore'), 'utf-8')).toBe('target/\nnode_modules/\n');
-      expect(await readFile(join(target, 'tracked-clean.ts'), 'utf-8')).toBe('export const clean = 1;\n');
-      expect(await readFile(join(target, 'tracked-dirty.ts'), 'utf-8')).toBe('export const dirty = 2;\n');
-      expect(await fileExists(join(target, 'tracked-deleted.ts'))).toBe(false);
-      expect(await readFile(join(target, 'untracked-baseline.ts'), 'utf-8')).toBe('export const baseline = true;\n');
-      expect(await fileExists(join(target, 'nested', 'deep', 'candidate.ts'))).toBe(false);
-      expect(await fileExists(join(target, 'nested'))).toBe(false);
-      expect(await readFile(join(target, 'target', 'debug', 'artifact.rlib'), 'utf-8')).toBe('cargo-cache\n');
-      expect(await readFile(join(target, 'node_modules', 'pkg', 'index.js'), 'utf-8')).toBe('dep-cache\n');
-      expect(await readFile(join(target, '.aamf', 'state.json'), 'utf-8')).toBe('{"keep":true}\n');
+  it('requires clean initial working tree when Git publication is enabled and publishes only the exact accepted change set', async () => {
+    const env = await setupFlowTest(async () => ({
+      agent: 'code-migrator', workItemId: '', exitCode: 0, success: true,
+      timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
+      outputPath: '', outputExists: false, extensions: {},
+    }), {
+      options: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
 
-    it('round-trips unborn HEAD repos with untracked baseline files and candidate commits', async () => {
-      await rm(join(target, '.git'), { recursive: true, force: true });
-      const git = initGitRepo(target);
+    try {
+      const targetDir = env.ctx.config.target.outputPath;
+      await initRepo(targetDir);
 
-      const changes = manager();
-      await changes.begin('unborn-scope', { mode: 'full' });
+      // Dirty existing repo fails fast when requireCleanExisting=true
+      await writeFile(join(targetDir, 'dirty.txt'), 'uncommitted\n');
+      await expect(ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true }))
+        .rejects.toThrow(/clean initial working tree/);
 
-      // Candidate modifies existing untracked file, adds a new file, and creates the first commit
-      await writeFile(join(target, 'existing.ts'), 'export const value = 42;\n');
-      await writeFile(join(target, 'added.ts'), 'new file\n');
-      git('add', '-A');
-      git('commit', '--quiet', '-m', 'first commit by candidate');
+      // Clean it up and verify accepted sibling + rejected sibling isolation
+      await rm(join(targetDir, 'dirty.txt'));
+      await ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true });
 
-      await changes.rollback('unborn-scope');
-
-      // HEAD must be unborn again and baseline untracked file restored
-      expect(() => git('rev-parse', '--verify', 'HEAD')).toThrow();
-      expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
-      expect(await fileExists(join(target, 'added.ts'))).toBe(false);
-    });
-
-    it('round-trips an empty unborn HEAD repo with zero baseline files', async () => {
-      await rm(target, { recursive: true, force: true });
-      await mkdir(target, { recursive: true });
-      const git = initGitRepo(target);
-
-      const changes = manager();
-      await changes.begin('empty-unborn', { mode: 'full' });
-
-      const scopeDirs = await readdir(join(state, 'target-change-sets'));
-      const manifest = JSON.parse(
-        await readFile(join(state, 'target-change-sets', scopeDirs[0]!, 'manifest.json'), 'utf-8'),
-      ) as { mode: string; treeHash?: string };
-      expect(manifest.mode).toBe('git-tree');
-      expect(manifest.treeHash).toBe('4b825dc642cb6eb9a060e54bf8d69288fbee4904');
-
-      await writeFile(join(target, 'created.ts'), 'candidate\n');
-      await changes.rollback('empty-unborn');
-
-      expect(() => git('rev-parse', '--verify', 'HEAD')).toThrow();
-      expect(await fileExists(join(target, 'created.ts'))).toBe(false);
-    });
-
-    it('captures same-length dirty edits even when file mtime matches the committed index entry (racy-git)', async () => {
-      await rm(join(target, '.git'), { recursive: true, force: true });
-      const git = initGitRepo(target);
-      git('config', 'core.trustctime', 'false');
-
-      const filePath = join(target, 'racy.ts');
-      const baselineContent = 'export const dirty = 1;\n';
-      const dirtyContent = 'export const dirty = 2;\n';
-      expect(dirtyContent.length).toBe(baselineContent.length);
-
-      await writeFile(filePath, baselineContent);
-      const fixedTime = new Date(Date.now() - 10_000);
-      await utimes(filePath, fixedTime, fixedTime);
-      git('add', '-A');
-      git('commit', '--quiet', '-m', 'baseline');
-
-      // Overwrite with same-length content and preserve the exact committed mtime.
-      const beforeStat = await stat(filePath);
-      await writeFile(filePath, dirtyContent);
-      await utimes(filePath, beforeStat.atime, beforeStat.mtime);
-
-      const changes = manager();
-      await changes.begin('racy-scope', { mode: 'full' });
-
-      await writeFile(filePath, 'export const dirty = 999;\n');
-      await changes.rollback('racy-scope');
-
-      expect(await readFile(filePath, 'utf-8')).toBe(dirtyContent);
-    });
-
-    it('round-trips a committed repo whose working tree has all files deleted before snapshot', async () => {
-      await rm(join(target, '.git'), { recursive: true, force: true });
-      const git = initGitRepo(target);
-      git('add', '-A');
-      git('commit', '--quiet', '-m', 'baseline');
-      const baselineHead = git('rev-parse', 'HEAD');
-
-      await rm(join(target, 'existing.ts'));
-
-      const changes = manager();
-      await changes.begin('empty-working-tree', { mode: 'full' });
-
-      const scopeDirs = await readdir(join(state, 'target-change-sets'));
-      const manifest = JSON.parse(
-        await readFile(join(state, 'target-change-sets', scopeDirs[0]!, 'manifest.json'), 'utf-8'),
-      ) as { mode: string; treeHash?: string };
-      expect(manifest.mode).toBe('git-tree');
-      expect(manifest.treeHash).toBe('4b825dc642cb6eb9a060e54bf8d69288fbee4904');
-
-      await writeFile(join(target, 'existing.ts'), 'recreated by candidate\n');
-      await writeFile(join(target, 'extra.ts'), 'candidate\n');
-      await changes.rollback('empty-working-tree');
-
-      expect(git('rev-parse', 'HEAD')).toBe(baselineHead);
-      expect(await fileExists(join(target, 'existing.ts'))).toBe(false);
-      expect(await fileExists(join(target, 'extra.ts'))).toBe(false);
-    });
-
-    it('handles file-to-directory and directory-to-file path swaps during git-tree rollback', async () => {
-      await rm(join(target, '.git'), { recursive: true, force: true });
-      const git = initGitRepo(target);
-      await mkdir(join(target, 'dir-was'), { recursive: true });
-      await writeFile(join(target, 'dir-was', 'child.ts'), 'child\n');
-      await writeFile(join(target, 'file-was'), 'file content\n');
-      git('add', '-A');
-      git('commit', '--quiet', '-m', 'baseline');
-
-      const changes = manager();
-      await changes.begin('swap-scope', { mode: 'full' });
-
-      await rm(join(target, 'dir-was'), { recursive: true, force: true });
-      await writeFile(join(target, 'dir-was'), 'now a file\n');
-      await rm(join(target, 'file-was'));
-      await mkdir(join(target, 'file-was'), { recursive: true });
-      await writeFile(join(target, 'file-was', 'nested.ts'), 'now a dir\n');
-
-      await changes.rollback('swap-scope');
-
-      expect(await readFile(join(target, 'dir-was', 'child.ts'), 'utf-8')).toBe('child\n');
-      expect(await readFile(join(target, 'file-was'), 'utf-8')).toBe('file content\n');
-    });
-
-    it('falls back to filesystem copy when targetRoot is a subdirectory of a parent git repo', async () => {
-      await rm(join(target, '.git'), { recursive: true, force: true });
-      const parentGit = initGitRepo(root);
-      const subTarget = join(root, 'nested-target');
-      await mkdir(subTarget, { recursive: true });
-      await writeFile(join(subTarget, 'app.ts'), 'export const v = 1;\n');
-      parentGit('add', '-A');
-      parentGit('commit', '--quiet', '-m', 'parent commit');
-      const parentHead = parentGit('rev-parse', 'HEAD');
-
-      const subChanges = new TargetChangeSetManager(subTarget, state, {
-        info: vi.fn(),
-        warn: vi.fn(),
+      // Accepted sibling 1
+      await env.ctx.targetChanges.begin('sibling-1');
+      await writeFile(join(targetDir, 'accepted-sibling.ts'), 'export const ok = 1;\n');
+      await finalizeAcceptedTransaction(env.ctx, 'sibling-1', {
+        commitMessage: 'aamf: accept sibling-1',
       });
-      await subChanges.begin('sub-scope', { mode: 'full' });
+      const acceptedHead = git(targetDir, 'rev-parse', 'HEAD');
 
-      const scopeDirs = await readdir(join(state, 'target-change-sets'));
-      const manifest = JSON.parse(
-        await readFile(join(state, 'target-change-sets', scopeDirs[0]!, 'manifest.json'), 'utf-8'),
-      ) as { mode: string; git?: unknown };
-      expect(manifest.mode).toBe('full');
-      expect(manifest.git).toBeUndefined();
+      // Rejected sibling 2
+      await env.ctx.targetChanges.begin('sibling-2');
+      await writeFile(join(targetDir, 'rejected-sibling.ts'), 'export const bad = 2;\n');
+      await writeFile(join(targetDir, 'accepted-sibling.ts'), 'export const corrupted = 99;\n');
+      await env.ctx.targetChanges.rollback('sibling-2');
 
-      await writeFile(join(subTarget, 'app.ts'), 'export const v = 2;\n');
-      await subChanges.rollback('sub-scope');
+      // Accepted sibling and published history are completely unaffected
+      expect(git(targetDir, 'rev-parse', 'HEAD')).toBe(acceptedHead);
+      expect(git(targetDir, 'status', '--porcelain')).toBe('');
+      expect(await readFile(join(targetDir, 'accepted-sibling.ts'), 'utf-8')).toBe('export const ok = 1;\n');
+      expect(await fileExists(join(targetDir, 'rejected-sibling.ts'))).toBe(false);
+    } finally {
+      await env.cleanup();
+    }
+  });
 
-      expect(await readFile(join(subTarget, 'app.ts'), 'utf-8')).toBe('export const v = 1;\n');
-      expect(parentGit('rev-parse', 'HEAD')).toBe(parentHead);
+  it('preserves accepted work on disk and blocks advancement when Git publication fails', async () => {
+    const env = await setupFlowTest(async () => ({
+      agent: 'code-migrator', workItemId: '', exitCode: 0, success: true,
+      timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
+      outputPath: '', outputExists: false, extensions: {},
+    }), {
+      options: { git: { enabled: true, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
 
-    it('recovers pending git-tree snapshots via recoverPending after a crash', async () => {
-      await rm(join(target, '.git'), { recursive: true, force: true });
-      const git = initGitRepo(target);
-      git('add', '-A');
-      git('commit', '--quiet', '-m', 'baseline');
-      const baselineHead = git('rev-parse', 'HEAD');
+    try {
+      const targetDir = env.ctx.config.target.outputPath;
+      // Target is NOT a git repo and autoInit=false -> publication fails
+      await env.ctx.targetChanges.begin('tx-pub-fail');
+      await writeFile(join(targetDir, 'good.ts'), 'export const preserved = true;\n');
 
-      const beforeCrash = manager();
-      beforeCrash.bindTask('task-1', 'wave-0');
-      await beforeCrash.begin('wave-0', { mode: 'full' });
-      await writeFile(join(target, 'existing.ts'), 'partial wave\n');
-      await writeFile(join(target, 'extra.ts'), 'extra\n');
-      await beforeCrash.begin('task-1/minor-repass', { mode: 'tracked', files: ['existing.ts'] });
-      await writeFile(join(target, 'existing.ts'), 'repass regression\n');
+      await expect(
+        finalizeAcceptedTransaction(env.ctx, 'tx-pub-fail', {
+          commitMessage: 'aamf: publish fails',
+        }),
+      ).rejects.toBeInstanceOf(GitPublicationError);
 
-      const afterCrash = manager();
-      await expect(afterCrash.recoverPending()).resolves.toEqual({
-        scopeId: 'wave-0',
-        taskIds: ['task-1'],
-      });
-
-      expect(git('rev-parse', 'HEAD')).toBe(baselineHead);
-      expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
-      expect(await fileExists(join(target, 'extra.ts'))).toBe(false);
-      expect(await afterCrash.has('wave-0')).toBe(false);
-    });
+      // Accepted work is preserved on disk and journal remains 'accepted'
+      expect(await readFile(join(targetDir, 'good.ts'), 'utf-8')).toBe('export const preserved = true;\n');
+      const entry = await env.ctx.targetChanges.getJournalEntry('tx-pub-fail');
+      expect(entry?.status).toBe('accepted');
+    } finally {
+      await env.cleanup();
+    }
   });
 });

@@ -19,7 +19,7 @@ afterEach(async () => {
   await Promise.all(temporaryRoots.splice(0).map(root => rm(root, { recursive: true, force: true })));
 });
 
-async function createFixture(options: { git?: boolean; executionMode?: 'per-task' | 'wave-barrier' | 'sync-epoch' } = {}): Promise<{ root: string; configPath: string; targetDir: string }> {
+async function createFixture(options: { git?: boolean; executionMode?: 'per-task' | 'sync-epoch' } = {}): Promise<{ root: string; configPath: string; targetDir: string }> {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-no-network-flow-')));
   temporaryRoots.push(root);
   const sourceDir = join(root, 'source');
@@ -117,7 +117,7 @@ async function initializeTargetRepository(targetDir: string): Promise<string> {
 }
 
 describe('deterministic no-network full flow', () => {
-  it.each(['per-task', 'wave-barrier', 'sync-epoch'] as const)(
+  it.each(['per-task', 'sync-epoch'] as const)(
     'runs the production runtime, Lore index, Cadre flow, checkpoint, and reports in %s mode without a live agent',
     async executionMode => {
     const fixture = await createFixture({ executionMode });
@@ -181,8 +181,8 @@ describe('deterministic no-network full flow', () => {
       'aamf-migration/migration-planning',
       'aamf-migration/final-parity-loop',
       'aamf-migration/final-parity-convergence-gate',
-      'aamf-migration/finalization',
-      'aamf-migration/phase-6-promote',
+      'aamf-migration/e2e-suite-writers',
+      'aamf-migration/documentation-writer',
       'aamf-migration/completion',
     ]));
     },
@@ -343,7 +343,7 @@ describe('deterministic no-network full flow', () => {
       info: () => undefined,
       warn: () => undefined,
     });
-    await changes.begin('phase-6-finalization', { mode: 'full' });
+    await changes.begin('phase-6-finalization');
     await writeFile(join(fixture.targetDir, 'crash-only.ts'), 'unvalidated\n');
 
     const launcher = new ScriptedAgentLauncher();

@@ -58,7 +58,7 @@ function assertDagExecutionOrder(
 }
 
 describe('compiled-target multi-unit deterministic simulation', () => {
-  it.each(['per-task', 'wave-barrier', 'sync-epoch'] as const)(
+  it.each(['per-task', 'sync-epoch'] as const)(
     'runs preflight + Phases 0–8 with real compilation, tests, lint, oracle, and idiomatic refactor in %s mode',
     async (executionMode) => {
       const fixture = await createCompiledSimulationFixture({

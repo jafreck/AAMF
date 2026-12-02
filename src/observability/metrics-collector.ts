@@ -13,15 +13,15 @@ import type { InvocationMetric } from '../agents/types.js';
 // ─── Aggregate Types ─────────────────────────────────────────────────────────
 
 export interface Phase4MetricsSnapshot {
-  executionMode: 'per-task' | 'wave-barrier' | 'sync-epoch';
+  executionMode: 'per-task' | 'sync-epoch';
   phase4DurationMs: number;
   completedTaskCount: number;
-  plannedWaveCount: number;
-  waveCount: number;
-  waveValidationRuns: number;
-  waveConvergenceIterations: number;
-  waveConvergenceFailures: number;
-  waveConvergenceLimitHits: number;
+  plannedEpochCount: number;
+  epochCount: number;
+  epochValidationRuns: number;
+  epochConvergenceIterations: number;
+  epochConvergenceFailures: number;
+  epochConvergenceLimitHits: number;
   buildCommandRuns: number;
   testCommandRuns: number;
   formatCommandRuns: number;
@@ -58,23 +58,23 @@ export interface MetricsAggregate {
   /** Routed invocations (tier != normal) that succeeded on first attempt. */
   retriesAvoidedByRouting: number;
   /** Phase 4 execution strategy used for this run. */
-  phase4ExecutionMode: 'per-task' | 'wave-barrier' | 'sync-epoch' | 'unknown';
+  phase4ExecutionMode: 'per-task' | 'sync-epoch' | 'unknown';
   /** Total duration of phase 4 in milliseconds. */
   phase4DurationMs: number;
   /** Number of phase 4 tasks marked completed. */
   completedPhase4Tasks: number;
-  /** Number of migration waves precomputed before execution begins. */
-  plannedWaveCount: number;
-  /** Number of migration waves executed in wave-barrier mode. */
-  waveCount: number;
-  /** Number of build/test validation passes run after waves. */
-  waveValidationRuns: number;
-  /** Total convergence iterations attempted across waves. */
-  waveConvergenceIterations: number;
+  /** Number of sync-epochs precomputed before execution begins. */
+  plannedEpochCount: number;
+  /** Number of sync-epochs executed. */
+  epochCount: number;
+  /** Number of build/test validation passes run at epoch barriers. */
+  epochValidationRuns: number;
+  /** Total convergence iterations attempted across epochs. */
+  epochConvergenceIterations: number;
   /** Number of failed convergence checks before success/limit. */
-  waveConvergenceFailures: number;
-  /** Number of waves that hit the convergence iteration cap. */
-  waveConvergenceLimitHits: number;
+  epochConvergenceFailures: number;
+  /** Number of epochs that hit the convergence iteration cap. */
+  epochConvergenceLimitHits: number;
   /** Number of build command invocations in phase 4. */
   buildCommandRuns: number;
   /** Number of test command invocations in phase 4. */
@@ -236,7 +236,7 @@ export class MetricsCollector {
     const phase4TaskIds = new Set(
       this.metrics
         .filter(
-          (m) => m.phase === 4 && m.taskId.trim().length > 0 && !m.taskId.startsWith('wave-'),
+          (m) => m.phase === 4 && m.taskId.trim().length > 0 && !m.taskId.startsWith('epoch-'),
         )
         .map((m) => m.taskId),
     );
@@ -274,12 +274,12 @@ export class MetricsCollector {
       phase4ExecutionMode: this.phase4Snapshot?.executionMode ?? 'unknown',
       phase4DurationMs: this.phase4Snapshot?.phase4DurationMs ?? 0,
       completedPhase4Tasks,
-      plannedWaveCount: this.phase4Snapshot?.plannedWaveCount ?? 0,
-      waveCount: this.phase4Snapshot?.waveCount ?? 0,
-      waveValidationRuns: this.phase4Snapshot?.waveValidationRuns ?? 0,
-      waveConvergenceIterations: this.phase4Snapshot?.waveConvergenceIterations ?? 0,
-      waveConvergenceFailures: this.phase4Snapshot?.waveConvergenceFailures ?? 0,
-      waveConvergenceLimitHits: this.phase4Snapshot?.waveConvergenceLimitHits ?? 0,
+      plannedEpochCount: this.phase4Snapshot?.plannedEpochCount ?? 0,
+      epochCount: this.phase4Snapshot?.epochCount ?? 0,
+      epochValidationRuns: this.phase4Snapshot?.epochValidationRuns ?? 0,
+      epochConvergenceIterations: this.phase4Snapshot?.epochConvergenceIterations ?? 0,
+      epochConvergenceFailures: this.phase4Snapshot?.epochConvergenceFailures ?? 0,
+      epochConvergenceLimitHits: this.phase4Snapshot?.epochConvergenceLimitHits ?? 0,
       buildCommandRuns,
       testCommandRuns,
       formatCommandRuns,

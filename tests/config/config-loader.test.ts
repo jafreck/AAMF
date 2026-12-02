@@ -106,29 +106,45 @@ describe('Config Loader', () => {
     const config = await loadConfig(configPath);
     expect(config.options.maxParallelAgents).toBe(3);
     expect(config.options.maxRetriesPerTask).toBe(3);
-    expect(config.options.waveControl).toEqual({ maxConvergenceIterations: 3 });
+    expect(config.options.executionMode).toBe('sync-epoch');
+    expect(config.options.epochControl).toEqual({
+      levelsPerSync: 2,
+      testEveryNEpochs: 2,
+      preferCompilationUnitClosure: true,
+      maxConvergenceIterations: 3,
+    });
     expect(config.options.qualityPolicy).toBe('strict');
     expect(config.agentBackend.timeout).toBe(300_000);
     expect(config.agentBackend.cliCommand).toBe('copilot');
   });
 
-  it('should preserve wave execution options while resolving paths', async () => {
+  it('should preserve epoch execution options while resolving paths', async () => {
     const configPath = join(tempDir, 'migration.config.json');
     await writeFile(configPath, JSON.stringify({
       ...validConfig,
       source: { path: './relative-src', language: 'python' },
       target: { language: 'typescript', outputPath: './relative-out' },
       options: {
-        executionMode: 'wave-barrier',
-        waveControl: { maxConvergenceIterations: 6 },
+        executionMode: 'sync-epoch',
+        epochControl: {
+          levelsPerSync: 1,
+          testEveryNEpochs: 1,
+          preferCompilationUnitClosure: false,
+          maxConvergenceIterations: 6,
+        },
       },
     }));
 
     const config = await loadConfig(configPath);
     expect(config.source.path).toBe(join(tempDir, 'relative-src'));
     expect(config.target.outputPath).toBe(join(tempDir, 'relative-out'));
-    expect(config.options.executionMode).toBe('wave-barrier');
-    expect(config.options.waveControl).toEqual({ maxConvergenceIterations: 6 });
+    expect(config.options.executionMode).toBe('sync-epoch');
+    expect(config.options.epochControl).toEqual({
+      levelsPerSync: 1,
+      testEveryNEpochs: 1,
+      preferCompilationUnitClosure: false,
+      maxConvergenceIterations: 6,
+    });
   });
 
   it('should parse an explicit qualityPolicy value', async () => {

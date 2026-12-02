@@ -1,19 +1,38 @@
 /**
  * Phase 4 sync-epoch execution mode: epoch scheduling with compilation-unit
- * closure, epoch validation, convergence loop, and flow builder.
+ * closure, epoch validation, exclusive post-quiescence minor repasses,
+ * convergence loop, and transaction lifecycle.
  */
 
 import {
   defineFlow,
+  step,
+  loop,
+  parallel,
+  conditional,
   type FlowDefinition,
   type FlowNode,
 } from '@cadre-dev/framework/flow';
-import type { MigrationFlowContext } from '../context.js';
+import type { MigrationFlowContext, EpochValidationResult } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
+import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
-import { getQualityGateMode } from './shared.js';
-import { splitWaveIntoNonOverlappingBatches } from './phase4-substeps.js';
-import { appendBarrierGroupNodes, computeTopologicalWaves } from './phase4-wave-barrier.js';
+import {
+  finalizeEpochTransaction,
+  raiseTerminalExhaustion,
+  runCommand,
+  updateTargetIndex,
+} from './shared.js';
+import {
+  buildEpochTaskBranch,
+  completePhase4Tasks,
+  isStubsTask,
+  recoverEpochValidationFailure,
+  rollbackScopeCandidate,
+  runMinorRepassSubstep,
+  runTrackedPhase4TaskSubstep,
+  splitTasksIntoSafeParallelBatches,
+} from './phase4-substeps.js';
 
 export const SYNC_EPOCH_FLOW_ID = 'phase-4-sync-epoch';
 
@@ -34,22 +53,22 @@ export interface Epoch {
  * Group tasks into sync-epochs from topological levels.
  *
  * Algorithm:
- *   1. Build topological levels (reuses computeTopologicalWaves).
+ *   1. Build topological levels via the shared DAG traversal.
  *   2. Merge `levelsPerSync` consecutive levels into each epoch.
  *   3. When `preferCompilationUnitClosure` is true, expand the epoch
  *      boundary to pull in tasks from the next level(s) that share a
  *      compilation unit with tasks already admitted, as long as that
- *      does not violate dependency order (all predecessors are either
- *      in the current or earlier epochs).
+ *      does not violate dependency order.
  *
- * @throws {Error} if tasks cannot be fully scheduled.
+ * Per-level wave-barrier behavior is represented by:
+ *   `levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false`.
  */
 export function computeEpochs(
   tasks: MigrationTask[],
   levelsPerSync: number,
   preferCompilationUnitClosure: boolean,
 ): Epoch[] {
-  const levels = computeTopologicalWaves(tasks);
+  const levels = computeTopologicalLayers(tasks, { missingDependencyPolicy: 'ignore' });
   if (levels.length === 0) return [];
 
   const taskSet = new Set(tasks.map(t => t.id));
@@ -73,7 +92,6 @@ export function computeEpochs(
 
     let nextLevelIdx = endIdx;
 
-    // Compilation-unit closure expansion
     if (preferCompilationUnitClosure && nextLevelIdx < levels.length) {
       const epochTaskIds = new Set(epochTasks.map(t => t.id));
       const epochUnits = new Set<string>();
@@ -135,12 +153,44 @@ export function computeEpochs(
   return epochs;
 }
 
+export async function runEpochValidation(
+  ctx: MigrationFlowContext,
+  options: {
+    label: string;
+    taskId: string;
+    runTests: boolean;
+  },
+  signal: AbortSignal,
+): Promise<EpochValidationResult> {
+  if (ctx.phase4Snapshot) ctx.phase4Snapshot.epochValidationRuns++;
+  if (ctx.config.target.formatCommand) {
+    const format = await runCommand(
+      ctx, 'format', ctx.config.target.formatCommand, options.taskId, signal,
+    );
+    if (!format.success) ctx.logger.warn(`${options.label} format failed: ${format.error ?? 'unknown'}`);
+  }
+  const checks: Array<{ label: 'build' | 'lint' | 'test'; command?: string }> = [
+    { label: 'build', command: ctx.config.target.buildCommand },
+    { label: 'lint', command: ctx.config.target.lintCommand },
+    ...(options.runTests ? [{ label: 'test' as const, command: ctx.config.target.testCommand }] : []),
+  ];
+  for (const check of checks) {
+    if (!check.command) continue;
+    const result = await runCommand(ctx, check.label, check.command, options.taskId, signal);
+    if (!result.success) {
+      return { success: false, failedLabel: check.label, failedCommand: check.command, failure: result };
+    }
+  }
+  return { success: true };
+}
+
 /**
  * Build a sync-epoch nested flow from pre-computed epochs.
  *
- * Each epoch is a dependency-closed group of topological levels.
- * Build runs at every epoch boundary. Tests run every `testEveryNEpochs` epochs
- * and always at the final epoch.
+ * Each epoch owns a single shadow-Git transaction:
+ *   snapshot -> parallel non-overlapping generation batches -> quiesce ->
+ *   exclusive minor repasses -> validation/convergence -> durable accept ->
+ *   optional Git publication -> target index & completion checkpoint -> release.
  */
 export function buildSyncEpochFlow(
   ctx: MigrationFlowContext,
@@ -154,50 +204,182 @@ export function buildSyncEpochFlow(
     ? 'unlimited'
     : String(configuredMaxConvergence ?? 3);
   const testEveryN = epochConfig?.testEveryNEpochs ?? 2;
-  const gateMode = getQualityGateMode(ctx);
 
   for (let e = 0; e < epochs.length; e++) {
     const epoch = epochs[e]!;
     const epochTasks = epoch.tasks;
     const epochTaskIds = epochTasks.map(t => t.id);
-    const subLevels = computeTopologicalWaves(epochTasks);
-    const epochStages = subLevels.flatMap(level => splitWaveIntoNonOverlappingBatches(level));
+    const subLevels = computeTopologicalLayers(epochTasks, { missingDependencyPolicy: 'ignore' });
+    const epochStages = subLevels.flatMap(level => splitTasksIntoSafeParallelBatches(level));
     const isLastEpoch = e === epochs.length - 1;
     const runTestsThisEpoch = isLastEpoch || ((e + 1) % testEveryN === 0);
 
-    appendBarrierGroupNodes(nodes, {
-      index: e,
-      idPrefix: `epoch-${e}`,
-      label: `Epoch ${e}`,
-      barrierEnterSuffix: 'sync-enter',
-      validationCheck: 'epoch-validation',
-      prevDep: e > 0 ? [`epoch-${e - 1}-commit`] : undefined,
-      targetChangeScope: `phase-4-epoch-${e}`,
-      tasks: epochTasks,
-      batches: epochStages,
-      gateMode,
-      maxConvergence,
-      maxConvergenceLabel,
-      runTests: runTestsThisEpoch,
-      onStart: (context) => {
-        context.logger.info(
+    const idPrefix = `epoch-${e}`;
+    const label = `Epoch ${e}`;
+    const targetChangeScope = `phase-4-epoch-${e}`;
+    const startId = `${idPrefix}-start`;
+    const tasksId = `${idPrefix}-tasks`;
+    const minorRepassId = `${idPrefix}-minor-repass`;
+    const syncEnterId = `${idPrefix}-sync-enter`;
+    const convergenceId = `${idPrefix}-convergence`;
+    const validateId = `${idPrefix}-validate`;
+    const recoveryId = `${idPrefix}-recovery`;
+    const fixId = `${idPrefix}-fix`;
+    const checkId = `${idPrefix}-check`;
+    const commitId = `${idPrefix}-commit`;
+
+    nodes.push(step<MigrationFlowContext>({
+      id: startId,
+      dependsOn: e > 0 ? [`epoch-${e - 1}-commit`] : undefined,
+      run: async (c) => {
+        await c.context.targetChanges.begin(targetChangeScope, { taskIds: epochTaskIds });
+        if (c.context.phase4Snapshot) c.context.phase4Snapshot.epochCount++;
+        c.context.logger.info(
           `Epoch ${e}: migrating ${epochTasks.length} task(s) spanning level(s) [${epoch.levels.join(', ')}]`,
         );
         if (epochStages.length > 1) {
-          context.logger.info(
+          c.context.logger.info(
             `Epoch ${e}: split into ${epochStages.length} sequential stage(s) across ${subLevels.length} dependency level(s)`,
           );
         }
-        context.logger.event({ type: 'epoch-started', epoch: e, taskIds: epochTaskIds, levels: epoch.levels });
+        c.context.logger.event({ type: 'epoch-started', epoch: e, taskIds: epochTaskIds, levels: epoch.levels });
+        await c.context.progress.appendEpochLifecycle({ epoch: e, milestone: 'started' });
       },
-      onBarrierEnter: (context) => {
-        context.logger.event({ type: 'epoch-completed', epoch: e, taskIds: epochTaskIds, duration: 0 });
-        context.logger.event({ type: 'epoch-sync-entered', epoch: e });
+    }));
+
+    if (epochStages.length === 1) {
+      nodes.push(parallel<MigrationFlowContext>({
+        id: tasksId,
+        dependsOn: [startId],
+        branches: Object.fromEntries(epochStages[0]!.map(task => [
+          task.id,
+          buildEpochTaskBranch(task),
+        ])),
+      }));
+    } else {
+      let batchDependency = startId;
+      for (let batchIndex = 0; batchIndex < epochStages.length; batchIndex++) {
+        const batch = epochStages[batchIndex]!;
+        const batchId = `${idPrefix}-tasks-batch-${batchIndex}`;
+        nodes.push(parallel<MigrationFlowContext>({
+          id: batchId,
+          dependsOn: [batchDependency],
+          branches: Object.fromEntries(batch.map(task => [
+            task.id,
+            buildEpochTaskBranch(task),
+          ])),
+        }));
+        batchDependency = batchId;
+      }
+      nodes.push(step<MigrationFlowContext>({
+        id: tasksId,
+        dependsOn: [batchDependency],
+        run: async () => undefined,
+      }));
+    }
+
+    // Exclusive post-quiescence barrier: run speculative minor repasses serially
+    // so they never run inside concurrently mutating task branches.
+    nodes.push(step<MigrationFlowContext>({
+      id: minorRepassId,
+      dependsOn: [tasksId],
+      run: async (c) => {
+        for (const task of epochTasks) {
+          if (isStubsTask(task)) continue;
+          await runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
+            runMinorRepassSubstep(c.context, task, c.signal));
+        }
       },
-      onBarrierRelease: (context) => {
-        context.logger.event({ type: 'epoch-sync-released', epoch: e, duration: 0 });
+    }));
+
+    nodes.push(step<MigrationFlowContext>({
+      id: syncEnterId,
+      dependsOn: [minorRepassId],
+      run: async (c) => {
+        c.context.logger.event({ type: 'epoch-completed', epoch: e, taskIds: epochTaskIds, duration: 0 });
+        c.context.logger.event({ type: 'epoch-sync-entered', epoch: e });
+        await c.context.progress.appendEpochLifecycle({ epoch: e, milestone: 'completed' });
+        await c.context.progress.appendEpochLifecycle({ epoch: e, milestone: 'sync-entered' });
       },
-    });
+    }));
+
+    nodes.push(loop<MigrationFlowContext>({
+      id: convergenceId,
+      dependsOn: [syncEnterId],
+      maxIterations: maxConvergence,
+      do: [
+        step<MigrationFlowContext>({
+          id: validateId,
+          run: async (c) => runEpochValidation(
+            c.context,
+            { label, taskId: idPrefix, runTests: runTestsThisEpoch },
+            c.signal,
+          ),
+        }),
+        conditional<MigrationFlowContext>({
+          id: recoveryId,
+          when: (c) => {
+            const result = c.getStepOutput<EpochValidationResult>(validateId);
+            return result?.success === false;
+          },
+          then: [step<MigrationFlowContext>({
+            id: fixId,
+            run: async (c) => {
+              const validation = c.getStepOutput<EpochValidationResult>(validateId);
+              if (!validation) {
+                throw new Error(
+                  `${label} recovery triggered but no validation result found for step ${validateId}.`,
+                );
+              }
+              return recoverEpochValidationFailure(
+                c.context, e, epochTasks, validation, c.signal,
+              );
+            },
+          })],
+        }),
+      ],
+      until: (c) => {
+        const result = c.getStepOutput<EpochValidationResult>(validateId);
+        return result?.success === true;
+      },
+    }));
+
+    nodes.push(step<MigrationFlowContext>({
+      id: checkId,
+      dependsOn: [convergenceId],
+      run: async (c) => {
+        const result = c.getStepOutput<EpochValidationResult>(validateId);
+        if (result && !result.success) {
+          await rollbackScopeCandidate(c.context, targetChangeScope);
+          await raiseTerminalExhaustion(c.context, {
+            reasonCode: 'wave-convergence-exhausted',
+            wave: e,
+            check: 'epoch-validation',
+            summary: `${label} failed to converge after ${maxConvergenceLabel} iteration(s)`,
+          });
+        }
+      },
+    }));
+
+    nodes.push(step<MigrationFlowContext>({
+      id: commitId,
+      dependsOn: [checkId],
+      run: async (c) => {
+        const epochTargetFiles = [...new Set(epochTasks.flatMap(t => t.targetFiles))];
+        await finalizeEpochTransaction(
+          c.context,
+          targetChangeScope,
+          e,
+          epochTaskIds,
+          async () => {
+            await updateTargetIndex(c.context, epochTargetFiles, `Target index update for epoch ${e}`);
+            await completePhase4Tasks(c.context, epochTasks);
+          },
+        );
+        c.context.logger.event({ type: 'epoch-sync-released', epoch: e, duration: 0 });
+        await c.context.progress.appendEpochLifecycle({ epoch: e, milestone: 'sync-released' });
+      },
+    }));
   }
 
   return defineFlow(SYNC_EPOCH_FLOW_ID, nodes);

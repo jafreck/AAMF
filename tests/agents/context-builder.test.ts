@@ -144,11 +144,16 @@ describe('ContextBuilder', () => {
       const strategy = context.payload?.executionStrategy as Record<string, unknown>;
 
       expect(strategy).toBeDefined();
-      expect(strategy.executionMode).toBe('per-task');
+      expect(strategy.executionMode).toBe('sync-epoch');
       expect(strategy.maxParallelAgents).toBe(3);
       expect(strategy.maxRetriesPerTask).toBe(3);
       expect(strategy.requiresNonOverlappingTargets).toBe(true);
-      expect(strategy.waveControl).toEqual({ maxConvergenceIterations: 3 });
+      expect(strategy.epochControl).toEqual({
+        levelsPerSync: 2,
+        testEveryNEpochs: 2,
+        preferCompilationUnitClosure: true,
+        maxConvergenceIterations: 3,
+      });
       expect(strategy.buildCommand).toBeUndefined();
       expect(strategy.testCommand).toBeUndefined();
     });
@@ -171,8 +176,8 @@ describe('ContextBuilder', () => {
           buildConcurrency: 1,
           maxInfraRetries: 3,
           qualityPolicy: 'strict' as const,
-          executionMode: 'wave-barrier' as const,
-          waveControl: { maxConvergenceIterations: 5 },
+          executionMode: 'sync-epoch' as const,
+          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 5 },
           git: { enabled: false, autoInit: true, commitPerTask: true, authorName: 'AAMF Migration Bot', authorEmail: 'aamf@local.invalid' },
         },
       });
@@ -181,20 +186,25 @@ describe('ContextBuilder', () => {
       const context = await readJson<AgentContext>(contextPath);
       const strategy = context.payload?.executionStrategy as Record<string, unknown>;
 
-      expect(strategy.executionMode).toBe('wave-barrier');
+      expect(strategy.executionMode).toBe('sync-epoch');
       expect(strategy.maxParallelAgents).toBe(5);
       expect(strategy.maxRetriesPerTask).toBe(2);
-      expect(strategy.waveControl).toEqual({ maxConvergenceIterations: 5 });
+      expect(strategy.epochControl).toEqual({
+        levelsPerSync: 1,
+        testEveryNEpochs: 1,
+        preferCompilationUnitClosure: false,
+        maxConvergenceIterations: 5,
+      });
       expect(strategy.buildCommand).toBe('cargo build');
       expect(strategy.testCommand).toBe('cargo test');
       expect(strategy.requiresNonOverlappingTargets).toBe(true);
     });
 
-    it('should preserve unlimited wave convergence in migration-planner executionStrategy', async () => {
+    it('should preserve unlimited epoch convergence in migration-planner executionStrategy', async () => {
       const config = createMockConfig({
         options: {
-          executionMode: 'wave-barrier' as const,
-          waveControl: { maxConvergenceIterations: 0 },
+          executionMode: 'sync-epoch' as const,
+          epochControl: { levelsPerSync: 2, testEveryNEpochs: 2, preferCompilationUnitClosure: true, maxConvergenceIterations: 0 },
         },
       });
       const b = new ContextBuilder(config, progressDir, paths);
@@ -202,7 +212,12 @@ describe('ContextBuilder', () => {
       const context = await readJson<AgentContext>(contextPath);
       const strategy = context.payload?.executionStrategy as Record<string, unknown>;
 
-      expect(strategy.waveControl).toEqual({ maxConvergenceIterations: 0 });
+      expect(strategy.epochControl).toEqual({
+        levelsPerSync: 2,
+        testEveryNEpochs: 2,
+        preferCompilationUnitClosure: true,
+        maxConvergenceIterations: 0,
+      });
     });
 
     it('should route adjudicator to competing strategies file', async () => {

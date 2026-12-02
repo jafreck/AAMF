@@ -130,8 +130,13 @@ describe('MigrationConfigSchema', () => {
     expect(result.options.maxRetriesPerTask).toBe(3);
     expect(result.options.dryRun).toBe(false);
     expect(result.options.buildConcurrency).toBe(1);
-    expect(result.options.executionMode).toBe('per-task');
-    expect(result.options.waveControl?.maxConvergenceIterations).toBe(3);
+    expect(result.options.executionMode).toBe('sync-epoch');
+    expect(result.options.epochControl).toEqual({
+      levelsPerSync: 2,
+      testEveryNEpochs: 2,
+      preferCompilationUnitClosure: true,
+      maxConvergenceIterations: 3,
+    });
     expect(result.options.qualityPolicy).toBe('strict');
     expect(result.options.maxInfraRetries).toBe(3);
     expect(result.options.git?.enabled).toBe(true);
@@ -558,27 +563,35 @@ describe('MigrationConfigSchema', () => {
       })).toThrow(/agentDir/);
     });
 
-    it('should accept executionMode of wave-barrier', () => {
-      const result = MigrationConfigSchema.parse({
+    it('should accept executionMode of per-task and sync-epoch and reject wave-barrier', () => {
+      for (const mode of ['per-task', 'sync-epoch'] as const) {
+        const result = MigrationConfigSchema.parse({
+          ...validConfig,
+          options: { executionMode: mode },
+        });
+        expect(result.options.executionMode).toBe(mode);
+      }
+      expect(MigrationConfigSchema.safeParse({
         ...validConfig,
         options: { executionMode: 'wave-barrier' },
-      });
-      expect(result.options.executionMode).toBe('wave-barrier');
-      expect(result.options.waveControl).toEqual({ maxConvergenceIterations: 3 });
+      }).success).toBe(false);
     });
 
-    it('should reject invalid executionMode', () => {
-      const result = MigrationConfigSchema.safeParse({
+    it('should reject invalid executionMode and removed waveControl', () => {
+      expect(MigrationConfigSchema.safeParse({
         ...validConfig,
         options: { executionMode: 'serial-wave' },
-      });
-      expect(result.success).toBe(false);
-    });
-
-    it('should accept waveControl.maxConvergenceIterations of 0 (unlimited)', () => {
-      const result = MigrationConfigSchema.safeParse({
+      }).success).toBe(false);
+      expect(MigrationConfigSchema.safeParse({
         ...validConfig,
         options: { waveControl: { maxConvergenceIterations: 0 } },
+      }).success).toBe(false);
+    });
+
+    it('should accept epochControl.maxConvergenceIterations of 0 (unlimited)', () => {
+      const result = MigrationConfigSchema.safeParse({
+        ...validConfig,
+        options: { epochControl: { maxConvergenceIterations: 0 } },
       });
       expect(result.success).toBe(true);
     });

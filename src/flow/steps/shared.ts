@@ -38,11 +38,14 @@ export {
 } from './model-routing.js';
 
 export {
+  GitPublicationError,
   isGitAutomationEnabled,
   ensureGitRepositoryReady,
-  commitForPhase,
-  commitForTask,
-  commitForWave,
+  publishAcceptedTransaction,
+  finalizeAcceptedTransaction,
+  finalizePhaseTransaction,
+  finalizeTaskTransaction,
+  finalizeEpochTransaction,
 } from './git-automation.js';
 
 export {
@@ -150,7 +153,8 @@ export async function rollbackPhaseCandidate(
   phase: PhaseId,
   options?: { onlyIfPending?: boolean; stopTargetKbServer?: boolean },
 ): Promise<void> {
-  if (options?.onlyIfPending && !(await ctx.targetChanges.has(scopeId))) return;
+  const entry = await ctx.targetChanges.getJournalEntry(scopeId);
+  if (!entry || entry.status !== 'active') return;
   if (options?.stopTargetKbServer !== false && ctx.targetKbServer) {
     await ctx.targetKbServer.stop();
     ctx.targetKbServer = undefined;

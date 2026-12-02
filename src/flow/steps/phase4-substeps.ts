@@ -96,9 +96,23 @@ export async function completePhase4Tasks(
   if (ctx.phase4Snapshot) ctx.phase4Snapshot.completedTaskCount += newlyCompleted.length;
 }
 
-export function splitWaveIntoNonOverlappingBatches(tasks: MigrationTask[]): MigrationTask[][] {
-  return splitIntoNonOverlappingBatches(tasks, task => task.targetFiles);
+/**
+ * Partition tasks into safe parallel batches.
+ * Tasks with known disjoint targetFiles may run concurrently within a single
+ * epoch transaction; tasks with unknown/empty targetFiles run exclusively.
+ */
+export function splitTasksIntoSafeParallelBatches(tasks: MigrationTask[]): MigrationTask[][] {
+  const knownWriteTasks = tasks.filter(t => t.targetFiles.length > 0);
+  const unknownWriteTasks = tasks.filter(t => t.targetFiles.length === 0);
+  const batches = splitIntoNonOverlappingBatches(knownWriteTasks, task => task.targetFiles);
+  for (const exclusiveTask of unknownWriteTasks) {
+    batches.push([exclusiveTask]);
+  }
+  return batches;
 }
+
+/** @deprecated Prefer splitTasksIntoSafeParallelBatches. */
+export const splitWaveIntoNonOverlappingBatches = splitTasksIntoSafeParallelBatches;
 
 export async function runTrackedPhase4TaskSubstep<T>(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
@@ -108,6 +122,10 @@ export async function runTrackedPhase4TaskSubstep<T>(
 ): Promise<T> {
   if (flowCtx.context.checkpoint.getState().completedTasks.includes(task.id)) {
     return undefined as T;
+  }
+  const scopeId = flowCtx.context.targetChanges.scopeForTask(task.id);
+  if (!flowCtx.context.targetChanges.isSharedTaskScope(task.id)) {
+    await flowCtx.context.targetChanges.begin(scopeId, { taskIds: [task.id] });
   }
   if (substep === 'migrate') await markPhase4TaskStarted(flowCtx.context, task.id);
   try {
@@ -153,9 +171,13 @@ export async function resolveTaskCommand(
   return command;
 }
 
-export function buildWaveTaskBranch(
+/**
+ * Build the per-task branch inside an epoch's parallel generation stage.
+ * Speculative minor repasses are deliberately excluded from concurrent branches
+ * and run at the exclusive post-quiescence barrier before epoch validation.
+ */
+export function buildEpochTaskBranch(
   task: MigrationTask,
-  _gateMode?: ReturnType<typeof getQualityGateMode>,
 ): FlowNode<MigrationFlowContext>[] {
   const branchSteps: FlowNode<MigrationFlowContext>[] = [
     step<MigrationFlowContext>({
@@ -176,11 +198,6 @@ export function buildWaveTaskBranch(
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
           runParityGateSubstep(c.context, task, c.signal)),
       }),
-      step<MigrationFlowContext>({
-        id: `${task.id}/minor-repass`,
-        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
-          runMinorRepassSubstep(c.context, task, c.signal)),
-      }),
     );
   }
   branchSteps.push(
@@ -188,11 +205,6 @@ export function buildWaveTaskBranch(
       id: `${task.id}/test-writer`,
       run: (c) => runTrackedPhase4TaskSubstep(c, task, 'test-writer', () =>
         runTestWriterSubstep(c.context, task, c.signal)),
-    }),
-    step<MigrationFlowContext>({
-      id: `${task.id}/target-index`,
-      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'target-index', () =>
-        runTargetIndexSubstep(c.context, task)),
     }),
   );
   return branchSteps;
@@ -207,14 +219,9 @@ export async function runMigrateSubstep(
   remediationContext?: RemediationContext,
 ): Promise<{ durationMs: number }> {
   const changeScope = ctx.targetChanges.scopeForTask(task.id);
-  const executionMode = ctx.config.options.executionMode ?? 'per-task';
-  const changeMode = executionMode === 'per-task' && ctx.config.options.maxParallelAgents > 1
-    ? 'tracked'
-    : 'full';
-  await ctx.targetChanges.begin(changeScope, {
-    mode: changeMode,
-    files: task.targetFiles,
-  });
+  if (!ctx.targetChanges.isSharedTaskScope(task.id)) {
+    await ctx.targetChanges.begin(changeScope, { taskIds: [task.id] });
+  }
   const migratorCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
     kbEntry: task.knowledgeBaseRef, ...taskScopePayload(task),
@@ -313,11 +320,6 @@ export async function runMigrateSubstep(
     },
   });
 
-  await ctx.targetChanges.trackFiles(
-    changeScope,
-    migratorResult.extensions.outputFiles ?? task.targetFiles,
-  );
-
   recordTokens(ctx, migratorResult, PHASE.MIGRATION);
   if (!migratorResult.success) {
     await raiseTerminalExhaustion(ctx, {
@@ -398,10 +400,6 @@ export async function runTestWriterSubstep(
     signal,
   );
   recordTokens(ctx, testResult, PHASE.MIGRATION);
-  await ctx.targetChanges.trackFiles(
-    ctx.targetChanges.scopeForTask(task.id),
-    testResult.extensions.outputFiles ?? [],
-  );
   if (!testResult.success) {
     assertPhaseSuccess({
       phase: 4, name: 'Iterative Migration', success: false, duration: 0,
@@ -451,10 +449,6 @@ export async function runParityGateSubstep(
       const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id);
       const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
       recordTokens(ctx, recoveryResult, PHASE.MIGRATION);
-      await ctx.targetChanges.trackFiles(
-        ctx.targetChanges.scopeForTask(task.id),
-        recoveryResult.extensions.outputFiles ?? task.targetFiles,
-      );
       if (!recoveryResult.success) { ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`); continue; }
       if (resolverReducedScope(recoveryResult)) {
         ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
@@ -512,19 +506,17 @@ export async function runMinorRepassSubstep(
       kbEntry: task.knowledgeBaseRef, ...taskScopePayload(task),
       remediationContext: toAgentRemediationContext(minorRemediation),
     });
-    const repassScope = `${ctx.targetChanges.scopeForTask(task.id)}/${task.id}/minor-repass`;
-    await ctx.targetChanges.begin(repassScope, { mode: 'tracked', files: task.targetFiles });
+    const preRepassTree = await ctx.targetChanges.captureSnapshotTree();
     const repassResult = await launchAgentWithInfraRetry(
       ctx,
       buildInvocation(ctx, 'code-migrator', repassCtx, PHASE.MIGRATION, task.id),
       signal,
     );
     recordTokens(ctx, repassResult, PHASE.MIGRATION);
-    await ctx.targetChanges.trackFiles(repassScope, repassResult.extensions.outputFiles ?? task.targetFiles);
     if (repassResult.success) {
       const reParityResult = await invokeParityVerifier(ctx, task, signal);
       if (!isUsableParityResult(reParityResult)) {
-        await ctx.targetChanges.rollback(repassScope);
+        await ctx.targetChanges.restoreSnapshotTree(preRepassTree);
         assertPhaseSuccess({
           phase: 4, name: 'Iterative Migration', success: false, duration: 0,
           error: reParityResult.error ?? `Minor re-pass verification failed for ${task.id}`,
@@ -536,17 +528,15 @@ export async function runMinorRepassSubstep(
       const repassParity = ctx.parityResults.get(task.id);
       if (reParityResult.success && (repassParity?.parity === 'pass' || (repassParity && repassParity.issues.length === 0))) {
         ctx.logger.info(`Minor parity issues fully resolved for ${task.id}`);
-        await ctx.targetChanges.accept(repassScope);
       } else if (reParityResult.success && repassParity && repassParity.issues.every(i => i.severity === 'minor')) {
         ctx.logger.info(`${task.id} still has ${repassParity.issues.length} minor issue(s) — accepting`);
-        await ctx.targetChanges.accept(repassScope);
       } else {
         ctx.logger.warn(`${task.id} re-pass left unresolved parity issues - reverting`);
-        await ctx.targetChanges.rollback(repassScope);
+        await ctx.targetChanges.restoreSnapshotTree(preRepassTree);
         ctx.parityResults.set(task.id, currentResult);
       }
     } else {
-      await ctx.targetChanges.rollback(repassScope);
+      await ctx.targetChanges.restoreSnapshotTree(preRepassTree);
       ctx.logger.warn(`Code-migrator re-pass failed for ${task.id} — proceeding with existing minor issues`);
     }
   }
@@ -626,10 +616,10 @@ function buildWaveRecoveryTask(wave: number, waveCandidates: MigrationTask[]): M
   };
 }
 
-export async function recoverWaveValidationFailure(
+export async function recoverEpochValidationFailure(
   ctx: MigrationFlowContext,
-  wave: number,
-  waveCandidates: MigrationTask[],
+  epoch: number,
+  epochCandidates: MigrationTask[],
   validation: WaveValidationResult,
   signal: AbortSignal,
 ): Promise<boolean> {
@@ -637,20 +627,19 @@ export async function recoverWaveValidationFailure(
   const { failedLabel, failedCommand, failure } = validation;
   if (!failedLabel || !failedCommand || !failure) {
     throw new Error(
-      `Wave ${wave} validation failed but returned incomplete result ` +
-      `(failedLabel=${failedLabel}, failedCommand=${failedCommand}, failure=${!!failure}). ` +
-      `This is a runtime bug — WaveValidationResult must include failure details when success=false.`,
+      `Epoch ${epoch} validation failed but returned incomplete result ` +
+      `(failedLabel=${failedLabel}, failedCommand=${failedCommand}, failure=${!!failure}).`,
     );
   }
   if (failure.success) return true;
-  const waveTask = buildWaveRecoveryTask(wave, waveCandidates);
-  const artifactPaths = Array.from(new Set(waveCandidates.flatMap(t => [...t.sourceFiles, ...t.targetFiles])));
-  return runCommandWithRecovery(ctx, failedLabel, failedCommand, waveTask, {
-    initialFailure: failure, wave, retryScope: 'wave', artifactPaths,
+  const epochTask = buildWaveRecoveryTask(epoch, epochCandidates);
+  const artifactPaths = Array.from(new Set(epochCandidates.flatMap(t => [...t.sourceFiles, ...t.targetFiles])));
+  return runCommandWithRecovery(ctx, failedLabel, failedCommand, epochTask, {
+    initialFailure: failure, wave: epoch, retryScope: 'wave', artifactPaths,
     maxAttempts: 1,
     suppressTerminalOnExhaustion: true,
     signal,
-    failureSummary: failure.error ?? `Wave ${wave} ${failedLabel} failed`,
-    expectedSuccessCondition: `Wave ${wave} ${failedLabel} passes`,
+    failureSummary: failure.error ?? `Epoch ${epoch} ${failedLabel} failed`,
+    expectedSuccessCondition: `Epoch ${epoch} ${failedLabel} passes`,
   });
 }

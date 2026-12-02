@@ -23,7 +23,8 @@ describe('migrationFlow', () => {
     expect(ids).toContain('migration-planning');
     expect(ids).toContain('iterative-migration');
     expect(ids).toContain('final-parity-loop');
-    expect(ids).toContain('finalization');
+    expect(ids).toContain('e2e-suite-writers');
+    expect(ids).toContain('documentation-writer');
     expect(ids).toContain('idiomatic-refactor-gate');
     expect(ids).toContain('completion');
   });
@@ -47,7 +48,8 @@ describe('migrationFlow', () => {
     expect(ids.indexOf('kb-construction')).toBeLessThan(ids.indexOf('migration-planning'));
     expect(ids.indexOf('migration-planning')).toBeLessThan(ids.indexOf('iterative-migration'));
     expect(ids.indexOf('iterative-migration')).toBeLessThan(ids.indexOf('final-parity-loop'));
-    expect(ids.indexOf('final-parity-loop')).toBeLessThan(ids.indexOf('finalization'));
+    expect(ids.indexOf('final-parity-loop')).toBeLessThan(ids.indexOf('e2e-suite-writers'));
+    expect(ids.indexOf('e2e-suite-writers')).toBeLessThan(ids.indexOf('documentation-writer'));
   });
 
   it('should have explicit dependsOn on all non-root nodes', () => {
@@ -61,7 +63,7 @@ describe('migrationFlow', () => {
     const nodeMap = new Map(migrationFlow.nodes.map(n => [n.id, n]));
     expect(nodeMap.get('budget-check-2')!.dependsOn).toContain('kb-construction');
     expect(nodeMap.get('budget-check-3')!.dependsOn).toContain('migration-planning');
-    expect(nodeMap.get('budget-check-4')!.dependsOn).toContain('phase-4-teardown');
+    expect(nodeMap.get('budget-check-4')!.dependsOn).toContain('iterative-migration');
   });
 });
 
@@ -102,7 +104,6 @@ describe('nodeIdToPhase', () => {
 
   it('should return 6 for all phase-6 nodes', () => {
     expect(nodeIdToPhase('e2e-test-plan')).toBe(6);
-    expect(nodeIdToPhase('finalization')).toBe(6);
     expect(nodeIdToPhase('e2e-suite-writers')).toBe(6);
     expect(nodeIdToPhase('documentation-writer')).toBe(6);
   });

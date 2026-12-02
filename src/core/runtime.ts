@@ -14,7 +14,7 @@ import { fileExists } from '../util/fs.js';
 import { formatDuration } from '../util/format.js';
 import { killAllActiveProcesses } from '../util/process.js';
 import { buildRuntimePaths } from './runtime-paths.js';
-import { MigrationRunLock } from './run-lock.js';
+import { MigrationRunLock, resolveCanonicalTargetLockPath } from './run-lock.js';
 import { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
 import { ContextBuilder } from '../agents/context-builder.js';
 import { MetricsCollector } from '../observability/metrics-collector.js';
@@ -99,6 +99,7 @@ export class MigrationRuntime {
   private flowContext?: MigrationFlowContext;
   private abortController?: AbortController;
   private runLock?: MigrationRunLock;
+  private targetLock?: MigrationRunLock;
   private shutdownListeners: Array<{ event: NodeJS.Signals | 'exit'; listener: (...args: unknown[]) => void }> = [];
   private shutdownInProgress = false;
   private resourcesCleaned = false;
@@ -203,14 +204,14 @@ export class MigrationRuntime {
         this.logger,
       );
       recoveredBeforeLoad = await startupTargetChanges.recoverPending();
-      if (recoveredBeforeLoad) {
+      if (recoveredBeforeLoad?.outcome === 'rolled-back') {
         await new TargetIndexer(
           this.paths.kbTargetDbFile,
           this.config.target.outputPath,
           this.logger,
         ).invalidate();
         this.logger.warn(
-          `Recovered pending target change set ${recoveredBeforeLoad.scopeId} before startup`,
+          `Rolled back unaccepted target transaction ${recoveredBeforeLoad.scopeId} before startup`,
         );
       }
     }
@@ -223,7 +224,10 @@ export class MigrationRuntime {
       fresh: !this.config.options.resume && !impliedResume,
       reuseKb: this.config.options.reuseKb,
     });
-    if (recoveredBeforeLoad && (this.config.options.resume || impliedResume)) {
+    if (
+      recoveredBeforeLoad?.outcome === 'rolled-back' &&
+      (this.config.options.resume || impliedResume)
+    ) {
       await this.invalidateRecoveredChangeSet(recoveredBeforeLoad);
     }
 
@@ -301,7 +305,7 @@ export class MigrationRuntime {
         : undefined,
     );
     const targetChanges = startupTargetChanges!;
-    if (recoveredBeforeLoad) {
+    if (recoveredBeforeLoad?.outcome === 'rolled-back') {
       this.progress.reconstructFromCheckpoint(this.checkpoint.getState());
       this.logger.warn(
         `Invalidated target index after recovering ${recoveredBeforeLoad.scopeId}`,
@@ -337,7 +341,6 @@ export class MigrationRuntime {
       peakConcurrency: 0,
       parityResults: new Map(),
       routingBudget: new RoutingBudgetTracker(),
-      deferGitCommits: false,
     };
     this.flowContext = flowContext;
 
@@ -352,9 +355,33 @@ export class MigrationRuntime {
     this.logger.event({ type: 'migration-started', projectName: this.config.projectName });
     await this.progress.appendEvent('Migration started');
 
-    // Ensure git is ready before flow execution
-    const { ensureGitRepositoryReady } = await import('../flow/steps/shared.js');
-    await ensureGitRepositoryReady(flowContext);
+    // Finish any durably accepted or published transaction recovered from a prior crash
+    // BEFORE enforcing clean initial working-tree preconditions.
+    const {
+      ensureGitRepositoryReady,
+      publishAcceptedTransaction,
+    } = await import('../flow/steps/shared.js');
+    if (
+      recoveredBeforeLoad &&
+      (recoveredBeforeLoad.outcome === 'accepted-pending-publish' ||
+        recoveredBeforeLoad.outcome === 'published-pending-release')
+    ) {
+      if (
+        recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&
+        recoveredBeforeLoad.entry.publication?.required
+      ) {
+        await publishAcceptedTransaction(flowContext, recoveredBeforeLoad.scopeId);
+      }
+      if (recoveredBeforeLoad.taskIds.length > 0 && (this.config.options.resume || impliedResume)) {
+        await this.checkpoint.completeTasks(
+          recoveredBeforeLoad.taskIds.map(taskId => ({ taskId })),
+        );
+      }
+      await targetChanges.release(recoveredBeforeLoad.scopeId);
+    }
+
+    // Ensure git is ready before flow execution (requires clean initial repo when publication is enabled)
+    await ensureGitRepositoryReady(flowContext, { requireCleanExisting: true });
 
     // Start KB server for resume if Phase 0 already completed
     const resumePoint = this.checkpoint.getResumePoint();
@@ -606,36 +633,63 @@ export class MigrationRuntime {
   }
 
   private async acquireRunLock(): Promise<void> {
-    this.runLock = new MigrationRunLock(
+    const stateLock = new MigrationRunLock(
       this.paths.runLockFile,
       this.logger,
       this.config.projectName,
       this.runId,
     );
-    await this.runLock.acquire();
+    await stateLock.acquire();
+    this.runLock = stateLock;
+
+    if (!this.config.options.dryRun) {
+      const { canonicalTargetPath, lockPath } = await resolveCanonicalTargetLockPath(
+        this.config.target.outputPath,
+      );
+      const targetLock = new MigrationRunLock(
+        lockPath,
+        this.logger,
+        this.config.projectName,
+        this.runId,
+        process.pid,
+        undefined,
+        canonicalTargetPath,
+      );
+      try {
+        await targetLock.acquire();
+        this.targetLock = targetLock;
+      } catch (err) {
+        await this.releaseRunLock();
+        throw err;
+      }
+    }
   }
 
   private async releaseRunLock(): Promise<void> {
-    if (!this.runLock) return;
-
-    const lock = this.runLock;
+    const locks = [this.targetLock, this.runLock];
+    this.targetLock = undefined;
     this.runLock = undefined;
-    try {
-      await lock.release();
-    } catch (err) {
-      this.logger.warn(`Failed to release migration run lock: ${err instanceof Error ? err.message : String(err)}`);
+    for (const lock of locks) {
+      if (!lock) continue;
+      try {
+        await lock.release();
+      } catch (err) {
+        this.logger.warn(`Failed to release migration run lock: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   }
 
   private releaseRunLockSync(): void {
-    if (!this.runLock) return;
-
-    const lock = this.runLock;
+    const locks = [this.targetLock, this.runLock];
+    this.targetLock = undefined;
     this.runLock = undefined;
-    try {
-      lock.releaseSync();
-    } catch {
-      // Best-effort
+    for (const lock of locks) {
+      if (!lock) continue;
+      try {
+        lock.releaseSync();
+      } catch {
+        // Best-effort
+      }
     }
   }
 
@@ -776,7 +830,7 @@ export class MigrationRuntime {
     if (embedder) await settle(() => embedder.dispose());
 
     const recoveredChangeSet = await context.targetChanges?.recoverPending().catch(() => undefined);
-    if (recoveredChangeSet) {
+    if (recoveredChangeSet?.outcome === 'rolled-back') {
       if (context.targetIndexer) await settle(() => context.targetIndexer!.invalidate());
       await settle(() => this.invalidateRecoveredChangeSet(recoveredChangeSet));
     }

@@ -330,10 +330,10 @@ describe.skipIf(!runE2E)('E2E zstd C → Rust Migration', () => {
     expect(await fileExists(summaryPath)).toBe(true);
     const summary = JSON.parse(await readFile(summaryPath, 'utf-8'));
 
-    expect(summary.phase4ExecutionMode).toBe('wave-barrier');
+    expect(summary.phase4ExecutionMode).toBe('sync-epoch');
     expect(summary.completedPhase4Tasks).toBeGreaterThan(0);
-    expect(summary.waveCount).toBeGreaterThan(0);
-    expect(summary.waveValidationRuns).toBeGreaterThan(0);
+    expect(summary.epochCount).toBeGreaterThan(0);
+    expect(summary.epochValidationRuns).toBeGreaterThan(0);
     expect(summary.waveConvergenceLimitHits).toBe(0);
     expect(summary.retryVolumePerCompletedTask).toBeGreaterThanOrEqual(0);
     expect(summary.commandRecoveryAttempts).toBeGreaterThanOrEqual(0);

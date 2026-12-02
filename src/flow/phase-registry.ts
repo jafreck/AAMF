@@ -15,7 +15,7 @@ export const SCAFFOLD_EXECUTION_NODE = 'migration-planning/scaffold';
  */
 export const PHASE_CURSOR_OUTPUT_KEYS = {
   '5': 'final-parity-loop/__cursor',
-  '6': 'finalization/__cursor',
+  '6': 'e2e-suite-writers/__cursor',
   '7': 'idiomatic-refactor-pipeline/__cursor',
 } as const;
 
@@ -33,7 +33,6 @@ export const NODE_PHASES: Readonly<Record<string, number>> = {
   'migration-planning': 3,
   'budget-check-3': 3,
   'iterative-migration': 4,
-  'phase-4-teardown': 4,
   'budget-check-4': 4,
   'final-parity-loop': 5,
   'final-parity-iteration': 5,
@@ -41,10 +40,8 @@ export const NODE_PHASES: Readonly<Record<string, number>> = {
   'oracle-verify': 5,
   'oracle-verify-run': 5,
   'e2e-test-plan': 6,
-  finalization: 6,
   'e2e-suite-writers': 6,
   'documentation-writer': 6,
-  'phase-6-promote': 6,
   'idiomatic-refactor-gate': 7,
   'idiomatic-refactor-pipeline': 7,
   completion: 8,
@@ -70,7 +67,7 @@ export const PHASE_BOUNDARY_NODE_IDS: readonly string[] = [
   'budget-check-3',
   'budget-check-4',
   'final-parity-convergence-gate',
-  'phase-6-promote',
+  'documentation-writer',
   'idiomatic-refactor-gate',
   'completion',
 ];

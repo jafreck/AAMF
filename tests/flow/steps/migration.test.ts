@@ -76,7 +76,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           lintCommand: 'lint',
           testCommand: 'test',
         },
-        options: { qualityPolicy: 'advisory' },
+        options: { executionMode: 'per-task', qualityPolicy: 'advisory' },
       });
       const spawnMod = await import('../../../src/util/process.js');
       const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
@@ -98,7 +98,9 @@ describe('buildPhase4Subflow (Phase 4)', () => {
     });
 
     it('registers fully qualified task scopes when built through the production subflow', async () => {
-      env = await setupFlowTestWithTasks(createMockLauncher(), [SINGLE_AUTH_TASK]);
+      env = await setupFlowTestWithTasks(createMockLauncher(), [SINGLE_AUTH_TASK], {
+        options: { executionMode: 'per-task' },
+      });
       (env.flowCtx as unknown as { executionPath: string[] }).executionPath = [
         'aamf-migration', 'iterative-migration',
       ];
@@ -164,7 +166,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         { ...makeTask('task-002'), targetFiles: ['src/shared.ts'] },
       ];
       env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-        options: { maxParallelAgents: 2, qualityPolicy: 'advisory' },
+        options: { executionMode: 'per-task', maxParallelAgents: 2, qualityPolicy: 'advisory' },
       });
 
       const flow = await buildPhase4Subflow(env.flowCtx);
@@ -174,29 +176,27 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect((task002Migrate as { dependsOn?: string[] }).dependsOn).toContain('task-001/complete');
     });
 
-    it('should allow distinct non-overlapping per-task targets to run in parallel when maxParallelAgents > 1', async () => {
+    it('should run per-task transactions serially even when maxParallelAgents > 1', async () => {
       const tasks: MigrationTask[] = [
         { ...SINGLE_AUTH_TASK, id: 'task-001', targetFiles: ['src/one.ts'] },
         { ...makeTask('task-002'), targetFiles: ['src/two.ts'] },
       ];
       env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-        options: { maxParallelAgents: 2, qualityPolicy: 'advisory' },
+        options: { executionMode: 'per-task', maxParallelAgents: 2, qualityPolicy: 'advisory' },
       });
 
-      expect(computePhase4Concurrency(env.ctx)).toBe(2);
+      expect(computePhase4Concurrency(env.ctx)).toBe(1);
       const flow = await buildPhase4Subflow(env.flowCtx);
       const task002Migrate = flow.nodes.find(node => node.id === 'task-002/migrate');
 
       expect(task002Migrate).toBeDefined();
-      expect((task002Migrate as { dependsOn?: string[] }).dependsOn ?? []).not.toContain('task-001/complete');
+      expect((task002Migrate as { dependsOn?: string[] }).dependsOn ?? []).toContain('task-001/complete');
 
-      // Concurrent per-task execution uses tracked rollback scopes so a failing task
-      // cannot revert a sibling task's files.
       const beginSpy = vi.spyOn(env.ctx.targetChanges, 'begin');
       const result = await runPhase4(env);
       expect(result.status).toBe('completed');
-      expect(beginSpy).toHaveBeenCalledWith('task-001', { mode: 'tracked', files: ['src/one.ts'] });
-      expect(beginSpy).toHaveBeenCalledWith('task-002', { mode: 'tracked', files: ['src/two.ts'] });
+      expect(beginSpy).toHaveBeenCalledWith('phase-4-task-task-001', { taskIds: ['task-001'] });
+      expect(beginSpy).toHaveBeenCalledWith('phase-4-task-task-002', { taskIds: ['task-002'] });
     });
 
     it('should serialize distinct per-task targets when maxParallelAgents is 1', async () => {
@@ -205,7 +205,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         { ...makeTask('task-002'), targetFiles: ['src/two.ts'] },
       ];
       env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-        options: { maxParallelAgents: 1, qualityPolicy: 'advisory' },
+        options: { executionMode: 'per-task', maxParallelAgents: 1, qualityPolicy: 'advisory' },
       });
 
       expect(computePhase4Concurrency(env.ctx)).toBe(1);
@@ -232,7 +232,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           lintCommand: 'npm run lint',
           testCommand: 'npm test',
         },
-        options: { qualityPolicy: 'strict' },
+        options: { executionMode: 'per-task', qualityPolicy: 'strict' },
       });
 
       const spawnMod = await import('../../../src/util/process.js');
@@ -297,7 +297,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           unitBuildCommand: 'cargo check -p {unit} --manifest-path {unitPath}/Cargo.toml',
           unitTestCommand: 'cargo test -p {unit}',
         },
-        options: { qualityPolicy: 'advisory' },
+        options: { executionMode: 'per-task', qualityPolicy: 'advisory' },
       });
       await writeFile(
         join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
@@ -360,8 +360,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
     it.each([
       { executionMode: 'per-task', qualityPolicy: 'strict', parity: 'partial', reviewAttempts: 1 },
       { executionMode: 'per-task', qualityPolicy: 'strict', parity: 'fail', reviewAttempts: 2 },
-      { executionMode: 'wave-barrier', qualityPolicy: 'strict', parity: 'partial', reviewAttempts: 2 },
-      { executionMode: 'wave-barrier', qualityPolicy: 'strict', parity: 'fail', reviewAttempts: 1 },
       { executionMode: 'sync-epoch', qualityPolicy: 'strict', parity: 'partial', reviewAttempts: 1 },
       { executionMode: 'sync-epoch', qualityPolicy: 'strict', parity: 'fail', reviewAttempts: 2 },
     ] as const)('should recover a schema-parsed needs-review report under $qualityPolicy in $executionMode mode with $parity parity', async ({ executionMode, qualityPolicy, parity, reviewAttempts }) => {
@@ -430,7 +428,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         },
       });
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        options: { executionMode: 'wave-barrier', qualityPolicy, maxRetriesPerTask },
+        options: { executionMode: 'sync-epoch', qualityPolicy, maxRetriesPerTask },
       });
       const eventSpy = vi.spyOn(env.logger, 'event');
 
@@ -445,7 +443,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(env.ctx.parityResults.get(SINGLE_AUTH_TASK.id)?.status).toBe('needs-review');
     });
 
-    it.each(['per-task', 'wave-barrier', 'sync-epoch'] as const)('should defer balanced-policy review in %s mode without marking parity passed', async executionMode => {
+    it.each(['per-task', 'sync-epoch'] as const)('should defer advisory-policy review in %s mode without marking parity passed', async executionMode => {
       env = await setupFlowTestWithTasks(createMockLauncher({
         'parity-verifier': {
           success: false,
@@ -571,7 +569,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       env = await setupFlowTestWithTasks(createMockLauncher({
         'test-writer': { success: false, exitCode, error: 'test-writer failed', extensions: { failureKind } },
       }), [SINGLE_AUTH_TASK], {
-        options: { executionMode: 'wave-barrier', qualityPolicy: 'strict', maxRetriesPerTask: 2 },
+        options: { executionMode: 'sync-epoch', qualityPolicy: 'strict', maxRetriesPerTask: 2 },
       });
 
       await expect(runPhase4(env)).rejects.toThrow('test-writer failed');
@@ -1023,7 +1021,9 @@ describe('buildPhase4Subflow (Phase 4)', () => {
 
     it('should skip completed substeps on resume', async () => {
       const launcherFn = createMockLauncher();
-      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK]);
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+        options: { executionMode: 'per-task' },
+      });
 
       // Pre-populate the Phase 4 nested flow checkpoint with completed execution IDs.
       // The framework skips nodes whose execution ID is already in completedExecutionIds.

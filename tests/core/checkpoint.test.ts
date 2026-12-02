@@ -575,8 +575,8 @@ describe('CheckpointManager', () => {
         ...PHASE_BOUNDARY_NODE_IDS.slice(0, 5).map(id => `${MIGRATION_FLOW_ID}/${id}`),
         'aamf-migration/final-parity-loop/iteration-1/final-parity-iteration',
         'aamf-migration/final-parity-convergence-gate',
-        'aamf-migration/finalization',
-        'aamf-migration/phase-6-promote',
+        'aamf-migration/e2e-suite-writers',
+        'aamf-migration/documentation-writer',
         'aamf-migration/idiomatic-refactor-gate',
       ],
       outputs: {
@@ -727,7 +727,6 @@ describe('CheckpointManager', () => {
         'aamf-migration/migration-planning',    // phase 3
         'aamf-migration/budget-check-3',        // phase 3
         'aamf-migration/iterative-migration',   // phase 4
-        'aamf-migration/phase-4-teardown',       // phase 4
         'aamf-migration/budget-check-4',        // phase 4
         'aamf-migration/final-parity-loop',     // phase 5
       ],
@@ -872,19 +871,19 @@ describe('CheckpointManager', () => {
           'aamf-migration/migration-planning/phase-3a',
           'aamf-migration/migration-planning/scaffold',
           'aamf-migration/final-parity-loop/0/final-parity-iteration',
-          'aamf-migration/finalization/e2e/e2e-suite-writers',
-          'aamf-migration/finalization/docs/documentation-writer',
+          'aamf-migration/e2e-suite-writers',
+          'aamf-migration/documentation-writer',
           'aamf-migration/idiomatic-refactor-gate/then/idiomatic-refactor-pipeline',
         ],
         outputs: {
-          'finalization/e2e/e2e-suite-writers': { stale: true },
+          'e2e-suite-writers/nested': { stale: true },
           'migration-planning': { retained: true },
           [PHASE_CURSOR_OUTPUT_KEYS['5']]: { iteration: 2, fixIndex: 3 },
           [PHASE_CURSOR_OUTPUT_KEYS['6']]: { completedAgents: ['documentation-writer'], completedSuites: ['suite'] },
           [PHASE_CURSOR_OUTPUT_KEYS['7']]: { iteration: 2, issueIndex: 3 },
         },
         executionOutputs: {
-          'aamf-migration/finalization/e2e/e2e-suite-writers': { stale: true },
+          'aamf-migration/e2e-suite-writers': { stale: true },
         },
       };
       await manager.save(state);
@@ -904,9 +903,9 @@ describe('CheckpointManager', () => {
         const flowCheckpoint = reset.__flowCheckpoint!;
         if (fromPhase <= 6) {
           expect(flowCheckpoint.completedExecutionIds).not.toContain(
-            'aamf-migration/finalization/e2e/e2e-suite-writers',
+            'aamf-migration/e2e-suite-writers',
           );
-          expect(flowCheckpoint.outputs).not.toHaveProperty('finalization/e2e/e2e-suite-writers');
+          expect(flowCheckpoint.outputs).not.toHaveProperty('e2e-suite-writers/nested');
         }
       }
       if (fromPhase <= 4) {

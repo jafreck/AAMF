@@ -13,7 +13,6 @@ import {
   gate,
   conditional,
   loop,
-  parallel,
   subflow,
   type FlowDefinition,
   type FlowNode,
@@ -41,7 +40,6 @@ import {
   launchE2eTestCrafter,
   launchE2eSuiteWriters,
   launchDocWriter,
-  promotePhase6Changes,
 } from './steps/finalization.js';
 import {
   runIdiomaticRefactorPipeline,
@@ -135,14 +133,9 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       contextMap: (ctx) => ctx.context,
       runnerOptions: (ctx) => computePhase4RunnerOptions(ctx.context),
     }),
-    step<MigrationFlowContext>({
-      id: 'phase-4-teardown',
-      dependsOn: ['iterative-migration'],
-      run: async (ctx) => { ctx.context.deferGitCommits = false; },
-    }),
     gate<MigrationFlowContext>({
       id: 'budget-check-4',
-      dependsOn: ['phase-4-teardown'],
+      dependsOn: ['iterative-migration'],
       evaluate: budgetOk,
     }),
 
@@ -180,40 +173,27 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       ],
     }),
 
-    // ── Phase 6 — E2E Testing & Documentation (parallel) ──
+    // ── Phase 6 — E2E Testing & Documentation (bounded exclusive transactions) ──
     step<MigrationFlowContext>({
       id: 'e2e-test-plan',
       dependsOn: ['oracle-verify'],
       run: launchE2eTestCrafter,
     }),
-    parallel<MigrationFlowContext>({
-      id: 'finalization',
+    step<MigrationFlowContext>({
+      id: 'e2e-suite-writers',
       dependsOn: ['e2e-test-plan'],
-      branches: {
-        e2e: [
-          step<MigrationFlowContext>({
-            id: 'e2e-suite-writers',
-            run: launchE2eSuiteWriters,
-          }),
-        ],
-        docs: [
-          step<MigrationFlowContext>({
-            id: 'documentation-writer',
-            run: launchDocWriter,
-          }),
-        ],
-      },
+      run: launchE2eSuiteWriters,
     }),
     step<MigrationFlowContext>({
-      id: 'phase-6-promote',
-      dependsOn: ['finalization'],
-      run: promotePhase6Changes,
+      id: 'documentation-writer',
+      dependsOn: ['e2e-suite-writers'],
+      run: launchDocWriter,
     }),
 
     // ── Phase 7 — Idiomatic Refactor (optional, task-graph approach) ──
     conditional<MigrationFlowContext>({
       id: 'idiomatic-refactor-gate',
-      dependsOn: ['phase-6-promote'],
+      dependsOn: ['documentation-writer'],
       when: (ctx) => ctx.context.config.options.idiomaticRefactor?.enabled === true,
       then: [
         step<MigrationFlowContext>({
