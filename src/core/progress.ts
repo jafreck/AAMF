@@ -196,8 +196,8 @@ export class ProgressWriter {
     await this.writeCurrentState();
   }
 
-  /** Persist terminal fail-fast metadata for progress output. */
-  async setTerminalExhaustion(terminalExhaustion: TerminalExhaustionState): Promise<void> {
+  /** Persist or clear terminal fail-fast metadata for progress output. */
+  async setTerminalExhaustion(terminalExhaustion?: TerminalExhaustionState): Promise<void> {
     this.terminalExhaustion = terminalExhaustion;
     await this.writeCurrentState();
   }
@@ -221,8 +221,19 @@ export class ProgressWriter {
   }
 
   /** Write completion summary */
-  async finalize(result: { success: boolean; failedTasks: string[]; blockedTasks: string[]; totalDuration: number }): Promise<void> {
-    await this.appendEvent(result.success ? 'Migration completed successfully!' : 'Migration completed with issues.');
+  async finalize(result: {
+    success: boolean;
+    status?: string;
+    failedTasks: string[];
+    blockedTasks: string[];
+    totalDuration: number;
+  }): Promise<void> {
+    const message = result.success
+      ? 'Migration completed successfully!'
+      : result.status === 'partial'
+        ? 'Migration completed partially — quarantined tasks require human handoff.'
+        : 'Migration completed with issues.';
+    await this.appendEvent(message);
     await this.writeCurrentState();
   }
 

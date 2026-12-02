@@ -78,6 +78,18 @@ describe('migrationFlow', () => {
     expect(nodeMap.get('budget-check-3')!.dependsOn).toContain('phase-3-contracts');
     expect(nodeMap.get('budget-check-4')!.dependsOn).toContain('iterative-migration');
   });
+
+  it('should configure final-parity-loop maxIterations from options (default 3, custom, and 0 = unlimited)', () => {
+    const getFinalParityMax = (opts?: { finalParityMaxIterations?: number }) => {
+      const flow = createMigrationFlow(opts);
+      const loopNode = flow.nodes.find(n => n.id === 'final-parity-loop') as { maxIterations?: number } | undefined;
+      return loopNode?.maxIterations;
+    };
+
+    expect(getFinalParityMax()).toBe(3);
+    expect(getFinalParityMax({ finalParityMaxIterations: 7 })).toBe(7);
+    expect(getFinalParityMax({ finalParityMaxIterations: 0 })).toBe(Infinity);
+  });
 });
 
 // ─── nodeIdToPhase ───────────────────────────────────────────────────────────

@@ -257,6 +257,19 @@ export const MigrationConfigSchema = z.object({
       maxConvergenceIterations: 3,
     }),
     /**
+     * Maximum number of Phase 5 final parity check-and-fix iterations before
+     * failing convergence. Set to 0 for unlimited iterations. Default: 3.
+     */
+    finalParityMaxIterations: z.number().int().min(0).default(3),
+    /**
+     * Phase 4 policy when a task exhausts retries/recovery or an epoch fails convergence:
+     * - `halt` (default): fail fast and halt the migration immediately.
+     * - `quarantine`: roll back the failing task/epoch transaction, quarantine the
+     *   failing task(s) and their transitive dependents, continue unaffected work,
+     *   and finish with `status: 'partial'` (`success: false`) plus a handoff report.
+     */
+    onTaskExhaustion: z.enum(['halt', 'quarantine']).default('halt'),
+    /**
      * Quality gate policy for intermediate Phase 4 checks:
      * - `strict`: enforce Phase 4 per-task build, lint, test, and parity checks
      *   with recovery/blocking on failure.
@@ -423,6 +436,8 @@ export const MigrationConfigSchema = z.object({
       preferCompilationUnitClosure: true,
       maxConvergenceIterations: 3,
     },
+    finalParityMaxIterations: 3,
+    onTaskExhaustion: 'halt',
     qualityPolicy: 'strict',
     rateLimitBackoff: {
       initialDelayMs: 60_000,

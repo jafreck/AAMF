@@ -15,6 +15,7 @@ import type {
   AgentResult,
   MigrationTask,
   PriorRecoveryAttempt,
+  QuarantinedTaskRecord,
   RemediationContext,
 } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
@@ -22,11 +23,16 @@ import { ParityVerifierSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import {
+  BudgetExceededError,
+  MigrationError,
+  TerminalExhaustionError,
+  checkBudget,
   computeEscalationIncrementalCost,
   buildInvocation,
   launchAgentWithEvents,
   launchAgentWithInfraRetry,
   loadCompilationUnits,
+  normalizeFailureSummary,
   runCommand,
   runCommandWithRecovery,
   buildRemediationContext,
@@ -51,6 +57,163 @@ import type { Phase4TaskSubstep } from '../phase4-substeps.js';
 import { nodeIdToPhase } from '../phase-registry.js';
 import { PHASE } from '../phases.js';
 
+// ─── Quarantine Helpers ────────────────────────────────────────────────
+
+/**
+ * Compute all downstream transitive dependents of `seedTasks` in `allTasks`,
+ * preserving deterministic task order and attributing each dependent to the
+ * root-cause task ID that first reached it.
+ */
+export function computeTransitiveDependents(
+  allTasks: readonly MigrationTask[],
+  seedTasks: ReadonlyArray<{ taskId: string; rootCauseTaskId: string }>,
+): Array<{ taskId: string; rootCauseTaskId: string }> {
+  const dependentsByDep = new Map<string, string[]>();
+  for (const task of allTasks) {
+    for (const dep of task.dependencies) {
+      const list = dependentsByDep.get(dep) ?? [];
+      list.push(task.id);
+      dependentsByDep.set(dep, list);
+    }
+  }
+
+  const visited = new Set<string>(seedTasks.map(s => s.taskId));
+  const queue: Array<{ taskId: string; rootCauseTaskId: string }> = [...seedTasks];
+  const downstreamRootByTask = new Map<string, string>();
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const dependentId of dependentsByDep.get(current.taskId) ?? []) {
+      if (visited.has(dependentId)) continue;
+      visited.add(dependentId);
+      downstreamRootByTask.set(dependentId, current.rootCauseTaskId);
+      queue.push({ taskId: dependentId, rootCauseTaskId: current.rootCauseTaskId });
+    }
+  }
+
+  const ordered: Array<{ taskId: string; rootCauseTaskId: string }> = [];
+  for (const task of allTasks) {
+    const rootCauseTaskId = downstreamRootByTask.get(task.id);
+    if (rootCauseTaskId !== undefined) {
+      ordered.push({ taskId: task.id, rootCauseTaskId });
+    }
+  }
+  return ordered;
+}
+
+/**
+ * Determine whether a Phase 4 failure should be absorbed via task quarantine
+ * instead of halting the pipeline. Cancellation and token-budget errors are
+ * never quarantined.
+ */
+export function isQuarantinablePhase4Error(
+  ctx: MigrationFlowContext,
+  error: unknown,
+  signal?: AbortSignal,
+): boolean {
+  if (ctx.config.options.onTaskExhaustion !== 'quarantine') return false;
+  if (signal?.aborted || ctx.signal.aborted) return false;
+  if (error instanceof BudgetExceededError) return false;
+  if (!checkBudget(ctx)) return false;
+  return error instanceof TerminalExhaustionError || error instanceof MigrationError;
+}
+
+export function extractPhase4FailureSummary(error: unknown): string {
+  if (error instanceof TerminalExhaustionError) {
+    return normalizeFailureSummary(error.details.summary);
+  }
+  if (error instanceof MigrationError) {
+    return normalizeFailureSummary(error.result.error ?? error.message);
+  }
+  if (error instanceof Error) {
+    return normalizeFailureSummary(error.message);
+  }
+  return normalizeFailureSummary(String(error));
+}
+
+/**
+ * Quarantine one or more root-cause failing Phase 4 tasks plus any rolled-back
+ * sibling tasks and all transitive dependents across `allTasks`.
+ */
+export async function quarantinePhase4Tasks(
+  ctx: MigrationFlowContext,
+  allTasks: readonly MigrationTask[],
+  rootFailures: ReadonlyArray<{ taskId: string; summary: string }>,
+  extraUpstreamRecords: ReadonlyArray<{ taskId: string; rootCauseTaskId: string; summary: string }> = [],
+): Promise<QuarantinedTaskRecord[]> {
+  if (rootFailures.length === 0 && extraUpstreamRecords.length === 0) return [];
+  const quarantinedAt = new Date().toISOString();
+  const taskById = new Map(allTasks.map(t => [t.id, t]));
+  const records: QuarantinedTaskRecord[] = [];
+  const seen = new Set<string>();
+
+  for (const failure of rootFailures) {
+    if (seen.has(failure.taskId)) continue;
+    seen.add(failure.taskId);
+    records.push({
+      taskId: failure.taskId,
+      reason: 'exhausted',
+      rootCauseTaskId: failure.taskId,
+      summary: normalizeFailureSummary(failure.summary),
+      quarantinedAt,
+    });
+  }
+
+  for (const extra of extraUpstreamRecords) {
+    if (seen.has(extra.taskId)) continue;
+    seen.add(extra.taskId);
+    records.push({
+      taskId: extra.taskId,
+      reason: 'upstream-quarantined',
+      rootCauseTaskId: extra.rootCauseTaskId,
+      summary: normalizeFailureSummary(extra.summary),
+      quarantinedAt,
+    });
+  }
+
+  const seeds = records.map(r => ({ taskId: r.taskId, rootCauseTaskId: r.rootCauseTaskId }));
+  const dependents = computeTransitiveDependents(allTasks, seeds);
+  for (const dep of dependents) {
+    if (seen.has(dep.taskId)) continue;
+    seen.add(dep.taskId);
+    records.push({
+      taskId: dep.taskId,
+      reason: 'upstream-quarantined',
+      rootCauseTaskId: dep.rootCauseTaskId,
+      summary: `Skipped because upstream dependency ${dep.rootCauseTaskId} was quarantined`,
+      quarantinedAt,
+    });
+  }
+
+  for (const rec of records) {
+    ctx.parityResults.delete(rec.taskId);
+  }
+  await ctx.checkpoint.quarantineTasks(records);
+  await ctx.progress.setTerminalExhaustion(undefined);
+
+  for (const rec of records) {
+    const taskName = taskById.get(rec.taskId)?.name ?? rec.taskId;
+    ctx.logger.warn(
+      `Quarantined Phase 4 task ${rec.taskId} (${rec.reason}, rootCause=${rec.rootCauseTaskId}): ${rec.summary}`,
+    );
+    ctx.logger.event({
+      type: 'task-blocked',
+      taskId: rec.taskId,
+      name: taskName,
+      reason: rec.summary,
+    });
+    await ctx.progress.updateTask(rec.taskId, 'blocked', { error: rec.summary });
+  }
+
+  const rootIds = records.filter(r => r.reason === 'exhausted').map(r => r.taskId);
+  const skippedIds = records.filter(r => r.reason === 'upstream-quarantined').map(r => r.taskId);
+  await ctx.progress.appendEvent(
+    `Quarantined task(s) [${rootIds.join(', ')}]` +
+    (skippedIds.length > 0 ? ` and skipped dependent(s) [${skippedIds.join(', ')}]` : ''),
+  );
+  return records;
+}
+
 // ─── Rollback & Task Completion Helpers ────────────────────────────────
 
 async function invalidateRolledBackTarget(ctx: MigrationFlowContext): Promise<void> {
@@ -61,7 +224,11 @@ async function invalidateRolledBackTarget(ctx: MigrationFlowContext): Promise<vo
   if (ctx.targetIndexer) await ctx.targetIndexer.invalidate();
 }
 
-export async function rollbackTaskCandidate(ctx: MigrationFlowContext, taskId: string): Promise<void> {
+export async function rollbackTaskCandidate(
+  ctx: MigrationFlowContext,
+  taskId: string,
+  options?: { preserveFlowCheckpoint?: boolean },
+): Promise<void> {
   // A shared epoch scope is rolled back only after its parallel work has quiesced.
   if (ctx.targetChanges.isSharedTaskScope(taskId)) return;
   const scopeId = ctx.targetChanges.scopeForTask(taskId);
@@ -69,11 +236,13 @@ export async function rollbackTaskCandidate(ctx: MigrationFlowContext, taskId: s
   const rolledBack = await ctx.targetChanges.rollbackTask(taskId);
   if (rolledBack) {
     await invalidateRolledBackTarget(ctx);
-    await ctx.checkpoint.invalidatePhase4Tasks(
-      [taskId],
-      nodeIdToPhase,
-      entry?.executionScopePrefix,
-    );
+    if (!options?.preserveFlowCheckpoint) {
+      await ctx.checkpoint.invalidatePhase4Tasks(
+        [taskId],
+        nodeIdToPhase,
+        entry?.executionScopePrefix,
+      );
+    }
   }
 }
 
@@ -82,16 +251,19 @@ export async function rollbackScopeCandidate(
   scopeId: string,
   taskIds: readonly string[] = [],
   executionPrefix?: string,
+  options?: { preserveFlowCheckpoint?: boolean },
 ): Promise<void> {
   const entry = await ctx.targetChanges.getJournalEntry(scopeId);
   if (!entry || entry.status !== 'active') return;
   await ctx.targetChanges.rollback(scopeId);
   await invalidateRolledBackTarget(ctx);
-  await ctx.checkpoint.invalidatePhase4Tasks(
-    taskIds.length > 0 ? taskIds : entry.taskIds,
-    nodeIdToPhase,
-    executionPrefix ?? entry.executionScopePrefix,
-  );
+  if (!options?.preserveFlowCheckpoint) {
+    await ctx.checkpoint.invalidatePhase4Tasks(
+      taskIds.length > 0 ? taskIds : entry.taskIds,
+      nodeIdToPhase,
+      executionPrefix ?? entry.executionScopePrefix,
+    );
+  }
 }
 
 export async function completePhase4Tasks(
@@ -134,20 +306,55 @@ export function splitTasksIntoSafeParallelBatches(tasks: MigrationTask[]): Migra
 /** @deprecated Prefer splitTasksIntoSafeParallelBatches. */
 export const splitWaveIntoNonOverlappingBatches = splitTasksIntoSafeParallelBatches;
 
+export interface TrackedPhase4SubstepOptions {
+  /** Full Phase 4 task graph for computing transitive dependents on quarantine. */
+  allTasks?: readonly MigrationTask[];
+  /** Optional predicate to skip execution (e.g. task already failed/quarantined in current epoch). */
+  shouldSkip?: () => boolean;
+  /** Callback invoked when a shared-scope (epoch) task hits a quarantinable error. */
+  onQuarantinedFailure?: (taskId: string, summary: string) => void;
+  /** True when the caller (sync-epoch stage) owns transaction begin/rollback/quarantine. */
+  managedByEpoch?: boolean;
+}
+
 export async function runTrackedPhase4TaskSubstep<T>(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
   task: MigrationTask,
   substep: Phase4TaskSubstep,
   action: () => Promise<T>,
+  options?: TrackedPhase4SubstepOptions,
 ): Promise<T> {
+  if (flowCtx.context.checkpoint.isTaskQuarantined(task.id) || options?.shouldSkip?.()) {
+    return undefined as T;
+  }
+  const epochManaged = Boolean(options?.managedByEpoch || options?.onQuarantinedFailure);
   const scopeId = flowCtx.context.targetChanges.scopeForTask(task.id);
-  if (!flowCtx.context.targetChanges.isSharedTaskScope(task.id)) {
+  if (!flowCtx.context.targetChanges.isSharedTaskScope(task.id) && !epochManaged) {
     await flowCtx.context.targetChanges.begin(scopeId, { taskIds: [task.id] });
   }
   if (substep === 'migrate') recordPhase4TaskStart(flowCtx.context, task.id);
   try {
     return await action();
   } catch (error) {
+    if (options?.managedByEpoch) {
+      throw error;
+    }
+    if (isQuarantinablePhase4Error(flowCtx.context, error, flowCtx.signal)) {
+      const summary = extractPhase4FailureSummary(error);
+      if (options?.onQuarantinedFailure) {
+        options.onQuarantinedFailure(task.id, summary);
+        return undefined as T;
+      }
+      if (!flowCtx.context.targetChanges.isSharedTaskScope(task.id)) {
+        await rollbackTaskCandidate(flowCtx.context, task.id, { preserveFlowCheckpoint: true });
+        await quarantinePhase4Tasks(
+          flowCtx.context,
+          options?.allTasks ?? [task],
+          [{ taskId: task.id, summary }],
+        );
+        return undefined as T;
+      }
+    }
     await rollbackTaskCandidate(flowCtx.context, task.id);
     throw error;
   }
@@ -193,14 +400,27 @@ export async function resolveTaskCommand(
  * post-quiescence barrier, and test-writer runs serially only after the
  * epoch builds and lints cleanly.
  */
+export interface EpochTaskBranchOptions {
+  shouldSkipTask?: (taskId: string) => boolean;
+  onTaskQuarantineFailure?: (taskId: string, summary: string) => void;
+}
+
 export function buildEpochTaskBranch(
   task: MigrationTask,
+  options?: EpochTaskBranchOptions,
 ): FlowNode<MigrationFlowContext>[] {
+  const substepOpts: TrackedPhase4SubstepOptions | undefined = options
+    ? {
+        shouldSkip: options.shouldSkipTask ? () => options.shouldSkipTask!(task.id) : undefined,
+        onQuarantinedFailure: options.onTaskQuarantineFailure,
+      }
+    : undefined;
+
   const branchSteps: FlowNode<MigrationFlowContext>[] = [
     step<MigrationFlowContext>({
       id: `${task.id}/migrate`,
       run: (c) => runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
-        runMigrateSubstep(c.context, task, c.signal)),
+        runMigrateSubstep(c.context, task, c.signal), substepOpts),
     }),
   ];
   if (!isStubsTask(task)) {
@@ -208,12 +428,12 @@ export function buildEpochTaskBranch(
       step<MigrationFlowContext>({
         id: `${task.id}/parity`,
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
-          runParitySubstep(c.context, task, c.signal)),
+          runParitySubstep(c.context, task, c.signal), substepOpts),
       }),
       step<MigrationFlowContext>({
         id: `${task.id}/parity-gate`,
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-          runParityGateSubstep(c.context, task, c.signal)),
+          runParityGateSubstep(c.context, task, c.signal), substepOpts),
       }),
     );
   }

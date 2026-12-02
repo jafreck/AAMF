@@ -78,6 +78,8 @@ function budgetOk(ctx: { context: MigrationFlowContext }): boolean {
 }
 
 export interface CreateMigrationFlowOptions {
+  /** Max Phase 5 final parity check-fix iterations (0 = unlimited). */
+  finalParityMaxIterations?: number;
   /** Max Phase 7 idiomatic review-plan-refactor iterations (0 = unlimited). */
   idiomaticMaxIterations?: number;
 }
@@ -92,6 +94,7 @@ export interface CreateMigrationFlowOptions {
 export function createMigrationFlow(
   options: CreateMigrationFlowOptions = {},
 ): FlowDefinition<MigrationFlowContext> {
+  const finalParityMaxIterations = resolveLoopMaxIterations(options.finalParityMaxIterations, 3);
   const idiomaticMaxIterations = resolveLoopMaxIterations(options.idiomaticMaxIterations, 2);
 
   return defineFlow<MigrationFlowContext>(
@@ -199,7 +202,7 @@ export function createMigrationFlow(
     loop<MigrationFlowContext>({
       id: 'final-parity-loop',
       dependsOn: ['budget-check-4'],
-      maxIterations: 3,
+      maxIterations: finalParityMaxIterations,
       requireConvergence: true,
       do: [
         step<MigrationFlowContext>({

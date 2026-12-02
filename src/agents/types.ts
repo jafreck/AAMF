@@ -336,6 +336,23 @@ export type TerminalReasonCode =
   | 'parity-non-minor-exhausted'
   | 'command-recovery-exhausted';
 
+/** Why a Phase 4 task was quarantined under `options.onTaskExhaustion = 'quarantine'`. */
+export type QuarantineReason = 'exhausted' | 'upstream-quarantined';
+
+/** Persisted record for a Phase 4 task quarantined during graceful degradation. */
+export interface QuarantinedTaskRecord {
+  /** Quarantined task identifier. */
+  taskId: string;
+  /** Whether the task itself exhausted retries/recovery or was skipped due to an upstream quarantine. */
+  reason: QuarantineReason;
+  /** Root-cause task identifier that triggered quarantine (equals `taskId` when `reason === 'exhausted'`). */
+  rootCauseTaskId: string;
+  /** Concise failure or skip summary for operator handoff. */
+  summary: string;
+  /** ISO-8601 timestamp when the task was quarantined. */
+  quarantinedAt: string;
+}
+
 // ─── E2E Suite Briefs ────────────────────────────────────────────────────────
 
 /**
@@ -472,11 +489,11 @@ export interface CompilationUnit {
  * Aggregate result of an entire migration run across all phases.
  */
 export interface MigrationResult {
-  /** Whether every phase completed successfully. */
+  /** Whether every phase completed successfully without quarantined or blocked tasks. */
   success: boolean;
 
-  /** Terminal runtime state, including externally requested cancellation. */
-  status?: 'completed' | 'failed' | 'cancelled' | 'timed-out';
+  /** Terminal runtime state, including partial completion (quarantined tasks) and cancellation. */
+  status?: 'completed' | 'partial' | 'failed' | 'cancelled' | 'timed-out';
 
   /** Name of the project that was migrated. */
   projectName: string;
@@ -500,8 +517,11 @@ export interface MigrationResult {
   /** Task IDs that failed after exhausting retry/recovery attempts. */
   failedTasks: string[];
 
-  /** Task IDs that could not run due to unmet dependencies. */
+  /** Task IDs that could not run due to unmet dependencies (including quarantined tasks). */
   blockedTasks: string[];
+
+  /** Detailed records for tasks quarantined during Phase 4 graceful degradation. */
+  quarantinedTasks?: QuarantinedTaskRecord[];
 
   /** Sum of all session durations (in milliseconds) across all resume runs. */
   cumulativeDuration?: number;

@@ -1171,4 +1171,149 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     await expect(runPhase4(env)).rejects.toThrow(/Unit oracle verification for "fse" failed/);
     expect(env.checkpoint.getState().completedTasks).toEqual([]);
   });
+
+  // ─── Task Quarantine / Graceful Degradation Mode (sync-epoch) ─────────
+
+  it('quarantines a single failing task inside an epoch, rolls back cleanly, replays unaffected sibling, and skips transitive dependents in later epochs', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },                       // level 0 (epoch 0) — fails
+      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },                       // level 0 (epoch 0) — succeeds
+      { ...makeTask('task-c', ['task-a']), targetFiles: ['src/c.ts'] },           // level 1 (epoch 1) — depends on task-a -> quarantined
+      { ...makeTask('task-d', ['task-b']), targetFiles: ['src/d.ts'] },           // level 1 (epoch 1) — depends on task-b -> completes
+      { ...makeTask('task-e', ['task-c']), targetFiles: ['src/e.ts'] },           // level 2 (epoch 2) — transitive dep of task-a -> quarantined
+    ];
+
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.workItemId === 'task-a' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
+        return { exitCode: 1, success: false, error: 'task-a unrecoverable error' };
+      }
+      return {};
+    });
+    const launcherFn = async (inv: AgentInvocation) => {
+      const outDir = env.ctx.config.target.outputPath;
+      await mkdir(join(outDir, 'src'), { recursive: true });
+      if (inv.agent === 'code-migrator') {
+        const fileName = inv.workItemId.replace('task-', '');
+        await writeFile(join(outDir, 'src', `${fileName}.ts`), `export const ${fileName} = true;\n`);
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, tasks, {
+      options: {
+        executionMode: 'sync-epoch',
+        onTaskExhaustion: 'quarantine',
+        maxRetriesPerTask: 1,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxInfraRetries: 0 },
+        epochControl: {
+          levelsPerSync: 1,
+          testEveryNEpochs: 1,
+          preferCompilationUnitClosure: false,
+          maxConvergenceIterations: 1,
+        },
+        qualityPolicy: 'strict',
+      },
+    });
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+
+    // task-b (replayed sibling in epoch 0) and task-d (downstream of task-b in epoch 1) completed cleanly!
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-b', 'task-d']);
+
+    // task-a's partial file was rolled back; task-b and task-d files persisted on disk!
+    const { fileExists } = await import('../../../src/util/fs.js');
+    expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/a.ts'))).toBe(false);
+    expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/b.ts'))).toBe(true);
+    expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/d.ts'))).toBe(true);
+
+    // task-a + transitive dependents task-c and task-e quarantined; task-c and task-e never ran!
+    expect(env.checkpoint.getQuarantinedTasks()).toEqual([
+      expect.objectContaining({ taskId: 'task-a', reason: 'exhausted', rootCauseTaskId: 'task-a' }),
+      expect.objectContaining({ taskId: 'task-c', reason: 'upstream-quarantined', rootCauseTaskId: 'task-a' }),
+      expect.objectContaining({ taskId: 'task-e', reason: 'upstream-quarantined', rootCauseTaskId: 'task-a' }),
+    ]);
+    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-c')).toBe(false);
+    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-e')).toBe(false);
+  });
+
+  it('quarantines failing epoch tasks on convergence exhaustion in sync-epoch mode and completes unaffected downstream epochs', async () => {
+    // With levelsPerSync=1 + compilationUnitClosure=true:
+    //   Epoch 0: [task-a, task-b] (unit u1) — passes
+    //   Epoch 1: [task-c] (unit u2) — fails build convergence, rolled back & quarantined with task-c-child
+    //   Epoch 2: [task-c-child (skipped), task-d (unaffected, completes!)]
+    const multiEpochTasks: MigrationTask[] = [
+      { ...makeTask('task-a'), compilationUnit: 'u1', targetFiles: ['src/a.ts'] },
+      { ...makeTask('task-b', ['task-a']), compilationUnit: 'u1', targetFiles: ['src/b.ts'] },
+      { ...makeTask('task-c', ['task-a']), compilationUnit: 'u2', targetFiles: ['src/c.ts'] },
+      { ...makeTask('task-c-child', ['task-c']), compilationUnit: 'u2-ext', targetFiles: ['src/c-child.ts'] },
+      { ...makeTask('task-d', ['task-b']), compilationUnit: 'u3', targetFiles: ['src/d.ts'] },
+    ];
+
+    const baseLauncher = createMockLauncher();
+    const launcherFn = async (inv: AgentInvocation) => {
+      if (inv.agent === 'code-migrator' && inv.workItemId === 'task-c') {
+        const outDir = env.ctx.config.target.outputPath;
+        await mkdir(join(outDir, 'src'), { recursive: true });
+        await writeFile(join(outDir, 'src/c.ts'), 'broken convergence code\n');
+      }
+      if (inv.agent === 'code-migrator' && inv.workItemId === 'task-d') {
+        const outDir = env.ctx.config.target.outputPath;
+        await mkdir(join(outDir, 'src'), { recursive: true });
+        await writeFile(join(outDir, 'src/d.ts'), 'export const d = true;\n');
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, multiEpochTasks, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        onTaskExhaustion: 'quarantine',
+        maxRetriesPerTask: 1,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxInfraRetries: 0 },
+        epochControl: {
+          levelsPerSync: 1,
+          testEveryNEpochs: 1,
+          preferCompilationUnitClosure: true,
+          maxConvergenceIterations: 1,
+        },
+        qualityPolicy: 'strict',
+      },
+    });
+
+    const { fileExists } = await import('../../../src/util/fs.js');
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async () => {
+      // Fail build whenever Epoch 1's broken src/c.ts is present in target working tree
+      if (await fileExists(join(env.ctx.config.target.outputPath, 'src/c.ts'))) {
+        return { exitCode: 1, stdout: '', stderr: 'compile error in src/c.ts', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+
+      // Epoch 0 (task-a, task-b) and unaffected Epoch 2 task (task-d) completed!
+      expect(env.checkpoint.getState().completedTasks).toEqual(['task-a', 'task-b', 'task-d']);
+      // Epoch 1 (task-c) was rolled back cleanly so src/c.ts is gone and Epoch 2 build passed!
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/c.ts'))).toBe(false);
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/d.ts'))).toBe(true);
+
+      // task-c and its downstream dependent task-c-child were quarantined; task-c-child never ran!
+      expect(env.checkpoint.getQuarantinedTasks()).toEqual([
+        expect.objectContaining({ taskId: 'task-c', reason: 'exhausted', rootCauseTaskId: 'task-c' }),
+        expect.objectContaining({ taskId: 'task-c-child', reason: 'upstream-quarantined', rootCauseTaskId: 'task-c' }),
+      ]);
+      expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-c-child')).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
 });

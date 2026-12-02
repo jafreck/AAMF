@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../util/fs.js';
 import { Logger } from '../logging/logger.js';
 import { invalidateFlowSnapshot, type FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
-import type { TerminalReasonCode } from '../agents/types.js';
+import type { QuarantinedTaskRecord, TerminalReasonCode } from '../agents/types.js';
 import {
   MAX_PHASE,
   MIGRATION_FLOW_ID,
@@ -87,6 +87,8 @@ export interface CheckpointState {
   completedTasks: string[];
   failedTasks: CheckpointFailedTask[];
   blockedTasks: string[];
+  /** Tasks quarantined under `options.onTaskExhaustion = 'quarantine'`. */
+  quarantinedTasks?: QuarantinedTaskRecord[];
   phaseOutputs: Record<number, string>;
   tokenUsage: {
     total: number;
@@ -170,6 +172,9 @@ function toPersistedState(state: CheckpointState): CheckpointState {
   if (state.phase0Fingerprint !== undefined) persisted.phase0Fingerprint = state.phase0Fingerprint;
   if (state.migrationIdentity !== undefined) persisted.migrationIdentity = state.migrationIdentity;
   if (state.terminalExhaustion !== undefined) persisted.terminalExhaustion = state.terminalExhaustion;
+  if (state.quarantinedTasks && state.quarantinedTasks.length > 0) {
+    persisted.quarantinedTasks = state.quarantinedTasks;
+  }
   if (state.parityResults !== undefined && Object.keys(state.parityResults).length > 0) {
     persisted.parityResults = state.parityResults;
   }
@@ -366,9 +371,15 @@ export class CheckpointManager {
       }
       state.failedTasks = state.failedTasks.filter(f => f.taskId !== taskId);
       state.blockedTasks = state.blockedTasks.filter(id => id !== taskId);
+      if (state.quarantinedTasks) {
+        state.quarantinedTasks = state.quarantinedTasks.filter(q => q.taskId !== taskId);
+      }
       if (state.parityResults) {
         delete state.parityResults[taskId];
       }
+    }
+    if (state.quarantinedTasks && state.quarantinedTasks.length === 0) {
+      state.quarantinedTasks = undefined;
     }
     if (state.parityResults && Object.keys(state.parityResults).length === 0) {
       state.parityResults = undefined;
@@ -404,6 +415,54 @@ export class CheckpointManager {
     if (!state.blockedTasks.includes(taskId)) {
       state.blockedTasks.push(taskId);
     }
+    await this.save(state);
+  }
+
+  /** Return all quarantined task records persisted in the checkpoint. */
+  getQuarantinedTasks(): QuarantinedTaskRecord[] {
+    return [...(this.state?.quarantinedTasks ?? [])];
+  }
+
+  /** Return whether the specified task has been quarantined. */
+  isTaskQuarantined(taskId: string): boolean {
+    return this.state?.quarantinedTasks?.some(q => q.taskId === taskId) ?? false;
+  }
+
+  /**
+   * Persist one or more quarantined tasks, mirror them into `blockedTasks`,
+   * remove any stale completed/failed/parity entries for them, and clear
+   * `terminalExhaustion` since quarantine absorbed the failure.
+   */
+  async quarantineTasks(records: readonly QuarantinedTaskRecord[]): Promise<void> {
+    if (records.length === 0) return;
+    const state = this.getState();
+    state.quarantinedTasks ??= [];
+
+    for (const record of records) {
+      const existingIdx = state.quarantinedTasks.findIndex(q => q.taskId === record.taskId);
+      if (existingIdx >= 0) {
+        // Never downgrade a root-cause 'exhausted' record to 'upstream-quarantined'.
+        if (state.quarantinedTasks[existingIdx]!.reason !== 'exhausted' || record.reason === 'exhausted') {
+          state.quarantinedTasks[existingIdx] = { ...record };
+        }
+      } else {
+        state.quarantinedTasks.push({ ...record });
+      }
+      if (!state.blockedTasks.includes(record.taskId)) {
+        state.blockedTasks.push(record.taskId);
+      }
+      state.completedTasks = state.completedTasks.filter(id => id !== record.taskId);
+      state.failedTasks = state.failedTasks.filter(f => f.taskId !== record.taskId);
+      if (state.parityResults) {
+        delete state.parityResults[record.taskId];
+      }
+    }
+
+    if (state.parityResults && Object.keys(state.parityResults).length === 0) {
+      state.parityResults = undefined;
+    }
+    state.terminalExhaustion = undefined;
+    state.currentTask = null;
     await this.save(state);
   }
 
@@ -709,6 +768,7 @@ export class CheckpointManager {
       state.completedTasks = [];
       state.failedTasks = [];
       state.blockedTasks = [];
+      state.quarantinedTasks = undefined;
       state.completedTaskDurationsMs = [];
       state.parityResults = undefined;
     }
@@ -816,8 +876,12 @@ export class CheckpointManager {
       state.failedTasks = [];
     }
     if (state.blockedTasks.length > 0) {
-      this.logger.info(`Unblocking ${state.blockedTasks.length} blocked task(s)`);
-      state.blockedTasks = [];
+      const quarantinedIds = new Set((state.quarantinedTasks ?? []).map(q => q.taskId));
+      const unblockedCount = state.blockedTasks.filter(id => !quarantinedIds.has(id)).length;
+      if (unblockedCount > 0) {
+        this.logger.info(`Unblocking ${unblockedCount} blocked task(s)`);
+      }
+      state.blockedTasks = state.blockedTasks.filter(id => quarantinedIds.has(id));
     }
     if (state.__flowCheckpoint?.status === 'failed') {
       state.__flowCheckpoint.status = 'running';
@@ -846,6 +910,9 @@ export class CheckpointManager {
     state.migrationIdentity ??= undefined;
     state.terminalExhaustion ??= undefined;
     state.invalidatedFromPhase ??= undefined;
+    if (state.quarantinedTasks && !Array.isArray(state.quarantinedTasks)) {
+      state.quarantinedTasks = undefined;
+    }
     return state;
   }
 

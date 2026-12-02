@@ -14,7 +14,7 @@ import type {
   CommandExecutionResult,
   RetryTargetDetails,
 } from '../context.js';
-import { PHASE } from '../phases.js';
+import { PHASE, type PhaseId } from '../phases.js';
 import {
   buildInvocation,
   getRuntimeTimeout,
@@ -106,6 +106,7 @@ export async function runCommandWithRecovery(
   task: MigrationTask,
   options?: {
     initialFailure?: CommandExecutionResult;
+    phase?: PhaseId;
     wave?: number;
     retryScope?: RetryTargetDetails['scope'];
     artifactPaths?: string[];
@@ -116,6 +117,7 @@ export async function runCommandWithRecovery(
     signal?: AbortSignal;
   },
 ): Promise<boolean> {
+  const phase = options?.phase ?? PHASE.MIGRATION;
   const maxAttempts = options?.maxAttempts ?? ctx.config.options.maxRetriesPerTask;
   const maxInfraRetries = ctx.config.options.maxInfraRetries ?? 3;
   const retryScope = options?.retryScope ?? 'command';
@@ -171,7 +173,7 @@ export async function runCommandWithRecovery(
     });
 
     const recoveryCtx = await ctx.contextBuilder.buildContext(
-      'parity-failure-resolver', PHASE.MIGRATION, task.id,
+      'parity-failure-resolver', phase, task.id,
       {
         failureReport: cmdResult.logPath ?? cmdResult.rawError ?? cmdResult.error,
         failureType: label,
@@ -182,7 +184,7 @@ export async function runCommandWithRecovery(
         remediationContext: toAgentRemediationContext(remediationContext),
       },
     );
-    const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id);
+    const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, phase, task.id);
     const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
     if (!recoveryResult.success) {
       ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`);
@@ -218,7 +220,7 @@ export async function runCommandWithRecovery(
     }
 
     const reMigrateCtx = await ctx.contextBuilder.buildContext(
-      'code-migrator', PHASE.MIGRATION, task.id,
+      'code-migrator', phase, task.id,
       {
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
         kbEntry: task.knowledgeBaseRef,
@@ -226,7 +228,7 @@ export async function runCommandWithRecovery(
         remediationContext: toAgentRemediationContext(reMigrateRemediation),
       },
     );
-    const reMigrateInv = buildInvocation(ctx, 'code-migrator', reMigrateCtx, PHASE.MIGRATION, task.id);
+    const reMigrateInv = buildInvocation(ctx, 'code-migrator', reMigrateCtx, phase, task.id);
     const reMigrateResult = await launchAgentWithInfraRetry(ctx, reMigrateInv, signal);
     if (!reMigrateResult.success) {
       ctx.logger.warn(`Re-migration failed for ${task.id} on ${label} recovery attempt ${attempt}`);

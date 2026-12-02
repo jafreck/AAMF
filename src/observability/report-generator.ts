@@ -8,8 +8,13 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureDir, writeJson } from '../util/fs.js';
-import type { InvocationMetric } from '../agents/types.js';
+import type { InvocationMetric, QuarantinedTaskRecord } from '../agents/types.js';
 import type { MetricsAggregate } from './metrics-collector.js';
+
+export interface ReportGeneratorOptions {
+  /** Phase 4 tasks quarantined during graceful degradation, rendered as a human-handoff section. */
+  quarantinedTasks?: readonly QuarantinedTaskRecord[];
+}
 
 export class ReportGenerator {
   /**
@@ -19,18 +24,25 @@ export class ReportGenerator {
    * @param reportDir - output directory for the report (e.g. `reports/observability`).
    * @param metrics - all invocation metrics.
    * @param aggregates - pre-computed aggregate summary.
+   * @param options - optional additional report context (e.g. quarantined tasks).
    */
   async generate(
     _metricsDir: string,
     reportDir: string,
     metrics: InvocationMetric[],
     aggregates: MetricsAggregate,
+    options?: ReportGeneratorOptions,
   ): Promise<void> {
     await ensureDir(reportDir);
 
-    const md = this.buildMarkdown(metrics, aggregates);
+    const quarantinedTasks = options?.quarantinedTasks ?? [];
+    const md = this.buildMarkdown(metrics, aggregates, quarantinedTasks);
     await writeFile(join(reportDir, 'index.md'), md, 'utf-8');
-    await writeJson(join(reportDir, 'metrics.json'), { metrics, aggregates });
+    await writeJson(join(reportDir, 'metrics.json'), {
+      metrics,
+      aggregates,
+      ...(quarantinedTasks.length > 0 ? { quarantinedTasks } : {}),
+    });
   }
 
   // ─── Markdown builder ──────────────────────────────────────────────────
@@ -38,10 +50,15 @@ export class ReportGenerator {
   private buildMarkdown(
     metrics: InvocationMetric[],
     aggregates: MetricsAggregate,
+    quarantinedTasks: readonly QuarantinedTaskRecord[],
   ): string {
     const sections: string[] = [];
 
     sections.push('# Observability Report\n');
+
+    if (quarantinedTasks.length > 0) {
+      sections.push(this.buildQuarantinedTasksSection(quarantinedTasks));
+    }
 
     sections.push(this.buildGanttSection(metrics));
     sections.push(this.buildParallelismSection(aggregates));
@@ -50,6 +67,55 @@ export class ReportGenerator {
     sections.push(this.buildEpochEfficiencySummary(aggregates));
 
     return sections.join('\n');
+  }
+
+  // ─── Quarantined Tasks / Human Handoff ─────────────────────────────────
+
+  private buildQuarantinedTasksSection(
+    quarantinedTasks: readonly QuarantinedTaskRecord[],
+  ): string {
+    const rootCauses = quarantinedTasks.filter(t => t.reason === 'exhausted');
+    const upstreamSkipped = quarantinedTasks.filter(t => t.reason === 'upstream-quarantined');
+
+    const dependentsByRoot = new Map<string, string[]>();
+    for (const skipped of upstreamSkipped) {
+      const list = dependentsByRoot.get(skipped.rootCauseTaskId) ?? [];
+      list.push(skipped.taskId);
+      dependentsByRoot.set(skipped.rootCauseTaskId, list);
+    }
+
+    const lines: string[] = [
+      '## Quarantined Tasks / Human Handoff\n',
+      '> **Status: PARTIAL** — One or more Phase 4 tasks were quarantined under `options.onTaskExhaustion = "quarantine"`. ' +
+        'The migration did **not** complete cleanly and requires manual follow-up for the tasks below.\n',
+      `**Total quarantined tasks:** ${quarantinedTasks.length} (${rootCauses.length} root-cause, ${upstreamSkipped.length} transitively skipped dependent(s))\n`,
+    ];
+
+    if (rootCauses.length > 0) {
+      lines.push('### Root-Cause Quarantined Tasks\n');
+      lines.push('| Task ID | Failure Summary | Transitively Skipped Dependents | Quarantined At |');
+      lines.push('|---|---|---|---|');
+      for (const root of rootCauses) {
+        const deps = dependentsByRoot.get(root.taskId) ?? [];
+        const depsDisplay = deps.length > 0 ? deps.join(', ') : '_none_';
+        const safeSummary = root.summary.replaceAll('|', '\\|').replaceAll('\n', ' ');
+        lines.push(`| ${root.taskId} | ${safeSummary} | ${depsDisplay} | ${root.quarantinedAt} |`);
+      }
+      lines.push('');
+    }
+
+    if (upstreamSkipped.length > 0) {
+      lines.push('### Transitively Skipped Dependents\n');
+      lines.push('| Task ID | Root-Cause Task | Summary | Quarantined At |');
+      lines.push('|---|---|---|---|');
+      for (const skipped of upstreamSkipped) {
+        const safeSummary = skipped.summary.replaceAll('|', '\\|').replaceAll('\n', ' ');
+        lines.push(`| ${skipped.taskId} | ${skipped.rootCauseTaskId} | ${safeSummary} | ${skipped.quarantinedAt} |`);
+      }
+      lines.push('');
+    }
+
+    return lines.join('\n');
   }
 
   // ─── Mermaid Gantt ─────────────────────────────────────────────────────
