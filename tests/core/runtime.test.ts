@@ -717,8 +717,20 @@ describe('MigrationRuntime', () => {
       runtime.checkpoint = {
         peek: vi.fn().mockResolvedValue({
           projectName: 'demo',
-          currentPhase: 4,
-          completedPhases: [1, 2, 3],
+          __flowCheckpoint: {
+            flowId: 'aamf-migration',
+            status: 'running',
+            startedAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:10:00Z',
+            completedExecutionIds: [
+              'aamf-migration/kb-index',
+              'aamf-migration/task-graph-construction',
+              'aamf-migration/budget-check-2',
+              'aamf-migration/budget-check-3',
+            ],
+            outputs: {},
+            executionOutputs: {},
+          },
           completedTasks: ['a', 'b'],
           failedTasks: ['f1'],
           blockedTasks: ['b1', 'b2'],
@@ -860,7 +872,7 @@ describe('MigrationRuntime', () => {
       await runtime.invalidateRecoveredChangeSet({ scopeId: 'phase-6-finalization', taskIds: [] });
 
       const recovered = checkpoint.getState();
-      expect(recovered.completedPhases).toEqual([0, 1, 2, 3, 4, 5]);
+      expect(checkpoint.getCompletedPhases()).toEqual([0, 1, 2, 3, 4, 5]);
       expect(recovered.tokenUsage).toEqual(state.tokenUsage);
       expect(recovered.metricsCount).toBe(12);
       expect(recovered.cumulativeDurationMs).toBe(45_000);

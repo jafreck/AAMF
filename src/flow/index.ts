@@ -12,7 +12,7 @@ export {
   MAX_PHASE,
   MIGRATION_FLOW_ID,
 } from './phase-registry.js';
-export { AamfFlowCheckpointAdapter, Phase4CheckpointAdapter } from './checkpoint-adapter.js';
+export { AamfFlowCheckpointAdapter, Phase4CheckpointAdapter, SubflowCheckpointAdapter } from './checkpoint-adapter.js';
 export type { MigrationFlowContext } from './context.js';
 export type { TaskGraphOutput } from './steps/task-graph.js';
 export type {

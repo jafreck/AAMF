@@ -39,13 +39,13 @@ import {
   hasNonMinorParityIssues,
   getParityIssueSummary,
   resolverReducedScope,
-  markPhase4Substep,
-  markPhase4TaskStarted,
+  recordPhase4TaskStart,
   getPhase4TaskDuration,
   assertPhaseSuccess,
   updateTargetIndex,
 } from './shared.js';
 import type { Phase4TaskSubstep } from '../phase4-substeps.js';
+import { nodeIdToPhase } from '../phase-registry.js';
 import { PHASE } from '../phases.js';
 
 // ─── Rollback & Task Completion Helpers ────────────────────────────────
@@ -59,30 +59,47 @@ async function invalidateRolledBackTarget(ctx: MigrationFlowContext): Promise<vo
 }
 
 export async function rollbackTaskCandidate(ctx: MigrationFlowContext, taskId: string): Promise<void> {
-  // A shared wave/epoch scope is rolled back only after its parallel work has
-  // quiesced (or by the runtime resource scope on fatal exit).
+  // A shared epoch scope is rolled back only after its parallel work has quiesced.
   if (ctx.targetChanges.isSharedTaskScope(taskId)) return;
+  const scopeId = ctx.targetChanges.scopeForTask(taskId);
+  const entry = await ctx.targetChanges.getJournalEntry(scopeId);
   const rolledBack = await ctx.targetChanges.rollbackTask(taskId);
-  if (rolledBack) await invalidateRolledBackTarget(ctx);
+  if (rolledBack) {
+    await invalidateRolledBackTarget(ctx);
+    await ctx.checkpoint.invalidatePhase4Tasks(
+      [taskId],
+      nodeIdToPhase,
+      entry?.executionScopePrefix,
+    );
+  }
 }
 
-export async function rollbackScopeCandidate(ctx: MigrationFlowContext, scopeId: string): Promise<void> {
-  if (!(await ctx.targetChanges.has(scopeId))) return;
+export async function rollbackScopeCandidate(
+  ctx: MigrationFlowContext,
+  scopeId: string,
+  taskIds: readonly string[] = [],
+  executionPrefix?: string,
+): Promise<void> {
+  const entry = await ctx.targetChanges.getJournalEntry(scopeId);
+  if (!entry || entry.status !== 'active') return;
   await ctx.targetChanges.rollback(scopeId);
   await invalidateRolledBackTarget(ctx);
+  await ctx.checkpoint.invalidatePhase4Tasks(
+    taskIds.length > 0 ? taskIds : entry.taskIds,
+    nodeIdToPhase,
+    executionPrefix ?? entry.executionScopePrefix,
+  );
 }
 
 export async function completePhase4Tasks(
   ctx: MigrationFlowContext,
   tasks: MigrationTask[],
-  executionId?: string,
 ): Promise<void> {
   const alreadyCompleted = new Set(ctx.checkpoint.getState().completedTasks);
   const newlyCompleted = tasks.filter(task => !alreadyCompleted.has(task.id));
   await ctx.checkpoint.completeTasks(tasks.map(task => ({
     taskId: task.id,
     durationMs: getPhase4TaskDuration(ctx, task.id),
-    ...(tasks.length === 1 && executionId ? { executionId } : {}),
   })));
 
   for (const task of newlyCompleted) {
@@ -120,18 +137,13 @@ export async function runTrackedPhase4TaskSubstep<T>(
   substep: Phase4TaskSubstep,
   action: () => Promise<T>,
 ): Promise<T> {
-  if (flowCtx.context.checkpoint.getState().completedTasks.includes(task.id)) {
-    return undefined as T;
-  }
   const scopeId = flowCtx.context.targetChanges.scopeForTask(task.id);
   if (!flowCtx.context.targetChanges.isSharedTaskScope(task.id)) {
     await flowCtx.context.targetChanges.begin(scopeId, { taskIds: [task.id] });
   }
-  if (substep === 'migrate') await markPhase4TaskStarted(flowCtx.context, task.id);
+  if (substep === 'migrate') recordPhase4TaskStart(flowCtx.context, task.id);
   try {
-    const result = await action();
-    await markPhase4Substep(flowCtx.context, task.id, substep, flowCtx.executionPath.join('/'));
-    return result;
+    return await action();
   } catch (error) {
     await rollbackTaskCandidate(flowCtx.context, task.id);
     throw error;

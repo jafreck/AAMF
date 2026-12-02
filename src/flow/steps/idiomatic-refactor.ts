@@ -1,35 +1,43 @@
 /**
- * Phase 7 — Idiomatic Refactor (task-graph approach, scalable)
+ * Phase 7 — Idiomatic Refactor (native resumable flow nodes)
  *
- * 1. Chunked review: parallel idiomatic-reviewers scoped to compilation units.
- * 2. Planning: idiomatic-planner constructs a dependency-ordered task graph.
- * 3. Parallel execution: idiomatic-refactorer runs for independent tasks concurrently.
+ *   idiomatic-review  → chunked read-only reviewers scoped to compilation units
+ *   idiomatic-plan    → conditional read-only planner constructing dependency-ordered task graph
+ *   idiomatic-batches → dynamic subflow executing dependency-ordered bounded batch transactions
  *
- * Findings and tasks are stored as sidecar artifact files to keep
- * checkpoint saves constant-size at any codebase scale.
+ * Findings and tasks are stored as sidecar planning artifacts to keep native
+ * checkpoints compact. No Phase7Cursor exists.
  */
 
 import { join, resolve } from 'node:path';
-import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
+import {
+  defineFlow,
+  step,
+  type FlowDefinition,
+  type FlowExecutionContext,
+  type FlowNode,
+  type FlowRunnerOptions,
+} from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult, CompilationUnit } from '../../agents/types.js';
 import { readJson, writeJson, fileExists } from '../../util/fs.js';
 import {
+  computeTopologicalLayers,
   splitIntoNonOverlappingBatches,
   topologicalSort as sortTaskDag,
 } from '../../execution/task-graph.js';
+import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import {
   buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
   finalizePhaseTransaction, rollbackPhaseCandidate, runCommand, runParallelInvocations,
-  runPhaseVerificationGates, getPhase7Cursor, savePhase7Cursor,
-  assertPhaseSuccess, updateTargetIndex,
+  runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex,
 } from './shared.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
 
-// ─── Types ──────────────────────────────────────────────────────────────────
+export const IDIOMATIC_BATCHES_FLOW_ID = 'phase-7-idiomatic-batches';
 
-interface IdiomaticIssue {
+export interface IdiomaticIssue {
   file: string;
   location: string;
   category?: string;
@@ -39,7 +47,7 @@ interface IdiomaticIssue {
   relatedFiles?: string[];
 }
 
-interface IdiomaticTask {
+export interface IdiomaticTask {
   id: string;
   name: string;
   description: string;
@@ -48,7 +56,15 @@ interface IdiomaticTask {
   dependencies: string[];
 }
 
-// ─── Artifact Helpers ───────────────────────────────────────────────────────
+export interface IdiomaticReviewOutput {
+  issueCount: number;
+  reviewArtifact: string;
+}
+
+export interface IdiomaticPlanOutput {
+  taskCount: number;
+  taskArtifact: string;
+}
 
 function reviewArtifactPath(ctx: MigrationFlowContext): string {
   return join(ctx.paths.artifactsPlanningDir, 'idiomatic-review.json');
@@ -57,20 +73,6 @@ function reviewArtifactPath(ctx: MigrationFlowContext): string {
 function taskArtifactPath(ctx: MigrationFlowContext): string {
   return join(ctx.paths.artifactsPlanningDir, 'idiomatic-tasks.json');
 }
-
-async function loadIssuesFromArtifact(ctx: MigrationFlowContext): Promise<IdiomaticIssue[]> {
-  const path = reviewArtifactPath(ctx);
-  if (!(await fileExists(path))) return [];
-  return readJson<IdiomaticIssue[]>(path);
-}
-
-async function loadTasksFromArtifact(ctx: MigrationFlowContext): Promise<IdiomaticTask[]> {
-  const path = taskArtifactPath(ctx);
-  if (!(await fileExists(path))) return [];
-  return readJson<IdiomaticTask[]>(path);
-}
-
-// ─── Compilation Unit Discovery ─────────────────────────────────────────────
 
 function buildReviewChunks(
   units: CompilationUnit[],
@@ -85,331 +87,330 @@ function buildReviewChunks(
   }));
 }
 
-// ─── Public API ─────────────────────────────────────────────────────────────
+// ─── Step 7.1: Chunked Parallel Review (read-only) ──────────────────────────
 
-/**
- * Run the full Phase 7 idiomatic refactor pipeline:
- * chunked read-only review → read-only plan → bounded per-batch transactions.
- * Each non-overlapping refactor batch owns its own shadow-Git transaction so
- * a single batch failure never discards previously accepted refactor batches.
- */
+export async function runIdiomaticReview(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): Promise<IdiomaticReviewOutput> {
+  const ctx = flowCtx.context;
+  const start = Date.now();
+  const concurrency = ctx.config.options.maxParallelAgents ?? 3;
+  const units = await loadCompilationUnits(ctx);
+  const chunks = buildReviewChunks(units);
+
+  ctx.logger.info(`Phase 7 review: ${chunks.length} chunk(s) with concurrency ${concurrency}`);
+
+  const reviewInvocations = await Promise.all(
+    chunks.map(async (chunk) => {
+      const reviewCtx = await ctx.contextBuilder.buildContext(
+        'idiomatic-reviewer', PHASE.IDIOMATIC, chunk.id,
+        { scope: { unitId: chunk.id, unitName: chunk.name, targetPath: chunk.targetPath } },
+      );
+      return buildInvocation(ctx, 'idiomatic-reviewer', reviewCtx, PHASE.IDIOMATIC, chunk.id);
+    }),
+  );
+
+  const reviewResults = await runParallelInvocations(ctx, PHASE.IDIOMATIC, reviewInvocations, {
+    concurrency,
+    signal: flowCtx.signal,
+  });
+
+  let issues: IdiomaticIssue[] = [];
+  for (let i = 0; i < reviewResults.length; i++) {
+    const result = reviewResults[i]!;
+    if (!result.success) {
+      assertPhaseSuccess({
+        phase: 7, name: 'Idiomatic Refactor', success: false,
+        duration: Date.now() - start,
+        error: `Idiomatic review failed for chunk ${chunks[i]!.id}: ${result.error ?? 'unknown'}`,
+        exitCode: result.exitCode ?? undefined,
+        stderr: result.stderr,
+      });
+    }
+    if (result.extensions.outputParsed && Array.isArray(result.extensions.structuredOutput?.['issues'])) {
+      issues.push(...(result.extensions.structuredOutput['issues'] as IdiomaticIssue[]));
+    } else {
+      assertPhaseSuccess({
+        phase: 7, name: 'Idiomatic Refactor', success: false,
+        duration: Date.now() - start,
+        error: `No structured output from reviewer for chunk ${chunks[i]!.id}`,
+      });
+    }
+  }
+
+  const seen = new Set<string>();
+  issues = issues.filter(issue => {
+    const key = `${issue.file}:${issue.location}:${issue.issue}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  const artifact = reviewArtifactPath(ctx);
+  await writeJson(artifact, issues);
+  if (issues.length === 0) {
+    ctx.logger.info('Idiomatic review found no issues — stopping refactor');
+  } else {
+    ctx.logger.info(`Idiomatic review found ${issues.length} issue(s) across ${new Set(issues.map(i => i.file)).size} file(s)`);
+  }
+  return { issueCount: issues.length, reviewArtifact: artifact };
+}
+
+export function hasIdiomaticIssues(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): boolean {
+  const out = flowCtx.getStepOutput<IdiomaticReviewOutput>('idiomatic-review');
+  return (out?.issueCount ?? 0) > 0;
+}
+
+// ─── Step 7.2: Task Graph Planning (read-only) ──────────────────────────────
+
+export async function runIdiomaticPlan(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): Promise<IdiomaticPlanOutput> {
+  const ctx = flowCtx.context;
+  const start = Date.now();
+  const reviewPath = flowCtx.getStepOutput<IdiomaticReviewOutput>('idiomatic-review')?.reviewArtifact
+    ?? reviewArtifactPath(ctx);
+  const issues = (await fileExists(reviewPath)) ? await readJson<IdiomaticIssue[]>(reviewPath) : [];
+
+  const planCtx = await ctx.contextBuilder.buildContext('idiomatic-planner', PHASE.IDIOMATIC, undefined, {
+    reviewFindings: { issues },
+  });
+  const planInv = buildInvocation(ctx, 'idiomatic-planner', planCtx, PHASE.IDIOMATIC);
+  const planResult = await launchAgentWithEvents(ctx, planInv, flowCtx.signal);
+  recordTokens(ctx, planResult, PHASE.IDIOMATIC);
+
+  if (!planResult.success) {
+    const failResult: PhaseResult = {
+      phase: 7, name: 'Idiomatic Refactor', success: false,
+      duration: Date.now() - start, error: planResult.error,
+      exitCode: planResult.exitCode ?? undefined, stderr: planResult.stderr,
+    };
+    assertPhaseSuccess(failResult);
+  }
+
+  let tasks: IdiomaticTask[] = [];
+  if (planResult.extensions.outputParsed && Array.isArray(planResult.extensions.structuredOutput?.['tasks'])) {
+    tasks = planResult.extensions.structuredOutput['tasks'] as IdiomaticTask[];
+  } else {
+    ctx.logger.warn('Idiomatic-planner structured output unavailable');
+    assertPhaseSuccess({
+      phase: 7, name: 'Idiomatic Refactor', success: false,
+      duration: Date.now() - start, error: 'No structured tasks output',
+    });
+  }
+
+  if (tasks.length > 0) {
+    try {
+      tasks = sortTaskDag(tasks, { missingDependencyPolicy: 'ignore' });
+    } catch (err) {
+      assertPhaseSuccess({
+        phase: 7, name: 'Idiomatic Refactor', success: false,
+        duration: Date.now() - start,
+        error: `Invalid idiomatic task graph: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+    ctx.logger.info(`Idiomatic planner constructed ${tasks.length} task(s) in dependency order`);
+  } else {
+    ctx.logger.info('Idiomatic planner produced no tasks — stopping refactor');
+  }
+
+  const artifact = taskArtifactPath(ctx);
+  await writeJson(artifact, tasks);
+  return { taskCount: tasks.length, taskArtifact: artifact };
+}
+
+export function hasIdiomaticTasks(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): boolean {
+  const out = flowCtx.getStepOutput<IdiomaticPlanOutput>('idiomatic-plan');
+  return (out?.taskCount ?? 0) > 0;
+}
+
+// ─── Step 7.3: Dynamic Subflow for Dependency-Ordered Bounded Batches ───────
+
+export function computePhase7BatchRunnerOptions(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): FlowRunnerOptions<MigrationFlowContext> {
+  const scopeKey = `phase-7-refactor:${flowCtx.executionPath.join('/')}`;
+  return {
+    checkpoint: new SubflowCheckpointAdapter(flowCtx.context.checkpoint, scopeKey, PHASE.IDIOMATIC),
+    concurrency: 1,
+  };
+}
+
+export async function buildIdiomaticBatchesSubflow(
+  parentCtx: FlowExecutionContext<MigrationFlowContext>,
+): Promise<FlowDefinition<MigrationFlowContext>> {
+  const ctx = parentCtx.context;
+  const tasksPath = parentCtx.getStepOutput<IdiomaticPlanOutput>('idiomatic-plan')?.taskArtifact
+    ?? taskArtifactPath(ctx);
+  if (!(await fileExists(tasksPath))) {
+    return defineFlow(IDIOMATIC_BATCHES_FLOW_ID, []);
+  }
+  const tasks = await readJson<IdiomaticTask[]>(tasksPath);
+  if (tasks.length === 0) {
+    return defineFlow(IDIOMATIC_BATCHES_FLOW_ID, []);
+  }
+
+  const subflowKey = `phase-7-refactor:${parentCtx.executionPath.join('/')}`;
+  const concurrency = ctx.config.options.maxParallelAgents ?? 3;
+  const layers = computeTopologicalLayers(tasks, { missingDependencyPolicy: 'ignore' });
+
+  const nodes: FlowNode<MigrationFlowContext>[] = [];
+  let prevId: string | undefined;
+  let batchCounter = 0;
+
+  for (const layer of layers) {
+    const knownFileTasks = layer.filter(t => t.files.length > 0);
+    const unknownFileTasks = layer.filter(t => t.files.length === 0);
+    const batches = [
+      ...splitIntoNonOverlappingBatches(
+        knownFileTasks,
+        task => task.files.map(file => resolve(ctx.config.target.outputPath, file)),
+      ),
+      ...unknownFileTasks.map(task => [task]),
+    ];
+
+    for (const batch of batches) {
+      const batchId = `batch-${batchCounter++}-${batch.map(t => t.id).join('-')}`;
+      const batchScope = `phase-7-${batchId}`;
+
+      nodes.push(step<MigrationFlowContext>({
+        id: batchId,
+        dependsOn: prevId ? [prevId] : undefined,
+        run: async (c) => {
+          const innerCtx = c.context;
+          const start = Date.now();
+          const batchModifiedFiles = new Set<string>();
+          await innerCtx.targetChanges.begin(batchScope);
+          try {
+            const invocations = await Promise.all(
+              batch.map(async (task) => {
+                const refactorCtx = await innerCtx.contextBuilder.buildContext(
+                  'idiomatic-refactorer', PHASE.IDIOMATIC, task.id, { task },
+                );
+                return buildInvocation(innerCtx, 'idiomatic-refactorer', refactorCtx, PHASE.IDIOMATIC, task.id);
+              }),
+            );
+
+            const results = await runParallelInvocations(innerCtx, PHASE.IDIOMATIC, invocations, {
+              concurrency: Math.min(concurrency, batch.length),
+              signal: c.signal,
+            });
+
+            for (let i = 0; i < results.length; i++) {
+              const task = batch[i]!;
+              const result = results[i]!;
+              if (!result.success) {
+                assertPhaseSuccess({
+                  phase: 7, name: 'Idiomatic Refactor', success: false,
+                  duration: Date.now() - start,
+                  error: `Idiomatic refactorer failed for task ${task.id}: ${result.error ?? 'unknown'}`,
+                  exitCode: result.exitCode ?? undefined,
+                  stderr: result.stderr,
+                });
+              }
+              for (const file of result.extensions.outputFiles ?? task.files) {
+                if (file) batchModifiedFiles.add(file);
+              }
+              innerCtx.logger.info(`Completed idiomatic task ${task.id}: ${task.name}`);
+            }
+
+            if (innerCtx.config.target.formatCommand) {
+              const fmtResult = await runCommand(
+                innerCtx,
+                'format',
+                innerCtx.config.target.formatCommand,
+                batchScope,
+                c.signal,
+              );
+              if (!fmtResult.success) {
+                assertPhaseSuccess({
+                  phase: 7, name: 'Idiomatic Refactor', success: false,
+                  duration: Date.now() - start,
+                  error: `Phase 7 format failed for ${batchScope}: ${fmtResult.error ?? 'unknown'}`,
+                });
+              }
+            }
+
+            await runPhaseVerificationGates(
+              innerCtx,
+              PHASE.IDIOMATIC,
+              'Idiomatic Refactor',
+              batchScope,
+              c.signal,
+            );
+
+            await updateTargetIndex(innerCtx, [...batchModifiedFiles], `Phase 7 target index update (${batchScope})`);
+
+            await finalizePhaseTransaction(
+              innerCtx,
+              batchScope,
+              PHASE.IDIOMATIC,
+              `validated idiomatic refactor batch [${batch.map(t => t.id).join(', ')}]`,
+            );
+            return { tasksCompleted: batch.length };
+          } catch (error) {
+            await rollbackPhaseCandidate(innerCtx, batchScope, PHASE.IDIOMATIC, {
+              onlyIfPending: true,
+              subflowKey,
+              executionPrefix: `${IDIOMATIC_BATCHES_FLOW_ID}/${batchId}`,
+            });
+            throw error;
+          }
+        },
+      }));
+      prevId = batchId;
+    }
+  }
+
+  return defineFlow(IDIOMATIC_BATCHES_FLOW_ID, nodes);
+}
+
+/** `until` predicate for the Phase 7 loop: stop when no issues or no tasks remain. */
+export function idiomaticConverged(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): boolean {
+  const review = flowCtx.getStepOutput<IdiomaticReviewOutput>('idiomatic-review');
+  if (review && review.issueCount === 0) return true;
+  const plan = flowCtx.getStepOutput<IdiomaticPlanOutput>('idiomatic-plan');
+  if (plan && plan.taskCount === 0) return true;
+  return false;
+}
+
+/** Convenience runner executing the Phase 7 native loop directly (for step unit tests). */
 export async function runIdiomaticRefactorPipeline(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<{ tasksCompleted: number }> {
+  const { FlowRunner } = await import('@cadre-dev/framework/flow');
   const ctx = flowCtx.context;
-  const initialCursor = getPhase7Cursor(ctx);
-  const start = Date.now();
-  const concurrency = ctx.config.options.maxParallelAgents ?? 3;
   const maxIterations = resolveLoopMaxIterations(
     ctx.config.options.idiomaticRefactor?.maxIterations,
     1,
   );
-  const startIteration = Math.max(0, initialCursor.iteration);
   let cumulativeCompleted = 0;
 
-  for (let iter = startIteration; iter < maxIterations; iter++) {
-    const isResumingThisIter = iter === startIteration;
-    const cursor = isResumingThisIter ? initialCursor : { iteration: iter, issueIndex: 0 };
+  for (let iter = 0; iter < maxIterations; iter++) {
+    const review = await runIdiomaticReview(flowCtx);
+    if (review.issueCount === 0) break;
 
-    // ── Step 1: Chunked Parallel Review ────────────────────────────────────
+    const plan = await runIdiomaticPlan(flowCtx);
+    if (plan.taskCount === 0) break;
 
-    let issues: IdiomaticIssue[];
-
-    if (isResumingThisIter && (
-      cursor.lastSuccessfulStep === 'plan-complete' ||
-      cursor.lastSuccessfulStep === 'task-complete' ||
-      cursor.lastSuccessfulStep === 'review-complete'
-    )) {
-      issues = await loadIssuesFromArtifact(ctx);
-      ctx.logger.info(`Resuming Phase 7 iteration ${iter} with ${issues.length} issue(s) from artifact`);
-    } else {
-      const units = await loadCompilationUnits(ctx);
-      const chunks = buildReviewChunks(units);
-
-      ctx.logger.info(`Phase 7 review (iteration ${iter}): ${chunks.length} chunk(s) with concurrency ${concurrency}`);
-
-      // Build invocations — one reviewer per chunk with scoped payload
-      const reviewInvocations = await Promise.all(
-        chunks.map(async (chunk) => {
-          const reviewCtx = await ctx.contextBuilder.buildContext(
-            'idiomatic-reviewer', PHASE.IDIOMATIC, chunk.id,
-            { scope: { unitId: chunk.id, unitName: chunk.name, targetPath: chunk.targetPath } },
-          );
-          return buildInvocation(ctx, 'idiomatic-reviewer', reviewCtx, PHASE.IDIOMATIC, chunk.id);
-        }),
-      );
-
-      const reviewResults = await runParallelInvocations(ctx, PHASE.IDIOMATIC, reviewInvocations, {
-        concurrency,
-        signal: flowCtx.signal,
-      });
-
-      // Merge all findings
-      issues = [];
-      for (let i = 0; i < reviewResults.length; i++) {
-        const result = reviewResults[i]!;
-        if (!result.success) {
-          assertPhaseSuccess({
-            phase: 7, name: 'Idiomatic Refactor', success: false,
-            duration: Date.now() - start,
-            error: `Idiomatic review failed for chunk ${chunks[i]!.id}: ${result.error ?? 'unknown'}`,
-            exitCode: result.exitCode ?? undefined,
-            stderr: result.stderr,
-          });
-        }
-        if (result.extensions.outputParsed && Array.isArray(result.extensions.structuredOutput?.['issues'])) {
-          const chunkIssues = result.extensions.structuredOutput['issues'] as IdiomaticIssue[];
-          issues.push(...chunkIssues);
-        } else {
-          assertPhaseSuccess({
-            phase: 7, name: 'Idiomatic Refactor', success: false,
-            duration: Date.now() - start,
-            error: `No structured output from reviewer for chunk ${chunks[i]!.id}`,
-          });
-        }
-      }
-
-      if (issues.length === 0) {
-        ctx.logger.info('Idiomatic review found no issues — stopping refactor');
-        await savePhase7Cursor(ctx, { iteration: iter, issueIndex: 0, lastSuccessfulStep: 'no-issues' });
-        break;
-      }
-
-      // Deduplicate issues by file+location
-      const seen = new Set<string>();
-      issues = issues.filter(issue => {
-        const key = `${issue.file}:${issue.location}:${issue.issue}`;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-
-      ctx.logger.info(`Idiomatic review found ${issues.length} issue(s) across ${new Set(issues.map(i => i.file)).size} file(s)`);
-
-      // Write to sidecar artifact (not inline in checkpoint)
-      await writeJson(reviewArtifactPath(ctx), issues);
-      await savePhase7Cursor(ctx, {
-        iteration: iter, issueIndex: 0,
-        lastSuccessfulStep: 'review-complete',
-        reviewArtifact: reviewArtifactPath(ctx),
-      });
-    }
-
-    // ── Step 2: Task Graph Construction ────────────────────────────────────
-
-    let tasks: IdiomaticTask[];
-
-    if (isResumingThisIter && cursor.lastSuccessfulStep === 'task-complete' && cursor.taskArtifact) {
-      tasks = await loadTasksFromArtifact(ctx);
-      const completedSet = new Set(cursor.completedTaskIds ?? []);
-      ctx.logger.info(`Resuming Phase 7 execution: ${tasks.length} task(s), ${completedSet.size} completed`);
-    } else if (isResumingThisIter && cursor.lastSuccessfulStep === 'plan-complete' && cursor.taskArtifact) {
-      tasks = await loadTasksFromArtifact(ctx);
-      ctx.logger.info(`Resuming Phase 7 from plan: ${tasks.length} task(s)`);
-    } else {
-      const planCtx = await ctx.contextBuilder.buildContext('idiomatic-planner', PHASE.IDIOMATIC, undefined, {
-        reviewFindings: { issues },
-      });
-      const planInv = buildInvocation(ctx, 'idiomatic-planner', planCtx, PHASE.IDIOMATIC);
-      const planResult = await launchAgentWithEvents(ctx, planInv, flowCtx.signal);
-      recordTokens(ctx, planResult, PHASE.IDIOMATIC);
-
-      if (!planResult.success) {
-        const failResult: PhaseResult = {
-          phase: 7, name: 'Idiomatic Refactor', success: false,
-          duration: Date.now() - start, error: planResult.error,
-          exitCode: planResult.exitCode ?? undefined, stderr: planResult.stderr,
-        };
-        assertPhaseSuccess(failResult);
-      }
-
-      if (planResult.extensions.outputParsed && Array.isArray(planResult.extensions.structuredOutput?.['tasks'])) {
-        tasks = planResult.extensions.structuredOutput['tasks'] as IdiomaticTask[];
-      } else {
-        ctx.logger.warn('Idiomatic-planner structured output unavailable');
-        const failResult: PhaseResult = {
-          phase: 7, name: 'Idiomatic Refactor', success: false,
-          duration: Date.now() - start, error: 'No structured tasks output',
-        };
-        assertPhaseSuccess(failResult);
-        return { tasksCompleted: cumulativeCompleted }; // unreachable
-      }
-
-      if (tasks.length === 0) {
-        ctx.logger.info('Idiomatic planner produced no tasks — stopping refactor');
-        await savePhase7Cursor(ctx, { iteration: iter, issueIndex: 0, lastSuccessfulStep: 'no-tasks' });
-        break;
-      }
-
-      try {
-        tasks = sortTaskDag(tasks, { missingDependencyPolicy: 'ignore' });
-      } catch (err) {
-        assertPhaseSuccess({
-          phase: 7, name: 'Idiomatic Refactor', success: false,
-          duration: Date.now() - start,
-          error: `Invalid idiomatic task graph: ${err instanceof Error ? err.message : String(err)}`,
-        });
-      }
-      ctx.logger.info(`Idiomatic planner constructed ${tasks.length} task(s) in dependency order`);
-
-      await writeJson(taskArtifactPath(ctx), tasks);
-      await savePhase7Cursor(ctx, {
-        iteration: iter, issueIndex: 0,
-        lastSuccessfulStep: 'plan-complete',
-        reviewArtifact: reviewArtifactPath(ctx),
-        taskArtifact: taskArtifactPath(ctx),
-        completedTaskIds: [],
-      });
-    }
-
-    // ── Step 3: Execute Tasks (parallel where independent) ─────────────────
-
-    const completedTaskIds = new Set<string>(isResumingThisIter ? (cursor.completedTaskIds ?? []) : []);
-    const remaining = tasks.filter(t => !completedTaskIds.has(t.id));
-
-    if (remaining.length === 0) {
-      ctx.logger.info(`All idiomatic tasks already completed for iteration ${iter}`);
-      cumulativeCompleted += tasks.length;
-      continue;
-    }
-
-    ctx.logger.info(`Executing ${remaining.length} idiomatic task(s) with concurrency ${concurrency}`);
-
-    const taskMap = new Map(tasks.map(t => [t.id, t]));
-    const completed = new Set(completedTaskIds);
-    let iterCompleted = completed.size;
-    let batchCounter = 0;
-
-    while (true) {
-      const ready = tasks.filter(t =>
-        !completed.has(t.id) &&
-        t.dependencies.every(dep => completed.has(dep) || !taskMap.has(dep)),
-      );
-
-      if (ready.length === 0) {
-        const unfinished = tasks.filter(t => !completed.has(t.id));
-        if (unfinished.length > 0) {
-          assertPhaseSuccess({
-            phase: 7, name: 'Idiomatic Refactor', success: false,
-            duration: Date.now() - start,
-            error: `${unfinished.length} idiomatic task(s) have unresolvable dependencies: ${unfinished.map(task => task.id).join(', ')}`,
-          });
-        }
-        break;
-      }
-
-      const knownFileTasks = ready.filter(t => t.files.length > 0);
-      const unknownFileTasks = ready.filter(t => t.files.length === 0);
-      const batches = [
-        ...splitIntoNonOverlappingBatches(
-          knownFileTasks,
-          task => task.files.map(file => resolve(ctx.config.target.outputPath, file)),
-        ),
-        ...unknownFileTasks.map(task => [task]),
-      ];
-      ctx.logger.info(
-        `Idiomatic wave: ${ready.length} task(s) in ${batches.length} bounded batch(es)`,
-      );
-
-      for (const batch of batches) {
-        const batchScope = `phase-7-iter-${iter}-batch-${batchCounter++}`;
-        const batchModifiedFiles = new Set<string>();
-        await ctx.targetChanges.begin(batchScope);
-        try {
-          const waveInvocations = await Promise.all(
-            batch.map(async (task) => {
-              const refactorCtx = await ctx.contextBuilder.buildContext(
-                'idiomatic-refactorer', PHASE.IDIOMATIC, task.id, { task },
-              );
-              return buildInvocation(ctx, 'idiomatic-refactorer', refactorCtx, PHASE.IDIOMATIC, task.id);
-            }),
-          );
-
-          const waveResults = await runParallelInvocations(ctx, PHASE.IDIOMATIC, waveInvocations, {
-            concurrency: Math.min(concurrency, batch.length),
-            signal: flowCtx.signal,
-          });
-
-          for (let i = 0; i < waveResults.length; i++) {
-            const task = batch[i]!;
-            const result = waveResults[i]!;
-            if (!result.success) {
-              assertPhaseSuccess({
-                phase: 7, name: 'Idiomatic Refactor', success: false,
-                duration: Date.now() - start,
-                error: `Idiomatic refactorer failed for task ${task.id}: ${result.error ?? 'unknown'}`,
-                exitCode: result.exitCode ?? undefined,
-                stderr: result.stderr,
-              });
-            }
-            for (const file of result.extensions.outputFiles ?? task.files) {
-              if (file) batchModifiedFiles.add(file);
-            }
-            ctx.logger.info(`Completed idiomatic task ${task.id}: ${task.name}`);
-          }
-
-          // Exclusive post-quiescence barrier: format + build/lint/test verification gates
-          if (ctx.config.target.formatCommand) {
-            const fmtResult = await runCommand(
-              ctx,
-              'format',
-              ctx.config.target.formatCommand,
-              batchScope,
-              flowCtx.signal,
-            );
-            if (!fmtResult.success) {
-              assertPhaseSuccess({
-                phase: 7, name: 'Idiomatic Refactor', success: false,
-                duration: Date.now() - start,
-                error: `Phase 7 format failed for ${batchScope}: ${fmtResult.error ?? 'unknown'}`,
-              });
-            }
-          }
-
-          await runPhaseVerificationGates(
-            ctx,
-            PHASE.IDIOMATIC,
-            'Idiomatic Refactor',
-            batchScope,
-            flowCtx.signal,
-          );
-
-          await updateTargetIndex(ctx, [...batchModifiedFiles], `Phase 7 target index update (${batchScope})`);
-
-          for (const task of batch) {
-            completed.add(task.id);
-            iterCompleted++;
-          }
-
-          await finalizePhaseTransaction(
-            ctx,
-            batchScope,
-            PHASE.IDIOMATIC,
-            `validated idiomatic refactor batch [${batch.map(t => t.id).join(', ')}]`,
-            async () => {
-              await savePhase7Cursor(ctx, {
-                iteration: iter, issueIndex: iterCompleted,
-                lastSuccessfulStep: 'task-complete',
-                reviewArtifact: reviewArtifactPath(ctx),
-                taskArtifact: taskArtifactPath(ctx),
-                completedTaskIds: [...completed],
-              });
-            },
-          );
-        } catch (error) {
-          await rollbackPhaseCandidate(ctx, batchScope, PHASE.IDIOMATIC, { onlyIfPending: true });
-          throw error;
-        }
-      }
-    }
-
-    cumulativeCompleted += iterCompleted;
-    await savePhase7Cursor(ctx, {
-      iteration: iter + 1, issueIndex: 0,
-      lastSuccessfulStep: 'iteration-complete',
+    const subflowDef = await buildIdiomaticBatchesSubflow(flowCtx);
+    const runner = new FlowRunner<MigrationFlowContext>();
+    const runResult = await runner.run(subflowDef, ctx, {
+      checkpoint: new SubflowCheckpointAdapter(ctx.checkpoint, `phase-7-refactor:iter-${iter}`, PHASE.IDIOMATIC),
+      concurrency: 1,
+      signal: flowCtx.signal,
     });
+    if (runResult.status !== 'completed') {
+      throw runResult.error ?? new Error('Phase 7 idiomatic refactor subflow failed');
+    }
+    cumulativeCompleted += plan.taskCount;
   }
 
-  ctx.logger.info(`Phase 7 complete: ${cumulativeCompleted} idiomatic refactoring task(s) executed`);
   return { tasksCompleted: cumulativeCompleted };
 }

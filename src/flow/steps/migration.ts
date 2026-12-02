@@ -30,7 +30,6 @@ import {
   AVG_TOKENS_PER_TASK,
   RETRY_OVERHEAD_MULTIPLIER,
   getConfiguredRuntimeModel,
-  registerPhase4TaskScope,
   assertPhaseSuccess,
 } from './shared.js';
 import { buildPerTaskFlow, PER_TASK_FLOW_ID } from './phase4-per-task.js';
@@ -199,9 +198,6 @@ export async function buildPhase4Subflow(
 
   // 3. Build the nested Phase 4 flow
   const executionMode = ctx.config.options.executionMode ?? 'sync-epoch';
-  const nestedExecutionPrefix = parentCtx.executionPath.at(-1) === 'iterative-migration'
-    ? `${parentCtx.executionPath.join('/')}/`
-    : '';
   const plannedEpochs = executionMode === 'sync-epoch'
     ? computeEpochs(
         sortedTasks,
@@ -212,20 +208,17 @@ export async function buildPhase4Subflow(
 
   if (executionMode === 'sync-epoch') {
     for (let epochIndex = 0; epochIndex < plannedEpochs.length; epochIndex++) {
-      const epochPrefix = `${nestedExecutionPrefix}${SYNC_EPOCH_FLOW_ID}/epoch-${epochIndex}-`;
+      const epochPrefix = `${SYNC_EPOCH_FLOW_ID}/epoch-${epochIndex}-`;
       for (const task of plannedEpochs[epochIndex]!.tasks) {
-        registerPhase4TaskScope(ctx, task.id, epochPrefix);
         ctx.targetChanges.bindTask(task.id, `phase-4-epoch-${epochIndex}`, epochPrefix);
       }
     }
   } else {
     for (const task of sortedTasks) {
-      const taskPrefix = `${nestedExecutionPrefix}${PER_TASK_FLOW_ID}/${task.id}/`;
-      registerPhase4TaskScope(ctx, task.id, taskPrefix);
+      const taskPrefix = `${PER_TASK_FLOW_ID}/${task.id}/`;
       ctx.targetChanges.bindTask(task.id, `phase-4-task-${task.id}`, taskPrefix);
     }
   }
-  await ctx.checkpoint.save(ctx.checkpoint.getState());
 
   ctx.phase4Snapshot = {
     executionMode, phase4DurationMs: 0,

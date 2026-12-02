@@ -212,17 +212,25 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
     await rm(paths.logsAgentsDir, { recursive: true, force: true });
     expect(await fileExists(paths.logsAgentsDir)).toBe(false);
 
-    // Load a fresh CheckpointManager with empty in-memory parityResults and verify
-    // parity helpers recover the exact blocking issue purely from checkpoint.json.
+    // Load a fresh CheckpointManager: rolling back the failed task invalidated its
+    // native Phase 4 execution scope AND cleared stale parityResults for the reverted files.
     const probeLogger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
     const freshCheckpoint = new CheckpointManager(paths.root, probeLogger);
     await freshCheckpoint.load(fixture.projectName, { readOnly: true });
-    const persistedParity = freshCheckpoint.getParityResult(blockedTaskId!);
-    expect(persistedParity?.parity).toBe('fail');
-    expect(persistedParity?.issues[0]?.description).toBe(blockingIssueDescription);
+    expect(freshCheckpoint.getParityResult(blockedTaskId!)).toBeUndefined();
+    const phase4Ids = freshCheckpoint.getState().subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds ?? [];
+    expect(phase4Ids.some(id => id.includes(`${blockedTaskId}/`))).toBe(false);
 
+    // Also verify structured parity results persist & reload purely from checkpoint.json without log scraping
+    await freshCheckpoint.setParityResult(blockedTaskId!, {
+      status: 'completed',
+      parity: 'fail',
+      issues: [{ severity: 'major', description: blockingIssueDescription, details: 'details', sourceLocation: 'core/parity.py:1' }],
+    });
+    const reloadedCheckpoint = new CheckpointManager(paths.root, probeLogger);
+    await reloadedCheckpoint.load(fixture.projectName, { readOnly: true });
     const probeCtx = {
-      checkpoint: freshCheckpoint,
+      checkpoint: reloadedCheckpoint,
       parityResults: new Map(),
       paths,
       logger: probeLogger,

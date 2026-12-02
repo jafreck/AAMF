@@ -20,29 +20,46 @@ import {
 
 import type { MigrationFlowContext } from './context.js';
 import type { TaskGraphOutput } from './steps/task-graph.js';
-import type { PlanningOutput } from './steps/planning.js';
+import type { Phase3ReprojectOutput } from './steps/planning.js';
 import { checkBudget } from './steps/shared.js';
 import { PHASE_BOUNDARY_NODE_IDS, nodeIdToPhase } from './phase-registry.js';
+import { resolveLoopMaxIterations } from './iteration-policy.js';
 import { runOracleCapture, runOracleVerifyWithRecovery } from '../core/oracle.js';
 
 // Step implementations
 import { buildKbIndex } from './steps/kb-indexing.js';
 import { buildTaskGraphStep } from './steps/task-graph.js';
 import { launchKnowledgeBuilder } from './steps/kb-construction.js';
-import { launchMigrationPlanner } from './steps/planning.js';
+import {
+  runPhase3Strategy,
+  shouldRunPhase3Adjudication,
+  runPhase3Adjudication,
+  runPhase3Reproject,
+  runPhase3Scaffold,
+} from './steps/planning.js';
 import { buildPhase4Subflow, computePhase4RunnerOptions } from './steps/migration.js';
 import {
-  runFinalParityIteration,
+  runFinalParityCheck,
+  hasFinalParityFixes,
+  buildFinalParityFixSubflow,
+  computePhase5FixRunnerOptions,
   noFixesNeeded,
   finalParityConverged,
 } from './steps/final-parity.js';
 import {
   launchE2eTestCrafter,
-  launchE2eSuiteWriters,
+  buildE2eSuiteBatchesSubflow,
+  computePhase6SuiteRunnerOptions,
   launchDocWriter,
 } from './steps/finalization.js';
 import {
-  runIdiomaticRefactorPipeline,
+  runIdiomaticReview,
+  hasIdiomaticIssues,
+  runIdiomaticPlan,
+  hasIdiomaticTasks,
+  buildIdiomaticBatchesSubflow,
+  computePhase7BatchRunnerOptions,
+  idiomaticConverged,
 } from './steps/idiomatic-refactor.js';
 import { finalizeAndReport } from './steps/completion.js';
 
@@ -53,23 +70,23 @@ function budgetOk(ctx: { context: MigrationFlowContext }): boolean {
   return checkBudget(ctx.context);
 }
 
+export interface CreateMigrationFlowOptions {
+  /** Max Phase 7 idiomatic review-plan-refactor iterations (0 = unlimited). */
+  idiomaticMaxIterations?: number;
+}
+
 /**
- * The AAMF migration pipeline expressed as a declarative flow.
+ * The AAMF migration pipeline expressed as a declarative native flow.
  *
  * All phases are critical — a failure in any phase halts the flow.
- * Step `run()` functions throw {@link MigrationError} on failure.
- *
- *   Phase 0  → KB Indexing (deterministic)
- *   Phase 1  → Task Graph Construction (deterministic)
- *   Phase 2  → Knowledge Base Construction → budget gate
- *   Phase 3  → Migration Strategy → budget gate
- *   Phase 4  → Iterative Migration → budget gate
- *   Phase 5  → Final Parity (loop: check → fix, until no fixes or max 3)
- *   Phase 6  → E2E Testing & Documentation (parallel: suites + docs)
- *   Phase 7  → Idiomatic Refactor (conditional → review → plan → parallel execute)
- *   Phase 8  → Completion
+ * Native Cadre snapshots are the sole execution-state authority across all
+ * phases and dynamic fan-out subflows.
  */
-export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
+export function createMigrationFlow(
+  options: CreateMigrationFlowOptions = {},
+): FlowDefinition<MigrationFlowContext> {
+  const idiomaticMaxIterations = resolveLoopMaxIterations(options.idiomaticMaxIterations, 2);
+
   return defineFlow<MigrationFlowContext>(
   'aamf-migration',
   [
@@ -109,15 +126,36 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       evaluate: budgetOk,
     }),
 
-    // ── Phase 3 — Migration Strategy + budget gate ──
+    // ── Phase 3 — Migration Strategy (native resumable nodes) + budget gate ──
     step<MigrationFlowContext>({
-      id: 'migration-planning',
+      id: 'phase-3-strategy',
       dependsOn: ['budget-check-2'],
-      run: launchMigrationPlanner,
+      run: runPhase3Strategy,
+    }),
+    conditional<MigrationFlowContext>({
+      id: 'phase-3-adjudication',
+      dependsOn: ['phase-3-strategy'],
+      when: shouldRunPhase3Adjudication,
+      then: [
+        step<MigrationFlowContext>({
+          id: 'phase-3-adjudicate',
+          run: runPhase3Adjudication,
+        }),
+      ],
+    }),
+    step<MigrationFlowContext>({
+      id: 'phase-3-reproject',
+      dependsOn: ['phase-3-adjudication'],
+      run: runPhase3Reproject,
+    }),
+    step<MigrationFlowContext>({
+      id: 'phase-3-scaffold',
+      dependsOn: ['phase-3-reproject'],
+      run: runPhase3Scaffold,
     }),
     gate<MigrationFlowContext>({
       id: 'budget-check-3',
-      dependsOn: ['migration-planning'],
+      dependsOn: ['phase-3-scaffold'],
       evaluate: budgetOk,
     }),
 
@@ -127,7 +165,7 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       dependsOn: ['budget-check-3'],
       flow: async (ctx) => {
         const phase1Graph = ctx.getStepOutput<TaskGraphOutput>('task-graph-construction')?.taskGraph;
-        const phase3Graph = ctx.getStepOutput<PlanningOutput>('migration-planning')?.reprojectedTaskGraph;
+        const phase3Graph = ctx.getStepOutput<Phase3ReprojectOutput>('phase-3-reproject')?.reprojectedTaskGraph;
         return buildPhase4Subflow(ctx, phase3Graph ?? phase1Graph);
       },
       contextMap: (ctx) => ctx.context,
@@ -139,7 +177,7 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       evaluate: budgetOk,
     }),
 
-    // ── Phase 5 — Final Parity Verification (loopback) ──
+    // ── Phase 5 — Final Parity Verification (native check -> fix batches -> fresh check) ──
     loop<MigrationFlowContext>({
       id: 'final-parity-loop',
       dependsOn: ['budget-check-4'],
@@ -147,8 +185,21 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       requireConvergence: true,
       do: [
         step<MigrationFlowContext>({
-          id: 'final-parity-iteration',
-          run: runFinalParityIteration,
+          id: 'final-parity-check',
+          run: runFinalParityCheck,
+        }),
+        conditional<MigrationFlowContext>({
+          id: 'final-parity-fix-gate',
+          dependsOn: ['final-parity-check'],
+          when: hasFinalParityFixes,
+          then: [
+            subflow<MigrationFlowContext, MigrationFlowContext>({
+              id: 'final-parity-fix-batches',
+              flow: buildFinalParityFixSubflow,
+              contextMap: (ctx) => ctx.context,
+              runnerOptions: computePhase5FixRunnerOptions,
+            }),
+          ],
         }),
       ],
       until: noFixesNeeded,
@@ -173,32 +224,65 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       ],
     }),
 
-    // ── Phase 6 — E2E Testing & Documentation (bounded exclusive transactions) ──
+    // ── Phase 6 — E2E Testing & Documentation (structured plan -> dynamic suite batches -> docs) ──
     step<MigrationFlowContext>({
       id: 'e2e-test-plan',
       dependsOn: ['oracle-verify'],
       run: launchE2eTestCrafter,
     }),
-    step<MigrationFlowContext>({
-      id: 'e2e-suite-writers',
+    subflow<MigrationFlowContext, MigrationFlowContext>({
+      id: 'e2e-suite-batches',
       dependsOn: ['e2e-test-plan'],
-      run: launchE2eSuiteWriters,
+      flow: buildE2eSuiteBatchesSubflow,
+      contextMap: (ctx) => ctx.context,
+      runnerOptions: (ctx) => computePhase6SuiteRunnerOptions(ctx.context),
     }),
     step<MigrationFlowContext>({
       id: 'documentation-writer',
-      dependsOn: ['e2e-suite-writers'],
+      dependsOn: ['e2e-suite-batches'],
       run: launchDocWriter,
     }),
 
-    // ── Phase 7 — Idiomatic Refactor (optional, task-graph approach) ──
+    // ── Phase 7 — Idiomatic Refactor (optional native review -> plan -> dynamic batches) ──
     conditional<MigrationFlowContext>({
       id: 'idiomatic-refactor-gate',
       dependsOn: ['documentation-writer'],
       when: (ctx) => ctx.context.config.options.idiomaticRefactor?.enabled === true,
       then: [
-        step<MigrationFlowContext>({
-          id: 'idiomatic-refactor-pipeline',
-          run: runIdiomaticRefactorPipeline,
+        loop<MigrationFlowContext>({
+          id: 'idiomatic-refactor-loop',
+          maxIterations: idiomaticMaxIterations,
+          do: [
+            step<MigrationFlowContext>({
+              id: 'idiomatic-review',
+              run: runIdiomaticReview,
+            }),
+            conditional<MigrationFlowContext>({
+              id: 'idiomatic-plan-gate',
+              dependsOn: ['idiomatic-review'],
+              when: hasIdiomaticIssues,
+              then: [
+                step<MigrationFlowContext>({
+                  id: 'idiomatic-plan',
+                  run: runIdiomaticPlan,
+                }),
+              ],
+            }),
+            conditional<MigrationFlowContext>({
+              id: 'idiomatic-execute-gate',
+              dependsOn: ['idiomatic-plan-gate'],
+              when: hasIdiomaticTasks,
+              then: [
+                subflow<MigrationFlowContext, MigrationFlowContext>({
+                  id: 'idiomatic-batches',
+                  flow: buildIdiomaticBatchesSubflow,
+                  contextMap: (ctx) => ctx.context,
+                  runnerOptions: computePhase7BatchRunnerOptions,
+                }),
+              ],
+            }),
+          ],
+          until: idiomaticConverged,
         }),
       ],
     }),

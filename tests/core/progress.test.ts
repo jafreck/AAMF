@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { ProgressWriter } from '../../src/core/progress.js';
-import type { CheckpointState } from '../../src/core/checkpoint.js';
 import { createMockConfig } from '../helpers/mocks.js';
 import { ensureDir, fileExists } from '../../src/util/fs.js';
 
@@ -351,9 +350,9 @@ describe('ProgressWriter', () => {
   describe('reconstructFromCheckpoint', () => {
     it('should restore full token breakdown (total, byPhase, byAgent) from checkpoint state', async () => {
       await writer.initialize(config);
-      const state: CheckpointState = {
+      const state = {
         projectName: 'test-project',
-        version: 1,
+        version: 2,
         currentPhase: 3,
         currentTask: null,
         completedPhases: [1, 2],
@@ -372,9 +371,6 @@ describe('ProgressWriter', () => {
         cumulativeDurationMs: 0,
         completedTaskDurationsMs: [],
         metricsCount: 0,
-        phase3aComplete: false,
-        scaffoldComplete: false,
-        phaseCursors: {},
       };
 
       writer.reconstructFromCheckpoint(state);
@@ -393,9 +389,9 @@ describe('ProgressWriter', () => {
 
     it('should mark completed phases and current phase correctly', async () => {
       await writer.initialize(config);
-      const state: CheckpointState = {
+      const state = {
         projectName: 'test-project',
-        version: 1,
+        version: 2,
         currentPhase: 4,
         currentTask: null,
         completedPhases: [2, 3],
@@ -410,9 +406,6 @@ describe('ProgressWriter', () => {
         cumulativeDurationMs: 0,
         completedTaskDurationsMs: [],
         metricsCount: 0,
-        phase3aComplete: false,
-        scaffoldComplete: false,
-        phaseCursors: {},
       };
 
       writer.reconstructFromCheckpoint(state);
@@ -428,9 +421,9 @@ describe('ProgressWriter', () => {
 
     it('should include and reconstruct status for Phases 0, 1, and 7 without prior initialize', async () => {
       const freshWriter = new ProgressWriter(progressFile);
-      const state: CheckpointState = {
+      const state = {
         projectName: 'test-project',
-        version: 1,
+        version: 2,
         currentPhase: 7,
         currentTask: null,
         completedPhases: [0, 1, 2, 3, 4, 5, 6],
@@ -445,9 +438,6 @@ describe('ProgressWriter', () => {
         cumulativeDurationMs: 0,
         completedTaskDurationsMs: [],
         metricsCount: 0,
-        phase3aComplete: true,
-        scaffoldComplete: true,
-        phaseCursors: {},
       };
 
       freshWriter.reconstructFromCheckpoint(state);
@@ -462,9 +452,9 @@ describe('ProgressWriter', () => {
 
     it('should restore terminal exhaustion metadata from checkpoint state', async () => {
       await writer.initialize(config);
-      const state: CheckpointState = {
+      const state = {
         projectName: 'test-project',
-        version: 1,
+        version: 2,
         currentPhase: 5,
         currentTask: null,
         completedPhases: [2, 3, 4],
@@ -479,11 +469,8 @@ describe('ProgressWriter', () => {
         cumulativeDurationMs: 0,
         completedTaskDurationsMs: [],
         metricsCount: 0,
-        phase3aComplete: false,
-        scaffoldComplete: false,
-        phaseCursors: {},
         terminalExhaustion: {
-          reasonCode: 'wave-convergence-exhausted',
+          reasonCode: 'wave-convergence-exhausted' as const,
           wave: 3,
           check: 'wave-validation',
           summary: 'wave failed to converge',

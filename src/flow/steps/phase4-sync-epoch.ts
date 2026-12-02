@@ -350,7 +350,12 @@ export function buildSyncEpochFlow(
       run: async (c) => {
         const result = c.getStepOutput<EpochValidationResult>(validateId);
         if (result && !result.success) {
-          await rollbackScopeCandidate(c.context, targetChangeScope);
+          await rollbackScopeCandidate(
+            c.context,
+            targetChangeScope,
+            epochTaskIds,
+            `${SYNC_EPOCH_FLOW_ID}/epoch-${e}-`,
+          );
           await raiseTerminalExhaustion(c.context, {
             reasonCode: 'wave-convergence-exhausted',
             wave: e,
