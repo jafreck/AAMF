@@ -4,6 +4,94 @@ import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { atomicWrite } from '../util/fs.js';
 
+/** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
+const ALWAYS_EXCLUDED_DIRS = new Set([
+  '.git',
+  '.aamf',
+  'node_modules',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.tox',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.parcel-cache',
+  '.gradle',
+  '.mvn',
+  '.svelte-kit',
+  '.angular',
+]);
+
+const BUILD_TARGET_MARKERS = ['Cargo.toml', 'pom.xml'] as const;
+
+function isExcludedSnapshotDir(entryName: string, siblingNames: ReadonlySet<string>): boolean {
+  if (ALWAYS_EXCLUDED_DIRS.has(entryName)) return true;
+  if (entryName === 'target' && BUILD_TARGET_MARKERS.some(marker => siblingNames.has(marker))) {
+    return true;
+  }
+  return false;
+}
+
+async function copyTreeFiltered(sourceDir: string, destDir: string): Promise<void> {
+  await mkdir(destDir, { recursive: true });
+  let entries;
+  try {
+    entries = await readdir(sourceDir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  const siblingNames = new Set(entries.map(entry => entry.name));
+  for (const entry of entries) {
+    if (entry.isDirectory() && isExcludedSnapshotDir(entry.name, siblingNames)) continue;
+    const srcPath = join(sourceDir, entry.name);
+    const dstPath = join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      await copyTreeFiltered(srcPath, dstPath);
+    } else {
+      await cp(srcPath, dstPath, {
+        force: true,
+        preserveTimestamps: true,
+        verbatimSymlinks: true,
+      });
+    }
+  }
+}
+
+async function cleanTreeFiltered(dir: string): Promise<boolean> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    throw error;
+  }
+  const siblingNames = new Set(entries.map(entry => entry.name));
+  let preservedAny = false;
+  for (const entry of entries) {
+    if (entry.isDirectory() && isExcludedSnapshotDir(entry.name, siblingNames)) {
+      preservedAny = true;
+      continue;
+    }
+    const entryPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const childEmpty = await cleanTreeFiltered(entryPath);
+      if (childEmpty) {
+        await rm(entryPath, { recursive: true, force: true });
+      } else {
+        preservedAny = true;
+      }
+    } else {
+      await rm(entryPath, { force: true });
+    }
+  }
+  return !preservedAny;
+}
+
 interface ChangeSetManifest {
   version: 1;
   scopeId: string;
@@ -80,29 +168,37 @@ export class TargetChangeSetManager {
 
     const directory = this.scopeDirectory(scopeId);
     const tree = join(directory, 'tree');
+    const mode = options.mode ?? 'full';
+    const trackedFiles = this.normalizeTrackedFiles(options.files ?? []);
     await rm(directory, { recursive: true, force: true });
     await mkdir(tree, { recursive: true });
 
-    try {
-      const entries = await readdir(this.targetRoot, { withFileTypes: true });
-      for (const entry of entries) {
-        if (entry.name === '.git' || entry.name === '.aamf') continue;
-        await cp(join(this.targetRoot, entry.name), join(tree, entry.name), {
-          recursive: true,
-          force: true,
-          preserveTimestamps: true,
-        });
+    if (mode === 'full') {
+      await copyTreeFiltered(this.targetRoot, tree);
+    } else {
+      for (const trackedFile of trackedFiles) {
+        const sourcePath = join(this.targetRoot, trackedFile);
+        const snapshotPath = join(tree, trackedFile);
+        try {
+          await mkdir(dirname(snapshotPath), { recursive: true });
+          await cp(sourcePath, snapshotPath, {
+            recursive: true,
+            force: true,
+            preserveTimestamps: true,
+            verbatimSymlinks: true,
+          });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
 
     const manifest: ChangeSetManifest = {
       version: 1,
       scopeId,
       createdAt: new Date().toISOString(),
-      mode: options.mode ?? 'full',
-      trackedFiles: this.normalizeTrackedFiles(options.files ?? []),
+      mode,
+      trackedFiles,
       taskIds: [...this.taskScopes.entries()]
         .filter(([, boundScope]) => boundScope === scopeId)
         .map(([taskId]) => taskId)
@@ -141,33 +237,31 @@ export class TargetChangeSetManager {
     await mkdir(this.targetRoot, { recursive: true });
 
     if (manifest.mode === 'full') {
-      const currentEntries = await readdir(this.targetRoot, { withFileTypes: true });
-      await Promise.all(currentEntries
-        .filter(entry => entry.name !== '.git' && entry.name !== '.aamf')
-        .map(entry => rm(join(this.targetRoot, entry.name), { recursive: true, force: true })));
-
-      const snapshotEntries = await readdir(tree, { withFileTypes: true });
-      for (const entry of snapshotEntries) {
-        await cp(join(tree, entry.name), join(this.targetRoot, entry.name), {
-          recursive: true,
-          force: true,
-          preserveTimestamps: true,
-        });
-      }
+      await cleanTreeFiltered(this.targetRoot);
+      await copyTreeFiltered(tree, this.targetRoot);
     } else {
       for (const trackedFile of manifest.trackedFiles) {
         const currentPath = join(this.targetRoot, trackedFile);
         const snapshotPath = join(tree, trackedFile);
         await rm(currentPath, { recursive: true, force: true });
         try {
-          await mkdir(join(currentPath, '..'), { recursive: true });
+          await mkdir(dirname(currentPath), { recursive: true });
           await cp(snapshotPath, currentPath, {
             recursive: true,
             force: true,
             preserveTimestamps: true,
+            verbatimSymlinks: true,
           });
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          // Late-tracked files added after begin() may have pre-existed in Git HEAD.
+          if (manifest.git?.head) {
+            const restored = await this.readGitObject(manifest.git.head, trackedFile);
+            if (restored !== undefined) {
+              await mkdir(dirname(currentPath), { recursive: true });
+              await writeFile(currentPath, restored);
+            }
+          }
         }
       }
     }
@@ -309,6 +403,20 @@ export class TargetChangeSetManager {
   private async gitIndexPath(): Promise<string> {
     const path = (await this.runGit(['rev-parse', '--git-path', 'index'])).trim();
     return isAbsolute(path) ? path : resolve(this.targetRoot, path);
+  }
+
+  private readGitObject(revision: string, relativePath: string): Promise<Buffer | undefined> {
+    return new Promise((resolveObject) => {
+      execFile(
+        'git',
+        ['show', `${revision}:${relativePath}`],
+        { cwd: this.targetRoot, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 },
+        (error, stdout) => {
+          if (error) resolveObject(undefined);
+          else resolveObject(stdout);
+        },
+      );
+    });
   }
 
   private runGit(args: string[]): Promise<string> {

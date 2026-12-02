@@ -122,4 +122,78 @@ describe('TargetChangeSetManager', () => {
     expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
     expect(await fileExists(join(target, 'created.ts'))).toBe(false);
   });
+
+  it('skips heavy build/dependency directories during full snapshots and preserves them across rollback', async () => {
+    await writeFile(join(target, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    await mkdir(join(target, 'target', 'debug'), { recursive: true });
+    await writeFile(join(target, 'target', 'debug', 'artifact.rlib'), 'cargo-cache\n');
+    await mkdir(join(target, 'node_modules', 'pkg'), { recursive: true });
+    await writeFile(join(target, 'node_modules', 'pkg', 'index.js'), 'dep\n');
+
+    const changes = manager();
+    await changes.begin('rust-wave', { mode: 'full' });
+
+    // Verify excluded directories were NOT copied into snapshot storage
+    const snapshotDirs = await (await import('node:fs/promises')).readdir(join(state, 'target-change-sets'));
+    const treeDir = join(state, 'target-change-sets', snapshotDirs[0]!, 'tree');
+    expect(await fileExists(join(treeDir, 'Cargo.toml'))).toBe(true);
+    expect(await fileExists(join(treeDir, 'target'))).toBe(false);
+    expect(await fileExists(join(treeDir, 'node_modules'))).toBe(false);
+
+    await writeFile(join(target, 'existing.ts'), 'mutated\n');
+    await writeFile(join(target, 'new-source.rs'), 'fn main() {}\n');
+
+    await changes.rollback('rust-wave');
+
+    expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
+    expect(await fileExists(join(target, 'new-source.rs'))).toBe(false);
+    expect(await readFile(join(target, 'target', 'debug', 'artifact.rlib'), 'utf-8')).toBe('cargo-cache\n');
+    expect(await readFile(join(target, 'node_modules', 'pkg', 'index.js'), 'utf-8')).toBe('dep\n');
+  });
+
+  it('still snapshots and rolls back a plain target/ directory when no Cargo.toml or pom.xml is present', async () => {
+    await mkdir(join(target, 'target'), { recursive: true });
+    await writeFile(join(target, 'target', 'module.ts'), 'export const original = true;\n');
+
+    const changes = manager();
+    await changes.begin('non-cargo-scope', { mode: 'full' });
+    await writeFile(join(target, 'target', 'module.ts'), 'export const original = false;\n');
+
+    await changes.rollback('non-cargo-scope');
+
+    expect(await readFile(join(target, 'target', 'module.ts'), 'utf-8')).toBe('export const original = true;\n');
+  });
+
+  it('snapshots only declared files in tracked mode and restores late-tracked Git files from HEAD', async () => {
+    await rm(join(target, '.git'), { recursive: true, force: true });
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: target, encoding: 'utf-8' }).trim();
+    git('init', '--quiet');
+    git('config', 'user.name', 'AAMF Test');
+    git('config', 'user.email', 'aamf-test@local.invalid');
+    await writeFile(join(target, 'unrelated.ts'), 'export const big = true;\n');
+    await writeFile(join(target, 'late.ts'), 'export const before = 1;\n');
+    git('add', '-A');
+    git('commit', '--quiet', '-m', 'baseline');
+
+    const changes = manager();
+    await changes.begin('repass-1', { mode: 'tracked', files: ['existing.ts'] });
+
+    const snapshotDirs = await (await import('node:fs/promises')).readdir(join(state, 'target-change-sets'));
+    const treeDir = join(state, 'target-change-sets', snapshotDirs[0]!, 'tree');
+    expect(await fileExists(join(treeDir, 'existing.ts'))).toBe(true);
+    expect(await fileExists(join(treeDir, 'unrelated.ts'))).toBe(false);
+
+    await writeFile(join(target, 'existing.ts'), 'export const value = 99;\n');
+    await writeFile(join(target, 'late.ts'), 'export const before = 2;\n');
+    await writeFile(join(target, 'created.ts'), 'new\n');
+    await changes.trackFiles('repass-1', ['late.ts', 'created.ts']);
+
+    await changes.rollback('repass-1');
+
+    expect(await readFile(join(target, 'existing.ts'), 'utf-8')).toBe('export const value = 1;\n');
+    expect(await readFile(join(target, 'late.ts'), 'utf-8')).toBe('export const before = 1;\n');
+    expect(await fileExists(join(target, 'created.ts'))).toBe(false);
+    expect(await readFile(join(target, 'unrelated.ts'), 'utf-8')).toBe('export const big = true;\n');
+  });
 });
