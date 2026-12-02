@@ -3,11 +3,14 @@
  * @cadre-dev/framework FlowCheckpointAdapter interface.
  */
 
-import type { FlowCheckpointAdapter, FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
+import {
+  invalidateFlowSnapshot,
+  type FlowCheckpointAdapter,
+  type FlowCheckpointSnapshot,
+} from '@cadre-dev/framework/flow';
 import {
   extractInternalCursorOutputs,
   extractPhase4TasksOutput,
-  filterFlowCheckpointFromPhase,
   mergePhase3SubstepExecutionIds,
   mergePhase4CompletionIds,
   stripInternalCursorOutputs,
@@ -16,6 +19,16 @@ import {
 } from '../core/checkpoint.js';
 import type { MigrationFlowContext } from './context.js';
 import { nodeIdToPhase, PHASE4_TASKS_OUTPUT_KEY } from './phase-registry.js';
+
+function invalidateSnapshotFromPhase<TContext>(
+  snapshot: FlowCheckpointSnapshot<TContext>,
+  fromPhase: number,
+): FlowCheckpointSnapshot<TContext> {
+  return invalidateFlowSnapshot(snapshot, (seg) => {
+    const phase = nodeIdToPhase(seg);
+    return phase !== undefined && phase >= fromPhase;
+  });
+}
 
 /**
  * Wraps AAMF's {@link CheckpointManager} to satisfy the framework's
@@ -29,15 +42,12 @@ export class AamfFlowCheckpointAdapter implements FlowCheckpointAdapter<Migratio
 
   async load(flowId: string): Promise<FlowCheckpointSnapshot<MigrationFlowContext> | null> {
     const state = this.checkpoint.getState();
-    const stored = state.__flowCheckpoint;
+    let stored = state.__flowCheckpoint;
     if (!stored || typeof stored !== 'object') return null;
     if (stored.flowId !== flowId) return null;
     if (state.invalidatedFromPhase !== undefined) {
-      filterFlowCheckpointFromPhase(
-        stored as unknown as Record<string, unknown>,
-        state.invalidatedFromPhase,
-        nodeIdToPhase,
-      );
+      stored = invalidateSnapshotFromPhase(stored, state.invalidatedFromPhase);
+      state.__flowCheckpoint = stored;
       state.invalidatedFromPhase = undefined;
       await this.checkpoint.save(state);
     }
@@ -46,16 +56,20 @@ export class AamfFlowCheckpointAdapter implements FlowCheckpointAdapter<Migratio
       completedExecutionIds: [...stored.completedExecutionIds],
       outputs: stripInternalCursorOutputs(stored.outputs),
       executionOutputs: { ...stored.executionOutputs },
+      ...(stored.metadata !== undefined ? { metadata: { ...stored.metadata } } : {}),
     } as FlowCheckpointSnapshot<MigrationFlowContext>;
   }
 
   async save(snapshot: FlowCheckpointSnapshot<MigrationFlowContext>): Promise<void> {
     const state = this.checkpoint.getState();
     const prev = state.__flowCheckpoint;
-    // Preserve internal phase cursor outputs and Phase 3 mid-step execution IDs
-    // from the previous snapshot so Cadre's in-memory snapshot does not clobber
-    // them; invalidation filtering below strips any entries at/after rollback.
-    const serialisable: FlowCheckpointSnapshot<Record<string, unknown>> = {
+    // Preserve internal phase cursor outputs, consumer metadata, and Phase 3 mid-step
+    // execution IDs from the previous snapshot so Cadre's in-memory snapshot does not
+    // clobber them; invalidation filtering below strips any entries at/after rollback.
+    const mergedMetadata = prev?.metadata || snapshot.metadata
+      ? { ...prev?.metadata, ...snapshot.metadata }
+      : undefined;
+    let serialisable: FlowCheckpointSnapshot<Record<string, unknown>> = {
       flowId: snapshot.flowId,
       status: snapshot.status,
       startedAt: snapshot.startedAt,
@@ -70,16 +84,13 @@ export class AamfFlowCheckpointAdapter implements FlowCheckpointAdapter<Migratio
         ...snapshot.outputs,
       },
       executionOutputs: { ...snapshot.executionOutputs },
+      ...(mergedMetadata !== undefined ? { metadata: mergedMetadata } : {}),
       error: snapshot.error,
       // Do not persist context — it contains non-serialisable service references.
       // The context is reconstructed from the runtime on resume.
     };
     if (state.invalidatedFromPhase !== undefined) {
-      filterFlowCheckpointFromPhase(
-        serialisable as unknown as Record<string, unknown>,
-        state.invalidatedFromPhase,
-        nodeIdToPhase,
-      );
+      serialisable = invalidateSnapshotFromPhase(serialisable, state.invalidatedFromPhase);
     }
     state.__flowCheckpoint = serialisable;
     await this.checkpoint.save(state);

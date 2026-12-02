@@ -88,16 +88,21 @@ export class CostEstimator {
     promptTokens: number,
     completionTokens: number,
     cachedInputTokens?: number,
+    cacheWriteTokens?: number,
   ): { input: number; output: number; cached: number; total: number } {
-    if (cachedInputTokens !== undefined && cachedInputTokens > 0) {
-      // Ensure effectivePrompt >= cachedInputTokens so non-cached prompt tokens never go negative
-      const effectivePrompt = Math.max(promptTokens, cachedInputTokens);
-      const est = this.inner.estimateWithCache(effectivePrompt, completionTokens, cachedInputTokens, model);
+    const hasCacheRead = cachedInputTokens !== undefined && cachedInputTokens > 0;
+    const hasCacheWrite = cacheWriteTokens !== undefined && cacheWriteTokens > 0;
+    if (hasCacheRead || hasCacheWrite) {
+      const cacheRead = hasCacheRead ? cachedInputTokens : 0;
+      const cacheWrite = hasCacheWrite ? cacheWriteTokens : 0;
+      // Ensure effectivePrompt >= cacheRead + cacheWrite so fresh input never goes negative
+      const effectivePrompt = Math.max(promptTokens, cacheRead + cacheWrite);
+      const est = this.inner.estimateWithCache(effectivePrompt, completionTokens, cacheRead, model, cacheWrite);
       if (est.freshInputCost === undefined || est.cachedInputCost === undefined) {
         throw new Error('Cadre CostEstimator did not return the required cached-input cost breakdown');
       }
       return {
-        input: est.freshInputCost,
+        input: est.freshInputCost + (est.cacheWriteCost ?? 0),
         output: est.outputCost,
         cached: est.cachedInputCost,
         total: est.totalCost,

@@ -135,6 +135,7 @@ function toAamfResult(
         input: fwResult.tokenUsage.input,
         output: fwResult.tokenUsage.output,
         ...(fwResult.tokenUsage.cachedInput != null ? { cachedInput: fwResult.tokenUsage.cachedInput } : {}),
+        ...(fwResult.tokenUsage.cacheWriteInput != null ? { cacheWriteInput: fwResult.tokenUsage.cacheWriteInput } : {}),
       };
     }
   }
@@ -155,6 +156,7 @@ function toAamfResult(
     error: fwResult.error,
     extensions: {
       ...(tokenUsage ? { tokenUsageSource: 'backend' as const } : {}),
+      ...(fwResult.premiumRequests != null ? { premiumRequests: fwResult.premiumRequests } : {}),
       scenarioPromptSha256: prompt.sha256,
       scenarioPromptByteLength: prompt.byteLength,
       promptDeliveryMode,
@@ -375,9 +377,14 @@ export class AgentLauncher {
     private readonly promptCatalog: ScenarioPromptCatalog,
     options?: AgentLauncherOptions,
   ) {
-    registerAamfAgentBackends(promptCatalog);
     const runtimeConfig = buildBackendRuntimeConfig(config);
-    this.frameworkLauncher = new FrameworkAgentLauncher(runtimeConfig, adaptLogger(logger));
+    const adaptedLogger = adaptLogger(logger);
+    // Inject the AAMF backend directly via Cadre DI so constructing AgentLauncher
+    // never mutates Cadre's process-global backend factory registry.
+    const backend = runtimeConfig.agent.backend === 'claude'
+      ? new AamfClaudeBackend(runtimeConfig, adaptedLogger, promptCatalog)
+      : new AamfCopilotBackend(runtimeConfig, adaptedLogger, promptCatalog);
+    this.frameworkLauncher = new FrameworkAgentLauncher(runtimeConfig, adaptedLogger, { backend });
     this.logDir = buildRuntimePaths(projectRoot, config.projectName).logsAgentsDir;
     this.now = options?.now ?? (() => Date.now());
     this.sleep = options?.sleep ?? abortableSleep;
@@ -512,8 +519,8 @@ export class AgentLauncher {
         agentResult.tokenUsage = parsedCopilot.resultSummary.tokenUsage;
         agentResult.extensions.tokenUsageSource = 'copilot-jsonl';
       }
-      // Extract premiumRequests from copilot result summary
-      if (parsedCopilot.resultSummary?.premiumRequests != null) {
+      // Extract premiumRequests from copilot result summary if not already set by usage file
+      if (agentResult.extensions.premiumRequests == null && parsedCopilot.resultSummary?.premiumRequests != null) {
         agentResult.extensions.premiumRequests = parsedCopilot.resultSummary.premiumRequests;
       }
     }
