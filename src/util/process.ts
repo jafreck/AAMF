@@ -216,7 +216,6 @@ export async function resolveLoginPath(options: {
 } = {}): Promise<string> {
   const shell = options.shell ?? process.env.SHELL ?? '/bin/sh';
   const timeout = options.timeout ?? 5_000;
-  const home = homedir();
 
   let resolvedPath = process.env.PATH ?? '';
 
@@ -236,13 +235,41 @@ export async function resolveLoginPath(options: {
 
   // Prepend extraPath entries (with ~ expansion)
   if (options.extraPath && options.extraPath.length > 0) {
-    const expanded = options.extraPath.map(p => p.replace(/^~(?=\/|$)/, home));
-    resolvedPath = [...expanded, resolvedPath].join(':');
+    resolvedPath = [...expandHomeEntries(options.extraPath), resolvedPath].join(':');
   }
 
   return resolvedPath;
 }
 
+/**
+ * Sleep for `ms` milliseconds, rejecting with `cancelMessage` if `signal` aborts.
+ */
+export function abortableSleep(
+  ms: number,
+  signal?: AbortSignal,
+  cancelMessage = 'Operation cancelled while waiting for backoff',
+): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(new Error(cancelMessage));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error(cancelMessage));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function expandHomeEntries(entries: readonly string[]): string[] {
+  const home = homedir();
+  return entries.map(p => p.replace(/^~(?=\/|$)/, home));
+}
 export interface CommandPathEnvironment {
   inheritShellPath?: boolean;
   shell?: string;
@@ -308,7 +335,5 @@ export async function resolveCommandPath(
     return basePath;
   }
 
-  const home = homedir();
-  const expanded = extraPath.map(p => p.replace(/^~(?=\/|$)/, home));
-  return mergePathEntries(expanded, basePath);
+  return mergePathEntries(expandHomeEntries(extraPath), basePath);
 }

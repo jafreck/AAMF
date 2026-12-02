@@ -6,16 +6,22 @@
  * budget gating, quality-gate policy, and checkpoint cursor helpers.
  */
 
-import type { PhaseResult } from '../../agents/types.js';
+import { join } from 'node:path';
+import type { AgentInvocation, AgentResult, CompilationUnit, PhaseResult } from '../../agents/types.js';
 import type { MigrationFlowContext, QualityGateMode } from '../context.js';
 import type { Phase4TaskSubstepState, Phase5Cursor, Phase7Cursor } from '../../core/checkpoint.js';
 import type { Phase4TaskSubstep } from '../phase4-substeps.js';
 import type { PhaseId } from '../phases.js';
+import { nodeIdToPhase } from '../phase-registry.js';
+import { ParallelExecutor } from '../../execution/parallel-executor.js';
+import { fileExists, readJson } from '../../util/fs.js';
 import { runCommand } from './command-runner.js';
+import { launchAgentWithEvents, recordTokens } from './model-routing.js';
 
 export {
   AVG_TOKENS_PER_TASK,
   RETRY_OVERHEAD_MULTIPLIER,
+  computeEscalationIncrementalCost,
   getConfiguredRuntimeModel,
   getRuntimeTimeout,
   getPhaseTimeout,
@@ -119,6 +125,81 @@ export async function runPhaseVerificationGates(
       });
     }
   }
+}
+
+/** Load persisted compilation units from `artifacts/planning/compilation-units.json`. */
+export async function loadCompilationUnits(ctx: MigrationFlowContext): Promise<CompilationUnit[]> {
+  const cuPath = join(ctx.paths.artifactsPlanningDir, 'compilation-units.json');
+  if (!(await fileExists(cuPath))) return [];
+  try {
+    const parsed = await readJson<unknown>(cuPath);
+    return Array.isArray(parsed) ? (parsed as CompilationUnit[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Stop target KB server (if running), roll back a pending target change set,
+ * invalidate the target index, and invalidate checkpoint execution from `phase`.
+ */
+export async function rollbackPhaseCandidate(
+  ctx: MigrationFlowContext,
+  scopeId: string,
+  phase: PhaseId,
+  options?: { onlyIfPending?: boolean; stopTargetKbServer?: boolean },
+): Promise<void> {
+  if (options?.onlyIfPending && !(await ctx.targetChanges.has(scopeId))) return;
+  if (options?.stopTargetKbServer !== false && ctx.targetKbServer) {
+    await ctx.targetKbServer.stop();
+    ctx.targetKbServer = undefined;
+  }
+  await ctx.targetChanges.rollback(scopeId);
+  if (ctx.targetIndexer) await ctx.targetIndexer.invalidate();
+  await ctx.checkpoint.invalidateExecutionFromPhase(phase, nodeIdToPhase);
+}
+
+/** Incrementally re-index changed target files under the serialized git/DB limiter. */
+export async function updateTargetIndex(
+  ctx: MigrationFlowContext,
+  files: string[],
+  logContext: string,
+): Promise<void> {
+  if (!ctx.targetIndexer || files.length === 0) return;
+  await ctx.gitLimiter(async () => {
+    try {
+      await ctx.targetIndexer!.updateForFiles(files);
+    } catch (err) {
+      ctx.logger.warn(
+        `${logContext} failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  });
+}
+
+/**
+ * Execute a batch of agent invocations in parallel, updating peak concurrency
+ * and recording token usage for every completed invocation.
+ */
+export async function runParallelInvocations(
+  ctx: MigrationFlowContext,
+  phase: PhaseId,
+  invocations: AgentInvocation[],
+  options: {
+    signal: AbortSignal;
+    concurrency?: number;
+    launcher?: (invocation: AgentInvocation) => Promise<AgentResult>;
+  },
+): Promise<AgentResult[]> {
+  const concurrency = options.concurrency ?? ctx.config.options.maxParallelAgents ?? 3;
+  const launcher = options.launcher ?? (inv => launchAgentWithEvents(ctx, inv, options.signal));
+  const executor = new ParallelExecutor(concurrency, launcher, ctx.logger);
+  const results = await executor.executeAll(invocations);
+  ctx.peakConcurrency = Math.max(ctx.peakConcurrency, executor.peakConcurrency);
+  for (const result of results) {
+    recordTokens(ctx, result, phase);
+  }
+  return results;
 }
 
 // ─── Quality Gate & Budget Helpers ─────────────────────────────────────

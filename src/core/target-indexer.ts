@@ -194,14 +194,7 @@ export class TargetIndexer {
           await scipBuilder.build();
           // Clear cached tree-sitter builder so future incremental updates open fresh state.
           this.builder = undefined;
-          const wasInitialBuild = !this.built;
-          this.built = true;
-          this.logger.info('Target index rebuilt with SCIP');
-          if (wasInitialBuild && this.onFirstBuild) {
-            const callback = this.onFirstBuild;
-            this.onFirstBuild = undefined;
-            await callback();
-          }
+          await this.markBuildComplete('Target index rebuilt with SCIP');
           return;
         } catch (error) {
           this.builder = undefined;
@@ -225,23 +218,27 @@ export class TargetIndexer {
         this.built = false;
         throw error;
       }
-      const wasInitialBuild = !this.built;
-      this.built = true;
-      this.logger.info(
-        wasInitialBuild
+      await this.markBuildComplete(
+        !this.built
           ? `Target index initial build (triggered by ${files.length} file(s))`
           : 'Target index rebuilt',
       );
-      if (wasInitialBuild && this.onFirstBuild) {
-        const callback = this.onFirstBuild;
-        this.onFirstBuild = undefined;
-        await callback();
-      }
       return;
     }
 
     await builder.update(files);
     this.logger.debug(`Target index updated for ${files.length} file(s)`);
+  }
+
+  private async markBuildComplete(logMessage: string): Promise<void> {
+    const wasInitialBuild = !this.built;
+    this.built = true;
+    this.logger.info(logMessage);
+    if (wasInitialBuild && this.onFirstBuild) {
+      const callback = this.onFirstBuild;
+      this.onFirstBuild = undefined;
+      await callback();
+    }
   }
 
   private async getBuilder(): Promise<TargetIndexBuilder> {

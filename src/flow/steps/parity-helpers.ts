@@ -17,6 +17,7 @@ import type {
   TerminalExhaustionDetails,
 } from '../context.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
+import { parseAamfOutput } from '../../agents/agent-output-schemas.js';
 
 export class TerminalExhaustionError extends Error {
   constructor(public readonly details: TerminalExhaustionDetails) {
@@ -180,13 +181,8 @@ function rehydrateParityFromLog(ctx: MigrationFlowContext, taskId: string): Pari
     const logFiles = entries.filter(f => f.endsWith('.log') && !f.endsWith('.live.log')).sort();
     if (logFiles.length === 0) return undefined;
     const latestLog = readFileSync(join(taskLogDir, logFiles[logFiles.length - 1]!), 'utf-8');
-    const blockRegex = /```aamf-json\r?\n([\s\S]*?)```/g;
-    let lastMatch: RegExpExecArray | null = null;
-    let match: RegExpExecArray | null;
-    while ((match = blockRegex.exec(latestLog)) !== null) lastMatch = match;
-    if (!lastMatch) return undefined;
-    const parsed = ParityVerifierSchema.safeParse(JSON.parse(lastMatch[1]!.trim()));
-    if (!parsed.success) return undefined;
+    const parsed = parseAamfOutput(latestLog, ParityVerifierSchema);
+    if (!parsed.parsed) return undefined;
     const { status, parity, issues } = parsed.data;
     const data: ParityResultData = { status, parity, issues };
     ctx.parityResults.set(taskId, data);

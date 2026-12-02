@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { cp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { atomicWrite } from '../util/fs.js';
+import { isPathInsideRoot, writeJson } from '../util/fs.js';
 
 /** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
 const ALWAYS_EXCLUDED_DIRS = new Set([
@@ -217,7 +217,7 @@ export class TargetChangeSetManager {
       ...(treeHash !== undefined ? { treeHash } : {}),
       git,
     };
-    await atomicWrite(this.manifestPath(scopeId), `${JSON.stringify(manifest, null, 2)}\n`);
+    await writeJson(this.manifestPath(scopeId), manifest);
     this.logger.info(`Captured target change set ${scopeId}`);
   }
 
@@ -229,7 +229,7 @@ export class TargetChangeSetManager {
         ...manifest.trackedFiles,
         ...this.normalizeTrackedFiles(files),
       ])].sort();
-      await atomicWrite(this.manifestPath(scopeId), `${JSON.stringify(manifest, null, 2)}\n`);
+      await writeJson(this.manifestPath(scopeId), manifest);
     });
     this.manifestUpdateTail = update.catch(() => undefined);
     await update;
@@ -314,12 +314,9 @@ export class TargetChangeSetManager {
       try {
         const raw = await readFile(join(this.storageDir, directory, 'manifest.json'), 'utf-8');
         const manifest = JSON.parse(raw) as ChangeSetManifest;
-        if (manifest.version === 1 && manifest.scopeId) manifests.push({
-          ...manifest,
-          mode: manifest.mode ?? 'full',
-          trackedFiles: manifest.trackedFiles ?? [],
-          taskIds: manifest.taskIds ?? [],
-        });
+        if (manifest.version === 1 && manifest.scopeId) {
+          manifests.push(this.normalizeManifest(manifest));
+        }
       } catch {
         // Corrupt/partial snapshots fail closed: remove them only after a valid
         // outer snapshot has restored the target, otherwise surface the error.
@@ -365,15 +362,18 @@ export class TargetChangeSetManager {
     return join(this.scopeDirectory(scopeId), 'manifest.json');
   }
 
-  private async readManifest(scopeId: string): Promise<ChangeSetManifest> {
-    const raw = await readFile(this.manifestPath(scopeId), 'utf-8');
-    const manifest = JSON.parse(raw) as ChangeSetManifest;
+  private normalizeManifest(manifest: ChangeSetManifest): ChangeSetManifest {
     return {
       ...manifest,
       mode: manifest.mode ?? 'full',
       trackedFiles: manifest.trackedFiles ?? [],
       taskIds: manifest.taskIds ?? [],
     };
+  }
+
+  private async readManifest(scopeId: string): Promise<ChangeSetManifest> {
+    const raw = await readFile(this.manifestPath(scopeId), 'utf-8');
+    return this.normalizeManifest(JSON.parse(raw) as ChangeSetManifest);
   }
 
   private normalizeTrackedFiles(files: readonly string[]): string[] {
@@ -449,8 +449,7 @@ export class TargetChangeSetManager {
         continue;
       }
       const absPath = resolve(targetRoot, relPath);
-      const rel = relative(targetRoot, absPath);
-      if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) continue;
+      if (absPath === targetRoot || !isPathInsideRoot(targetRoot, absPath)) continue;
       await rm(absPath, { recursive: true, force: true });
       await this.pruneEmptyParentDirs(dirname(absPath), targetRoot);
     }
@@ -458,9 +457,7 @@ export class TargetChangeSetManager {
 
   private async pruneEmptyParentDirs(dir: string, stopAt: string): Promise<void> {
     let current = dir;
-    while (current !== stopAt) {
-      const rel = relative(stopAt, current);
-      if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) break;
+    while (current !== stopAt && isPathInsideRoot(stopAt, current)) {
       try {
         const entries = await readdir(current);
         if (entries.length > 0) break;

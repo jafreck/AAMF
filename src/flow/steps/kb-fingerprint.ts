@@ -93,6 +93,21 @@ export interface KbIndexInputs {
   currentFingerprint: string;
 }
 
+export function resolveLoreExecutionOptions(
+  configuredExecution: IndexExecutionOptions | undefined,
+  projectRoot: string,
+): IndexExecutionOptions {
+  return {
+    allowSubprocessExecution: configuredExecution?.allowSubprocessExecution ?? false,
+    allowBuildExecution: configuredExecution?.allowBuildExecution ?? false,
+    allowCustomIndexerCommands: configuredExecution?.allowCustomIndexerCommands ?? false,
+    allowCustomLspCommands: configuredExecution?.allowCustomLspCommands ?? false,
+    allowAutoInstall: configuredExecution?.allowAutoInstall ?? false,
+    allowedCwdRoots: (configuredExecution?.allowedCwdRoots ?? [])
+      .map(root => resolve(projectRoot, root)),
+  };
+}
+
 export async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<KbIndexInputs> {
   const resolvedSourcePath = resolve(ctx.projectRoot, ctx.config.source.path);
   const sourceRoot = await realpath(resolvedSourcePath).catch(() => resolvedSourcePath);
@@ -116,16 +131,10 @@ export async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<K
     includeGlobs,
     excludeGlobs,
   };
-  const configuredExecution = ctx.config.options.kbIndex?.execution;
-  const execution: IndexExecutionOptions = {
-    allowSubprocessExecution: configuredExecution?.allowSubprocessExecution ?? false,
-    allowBuildExecution: configuredExecution?.allowBuildExecution ?? false,
-    allowCustomIndexerCommands: configuredExecution?.allowCustomIndexerCommands ?? false,
-    allowCustomLspCommands: configuredExecution?.allowCustomLspCommands ?? false,
-    allowAutoInstall: configuredExecution?.allowAutoInstall ?? false,
-    allowedCwdRoots: (configuredExecution?.allowedCwdRoots ?? [])
-      .map(root => resolve(ctx.projectRoot, root)),
-  };
+  const execution = resolveLoreExecutionOptions(
+    ctx.config.options.kbIndex?.execution,
+    ctx.projectRoot,
+  );
   const entryPoints = ctx.config.source.entryPoints ?? [];
   const configuredValidation = ctx.config.options.kbIndex?.validation;
   const requiredGlobs = [...new Set([

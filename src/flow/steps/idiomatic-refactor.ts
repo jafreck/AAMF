@@ -13,17 +13,15 @@ import { join, resolve } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult, CompilationUnit } from '../../agents/types.js';
-import { ParallelExecutor } from '../../execution/parallel-executor.js';
 import { readJson, writeJson, fileExists } from '../../util/fs.js';
 import {
-  buildInvocation, launchAgentWithEvents, recordTokens,
-  commitForPhase, runCommand, runPhaseVerificationGates,
-  getPhase7Cursor, savePhase7Cursor,
-  assertPhaseSuccess,
+  buildInvocation, launchAgentWithEvents, loadCompilationUnits, recordTokens,
+  commitForPhase, rollbackPhaseCandidate, runCommand, runParallelInvocations,
+  runPhaseVerificationGates, getPhase7Cursor, savePhase7Cursor,
+  assertPhaseSuccess, updateTargetIndex,
 } from './shared.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
-import { nodeIdToPhase } from '../phase-registry.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -72,16 +70,6 @@ async function loadTasksFromArtifact(ctx: MigrationFlowContext): Promise<Idiomat
 
 // ─── Compilation Unit Discovery ─────────────────────────────────────────────
 
-async function loadCompilationUnits(ctx: MigrationFlowContext): Promise<CompilationUnit[]> {
-  const cuPath = join(ctx.paths.artifactsPlanningDir, 'compilation-units.json');
-  if (!(await fileExists(cuPath))) return [];
-  try {
-    return await readJson<CompilationUnit[]>(cuPath);
-  } catch {
-    return [];
-  }
-}
-
 /**
  * Build review chunks from compilation units. Each chunk scopes a reviewer
  * to the target files belonging to one compilation unit.
@@ -117,13 +105,7 @@ export async function runIdiomaticRefactorPipeline(
     await ctx.targetChanges.accept(PHASE7_CHANGE_SCOPE);
     return result;
   } catch (error) {
-    if (ctx.targetKbServer) {
-      await ctx.targetKbServer.stop();
-      ctx.targetKbServer = undefined;
-    }
-    await ctx.targetChanges.rollback(PHASE7_CHANGE_SCOPE);
-    if (ctx.targetIndexer) await ctx.targetIndexer.invalidate();
-    await ctx.checkpoint.invalidateExecutionFromPhase(PHASE.IDIOMATIC, nodeIdToPhase);
+    await rollbackPhaseCandidate(ctx, PHASE7_CHANGE_SCOPE, PHASE.IDIOMATIC);
     throw error;
   }
 }
@@ -163,12 +145,6 @@ async function runIdiomaticRefactorPipelineCandidate(
 
       ctx.logger.info(`Phase 7 review (iteration ${iter}): ${chunks.length} chunk(s) with concurrency ${concurrency}`);
 
-      const reviewExecutor = new ParallelExecutor(
-        concurrency,
-        (inv) => launchAgentWithEvents(ctx, inv, flowCtx.signal),
-        ctx.logger,
-      );
-
       // Build invocations — one reviewer per chunk with scoped payload
       const reviewInvocations = await Promise.all(
         chunks.map(async (chunk) => {
@@ -180,14 +156,15 @@ async function runIdiomaticRefactorPipelineCandidate(
         }),
       );
 
-      const reviewResults = await reviewExecutor.executeAll(reviewInvocations);
-      ctx.peakConcurrency = Math.max(ctx.peakConcurrency, reviewExecutor.peakConcurrency);
+      const reviewResults = await runParallelInvocations(ctx, PHASE.IDIOMATIC, reviewInvocations, {
+        concurrency,
+        signal: flowCtx.signal,
+      });
 
       // Merge all findings
       issues = [];
       for (let i = 0; i < reviewResults.length; i++) {
         const result = reviewResults[i]!;
-        recordTokens(ctx, result, PHASE.IDIOMATIC);
         if (!result.success) {
           assertPhaseSuccess({
             phase: 7, name: 'Idiomatic Refactor', success: false,
@@ -339,12 +316,6 @@ async function runIdiomaticRefactorPipelineCandidate(
       );
 
       for (const batch of batches) {
-        const waveExecutor = new ParallelExecutor(
-          concurrency,
-          (inv) => launchAgentWithEvents(ctx, inv, flowCtx.signal),
-          ctx.logger,
-        );
-
         const waveInvocations = await Promise.all(
           batch.map(async (task) => {
             const refactorCtx = await ctx.contextBuilder.buildContext(
@@ -354,13 +325,14 @@ async function runIdiomaticRefactorPipelineCandidate(
           }),
         );
 
-        const waveResults = await waveExecutor.executeAll(waveInvocations);
-        ctx.peakConcurrency = Math.max(ctx.peakConcurrency, waveExecutor.peakConcurrency);
+        const waveResults = await runParallelInvocations(ctx, PHASE.IDIOMATIC, waveInvocations, {
+          concurrency,
+          signal: flowCtx.signal,
+        });
 
         for (let i = 0; i < waveResults.length; i++) {
           const task = batch[i]!;
           const result = waveResults[i]!;
-          recordTokens(ctx, result, PHASE.IDIOMATIC);
 
           if (result.success) {
             if (ctx.config.target.formatCommand) {
@@ -417,18 +389,7 @@ async function runIdiomaticRefactorPipelineCandidate(
       flowCtx.signal,
     );
 
-    if (ctx.targetIndexer && modifiedFiles.size > 0) {
-      const filesToIndex = [...modifiedFiles];
-      await ctx.gitLimiter(async () => {
-        try {
-          await ctx.targetIndexer!.updateForFiles(filesToIndex);
-        } catch (err) {
-          ctx.logger.warn(
-            `Phase 7 target index update failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      });
-    }
+    await updateTargetIndex(ctx, [...modifiedFiles], 'Phase 7 target index update');
 
     cumulativeCompleted += iterCompleted;
     await savePhase7Cursor(ctx, {

@@ -148,7 +148,7 @@ function logIndexHealth(ctx: MigrationFlowContext, report: IndexHealthReport, la
   }
 }
 
-function validationOptions(inputs: KbIndexInputs): ValidateIndexOptions {
+export function buildKbValidationOptions(inputs: KbIndexInputs): ValidateIndexOptions {
   return {
     rootDir: inputs.sourceRoot,
     branch: inputs.walkerConfig.branch,
@@ -164,7 +164,7 @@ function validateKbIndex(
   target: Parameters<LoreModule['validateIndex']>[0],
   inputs: KbIndexInputs,
 ): IndexHealthReport {
-  return lore.validateIndex(target, validationOptions(inputs));
+  return lore.validateIndex(target, buildKbValidationOptions(inputs));
 }
 
 async function removeSqliteFiles(dbPath: string): Promise<void> {

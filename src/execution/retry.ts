@@ -1,4 +1,11 @@
 import { AgentInvocation, AgentResult, AgentLauncherFn } from '../agents/types.js';
+import {
+  isRateLimitErrorText,
+  isTransportErrorText,
+} from '../core/output-artifact-tracker.js';
+import { abortableSleep } from '../util/process.js';
+
+export { isRateLimitErrorText, isTransportErrorText };
 
 /** Minimal logger interface. */
 export interface LoggerLike {
@@ -52,19 +59,6 @@ export type RetryResult = AgentResult & {
   wasRetry: boolean;
 };
 
-const RATE_LIMIT_RE = /\b429\b|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit/i;
-const TRANSPORT_RE = /\b(?:502|503|504)\b|goaway|connection_error|service unavailable|bad gateway|gateway timeout|econnreset|etimedout|econnrefused|epipe|eai_again|enotfound|socket hang up|network error|connection (?:refused|reset|timed out|terminated|closed)|deadline exceeded|failed to get response from the ai model/i;
-
-/** Check whether an error string indicates a rate-limit failure. */
-export function isRateLimitErrorText(errorText: string): boolean {
-  return RATE_LIMIT_RE.test(errorText);
-}
-
-/** Check whether an error string indicates a transient transport/API failure. */
-export function isTransportErrorText(errorText: string): boolean {
-  return TRANSPORT_RE.test(errorText);
-}
-
 /**
  * Determine whether an AgentResult represents a transient infrastructure failure
  * (rate-limit or transport error) that should use the independent infra retry budget.
@@ -82,21 +76,7 @@ export function isTransientInfraResult(result: AgentResult): boolean {
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  if (signal?.aborted) {
-    return Promise.reject(new Error('Retry cancelled while waiting for backoff'));
-  }
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(new Error('Retry cancelled while waiting for backoff'));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+  return abortableSleep(ms, signal, 'Retry cancelled while waiting for backoff');
 }
 
 /**

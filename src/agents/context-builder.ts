@@ -1,10 +1,10 @@
 import { existsSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { AgentName, AgentContext, type AgentPayloadByName } from './types.js';
 import { AGENT_CONTEXT_SCHEMAS } from './contracts.js';
 import { AGENT_REGISTRY } from './registry.js';
 import { MigrationConfig } from '../config/schema.js';
-import { writeJson, ensureDir } from '../util/fs.js';
+import { writeJson, ensureDir, isPathInsideRoot } from '../util/fs.js';
 import type { RuntimePaths } from '../core/runtime-paths.js';
 import type { PhaseId } from '../flow/phases.js';
 
@@ -198,27 +198,19 @@ export class ContextBuilder {
 
       case 'adjudicator':
         return {
-          inputFiles: payload?.competingStrategiesFile
-            ? [String(payload.competingStrategiesFile)]
+          inputFiles: typeof payload?.competingStrategiesFile === 'string' && payload.competingStrategiesFile.length > 0
+            ? [payload.competingStrategiesFile]
             : [],
           outputPath: this.paths.adjudicationResultFile,
           agentPayload: { decisionType: payload?.decisionType ?? 'migration-strategy' },
         };
 
       case 'code-migrator': {
-        const sourceFiles = this.getStringArray(payload?.sourceFiles);
-        const targetFiles = this.getStringArray(payload?.targetFiles);
-        const taskPlanSlice = typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
-          ? payload.taskPlanSlice
-          : undefined;
+        const { sourceFiles, targetFiles, inputFiles } = this.extractPhase4TaskInputs(payload, true);
         // kbEntry is a structured reference string (e.g. "kb/file#L10-L50"),
         // not a file path — pass it in the payload, not inputFiles.
         return {
-          inputFiles: [
-            ...sourceFiles,
-            ...targetFiles,
-            ...this.getPhase4ContextFiles(taskPlanSlice),
-          ],
+          inputFiles,
           outputPath: out,
           agentPayload: {
             taskId,
@@ -231,17 +223,9 @@ export class ContextBuilder {
       }
 
       case 'parity-verifier': {
-        const sourceFiles = this.getStringArray(payload?.sourceFiles);
-        const targetFiles = this.getStringArray(payload?.targetFiles);
-        const taskPlanSlice = typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
-          ? payload.taskPlanSlice
-          : undefined;
+        const { sourceFiles, targetFiles, inputFiles } = this.extractPhase4TaskInputs(payload, true);
         return {
-          inputFiles: [
-            ...sourceFiles,
-            ...targetFiles,
-            ...this.getPhase4ContextFiles(taskPlanSlice),
-          ],
+          inputFiles,
           outputPath: out,
           agentPayload: {
             taskId,
@@ -267,15 +251,12 @@ export class ContextBuilder {
             agentPayload: { taskId, testType: 'e2e', e2eSuiteBrief: brief },
           };
         }
-        const sourceFiles = this.getStringArray(payload?.sourceFiles);
-        const targetFiles = this.getStringArray(payload?.targetFiles);
+        const { sourceFiles, targetFiles, inputFiles } = this.extractPhase4TaskInputs(payload, false);
+        const parityReport = typeof payload?.parityReport === 'string' && payload.parityReport.length > 0
+          ? [payload.parityReport]
+          : [];
         return {
-          inputFiles: [
-            ...sourceFiles,
-            ...targetFiles,
-            ...(payload?.parityReport ? [String(payload.parityReport)] : []),
-            ...this.getPhase4ContextFiles(),
-          ],
+          inputFiles: [...sourceFiles, ...targetFiles, ...parityReport, ...inputFiles.slice(sourceFiles.length + targetFiles.length)],
           outputPath: out,
           agentPayload: {
             taskId,
@@ -289,16 +270,10 @@ export class ContextBuilder {
         };
       }
 
-      case 'parity-failure-resolver':
-        {
-        const sourceFiles = this.getStringArray(payload?.sourceFiles);
-        const targetFiles = this.getStringArray(payload?.targetFiles);
+      case 'parity-failure-resolver': {
+        const { sourceFiles, targetFiles, inputFiles } = this.extractPhase4TaskInputs(payload, false);
         return {
-          inputFiles: [
-            ...sourceFiles,
-            ...targetFiles,
-            ...this.getPhase4ContextFiles(),
-          ],
+          inputFiles,
           outputPath: out,
           agentPayload: {
             taskId,
@@ -381,9 +356,25 @@ export class ContextBuilder {
 
       default: {
         const exhaustive: never = agent;
-        throw new Error(`Unhandled agent context mapping: ${exhaustive}`);
+        throw new Error(`Unhandled agent context mapping: ${String(exhaustive)}`);
       }
     }
+  }
+
+  private extractPhase4TaskInputs(
+    payload: Record<string, unknown> | undefined,
+    includeTaskPlanSlice: boolean,
+  ): { sourceFiles: string[]; targetFiles: string[]; inputFiles: string[] } {
+    const sourceFiles = this.getStringArray(payload?.sourceFiles);
+    const targetFiles = this.getStringArray(payload?.targetFiles);
+    const taskPlanSlice = includeTaskPlanSlice && typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
+      ? payload.taskPlanSlice
+      : undefined;
+    return {
+      sourceFiles,
+      targetFiles,
+      inputFiles: [...sourceFiles, ...targetFiles, ...this.getPhase4ContextFiles(taskPlanSlice)],
+    };
   }
 
   private getPhase4ContextFiles(taskPlanSlice?: string): string[] {
@@ -420,12 +411,7 @@ export class ContextBuilder {
   private resolveInsideTarget(path: string): string {
     const targetRoot = resolve(this.config.target.outputPath);
     const outputPath = resolve(targetRoot, path);
-    const relativePath = relative(targetRoot, outputPath);
-    if (
-      relativePath === '..' ||
-      relativePath.startsWith(`..${sep}`) ||
-      isAbsolute(relativePath)
-    ) {
+    if (!isPathInsideRoot(targetRoot, outputPath)) {
       throw new Error(`E2E suite outputLocation escapes target.outputPath: ${path}`);
     }
     return outputPath;

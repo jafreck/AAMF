@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { resolve, join, dirname } from 'node:path';
-import { stat } from 'node:fs/promises';
 import pLimit from 'p-limit';
 import { loadConfig, applyOverrides } from '../config/loader.js';
 import { MigrationConfig } from '../config/schema.js';
@@ -36,7 +35,10 @@ import type { MigrationFlowContext } from '../flow/index.js';
 import { ACTIVE_AGENT_NAMES } from '../agents/registry.js';
 import { clearFreshRunArtifacts } from './run-provenance.js';
 import { TargetChangeSetManager } from './target-change-set.js';
-import { runPreflight, type PreflightReport } from './preflight.js';
+import { runPreflight, validateSourceAvailability, type PreflightReport } from './preflight.js';
+import { resolveLoreExecutionOptions } from '../flow/steps/kb-fingerprint.js';
+
+export { validateSourceAvailability };
 
 export interface RuntimeOptions {
   configPath: string;
@@ -65,48 +67,6 @@ export interface RuntimeDependencies {
     promptCatalog: ScenarioPromptCatalog,
   ) => RuntimeAgentLauncher;
   terminateActiveProcesses?: () => Promise<void>;
-}
-
-/**
- * Verify that the configured source path exists and configured entry points
- * are present before any migration phases run.
- */
-export async function validateSourceAvailability(config: MigrationConfig): Promise<void> {
-  const sourcePath = config.source.path;
-
-  let sourceStat;
-  try {
-    sourceStat = await stat(sourcePath);
-  } catch {
-    throw new Error(
-      `Source path does not exist: ${sourcePath}. ` +
-      'Ensure the source code is downloaded/present before running migration.',
-    );
-  }
-
-  if (!sourceStat.isDirectory()) {
-    throw new Error(`Source path is not a directory: ${sourcePath}`);
-  }
-
-  for (const entryPoint of config.source.entryPoints ?? []) {
-    const resolvedEntryPoint = resolve(sourcePath, entryPoint);
-    let entryStat;
-    try {
-      entryStat = await stat(resolvedEntryPoint);
-    } catch {
-      throw new Error(
-        `Configured source entry point not found: ${entryPoint} ` +
-        `(resolved: ${resolvedEntryPoint})`,
-      );
-    }
-
-    if (!entryStat.isFile()) {
-      throw new Error(
-        `Configured source entry point is not a file: ${entryPoint} ` +
-        `(resolved: ${resolvedEntryPoint})`,
-      );
-    }
-  }
 }
 
 function findMigrationError(error: unknown): MigrationError | undefined {
@@ -336,16 +296,9 @@ export class MigrationRuntime {
       this.config.target.outputPath,
       this.logger,
       undefined,
-      targetExecution ? {
-        execution: {
-          allowSubprocessExecution: targetExecution.allowSubprocessExecution,
-          allowBuildExecution: targetExecution.allowBuildExecution,
-          allowCustomIndexerCommands: targetExecution.allowCustomIndexerCommands,
-          allowCustomLspCommands: targetExecution.allowCustomLspCommands,
-          allowAutoInstall: targetExecution.allowAutoInstall,
-          allowedCwdRoots: targetExecution.allowedCwdRoots?.map(root => resolve(this.projectRoot, root)),
-        },
-      } : undefined,
+      targetExecution
+        ? { execution: resolveLoreExecutionOptions(targetExecution, this.projectRoot) }
+        : undefined,
     );
     const targetChanges = startupTargetChanges!;
     if (recoveredBeforeLoad) {
@@ -838,12 +791,8 @@ export class MigrationRuntime {
       await this.checkpoint.invalidatePhase4Tasks(recovery.taskIds, nodeIdToPhase);
       return;
     }
-    const phase = scopeId.startsWith('phase-7-') ? 7
-      : scopeId.startsWith('phase-6-') ? 6
-        : scopeId.startsWith('phase-5-') ? 5
-          : scopeId.startsWith('phase-4-') ? 4
-            : scopeId.startsWith('phase-3-') ? 3
-              : 4;
+    const match = /^phase-([3-7])-/.exec(scopeId);
+    const phase = match ? Number(match[1]) : 4;
     await this.checkpoint.invalidateExecutionFromPhase(phase, nodeIdToPhase);
   }
 }

@@ -10,9 +10,50 @@ import { join } from 'node:path';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult, MigrationTask, CompilationUnit } from '../../agents/types.js';
-import { fileExists, atomicWrite, ensureDir } from '../../util/fs.js';
+import { fileExists, atomicWrite, ensureDir, writeJson } from '../../util/fs.js';
 import { assertPhaseSuccess } from './shared.js';
-import { buildTaskGraph, buildDependencySummary } from '../../core/task-graph-builder.js';
+import { buildTaskGraph, buildDependencySummary, type TaskGraphResult } from '../../core/task-graph-builder.js';
+
+/** Persist tasks, SCCs, and compilation units and populate `ctx.phase1TaskGraphResult`. */
+export async function persistTaskGraphArtifacts(
+  ctx: MigrationFlowContext,
+  graphResult: TaskGraphResult,
+  duration: number,
+): Promise<string> {
+  const planningDir = ctx.paths.artifactsPlanningDir;
+  const mergedTasksFile = join(planningDir, 'tasks-merged.json');
+  const sccsFile = join(planningDir, 'sccs.json');
+  const compilationUnitsFile = join(planningDir, 'compilation-units.json');
+
+  await writeJson(mergedTasksFile, graphResult.tasks);
+  await writeJson(sccsFile, graphResult.sccs);
+  await writeJson(compilationUnitsFile, graphResult.compilationUnits);
+
+  ctx.phase1TaskGraphResult = {
+    agent: 'migration-planner',
+    exitCode: 0,
+    success: true,
+    workItemId: '',
+    timedOut: false,
+    duration,
+    stdout: '',
+    stderr: '',
+    tokenUsage: null,
+    outputPath: mergedTasksFile,
+    outputExists: true,
+    extensions: {
+      outputFiles: [mergedTasksFile],
+      outputParsed: true,
+      structuredOutput: {
+        tasks: graphResult.tasks,
+        sccs: graphResult.sccs,
+        compilationUnits: graphResult.compilationUnits,
+      },
+    },
+  };
+
+  return mergedTasksFile;
+}
 
 /** Extended PhaseResult that carries the structured task graph data for downstream steps. */
 export interface TaskGraphOutput extends PhaseResult {
@@ -27,7 +68,6 @@ export async function buildTaskGraphStep(
   const ctx = flowCtx.context;
   const start = Date.now();
   const planningDir = ctx.paths.artifactsPlanningDir;
-  const mergedTasksFile = join(planningDir, 'tasks-merged.json');
   await ensureDir(planningDir);
 
   // Verify KB exists
@@ -79,33 +119,17 @@ export async function buildTaskGraphStep(
       `Task graph built: ${allTasks.length} task(s) with ${allTasks.reduce((n, t) => n + t.dependencies.length, 0)} dependency edge(s)`,
     );
 
-    await atomicWrite(mergedTasksFile, JSON.stringify(allTasks, null, 2));
-    const sccsFile = join(planningDir, 'sccs.json');
-    await atomicWrite(sccsFile, JSON.stringify(taskGraphSCCs, null, 2));
+    const mergedTasksPath = await persistTaskGraphArtifacts(ctx, graphResult, Date.now() - start);
     if (taskGraphSCCs.length > 0) {
-      ctx.logger.info(`Persisted ${taskGraphSCCs.length} SCC(s) → ${sccsFile}`);
+      ctx.logger.info(`Persisted ${taskGraphSCCs.length} SCC(s) → ${join(planningDir, 'sccs.json')}`);
     }
-    const compilationUnitsFile = join(planningDir, 'compilation-units.json');
-    await atomicWrite(compilationUnitsFile, JSON.stringify(compilationUnits, null, 2));
     if (compilationUnits.length > 0) {
       ctx.logger.info(`Persisted ${compilationUnits.length} compilation unit(s)`);
     }
 
-    ctx.phase1TaskGraphResult = {
-      agent: 'migration-planner', exitCode: 0, success: true,
-      workItemId: '', timedOut: false, duration: Date.now() - start,
-      stdout: '', stderr: '', tokenUsage: null,
-      outputPath: mergedTasksFile, outputExists: true,
-      extensions: {
-        outputFiles: [mergedTasksFile],
-        outputParsed: true,
-        structuredOutput: { tasks: allTasks, sccs: taskGraphSCCs, compilationUnits },
-      },
-    };
-
     return {
       phase: 1, name: 'Task Graph Construction', success: true,
-      outputPath: mergedTasksFile, duration: Date.now() - start,
+      outputPath: mergedTasksPath, duration: Date.now() - start,
       tasks: allTasks, sccs: taskGraphSCCs, compilationUnits,
     };
   } catch (err) {

@@ -1,53 +1,28 @@
-import { mkdir, readFile, writeFile, rename, stat, readdir, copyFile as fsCopyFile, rm } from 'node:fs/promises';
+import { readdir, copyFile as fsCopyFile, rm } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
-import { dirname, join, extname } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import {
+  atomicWriteFile,
+  atomicWriteJSON,
+  ensureDir,
+  exists,
+  readJSON,
+} from '@cadre-dev/framework/util/fs';
+
+export {
+  atomicWriteFile as atomicWrite,
+  ensureDir,
+  exists as fileExists,
+  readJSON as readJson,
+  atomicWriteJSON as writeJson,
+};
 
 /**
- * Write content to a file atomically by writing to a temp file first,
- * then renaming it into place.
+ * Return true when `candidatePath` resolves inside (or equal to) `rootPath`.
  */
-export async function atomicWrite(filePath: string, content: string): Promise<void> {
-  const dir = dirname(filePath);
-  await ensureDir(dir);
-  const tmpPath = join(dir, `.tmp-${randomUUID()}`);
-  await writeFile(tmpPath, content, 'utf-8');
-  await rename(tmpPath, filePath);
-}
-
-/**
- * Recursively create a directory (like mkdir -p).
- */
-export async function ensureDir(dirPath: string): Promise<void> {
-  await mkdir(dirPath, { recursive: true });
-}
-
-/**
- * Check whether a file exists at the given path.
- */
-export async function fileExists(filePath: string): Promise<boolean> {
-  try {
-    await stat(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Read and parse a JSON file, returning the parsed value typed as T.
- */
-export async function readJson<T>(filePath: string): Promise<T> {
-  const raw = await readFile(filePath, 'utf-8');
-  return JSON.parse(raw) as T;
-}
-
-/**
- * Atomically write a value as pretty-printed JSON (2-space indent).
- */
-export async function writeJson(filePath: string, data: unknown): Promise<void> {
-  const content = JSON.stringify(data, null, 2) + '\n';
-  await atomicWrite(filePath, content);
+export function isPathInsideRoot(rootPath: string, candidatePath: string): boolean {
+  const rel = relative(resolve(rootPath), resolve(candidatePath));
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 /**

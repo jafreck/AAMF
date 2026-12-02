@@ -1,4 +1,4 @@
-const GLOB_META = /[*?\[\]{}!()]/;
+const GLOB_META = /[*?[\]{}!()]/;
 
 /**
  * Normalize source exclusions into root-relative glob patterns for Lore.

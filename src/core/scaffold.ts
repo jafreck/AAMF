@@ -12,9 +12,10 @@
  */
 
 import { join, basename, relative, posix } from 'node:path';
-import { writeFile, mkdir, stat } from 'node:fs/promises';
+import { writeFile, mkdir } from 'node:fs/promises';
 import type { CompilationUnit } from '../agents/types.js';
 import type { Logger } from '../logging/logger.js';
+import { fileExists } from '../util/fs.js';
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 
@@ -503,7 +504,7 @@ async function writeFileSafe(
   content: string,
   result: ScaffoldResult,
 ): Promise<void> {
-  if (await exists(filePath)) {
+  if (await fileExists(filePath)) {
     result.filesSkipped++;
     return;
   }
@@ -512,18 +513,9 @@ async function writeFileSafe(
 }
 
 async function mkdirSafe(dirPath: string, result: ScaffoldResult): Promise<void> {
-  if (await exists(dirPath)) return;
+  if (await fileExists(dirPath)) return;
   await mkdir(dirPath, { recursive: true });
   result.dirsCreated++;
-}
-
-async function exists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** Produce a deterministic pseudo-GUID from a string (for .sln files). */

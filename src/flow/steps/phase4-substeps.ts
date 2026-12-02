@@ -4,7 +4,6 @@
  * target indexing, candidate rollback, and wave/epoch validation failure recovery.
  */
 
-import { join } from 'node:path';
 import { step, type FlowExecutionContext, type FlowNode } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext, WaveValidationResult } from '../context.js';
 import type {
@@ -18,12 +17,12 @@ import { toAgentRemediationContext } from '../../agents/types.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { TaskQueue } from '../../execution/task-queue.js';
 import { RetryExecutor } from '../../execution/retry.js';
-import { fileExists, readJson } from '../../util/fs.js';
 import {
-  AVG_TOKENS_PER_TASK,
+  computeEscalationIncrementalCost,
   buildInvocation,
   launchAgentWithEvents,
   launchAgentWithInfraRetry,
+  loadCompilationUnits,
   recordTokens,
   runCommand,
   runCommandWithRecovery,
@@ -36,7 +35,6 @@ import {
   isTransientModelFailure,
   selectModelForInvocation,
   applyRoutingCaps,
-  getDefaultRoutingModel,
   storeParityResult,
   checkParityResult,
   hasNonMinorParityIssues,
@@ -46,19 +44,10 @@ import {
   markPhase4TaskStarted,
   getPhase4TaskDuration,
   assertPhaseSuccess,
+  updateTargetIndex,
 } from './shared.js';
 import type { Phase4TaskSubstep } from '../phase4-substeps.js';
 import { PHASE } from '../phases.js';
-
-type RoutingConfig = NonNullable<MigrationFlowContext['config']['models']['routing']>;
-
-function getRoutingHeavyModel(routing: RoutingConfig): string | undefined {
-  return routing.heavy;
-}
-
-function getRoutingCriticalModel(routing: RoutingConfig): string | undefined {
-  return routing.critical;
-}
 
 // ─── Rollback & Task Completion Helpers ────────────────────────────────
 
@@ -160,15 +149,9 @@ async function resolveCompilationUnitPath(
     const match = (fromGraph as CompilationUnit[]).find(u => u.id === unitId);
     if (match?.targetPath) return match.targetPath;
   }
-  const cuPath = join(ctx.paths.artifactsPlanningDir, 'compilation-units.json');
-  if (await fileExists(cuPath)) {
-    try {
-      const units = await readJson<CompilationUnit[]>(cuPath);
-      const match = units.find(u => u.id === unitId);
-      if (match?.targetPath) return match.targetPath;
-    } catch { /* fall back to unitId */ }
-  }
-  return unitId;
+  const units = await loadCompilationUnits(ctx);
+  const match = units.find(u => u.id === unitId);
+  return match?.targetPath ?? unitId;
 }
 
 export async function resolveTaskCommand(
@@ -305,8 +288,8 @@ export async function runMigrateSubstep(
           const targetTier = initialRoutingDecision.tier === 'normal'
             ? 'heavy' as const : initialRoutingDecision.tier === 'heavy' ? 'critical' as const : 'critical' as const;
           const escalatedModel = targetTier === 'critical'
-            ? (getRoutingCriticalModel(currentRouting) ?? getRoutingHeavyModel(currentRouting))
-            : getRoutingHeavyModel(currentRouting);
+            ? (currentRouting.critical ?? currentRouting.heavy)
+            : currentRouting.heavy;
           if (escalatedModel) {
             const retryDecision = applyRoutingCaps(ctx, {
               ...initialRoutingDecision, tier: targetTier, selectedModel: escalatedModel,
@@ -320,10 +303,7 @@ export async function runMigrateSubstep(
                 routingReason: retryDecision.reason,
               };
               if (!ctx.routedTaskIds.has(task.id)) ctx.routedTaskIds.add(task.id);
-              const defaultModel = getDefaultRoutingModel(ctx);
-              const projectedCost = ctx.costEstimator.projectCost(retryDecision.selectedModel, AVG_TOKENS_PER_TASK).total;
-              const baseCost = ctx.costEstimator.projectCost(defaultModel, AVG_TOKENS_PER_TASK).total;
-              ctx.escalationCostUsd += Math.max(0, projectedCost - baseCost);
+              ctx.escalationCostUsd += computeEscalationIncrementalCost(ctx, retryDecision.selectedModel);
               ctx.logger.warn(`Escalating ${task.id} to ${retryDecision.selectedModel} after ${attempt} retries`);
             }
           }
@@ -377,16 +357,7 @@ export async function runTargetIndexSubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,
 ): Promise<void> {
-  if (!ctx.targetIndexer) return;
-  // Serialize all target DB writes through gitLimiter (pLimit(1))
-  // to prevent SQLITE_BUSY under concurrent task execution.
-  await ctx.gitLimiter(async () => {
-    try {
-      await ctx.targetIndexer!.updateForFiles(task.targetFiles);
-    } catch (err) {
-      ctx.logger.warn(`Target index update failed for ${task.id}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  });
+  await updateTargetIndex(ctx, task.targetFiles, `Target index update for ${task.id}`);
 }
 
 function isUsableParityResult(result: AgentResult | undefined): boolean {
@@ -401,11 +372,11 @@ function isUsableParityResult(result: AgentResult | undefined): boolean {
   );
 }
 
-export async function runParitySubstep(
+async function invokeParityVerifier(
   ctx: MigrationFlowContext,
   task: MigrationTask,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<AgentResult> {
   const parityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
   });
@@ -415,6 +386,15 @@ export async function runParitySubstep(
     signal,
   );
   recordTokens(ctx, parityResult, PHASE.MIGRATION);
+  return parityResult;
+}
+
+export async function runParitySubstep(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  signal: AbortSignal,
+): Promise<void> {
+  const parityResult = await invokeParityVerifier(ctx, task, signal);
   await storeParityResult(ctx, parityResult, task.id);
   if (!isUsableParityResult(parityResult)) {
     assertPhaseSuccess({
@@ -506,15 +486,7 @@ export async function runParityGateSubstep(
         parityPassed = true; break;
       }
 
-      const reParityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
-        sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
-      });
-      const reParityResult = await launchAgentWithInfraRetry(
-        ctx,
-        buildInvocation(ctx, 'parity-verifier', reParityCtx, PHASE.MIGRATION, task.id),
-        signal,
-      );
-      recordTokens(ctx, reParityResult, PHASE.MIGRATION);
+      const reParityResult = await invokeParityVerifier(ctx, task, signal);
       if (!isUsableParityResult(reParityResult)) {
         assertPhaseSuccess({
           phase: 4, name: 'Iterative Migration', success: false, duration: 0,
@@ -578,15 +550,7 @@ export async function runMinorRepassSubstep(
     recordTokens(ctx, repassResult, PHASE.MIGRATION);
     await ctx.targetChanges.trackFiles(repassScope, repassResult.extensions.outputFiles ?? task.targetFiles);
     if (repassResult.success) {
-      const reParityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
-        sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
-      });
-      const reParityResult = await launchAgentWithInfraRetry(
-        ctx,
-        buildInvocation(ctx, 'parity-verifier', reParityCtx, PHASE.MIGRATION, task.id),
-        signal,
-      );
-      recordTokens(ctx, reParityResult, PHASE.MIGRATION);
+      const reParityResult = await invokeParityVerifier(ctx, task, signal);
       if (!isUsableParityResult(reParityResult)) {
         await ctx.targetChanges.rollback(repassScope);
         assertPhaseSuccess({
@@ -628,24 +592,32 @@ export async function runFormatSubstep(
   if (!formatResult.success) ctx.logger.warn(`Format failed for ${task.id}: ${formatResult.error ?? 'unknown'}`);
 }
 
+async function runGatedCommandSubstep(
+  ctx: MigrationFlowContext,
+  label: 'build' | 'lint' | 'test',
+  command: string | undefined,
+  task: MigrationTask,
+  signal: AbortSignal,
+): Promise<void> {
+  if (!command) return;
+  const gateMode = getQualityGateMode(ctx);
+  if (gateMode === 'enforce') {
+    await runCommandWithRecovery(ctx, label, command, task, { signal });
+  } else if (gateMode === 'advisory') {
+    const result = await runCommand(ctx, label, command, task.id, signal);
+    if (!result.success) {
+      const capitalized = `${label[0]!.toUpperCase()}${label.slice(1)}`;
+      ctx.logger.warn(`${capitalized} check failed for ${task.id}, deferring enforcement`);
+    }
+  }
+}
+
 export async function runBuildSubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,
   signal: AbortSignal,
 ): Promise<void> {
-  const command = await resolveTaskCommand(ctx, 'build', task);
-  if (!command) return;
-  const gateMode = getQualityGateMode(ctx);
-  if (gateMode === 'enforce') {
-    await runCommandWithRecovery(
-      ctx, 'build', command, task, { signal },
-    );
-  } else if (gateMode === 'advisory') {
-    const buildResult = await runCommand(
-      ctx, 'build', command, task.id, signal,
-    );
-    if (!buildResult.success) ctx.logger.warn(`Build check failed for ${task.id}, deferring enforcement`);
-  }
+  await runGatedCommandSubstep(ctx, 'build', await resolveTaskCommand(ctx, 'build', task), task, signal);
 }
 
 export async function runLintSubstep(
@@ -653,18 +625,7 @@ export async function runLintSubstep(
   task: MigrationTask,
   signal: AbortSignal,
 ): Promise<void> {
-  if (!ctx.config.target.lintCommand) return;
-  const gateMode = getQualityGateMode(ctx);
-  if (gateMode === 'enforce') {
-    await runCommandWithRecovery(
-      ctx, 'lint', ctx.config.target.lintCommand, task, { signal },
-    );
-  } else if (gateMode === 'advisory') {
-    const lintResult = await runCommand(
-      ctx, 'lint', ctx.config.target.lintCommand, task.id, signal,
-    );
-    if (!lintResult.success) ctx.logger.warn(`Lint check failed for ${task.id}, deferring enforcement`);
-  }
+  await runGatedCommandSubstep(ctx, 'lint', ctx.config.target.lintCommand, task, signal);
 }
 
 export async function runTestSubstep(
@@ -672,19 +633,7 @@ export async function runTestSubstep(
   task: MigrationTask,
   signal: AbortSignal,
 ): Promise<void> {
-  const command = await resolveTaskCommand(ctx, 'test', task);
-  if (!command) return;
-  const gateMode = getQualityGateMode(ctx);
-  if (gateMode === 'enforce') {
-    await runCommandWithRecovery(
-      ctx, 'test', command, task, { signal },
-    );
-  } else if (gateMode === 'advisory') {
-    const testResult = await runCommand(
-      ctx, 'test', command, task.id, signal,
-    );
-    if (!testResult.success) ctx.logger.warn(`Test check failed for ${task.id}, deferring enforcement`);
-  }
+  await runGatedCommandSubstep(ctx, 'test', await resolveTaskCommand(ctx, 'test', task), task, signal);
 }
 
 // ─── Shared Wave / Epoch Validation Failure Recovery ───────────────────
