@@ -383,10 +383,10 @@ describe('SCC splitting and line-range chunking regression tests', () => {
     expect(pos.get(sccChunkFor1.id)!).toBeLessThan(pos.get(callerTask.id)!);
   });
 
-  it('prevents cycle re-injection when splitting oversized task-level SCCs from same-file packing', async () => {
+  it('avoids creating artificial task-level cycles during same-file packing', async () => {
     // No symbol-level cycle exists: a1 -> b1 and b2 -> a2.
-    // Same-file packing merges {a1, a2} (400 lines) and {b1, b2} (400 lines),
-    // forming an 800-line task-level SCC (> maxLines=500) that Step 5 splits.
+    // Cycle-aware same-file packing keeps the clusters acyclic rather than
+    // collapsing {a1, a2} and {b1, b2} into an artificial cycle requiring stubs.
     const graph: SyntheticGraph = {
       files: [
         { id: 1, path: 'src/a.c' },
@@ -419,7 +419,58 @@ describe('SCC splitting and line-range chunking regression tests', () => {
     expect(result.sccs).toEqual([]);
     expect(() => topologicalSort(result.tasks)).not.toThrow();
     const stubsTasks = result.tasks.filter(t => t.name.startsWith('[stubs]'));
-    expect(stubsTasks).toHaveLength(1);
+    expect(stubsTasks).toHaveLength(0);
+  });
+
+  it('chunks oversized [stubs] tasks to stay within maxLinesPerTask and preserves stub totalLines', async () => {
+    // 100 mutually-recursive 20-line symbols (2000 body lines total) with maxLines=200
+    // and Rust linesPerStub=5 -> max 40 symbols per stub chunk -> 3 sequential stub chunks.
+    const symbols: SyntheticGraph['symbols'] = [];
+    const edges = new Map<number, Set<number>>();
+    const count = 100;
+    for (let i = 1; i <= count; i++) {
+      symbols.push({
+        id: i,
+        name: `scc_sym_${i}`,
+        kind: 'function',
+        fileId: 1,
+        startLine: (i - 1) * 20 + 1,
+        endLine: i * 20,
+      });
+      edges.set(i, new Set([i === count ? 1 : i + 1]));
+    }
+
+    const dbPath = join(tempDir, 'kb.db');
+    writeGraphToDb(dbPath, {
+      files: [{ id: 1, path: 'src/big_scc.c' }],
+      symbols,
+      edges,
+      maxLines: 200,
+    });
+
+    const result = await buildTaskGraph({
+      kbDbPath: dbPath,
+      sourceRoot: '/src',
+      maxLinesPerTask: 200,
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+    });
+
+    expect(result.sccs).toEqual([]);
+    const sorted = topologicalSort(result.tasks);
+    const pos = new Map(sorted.map((t, idx) => [t.id, idx]));
+
+    const stubsTasks = result.tasks.filter(t => t.name.startsWith('[stubs]'));
+    const implTasks = result.tasks.filter(t => !t.name.startsWith('[stubs]'));
+    expect(stubsTasks).toHaveLength(3);
+    for (const stub of stubsTasks) {
+      expect(stub.totalLines).toBeLessThanOrEqual(200);
+    }
+    for (const stub of stubsTasks) {
+      for (const impl of implTasks) {
+        expect(pos.get(stub.id)!).toBeLessThan(pos.get(impl.id)!);
+      }
+    }
   });
 
   it('handles a single giant symbol inside an oversized SCC without cycles or dropped lines', async () => {
@@ -869,8 +920,13 @@ function assertTaskGraphInvariants(
   }
 
   // (d) TaskQueue.topologicalSort succeeds (directly when sccs is empty, or
-  // after contracting small unsplit SCCs), and no stubs task is in any cycle.
-  const stubsTaskIds = new Set(tasks.filter(t => t.name.startsWith('[stubs]')).map(t => t.id));
+  // after contracting small unsplit SCCs), no stubs task is in any cycle,
+  // and every stubs task stays within graph.maxLines.
+  const stubsTasks = tasks.filter(t => t.name.startsWith('[stubs]'));
+  const stubsTaskIds = new Set(stubsTasks.map(t => t.id));
+  for (const stub of stubsTasks) {
+    expect(stub.totalLines, `stubs task ${stub.id} exceeds maxLines`).toBeLessThanOrEqual(graph.maxLines);
+  }
   for (const scc of sccs) {
     for (const tid of scc) {
       expect(stubsTaskIds.has(tid), `stubs task ${tid} is in a cycle`).toBe(false);

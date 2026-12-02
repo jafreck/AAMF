@@ -128,42 +128,61 @@ export function splitOversizedSCC(
   );
   for (const sym of sortedByOutDegree) dfs(sym.id);
 
-  // Stubs cluster — all symbols, but marked as stubs (small estimated size)
-  const stubsId = `c${counterStart}`;
+  // Chunk stubs so no single [stubs] cluster exceeds maxLines even on large SCCs.
   const sccGroupId = `scc-${counterStart}`;
-  // Estimate stub size using language-aware lines-per-stub factor
-  const stubsLines = Math.max(symbols.length * linesPerStub, 50);
-  const stubsCluster: Cluster = {
-    id: stubsId,
-    symbols: [...symbols], // all symbols — agent knows to emit stubs only
-    totalLines: stubsLines,
-    dependencies: new Set(),
-    isStubs: true,
-    sccGroup: sccGroupId,
-  };
+  const effectiveLinesPerStub = Math.max(1, linesPerStub);
+  const maxSymbolsPerStubChunk = Math.max(1, Math.floor(maxLines / effectiveLinesPerStub));
+  const minStubLines = Math.min(50, maxLines);
+
+  const chunks: Cluster[] = [];
+  let nextIdx = 0;
+  let lastStubId = `c${counterStart}`;
+
+  for (let start = 0; start < ordered.length; start += maxSymbolsPerStubChunk) {
+    const stubSyms = ordered.slice(start, start + maxSymbolsPerStubChunk);
+    const stubId = `c${counterStart + nextIdx}`;
+    const stubsLines = Math.min(
+      maxLines,
+      Math.max(stubSyms.length * effectiveLinesPerStub, minStubLines),
+    );
+    const deps = new Set<string>();
+    if (nextIdx > 0) {
+      deps.add(lastStubId);
+    }
+    chunks.push({
+      id: stubId,
+      symbols: stubSyms,
+      totalLines: stubsLines,
+      dependencies: deps,
+      isStubs: true,
+      sccGroup: sccGroupId,
+    });
+    lastStubId = stubId;
+    nextIdx++;
+  }
 
   // Chunk the ordered symbols into implementation sub-clusters
-  const chunks: Cluster[] = [stubsCluster];
-  let chunkIdx = 1;
+  let prevImplId: string | undefined;
   let currentSymbols: SymbolInfo[] = [];
   let currentLines = 0;
 
   const flushChunk = (): void => {
     if (currentSymbols.length === 0) return;
-    const chunkId = `c${counterStart + chunkIdx}`;
+    const chunkId = `c${counterStart + nextIdx}`;
     const chunk: Cluster = {
       id: chunkId,
       symbols: currentSymbols,
       totalLines: computeClusterLines(currentSymbols),
-      dependencies: new Set([stubsId]),
+      dependencies: new Set([lastStubId]),
       sccGroup: sccGroupId,
     };
     // Each chunk depends on the previous chunk for sequential ordering
-    if (chunkIdx > 1) {
-      chunk.dependencies.add(`c${counterStart + chunkIdx - 1}`);
+    if (prevImplId) {
+      chunk.dependencies.add(prevImplId);
     }
     chunks.push(chunk);
-    chunkIdx++;
+    prevImplId = chunkId;
+    nextIdx++;
     currentSymbols = [];
     currentLines = 0;
   };
@@ -182,16 +201,18 @@ export function splitOversizedSCC(
 }
 
 /**
- * Pass A2: unconditional same-file consolidation.
+ * Pass A2: cycle-aware same-file consolidation.
  *
  * Groups single-file clusters by file, sorts by start line, and greedily
- * packs consecutive clusters until `maxLines` is reached.
+ * packs consecutive clusters into compatible open groups up to `maxLines`
+ * without introducing inter-cluster dependency cycles.
  */
 export function consolidateSameFileClusters(
   clusterMap: Map<string, Cluster>,
   clusterFileIds: (cluster: Cluster) => Set<number>,
   mergeClusters: (keepId: string, mergeId: string) => void,
   maxLines: number,
+  wouldCreateCycle?: (a: string, b: string) => boolean,
 ): void {
   const fileToClusters = new Map<number, string[]>();
   for (const [cid, cluster] of clusterMap) {
@@ -214,22 +235,29 @@ export function consolidateSameFileClusters(
       return aMin - bMin;
     });
 
-    // Greedy packing: merge consecutive clusters until maxLines
-    let anchor = cids[0]!;
+    // Greedy packing against open groups: merge into the most recent compatible
+    // group whose combined line span fits within maxLines without introducing a cycle.
+    const openGroups: string[] = [cids[0]!];
     for (let i = 1; i < cids.length; i++) {
       const next = cids[i]!;
-      if (!clusterMap.has(anchor) || !clusterMap.has(next)) {
-        if (clusterMap.has(next)) anchor = next;
-        continue;
-      }
-      const anchorCluster = clusterMap.get(anchor)!;
+      if (!clusterMap.has(next)) continue;
       const nextCluster = clusterMap.get(next)!;
-      const mergedSpan = computeLineSpan([...anchorCluster.symbols, ...nextCluster.symbols]);
-      if (mergedSpan <= maxLines) {
+
+      let merged = false;
+      for (let g = openGroups.length - 1; g >= 0; g--) {
+        const anchor = openGroups[g]!;
+        const anchorCluster = clusterMap.get(anchor);
+        if (!anchorCluster) continue;
+        const mergedSpan = computeLineSpan([...anchorCluster.symbols, ...nextCluster.symbols]);
+        if (mergedSpan > maxLines) continue;
+        if (wouldCreateCycle?.(anchor, next)) continue;
         mergeClusters(anchor, next);
-      } else {
-        // Start a new group
-        anchor = next;
+        merged = true;
+        break;
+      }
+
+      if (!merged) {
+        openGroups.push(next);
       }
     }
   }

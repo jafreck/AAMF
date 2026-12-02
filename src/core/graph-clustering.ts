@@ -176,7 +176,65 @@ export function buildMigrationClusters(
     });
   }
 
-  // Step 2: Same-file consolidation (preserves file & compilation-unit boundaries)
+  // Step 2: Cycle-aware same-file consolidation (preserves file boundaries & acyclicity).
+  // Maintain a live directed cluster adjacency map so merges that would create
+  // an artificial cycle through another file/cluster are rejected upfront.
+  const clusterDeps = new Map<string, Set<string>>();
+  const clusterRevDeps = new Map<string, Set<string>>();
+  for (const cid of clusterMap.keys()) {
+    clusterDeps.set(cid, new Set());
+    clusterRevDeps.set(cid, new Set());
+  }
+  for (const [fromSym, toSyms] of edges) {
+    const fromCluster = symbolToCluster.get(fromSym);
+    if (!fromCluster || !clusterMap.has(fromCluster)) continue;
+    const fromGroup = clusterMap.get(fromCluster)!.sccGroup;
+    for (const toSym of toSyms) {
+      const toCluster = symbolToCluster.get(toSym);
+      if (!toCluster || toCluster === fromCluster || !clusterMap.has(toCluster)) continue;
+      const toGroup = clusterMap.get(toCluster)!.sccGroup;
+      if (fromGroup !== undefined && fromGroup === toGroup) continue;
+      clusterDeps.get(fromCluster)!.add(toCluster);
+      clusterRevDeps.get(toCluster)!.add(fromCluster);
+    }
+  }
+
+  // Merging two DAG nodes A and B creates a cycle iff an indirect directed path
+  // of length >= 2 exists from A to B or from B to A via some intermediate node.
+  const hasIndirectPath = (src: string, dst: string): boolean => {
+    const srcDeps = clusterDeps.get(src);
+    const dstRev = clusterRevDeps.get(dst);
+    if (!srcDeps || srcDeps.size === 0 || !dstRev || dstRev.size === 0) return false;
+    if (srcDeps.size === 1 && srcDeps.has(dst)) return false;
+    if (dstRev.size === 1 && dstRev.has(src)) return false;
+
+    const visited = new Set<string>([src]);
+    const queue: string[] = [];
+    for (const next of srcDeps) {
+      if (next !== dst) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const curr = queue[head++]!;
+      const nexts = clusterDeps.get(curr);
+      if (!nexts) continue;
+      for (const n of nexts) {
+        if (n === dst) return true;
+        if (!visited.has(n)) {
+          visited.add(n);
+          queue.push(n);
+        }
+      }
+    }
+    return false;
+  };
+
+  const wouldCreateCycle = (a: string, b: string): boolean =>
+    hasIndirectPath(a, b) || hasIndirectPath(b, a);
+
   const clusterFileIds = (cluster: Cluster): Set<number> => {
     const s = new Set<number>();
     for (const sym of cluster.symbols) s.add(sym.fileId);
@@ -191,9 +249,38 @@ export function buildMigrationClusters(
       symbolToCluster.set(sym.id, keepId);
     }
     clusterMap.delete(mergeId);
+
+    const keepDeps = clusterDeps.get(keepId)!;
+    const keepRev = clusterRevDeps.get(keepId)!;
+    const mergeDeps = clusterDeps.get(mergeId)!;
+    const mergeRev = clusterRevDeps.get(mergeId)!;
+    keepDeps.delete(mergeId);
+    keepRev.delete(mergeId);
+    for (const d of mergeDeps) {
+      clusterRevDeps.get(d)?.delete(mergeId);
+      if (d !== keepId) {
+        keepDeps.add(d);
+        clusterRevDeps.get(d)?.add(keepId);
+      }
+    }
+    for (const r of mergeRev) {
+      clusterDeps.get(r)?.delete(mergeId);
+      if (r !== keepId) {
+        keepRev.add(r);
+        clusterDeps.get(r)?.add(keepId);
+      }
+    }
+    clusterDeps.delete(mergeId);
+    clusterRevDeps.delete(mergeId);
   };
 
-  consolidateSameFileClusters(clusterMap, clusterFileIds, mergeClusters, maxLines);
+  consolidateSameFileClusters(
+    clusterMap,
+    clusterFileIds,
+    mergeClusters,
+    maxLines,
+    wouldCreateCycle,
+  );
 
   // Step 2b: Same-directory micro-cluster folding (<= 20 lines) into a majority
   // connected neighbor in the same directory so tiny helpers don't spawn standalone tasks.
@@ -231,7 +318,11 @@ export function buildMigrationClusters(
       const target = clusterMap.get(bestNeighbor)!;
       if (target.isStubs || target.sccGroup !== undefined) continue;
       const sharesDir = target.symbols.some(s => myDirs.has(getFileDir(s.fileId)));
-      if (sharesDir && computeLineSpan([...cluster.symbols, ...target.symbols]) <= maxLines) {
+      if (
+        sharesDir
+        && computeLineSpan([...cluster.symbols, ...target.symbols]) <= maxLines
+        && !wouldCreateCycle(bestNeighbor, cid)
+      ) {
         mergeClusters(bestNeighbor, cid);
         folded = true;
         break;
