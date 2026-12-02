@@ -8,29 +8,34 @@
 
 import type {
   AgentName as ContractAgentName,
+  AgentOutputByName,
   AgentPayloadByName,
   TypedAgentContext,
   TypedAgentContextByName,
-} from './contracts.js';
+} from './registry.js';
+import type {
+  ExecutionStrategy as ScenarioExecutionStrategy,
+  JsonSchema as ScenarioJsonSchema,
+  ScenarioCapability as ScenarioCapabilityType,
+} from './scenarios/common.js';
 
-export type { AgentPayloadByName, TypedAgentContext, TypedAgentContextByName };
+export type {
+  AgentOutputByName,
+  AgentPayloadByName,
+  TypedAgentContext,
+  TypedAgentContextByName,
+};
 
 // ─── Agent Identity ──────────────────────────────────────────────────────────
 
 /** Lightweight alias for a JSON Schema object. */
-export type JsonSchema = Record<string, unknown>;
+export type JsonSchema = ScenarioJsonSchema;
 
 /** All recognized agent names in the AAMF system. */
 export type AgentName = ContractAgentName;
 
 /** Backend-neutral operations an AAMF scenario may perform. */
-export type ScenarioCapability =
-  | 'read'
-  | 'search'
-  | 'write'
-  | 'execute'
-  | 'source-kb'
-  | 'target-kb';
+export type ScenarioCapability = ScenarioCapabilityType;
 
 /** Backend-specific channel used to deliver stable scenario instructions. */
 export type PromptDeliveryMode = 'copilot-user-prompt' | 'claude-appended-system';
@@ -231,43 +236,7 @@ export type AgentContext = TypedAgentContext;
  * avoid target-directory overlap that would shrink wave batch size, or
  * calibrate task complexity against the available recovery budget.
  */
-export interface ExecutionStrategy {
-  /** Phase 4 execution mode. */
-  executionMode: 'per-task' | 'sync-epoch';
-
-  /** Maximum number of agent subprocesses running in parallel. */
-  maxParallelAgents: number;
-
-  /** Sync-epoch settings (only meaningful when `executionMode === 'sync-epoch'`). */
-  epochControl: {
-    levelsPerSync: number;
-    testEveryNEpochs: number;
-    preferCompilationUnitClosure: boolean;
-    /** Maximum build/test convergence iterations per epoch before giving up. 0 = unlimited. */
-    maxConvergenceIterations: number;
-  };
-
-  /** Maximum retry attempts per task before failure-adjudication. */
-  maxRetriesPerTask: number;
-
-  /** Shell command used to build the target project (empty when not configured). */
-  buildCommand?: string;
-
-  /** Shell command used to test the target project (empty when not configured). */
-  testCommand?: string;
-
-  /** Shell command used to format generated code (empty when not configured). */
-  formatCommand?: string;
-
-  /** Shell command used to lint the target project (empty when not configured). */
-  lintCommand?: string;
-
-  /**
-   * Whether concurrently runnable tasks must have non-overlapping target files.
-   * Always `true` — exposed so the planner can reason about the constraint.
-   */
-  requiresNonOverlappingTargets: true;
-}
+export type ExecutionStrategy = ScenarioExecutionStrategy;
 
 // ─── Recovery Remediation Contracts ───────────────────────────────────────────
 

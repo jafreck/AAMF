@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { AGENT_CONTEXT_SCHEMAS, type AgentName } from '../../src/agents/contracts.js';
 import {
   ACTIVE_AGENT_NAMES,
+  AGENT_CONTEXT_SCHEMAS,
   AGENT_REGISTRY,
   hasScenarioCapability,
+  type AgentName,
 } from '../../src/agents/registry.js';
 import {
   MAX_SCENARIO_PROMPT_BYTES,
