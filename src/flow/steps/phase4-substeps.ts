@@ -249,6 +249,7 @@ export async function runMigrateSubstep(
   const retryExec = new RetryExecutor(
     invocation => launchAgentWithEvents(ctx, invocation, signal),
     ctx.logger,
+    { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
   );
 
   const migratorResult = await retryExec.executeWithRetry(migratorInv, {

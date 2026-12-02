@@ -1,16 +1,20 @@
-import { spawn, execFile, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { platform, homedir } from 'node:os';
+import { type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { homedir } from 'node:os';
 import { delimiter } from 'node:path';
 import {
-  ProcessTracker,
+  spawnProcess,
   trackProcess,
-  killAllTrackedProcesses,
+  killAllTrackedProcessesAsync,
+  terminateProcessGroup,
+  ProcessExecutionError,
+  assertProcessSuccess,
+  execOrThrow,
 } from '@cadre-dev/framework/runtime';
 
-const aamfProcessTracker = new ProcessTracker();
+export { ProcessExecutionError, assertProcessSuccess, execOrThrow };
 
 export function trackActiveProcess(child: ChildProcess): void {
-  aamfProcessTracker.track(child);
+  trackProcess(child);
 }
 
 /** Result returned after a spawned child process completes. */
@@ -20,8 +24,10 @@ export interface SpawnResult {
   stderr: string;
   /** Wall-clock duration in milliseconds. */
   duration: number;
-  /** Whether the process was killed (e.g. due to timeout). */
+  /** Whether the process was killed (e.g. due to timeout or abort). */
   killed: boolean;
+  /** Whether the process was cancelled via AbortSignal. */
+  cancelled?: boolean;
 }
 
 export interface SpawnWithTimeoutOptions extends SpawnOptions {
@@ -35,163 +41,68 @@ export interface SpawnWithTimeoutOptions extends SpawnOptions {
 }
 
 /**
- * Spawn a child process, capture stdout/stderr, and enforce an optional
- * timeout by killing the process tree if it exceeds the limit.
+ * Spawn a child process via `@cadre-dev/framework/runtime`'s `spawnProcess`,
+ * capturing stdout/stderr and enforcing optional timeout / AbortSignal cancellation.
  */
 export async function spawnWithTimeout(
   command: string,
   args: string[],
   options: SpawnWithTimeoutOptions = {},
 ): Promise<SpawnResult> {
-  const { timeout, signal, onStdoutData, onStderrData, ...spawnOpts } = options;
-  const start = performance.now();
+  const { timeout, signal, cwd, env, onStdoutData, onStderrData } = options;
 
-  return new Promise<SpawnResult>((resolve, reject) => {
-    // detached: true gives the child its own process group (PGID = child.pid).
-    // This makes killProcessTree(child.pid) correctly sweep all grandchildren
-    // (e.g. Electron helpers spawned by the copilot CLI) via process.kill(-pid).
-    const child = spawn(command, args, { ...spawnOpts, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-
-    trackProcess(child);
-    trackActiveProcess(child);
-
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let killed = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let closeFallbackTimer: ReturnType<typeof setTimeout> | undefined;
-    let settled = false;
-    let exitCode: number | undefined;
-    const onAbort = (): void => {
-      killed = true;
-      if (child.pid != null) {
-        void killProcessTree(child.pid);
-      }
-    };
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener('abort', onAbort, { once: true });
-
-    const EXIT_CLOSE_GRACE_MS = 1200;
-
-    const finalize = (code: number): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
-      signal?.removeEventListener('abort', onAbort);
-
-      // Close read ends so inherited FDs in helper processes cannot keep
-      // the parent event loop alive indefinitely.
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-
-      const duration = performance.now() - start;
-      resolve({
-        exitCode: code,
-        stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf-8'),
-        duration,
-        killed,
-      });
-    };
-
-    child.stdout!.on('data', (chunk: Buffer) => {
-      stdoutChunks.push(chunk);
-      if (onStdoutData) onStdoutData(chunk);
-    });
-    child.stderr!.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk);
-      if (onStderrData) onStderrData(chunk);
-    });
-
-    if (timeout !== undefined && timeout > 0) {
-      timer = setTimeout(() => {
-        killed = true;
-        if (child.pid != null) {
-          killProcessTree(child.pid).catch(() => {
-            // Fallback: kill the child directly if tree-kill fails.
-            try { child.kill('SIGKILL'); } catch { /* already exited */ }
-          });
-        } else {
-          try { child.kill('SIGKILL'); } catch { /* already exited */ }
+  const { promise, process: child } = spawnProcess(command, args, {
+    cwd,
+    env,
+    timeout: timeout && timeout > 0 ? timeout : undefined,
+    signal,
+    exitCloseGraceMs: 1200,
+    onData: (onStdoutData || onStderrData)
+      ? (chunk, stream) => {
+          const buf = Buffer.from(chunk, 'utf-8');
+          if (stream === 'stdout') onStdoutData?.(buf);
+          else onStderrData?.(buf);
         }
-      }, timeout);
-    }
-
-    // Prefer 'close' so we capture trailing output flushed right as the child
-    // exits. Some Electron-based CLIs can keep stdio open indefinitely via
-    // helper descendants; when that happens, a short post-exit fallback timer
-    // forces completion.
-    child.on('exit', (code) => {
-      exitCode = code ?? 1;
-      if (!closeFallbackTimer) {
-        closeFallbackTimer = setTimeout(() => {
-          finalize(exitCode ?? 1);
-        }, EXIT_CLOSE_GRACE_MS);
-      }
-    });
-
-    child.on('close', (code) => {
-      finalize(code ?? exitCode ?? 1);
-    });
-
-    child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
-      if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
-      signal?.removeEventListener('abort', onAbort);
-      if (settled) return;
-      settled = true;
-      reject(err);
-    });
+      : undefined,
   });
+
+  trackProcess(child);
+  const result = await promise;
+
+  const killed = result.timedOut || result.cancelled === true || signal?.aborted === true;
+  // Cadre's spawnProcess catches child 'error' (e.g. ENOENT) and resolves with
+  // exitCode === 1, signal === null, stdout === '', and stderr === err.message.
+  if (
+    !killed
+    && result.signal === null
+    && result.stdout === ''
+    && (result.exitCode === null || (result.exitCode === 1 && /^spawn\b.*\b(?:ENOENT|EACCES|EISDIR|ENOTDIR)\b/.test(result.stderr)))
+  ) {
+    throw new ProcessExecutionError(command, args, result);
+  }
+
+  return {
+    exitCode: result.exitCode ?? 1,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    duration: result.duration,
+    killed,
+    ...(result.cancelled ? { cancelled: true } : {}),
+  };
 }
 
 /**
- * Kill all active child processes tracked by AAMF (`spawnWithTimeout` and agent backends).
- *
- * Delegates to `@cadre-dev/framework/runtime`'s `ProcessTracker.killAll()` which
- * sends SIGTERM, escalates to SIGKILL, and awaits full child & process-group exit.
+ * Kill all active child processes tracked by Cadre's process tracker.
  */
 export async function killAllActiveProcesses(timeoutMs = 5_000): Promise<void> {
-  killAllTrackedProcesses();
-  await aamfProcessTracker.killAll(timeoutMs);
+  await killAllTrackedProcessesAsync(timeoutMs);
 }
 
 /**
- * Kill a process and its children.
- *
- * On Windows, uses `taskkill /T /F /PID` for tree kill.
- * On Unix, sending a signal to a negative PID targets the entire process group.
- * Falls back to killing just the PID if the group/tree kill fails.
+ * Kill a process and its children via Cadre's cross-platform process-group terminator.
  */
 export async function killProcessTree(pid: number): Promise<void> {
-  if (platform() === 'win32') {
-    return new Promise<void>((resolve) => {
-      execFile('taskkill', ['/T', '/F', '/PID', String(pid)], (err) => {
-        if (err) {
-          // taskkill failed — try direct kill as fallback
-          try {
-            process.kill(pid, 'SIGKILL');
-          } catch {
-            // Process already exited; nothing to do.
-          }
-        }
-        resolve();
-      });
-    });
-  }
-
-  // Unix: negative PID kills the entire process group.
-  try {
-    process.kill(-pid, 'SIGKILL');
-  } catch {
-    // Process group kill failed — try killing the individual process.
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // Process already exited; nothing to do.
-    }
-  }
+  await terminateProcessGroup(pid, 0);
 }
 
 /**

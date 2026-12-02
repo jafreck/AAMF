@@ -1,5 +1,9 @@
 import { isAbsolute, join, resolve } from 'node:path';
 import { readFile, readdir, stat } from 'node:fs/promises';
+import {
+  classifyTransientFailure as frameworkClassifyTransientFailure,
+  parseRetryAfterMs as frameworkParseRetryAfterMs,
+} from '@cadre-dev/framework/runtime';
 import type { AgentName, AgentResult } from '../agents/types.js';
 import type { MigrationConfig } from '../config/schema.js';
 import { ensureDir, atomicWrite, fileExists, isPathInsideRoot } from '../util/fs.js';
@@ -19,20 +23,18 @@ export function readNumericField(record: Record<string, unknown>, keys: string[]
 
 // ─── Transient error classification & Retry-After parsing ────────────────────
 
-const RATE_LIMIT_ERROR_TYPE_RE = /rate[_ -]?limit|too[_ -]?many[_ -]?requests|quota[_ -]?exceeded/i;
-const RATE_LIMIT_TEXT_RE = /\b429\b|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit/i;
-
-const TRANSPORT_ERROR_TYPE_RE = /connection[_ -]?error|transport|network|service[_ -]?unavailable|bad[_ -]?gateway|gateway[_ -]?timeout/i;
-const TRANSPORT_TEXT_RE = /\b(?:502|503|504)\b|goaway|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|connection_error|service unavailable|bad gateway|gateway timeout|socket hang up|network error|connection (?:refused|reset|timed out|terminated|closed)|deadline exceeded|Failed to get response from the AI model/i;
+const EXTRA_TRANSPORT_RE = /\bconnection_error\b|deadline exceeded/i;
 
 /** Check whether an error string indicates a rate-limit failure. */
 export function isRateLimitErrorText(errorText: string): boolean {
-  return RATE_LIMIT_TEXT_RE.test(errorText);
+  return frameworkClassifyTransientFailure(errorText).failureKind === 'rate-limit';
 }
 
 /** Check whether an error string indicates a transient transport/API failure. */
 export function isTransportErrorText(errorText: string): boolean {
-  return TRANSPORT_TEXT_RE.test(errorText);
+  const kind = frameworkClassifyTransientFailure(errorText).failureKind;
+  if (kind === 'rate-limit') return false;
+  return kind === 'transport' || EXTRA_TRANSPORT_RE.test(errorText);
 }
 
 const UNIT_MS: Record<string, number> = {
@@ -128,33 +130,20 @@ export function parseRetryAfterMs(input: {
   const text = input.text;
   if (!text) return undefined;
 
-  // Explicit retry_after_ms in text/JSON
-  const msHeaderMatch = /retry[_ -]?after[_ -]?ms\s*[:=]\s*"?(\d+(?:\.\d+)?)"?/i.exec(text);
-  if (msHeaderMatch) {
-    const val = Number(msHeaderMatch[1]);
-    if (Number.isFinite(val) && val >= 0) return Math.round(val);
-  }
-
-  // Standard Retry-After: <seconds> header or JSON field
-  const secHeaderMatch = /retry[-_]after\s*[:=]\s*"?(\d+(?:\.\d+)?)"?/i.exec(text);
-  if (secHeaderMatch) {
-    const val = Number(secHeaderMatch[1]);
-    if (Number.isFinite(val) && val >= 0) return Math.round(val * 1_000);
-  }
-
-  // Human-readable duration phrase ("try again in 2 hours", "wait 30 seconds", "try again in 1 hour and 30 minutes")
+  // Check compound human-readable duration phrases first ("try again in 1 hour and 30 minutes")
   const phraseMatch = /(?:try again|retry|wait|resets?|available)\s+(?:in\s+|for\s+)?(?:about\s+|approximately\s+)?((?:\d+(?:\.\d+)?\s*(?:milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)(?:\s*(?:,|and)?\s*)?)+)/i.exec(text);
   if (phraseMatch?.[1]) {
     const durationMs = parseHumanDurationMs(phraseMatch[1]);
     if (durationMs !== undefined) return durationMs;
   }
 
-  return undefined;
+  // Delegate standard header / single-unit duration / HTTP-date extraction to Cadre
+  return frameworkParseRetryAfterMs(text, now);
 }
 
 /**
  * Classify structured error metadata or raw error text as `'rate-limit'`,
- * `'transport'`, or `undefined`. Rate-limit takes precedence over transport.
+ * `'transport'`, or `undefined` via `@cadre-dev/framework/runtime`.
  */
 export function classifyTransientFailure(input: {
   errorType?: string;
@@ -162,25 +151,18 @@ export function classifyTransientFailure(input: {
   text?: string;
 }): 'rate-limit' | 'transport' | undefined {
   const { errorType, statusCode, text } = input;
-
-  if (
-    statusCode === 429 ||
-    (errorType && RATE_LIMIT_ERROR_TYPE_RE.test(errorType)) ||
-    (text && RATE_LIMIT_TEXT_RE.test(text))
-  ) {
-    return 'rate-limit';
-  }
-
-  if (
-    statusCode === 502 ||
-    statusCode === 503 ||
-    statusCode === 504 ||
-    (errorType && TRANSPORT_ERROR_TYPE_RE.test(errorType)) ||
-    (text && TRANSPORT_TEXT_RE.test(text))
-  ) {
+  const kind = frameworkClassifyTransientFailure(
+    text ?? '',
+    [{
+      eventType: 'error',
+      ...(errorType !== undefined ? { errorType } : {}),
+      ...(statusCode !== undefined ? { statusCode } : {}),
+    }],
+  ).failureKind;
+  if (kind) return kind;
+  if ((errorType && EXTRA_TRANSPORT_RE.test(errorType)) || (text && EXTRA_TRANSPORT_RE.test(text))) {
     return 'transport';
   }
-
   return undefined;
 }
 

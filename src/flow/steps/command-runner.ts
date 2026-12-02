@@ -4,6 +4,7 @@
  */
 
 import { join } from 'node:path';
+import { classifyCommandError, type ErrorClassifierOptions } from '@cadre-dev/framework/runtime';
 import type { MigrationTask } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
@@ -29,60 +30,13 @@ import {
 
 // ─── Infrastructure Error Detection ──────────────────────────────────────
 
-export interface ClassifyErrorOptions {
-  /** Command label (e.g. 'build', 'test', 'format', 'lint'). */
-  label?: string;
-  /** True when the process was killed due to timeout or abort. */
-  killed?: boolean;
-}
-
-/**
- * Unambiguous OS, filesystem, process, or toolchain infrastructure failures.
- * Matched across all commands including test runs.
- */
-const UNAMBIGUOUS_INFRA_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
-  { pattern: /blocking waiting for file lock/i, label: 'file-lock' },
-  { pattern: /could not acquire lock/i, label: 'file-lock' },
-  { pattern: /lock file .* is locked/i, label: 'file-lock' },
-  { pattern: /\b(?:ELOCK|ELOCKED)\b/i, label: 'file-lock' },
-  { pattern: /signal:\s*killed|\bSIGKILL\b|killed by signal 9/i, label: 'process-killed' },
-  { pattern: /Cannot allocate memory|\bOOM[- ]?killer\b|fatal error:\s*out of memory|JavaScript heap out of memory/i, label: 'oom' },
-  { pattern: /no space left on device|\bENOSPC\b/i, label: 'disk-full' },
-  { pattern: /read-only file system|\bEROFS\b/i, label: 'fs-readonly' },
-  { pattern: /could not resolve host|DNS resolution failed/i, label: 'network' },
-  { pattern: /failed to download|registry .* unavailable/i, label: 'network' },
-  { pattern: /HTTP\/2 GOAWAY/i, label: 'network' },
-  { pattern: /command hung|timed out.*command/i, label: 'hung' },
-];
-
-/**
- * Additional infrastructure/transport patterns for non-test commands or
- * unscoped error text. Skipped when `label === 'test'` because unit-test output
- * routinely includes test names or assertions mentioning timeouts, 429s,
- * connection refused, permission denied, or OOM.
- */
-const GENERAL_INFRA_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
-  { pattern: /(?:HTTP(?:\/[\d.]+)?|Error)\s+429\b|\b429\s+Too Many Requests|rate[ _-]?limit(?:ed|ing)?|too many requests|quota exceeded|hit a rate limit/i, label: 'rate-limit' },
-  { pattern: /\bout of memory\b/i, label: 'oom' },
-  { pattern: /network error|connection (?:refused|reset|timed out|terminated|closed)/i, label: 'network' },
-  { pattern: /\bGOAWAY\b|connection_error|(?:HTTP(?:\/[\d.]+)?|Error|API returned)\s+(?:502|503|504)\b|\b(?:502|503|504)\s+(?:bad gateway|service (?:temporarily )?unavailable|gateway timeout)|service (?:temporarily )?unavailable|bad gateway|gateway timeout|\bECONNRESET\b|\bETIMEDOUT\b|\bECONNREFUSED\b|socket hang up/i, label: 'network' },
-  { pattern: /\btimed?\s+out\b|\btimeout\b|deadline exceeded/i, label: 'timeout' },
-  { pattern: /\bpermission denied\b|\bEACCES\b/i, label: 'permission' },
-];
+export type ClassifyErrorOptions = ErrorClassifierOptions;
 
 export function classifyError(
   errorOutput: string,
   options?: ClassifyErrorOptions,
 ): string | undefined {
-  for (const { pattern, label } of UNAMBIGUOUS_INFRA_PATTERNS) {
-    if (pattern.test(errorOutput)) return label;
-  }
-  if (options?.killed) return 'hung';
-  if (options?.label === 'test') return undefined;
-  for (const { pattern, label } of GENERAL_INFRA_PATTERNS) {
-    if (pattern.test(errorOutput)) return label;
-  }
-  return undefined;
+  return classifyCommandError(errorOutput, options);
 }
 
 // ─── Command Execution ─────────────────────────────────────────────────

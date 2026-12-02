@@ -409,6 +409,7 @@ export async function launchAgentWithInfraRetry(
   const retryExec = new RetryExecutor(
     inv => launchAgentWithEvents(ctx, inv, signal),
     ctx.logger,
+    { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
   );
   return retryExec.executeWithRetry(invocation, {
     maxAttempts: 1,

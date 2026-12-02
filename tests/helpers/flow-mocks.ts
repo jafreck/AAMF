@@ -292,6 +292,8 @@ export async function setupFlowTest(
     executionOutputs: {},
     getStepOutput: () => undefined,
     getExecutionOutput: () => undefined,
+    getCheckpointMetadata: () => undefined,
+    setCheckpointMetadata: () => undefined,
   };
 
   const cleanup = async () => {

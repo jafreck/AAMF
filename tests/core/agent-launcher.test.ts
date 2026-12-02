@@ -8,8 +8,7 @@
  *   - Post-processing (aamf-json parsing, copilot events, output detection)
  *   - Invocation delay logic
  */
-import { chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
-import { ChildProcess } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -31,7 +30,7 @@ import { TokenTracker } from '../../src/budget/token-tracker.js';
 import { CostEstimator } from '../../src/budget/cost-estimator.js';
 import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
 import { AGENT_REGISTRY } from '../../src/agents/registry.js';
-import { runBackendInvocation } from '../../src/core/copilot-backend.js';
+import { runCliInvocation } from '@cadre-dev/framework/runtime';
 
 const COMPLETED_ADJUDICATION = `\`\`\`aamf-json\n${JSON.stringify({
   status: 'completed',
@@ -43,7 +42,7 @@ describe('backend process controls', () => {
   it('streams output and cancels an active process through Cadre', async () => {
     const controller = new AbortController();
     const chunks: string[] = [];
-    const result = await runBackendInvocation({
+    const result = await runCliInvocation({
       backendName: 'copilot',
       cliCommand: process.execPath,
       args: ['-e', 'console.log("ready"); setInterval(() => {}, 1000);'],
@@ -55,13 +54,12 @@ describe('backend process controls', () => {
         outputPath: join(tmpdir(), 'aamf-cancel-test-output.json'),
       },
       worktreePath: process.cwd(),
+      config: { agent: { backend: 'copilot' }, environment: { extraPath: [] } },
       timeout: 10_000,
-      extraPath: [],
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-      model: undefined,
-      controls: {
+      options: {
         signal: controller.signal,
-        onData: (chunk, stream) => {
+        onData: (chunk: string, stream: 'stdout' | 'stderr') => {
           if (stream === 'stdout') {
             chunks.push(chunk);
             if (chunks.join('').includes('ready')) controller.abort();
@@ -72,6 +70,7 @@ describe('backend process controls', () => {
     expect(chunks.join('')).toContain('ready');
     expect(result.success).toBe(false);
     expect(result.timedOut).toBe(false);
+    expect(result.cancelled).toBe(true);
     expect(result.error).toBe('Agent invocation cancelled');
   });
 });
@@ -523,7 +522,8 @@ describe('AgentLauncher token usage post-processing', () => {
     expect(result.stdout).toBe(rawEnvelope);
     expect(result.extensions.outputParsed).toBe(true);
     expect(result.extensions.structuredOutput).toMatchObject({ status: 'completed' });
-    expect(result.tokenUsage).toEqual({ input: 876, output: 54, cachedInput: 21 });
+    // Cadre normalizes Claude input tokens as total input (fresh + cache read + cache write)
+    expect(result.tokenUsage).toEqual({ input: 897, output: 54, cachedInput: 21 });
     expect(result.extensions.promptDeliveryMode).toBe('claude-appended-system');
     expect(result.extensions.scenarioPromptSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(result.extensions.scenarioPromptByteLength).toBeGreaterThan(0);
@@ -1125,40 +1125,47 @@ describe('AgentLauncher token usage post-processing', () => {
   });
 
   it('should delay consecutive invocations and report queue delay', async () => {
-    const { launcher, contextPath } = await createHarness({
-      options: { invocationDelayMs: 100 },
-    });
-    const launchAgent = vi.fn().mockResolvedValue({
-      exitCode: 0,
-      success: true,
-      timedOut: false,
-      duration: 1,
-      stdout: '```aamf-json\n{"status":"completed"}\n```',
-      stderr: '',
-      tokenUsage: { input: 1, output: 1 },
-      outputPath: '',
-      outputExists: true,
-    });
-    (launcher as any).frameworkLauncher = { init: vi.fn(), launchAgent };
-    const invocation: AgentInvocation = {
-      agent: 'knowledge-builder',
-      contextPath,
-      outputPath: '',
-      phase: 2,
-      workItemId: 'task-delay',
-      invocationId: 'invocation-delay',
-    };
-    vi.useFakeTimers();
+    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-delay-test-'));
+    try {
+      const contextPath = join(tempDir, 'context.json');
+      await writeFile(contextPath, JSON.stringify({ agent: 'knowledge-builder' }), 'utf-8');
+      const config = createMockConfig({ options: { invocationDelayMs: 100 } });
+      const logger = createSilentLogger(tempDir);
+      const catalog = await ScenarioPromptCatalog.load();
+      let clock = 1_000;
+      const invokeMock = vi.fn().mockResolvedValue({
+        agent: 'knowledge-builder',
+        exitCode: 0,
+        success: true,
+        timedOut: false,
+        duration: 1,
+        stdout: '```aamf-json\n{"status":"completed"}\n```',
+        stderr: '',
+        tokenUsage: { input: 1, output: 1 },
+        outputPath: '',
+        outputExists: true,
+      });
+      const launcher = new AgentLauncher(config, tempDir, logger, catalog, {
+        now: () => clock,
+        sleep: async (ms: number) => { clock += ms; },
+        backend: { name: 'copilot', init: vi.fn().mockResolvedValue(undefined), invoke: invokeMock },
+      });
+      const invocation: AgentInvocation = {
+        agent: 'knowledge-builder',
+        contextPath,
+        outputPath: '',
+        phase: 2,
+        workItemId: 'task-delay',
+        invocationId: 'invocation-delay',
+      };
 
-    await launcher.launchAgent(invocation);
-    const second = launcher.launchAgent(invocation);
-    await vi.advanceTimersByTimeAsync(99);
-    expect(launchAgent).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-
-    const result = await second;
-    expect(launchAgent).toHaveBeenCalledTimes(2);
-    expect(result.extensions.queueDelay).toBe(100);
+      await launcher.launchAgent(invocation);
+      const result = await launcher.launchAgent(invocation);
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      expect(result.extensions.queueDelay).toBe(100);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1275,6 +1282,7 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
 
     let currentTime = 1_000;
     const sleepCalls: number[] = [];
+    const invokeMock = vi.fn();
     const launcher = new AgentLauncher(config, tempDir, logger, catalog, {
       now: () => currentTime,
       sleep: async (ms: number, signal?: AbortSignal) => {
@@ -1283,6 +1291,11 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
         currentTime += ms;
       },
       transportStormThreshold: options?.transportStormThreshold,
+      backend: {
+        name: 'copilot',
+        init: vi.fn().mockResolvedValue(undefined),
+        invoke: invokeMock,
+      },
     });
 
     return {
@@ -1290,13 +1303,14 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
       logger,
       contextPath,
       sleepCalls,
+      invokeMock,
       getNow: () => currentTime,
       advanceTime: (ms: number) => { currentTime += ms; },
     };
   }
 
   it('clamps extracted retryAfterMs to configured maxDelayMs and propagates failureKind on AgentResult', async () => {
-    const { launcher, contextPath } = await createGateHarness({
+    const { launcher, contextPath, invokeMock } = await createGateHarness({
       options: {
         rateLimitBackoff: {
           initialDelayMs: 60_000,
@@ -1314,21 +1328,19 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
         statusCode: 429,
       },
     });
-    (launcher as any).frameworkLauncher = {
-      init: vi.fn(),
-      launchAgent: vi.fn().mockResolvedValue({
-        exitCode: 1,
-        success: false,
-        timedOut: false,
-        duration: 50,
-        stdout: rateLimitStdout,
-        stderr: '',
-        tokenUsage: null,
-        outputPath: '',
-        outputExists: false,
-        error: 'Exit code: 1',
-      }),
-    };
+    invokeMock.mockResolvedValue({
+      agent: 'adjudicator',
+      exitCode: 1,
+      success: false,
+      timedOut: false,
+      duration: 50,
+      stdout: rateLimitStdout,
+      stderr: '',
+      tokenUsage: null,
+      outputPath: '',
+      outputExists: false,
+      error: 'Exit code: 1',
+    });
 
     const result = await launcher.launchAgent({
       agent: 'adjudicator',
@@ -1345,22 +1357,20 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
   });
 
   it('detects non-JSONL rate-limit markers on nonzero exit without aamf-json', async () => {
-    const { launcher, contextPath } = await createGateHarness();
-    (launcher as any).frameworkLauncher = {
-      init: vi.fn(),
-      launchAgent: vi.fn().mockResolvedValue({
-        exitCode: 1,
-        success: false,
-        timedOut: false,
-        duration: 20,
-        stdout: 'HTTP 429 Too Many Requests. Please try again in 45 seconds.',
-        stderr: '',
-        tokenUsage: null,
-        outputPath: '',
-        outputExists: false,
-        error: 'Exit code: 1',
-      }),
-    };
+    const { launcher, contextPath, invokeMock } = await createGateHarness();
+    invokeMock.mockResolvedValue({
+      agent: 'adjudicator',
+      exitCode: 1,
+      success: false,
+      timedOut: false,
+      duration: 20,
+      stdout: 'HTTP 429 Too Many Requests. Please try again in 45 seconds.',
+      stderr: '',
+      tokenUsage: null,
+      outputPath: '',
+      outputExists: false,
+      error: 'Exit code: 1',
+    });
 
     const result = await launcher.launchAgent({
       agent: 'adjudicator',
@@ -1376,7 +1386,11 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
   });
 
   it('pauses concurrent workers when one hits 429, honors retryAfterMs, and logs warning', async () => {
-    const { launcher, logger, contextPath } = await createGateHarness({
+    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-gate-concurrent-'));
+    try {
+    const contextPath = join(tempDir, 'context.json');
+    await writeFile(contextPath, JSON.stringify({ agent: 'adjudicator' }), 'utf-8');
+    const config = createMockConfig({
       options: {
         rateLimitBackoff: {
           initialDelayMs: 60_000,
@@ -1386,34 +1400,19 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
         },
       },
     });
+    const logger = createSilentLogger(tempDir);
     const warnSpy = vi.spyOn(logger, 'warn');
+    const catalog = await ScenarioPromptCatalog.load();
 
     let gateSleepResolve: (() => void) | undefined;
     let recordedSleepMs = 0;
     let fakeNow = 10_000;
-    const controlledGate = new RateLimitGate(
-      { initialDelayMs: 60_000, maxDelayMs: 7_200_000, backoffMultiplier: 2 },
-      {
-        now: () => fakeNow,
-        sleep: async (ms: number) => {
-          recordedSleepMs = ms;
-          await new Promise<void>(resolve => {
-            gateSleepResolve = () => {
-              fakeNow += ms;
-              resolve();
-            };
-          });
-        },
-      },
-    );
-    (launcher as any).rateLimitGate = controlledGate;
-    (launcher as any).now = () => fakeNow;
-
     let callIndex = 0;
-    const launchAgent = vi.fn().mockImplementation(async () => {
+    const invokeMock = vi.fn().mockImplementation(async () => {
       callIndex++;
       if (callIndex === 1) {
         return {
+          agent: 'adjudicator',
           exitCode: 1,
           success: false,
           timedOut: false,
@@ -1434,6 +1433,7 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
         };
       }
       return {
+        agent: 'adjudicator',
         exitCode: 0,
         success: true,
         timedOut: false,
@@ -1445,7 +1445,26 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
         outputExists: false,
       };
     });
-    (launcher as any).frameworkLauncher = { init: vi.fn(), launchAgent };
+
+    const launcher = new AgentLauncher(config, tempDir, logger, catalog, {
+      now: () => fakeNow,
+      sleep: async (ms: number) => {
+        recordedSleepMs = ms;
+        await new Promise<void>(resolve => {
+          gateSleepResolve = () => {
+            fakeNow += ms;
+            resolve();
+          };
+        });
+      },
+      backend: {
+        name: 'copilot',
+        init: vi.fn().mockResolvedValue(undefined),
+        invoke: invokeMock,
+      },
+    });
+
+    expect(launcher.getRateLimitGate()).toBeInstanceOf(RateLimitGate);
 
     const inv: AgentInvocation = {
       agent: 'adjudicator',
@@ -1460,28 +1479,32 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
     expect(first.extensions.failureKind).toBe('rate-limit');
     expect(first.extensions.retryAfterMs).toBe(300_000);
     expect(warnSpy).toHaveBeenCalledWith(
-      'Rate limit detected — pausing all agent launches for 300s',
-      expect.objectContaining({ delayMs: 300_000, consecutiveHits: 1 }),
+      expect.stringContaining('300000ms'),
+      expect.objectContaining({ data: expect.objectContaining({ delayMs: 300_000, consecutiveRateLimits: 1 }) }),
     );
 
-    // Worker 2 attempts to launch — must block on the shared gate!
+    // Worker 2 attempts to launch — must block on the shared Cadre RateLimitGate!
     const secondPromise = launcher.launchAgent({ ...inv, workItemId: 'worker-2' });
-    await Promise.resolve();
-    expect(launchAgent).toHaveBeenCalledTimes(1);
-    expect(recordedSleepMs).toBe(300_000);
+    await vi.waitFor(() => {
+      expect(recordedSleepMs).toBe(300_000);
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
 
     // Release the gate sleep — worker 2 now launches and succeeds
     gateSleepResolve!();
     const second = await secondPromise;
-    expect(launchAgent).toHaveBeenCalledTimes(2);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
     expect(second.success).toBe(true);
     expect(second.extensions.queueDelay).toBe(300_000);
     // Success resets consecutive streak
     expect(launcher.getRateLimitGateState().consecutiveHits).toBe(0);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('escalates exponential backoff across consecutive hits and resets on success', async () => {
-    const { launcher, logger, contextPath, sleepCalls } = await createGateHarness({
+    const { launcher, logger, contextPath, sleepCalls, invokeMock } = await createGateHarness({
       options: {
         rateLimitBackoff: {
           initialDelayMs: 60_000,
@@ -1494,6 +1517,7 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
     const warnSpy = vi.spyOn(logger, 'warn');
 
     const rateLimitNoHint = {
+      agent: 'adjudicator',
       exitCode: 1,
       success: false,
       timedOut: false,
@@ -1509,6 +1533,7 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
       error: 'Exit code: 1',
     };
     const okResult = {
+      agent: 'adjudicator',
       exitCode: 0,
       success: true,
       timedOut: false,
@@ -1520,7 +1545,7 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
       outputExists: false,
     };
 
-    const launchAgent = vi.fn()
+    invokeMock
       .mockResolvedValueOnce(rateLimitNoHint) // hit 1 -> 60s
       .mockResolvedValueOnce(rateLimitNoHint) // waits 60s, hit 2 -> 120s
       .mockResolvedValueOnce(rateLimitNoHint) // waits 120s, hit 3 -> capped at 200s
@@ -1528,7 +1553,6 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
       .mockResolvedValueOnce(rateLimitNoHint) // hit 1 again -> back to 60s
       .mockResolvedValueOnce(okResult);       // waits 60s, succeeds
 
-    (launcher as any).frameworkLauncher = { init: vi.fn(), launchAgent };
     const inv: AgentInvocation = {
       agent: 'adjudicator',
       contextPath,
@@ -1543,13 +1567,13 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
 
     expect(sleepCalls).toEqual([60_000, 120_000, 200_000, 60_000]);
     const warnMessages = warnSpy.mock.calls.map(c => c[0]);
-    expect(warnMessages).toContain('Rate limit detected — pausing all agent launches for 60s');
-    expect(warnMessages).toContain('Rate limit detected — pausing all agent launches for 120s');
-    expect(warnMessages).toContain('Rate limit detected — pausing all agent launches for 200s');
+    expect(warnMessages.some(m => m.includes('60000ms'))).toBe(true);
+    expect(warnMessages.some(m => m.includes('120000ms'))).toBe(true);
+    expect(warnMessages.some(m => m.includes('200000ms'))).toBe(true);
   });
 
   it('activates shared gate on transport failure storm and ignores isolated single 503', async () => {
-    const { launcher, contextPath, sleepCalls } = await createGateHarness(
+    const { launcher, contextPath, sleepCalls, invokeMock } = await createGateHarness(
       {
         options: {
           rateLimitBackoff: {
@@ -1563,6 +1587,7 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
       { transportStormThreshold: 3 },
     );
     const transportErr = {
+      agent: 'adjudicator',
       exitCode: 1,
       success: false,
       timedOut: false,
@@ -1578,6 +1603,7 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
       error: 'Exit code: 1',
     };
     const okResult = {
+      agent: 'adjudicator',
       exitCode: 0,
       success: true,
       timedOut: false,
@@ -1589,14 +1615,11 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
       outputExists: false,
     };
 
-    (launcher as any).frameworkLauncher = {
-      init: vi.fn(),
-      launchAgent: vi.fn()
-        .mockResolvedValueOnce(transportErr) // 1/3 - no pause
-        .mockResolvedValueOnce(transportErr) // 2/3 - no pause
-        .mockResolvedValueOnce(transportErr) // 3/3 - storm trips gate for 30s
-        .mockResolvedValueOnce(okResult),    // waits 30s, then succeeds and resets
-    };
+    invokeMock
+      .mockResolvedValueOnce(transportErr) // 1/3 - no pause
+      .mockResolvedValueOnce(transportErr) // 2/3 - no pause
+      .mockResolvedValueOnce(transportErr) // 3/3 - storm trips gate for 30s
+      .mockResolvedValueOnce(okResult);    // waits 30s, then succeeds and resets
     const inv: AgentInvocation = {
       agent: 'adjudicator',
       contextPath,
@@ -1617,8 +1640,9 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
   });
 
   it('cancels waiting workers immediately when AbortSignal aborts', async () => {
-    const { launcher, contextPath } = await createGateHarness();
+    const { launcher, contextPath, invokeMock } = await createGateHarness();
     const rateLimitErr = {
+      agent: 'adjudicator',
       exitCode: 1,
       success: false,
       timedOut: false,
@@ -1633,10 +1657,7 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
       outputExists: false,
       error: 'Exit code: 1',
     };
-    (launcher as any).frameworkLauncher = {
-      init: vi.fn(),
-      launchAgent: vi.fn().mockResolvedValue(rateLimitErr),
-    };
+    invokeMock.mockResolvedValue(rateLimitErr);
     const inv: AgentInvocation = {
       agent: 'adjudicator',
       contextPath,
@@ -1649,7 +1670,7 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
     const controller = new AbortController();
     controller.abort();
 
-    await expect(launcher.launchAgent(inv, controller.signal)).rejects.toThrow(/cancelled/i);
+    await expect(launcher.launchAgent(inv, controller.signal)).rejects.toThrow(/aborted|cancelled/i);
   });
 });
 
@@ -1674,67 +1695,52 @@ describe('registerAamfAgentBackends', () => {
   });
 
   it('should invoke the registered copilot backend with json output, effort, and stripped VS Code env', async () => {
-    const spawnOutcomes: Array<{
-      stdout?: string;
-      stderr?: string;
-      exitCode?: number | null;
-      error?: Error;
-    }> = [
-      { stdout: '{"type":"result","data":{"exitCode":0}}\n', exitCode: 0 },
-      { stdout: '{"type":"result","data":{"exitCode":0}}\n', exitCode: 0 },
-      { stderr: 'unknown option --bogus', exitCode: 0 },
-      { stderr: 'agent process crashed', exitCode: 2 },
-      { error: new Error('spawn ENOENT') },
-      { stdout: 'minimal invocation', exitCode: 0 },
-    ];
-    const spawnMock = vi.fn((
-      _command: string,
-      _args: string[],
-      _options: {
-        cwd: string;
-        env: Record<string, string | undefined>;
-        timeout: number;
-      },
-    ) => {
-      const outcome = spawnOutcomes.shift() ?? { exitCode: 0 };
-      const child = new ChildProcess();
-      const exitCode = outcome.error ? 1 : (outcome.exitCode ?? 0);
-      queueMicrotask(() => {
-        child.emit('exit', exitCode, null);
-        child.emit('close', exitCode, null);
-      });
-      return {
-        process: child,
-        promise: Promise.resolve({
-          stdout: outcome.stdout ?? '',
-          stderr: outcome.error?.message ?? outcome.stderr ?? '',
-          exitCode,
-          timedOut: false,
-          signal: null,
-          duration: 0,
-        }),
-      };
-    });
-
-    vi.doMock('@cadre-dev/framework/runtime', async (importOriginal) => {
-      const original = await importOriginal<typeof import('@cadre-dev/framework/runtime')>();
-      return {
-        ...original,
-        spawnProcess: spawnMock,
-      };
-    });
-    vi.resetModules();
-
     const { resetAgentBackendFactories, createAgentBackend } = await import('@cadre-dev/framework/runtime');
     resetAgentBackendFactories();
 
-    const {
-      buildBackendRuntimeConfig: freshBuildBackendRuntimeConfig,
-      registerAamfAgentBackends: freshRegisterAamfAgentBackends,
-    } = await import('../../src/core/agent-launcher.js');
-
     const catalog = await ScenarioPromptCatalog.load();
-    freshRegisterAamfAgentBackends(catalog);
+    registerAamfAgentBackends(catalog);
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-copilot-backend-'));
+    const fakeCli = join(tempDir, 'fake-copilot.mjs');
+    const callsLog = join(tempDir, 'calls.jsonl');
+    await writeFile(
+      fakeCli,
+      `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+const mode = process.env.AAMF_FAKE_MODE || 'ok';
+appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  env: {
+    CADRE_WORK_ITEM_ID: process.env.CADRE_WORK_ITEM_ID,
+    CADRE_WORKTREE_PATH: process.env.CADRE_WORKTREE_PATH,
+    CADRE_PHASE: process.env.CADRE_PHASE,
+    CADRE_SESSION_ID: process.env.CADRE_SESSION_ID,
+    PATH: process.env.PATH,
+    VSCODE_AAMF_TEST: process.env.VSCODE_AAMF_TEST,
+    ELECTRON_AAMF_TEST: process.env.ELECTRON_AAMF_TEST,
+    TERM_PROGRAM_VERSION: process.env.TERM_PROGRAM_VERSION,
+    ORIGINAL_XDG_CURRENT_DESKTOP: process.env.ORIGINAL_XDG_CURRENT_DESKTOP,
+  },
+}) + '\\n');
+if (mode === 'cli-error') {
+  process.stderr.write('unknown option --bogus');
+  process.exit(0);
+}
+if (mode === 'crash') {
+  process.stderr.write('agent process crashed');
+  process.exit(2);
+}
+if (mode === 'minimal') {
+  process.stdout.write('minimal invocation');
+  process.exit(0);
+}
+process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
+`,
+      'utf-8',
+    );
+    await chmod(fakeCli, 0o755);
 
     process.env.VSCODE_AAMF_TEST = 'present';
     process.env.ELECTRON_AAMF_TEST = 'present';
@@ -1745,7 +1751,7 @@ describe('registerAamfAgentBackends', () => {
       models: { default: 'gpt-6.2-astra' },
       agentBackend: {
         runtime: 'copilot',
-        cliCommand: 'copilot-cli',
+        cliCommand: fakeCli,
         timeout: 300_000,
         effort: 'max',
         context: 'long_context',
@@ -1757,168 +1763,175 @@ describe('registerAamfAgentBackends', () => {
       info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(),
     };
     const backend = createAgentBackend(
-      freshBuildBackendRuntimeConfig(config),
+      buildBackendRuntimeConfig(config),
       backendLogger,
     );
     await backend.init();
 
-    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-copilot-backend-'));
     const contextPath = join(tempDir, 'context.json');
     const outputPath = join(tempDir, 'output.json');
     await writeFile(contextPath, JSON.stringify({ outputPath }), 'utf-8');
     await writeFile(outputPath, '{}', 'utf-8');
 
-    const overrideResult = await backend.invoke({
-      agent: 'code-migrator',
-      workItemId: 'task-187-0',
-      phase: 5,
-      contextPath,
-      outputPath,
-      modelOverride: 'gpt-6.2-sol',
-      mcpServers: {
-        'aamf-kb': { type: 'http', url: 'http://localhost:3000/mcp' },
-      },
-    }, tempDir);
+    try {
+      process.env.AAMF_FAKE_MODE = 'ok';
+      const overrideResult = await backend.invoke({
+        agent: 'code-migrator',
+        workItemId: 'task-187-0',
+        phase: 5,
+        contextPath,
+        outputPath,
+        modelOverride: 'gpt-6.2-sol',
+        mcpServers: {
+          'aamf-kb': { type: 'http', url: 'http://localhost:3000/mcp' },
+        },
+      }, tempDir);
 
-    const defaultResult = await backend.invoke({
-      agent: 'code-migrator',
-      workItemId: 'task-default-model',
-      phase: 4,
-      contextPath,
-      outputPath,
-    }, tempDir);
+      const defaultResult = await backend.invoke({
+        agent: 'code-migrator',
+        workItemId: 'task-default-model',
+        phase: 4,
+        contextPath,
+        outputPath,
+      }, tempDir);
 
-    const invocationErrorResult = await backend.invoke({
-      agent: 'code-migrator',
-      workItemId: 'task-cli-error',
-      phase: 4,
-      contextPath,
-      outputPath: join(tempDir, 'missing-output.json'),
-      sessionId: 'session-123',
-    }, tempDir);
+      process.env.AAMF_FAKE_MODE = 'cli-error';
+      const invocationErrorResult = await backend.invoke({
+        agent: 'code-migrator',
+        workItemId: 'task-cli-error',
+        phase: 4,
+        contextPath,
+        outputPath: join(tempDir, 'missing-output.json'),
+        sessionId: 'session-123',
+      }, tempDir);
 
-    const nonzeroResult = await backend.invoke({
-      agent: 'code-migrator',
-      workItemId: 'task-process-error',
-      phase: 4,
-      contextPath,
-      outputPath,
-    }, tempDir);
+      process.env.AAMF_FAKE_MODE = 'crash';
+      const nonzeroResult = await backend.invoke({
+        agent: 'code-migrator',
+        workItemId: 'task-process-error',
+        phase: 4,
+        contextPath,
+        outputPath,
+      }, tempDir);
 
-    const spawnErrorResult = await backend.invoke({
-      agent: 'code-migrator',
-      workItemId: 'task-spawn-error',
-      phase: 4,
-      contextPath,
-      outputPath,
-    }, tempDir);
+      const missingCliBackend = createAgentBackend({
+        agent: { backend: 'copilot', copilot: { cliCommand: join(tempDir, 'no-such-copilot') } },
+        environment: { extraPath: [] },
+      }, backendLogger);
+      const spawnErrorResult = await missingCliBackend.invoke({
+        agent: 'code-migrator',
+        workItemId: 'task-spawn-error',
+        phase: 4,
+        contextPath,
+        outputPath,
+      }, tempDir);
 
-    const minimalBackend = createAgentBackend({
-      agent: { backend: 'copilot' },
-      environment: {},
-    } as any, backendLogger);
-    await minimalBackend.init();
-    const minimalResult = await minimalBackend.invoke({
-      agent: 'idiomatic-reviewer',
-      workItemId: 'task-minimal',
-      phase: 7,
-      contextPath,
-      outputPath: join(tempDir, 'minimal-missing-output.json'),
-    }, tempDir);
+      process.env.AAMF_FAKE_MODE = 'minimal';
+      const minimalBackend = createAgentBackend({
+        agent: { backend: 'copilot', copilot: { cliCommand: fakeCli } },
+        environment: {},
+      } as any, backendLogger);
+      await minimalBackend.init();
+      const minimalResult = await minimalBackend.invoke({
+        agent: 'idiomatic-reviewer',
+        workItemId: 'task-minimal',
+        phase: 7,
+        contextPath,
+        outputPath: join(tempDir, 'minimal-missing-output.json'),
+      }, tempDir);
 
-    expect(spawnMock).toHaveBeenCalledTimes(6);
-    expect(overrideResult).toMatchObject({ success: true, outputExists: true });
-    expect(defaultResult.success).toBe(true);
-    expect(invocationErrorResult).toMatchObject({
-      success: false,
-      exitCode: 0,
-      timedOut: false,
-      outputExists: false,
-      error: 'unknown option --bogus',
-    });
-    expect(nonzeroResult).toMatchObject({
-      success: false,
-      exitCode: 2,
-      error: 'agent process crashed',
-    });
-    expect(spawnErrorResult).toMatchObject({
-      success: false,
-      exitCode: 1,
-      stderr: 'spawn ENOENT',
-      error: 'spawn ENOENT',
-    });
-    expect(minimalResult).toMatchObject({ success: true, outputExists: false });
-    expect(backendLogger.debug).toHaveBeenCalledWith(
-      'AamfCopilotBackend initialized (cli: copilot-cli, promptDelivery: user, outputFormat: json)',
-    );
-    expect(backendLogger.error).toHaveBeenCalledTimes(3);
+      const calls = (await readFile(callsLog, 'utf-8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as { argv: string[]; cwd: string; env: Record<string, string | undefined> });
 
-    const [command, args, options] = spawnMock.mock.calls[0]!;
-    expect(command).toBe('copilot-cli');
-    expect(args).toEqual(expect.arrayContaining([
-      '--no-ask-user',
-      '--no-custom-instructions',
-      '--disable-builtin-mcps',
-      '--output-format', 'json',
-      '--allow-all-tools',
-      '--allow-all-paths',
-      '--excluded-tools=task,list_agents,read_agent,write_agent',
-      '--model', 'gpt-6.2-sol',
-      '--effort', 'max',
-      '--context', 'long_context',
-    ]));
-    expect(args).not.toContain('--agent');
-    expect(args).not.toContain('--available-tools');
-    const prompt = args[args.indexOf('-p') + 1];
-    expect(prompt).toContain('# AAMF Scenario Contract');
-    expect(prompt).toContain('# Code Migrator');
-    expect(prompt).toContain(`Execute the AAMF scenario "code-migrator"`);
-    expect(prompt).toContain(contextPath);
-    expect(prompt).toContain(`Expected output: ${outputPath}`);
-    expect(args).toContain('--additional-mcp-config');
-    expect(args).toContain(JSON.stringify({
-      mcpServers: {
-        'aamf-kb': { type: 'http', url: 'http://localhost:3000/mcp' },
-      },
-    }));
+      expect(calls).toHaveLength(5);
+      expect(overrideResult).toMatchObject({ success: true, outputExists: true });
+      expect(defaultResult.success).toBe(true);
+      expect(invocationErrorResult).toMatchObject({
+        success: false,
+        exitCode: 0,
+        timedOut: false,
+        outputExists: false,
+        error: 'unknown option --bogus',
+      });
+      expect(nonzeroResult).toMatchObject({
+        success: false,
+        exitCode: 2,
+        error: 'agent process crashed',
+      });
+      expect(spawnErrorResult.success).toBe(false);
+      expect(spawnErrorResult.stderr).toMatch(/ENOENT/);
+      expect(minimalResult).toMatchObject({ success: true, outputExists: false });
+      expect(backendLogger.debug).toHaveBeenCalledWith(
+        `CopilotBackend initialized (cli: ${fakeCli})`,
+      );
+      expect(backendLogger.error).toHaveBeenCalledTimes(3);
 
-    expect(options.cwd).toBe(tempDir);
-    expect(options.timeout).toBe(300_000);
-    expect(options.env.CADRE_WORK_ITEM_ID).toBe('task-187-0');
-    expect(options.env.CADRE_WORKTREE_PATH).toBe(tempDir);
-    expect(options.env.CADRE_PHASE).toBe('5');
-    expect(options.env.PATH?.startsWith('/opt/copilot/bin:')).toBe(true);
-    expect(options.env.VSCODE_AAMF_TEST).toBeUndefined();
-    expect(options.env.ELECTRON_AAMF_TEST).toBeUndefined();
-    expect(options.env.TERM_PROGRAM_VERSION).toBeUndefined();
-    expect(options.env.ORIGINAL_XDG_CURRENT_DESKTOP).toBeUndefined();
+      const args = calls[0]!.argv;
+      const env = calls[0]!.env;
+      expect(args).toEqual(expect.arrayContaining([
+        '--no-ask-user',
+        '--no-custom-instructions',
+        '--disable-builtin-mcps',
+        '--output-format', 'json',
+        '--allow-all-tools',
+        '--allow-all-paths',
+        '--excluded-tools=task,list_agents,read_agent,write_agent',
+        '--model', 'gpt-6.2-sol',
+        '--effort', 'max',
+        '--context', 'long_context',
+      ]));
+      expect(args).not.toContain('--agent');
+      expect(args).not.toContain('--available-tools');
+      const prompt = args[args.indexOf('-p') + 1];
+      expect(prompt).toContain('# AAMF Scenario Contract');
+      expect(prompt).toContain('# Code Migrator');
+      expect(prompt).toContain(`Execute the AAMF scenario "code-migrator"`);
+      expect(prompt).toContain(contextPath);
+      expect(prompt).toContain(`Expected output: ${outputPath}`);
+      expect(args).toContain('--additional-mcp-config');
+      expect(args).toContain(JSON.stringify({
+        mcpServers: {
+          'aamf-kb': { type: 'http', url: 'http://localhost:3000/mcp' },
+        },
+      }));
 
-    const defaultArgs = spawnMock.mock.calls[1]![1];
-    expect(defaultArgs).toEqual(expect.arrayContaining(['--model', 'gpt-6.2-astra']));
+      expect(env.CADRE_WORK_ITEM_ID).toBe('task-187-0');
+      expect(env.CADRE_WORKTREE_PATH).toBe(tempDir);
+      expect(env.CADRE_PHASE).toBe('5');
+      expect(env.PATH?.startsWith('/opt/copilot/bin:')).toBe(true);
+      expect(env.VSCODE_AAMF_TEST).toBeUndefined();
+      expect(env.ELECTRON_AAMF_TEST).toBeUndefined();
+      expect(env.TERM_PROGRAM_VERSION).toBeUndefined();
+      expect(env.ORIGINAL_XDG_CURRENT_DESKTOP).toBeUndefined();
 
-    const invocationErrorOptions = spawnMock.mock.calls[2]![2];
-    expect(invocationErrorOptions.env.CADRE_SESSION_ID).toBe('session-123');
+      expect(calls[1]!.argv).toEqual(expect.arrayContaining(['--model', 'gpt-6.2-astra']));
+      expect(calls[2]!.env.CADRE_SESSION_ID).toBe('session-123');
 
-    const expectedMinimalExcluded = getCopilotExcludedTools(AGENT_REGISTRY.adjudicator.capabilities);
-    const minimalArgs = spawnMock.mock.calls[5]![1];
-    expect(spawnMock.mock.calls[5]![0]).toBe('copilot');
-    expect(minimalArgs).toEqual(expect.arrayContaining([
-      '--no-ask-user',
-      '--no-custom-instructions',
-      '--output-format', 'json',
-      `--excluded-tools=${expectedMinimalExcluded.join(',')}`,
-      '--deny-tool=write',
-      '--deny-tool=shell',
-    ]));
-    expect(expectedMinimalExcluded).not.toContain('shell');
-    expect(expectedMinimalExcluded).not.toContain('shell_session');
-    expect(minimalArgs).not.toContain('--agent');
-    expect(minimalArgs).not.toContain('--allow-all-tools');
-    expect(minimalArgs).not.toContain('--allow-all-paths');
-    expect(minimalArgs).not.toContain('--model');
-    expect(minimalArgs).not.toContain('--effort');
-    expect(minimalArgs).not.toContain('--context');
-    expect(minimalArgs).not.toContain('--additional-mcp-config');
+      const expectedMinimalExcluded = getCopilotExcludedTools(AGENT_REGISTRY.adjudicator.capabilities);
+      const minimalArgs = calls[4]!.argv;
+      expect(minimalArgs).toEqual(expect.arrayContaining([
+        '--no-ask-user',
+        '--no-custom-instructions',
+        '--output-format', 'json',
+        `--excluded-tools=${expectedMinimalExcluded.join(',')}`,
+        '--deny-tool=write',
+        '--deny-tool=shell',
+      ]));
+      expect(expectedMinimalExcluded).not.toContain('shell');
+      expect(expectedMinimalExcluded).not.toContain('shell_session');
+      expect(minimalArgs).not.toContain('--agent');
+      expect(minimalArgs).not.toContain('--allow-all-tools');
+      expect(minimalArgs).not.toContain('--allow-all-paths');
+      expect(minimalArgs).not.toContain('--model');
+      expect(minimalArgs).not.toContain('--effort');
+      expect(minimalArgs).not.toContain('--context');
+      expect(minimalArgs).not.toContain('--additional-mcp-config');
+    } finally {
+      delete process.env.AAMF_FAKE_MODE;
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('maps Copilot CLI tool exclusions to supported built-in tool names across models and platforms', () => {
@@ -2041,8 +2054,14 @@ describe('registerAamfAgentBackends', () => {
     expect(codeArgs).toEqual(expect.arrayContaining(['--model', 'claude-override']));
     const mcpConfig = JSON.parse(codeArgs[codeArgs.indexOf('--mcp-config') + 1]!) as { mcpServers: Record<string, unknown> };
     expect(Object.keys(mcpConfig.mcpServers)).toEqual(['aamf-kb', 'aamf-kb-target']);
-    expect(codeResult.tokenUsage).toEqual({ input: 321, output: 45, cachedInput: 12, model: 'claude-override' });
-    expect(codeResult.stdout).toContain('"result"');
+    expect(codeResult.tokenUsage).toEqual({
+      input: 333,
+      output: 45,
+      cachedInput: 12,
+      model: 'claude-override',
+      status: 'complete',
+    });
+    expect(codeResult.rawStdout).toContain('"result"');
 
     const readArgsPath = join(tempDir, 'read-args.json');
     process.env.AAMF_FAKE_ARGV_PATH = readArgsPath;

@@ -76,7 +76,7 @@ export interface MigrationFlowContext {
 
   // ── Infrastructure services ──
   readonly checkpoint: CheckpointManager;
-  readonly launcher: Pick<AgentLauncher, 'launchAgent' | 'getResolvedPath'>;
+  readonly launcher: Pick<AgentLauncher, 'launchAgent' | 'getResolvedPath'> & Partial<Pick<AgentLauncher, 'getRateLimitGate'>>;
   readonly progress: ProgressWriter;
   readonly logger: Logger;
   readonly tokenTracker: TokenTracker;
