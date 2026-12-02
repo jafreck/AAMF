@@ -189,7 +189,7 @@ that widens process execution from one of the secondary grants. When embeddings
 are configured, provider initialization failure is fatal rather than silently
 producing a differently configured KB.
 
-Reusable KBs carry an AAMF v3 identity over Lore 0.4.2, source content and Git
+Reusable KBs carry an AAMF v3 identity over the installed Lore version, source content and Git
 revision, walker and scope selection, validation requirements, embeddings,
 execution policy, compilation database, and compiler/indexer executable content
 identities. Schema compatibility alone is insufficient. Immutable source,
