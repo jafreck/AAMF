@@ -231,7 +231,7 @@ Context saturation is the primary constraint when migrating large codebases. AAM
 
 ### Knowledge Base Access via MCP
 
-When Phase 0 (KB Indexing) is enabled, the runtime builds a SQLite knowledge-base index from source code using `@jafreck/lore`. After indexing, it starts an in-process HTTP MCP server (`KbServerProcess`) on a random local port. The MCP server exposes the knowledge base for agent queries via the Model Context Protocol.
+When Phase 0 (KB Indexing) is enabled, the runtime builds a SQLite knowledge-base index from source code using `@jafreck/lore`. After indexing, it starts an in-process HTTP MCP server (`LoreHttpServer` from `@jafreck/lore`) on a random local port. The MCP server exposes the knowledge base for agent queries via the Model Context Protocol.
 
 Agent invocations receive the server's URL through MCP config injection, giving every agent efficient access to the indexed codebase (file content, symbols, dependencies, and optional semantic/embedding search) without saturating its context window.
 
@@ -569,8 +569,8 @@ npx aamf reset -c migration.config.json
 npx aamf index build --root ./src --db ./kb.db
 npx aamf index update --root ./src --db ./kb.db src/new-file.ts
 
-# Start a standalone KB MCP server
-npx aamf kb-server --db ./kb.db
+# Start a standalone KB MCP server (via Lore)
+npx lore mcp --db ./kb.db --http
 ```
 
 ---

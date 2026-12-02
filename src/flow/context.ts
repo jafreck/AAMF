@@ -17,8 +17,7 @@ import type { ReportGenerator } from '../observability/report-generator.js';
 import type { ContextBuilder } from '../agents/context-builder.js';
 import type { RuntimePaths } from '../core/runtime-paths.js';
 import type { AgentResult } from '../agents/types.js';
-import type { EmbeddingProvider } from '@jafreck/lore';
-import type { KbServerProcess } from '../core/kb-server-process.js';
+import type { EmbeddingProvider, LoreHttpServer } from '@jafreck/lore';
 import type { TargetIndexer } from '../core/target-indexer.js';
 import type { TargetChangeSetManager } from '../core/target-change-set.js';
 
@@ -100,10 +99,10 @@ export interface MigrationFlowContext {
   readonly terminateActiveProcesses: () => void | Promise<void>;
 
   // ── Mutable run-time state ──
-  /** KB server process - started during Phase 0 */
-  kbServer?: KbServerProcess;
-  /** Target KB server process - started after first target index build */
-  targetKbServer?: KbServerProcess;
+  /** KB HTTP MCP server - started during Phase 0 */
+  kbServer?: LoreHttpServer;
+  /** Target KB HTTP MCP server - started after first target index build */
+  targetKbServer?: LoreHttpServer;
   /** Target codebase indexer - builds/updates kb-target.db */
   targetIndexer?: TargetIndexer;
   /** Embedding provider - created during Phase 0 */

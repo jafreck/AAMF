@@ -1,8 +1,6 @@
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { MigrationRuntime } from './core/runtime.js';
-import { IndexBuilder, LogLevel, LOG_LEVEL_NAMES } from '@jafreck/lore';
-import { KbServerProcess } from './core/kb-server-process.js';
 
 const program = new Command()
   .name('aamf')
@@ -71,83 +69,6 @@ program
       console.error(chalk.red(`Error: ${err instanceof Error ? err.message : String(err)}`));
       process.exit(1);
     }
-  });
-
-// ─── index subcommand ─────────────────────────────────────────────────────────
-
-const indexCmd = program.command('index').description('Knowledge-base indexing commands');
-
-indexCmd
-  .command('build')
-  .description('Build the knowledge-base index from scratch')
-  .requiredOption('--root <path>', 'Root directory of the source tree to index')
-  .requiredOption('--db <path>', 'Path to the SQLite knowledge-base file')
-  .action(async (opts) => {
-    try {
-      const builder = new IndexBuilder(opts.db, { rootDir: opts.root }, undefined, { lsp: false });
-      await builder.build();
-      console.log(chalk.green('Index build complete.'));
-    } catch (err) {
-      console.error(chalk.red(`Error: ${err instanceof Error ? err.message : String(err)}`));
-      process.exit(1);
-    }
-  });
-
-indexCmd
-  .command('update')
-  .description('Incrementally update the knowledge-base index for changed files')
-  .requiredOption('--db <path>', 'Path to the SQLite knowledge-base file')
-  .requiredOption('--root <path>', 'Root directory of the source tree')
-  .argument('[files...]', 'Changed file paths to re-process')
-  .action(async (files: string[], opts) => {
-    try {
-      const builder = new IndexBuilder(opts.db, { rootDir: opts.root }, undefined, { lsp: false });
-      await builder.update(files);
-      console.log(chalk.green(`Index updated for ${files.length} file(s).`));
-    } catch (err) {
-      console.error(chalk.red(`Error: ${err instanceof Error ? err.message : String(err)}`));
-      process.exit(1);
-    }
-  });
-
-// ─── kb-server subcommand ─────────────────────────────────────────────────────
-
-program
-  .command('kb-server')
-  .description('Start the knowledge-base MCP server')
-  .requiredOption('--db <path>', 'Path to the SQLite knowledge-base file')
-  .option('--log-level <level>', 'Lore log level (debug|info|warn|error|silent)', 'debug')
-  .option('--log-file <path>', 'Path to the Lore log file')
-  .option('--max-request-bytes <number>', 'Maximum MCP POST body size', Number, 4 * 1024 * 1024)
-  .option('--session-idle-timeout-ms <number>', 'Idle session eviction timeout', Number, 30 * 60_000)
-  .option('--max-sessions <number>', 'Maximum retained sessions', Number, 64)
-  .option('--stop-timeout-ms <number>', 'Bounded shutdown timeout', Number, 5_000)
-  .action(async (opts) => {
-    const loreLoggerOpts = {
-      level: LOG_LEVEL_NAMES[opts.logLevel] ?? LogLevel.DEBUG,
-      ...(opts.logFile ? { logFile: opts.logFile } : {}),
-    };
-    const srv = new KbServerProcess(opts.db, undefined, undefined, loreLoggerOpts, {
-      maxRequestBytes: opts.maxRequestBytes,
-      sessionIdleTimeoutMs: opts.sessionIdleTimeoutMs,
-      maxSessions: opts.maxSessions,
-      stopTimeoutMs: opts.stopTimeoutMs,
-    });
-    try {
-      await srv.start();
-    } catch (err) {
-      console.error(`Failed to start KB server: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
-    }
-    const cfg = srv.mcpConfig;
-    console.log(JSON.stringify(cfg, null, 2));
-
-    // Keep the CLI alive until the user sends SIGINT.
-    process.on('SIGINT', () => {
-      void srv.stop().finally(() => {
-        process.exit(0);
-      });
-    });
   });
 
 program.parse();

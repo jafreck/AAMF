@@ -314,7 +314,23 @@ export class MigrationRuntime {
     const terminateActiveProcesses = this.dependencies.terminateActiveProcesses ?? killAllActiveProcesses;
 
     // Target codebase indexer
-    const targetIndexer = new TargetIndexer(this.paths.kbTargetDbFile, this.config.target.outputPath, this.logger);
+    const targetExecution = this.config.options.kbIndex?.execution;
+    const targetIndexer = new TargetIndexer(
+      this.paths.kbTargetDbFile,
+      this.config.target.outputPath,
+      this.logger,
+      undefined,
+      targetExecution ? {
+        execution: {
+          allowSubprocessExecution: targetExecution.allowSubprocessExecution,
+          allowBuildExecution: targetExecution.allowBuildExecution,
+          allowCustomIndexerCommands: targetExecution.allowCustomIndexerCommands,
+          allowCustomLspCommands: targetExecution.allowCustomLspCommands,
+          allowAutoInstall: targetExecution.allowAutoInstall,
+          allowedCwdRoots: targetExecution.allowedCwdRoots?.map(root => resolve(this.projectRoot, root)),
+        },
+      } : undefined,
+    );
     const targetChanges = startupTargetChanges!;
     if (recoveredBeforeLoad) {
       this.progress.reconstructFromCheckpoint(this.checkpoint.getState());

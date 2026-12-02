@@ -11,6 +11,7 @@
  */
 
 import { rm } from 'node:fs/promises';
+import type { IndexExecutionOptions } from '@jafreck/lore';
 import type { Logger } from '../logging/logger.js';
 
 export interface TargetIndexBuilder {
@@ -18,9 +19,29 @@ export interface TargetIndexBuilder {
   update(changedFiles: string[]): Promise<void>;
 }
 
+export interface TargetIndexerOptions {
+  /** Host-trusted Lore execution grants (e.g. `allowSubprocessExecution`). */
+  execution?: IndexExecutionOptions;
+  /** Additional exclude globs merged with default target build-cache exclusions. */
+  excludeGlobs?: readonly string[];
+}
+
+export const DEFAULT_TARGET_EXCLUDE_GLOBS = [
+  'node_modules/**',
+  'target/**',
+  'dist/**',
+  'build/**',
+  '.git/**',
+  '__pycache__/**',
+  '.venv/**',
+  'bin/**',
+  'obj/**',
+] as const;
+
 export type TargetIndexBuilderFactory = (
   dbPath: string,
   rootDir: string,
+  options?: TargetIndexerOptions,
 ) => Promise<TargetIndexBuilder>;
 
 interface PendingIndexRequest {
@@ -30,9 +51,21 @@ interface PendingIndexRequest {
   reject: (error: unknown) => void;
 }
 
-const createLoreBuilder: TargetIndexBuilderFactory = async (dbPath, rootDir) => {
+const createLoreBuilder: TargetIndexBuilderFactory = async (dbPath, rootDir, options) => {
   const lore = await import('@jafreck/lore');
-  return new lore.IndexBuilder(dbPath, { rootDir }, undefined, { lsp: false });
+  const excludeGlobs = [...new Set([
+    ...DEFAULT_TARGET_EXCLUDE_GLOBS,
+    ...(options?.excludeGlobs ?? []),
+  ])];
+  return new lore.IndexBuilder(
+    dbPath,
+    { rootDir, excludeGlobs },
+    undefined,
+    {
+      lsp: false,
+      ...(options?.execution ? { execution: options.execution } : {}),
+    },
+  );
 };
 
 export class TargetIndexer {
@@ -40,6 +73,7 @@ export class TargetIndexer {
   private readonly rootDir: string;
   private readonly logger: Logger;
   private readonly createBuilder: TargetIndexBuilderFactory;
+  private readonly options: TargetIndexerOptions;
   private built = false;
   private builder?: TargetIndexBuilder;
   private pending: PendingIndexRequest[] = [];
@@ -51,11 +85,13 @@ export class TargetIndexer {
     rootDir: string,
     logger: Logger,
     createBuilder: TargetIndexBuilderFactory = createLoreBuilder,
+    options: TargetIndexerOptions = {},
   ) {
     this.dbPath = dbPath;
     this.rootDir = rootDir;
     this.logger = logger;
     this.createBuilder = createBuilder;
+    this.options = options;
   }
 
   /** Register a callback that fires once after the first build/update completes. */
@@ -161,7 +197,7 @@ export class TargetIndexer {
   }
 
   private async getBuilder(): Promise<TargetIndexBuilder> {
-    this.builder ??= await this.createBuilder(this.dbPath, this.rootDir);
+    this.builder ??= await this.createBuilder(this.dbPath, this.rootDir, this.options);
     return this.builder;
   }
 }

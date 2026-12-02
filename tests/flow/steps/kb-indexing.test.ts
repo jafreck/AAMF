@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -32,61 +32,72 @@ const lifecycleMocks = vi.hoisted(() => ({
   startKbServer: vi.fn(),
 }));
 
-vi.mock('@jafreck/lore', () => ({
-  DEFAULT_EMBEDDING_MODEL: 'default-embedding-model',
-  LOG_LEVEL_NAMES: { debug: 10, info: 20, warn: 30, error: 40, silent: 50 },
-  LogLevel: { DEBUG: 10 },
-  getLoreMeta: loreMocks.getLoreMeta,
-  setLoreMeta: loreMocks.setLoreMeta,
-  validateIndex: loreMocks.validateIndex,
-  walkFiles: loreMocks.walkFiles,
-  detectLanguageForPath: loreMocks.detectLanguageForPath,
-  discoverCompilationDatabase: loreMocks.discoverCompilationDatabase,
-  loadScipSettingsFromLoreConfig: loreMocks.loadScipSettingsFromLoreConfig,
-  resolveEffectiveScipSettings: loreMocks.resolveEffectiveScipSettings,
-  openDb: loreMocks.openDb,
-  initLogger: loreMocks.initLogger,
-  IndexValidationError: class extends Error {
-    readonly report: any;
+vi.mock('@jafreck/lore', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@jafreck/lore')>();
+  return {
+    ...actual,
+    DEFAULT_EMBEDDING_MODEL: 'default-embedding-model',
+    LOG_LEVEL_NAMES: { debug: 10, info: 20, warn: 30, error: 40, silent: 50 },
+    LogLevel: { DEBUG: 10 },
+    getLoreMeta: loreMocks.getLoreMeta,
+    setLoreMeta: loreMocks.setLoreMeta,
+    hasPersistedEmbeddings: (db: unknown, embeddingModelName: string | undefined) => {
+      if (!embeddingModelName) return true;
+      const model = loreMocks.getLoreMeta(db, 'embedding_model');
+      const dims = Number.parseInt(loreMocks.getLoreMeta(db, 'embedding_dims') ?? '', 10);
+      return model === embeddingModelName && Number.isSafeInteger(dims) && dims > 0;
+    },
+    validateIndex: loreMocks.validateIndex,
+    walkFiles: loreMocks.walkFiles,
+    detectLanguageForPath: loreMocks.detectLanguageForPath,
+    discoverCompilationDatabase: loreMocks.discoverCompilationDatabase,
+    loadScipSettingsFromLoreConfig: loreMocks.loadScipSettingsFromLoreConfig,
+    resolveEffectiveScipSettings: loreMocks.resolveEffectiveScipSettings,
+    openDb: loreMocks.openDb,
+    openReadOnly: loreMocks.openDb,
+    initLogger: loreMocks.initLogger,
+    IndexValidationError: class extends Error {
+      readonly report: any;
 
-    constructor(report: any) {
-      super(`Index validation failed: ${report.errors[0]?.message ?? report.status}`);
-      this.name = 'IndexValidationError';
-      this.report = report;
-    }
-  },
-  IndexBuilder: class {
-    readonly dbPath: string;
+      constructor(report: any) {
+        super(`Index validation failed: ${report.errors[0]?.message ?? report.status}`);
+        this.name = 'IndexValidationError';
+        this.report = report;
+      }
+    },
+    IndexBuilder: class {
+      readonly dbPath: string;
 
-    constructor(...args: unknown[]) {
-      this.dbPath = args[0] as string;
-      loreMocks.indexBuilderConstructor(...args);
-    }
+      constructor(...args: unknown[]) {
+        this.dbPath = args[0] as string;
+        loreMocks.indexBuilderConstructor(...args);
+      }
 
-    resolveConfiguration(): Promise<unknown> {
-      return loreMocks.resolveConfiguration();
-    }
+      resolveConfiguration(): Promise<unknown> {
+        return loreMocks.resolveConfiguration();
+      }
 
-    build(): Promise<void> {
-      return loreMocks.build(this.dbPath);
-    }
-  },
-  TransformersJsProvider: class {
-    readonly dims = loreMocks.providerDims;
+      build(runOptions?: { signal?: AbortSignal }): Promise<void> {
+        return loreMocks.build(this.dbPath, runOptions);
+      }
+    },
+    TransformersJsProvider: class {
+      readonly dims = loreMocks.providerDims;
 
-    constructor(model: string) {
-      loreMocks.providerConstructor(model);
-    }
+      constructor(model: string) {
+        loreMocks.providerConstructor(model);
+      }
 
-    init(): Promise<void> {
-      return loreMocks.providerInit();
-    }
+      init(): Promise<void> {
+        return loreMocks.providerInit();
+      }
 
-    dispose(): Promise<void> {
-      return loreMocks.providerDispose();
-    }
-  },
-}));
+      dispose(): Promise<void> {
+        return loreMocks.providerDispose();
+      }
+    },
+  };
+});
 
 vi.mock('../../../src/flow/steps/kb-server-lifecycle.js', () => ({
   startKbServer: lifecycleMocks.startKbServer,
@@ -101,7 +112,6 @@ import {
   KbIndexTimeoutError,
   prepareExistingKbForUse,
   runKbBuildAttempt,
-  withHoistedBinDirsOnPath,
 } from '../../../src/flow/steps/kb-indexing.js';
 
 const environments: FlowTestEnv[] = [];
@@ -178,6 +188,7 @@ function migrationGradePolicy(env: FlowTestEnv) {
     requireValidSpans: true,
     requireIndexerSuccess: true,
     requireProvenance: true,
+    requireExecutedCompilerDiagnostics: true,
     ...configured,
     includeGlobs: [...env.ctx.config.source.includePatterns],
     excludeGlobs: [...env.ctx.config.source.excludePatterns],
@@ -331,36 +342,49 @@ describe('runKbBuildAttempt', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('reports an LSP-aware timeout and waits for the delayed builder to settle', async () => {
+  it('reports an LSP-aware timeout and aborts the build signal when deadline fires', async () => {
     vi.useFakeTimers();
-    let settleBuild!: () => void;
-    const build = new Promise<void>(resolve => { settleBuild = resolve; });
+    let capturedSignal!: AbortSignal;
+    let rejectBuild!: (reason?: unknown) => void;
+    const build = new Promise<void>((_, reject) => { rejectBuild = reject; });
     let completed = false;
-    const outcome = runKbBuildAttempt(() => build, 100, true, () => undefined)
+    const outcome = runKbBuildAttempt(
+      (signal) => {
+        capturedSignal = signal;
+        signal.addEventListener('abort', () => rejectBuild(signal.reason), { once: true });
+        return build;
+      },
+      100,
+      true,
+      () => undefined,
+    )
       .then(() => ({ error: undefined }), error => ({ error }))
       .finally(() => { completed = true; });
 
     await vi.advanceTimersByTimeAsync(100);
-    expect(completed).toBe(false);
+    expect(capturedSignal.aborted).toBe(true);
+    expect(completed).toBe(true);
 
-    settleBuild();
     const { error } = await outcome;
     expect(error).toBeInstanceOf(KbIndexTimeoutError);
     expect((error as Error).message).toContain('LSP may be stalled');
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('does not start a retry until a timed-out attempt has settled', async () => {
+  it('aborts and waits for the cancelled attempt to settle before starting a retry', async () => {
     vi.useFakeTimers();
     const order: string[] = [];
     let settleFirst!: () => void;
-    const firstBuild = new Promise<void>(resolve => { settleFirst = resolve; });
+    const firstBuild = new Promise<void>((_, reject) => { settleFirst = () => reject(new Error('aborted')); });
 
     const run = (async () => {
       try {
-        await runKbBuildAttempt(() => {
+        await runKbBuildAttempt((signal) => {
           order.push('first-start');
-          return firstBuild.then(() => { order.push('first-settled'); });
+          return firstBuild.catch((err) => {
+            order.push(signal.aborted ? 'first-aborted-settled' : 'first-settled');
+            throw err;
+          });
         }, 100, false, () => undefined);
       } catch {
         order.push('first-timeout-returned');
@@ -374,7 +398,7 @@ describe('runKbBuildAttempt', () => {
     settleFirst();
     await run;
     expect(order).toEqual([
-      'first-start', 'first-settled', 'first-timeout-returned', 'retry-start',
+      'first-start', 'first-aborted-settled', 'first-timeout-returned', 'retry-start',
     ]);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -475,10 +499,27 @@ describe('buildKbIndex', () => {
 
     const changed = await fingerprintFor(env);
     expect(changed).not.toBe(initial);
+    const currentHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: env.tempDir, encoding: 'utf8',
+    }).trim();
     loreMocks.getLoreMeta.mockReturnValue(changed);
-    loreMocks.validateIndex.mockReturnValue({ ...healthyReport(), freshness: { baselineHeadSha } });
+    loreMocks.validateIndex.mockReturnValue({
+      ...healthyReport(),
+      ok: false,
+      status: 'invalid',
+      freshness: { baselineHeadSha },
+      errors: [{
+        severity: 'error',
+        code: 'SOURCE_REVISION_MISMATCH',
+        message: `Lore baseline revision ${baselineHeadSha} does not match expected source HEAD ${currentHeadSha}.`,
+      }],
+    });
     await writeFile(env.ctx.paths.kbDbFile, 'existing KB');
-    await expect(prepareExistingKbForUse(env.ctx)).rejects.toThrow('does not match source HEAD');
+    await expect(prepareExistingKbForUse(env.ctx)).rejects.toThrow('does not match expected source HEAD');
+    expect(loreMocks.validateIndex).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ expectedHeadSha: currentHeadSha }),
+    );
     expect(lifecycleMocks.startKbServer).not.toHaveBeenCalled();
   });
 
@@ -593,39 +634,25 @@ describe('buildKbIndex', () => {
     );
 
     expect(changed).not.toBe(initial);
-    expect(loreMocks.discoverCompilationDatabase).toHaveBeenLastCalledWith(
-      await realpath(sourceRoot),
-      undefined,
-      { approvedExternalRoots: [await realpath(externalRoot)] },
-    );
   });
 
   it('invalidates fingerprints when response-file expansion changes', async () => {
     const env = await createKbHarness();
     const sourceRoot = join(env.tempDir, 'source');
     const compdbPath = join(sourceRoot, '.lore-compdb', 'compile_commands.json');
+    const rspPath = join(sourceRoot, 'flags.rsp');
+    const mainC = join(sourceRoot, 'main.c');
     await mkdir(join(sourceRoot, '.lore-compdb'), { recursive: true });
-    await writeFile(join(sourceRoot, 'main.c'), 'int main(void) { return 0; }\n');
-    await writeFile(compdbPath, '[{"file":"main.c","arguments":["cc","@flags.rsp"]}]\n');
-    const compdb = (arguments_: string[]) => ({
-      database: {
-        path: compdbPath,
-        sha256: 'same-compdb-bytes',
-        validation: { valid: true },
-        entries: [{
-          filePath: join(sourceRoot, 'main.c'),
-          workingDirectory: sourceRoot,
-          arguments: arguments_,
-          includePaths: [],
-          language: 'c',
-          responseFiles: { status: 'complete', filesRead: 1 },
-        }],
-      },
-      candidates: [],
-    });
-    loreMocks.discoverCompilationDatabase.mockReturnValue(compdb(['cc', '-DFLAG=1']));
+    await writeFile(mainC, 'int main(void) { return 0; }\n');
+    await writeFile(rspPath, '-DFLAG=1\n');
+    await writeFile(compdbPath, JSON.stringify([{
+      directory: sourceRoot,
+      file: mainC,
+      arguments: ['cc', '@flags.rsp', '-c', mainC],
+    }]) + '\n');
+
     const initial = await computeKbInputFingerprint(sourceRoot, { rootDir: sourceRoot }, { scip: true });
-    loreMocks.discoverCompilationDatabase.mockReturnValue(compdb(['cc', '-DFLAG=2']));
+    await writeFile(rspPath, '-DFLAG=2\n');
 
     const changed = await computeKbInputFingerprint(sourceRoot, { rootDir: sourceRoot }, { scip: true });
 
@@ -639,28 +666,17 @@ describe('buildKbIndex', () => {
     const sourceFile = join(sourceRoot, 'main.c');
     const compdbPath = join(sourceRoot, 'compile_commands.json');
     await writeFile(sourceFile, 'int main(void) { return 0; }\n');
-    await writeFile(compilerPath, 'compiler-v1');
+    await writeFile(compilerPath, '#!/bin/sh\n# compiler-v1\n');
     await chmod(compilerPath, 0o755);
     const initialCompilerStat = await stat(compilerPath);
-    loreMocks.discoverCompilationDatabase.mockReturnValue({
-      database: {
-        path: compdbPath,
-        sha256: 'stable-compdb',
-        validation: { valid: true },
-        entries: [{
-          filePath: sourceFile,
-          workingDirectory: sourceRoot,
-          arguments: [compilerPath, '-c', sourceFile],
-          includePaths: [],
-          language: 'c',
-          responseFiles: { status: 'complete', filesRead: 0 },
-        }],
-      },
-      candidates: [],
-    });
+    await writeFile(compdbPath, JSON.stringify([{
+      directory: sourceRoot,
+      file: sourceFile,
+      arguments: [compilerPath, '-c', sourceFile],
+    }]) + '\n');
     const initial = await computeKbInputFingerprint(sourceRoot, { rootDir: sourceRoot }, { scip: true });
 
-    await writeFile(compilerPath, 'compiler-v2');
+    await writeFile(compilerPath, '#!/bin/sh\n# compiler-v2\n');
     await utimes(compilerPath, initialCompilerStat.atime, initialCompilerStat.mtime);
     const changed = await computeKbInputFingerprint(sourceRoot, { rootDir: sourceRoot }, { scip: true });
 
@@ -671,18 +687,20 @@ describe('buildKbIndex', () => {
     const env = await createKbHarness();
     const sourceRoot = join(env.tempDir, 'source');
     const indexerPath = join(env.tempDir, 'scip-wrapper');
-    await writeFile(indexerPath, 'indexer-v1');
+    await writeFile(indexerPath, '#!/bin/sh\n# indexer-v1\n');
     await chmod(indexerPath, 0o755);
     const initialIndexerStat = await stat(indexerPath);
-    loreMocks.resolveEffectiveScipSettings.mockReturnValue({
-      indexers: {
-        c: { command: indexerPath, args: ['--compdb={compdb}', '--output={output}'] },
+    await writeFile(join(sourceRoot, '.lore.config'), JSON.stringify({
+      scip: {
+        indexers: {
+          c: { command: indexerPath, args: ['--compdb={compdb}', '--output={output}'] },
+        },
       },
-    });
+    }));
     const configuration = {
       scip: true,
       scipScope: { languages: ['c'], includeGlobs: ['src/**'] },
-      execution: { allowSubprocessExecution: true },
+      execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: true },
     };
     const initial = await computeKbInputFingerprint(
       sourceRoot,
@@ -690,7 +708,7 @@ describe('buildKbIndex', () => {
       configuration,
     );
 
-    await writeFile(indexerPath, 'indexer-v2');
+    await writeFile(indexerPath, '#!/bin/sh\n# indexer-v2\n');
     await utimes(indexerPath, initialIndexerStat.atime, initialIndexerStat.mtime);
     const changed = await computeKbInputFingerprint(
       sourceRoot,
@@ -716,13 +734,13 @@ describe('buildKbIndex', () => {
     await chmod(shadowPath, 0o644);
     await chmod(executablePath, 0o755);
     const executableStat = await stat(executablePath);
-    loreMocks.resolveEffectiveScipSettings.mockReturnValue({
-      indexers: { c: { command, args: ['--output={output}'] } },
-    });
+    await writeFile(join(sourceRoot, '.lore.config'), JSON.stringify({
+      scip: { indexers: { c: { command, args: ['--output={output}'] } } },
+    }));
     const configuration = {
       scip: true,
       scipScope: { languages: ['c'], includeGlobs: ['src/**'] },
-      execution: { allowSubprocessExecution: true },
+      execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: true },
     };
     const originalPath = process.env.PATH;
 
@@ -759,8 +777,10 @@ describe('buildKbIndex', () => {
     const sourceRoot = join(env.tempDir, 'source');
     const indexDir = join(sourceRoot, 'scip-index');
     await mkdir(indexDir, { recursive: true });
+    await writeFile(join(sourceRoot, '.lore.config'), JSON.stringify({
+      scip: { indexDir: 'scip-index' },
+    }));
     await writeFile(join(indexDir, 'c.scip'), 'first');
-    loreMocks.loadScipSettingsFromLoreConfig.mockReturnValue({ indexDir: 'scip-index' });
     const initial = await computeKbInputFingerprint(sourceRoot, { rootDir: sourceRoot }, { scip: true });
 
     await writeFile(join(indexDir, 'c.scip'), 'second');
@@ -1073,6 +1093,7 @@ describe('buildKbIndex', () => {
         embeddings: true,
         execution: executionFor(env),
         validation: migrationGradePolicy(env),
+        pipelineTimeoutMs: 300_000,
       },
     );
     expect(scipScopeFor(env).languages).toEqual(['c', 'cpp']);
@@ -1185,7 +1206,7 @@ describe('buildKbIndex', () => {
     expect(lifecycleMocks.startKbServer).not.toHaveBeenCalled();
   });
 
-  it('rejects precomputed C indexes that lack native compiler evidence', async () => {
+  it('rejects precomputed C indexes when Lore reports SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED under strict policy', async () => {
     const env = await createKbHarness({
       source: { language: 'c', languages: ['c'], includePatterns: ['src/**/*.{c,h}'] },
       options: { kbIndex: { execution: { allowSubprocessExecution: true } } },
@@ -1193,8 +1214,8 @@ describe('buildKbIndex', () => {
     await writeFile(env.ctx.paths.kbDbFile, 'last-valid-kb');
     loreMocks.validateIndex.mockReturnValue({
       ...healthyReport(),
-      ok: true,
-      status: 'degraded',
+      ok: false,
+      status: 'invalid',
       provenance: {
         compilationDatabases: [],
         scipScope: {
@@ -1218,15 +1239,21 @@ describe('buildKbIndex', () => {
         }],
         diagnostics: { compiler: [], positionConversions: [], supplementation: [] },
       },
-      warnings: [{
-        severity: 'warning',
+      errors: [{
+        severity: 'error',
         code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
-        message: 'Precomputed SCIP data has no verified compiler-output history.',
+        message: 'Scoped C/C++ certification requires an executed SCIP provider with compiler diagnostics.',
       }],
     });
 
     await expect(buildKbIndex(env.flowCtx)).rejects.toThrow(
       'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
+    );
+    expect(loreMocks.validateIndex).toHaveBeenCalledWith(
+      candidatePathFor(env),
+      expect.objectContaining({
+        policy: expect.objectContaining({ requireExecutedCompilerDiagnostics: true }),
+      }),
     );
 
     await expect(readFile(env.ctx.paths.kbDbFile, 'utf8')).resolves.toBe('last-valid-kb');
@@ -1374,7 +1401,7 @@ describe('buildKbIndex', () => {
     expect(lifecycleMocks.startKbServer).not.toHaveBeenCalled();
   });
 
-  it('augments PATH with hoisted node_modules/.bin during build only when allowSubprocessExecution is true', async () => {
+  it('does not mutate process.env.PATH during build (Lore handles hoisted SCIP bins per subprocess)', async () => {
     const env = await createKbHarness({
       options: {
         kbIndex: { execution: { allowSubprocessExecution: true } },
@@ -1382,12 +1409,12 @@ describe('buildKbIndex', () => {
     });
     const originalPath = process.env.PATH;
     const strippedPath = '/usr/bin:/bin';
-    const expectedHoisted = collectHoistedBinDirs();
-    expect(expectedHoisted.length).toBeGreaterThan(0);
 
     let pathDuringBuild: string | undefined;
-    loreMocks.build.mockImplementation(async (dbPath: string) => {
+    let receivedSignal: AbortSignal | undefined;
+    loreMocks.build.mockImplementation(async (dbPath: string, runOpts?: { signal?: AbortSignal }) => {
       pathDuringBuild = process.env.PATH;
+      receivedSignal = runOpts?.signal;
       await writeFile(dbPath, 'candidate-kb');
     });
 
@@ -1395,12 +1422,8 @@ describe('buildKbIndex', () => {
       process.env.PATH = strippedPath;
       const result = await buildKbIndex(env.flowCtx);
       expect(result.success).toBe(true);
-      expect(pathDuringBuild).toBeDefined();
-      const entriesDuringBuild = (pathDuringBuild ?? '').split(delimiter);
-      for (const binDir of expectedHoisted) {
-        expect(entriesDuringBuild).toContain(binDir);
-      }
-      expect(entriesDuringBuild.indexOf(expectedHoisted[0]!)).toBe(0);
+      expect(pathDuringBuild).toBe(strippedPath);
+      expect(receivedSignal).toBeInstanceOf(AbortSignal);
       expect(process.env.PATH).toBe(strippedPath);
     } finally {
       process.env.PATH = originalPath;
@@ -1516,58 +1539,6 @@ describe('hoisted node_modules/.bin discovery', () => {
       expect(withoutLore).toContain(resolve(systemDir, 'scip-python'));
     } finally {
       process.env.PATH = originalPath;
-    }
-  });
-
-  it('handles overlapping async withHoistedBinDirsOnPath calls without leaking PATH', async () => {
-    const env = await createKbHarness();
-    const binA = join(env.tempDir, 'a', 'node_modules', '.bin');
-    const binB = join(env.tempDir, 'b', 'node_modules', '.bin');
-    await mkdir(binA, { recursive: true });
-    await mkdir(binB, { recursive: true });
-
-    const originalPath = process.env.PATH;
-    const basePath = '/usr/bin:/bin';
-    let releaseA!: () => void;
-    let releaseB!: () => void;
-    const gateA = new Promise<void>(resolveGate => { releaseA = resolveGate; });
-    const gateB = new Promise<void>(resolveGate => { releaseB = resolveGate; });
-
-    try {
-      process.env.PATH = basePath;
-      let pathDuringOverlap = '';
-      let pathAfterA = '';
-
-      const pA = withHoistedBinDirsOnPath([binA], async () => {
-        await gateA;
-      });
-      const pB = withHoistedBinDirsOnPath([binB], async () => {
-        pathDuringOverlap = process.env.PATH ?? '';
-        releaseA();
-        await pA;
-        pathAfterA = process.env.PATH ?? '';
-        await gateB;
-      });
-
-      await new Promise(r => setTimeout(r, 10));
-      releaseB();
-      await pB;
-
-      expect(pathDuringOverlap.split(delimiter)).toEqual([binA, binB, '/usr/bin', '/bin']);
-      expect(pathAfterA.split(delimiter)).toEqual([binB, '/usr/bin', '/bin']);
-      expect(process.env.PATH).toBe(basePath);
-
-      // Also verify restoring when PATH was originally undefined
-      delete process.env.PATH;
-      let pathWhenUndefined = '';
-      await withHoistedBinDirsOnPath([binA], async () => {
-        pathWhenUndefined = process.env.PATH ?? '';
-      });
-      expect(pathWhenUndefined).toBe(binA);
-      expect(process.env.PATH).toBeUndefined();
-    } finally {
-      if (originalPath === undefined) delete process.env.PATH;
-      else process.env.PATH = originalPath;
     }
   });
 });

@@ -10,20 +10,24 @@ const serverMocks = vi.hoisted(() => ({
   callbacks: [] as Array<(obs: { query: string; requestedMode: string; modeUsed: string; resultCount: number; topScore: number; latencyMs: number }) => void>,
 }));
 
-vi.mock('../../../src/core/kb-server-process.js', () => ({
-  KbServerProcess: class {
-    readonly mcpConfig = { url: 'http://localhost:1/mcp' };
-    constructor(
-      _dbPath: string,
-      _embedder?: unknown,
-      onSearch?: (obs: { query: string; requestedMode: string; modeUsed: string; resultCount: number; topScore: number; latencyMs: number }) => void,
-    ) {
-      if (onSearch) serverMocks.callbacks.push(onSearch);
-    }
-    start = serverMocks.start;
-    stop = vi.fn().mockResolvedValue(undefined);
-  },
-}));
+vi.mock('@jafreck/lore', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@jafreck/lore')>();
+  return {
+    ...actual,
+    LoreHttpServer: class {
+      readonly mcpConfig = { url: 'http://localhost:1/mcp' };
+      constructor(
+        _dbPath: string,
+        _embedder?: unknown,
+        onSearch?: (obs: { query: string; requestedMode: string; modeUsed: string; resultCount: number; topScore: number; latencyMs: number }) => void,
+      ) {
+        if (onSearch) serverMocks.callbacks.push(onSearch);
+      }
+      start = serverMocks.start;
+      stop = vi.fn().mockResolvedValue(undefined);
+    },
+  };
+});
 
 let env: FlowTestEnv | undefined;
 

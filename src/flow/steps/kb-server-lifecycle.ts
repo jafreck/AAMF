@@ -14,10 +14,9 @@ import { recordAdvisoryFailure } from '../failure-policy.js';
 export async function startKbServer(ctx: MigrationFlowContext): Promise<void> {
   if (ctx.kbServer) return;
   try {
-    const { KbServerProcess } = await import('../../core/kb-server-process.js');
     const lore = await import('@jafreck/lore');
     const loreLogLevel = ctx.config.options.kbIndex?.logLevel ?? 'debug';
-    ctx.kbServer = new KbServerProcess(ctx.paths.kbDbFile, ctx.embedder, (obs) => {
+    ctx.kbServer = new lore.LoreHttpServer(ctx.paths.kbDbFile, ctx.embedder, (obs) => {
       ctx.logger.debug(
         `lore_search: query=${JSON.stringify(obs.query)} mode=${obs.requestedMode}→${obs.modeUsed} results=${obs.resultCount} topScore=${obs.topScore} latency=${obs.latencyMs}ms`,
       );
@@ -48,10 +47,9 @@ export async function startKbServer(ctx: MigrationFlowContext): Promise<void> {
 export async function startTargetKbServer(ctx: MigrationFlowContext): Promise<void> {
   if (ctx.targetKbServer) return;
   try {
-    const { KbServerProcess } = await import('../../core/kb-server-process.js');
     const lore = await import('@jafreck/lore');
     const loreLogLevel = ctx.config.options.kbIndex?.logLevel ?? 'debug';
-    ctx.targetKbServer = new KbServerProcess(ctx.paths.kbTargetDbFile, undefined, (obs) => {
+    ctx.targetKbServer = new lore.LoreHttpServer(ctx.paths.kbTargetDbFile, undefined, (obs) => {
       ctx.logger.debug(
         `target_lore_search: query=${JSON.stringify(obs.query)} mode=${obs.requestedMode}→${obs.modeUsed} results=${obs.resultCount} topScore=${obs.topScore} latency=${obs.latencyMs}ms`,
       );

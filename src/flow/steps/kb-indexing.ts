@@ -2,15 +2,14 @@
  * Phase 0 — KB Indexing (deterministic)
  *
  * Builds the local knowledge-base SQLite index from the source directory.
- * Includes retry logic, fingerprint caching, and embedding setup.
+ * Delegates fingerprinting, hoisted SCIP discovery, strict compiler diagnostics,
+ * source-revision checking, and AbortSignal cancellation directly to `@jafreck/lore`.
  */
 
-import { delimiter } from 'node:path';
 import { rename, unlink } from 'node:fs/promises';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type {
   IndexHealthReport,
-  IndexHealthIssue,
   ValidateIndexOptions,
 } from '@jafreck/lore';
 import type { MigrationFlowContext } from '../context.js';
@@ -25,9 +24,7 @@ import {
   computeKbInputFingerprint,
   executableCandidates,
   hasPersistedEmbeddings,
-  isRecord,
   resolveKbIndexInputs,
-  withHoistedBinDirsOnPath,
   type CollectHoistedBinDirsOptions,
   type KbFingerprintOptions,
   type KbIndexInputs,
@@ -40,7 +37,6 @@ export {
   computeKbInputFingerprints,
   computeKbInputFingerprint,
   executableCandidates,
-  withHoistedBinDirsOnPath,
   type CollectHoistedBinDirsOptions,
   type KbFingerprintOptions,
   type KbInputFingerprints,
@@ -59,39 +55,33 @@ export class KbIndexTimeoutError extends Error {
 }
 
 /**
- * Run one non-cancellable Lore build with a diagnostic deadline. If the
- * deadline wins, wait for the build to settle before returning the timeout so
- * callers can safely delete/recreate SQLite files for a retry.
+ * Run one cancellable Lore build with an AbortController-backed timeout and
+ * midpoint heartbeat warning.
  */
 export async function runKbBuildAttempt(
-  build: () => Promise<void>,
+  build: (signal: AbortSignal) => Promise<void>,
   timeoutMs: number,
   lspEnabled: boolean,
   onHeartbeat: () => void,
 ): Promise<void> {
-  let settled = false;
-  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-  let heartbeatHandle: ReturnType<typeof setTimeout> | undefined;
-  const buildPromise = build().then(
-    () => { settled = true; },
-    (error) => { settled = true; throw error; },
-  );
+  const controller = new AbortController();
+  let timedOut = false;
+  const heartbeatHandle = setTimeout(onHeartbeat, Math.max(1, Math.round(timeoutMs / 2)));
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new KbIndexTimeoutError(timeoutMs, lspEnabled));
+  }, timeoutMs);
 
   try {
-    heartbeatHandle = setTimeout(onHeartbeat, Math.max(1, Math.round(timeoutMs / 2)));
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutHandle = setTimeout(
-        () => reject(new KbIndexTimeoutError(timeoutMs, lspEnabled)),
-        timeoutMs,
-      );
-    });
-    await Promise.race([buildPromise, timeoutPromise]);
+    await build(controller.signal);
   } catch (error) {
-    if (!settled) await Promise.allSettled([buildPromise]);
+    if (timedOut) {
+      throw new KbIndexTimeoutError(timeoutMs, lspEnabled);
+    }
     throw error;
   } finally {
-    if (heartbeatHandle) clearTimeout(heartbeatHandle);
-    if (timeoutHandle) clearTimeout(timeoutHandle);
+    clearTimeout(heartbeatHandle);
+    clearTimeout(timeoutHandle);
   }
 }
 
@@ -101,132 +91,6 @@ function reportFromError(error: unknown): IndexHealthReport | undefined {
   return report && typeof report === 'object' && 'ok' in report
     ? report as IndexHealthReport
     : undefined;
-}
-
-interface CompilerEvidence {
-  requested: boolean;
-  complete: boolean;
-  summary: {
-    errors: number;
-    fatalErrors: number;
-    failedTranslationUnits: number;
-    skippedTranslationUnits: number;
-    samples?: Array<{ severity?: string; file?: string }>;
-  };
-}
-
-function readCompilerEvidence(details: unknown): CompilerEvidence | undefined {
-  if (!details || typeof details !== 'object') return undefined;
-  const evidence = (details as { compilerDiagnostics?: unknown }).compilerDiagnostics;
-  if (!evidence || typeof evidence !== 'object') return undefined;
-  const candidate = evidence as Partial<CompilerEvidence>;
-  const summary = candidate.summary;
-  if (typeof candidate.requested !== 'boolean' ||
-      typeof candidate.complete !== 'boolean' ||
-      !summary ||
-      typeof summary.errors !== 'number' ||
-      typeof summary.fatalErrors !== 'number' ||
-      typeof summary.failedTranslationUnits !== 'number' ||
-      typeof summary.skippedTranslationUnits !== 'number') {
-    return undefined;
-  }
-  return candidate as CompilerEvidence;
-}
-
-function cleanCompilerEvidence(evidence: CompilerEvidence | undefined): boolean {
-  return evidence?.requested === true &&
-    evidence.complete === true &&
-    evidence.summary.errors === 0 &&
-    evidence.summary.fatalErrors === 0 &&
-    evidence.summary.failedTranslationUnits === 0 &&
-    evidence.summary.skippedTranslationUnits === 0;
-}
-
-function enforceNativeCompilerEvidence(report: IndexHealthReport): IndexHealthReport {
-  const nativeLanguages = new Set(
-    Object.entries(report.provenance.scipScope?.languageCounts ?? {})
-      .filter(([language, count]) => (language === 'c' || language === 'cpp') && count > 0)
-      .map(([language]) => language),
-  );
-  if (nativeLanguages.size === 0) return report;
-
-  const relevantProviders = report.provenance.indexers.filter(row =>
-    row.provider === 'scip' &&
-    row.languages.some(language => nativeLanguages.has(language)),
-  );
-  const attemptedProviders = relevantProviders.filter(row => row.attempted);
-  const issues: IndexHealthIssue[] = [];
-
-  const precomputedProviders = relevantProviders.filter(row =>
-    !row.attempted && isRecord(row.details) && row.details.source === 'precomputed');
-  if (precomputedProviders.length > 0 || attemptedProviders.length === 0) {
-    issues.push({
-      severity: 'error',
-      code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
-      message: 'Scoped C/C++ certification requires an executed SCIP provider with compiler diagnostics; precomputed indexes cannot prove clean compilation.',
-      scope: precomputedProviders.map(provider => provider.runId).filter(Boolean).join(',') || undefined,
-    });
-  }
-
-  for (const provider of attemptedProviders) {
-    const evidence = readCompilerEvidence(provider.details);
-    if (!evidence?.requested || !evidence.complete) {
-      issues.push({
-        severity: 'error',
-        code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
-        message: `${provider.indexer} lacks complete enabled compiler-diagnostic evidence.`,
-        scope: provider.runId,
-      });
-      continue;
-    }
-    if (!cleanCompilerEvidence(evidence)) {
-      issues.push({
-        severity: 'error',
-        code: 'SCIP_COMPILER_ERRORS',
-        message: `${provider.indexer} reported ${evidence.summary.errors} compiler error(s), ${evidence.summary.failedTranslationUnits} failed and ${evidence.summary.skippedTranslationUnits} skipped translation unit(s).`,
-        scope: provider.runId,
-        actual: evidence.summary.errors,
-        paths: [...new Set((evidence.summary.samples ?? [])
-          .filter(sample => sample.severity === 'error' || sample.severity === 'fatal error')
-          .flatMap(sample => sample.file ? [sample.file] : []))],
-      });
-    }
-  }
-
-  const compilerDiagnostics = report.provenance.diagnostics?.compiler ?? [];
-  const relevantDiagnostics = compilerDiagnostics.filter(row =>
-    row.languages.some(language => nativeLanguages.has(language)),
-  );
-  if (relevantDiagnostics.length === 0 ||
-      relevantDiagnostics.some(row => !cleanCompilerEvidence(readCompilerEvidence(row.details)))) {
-    issues.push({
-      severity: 'error',
-      code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
-      message: 'Scoped C/C++ certification requires complete clean compiler evidence in report.provenance.diagnostics.compiler.',
-    });
-  }
-
-  const successfulProvider = attemptedProviders.some(provider =>
-    provider.status === 'succeeded' && cleanCompilerEvidence(readCompilerEvidence(provider.details)));
-  if (!successfulProvider && !issues.some(issue => issue.code === 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED')) {
-    issues.push({
-      severity: 'error',
-      code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
-      message: 'Scoped C/C++ certification has no successful SCIP provider with clean compiler evidence.',
-    });
-  }
-
-  if (issues.length === 0) return report;
-  const issueKeys = new Set(report.errors.map(issue => `${issue.code}\0${issue.scope ?? ''}`));
-  const newIssues = issues.filter(issue => !issueKeys.has(`${issue.code}\0${issue.scope ?? ''}`));
-  return {
-    ...report,
-    ok: false,
-    status: 'invalid',
-    errors: [...report.errors, ...newIssues],
-    warnings: report.warnings.filter(issue =>
-      !issues.some(nativeIssue => nativeIssue.code === issue.code)),
-  };
 }
 
 function qualityError(lore: LoreModule, report: IndexHealthReport): Error {
@@ -291,6 +155,7 @@ function validationOptions(inputs: KbIndexInputs): ValidateIndexOptions {
     walkerConfig: inputs.walkerConfig,
     scipScope: inputs.scipScope,
     policy: inputs.validationPolicy,
+    ...(inputs.sourceRevision ? { expectedHeadSha: inputs.sourceRevision.headSha } : {}),
   };
 }
 
@@ -299,22 +164,7 @@ function validateKbIndex(
   target: Parameters<LoreModule['validateIndex']>[0],
   inputs: KbIndexInputs,
 ): IndexHealthReport {
-  const report = enforceNativeCompilerEvidence(
-    lore.validateIndex(target, validationOptions(inputs)),
-  );
-  if (!inputs.sourceRevision ||
-      report.freshness?.baselineHeadSha === inputs.sourceRevision.headSha) return report;
-  const revisionIssue: IndexHealthIssue = {
-    severity: 'error',
-    code: 'SOURCE_REVISION_MISMATCH',
-    message: `Lore baseline revision ${report.freshness?.baselineHeadSha ?? 'unknown'} does not match source HEAD ${inputs.sourceRevision.headSha}.`,
-  };
-  return {
-    ...report,
-    ok: false,
-    status: 'invalid',
-    errors: [...report.errors, revisionIssue],
-  };
+  return lore.validateIndex(target, validationOptions(inputs));
 }
 
 async function removeSqliteFiles(dbPath: string): Promise<void> {
@@ -365,7 +215,7 @@ export async function prepareExistingKbForUse(ctx: MigrationFlowContext): Promis
   }
 
   try {
-    const db = lore.openDb(ctx.paths.kbDbFile);
+    const db = lore.openReadOnly(ctx.paths.kbDbFile);
     try {
       const storedFingerprint = lore.getLoreMeta(db, AAMF_INDEX_FINGERPRINT_KEY);
       if (!storedFingerprint) {
@@ -416,10 +266,10 @@ export async function buildKbIndex(
   ctx.logger.info(`Building KB index at ${kbDbPath} (source: ${sourceRoot})`);
   const lore = await loadLore();
 
-  // ── Fingerprint guard ──
+  // ── Fingerprint guard (read-only) ──
   if (ctx.config.options.reuseKb && await fileExists(kbDbPath)) {
     try {
-      const db = lore.openDb(kbDbPath);
+      const db = lore.openReadOnly(kbDbPath);
       try {
         const storedFingerprint = lore.getLoreMeta(db, AAMF_INDEX_FINGERPRINT_KEY);
         const embeddingsReady = hasPersistedEmbeddings(lore, db, embeddingModelName);
@@ -490,6 +340,7 @@ export async function buildKbIndex(
       embeddings: ctx.embedder !== undefined,
       execution,
       validation: validationPolicy,
+      pipelineTimeoutMs: timeout,
     });
 
     try {
@@ -507,26 +358,16 @@ export async function buildKbIndex(
         `scope=${JSON.stringify(effective.scipScope)}, ` +
         `execution=${JSON.stringify(effective.execution)}`,
       );
-      const hoistedBinDirs = execution.allowSubprocessExecution === true
-        ? collectHoistedBinDirs()
-        : [];
-      if (hoistedBinDirs.length > 0) {
-        ctx.logger.debug(
-          `Augmenting PATH with hoisted node_modules/.bin directories: ${hoistedBinDirs.join(delimiter)}`,
-        );
-      }
-      await withHoistedBinDirsOnPath(hoistedBinDirs, () =>
-        runKbBuildAttempt(
-          () => builder.build(),
-          timeout,
-          false,
-          () => {
+      await runKbBuildAttempt(
+        (signal) => builder.build({ signal }),
+        timeout,
+        false,
+        () => {
           ctx.logger.warn(
             `KB index build still running after ${Math.round(halfTimeout / 1000)}s ` +
             `(timeout: ${Math.round(timeout / 1000)}s)`,
           );
-          },
-        ),
+        },
       );
       const postBuildFingerprints = await computeKbInputFingerprints(
         sourceRoot,
