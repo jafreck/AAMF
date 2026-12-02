@@ -129,8 +129,8 @@ describe('MigrationRuntime', () => {
       try {
         const runtime = new MigrationRuntime();
         expect(runtime).toBeInstanceOf(MigrationRuntime);
-        expect(Logger.prototype.setRunId).toBeDefined();
-        expect(typeof Logger.prototype.setRunId).toBe('function');
+        expect(setRunIdSpy).toBeDefined();
+        expect(typeof Object.getOwnPropertyDescriptor(Logger.prototype, 'setRunId')?.value).toBe('function');
       } finally {
         setRunIdSpy.mockRestore();
       }

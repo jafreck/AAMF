@@ -753,7 +753,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       });
 
       if (largestSccSize > 1) {
-        warnings.push(`Detected ${sccs.length} SCC(s) with cyclic dependencies (largest SCC: ${largestSccSize} symbol(s))`);
+        warnings.push(`Detected ${sccs.length} SCC(s) with cyclic dependencies (largest SCC: ${largestSccSize} task(s))`);
       }
       if (lineStats.max > config.options.maxLinesPerTask) {
         warnings.push(

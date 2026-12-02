@@ -328,7 +328,7 @@ describe('runPreflight', () => {
     });
     expect(report.cost).toBeDefined();
     expect(report.warnings.some(w => w.includes('TEST_WARN'))).toBe(true);
-    expect(report.warnings.some(w => w.includes('SCC'))).toBe(true);
+    expect(report.warnings.some(w => w.includes('largest SCC: 2 task(s)'))).toBe(true);
     expect(report.warnings.some(w => w.includes('maxLinesPerTask'))).toBe(true);
     expect(report.warnings.some(w => w.includes('tokenBudget'))).toBe(true);
     expect(report.reportPath).toContain('preflight-report.json');

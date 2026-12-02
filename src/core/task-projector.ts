@@ -435,7 +435,7 @@ export function projectClustersToTasks(options: {
       startLine: s.startLine,
       endLine: s.endLine,
     }));
-    const totalLines = computeClusterLines(cluster.symbols);
+    const totalLines = isStubs ? cluster.totalLines : computeClusterLines(cluster.symbols);
 
     const kbRef = symbolEntries
       .map(s => `kb/${s.file}#L${s.startLine}-L${s.endLine}`)

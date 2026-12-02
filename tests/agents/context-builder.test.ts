@@ -546,9 +546,10 @@ describe('ContextBuilder', () => {
       expect(context.inputFiles).toContain('kb/session.md');
       expect(context.outputPath).toBe('/tmp/target/tests/e2e/auth');
       expect(context.payload?.testType).toBe('e2e');
-      expect(context.payload?.e2eSuiteBrief).toBeDefined();
-      expect((context.payload?.e2eSuiteBrief as Record<string, unknown>).name).toBe('Auth E2E');
-      expect((context.payload?.e2eSuiteBrief as Record<string, unknown>).scenarios).toEqual([
+      const e2eSuiteBrief = context.payload?.e2eSuiteBrief as Record<string, unknown> | undefined;
+      expect(e2eSuiteBrief).toBeDefined();
+      expect(e2eSuiteBrief?.name).toBe('Auth E2E');
+      expect(e2eSuiteBrief?.scenarios).toEqual([
         'Login flow', 'Token refresh', 'Logout',
       ]);
     });
