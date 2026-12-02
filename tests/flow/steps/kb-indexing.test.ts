@@ -94,11 +94,14 @@ vi.mock('../../../src/flow/steps/kb-server-lifecycle.js', () => ({
 
 import {
   buildKbIndex,
+  collectHoistedBinDirs,
   computeKbInputFingerprint,
   computeKbInputFingerprints,
+  executableCandidates,
   KbIndexTimeoutError,
   prepareExistingKbForUse,
   runKbBuildAttempt,
+  withHoistedBinDirsOnPath,
 } from '../../../src/flow/steps/kb-indexing.js';
 
 const environments: FlowTestEnv[] = [];
@@ -1369,5 +1372,202 @@ describe('buildKbIndex', () => {
     expect(executionFor(env).allowSubprocessExecution).toBe(false);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('execution denied by host policy'));
     expect(lifecycleMocks.startKbServer).not.toHaveBeenCalled();
+  });
+
+  it('augments PATH with hoisted node_modules/.bin during build only when allowSubprocessExecution is true', async () => {
+    const env = await createKbHarness({
+      options: {
+        kbIndex: { execution: { allowSubprocessExecution: true } },
+      },
+    });
+    const originalPath = process.env.PATH;
+    const strippedPath = '/usr/bin:/bin';
+    const expectedHoisted = collectHoistedBinDirs();
+    expect(expectedHoisted.length).toBeGreaterThan(0);
+
+    let pathDuringBuild: string | undefined;
+    loreMocks.build.mockImplementation(async (dbPath: string) => {
+      pathDuringBuild = process.env.PATH;
+      await writeFile(dbPath, 'candidate-kb');
+    });
+
+    try {
+      process.env.PATH = strippedPath;
+      const result = await buildKbIndex(env.flowCtx);
+      expect(result.success).toBe(true);
+      expect(pathDuringBuild).toBeDefined();
+      const entriesDuringBuild = (pathDuringBuild ?? '').split(delimiter);
+      for (const binDir of expectedHoisted) {
+        expect(entriesDuringBuild).toContain(binDir);
+      }
+      expect(entriesDuringBuild.indexOf(expectedHoisted[0]!)).toBe(0);
+      expect(process.env.PATH).toBe(strippedPath);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+  });
+
+  it('restores PATH even when builder.build() throws under allowSubprocessExecution', async () => {
+    const env = await createKbHarness({
+      options: {
+        kbIndex: { execution: { allowSubprocessExecution: true } },
+      },
+    });
+    const originalPath = process.env.PATH;
+    const strippedPath = '/usr/bin:/bin';
+    loreMocks.build.mockRejectedValue(new Error('scip indexer crashed'));
+
+    try {
+      process.env.PATH = strippedPath;
+      await expect(buildKbIndex(env.flowCtx)).rejects.toThrow('scip indexer crashed');
+      expect(process.env.PATH).toBe(strippedPath);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+  });
+
+  it('does not augment PATH when allowSubprocessExecution is false', async () => {
+    const env = await createKbHarness({
+      options: {
+        kbIndex: { execution: { allowSubprocessExecution: false } },
+      },
+    });
+    const originalPath = process.env.PATH;
+    const strippedPath = '/usr/bin:/bin';
+    let pathDuringBuild: string | undefined;
+    loreMocks.build.mockImplementation(async (dbPath: string) => {
+      pathDuringBuild = process.env.PATH;
+      await writeFile(dbPath, 'candidate-kb');
+    });
+
+    try {
+      process.env.PATH = strippedPath;
+      await buildKbIndex(env.flowCtx);
+      expect(pathDuringBuild).toBe(strippedPath);
+      expect(process.env.PATH).toBe(strippedPath);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+  });
+});
+
+describe('hoisted node_modules/.bin discovery', () => {
+  it('walks upward from startDirs in priority order and deduplicates symlinked bin dirs', async () => {
+    const env = await createKbHarness();
+    const workspaceRoot = join(env.tempDir, 'workspace');
+    const nestedPkg = join(workspaceRoot, 'node_modules', '@scope', 'pkg');
+    const nestedBin = join(nestedPkg, 'node_modules', '.bin');
+    const hoistedBin = join(workspaceRoot, 'node_modules', '.bin');
+    const symlinkWorkspace = join(env.tempDir, 'workspace-link');
+    const extraRoot = join(env.tempDir, 'extra');
+    const extraBin = join(extraRoot, 'node_modules', '.bin');
+
+    await mkdir(nestedBin, { recursive: true });
+    await mkdir(hoistedBin, { recursive: true });
+    await mkdir(extraBin, { recursive: true });
+    await symlink(workspaceRoot, symlinkWorkspace);
+
+    const discovered = collectHoistedBinDirs({
+      startDirs: [nestedPkg, symlinkWorkspace, extraRoot],
+    });
+
+    expect(discovered.map(dir => realpathSync(dir))).toEqual([
+      realpathSync(nestedBin),
+      realpathSync(hoistedBin),
+      realpathSync(extraBin),
+    ]);
+  });
+
+  it('discovers the real hoisted node_modules/.bin containing scip-python and scip-typescript', async () => {
+    const dirs = collectHoistedBinDirs();
+    expect(dirs.length).toBeGreaterThan(0);
+
+    const hasScipBin = async (name: string) => {
+      for (const dir of dirs) {
+        try {
+          await stat(join(dir, name));
+          return true;
+        } catch {
+          // try next dir
+        }
+      }
+      return false;
+    };
+
+    expect(await hasScipBin('scip-python')).toBe(true);
+    expect(await hasScipBin('scip-typescript')).toBe(true);
+  });
+
+  it('includes hoisted bin dirs in executableCandidates only when includeLoreLocations is true', () => {
+    const originalPath = process.env.PATH;
+    const hoistedDir = '/fake/workspace/node_modules/.bin';
+    const systemDir = '/usr/local/bin';
+
+    try {
+      process.env.PATH = systemDir;
+      const withLore = executableCandidates('scip-python', '/tmp', true, [hoistedDir]);
+      const withoutLore = executableCandidates('scip-python', '/tmp', false, [hoistedDir]);
+
+      expect(withLore).toContain(resolve(hoistedDir, 'scip-python'));
+      expect(withLore.indexOf(resolve(hoistedDir, 'scip-python'))).toBeLessThan(
+        withLore.indexOf(resolve(systemDir, 'scip-python')),
+      );
+      expect(withoutLore).not.toContain(resolve(hoistedDir, 'scip-python'));
+      expect(withoutLore).toContain(resolve(systemDir, 'scip-python'));
+    } finally {
+      process.env.PATH = originalPath;
+    }
+  });
+
+  it('handles overlapping async withHoistedBinDirsOnPath calls without leaking PATH', async () => {
+    const env = await createKbHarness();
+    const binA = join(env.tempDir, 'a', 'node_modules', '.bin');
+    const binB = join(env.tempDir, 'b', 'node_modules', '.bin');
+    await mkdir(binA, { recursive: true });
+    await mkdir(binB, { recursive: true });
+
+    const originalPath = process.env.PATH;
+    const basePath = '/usr/bin:/bin';
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const gateA = new Promise<void>(resolveGate => { releaseA = resolveGate; });
+    const gateB = new Promise<void>(resolveGate => { releaseB = resolveGate; });
+
+    try {
+      process.env.PATH = basePath;
+      let pathDuringOverlap = '';
+      let pathAfterA = '';
+
+      const pA = withHoistedBinDirsOnPath([binA], async () => {
+        await gateA;
+      });
+      const pB = withHoistedBinDirsOnPath([binB], async () => {
+        pathDuringOverlap = process.env.PATH ?? '';
+        releaseA();
+        await pA;
+        pathAfterA = process.env.PATH ?? '';
+        await gateB;
+      });
+
+      await new Promise(r => setTimeout(r, 10));
+      releaseB();
+      await pB;
+
+      expect(pathDuringOverlap.split(delimiter)).toEqual([binA, binB, '/usr/bin', '/bin']);
+      expect(pathAfterA.split(delimiter)).toEqual([binB, '/usr/bin', '/bin']);
+      expect(process.env.PATH).toBe(basePath);
+
+      // Also verify restoring when PATH was originally undefined
+      delete process.env.PATH;
+      let pathWhenUndefined = '';
+      await withHoistedBinDirsOnPath([binA], async () => {
+        pathWhenUndefined = process.env.PATH ?? '';
+      });
+      expect(pathWhenUndefined).toBe(binA);
+      expect(process.env.PATH).toBeUndefined();
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
   });
 });

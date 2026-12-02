@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
-import { mkdtemp, rm, readFile, stat } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { generateScaffold, ScaffoldOptions } from '../../src/core/scaffold.js';
 import type { CompilationUnit } from '../../src/agents/types.js';
@@ -25,18 +25,40 @@ function makeUnits(): CompilationUnit[] {
   ];
 }
 
-function baseOptions(outputPath: string, lang: string): ScaffoldOptions {
+function makeSingleRootUnit(targetPath = '.'): CompilationUnit[] {
+  return [
+    {
+      id: 'main',
+      name: 'Main Application',
+      targetPath,
+      sourceFiles: ['src/main.c', 'src/util.c'],
+      dependsOn: [],
+    },
+  ];
+}
+
+function baseOptions(
+  outputPath: string,
+  lang: string,
+  compilationUnits: CompilationUnit[] = makeUnits(),
+): ScaffoldOptions {
   return {
     outputPath,
     targetLanguage: lang,
     projectName: 'test-project',
-    compilationUnits: makeUnits(),
+    compilationUnits,
   };
 }
 
 async function exists(path: string): Promise<boolean> {
   try { await stat(path); return true; } catch { return false; }
 }
+
+async function isDir(path: string): Promise<boolean> {
+  try { return (await stat(path)).isDirectory(); } catch { return false; }
+}
+
+const STUB_MARKERS = /auto-generated scaffold|will be filled|TODO|FIXME|not implemented|placeholder|stub/i;
 
 describe('generateScaffold', () => {
   let tempDir: string;
@@ -54,7 +76,7 @@ describe('generateScaffold', () => {
   // ─── Rust ──────────────────────────────────────────────────────────
 
   describe('Rust scaffold', () => {
-    it('should create workspace Cargo.toml and per-crate structure', async () => {
+    it('should create workspace Cargo.toml and per-crate structure without stub comments', async () => {
       const result = await generateScaffold(baseOptions(tempDir, 'rust'), logger);
 
       expect(result.filesCreated).toBeGreaterThan(0);
@@ -62,6 +84,7 @@ describe('generateScaffold', () => {
       // Root Cargo.toml
       const rootCargo = await readFile(join(tempDir, 'Cargo.toml'), 'utf-8');
       expect(rootCargo).toContain('[workspace]');
+      expect(rootCargo).toContain('edition = "2021"');
       expect(rootCargo).toContain('crates/mylib-core');
       expect(rootCargo).toContain('crates/mylib-compress');
 
@@ -71,18 +94,66 @@ describe('generateScaffold', () => {
 
       const compressCargo = await readFile(join(tempDir, 'crates/mylib-compress/Cargo.toml'), 'utf-8');
       expect(compressCargo).toContain('name = "mylib-compress"');
-      expect(compressCargo).toContain('mylib-core');
+      expect(compressCargo).toContain('mylib-core = { path = "../mylib-core" }');
 
-      // lib.rs stubs
-      expect(await exists(join(tempDir, 'crates/mylib-core/src/lib.rs'))).toBe(true);
-      expect(await exists(join(tempDir, 'crates/mylib-compress/src/lib.rs'))).toBe(true);
+      // lib.rs targets exist without placeholder/stub markers
+      const coreLib = await readFile(join(tempDir, 'crates/mylib-core/src/lib.rs'), 'utf-8');
+      const compressLib = await readFile(join(tempDir, 'crates/mylib-compress/src/lib.rs'), 'utf-8');
+      expect(coreLib).toBe('//! Core Library\n');
+      expect(compressLib).toBe('//! Compression\n');
+      expect(coreLib).not.toMatch(STUB_MARKERS);
+      expect(compressLib).not.toMatch(STUB_MARKERS);
+    });
+
+    it('should create a single-package Cargo.toml when single unit targets "." or "./"', async () => {
+      for (const targetPath of ['.', './']) {
+        const dir = await mkdtemp(join(tmpdir(), 'aamf-rust-single-'));
+        try {
+          const result = await generateScaffold(
+            baseOptions(dir, 'rust', makeSingleRootUnit(targetPath)),
+            logger,
+          );
+
+          expect(result.filesCreated).toBe(2);
+          const rootCargo = await readFile(join(dir, 'Cargo.toml'), 'utf-8');
+          expect(rootCargo).toContain('[package]');
+          expect(rootCargo).toContain('name = "test-project"');
+          expect(rootCargo).toContain('edition = "2021"');
+          expect(rootCargo).not.toContain('[workspace]');
+          expect(rootCargo).not.toContain('members');
+
+          const libRs = await readFile(join(dir, 'src/lib.rs'), 'utf-8');
+          expect(libRs).toBe('//! Main Application\n');
+          expect(libRs).not.toMatch(STUB_MARKERS);
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      }
+    });
+
+    it('should handle a root unit alongside sub-crates without putting "." in members', async () => {
+      const units: CompilationUnit[] = [
+        { id: 'app', name: 'App', targetPath: '.', sourceFiles: ['main.c'], dependsOn: ['helper'] },
+        { id: 'helper', name: 'Helper', targetPath: 'crates/helper', sourceFiles: ['helper.c'], dependsOn: [] },
+      ];
+      await generateScaffold(baseOptions(tempDir, 'rust', units), logger);
+
+      const rootCargo = await readFile(join(tempDir, 'Cargo.toml'), 'utf-8');
+      expect(rootCargo).toContain('[workspace]');
+      expect(rootCargo).toContain('"crates/helper"');
+      expect(rootCargo).not.toContain('"."');
+      expect(rootCargo).toContain('[package]');
+      expect(rootCargo).toContain('name = "test-project"');
+      expect(rootCargo).toContain('helper = { path = "crates/helper" }');
+      expect(await exists(join(tempDir, 'src/lib.rs'))).toBe(true);
+      expect(await exists(join(tempDir, 'crates/helper/src/lib.rs'))).toBe(true);
     });
   });
 
   // ─── C# ────────────────────────────────────────────────────────────
 
   describe('C# scaffold', () => {
-    it('should create solution file and per-project .csproj', async () => {
+    it('should create solution file and per-project .csproj for multi-unit projects', async () => {
       const result = await generateScaffold(baseOptions(tempDir, 'csharp'), logger);
 
       expect(result.filesCreated).toBeGreaterThan(0);
@@ -90,12 +161,62 @@ describe('generateScaffold', () => {
       // .sln
       const sln = await readFile(join(tempDir, 'test-project.sln'), 'utf-8');
       expect(sln).toContain('Visual Studio Solution');
+      expect(sln).toContain('crates/mylib-core/mylib-core.csproj');
+      expect(sln).toContain('crates/mylib-compress/mylib-compress.csproj');
 
-      // .csproj for core
+      // .csproj for core and compress
       const coreCsproj = await readFile(
         join(tempDir, 'crates/mylib-core/mylib-core.csproj'), 'utf-8',
       );
       expect(coreCsproj).toContain('<Project Sdk="Microsoft.NET.Sdk">');
+      expect(coreCsproj).toContain('<TargetFramework>net8.0</TargetFramework>');
+      expect(coreCsproj).toContain('<ImplicitUsings>enable</ImplicitUsings>');
+      expect(coreCsproj).toContain('<Nullable>enable</Nullable>');
+
+      const compressCsproj = await readFile(
+        join(tempDir, 'crates/mylib-compress/mylib-compress.csproj'), 'utf-8',
+      );
+      expect(compressCsproj).toContain('<ProjectReference Include="../mylib-core/mylib-core.csproj" />');
+    });
+
+    it('should handle single-unit project at "." cleanly without .sln or ./ prefix', async () => {
+      for (const targetPath of ['.', './']) {
+        const dir = await mkdtemp(join(tmpdir(), 'aamf-cs-single-'));
+        try {
+          const result = await generateScaffold(
+            baseOptions(dir, 'csharp', makeSingleRootUnit(targetPath)),
+            logger,
+          );
+
+          expect(result.filesCreated).toBe(1);
+          expect(await exists(join(dir, 'test-project.sln'))).toBe(false);
+          expect(await exists(join(dir, '..csproj'))).toBe(false);
+
+          const csproj = await readFile(join(dir, 'test-project.csproj'), 'utf-8');
+          expect(csproj).toContain('<Project Sdk="Microsoft.NET.Sdk">');
+          expect(csproj).toContain('<TargetFramework>net8.0</TargetFramework>');
+          expect(csproj).toContain('<ImplicitUsings>enable</ImplicitUsings>');
+          expect(csproj).toContain('<Nullable>enable</Nullable>');
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      }
+    });
+
+    it('should handle root unit inside multi-unit C# solution without ./ prefix', async () => {
+      const units: CompilationUnit[] = [
+        { id: 'app', name: 'App', targetPath: '.', sourceFiles: ['main.c'], dependsOn: ['lib'] },
+        { id: 'lib', name: 'Lib', targetPath: 'src/MyLib', sourceFiles: ['lib.c'], dependsOn: [] },
+      ];
+      await generateScaffold(baseOptions(tempDir, 'csharp', units), logger);
+
+      const sln = await readFile(join(tempDir, 'test-project.sln'), 'utf-8');
+      expect(sln).toContain('"test-project", "test-project.csproj"');
+      expect(sln).not.toContain('./test-project.csproj');
+      expect(sln).toContain('"MyLib", "src/MyLib/MyLib.csproj"');
+
+      const rootCsproj = await readFile(join(tempDir, 'test-project.csproj'), 'utf-8');
+      expect(rootCsproj).toContain('<ProjectReference Include="src/MyLib/MyLib.csproj" />');
     });
 
     it('should use custom target framework when specified', async () => {
@@ -115,41 +236,152 @@ describe('generateScaffold', () => {
   // ─── Go ────────────────────────────────────────────────────────────
 
   describe('Go scaffold', () => {
-    it('should create go.mod and per-package doc.go', async () => {
+    it('should create go.mod and package directories without orphan doc.go stubs', async () => {
       const result = await generateScaffold(baseOptions(tempDir, 'go'), logger);
 
-      expect(result.filesCreated).toBeGreaterThan(0);
+      expect(result.filesCreated).toBe(1);
 
       const goMod = await readFile(join(tempDir, 'go.mod'), 'utf-8');
       expect(goMod).toContain('module test-project');
+      expect(goMod).toMatch(/^go 1\.2\d/m);
 
-      expect(await exists(join(tempDir, 'crates/mylib-core/doc.go'))).toBe(true);
-      expect(await exists(join(tempDir, 'crates/mylib-compress/doc.go'))).toBe(true);
+      expect(await isDir(join(tempDir, 'crates/mylib-core'))).toBe(true);
+      expect(await isDir(join(tempDir, 'crates/mylib-compress'))).toBe(true);
+      expect(await exists(join(tempDir, 'crates/mylib-core/doc.go'))).toBe(false);
+      expect(await exists(join(tempDir, 'crates/mylib-compress/doc.go'))).toBe(false);
+    });
+
+    it('should handle single-unit Go project at "." without orphan doc.go stub', async () => {
+      const result = await generateScaffold(
+        baseOptions(tempDir, 'go', makeSingleRootUnit('.')),
+        logger,
+      );
+
+      expect(result.filesCreated).toBe(1);
+      const goMod = await readFile(join(tempDir, 'go.mod'), 'utf-8');
+      expect(goMod).toContain('module test-project');
+      expect(await exists(join(tempDir, 'doc.go'))).toBe(false);
     });
   });
 
   // ─── TypeScript ────────────────────────────────────────────────────
 
   describe('TypeScript scaffold', () => {
-    it('should create root package.json/tsconfig and per-package structure', async () => {
+    it('should create single-package TypeScript project cleanly when unit targets "." or "./"', async () => {
+      for (const targetPath of ['.', './']) {
+        const dir = await mkdtemp(join(tmpdir(), 'aamf-ts-single-'));
+        try {
+          const result = await generateScaffold(
+            baseOptions(dir, 'typescript', makeSingleRootUnit(targetPath)),
+            logger,
+          );
+
+          expect(result.filesCreated).toBe(2);
+
+          const rootPkg = JSON.parse(await readFile(join(dir, 'package.json'), 'utf-8'));
+          expect(rootPkg.name).toBe('test-project');
+          expect(rootPkg.type).toBe('module');
+          expect(rootPkg.workspaces).toBeUndefined();
+          expect(rootPkg.scripts).toEqual({
+            build: 'tsc',
+            test: 'vitest run',
+          });
+
+          const tsconfig = JSON.parse(await readFile(join(dir, 'tsconfig.json'), 'utf-8'));
+          expect(tsconfig.compilerOptions.module).toBe('node16');
+          expect(tsconfig.compilerOptions.moduleResolution).toBe('node16');
+          expect(tsconfig.compilerOptions.rootDir).toBe('src');
+          expect(tsconfig.compilerOptions.outDir).toBe('dist');
+          expect(tsconfig.include).toEqual(['src']);
+          expect(tsconfig.references).toBeUndefined();
+
+          expect(await isDir(join(dir, 'src'))).toBe(true);
+          expect(await exists(join(dir, 'src/index.ts'))).toBe(false);
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      }
+    });
+
+    it('should create multi-unit ESM workspace with composite tsconfigs and no src/index.ts stubs', async () => {
       const result = await generateScaffold(baseOptions(tempDir, 'typescript'), logger);
 
-      expect(result.filesCreated).toBeGreaterThan(0);
+      expect(result.filesCreated).toBe(6);
 
       const rootPkg = JSON.parse(await readFile(join(tempDir, 'package.json'), 'utf-8'));
-      expect(rootPkg.workspaces).toContain('crates/mylib-core');
-      expect(rootPkg.workspaces).toContain('crates/mylib-compress');
+      expect(rootPkg.type).toBe('module');
+      expect(rootPkg.workspaces).toEqual(['crates/mylib-core', 'crates/mylib-compress']);
+      expect(rootPkg.scripts).toEqual({
+        build: 'tsc -b',
+        test: 'vitest run',
+      });
 
-      const tsconfig = JSON.parse(await readFile(join(tempDir, 'tsconfig.json'), 'utf-8'));
-      expect(tsconfig.references.length).toBe(2);
+      const rootTsConfig = JSON.parse(await readFile(join(tempDir, 'tsconfig.json'), 'utf-8'));
+      expect(rootTsConfig.files).toEqual([]);
+      expect(rootTsConfig.references).toEqual([
+        { path: 'crates/mylib-core' },
+        { path: 'crates/mylib-compress' },
+      ]);
 
-      // Per-package
+      // Per-package manifests and tsconfigs
       const corePkg = JSON.parse(
         await readFile(join(tempDir, 'crates/mylib-core/package.json'), 'utf-8'),
       );
       expect(corePkg.name).toBe('@test-project/mylib-core');
+      expect(corePkg.type).toBe('module');
+      expect(corePkg.scripts).toEqual({ build: 'tsc -b' });
+      expect(corePkg.dependencies).toEqual({});
 
-      expect(await exists(join(tempDir, 'crates/mylib-core/src/index.ts'))).toBe(true);
+      const coreTsConfig = JSON.parse(
+        await readFile(join(tempDir, 'crates/mylib-core/tsconfig.json'), 'utf-8'),
+      );
+      expect(coreTsConfig.compilerOptions.composite).toBe(true);
+      expect(coreTsConfig.compilerOptions.rootDir).toBe('src');
+      expect(coreTsConfig.compilerOptions.outDir).toBe('dist');
+      expect(coreTsConfig.include).toEqual(['src']);
+      expect(coreTsConfig.references).toBeUndefined();
+
+      const compressPkg = JSON.parse(
+        await readFile(join(tempDir, 'crates/mylib-compress/package.json'), 'utf-8'),
+      );
+      expect(compressPkg.type).toBe('module');
+      expect(compressPkg.dependencies).toEqual({
+        '@test-project/mylib-core': 'workspace:*',
+      });
+
+      const compressTsConfig = JSON.parse(
+        await readFile(join(tempDir, 'crates/mylib-compress/tsconfig.json'), 'utf-8'),
+      );
+      expect(compressTsConfig.compilerOptions.composite).toBe(true);
+      expect(compressTsConfig.references).toEqual([{ path: '../mylib-core' }]);
+
+      // src/ directories created without orphan src/index.ts stubs
+      expect(await isDir(join(tempDir, 'crates/mylib-core/src'))).toBe(true);
+      expect(await isDir(join(tempDir, 'crates/mylib-compress/src'))).toBe(true);
+      expect(await exists(join(tempDir, 'crates/mylib-core/src/index.ts'))).toBe(false);
+      expect(await exists(join(tempDir, 'crates/mylib-compress/src/index.ts'))).toBe(false);
+    });
+
+    it('should defensively omit "." from workspaces and tsconfig references in multi-unit lists', async () => {
+      const units: CompilationUnit[] = [
+        { id: 'app', name: 'App', targetPath: '.', sourceFiles: ['main.py'], dependsOn: ['utils'] },
+        { id: 'utils', name: 'Utils', targetPath: 'packages/utils', sourceFiles: ['utils.py'], dependsOn: [] },
+      ];
+      await generateScaffold(baseOptions(tempDir, 'typescript', units), logger);
+
+      const rootPkg = JSON.parse(await readFile(join(tempDir, 'package.json'), 'utf-8'));
+      expect(rootPkg.type).toBe('module');
+      expect(rootPkg.workspaces).toEqual(['packages/utils']);
+      expect(rootPkg.workspaces).not.toContain('.');
+
+      const rootTsConfig = JSON.parse(await readFile(join(tempDir, 'tsconfig.json'), 'utf-8'));
+      expect(rootTsConfig.include).toEqual(['src']);
+      expect(rootTsConfig.references).toEqual([{ path: 'packages/utils' }]);
+
+      expect(await isDir(join(tempDir, 'src'))).toBe(true);
+      expect(await isDir(join(tempDir, 'packages/utils/src'))).toBe(true);
+      expect(await exists(join(tempDir, 'src/index.ts'))).toBe(false);
+      expect(await exists(join(tempDir, 'packages/utils/src/index.ts'))).toBe(false);
     });
   });
 
@@ -160,7 +392,9 @@ describe('generateScaffold', () => {
       const result = await generateScaffold(baseOptions(tempDir, 'haskell'), logger);
 
       expect(result.filesCreated).toBeGreaterThan(0);
-      expect(await exists(join(tempDir, 'crates/mylib-core/README.md'))).toBe(true);
+      const readme = await readFile(join(tempDir, 'crates/mylib-core/README.md'), 'utf-8');
+      expect(readme).toContain('# Core Library');
+      expect(readme).not.toMatch(STUB_MARKERS);
     });
   });
 
@@ -168,15 +402,20 @@ describe('generateScaffold', () => {
 
   describe('idempotency', () => {
     it('should not overwrite existing files on re-run', async () => {
-      const opts = baseOptions(tempDir, 'rust');
+      const opts = baseOptions(tempDir, 'typescript');
 
       const first = await generateScaffold(opts, logger);
       expect(first.filesCreated).toBeGreaterThan(0);
       expect(first.filesSkipped).toBe(0);
 
+      // Mutate an existing manifest and confirm re-run leaves it intact
+      const pkgPath = join(tempDir, 'package.json');
+      await writeFile(pkgPath, '{"name":"custom-modified"}\n', 'utf-8');
+
       const second = await generateScaffold(opts, logger);
       expect(second.filesCreated).toBe(0);
       expect(second.filesSkipped).toBe(first.filesCreated);
+      expect(await readFile(pkgPath, 'utf-8')).toBe('{"name":"custom-modified"}\n');
     });
   });
 
