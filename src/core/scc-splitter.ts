@@ -1,8 +1,15 @@
 /**
  * Oversized SCC/cluster splitting, line-range splitting, and file-level partitioning.
  *
+ * Keeps AAMF's migration-specific execution heuristics (target-language stub
+ * sizing, contiguous agent read-span budgeting, single-symbol line-range
+ * chunking, and stub-first SCC splitting) cleanly separated from Lore's
+ * general-purpose structural graph analysis.
+ *
  * @module core/scc-splitter
  */
+
+import { computeNonOverlappingLines } from '@jafreck/lore';
 
 export interface SymbolInfo {
   id: number;
@@ -25,25 +32,6 @@ export interface Cluster {
   sccGroup?: string;
 }
 
-export interface CallRefRow {
-  callerSymbolId: number;
-  callerFileId: number;
-  callerStartLine: number;
-  callerEndLine: number;
-  calleeName: string;
-  calleeId: number | null;
-  calleeFileId: number | null;
-}
-
-export interface TypeRefRow {
-  fileId: number;
-  symbolId: number | null;
-  typeId: number | null;
-  typeName: string;
-  refLine: number;
-  resolutionMethod?: string;
-}
-
 /** Estimated lines per stub signature by target language. */
 export function estimateLinesPerStub(targetLanguage: string): number {
   switch (targetLanguage.toLowerCase()) {
@@ -60,37 +48,10 @@ export function estimateLinesPerStub(targetLanguage: string): number {
 
 /**
  * Compute total lines for a cluster, accounting for overlapping symbol
- * ranges within the same file.
+ * ranges within the same file via Lore's `computeNonOverlappingLines`.
  */
 export function computeClusterLines(symbols: SymbolInfo[]): number {
-  if (symbols.length === 0) return 0;
-
-  // Group by file, then compute non-overlapping line ranges
-  const byFile = new Map<number, Array<{ start: number; end: number }>>();
-  for (const s of symbols) {
-    const list = byFile.get(s.fileId) ?? [];
-    list.push({ start: s.startLine, end: s.endLine });
-    byFile.set(s.fileId, list);
-  }
-
-  let total = 0;
-  for (const ranges of byFile.values()) {
-    ranges.sort((a, b) => a.start - b.start);
-    let mergedStart = ranges[0]!.start;
-    let mergedEnd = ranges[0]!.end;
-    for (let i = 1; i < ranges.length; i++) {
-      if (ranges[i]!.start <= mergedEnd + 1) {
-        mergedEnd = Math.max(mergedEnd, ranges[i]!.end);
-      } else {
-        total += mergedEnd - mergedStart + 1;
-        mergedStart = ranges[i]!.start;
-        mergedEnd = ranges[i]!.end;
-      }
-    }
-    total += mergedEnd - mergedStart + 1;
-  }
-
-  return total;
+  return computeNonOverlappingLines(symbols);
 }
 
 /**
