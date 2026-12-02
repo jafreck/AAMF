@@ -181,6 +181,12 @@ export function buildPerTaskFlow(
               );
             }
           },
+          {
+            executionId: c.executionId,
+            flowId: c.flowId,
+            ownerPhase: 4,
+            subflowKey: 'phase-4',
+          },
         );
       },
     }));

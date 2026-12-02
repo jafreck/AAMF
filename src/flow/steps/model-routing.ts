@@ -378,7 +378,6 @@ export async function launchAgentWithEvents(
     await ctx.metricsCollector.writeJsonl(ctx.paths.root);
     const st = ctx.checkpoint.getState();
     st.metricsCount = (st.metricsCount ?? 0) + 1;
-    await ctx.checkpoint.save(st);
   } catch {
     // Non-fatal
   }

@@ -21,13 +21,25 @@ import {
   UnsupportedTargetEntryError,
 } from '../../src/core/target-change-set.js';
 import {
+  assertValidGitConfiguration,
   ensureGitRepositoryReady,
   finalizeAcceptedTransaction,
+  finalizeEpochTransaction,
+  finalizePhaseTransaction,
+  finalizeTaskTransaction,
   GitPublicationError,
   publishAcceptedTransaction,
 } from '../../src/flow/steps/git-automation.js';
+import { FlowRunner, defineFlow, step } from '@cadre-dev/framework/flow';
+import type { MigrationFlowContext } from '../../src/flow/context.js';
+import { Phase4CheckpointAdapter } from '../../src/flow/checkpoint-adapter.js';
+import { CheckpointManager } from '../../src/core/checkpoint.js';
+import { PER_TASK_FLOW_ID } from '../../src/flow/steps/phase4-per-task.js';
+import { SYNC_EPOCH_FLOW_ID } from '../../src/flow/steps/phase4-sync-epoch.js';
+import { launchAgentWithEvents, buildInvocation } from '../../src/flow/steps/model-routing.js';
+import { PHASE } from '../../src/flow/phases.js';
 import { createSilentLogger } from '../helpers/mocks.js';
-import { setupFlowTest } from '../helpers/flow-mocks.js';
+import { setupFlowTest, makeTask } from '../helpers/flow-mocks.js';
 import { fileExists } from '../../src/util/fs.js';
 
 const dirs: string[] = [];
@@ -303,6 +315,286 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       expect(await readFile(join(targetDir, 'good.ts'), 'utf-8')).toBe('export const preserved = true;\n');
       const entry = await env.ctx.targetChanges.getJournalEntry('tx-pub-fail');
       expect(entry?.status).toBe('accepted');
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it('survives a crash between targetChanges.release() and Cadre post-node checkpoint save without re-entering commit on missing journal', async () => {
+    const env = await setupFlowTest(async () => ({
+      agent: 'code-migrator', workItemId: '', exitCode: 0, success: true,
+      timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
+      outputPath: '', outputExists: false, extensions: {},
+    }), {
+      options: {
+        executionMode: 'per-task',
+        git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false },
+      },
+    });
+
+    try {
+      const targetDir = env.ctx.config.target.outputPath;
+      await initRepo(targetDir);
+      const task1 = { ...makeTask('task-1', []), name: 'Task One', targetFiles: ['src/one.ts'] };
+      const task2 = { ...makeTask('task-2', ['task-1']), name: 'Task Two', targetFiles: ['src/two.ts'] };
+
+      let task1CompleteCalls = 0;
+      let task2CompleteCalls = 0;
+      const buildTestFlow = (simulateCrashAfterRelease: boolean) => defineFlow<MigrationFlowContext>(PER_TASK_FLOW_ID, [
+        step<MigrationFlowContext>({
+          id: 'task-1/migrate',
+          run: async (c) => {
+            await c.context.targetChanges.begin('phase-4-task-task-1', {
+              taskIds: ['task-1'],
+              executionScopePrefix: `${PER_TASK_FLOW_ID}/task-1/`,
+              completionRef: {
+                executionId: `${PER_TASK_FLOW_ID}/task-1/complete`,
+                flowId: PER_TASK_FLOW_ID,
+                ownerPhase: 4,
+                subflowKey: 'phase-4',
+              },
+            });
+            await mkdir(join(targetDir, 'src'), { recursive: true });
+            await writeFile(join(targetDir, 'src', 'one.ts'), 'export const one = 1;\n');
+          },
+        }),
+        step<MigrationFlowContext>({
+          id: 'task-1/complete',
+          dependsOn: ['task-1/migrate'],
+          run: async (c) => {
+            task1CompleteCalls++;
+            await finalizeTaskTransaction(
+              c.context,
+              'phase-4-task-task-1',
+              task1,
+              async () => {
+                await c.context.checkpoint.completeTask('task-1');
+              },
+              {
+                executionId: c.executionId,
+                flowId: c.flowId,
+                ownerPhase: 4,
+                subflowKey: 'phase-4',
+              },
+            );
+            if (simulateCrashAfterRelease) {
+              // Simulate a hard crash right after release() BEFORE Cadre's post-node persistCheckpoint runs.
+              // Snapshot the on-disk checkpoint right now (as SIGKILL would leave it) and abort the runner.
+              throw new Error('SIMULATED_CRASH_AFTER_RELEASE');
+            }
+          },
+        }),
+        step<MigrationFlowContext>({
+          id: 'task-2/migrate',
+          dependsOn: ['task-1/complete'],
+          run: async (c) => {
+            await c.context.targetChanges.begin('phase-4-task-task-2', {
+              taskIds: ['task-2'],
+              executionScopePrefix: `${PER_TASK_FLOW_ID}/task-2/`,
+              completionRef: {
+                executionId: `${PER_TASK_FLOW_ID}/task-2/complete`,
+                flowId: PER_TASK_FLOW_ID,
+                ownerPhase: 4,
+                subflowKey: 'phase-4',
+              },
+            });
+            await writeFile(join(targetDir, 'src', 'two.ts'), 'export const two = 2;\n');
+          },
+        }),
+        step<MigrationFlowContext>({
+          id: 'task-2/complete',
+          dependsOn: ['task-2/migrate'],
+          run: async (c) => {
+            task2CompleteCalls++;
+            await finalizeTaskTransaction(
+              c.context,
+              'phase-4-task-task-2',
+              task2,
+              async () => {
+                await c.context.checkpoint.completeTask('task-2');
+              },
+              {
+                executionId: c.executionId,
+                flowId: c.flowId,
+                ownerPhase: 4,
+                subflowKey: 'phase-4',
+              },
+            );
+          },
+        }),
+      ]);
+
+      // 1. Run with simulated crash immediately after release() — capture the exact on-disk checkpoint before Cadre's catch handler runs
+      const adapter1 = new Phase4CheckpointAdapter(env.checkpoint);
+      const originalSave = adapter1.save.bind(adapter1);
+      let freezeDiskAfterCrash = false;
+      adapter1.save = async (snapshot) => {
+        if (freezeDiskAfterCrash) return;
+        await originalSave(snapshot);
+      };
+
+      const runner1 = new FlowRunner<MigrationFlowContext>();
+      // Freeze adapter writes as soon as release() finishes (simulating hard crash before Cadre's post-node save)
+      const origRelease = env.ctx.targetChanges.release.bind(env.ctx.targetChanges);
+      env.ctx.targetChanges.release = async (scopeId) => {
+        await origRelease(scopeId);
+        if (scopeId === 'phase-4-task-task-1') {
+          freezeDiskAfterCrash = true;
+        }
+      };
+
+      await expect(
+        runner1.run(buildTestFlow(true), env.ctx, { checkpoint: adapter1, concurrency: 1 }),
+      ).rejects.toThrow(/SIMULATED_CRASH_AFTER_RELEASE/);
+
+      // Journal is already gone, yet on-disk checkpoint already has task-1/complete recorded!
+      expect(await env.ctx.targetChanges.has('phase-4-task-task-1')).toBe(false);
+      const reloadedCheckpoint = new CheckpointManager(env.ctx.paths.root, env.logger);
+      await reloadedCheckpoint.load(env.ctx.config.projectName);
+      expect(reloadedCheckpoint.getState().completedTasks).toContain('task-1');
+      expect(
+        reloadedCheckpoint.hasCompletedExecution({
+          executionId: `${PER_TASK_FLOW_ID}/task-1/complete`,
+          flowId: PER_TASK_FLOW_ID,
+          ownerPhase: 4,
+          subflowKey: 'phase-4',
+        }),
+      ).toBe(true);
+
+      // 2. Resume with a fresh FlowRunner + reloaded checkpoint: task-1/complete is skipped, task-2 completes cleanly!
+      env.ctx.targetChanges.release = origRelease;
+      const resumedCtx: MigrationFlowContext = {
+        ...env.ctx,
+        checkpoint: reloadedCheckpoint,
+      };
+      const runner2 = new FlowRunner<MigrationFlowContext>();
+      const resumed = await runner2.run(buildTestFlow(false), resumedCtx, {
+        checkpoint: new Phase4CheckpointAdapter(reloadedCheckpoint),
+        concurrency: 1,
+      });
+
+      expect(resumed.status).toBe('completed');
+      expect(task1CompleteCalls).toBe(1);
+      expect(task2CompleteCalls).toBe(1);
+      expect(reloadedCheckpoint.getState().completedTasks).toEqual(['task-1', 'task-2']);
+      expect(git(targetDir, 'status', '--porcelain')).toBe('');
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it('makes finalizeTaskTransaction, finalizeEpochTransaction, and finalizePhaseTransaction idempotent when already completed, but fails closed when unaccepted', async () => {
+    const env = await setupFlowTest(async () => ({
+      agent: 'code-migrator', workItemId: '', exitCode: 0, success: true,
+      timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
+      outputPath: '', outputExists: false, extensions: {},
+    }), {
+      options: { git: { enabled: false, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false } },
+    });
+
+    try {
+      const task1 = { ...makeTask('task-1'), name: 'Task 1' };
+      const taskRef = {
+        executionId: `${PER_TASK_FLOW_ID}/task-1/complete`,
+        flowId: PER_TASK_FLOW_ID,
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+      };
+      const epochRef = {
+        executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`,
+        flowId: SYNC_EPOCH_FLOW_ID,
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+      };
+
+      // Missing journal for UNCOMPLETED task/epoch/phase MUST fail closed
+      await expect(finalizeTaskTransaction(env.ctx, 'phase-4-task-task-1', task1, undefined, taskRef))
+        .rejects.toThrow(/Cannot accept unknown target transaction/);
+      await expect(finalizeEpochTransaction(env.ctx, 'phase-4-epoch-0', 0, ['task-1', 'task-2'], undefined, epochRef))
+        .rejects.toThrow(/Cannot accept unknown target transaction/);
+      await expect(finalizePhaseTransaction(env.ctx, 'phase-6-docs', PHASE.FINALIZATION, 'docs'))
+        .rejects.toThrow(/Cannot accept unknown target transaction/);
+
+      // Once task-1 is durably completed in checkpoint, re-running finalizeTaskTransaction with missing journal is idempotent
+      await env.checkpoint.completeTask('task-1');
+      await expect(
+        finalizeTaskTransaction(env.ctx, 'phase-4-task-task-1', task1, undefined, taskRef),
+      ).resolves.toBeUndefined();
+      expect(env.checkpoint.hasCompletedExecution(taskRef)).toBe(true);
+
+      // Epoch still fails closed when only 1 of 2 tasks is complete
+      await expect(finalizeEpochTransaction(env.ctx, 'phase-4-epoch-0', 0, ['task-1', 'task-2'], undefined, epochRef))
+        .rejects.toThrow(/Cannot accept unknown target transaction/);
+
+      // Once all epoch tasks are completed, finalizeEpochTransaction is idempotent
+      await env.checkpoint.completeTask('task-2');
+      await expect(
+        finalizeEpochTransaction(env.ctx, 'phase-4-epoch-0', 0, ['task-1', 'task-2'], undefined, epochRef),
+      ).resolves.toBeUndefined();
+      expect(env.checkpoint.hasCompletedExecution(epochRef)).toBe(true);
+
+      // Once phase is completed, finalizePhaseTransaction is idempotent
+      await env.checkpoint.completePhase(PHASE.FINALIZATION, '/out/docs');
+      await expect(
+        finalizePhaseTransaction(env.ctx, 'phase-6-docs', PHASE.FINALIZATION, 'docs'),
+      ).resolves.toBeUndefined();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it('rejects incompatible git.enabled=true + commitPerTask=false in per-task mode', async () => {
+    const env = await setupFlowTest(async () => ({
+      agent: 'code-migrator', workItemId: '', exitCode: 0, success: true,
+      timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
+      outputPath: '', outputExists: false, extensions: {},
+    }), {
+      options: {
+        executionMode: 'per-task',
+        git: { enabled: true, autoInit: true, commitPerTask: false, allowEmptyTaskCommits: false },
+      },
+    });
+
+    try {
+      expect(() => assertValidGitConfiguration(env.ctx.config)).toThrow(/commitPerTask=false/);
+      await expect(ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true }))
+        .rejects.toThrow(/commitPerTask=false/);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it('updates metricsCount in memory without rewriting checkpoint files on every agent invocation', async () => {
+    const env = await setupFlowTest(async () => ({
+      agent: 'code-migrator', workItemId: 'task-1', exitCode: 0, success: true,
+      timedOut: false, duration: 5, stdout: '', stderr: '', tokenUsage: { input: 10, output: 5 },
+      outputPath: '', outputExists: false, extensions: {},
+    }));
+
+    try {
+      let saveCalls = 0;
+      const origSave = env.checkpoint.save.bind(env.checkpoint);
+      env.checkpoint.save = async (st) => {
+        saveCalls++;
+        await origSave(st);
+      };
+
+      const inv = buildInvocation(
+        env.ctx,
+        'code-migrator',
+        { contextPath: join(env.tempDir, 'ctx.json'), outputPath: join(env.tempDir, 'out.json') },
+        PHASE.MIGRATION,
+        'task-1',
+      );
+      await launchAgentWithEvents(env.ctx, inv);
+      await launchAgentWithEvents(env.ctx, inv);
+      await launchAgentWithEvents(env.ctx, inv);
+
+      expect(saveCalls).toBe(0);
+      expect(env.checkpoint.getState().metricsCount).toBe(3);
+
+      const jsonl = await readFile(join(env.ctx.paths.metricsDir, 'invocations.jsonl'), 'utf-8');
+      expect(jsonl.trim().split('\n')).toHaveLength(3);
     } finally {
       await env.cleanup();
     }

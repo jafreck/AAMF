@@ -185,7 +185,13 @@ export async function buildE2eSuiteBatchesSubflow(
         for (const suite of batch) {
           assertSuiteBudgetAvailable(innerCtx, suite.id);
         }
-        await innerCtx.targetChanges.begin(batchScope);
+        const batchCompletionRef = {
+          executionId: c.executionId,
+          flowId: c.flowId,
+          ownerPhase: PHASE.FINALIZATION,
+          subflowKey: E2E_SUITES_SUBFLOW_KEY,
+        };
+        await innerCtx.targetChanges.begin(batchScope, { completionRef: batchCompletionRef });
         try {
           await ensureDir(join(innerCtx.config.target.outputPath, 'e2e'));
           const batchResults = batch.length === 1
@@ -213,6 +219,8 @@ export async function buildE2eSuiteBatchesSubflow(
             batchScope,
             PHASE.FINALIZATION,
             `validated E2E suite(s) [${batch.map(s => s.id).join(', ')}]`,
+            undefined,
+            batchCompletionRef,
           );
           return { suiteIds: batch.map(s => s.id) };
         } catch (error) {
@@ -256,7 +264,12 @@ export async function launchDocWriter(
 ): Promise<AgentResult> {
   const ctx = flowCtx.context;
   const docsScope = 'phase-6-docs';
-  await ctx.targetChanges.begin(docsScope);
+  const docsCompletionRef = {
+    executionId: flowCtx.executionId,
+    flowId: flowCtx.flowId,
+    ownerPhase: PHASE.FINALIZATION,
+  };
+  await ctx.targetChanges.begin(docsScope, { completionRef: docsCompletionRef });
   try {
     await ensureDir(join(ctx.config.target.outputPath, 'docs'));
 
@@ -288,6 +301,8 @@ export async function launchDocWriter(
       docsScope,
       PHASE.FINALIZATION,
       'validated migration documentation',
+      undefined,
+      docsCompletionRef,
     );
 
     return docResult;

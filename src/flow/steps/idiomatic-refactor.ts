@@ -284,7 +284,13 @@ export async function buildIdiomaticBatchesSubflow(
           const innerCtx = c.context;
           const start = Date.now();
           const batchModifiedFiles = new Set<string>();
-          await innerCtx.targetChanges.begin(batchScope);
+          const batchCompletionRef = {
+            executionId: c.executionId,
+            flowId: c.flowId,
+            ownerPhase: PHASE.IDIOMATIC,
+            subflowKey,
+          };
+          await innerCtx.targetChanges.begin(batchScope, { completionRef: batchCompletionRef });
           try {
             const invocations = await Promise.all(
               batch.map(async (task) => {
@@ -360,6 +366,7 @@ export async function buildIdiomaticBatchesSubflow(
                   `Phase 7 target index update (${batchScope})`,
                 );
               },
+              batchCompletionRef,
             );
             return { tasksCompleted: batch.length };
           } catch (error) {

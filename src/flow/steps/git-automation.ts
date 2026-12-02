@@ -12,9 +12,14 @@
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import type { MigrationTask } from '../../agents/types.js';
+import type { MigrationConfig } from '../../config/schema.js';
 import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
 import { ensureDir, atomicWrite, fileExists } from '../../util/fs.js';
-import { resolveCanonicalPath, type TransactionAcceptResult } from '../../core/target-change-set.js';
+import {
+  resolveCanonicalPath,
+  type TransactionAcceptResult,
+  type TransactionCompletionRef,
+} from '../../core/target-change-set.js';
 import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseId } from '../phases.js';
@@ -35,6 +40,29 @@ export class GitPublicationError extends Error {
 
 export function isGitAutomationEnabled(ctx: MigrationFlowContext): boolean {
   return ctx.config.options.git?.enabled === true;
+}
+
+/**
+ * Validate that Git automation settings are compatible with the configured
+ * Phase 4 execution mode.
+ *
+ * When `options.git.enabled === true`, automatic Git publication requires a
+ * clean working tree across resumes and commits per accepted transaction.
+ * Leaving `options.git.commitPerTask === false` in `per-task` mode skips
+ * publishing accepted tasks, leaving uncommitted files in the working tree
+ * that break subsequent resume preconditions.
+ */
+export function assertValidGitConfiguration(config: MigrationConfig): void {
+  const gitCfg = config.options?.git;
+  if (gitCfg?.enabled !== true) return;
+  const executionMode = config.options?.executionMode ?? 'sync-epoch';
+  if (executionMode === 'per-task' && gitCfg.commitPerTask === false) {
+    throw new Error(
+      'Invalid Git automation configuration: options.git.enabled=true with options.git.commitPerTask=false ' +
+      'is incompatible with executionMode="per-task" because uncommitted per-task changes leave the target working tree dirty across resume. ' +
+      'Set options.git.commitPerTask=true, switch to executionMode="sync-epoch", or set options.git.enabled=false.',
+    );
+  }
 }
 
 async function runGit(
@@ -108,6 +136,7 @@ export async function ensureGitRepositoryReady(
   options: { requireCleanExisting?: boolean } = {},
 ): Promise<void> {
   if (!isGitAutomationEnabled(ctx)) return;
+  assertValidGitConfiguration(ctx.config);
   const gitCfg = ctx.config.options.git;
   await ensureDir(ctx.config.target.outputPath);
   const outputPath = await resolveCanonicalPath(ctx.config.target.outputPath);
@@ -253,7 +282,13 @@ export async function publishAcceptedTransaction(
 
 /**
  * Complete the acceptance -> optional publication -> completion checkpoint ->
- * release protocol for a validated transaction.
+ * durable Cadre execution reconciliation -> release protocol for a validated
+ * transaction.
+ *
+ * Safely idempotent when the journal has already been released AND the
+ * transaction's tasks/phase/execution node are already durably recorded as
+ * completed in the checkpoint; still fails closed when an unaccepted or
+ * incomplete transaction is unexpectedly missing.
  */
 export async function finalizeAcceptedTransaction(
   ctx: MigrationFlowContext,
@@ -263,14 +298,35 @@ export async function finalizeAcceptedTransaction(
     allowEmpty?: boolean;
     publish?: boolean;
     onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>;
+    completionRef?: TransactionCompletionRef;
+    isAlreadyCompleted?: () => boolean;
   },
-): Promise<TransactionAcceptResult> {
+): Promise<TransactionAcceptResult | undefined> {
+  const existingEntry = await ctx.targetChanges.getJournalEntry(scopeId);
+  if (!existingEntry) {
+    const alreadyCompleted = Boolean(options.isAlreadyCompleted?.())
+      || Boolean(options.completionRef && ctx.checkpoint.hasCompletedExecution(options.completionRef));
+    if (alreadyCompleted) {
+      if (options.completionRef && !ctx.checkpoint.hasCompletedExecution(options.completionRef)) {
+        await ctx.checkpoint.recordCompletedExecution(options.completionRef);
+      }
+      ctx.logger.debug(
+        `Target transaction ${scopeId} is already durably finalized and released; skipping duplicate finalization`,
+      );
+      return undefined;
+    }
+  }
+
+  const resolvedCompletionRef = options.completionRef ?? existingEntry?.completionRef;
   const shouldPublish = options.publish ?? isGitAutomationEnabled(ctx);
   const accepted = await ctx.targetChanges.accept(
     scopeId,
-    shouldPublish
-      ? { publish: { commitMessage: options.commitMessage, allowEmpty: options.allowEmpty ?? false } }
-      : undefined,
+    {
+      ...(shouldPublish
+        ? { publish: { commitMessage: options.commitMessage, allowEmpty: options.allowEmpty ?? false } }
+        : {}),
+      ...(resolvedCompletionRef ? { completionRef: resolvedCompletionRef } : {}),
+    },
   );
   if (shouldPublish) {
     await publishAcceptedTransaction(ctx, scopeId, {
@@ -280,6 +336,9 @@ export async function finalizeAcceptedTransaction(
   }
   if (options.onBeforeRelease) {
     await options.onBeforeRelease(accepted);
+  }
+  if (resolvedCompletionRef) {
+    await ctx.checkpoint.recordCompletedExecution(resolvedCompletionRef);
   }
   await ctx.targetChanges.release(scopeId);
   return accepted;
@@ -291,11 +350,14 @@ export async function finalizePhaseTransaction(
   phase: PhaseId,
   description: string,
   onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
-): Promise<TransactionAcceptResult> {
+  completionRef?: TransactionCompletionRef,
+): Promise<TransactionAcceptResult | undefined> {
   return finalizeAcceptedTransaction(ctx, scopeId, {
     commitMessage: `aamf: phase ${phase} - ${description}`,
     allowEmpty: false,
     onBeforeRelease,
+    completionRef,
+    isAlreadyCompleted: () => ctx.checkpoint.getCompletedPhases().includes(phase),
   });
 }
 
@@ -304,7 +366,8 @@ export async function finalizeTaskTransaction(
   scopeId: string,
   task: MigrationTask,
   onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
-): Promise<TransactionAcceptResult> {
+  completionRef?: TransactionCompletionRef,
+): Promise<TransactionAcceptResult | undefined> {
   const publish = isGitAutomationEnabled(ctx) && ctx.config.options.git?.commitPerTask !== false;
   const allowEmpty = ctx.config.options.git?.allowEmptyTaskCommits ?? true;
   return finalizeAcceptedTransaction(ctx, scopeId, {
@@ -312,6 +375,8 @@ export async function finalizeTaskTransaction(
     allowEmpty,
     publish,
     onBeforeRelease,
+    completionRef,
+    isAlreadyCompleted: () => ctx.checkpoint.getState().completedTasks.includes(task.id),
   });
 }
 
@@ -321,11 +386,18 @@ export async function finalizeEpochTransaction(
   epochIndex: number,
   taskIds: string[],
   onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
-): Promise<TransactionAcceptResult> {
+  completionRef?: TransactionCompletionRef,
+): Promise<TransactionAcceptResult | undefined> {
   const taskList = taskIds.join(', ');
   return finalizeAcceptedTransaction(ctx, scopeId, {
     commitMessage: `aamf: epoch ${epochIndex} — ${taskIds.length} task(s) [${taskList}]`,
     allowEmpty: false,
     onBeforeRelease,
+    completionRef,
+    isAlreadyCompleted: () => {
+      if (taskIds.length === 0) return false;
+      const completed = new Set(ctx.checkpoint.getState().completedTasks);
+      return taskIds.every(id => completed.has(id));
+    },
   });
 }

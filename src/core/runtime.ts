@@ -14,7 +14,7 @@ import { fileExists } from '../util/fs.js';
 import { formatDuration } from '../util/format.js';
 import { killAllActiveProcesses } from '../util/process.js';
 import { buildRuntimePaths } from './runtime-paths.js';
-import { MigrationRunLock, resolveCanonicalTargetLockPath } from './run-lock.js';
+import { MigrationRunLock, canonicalizeTargetPath, resolveCanonicalTargetLockPath } from './run-lock.js';
 import { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
 import { ContextBuilder } from '../agents/context-builder.js';
 import { MetricsCollector } from '../observability/metrics-collector.js';
@@ -30,11 +30,17 @@ import {
   PHASE_NAMES,
   MAX_PHASE,
 } from '../flow/index.js';
-import { MigrationError, RoutingBudgetTracker } from '../flow/steps/shared.js';
+import { MigrationError, RoutingBudgetTracker, assertValidGitConfiguration } from '../flow/steps/shared.js';
+import { PER_TASK_FLOW_ID } from '../flow/steps/phase4-per-task.js';
+import { SYNC_EPOCH_FLOW_ID } from '../flow/steps/phase4-sync-epoch.js';
 import type { MigrationFlowContext } from '../flow/index.js';
 import { ACTIVE_AGENT_NAMES } from '../agents/registry.js';
 import { clearFreshRunArtifacts } from './run-provenance.js';
-import { TargetChangeSetManager } from './target-change-set.js';
+import {
+  TargetChangeSetManager,
+  type TransactionCompletionRef,
+  type TransactionJournalEntry,
+} from './target-change-set.js';
 import { runPreflight, validateSourceAvailability, type PreflightReport } from './preflight.js';
 import { resolveLoreExecutionOptions } from '../flow/steps/kb-fingerprint.js';
 
@@ -67,6 +73,52 @@ export interface RuntimeDependencies {
     promptCatalog: ScenarioPromptCatalog,
   ) => RuntimeAgentLauncher;
   terminateActiveProcesses?: () => Promise<void>;
+}
+
+function resolveRecoveryCompletionRef(
+  entry: TransactionJournalEntry,
+): TransactionCompletionRef | undefined {
+  if (entry.completionRef) return entry.completionRef;
+  const prefix = entry.executionScopePrefix;
+  if (prefix) {
+    const epochMatch = /^phase-4-sync-epoch\/(epoch-\d+)-$/.exec(prefix);
+    if (epochMatch) {
+      return {
+        executionId: `${SYNC_EPOCH_FLOW_ID}/${epochMatch[1]}-commit`,
+        flowId: SYNC_EPOCH_FLOW_ID,
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+      };
+    }
+    const taskMatch = /^phase-4-per-task\/(.+)\/$/.exec(prefix);
+    if (taskMatch) {
+      return {
+        executionId: `${PER_TASK_FLOW_ID}/${taskMatch[1]}/complete`,
+        flowId: PER_TASK_FLOW_ID,
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+      };
+    }
+  }
+  const epochScopeMatch = /^phase-4-epoch-(\d+)$/.exec(entry.scopeId);
+  if (epochScopeMatch) {
+    return {
+      executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-${epochScopeMatch[1]}-commit`,
+      flowId: SYNC_EPOCH_FLOW_ID,
+      ownerPhase: 4,
+      subflowKey: 'phase-4',
+    };
+  }
+  const taskScopeMatch = /^phase-4-task-(.+)$/.exec(entry.scopeId);
+  if (taskScopeMatch) {
+    return {
+      executionId: `${PER_TASK_FLOW_ID}/${taskScopeMatch[1]}/complete`,
+      flowId: PER_TASK_FLOW_ID,
+      ownerPhase: 4,
+      subflowKey: 'phase-4',
+    };
+  }
+  return undefined;
 }
 
 function findMigrationError(error: unknown): MigrationError | undefined {
@@ -133,8 +185,11 @@ export class MigrationRuntime {
       );
     }
 
-    // Fail fast if source tree or configured entry points are missing for runs.
-    if (!options.stateOnly) await validateSourceAvailability(this.config);
+    // Fail fast if source tree, entry points, or Git automation config are invalid for runs.
+    if (!options.stateOnly) {
+      await validateSourceAvailability(this.config);
+      assertValidGitConfiguration(this.config);
+    }
 
     // 2. Setup directories
     this.paths = buildRuntimePaths(this.projectRoot, this.config.projectName);
@@ -220,9 +275,19 @@ export class MigrationRuntime {
         preserveKb: true,
       });
     }
+    const expectedIdentity =
+      this.config.source?.path && this.config.target?.outputPath && this.config.target?.language
+        ? {
+            sourcePath: await canonicalizeTargetPath(this.config.source.path),
+            targetOutputPath: await canonicalizeTargetPath(this.config.target.outputPath),
+            targetLanguage: this.config.target.language,
+            executionMode: this.config.options.executionMode ?? 'sync-epoch',
+          }
+        : undefined;
     await this.checkpoint.load(this.config.projectName, {
       fresh: !this.config.options.resume && !impliedResume,
       reuseKb: this.config.options.reuseKb,
+      ...(expectedIdentity ? { expectedIdentity } : {}),
     });
     if (
       recoveredBeforeLoad?.outcome === 'rolled-back' &&
@@ -281,7 +346,8 @@ export class MigrationRuntime {
 
     const metricsCollector = new MetricsCollector();
     if (state.resumeCount > 0) {
-      await metricsCollector.loadFromJsonl(this.progressDir, state.metricsCount ?? 0);
+      const { totalLines } = await metricsCollector.loadFromJsonl(this.progressDir, state.metricsCount ?? 0);
+      state.metricsCount = Math.max(state.metricsCount ?? 0, totalLines);
     }
 
     const costEstimator = new CostEstimator();
@@ -373,10 +439,23 @@ export class MigrationRuntime {
       ) {
         await publishAcceptedTransaction(flowContext, recoveredBeforeLoad.scopeId);
       }
-      if (recoveredBeforeLoad.taskIds.length > 0 && (this.config.options.resume || impliedResume)) {
-        await this.checkpoint.completeTasks(
-          recoveredBeforeLoad.taskIds.map(taskId => ({ taskId })),
-        );
+      const resuming = Boolean(this.config.options.resume || impliedResume);
+      if (resuming) {
+        if (
+          recoveredBeforeLoad.taskIds.length > 0 &&
+          (this.fromPhase === undefined || this.fromPhase > 4)
+        ) {
+          await this.checkpoint.completeTasks(
+            recoveredBeforeLoad.taskIds.map(taskId => ({ taskId })),
+          );
+        }
+        const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
+        if (
+          completionRef &&
+          (this.fromPhase === undefined || completionRef.ownerPhase < this.fromPhase)
+        ) {
+          await this.checkpoint.recordCompletedExecution(completionRef);
+        }
       }
       await targetChanges.release(recoveredBeforeLoad.scopeId);
     }

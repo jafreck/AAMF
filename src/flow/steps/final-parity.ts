@@ -281,7 +281,13 @@ export async function buildFinalParityFixSubflow(
       dependsOn: prevId ? [prevId] : undefined,
       run: async (c) => {
         const innerCtx = c.context;
-        await innerCtx.targetChanges.begin(batchScope);
+        const batchCompletionRef = {
+          executionId: c.executionId,
+          flowId: c.flowId,
+          ownerPhase: PHASE.FINAL_PARITY,
+          subflowKey,
+        };
+        await innerCtx.targetChanges.begin(batchScope, { completionRef: batchCompletionRef });
         const modifiedFiles = new Set<string>();
         try {
           for (const { index, fix, resolvedTargetFile } of batch) {
@@ -350,6 +356,7 @@ export async function buildFinalParityFixSubflow(
                 `Phase 5 target index update (${batchScope})`,
               );
             },
+            batchCompletionRef,
           );
           return { applied: batch.length };
         } catch (error) {

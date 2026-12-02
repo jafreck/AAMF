@@ -219,7 +219,11 @@ export function createMigrationFlow(
       then: [
         step<MigrationFlowContext>({
           id: 'oracle-verify-run',
-          run: async (ctx) => runOracleVerifyWithRecovery(ctx.context, ctx.signal),
+          run: async (ctx) => runOracleVerifyWithRecovery(ctx.context, ctx.signal, {
+            executionId: ctx.executionId,
+            flowId: ctx.flowId,
+            ownerPhase: 5,
+          }),
         }),
       ],
     }),
