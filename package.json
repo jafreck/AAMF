@@ -30,7 +30,7 @@
     "better-sqlite3": "^13.2.0",
     "chalk": "^6.0.1",
     "commander": "^15.1.0",
-    "date-fns": "^4",
+    "date-fns": "^4.4.0",
     "fast-glob": "^3.3.3",
     "p-limit": "^7.3.3",
     "sqlite-vec": "^0.1.9",
@@ -40,7 +40,7 @@
     "@types/node": "^24.19.4",
     "@vitest/coverage-v8": "^5.1.2",
     "tsx": "^4.23.15",
-    "typescript": "^7.0",
+    "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },
   "engines": {
