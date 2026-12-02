@@ -51,30 +51,41 @@ export interface CostOverride {
   output: number;
 }
 
+/** AAMF bills cached input tokens at 50% of the standard input rate (50% discount). */
+const AAMF_CACHE_DISCOUNT = 0.5;
+const AAMF_DEFAULT_INPUT_RATIO = 0.8;
+
 /**
  * Estimates the monetary cost of LLM API calls based on token counts
  * and per-model pricing tables.
  *
  * Delegates to @cadre-dev/framework's CostEstimator for the core math,
- * supplying AAMF's pricing table as the `models` config. The framework
- * uses per-1K pricing; AAMF's table is per-1M — converted on construction.
+ * supplying AAMF's pricing table via `models` (replacing framework defaults)
+ * along with AAMF's 80/20 input ratio and 50% cache discount.
+ * The framework uses per-1K pricing; AAMF's table is per-1M — converted on construction.
  */
 export class CostEstimator {
   private readonly inner: FrameworkCostEstimator;
 
   constructor(costOverrides?: Record<string, CostOverride>) {
-    // Merge AAMF's built-in pricing with user overrides, converting per-1M to per-1K
-    const merged: Record<string, { input: number; output: number }> = {};
+    const models: Record<string, { input: number; output: number }> = {};
     for (const [model, pricing] of Object.entries(MODEL_PRICING)) {
-      merged[model] = { input: pricing.input / 1000, output: pricing.output / 1000 };
+      models[model] = { input: pricing.input / 1000, output: pricing.output / 1000 };
     }
-    if (costOverrides) {
-      for (const [model, pricing] of Object.entries(costOverrides)) {
-        merged[model] = { input: pricing.input / 1000, output: pricing.output / 1000 };
-      }
-    }
+    const overrides: Record<string, { input: number; output: number }> | undefined = costOverrides
+      ? Object.fromEntries(
+          Object.entries(costOverrides).map(([model, pricing]) => [
+            model,
+            { input: pricing.input / 1000, output: pricing.output / 1000 },
+          ]),
+        )
+      : undefined;
+
     this.inner = new FrameworkCostEstimator({
-      costOverrides: merged,
+      models,
+      costOverrides: overrides,
+      defaultInputRatio: AAMF_DEFAULT_INPUT_RATIO,
+      cacheDiscount: AAMF_CACHE_DISCOUNT,
     });
   }
 
@@ -90,35 +101,30 @@ export class CostEstimator {
     completionTokens: number,
     cachedInputTokens?: number,
   ): { input: number; output: number; cached: number; total: number } {
-    const outputEst = this.inner.estimateDetailed(0, completionTokens, model);
-    const output = outputEst.outputCost;
-
     if (cachedInputTokens !== undefined && cachedInputTokens > 0) {
-      const nonCachedPrompt = Math.max(0, promptTokens - cachedInputTokens);
-      const nonCachedEst = this.inner.estimateDetailed(nonCachedPrompt, 0, model);
-      // Cached tokens billed at 50% of input price
-      const cachedEst = this.inner.estimateDetailed(cachedInputTokens, 0, model);
-      const cached = cachedEst.inputCost * 0.5;
-      const input = nonCachedEst.inputCost;
-      return { input, output, cached, total: input + output + cached };
+      // Ensure effectivePrompt >= cachedInputTokens so non-cached prompt tokens never go negative
+      const effectivePrompt = Math.max(promptTokens, cachedInputTokens);
+      const est = this.inner.estimateWithCache(effectivePrompt, completionTokens, cachedInputTokens, model);
+      const savings = est.cacheSavings ?? 0;
+      const cached = savings * ((1 - AAMF_CACHE_DISCOUNT) / AAMF_CACHE_DISCOUNT);
+      const input = Math.max(0, est.inputCost - cached);
+      return { input, output: est.outputCost, cached, total: est.totalCost };
     }
 
-    const inputEst = this.inner.estimateDetailed(promptTokens, 0, model);
-    return { input: inputEst.inputCost, output, cached: 0, total: inputEst.inputCost + output };
+    const est = this.inner.estimateDetailed(promptTokens, completionTokens, model);
+    return { input: est.inputCost, output: est.outputCost, cached: 0, total: est.totalCost };
   }
 
   /**
    * Estimate cost from a single total-token count.
-   * Uses AAMF's 80/20 prompt/completion split.
+   * Uses AAMF's 80/20 prompt/completion split via the framework CostEstimator.
    */
   estimateFromTotal(
     model: string,
     totalTokens: number,
   ): { input: number; output: number; total: number } {
-    const promptTokens = Math.round(totalTokens * 0.8);
-    const completionTokens = totalTokens - promptTokens;
-    const est = this.estimate(model, promptTokens, completionTokens);
-    return { input: est.input, output: est.output, total: est.total };
+    const est = this.inner.estimate(totalTokens, model);
+    return { input: est.inputCost, output: est.outputCost, total: est.totalCost };
   }
 
   /**

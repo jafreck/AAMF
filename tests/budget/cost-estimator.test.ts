@@ -180,4 +180,12 @@ describe('CostEstimator', () => {
     const result = estimator.projectCost('gpt-6.2-sol', 0);
     expect(result.total).toBe(0);
   });
+
+  it('should not leak legacy framework default models (e.g. gpt-4o-mini) when using AAMF pricing table', () => {
+    // Framework default gpt-4o-mini is $0.15/$0.60 per 1M; AAMF default fallback is $5/$15 per 1M
+    const result = estimator.estimate('gpt-4o-mini', 1_000_000, 1_000_000);
+    expect(result.input).toBeCloseTo(5.00, 10);
+    expect(result.output).toBeCloseTo(15.00, 10);
+    expect(result.total).toBeCloseTo(20.00, 10);
+  });
 });
