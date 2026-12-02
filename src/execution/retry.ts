@@ -169,12 +169,19 @@ export class RetryExecutor {
       invLabel: string,
     ): Promise<{ result: AgentResult; infraExhausted: boolean }> => {
       while (true) {
+        if (options.signal?.aborted) {
+          throw new Error(`Retry cancelled before launching ${invLabel}`);
+        }
         totalAttempts++;
         const result = await this.launcher(buildInv());
         lastResult = result;
 
         if (result.success || !isTransientInfraResult(result)) {
           return { result, infraExhausted: false };
+        }
+
+        if (options.signal?.aborted) {
+          throw new Error(`Retry cancelled after failed attempt for ${invLabel}`);
         }
 
         const errorText = result.error ?? 'unknown error';
@@ -203,6 +210,9 @@ export class RetryExecutor {
     };
 
     while (logicalAttempts < options.maxAttempts) {
+      if (options.signal?.aborted) {
+        throw new Error(`Retry cancelled before attempt ${logicalAttempts + 1} for ${label}`);
+      }
       const currentLogicalAttempt = logicalAttempts + 1;
       this.logger.info(`Attempt ${currentLogicalAttempt}/${options.maxAttempts} for ${label}`);
 

@@ -1,6 +1,11 @@
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { readFile, unlink } from 'node:fs/promises';
 import {
   isCopilotCliInvocationError,
+  parseCopilotJsonl as frameworkParseCopilotJsonl,
+  parseCopilotUsageFile,
   spawnProcess,
   stripVSCodeEnv,
   trackProcess,
@@ -10,6 +15,7 @@ import {
   type AgentBackend,
   type AgentInvocation as FrameworkInvocation,
   type AgentResult as FrameworkResult,
+  type CopilotJsonlEvent,
 } from '@cadre-dev/framework/runtime';
 import type { AgentName, AgentResult, ScenarioCapability } from '../agents/types.js';
 import { AGENT_REGISTRY } from '../agents/registry.js';
@@ -18,26 +24,18 @@ import { fileExists } from '../util/fs.js';
 import { trackActiveProcess } from '../util/process.js';
 import {
   classifyTransientFailure,
-  extractTokenUsageFields,
   parseRetryAfterMs,
-  readNumericField,
 } from './output-artifact-tracker.js';
 
 // ─── Copilot JSONL event parsing ──────────────────────────────────────────────
 
 /** A single JSONL event emitted by `copilot --output-format json`. */
-export interface CopilotEvent {
-  type: string;
-  data?: Record<string, unknown>;
-  id?: string;
-  timestamp?: string;
-  [key: string]: unknown;
-}
+export type CopilotEvent = CopilotJsonlEvent;
 
 /** Summary extracted from the copilot `result` event. */
 export interface CopilotResultSummary {
   exitCode: number;
-  tokenUsage?: { input: number; output: number; cachedInput?: number };
+  tokenUsage?: { input: number; output: number; cachedInput?: number; cacheWriteInput?: number };
   premiumRequests?: number;
   totalApiDurationMs?: number;
   sessionDurationMs?: number;
@@ -54,42 +52,10 @@ export interface CopilotSessionError {
   failureKind?: 'rate-limit' | 'transport';
 }
 
-function parseCopilotErrorEvent(event: CopilotEvent): CopilotSessionError {
-  const data = (event.data && typeof event.data === 'object')
-    ? event.data
-    : (event as Record<string, unknown>);
-
-  const errorType = typeof data.errorType === 'string'
-    ? data.errorType
-    : typeof data.error_type === 'string'
-      ? data.error_type
-      : typeof data.code === 'string'
-        ? data.code
-        : undefined;
-
-  const message = typeof data.message === 'string'
-    ? data.message
-    : typeof data.error === 'string'
-      ? data.error
-      : undefined;
-
-  const statusCode = readNumericField(data, ['statusCode', 'status_code', 'status']);
-  const failureKind = classifyTransientFailure({ errorType, statusCode, text: message });
-  const retryAfterMs = parseRetryAfterMs({ data, text: message });
-
-  return {
-    eventType: event.type,
-    ...(errorType !== undefined ? { errorType } : {}),
-    ...(message !== undefined ? { message } : {}),
-    ...(statusCode !== undefined ? { statusCode } : {}),
-    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-    ...(failureKind !== undefined ? { failureKind } : {}),
-  };
-}
-
 /**
- * Parse copilot JSONL stdout into structured events and reconstruct the
- * text content the agent produced (for backward-compatible aamf-json parsing).
+ * Parse copilot JSONL stdout via `@cadre-dev/framework/runtime`'s message-ID-aware
+ * parser and enrich session errors with AAMF transient-failure classification and
+ * Retry-After extraction.
  */
 export function parseCopilotJsonl(stdout: string): {
   events: CopilotEvent[];
@@ -102,95 +68,27 @@ export function parseCopilotJsonl(stdout: string): {
   retryAfterMs?: number;
   primaryErrorMessage?: string;
 } {
-  const events: CopilotEvent[] = [];
-  const toolCalls: Array<{ name: string; status: string }> = [];
-  const errorEvents: CopilotEvent[] = [];
-  const sessionErrors: CopilotSessionError[] = [];
-  let resultSummary: CopilotResultSummary | undefined;
-  let textContent = '';
-  let accumulatedOutputTokens = 0;
+  const parsed = frameworkParseCopilotJsonl(stdout);
 
-  for (const line of stdout.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line);
-      if (typeof parsed !== 'object' || parsed === null || typeof parsed.type !== 'string') {
-        textContent += line + '\n';
-        continue;
-      }
-      const event = parsed as CopilotEvent;
-      events.push(event);
-
-      switch (event.type) {
-        case 'assistant.message': {
-          const data = event.data as { content?: string; outputTokens?: number } | undefined;
-          if (data?.content) textContent += data.content;
-          if (typeof data?.outputTokens === 'number') accumulatedOutputTokens += data.outputTokens;
-          break;
-        }
-        case 'assistant.message_delta': {
-          const data = event.data as { deltaContent?: string } | undefined;
-          if (data?.deltaContent) textContent += data.deltaContent;
-          break;
-        }
-        case 'assistant.tool_call': {
-          const data = event.data as { toolName?: string } | undefined;
-          if (data?.toolName) toolCalls.push({ name: data.toolName, status: 'called' });
-          break;
-        }
-        case 'assistant.tool_call_result': {
-          const data = event.data as { toolName?: string; status?: string } | undefined;
-          if (data?.toolName) toolCalls.push({ name: data.toolName, status: data.status ?? 'completed' });
-          break;
-        }
-        case 'result': {
-          const eventData = (event.data && typeof event.data === 'object')
-            ? event.data as Record<string, unknown>
-            : undefined;
-          const usage = (eventData?.usage && typeof eventData.usage === 'object'
-            ? eventData.usage
-            : ('usage' in event && typeof event.usage === 'object' ? event.usage : undefined)) as {
-            input?: number;
-            inputTokens?: number;
-            input_tokens?: number;
-            output?: number;
-            outputTokens?: number;
-            output_tokens?: number;
-            cachedInput?: number;
-            cachedInputTokens?: number;
-            cached_input_tokens?: number;
-            cache_read_input_tokens?: number;
-            tokensCached?: number;
-            tokens_cached?: number;
-            premiumRequests?: number;
-            totalApiDurationMs?: number;
-            sessionDurationMs?: number;
-            codeChanges?: { linesAdded: number; linesRemoved: number; filesModified: string[] };
-          } | undefined;
-          resultSummary = {
-            exitCode: typeof eventData?.exitCode === 'number'
-              ? eventData.exitCode
-              : (typeof event.exitCode === 'number' ? event.exitCode : -1),
-            tokenUsage: extractTokenUsageFields(usage)
-              ?? (accumulatedOutputTokens > 0 ? { input: 0, output: accumulatedOutputTokens } : undefined),
-            premiumRequests: usage?.premiumRequests,
-            totalApiDurationMs: usage?.totalApiDurationMs,
-            sessionDurationMs: usage?.sessionDurationMs,
-            codeChanges: usage?.codeChanges,
-          };
-          break;
-        }
-        case 'error':
-        case 'session.error': {
-          errorEvents.push(event);
-          sessionErrors.push(parseCopilotErrorEvent(event));
-          break;
-        }
-      }
-    } catch {
-      textContent += line + '\n';
-    }
-  }
+  const sessionErrors: CopilotSessionError[] = parsed.sessionErrors.map(err => {
+    const failureKind = classifyTransientFailure({
+      errorType: err.errorType,
+      statusCode: err.statusCode,
+      text: err.message,
+    });
+    const retryAfterMs = parseRetryAfterMs({
+      data: err.data,
+      text: err.message,
+    });
+    return {
+      eventType: err.eventType,
+      ...(err.errorType !== undefined ? { errorType: err.errorType } : {}),
+      ...(err.message !== undefined ? { message: err.message } : {}),
+      ...(err.statusCode !== undefined ? { statusCode: err.statusCode } : {}),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      ...(failureKind !== undefined ? { failureKind } : {}),
+    };
+  });
 
   const rateLimitError = sessionErrors.find(e => e.failureKind === 'rate-limit');
   const transportError = sessionErrors.find(e => e.failureKind === 'transport');
@@ -212,12 +110,36 @@ export function parseCopilotJsonl(stdout: string): {
     transportError?.message ??
     sessionErrors.find(e => e.message)?.message;
 
+  const resultSummary: CopilotResultSummary | undefined = parsed.resultSummary
+    ? {
+        exitCode: parsed.resultSummary.exitCode,
+        ...(parsed.resultSummary.tokenUsage
+          ? {
+              tokenUsage: {
+                input: parsed.resultSummary.tokenUsage.input,
+                output: parsed.resultSummary.tokenUsage.output,
+                ...(parsed.resultSummary.tokenUsage.cachedInput !== undefined
+                  ? { cachedInput: parsed.resultSummary.tokenUsage.cachedInput }
+                  : {}),
+                ...(parsed.resultSummary.tokenUsage.cacheWriteInput !== undefined
+                  ? { cacheWriteInput: parsed.resultSummary.tokenUsage.cacheWriteInput }
+                  : {}),
+              },
+            }
+          : {}),
+        premiumRequests: parsed.resultSummary.premiumRequests,
+        totalApiDurationMs: parsed.resultSummary.totalApiDurationMs,
+        sessionDurationMs: parsed.resultSummary.sessionDurationMs,
+        codeChanges: parsed.resultSummary.codeChanges,
+      }
+    : undefined;
+
   return {
-    events,
-    textContent,
-    toolCalls,
+    events: parsed.events,
+    textContent: parsed.textContent,
+    toolCalls: parsed.toolCalls.map(({ name, status }) => ({ name, status })),
     resultSummary,
-    errorEvents,
+    errorEvents: parsed.errorEvents,
     sessionErrors,
     ...(failureKind !== undefined ? { failureKind } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
@@ -333,6 +255,7 @@ export interface RunBackendInvocationOptions {
   readonly controls?: AgentInvocationOptions;
   readonly detectBackendError?: (result: SpawnResult) => string | undefined;
   readonly extractTokenUsage?: (stdout: string) => AgentResult['tokenUsage'];
+  readonly usageFilePath?: string;
 }
 
 /** Shared process, environment, timeout, logging, and result construction path. */
@@ -360,13 +283,39 @@ export async function runBackendInvocation(options: RunBackendInvocationOptions)
   const success = result.exitCode === 0 && !result.timedOut && !cancelled && !backendError;
   const duration = Date.now() - startTime;
   const outputExists = await fileExists(invocation.outputPath);
-  const usage = options.extractTokenUsage?.(result.stdout) ?? null;
+
+  let usageFileResult: ReturnType<typeof parseCopilotUsageFile> = null;
+  if (options.usageFilePath) {
+    try {
+      const usageJson = await readFile(options.usageFilePath, 'utf-8');
+      usageFileResult = parseCopilotUsageFile(usageJson, options.model);
+    } catch {
+      // Usage file may not exist on older CLIs, mocked spawns, or killed processes
+    } finally {
+      try {
+        await unlink(options.usageFilePath);
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+  }
+
+  const fallbackUsage = usageFileResult ? null : (options.extractTokenUsage?.(result.stdout) ?? null);
+  const tokenUsage = usageFileResult
+    ? usageFileResult.tokenUsage
+    : fallbackUsage
+      ? { ...fallbackUsage, model: options.model ?? 'cli-default' }
+      : null;
 
   if (success) {
     options.logger.info(`Agent ${invocation.agent} completed in ${duration}ms`, {
       workItemId: invocation.workItemId,
       phase: invocation.phase,
-      data: { tokenUsage: usage, outputExists },
+      data: {
+        tokenUsage,
+        outputExists,
+        ...(usageFileResult?.premiumRequests !== undefined ? { premiumRequests: usageFileResult.premiumRequests } : {}),
+      },
     });
   } else {
     options.logger.error(
@@ -387,7 +336,8 @@ export async function runBackendInvocation(options: RunBackendInvocationOptions)
     duration,
     stdout: result.stdout,
     stderr: result.stderr,
-    tokenUsage: usage ? { ...usage, model: options.model ?? 'cli-default' } : null,
+    tokenUsage,
+    ...(usageFileResult?.premiumRequests !== undefined ? { premiumRequests: usageFileResult.premiumRequests } : {}),
     outputPath: invocation.outputPath,
     outputExists,
     error: success
@@ -455,6 +405,7 @@ export class AamfCopilotBackend implements AgentBackend {
   private readonly effort: string | undefined;
   private readonly context: string | undefined;
   private readonly extraPath: string[];
+  private supportsUsageOutputFile = true;
 
   constructor(
     config: BackendRuntimeConfig,
@@ -476,11 +427,12 @@ export class AamfCopilotBackend implements AgentBackend {
     this.logger.debug(`AamfCopilotBackend initialized (cli: ${this.cliCommand}, promptDelivery: user, outputFormat: json)`);
   }
 
-  async invoke(
+  private buildArgs(
     invocation: FrameworkInvocation,
     worktreePath: string,
-    controls?: AgentInvocationOptions,
-  ): Promise<FrameworkResult> {
+    model: string | undefined,
+    usageFilePath?: string,
+  ): string[] {
     const scenario = this.catalog.get(requireAgentName(invocation.agent));
     const request = buildScenarioInvocationRequest(invocation, worktreePath);
     const args: string[] = [
@@ -490,7 +442,9 @@ export class AamfCopilotBackend implements AgentBackend {
       '--disable-builtin-mcps',
       '--output-format', 'json',
     ];
-    const model = invocation.modelOverride ?? this.defaultModel;
+    if (usageFilePath) {
+      args.push('--usage-output-file', usageFilePath);
+    }
     if (this.allowAllTools) args.push('--allow-all-tools');
     if (this.allowAllPaths) args.push('--allow-all-paths');
     args.push(`--excluded-tools=${getCopilotExcludedTools(scenario.capabilities, { model }).join(',')}`);
@@ -506,21 +460,48 @@ export class AamfCopilotBackend implements AgentBackend {
         args.push('--additional-mcp-config', JSON.stringify({ mcpServers: { [name]: config } }));
       }
     }
+    return args;
+  }
 
-    return runBackendInvocation({
-      backendName: 'copilot',
-      cliCommand: this.cliCommand,
-      args,
-      invocation,
-      worktreePath,
-      timeout: invocation.timeout ?? this.defaultTimeout,
-      extraPath: this.extraPath,
-      logger: this.logger,
-      model,
-      controls,
-      detectBackendError: result => isCopilotCliInvocationError(result.stderr)
-        ? result.stderr.trim() || 'Copilot CLI invocation failed'
-        : undefined,
-    });
+  async invoke(
+    invocation: FrameworkInvocation,
+    worktreePath: string,
+    controls?: AgentInvocationOptions,
+  ): Promise<FrameworkResult> {
+    const model = invocation.modelOverride ?? this.defaultModel;
+    const usageFilePath = this.supportsUsageOutputFile
+      ? join(tmpdir(), `aamf-copilot-usage-${randomUUID()}.json`)
+      : undefined;
+
+    const runWith = (uPath?: string): Promise<FrameworkResult> =>
+      runBackendInvocation({
+        backendName: 'copilot',
+        cliCommand: this.cliCommand,
+        args: this.buildArgs(invocation, worktreePath, model, uPath),
+        invocation,
+        worktreePath,
+        timeout: invocation.timeout ?? this.defaultTimeout,
+        extraPath: this.extraPath,
+        logger: this.logger,
+        model,
+        controls,
+        usageFilePath: uPath,
+        detectBackendError: result => isCopilotCliInvocationError(result.stderr)
+          ? result.stderr.trim() || 'Copilot CLI invocation failed'
+          : undefined,
+      });
+
+    const result = await runWith(usageFilePath);
+    if (
+      usageFilePath &&
+      !result.success &&
+      result.stderr.toLowerCase().includes('--usage-output-file') &&
+      isCopilotCliInvocationError(result.stderr)
+    ) {
+      this.supportsUsageOutputFile = false;
+      this.logger.warn('Copilot CLI does not support --usage-output-file; retrying without it');
+      return runWith(undefined);
+    }
+    return result;
   }
 }

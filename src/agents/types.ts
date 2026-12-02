@@ -196,7 +196,7 @@ export interface AgentResult {
   stderr: string;
 
   /** Token-usage breakdown reported by the agent. */
-  tokenUsage: { input: number; output: number; cachedInput?: number } | null;
+  tokenUsage: { input: number; output: number; cachedInput?: number; cacheWriteInput?: number } | null;
 
   /** Path to the output file(s) the agent produced. */
   outputPath: string;
@@ -627,6 +627,8 @@ export interface InvocationMetric {
   costUsd: number;
   /** Number of cached input tokens (subset of tokensPrompt), if available. */
   cachedTokens?: number;
+  /** Number of cache-write input tokens (subset of tokensPrompt), if available. */
+  cacheWriteTokens?: number;
   /** Estimated premium requests consumed (Copilot only), if available. */
   premiumRequests?: number;
   /** Model routing tier assigned to this invocation. */

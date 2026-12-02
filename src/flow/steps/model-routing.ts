@@ -241,21 +241,14 @@ export async function launchAgentWithEvents(
     taskId, phase: invocation.phase, invocationId,
   });
 
-  const onAbort = (): void => {
-    void Promise.resolve(ctx.terminateActiveProcesses()).catch(() => undefined);
-  };
   if (signal.aborted) {
-    await Promise.resolve(ctx.terminateActiveProcesses()).catch(() => undefined);
     throw new Error(`Agent ${invocation.agent} cancelled before launch`);
   }
-  signal.addEventListener('abort', onAbort, { once: true });
 
-  let result: AgentResult;
-  try {
-    result = await ctx.launcher.launchAgent(taggedInvocation, signal);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
+  // Only forward this invocation's AbortSignal to the launcher so aborting one
+  // invocation cancels only its own subprocess group rather than killing all
+  // active processes across the entire run.
+  const result = await ctx.launcher.launchAgent(taggedInvocation, signal);
 
   if (result.success) {
     ctx.logger.event({
@@ -278,7 +271,11 @@ export async function launchAgentWithEvents(
   const tokensOutput = result.tokenUsage?.output ?? 0;
   const tokensTotal = tokensInput + tokensOutput;
   const costEstimate = ctx.costEstimator.estimate(
-    model, tokensInput, tokensOutput, result.tokenUsage?.cachedInput,
+    model,
+    tokensInput,
+    tokensOutput,
+    result.tokenUsage?.cachedInput,
+    result.tokenUsage?.cacheWriteInput,
   );
 
   const routingTier = invocation.extensions?.routingTier;
@@ -307,6 +304,7 @@ export async function launchAgentWithEvents(
     model, tokensPrompt: tokensInput, tokensCompletion: tokensOutput, tokensTotal,
     costUsd: costEstimate.total,
     ...(result.tokenUsage?.cachedInput != null ? { cachedTokens: result.tokenUsage.cachedInput } : {}),
+    ...(result.tokenUsage?.cacheWriteInput != null ? { cacheWriteTokens: result.tokenUsage.cacheWriteInput } : {}),
     ...(result.extensions?.premiumRequests != null ? { premiumRequests: result.extensions.premiumRequests } : {}),
     ...(routingTier ? { routingTier, routingReason } : {}),
     ...(routingDecision ? { escalationCostUsd: routingDecision.incrementalCost } : {}),
