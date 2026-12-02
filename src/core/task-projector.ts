@@ -7,9 +7,9 @@
 
 import { realpathSync } from 'node:fs';
 import { join, posix } from 'node:path';
-import type { CodebaseSummary } from '@jafreck/lore';
+import { computeNonOverlappingLines, type CodebaseSummary } from '@jafreck/lore';
 import type { MigrationTask, CompilationUnit } from '../agents/types.js';
-import { computeClusterLines, type Cluster } from './scc-splitter.js';
+import { computeClusterLines, type Cluster, type SymbolInfo } from './scc-splitter.js';
 import { findSCCs } from './graph-clustering.js';
 
 /** A module in the condensed dependency summary for the planner agent. */
@@ -164,12 +164,15 @@ function buildAcceptanceCriteria(cluster: Cluster): string[] {
   return criteria;
 }
 
+const BEHAVIORAL_PARITY_CHECK =
+  'Public operations and behaviors match source semantics using idiomatic target signatures';
+
 function buildParityChecks(cluster: Cluster): string[] {
   const checks: string[] = [];
-  checks.push('Function signatures preserved across source→target boundary');
-  checks.push('All call sites to migrated symbols use correct argument types');
+  checks.push(BEHAVIORAL_PARITY_CHECK);
+  checks.push('All call sites to migrated symbols conform to target API contracts');
   if (cluster.symbols.some(s => s.kind === 'type' || s.kind === 'class' || s.kind === 'struct')) {
-    checks.push('Type definitions preserve public field names and types');
+    checks.push('Type definitions represent source data invariants using idiomatic target types');
   }
 
   const hasFunctions = cluster.symbols.some(
@@ -189,30 +192,170 @@ function buildParityChecks(cluster: Cluster): string[] {
   return checks;
 }
 
-function validateCompilationUnits(
+/**
+ * Build a lookup map from source path (both raw and normalized relative to `sourceRoot`)
+ * to compilation unit ID, rejecting duplicate unit IDs and conflicting file assignments.
+ */
+export function buildFileToUnitMap(
+  units: CompilationUnit[],
+  sourceRoot: string,
+): Map<string, string> {
+  const fileToUnit = new Map<string, string>();
+  const normalizedOwner = new Map<string, string>();
+  const seenUnitIds = new Set<string>();
+
+  for (const unit of units) {
+    if (seenUnitIds.has(unit.id)) {
+      throw new Error(`Duplicate compilation unit ID "${unit.id}"`);
+    }
+    seenUnitIds.add(unit.id);
+
+    for (const sf of unit.sourceFiles) {
+      const normalized = normalizeSourcePath(sf, sourceRoot);
+      const existingOwner = normalizedOwner.get(normalized);
+      if (existingOwner !== undefined && existingOwner !== unit.id) {
+        throw new Error(
+          `Duplicate compilation unit assignment for source file "${normalized}": ` +
+          `assigned to both "${existingOwner}" and "${unit.id}"`,
+        );
+      }
+      normalizedOwner.set(normalized, unit.id);
+      fileToUnit.set(sf, unit.id);
+      fileToUnit.set(normalized, unit.id);
+    }
+  }
+
+  return fileToUnit;
+}
+
+/**
+ * Validate structural integrity of a compilation-unit dependency graph:
+ * - unique unit IDs
+ * - no self-dependencies
+ * - no unknown `dependsOn` IDs
+ * - strictly acyclic (no compilation-unit SCCs)
+ */
+export function validateCompilationUnitGraph(units: CompilationUnit[]): void {
+  if (units.length === 0) return;
+
+  const validUnitIds = new Set<string>();
+  for (const unit of units) {
+    if (validUnitIds.has(unit.id)) {
+      throw new Error(`Duplicate compilation unit ID "${unit.id}"`);
+    }
+    validUnitIds.add(unit.id);
+  }
+
+  const adjacency = new Map<string, string[]>();
+  for (const unit of units) {
+    for (const depId of unit.dependsOn) {
+      if (depId === unit.id) {
+        throw new Error(`Compilation unit "${unit.id}" cannot depend on itself`);
+      }
+      if (!validUnitIds.has(depId)) {
+        throw new Error(`Compilation unit "${unit.id}" declares unknown dependency "${depId}"`);
+      }
+    }
+    adjacency.set(unit.id, [...new Set(unit.dependsOn)].sort());
+  }
+
+  const cycles = findSCCs(units.map(u => u.id), adjacency);
+  if (cycles.length > 0) {
+    const formatted = cycles
+      .map(scc => [...scc].sort().join(' <-> '))
+      .sort()
+      .join('; ');
+    throw new Error(
+      `Compilation unit dependency cycle detected: ${formatted}`,
+    );
+  }
+}
+
+export function validateCompilationUnits(
   tasks: MigrationTask[],
   units: CompilationUnit[],
   sourceRoot: string,
+  edgeContext?: {
+    symbols: SymbolInfo[];
+    symbolEdges: Map<number, Set<number>>;
+    fileIdToPath: Map<number, string>;
+  },
 ): CompilationUnit[] {
   if (units.length === 0) return [];
 
-  const clonedUnits = units.map(u => ({ ...u, dependsOn: [...u.dependsOn] }));
+  const fileToUnit = buildFileToUnitMap(units, sourceRoot);
+  const lookupUnitId = (sf: string): string | undefined =>
+    fileToUnit.get(sf) ?? fileToUnit.get(normalizeSourcePath(sf, sourceRoot));
 
-  const taskToUnit = new Map<string, string>();
-  for (const task of tasks) {
-    if (task.compilationUnit) taskToUnit.set(task.id, task.compilationUnit);
+  const clonedUnits = units.map(u => ({
+    ...u,
+    sourceFiles: [...u.sourceFiles],
+    dependsOn: [...new Set(u.dependsOn)].sort(),
+  }));
+
+  // Validate declared unit IDs and declared dependsOn references upfront
+  const validUnitIds = new Set(clonedUnits.map(u => u.id));
+  for (const unit of clonedUnits) {
+    for (const depId of unit.dependsOn) {
+      if (depId === unit.id) {
+        throw new Error(`Compilation unit "${unit.id}" cannot depend on itself`);
+      }
+      if (!validUnitIds.has(depId)) {
+        throw new Error(`Compilation unit "${unit.id}" declares unknown dependency "${depId}"`);
+      }
+    }
   }
 
   const actualCrossUnitDeps = new Map<string, Set<string>>();
-  for (const task of tasks) {
-    const myUnit = taskToUnit.get(task.id);
-    if (!myUnit) continue;
-    for (const depId of task.dependencies) {
-      const depUnit = taskToUnit.get(depId);
-      if (depUnit && depUnit !== myUnit) {
-        const deps = actualCrossUnitDeps.get(myUnit) ?? new Set();
-        deps.add(depUnit);
-        actualCrossUnitDeps.set(myUnit, deps);
+  const recordCrossUnitDep = (fromUnit: string | undefined, toUnit: string | undefined): void => {
+    if (!fromUnit || !toUnit || fromUnit === toUnit) return;
+    let deps = actualCrossUnitDeps.get(fromUnit);
+    if (!deps) {
+      deps = new Set();
+      actualCrossUnitDeps.set(fromUnit, deps);
+    }
+    deps.add(toUnit);
+  };
+
+  if (edgeContext) {
+    const symToUnit = new Map<number, string>();
+    for (const sym of edgeContext.symbols) {
+      const path = edgeContext.fileIdToPath.get(sym.fileId);
+      if (!path) continue;
+      const unitId = lookupUnitId(path);
+      if (unitId) symToUnit.set(sym.id, unitId);
+    }
+    for (const [fromSym, toSyms] of edgeContext.symbolEdges) {
+      const fromUnit = symToUnit.get(fromSym);
+      if (!fromUnit) continue;
+      for (const toSym of toSyms) {
+        recordCrossUnitDep(fromUnit, symToUnit.get(toSym));
+      }
+    }
+  } else {
+    const taskUnits = new Map<string, Set<string>>();
+    for (const task of tasks) {
+      const unitsForTask = new Set<string>();
+      for (const sf of task.sourceFiles) {
+        const u = lookupUnitId(sf);
+        if (u) unitsForTask.add(u);
+      }
+      if (unitsForTask.size === 0 && task.compilationUnit) {
+        unitsForTask.add(task.compilationUnit);
+      }
+      taskUnits.set(task.id, unitsForTask);
+    }
+    for (const task of tasks) {
+      const fromUnits = taskUnits.get(task.id);
+      if (!fromUnits) continue;
+      for (const depId of task.dependencies) {
+        const toUnits = taskUnits.get(depId);
+        if (!toUnits) continue;
+        for (const fromUnit of fromUnits) {
+          for (const toUnit of toUnits) {
+            recordCrossUnitDep(fromUnit, toUnit);
+          }
+        }
       }
     }
   }
@@ -239,16 +382,20 @@ function validateCompilationUnits(
   for (const task of tasks) {
     for (const sf of task.sourceFiles) allTaskFiles.add(sf);
   }
-  const uncoveredFiles = [...allTaskFiles].filter(
-    f => !coveredFiles.has(normalizeSourcePath(f, sourceRoot)),
-  );
+  const uncoveredFiles = [...allTaskFiles]
+    .filter(f => !coveredFiles.has(normalizeSourcePath(f, sourceRoot)))
+    .sort();
   if (uncoveredFiles.length > 0) {
-    console.warn(
-      `[task-graph-builder] ${uncoveredFiles.length} source file(s) appear in tasks but are not ` +
-      `covered by any compilation unit: ${uncoveredFiles.slice(0, 10).join(', ')}` +
-      (uncoveredFiles.length > 10 ? ` (+${uncoveredFiles.length - 10} more)` : ''),
+    const sample = uncoveredFiles.slice(0, 10).join(', ');
+    const suffix = uncoveredFiles.length > 10 ? ` (+${uncoveredFiles.length - 10} more)` : '';
+    throw new Error(
+      `Compilation unit validation failed: ${uncoveredFiles.length} source file(s) appear in tasks ` +
+      `but are not covered by any compilation unit: ${sample}${suffix}`,
     );
   }
+
+  // Verify the enriched compilation-unit dependency graph is strictly acyclic
+  validateCompilationUnitGraph(clonedUnits);
 
   return clonedUnits;
 }
@@ -322,7 +469,7 @@ export function projectEmptySymbolTasks(
       complexity: 'simple' as const,
       description: `Migrate ${f.path}`,
       acceptanceCriteria: ['Target code compiles without type errors'],
-      parityChecks: ['Function signatures preserved across source→target boundary'],
+      parityChecks: [BEHAVIORAL_PARITY_CHECK],
       ...(unitId ? { compilationUnit: unitId } : {}),
     };
   });
@@ -341,6 +488,9 @@ export function projectClustersToTasks(options: {
   sourceRoot: string;
   compilationUnits?: CompilationUnit[];
   fileToUnit: Map<string, string>;
+  maxLinesPerTask?: number;
+  symbols?: SymbolInfo[];
+  symbolEdges?: Map<number, Set<number>>;
 }): { tasks: MigrationTask[]; sccs: string[][]; compilationUnits: CompilationUnit[] } {
   const {
     clusters,
@@ -350,7 +500,25 @@ export function projectClustersToTasks(options: {
     sourceRoot,
     compilationUnits,
     fileToUnit,
+    maxLinesPerTask,
+    symbols,
+    symbolEdges,
   } = options;
+
+  const missingFileIds = new Set<number>();
+  for (const cluster of clusters) {
+    for (const sym of cluster.symbols) {
+      if (!fileIdToPath.has(sym.fileId)) {
+        missingFileIds.add(sym.fileId);
+      }
+    }
+  }
+  if (missingFileIds.size > 0) {
+    const sample = [...missingFileIds].slice(0, 10).join(', ');
+    throw new Error(
+      `Cannot project tasks: ${missingFileIds.size} symbol file ID(s) missing from file table (${sample})`,
+    );
+  }
 
   const tasks: MigrationTask[] = [];
   const clusterIdToTaskId = new Map<string, string>();
@@ -457,7 +625,7 @@ export function projectClustersToTasks(options: {
         ? ['All type definitions and function signatures are present', 'All function bodies are placeholders (no real implementation)']
         : buildAcceptanceCriteria(cluster),
       parityChecks: isStubs
-        ? ['Type signatures match source definitions']
+        ? ['Type definitions and stub signatures represent source API contracts idiomatically']
         : buildParityChecks(cluster),
       symbols: symbolEntries,
       totalLines,
@@ -480,8 +648,6 @@ export function projectClustersToTasks(options: {
     task.dependencies = [...deps].sort();
   }
 
-  const validatedUnits = validateCompilationUnits(tasks, compilationUnits ?? [], sourceRoot);
-
   // Assert task ID uniqueness
   const seenIds = new Set<string>();
   for (const t of tasks) {
@@ -497,8 +663,15 @@ export function projectClustersToTasks(options: {
   // Fix unreachable tasks by breaking one cycle edge per isolated component
   fixUnreachableTasks(tasks);
 
-  // Micro-task elision
-  elideMicroTasks(tasks);
+  // Micro-task elision (preserves unique symbol ownership across tasks)
+  elideMicroTasks(tasks, maxLinesPerTask);
+
+  const validatedUnits = validateCompilationUnits(
+    tasks,
+    compilationUnits ?? [],
+    sourceRoot,
+    symbols && symbolEdges ? { symbols, symbolEdges, fileIdToPath } : undefined,
+  );
 
   // Detect task-level SCCs and absorb orphan stubs tasks
   const sccs = detectTaskSCCsWithStubs(tasks);
@@ -549,73 +722,305 @@ function fixUnreachableTasks(tasks: MigrationTask[]): void {
   }
 }
 
-function elideMicroTasks(tasks: MigrationTask[]): void {
+function computeTaskSymbolLines(
+  symbols: NonNullable<MigrationTask['symbols']>,
+): number {
+  if (symbols.length === 0) return 0;
+  const fileIds = new Map<string, number>();
+  let nextFileId = 1;
+  const spans = symbols.map(sym => {
+    let fileId = fileIds.get(sym.file);
+    if (fileId === undefined) {
+      fileId = nextFileId++;
+      fileIds.set(sym.file, fileId);
+    }
+    return { fileId, startLine: sym.startLine, endLine: sym.endLine };
+  });
+  return computeNonOverlappingLines(spans);
+}
+
+function recomputeTaskRangesFromSymbols(task: MigrationTask): void {
+  const syms = task.symbols ?? [];
+  if (syms.length === 0) return;
+
+  const fileRanges: Record<string, { start: number; end: number }> = {};
+  for (const sym of syms) {
+    const existing = fileRanges[sym.file];
+    if (existing) {
+      existing.start = Math.min(existing.start, sym.startLine);
+      existing.end = Math.max(existing.end, sym.endLine);
+    } else {
+      fileRanges[sym.file] = { start: sym.startLine, end: sym.endLine };
+    }
+  }
+
+  const files = Object.keys(fileRanges);
+  if (files.length === 1) {
+    task.lineRange = fileRanges[files[0]!];
+    delete task.fileRanges;
+  } else if (files.length > 1) {
+    task.fileRanges = fileRanges;
+    let bestFile: string | undefined;
+    let bestSpan = 0;
+    for (const [file, range] of Object.entries(fileRanges)) {
+      const span = range.end - range.start + 1;
+      if (span > bestSpan) {
+        bestSpan = span;
+        bestFile = file;
+      }
+    }
+    if (bestFile) {
+      task.lineRange = fileRanges[bestFile];
+    }
+  }
+}
+
+function mergeElidedIntoOwner(owner: MigrationTask, elided: MigrationTask): void {
+  const combinedSymbols = [...(owner.symbols ?? []), ...(elided.symbols ?? [])];
+  if (combinedSymbols.length > 0) {
+    owner.symbols = combinedSymbols;
+  }
+
+  owner.sourceFiles = [...new Set([...owner.sourceFiles, ...elided.sourceFiles])].sort();
+  owner.targetFiles = [...new Set([...owner.targetFiles, ...elided.targetFiles])].sort();
+
+  recomputeTaskRangesFromSymbols(owner);
+
+  const combinedLines = combinedSymbols.length > 0
+    ? computeTaskSymbolLines(combinedSymbols)
+    : (owner.totalLines ?? 0) + (elided.totalLines ?? 0);
+  owner.totalLines = combinedLines;
+  owner.complexity = estimateComplexity(combinedLines);
+
+  const absorbedRefs = new Set<string>();
+  for (const sym of elided.symbols ?? []) {
+    absorbedRefs.add(`kb/${sym.file}#L${sym.startLine}-L${sym.endLine}`);
+  }
+  for (const ref of [...absorbedRefs].sort()) {
+    if (!owner.knowledgeBaseRef.includes(ref)) {
+      owner.knowledgeBaseRef = owner.knowledgeBaseRef
+        ? `${owner.knowledgeBaseRef}, ${ref}`
+        : ref;
+    }
+  }
+
+  // Merge parity checks and acceptance criteria while keeping symbol summary current
+  for (const check of elided.parityChecks) {
+    if (!owner.parityChecks.includes(check)) {
+      owner.parityChecks.push(check);
+    }
+  }
+  const symbolPrefix = 'All symbols correctly migrated: ';
+  const allSymNames = (owner.symbols ?? []).map(s => s.name).slice(0, 10);
+  if (allSymNames.length > 0) {
+    const symLine = `${symbolPrefix}${allSymNames.join(', ')}`;
+    const existingIdx = owner.acceptanceCriteria.findIndex(c => c.startsWith(symbolPrefix));
+    if (existingIdx >= 0) {
+      owner.acceptanceCriteria[existingIdx] = symLine;
+    } else {
+      owner.acceptanceCriteria.unshift(symLine);
+    }
+  }
+  for (const criterion of elided.acceptanceCriteria) {
+    if (criterion.startsWith(symbolPrefix)) continue;
+    if (!owner.acceptanceCriteria.includes(criterion)) {
+      owner.acceptanceCriteria.push(criterion);
+    }
+  }
+}
+
+function elideMicroTasks(tasks: MigrationTask[], maxLinesPerTask?: number): void {
   const MICRO_ELISION_LINES = 30;
-  const taskIdx = new Map(tasks.map(t => [t.id, t]));
+  const taskMap = new Map<string, MigrationTask>(tasks.map(t => [t.id, t]));
+  const taskOrder = new Map<string, number>(tasks.map((t, idx) => [t.id, idx]));
 
   const dependants = new Map<string, Set<string>>();
   for (const t of tasks) {
-    for (const dep of t.dependencies) {
-      if (!dependants.has(dep)) dependants.set(dep, new Set());
-      dependants.get(dep)!.add(t.id);
-    }
+    dependants.set(t.id, new Set());
   }
-
-  const microTaskIds = new Set<string>();
   for (const t of tasks) {
-    if (t.name.startsWith('[stubs]')) continue;
+    for (const dep of t.dependencies) {
+      dependants.get(dep)?.add(t.id);
+    }
+  }
+
+  const canReach = (src: string, dst: string): boolean => {
+    if (src === dst) return true;
+    const visited = new Set<string>([src]);
+    const queue: string[] = [];
+    for (const dep of taskMap.get(src)?.dependencies ?? []) {
+      if (dep === dst) return true;
+      if (!visited.has(dep)) {
+        visited.add(dep);
+        queue.push(dep);
+      }
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const curr = queue[head++]!;
+      for (const next of taskMap.get(curr)?.dependencies ?? []) {
+        if (next === dst) return true;
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  };
+
+  // True iff `src` can reach `dst` via a directed path of length >= 2 (not using the direct edge src -> dst).
+  const hasIndirectPath = (src: string, dst: string): boolean => {
+    const srcDeps = taskMap.get(src)?.dependencies;
+    if (!srcDeps || srcDeps.length === 0) return false;
+    const visited = new Set<string>([src]);
+    const queue: string[] = [];
+    for (const dep of srcDeps) {
+      if (dep !== dst && !visited.has(dep)) {
+        visited.add(dep);
+        queue.push(dep);
+      }
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const curr = queue[head++]!;
+      for (const next of taskMap.get(curr)?.dependencies ?? []) {
+        if (next === dst) return true;
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  };
+
+  const isInCycle = (id: string): boolean => {
+    for (const dep of taskMap.get(id)?.dependencies ?? []) {
+      if (canReach(dep, id)) return true;
+    }
+    return false;
+  };
+
+  const isMicroCandidate = (t: MigrationTask): boolean => {
+    if (t.name.startsWith('[stubs]')) return false;
     const tLines = t.totalLines ?? 0;
-    if (tLines > MICRO_ELISION_LINES || tLines === 0) continue;
-    const numDependants = dependants.get(t.id)?.size ?? 0;
-    if (numDependants > 10) continue;
-    microTaskIds.add(t.id);
-  }
+    if (tLines <= 0 || tLines > MICRO_ELISION_LINES) return false;
+    const depSet = dependants.get(t.id);
+    if (!depSet || depSet.size === 0 || depSet.size > 10) return false;
+    return true;
+  };
 
-  const elisionIds = new Set<string>();
-  for (const task of tasks) {
-    if (microTaskIds.has(task.id)) continue;
-    const pending = task.dependencies.filter(dependency => microTaskIds.has(dependency));
-    while (pending.length > 0) {
-      const dependency = pending.pop()!;
-      if (elisionIds.has(dependency)) continue;
-      elisionIds.add(dependency);
-      const nested = taskIdx.get(dependency)?.dependencies ?? [];
-      pending.push(...nested.filter(candidate => microTaskIds.has(candidate)));
+  const foldIntoOwner = (elided: MigrationTask, owner: MigrationTask): void => {
+    const elidedDependants = [...(dependants.get(elided.id) ?? [])];
+
+    // Transfer symbols, files, ranges, totalLines, and metadata to the single owner
+    mergeElidedIntoOwner(owner, elided);
+
+    // Owner inherits elided's dependencies (excluding itself and elided)
+    const ownerDeps = new Set(owner.dependencies);
+    ownerDeps.delete(elided.id);
+    for (const dep of elided.dependencies) {
+      if (dep !== owner.id && dep !== elided.id && taskMap.has(dep)) {
+        ownerDeps.add(dep);
+      }
+    }
+    owner.dependencies = [...ownerDeps].sort();
+
+    // Update reverse edges for elided's dependencies
+    for (const dep of elided.dependencies) {
+      const depConsumers = dependants.get(dep);
+      if (!depConsumers) continue;
+      depConsumers.delete(elided.id);
+      if (dep !== owner.id) {
+        depConsumers.add(owner.id);
+      }
+    }
+
+    // Rewire every other consumer of elided to depend on the single owner
+    const ownerConsumers = dependants.get(owner.id)!;
+    for (const consumerId of elidedDependants) {
+      if (consumerId === owner.id) continue;
+      const consumer = taskMap.get(consumerId);
+      if (!consumer) continue;
+      const updated = new Set(consumer.dependencies);
+      updated.delete(elided.id);
+      if (consumerId !== owner.id) {
+        updated.add(owner.id);
+        ownerConsumers.add(consumerId);
+      }
+      consumer.dependencies = [...updated].sort();
+    }
+
+    dependants.delete(elided.id);
+    taskMap.delete(elided.id);
+  };
+
+  let progress = true;
+  while (progress) {
+    progress = false;
+
+    const microIds = new Set<string>();
+    for (const t of taskMap.values()) {
+      if (isMicroCandidate(t)) microIds.add(t.id);
+    }
+    if (microIds.size === 0) break;
+
+    // Order micro-tasks top-down (those with no micro-task dependants first)
+    // so chains like consumer -> outer -> inner fold outer into consumer first.
+    const orderedCandidates = [...microIds].sort((a, b) => {
+      const aHasMicroDependant = [...(dependants.get(a) ?? [])].some(d => microIds.has(d)) ? 1 : 0;
+      const bHasMicroDependant = [...(dependants.get(b) ?? [])].some(d => microIds.has(d)) ? 1 : 0;
+      return aHasMicroDependant - bHasMicroDependant || (taskOrder.get(a)! - taskOrder.get(b)!);
+    });
+
+    for (const candidateId of orderedCandidates) {
+      const candidate = taskMap.get(candidateId);
+      if (!candidate || !isMicroCandidate(candidate)) continue;
+      if (isInCycle(candidateId)) continue;
+
+      const consumerIds = [...(dependants.get(candidateId) ?? [])]
+        .filter(cid => taskMap.has(cid))
+        .sort((a, b) => {
+          const aIsMicro = microIds.has(a) ? 1 : 0;
+          const bIsMicro = microIds.has(b) ? 1 : 0;
+          return aIsMicro - bIsMicro || (taskOrder.get(a)! - taskOrder.get(b)!);
+        });
+
+      let chosenOwner: MigrationTask | undefined;
+      for (const cid of consumerIds) {
+        const consumer = taskMap.get(cid)!;
+        if (consumer.name.startsWith('[stubs]')) continue;
+        if ((consumer.totalLines ?? 0) <= MICRO_ELISION_LINES) continue;
+        if (consumer.compilationUnit !== candidate.compilationUnit) continue;
+
+        if (maxLinesPerTask !== undefined) {
+          const combinedSymbols = [...(consumer.symbols ?? []), ...(candidate.symbols ?? [])];
+          const combinedLines = combinedSymbols.length > 0
+            ? computeTaskSymbolLines(combinedSymbols)
+            : (consumer.totalLines ?? 0) + (candidate.totalLines ?? 0);
+          if (combinedLines > maxLinesPerTask) continue;
+        }
+
+        // Cycle safety: contracting consumer -> candidate into consumer creates
+        // no cycle iff candidate cannot reach consumer and consumer has no
+        // indirect path (>= 2 hops) to candidate.
+        if (canReach(candidateId, cid)) continue;
+        if (hasIndirectPath(cid, candidateId)) continue;
+
+        chosenOwner = consumer;
+        break;
+      }
+
+      if (chosenOwner) {
+        foldIntoOwner(candidate, chosenOwner);
+        progress = true;
+        break;
+      }
     }
   }
 
-  if (elisionIds.size === 0) return;
-
-  for (const consumer of tasks) {
-    if (elisionIds.has(consumer.id)) continue;
-    const expandedDependencies = new Set<string>();
-    const absorbedRefs = new Set<string>();
-    const visited = new Set<string>();
-    const expand = (dependency: string): void => {
-      if (!elisionIds.has(dependency)) {
-        if (dependency !== consumer.id) expandedDependencies.add(dependency);
-        return;
-      }
-      if (visited.has(dependency)) return;
-      visited.add(dependency);
-      const elided = taskIdx.get(dependency);
-      if (!elided) return;
-      for (const symbol of elided.symbols ?? []) {
-        absorbedRefs.add(`kb/${symbol.file}#L${symbol.startLine}-L${symbol.endLine}`);
-      }
-      for (const nestedDependency of elided.dependencies) expand(nestedDependency);
-    };
-
-    for (const dependency of consumer.dependencies) expand(dependency);
-    consumer.dependencies = [...expandedDependencies].sort();
-    for (const ref of [...absorbedRefs].sort()) {
-      if (!consumer.knowledgeBaseRef.includes(ref)) {
-        consumer.knowledgeBaseRef += ', ' + ref;
-      }
-    }
-  }
-
-  const remaining = tasks.filter(t => !elisionIds.has(t.id));
+  const remaining = tasks.filter(t => taskMap.has(t.id));
   tasks.length = 0;
   tasks.push(...remaining);
 }

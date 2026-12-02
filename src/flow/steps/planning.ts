@@ -22,7 +22,6 @@ import { generateScaffold } from '../../core/scaffold.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
 import { persistTaskGraphArtifacts, type TaskGraphArtifactRef } from './task-graph.js';
 import { PHASE } from '../phases.js';
-import { recordAdvisoryFailure } from '../failure-policy.js';
 
 const PHASE3_SCAFFOLD_SCOPE = 'phase-3-scaffold';
 
@@ -220,7 +219,7 @@ export async function runPhase3Scaffold(
     const units = await readJson<CompilationUnit[]>(compilationUnitsFile);
     if (units.length > 0) {
       ctx.logger.info(`Scaffolding target repo from ${units.length} compilation unit(s)…`);
-      const scaffoldResult = await generateScaffold({
+      await generateScaffold({
         outputPath: ctx.config.target.outputPath,
         targetLanguage: ctx.config.target.language,
         targetFramework: ctx.config.target.framework,
@@ -229,20 +228,21 @@ export async function runPhase3Scaffold(
         buildCommand: ctx.config.target.buildCommand,
       }, ctx.logger);
 
-      if (ctx.config.target.buildCommand && scaffoldResult.filesCreated > 0) {
+      if (ctx.config.target.buildCommand) {
         ctx.logger.info('Verifying scaffold compiles…');
         const buildResult = await runCommand(
           ctx, 'build', ctx.config.target.buildCommand, 'scaffold-verify', flowCtx.signal,
         );
         if (!buildResult.success) {
-          recordAdvisoryFailure(
-            ctx,
-            'scaffold-verification',
-            new Error(`Scaffold build verification failed: ${buildResult.error ?? 'unknown'}`),
-          );
-        } else {
-          ctx.logger.info('Scaffold builds successfully');
+          assertPhaseSuccess({
+            phase: 3,
+            name: 'Migration Strategy',
+            success: false,
+            duration: Date.now() - start,
+            error: `Scaffold build verification failed: ${buildResult.error ?? 'unknown'}`,
+          });
         }
+        ctx.logger.info('Scaffold builds successfully');
       }
     }
 

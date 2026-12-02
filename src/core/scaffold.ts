@@ -16,6 +16,7 @@ import { writeFile, mkdir } from 'node:fs/promises';
 import type { CompilationUnit } from '../agents/types.js';
 import type { Logger } from '../logging/logger.js';
 import { fileExists } from '../util/fs.js';
+import { validateCompilationUnitGraph } from './task-projector.js';
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 
@@ -62,6 +63,8 @@ export async function generateScaffold(
     logger.info('No compilation units — skipping scaffold');
     return result;
   }
+
+  validateCompilationUnitGraph(compilationUnits);
 
   // 1. Create root output directory
   await mkdirSafe(outputPath, result);

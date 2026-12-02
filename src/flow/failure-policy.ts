@@ -6,7 +6,6 @@ export type FailurePolicy = 'fatal' | 'blocked-domain-outcome' | 'advisory';
 export const ADVISORY_OPERATIONS = [
   'dependency-summary',
   'scaffold-generation',
-  'scaffold-verification',
   'target-index-enrichment',
   'target-kb-server',
 ] as const;

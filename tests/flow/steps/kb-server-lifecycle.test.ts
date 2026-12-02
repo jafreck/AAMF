@@ -78,8 +78,8 @@ describe('KB server failure policy', () => {
       '[advisory:target-kb-server] target bind failed',
     );
 
-    recordAdvisoryFailure(env.ctx, 'scaffold-verification', 'non-error string');
-    expect(warn).toHaveBeenCalledWith('[advisory:scaffold-verification] non-error string');
+    recordAdvisoryFailure(env.ctx, 'dependency-summary', 'non-error string');
+    expect(warn).toHaveBeenCalledWith('[advisory:dependency-summary] non-error string');
   });
 
   it('no-ops when already started and auto-starts target KB server when target DB exists', async () => {
