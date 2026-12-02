@@ -20,6 +20,7 @@ import {
   type SymbolInfo,
 } from './scc-splitter.js';
 import {
+  normalizeSourcePath,
   projectClustersToTasks,
   projectEmptySymbolTasks,
   projectLoreCodebaseSummary,
@@ -91,7 +92,10 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
     const fileToUnit = new Map<string, string>();
     if (compilationUnits) {
       for (const unit of compilationUnits) {
-        for (const sf of unit.sourceFiles) fileToUnit.set(sf, unit.id);
+        for (const sf of unit.sourceFiles) {
+          fileToUnit.set(sf, unit.id);
+          fileToUnit.set(normalizeSourcePath(sf, sourceRoot), unit.id);
+        }
       }
     }
 
@@ -102,7 +106,7 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
     }));
 
     if (symInfos.length === 0) {
-      const tasks = projectEmptySymbolTasks(files, targetLanguage, outputPath, sourceRoot, fileToUnit);
+      const tasks = projectEmptySymbolTasks(files, targetLanguage, outputPath, sourceRoot, fileToUnit, compilationUnits);
       return { tasks, sccs: [], compilationUnits: compilationUnits ?? [] };
     }
 

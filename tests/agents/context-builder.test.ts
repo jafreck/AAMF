@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { ContextBuilder } from '../../src/agents/context-builder.js';
 import { AgentContext } from '../../src/agents/types.js';
@@ -56,6 +56,8 @@ describe('ContextBuilder', () => {
       kbTargetDbFile: join(root, 'kb-target.db'),
       knowledgeBaseDir: join(root, 'knowledge-base'),
       dependencySummaryFile: join(artifactsPlanningDir, 'dependency-summary.json'),
+      strategyFile: join(artifactsPlanningDir, 'strategy.md'),
+      adjudicationResultFile: join(artifactsDir, 'adjudication', 'adjudication-result.md'),
       migrationPlanFile: join(artifactsPlanningDir, 'migration-plan.md'),
       competingStrategiesFile: join(artifactsPlanningDir, 'competing-strategies.md'),
       finalParityReportFile: join(artifactsParityDir, 'final-parity-report.md'),
@@ -300,7 +302,9 @@ describe('ContextBuilder', () => {
       expect(context.inputFiles).not.toContain('/tmp/parity/task-001.md');
     });
 
-    it('should not add recovery inputFiles for code-migrator without remediationContext', async () => {
+    it('should not add recovery inputFiles or nonexistent migration-plan.md for code-migrator without remediationContext', async () => {
+      await ensureDir(paths.artifactsPlanningDir);
+      await writeFile(paths.strategyFile, '# Strategy\n');
       const { contextPath } = await builder.buildContext('code-migrator', 4, 'task-001', {
         sourceFiles: ['src/auth.py'],
         targetFiles: ['src/auth.ts'],
@@ -308,11 +312,76 @@ describe('ContextBuilder', () => {
       });
       const context = await readJson<AgentContext>(contextPath);
 
-      // Task files and the migration plan are inputs; kbEntry stays structured.
+      // Task files and existing strategy.md are inputs; nonexistent migration-plan.md and synthetic kbEntry are excluded.
       expect(context.inputFiles).toEqual(expect.arrayContaining([
-        'src/auth.py', 'src/auth.ts', paths.migrationPlanFile,
+        'src/auth.py', 'src/auth.ts', paths.strategyFile,
       ]));
+      expect(context.inputFiles).not.toContain(paths.migrationPlanFile);
       expect(context.inputFiles).not.toContain('kb/auth.md');
+    });
+
+    it('should thread strategy.md, adjudication-result.md, and KB docs into Phase 4 contexts when present on disk', async () => {
+      const kbIndex = join(paths.knowledgeBaseDir, 'index.md');
+      const kbPatterns = join(paths.knowledgeBaseDir, 'patterns.md');
+      await ensureDir(paths.artifactsPlanningDir);
+      await ensureDir(paths.artifactsAdjudicationDir);
+      await ensureDir(paths.knowledgeBaseDir);
+      await writeFile(paths.strategyFile, '# Strategy\n');
+      await writeFile(paths.adjudicationResultFile, '# Adjudication\n');
+      await writeFile(kbIndex, '# KB Index\n');
+      await writeFile(kbPatterns, '# KB Patterns\n');
+
+      for (const agent of ['code-migrator', 'parity-verifier', 'test-writer', 'parity-failure-resolver'] as const) {
+        const { contextPath } = await builder.buildContext(agent, 4, 'task-001', {
+          sourceFiles: ['src/auth.py'],
+          targetFiles: ['src/auth.ts'],
+          ...(agent === 'test-writer' ? { testType: 'unit' as const } : {}),
+          ...(agent === 'parity-failure-resolver' ? { attemptNumber: 1 } : {}),
+          taskScope: {
+            description: 'Migrate auth',
+            compilationUnit: 'core',
+          },
+        });
+        const context = await readJson<AgentContext>(contextPath);
+
+        expect(context.inputFiles).toEqual(expect.arrayContaining([
+          'src/auth.py',
+          'src/auth.ts',
+          paths.strategyFile,
+          paths.adjudicationResultFile,
+          kbIndex,
+          kbPatterns,
+        ]));
+        expect(context.inputFiles).not.toContain(paths.migrationPlanFile);
+        expect((context.payload?.taskScope as Record<string, unknown> | undefined)?.compilationUnit).toBe('core');
+      }
+    });
+
+    it('should omit optional adjudication-result.md and patterns.md when absent on disk', async () => {
+      const kbIndex = join(paths.knowledgeBaseDir, 'index.md');
+      const kbPatterns = join(paths.knowledgeBaseDir, 'patterns.md');
+      await ensureDir(paths.artifactsPlanningDir);
+      await ensureDir(paths.knowledgeBaseDir);
+      await writeFile(paths.strategyFile, '# Strategy\n');
+      await writeFile(kbIndex, '# KB Index\n');
+
+      const { contextPath } = await builder.buildContext('parity-verifier', 4, 'task-001', {
+        sourceFiles: ['src/auth.py'],
+        targetFiles: ['src/auth.ts'],
+        taskPlanSlice: '/tmp/slice.md',
+      });
+      const context = await readJson<AgentContext>(contextPath);
+
+      expect(context.inputFiles).toEqual(expect.arrayContaining([
+        'src/auth.py',
+        'src/auth.ts',
+        '/tmp/slice.md',
+        paths.strategyFile,
+        kbIndex,
+      ]));
+      expect(context.inputFiles).not.toContain(paths.adjudicationResultFile);
+      expect(context.inputFiles).not.toContain(kbPatterns);
+      expect(context.inputFiles).not.toContain(paths.migrationPlanFile);
     });
 
     it('should prioritize nested remediationContext payload for code-migrator when both shapes are provided', async () => {

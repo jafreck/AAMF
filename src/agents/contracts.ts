@@ -29,6 +29,7 @@ const TaskScopeSchema = z.object({
   parityChecks: StringArraySchema.optional(),
   lineRange: z.object({ start: z.number().int(), end: z.number().int() }).optional(),
   symbols: z.array(LooseObjectSchema).optional(),
+  compilationUnit: z.string().min(1).optional(),
 }).passthrough();
 
 const RemediationContextSchema = z.object({

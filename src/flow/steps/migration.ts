@@ -46,26 +46,28 @@ export { computeTopologicalWaves, computeEpochs, type Epoch };
 // ─── Task Discovery & SCC-Aware Ordering ─────────────────────────────
 
 /**
- * Resolve migration tasks from the task-graph output, context, or filesystem.
+ * Resolve migration tasks from the latest task-graph context (updated by
+ * Phase 3 when compilation units trigger re-projection), persisted
+ * `tasks-merged.json` on disk (preferred over stale Phase 1 step output on
+ * resume), Phase 1 step output, or legacy `migration-plan.md`.
  */
 async function discoverTasks(
   ctx: MigrationFlowContext,
   input?: TaskGraphOutput,
 ): Promise<MigrationTask[] | null> {
-  if (input?.tasks && Array.isArray(input.tasks)) return normalizeTaskDependencies(ctx, input.tasks);
   if (ctx.phase1TaskGraphResult?.extensions.outputParsed && Array.isArray(ctx.phase1TaskGraphResult.extensions.structuredOutput?.['tasks'])) {
     return normalizeTaskDependencies(
       ctx,
       ctx.phase1TaskGraphResult.extensions.structuredOutput['tasks'] as MigrationTask[],
     );
   }
+  const mergedPlanPath = join(ctx.paths.artifactsPlanningDir, 'tasks-merged.json');
+  if (await fileExists(mergedPlanPath)) {
+    return normalizeTaskDependencies(ctx, await readJson<MigrationTask[]>(mergedPlanPath));
+  }
+  if (input?.tasks && Array.isArray(input.tasks)) return normalizeTaskDependencies(ctx, input.tasks);
   const planPath = ctx.paths.migrationPlanFile;
   if (!(await fileExists(planPath))) {
-    const mergedPlanPath = join(ctx.paths.artifactsPlanningDir, 'tasks-merged.json');
-    if (await fileExists(mergedPlanPath)) {
-      ctx.logger.warn('Task graph step output unavailable — falling back to tasks-merged.json');
-      return normalizeTaskDependencies(ctx, await readJson<MigrationTask[]>(mergedPlanPath));
-    }
     return null; // No plan found
   }
   ctx.logger.warn('Task graph step output unavailable — falling back to parseMigrationPlan');
@@ -96,9 +98,14 @@ async function sortTasksSccAware(
   tasks: MigrationTask[],
   input?: TaskGraphOutput,
 ): Promise<MigrationTask[]> {
-  let sccs: string[][] = input?.sccs ??
-    (ctx.phase1TaskGraphResult?.extensions.structuredOutput?.['sccs'] as string[][] | undefined) ?? [];
-  if (sccs.length === 0) {
+  let sccs: string[][] | undefined;
+  const structuredSccs = ctx.phase1TaskGraphResult?.extensions.outputParsed
+    ? ctx.phase1TaskGraphResult.extensions.structuredOutput?.['sccs']
+    : undefined;
+  if (Array.isArray(structuredSccs)) {
+    sccs = structuredSccs as string[][];
+  }
+  if (!sccs) {
     const sccsFile = join(ctx.paths.artifactsPlanningDir, 'sccs.json');
     if (await fileExists(sccsFile)) {
       try {
@@ -109,6 +116,7 @@ async function sortTasksSccAware(
       }
     }
   }
+  sccs ??= input?.sccs ?? [];
   if (sccs.length === 0) return TaskQueue.topologicalSort(tasks);
   const sccMembership = new Map<string, string[]>();
   for (const scc of sccs) for (const id of scc) sccMembership.set(id, scc);

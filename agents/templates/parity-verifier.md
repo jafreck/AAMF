@@ -17,7 +17,7 @@ When `taskScope` is absent, apply full source-to-target parity analysis as descr
 
 - `payload.sourceFiles`: every source file in the migration task.
 - `payload.targetFiles`: every corresponding target file in the migration task.
-- `inputFiles`: both complete arrays plus the applicable task-plan slice.
+- `inputFiles`: both complete arrays plus the migration strategy (`strategy.md`, and `adjudication-result.md` when present) and knowledge base docs (`knowledge-base/index.md`, and `knowledge-base/patterns.md` when present).
 
 Inspect **every** file in both arrays. A task is not verified when only the first
 source/target pair has been compared.

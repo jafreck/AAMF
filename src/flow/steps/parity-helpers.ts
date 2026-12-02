@@ -64,6 +64,7 @@ export function taskScopePayload(task: MigrationTask): Record<string, unknown> {
       ...(task.lineRange ? { lineRange: task.lineRange } : {}),
       ...(task.symbols ? { symbols: task.symbols } : {}),
       ...(task.knowledgeBaseRef ? { knowledgeBaseRef: task.knowledgeBaseRef } : {}),
+      ...(task.compilationUnit ? { compilationUnit: task.compilationUnit } : {}),
     },
   };
 }
