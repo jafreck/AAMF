@@ -43,6 +43,8 @@ export interface MetricsAggregate {
   totalCachedTokens: number;
   /** Total premium requests consumed across all invocations (Copilot only, when available). */
   totalPremiumRequests: number;
+  /** Number of invocations where structured token usage was unavailable. */
+  missingUsageCount: number;
   tokensByAgent: Record<string, number>;
   costByAgent: Record<string, number>;
   peakParallelInvocations: number;
@@ -182,6 +184,7 @@ export class MetricsCollector {
     let totalCost = 0;
     let totalCachedTokens = 0;
     let totalPremiumRequests = 0;
+    let missingUsageCount = 0;
 
     const escalationsByTier: Record<string, number> = {};
     let escalationCount = 0;
@@ -200,6 +203,9 @@ export class MetricsCollector {
       }
       if (m.premiumRequests != null) {
         totalPremiumRequests += m.premiumRequests;
+      }
+      if (m.tokenUsageSource === 'unavailable') {
+        missingUsageCount++;
       }
 
       if (m.wasRetry) {
@@ -256,6 +262,7 @@ export class MetricsCollector {
       totalCost,
       totalCachedTokens,
       totalPremiumRequests,
+      missingUsageCount,
       tokensByAgent,
       costByAgent,
       peakParallelInvocations: peak,

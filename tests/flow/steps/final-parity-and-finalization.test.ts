@@ -465,9 +465,7 @@ describe('launchE2eSuiteWriters', () => {
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 
-    // Need to write the test plan in the target output
-    const outputPath = env.ctx.config.target.outputPath;
-    await writeE2eTestPlan(outputPath, [
+    await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [
       { id: 'suite-001', name: 'Auth E2E' },
       { id: 'suite-002', name: 'API E2E' },
       { id: 'suite-003', name: 'UI E2E' },
@@ -487,8 +485,7 @@ describe('launchE2eSuiteWriters', () => {
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 
-    const outputPath = env.ctx.config.target.outputPath;
-    await writeE2eTestPlan(outputPath, [
+    await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [
       { id: 'suite-001', name: 'Auth E2E' },
       { id: 'suite-002', name: 'API E2E' },
     ]);
@@ -564,7 +561,7 @@ describe('launchDocWriter', () => {
     const baselineHead = git('rev-parse', 'HEAD');
 
     await launchE2eTestCrafter(env.flowCtx);
-    await writeE2eTestPlan(targetDir, [{ id: 'suite-001', name: 'Auth E2E' }]);
+    await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [{ id: 'suite-001', name: 'Auth E2E' }]);
     await launchE2eSuiteWriters(env.flowCtx);
     await launchDocWriter(env.flowCtx);
 
@@ -610,9 +607,8 @@ describe('launchDocWriter', () => {
         testCommand: 'npm test',
       },
     });
-    const targetDir = env.ctx.config.target.outputPath;
     await launchE2eTestCrafter(env.flowCtx);
-    await writeE2eTestPlan(targetDir, [{ id: 'suite-001', name: 'Auth E2E' }]);
+    await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [{ id: 'suite-001', name: 'Auth E2E' }]);
     await launchE2eSuiteWriters(env.flowCtx);
     await launchDocWriter(env.flowCtx);
 
@@ -628,7 +624,7 @@ describe('launchDocWriter', () => {
     try {
       await expect(promotePhase6Changes(env.flowCtx)).rejects.toThrow(/Phase 6 test gate failed/);
       expect(await env.ctx.targetChanges.has('phase-6-finalization')).toBe(false);
-      expect(await fileExists(join(targetDir, 'e2e', 'broken.test.ts'))).toBe(false);
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'e2e', 'broken.test.ts'))).toBe(false);
     } finally {
       spawnSpy.mockRestore();
     }

@@ -149,7 +149,7 @@ Create a `migration.config.json` file in your project root. Below is a full refe
 | `options.buildConcurrency` | `integer (0–10)` | `1` | Max concurrent build/test commands. 0 = uses `maxParallelAgents`. |
 | `options.executionMode` | `'per-task' \| 'wave-barrier' \| 'sync-epoch'` | `'per-task'` | Phase 4 scheduler mode. |
 | `options.waveControl.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix iterations per wave before halting. `0` = unlimited. |
-| `options.qualityPolicy` | `'strict' \| 'balanced' \| 'deferred-strict'` | `'strict'` | Quality gating policy for wave-end validation. |
+| `options.qualityPolicy` | `'strict' \| 'advisory'` | `'strict'` | Quality gating policy for Phase 4 intermediate checks (`strict` enforces per-task build/lint/test/parity recovery; `advisory` warns and defers intermediate checks). Final verification gates in Phases 5–7 are always mandatory. |
 | `options.maxInfraRetries` | `integer (0–10)` | `3` | Max retries for infrastructure errors (OOM, network, etc.). Does not consume `maxRetriesPerTask`. |
 
 #### KB Indexing (Phase 0)

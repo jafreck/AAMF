@@ -21,6 +21,7 @@ import { launchAgentWithEvents, recordTokens } from './model-routing.js';
 export {
   AVG_TOKENS_PER_TASK,
   RETRY_OVERHEAD_MULTIPLIER,
+  RoutingBudgetTracker,
   computeEscalationIncrementalCost,
   getConfiguredRuntimeModel,
   getRuntimeTimeout,
@@ -205,11 +206,7 @@ export async function runParallelInvocations(
 // ─── Quality Gate & Budget Helpers ─────────────────────────────────────
 
 export function getQualityGateMode(ctx: MigrationFlowContext): QualityGateMode {
-  const policy = ctx.config.options.qualityPolicy;
-  if (policy === 'strict') return 'enforce';
-  if (policy === 'balanced') return 'advisory';
-  if (policy === 'deferred-strict') return 'advisory';
-  return 'skip';
+  return ctx.config.options.qualityPolicy === 'advisory' ? 'advisory' : 'enforce';
 }
 
 /** Returns true if budget is OK, false if exceeded. */

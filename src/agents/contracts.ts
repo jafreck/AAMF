@@ -192,7 +192,7 @@ export const AGENT_CONTEXT_SCHEMAS = {
   'test-writer': taskContextSchema('test-writer', PayloadSchemas['test-writer']),
   'parity-failure-resolver': taskContextSchema('parity-failure-resolver', PayloadSchemas['parity-failure-resolver']),
   'final-parity-checker': contextSchema('final-parity-checker', PayloadSchemas['final-parity-checker']).extend({ outputPath: z.never().optional() }),
-  'e2e-test-crafter': contextSchema('e2e-test-crafter', PayloadSchemas['e2e-test-crafter']),
+  'e2e-test-crafter': contextSchema('e2e-test-crafter', PayloadSchemas['e2e-test-crafter']).extend({ outputPath: z.never().optional() }),
   'documentation-writer': contextSchema('documentation-writer', PayloadSchemas['documentation-writer']),
   'idiomatic-reviewer': taskContextSchema('idiomatic-reviewer', PayloadSchemas['idiomatic-reviewer']).extend({ outputPath: z.never().optional() }),
   'idiomatic-planner': contextSchema('idiomatic-planner', PayloadSchemas['idiomatic-planner']).extend({ outputPath: z.never().optional() }),

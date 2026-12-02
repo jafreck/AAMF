@@ -276,8 +276,9 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(kbEntry!.hasDenyShell).toBe(true);
 
     expect(crafterEntry).toBeDefined();
-    expect(crafterEntry!.verifiedParentDirs).toContain(join(fixture.targetDir, 'e2e'));
+    expect(crafterEntry!.verifiedParentDirs).toEqual([]);
     expect(crafterEntry!.hasDenyShell).toBe(true);
+    expect(await fileExists(join(paths.artifactsPlanningDir, 'e2e-test-plan.json'))).toBe(true);
 
     expect(docEntry).toBeDefined();
     expect(docEntry!.verifiedParentDirs).toContain(join(fixture.targetDir, 'docs'));
@@ -480,7 +481,7 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(resumedTrace.some(entry => entry.agent === 'e2e-test-crafter' && entry.phase === 6)).toBe(true);
     expect(resumedTrace.some(entry => entry.agent === 'documentation-writer' && entry.phase === 6)).toBe(true);
 
-    expect(await fileExists(join(fixture.targetDir, 'e2e', 'e2e-test-plan.md'))).toBe(true);
+    expect(await fileExists(join(paths.artifactsPlanningDir, 'e2e-test-plan.json'))).toBe(true);
     expect(await fileExists(join(fixture.targetDir, 'docs', 'migration-guide.md'))).toBe(true);
   }, 60_000);
 

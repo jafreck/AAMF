@@ -813,34 +813,8 @@ export class CompiledScriptedLauncher implements RuntimeAgentLauncher {
         break;
       }
 
-      case 'e2e-test-crafter': {
-        await write(
-          join(targetRoot, 'e2e', 'e2e-test-plan.md'),
-          [
-            '# E2E Test Plan',
-            '',
-            '### Suite: suite-001 - Compiled CLI Workflow',
-            '',
-            '**Purpose:** Verify end-to-end report formatting and CLI output.',
-            '',
-            '**Target Files:**',
-            '- packages/app/src/app/formatter.ts',
-            '- packages/app/src/app/cli.ts',
-            '',
-            '**KB References:**',
-            '- app',
-            '',
-            '**Framework:** node:test',
-            '',
-            '**Output Location:** tests/e2e/workflow.test.mjs',
-            '',
-            '**Scenarios:**',
-            '- formats report records and prints deterministic JSON',
-            '',
-          ].join('\n'),
-        );
+      case 'e2e-test-crafter':
         break;
-      }
 
       case 'documentation-writer': {
         await write(
@@ -921,6 +895,23 @@ export class CompiledScriptedLauncher implements RuntimeAgentLauncher {
         };
       case 'final-parity-checker':
         return { ...base, fixes: [] };
+      case 'e2e-test-crafter':
+        return {
+          ...base,
+          outputFiles: [],
+          suites: [
+            {
+              id: 'suite-001',
+              name: 'Compiled CLI Workflow',
+              purpose: 'Verify end-to-end report formatting and CLI output.',
+              targetFiles: ['packages/app/src/app/formatter.ts', 'packages/app/src/app/cli.ts'],
+              kbReferences: ['app'],
+              framework: 'node:test',
+              outputLocation: 'tests/e2e/workflow.test.mjs',
+              scenarios: ['formats report records and prints deterministic JSON'],
+            },
+          ],
+        };
       case 'idiomatic-reviewer':
         if (invocation.workItemId === 'core') {
           return {

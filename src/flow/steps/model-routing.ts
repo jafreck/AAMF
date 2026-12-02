@@ -24,6 +24,80 @@ export const AVG_TOKENS_PER_TASK = 100_000;
 /** Hardcoded retry-overhead multiplier for aggregate Phase 4 cost projections. */
 export const RETRY_OVERHEAD_MULTIPLIER = 1.25;
 
+// ─── Routing Budget Tracker ────────────────────────────────────────────
+
+/**
+ * Enforces per-run model-routing escalation budgets (unique escalated tasks
+ * and cumulative incremental USD cost) across initial routing and retry
+ * escalations.
+ */
+export class RoutingBudgetTracker {
+  private readonly routedTaskIds = new Set<string>();
+  private escalationCostUsd = 0;
+
+  get escalatedTaskCount(): number {
+    return this.routedTaskIds.size;
+  }
+
+  get totalEscalationCostUsd(): number {
+    return this.escalationCostUsd;
+  }
+
+  hasRoutedTask(taskId: string): boolean {
+    return this.routedTaskIds.has(taskId);
+  }
+
+  /**
+   * Check whether applying `decision` would exceed configured routing caps.
+   * Returns a normal-tier capped decision when a cap would be breached.
+   */
+  applyCaps(
+    decision: RoutingDecision,
+    options: {
+      defaultModel: string;
+      maxEscalatedTasks: number;
+      maxEscalationCostUsd: number;
+      incrementalCostUsd: number;
+      taskId?: string;
+    },
+  ): RoutingDecision {
+    if (decision.tier === 'normal') return decision;
+
+    const isNewRoutedTask = Boolean(options.taskId && !this.routedTaskIds.has(options.taskId));
+    const projectedTaskCount = this.routedTaskIds.size + (isNewRoutedTask ? 1 : 0);
+    if (options.maxEscalatedTasks > 0 && projectedTaskCount > options.maxEscalatedTasks) {
+      return {
+        ...decision,
+        tier: 'normal',
+        selectedModel: options.defaultModel,
+        reason: `${decision.reason}:capped-max-tasks`,
+      };
+    }
+
+    if (
+      options.maxEscalationCostUsd > 0 &&
+      this.escalationCostUsd + options.incrementalCostUsd > options.maxEscalationCostUsd
+    ) {
+      return {
+        ...decision,
+        tier: 'normal',
+        selectedModel: options.defaultModel,
+        reason: `${decision.reason}:capped-cost`,
+      };
+    }
+
+    return decision;
+  }
+
+  /** Commit an accepted escalation decision against the run's routing budget. */
+  recordEscalation(incrementalCostUsd: number, taskId?: string): void {
+    if (taskId) this.routedTaskIds.add(taskId);
+    if (incrementalCostUsd > 0) {
+      this.escalationCostUsd += incrementalCostUsd;
+    }
+  }
+}
+
 // ─── Runtime Model & Timeout Helpers ───────────────────────────────────
 
 export function getConfiguredRuntimeModel(ctx: MigrationFlowContext): string {
@@ -129,21 +203,13 @@ export function applyRoutingCaps(
   if (decision.tier === 'normal') return decision;
   const routing = getRoutingConfig(ctx);
   if (!routing?.enabled) return decision;
-  const defaultModel = getDefaultRoutingModel(ctx);
-
-  const isNewRoutedTask = Boolean(taskId && !ctx.routedTaskIds.has(taskId));
-  const routedTaskCountAfterDecision = ctx.routedTaskIds.size + (isNewRoutedTask ? 1 : 0);
-  const maxEscalatedTasks = routing.maxEscalatedTasks ?? 0;
-  if (maxEscalatedTasks > 0 && routedTaskCountAfterDecision > maxEscalatedTasks) {
-    return { ...decision, tier: 'normal', selectedModel: defaultModel, reason: `${decision.reason}:capped-max-tasks` };
-  }
-  if (routing.maxEscalationCostUsd > 0) {
-    const incrementalCost = computeEscalationIncrementalCost(ctx, decision.selectedModel);
-    if (ctx.escalationCostUsd + incrementalCost > routing.maxEscalationCostUsd) {
-      return { ...decision, tier: 'normal', selectedModel: defaultModel, reason: `${decision.reason}:capped-cost` };
-    }
-  }
-  return decision;
+  return ctx.routingBudget.applyCaps(decision, {
+    defaultModel: getDefaultRoutingModel(ctx),
+    maxEscalatedTasks: routing.maxEscalatedTasks ?? 0,
+    maxEscalationCostUsd: routing.maxEscalationCostUsd ?? 0,
+    incrementalCostUsd: computeEscalationIncrementalCost(ctx, decision.selectedModel),
+    taskId,
+  });
 }
 
 // ─── Agent Invocation Building & Metrics ───────────────────────────────
@@ -184,8 +250,10 @@ export function buildInvocation(
 
     if (decision.tier !== 'normal') {
       modelOverride = decision.selectedModel;
-      if (taskId) ctx.routedTaskIds.add(taskId);
-      ctx.escalationCostUsd += computeEscalationIncrementalCost(ctx, decision.selectedModel);
+      ctx.routingBudget.recordEscalation(
+        computeEscalationIncrementalCost(ctx, decision.selectedModel),
+        taskId,
+      );
 
       ctx.logger.info(
         `Model routing: ${taskId ?? agent} → ${decision.tier} (${decision.selectedModel}), ` +
@@ -280,6 +348,9 @@ export async function launchAgentWithEvents(
   const attemptNumber = invocation.extensions?.attemptNumber ?? 1;
   const maxAttempts = invocation.extensions?.maxAttempts ?? 1;
 
+  const tokenUsageSource = result.extensions.tokenUsageSource
+    ?? (result.tokenUsage ? undefined : 'unavailable' as const);
+
   const metric: InvocationMetric = {
     runId: ctx.runId, phase: invocation.phase,
     taskId: taskId ?? '', agentType: invocation.agent,
@@ -296,7 +367,7 @@ export async function launchAgentWithEvents(
     ...(result.extensions?.premiumRequests != null ? { premiumRequests: result.extensions.premiumRequests } : {}),
     ...(routingTier ? { routingTier, routingReason } : {}),
     ...(escalationCostUsd !== undefined ? { escalationCostUsd } : {}),
-    ...(result.extensions.tokenUsageSource ? { tokenUsageSource: result.extensions.tokenUsageSource } : {}),
+    ...(tokenUsageSource ? { tokenUsageSource } : {}),
     ...(result.extensions.scenarioPromptSha256 ? { scenarioPromptSha256: result.extensions.scenarioPromptSha256 } : {}),
     ...(result.extensions.scenarioPromptByteLength != null ? { scenarioPromptByteLength: result.extensions.scenarioPromptByteLength } : {}),
     ...(result.extensions.promptDeliveryMode ? { promptDeliveryMode: result.extensions.promptDeliveryMode } : {}),

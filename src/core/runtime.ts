@@ -30,7 +30,7 @@ import {
   PHASE_NAMES,
   MAX_PHASE,
 } from '../flow/index.js';
-import { MigrationError } from '../flow/steps/shared.js';
+import { MigrationError, RoutingBudgetTracker } from '../flow/steps/shared.js';
 import type { MigrationFlowContext } from '../flow/index.js';
 import { ACTIVE_AGENT_NAMES } from '../agents/registry.js';
 import { clearFreshRunArtifacts } from './run-provenance.js';
@@ -336,8 +336,7 @@ export class MigrationRuntime {
       targetIndexer,
       peakConcurrency: 0,
       parityResults: new Map(),
-      routedTaskIds: new Set(),
-      escalationCostUsd: 0,
+      routingBudget: new RoutingBudgetTracker(),
       deferGitCommits: false,
     };
     this.flowContext = flowContext;

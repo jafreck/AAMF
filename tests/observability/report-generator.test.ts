@@ -42,6 +42,7 @@ function makeAggregates(overrides?: Partial<MetricsAggregate>): MetricsAggregate
     totalCost: 0.09,
     totalCachedTokens: 0,
     totalPremiumRequests: 0,
+    missingUsageCount: 0,
     tokensByAgent: { 'code-migrator': 1500, 'test-writer': 1500 },
     costByAgent: { 'code-migrator': 0.045, 'test-writer': 0.045 },
     peakParallelInvocations: 2,

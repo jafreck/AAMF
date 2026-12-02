@@ -72,8 +72,14 @@ describe('buildTaskGraphStep', () => {
     const out = await buildTaskGraphStep(env.flowCtx);
     expect(graphMocks.buildDependencySummary).not.toHaveBeenCalled();
     expect(out.success).toBe(true);
-    expect(out.sccs).toEqual([['task-a', 'task-b']]);
-    expect(out.compilationUnits).toHaveLength(1);
+    expect(out.taskGraph).toEqual({
+      tasksPath: join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'),
+      sccsPath: join(env.ctx.paths.artifactsPlanningDir, 'sccs.json'),
+      compilationUnitsPath: join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      taskCount: 2,
+      sccCount: 1,
+      compilationUnitCount: 1,
+    });
     expect(JSON.parse(await readFile(join(env.ctx.paths.artifactsPlanningDir, 'sccs.json'), 'utf-8'))).toEqual([['task-a', 'task-b']]);
     expect(JSON.parse(await readFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), 'utf-8'))).toHaveLength(1);
   });

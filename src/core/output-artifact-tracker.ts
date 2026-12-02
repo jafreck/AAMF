@@ -4,10 +4,8 @@ import type { AgentName, AgentResult } from '../agents/types.js';
 import type { MigrationConfig } from '../config/schema.js';
 import { ensureDir, atomicWrite, fileExists, isPathInsideRoot } from '../util/fs.js';
 import { parseAamfOutput, MISSING_BLOCK_ERROR } from '../agents/agent-output-schemas.js';
-import { parseTokenUsage } from '../agents/token-usage-parser.js';
 import { AGENT_REGISTRY, getOutputSchema } from '../agents/registry.js';
 import type { Logger } from '../logging/logger.js';
-import { TokenTracker } from '../budget/token-tracker.js';
 
 export function readNumericField(record: Record<string, unknown>, keys: string[]): number | undefined {
   for (const key of keys) {
@@ -238,14 +236,6 @@ export function normalizeStructuredTokenUsage(raw: unknown): AgentResult['tokenU
   };
 }
 
-export function getTokenUsageRuntime(
-  runtime: MigrationConfig['agentBackend']['runtime'],
-): 'claude-code' | 'copilot-cli' | undefined {
-  if (runtime === 'claude-code') return 'claude-code';
-  if (runtime === 'copilot') return 'copilot-cli';
-  return undefined;
-}
-
 /** Shared helper: write stdout/stderr to a per-agent log file. */
 export async function writeAgentLog(
   logDir: string,
@@ -412,7 +402,7 @@ export function finaliseResult(
   agentResult: AgentResult,
   stdout: string,
   stderr: string,
-  runtime: MigrationConfig['agentBackend']['runtime'],
+  _runtime: MigrationConfig['agentBackend']['runtime'],
   logger: Logger,
   rawStdout: string,
   maxDelayMs: number,
@@ -502,33 +492,17 @@ export function finaliseResult(
   }
 
   if (!hasMeaningfulTokenUsage(agentResult.tokenUsage)) {
-    const parsedTokenUsage = parseTokenUsage(`${stdout}\n${stderr}`, getTokenUsageRuntime(runtime));
-    if (parsedTokenUsage) {
-      agentResult.tokenUsage = {
-        input: parsedTokenUsage.input,
-        output: parsedTokenUsage.output,
-        ...(parsedTokenUsage.cachedInput != null ? { cachedInput: parsedTokenUsage.cachedInput } : {}),
-      };
-      agentResult.extensions.tokenUsageSource = 'cli-parsed';
-      if (parsedTokenUsage.premiumRequests != null) {
-        agentResult.extensions.premiumRequests = parsedTokenUsage.premiumRequests;
-      }
-      return agentResult;
-    }
-
     if (structuredTokenUsage) {
       agentResult.tokenUsage = structuredTokenUsage;
       agentResult.extensions.tokenUsageSource = 'agent-reported';
       return agentResult;
     }
 
-    const estimatedTotal = TokenTracker.estimateTokens(stdout);
     logger.warn(
-      `Token usage unavailable for ${agentResult.agent}; falling back to prompt-length estimate`,
-      { estimatedPromptTokens: estimatedTotal },
+      `Structured token usage unavailable for ${agentResult.agent}; marking usage as unavailable`,
     );
-    agentResult.tokenUsage = { input: estimatedTotal, output: 0 };
-    agentResult.extensions.tokenUsageSource = 'estimated';
+    agentResult.tokenUsage = null;
+    agentResult.extensions.tokenUsageSource = 'unavailable';
   }
 
   return agentResult;

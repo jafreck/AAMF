@@ -76,7 +76,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           lintCommand: 'lint',
           testCommand: 'test',
         },
-        options: { qualityPolicy: 'balanced' },
+        options: { qualityPolicy: 'advisory' },
       });
       const spawnMod = await import('../../../src/util/process.js');
       const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
@@ -164,7 +164,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         { ...makeTask('task-002'), targetFiles: ['src/shared.ts'] },
       ];
       env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-        options: { maxParallelAgents: 2, qualityPolicy: 'balanced' },
+        options: { maxParallelAgents: 2, qualityPolicy: 'advisory' },
       });
 
       const flow = await buildPhase4Subflow(env.flowCtx);
@@ -180,7 +180,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         { ...makeTask('task-002'), targetFiles: ['src/two.ts'] },
       ];
       env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-        options: { maxParallelAgents: 2, qualityPolicy: 'balanced' },
+        options: { maxParallelAgents: 2, qualityPolicy: 'advisory' },
       });
 
       expect(computePhase4Concurrency(env.ctx)).toBe(2);
@@ -205,7 +205,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         { ...makeTask('task-002'), targetFiles: ['src/two.ts'] },
       ];
       env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-        options: { maxParallelAgents: 1, qualityPolicy: 'balanced' },
+        options: { maxParallelAgents: 1, qualityPolicy: 'advisory' },
       });
 
       expect(computePhase4Concurrency(env.ctx)).toBe(1);
@@ -297,11 +297,14 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           unitBuildCommand: 'cargo check -p {unit} --manifest-path {unitPath}/Cargo.toml',
           unitTestCommand: 'cargo test -p {unit}',
         },
-        options: { qualityPolicy: 'balanced' },
+        options: { qualityPolicy: 'advisory' },
       });
-      env.ctx.phase1TaskGraphResult!.extensions.structuredOutput!['compilationUnits'] = [
-        { id: 'crate-core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/auth.py'], dependsOn: [] },
-      ];
+      await writeFile(
+        join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+        JSON.stringify([
+          { id: 'crate-core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/auth.py'], dependsOn: [] },
+        ]),
+      );
 
       expect(await resolveTaskCommand(env.ctx, 'build', unitTask))
         .toBe('cargo check -p crate-core --manifest-path crates/core/Cargo.toml');
@@ -454,7 +457,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
             }),
           },
         },
-      }), [SINGLE_AUTH_TASK], { options: { executionMode, qualityPolicy: 'balanced' } });
+      }), [SINGLE_AUTH_TASK], { options: { executionMode, qualityPolicy: 'advisory' } });
       const warnSpy = vi.spyOn(env.logger, 'warn');
 
       const result = await runPhase4(env);

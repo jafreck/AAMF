@@ -21,6 +21,7 @@ import {
 
 import type { MigrationFlowContext } from './context.js';
 import type { TaskGraphOutput } from './steps/task-graph.js';
+import type { PlanningOutput } from './steps/planning.js';
 import { checkBudget } from './steps/shared.js';
 import { PHASE_BOUNDARY_NODE_IDS, nodeIdToPhase } from './phase-registry.js';
 import { runOracleCapture, runOracleVerifyWithRecovery } from '../core/oracle.js';
@@ -127,8 +128,9 @@ export function createMigrationFlow(): FlowDefinition<MigrationFlowContext> {
       id: 'iterative-migration',
       dependsOn: ['budget-check-3'],
       flow: async (ctx) => {
-        const taskGraphInput = ctx.getStepOutput<TaskGraphOutput>('task-graph-construction');
-        return buildPhase4Subflow(ctx, taskGraphInput);
+        const phase1Graph = ctx.getStepOutput<TaskGraphOutput>('task-graph-construction')?.taskGraph;
+        const phase3Graph = ctx.getStepOutput<PlanningOutput>('migration-planning')?.reprojectedTaskGraph;
+        return buildPhase4Subflow(ctx, phase3Graph ?? phase1Graph);
       },
       contextMap: (ctx) => ctx.context,
       runnerOptions: (ctx) => computePhase4RunnerOptions(ctx.context),

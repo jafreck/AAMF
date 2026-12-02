@@ -11,7 +11,7 @@ import { openDb, presentationLineToStorage, type Database } from '@jafreck/lore'
 import { buildMigrationClusters, findSCCs } from '../../src/core/graph-clustering.js';
 import { splitOversizedSCC, type Cluster, type SymbolInfo } from '../../src/core/scc-splitter.js';
 import { buildTaskGraph } from '../../src/core/task-graph-builder.js';
-import { TaskQueue } from '../../src/execution/task-queue.js';
+import { topologicalSort } from '../../src/execution/task-graph.js';
 import type { MigrationTask } from '../../src/agents/types.js';
 
 // ─── Deterministic Mulberry32 PRNG ──────────────────────────────────────────
@@ -307,7 +307,7 @@ describe('SCC splitting and line-range chunking regression tests', () => {
     expect(callerTask.dependencies).toContain(giantChunks[giantChunks.length - 1]!.id);
 
     // Topological sort succeeds and obeys helper -> chunk0 -> chunk1 -> chunk2 -> chunk3 -> caller
-    const sorted = TaskQueue.topologicalSort(result.tasks);
+    const sorted = topologicalSort(result.tasks);
     const pos = new Map(sorted.map((t, idx) => [t.id, idx]));
     expect(pos.get(helperTask.id)!).toBeLessThan(pos.get(giantChunks[0]!.id)!);
     for (let i = 1; i < giantChunks.length; i++) {
@@ -364,7 +364,7 @@ describe('SCC splitting and line-range chunking regression tests', () => {
 
     // Zero cycles after splitting the oversized SCC
     expect(result.sccs).toEqual([]);
-    const sorted = TaskQueue.topologicalSort(result.tasks);
+    const sorted = topologicalSort(result.tasks);
     expect(sorted).toHaveLength(result.tasks.length);
 
     // Exactly one stubs task, placed before all SCC chunks
@@ -417,7 +417,7 @@ describe('SCC splitting and line-range chunking regression tests', () => {
     });
 
     expect(result.sccs).toEqual([]);
-    expect(() => TaskQueue.topologicalSort(result.tasks)).not.toThrow();
+    expect(() => topologicalSort(result.tasks)).not.toThrow();
     const stubsTasks = result.tasks.filter(t => t.name.startsWith('[stubs]'));
     expect(stubsTasks).toHaveLength(1);
   });
@@ -455,7 +455,7 @@ describe('SCC splitting and line-range chunking regression tests', () => {
     });
 
     expect(result.sccs).toEqual([]);
-    expect(() => TaskQueue.topologicalSort(result.tasks)).not.toThrow();
+    expect(() => topologicalSort(result.tasks)).not.toThrow();
 
     const giantChunks = result.tasks
       .filter(t => !t.name.startsWith('[stubs]') && t.symbols?.some(s => s.name === 'giant_scc_fn'))
@@ -878,7 +878,7 @@ function assertTaskGraphInvariants(
   }
 
   const contracted = contractTaskSCCs(tasks, sccs);
-  const sorted = TaskQueue.topologicalSort(contracted);
+  const sorted = topologicalSort(contracted);
   expect(sorted).toHaveLength(contracted.length);
 }
 

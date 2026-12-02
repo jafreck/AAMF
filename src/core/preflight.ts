@@ -21,7 +21,12 @@ import type { MigrationConfig } from '../config/schema.js';
 import type { MigrationFlowContext } from '../flow/context.js';
 import { resolveKbIndexInputs } from '../flow/steps/kb-fingerprint.js';
 import { buildKbIndex, buildKbValidationOptions } from '../flow/steps/kb-indexing.js';
-import { AVG_TOKENS_PER_TASK, RETRY_OVERHEAD_MULTIPLIER } from '../flow/steps/model-routing.js';
+import { AVG_TOKENS_PER_TASK, RETRY_OVERHEAD_MULTIPLIER, RoutingBudgetTracker } from '../flow/steps/model-routing.js';
+import {
+  computeDagMetrics as computeSharedDagMetrics,
+  stripSccInternalDependencies,
+  type DagMetrics,
+} from '../execution/task-graph.js';
 import { Logger } from '../logging/logger.js';
 import { fileExists, writeJson } from '../util/fs.js';
 import { resolveCommandPath } from '../util/process.js';
@@ -334,87 +339,16 @@ export function computeLineStats(tasks: MigrationTask[]): {
 
 /**
  * Compute DAG critical-path depth (longest dependency chain) and max
- * achievable parallelism (widest topological wave) for a task list.
+ * achievable parallelism (widest topological layer) via the shared DAG
+ * traversal. SCCs must be contracted explicitly before calling (or passed via
+ * `sccs`); uncontracted cycles throw an explicit error.
  */
-export function computeDagMetrics(tasks: MigrationTask[]): {
-  taskCount: number;
-  dependencyEdgeCount: number;
-  criticalPathDepth: number;
-  maxParallelism: number;
-} {
-  if (tasks.length === 0) {
-    return {
-      taskCount: 0,
-      dependencyEdgeCount: 0,
-      criticalPathDepth: 0,
-      maxParallelism: 0,
-    };
-  }
-
-  const taskIds = new Set(tasks.map(t => t.id));
-  const inDegree = new Map<string, number>();
-  const dependents = new Map<string, string[]>();
-  let dependencyEdgeCount = 0;
-
-  for (const task of tasks) {
-    inDegree.set(task.id, 0);
-    dependents.set(task.id, []);
-  }
-
-  for (const task of tasks) {
-    const uniqueDeps = new Set<string>();
-    for (const dep of task.dependencies) {
-      dependencyEdgeCount++;
-      if (dep === task.id || !taskIds.has(dep) || uniqueDeps.has(dep)) continue;
-      uniqueDeps.add(dep);
-      inDegree.set(task.id, (inDegree.get(task.id) ?? 0) + 1);
-      dependents.get(dep)!.push(task.id);
-    }
-  }
-
-  // Kahn's wave-by-wave topological layering
-  let currentWave: string[] = [];
-  for (const [id, deg] of inDegree.entries()) {
-    if (deg === 0) currentWave.push(id);
-  }
-
-  let waveCount = 0;
-  let maxParallelism = 0;
-  let processed = 0;
-
-  while (currentWave.length > 0) {
-    waveCount++;
-    if (currentWave.length > maxParallelism) {
-      maxParallelism = currentWave.length;
-    }
-    processed += currentWave.length;
-
-    const nextWave: string[] = [];
-    for (const id of currentWave) {
-      for (const nextId of dependents.get(id) ?? []) {
-        const nextDeg = (inDegree.get(nextId) ?? 1) - 1;
-        inDegree.set(nextId, nextDeg);
-        if (nextDeg === 0) nextWave.push(nextId);
-      }
-    }
-    currentWave = nextWave;
-  }
-
-  // Defensive fallback if a cycle remained uncontracted in custom input
-  const remaining = tasks.length - processed;
-  if (remaining > 0) {
-    waveCount++;
-    if (remaining > maxParallelism) {
-      maxParallelism = remaining;
-    }
-  }
-
-  return {
-    taskCount: tasks.length,
-    dependencyEdgeCount,
-    criticalPathDepth: waveCount,
-    maxParallelism,
-  };
+export function computeDagMetrics(
+  tasks: readonly MigrationTask[],
+  sccs: readonly (readonly string[])[] = [],
+): DagMetrics {
+  const preprocessed = sccs.length > 0 ? stripSccInternalDependencies(tasks, sccs) : tasks;
+  return computeSharedDagMetrics(preprocessed, { missingDependencyPolicy: 'ignore' });
 }
 
 /**
@@ -534,8 +468,7 @@ async function defaultRunPhase0And1(
     logger,
     peakConcurrency: 0,
     parityResults: new Map(),
-    routedTaskIds: new Set(),
-    escalationCostUsd: 0,
+    routingBudget: new RoutingBudgetTracker(),
     deferGitCommits: false,
   } as unknown as MigrationFlowContext;
 
@@ -797,7 +730,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     } else if (phase01.taskGraph) {
       const { tasks, sccs, compilationUnits } = phase01.taskGraph;
       const lineStats = computeLineStats(tasks);
-      const dag = computeDagMetrics(tasks);
+      const dag = computeDagMetrics(tasks, sccs);
       const largestSccSize = sccs.reduce((max, scc) => Math.max(max, scc.length), 0);
 
       graphMetrics = {

@@ -16,10 +16,10 @@ import type { MetricsCollector, Phase4MetricsSnapshot } from '../observability/m
 import type { ReportGenerator } from '../observability/report-generator.js';
 import type { ContextBuilder } from '../agents/context-builder.js';
 import type { RuntimePaths } from '../core/runtime-paths.js';
-import type { AgentResult } from '../agents/types.js';
 import type { EmbeddingProvider, LoreHttpServer } from '@jafreck/lore';
 import type { TargetIndexer } from '../core/target-indexer.js';
 import type { TargetChangeSetManager } from '../core/target-change-set.js';
+import type { RoutingBudgetTracker } from './steps/model-routing.js';
 
 export type { ParityResultData };
 
@@ -56,7 +56,7 @@ export interface WaveValidationResult {
   failure?: CommandExecutionResult;
 }
 
-export type QualityGateMode = 'enforce' | 'advisory' | 'skip';
+export type QualityGateMode = 'enforce' | 'advisory';
 
 /**
  * The full context object shared across all flow steps.
@@ -86,7 +86,7 @@ export interface MigrationFlowContext {
   readonly targetChanges: TargetChangeSetManager;
   readonly terminateActiveProcesses: () => void | Promise<void>;
 
-  // ── Mutable run-time state ──
+  // ── Bounded mutable run-time state (services & telemetry; not flow outputs) ──
   /** KB HTTP MCP server - started during Phase 0 */
   kbServer?: LoreHttpServer;
   /** Target KB HTTP MCP server - started after first target index build */
@@ -95,16 +95,12 @@ export interface MigrationFlowContext {
   targetIndexer?: TargetIndexer;
   /** Embedding provider - created during Phase 0 */
   embedder?: EmbeddingProvider;
-  /** Task graph result from Phase 1 for Phase 4 consumption */
-  phase1TaskGraphResult?: AgentResult;
   /** Peak concurrency observed across all ParallelExecutor instances */
   peakConcurrency: number;
   /** In-memory cache of parity-verifier results */
   parityResults: Map<string, ParityResultData>;
-  /** Unique task IDs that consumed routed-task budget */
-  routedTaskIds: Set<string>;
-  /** Cumulative projected escalation cost (USD) */
-  escalationCostUsd: number;
+  /** Enforces model-routing escalation task and cost caps across invocations */
+  readonly routingBudget: RoutingBudgetTracker;
   /** Phase 4 observability counters */
   phase4Snapshot?: Phase4MetricsSnapshot;
   /** When true, per-task/per-agent git commits are suppressed (wave-barrier mode) */

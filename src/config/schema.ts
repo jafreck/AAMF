@@ -233,7 +233,16 @@ export const MigrationConfigSchema = z.object({
       preferCompilationUnitClosure: true,
       maxConvergenceIterations: 3,
     }),
-    qualityPolicy: z.enum(['strict', 'balanced', 'deferred-strict']).default('strict'),
+    /**
+     * Quality gate policy for intermediate Phase 4 checks:
+     * - `strict`: enforce Phase 4 per-task build, lint, test, and parity checks
+     *   with recovery/blocking on failure.
+     * - `advisory`: log warnings and defer enforcement for Phase 4 intermediate
+     *   checks (per-task build, lint, test, and parity gate).
+     * Final verification gates (Phase 5 final parity, Phase 6 E2E/docs gates,
+     * and Phase 7 refactor gates) are always mandatory regardless of policy.
+     */
+    qualityPolicy: z.enum(['strict', 'advisory']).default('strict'),
     /**
      * Global rate-limit and transport-failure backoff settings for AgentLauncher
      * and independent infrastructure retry budgets.

@@ -103,22 +103,6 @@ export class ScriptedAgentLauncher {
         await write(path, "import { describe, expect, it } from 'vitest';\n\ndescribe('scripted migration', () => {\n  it('is deterministic', () => expect(true).toBe(true));\n});\n");
         break;
       }
-      case 'e2e-test-crafter': {
-        const targetRoot = context.config.target.outputPath;
-        const testPath = join(targetRoot, 'tests', 'e2e', 'calculator.test.ts');
-        await write(
-          join(targetRoot, 'e2e', 'e2e-test-plan.md'),
-          '# E2E Test Plan\n\n' +
-          '### Suite: suite-001 - Calculator workflow\n\n' +
-          '**Purpose:** Verify the migrated calculator workflow.\n\n' +
-          '**Target Files:**\n- calculator.ts\n\n' +
-          '**KB References:**\n- calculator\n\n' +
-          '**Framework:** vitest\n\n' +
-          `**Output Location:** ${testPath}\n\n` +
-          '**Scenarios:**\n- adds two numbers\n',
-        );
-        break;
-      }
       case 'documentation-writer':
         await write(join(context.outputPath, 'migration-guide.md'), '# Migration Guide\n');
         break;
@@ -130,6 +114,7 @@ export class ScriptedAgentLauncher {
         }
         break;
       }
+      case 'e2e-test-crafter':
       case 'adjudicator':
       case 'parity-verifier':
       case 'parity-failure-resolver':
@@ -169,6 +154,25 @@ export class ScriptedAgentLauncher {
     }
     if (context.agent === 'idiomatic-reviewer') {
       return { ...base, issues: [] };
+    }
+    if (context.agent === 'e2e-test-crafter') {
+      const testPath = join(context.config.target.outputPath, 'tests', 'e2e', 'calculator.test.ts');
+      return {
+        ...base,
+        outputFiles: [],
+        suites: [
+          {
+            id: 'suite-001',
+            name: 'Calculator workflow',
+            purpose: 'Verify the migrated calculator workflow.',
+            targetFiles: ['calculator.ts'],
+            kbReferences: ['calculator'],
+            framework: 'vitest',
+            outputLocation: testPath,
+            scenarios: ['adds two numbers'],
+          },
+        ],
+      };
     }
     if (context.agent === 'idiomatic-planner') {
       return { ...base, tasks: [] };

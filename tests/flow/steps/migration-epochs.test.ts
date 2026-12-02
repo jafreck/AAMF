@@ -171,7 +171,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       options: {
         executionMode: 'sync-epoch',
         epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -205,7 +205,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       options: {
         executionMode: 'sync-epoch',
         epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
     const spawnMod = await import('../../../src/util/process.js');
@@ -231,7 +231,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       options: {
         executionMode: 'sync-epoch',
         epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -265,7 +265,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       options: {
         executionMode: 'sync-epoch',
         epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -287,7 +287,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       options: {
         executionMode: 'sync-epoch',
         epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
         git: { enabled: true, autoInit: false, commitPerTask: true },
       },
     });
@@ -348,7 +348,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       options: {
         executionMode: 'sync-epoch',
         epochControl: { levelsPerSync: 1, testEveryNEpochs: 2, maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 
@@ -491,7 +491,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         executionMode: 'sync-epoch',
         maxParallelAgents: 3,
         epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'balanced',
+        qualityPolicy: 'advisory',
       },
     });
 

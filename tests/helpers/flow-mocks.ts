@@ -20,6 +20,7 @@ import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
 import { ContextBuilder } from '../../src/agents/context-builder.js';
 import { ensureDir } from '../../src/util/fs.js';
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
+import { RoutingBudgetTracker } from '../../src/flow/steps/model-routing.js';
 import {
   createMockConfig,
   createMockLauncher,
@@ -101,6 +102,28 @@ export function withParityPassOutput(
         result.extensions.outputParsed = true;
       }
     }
+    if (inv.agent === 'e2e-test-crafter' && result.success) {
+      if (!result.extensions.structuredOutput || !Array.isArray((result.extensions.structuredOutput as any).suites)) {
+        result.extensions.structuredOutput = {
+          ...(result.extensions.structuredOutput ?? {}),
+          status: 'completed',
+          outputFiles: [],
+          suites: [
+            {
+              id: 'suite-001',
+              name: 'Default E2E Suite',
+              purpose: 'Default test suite',
+              targetFiles: ['src/task-001.ts'],
+              kbReferences: ['kb/task-001.md'],
+              framework: 'vitest',
+              outputLocation: 'tests/suite-001.test.ts',
+              scenarios: ['happy path'],
+            },
+          ],
+        };
+        result.extensions.outputParsed = true;
+      }
+    }
     return result;
   };
 }
@@ -145,23 +168,21 @@ export async function writePhase3PlanningArtifacts(
 }
 
 export async function writeE2eTestPlan(
-  outputPath: string,
+  planningDir: string,
   suites: Array<{ id: string; name: string; purpose?: string; framework?: string; outputLocation?: string; scenarios?: string[] }>,
 ): Promise<void> {
-  const e2eDir = join(outputPath, 'e2e');
-  await mkdir(e2eDir, { recursive: true });
-  let content = '# E2E Test Plan\n\n';
-  for (const suite of suites) {
-    content += `### Suite: ${suite.id} - ${suite.name}\n\n`;
-    content += `**Purpose:** ${suite.purpose ?? 'Test suite'}\n\n`;
-    content += `**Target Files:**\n- src/${suite.id}.ts\n\n`;
-    content += `**KB References:**\n- kb/${suite.id}.md\n\n`;
-    content += `**Framework:** ${suite.framework ?? 'vitest'}\n\n`;
-    content += `**Output Location:** ${suite.outputLocation ?? `tests/${suite.id}`}\n\n`;
-    const scenarios = suite.scenarios ?? ['basic test'];
-    content += `**Scenarios:**\n${scenarios.map(s => `- ${s}`).join('\n')}\n\n`;
-  }
-  await writeFile(join(e2eDir, 'e2e-test-plan.md'), content);
+  await mkdir(planningDir, { recursive: true });
+  const normalized = suites.map(suite => ({
+    id: suite.id,
+    name: suite.name,
+    purpose: suite.purpose ?? 'Test suite',
+    targetFiles: [`src/${suite.id}.ts`],
+    kbReferences: [`kb/${suite.id}.md`],
+    framework: suite.framework ?? 'vitest',
+    outputLocation: suite.outputLocation ?? `tests/${suite.id}`,
+    scenarios: suite.scenarios ?? ['basic test'],
+  }));
+  await writeFile(join(planningDir, 'e2e-test-plan.json'), JSON.stringify(normalized, null, 2));
 }
 
 // ─── Mock Flow Context Builder ──────────────────────────────────────────────
@@ -249,11 +270,9 @@ export async function setupFlowTest(
     terminateActiveProcesses: async () => undefined,
     kbServer: undefined,
     embedder: undefined,
-    phase1TaskGraphResult: undefined,
     peakConcurrency: 0,
     parityResults: new Map(),
-    routedTaskIds: new Set(),
-    escalationCostUsd: 0,
+    routingBudget: new RoutingBudgetTracker(),
     phase4Snapshot: undefined,
     deferGitCommits: false,
   };
@@ -293,26 +312,6 @@ export async function setupFlowTestWithTasks(
 
   // Write planning artifacts
   await writePhase3PlanningArtifacts(env.progressDir, tasks);
-
-  // Populate phase1TaskGraphResult with the tasks
-  env.ctx.phase1TaskGraphResult = {
-    agent: 'migration-planner',
-    exitCode: 0,
-    success: true,
-    workItemId: '',
-    timedOut: false,
-    duration: 0,
-    stdout: '',
-    stderr: '',
-    tokenUsage: null,
-    outputPath: join(env.progressDir, 'artifacts', 'planning', 'tasks-merged.json'),
-    outputExists: true,
-    extensions: {
-      outputFiles: [join(env.progressDir, 'artifacts', 'planning', 'tasks-merged.json')],
-      outputParsed: true,
-      structuredOutput: { tasks, sccs: [], compilationUnits: [] },
-    },
-  };
 
   // Write empty kb.db so phases that check it find it
   await writeFile(env.ctx.paths.kbDbFile, '');

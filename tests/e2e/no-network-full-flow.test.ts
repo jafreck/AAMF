@@ -147,10 +147,10 @@ describe('deterministic no-network full flow', () => {
 
     const targetEntries = await readdir(fixture.targetDir, { recursive: true });
     expect(targetEntries.some(entry => entry.endsWith('.ts'))).toBe(true);
-    expect(targetEntries).toContain(join('e2e', 'e2e-test-plan.md'));
     expect(targetEntries).toContain(join('docs', 'migration-guide.md'));
 
     const paths = buildRuntimePaths(fixture.root, 'no-network-flow');
+    expect(await fileExists(join(paths.artifactsPlanningDir, 'e2e-test-plan.json'))).toBe(true);
     expect(await fileExists(paths.kbDbFile)).toBe(true);
     expect(await fileExists(paths.kbTargetDbFile)).toBe(true);
     expect(await fileExists(paths.checkpointFile)).toBe(true);

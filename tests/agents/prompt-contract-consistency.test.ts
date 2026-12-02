@@ -28,6 +28,7 @@ const RUNTIME_CONSUMED_OUTPUT_FIELDS: Partial<Record<AgentName, readonly string[
   'parity-verifier': ['parity', 'issues'],
   'parity-failure-resolver': ['scopeReduced', 'strategyApplied', 'failureType', 'attempts'],
   'final-parity-checker': ['fixes'],
+  'e2e-test-crafter': ['suites'],
   'idiomatic-reviewer': ['issues'],
   'idiomatic-planner': ['tasks'],
 };

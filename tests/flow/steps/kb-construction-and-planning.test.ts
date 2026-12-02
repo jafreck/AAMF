@@ -515,31 +515,12 @@ describe('launchMigrationPlanner', () => {
     ).run(appSymId, coreSymId, 'core_fn', presentationLineToStorage(10), appFileId, 'name_unique');
     db.close();
 
-    // Simulate stale Phase 1 output (before compilation units existed)
-    const stalePhase1Output = {
-      phase: 1,
-      name: 'Task Graph Construction',
-      success: true,
-      duration: 10,
-      tasks: [{
-        id: 'stale-task-0',
-        name: 'stale',
-        sourceFiles: ['/repo/src/core.c'],
-        targetFiles: [join(env.ctx.config.target.outputPath, 'src/core.rs')],
-        knowledgeBaseRef: 'kb/core',
-        dependencies: [],
-        complexity: 'simple' as const,
-        description: 'Stale Phase 1 task',
-        acceptanceCriteria: [],
-        parityChecks: [],
-      }],
-      sccs: [],
-      compilationUnits: [],
-    };
-
     const planResult = await launchMigrationPlanner(env.flowCtx);
     expect(planResult.success).toBe(true);
     expect(planResult.outputPath).toBe(env.ctx.paths.strategyFile);
+    expect(planResult.reprojectedTaskGraph).toBeDefined();
+    expect(planResult.reprojectedTaskGraph?.taskCount).toBe(2);
+    expect(planResult.reprojectedTaskGraph?.compilationUnitCount).toBe(2);
 
     // Persisted tasks-merged.json and compilation-units.json reflect re-projection
     const persistedTasks = JSON.parse(
@@ -558,8 +539,8 @@ describe('launchMigrationPlanner', () => {
     expect(appTask.targetFiles).toEqual([join(env.ctx.config.target.outputPath, 'crates/app/src/app.rs')]);
     expect(persistedUnits.find(u => u.id === 'app')!.dependsOn).toContain('core');
 
-    // Phase 4 receives re-projected tasks even when stale Phase 1 TaskGraphOutput is passed
-    const subflow = await buildPhase4Subflow(env.flowCtx, stalePhase1Output);
+    // Phase 4 receives the explicit reprojected TaskGraphArtifactRef from Phase 3
+    const subflow = await buildPhase4Subflow(env.flowCtx, planResult.reprojectedTaskGraph);
     const runner = new FlowRunner<MigrationFlowContext>();
     const runResult = await runner.run(subflow, env.ctx, {
       checkpoint: new Phase4CheckpointAdapter(env.checkpoint),
@@ -578,9 +559,8 @@ describe('launchMigrationPlanner', () => {
     expect(unitIds).toEqual(['app', 'core']);
     expect(contexts.every(c => c.inputFiles.includes(env.ctx.paths.strategyFile))).toBe(true);
 
-    // On resume (no in-memory phase1TaskGraphResult), Phase 4 still prefers re-projected tasks-merged.json over stale input
-    env.ctx.phase1TaskGraphResult = undefined;
-    const resumedSubflow = await buildPhase4Subflow(env.flowCtx, stalePhase1Output);
+    // On resume without step output ref, Phase 4 discovers re-projected tasks-merged.json from disk
+    const resumedSubflow = await buildPhase4Subflow(env.flowCtx);
     const resumedTaskIds = [...new Set(resumedSubflow.nodes.map(n => n.id.split('/')[0]))].sort();
     expect(resumedTaskIds).toEqual(persistedTasks.map(t => t.id).sort());
   });

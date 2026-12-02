@@ -7,59 +7,69 @@
 
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import { z } from 'zod';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult, MigrationTask, CompilationUnit } from '../../agents/types.js';
-import { fileExists, atomicWrite, ensureDir, writeJson } from '../../util/fs.js';
+import { fileExists, atomicWrite, ensureDir, readJson, writeJson } from '../../util/fs.js';
 import { assertPhaseSuccess } from './shared.js';
 import { buildTaskGraph, buildDependencySummary, type TaskGraphResult } from '../../core/task-graph-builder.js';
 
-/** Persist tasks, SCCs, and compilation units and populate `ctx.phase1TaskGraphResult`. */
+/** Compact, checkpoint-safe reference to persisted task-graph artifacts. */
+export const TaskGraphArtifactRefSchema = z.object({
+  tasksPath: z.string().min(1),
+  sccsPath: z.string().min(1),
+  compilationUnitsPath: z.string().min(1),
+  taskCount: z.number().int().min(0),
+  sccCount: z.number().int().min(0),
+  compilationUnitCount: z.number().int().min(0),
+});
+
+export type TaskGraphArtifactRef = z.infer<typeof TaskGraphArtifactRefSchema>;
+
+/** Persist tasks, SCCs, and compilation units and return a validated artifact reference. */
 export async function persistTaskGraphArtifacts(
   ctx: MigrationFlowContext,
   graphResult: TaskGraphResult,
-  duration: number,
-): Promise<string> {
+): Promise<TaskGraphArtifactRef> {
   const planningDir = ctx.paths.artifactsPlanningDir;
-  const mergedTasksFile = join(planningDir, 'tasks-merged.json');
-  const sccsFile = join(planningDir, 'sccs.json');
-  const compilationUnitsFile = join(planningDir, 'compilation-units.json');
+  await ensureDir(planningDir);
+  const tasksPath = join(planningDir, 'tasks-merged.json');
+  const sccsPath = join(planningDir, 'sccs.json');
+  const compilationUnitsPath = join(planningDir, 'compilation-units.json');
 
-  await writeJson(mergedTasksFile, graphResult.tasks);
-  await writeJson(sccsFile, graphResult.sccs);
-  await writeJson(compilationUnitsFile, graphResult.compilationUnits);
+  await writeJson(tasksPath, graphResult.tasks);
+  await writeJson(sccsPath, graphResult.sccs);
+  await writeJson(compilationUnitsPath, graphResult.compilationUnits);
 
-  ctx.phase1TaskGraphResult = {
-    agent: 'migration-planner',
-    exitCode: 0,
-    success: true,
-    workItemId: '',
-    timedOut: false,
-    duration,
-    stdout: '',
-    stderr: '',
-    tokenUsage: null,
-    outputPath: mergedTasksFile,
-    outputExists: true,
-    extensions: {
-      outputFiles: [mergedTasksFile],
-      outputParsed: true,
-      structuredOutput: {
-        tasks: graphResult.tasks,
-        sccs: graphResult.sccs,
-        compilationUnits: graphResult.compilationUnits,
-      },
-    },
-  };
-
-  return mergedTasksFile;
+  return TaskGraphArtifactRefSchema.parse({
+    tasksPath,
+    sccsPath,
+    compilationUnitsPath,
+    taskCount: graphResult.tasks.length,
+    sccCount: graphResult.sccs.length,
+    compilationUnitCount: graphResult.compilationUnits.length,
+  });
 }
 
-/** Extended PhaseResult that carries the structured task graph data for downstream steps. */
+/** Validate a {@link TaskGraphArtifactRef} and load its persisted graph data from disk. */
+export async function loadTaskGraphArtifact(
+  ref: TaskGraphArtifactRef,
+): Promise<TaskGraphResult> {
+  const validated = TaskGraphArtifactRefSchema.parse(ref);
+  const tasks = await readJson<MigrationTask[]>(validated.tasksPath);
+  const sccs = (await fileExists(validated.sccsPath))
+    ? await readJson<string[][]>(validated.sccsPath)
+    : [];
+  const compilationUnits = (await fileExists(validated.compilationUnitsPath))
+    ? await readJson<CompilationUnit[]>(validated.compilationUnitsPath)
+    : [];
+  return { tasks, sccs, compilationUnits };
+}
+
+/** Extended PhaseResult carrying a compact, validated task-graph artifact reference. */
 export interface TaskGraphOutput extends PhaseResult {
-  tasks: MigrationTask[];
-  sccs: string[][];
-  compilationUnits: CompilationUnit[];
+  taskGraph?: TaskGraphArtifactRef;
 }
 
 export async function buildTaskGraphStep(
@@ -75,7 +85,6 @@ export async function buildTaskGraphStep(
     const failResultNoKb: TaskGraphOutput = {
       phase: 1, name: 'Task Graph Construction', success: false, duration: Date.now() - start,
       error: 'Lore KB database (kb.db) not found — Phase 0 must complete first',
-      tasks: [], sccs: [], compilationUnits: [],
     };
     assertPhaseSuccess(failResultNoKb);
     return failResultNoKb;
@@ -119,9 +128,9 @@ export async function buildTaskGraphStep(
       `Task graph built: ${allTasks.length} task(s) with ${allTasks.reduce((n, t) => n + t.dependencies.length, 0)} dependency edge(s)`,
     );
 
-    const mergedTasksPath = await persistTaskGraphArtifacts(ctx, graphResult, Date.now() - start);
+    const taskGraph = await persistTaskGraphArtifacts(ctx, graphResult);
     if (taskGraphSCCs.length > 0) {
-      ctx.logger.info(`Persisted ${taskGraphSCCs.length} SCC(s) → ${join(planningDir, 'sccs.json')}`);
+      ctx.logger.info(`Persisted ${taskGraphSCCs.length} SCC(s) → ${taskGraph.sccsPath}`);
     }
     if (compilationUnits.length > 0) {
       ctx.logger.info(`Persisted ${compilationUnits.length} compilation unit(s)`);
@@ -129,13 +138,16 @@ export async function buildTaskGraphStep(
 
     return {
       phase: 1, name: 'Task Graph Construction', success: true,
-      outputPath: mergedTasksPath, duration: Date.now() - start,
-      tasks: allTasks, sccs: taskGraphSCCs, compilationUnits,
+      outputPath: taskGraph.tasksPath, duration: Date.now() - start,
+      taskGraph,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     ctx.logger.error(`Failed to build task graph: ${msg}`);
-    const failResultBuild: TaskGraphOutput = { phase: 1, name: 'Task Graph Construction', success: false, duration: Date.now() - start, error: `Lore task-graph build failed: ${msg}`, tasks: [], sccs: [], compilationUnits: [] };
+    const failResultBuild: TaskGraphOutput = {
+      phase: 1, name: 'Task Graph Construction', success: false,
+      duration: Date.now() - start, error: `Lore task-graph build failed: ${msg}`,
+    };
     assertPhaseSuccess(failResultBuild);
     return failResultBuild;
   }

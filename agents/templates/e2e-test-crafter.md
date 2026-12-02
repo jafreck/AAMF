@@ -18,14 +18,16 @@ The Cadre flow assigns each planned suite to a separate `test-writer` node after
 ### 2. Design the Test Plan
 - Group scenarios into logical, isolated test suites (by feature, by workflow, by integration)
 - Each suite should be independently writable by a single `test-writer` invocation
-- For each suite, produce a **suite brief** containing:
-  - Suite name and purpose
-  - Target files to test (entry points, routes, controllers)
-  - Relevant knowledge base references
-  - Scenarios to cover (preconditions, actions, expected outcomes)
-  - Both happy paths and critical failure paths
-  - Testing framework and conventions to use
-- Write all suite briefs to `e2e-test-plan.md` inside the context `outputPath`.
+- For each suite, produce a **suite brief** entry in the `suites` array of your `aamf-json` output containing:
+  - `id`: stable suite identifier (e.g., `suite-001`)
+  - `name`: concise suite name
+  - `purpose`: what the suite validates
+  - `targetFiles`: paths to migrated target files under test (entry points, routes, controllers)
+  - `kbReferences`: paths to relevant knowledge base documents
+  - `framework`: testing framework to use (e.g., Vitest, Jest, Playwright, pytest, cargo test)
+  - `outputLocation`: where test files should be written
+  - `scenarios`: concise scenario descriptions covering both happy paths and critical failure paths
+- Do **not** write files to disk; AAMF persists the validated structured suite plan directly.
 
 ## Test Scenario Categories
 
@@ -38,33 +40,31 @@ The Cadre flow assigns each planned suite to a separate `test-writer` node after
 | **Integration Points** | API endpoints, message queue handling, file I/O | High |
 | **Edge Cases** | Concurrent access, large payloads, empty states | Medium |
 
-## Suite Brief Format
-
-Each suite brief in the test plan should follow this template:
-
-```markdown
-### Suite: suite-001 - {name}
-
-- **Purpose**: {what this suite validates}
-- **Target Files**: {paths to the migrated files under test}
-- **KB References**: {paths to relevant knowledge base documents}
-- **Framework**: {testing framework to use, e.g., Jest, Playwright, pytest}
-- **Output Location**: {where test files should be written}
-
-#### Scenarios
-1. **{scenario name}**
-   - Preconditions: {setup required}
-   - Action: {what to do}
-   - Expected: {what should happen}
-2. ...
-
-#### Notes
-- {any special considerations, mocks needed, etc.}
-```
-
 ## Output
 
-1. `e2e-test-plan.md` inside the context `outputPath` — the full test strategy and suite briefs
+Return the validated suite plan inside the `suites` field of your final `aamf-json` block with `outputFiles: []`:
+
+```json
+{
+  "status": "completed",
+  "outputFiles": [],
+  "suites": [
+    {
+      "id": "suite-001",
+      "name": "Core CLI Workflow",
+      "purpose": "Validates primary end-to-end user workflows",
+      "targetFiles": ["src/cli.ts"],
+      "kbReferences": ["knowledge-base/architecture.md"],
+      "framework": "vitest",
+      "outputLocation": "e2e/core-workflow.test.ts",
+      "scenarios": [
+        "Happy path: processes valid input and returns expected output",
+        "Error handling: rejects malformed input with non-zero exit code"
+      ]
+    }
+  ]
+}
+```
 
 ## Context Window Management
 
@@ -83,8 +83,7 @@ Each suite brief in the test plan should follow this template:
 - Each suite should be scoped so a single `test-writer` can handle it without context saturation (aim for <10 scenarios per suite).
 - The full E2E suite should run in a reasonable time (<5 minutes if possible).
 - Use test fixtures and factories for data setup rather than hardcoding values.
+- Do not create or modify files. Return all suite briefs in the structured `aamf-json` output block with `outputFiles: []`.
 - Do not launch agents, run suites, schedule work, or modify AAMF progress/checkpoint state.
-
-{{> git-commit-requirement}}
 
 {{> aamf-json-output-format}}
