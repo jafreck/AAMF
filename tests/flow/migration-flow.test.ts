@@ -1,4 +1,7 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { FlowRunner, defineFlow, type FlowNode } from '@cadre-dev/framework/flow';
 import {
   migrationFlow,
   createMigrationFlow,
@@ -7,6 +10,8 @@ import {
   MigrationError,
   TerminalExhaustionError,
 } from '../../src/flow/index.js';
+import type { MigrationFlowContext } from '../../src/flow/context.js';
+import { setupFlowTest, makeAgentResult, type FlowTestEnv } from '../helpers/flow-mocks.js';
 
 // ─── migrationFlow definition ────────────────────────────────────────────────
 
@@ -123,12 +128,14 @@ describe('nodeIdToPhase', () => {
     expect(nodeIdToPhase('documentation-writer')).toBe(6);
   });
 
-  it('should return 7 for idiomatic-refactor nodes', () => {
+  it('should return 7 for idiomatic-refactor and post-refactor oracle nodes', () => {
     expect(nodeIdToPhase('idiomatic-refactor-gate')).toBe(7);
     expect(nodeIdToPhase('idiomatic-refactor-loop')).toBe(7);
     expect(nodeIdToPhase('idiomatic-review')).toBe(7);
     expect(nodeIdToPhase('idiomatic-plan')).toBe(7);
     expect(nodeIdToPhase('idiomatic-batches')).toBe(7);
+    expect(nodeIdToPhase('post-refactor-oracle-verify')).toBe(7);
+    expect(nodeIdToPhase('post-refactor-oracle-verify-run')).toBe(7);
   });
 
   it('should return 8 for completion', () => {
@@ -278,5 +285,75 @@ describe('TerminalExhaustionError', () => {
     const err = new TerminalExhaustionError(details);
     expect(err.message).toContain('task-retries-exhausted');
     expect(err).toBeInstanceOf(Error);
+  });
+});
+
+// ─── Post-Phase-7 Oracle Gate ────────────────────────────────────────────────
+
+describe('post-refactor oracle verification gate in Phase 7', () => {
+  let flowEnv: FlowTestEnv | undefined;
+
+  afterEach(async () => {
+    if (flowEnv) {
+      await flowEnv.cleanup();
+      flowEnv = undefined;
+    }
+  });
+
+  it('runs post-refactor-oracle-verify after idiomatic-refactor-loop when idiomaticRefactor and oracle are enabled', async () => {
+    const flow = createMigrationFlow({ idiomaticMaxIterations: 1 });
+    const gateNode = flow.nodes.find(n => n.id === 'idiomatic-refactor-gate') as
+      | (FlowNode<MigrationFlowContext> & { then?: FlowNode<MigrationFlowContext>[] })
+      | undefined;
+    expect(gateNode).toBeDefined();
+    const postOracleNode = gateNode?.then?.find(n => n.id === 'post-refactor-oracle-verify');
+    expect(postOracleNode).toBeDefined();
+    expect(postOracleNode?.dependsOn).toContain('idiomatic-refactor-loop');
+
+    let resolverCalled = false;
+    flowEnv = await setupFlowTest(
+      async (inv) => {
+        if (inv.agent === 'idiomatic-reviewer') {
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: { status: 'completed', issues: [] },
+            },
+          });
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          resolverCalled = true;
+          await writeFile(join(flowEnv!.ctx.config.target.outputPath, 'post-refactor.ok'), 'ok\n', 'utf-8');
+          return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+        }
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      {
+        oracle: {
+          policyCommand: 'test -f post-refactor.ok || (echo "refactor broke policy" >&2; exit 1)',
+        },
+        options: {
+          maxRetriesPerTask: 2,
+          idiomaticRefactor: { enabled: true, maxIterations: 1 },
+          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        },
+      },
+    );
+    await mkdir(flowEnv.ctx.config.target.outputPath, { recursive: true });
+
+    // Run the exact Phase 7 gate node from createMigrationFlow (without dependsOn)
+    const phase7Only = defineFlow<MigrationFlowContext>('phase-7-only', [
+      { ...gateNode!, dependsOn: undefined } as FlowNode<MigrationFlowContext>,
+    ]);
+    const runner = new FlowRunner<MigrationFlowContext>();
+    const result = await runner.run(phase7Only, flowEnv.ctx);
+
+    expect(result.status).toBe('completed');
+    expect(resolverCalled).toBe(true);
+    const resolverInv = flowEnv.mockLauncher.invocations.find(i => i.agent === 'parity-failure-resolver');
+    expect(resolverInv?.phase).toBe(7);
+    expect(resolverInv?.workItemId).toBe('post-refactor-oracle-verify');
   });
 });

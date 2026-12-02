@@ -143,13 +143,17 @@ Relative paths in `source.path` and `target.outputPath` are resolved relative to
 
 #### Executable Oracle (`oracle`)
 
-Optional golden/differential verification commands that ground migration parity in real legacy-vs-target execution. Oracle commands receive `AAMF_SOURCE_PATH`, `AAMF_TARGET_PATH`, and `AAMF_ORACLE_DIR` (`.aamf/migration/{projectName}/artifacts/oracle`) in their environment.
+Optional golden, policy, compilation-unit milestone, and differential verification commands that ground migration parity in real legacy-vs-target execution. Oracle commands receive `AAMF_SOURCE_PATH`, `AAMF_TARGET_PATH`, and `AAMF_ORACLE_DIR` (`.aamf/migration/{projectName}/artifacts/oracle`) in their environment; `unitVerifyCommands` entries also receive `AAMF_UNIT_ID`.
+
+Whole-target oracle verification (`policyCommand`, `verifyCommand`, `differentialCommand`) runs at the end of Phase 5 and again at the end of Phase 7 when `options.idiomaticRefactor.enabled` is `true`. After any oracle recovery fix, mandatory `buildCommand`, `lintCommand`, and `testCommand` verification gates are re-run before the recovery transaction is accepted.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `oracle.captureCommand` | `string` | — | Command executed in `source.path` at the end of Phase 1 to capture golden fixtures/vectors. |
-| `oracle.verifyCommand` | `string` | — | Command executed in `target.outputPath` at the end of Phase 5 to verify migrated code against golden fixtures. |
-| `oracle.differentialCommand` | `string` | — | Command executed in the config directory (`projectRoot`) at the end of Phase 5 comparing source vs. target directly (exits `0` on match). |
+| `oracle.policyCommand` | `string` | — | Deterministic policy check command executed in `target.outputPath` during every oracle verification pass (e.g., forbidding `unsafe` Rust or FFI/wrapper dependencies). |
+| `oracle.verifyCommand` | `string` | — | Command executed in `target.outputPath` at the end of Phase 5 (and post-Phase-7) to verify migrated code against golden fixtures. |
+| `oracle.differentialCommand` | `string` | — | Command executed in the config directory (`projectRoot`) at the end of Phase 5 (and post-Phase-7) comparing source vs. target directly (exits `0` on match). |
+| `oracle.unitVerifyCommands` | `Record<string, string>` | — | Optional map from compilation-unit ID to a verification command executed in `target.outputPath` (with `AAMF_UNIT_ID`) in Phase 4 as soon as all tasks for that unit complete, before transaction acceptance. |
 | `oracle.timeout` | `integer (≥1)` | `options.commandTimeout` | Timeout in ms for oracle commands (falls back to `agentBackend.timeout` when `commandTimeout` is `0`). |
 
 #### Model Policy (`models`)

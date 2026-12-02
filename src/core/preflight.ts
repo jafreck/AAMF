@@ -665,11 +665,20 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     ['target.formatCommand', config.target.formatCommand],
     ['target.lintCommand', config.target.lintCommand],
     ['oracle.captureCommand', config.oracle?.captureCommand],
+    ['oracle.policyCommand', config.oracle?.policyCommand],
     ['oracle.verifyCommand', config.oracle?.verifyCommand],
     ['oracle.differentialCommand', config.oracle?.differentialCommand],
   ];
   for (const [name, command] of optionalCommands) {
     if (command) toolchainSpecs.push({ name, command });
+  }
+  if (config.oracle?.unitVerifyCommands) {
+    for (const unitId of Object.keys(config.oracle.unitVerifyCommands).sort()) {
+      const command = config.oracle.unitVerifyCommands[unitId];
+      if (command) {
+        toolchainSpecs.push({ name: `oracle.unitVerifyCommands.${unitId}`, command });
+      }
+    }
   }
 
   for (const spec of toolchainSpecs) {

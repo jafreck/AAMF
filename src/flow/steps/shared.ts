@@ -124,7 +124,9 @@ export async function runPhaseVerificationGates(
         name: phaseName,
         success: false,
         duration: 0,
+        outputPath: result.logPath,
         error: `Phase ${phase} ${check.label} gate failed: ${result.error ?? 'unknown'}`,
+        stderr: result.rawError,
       });
     }
   }

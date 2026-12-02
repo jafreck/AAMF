@@ -1,0 +1,142 @@
+{
+  "projectName": "zstd-to-rust",
+  "guidance": [
+    "Do NOT use any existing Rust crates that wrap the C implementation (e.g. zstd, zstd-safe, zstd-sys, lz4-sys). Write a pure native Rust port of the C source code.",
+    "Do NOT use FFI, bindgen, or any C interop. All code must be idiomatic safe Rust.",
+    "All code must be safe Rust. Do NOT use `unsafe` blocks, `unsafe fn`, raw pointers (`*const`, `*mut`), or `core::ffi::c_void`. Use slices (`&[u8]`, `&mut [u8]`), Vec, iterators, and Rust's standard byte-order methods (e.g. `u32::from_le_bytes`, `to_be_bytes`) instead of pointer casts and manual memory access. If a C pattern seems to require unsafe, find the safe Rust equivalent — it almost always exists.",
+    "Preserve the algorithmic logic (same algorithmic steps, same data flow) so the port is auditable against the C reference — but use idiomatic Rust types and APIs. The algorithm should be recognizable, not the function signatures or pointer patterns.",
+    "Prefer correctness and safety over micro-optimization. It is acceptable for the Rust port to be slightly slower than the C original if the alternative is unsafe code. Do not use unsafe for performance reasons."
+  ],
+  "source": {
+    "path": "./zstd-src/zstd-1.5.7",
+    "language": "c",
+    "branch": "main",
+    "languages": ["c", "cpp"],
+    "includePatterns": [
+      "lib/**/*.{c,h}",
+      "programs/**/*.{c,h}"
+    ],
+    "entryPoints": [
+      "lib/compress/zstd_compress.c",
+      "programs/zstdcli.c"
+    ],
+    "excludePatterns": [
+      ".git",
+      ".build",
+      ".cache",
+      ".lore-compdb",
+      "build",
+      "obj",
+      "CMakeFiles",
+      "CMakeCache.txt",
+      "cmake_install.cmake",
+      "*.cmake",
+      "Makefile*",
+      "*.o",
+      "*.lo",
+      "*.la",
+      "*.a",
+      "*.so",
+      "*.so.*",
+      "*.dylib",
+      "*.dll",
+      "*.lib",
+      "*.exe",
+      "*.dSYM",
+      "*.pc",
+      "*.d",
+      "*.gcno",
+      "*.gcda",
+      "*.md"
+    ]
+  },
+  "target": {
+    "language": "rust",
+    "framework": "stable",
+    "outputPath": "tmp/zstd-rust-output",
+    "buildCommand": "cargo build",
+    "testCommand": "cargo test"
+  },
+  "oracle": {
+    "policyCommand": "node ../../verify-zstd-rust.mjs --policy",
+    "differentialCommand": "node verify-zstd-rust.mjs --differential",
+    "timeout": 300000
+  },
+  "options": {
+    "qualityPolicy": "strict",
+    "maxParallelAgents": 12,
+    "maxRetriesPerTask": 7,
+    "reuseKb": false,
+    "maxLinesPerTask": 2000,
+    "tokenBudget": 400000000,
+    "executionMode": "sync-epoch",
+    "epochControl": {
+      "levelsPerSync": 1,
+      "testEveryNEpochs": 1,
+      "preferCompilationUnitClosure": false,
+      "maxConvergenceIterations": 3
+    },
+    "dryRun": false,
+    "resume": false,
+    "git": {
+      "enabled": true,
+      "autoInit": true
+    },
+    "kbIndex": {
+      "embeddings": {
+        "enabled": false
+      },
+      "lsp": {
+        "enabled": false
+      },
+      "execution": {
+        "allowSubprocessExecution": true
+      },
+      "validation": {
+        "profile": "migration-grade",
+        "thresholds": {
+          "minCallRefs": 1
+        },
+        "requiredSymbols": [
+          {
+            "name": "ZSTD_createCCtx",
+            "path": "lib/compress/zstd_compress.c",
+            "kind": "function"
+          },
+          {
+            "name": "ZSTD_createCCtx_advanced",
+            "path": "lib/compress/zstd_compress.c",
+            "kind": "function"
+          }
+        ],
+        "requiredCalls": [
+          {
+            "caller": {
+              "name": "ZSTD_createCCtx",
+              "path": "lib/compress/zstd_compress.c",
+              "kind": "function"
+            },
+            "callee": {
+              "name": "ZSTD_createCCtx_advanced",
+              "path": "lib/compress/zstd_compress.c",
+              "kind": "function"
+            },
+            "resolutionMethod": "scip_definition"
+          }
+        ]
+      }
+    }
+  },
+  "models": {
+    "default": "gpt-6.2-astra",
+    "failureRecovery": "gpt-6.2-astra"
+  },
+  "agentBackend": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "effort": "max",
+    "context": "long_context",
+    "timeout": 3600000,
+    "phaseTimeouts": { "0": 1800000 }
+  }
+}

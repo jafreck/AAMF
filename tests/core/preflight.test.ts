@@ -602,4 +602,49 @@ describe('runPreflight', () => {
     expect(skippedAssetsReport.ready).toBe(false);
     expect(skippedAssetsReport.checks.find(c => c.name === 'source.nonCodeAssets')?.status).toBe('skipped');
   });
+
+  it('checks oracle.policyCommand and oracle.unitVerifyCommands executables during preflight', async () => {
+    const projectRoot = await makeTempDir('aamf-preflight-oracle-');
+    const sourceDir = join(projectRoot, 'src');
+    const binDir = join(projectRoot, 'bin');
+    await mkdir(sourceDir, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+
+    for (const tool of ['fake-cli', 'fake-policy', 'fake-xxhash']) {
+      const p = join(binDir, tool);
+      await writeFile(p, '#!/bin/sh\nexit 0\n', 'utf-8');
+      await chmod(p, 0o755);
+    }
+
+    const config = createMockConfig({
+      projectName: 'preflight-oracle',
+      source: { path: sourceDir, language: 'c' },
+      target: { language: 'rust', outputPath: join(projectRoot, 'target') },
+      oracle: {
+        policyCommand: 'fake-policy --check',
+        unitVerifyCommands: {
+          xxhash: 'fake-xxhash --test',
+          fse: 'missing-fse-oracle --test',
+        },
+      },
+      agentBackend: { runtime: 'copilot', cliCommand: 'fake-cli', timeout: 300_000 },
+      options: {
+        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+      },
+    });
+
+    const report = await runPreflight({
+      config,
+      projectRoot,
+      skipIndexing: true,
+      writeReport: false,
+      deps: { resolvePath: async () => binDir },
+    });
+
+    expect(report.ready).toBe(false);
+    expect(report.checks.find(c => c.name === 'oracle.policyCommand')?.status).toBe('ok');
+    expect(report.checks.find(c => c.name === 'oracle.unitVerifyCommands.xxhash')?.status).toBe('ok');
+    expect(report.checks.find(c => c.name === 'oracle.unitVerifyCommands.fse')?.status).toBe('missing');
+    expect(report.errors.some(e => e.includes('oracle.unitVerifyCommands.fse'))).toBe(true);
+  });
 });

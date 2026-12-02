@@ -16,10 +16,12 @@ import {
 import type { MigrationFlowContext, EpochValidationResult } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
+import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
 import {
   assertBudgetAvailable,
+  assertPhaseSuccess,
   finalizeEpochTransaction,
   findCompletedCompilationUnits,
   loadCompilationUnits,
@@ -612,6 +614,60 @@ export function buildSyncEpochFlow(
       id: commitId,
       dependsOn: [runTestsThisEpoch ? testCheckId : testWritersId],
       run: async (c) => {
+        const existingCompleted = new Set(c.context.checkpoint.getState().completedTasks);
+        const alreadyFinalized = epochTaskIds.length > 0
+          && epochTaskIds.every(id => existingCompleted.has(id))
+          && !(await c.context.targetChanges.getJournalEntry(targetChangeScope));
+        const unitVerifyCommands = c.context.config.oracle?.unitVerifyCommands;
+        if (!alreadyFinalized && unitVerifyCommands) {
+          const prospectiveCompleted = new Set<string>([...existingCompleted, ...epochTaskIds]);
+          const completingUnits = findCompletedCompilationUnits(
+            allEpochTasks,
+            epochTasks,
+            prospectiveCompleted,
+          );
+          const milestoneUnits = completingUnits.filter(unitId => Boolean(unitVerifyCommands[unitId]));
+          if (milestoneUnits.length > 0) {
+            try {
+              for (const unitId of milestoneUnits) {
+                const unitTasks = allEpochTasks.filter(t => t.compilationUnit === unitId);
+                await runUnitOracleVerifyWithRecovery(c.context, unitId, c.signal, {
+                  tasks: unitTasks,
+                  revalidateAfterFix: async () => {
+                    const recheck = await runEpochValidation(
+                      c.context,
+                      {
+                        label,
+                        taskId: `${idPrefix}-unit-oracle-${unitId}`,
+                        runBuild: true,
+                        runLint: true,
+                        runTests: true,
+                        tasks: unitTasks,
+                        totalCompilationUnits,
+                        fullWorkspace: fullWorkspaceValidation,
+                      },
+                      c.signal,
+                    );
+                    if (!recheck.success) {
+                      assertPhaseSuccess({
+                        phase: PHASE.MIGRATION,
+                        name: 'Iterative Migration',
+                        success: false,
+                        duration: 0,
+                        outputPath: recheck.failure?.logPath,
+                        error: `Unit "${unitId}" post-recovery ${recheck.failedLabel ?? 'validation'} failed: ${recheck.failure?.error ?? 'unknown'}`,
+                        stderr: recheck.failure?.rawError,
+                      });
+                    }
+                  },
+                });
+              }
+            } catch (error) {
+              await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
+              throw error;
+            }
+          }
+        }
         const plannedTargetFiles = [...new Set(epochTasks.flatMap(t => t.targetFiles))];
         await finalizeEpochTransaction(
           c.context,

@@ -1095,4 +1095,80 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(env.checkpoint.getState().completedTasks).toEqual(['task-001']);
     expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-002')).toBe(false);
   });
+
+  // ─── Phase 4 Compilation-Unit Milestone Oracles ────────────────────
+
+  it('runs oracle.unitVerifyCommands only when a compilation unit completes in sync-epoch mode and recovers inside the transaction', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-1'), compilationUnit: 'xxhash', targetFiles: ['src/xxh_part1.rs'] },
+      { ...makeTask('task-2', ['task-1']), compilationUnit: 'xxhash', targetFiles: ['src/xxh_part2.rs'] },
+    ];
+
+    const baseLauncher = createMockLauncher();
+    const launcherFn = async (inv: AgentInvocation) => {
+      if (inv.agent === 'parity-failure-resolver' && inv.workItemId === 'unit-oracle-xxhash') {
+        await writeFile(join(env.ctx.config.target.outputPath, 'xxhash.ok'), 'fixed\n', 'utf-8');
+        return baseLauncher(inv);
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, tasks, {
+      oracle: {
+        unitVerifyCommands: {
+          xxhash: 'echo "$AAMF_UNIT_ID" >> unit-oracle-runs.log && test -f xxhash.ok || (echo "xxhash vector mismatch" >&2; exit 1)',
+        },
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        qualityPolicy: 'advisory',
+        maxRetriesPerTask: 2,
+      },
+    });
+    await mkdir(env.ctx.config.target.outputPath, { recursive: true });
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-1', 'task-2']);
+    // Unit oracle ran only in epoch 1 (initial fail + recovery pass = 2 entries, NOT in epoch 0)
+    const runsLog = (await readFile(join(env.ctx.config.target.outputPath, 'unit-oracle-runs.log'), 'utf-8'))
+      .trim()
+      .split('\n');
+    expect(runsLog).toEqual(['xxhash', 'xxhash']);
+    const resolverInv = env.mockLauncher.invocations.find(i => i.workItemId === 'unit-oracle-xxhash');
+    expect(resolverInv?.agent).toBe('parity-failure-resolver');
+    expect(resolverInv?.phase).toBe(4);
+  });
+
+  it('rolls back the epoch transaction when a compilation-unit milestone oracle exhausts retries', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-1'), compilationUnit: 'fse', targetFiles: ['src/fse.rs'] },
+    ];
+    const baseLauncher = createMockLauncher();
+    const launcherFn = async (inv: AgentInvocation) => {
+      if (inv.agent === 'code-migrator') {
+        await mkdir(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
+        await writeFile(join(env.ctx.config.target.outputPath, 'src', 'fse.rs'), 'broken\n', 'utf-8');
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, tasks, {
+      oracle: {
+        unitVerifyCommands: {
+          fse: 'echo "fse table mismatch" >&2; exit 1',
+        },
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        qualityPolicy: 'advisory',
+        maxRetriesPerTask: 1,
+      },
+    });
+
+    await expect(runPhase4(env)).rejects.toThrow(/Unit oracle verification for "fse" failed/);
+    expect(env.checkpoint.getState().completedTasks).toEqual([]);
+  });
 });

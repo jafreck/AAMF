@@ -38,6 +38,8 @@ export const NODE_PHASES: Readonly<Record<string, number>> = {
   'idiomatic-plan': 7,
   'idiomatic-execute-gate': 7,
   'idiomatic-batches': 7,
+  'post-refactor-oracle-verify': 7,
+  'post-refactor-oracle-verify-run': 7,
   completion: 8,
 };
 
