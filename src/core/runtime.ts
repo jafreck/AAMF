@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve, join, dirname } from 'node:path';
 import pLimit from 'p-limit';
 import { loadConfig, applyOverrides } from '../config/loader.js';
-import { MigrationConfig } from '../config/schema.js';
+import { isParityVerifierExecuteEnabled, MigrationConfig } from '../config/schema.js';
 import { CheckpointManager, deriveCompletedPhases, deriveCurrentPhase } from './checkpoint.js';
 import { AgentLauncher } from './agent-launcher.js';
 import { ProgressWriter } from './progress.js';
@@ -221,7 +221,10 @@ export class MigrationRuntime {
     // 6. Compile and validate bundled scenario instructions in memory.
     // This also runs during dry-run initialization and performs no prompt writes.
     this.promptCatalog = await ScenarioPromptCatalog.load({
-      vars: { loreEnabled: 'true' },
+      vars: {
+        loreEnabled: 'true',
+        parityExecuteEnabled: isParityVerifierExecuteEnabled(this.config) ? 'true' : '',
+      },
     });
     this.promptCatalog.validateRequired(ACTIVE_AGENT_NAMES);
     this.logger.info(`Loaded ${this.promptCatalog.size} bundled scenario prompts`);

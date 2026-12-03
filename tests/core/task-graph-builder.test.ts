@@ -653,7 +653,7 @@ describe('buildTaskGraph', () => {
       'src/consumer.c': { start: 1, end: 80 },
     });
     expect(task.totalLines).toBe(85);
-    expect(task.knowledgeBaseRef).toContain('other/macro.c#L1-L5');
+    expect(task.knowledgeBaseRef).toContain('kb/other/macro.c');
   });
 
   it('should give a micro-task with multiple consumers a unique owner and rewire other consumers', async () => {
@@ -747,8 +747,8 @@ describe('buildTaskGraph', () => {
     const firstConsumerTask = result.tasks.find(task => task.sourceFiles.includes('first/consumer.c'))!;
 
     expect(firstConsumerTask.dependencies).toContain(foundationTask.id);
-    expect(firstConsumerTask.knowledgeBaseRef).toContain('outer/outer.c#L1-L5');
-    expect(firstConsumerTask.knowledgeBaseRef).toContain('inner/inner.c#L1-L5');
+    expect(firstConsumerTask.knowledgeBaseRef).toContain('kb/outer/outer.c');
+    expect(firstConsumerTask.knowledgeBaseRef).toContain('kb/inner/inner.c');
   });
 
   it('should not elide micro-tasks depended on by many consumers (>10)', async () => {

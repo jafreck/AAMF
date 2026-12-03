@@ -285,7 +285,7 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(docEntry!.hasDenyShell).toBe(true);
 
     // Verify AgentLauncher wrote real Copilot JSONL event logs
-    const kbLogsDir = join(paths.logsAgentsDir, 'knowledge-builder', 'main');
+    const kbLogsDir = join(paths.logsAgentsDir, 'knowledge-builder', 'kb-synthesis');
     const kbLogFiles = await readdir(kbLogsDir);
     expect(kbLogFiles.some(file => file.endsWith('.events.jsonl'))).toBe(true);
   }, 60_000);

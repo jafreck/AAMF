@@ -160,6 +160,8 @@ export const MigrationConfigSchema = z.object({
     default: z.string().optional(),
     /** Model used for failure-recovery retries and parity-failure-resolver. */
     failureRecovery: z.string().optional(),
+    /** Per-agent model overrides keyed by scenario name (e.g. `knowledge-builder`, `test-writer`). */
+    byAgent: z.record(z.string().min(1), z.string().min(1)).optional(),
     /**
      * Per-task complexity model overrides (`simple`, `moderate`, `complex`).
      * Allows routine/simple tasks to use a less expensive model while reserving
@@ -182,11 +184,11 @@ export const MigrationConfigSchema = z.object({
       heavy: z.string().optional(),
       /** Model used for critical-tier tasks (score >= criticalThreshold). */
       critical: z.string().optional(),
-      /** Optional reasoning effort level for normal-tier tasks. */
+      /** Optional reasoning effort override for normal-tier invocations. */
       normalEffort: EffortLevelSchema.optional(),
-      /** Optional reasoning effort level for heavy-tier tasks. */
+      /** Optional reasoning effort override for heavy-tier invocations. */
       heavyEffort: EffortLevelSchema.optional(),
-      /** Optional reasoning effort level for critical-tier tasks. */
+      /** Optional reasoning effort override for critical-tier invocations. */
       criticalEffort: EffortLevelSchema.optional(),
       /** Score threshold (0–100) at which a task is promoted to heavy tier. */
       heavyThreshold: z.number().int().min(0).max(100).default(40),
@@ -211,6 +213,16 @@ export const MigrationConfigSchema = z.object({
     tokenBudget: z.number().int().optional(),
     dryRun: z.boolean().default(false),
     resume: z.boolean().default(false),
+    /**
+     * Phase 2 knowledge-base construction mode:
+     * - `deterministic`: generates `modules/*.md`, `index.md`, and `architecture.md`
+     *   directly from `dependency-summary.json` at zero LLM token cost.
+     * - `architecture-only` (default): generates `modules/*.md` deterministically
+     *   and invokes `knowledge-builder` once for high-level synthesis (`index.md`,
+     *   `architecture.md`, `patterns.md`, `data-models.md`, `integrations.md`).
+     * - `full`: runs chunked parallel `knowledge-builder` workers plus synthesis.
+     */
+    kbConstructionMode: z.enum(['deterministic', 'architecture-only', 'full']).default('architecture-only'),
     /**
      * Reuse the knowledge base from a prior run when starting a fresh migration.
      * When true, a fresh start (resume=false) will preserve the KB index (Phase 0),
@@ -290,6 +302,25 @@ export const MigrationConfigSchema = z.object({
      * failing convergence. Set to 0 for unlimited iterations. Default: 3.
      */
     finalParityMaxIterations: z.number().int().min(0).default(3),
+    /**
+     * When true, run an extra `code-migrator` pass for tasks that pass parity
+     * with only minor issues. Default: false (opt-in to avoid doubling LLM cost
+     * on minor-only tasks).
+     */
+    minorRepass: z.boolean().default(false),
+    /**
+     * Whether `parity-verifier` is granted shell execution (`execute` capability).
+     * When omitted, defaults to `false` in `sync-epoch` mode (where epoch
+     * validation owns compiler/linter verification) and `true` in `per-task` mode.
+     */
+    parityVerifierExecute: z.boolean().optional(),
+    /**
+     * Granularity of Phase 4 `test-writer` invocations in `sync-epoch` mode:
+     * - `per-task` (default): one `test-writer` invocation per non-stub task.
+     * - `per-epoch-unit`: one consolidated `test-writer` invocation per
+     *   compilation unit touched in the epoch.
+     */
+    testWriterScope: z.enum(['per-task', 'per-epoch-unit']).default('per-task'),
     /**
      * Phase 4 policy when a task exhausts retries/recovery or an epoch fails convergence:
      * - `halt` (default): fail fast and halt the migration immediately.
@@ -455,6 +486,7 @@ export const MigrationConfigSchema = z.object({
     maxLinesPerTask: 1000,
     dryRun: false,
     resume: false,
+    kbConstructionMode: 'architecture-only',
     reuseKb: false,
     invocationDelayMs: 0,
     buildConcurrency: 1,
@@ -467,6 +499,8 @@ export const MigrationConfigSchema = z.object({
       maxConvergenceIterations: 3,
     },
     finalParityMaxIterations: 3,
+    minorRepass: false,
+    testWriterScope: 'per-task',
     onTaskExhaustion: 'halt',
     qualityPolicy: 'strict',
     rateLimitBackoff: {
@@ -504,6 +538,11 @@ export const MigrationConfigSchema = z.object({
      */
     effort: EffortLevelSchema.optional(),
     /**
+     * Per-agent effort overrides, keyed by AAMF agent scenario name
+     * (e.g. `code-migrator`, `parity-verifier`, `test-writer`).
+     */
+    effortByAgent: z.record(z.string().min(1), EffortLevelSchema).optional(),
+    /**
      * Per-task complexity effort overrides (`simple`, `moderate`, `complex`).
      * Allows lightweight tasks to run with lower reasoning effort while reserving
      * higher effort for complex tasks.
@@ -514,17 +553,20 @@ export const MigrationConfigSchema = z.object({
       complex: EffortLevelSchema.optional(),
     }).strict().optional(),
     /**
-     * Per-agent effort overrides, keyed by AAMF agent scenario name
-     * (e.g. `code-migrator`, `parity-verifier`, `test-writer`).
-     */
-    effortByAgent: z.record(z.string().min(1), EffortLevelSchema).optional(),
-    /**
      * Optional reasoning effort override used for `parity-failure-resolver`
      * and escalated failure-recovery retries.
      */
     failureRecoveryEffort: EffortLevelSchema.optional(),
     /** Copilot CLI context mode (`--context` flag), such as `long_context`. */
     context: z.string().trim().min(1).optional(),
+    /** Per-agent Copilot CLI context mode overrides keyed by scenario name (`null` disables global `context`). */
+    contextByAgent: z.record(z.string(), z.string().trim().min(1).nullable()).optional(),
+    /**
+     * When set, apply `long_context` (or `agentBackend.context`) dynamically only
+     * to tasks whose line count meets or exceeds this threshold (or agents in
+     * `contextByAgent`), avoiding unnecessary `long_context` billing on small tasks.
+     */
+    longContextLineThreshold: z.number().int().min(1).optional(),
     /** Default timeout per agent invocation in milliseconds. */
     timeout: z.number().int().default(300_000),
     /** Per-phase timeout overrides in milliseconds, keyed by phase number. */
@@ -559,3 +601,14 @@ export const MigrationConfigSchema = z.object({
 });
 
 export type MigrationConfig = z.infer<typeof MigrationConfigSchema>;
+
+/**
+ * Resolve whether `parity-verifier` should have the `execute` capability
+ * (shell/compiler access) for a given config.
+ */
+export function isParityVerifierExecuteEnabled(config: MigrationConfig): boolean {
+  if (config.options.parityVerifierExecute !== undefined) {
+    return config.options.parityVerifierExecute;
+  }
+  return config.options.executionMode === 'per-task';
+}

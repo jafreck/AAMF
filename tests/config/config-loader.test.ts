@@ -114,6 +114,10 @@ describe('Config Loader', () => {
       respectCompilationUnitOrder: true,
       maxConvergenceIterations: 3,
     });
+    expect(config.options.kbConstructionMode).toBe('architecture-only');
+    expect(config.options.minorRepass).toBe(false);
+    expect(config.options.parityVerifierExecute).toBeUndefined();
+    expect(config.options.testWriterScope).toBe('per-task');
     expect(config.options.qualityPolicy).toBe('strict');
     expect(config.agentBackend.timeout).toBe(300_000);
     expect(config.agentBackend.cliCommand).toBe('copilot');

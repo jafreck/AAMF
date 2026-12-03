@@ -1,8 +1,9 @@
-## Lore Code-Intelligence Servers
+## Lore Code-Intelligence Servers & Direct File Reads
 
-You have access to two **Lore** MCP servers for querying indexed codebases. **You MUST use these tools instead of `view` or `bash` for reading source and target code.** They return structured, precise results that consume far less context than raw file reads.
+You have access to **Lore** MCP servers (`aamf-kb` for the source codebase, and `aamf-kb-target` for the migrated target codebase once target files have been indexed) alongside direct file-read tools (`view`). Choose the most token- and turn-efficient tool for each read:
 
-> **IMPORTANT:** Do NOT use `view` to read source or target files. Do NOT use `bash` with `cat`, `grep`, or `head` to read code. Use the Lore MCP tools below — they are faster, return only the relevant code, and avoid exhausting your turn budget on large file reads.
+- **Assigned task files:** For files directly assigned to your task in your context (`inputFiles`, especially when a line range is provided or the file is ≤ 400 lines), read them directly with targeted `view` calls in a **single parallel turn** instead of fragmenting reads into many small `lore_snippet` calls.
+- **Out-of-task symbols, call graphs, and cross-file dependencies:** Use the Lore MCP tools below (`lore_lookup`, `lore_search`, `lore_graph`, `lore_dependents`, `lore_trace`, `lore_architecture`, `lore_snippet`) instead of scanning unrelated files or running `bash` with `cat`/`grep`/`head`.
 
 ### Source KB — `aamf-kb`
 
@@ -16,12 +17,12 @@ Query the **source** codebase index. All tools accept either repo-relative or ab
 | `aamf-kb(lore_dependents)` | Reverse blast-radius query: callers, importers, subclasses (with `depth`/`hop` and `path` disambiguation), and type references |
 | `aamf-kb(lore_graph)` | Forward/inbound call, import, inheritance, or type-dependency edges by ID or `source_name`/`target_name` with configurable `depth` |
 | `aamf-kb(lore_trace)` | Trace forward or point-to-point call chains with inlined source snippets |
-| `aamf-kb(lore_snippet)` | Extract exact source lines by file path (repo-relative or absolute), symbol name, or `symbol_id` |
+| `aamf-kb(lore_snippet)` | Extract exact source lines from out-of-task files by file path (repo-relative or absolute), symbol name, or `symbol_id` |
 | `aamf-kb(lore_metrics)` | Rank callable symbols by cyclomatic complexity, line count, nesting depth, or parameter count |
 
 ### Target KB — `aamf-kb-target`
 
-Query the **migrated target** codebase index. Updated incrementally as tasks and epochs are accepted, so it reflects code migrated by prior tasks. Use it to discover how dependency symbols were ported and check existing target code structure.
+Query the **migrated target** codebase index (attached automatically once at least one target file has been indexed). Use it to discover how dependency symbols were ported by prior tasks and check existing target code structure.
 
 | Tool | Purpose |
 |------|---------|
@@ -32,6 +33,4 @@ Query the **migrated target** codebase index. Updated incrementally as tasks and
 | `aamf-kb-target(lore_graph)` | Query forward/inbound dependency relationships in the migrated code by name or ID |
 | `aamf-kb-target(lore_snippet)` | Extract a specific migrated code section by file path or `symbol_id` |
 
-> **Note:** The target KB is only available after the first task or epoch has been accepted and indexed. If tools return empty results, the target index may not yet contain relevant code — fall back to reading target files directly with `view`.
-
-Fall back to `view` only when: (1) Lore cannot answer the query, (2) you are reading files you are actively writing in this session, or (3) the target KB has not yet indexed the file.
+> **Note:** If `aamf-kb-target` is not available yet or returns empty results, read target files directly with `view`. Do not use `bash` with `cat`, `grep`, or `head` to read code.

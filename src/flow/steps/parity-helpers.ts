@@ -18,6 +18,7 @@ import type {
 } from '../context.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { parseAamfOutput } from '../../agents/agent-output-schemas.js';
+import { normalizeSourcePath } from '../../core/task-projector.js';
 
 export class TerminalExhaustionError extends Error {
   constructor(public readonly details: TerminalExhaustionDetails) {
@@ -56,14 +57,36 @@ export function buildRemediationContext(input: {
   };
 }
 
-export function taskScopePayload(task: MigrationTask): Record<string, unknown> {
+export function taskScopePayload(task: MigrationTask, sourceRoot?: string): Record<string, unknown> {
+  let symbols: Array<Record<string, unknown>> | undefined;
+  if (task.symbols && task.symbols.length > 0) {
+    const singleFile = task.sourceFiles.length === 1;
+    const normalizedSingle = singleFile
+      ? (sourceRoot
+        ? (normalizeSourcePath(task.sourceFiles[0]!, sourceRoot) || task.sourceFiles[0]!)
+        : task.sourceFiles[0]!)
+      : undefined;
+    const allInSingleFile = singleFile && task.symbols.every(sym => {
+      const norm = sourceRoot ? (normalizeSourcePath(sym.file, sourceRoot) || sym.file) : sym.file;
+      return norm === normalizedSingle || sym.file === task.sourceFiles[0]!;
+    });
+    symbols = task.symbols.map(sym => {
+      const normalizedFile = sourceRoot
+        ? (normalizeSourcePath(sym.file, sourceRoot) || sym.file)
+        : sym.file;
+      if (allInSingleFile) {
+        return { name: sym.name, kind: sym.kind, startLine: sym.startLine, endLine: sym.endLine };
+      }
+      return { name: sym.name, kind: sym.kind, file: normalizedFile, startLine: sym.startLine, endLine: sym.endLine };
+    });
+  }
   return {
     taskScope: {
       description: task.description,
       acceptanceCriteria: task.acceptanceCriteria,
       parityChecks: task.parityChecks,
       ...(task.lineRange ? { lineRange: task.lineRange } : {}),
-      ...(task.symbols ? { symbols: task.symbols } : {}),
+      ...(symbols ? { symbols } : {}),
       ...(task.knowledgeBaseRef ? { knowledgeBaseRef: task.knowledgeBaseRef } : {}),
       ...(task.compilationUnit ? { compilationUnit: task.compilationUnit } : {}),
     },

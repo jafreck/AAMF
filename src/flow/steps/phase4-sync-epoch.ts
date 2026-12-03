@@ -11,6 +11,7 @@ import {
   parallel,
   conditional,
   type FlowDefinition,
+  type FlowExecutionContext,
   type FlowNode,
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext, EpochValidationResult } from '../context.js';
@@ -890,6 +891,44 @@ export function buildSyncEpochFlow(
       },
     }));
 
+    const runEpochExclusiveStep = async (
+      c: FlowExecutionContext<MigrationFlowContext>,
+      rootTask: MigrationTask,
+      substepName: 'minor-repass' | 'test-writer',
+      fn: () => Promise<void>,
+    ): Promise<void> => {
+      try {
+        await runTrackedPhase4TaskSubstep(c, rootTask, substepName, fn, { managedByEpoch: true });
+      } catch (error) {
+        const activeTasks = getActiveEpochTasks(c.context, epochTasks);
+        if (isQuarantinablePhase4Error(c.context, error, c.signal)) {
+          const summary = extractPhase4FailureSummary(error);
+          await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
+            preserveFlowCheckpoint: true,
+          });
+          await rollbackMultiBatchEpochToBaseline(c.context);
+          const rolledBackSiblings = activeTasks
+            .filter(t => t.id !== rootTask.id)
+            .map(t => ({
+              taskId: t.id,
+              rootCauseTaskId: rootTask.id,
+              summary: `Rolled back with ${label} after sibling task ${rootTask.id} failed`,
+            }));
+          await quarantinePhase4Tasks(
+            c.context,
+            allEpochTasks,
+            [{ taskId: rootTask.id, summary }],
+            rolledBackSiblings,
+          );
+          skippedEpochs.add(e);
+          return;
+        }
+        await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
+        await rollbackMultiBatchEpochToBaseline(c.context);
+        throw error;
+      }
+    };
+
     // Individual chained per-task minor-repass steps so a crash/failure on task K
     // never re-runs tasks 1..K-1 on resume.
     let minorRepassPrevId = quarantineReconcileId;
@@ -907,37 +946,8 @@ export function buildSyncEpochFlow(
           ) {
             return;
           }
-          try {
-            await runTrackedPhase4TaskSubstep(c, task, 'minor-repass', () =>
-              runMinorRepassSubstep(c.context, task, c.signal), { managedByEpoch: true });
-          } catch (error) {
-            const activeTasks = getActiveEpochTasks(c.context, epochTasks);
-            if (isQuarantinablePhase4Error(c.context, error, c.signal)) {
-              const summary = extractPhase4FailureSummary(error);
-              await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
-                preserveFlowCheckpoint: true,
-              });
-              await rollbackMultiBatchEpochToBaseline(c.context);
-              const rolledBackSiblings = activeTasks
-                .filter(t => t.id !== task.id)
-                .map(t => ({
-                  taskId: t.id,
-                  rootCauseTaskId: task.id,
-                  summary: `Rolled back with ${label} after sibling task ${task.id} failed`,
-                }));
-              await quarantinePhase4Tasks(
-                c.context,
-                allEpochTasks,
-                [{ taskId: task.id, summary }],
-                rolledBackSiblings,
-              );
-              skippedEpochs.add(e);
-              return;
-            }
-            await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
-            await rollbackMultiBatchEpochToBaseline(c.context);
-            throw error;
-          }
+          await runEpochExclusiveStep(c, task, 'minor-repass', () =>
+            runMinorRepassSubstep(c.context, task, c.signal));
         },
       }));
       minorRepassPrevId = stepId;
@@ -1084,57 +1094,92 @@ export function buildSyncEpochFlow(
       },
     }));
 
-    // Exclusive post-compilation test-writer stage: individual chained per-task
-    // Cadre steps so a crash/failure on task K never re-runs tasks 1..K-1 on resume.
+    // Exclusive post-compilation test-writer stage: individual chained Cadre
+    // steps (per-task or per-epoch-unit) so a crash/failure on step K never
+    // re-runs steps 1..K-1 on resume.
     let testWriterPrevId = checkId;
-    for (const task of epochTasks) {
-      if (isStubsTask(task)) continue;
-      const stepId = `${idPrefix}-test-writer-${task.id}`;
-      nodes.push(step<MigrationFlowContext>({
-        id: stepId,
-        dependsOn: [testWriterPrevId],
-        run: async (c) => {
-          if (isEpochSkipped(c.context)) return;
-          if (
-            c.context.checkpoint.isTaskQuarantined(task.id) ||
-            c.context.checkpoint.getState().completedTasks.includes(task.id)
-          ) {
-            return;
-          }
-          try {
-            await runTrackedPhase4TaskSubstep(c, task, 'test-writer', () =>
-              runTestWriterSubstep(c.context, task, c.signal), { managedByEpoch: true });
-          } catch (error) {
-            const activeTasks = getActiveEpochTasks(c.context, epochTasks);
-            if (isQuarantinablePhase4Error(c.context, error, c.signal)) {
-              const summary = extractPhase4FailureSummary(error);
-              await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
-                preserveFlowCheckpoint: true,
-              });
-              await rollbackMultiBatchEpochToBaseline(c.context);
-              const rolledBackSiblings = activeTasks
-                .filter(t => t.id !== task.id)
-                .map(t => ({
-                  taskId: t.id,
-                  rootCauseTaskId: task.id,
-                  summary: `Rolled back with ${label} after sibling task ${task.id} failed`,
-                }));
-              await quarantinePhase4Tasks(
-                c.context,
-                allEpochTasks,
-                [{ taskId: task.id, summary }],
-                rolledBackSiblings,
-              );
-              skippedEpochs.add(e);
+    if (ctx.config.options.testWriterScope === 'per-epoch-unit') {
+      const nonStubTasks = epochTasks.filter(t => !isStubsTask(t));
+      const byUnit = new Map<string, MigrationTask[]>();
+      for (const task of nonStubTasks) {
+        const mapKey = task.compilationUnit !== undefined
+          ? `unit:${task.compilationUnit}`
+          : '__unassigned__';
+        const list = byUnit.get(mapKey) ?? [];
+        list.push(task);
+        byUnit.set(mapKey, list);
+      }
+      const complexityRank: Record<MigrationTask['complexity'], number> = {
+        simple: 0,
+        moderate: 1,
+        complex: 2,
+      };
+      for (const [mapKey, unitTasks] of byUnit.entries()) {
+        const unitLabel = unitTasks[0]!.compilationUnit ?? 'default';
+        const safeUnitSlug = unitLabel.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const stepId = `${idPrefix}-test-writer-unit-${mapKey === '__unassigned__' ? 'unassigned' : safeUnitSlug}`;
+        nodes.push(step<MigrationFlowContext>({
+          id: stepId,
+          dependsOn: [testWriterPrevId],
+          run: async (c) => {
+            if (isEpochSkipped(c.context)) return;
+            const completed = new Set(c.context.checkpoint.getState().completedTasks);
+            const activeUnitTasks = unitTasks.filter(
+              t => !c.context.checkpoint.isTaskQuarantined(t.id) && !completed.has(t.id),
+            );
+            if (activeUnitTasks.length === 0) return;
+
+            const representative = activeUnitTasks[0]!;
+            const consolidatedTotalLines = activeUnitTasks.reduce(
+              (sum, t) => sum + (t.totalLines ?? (t.lineRange ? Math.max(0, t.lineRange.end - t.lineRange.start + 1) : 0)),
+              0,
+            );
+            const consolidatedTask: MigrationTask = activeUnitTasks.length === 1
+              ? representative
+              : {
+                  id: `${idPrefix}-unit-${safeUnitSlug}`,
+                  name: `Unit tests for ${unitLabel} (${activeUnitTasks.map(t => t.id).join(', ')})`,
+                  sourceFiles: [...new Set(activeUnitTasks.flatMap(t => t.sourceFiles))],
+                  targetFiles: [...new Set(activeUnitTasks.flatMap(t => t.targetFiles))],
+                  knowledgeBaseRef: [...new Set(activeUnitTasks.map(t => t.knowledgeBaseRef).filter(Boolean))].join(', '),
+                  dependencies: [],
+                  complexity: activeUnitTasks.reduce<MigrationTask['complexity']>(
+                    (best, t) => complexityRank[t.complexity] > complexityRank[best] ? t.complexity : best,
+                    'simple',
+                  ),
+                  ...(consolidatedTotalLines > 0 ? { totalLines: consolidatedTotalLines } : {}),
+                  description: `Write unit tests for compilation unit "${unitLabel}" covering epoch ${e} tasks: ${activeUnitTasks.map(t => t.id).join(', ')}`,
+                  acceptanceCriteria: [...new Set(activeUnitTasks.flatMap(t => t.acceptanceCriteria))],
+                  parityChecks: [...new Set(activeUnitTasks.flatMap(t => t.parityChecks))],
+                  ...(representative.compilationUnit ? { compilationUnit: representative.compilationUnit } : {}),
+                };
+            await runEpochExclusiveStep(c, representative, 'test-writer', () =>
+              runTestWriterSubstep(c.context, consolidatedTask, c.signal));
+          },
+        }));
+        testWriterPrevId = stepId;
+      }
+    } else {
+      for (const task of epochTasks) {
+        if (isStubsTask(task)) continue;
+        const stepId = `${idPrefix}-test-writer-${task.id}`;
+        nodes.push(step<MigrationFlowContext>({
+          id: stepId,
+          dependsOn: [testWriterPrevId],
+          run: async (c) => {
+            if (isEpochSkipped(c.context)) return;
+            if (
+              c.context.checkpoint.isTaskQuarantined(task.id) ||
+              c.context.checkpoint.getState().completedTasks.includes(task.id)
+            ) {
               return;
             }
-            await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
-            await rollbackMultiBatchEpochToBaseline(c.context);
-            throw error;
-          }
-        },
-      }));
-      testWriterPrevId = stepId;
+            await runEpochExclusiveStep(c, task, 'test-writer', () =>
+              runTestWriterSubstep(c.context, task, c.signal));
+          },
+        }));
+        testWriterPrevId = stepId;
+      }
     }
 
     nodes.push(step<MigrationFlowContext>({

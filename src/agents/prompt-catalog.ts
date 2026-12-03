@@ -217,9 +217,13 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
       throw new Error(`Scenario template "${id}" must not contain YAML front matter`);
     }
 
+    const parityExecuteEnabled = Object.hasOwn(vars, 'parityExecuteEnabled')
+      ? (Boolean(vars.parityExecuteEnabled) && vars.parityExecuteEnabled !== 'false')
+      : true;
     const body = stripSchemaSections(await resolveTemplateDirectives(raw, templateDir, {
       agentName: id,
       ...vars,
+      parityExecuteEnabled: parityExecuteEnabled ? 'true' : '',
     })).trim();
     const schema = AGENT_REGISTRY[id].outputJsonSchema;
     validateScenarioOutputJsonSchema(id, schema);
@@ -232,10 +236,15 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
       );
     }
 
+    const baseCapabilities = [...AGENT_REGISTRY[id].capabilities];
+    const effectiveCapabilities = (id === 'parity-verifier' && !parityExecuteEnabled)
+      ? baseCapabilities.filter(cap => cap !== 'execute')
+      : baseCapabilities;
+
     return Object.freeze({
       id,
       instructions,
-      capabilities: Object.freeze([...AGENT_REGISTRY[id].capabilities]),
+      capabilities: Object.freeze(effectiveCapabilities),
       sha256: createHash('sha256').update(instructions, 'utf-8').digest('hex'),
       byteLength,
     });

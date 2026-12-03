@@ -79,6 +79,7 @@ export class TargetIndexer {
   private readonly createBuilder: TargetIndexBuilderFactory;
   private readonly options: TargetIndexerOptions;
   private built = false;
+  private hasIndexed = false;
   private scipFresh = false;
   private builder?: TargetIndexBuilder;
   private pending: PendingIndexRequest[] = [];
@@ -143,6 +144,11 @@ export class TargetIndexer {
     return this.built;
   }
 
+  /** Whether at least one target file has been indexed into the target KB. */
+  get hasIndexedFiles(): boolean {
+    return this.built && this.hasIndexed;
+  }
+
   /** Whether a SCIP rebuild has completed since the last target index mutation. */
   get isScipFresh(): boolean {
     return this.scipFresh;
@@ -151,6 +157,7 @@ export class TargetIndexer {
   /** Mark the index as already built (for resume scenarios). */
   markBuilt(): void {
     this.built = true;
+    this.hasIndexed = true;
     this.scipFresh = false;
   }
 
@@ -158,6 +165,7 @@ export class TargetIndexer {
   async invalidate(): Promise<void> {
     this.builder = undefined;
     this.built = false;
+    this.hasIndexed = false;
     this.scipFresh = false;
     await Promise.all([
       rm(this.dbPath, { force: true }),
@@ -235,6 +243,7 @@ export class TargetIndexer {
       } catch (error) {
         this.builder = undefined;
         this.built = false;
+        this.hasIndexed = false;
         this.scipFresh = false;
         throw error;
       }
@@ -248,6 +257,7 @@ export class TargetIndexer {
     }
 
     await builder.update(files);
+    if (files.length > 0) this.hasIndexed = true;
     this.scipFresh = false;
     this.logger.debug(`Target index updated for ${files.length} file(s)`);
     if (this.onBuildReady) {
@@ -258,6 +268,7 @@ export class TargetIndexer {
   private async markBuildComplete(logMessage: string): Promise<void> {
     const wasInitialBuild = !this.built;
     this.built = true;
+    this.hasIndexed = true;
     this.logger.info(logMessage);
     if (wasInitialBuild && this.onFirstBuild) {
       const callback = this.onFirstBuild;

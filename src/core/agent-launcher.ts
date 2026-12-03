@@ -81,7 +81,9 @@ export function buildBackendRuntimeConfig(config: MigrationConfig): BackendRunti
         excludedToolsFormat: 'csv',
         structuredUsageOnly: true,
         effort: config.agentBackend.effort as NonNullable<BackendRuntimeConfig['agent']['copilot']>['effort'],
-        context: config.agentBackend.context,
+        context: config.agentBackend.longContextLineThreshold !== undefined
+          ? undefined
+          : config.agentBackend.context,
       },
       claude: {
         cliCommand: backendName === 'claude' ? config.agentBackend.cliCommand : undefined,
@@ -124,6 +126,7 @@ export function toFrameworkInvocation(inv: AgentInvocation): FrameworkInvocation
     timeout: inv.timeout,
     modelOverride: inv.modelOverride,
     ...(inv.effortOverride ? { effortOverride: inv.effortOverride } : {}),
+    ...(inv.contextOverride !== undefined ? { contextOverride: inv.contextOverride } : {}),
     ...(mcpServers ? { mcpServers } : {}),
   } as FrameworkInvocation;
 }

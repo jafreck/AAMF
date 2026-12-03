@@ -138,6 +138,10 @@ describe('MigrationConfigSchema', () => {
       respectCompilationUnitOrder: true,
       maxConvergenceIterations: 3,
     });
+    expect(result.options.kbConstructionMode).toBe('architecture-only');
+    expect(result.options.minorRepass).toBe(false);
+    expect(result.options.parityVerifierExecute).toBeUndefined();
+    expect(result.options.testWriterScope).toBe('per-task');
     expect(result.options.qualityPolicy).toBe('strict');
     expect(result.options.maxInfraRetries).toBe(3);
     expect(result.options.git?.enabled).toBe(true);

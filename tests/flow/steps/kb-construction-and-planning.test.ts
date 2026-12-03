@@ -105,7 +105,7 @@ describe('launchKnowledgeBuilder', () => {
 
   it('should take single-agent fast path for small or single-component dependency summaries', async () => {
     const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
+    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     // Small multi-component codebase (<= 12 files and <= 2000 lines)
@@ -178,21 +178,21 @@ describe('launchKnowledgeBuilder', () => {
       }
       return baseLauncher(inv);
     };
-    env = await setupFlowTest(launcherFn);
+    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
       fileCount: 24,
-      totalLines: 5400,
+      totalLines: 17000,
       modules: [
-        { id: 'auth', files: Array.from({ length: 10 }, (_, i) => `src/auth/a${i}.ts`), lines: 2200, symbolCount: 40, symbols: [], dependsOn: [] },
-        { id: 'billing', files: Array.from({ length: 10 }, (_, i) => `src/billing/b${i}.ts`), lines: 2200, symbolCount: 40, symbols: [], dependsOn: [] },
-        { id: 'utils', files: ['src/utils/u1.ts', 'src/utils/u2.ts', 'src/utils/u3.ts', 'src/utils/u4.ts'], lines: 1000, symbolCount: 15, symbols: [], dependsOn: [] },
+        { id: 'auth', files: Array.from({ length: 10 }, (_, i) => `src/auth/a${i}.ts`), lines: 6500, symbolCount: 40, symbols: [], dependsOn: [] },
+        { id: 'billing', files: Array.from({ length: 10 }, (_, i) => `src/billing/b${i}.ts`), lines: 6500, symbolCount: 40, symbols: [], dependsOn: [] },
+        { id: 'utils', files: ['src/utils/u1.ts', 'src/utils/u2.ts', 'src/utils/u3.ts', 'src/utils/u4.ts'], lines: 4000, symbolCount: 15, symbols: [], dependsOn: [] },
       ],
       connectedComponents: [
-        { moduleIds: ['auth'], totalLines: 2200 },
-        { moduleIds: ['billing'], totalLines: 2200 },
-        { moduleIds: ['utils'], totalLines: 1000 },
+        { moduleIds: ['auth'], totalLines: 6500 },
+        { moduleIds: ['billing'], totalLines: 6500 },
+        { moduleIds: ['utils'], totalLines: 4000 },
       ],
       sccs: [],
       fileMetrics: {},
@@ -203,7 +203,7 @@ describe('launchKnowledgeBuilder', () => {
 
     expect(result.phase).toBe(2);
     expect(result.success).toBe(true);
-    // 3 chunks (auth=2200, billing=2200, utils=1000 -> auth+utils=14 files & 3200 lines > 3000 -> 3 chunks) + 1 synthesis = 4 invocations
+    // 3 chunks (auth=6500, billing=6500, utils=4000 -> auth+utils=10500 > 8000 -> 3 chunks) + 1 synthesis = 4 invocations
     expect(env.mockLauncher.invocations).toHaveLength(4);
     expect(env.ctx.peakConcurrency).toBeGreaterThanOrEqual(1);
     expect(env.ctx.tokenTracker.getTotal()).toBe(1200);
@@ -235,19 +235,19 @@ describe('launchKnowledgeBuilder', () => {
       }
       return { tokenUsage: { input: 100, output: 50 } };
     });
-    env = await setupFlowTest(launcherFn);
+    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
       fileCount: 20,
-      totalLines: 4400,
+      totalLines: 12000,
       modules: [
-        { id: 'm1', files: Array.from({ length: 10 }, (_, i) => `src/m1_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
-        { id: 'm2', files: Array.from({ length: 10 }, (_, i) => `src/m2_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'm1', files: Array.from({ length: 10 }, (_, i) => `src/m1_${i}.ts`), lines: 6000, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'm2', files: Array.from({ length: 10 }, (_, i) => `src/m2_${i}.ts`), lines: 6000, symbolCount: 20, symbols: [], dependsOn: [] },
       ],
       connectedComponents: [
-        { moduleIds: ['m1'], totalLines: 2200 },
-        { moduleIds: ['m2'], totalLines: 2200 },
+        { moduleIds: ['m1'], totalLines: 6000 },
+        { moduleIds: ['m2'], totalLines: 6000 },
       ],
       sccs: [],
       fileMetrics: {},
@@ -263,19 +263,19 @@ describe('launchKnowledgeBuilder', () => {
 
   it('should fail cleanly when synthesis succeeds but index.md is missing', async () => {
     const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn);
+    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
       fileCount: 20,
-      totalLines: 4400,
+      totalLines: 12000,
       modules: [
-        { id: 'm1', files: Array.from({ length: 10 }, (_, i) => `src/m1_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
-        { id: 'm2', files: Array.from({ length: 10 }, (_, i) => `src/m2_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'm1', files: Array.from({ length: 10 }, (_, i) => `src/m1_${i}.ts`), lines: 6000, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'm2', files: Array.from({ length: 10 }, (_, i) => `src/m2_${i}.ts`), lines: 6000, symbolCount: 20, symbols: [], dependsOn: [] },
       ],
       connectedComponents: [
-        { moduleIds: ['m1'], totalLines: 2200 },
-        { moduleIds: ['m2'], totalLines: 2200 },
+        { moduleIds: ['m1'], totalLines: 6000 },
+        { moduleIds: ['m2'], totalLines: 6000 },
       ],
       sccs: [],
       fileMetrics: {},
@@ -292,19 +292,19 @@ describe('launchKnowledgeBuilder', () => {
       }
       return {};
     });
-    env = await setupFlowTest(launcherFn);
+    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
       fileCount: 20,
-      totalLines: 4400,
+      totalLines: 12000,
       modules: [
-        { id: 'm1', files: Array.from({ length: 10 }, (_, i) => `src/m1_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
-        { id: 'm2', files: Array.from({ length: 10 }, (_, i) => `src/m2_${i}.ts`), lines: 2200, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'm1', files: Array.from({ length: 10 }, (_, i) => `src/m1_${i}.ts`), lines: 6000, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'm2', files: Array.from({ length: 10 }, (_, i) => `src/m2_${i}.ts`), lines: 6000, symbolCount: 20, symbols: [], dependsOn: [] },
       ],
       connectedComponents: [
-        { moduleIds: ['m1'], totalLines: 2200 },
-        { moduleIds: ['m2'], totalLines: 2200 },
+        { moduleIds: ['m1'], totalLines: 6000 },
+        { moduleIds: ['m2'], totalLines: 6000 },
       ],
       sccs: [],
       fileMetrics: {},
@@ -411,14 +411,15 @@ describe('launchKnowledgeBuilder', () => {
 
     const chunks = buildKbChunks(summary);
 
-    // Must not be capped at the old KB_MAX_CHUNKS = 12 ceiling
-    expect(chunks.length).toBeGreaterThan(20);
+    // With raised caps (30 files / 8000 lines), a 105-file / 73k-line codebase packs into ~10-12 balanced chunks
+    expect(chunks.length).toBeGreaterThanOrEqual(9);
+    expect(chunks.length).toBeLessThanOrEqual(15);
 
     // Every module appears in exactly one chunk
     const seenModules = new Set<string>();
     for (const chunk of chunks) {
-      expect(chunk.files.length).toBeLessThanOrEqual(15);
-      expect(chunk.totalLines).toBeLessThanOrEqual(3000);
+      expect(chunk.files.length).toBeLessThanOrEqual(30);
+      expect(chunk.totalLines).toBeLessThanOrEqual(8000);
       for (const id of chunk.moduleIds) {
         expect(seenModules.has(id)).toBe(false);
         seenModules.add(id);
@@ -475,19 +476,19 @@ describe('launchKnowledgeBuilder', () => {
       }
       return baseLauncher(inv);
     };
-    env = await setupFlowTest(launcherFn);
+    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
       fileCount: 16,
-      totalLines: 5200,
+      totalLines: 13500,
       modules: [
-        { id: 'common-a', files: Array.from({ length: 4 }, (_, i) => `lib/common/a${i}.c`), lines: 1800, symbolCount: 20, symbols: [], dependsOn: [] },
-        { id: 'compress-a', files: Array.from({ length: 6 }, (_, i) => `lib/compress/c${i}.c`), lines: 1700, symbolCount: 25, symbols: [], dependsOn: ['common-a'] },
-        { id: 'decompress-a', files: Array.from({ length: 6 }, (_, i) => `lib/decompress/d${i}.c`), lines: 1700, symbolCount: 25, symbols: [], dependsOn: ['common-a'] },
+        { id: 'common-a', files: Array.from({ length: 4 }, (_, i) => `lib/common/a${i}.c`), lines: 4500, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'compress-a', files: Array.from({ length: 6 }, (_, i) => `lib/compress/c${i}.c`), lines: 4500, symbolCount: 25, symbols: [], dependsOn: ['common-a'] },
+        { id: 'decompress-a', files: Array.from({ length: 6 }, (_, i) => `lib/decompress/d${i}.c`), lines: 4500, symbolCount: 25, symbols: [], dependsOn: ['common-a'] },
       ],
       connectedComponents: [
-        { moduleIds: ['common-a', 'compress-a', 'decompress-a'], totalLines: 5200 },
+        { moduleIds: ['common-a', 'compress-a', 'decompress-a'], totalLines: 13500 },
       ],
       sccs: [],
       fileMetrics: {},
@@ -1081,6 +1082,7 @@ describe('runPhase3Contracts', () => {
       return createMockLauncher()(inv);
     }, {
       options: {
+        kbConstructionMode: 'full',
         maxParallelAgents: 2,
         rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 2 },
       },
@@ -1089,14 +1091,14 @@ describe('runPhase3Contracts', () => {
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify({
       fileCount: 20,
-      totalLines: 5000,
+      totalLines: 12000,
       modules: [
-        { id: 'c0', files: Array.from({ length: 10 }, (_, i) => `a/f${i}.c`), lines: 2500, symbolCount: 20, symbols: [], dependsOn: [] },
-        { id: 'c1', files: Array.from({ length: 10 }, (_, i) => `b/f${i}.c`), lines: 2500, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'c0', files: Array.from({ length: 10 }, (_, i) => `a/f${i}.c`), lines: 6000, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'c1', files: Array.from({ length: 10 }, (_, i) => `b/f${i}.c`), lines: 6000, symbolCount: 20, symbols: [], dependsOn: [] },
       ],
       connectedComponents: [
-        { moduleIds: ['c0'], totalLines: 2500 },
-        { moduleIds: ['c1'], totalLines: 2500 },
+        { moduleIds: ['c0'], totalLines: 6000 },
+        { moduleIds: ['c1'], totalLines: 6000 },
       ],
       sccs: [],
       fileMetrics: {},
@@ -1242,6 +1244,7 @@ describe('runPhase3Contracts', () => {
       return createMockLauncher()(inv);
     }, {
       options: {
+        kbConstructionMode: 'full',
         maxParallelAgents: 1,
         rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
       },
@@ -1250,14 +1253,14 @@ describe('runPhase3Contracts', () => {
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify({
       fileCount: 20,
-      totalLines: 5000,
+      totalLines: 10000,
       modules: [
-        { id: 'c0', files: Array.from({ length: 10 }, (_, i) => `a/f${i}.c`), lines: 2500, symbolCount: 20, symbols: [], dependsOn: [] },
-        { id: 'c1', files: Array.from({ length: 10 }, (_, i) => `b/f${i}.c`), lines: 2500, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'c0', files: Array.from({ length: 10 }, (_, i) => `a/f${i}.c`), lines: 5000, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'c1', files: Array.from({ length: 10 }, (_, i) => `b/f${i}.c`), lines: 5000, symbolCount: 20, symbols: [], dependsOn: [] },
       ],
       connectedComponents: [
-        { moduleIds: ['c0'], totalLines: 2500 },
-        { moduleIds: ['c1'], totalLines: 2500 },
+        { moduleIds: ['c0'], totalLines: 5000 },
+        { moduleIds: ['c1'], totalLines: 5000 },
       ],
       sccs: [],
       fileMetrics: {},

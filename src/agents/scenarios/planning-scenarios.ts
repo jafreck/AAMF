@@ -104,6 +104,7 @@ export const knowledgeBuilderScenario = defineScenario({
       })).optional(),
     }).passthrough().optional(),
     synthesisOnly: z.boolean().optional(),
+    architectureOnly: z.boolean().optional(),
     moduleDocs: StringArraySchema.optional(),
   }).passthrough(),
   outputSchema: KnowledgeBuilderSchema,
@@ -190,6 +191,7 @@ export const interfaceContractDesignerScenario = defineScenario({
   payloadSchema: z.object({
     unit: CompilationUnitPayloadSchema,
     upstreamContracts: z.array(UnitInterfaceContractSchema).default([]),
+    upstreamContractFiles: PathArraySchema.optional(),
     dependencySummaryPath: z.string().min(1),
   }).passthrough(),
   outputSchema: InterfaceContractDesignerSchema,
@@ -201,10 +203,12 @@ export const interfaceContractDesignerScenario = defineScenario({
     const unitTargetPath = typeof unit?.targetPath === 'string' && unit.targetPath.length > 0
       ? helpers.resolveTargetPath(unit.targetPath)
       : helpers.config.target.outputPath;
+    const upstreamContractFiles = helpers.getStringArray(payload?.upstreamContractFiles).filter(f => f.length > 0);
     const inputFiles = [
       helpers.paths.strategyFile,
       join(helpers.paths.knowledgeBaseDir, 'index.md'),
       helpers.paths.dependencySummaryFile,
+      ...upstreamContractFiles,
     ];
     if (existsSync(helpers.paths.adjudicationResultFile)) {
       inputFiles.push(helpers.paths.adjudicationResultFile);
@@ -215,6 +219,7 @@ export const interfaceContractDesignerScenario = defineScenario({
       agentPayload: {
         dependencySummaryPath: helpers.paths.dependencySummaryFile,
         upstreamContracts: Array.isArray(payload?.upstreamContracts) ? payload.upstreamContracts : [],
+        ...(upstreamContractFiles.length > 0 ? { upstreamContractFiles } : {}),
       },
     };
   },
