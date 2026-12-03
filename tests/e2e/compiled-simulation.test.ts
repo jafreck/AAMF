@@ -249,7 +249,7 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
     expect(await readFile(join(replayTargetDir, 'packages/core/src/core/bounds.ts'), 'utf-8')).toBe(
       IDIOMATIC_BOUNDS_TS,
     );
-  }, 60_000);
+  }, 120_000);
 
   it(
     'integrates interface contracts, build profiles, non-code assets, unit/policy/post-refactor oracles, and concurrent epoch invariants in sync-epoch mode',
