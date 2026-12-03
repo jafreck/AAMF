@@ -891,6 +891,18 @@ export function buildSyncEpochFlow(
       },
     }));
 
+    const postBatchExecutionPrefixes = [
+      `${SYNC_EPOCH_FLOW_ID}/${tasksId}`,
+      `${SYNC_EPOCH_FLOW_ID}/${quarantineReconcileId}`,
+      `${SYNC_EPOCH_FLOW_ID}/${minorRepassId}`,
+      `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-minor-repass-`,
+      `${SYNC_EPOCH_FLOW_ID}/${syncEnterId}`,
+      `${SYNC_EPOCH_FLOW_ID}/${convergenceId}`,
+      `${SYNC_EPOCH_FLOW_ID}/${checkId}`,
+      `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-test-`,
+      `${SYNC_EPOCH_FLOW_ID}/${commitId}`,
+    ];
+
     const runEpochExclusiveStep = async (
       c: FlowExecutionContext<MigrationFlowContext>,
       rootTask: MigrationTask,
@@ -923,8 +935,16 @@ export function buildSyncEpochFlow(
           skippedEpochs.add(e);
           return;
         }
-        await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
-        await rollbackMultiBatchEpochToBaseline(c.context);
+        if (isMultiBatch) {
+          // Preserve already-accepted batch-0..K migrations on disk and in the
+          // checkpoint; roll back only the post-batch transaction so resume
+          // retries post-batch steps without duplicating completed batches.
+          await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, undefined, {
+            executionPrefixes: postBatchExecutionPrefixes,
+          });
+        } else {
+          await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
+        }
         throw error;
       }
     };

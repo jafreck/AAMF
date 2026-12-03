@@ -712,6 +712,7 @@ export class CheckpointManager {
       ownerPhase: number;
       subflowKey?: string;
       executionPrefix?: string;
+      executionPrefixes?: readonly string[];
       topLevelNodeId?: string;
       taskIds?: readonly string[];
     },
@@ -720,21 +721,26 @@ export class CheckpointManager {
     const state = this.getState();
 
     // 1. Prune matching execution IDs in the target subflow snapshot (if specified)
-    //    and record the invalidated prefix so Cadre's unwinding save strips only
+    //    and record the invalidated prefix(es) so Cadre's unwinding save strips only
     //    the rolled-back epoch/batch without wiping prior committed epochs/batches.
     if (options.subflowKey) {
-      const prefix = options.executionPrefix;
-      if (prefix) {
+      const prefixes = options.executionPrefixes?.length
+        ? [...options.executionPrefixes]
+        : options.executionPrefix
+          ? [options.executionPrefix]
+          : [];
+      if (prefixes.length > 0) {
         if (state.subflowCheckpoints?.[options.subflowKey]) {
           const record = state.subflowCheckpoints[options.subflowKey]!;
-          record.snapshot = stripSubflowSnapshotPrefixes(record.snapshot, [prefix]);
+          record.snapshot = stripSubflowSnapshotPrefixes(record.snapshot, prefixes);
           record.snapshot.status = 'running';
           record.snapshot.error = undefined;
         }
         state.invalidatedSubflowPrefixes ??= {};
         const existing = state.invalidatedSubflowPrefixes[options.subflowKey] ?? [];
-        if (!existing.includes(prefix)) {
-          state.invalidatedSubflowPrefixes[options.subflowKey] = [...existing, prefix];
+        const additions = prefixes.filter(p => !existing.includes(p));
+        if (additions.length > 0) {
+          state.invalidatedSubflowPrefixes[options.subflowKey] = [...existing, ...additions];
         }
       } else if (state.subflowCheckpoints?.[options.subflowKey]) {
         delete state.subflowCheckpoints[options.subflowKey];
@@ -793,7 +799,7 @@ export class CheckpointManager {
     // and for topLevelNodeId invalidations only invalidate strictly later phases so earlier
     // completed nodes in the same phase (e.g. phase-3-strategy/reproject before phase-3-scaffold)
     // survive Cadre's unwinding save.
-    if (options.subflowKey && options.executionPrefix) {
+    if (options.subflowKey && (options.executionPrefix || (options.executionPrefixes && options.executionPrefixes.length > 0))) {
       // Scoped subflow prefix invalidation is handled via `invalidatedSubflowPrefixes`.
     } else if (options.topLevelNodeId) {
       const nextPhase = options.ownerPhase + 1;
@@ -811,9 +817,18 @@ export class CheckpointManager {
     taskIds: readonly string[],
     nodeIdToPhase: (id: string) => number = defaultNodeIdToPhase,
     executionPrefix?: string,
+    executionPrefixes?: readonly string[],
   ): Promise<void> {
-    if (taskIds.length === 0 && !executionPrefix) {
+    if (taskIds.length === 0 && !executionPrefix && !executionPrefixes?.length) {
       await this.invalidateExecutionFromPhase(4, nodeIdToPhase);
+      return;
+    }
+
+    if (executionPrefixes && executionPrefixes.length > 0) {
+      await this.invalidateExecutionScope(
+        { ownerPhase: 4, subflowKey: 'phase-4', executionPrefixes, taskIds },
+        nodeIdToPhase,
+      );
       return;
     }
 

@@ -89,6 +89,7 @@
     "maxLinesPerTask": 2000,
     "tokenBudget": 1500000000,
     "executionMode": "sync-epoch",
+    "testWriterScope": "per-epoch-unit",
     "interfaceContracts": {
       "enabled": true
     },

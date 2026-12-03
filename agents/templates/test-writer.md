@@ -59,7 +59,7 @@ If a dedicated test file for the changed code already exists, add new test cases
 
 - Do NOT modify source files — only create or modify test files
 - Do NOT introduce new external dependencies; use only the language's standard test library or packages already declared in the project
-- Run the project's test command and confirm all tests pass before writing your result summary
+- **Targeted verification & unrelated test failures:** Run a targeted test command for the test file(s)/module(s) you authored or modified first (e.g., `cargo test -p <crate> --test <name>`, `vitest run <file>`, `pytest <file>`, `go test ./pkg -run ...`), and run `testCommand` when provided. During multi-task epochs, sibling tasks in the same epoch may have updated APIs that temporarily break *unrelated* pre-existing test files outside your task scope — the epoch's subsequent test-convergence step repairs cross-task test drift with full epoch write scope. If **your own** tests compile and pass (or no new tests are needed for pure type-alias/constant tasks), return `status: "completed"` and report any unrelated pre-existing test failures in `notes`; do NOT return `status: "needs-review"` solely because unrelated test files outside your scope failed.
 
 {{> git-commit-requirement}}
 

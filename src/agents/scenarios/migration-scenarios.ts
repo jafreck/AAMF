@@ -154,6 +154,10 @@ export const testWriterScenario = defineScenario({
     const parityReport = typeof payload?.parityReport === 'string' && payload.parityReport.length > 0
       ? [payload.parityReport]
       : [];
+    const effectiveTestCommand =
+      typeof payload?.testCommand === 'string' && payload.testCommand.length > 0
+        ? payload.testCommand
+        : helpers.config.target.testCommand;
     return {
       inputFiles: [...sourceFiles, ...targetFiles, ...parityReport, ...inputFiles.slice(sourceFiles.length + targetFiles.length)],
       outputPath: out,
@@ -163,7 +167,7 @@ export const testWriterScenario = defineScenario({
         targetFiles,
         testType: payload?.testType ?? 'unit',
         e2eSuiteBrief: undefined,
-        ...(helpers.config.target.testCommand ? { testCommand: helpers.config.target.testCommand } : {}),
+        ...(effectiveTestCommand ? { testCommand: effectiveTestCommand } : {}),
         ...(taskScope ? { taskScope } : {}),
       },
     };
