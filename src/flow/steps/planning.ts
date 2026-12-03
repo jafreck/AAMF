@@ -19,12 +19,13 @@ import {
   type UnitInterfaceContract,
 } from '../../agents/registry.js';
 import {
-  buildInvocation, launchAgentWithEvents, runCommand,
+  buildInvocation, launchAgentWithInfraRetry, runCommand,
   assertPhaseSuccess, assertBudgetAvailable, finalizePhaseTransaction, rollbackPhaseCandidate,
   resolveIndexedTargetFiles, updateTargetIndex,
 } from './shared.js';
 import { atomicWrite, ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
+import { syncRustModuleTree } from '../../core/rust-module-sync.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
 import { topologicalSort } from '../../execution/task-graph.js';
 import { persistTaskGraphArtifacts, type TaskGraphArtifactRef } from './task-graph.js';
@@ -66,7 +67,7 @@ export async function runPhase3Strategy(
 
   const planContext = await ctx.contextBuilder.buildContext('migration-planner', PHASE.PLANNING);
   const planInv = buildInvocation(ctx, 'migration-planner', planContext, PHASE.PLANNING);
-  const planResult = await launchAgentWithEvents(ctx, planInv, flowCtx.signal);
+  const planResult = await launchAgentWithInfraRetry(ctx, planInv, flowCtx.signal);
 
   if (!planResult.success) {
     assertPhaseSuccess({
@@ -118,7 +119,7 @@ export async function runPhase3Adjudication(
     competingStrategiesFile: adjudicationFile, decisionType: 'migration-strategy',
   });
   const adjInv = buildInvocation(ctx, 'adjudicator', adjCtx, PHASE.PLANNING);
-  const adjResult = await launchAgentWithEvents(ctx, adjInv, flowCtx.signal);
+  const adjResult = await launchAgentWithInfraRetry(ctx, adjInv, flowCtx.signal);
 
   if (!adjResult.success) {
     assertPhaseSuccess({
@@ -415,63 +416,96 @@ export async function runPhase3Contracts(
         `(${i + 1}/${orderedUnits.length}, ${upstreamContracts.length} upstream contract(s))…`,
       );
 
-      const contractCtx = await ctx.contextBuilder.buildContext(
-        'interface-contract-designer',
-        PHASE.PLANNING,
-        taskId,
-        { unit, upstreamContracts },
-      );
-      const contractInv = buildInvocation(
-        ctx,
-        'interface-contract-designer',
-        contractCtx,
-        PHASE.PLANNING,
-        taskId,
-      );
-      const contractResult = await launchAgentWithEvents(ctx, contractInv, flowCtx.signal);
+      const maxContractAttempts = Math.max(1, ctx.config.options.maxRetriesPerTask);
+      let buildFailure: { error: string; logPath?: string; attempt: number } | undefined;
+      let parsedData: ReturnType<typeof InterfaceContractDesignerSchema.parse> | undefined;
+      let unitOutputFiles: string[] = [];
 
-      if (!contractResult.success) {
-        assertPhaseSuccess({
-          phase: 3,
-          name: 'Migration Strategy',
-          success: false,
-          duration: Date.now() - start,
-          error: contractResult.error ?? `interface-contract-designer failed for unit ${unit.id}`,
-          exitCode: contractResult.exitCode ?? undefined,
-          stderr: contractResult.stderr,
-        });
-      }
+      for (let attempt = 1; attempt <= maxContractAttempts; attempt++) {
+        if (attempt > 1) {
+          assertBudgetAvailable(
+            ctx,
+            PHASE.PLANNING,
+            'Migration Strategy',
+            `interface-contract-designer (${unit.id} retry ${attempt}/${maxContractAttempts})`,
+          );
+          ctx.logger.warn(
+            `Retrying interface-contract-designer for unit "${unit.id}" ` +
+            `(attempt ${attempt}/${maxContractAttempts}) after build failure: ${buildFailure?.error ?? 'unknown'}`,
+          );
+        }
 
-      const parsed = InterfaceContractDesignerSchema.safeParse(contractResult.extensions.structuredOutput);
-      if (!parsed.success) {
-        assertPhaseSuccess({
-          phase: 3,
-          name: 'Migration Strategy',
-          success: false,
-          duration: Date.now() - start,
-          error: `Invalid interface-contract-designer output for unit ${unit.id}: ${parsed.error.message}`,
-        });
-        throw new Error('unreachable');
-      }
-      if (parsed.data.status !== 'completed') {
-        assertPhaseSuccess({
-          phase: 3,
-          name: 'Migration Strategy',
-          success: false,
-          duration: Date.now() - start,
-          error: `interface-contract-designer did not complete for unit ${unit.id} (status=${parsed.data.status})`,
-        });
-      }
+        const contractCtx = await ctx.contextBuilder.buildContext(
+          'interface-contract-designer',
+          PHASE.PLANNING,
+          taskId,
+          {
+            unit,
+            upstreamContracts,
+            ...(buildFailure ? { buildFailure } : {}),
+          },
+        );
+        const contractInv = buildInvocation(
+          ctx,
+          'interface-contract-designer',
+          contractCtx,
+          PHASE.PLANNING,
+          taskId,
+        );
+        const contractResult = await launchAgentWithInfraRetry(ctx, contractInv, flowCtx.signal);
 
-      const unitOutputFiles = [
-        ...new Set([
-          ...(contractResult.extensions.outputFiles ?? []),
-          ...parsed.data.outputFiles,
-        ].filter(Boolean)),
-      ];
-      for (const file of unitOutputFiles) modifiedFiles.add(file);
+        if (!contractResult.success) {
+          assertPhaseSuccess({
+            phase: 3,
+            name: 'Migration Strategy',
+            success: false,
+            duration: Date.now() - start,
+            error: contractResult.error ?? `interface-contract-designer failed for unit ${unit.id}`,
+            exitCode: contractResult.exitCode ?? undefined,
+            stderr: contractResult.stderr,
+          });
+        }
 
-      if (ctx.config.target.buildCommand) {
+        const parsed = InterfaceContractDesignerSchema.safeParse(contractResult.extensions.structuredOutput);
+        if (!parsed.success) {
+          assertPhaseSuccess({
+            phase: 3,
+            name: 'Migration Strategy',
+            success: false,
+            duration: Date.now() - start,
+            error: `Invalid interface-contract-designer output for unit ${unit.id}: ${parsed.error.message}`,
+          });
+          throw new Error('unreachable');
+        }
+        if (parsed.data.status !== 'completed') {
+          assertPhaseSuccess({
+            phase: 3,
+            name: 'Migration Strategy',
+            success: false,
+            duration: Date.now() - start,
+            error: `interface-contract-designer did not complete for unit ${unit.id} (status=${parsed.data.status})`,
+          });
+        }
+
+        parsedData = parsed.data;
+        unitOutputFiles = [
+          ...new Set([
+            ...unitOutputFiles,
+            ...(contractResult.extensions.outputFiles ?? []),
+            ...parsed.data.outputFiles,
+          ].filter(Boolean)),
+        ];
+        for (const file of unitOutputFiles) modifiedFiles.add(file);
+
+        if (ctx.config.target.language.toLowerCase() === 'rust') {
+          const syncResult = await syncRustModuleTree(ctx.config.target.outputPath, ctx.logger);
+          for (const file of syncResult.filesUpdated) modifiedFiles.add(file);
+        }
+
+        if (!ctx.config.target.buildCommand) {
+          break;
+        }
+
         ctx.logger.info(`Verifying interface contracts compile for unit "${unit.id}"…`);
         const buildResult = await runCommand(
           ctx,
@@ -480,7 +514,17 @@ export async function runPhase3Contracts(
           `contracts-verify-${unit.id}`,
           flowCtx.signal,
         );
-        if (!buildResult.success) {
+        if (buildResult.success) {
+          buildFailure = undefined;
+          break;
+        }
+
+        buildFailure = {
+          error: buildResult.error ?? 'unknown',
+          ...(buildResult.logPath ? { logPath: buildResult.logPath } : {}),
+          attempt,
+        };
+        if (attempt === maxContractAttempts) {
           assertPhaseSuccess({
             phase: 3,
             name: 'Migration Strategy',
@@ -497,9 +541,9 @@ export async function runPhase3Contracts(
         targetPath: unit.targetPath,
         dependsOn: [...unit.dependsOn],
         outputFiles: unitOutputFiles,
-        contracts: parsed.data.contracts,
-        errorTypes: parsed.data.errorTypes,
-        ...(parsed.data.notes ? { notes: parsed.data.notes } : {}),
+        contracts: parsedData!.contracts,
+        errorTypes: parsedData!.errorTypes,
+        ...(parsedData!.notes ? { notes: parsedData!.notes } : {}),
       };
       allContracts.push(unitContract);
 

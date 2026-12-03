@@ -28,7 +28,7 @@ import {
 } from '../../execution/task-graph.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import {
-  buildInvocation, launchAgentWithEvents, loadCompilationUnits,
+  buildInvocation, launchAgentWithInfraRetry, loadCompilationUnits,
   finalizePhaseTransaction, rollbackPhaseCandidate, runCommand, runParallelInvocations,
   runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex, resolveIndexedTargetFiles,
 } from './shared.js';
@@ -112,6 +112,7 @@ export async function runIdiomaticReview(
 
   const reviewResults = await runParallelInvocations(ctx, PHASE.IDIOMATIC, reviewInvocations, {
     concurrency,
+    launcher: inv => launchAgentWithInfraRetry(ctx, inv, flowCtx.signal),
     signal: flowCtx.signal,
   });
 
@@ -178,7 +179,7 @@ export async function runIdiomaticPlan(
     reviewFindings: { issues },
   });
   const planInv = buildInvocation(ctx, 'idiomatic-planner', planCtx, PHASE.IDIOMATIC);
-  const planResult = await launchAgentWithEvents(ctx, planInv, flowCtx.signal);
+  const planResult = await launchAgentWithInfraRetry(ctx, planInv, flowCtx.signal);
 
   if (!planResult.success) {
     const failResult: PhaseResult = {
@@ -302,6 +303,7 @@ export async function buildIdiomaticBatchesSubflow(
 
             const results = await runParallelInvocations(innerCtx, PHASE.IDIOMATIC, invocations, {
               concurrency: Math.min(concurrency, batch.length),
+              launcher: inv => launchAgentWithInfraRetry(innerCtx, inv, c.signal),
               signal: c.signal,
             });
 

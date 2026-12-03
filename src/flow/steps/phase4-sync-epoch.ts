@@ -17,6 +17,7 @@ import type { MigrationFlowContext, EpochValidationResult } from '../context.js'
 import type { MigrationTask } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
+import { syncRustModuleTree } from '../../core/rust-module-sync.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
 import {
@@ -372,6 +373,8 @@ export function buildSyncEpochFlow(
       subflowKey: 'phase-4',
     };
     const failedInEpoch = new Map<string, string>();
+    const isEpochSkipped = (flowContext: MigrationFlowContext): boolean =>
+      skippedEpochs.has(e) || getActiveEpochTasks(flowContext, epochTasks).length === 0;
     const branchOptions = {
       shouldSkipTask: (taskId: string) =>
         skippedEpochs.has(e) ||
@@ -456,7 +459,7 @@ export function buildSyncEpochFlow(
       id: minorRepassId,
       dependsOn: [tasksId],
       run: async (c) => {
-        if (skippedEpochs.has(e)) return;
+        if (isEpochSkipped(c.context)) return;
 
         while (failedInEpoch.size > 0) {
           const failures = [...failedInEpoch.entries()].map(([taskId, summary]) => ({ taskId, summary }));
@@ -551,7 +554,10 @@ export function buildSyncEpochFlow(
       id: syncEnterId,
       dependsOn: [minorRepassId],
       run: async (c) => {
-        if (skippedEpochs.has(e)) return;
+        if (isEpochSkipped(c.context)) return;
+        if (c.context.config.target.language.toLowerCase() === 'rust') {
+          await syncRustModuleTree(c.context.config.target.outputPath, c.context.logger);
+        }
         const activeTaskIds = getActiveEpochTasks(c.context, epochTasks).map(t => t.id);
         c.context.logger.event({ type: 'epoch-completed', epoch: e, taskIds: activeTaskIds, duration: 0 });
         c.context.logger.event({ type: 'epoch-sync-entered', epoch: e });
@@ -570,7 +576,7 @@ export function buildSyncEpochFlow(
         step<MigrationFlowContext>({
           id: validateId,
           run: async (c) => {
-            if (skippedEpochs.has(e)) return { success: true };
+            if (isEpochSkipped(c.context)) return { success: true };
             return runEpochValidation(
               c.context,
               {
@@ -590,14 +596,14 @@ export function buildSyncEpochFlow(
         conditional<MigrationFlowContext>({
           id: recoveryId,
           when: (c) => {
-            if (skippedEpochs.has(e)) return false;
+            if (isEpochSkipped(c.context)) return false;
             const result = c.getStepOutput<EpochValidationResult>(validateId);
             return result?.success === false;
           },
           then: [step<MigrationFlowContext>({
             id: fixId,
             run: async (c) => {
-              if (skippedEpochs.has(e)) return true;
+              if (isEpochSkipped(c.context)) return true;
               const validation = c.getStepOutput<EpochValidationResult>(validateId);
               if (!validation) {
                 throw new Error(
@@ -612,7 +618,7 @@ export function buildSyncEpochFlow(
         }),
       ],
       until: (c) => {
-        if (skippedEpochs.has(e)) return true;
+        if (isEpochSkipped(c.context)) return true;
         const result = c.getStepOutput<EpochValidationResult>(validateId);
         return result?.success === true;
       },
@@ -622,7 +628,7 @@ export function buildSyncEpochFlow(
       id: checkId,
       dependsOn: [convergenceId],
       run: async (c) => {
-        if (skippedEpochs.has(e)) return;
+        if (isEpochSkipped(c.context)) return;
         const activeTasks = getActiveEpochTasks(c.context, epochTasks);
         let result = c.getStepOutput<EpochValidationResult>(validateId);
         if (result && !result.success && c.getStepOutput<boolean>(fixId) === true) {
@@ -677,7 +683,7 @@ export function buildSyncEpochFlow(
       id: testWritersId,
       dependsOn: [checkId],
       run: async (c) => {
-        if (skippedEpochs.has(e)) return;
+        if (isEpochSkipped(c.context)) return;
         const activeTasks = getActiveEpochTasks(c.context, epochTasks);
         if (activeTasks.length === 0) {
           skippedEpochs.add(e);
@@ -729,7 +735,7 @@ export function buildSyncEpochFlow(
           step<MigrationFlowContext>({
             id: testValidateId,
             run: async (c) => {
-              if (skippedEpochs.has(e)) return { success: true };
+              if (isEpochSkipped(c.context)) return { success: true };
               const hasPriorTestFix = c.getStepOutput<boolean>(testFixId) !== undefined;
               return runEpochValidation(
                 c.context,
@@ -750,14 +756,14 @@ export function buildSyncEpochFlow(
           conditional<MigrationFlowContext>({
             id: testRecoveryId,
             when: (c) => {
-              if (skippedEpochs.has(e)) return false;
+              if (isEpochSkipped(c.context)) return false;
               const result = c.getStepOutput<EpochValidationResult>(testValidateId);
               return result?.success === false;
             },
             then: [step<MigrationFlowContext>({
               id: testFixId,
               run: async (c) => {
-                if (skippedEpochs.has(e)) return true;
+                if (isEpochSkipped(c.context)) return true;
                 const validation = c.getStepOutput<EpochValidationResult>(testValidateId);
                 if (!validation) {
                   throw new Error(
@@ -772,7 +778,7 @@ export function buildSyncEpochFlow(
           }),
         ],
         until: (c) => {
-          if (skippedEpochs.has(e)) return true;
+          if (isEpochSkipped(c.context)) return true;
           const result = c.getStepOutput<EpochValidationResult>(testValidateId);
           return result?.success === true;
         },
@@ -782,7 +788,7 @@ export function buildSyncEpochFlow(
         id: testCheckId,
         dependsOn: [testConvergenceId],
         run: async (c) => {
-          if (skippedEpochs.has(e)) return;
+          if (isEpochSkipped(c.context)) return;
           const activeTasks = getActiveEpochTasks(c.context, epochTasks);
           let result = c.getStepOutput<EpochValidationResult>(testValidateId);
           if (result && !result.success && c.getStepOutput<boolean>(testFixId) === true) {
@@ -836,7 +842,7 @@ export function buildSyncEpochFlow(
       id: commitId,
       dependsOn: [runTestsThisEpoch ? testCheckId : testWritersId],
       run: async (c) => {
-        if (skippedEpochs.has(e)) return;
+        if (isEpochSkipped(c.context)) return;
         const activeTasks = getActiveEpochTasks(c.context, epochTasks);
         if (activeTasks.length === 0) return;
         const activeTaskIds = activeTasks.map(t => t.id);

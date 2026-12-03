@@ -13,7 +13,7 @@ import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult } from '../../agents/types.js';
 import type { CondensedModule, DependencySummary } from '../../core/task-projector.js';
 import {
-  buildInvocation, launchAgentWithEvents,
+  buildInvocation, launchAgentWithInfraRetry,
   runParallelInvocations, assertPhaseSuccess,
 } from './shared.js';
 import { ensureDir, fileExists, readJson } from '../../util/fs.js';
@@ -403,7 +403,7 @@ export async function launchKnowledgeBuilder(
   if (chunks.length <= 1) {
     const kbContext = await ctx.contextBuilder.buildContext('knowledge-builder', PHASE.KB_CONSTRUCTION);
     const kbInv = buildInvocation(ctx, 'knowledge-builder', kbContext, PHASE.KB_CONSTRUCTION);
-    const kbResult = await launchAgentWithEvents(ctx, kbInv, flowCtx.signal);
+    const kbResult = await launchAgentWithInfraRetry(ctx, kbInv, flowCtx.signal);
 
     if (!kbResult.success) {
       const failResult: PhaseResult = {
@@ -444,6 +444,7 @@ export async function launchKnowledgeBuilder(
 
   const chunkResults = await runParallelInvocations(ctx, PHASE.KB_CONSTRUCTION, chunkInvocations, {
     concurrency,
+    launcher: inv => launchAgentWithInfraRetry(ctx, inv, flowCtx.signal),
     signal: flowCtx.signal,
   });
 
@@ -476,7 +477,7 @@ export async function launchKnowledgeBuilder(
     },
   );
   const synthInv = buildInvocation(ctx, 'knowledge-builder', synthCtx, PHASE.KB_CONSTRUCTION, 'kb-synthesis');
-  const synthResult = await launchAgentWithEvents(ctx, synthInv, flowCtx.signal);
+  const synthResult = await launchAgentWithInfraRetry(ctx, synthInv, flowCtx.signal);
 
   if (!synthResult.success) {
     assertPhaseSuccess({

@@ -66,7 +66,7 @@ const createLoreBuilder: TargetIndexBuilderFactory = async (dbPath, rootDir, opt
     undefined,
     {
       lsp: false,
-      ...(options?.scip ? { scip: true } : {}),
+      scip: options?.scip === true,
       ...(options?.execution ? { execution: options.execution } : {}),
     },
   );

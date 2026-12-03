@@ -993,4 +993,101 @@ describe('runPhase3Contracts', () => {
     expect(md).toContain('**Depends on:** none');
     expect(md).toContain('**Error types:** none');
   });
+
+  it('runPhase3Contracts retries interface-contract-designer when initial build verification fails and succeeds on recovery', async () => {
+    const units = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['lib/core.c'], dependsOn: [] },
+    ];
+    let contractAttempts = 0;
+    env = await setupFlowTest(async (inv) => {
+      contractAttempts++;
+      const marker = join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'ok.marker');
+      await mkdir(join(marker, '..'), { recursive: true });
+      if (contractAttempts >= 2) {
+        await writeFile(marker, 'ok\n', 'utf-8');
+      }
+      return createMockLauncher(() => ({
+        extensions: {
+          outputParsed: true,
+          outputFiles: ['crates/core/src/lib.rs'],
+          structuredOutput: {
+            status: 'completed',
+            outputFiles: ['crates/core/src/lib.rs'],
+            contracts: [{ name: 'CoreError', kind: 'error', modulePath: 'crates/core/src/lib.rs', signature: 'pub enum CoreError {}' }],
+            errorTypes: ['CoreError'],
+          },
+        },
+      }))(inv);
+    }, {
+      target: { language: 'rust', buildCommand: 'test -f crates/core/src/ok.marker' },
+      options: {
+        maxRetriesPerTask: 2,
+        interfaceContracts: { enabled: true },
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 1 },
+      },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
+
+    const result = await runPhase3Contracts(env.flowCtx);
+    expect(contractAttempts).toBe(2);
+    expect(result.unitCount).toBe(1);
+    expect(result.contractCount).toBe(1);
+    expect(await fileExists(join(env.ctx.paths.artifactsPlanningDir, 'interface-contracts.json'))).toBe(true);
+  });
+
+  it('launchKnowledgeBuilder retries transient transport errors in parallel chunk workers', async () => {
+    let chunk0Calls = 0;
+    env = await setupFlowTest(async (inv) => {
+      if (inv.workItemId === 'kb-chunk-0' && chunk0Calls === 0) {
+        chunk0Calls++;
+        return {
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          exitCode: 1,
+          success: false,
+          timedOut: false,
+          duration: 10,
+          stdout: '',
+          stderr: '503 Service Unavailable',
+          tokenUsage: null,
+          outputPath: inv.outputPath,
+          outputExists: false,
+          error: '503 Service Unavailable',
+          extensions: { failureKind: 'transport' },
+        };
+      }
+      if (inv.workItemId === 'kb-synthesis') {
+        await mkdir(env.ctx.paths.knowledgeBaseDir, { recursive: true });
+        await writeFile(join(env.ctx.paths.knowledgeBaseDir, 'index.md'), '# KB\n', 'utf-8');
+      }
+      return createMockLauncher()(inv);
+    }, {
+      options: {
+        maxParallelAgents: 2,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 2 },
+      },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify({
+      fileCount: 20,
+      totalLines: 5000,
+      modules: [
+        { id: 'c0', files: Array.from({ length: 10 }, (_, i) => `a/f${i}.c`), lines: 2500, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'c1', files: Array.from({ length: 10 }, (_, i) => `b/f${i}.c`), lines: 2500, symbolCount: 20, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [
+        { moduleIds: ['c0'], totalLines: 2500 },
+        { moduleIds: ['c1'], totalLines: 2500 },
+      ],
+      sccs: [],
+      fileMetrics: {},
+    }));
+
+    const result = await launchKnowledgeBuilder(env.flowCtx);
+    expect(result.success).toBe(true);
+    expect(chunk0Calls).toBe(1);
+  });
 });

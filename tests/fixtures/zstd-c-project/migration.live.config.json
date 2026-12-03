@@ -5,7 +5,8 @@
     "Do NOT use FFI, bindgen, or any C interop. All code must be idiomatic safe Rust.",
     "All code must be safe Rust. Do NOT use `unsafe` blocks, `unsafe fn`, raw pointers (`*const`, `*mut`), or `core::ffi::c_void`. Use slices (`&[u8]`, `&mut [u8]`), Vec, iterators, and Rust's standard byte-order methods (e.g. `u32::from_le_bytes`, `to_be_bytes`) instead of pointer casts and manual memory access. If a C pattern seems to require unsafe, find the safe Rust equivalent — it almost always exists.",
     "Preserve the algorithmic logic (same algorithmic steps, same data flow) so the port is auditable against the C reference — but use idiomatic Rust types and APIs. The algorithm should be recognizable, not the function signatures or pointer patterns.",
-    "Prefer correctness and safety over micro-optimization. It is acceptable for the Rust port to be slightly slower than the C original if the alternative is unsafe code. Do not use unsafe for performance reasons."
+    "Prefer correctness and safety over micro-optimization. It is acceptable for the Rust port to be slightly slower than the C original if the alternative is unsafe code. Do not use unsafe for performance reasons.",
+    "Ensure `cargo build` produces the CLI binary named `zstd` (i.e. `[[bin]] name = \"zstd\"`, emitting `target/debug/zstd`) supporting standard flags `-1`/`-3`/`-9`, `-d`, `-c`, `-f`, `-q`, `-o`, `-D`, and `--check` so the differential oracle can execute C<->Rust interoperability checks directly."
   ],
   "source": {
     "path": "./zstd-src/zstd-1.5.7",
@@ -68,8 +69,11 @@
     "maxRetriesPerTask": 7,
     "reuseKb": false,
     "maxLinesPerTask": 2000,
-    "tokenBudget": 400000000,
+    "tokenBudget": 1500000000,
     "executionMode": "sync-epoch",
+    "interfaceContracts": {
+      "enabled": true
+    },
     "epochControl": {
       "levelsPerSync": 1,
       "testEveryNEpochs": 1,

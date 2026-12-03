@@ -378,4 +378,25 @@ describe('TargetIndexer', () => {
     expect(indexer.isBuilt).toBe(true);
     expect(indexer.isScipFresh).toBe(false);
   });
+
+  it('explicitly disables SCIP on non-SCIP target builds even when allowSubprocessExecution is true', async () => {
+    const logger = createSilentLogger(tempDir);
+    const rootDir = join(tempDir, 'ts-only-target');
+    await mkdir(join(rootDir, 'src'), { recursive: true });
+    await writeFile(join(rootDir, 'src', 'lib.rs'), 'pub fn add(a: i32, b: i32) -> i32 { a + b }\n');
+
+    const dbPath = join(tempDir, 'target-no-scip.db');
+    const indexer = new TargetIndexer(dbPath, rootDir, logger, undefined, {
+      execution: { allowSubprocessExecution: true },
+    });
+
+    await indexer.build();
+    expect(indexer.isBuilt).toBe(true);
+    expect(indexer.isScipFresh).toBe(false);
+
+    const { validateIndex } = await import('@jafreck/lore');
+    const report = validateIndex(dbPath, { rootDir });
+    const attemptedScip = report.provenance.indexers.filter(row => row.provider === 'scip' && row.attempted);
+    expect(attemptedScip).toEqual([]);
+  });
 });
