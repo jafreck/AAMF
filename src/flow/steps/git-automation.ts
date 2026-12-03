@@ -171,7 +171,7 @@ export async function ensureGitRepositoryReady(
       ctx.logger.info(`Wrote .gitignore for "${ctx.config.target.language}"`);
       const addIgnore = await runGit(ctx, ['add', '--', '.gitignore']);
       if (addIgnore.success) {
-        await runGit(ctx, ['commit', '-m', 'aamf: initialize target repository']);
+        await runGit(ctx, ['commit', '--no-verify', '-m', 'aamf: initialize target repository']);
       }
     }
     return;
@@ -279,8 +279,8 @@ export async function publishAcceptedTransaction(
     }
 
     const commitArgs = allowEmpty && stagedCount === 0
-      ? ['commit', '--allow-empty', '-m', commitMessage]
-      : ['commit', '-m', commitMessage];
+      ? ['commit', '--no-verify', '--allow-empty', '-m', commitMessage]
+      : ['commit', '--no-verify', '-m', commitMessage];
     const commit = await runGit(ctx, commitArgs);
     if (!commit.success) {
       throw new GitPublicationError(scopeId, `git commit failed: ${commit.stderr || commit.stdout}`);
