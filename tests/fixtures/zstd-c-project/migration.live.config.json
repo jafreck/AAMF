@@ -159,6 +159,7 @@
       "critical": "gpt-6.2-sol",
       "heavyThreshold": 40,
       "criticalThreshold": 70,
+      "normalEffort": "medium",
       "heavyEffort": "high",
       "criticalEffort": "xhigh",
       "escalateOnRetryAttempt": 2
@@ -167,18 +168,18 @@
   "agentBackend": {
     "runtime": "copilot",
     "cliCommand": "copilot",
-    "effort": "medium",
+    "effort": "high",
     "effortByComplexity": {
-      "simple": "low",
-      "moderate": "medium",
-      "complex": "high"
+      "simple": "medium",
+      "moderate": "high",
+      "complex": "xhigh"
     },
     "effortByAgent": {
-      "parity-verifier": "medium",
-      "test-writer": "low",
+      "parity-verifier": "high",
+      "test-writer": "medium",
       "documentation-writer": "medium"
     },
-    "failureRecoveryEffort": "high",
+    "failureRecoveryEffort": "xhigh",
     "context": "long_context",
     "timeout": 3600000,
     "phaseTimeouts": { "0": 1800000 }
