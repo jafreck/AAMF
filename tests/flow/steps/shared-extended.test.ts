@@ -908,6 +908,33 @@ describe('Git automation helpers', () => {
       spawnSpy.mockRestore();
     }
   });
+
+  it('bypasses host git pre-commit hooks with --no-verify during automated publication', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { chmod } = await import('node:fs/promises');
+    env = await setupFlowTest(createMockLauncher(), {
+      options: { git: { enabled: true, autoInit: true } },
+    });
+    await ensureGitRepositoryReady(env.ctx);
+
+    // Install a failing pre-commit hook via repo-local core.hooksPath
+    const hooksDir = join(env.tempDir, 'failing-hooks');
+    await mkdir(hooksDir, { recursive: true });
+    const hookPath = join(hooksDir, 'pre-commit');
+    await writeFile(hookPath, '#!/bin/sh\necho "blocked by host pre-commit hook" >&2\nexit 1\n', 'utf-8');
+    await chmod(hookPath, 0o755);
+    execFileSync('git', ['config', 'core.hooksPath', hooksDir], { cwd: env.ctx.config.target.outputPath });
+
+    await env.ctx.targetChanges.begin('hook-bypass-scope');
+    await writeFile(join(env.ctx.config.target.outputPath, 'lib.rs'), 'pub fn ok() -> u32 { 1 }\n', 'utf-8');
+    await env.ctx.targetChanges.accept('hook-bypass-scope', {
+      publish: { commitMessage: 'aamf: phase 4 - hook bypass test', allowEmpty: false },
+    });
+
+    const sha = await publishAcceptedTransaction(env.ctx, 'hook-bypass-scope');
+    expect(sha).toBeTruthy();
+    await env.ctx.targetChanges.release('hook-bypass-scope');
+  });
 });
 
 // ─── recordTokens ────────────────────────────────────────────────────────────
