@@ -25,7 +25,7 @@ import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import {
-  buildInvocation, launchAgentWithEvents,
+  buildInvocation, launchAgentWithEvents, launchAgentWithInfraRetry,
   finalizePhaseTransaction, rollbackPhaseCandidate, runParallelInvocations, runPhaseVerificationGates,
   assertPhaseSuccess,
 } from './shared.js';
@@ -73,7 +73,7 @@ export async function launchE2eTestCrafter(
 ): Promise<E2ePlanOutput> {
   const ctx = flowCtx.context;
   const e2eCtx = await ctx.contextBuilder.buildContext('e2e-test-crafter', PHASE.FINALIZATION, undefined, { planOnly: true });
-  const crafterResult = await launchAgentWithEvents(
+  const crafterResult = await launchAgentWithInfraRetry(
     ctx,
     buildInvocation(ctx, 'e2e-test-crafter', e2eCtx, PHASE.FINALIZATION),
     flowCtx.signal,
@@ -273,7 +273,7 @@ export async function launchDocWriter(
     await ensureDir(join(ctx.config.target.outputPath, 'docs'));
 
     const docCtx = await ctx.contextBuilder.buildContext('documentation-writer', PHASE.FINALIZATION);
-    const docResult = await launchAgentWithEvents(
+    const docResult = await launchAgentWithInfraRetry(
       ctx,
       buildInvocation(ctx, 'documentation-writer', docCtx, PHASE.FINALIZATION),
       flowCtx.signal,

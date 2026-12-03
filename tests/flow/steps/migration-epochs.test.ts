@@ -1316,4 +1316,122 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       spawnSpy.mockRestore();
     }
   });
+
+  it('synchronizes Rust pub mod declarations at the quiescent barrier before epoch build validation', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-bits'), targetFiles: ['crates/common/src/lib/common/bits.rs'] },
+    ];
+    const baseLauncher = createMockLauncher();
+    let libRsAtBuildTime = '';
+    const launcherFn = async (inv: AgentInvocation) => {
+      if (inv.agent === 'code-migrator' && inv.workItemId === 'task-bits') {
+        const outDir = env.ctx.config.target.outputPath;
+        await mkdir(join(outDir, 'crates', 'common', 'src', 'lib', 'common'), { recursive: true });
+        await writeFile(
+          join(outDir, 'crates', 'common', 'Cargo.toml'),
+          '[package]\nname = "common"\nversion = "0.1.0"\nedition = "2021"\n',
+        );
+        await writeFile(join(outDir, 'crates', 'common', 'src', 'lib.rs'), '//! Common\n');
+        await writeFile(
+          join(outDir, 'crates', 'common', 'src', 'lib', 'common', 'bits.rs'),
+          'pub fn clz(v: u32) -> u32 { v.leading_zeros() }\n',
+        );
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, tasks, {
+      target: {
+        language: 'rust',
+        outputPath: '/tmp/target',
+        buildCommand: 'cargo check',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: {
+          levelsPerSync: 1,
+          testEveryNEpochs: 1,
+          preferCompilationUnitClosure: false,
+          maxConvergenceIterations: 1,
+        },
+      },
+    });
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async () => {
+      libRsAtBuildTime = await readFile(
+        join(env.ctx.config.target.outputPath, 'crates', 'common', 'src', 'lib.rs'),
+        'utf-8',
+      );
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(libRsAtBuildTime).toContain('pub mod lib;');
+      expect(
+        await readFile(join(env.ctx.config.target.outputPath, 'crates', 'common', 'src', 'lib', 'common', 'mod.rs'), 'utf-8'),
+      ).toContain('pub mod bits;');
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('skips validation and commit on resume when all tasks in an epoch are already quarantined in checkpoint', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'false',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        onTaskExhaustion: 'quarantine',
+        epochControl: {
+          levelsPerSync: 1,
+          testEveryNEpochs: 1,
+          preferCompilationUnitClosure: false,
+          maxConvergenceIterations: 1,
+        },
+      },
+    });
+
+    // Simulate crash right after epoch-0 minor-repass quarantined task-a:
+    // skippedEpochs in memory is empty on fresh buildPhase4Subflow, and
+    // earlier nodes of epoch-0 are already completed in the subflow checkpoint.
+    await env.checkpoint.quarantineTasks([{
+      taskId: 'task-a',
+      reason: 'exhausted',
+      rootCauseTaskId: 'task-a',
+      summary: 'exhausted before crash',
+      quarantinedAt: new Date().toISOString(),
+    }]);
+    await env.checkpoint.recordCompletedExecution({
+      executionId: 'phase-4-sync-epoch/epoch-0-start',
+      flowId: 'phase-4-sync-epoch',
+      ownerPhase: 4,
+      subflowKey: 'phase-4',
+    });
+    await env.checkpoint.recordCompletedExecution({
+      executionId: 'phase-4-sync-epoch/epoch-0-tasks',
+      flowId: 'phase-4-sync-epoch',
+      ownerPhase: 4,
+      subflowKey: 'phase-4',
+    });
+    await env.checkpoint.recordCompletedExecution({
+      executionId: 'phase-4-sync-epoch/epoch-0-minor-repass',
+      flowId: 'phase-4-sync-epoch',
+      ownerPhase: 4,
+      subflowKey: 'phase-4',
+    });
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(env.checkpoint.getState().completedTasks).toEqual([]);
+    expect(env.mockLauncher.invocations).toHaveLength(0);
+  });
 });
