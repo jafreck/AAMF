@@ -43,6 +43,30 @@ describe('vitest.config.ts', () => {
     expect(thresholds['src/core/checkpoint.ts'].branches).toBeGreaterThanOrEqual(78);
     expect(thresholds['src/flow/steps/kb-{indexing,fingerprint}.ts'].branches).toBeGreaterThanOrEqual(71);
     expect(thresholds['src/flow/steps/migration.ts'].branches).toBeGreaterThanOrEqual(65);
+    expect(thresholds['src/flow/steps/phase4-sync-epoch.ts']).toEqual({
+      lines: 92,
+      branches: 78,
+      functions: 92,
+      statements: 90,
+    });
+    expect(thresholds['src/core/oracle.ts']).toEqual({
+      lines: 95,
+      branches: 77,
+      functions: 96,
+      statements: 95,
+    });
+    expect(thresholds['src/core/output-artifact-tracker.ts']).toEqual({
+      lines: 94,
+      branches: 80,
+      functions: 93,
+      statements: 92,
+    });
+    expect(thresholds['src/core/task-projector.ts']).toEqual({
+      lines: 95,
+      branches: 77,
+      functions: 94,
+      statements: 92,
+    });
   });
 
   it('should have exactly two reporters', () => {

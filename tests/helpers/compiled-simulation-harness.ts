@@ -8,6 +8,7 @@ import type {
   AgentResult,
   CompilationUnit,
 } from '../../src/agents/types.js';
+import type { SourceBuildProfile, SourceNonCodeAsset } from '../../src/config/schema.js';
 import { getOutputSchema } from '../../src/agents/registry.js';
 import type { RuntimeAgentLauncher } from '../../src/core/runtime.js';
 
@@ -23,6 +24,22 @@ export interface CompiledFixtureOptions {
   idiomaticRefactor?: boolean;
   withOracle?: boolean;
   withLint?: boolean;
+  interfaceContracts?: boolean;
+  buildProfiles?: SourceBuildProfile[];
+  nonCodeAssets?: SourceNonCodeAsset[];
+  unitVerifyCommands?: Record<string, string>;
+  policyCommand?: string;
+  /** Convenience flag to attach a real executable `core` unit milestone oracle script. */
+  withCoreUnitOracle?: boolean;
+  /** Convenience flag to attach a real executable policy check script as `oracle.policyCommand`. */
+  withPolicyCommand?: boolean;
+  onTaskExhaustion?: 'halt' | 'quarantine';
+  epochControl?: {
+    levelsPerSync?: number;
+    testEveryNEpochs?: number;
+    preferCompilationUnitClosure?: boolean;
+    maxConvergenceIterations?: number;
+  };
 }
 
 export interface CompiledFixture {
@@ -35,6 +52,7 @@ export interface CompiledFixture {
   buildCommand: string;
   testCommand: string;
   lintCommand: string;
+  oracleLogPath: string;
 }
 
 export interface InvocationTrace {
@@ -208,9 +226,9 @@ if (violations.length > 0) {
 `;
 }
 
-function createOracleVerifyScriptSource(): string {
+function createOracleVerifyScriptSource(oracleLogPath: string): string {
   return `import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const oracleDir = process.env.AAMF_ORACLE_DIR;
@@ -218,6 +236,17 @@ if (!oracleDir) {
   console.error('AAMF_ORACLE_DIR is not set');
   process.exit(1);
 }
+
+const boundsPath = join(process.cwd(), 'packages', 'core', 'src', 'core', 'bounds.ts');
+const boundsSource = existsSync(boundsPath) ? readFileSync(boundsPath, 'utf-8') : '';
+appendFileSync(
+  ${JSON.stringify(oracleLogPath)},
+  JSON.stringify({
+    kind: 'verify',
+    hasIdiomaticBounds: boundsSource.includes('Math.min('),
+  }) + '\\n',
+  'utf-8',
+);
 
 const expectedPath = join(oracleDir, 'expected.txt');
 const actualPath = join(oracleDir, 'actual.txt');
@@ -234,6 +263,83 @@ if (actual !== expected) {
   console.error(\`Oracle mismatch!\\nExpected: \${expected}\\nActual:   \${actual}\`);
   process.exit(1);
 }
+`;
+}
+
+function createCoreUnitOracleScriptSource(oracleLogPath: string): string {
+  return `import { appendFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const cwd = process.cwd();
+const coreIndex = join(cwd, 'packages', 'core', 'dist', 'index.js');
+const appCli = join(cwd, 'packages', 'app', 'dist', 'app', 'cli.js');
+const appCliExists = existsSync(appCli);
+
+const mod = await import(pathToFileURL(coreIndex).href);
+if (mod.add(3, 4) !== 7 || mod.multiply(5, 7) !== 35 || mod.clamp(42, 0, 20) !== 20 || !mod.isEven(12) || !mod.isOdd(35)) {
+  console.error('Core unit milestone oracle check failed');
+  process.exit(1);
+}
+
+appendFileSync(
+  ${JSON.stringify(oracleLogPath)},
+  JSON.stringify({
+    kind: 'unit-verify',
+    unitId: process.env.AAMF_UNIT_ID ?? 'core',
+    appCliExists,
+  }) + '\\n',
+  'utf-8',
+);
+`;
+}
+
+function createPolicyScriptSource(oracleLogPath: string): string {
+  return `import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const cwd = process.cwd();
+const boundsPath = join(cwd, 'packages', 'core', 'src', 'core', 'bounds.ts');
+const boundsSource = existsSync(boundsPath) ? readFileSync(boundsPath, 'utf-8') : '';
+
+function collectTs(dir, out = []) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === 'dist' || entry.name === 'node_modules') continue;
+      collectTs(full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+const tsFiles = collectTs(join(cwd, 'packages'));
+for (const file of tsFiles) {
+  const src = readFileSync(file, 'utf-8');
+  if (/\\bunsafe\\b|:\\s*any\\b|\\bas\\s+any\\b/.test(src)) {
+    console.error(\`Policy violation in \${file}\`);
+    process.exit(1);
+  }
+}
+
+appendFileSync(
+  ${JSON.stringify(oracleLogPath)},
+  JSON.stringify({
+    kind: 'policy',
+    unitId: process.env.AAMF_UNIT_ID ?? null,
+    fileCount: tsFiles.length,
+    hasIdiomaticBounds: boundsSource.includes('Math.min('),
+  }) + '\\n',
+  'utf-8',
+);
 `;
 }
 
@@ -363,26 +469,51 @@ export async function createCompiledSimulationFixture(
     'utf-8',
   );
 
+  // Materialize any declared non-code assets inside sourceDir so preflight verifies them.
+  for (const asset of options.nonCodeAssets ?? []) {
+    const assetPath = isAbsolute(asset.path) ? asset.path : join(sourceDir, asset.path);
+    await mkdir(dirname(assetPath), { recursive: true });
+    await writeFile(assetPath, JSON.stringify({ asset: asset.path, kind: asset.kind }, null, 2) + '\n', 'utf-8');
+  }
+
   gitExec(sourceDir, 'init', '--quiet');
   gitExec(sourceDir, 'config', 'user.name', 'AAMF Simulation');
   gitExec(sourceDir, 'config', 'user.email', 'aamf-sim@local.invalid');
   gitExec(sourceDir, 'add', '-A');
   gitExec(sourceDir, 'commit', '--quiet', '-m', 'chore: python source fixture');
 
+  const oracleLogPath = join(root, 'oracle-events.jsonl');
   const buildScript = join(scriptsDir, 'build.mjs');
   const testScript = join(scriptsDir, 'test.mjs');
   const lintScript = join(scriptsDir, 'lint.mjs');
   const oracleVerifyScript = join(scriptsDir, 'oracle-verify.mjs');
+  const coreUnitOracleScript = join(scriptsDir, 'core-unit-oracle.mjs');
+  const policyScript = join(scriptsDir, 'policy-check.mjs');
 
   await writeFile(buildScript, createBuildScriptSource(), 'utf-8');
   await writeFile(testScript, createTestScriptSource(), 'utf-8');
   await writeFile(lintScript, createLintScriptSource(), 'utf-8');
-  await writeFile(oracleVerifyScript, createOracleVerifyScriptSource(), 'utf-8');
+  await writeFile(oracleVerifyScript, createOracleVerifyScriptSource(oracleLogPath), 'utf-8');
+  await writeFile(coreUnitOracleScript, createCoreUnitOracleScriptSource(oracleLogPath), 'utf-8');
+  await writeFile(policyScript, createPolicyScriptSource(oracleLogPath), 'utf-8');
 
   const buildCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(buildScript)}`;
   const testCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(testScript)}`;
   const lintCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(lintScript)}`;
   const oracleVerifyCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(oracleVerifyScript)}`;
+  const coreUnitOracleCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(coreUnitOracleScript)}`;
+  const defaultPolicyCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(policyScript)}`;
+
+  const resolvedUnitVerifyCommands: Record<string, string> | undefined =
+    options.unitVerifyCommands || options.withCoreUnitOracle
+      ? {
+          ...(options.withCoreUnitOracle ? { core: coreUnitOracleCommand } : {}),
+          ...(options.unitVerifyCommands ?? {}),
+        }
+      : undefined;
+  const resolvedPolicyCommand = options.policyCommand ?? (options.withPolicyCommand ? defaultPolicyCommand : undefined);
+  const includeOracle =
+    options.withOracle !== false || Boolean(resolvedUnitVerifyCommands) || Boolean(resolvedPolicyCommand);
 
   const config: Record<string, unknown> = {
     projectName,
@@ -391,6 +522,8 @@ export async function createCompiledSimulationFixture(
       language: 'python',
       entryPoints: ['app/cli.py'],
       excludePatterns: ['excluded/**'],
+      ...(options.buildProfiles?.length ? { buildProfiles: options.buildProfiles } : {}),
+      ...(options.nonCodeAssets?.length ? { nonCodeAssets: options.nonCodeAssets } : {}),
     },
     target: {
       language: 'typescript',
@@ -400,11 +533,17 @@ export async function createCompiledSimulationFixture(
       testCommand,
       ...(options.withLint !== false ? { lintCommand } : {}),
     },
-    ...(options.withOracle !== false
+    ...(includeOracle
       ? {
           oracle: {
-            captureCommand: 'PYTHONPATH=. python3 app/cli.py > "$AAMF_ORACLE_DIR/expected.txt"',
-            verifyCommand: oracleVerifyCommand,
+            ...(options.withOracle !== false
+              ? {
+                  captureCommand: 'PYTHONPATH=. python3 app/cli.py > "$AAMF_ORACLE_DIR/expected.txt"',
+                  verifyCommand: oracleVerifyCommand,
+                }
+              : {}),
+            ...(resolvedPolicyCommand ? { policyCommand: resolvedPolicyCommand } : {}),
+            ...(resolvedUnitVerifyCommands ? { unitVerifyCommands: resolvedUnitVerifyCommands } : {}),
             timeout: 30_000,
           },
         }
@@ -418,6 +557,9 @@ export async function createCompiledSimulationFixture(
       invocationDelayMs: 0,
       buildConcurrency: 1,
       executionMode: options.executionMode ?? 'per-task',
+      ...(options.epochControl ? { epochControl: options.epochControl } : {}),
+      ...(options.onTaskExhaustion ? { onTaskExhaustion: options.onTaskExhaustion } : {}),
+      ...(options.interfaceContracts ? { interfaceContracts: { enabled: true } } : {}),
       reuseKb: false,
       git: {
         enabled: options.git ?? false,
@@ -459,6 +601,7 @@ export async function createCompiledSimulationFixture(
     buildCommand,
     testCommand,
     lintCommand,
+    oracleLogPath,
   };
 }
 
@@ -776,6 +919,55 @@ export class CompiledScriptedLauncher implements RuntimeAgentLauncher {
         break;
       }
 
+      case 'interface-contract-designer': {
+        const unit = this.record(context.payload?.unit);
+        const unitId = typeof unit?.id === 'string' ? unit.id : 'core';
+        if (unitId === 'core') {
+          await write(
+            join(targetRoot, 'packages/core/src/contracts.ts'),
+            [
+              'export interface BoundsRange {',
+              '  readonly low: number;',
+              '  readonly high: number;',
+              '}',
+              '',
+              'export class CoreMathError extends Error {',
+              '  constructor(message: string) {',
+              '    super(message);',
+              "    this.name = 'CoreMathError';",
+              '  }',
+              '}',
+              '',
+            ].join('\n'),
+          );
+        } else {
+          await write(
+            join(targetRoot, 'packages/app/src/contracts.ts'),
+            [
+              "import type { BoundsRange } from '../../core/dist/contracts.js';",
+              '',
+              'export interface ReportContract {',
+              '  readonly sum: number;',
+              '  readonly product: number;',
+              '  readonly bounded: number;',
+              '  readonly productEven: boolean;',
+              '  readonly productOdd: boolean;',
+              '  readonly range?: BoundsRange;',
+              '}',
+              '',
+              'export class AppFormatError extends Error {',
+              '  constructor(message: string) {',
+              '    super(message);',
+              "    this.name = 'AppFormatError';",
+              '  }',
+              '}',
+              '',
+            ].join('\n'),
+          );
+        }
+        break;
+      }
+
       case 'code-migrator': {
         const targetFiles = this.stringArray(context.payload?.targetFiles);
         for (const targetFile of targetFiles) {
@@ -873,6 +1065,48 @@ export class CompiledScriptedLauncher implements RuntimeAgentLauncher {
     };
 
     switch (invocation.agent) {
+      case 'interface-contract-designer': {
+        const unit = this.record(context.payload?.unit);
+        const unitId = typeof unit?.id === 'string' ? unit.id : 'core';
+        if (unitId === 'core') {
+          return {
+            ...base,
+            contracts: [
+              {
+                name: 'BoundsRange',
+                kind: 'interface',
+                modulePath: 'packages/core/src/contracts.ts',
+                signature: 'export interface BoundsRange { readonly low: number; readonly high: number; }',
+              },
+              {
+                name: 'CoreMathError',
+                kind: 'error',
+                modulePath: 'packages/core/src/contracts.ts',
+                signature: 'export class CoreMathError extends Error',
+              },
+            ],
+            errorTypes: ['CoreMathError'],
+          };
+        }
+        return {
+          ...base,
+          contracts: [
+            {
+              name: 'ReportContract',
+              kind: 'interface',
+              modulePath: 'packages/app/src/contracts.ts',
+              signature: 'export interface ReportContract { readonly sum: number; readonly product: number; readonly bounded: number; readonly productEven: boolean; readonly productOdd: boolean; readonly range?: BoundsRange; }',
+            },
+            {
+              name: 'AppFormatError',
+              kind: 'error',
+              modulePath: 'packages/app/src/contracts.ts',
+              signature: 'export class AppFormatError extends Error',
+            },
+          ],
+          errorTypes: ['AppFormatError'],
+        };
+      }
       case 'adjudicator':
         return {
           ...base,

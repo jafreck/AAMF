@@ -12,7 +12,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb, presentationLineToStorage, type Database } from '@jafreck/lore';
 import { buildTaskGraph, buildDependencySummary, findSCCs } from '../../src/core/task-graph-builder.js';
-import { projectClustersToTasks } from '../../src/core/task-projector.js';
+import {
+  buildFileToUnitMap,
+  mapSourceToTargetForUnit,
+  normalizeSourcePath,
+  projectClustersToTasks,
+  projectLoreCodebaseSummary,
+  validateCompilationUnitGraph,
+  validateCompilationUnits,
+} from '../../src/core/task-projector.js';
 import type { CompilationUnit } from '../../src/agents/types.js';
 
 // ─── DB Helpers ─────────────────────────────────────────────────────────────
@@ -854,19 +862,19 @@ describe('buildTaskGraph', () => {
     db.close();
 
     const result = await buildTaskGraph({ ...DEFAULT_OPTIONS, kbDbPath: dbPath });
-    // tiny_util (10 lines < MICRO_TASK_LINES=20) with dominant consumer in same
-    // directory should be folded
-    const tinyTask = result.tasks.find(t =>
-      t.sourceFiles.includes('src/lib/tiny.c') && t.sourceFiles.length === 1,
+    // tiny_util (10 lines < MICRO_TASK_LINES=20) with a consumer in the same directory
+    // must be folded or elided so NO standalone tiny task survives, while every symbol
+    // remains uniquely owned across the resulting graph.
+    const standaloneTiny = result.tasks.find(
+      t => t.sourceFiles.length === 1 && t.sourceFiles[0] === 'src/lib/tiny.c',
     );
-    // Should either be folded or elided (no standalone tiny task)
-    if (result.tasks.length === 1) {
-      expect(result.tasks[0]!.sourceFiles.length).toBeGreaterThanOrEqual(1);
-    } else {
-      // If not folded due to cross-file constraint, it may still exist
-      // but micro-task elision should have removed it
-      expect(tinyTask).toBeUndefined();
-    }
+    expect(standaloneTiny).toBeUndefined();
+    expect(result.tasks).toHaveLength(1);
+    const mergedTask = result.tasks[0]!;
+    expect(mergedTask.sourceFiles).toContain('src/lib/consumer.c');
+    expect(mergedTask.sourceFiles).toContain('src/lib/tiny.c');
+    const ownedSymbols = (mergedTask.symbols ?? []).map(s => s.name);
+    expect(ownedSymbols).toEqual(expect.arrayContaining(['consumer_fn', 'tiny_util']));
   });
 
   it('should use target language for stub line estimates', async () => {
@@ -1518,5 +1526,451 @@ describe('findSCCs', () => {
   it('should not return single-node SCCs', () => {
     const adj = new Map([['a', [] as string[]], ['b', [] as string[]]]);
     expect(findSCCs(['a', 'b'], adj)).toEqual([]);
+  });
+
+  it('covers task-projector edge paths: normalizeSourcePath root equality, task-level compilation-unit inference, unreachable cycle breaking, and orphan stubs absorption', () => {
+    // 1. normalizeSourcePath exact root match + mapSourceToTargetForUnit with root targetPath '.' and non-src language
+    expect(normalizeSourcePath('/src', '/src')).toBe('');
+    expect(normalizeSourcePath('/src/sub/mod.c', '/src')).toBe('sub/mod.c');
+    expect(
+      mapSourceToTargetForUnit('src/core.py', 'go', '/out', '/src', {
+        id: 'root',
+        name: 'Root',
+        targetPath: '.',
+        sourceFiles: ['src/core.py'],
+        dependsOn: [],
+      }),
+    ).toBe('/out/src/core.go');
+
+    // 2. validateCompilationUnits task-level dependency fallback (no symbols/symbolEdges)
+    const units: CompilationUnit[] = [
+      { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/a.c'], dependsOn: [] },
+      { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['src/b.c'], dependsOn: [] },
+    ];
+    const validatedUnits = validateCompilationUnits(
+      [
+        {
+          id: 't1', name: 'T1', sourceFiles: ['src/a.c'], targetFiles: ['crates/u1/src/a.rs'],
+          knowledgeBaseRef: 'kb/a', dependencies: [], complexity: 'simple', description: 'a',
+          acceptanceCriteria: [], parityChecks: [], compilationUnit: 'u1',
+        },
+        {
+          id: 't2', name: 'T2', sourceFiles: ['src/b.c'], targetFiles: ['crates/u2/src/b.rs'],
+          knowledgeBaseRef: 'kb/b', dependencies: ['t1'], complexity: 'simple', description: 'b',
+          acceptanceCriteria: [], parityChecks: [], compilationUnit: 'u2',
+        },
+      ],
+      units,
+      '/src',
+    );
+    expect(validatedUnits.find(u => u.id === 'u2')?.dependsOn).toEqual(['u1']);
+    // Symbol-level edgeContext path infers u2 -> u1 directly from symbol edges
+    const symValidated = validateCompilationUnits(
+      [
+        {
+          id: 't1', name: 'T1', sourceFiles: ['src/a.c'], targetFiles: ['crates/u1/src/a.rs'],
+          knowledgeBaseRef: 'kb/a', dependencies: [], complexity: 'simple', description: 'a',
+          acceptanceCriteria: [], parityChecks: [], compilationUnit: 'u1',
+        },
+        {
+          id: 't2', name: 'T2', sourceFiles: ['src/b.c'], targetFiles: ['crates/u2/src/b.rs'],
+          knowledgeBaseRef: 'kb/b', dependencies: [], complexity: 'simple', description: 'b',
+          acceptanceCriteria: [], parityChecks: [], compilationUnit: 'u2',
+        },
+      ],
+      units,
+      '/src',
+      {
+        symbols: [
+          { id: 1, fileId: 1, name: 'fa', kind: 'function', startLine: 1, endLine: 20 },
+          { id: 2, fileId: 2, name: 'fb', kind: 'function', startLine: 1, endLine: 20 },
+        ],
+        symbolEdges: new Map([[2, new Set([1])]]),
+        fileIdToPath: new Map([[1, 'src/a.c'], [2, 'src/b.c']]),
+      },
+    );
+    expect(symValidated.find(u => u.id === 'u2')?.dependsOn).toEqual(['u1']);
+    expect(validateCompilationUnits([], [], '/src')).toEqual([]);
+
+    // 3. projectClustersToTasks breaks pure unreachable task cycle (zero root tasks) AND absorbs orphan [stubs] into SCC
+    const fileIdToPath = new Map([
+      [1, 'src/stub.h'],
+      [2, 'src/a.c'],
+      [3, 'src/b.c'],
+    ]);
+    const pureCycle = projectClustersToTasks({
+      clusters: [
+        {
+          id: 'c-a',
+          symbols: [{ id: 10, fileId: 2, name: 'fa', kind: 'function', startLine: 1, endLine: 60 }],
+          totalLines: 60,
+          dependencies: new Set(['c-b']),
+        },
+        {
+          id: 'c-b',
+          symbols: [{ id: 11, fileId: 3, name: 'fb', kind: 'function', startLine: 1, endLine: 60 }],
+          totalLines: 60,
+          dependencies: new Set(['c-a']),
+        },
+      ],
+      fileIdToPath,
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+      sourceRoot: '/src',
+      fileToUnit: new Map(),
+    });
+    // Breaking the unreachable cycle creates at least one root task (zero dependencies)
+    expect(pureCycle.tasks.some(t => t.dependencies.length === 0)).toBe(true);
+
+    // 4. Orphan [stubs] task feeding a task-level SCC is absorbed into that SCC
+    const withStubsScc = projectClustersToTasks({
+      clusters: [
+        {
+          id: 'c-stubs',
+          symbols: [{ id: 9, fileId: 1, name: 'stub_decl', kind: 'function', startLine: 1, endLine: 10 }],
+          totalLines: 10,
+          dependencies: new Set(),
+          isStubs: true,
+          sccGroup: 'scc-1',
+        },
+        {
+          id: 'c-a',
+          symbols: [{ id: 10, fileId: 2, name: 'fa', kind: 'function', startLine: 1, endLine: 60 }],
+          totalLines: 60,
+          dependencies: new Set(['c-stubs', 'c-b']),
+        },
+        {
+          id: 'c-b',
+          symbols: [{ id: 11, fileId: 3, name: 'fb', kind: 'function', startLine: 1, endLine: 60 }],
+          totalLines: 60,
+          dependencies: new Set(['c-stubs', 'c-a']),
+        },
+      ],
+      fileIdToPath,
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+      sourceRoot: '/src',
+      fileToUnit: new Map(),
+    });
+    expect(withStubsScc.sccs).toHaveLength(1);
+    expect(withStubsScc.sccs[0]).toHaveLength(3);
+
+    // 5. elideMicroTasks guards: compilationUnit mismatch, maxLinesPerTask cap, indirect 2-hop cycle safety,
+    //    and multi-file symbol range recomputation + parity/criteria merging when folding succeeds
+    const elisionFiles = new Map([
+      [1, 'src/u1/micro_ok.c'],
+      [2, 'src/u1/owner.c'],
+      [3, 'src/u2/other_unit.c'],
+      [4, 'src/u1/micro_cap.c'],
+      [5, 'src/u1/big_owner.c'],
+      [6, 'src/u1/micro_indirect.c'],
+      [7, 'src/u1/mid.c'],
+      [8, 'src/u1/top.c'],
+    ]);
+    const elisionFileToUnit = new Map([
+      ['src/u1/micro_ok.c', 'u1'],
+      ['src/u1/owner.c', 'u1'],
+      ['src/u2/other_unit.c', 'u2'],
+      ['src/u1/micro_cap.c', 'u1'],
+      ['src/u1/big_owner.c', 'u1'],
+      ['src/u1/micro_indirect.c', 'u1'],
+      ['src/u1/mid.c', 'u1'],
+      ['src/u1/top.c', 'u1'],
+    ]);
+    const elisionUnits: CompilationUnit[] = [
+      {
+        id: 'u1',
+        name: 'U1',
+        targetPath: 'crates/u1',
+        sourceFiles: [
+          'src/u1/micro_ok.c', 'src/u1/owner.c', 'src/u1/micro_cap.c',
+          'src/u1/big_owner.c', 'src/u1/micro_indirect.c', 'src/u1/mid.c', 'src/u1/top.c',
+        ],
+        dependsOn: [],
+      },
+      { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['src/u2/other_unit.c'], dependsOn: [] },
+    ];
+    const elidedRes = projectClustersToTasks({
+      clusters: [
+        // micro_ok (10 lines, struct) consumed by owner (60 lines, function) in same unit -> folded cleanly
+        {
+          id: 'c-micro-ok',
+          symbols: [{ id: 1, fileId: 1, name: 'TinyStruct', kind: 'struct', startLine: 1, endLine: 10 }],
+          totalLines: 10,
+          dependencies: new Set(),
+        },
+        {
+          id: 'c-owner',
+          symbols: [{ id: 2, fileId: 2, name: 'owner_fn', kind: 'function', startLine: 1, endLine: 60 }],
+          totalLines: 60,
+          dependencies: new Set(['c-micro-ok']),
+        },
+        // other_unit consumes micro_cap across compilationUnit boundary; big_owner exceeds maxLinesPerTask (100)
+        {
+          id: 'c-micro-cap',
+          symbols: [{ id: 3, fileId: 4, name: 'cap_helper', kind: 'function', startLine: 1, endLine: 15 }],
+          totalLines: 15,
+          dependencies: new Set(),
+        },
+        {
+          id: 'c-other-unit',
+          symbols: [{ id: 4, fileId: 3, name: 'u2_fn', kind: 'function', startLine: 1, endLine: 60 }],
+          totalLines: 60,
+          dependencies: new Set(['c-micro-cap']),
+        },
+        {
+          id: 'c-big-owner',
+          symbols: [{ id: 5, fileId: 5, name: 'big_fn', kind: 'function', startLine: 1, endLine: 95 }],
+          totalLines: 95,
+          dependencies: new Set(['c-micro-cap']),
+        },
+        // top -> mid -> micro_indirect AND top -> micro_indirect (indirect 2-hop path blocks folding into top)
+        {
+          id: 'c-micro-ind',
+          symbols: [{ id: 6, fileId: 6, name: 'ind_leaf', kind: 'function', startLine: 1, endLine: 10 }],
+          totalLines: 10,
+          dependencies: new Set(),
+        },
+        {
+          id: 'c-mid',
+          symbols: [{ id: 7, fileId: 7, name: 'mid_fn', kind: 'function', startLine: 1, endLine: 50 }],
+          totalLines: 50,
+          dependencies: new Set(['c-micro-ind']),
+        },
+        {
+          id: 'c-top',
+          symbols: [{ id: 8, fileId: 8, name: 'top_fn', kind: 'function', startLine: 1, endLine: 50 }],
+          totalLines: 50,
+          dependencies: new Set(['c-mid', 'c-micro-ind']),
+        },
+      ],
+      fileIdToPath: elisionFiles,
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+      sourceRoot: '/src',
+      compilationUnits: elisionUnits,
+      fileToUnit: elisionFileToUnit,
+      maxLinesPerTask: 100,
+    });
+    // micro_ok was folded into owner (producing multi-file fileRanges + combined symbols)
+    const ownerTask = elidedRes.tasks.find(t => (t.symbols ?? []).some(s => s.name === 'owner_fn'))!;
+    expect(ownerTask.symbols?.map(s => s.name)).toEqual(expect.arrayContaining(['owner_fn', 'TinyStruct']));
+    expect(ownerTask.fileRanges).toBeDefined();
+    // micro_cap could NOT fold into u2 (different unit) or big_owner (95+15 > 100 cap) -> stays intact
+    expect(elidedRes.tasks.some(t => (t.symbols ?? []).some(s => s.name === 'cap_helper'))).toBe(true);
+    // Zero cycles introduced by elision
+    expect(elidedRes.sccs).toEqual([]);
+
+    // 6. Cyclic compilation units throw a clear cycle detection error
+    expect(() =>
+      validateCompilationUnits(
+        [
+          {
+            id: 't1', name: 'T1', sourceFiles: ['src/a.c'], targetFiles: ['crates/u1/src/a.rs'],
+            knowledgeBaseRef: 'kb/a', dependencies: ['t2'], complexity: 'simple', description: 'a',
+            acceptanceCriteria: [], parityChecks: [], compilationUnit: 'u1',
+          },
+          {
+            id: 't2', name: 'T2', sourceFiles: ['src/b.c'], targetFiles: ['crates/u2/src/b.rs'],
+            knowledgeBaseRef: 'kb/b', dependencies: ['t1'], complexity: 'simple', description: 'b',
+            acceptanceCriteria: [], parityChecks: [], compilationUnit: 'u2',
+          },
+        ],
+        [
+          { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/a.c'], dependsOn: ['u2'] },
+          { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['src/b.c'], dependsOn: ['u1'] },
+        ],
+        '/src',
+      ),
+    ).toThrow(/Compilation unit dependency cycle detected/);
+
+    // 7. Chained micro-task folding with multiple consumers, inherited dependencies, cycle skip,
+    //    stubs-consumer skip, and >5 symbol multi-file complex cluster naming
+    const chainFiles = new Map([
+      [1, 'src/leaf.c'],
+      [2, 'src/inner_micro.c'],
+      [3, 'src/outer_micro.c'],
+      [4, 'src/consumer_a.c'],
+      [5, 'src/consumer_b.c'],
+      [6, 'src/cyc_micro_1.c'],
+      [7, 'src/cyc_micro_2.c'],
+      [8, 'src/big_a.c'],
+      [9, 'src/big_b.c'],
+    ]);
+    const chainRes = projectClustersToTasks({
+      clusters: [
+        {
+          id: 'c-leaf',
+          symbols: [{ id: 100, fileId: 1, name: 'leaf_fn', kind: 'function', startLine: 1, endLine: 60 }],
+          totalLines: 60,
+          dependencies: new Set(),
+        },
+        {
+          id: 'c-inner',
+          symbols: [{ id: 101, fileId: 2, name: 'inner_micro', kind: 'function', startLine: 1, endLine: 10 }],
+          totalLines: 10,
+          dependencies: new Set(['c-leaf']),
+        },
+        {
+          id: 'c-outer',
+          symbols: [{ id: 102, fileId: 3, name: 'outer_micro', kind: 'function', startLine: 1, endLine: 12 }],
+          totalLines: 12,
+          dependencies: new Set(['c-inner']),
+        },
+        {
+          id: 'c-ca',
+          symbols: [{ id: 103, fileId: 4, name: 'consumer_a', kind: 'function', startLine: 1, endLine: 50 }],
+          totalLines: 50,
+          dependencies: new Set(['c-outer']),
+        },
+        {
+          id: 'c-cb',
+          symbols: [{ id: 104, fileId: 5, name: 'consumer_b', kind: 'function', startLine: 1, endLine: 55 }],
+          totalLines: 55,
+          dependencies: new Set(['c-outer']),
+        },
+        // Micro-task cycle (isInCycle === true -> never elided)
+        {
+          id: 'c-cyc1',
+          symbols: [{ id: 105, fileId: 6, name: 'cyc_m1', kind: 'function', startLine: 1, endLine: 10 }],
+          totalLines: 10,
+          dependencies: new Set(['c-cyc2', 'c-leaf']),
+        },
+        {
+          id: 'c-cyc2',
+          symbols: [{ id: 106, fileId: 7, name: 'cyc_m2', kind: 'function', startLine: 1, endLine: 10 }],
+          totalLines: 10,
+          dependencies: new Set(['c-cyc1']),
+        },
+        // Multi-file complex cluster with 6 symbols (>5 triggers (+1) suffix & 'complex' tier)
+        {
+          id: 'c-big',
+          symbols: [
+            { id: 110, fileId: 8, name: 's1', kind: 'function', startLine: 1, endLine: 80 },
+            { id: 111, fileId: 8, name: 's2', kind: 'function', startLine: 81, endLine: 160 },
+            { id: 112, fileId: 8, name: 's3', kind: 'function', startLine: 161, endLine: 240 },
+            { id: 113, fileId: 9, name: 's4', kind: 'function', startLine: 1, endLine: 80 },
+            { id: 114, fileId: 9, name: 's5', kind: 'function', startLine: 81, endLine: 140 },
+            { id: 115, fileId: 9, name: 's6', kind: 'struct', startLine: 141, endLine: 180 },
+          ],
+          totalLines: 420,
+          dependencies: new Set(),
+        },
+        // [stubs] cluster with 6 symbols (>5 triggers (+1) suffix on stubs)
+        {
+          id: 'c-stubs-6',
+          symbols: [
+            { id: 120, fileId: 8, name: 'st1', kind: 'function', startLine: 1, endLine: 2 },
+            { id: 121, fileId: 8, name: 'st2', kind: 'function', startLine: 3, endLine: 4 },
+            { id: 122, fileId: 8, name: 'st3', kind: 'function', startLine: 5, endLine: 6 },
+            { id: 123, fileId: 8, name: 'st4', kind: 'function', startLine: 7, endLine: 8 },
+            { id: 124, fileId: 8, name: 'st5', kind: 'function', startLine: 9, endLine: 10 },
+            { id: 125, fileId: 8, name: 'st6', kind: 'function', startLine: 11, endLine: 12 },
+          ],
+          totalLines: 18,
+          dependencies: new Set(),
+          isStubs: true,
+          sccGroup: 'scc-big',
+        },
+      ],
+      fileIdToPath: chainFiles,
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+      sourceRoot: '/src',
+      fileToUnit: new Map(),
+      maxLinesPerTask: 200,
+    });
+
+    // Both outer_micro and inner_micro were folded into consumer_a, rewiring consumer_b -> consumer_a and inheriting leaf!
+    const consumerATask = chainRes.tasks.find(t => (t.symbols ?? []).some(s => s.name === 'consumer_a'))!;
+    const consumerBTask = chainRes.tasks.find(t => (t.symbols ?? []).some(s => s.name === 'consumer_b'))!;
+    const leafTask = chainRes.tasks.find(t => (t.symbols ?? []).some(s => s.name === 'leaf_fn'))!;
+    expect(consumerATask.symbols?.map(s => s.name)).toEqual(
+      expect.arrayContaining(['consumer_a', 'outer_micro', 'inner_micro']),
+    );
+    expect(consumerATask.dependencies).toContain(leafTask.id);
+    expect(consumerBTask.dependencies).toContain(consumerATask.id);
+    // Multi-file complex task & 6-symbol stubs task formatted cleanly
+    const bigTask = chainRes.tasks.find(t => t.complexity === 'complex')!;
+    expect(bigTask.name).toContain('(+1)');
+    expect(bigTask.description).toContain('across 2 file(s)');
+    expect(chainRes.tasks.some(t => t.name.startsWith('[stubs]') && t.name.includes('(+1)'))).toBe(true);
+
+    // 8. Strict compilation-unit structural validation guards (#311) & projectLoreCodebaseSummary singleton fallback
+    expect(() => validateCompilationUnitGraph([])).not.toThrow();
+    expect(() =>
+      buildFileToUnitMap(
+        [
+          { id: 'dup', name: 'A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+          { id: 'dup', name: 'B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+        ],
+        '/src',
+      ),
+    ).toThrow(/Duplicate compilation unit ID "dup"/);
+    expect(() =>
+      buildFileToUnitMap(
+        [
+          { id: 'u1', name: 'A', targetPath: 'crates/a', sourceFiles: ['src/shared.c'], dependsOn: [] },
+          { id: 'u2', name: 'B', targetPath: 'crates/b', sourceFiles: ['src/shared.c'], dependsOn: [] },
+        ],
+        '/src',
+      ),
+    ).toThrow(/Duplicate compilation unit assignment/);
+    expect(() =>
+      validateCompilationUnitGraph([
+        { id: 'dup', name: 'A', targetPath: 'crates/a', sourceFiles: [], dependsOn: [] },
+        { id: 'dup', name: 'B', targetPath: 'crates/b', sourceFiles: [], dependsOn: [] },
+      ]),
+    ).toThrow(/Duplicate compilation unit ID/);
+    expect(() =>
+      validateCompilationUnitGraph([
+        { id: 'u1', name: 'A', targetPath: 'crates/a', sourceFiles: [], dependsOn: ['u1'] },
+      ]),
+    ).toThrow(/cannot depend on itself/);
+    expect(() =>
+      validateCompilationUnitGraph([
+        { id: 'u1', name: 'A', targetPath: 'crates/a', sourceFiles: [], dependsOn: ['missing'] },
+      ]),
+    ).toThrow(/unknown dependency "missing"/);
+
+    // Uncovered files (>10 triggers "+N more" truncation)
+    const manyUncoveredTasks = Array.from({ length: 12 }, (_, idx) => ({
+      id: `t-unc-${idx}`,
+      name: `Uncovered ${idx}`,
+      sourceFiles: [`src/uncovered_${idx}.c`],
+      targetFiles: [`target/src/uncovered_${idx}.rs`],
+      knowledgeBaseRef: `kb/${idx}`,
+      dependencies: [],
+      complexity: 'simple' as const,
+      description: 'uncovered',
+      acceptanceCriteria: [],
+      parityChecks: [],
+    }));
+    expect(() =>
+      validateCompilationUnits(
+        manyUncoveredTasks,
+        [{ id: 'u1', name: 'A', targetPath: 'crates/a', sourceFiles: ['src/covered.c'], dependsOn: [] }],
+        '/src',
+      ),
+    ).toThrow(/12 source file\(s\).*\(\+2 more\)/);
+
+    const projectedSummary = projectLoreCodebaseSummary({
+      totalFiles: 3,
+      totalSymbols: 3,
+      totalEdges: 1,
+      totalLines: 150,
+      modules: [
+        { id: 0, files: ['a.c'], totalLines: 50, symbolCount: 1, symbols: ['fa'], dependsOn: [1], dependedOnBy: [] },
+        { id: 1, files: ['b.c'], totalLines: 60, symbolCount: 1, symbols: ['fb'], dependsOn: [], dependedOnBy: [0] },
+        { id: 2, files: ['singleton.c'], totalLines: 40, symbolCount: 1, symbols: ['fs'], dependsOn: [], dependedOnBy: [] },
+      ],
+      connectedComponents: [[0, 1]],
+      cyclicGroups: [],
+      fileMetrics: {},
+    });
+    expect(projectedSummary.connectedComponents).toEqual([
+      { moduleIds: ['c0', 'c1'], totalLines: 110 },
+      { moduleIds: ['c2'], totalLines: 40 },
+    ]);
   });
 });

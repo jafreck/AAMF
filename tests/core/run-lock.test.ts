@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import {
   ActiveMigrationRunError,
   MigrationRunLock,
@@ -14,7 +16,7 @@ let tempDir: string | undefined;
 afterEach(async () => {
   vi.restoreAllMocks();
   if (tempDir) {
-    await rm(tempDir, { recursive: true, force: true });
+    await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     tempDir = undefined;
   }
 });
@@ -272,4 +274,132 @@ describe('MigrationRunLock', () => {
       clearTimeout(populateTimer);
     }
   });
+
+  it('enforces exact mutual exclusion across 6 real concurrent OS child processes with valid lock JSON and zero leaked temp files', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-run-lock-multiproc-'));
+    const lockDir = join(tempDir, 'state');
+    const lockPath = join(lockDir, 'run.lock');
+    const readyDir = join(tempDir, 'ready');
+    const goFlag = join(tempDir, 'go.flag');
+    const releaseFlag = join(tempDir, 'release.flag');
+    await mkdir(lockDir, { recursive: true });
+    await mkdir(readyDir, { recursive: true });
+
+    const runLockModuleUrl = pathToFileURL(resolve(process.cwd(), 'src/core/run-lock.ts')).href;
+    const workerScript = join(tempDir, 'worker.mts');
+    await writeFile(
+      workerScript,
+      [
+        `import { existsSync, writeFileSync } from 'node:fs';`,
+        `import { ActiveMigrationRunError, MigrationRunLock } from ${JSON.stringify(runLockModuleUrl)};`,
+        `async function main() {`,
+        `  const [lockPath, runId, readyFile, goFlag, releaseFlag] = process.argv.slice(2);`,
+        `  const noopLogger = { info() {}, warn() {}, error() {}, debug() {} } as any;`,
+        `  const lock = new MigrationRunLock(lockPath!, noopLogger, 'multiproc-proj', runId!);`,
+        `  writeFileSync(readyFile!, String(process.pid));`,
+        `  while (!existsSync(goFlag!)) { await new Promise(r => setTimeout(r, 5)); }`,
+        `  try {`,
+        `    await lock.acquire();`,
+        `    process.stdout.write(JSON.stringify({ outcome: 'acquired', pid: process.pid, runId }) + '\\n');`,
+        `    while (!existsSync(releaseFlag!)) { await new Promise(r => setTimeout(r, 10)); }`,
+        `    await lock.release();`,
+        `  } catch (err) {`,
+        `    const isActive = err instanceof ActiveMigrationRunError;`,
+        `    process.stdout.write(JSON.stringify({ outcome: isActive ? 'rejected' : 'unexpected', errorName: err instanceof Error ? err.name : String(err), message: err instanceof Error ? err.message : String(err), pid: process.pid, runId }) + '\\n');`,
+        `  }`,
+        `}`,
+        `main().catch((err) => { console.error(err); process.exit(1); });`,
+      ].join('\n'),
+      'utf-8',
+    );
+
+    const tsxBin = resolve(process.cwd(), 'node_modules', '.bin', 'tsx');
+    const workerCount = 6;
+    const outputs: Array<{ outcome: string; errorName?: string; message?: string; pid: number; runId: string }> = [];
+    let resolveWinnerSeen!: (winner: { pid: number; runId: string }) => void;
+    const winnerSeen = new Promise<{ pid: number; runId: string }>(res => {
+      resolveWinnerSeen = res;
+    });
+
+    const childPromises = Array.from({ length: workerCount }, (_, idx) => {
+      const runId = `proc-${idx}`;
+      const readyFile = join(readyDir, `${idx}.ready`);
+      return new Promise<void>((resolveChild, rejectChild) => {
+        const child = spawn(tsxBin, [workerScript, lockPath, runId, readyFile, goFlag, releaseFlag], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf-8');
+          for (const line of stdout.split('\n')) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const parsed = JSON.parse(trimmed) as { outcome: string; pid: number; runId: string };
+              if (parsed.outcome === 'acquired') {
+                resolveWinnerSeen({ pid: parsed.pid, runId: parsed.runId });
+              }
+            } catch {
+              // Wait for complete line
+            }
+          }
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf-8');
+        });
+        child.on('error', rejectChild);
+        child.on('close', (code) => {
+          if (code !== 0) {
+            rejectChild(new Error(`Worker ${runId} exited ${code}: ${stderr}`));
+            return;
+          }
+          const line = stdout.trim().split('\n').pop() ?? '';
+          outputs.push(JSON.parse(line));
+          resolveChild();
+        });
+      });
+    });
+
+    // Wait until all 6 OS processes have finished startup, then release the barrier simultaneously.
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const ready = await readdir(readyDir);
+      if (ready.length === workerCount) break;
+      await new Promise(r => setTimeout(r, 15));
+    }
+    expect((await readdir(readyDir)).length).toBe(workerCount);
+    await writeFile(goFlag, 'go', 'utf-8');
+
+    // Inspect lock state while the winning process actively holds the lock.
+    const winner = await winnerSeen;
+    const heldMetadata = JSON.parse(await readFile(lockPath, 'utf-8')) as {
+      pid: number;
+      runId: string;
+      projectName: string;
+    };
+    expect(heldMetadata.pid).toBe(winner.pid);
+    expect(heldMetadata.runId).toBe(winner.runId);
+    expect(heldMetadata.projectName).toBe('multiproc-proj');
+
+    // Wait briefly so all losing processes finish contesting while winner holds the lock.
+    await new Promise(r => setTimeout(r, 150));
+    const entriesWhileHeld = await readdir(lockDir);
+    expect(entriesWhileHeld.filter(name => name.includes('.tmp'))).toEqual([]);
+
+    // Allow the winner to release the lock cleanly.
+    await writeFile(releaseFlag, 'release', 'utf-8');
+    await Promise.all(childPromises);
+
+    const acquired = outputs.filter(o => o.outcome === 'acquired');
+    const rejected = outputs.filter(o => o.outcome === 'rejected');
+    expect(acquired).toHaveLength(1);
+    expect(rejected).toHaveLength(workerCount - 1);
+    for (const loser of rejected) {
+      expect(loser.errorName).toBe('ActiveMigrationRunError');
+    }
+
+    // Lock directory must be completely clean (no lock file, zero leaked .tmp files).
+    expect(await readdir(lockDir)).toEqual([]);
+  }, 30_000);
 });

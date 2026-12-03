@@ -424,11 +424,12 @@ describe('launchKnowledgeBuilder', () => {
     }
     expect(seenModules.size).toBe(105);
 
-    // Cross-chunk dependencies only reference other chunks and never self
+    // Cross-chunk dependencies only reference other chunks, never self, and preserve 100% of cross-chunk edges
     const moduleToChunk = new Map<string, string>();
     for (const chunk of chunks) {
       for (const id of chunk.moduleIds) moduleToChunk.set(id, chunk.chunkId);
     }
+    const recordedCrossEdges = new Set<string>();
     const chunksWithCrossDeps = chunks.filter(c => c.crossChunkDependencies.length > 0);
     expect(chunksWithCrossDeps.length).toBeGreaterThan(0);
     for (const chunk of chunksWithCrossDeps) {
@@ -438,6 +439,19 @@ describe('launchKnowledgeBuilder', () => {
         for (const dep of entry.dependsOn) {
           expect(dep.chunkId).not.toBe(chunk.chunkId);
           expect(moduleToChunk.get(dep.moduleId)).toBe(dep.chunkId);
+          recordedCrossEdges.add(`${entry.moduleId}->${dep.moduleId}`);
+        }
+      }
+    }
+    for (const mod of modules) {
+      const modChunk = moduleToChunk.get(mod.id)!;
+      for (const depId of mod.dependsOn) {
+        const depChunk = moduleToChunk.get(depId);
+        if (depChunk && depChunk !== modChunk) {
+          expect(
+            recordedCrossEdges.has(`${mod.id}->${depId}`),
+            `Missing cross-chunk dependency ${mod.id} -> ${depId}`,
+          ).toBe(true);
         }
       }
     }

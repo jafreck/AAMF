@@ -1434,4 +1434,195 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(env.checkpoint.getState().completedTasks).toEqual([]);
     expect(env.mockLauncher.invocations).toHaveLength(0);
   });
+
+  it('handles sync-epoch quarantine across minor-repass, test-writer, test convergence, and unit oracle failures', async () => {
+    // 1. Quarantine during test-writer stage rolls back siblings cleanly and skips downstream dependents
+    const twTasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
+      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
+      { ...makeTask('task-c', ['task-a']), targetFiles: ['src/c.ts'] },
+    ];
+    env = await setupFlowTestWithTasks(
+      createMockLauncher((inv) => {
+        if (inv.agent === 'test-writer' && inv.workItemId === 'task-a') {
+          return { exitCode: 1, success: false, error: 'test-writer crashed on task-a' };
+        }
+        return {};
+      }),
+      twTasks,
+      {
+        options: {
+          executionMode: 'sync-epoch',
+          onTaskExhaustion: 'quarantine',
+          maxRetriesPerTask: 1,
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
+      },
+    );
+    expect((await runPhase4(env)).status).toBe('completed');
+    expect(env.checkpoint.getQuarantinedTasks()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ taskId: 'task-a', reason: 'exhausted' }),
+        expect.objectContaining({ taskId: 'task-b', reason: 'upstream-quarantined', rootCauseTaskId: 'task-a' }),
+        expect.objectContaining({ taskId: 'task-c', reason: 'upstream-quarantined', rootCauseTaskId: 'task-a' }),
+      ]),
+    );
+
+    // 2. Quarantine during minor-repass stage rolls back siblings cleanly
+    await env.cleanup();
+    const repassTasks: MigrationTask[] = [
+      { ...makeTask('task-r1'), targetFiles: ['src/r1.ts'] },
+      { ...makeTask('task-r2'), targetFiles: ['src/r2.ts'] },
+    ];
+    let r1ParityCalls = 0;
+    env = await setupFlowTestWithTasks(
+      createMockLauncher((inv) => {
+        if (inv.agent === 'parity-verifier' && inv.workItemId === 'task-r1') {
+          r1ParityCalls++;
+          if (r1ParityCalls === 1) {
+            return {
+              extensions: {
+                outputParsed: true,
+                structuredOutput: {
+                  status: 'completed',
+                  parity: 'partial',
+                  issues: [{
+                    severity: 'minor',
+                    description: 'minor nit',
+                    details: 'nit',
+                    sourceLocation: 'src/r1.c:1',
+                  }],
+                },
+              },
+            };
+          }
+          // Unusable parity result during minor-repass triggers MigrationError -> quarantined
+          return { exitCode: 1, success: false, error: 'minor repass verifier failed' };
+        }
+        return {};
+      }),
+      repassTasks,
+      {
+        options: {
+          executionMode: 'sync-epoch',
+          onTaskExhaustion: 'quarantine',
+          maxRetriesPerTask: 1,
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
+      },
+    );
+    expect((await runPhase4(env)).status).toBe('completed');
+    expect(env.checkpoint.getQuarantinedTasks()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ taskId: 'task-r1', reason: 'exhausted' }),
+        expect.objectContaining({ taskId: 'task-r2', reason: 'upstream-quarantined', rootCauseTaskId: 'task-r1' }),
+      ]),
+    );
+
+    // 3. Quarantine during test-convergence exhaustion & unit-oracle exhaustion + format warning + {unitPath} resolution
+    await env.cleanup();
+    const testFailTasks: MigrationTask[] = [
+      { ...makeTask('task-t1'), compilationUnit: 'u1', targetFiles: ['crates/u1/src/t1.rs'] },
+      { ...makeTask('task-t2', ['task-t1']), compilationUnit: 'u2', targetFiles: ['crates/u2/src/t2.rs'] },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), testFailTasks, {
+      target: {
+        language: 'rust',
+        outputPath: '/tmp/target',
+        formatCommand: 'rustfmt --check',
+        buildCommand: 'cargo build',
+        testCommand: 'cargo test',
+        unitBuildCommand: 'cargo build --manifest-path {unitPath}/Cargo.toml',
+        unitTestCommand: 'cargo test --manifest-path {unitPath}/Cargo.toml',
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        onTaskExhaustion: 'quarantine',
+        maxRetriesPerTask: 1,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+      },
+    });
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('rustfmt')) return { exitCode: 1, stdout: '', stderr: 'fmt diff', killed: false, duration: 0 };
+      if (cmdStr.includes('test')) return { exitCode: 1, stdout: '', stderr: 'test failed', killed: false, duration: 0 };
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+    try {
+      expect((await runPhase4(env)).status).toBe('completed');
+      expect(env.checkpoint.getQuarantinedTasks()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ taskId: 'task-t1', reason: 'exhausted' }),
+          expect.objectContaining({ taskId: 'task-t2', reason: 'upstream-quarantined', rootCauseTaskId: 'task-t1' }),
+        ]),
+      );
+    } finally {
+      spawnSpy.mockRestore();
+    }
+
+    // 4. Unit-oracle exhaustion under quarantine mode + in-epoch transitive failed dependency skip (levelsPerSync=2)
+    await env.cleanup();
+    const unitOracleTasks: MigrationTask[] = [
+      { ...makeTask('task-u1'), compilationUnit: 'core', targetFiles: ['src/u1.ts'] },
+      { ...makeTask('task-u2', ['task-u1']), compilationUnit: 'core', targetFiles: ['src/u2.ts'] },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), unitOracleTasks, {
+      oracle: {
+        unitVerifyCommands: { core: 'echo "oracle fail" >&2; exit 1' },
+      },
+      options: {
+        executionMode: 'sync-epoch',
+        onTaskExhaustion: 'quarantine',
+        maxRetriesPerTask: 1,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: true, maxConvergenceIterations: 1 },
+        qualityPolicy: 'advisory',
+      },
+    });
+    expect((await runPhase4(env)).status).toBe('completed');
+    expect(env.checkpoint.getQuarantinedTasks().map(q => q.taskId).sort()).toEqual(['task-u1', 'task-u2']);
+    expect(env.checkpoint.getState().completedTasks).toEqual([]);
+  });
+
+  it('skips in-epoch dependent task when upstream task in the same multi-level epoch fails under quarantine', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-root'), targetFiles: ['src/root.ts'] },
+      { ...makeTask('task-child', ['task-root']), targetFiles: ['src/child.ts'] },
+      { ...makeTask('task-grandchild', ['task-child']), targetFiles: ['src/grandchild.ts'] },
+      { ...makeTask('task-sibling'), targetFiles: ['src/sibling.ts'] },
+    ];
+    env = await setupFlowTestWithTasks(
+      createMockLauncher((inv) => {
+        if (inv.workItemId === 'task-root' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
+          return { exitCode: 1, success: false, error: 'root failed' };
+        }
+        return {};
+      }),
+      tasks,
+      {
+        options: {
+          executionMode: 'sync-epoch',
+          onTaskExhaustion: 'quarantine',
+          maxRetriesPerTask: 1,
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+          epochControl: { levelsPerSync: 3, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
+      },
+    );
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-sibling']);
+    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-child')).toBe(false);
+    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-grandchild')).toBe(false);
+    expect(env.checkpoint.getQuarantinedTasks().map(q => q.taskId).sort()).toEqual([
+      'task-child',
+      'task-grandchild',
+      'task-root',
+    ]);
+  });
 });

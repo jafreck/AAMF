@@ -828,14 +828,23 @@ function assertClusterInvariants(graph: SyntheticGraph, clusters: Cluster[]): vo
 
     const stubs = members.filter(m => m.isStubs);
     if (stubs.length > 0) {
-      expect(stubs).toHaveLength(1);
-      const stubsId = stubs[0]!.id;
-      // Stubs cluster must have zero intra-group dependencies
-      expect(groupAdj.get(stubsId)).toEqual([]);
+      const stubIds = new Set(stubs.map(s => s.id));
+      // Supports both single-stub and multi-chunk [stubs] chains (#309):
+      // every stub chunk has dependencies only on earlier stub chunks (zero deps on non-stub members),
+      // and at least one root stub chunk has zero intra-group dependencies.
+      for (const stub of stubs) {
+        const intraDeps = groupAdj.get(stub.id) ?? [];
+        for (const dep of intraDeps) {
+          expect(stubIds.has(dep), `stub chunk ${stub.id} must not depend on non-stub member ${dep}`).toBe(true);
+        }
+        expect(stub.totalLines).toBeLessThanOrEqual(graph.maxLines);
+      }
+      const rootStubs = stubs.filter(s => (groupAdj.get(s.id) ?? []).length === 0);
+      expect(rootStubs.length).toBeGreaterThanOrEqual(1);
 
-      // Every non-stub cluster in the group transitively depends on stubsId
+      // Every non-stub cluster in the group transitively depends on at least one stub chunk
       const dependsOnStubs = (cid: string, seen = new Set<string>()): boolean => {
-        if (cid === stubsId) return true;
+        if (stubIds.has(cid)) return true;
         if (seen.has(cid)) return false;
         seen.add(cid);
         return (groupAdj.get(cid) ?? []).some(dep => dependsOnStubs(dep, seen));
@@ -1002,4 +1011,166 @@ describe('task-graph randomized invariants (60 seeded graphs)', () => {
       }
     });
   }
+
+  it('preserves unique executable symbol ownership across multi-chunk [stubs] SCCs, paired .h/.c co-location, and elideMicroTasks with compilation units', async () => {
+    const files: SyntheticFile[] = [];
+    const symbols: SymbolInfo[] = [];
+    const edges = new Map<number, Set<number>>();
+    const addEdge = (callerId: number, calleeId: number) => {
+      let set = edges.get(callerId);
+      if (!set) {
+        set = new Set();
+        edges.set(callerId, set);
+      }
+      set.add(calleeId);
+    };
+    let nextFileId = 1;
+    let nextSymId = 1;
+
+    // 1. Huge mutually-recursive SCC across 12 paired .h/.c files whose combined stub
+    //    declarations exceed maxLines (120), forcing multi-chunk [stubs] splitting (#309).
+    const sccSymIds: number[] = [];
+    for (let i = 0; i < 12; i++) {
+      const hdrId = nextFileId++;
+      const srcId = nextFileId++;
+      files.push({ id: hdrId, path: `lib/compress/mod_${i}.h` });
+      files.push({ id: srcId, path: `lib/compress/mod_${i}.c` });
+
+      // Header declarations (5 symbols * 3 lines = 15 lines per header -> 180 stub lines total > maxLines 120)
+      let hdrLine = 1;
+      for (let d = 0; d < 5; d++) {
+        const sid = nextSymId++;
+        symbols.push({
+          id: sid,
+          fileId: hdrId,
+          name: `mod_${i}_decl_${d}`,
+          kind: 'function',
+          startLine: hdrLine,
+          endLine: hdrLine + 14,
+        });
+        sccSymIds.push(sid);
+        hdrLine += 16;
+      }
+
+      // Paired .c implementation functions participating in the same SCC
+      let srcLine = 1;
+      for (let f = 0; f < 3; f++) {
+        const sid = nextSymId++;
+        symbols.push({
+          id: sid,
+          fileId: srcId,
+          name: `mod_${i}_impl_${f}`,
+          kind: 'function',
+          startLine: srcLine,
+          endLine: srcLine + 24,
+        });
+        sccSymIds.push(sid);
+        srcLine += 26;
+      }
+    }
+    // Wire a single big cycle across all SCC symbols
+    for (let i = 0; i < sccSymIds.length; i++) {
+      addEdge(sccSymIds[i]!, sccSymIds[(i + 1) % sccSymIds.length]!);
+    }
+
+    // 2. Micro-task helpers in another compilation unit (lib/common/) that call a normal helper,
+    //    exercising elideMicroTasks + compilation-unit preservation.
+    const commonMainFile = nextFileId++;
+    files.push({ id: commonMainFile, path: 'lib/common/core.c' });
+    const commonMainSym = nextSymId++;
+    symbols.push({
+      id: commonMainSym,
+      fileId: commonMainFile,
+      name: 'common_core_init',
+      kind: 'function',
+      startLine: 1,
+      endLine: 80,
+    });
+    for (let m = 0; m < 4; m++) {
+      const microFile = nextFileId++;
+      files.push({ id: microFile, path: `lib/common/micro_${m}.c` });
+      const microSym = nextSymId++;
+      symbols.push({
+        id: microSym,
+        fileId: microFile,
+        name: `common_micro_${m}`,
+        kind: 'function',
+        startLine: 1,
+        endLine: 8,
+      });
+      addEdge(commonMainSym, microSym);
+    }
+
+    const graph: SyntheticGraph = {
+      files,
+      symbols,
+      edges,
+      maxLines: 120,
+    };
+
+    const symbolSCCs = detectSymbolSCCsFromEdges(graph.symbols, graph.edges);
+    const fileIdToPath = new Map(graph.files.map(f => [f.id, f.path]));
+    const clusters = buildMigrationClusters(
+      graph.symbols,
+      symbolSCCs,
+      graph.edges,
+      graph.maxLines,
+      4,
+      fileIdToPath,
+    );
+
+    // Must have generated multi-chunk [stubs] (>= 2 stub clusters) AND pass all cluster invariants!
+    const stubClusters = clusters.filter(c => c.isStubs);
+    expect(stubClusters.length).toBeGreaterThanOrEqual(2);
+    assertClusterInvariants(graph, clusters);
+
+    const dbPath = join(tempDir, 'multi-chunk-stubs-and-micro.db');
+    writeGraphToDb(dbPath, graph);
+
+    const units = [
+      {
+        id: 'common',
+        name: 'Common',
+        targetPath: 'crates/common',
+        sourceFiles: files.filter(f => f.path.startsWith('lib/common/')).map(f => f.path),
+        dependsOn: [],
+      },
+      {
+        id: 'compress',
+        name: 'Compress',
+        targetPath: 'crates/compress',
+        sourceFiles: files.filter(f => f.path.startsWith('lib/compress/')).map(f => f.path),
+        dependsOn: ['common'],
+      },
+    ];
+
+    const result = await buildTaskGraph({
+      kbDbPath: dbPath,
+      sourceRoot: '/src',
+      maxLinesPerTask: graph.maxLines,
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+      compilationUnits: units,
+    });
+
+    assertTaskGraphInvariants(graph, result, 'target/src');
+
+    // Every non-stub source symbol MUST have unique executable ownership across non-stub tasks!
+    const nonStubTasks = result.tasks.filter(t => !t.name.includes('[stubs]'));
+    const stubTasks = result.tasks.filter(t => t.name.includes('[stubs]'));
+    expect(stubTasks.length).toBeGreaterThanOrEqual(2);
+
+    const ownerCount = new Map<string, number>();
+    for (const task of nonStubTasks) {
+      for (const sym of task.symbols ?? []) {
+        ownerCount.set(sym.name, (ownerCount.get(sym.name) ?? 0) + 1);
+      }
+    }
+    for (const orig of symbols) {
+      expect(
+        ownerCount.get(orig.name),
+        `Symbol ${orig.name} must have unique executable ownership across non-stub tasks`,
+      ).toBe(1);
+    }
+  });
 });

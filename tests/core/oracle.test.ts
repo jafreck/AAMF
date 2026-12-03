@@ -504,6 +504,174 @@ describe('runUnitOracleVerify and runUnitOracleVerifyWithRecovery', () => {
     expect(testEnv.mockLauncher.invocations[0]!.phase).toBe(PHASE.MIGRATION);
     expect(testEnv.mockLauncher.invocations[0]!.workItemId).toBe('unit-oracle-xxhash');
   });
+
+  it('rejects and rolls back a real cheating patch that makes oracle exit 0 by breaking testCommand', async () => {
+    const { env: testEnv, targetDir } = await createOracleEnv(
+      undefined,
+      async (inv) => {
+        // Cheating patch: makes oracle-check.mjs exit 0 by hardcoding 'expected-output'
+        // while breaking add(2, 3) === 5 checked by run-tests.mjs!
+        await writeFile(
+          join(targetDir, 'app.mjs'),
+          [
+            'export function add() { return 999; }',
+            'export function cliOutput() { return "expected-output"; }',
+            '',
+          ].join('\n'),
+          'utf-8',
+        );
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      1,
+    );
+
+    const originalApp = [
+      'export function add(a, b) { return a + b; }',
+      'export function cliOutput() { return "wrong-output"; }',
+      '',
+    ].join('\n');
+    await writeFile(join(targetDir, 'app.mjs'), originalApp, 'utf-8');
+    await writeFile(
+      join(targetDir, 'run-tests.mjs'),
+      [
+        "import { add } from './app.mjs';",
+        'if (add(2, 3) !== 5) { console.error("unit test regression: add(2,3) !== 5"); process.exit(1); }',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    await writeFile(
+      join(targetDir, 'oracle-check.mjs'),
+      [
+        "import { cliOutput } from './app.mjs';",
+        'if (cliOutput() !== "expected-output") { console.error("oracle mismatch"); process.exit(1); }',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+
+    testEnv.ctx.config.target.buildCommand = `${JSON.stringify(process.execPath)} --check app.mjs`;
+    testEnv.ctx.config.target.testCommand = `${JSON.stringify(process.execPath)} run-tests.mjs`;
+    testEnv.ctx.config.oracle = {
+      verifyCommand: `${JSON.stringify(process.execPath)} oracle-check.mjs`,
+    };
+
+    const completionRef = {
+      executionId: 'aamf-migration/oracle-verify-run',
+      flowId: 'aamf-migration',
+      ownerPhase: PHASE.FINAL_PARITY,
+    };
+
+    await expect(
+      runOracleVerifyWithRecovery(testEnv.ctx, testEnv.ctx.signal, completionRef),
+    ).rejects.toThrow(/test gate failed/i);
+
+    // Must NOT mark completionRef complete and MUST roll back app.mjs to exact pre-recovery content.
+    expect(testEnv.checkpoint.hasCompletedExecution(completionRef)).toBe(false);
+    expect(await readFile(join(targetDir, 'app.mjs'), 'utf-8')).toBe(originalApp);
+  });
+
+  it('handles unit oracle recovery edge paths: failed resolver attempt, gate failure retry, exhaustion, and non-MigrationError propagation', async () => {
+    // 1. Attempt 1: resolver fails; Attempt 2: revalidateAfterFix throws MigrationError; Attempt 3: succeeds
+    let resolverAttempt = 0;
+    let revalidateCalls = 0;
+    const { env: env1, targetDir: dir1 } = await createOracleEnv(
+      {
+        unitVerifyCommands: {
+          xxhash: 'test -f xxhash.ok || (echo "xxhash mismatch" >&2; exit 1)',
+        },
+      },
+      async (inv) => {
+        resolverAttempt++;
+        if (resolverAttempt === 1) {
+          return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId, success: false, exitCode: 1, error: 'resolver crashed' });
+        }
+        await writeFile(join(dir1, 'xxhash.ok'), 'ok\n', 'utf-8');
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      3,
+    );
+
+    const res1 = await runUnitOracleVerifyWithRecovery(env1.ctx, 'xxhash', env1.ctx.signal, {
+      revalidateAfterFix: async () => {
+        revalidateCalls++;
+        if (revalidateCalls === 1) {
+          throw new MigrationError(PHASE.MIGRATION, 'Iterative Migration', {
+            phase: PHASE.MIGRATION,
+            name: 'Iterative Migration',
+            success: false,
+            duration: 0,
+            error: 'unit post-recovery lint failed',
+          });
+        }
+      },
+    });
+    expect(res1.passed).toBe(true);
+    expect(resolverAttempt).toBe(3);
+    expect(revalidateCalls).toBe(2);
+
+    // 2. Non-MigrationError from revalidateAfterFix propagates immediately without retrying
+    const { env: env2 } = await createOracleEnv(
+      { unitVerifyCommands: { fse: 'exit 1' } },
+      async (inv) => makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId }),
+      2,
+    );
+    await expect(
+      runUnitOracleVerifyWithRecovery(env2.ctx, 'fse', env2.ctx.signal, {
+        revalidateAfterFix: async () => {
+          throw new TypeError('unexpected gate crash');
+        },
+      }),
+    ).rejects.toThrow('unexpected gate crash');
+    expect(env2.mockLauncher.invocations).toHaveLength(1);
+
+    // 3. Exhausting unit oracle attempts throws MigrationError (and covers default source/target fallback)
+    const { env: env3 } = await createOracleEnv(
+      { unitVerifyCommands: { huf: 'echo "still broken" >&2; exit 1' } },
+      async (inv) => makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId }),
+      2,
+    );
+    await expect(runUnitOracleVerifyWithRecovery(env3.ctx, 'huf', env3.ctx.signal)).rejects.toThrow(
+      /Unit oracle verification for "huf" failed after 2 recovery attempt/,
+    );
+    expect(env3.mockLauncher.invocations).toHaveLength(2);
+  });
+
+  it('handles runOracleVerifyWithRecovery failed resolver retry, command timeout, and summarizeOracleDiff bounds', async () => {
+    expect(summarizeOracleDiff('', '')).toBe('(no output)');
+    const manyShortLines = Array.from({ length: 40 }, (_, i) => `line-${i}`).join('\n');
+    expect(summarizeOracleDiff(manyShortLines, '', 5, 2000)).toContain('... (35 more line(s))');
+    const longOutput = Array.from({ length: 40 }, (_, i) => `line-${i}: ${'x'.repeat(80)}`).join('\n');
+    const summary = summarizeOracleDiff(longOutput, '', 5, 120);
+    expect(summary).toContain('... (truncated)');
+
+    // Timeout / killed branch in executeOracleCommand via short oracle.timeout
+    const { env: timeoutEnv } = await createOracleEnv({
+      verifyCommand: 'sleep 5',
+      timeout: 50,
+    });
+    const timeoutRes = await runOracleVerify(timeoutEnv.ctx, timeoutEnv.ctx.signal);
+    expect(timeoutRes.passed).toBe(false);
+    expect(timeoutRes.error).toMatch(/hung|timed out/i);
+
+    // Resolver fails attempt 1, succeeds attempt 2 in runOracleVerifyWithRecovery
+    let attempts = 0;
+    const { env: retryEnv, targetDir } = await createOracleEnv(
+      { verifyCommand: 'test -f recovered.ok || (echo "not ready" >&2; exit 1)' },
+      async (inv) => {
+        attempts++;
+        if (attempts === 1) {
+          return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId, success: false, exitCode: 1, error: 'attempt 1 error' });
+        }
+        await writeFile(join(targetDir, 'recovered.ok'), 'ok\n', 'utf-8');
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      2,
+    );
+    const recovered = await runOracleVerifyWithRecovery(retryEnv.ctx, retryEnv.ctx.signal);
+    expect(recovered.passed).toBe(true);
+    expect(attempts).toBe(2);
+  });
 });
 
 describe('zstd executable policy harness (verify-zstd-rust.mjs)', () => {
