@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process';
+import { execFile as execFileCallback } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -14,6 +15,7 @@ import type { RuntimeAgentLauncher } from '../../src/core/runtime.js';
 
 const REPO_ROOT = process.cwd();
 const LOCAL_TSC_BIN = resolve(REPO_ROOT, 'node_modules', '.bin', 'tsc');
+const execFile = promisify(execFileCallback);
 
 export interface CompiledFixtureOptions {
   projectName?: string;
@@ -90,20 +92,21 @@ export interface CompiledScriptedLauncherOptions {
   ) => Promise<string[] | undefined> | string[] | undefined;
 }
 
-export function gitExec(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf-8' }).trim();
+export async function gitExec(cwd: string, ...args: string[]): Promise<string> {
+  const result = await execFile('git', args, { cwd, encoding: 'utf-8' });
+  return result.stdout.trim();
 }
 
 export async function initTargetGitRepo(targetDir: string): Promise<string> {
   await mkdir(targetDir, { recursive: true });
-  gitExec(targetDir, 'init', '--quiet');
-  gitExec(targetDir, 'config', 'user.name', 'AAMF Simulation');
-  gitExec(targetDir, 'config', 'user.email', 'aamf-sim@local.invalid');
+  await gitExec(targetDir, 'init', '--quiet');
+  await gitExec(targetDir, 'config', 'user.name', 'AAMF Simulation');
+  await gitExec(targetDir, 'config', 'user.email', 'aamf-sim@local.invalid');
   await writeFile(join(targetDir, '.gitignore'), 'node_modules/\ndist/\n*.tsbuildinfo\n', 'utf-8');
   await writeFile(join(targetDir, 'README.md'), '# Target Repo Baseline\n', 'utf-8');
-  gitExec(targetDir, 'add', '-A');
-  gitExec(targetDir, 'commit', '--quiet', '-m', 'chore: baseline target repo');
-  return gitExec(targetDir, 'rev-parse', 'HEAD');
+  await gitExec(targetDir, 'add', '-A');
+  await gitExec(targetDir, 'commit', '--quiet', '-m', 'chore: baseline target repo');
+  return await gitExec(targetDir, 'rev-parse', 'HEAD');
 }
 
 function createBuildScriptSource(): string {
@@ -177,7 +180,7 @@ if (testFiles.length === 0) {
   console.error('No compiled test files found under tests/');
   process.exit(1);
 }
-execFileSync(process.execPath, ['--test', ...testFiles], { cwd: process.cwd(), stdio: 'inherit' });
+execFileSync(process.execPath, ['--test', '--test-isolation=none', ...testFiles], { cwd: process.cwd(), stdio: 'inherit' });
 `;
 }
 
@@ -476,11 +479,11 @@ export async function createCompiledSimulationFixture(
     await writeFile(assetPath, JSON.stringify({ asset: asset.path, kind: asset.kind }, null, 2) + '\n', 'utf-8');
   }
 
-  gitExec(sourceDir, 'init', '--quiet');
-  gitExec(sourceDir, 'config', 'user.name', 'AAMF Simulation');
-  gitExec(sourceDir, 'config', 'user.email', 'aamf-sim@local.invalid');
-  gitExec(sourceDir, 'add', '-A');
-  gitExec(sourceDir, 'commit', '--quiet', '-m', 'chore: python source fixture');
+  await gitExec(sourceDir, 'init', '--quiet');
+  await gitExec(sourceDir, 'config', 'user.name', 'AAMF Simulation');
+  await gitExec(sourceDir, 'config', 'user.email', 'aamf-sim@local.invalid');
+  await gitExec(sourceDir, 'add', '-A');
+  await gitExec(sourceDir, 'commit', '--quiet', '-m', 'chore: python source fixture');
 
   const oracleLogPath = join(root, 'oracle-events.jsonl');
   const buildScript = join(scriptsDir, 'build.mjs');
@@ -553,6 +556,7 @@ export async function createCompiledSimulationFixture(
       qualityPolicy: 'strict',
       maxParallelAgents: options.maxParallelAgents ?? 2,
       maxRetriesPerTask: options.maxRetriesPerTask ?? 1,
+      rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0 },
       maxLinesPerTask: 500,
       invocationDelayMs: 0,
       buildConcurrency: 1,

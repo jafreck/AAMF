@@ -215,6 +215,14 @@ export async function setupFlowTest(
   const tempDir = await mkdtemp(join(tmpdir(), 'aamf-flow-test-'));
   const config = createMockConfig({
     ...configOverrides,
+    options: {
+      ...configOverrides?.options,
+      rateLimitBackoff: {
+        initialDelayMs: 0,
+        maxDelayMs: 0,
+        ...configOverrides?.options?.rateLimitBackoff,
+      },
+    },
     target: {
       ...configOverrides?.target,
       outputPath:

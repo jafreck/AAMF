@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { join, delimiter } from 'node:path';
 import { mkdtemp, rm, realpath } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
+import { spawn } from 'node:child_process';
 import {
   spawnWithTimeout,
   resolveLoginPath,
@@ -9,7 +10,114 @@ import {
   clearCommandPathCache,
   killProcessTree,
   killAllActiveProcesses,
+  ProcessScope,
+  withProcessSignal,
 } from '../../src/util/process.js';
+
+describe('ProcessScope', () => {
+  it.skipIf(process.platform === 'win32')('owns third-party spawns and kills descendants that outlive their leader', async () => {
+    const scope = new ProcessScope();
+    const child = scope.run(() => spawn(process.execPath, ['-e', [
+      "const { spawn } = require('node:child_process');",
+      'const descendant = spawn(process.execPath, [\'-e\', "process.on(\'SIGTERM\', () => {}); console.log(\'ready\'); setInterval(() => {}, 1000)"], { stdio: [\'ignore\', \'pipe\', \'ignore\'] });',
+      "descendant.stdout.once('data', () => console.log(descendant.pid));",
+      "process.on('SIGTERM', () => process.exit(0));",
+      'setInterval(() => {}, 1000);',
+    ].join(' ')], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] }));
+    try {
+      const pid = await new Promise<number>((resolve, reject) => {
+        child.once('error', reject);
+        child.stdout.once('data', (data: Buffer) => { resolve(Number(data.toString().trim())); });
+      });
+      expect(Number.isInteger(pid)).toBe(true);
+      await scope.terminate();
+      await vi.waitFor(() => {
+        expect(() => process.kill(pid, 0)).toThrow();
+      });
+    } finally {
+      await scope.terminate();
+    }
+  });
+
+  it('terminates only its own real child processes, including work spawned after awaits', async () => {
+    const first = new ProcessScope();
+    const second = new ProcessScope();
+    const start = (scope: ProcessScope) => {
+      let markReady!: () => void;
+      const ready = new Promise<void>(resolve => { markReady = resolve; });
+      const result = scope.run(async () => {
+        await Promise.resolve();
+        return spawnWithTimeout(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 1000)'], {
+          onStdoutData: () => markReady(),
+        });
+      });
+      return { ready, result };
+    };
+    const a = start(first);
+    const b = start(second);
+    let secondExited = false;
+    void b.result.then(() => { secondExited = true; });
+    try {
+      await Promise.all([a.ready, b.ready]);
+      await first.terminate();
+      expect((await a.result).exitCode).not.toBe(0);
+      expect(secondExited).toBe(false);
+      const result = await second.run(() => spawnWithTimeout(process.execPath, ['-e', 'console.log("still running")']));
+      expect(result.stdout.trim()).toBe('still running');
+    } finally {
+      await Promise.all([first.terminate(), second.terminate()]);
+      await Promise.all([a.result, b.result]);
+    }
+  });
+
+  it('cancels and awaits only its own backend operations and preserves caller cancellation', async () => {
+    const first = new ProcessScope();
+    const second = new ProcessScope();
+    const caller = new AbortController();
+    const signals: AbortSignal[] = [];
+    const start = (scope: ProcessScope, signal?: AbortSignal) => scope.run(() =>
+      withProcessSignal(scopedSignal => new Promise<void>(resolve => {
+        if (!scopedSignal) throw new Error('Expected an owned cancellation signal');
+        signals.push(scopedSignal);
+        scopedSignal.addEventListener('abort', () => { resolve(); }, { once: true });
+      }), signal),
+    );
+    const a = start(first);
+    const b = start(second, caller.signal);
+    try {
+      await first.terminate();
+      await a;
+      expect(signals[0]?.aborted).toBe(true);
+      expect(signals[1]?.aborted).toBe(false);
+      caller.abort();
+      await b;
+      expect(signals[1]?.aborted).toBe(true);
+      await expect(first.run(() => withProcessSignal(async () => undefined))).rejects.toThrow();
+    } finally {
+      await Promise.all([first.terminate(), second.terminate()]);
+    }
+  });
+
+  it('reports an unresponsive backend rather than hanging during cleanup', async () => {
+    const scope = new ProcessScope();
+    let release!: () => void;
+    const operation = scope.run(() => withProcessSignal(() => new Promise<void>(resolve => { release = resolve; })));
+    try {
+      await expect(scope.terminate(20)).rejects.toThrow('Timed out waiting for scoped processes to stop');
+    } finally {
+      release();
+      await operation;
+      await scope.terminate();
+    }
+  });
+
+  it('preserves the provided signal outside a runtime scope', async () => {
+    const controller = new AbortController();
+    await withProcessSignal(async signal => {
+      expect(signal).toBe(controller.signal);
+    }, controller.signal);
+  });
+});
 
 describe('spawnWithTimeout', () => {
   let tempDir: string;

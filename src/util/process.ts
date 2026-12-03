@@ -1,4 +1,6 @@
-import { type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { ChildProcess, type SpawnOptions } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { channel } from 'node:diagnostics_channel';
 import { homedir } from 'node:os';
 import { delimiter } from 'node:path';
 import {
@@ -9,12 +11,88 @@ import {
   ProcessExecutionError,
   assertProcessSuccess,
   execOrThrow,
+  ProcessTracker,
 } from '@cadre-dev/framework/runtime';
 
 export { ProcessExecutionError, assertProcessSuccess, execOrThrow };
 
+const processScope = new AsyncLocalStorage<ProcessScope>();
+
+// Node publishes before spawn; capture ownership now, then track the assigned PID.
+channel('child_process').subscribe(message => {
+  const scope = processScope.getStore();
+  if (!scope || typeof message !== 'object' || message === null || !('process' in message)) return;
+  const child = message.process;
+  if (child instanceof ChildProcess) {
+    child.once('spawn', () => scope.track(child));
+  }
+});
+
+/** Owns subprocesses and backend cancellation for one migration run. */
+export class ProcessScope {
+  private readonly tracker = new ProcessTracker();
+  private readonly tracked = new WeakSet<ChildProcess>();
+  private readonly controller = new AbortController();
+  private readonly operations = new Set<Promise<unknown>>();
+
+  run<T>(operation: () => T): T {
+    return processScope.run(this, operation);
+  }
+
+  track(child: ChildProcess): void {
+    if (this.tracked.has(child)) return;
+    this.tracked.add(child);
+    this.tracker.track(child);
+  }
+
+  async invoke<T>(
+    operation: (signal: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const scopedSignal = signal
+      ? AbortSignal.any([signal, this.controller.signal])
+      : this.controller.signal;
+    scopedSignal.throwIfAborted();
+    const pending = operation(scopedSignal);
+    this.operations.add(pending);
+    try {
+      return await pending;
+    } finally {
+      this.operations.delete(pending);
+    }
+  }
+
+  async terminate(timeoutMs = 5_000): Promise<void> {
+    this.controller.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all([
+          this.tracker.killAll(timeoutMs),
+          Promise.allSettled([...this.operations]),
+        ]),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Timed out waiting for scoped processes to stop')), timeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export function withProcessSignal<T>(
+  operation: (signal?: AbortSignal) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const scope = processScope.getStore();
+  return scope ? scope.invoke(operation, signal) : operation(signal);
+}
+
 export function trackActiveProcess(child: ChildProcess): void {
-  trackProcess(child);
+  const scope = processScope.getStore();
+  if (scope) scope.track(child);
+  else trackProcess(child);
 }
 
 /** Result returned after a spawned child process completes. */
@@ -66,7 +144,7 @@ export async function spawnWithTimeout(
       : undefined,
   });
 
-  trackProcess(child);
+  trackActiveProcess(child);
   const result = await promise;
 
   const killed = result.timedOut || result.cancelled === true || signal?.aborted === true;

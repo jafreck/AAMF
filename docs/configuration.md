@@ -346,6 +346,19 @@ Optional gated test suites:
 - `npm run test:cli-compat` — Live Copilot CLI compatibility verification (`AAMF_CLI_COMPAT=1`)
 - `AAMF_E2E=1 npx vitest run ...` — Live/paid end-to-end migration suites under `tests/e2e/`
 
+Deterministic compiled simulations and crash/resume scenarios run concurrently in
+the default suite, including within a single worker. Each scenario owns its
+workspaces, runtime instances, cleanup, and network-request observations.
+Crash injection uses the runtime's `createTargetChanges` factory rather than
+prototype spies. Each migration run owns a subprocess scope: cancellation and
+cleanup terminate only that run's commands and agent invocations.
+
+Test fixtures disable retry backoff while retry-specific tests cover delay
+behavior. Generated target tests run in a single dedicated Node test-runner
+process, without an extra process per generated file. Use
+`--maxConcurrency=1` to compare serial scheduling and
+`--sequence.shuffle --sequence.seed=<number>` to check order independence.
+
 ## Coverage
 
 Run coverage locally from the repository root:

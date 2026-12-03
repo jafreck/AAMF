@@ -20,7 +20,7 @@ import type { MigrationConfig } from '../config/schema.js';
 import { hasScenarioCapability } from '../agents/registry.js';
 import type { ScenarioPromptCatalog, ScenarioPrompt } from '../agents/prompt-catalog.js';
 import type { Logger } from '../logging/logger.js';
-import { abortableSleep } from '../util/process.js';
+import { abortableSleep, withProcessSignal } from '../util/process.js';
 import { buildRuntimePaths } from './runtime-paths.js';
 import {
   AamfCopilotBackend,
@@ -306,7 +306,10 @@ export class AgentLauncher {
 
     // Delegate launch gating, pacing, and CLI process execution to Cadre
     const fwInvocation = toFrameworkInvocation(invocation);
-    const fwResult = await this.frameworkLauncher.launchAgent(fwInvocation, this.projectRoot, { signal });
+    const fwResult = await withProcessSignal(
+      scopedSignal => this.frameworkLauncher.launchAgent(fwInvocation, this.projectRoot, { signal: scopedSignal }),
+      signal,
+    );
 
     // Map back to AAMF result
     const scenarioPrompt = this.promptCatalog.get(invocation.agent);
