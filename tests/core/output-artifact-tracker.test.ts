@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -14,7 +14,9 @@ import {
   parseRetryAfterMs,
   readNumericField,
   snapshotOutputFiles,
+  writeAgentLog,
 } from '../../src/core/output-artifact-tracker.js';
+import { parseCopilotJsonl } from '../../src/core/copilot-backend.js';
 
 const tempDirs: string[] = [];
 
@@ -261,5 +263,72 @@ describe('output-artifact-tracker snapshotOutputFiles & detectOutputFiles', () =
       output: 20,
       cachedInput: 5,
     });
+  });
+
+  it('writeAgentLog writes only .events.jsonl (plus .stderr.log only if stderr is non-empty) when events exist, and .log otherwise', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-agent-log-'));
+    tempDirs.push(root);
+
+    // 1. With events and empty stderr -> ONLY .events.jsonl
+    await writeAgentLog(root, 'code-migrator', 'task-1', 'raw stdout', '   \n', 'inv-1', [
+      { type: 'session.start', data: { reasoningEffort: 'high' } },
+    ]);
+    const files1 = await readdir(join(root, 'code-migrator', 'task-1'));
+    expect(files1).toHaveLength(1);
+    expect(files1[0]).toMatch(/^inv-1-.*\.events\.jsonl$/);
+
+    // 2. With events and non-empty stderr -> .events.jsonl + .stderr.log (no .log duplicate)
+    await writeAgentLog(root, 'code-migrator', 'task-2', 'raw stdout', 'warning stderr', 'inv-2', [
+      { type: 'session.start', data: {} },
+    ]);
+    const files2 = (await readdir(join(root, 'code-migrator', 'task-2'))).sort();
+    expect(files2).toHaveLength(2);
+    expect(files2.some(f => f.endsWith('.events.jsonl'))).toBe(true);
+    expect(files2.some(f => f.endsWith('.stderr.log'))).toBe(true);
+    expect(files2.some(f => f.endsWith('.log') && !f.endsWith('.stderr.log'))).toBe(false);
+    const stderrFile = files2.find(f => f.endsWith('.stderr.log'))!;
+    expect(await readFile(join(root, 'code-migrator', 'task-2', stderrFile), 'utf-8')).toBe('warning stderr');
+
+    // 3. Without events -> legacy .log
+    await writeAgentLog(root, 'code-migrator', 'task-3', 'plain stdout', 'plain stderr', 'inv-3');
+    const files3 = await readdir(join(root, 'code-migrator', 'task-3'));
+    expect(files3).toHaveLength(1);
+    expect(files3[0]).toMatch(/^inv-3-.*\.log$/);
+  });
+
+  it('parseCopilotJsonl extracts turnCount, toolCallCount, toolCallsByName, toolOutputBytes, filesModifiedCount, effectiveEffort, and contextTier', () => {
+    const lines = [
+      JSON.stringify({ type: 'session.start', data: { reasoningEffort: 'xhigh', contextTier: 'long_context' } }),
+      JSON.stringify({ type: 'assistant.turn_start', data: { turnId: '1' } }),
+      JSON.stringify({ type: 'tool.execution_start', data: { toolName: 'view', toolCallId: 'tc-1' } }),
+      JSON.stringify({ type: 'tool.execution_complete', data: { toolName: 'view', toolCallId: 'tc-1', success: true, result: { content: 'hello world' } } }),
+      JSON.stringify({ type: 'assistant.turn_start', data: { turnId: '2' } }),
+      JSON.stringify({ type: 'tool.execution_start', data: { toolName: 'edit', toolCallId: 'tc-2' } }),
+      JSON.stringify({ type: 'tool.execution_complete', data: { toolName: 'edit', toolCallId: 'tc-2', success: true, result: { content: 'ok' } } }),
+      JSON.stringify({
+        type: 'result',
+        exitCode: 0,
+        usage: {
+          codeChanges: { linesAdded: 10, linesRemoved: 2, filesModified: ['src/a.rs', 'src/b.rs'] },
+        },
+      }),
+    ].join('\n');
+
+    const parsed = parseCopilotJsonl(lines);
+    expect(parsed.turnCount).toBe(2);
+    expect(parsed.toolCallCount).toBe(2);
+    expect(parsed.toolCallsByName).toEqual({ view: 1, edit: 1 });
+    expect(parsed.toolOutputBytes).toBe(Buffer.byteLength('hello world', 'utf-8') + Buffer.byteLength('ok', 'utf-8'));
+    expect(parsed.filesModifiedCount).toBe(2);
+    expect(parsed.effectiveEffort).toBe('xhigh');
+    expect(parsed.contextTier).toBe('long_context');
+
+    // Fallback to model.call_start when assistant.turn_start is absent
+    const fallbackLines = [
+      JSON.stringify({ type: 'model.call_start', data: {} }),
+      JSON.stringify({ type: 'model.call_start', data: {} }),
+      JSON.stringify({ type: 'model.call_start', data: {} }),
+    ].join('\n');
+    expect(parseCopilotJsonl(fallbackLines).turnCount).toBe(3);
   });
 });

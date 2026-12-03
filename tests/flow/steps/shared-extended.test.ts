@@ -586,6 +586,67 @@ describe('launchAgentWithEvents', () => {
 
     expect(events.some(e => e.type === 'agent-failed')).toBe(true);
   });
+
+  it('should record retry reasons, telemetry fields, contextBytes, and update live progress agent status & token usage', async () => {
+    const launcherFn = createMockLauncher(() => ({
+      tokenUsage: { input: 2000, output: 500, cachedInput: 1000 },
+      extensions: {
+        turnCount: 4,
+        toolCallCount: 6,
+        toolCallsByName: { view: 4, edit: 2 },
+        toolOutputBytes: 1024,
+        filesModifiedCount: 0,
+        effectiveEffort: 'high',
+        contextTier: 'default',
+      },
+    }));
+    env = await setupFlowTest(launcherFn);
+
+    const ctxFile = join(env.tempDir, 'inv-context.json');
+    await writeFile(ctxFile, JSON.stringify({ hello: 'world' }), 'utf-8');
+
+    const statusCalls: Array<[string, string | null]> = [];
+    const setStatusSpy = vi.spyOn(env.ctx.progress, 'setAgentStatus').mockImplementation(async (agent, status) => {
+      statusCalls.push([agent, status]);
+    });
+    const setTokenSpy = vi.spyOn(env.ctx.progress, 'setTokenUsage');
+
+    await launchAgentWithEvents(env.ctx, {
+      agent: 'parity-failure-resolver',
+      contextPath: ctxFile,
+      outputPath: '',
+      phase: 4,
+      workItemId: 'task-009',
+      timeout: 300_000,
+      extensions: {
+        attemptNumber: 1,
+        maxAttempts: 3,
+        invocationReason: 'parity-recovery',
+      },
+    });
+
+    expect(setStatusSpy).toHaveBeenCalledTimes(2);
+    expect(statusCalls).toEqual([
+      ['parity-failure-resolver:task-009', 'running'],
+      ['parity-failure-resolver:task-009', null],
+    ]);
+    expect(setTokenSpy).toHaveBeenCalledWith(expect.objectContaining({
+      total: 2500,
+      cacheHitRate: 0.5,
+    }));
+
+    const recorded = env.ctx.metricsCollector.getMetrics()[0]!;
+    expect(recorded.wasRetry).toBe(true);
+    expect(recorded.invocationReason).toBe('parity-recovery');
+    expect(recorded.turnCount).toBe(4);
+    expect(recorded.toolCallCount).toBe(6);
+    expect(recorded.toolCallsByName).toEqual({ view: 4, edit: 2 });
+    expect(recorded.toolOutputBytes).toBe(1024);
+    expect(recorded.filesModifiedCount).toBe(0);
+    expect(recorded.contextBytes).toBe(Buffer.byteLength(JSON.stringify({ hello: 'world' }), 'utf-8'));
+    expect(recorded.effectiveEffort).toBe('high');
+    expect(recorded.contextTier).toBe('default');
+  });
 });
 
 // ─── Git Automation ──────────────────────────────────────────────────────────
@@ -955,5 +1016,25 @@ describe('checkParityResult rehydration', () => {
     // Completing the task prunes its persisted parity result from checkpoint
     await reloadedCheckpoint.completeTask('task-001');
     expect(reloadedCheckpoint.getParityResult('task-001')).toBeUndefined();
+  });
+
+  it('rehydrates parity result from .events.jsonl logs when no .log file exists', async () => {
+    env = await setupFlowTest(createMockLauncher());
+    const logDir = join(env.ctx.paths.logsAgentsDir, 'parity-verifier', 'task-jsonl');
+    await mkdir(logDir, { recursive: true });
+    const aamfBlock = `\`\`\`aamf-json\n${JSON.stringify({
+      status: 'completed',
+      parity: 'pass',
+      issues: [],
+    })}\n\`\`\``;
+    const jsonl = [
+      JSON.stringify({ type: 'session.start', data: {} }),
+      JSON.stringify({ type: 'assistant.message', data: { content: aamfBlock } }),
+      JSON.stringify({ type: 'result', exitCode: 0 }),
+    ].join('\n');
+    await writeFile(join(logDir, 'inv-1-2026-01-01T00-00-00-000Z.events.jsonl'), jsonl, 'utf-8');
+
+    expect(checkParityResult(env.ctx, 'task-jsonl')).toBe(true);
+    expect(env.ctx.parityResults.get('task-jsonl')).toMatchObject({ status: 'completed', parity: 'pass' });
   });
 });

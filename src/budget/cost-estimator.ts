@@ -8,80 +8,117 @@
  */
 import { CostEstimator as FrameworkCostEstimator } from '@cadre-dev/framework/core';
 
-/** Pricing per 1 M tokens (USD) for input and output. */
-const MODEL_PRICING: Record<string, { input: number; output: number }> = {
+/** Pricing per 1 M tokens (USD) for input and output, plus per-model cache multipliers. */
+interface ModelPricingEntry {
+  input: number;
+  output: number;
+  cacheReadMultiplier: number;
+  cacheWriteMultiplier: number;
+}
+
+const DEFAULT_CACHE_READ_MULTIPLIER = 0.1;
+const DEFAULT_CACHE_WRITE_MULTIPLIER = 1.0;
+
+const MODEL_PRICING: Record<string, ModelPricingEntry> = {
   // ── Claude 5.x (dot notation — Copilot CLI) ───────────────────────
-  'claude-opus-5.5':        { input:  5.00, output:  25.00 },
-  'claude-sonnet-5.5':      { input:  3.00, output:  15.00 },
-  'claude-sonnet-5':        { input:  3.00, output:  15.00 },
-  'claude-haiku-5.5':       { input:  1.00, output:   5.00 },
+  'claude-opus-5.5':        { input:  5.00, output:  25.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-sonnet-5.5':      { input:  3.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-sonnet-5':        { input:  3.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-haiku-5.5':       { input:  1.00, output:   5.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
   // ── Claude 5.x (dash notation — Claude Code CLI) ──────────────────
-  'claude-opus-5-5':        { input:  5.00, output:  25.00 },
-  'claude-sonnet-5-5':      { input:  3.00, output:  15.00 },
-  'claude-haiku-5-5':       { input:  1.00, output:   5.00 },
+  'claude-opus-5-5':        { input:  5.00, output:  25.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-sonnet-5-5':      { input:  3.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-haiku-5-5':       { input:  1.00, output:   5.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
   // ── GPT 6.x / 5.6 family ──────────────────────────────────────────
-  'gpt-6.2-sol':            { input:  2.00, output:  16.00 },
-  'gpt-6.2-astra':          { input:  2.00, output:  16.00 },
-  'gpt-6.1-sol':            { input:  2.00, output:  16.00 },
-  'gpt-6.1-terra':          { input:  2.00, output:  16.00 },
-  'gpt-6-sol':              { input:  1.75, output:  14.00 },
-  'gpt-6-astra':            { input:  1.75, output:  14.00 },
-  'gpt-6-luna':             { input:  1.25, output:  10.00 },
-  'gpt-5.6-sol':            { input:  1.75, output:  14.00 },
-  'gpt-5.6-sol-fast':       { input:  3.50, output:  28.00 },
-  'gpt-5.6-luna':           { input:  1.25, output:  10.00 },
+  'gpt-6.2-sol':            { input:  2.00, output:  16.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gpt-6.2-astra':          { input:  2.00, output:  16.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gpt-6.1-sol':            { input:  2.00, output:  16.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gpt-6.1-terra':          { input:  2.00, output:  16.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gpt-6-sol':              { input:  1.75, output:  14.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gpt-6-astra':            { input:  1.75, output:  14.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gpt-6-luna':             { input:  1.25, output:  10.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gpt-5.6-sol':            { input:  1.75, output:  14.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gpt-5.6-sol-fast':       { input:  3.50, output:  28.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gpt-5.6-luna':           { input:  1.25, output:  10.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
   // ── Gemini 4.x / 3.8 family ───────────────────────────────────────
-  'gemini-4-neon':          { input:  2.00, output:  12.00 },
-  'gemini-4-hydrogen':      { input:  2.00, output:  12.00 },
-  'gemini-4-carbon':        { input:  1.25, output:  10.00 },
-  'gemini-4-argon':         { input:  1.25, output:  10.00 },
-  'gemini-3.8-flash':       { input:  0.50, output:   3.00 },
+  'gemini-4-neon':          { input:  2.00, output:  12.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gemini-4-hydrogen':      { input:  2.00, output:  12.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gemini-4-carbon':        { input:  1.25, output:  10.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gemini-4-argon':         { input:  1.25, output:  10.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'gemini-3.8-flash':       { input:  0.50, output:   3.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
   // ── Grok & MAI ────────────────────────────────────────────────────
-  'grok-4.7':               { input:  3.00, output:  15.00 },
-  'grok-4.6':               { input:  3.00, output:  15.00 },
-  'mai-code-2':             { input:  1.50, output:   6.00 },
-  'mai-code-2-flash':       { input:  0.40, output:   1.60 },
+  'grok-4.7':               { input:  3.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'grok-4.6':               { input:  3.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'mai-code-2':             { input:  1.50, output:   6.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
+  'mai-code-2-flash':       { input:  0.40, output:   1.60, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
   // ── Default fallback ──────────────────────────────────────────────
-  'default':                { input:  5.00, output:  15.00 },
+  'default':                { input:  5.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
 };
 
 /** Per-model cost override from user configuration. */
 export interface CostOverride {
   input: number;
   output: number;
+  cacheReadMultiplier?: number;
+  cacheWriteMultiplier?: number;
 }
 
-/** AAMF bills cached input tokens at 50% of the standard input rate (50% discount). */
-const AAMF_CACHE_DISCOUNT = 0.5;
 const AAMF_DEFAULT_INPUT_RATIO = 0.8;
 
 /**
  * Estimates the monetary cost of LLM API calls based on token counts
- * and per-model pricing tables.
+ * and per-model pricing tables, including per-model cache read/write multipliers.
  *
- * Delegates to @cadre-dev/framework's CostEstimator for the core math,
- * supplying AAMF's pricing table via `models` (replacing framework defaults)
- * along with AAMF's 80/20 input ratio and 50% cache discount.
+ * Delegates base total/projection math to @cadre-dev/framework's CostEstimator
+ * while computing exact per-model cache read/write pricing locally.
  * Prices remain in USD per million tokens throughout the adapter.
  */
 export class CostEstimator {
   private readonly inner: FrameworkCostEstimator;
+  private readonly pricingTable: Record<string, ModelPricingEntry>;
 
   constructor(costOverrides?: Record<string, CostOverride>) {
+    const baseModels: Record<string, { input: number; output: number }> = {};
+    this.pricingTable = {};
+    for (const [model, entry] of Object.entries(MODEL_PRICING)) {
+      this.pricingTable[model] = { ...entry };
+      baseModels[model] = { input: entry.input, output: entry.output };
+    }
+    const frameworkOverrides: Record<string, { input: number; output: number }> | undefined = costOverrides
+      ? {}
+      : undefined;
+    if (costOverrides && frameworkOverrides) {
+      for (const [model, override] of Object.entries(costOverrides)) {
+        const existing = this.pricingTable[model];
+        this.pricingTable[model] = {
+          input: override.input,
+          output: override.output,
+          cacheReadMultiplier: override.cacheReadMultiplier ?? existing?.cacheReadMultiplier ?? DEFAULT_CACHE_READ_MULTIPLIER,
+          cacheWriteMultiplier: override.cacheWriteMultiplier ?? existing?.cacheWriteMultiplier ?? DEFAULT_CACHE_WRITE_MULTIPLIER,
+        };
+        frameworkOverrides[model] = { input: override.input, output: override.output };
+      }
+    }
+
     this.inner = new FrameworkCostEstimator({
-      models: MODEL_PRICING,
-      costOverrides,
+      models: baseModels,
+      costOverrides: frameworkOverrides,
       pricingUnit: 'per-1m',
       defaultInputRatio: AAMF_DEFAULT_INPUT_RATIO,
-      cacheDiscount: AAMF_CACHE_DISCOUNT,
+      cacheDiscount: DEFAULT_CACHE_READ_MULTIPLIER,
     });
+  }
+
+  private resolvePricing(model: string): ModelPricingEntry {
+    return this.pricingTable[model] ?? this.pricingTable['default']!;
   }
 
   /**
    * Estimate cost given explicit prompt and completion token counts.
    *
-   * Returns: input = cost of non-cached prompt tokens, cached = cost of
-   * cached tokens at 50% rate, output = completion cost, total = sum.
+   * Returns: input = cost of fresh prompt tokens + cache-write tokens,
+   * cached = cost of cached-read tokens at the model's cacheReadMultiplier,
+   * output = completion cost, total = sum.
    */
   estimate(
     model: string,
@@ -90,27 +127,24 @@ export class CostEstimator {
     cachedInputTokens?: number,
     cacheWriteTokens?: number,
   ): { input: number; output: number; cached: number; total: number } {
-    const hasCacheRead = cachedInputTokens !== undefined && cachedInputTokens > 0;
-    const hasCacheWrite = cacheWriteTokens !== undefined && cacheWriteTokens > 0;
-    if (hasCacheRead || hasCacheWrite) {
-      const cacheRead = hasCacheRead ? cachedInputTokens : 0;
-      const cacheWrite = hasCacheWrite ? cacheWriteTokens : 0;
-      // Ensure effectivePrompt >= cacheRead + cacheWrite so fresh input never goes negative
-      const effectivePrompt = Math.max(promptTokens, cacheRead + cacheWrite);
-      const est = this.inner.estimateWithCache(effectivePrompt, completionTokens, cacheRead, model, cacheWrite);
-      if (est.freshInputCost === undefined || est.cachedInputCost === undefined) {
-        throw new Error('Cadre CostEstimator did not return the required cached-input cost breakdown');
-      }
-      return {
-        input: est.freshInputCost + (est.cacheWriteCost ?? 0),
-        output: est.outputCost,
-        cached: est.cachedInputCost,
-        total: est.totalCost,
-      };
-    }
+    const pricing = this.resolvePricing(model);
+    const cacheRead = cachedInputTokens !== undefined && cachedInputTokens > 0 ? cachedInputTokens : 0;
+    const cacheWrite = cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? cacheWriteTokens : 0;
+    // Ensure effectivePrompt >= cacheRead + cacheWrite so fresh input never goes negative
+    const effectivePrompt = Math.max(promptTokens, cacheRead + cacheWrite);
+    const freshInput = effectivePrompt - cacheRead - cacheWrite;
 
-    const est = this.inner.estimateDetailed(promptTokens, completionTokens, model);
-    return { input: est.inputCost, output: est.outputCost, cached: 0, total: est.totalCost };
+    const freshInputCost = (freshInput / 1_000_000) * pricing.input;
+    const cacheWriteCost = (cacheWrite / 1_000_000) * pricing.input * pricing.cacheWriteMultiplier;
+    const cachedCost = (cacheRead / 1_000_000) * pricing.input * pricing.cacheReadMultiplier;
+    const outputCost = (completionTokens / 1_000_000) * pricing.output;
+    const inputCost = freshInputCost + cacheWriteCost;
+    return {
+      input: inputCost,
+      output: outputCost,
+      cached: cachedCost,
+      total: inputCost + cachedCost + outputCost,
+    };
   }
 
   /**

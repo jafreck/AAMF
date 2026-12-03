@@ -8,6 +8,7 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureDir, writeJson } from '../util/fs.js';
+import { formatDuration } from '../util/format.js';
 import type { InvocationMetric, QuarantinedTaskRecord } from '../agents/types.js';
 import type { MetricsAggregate } from './metrics-collector.js';
 
@@ -62,7 +63,10 @@ export class ReportGenerator {
 
     sections.push(this.buildGanttSection(metrics));
     sections.push(this.buildParallelismSection(aggregates));
+    sections.push(this.buildEfficiencyWasteSection(aggregates));
     sections.push(this.buildCostTokenTable(aggregates));
+    sections.push(this.buildTopExpensiveTasksSection(metrics));
+    sections.push(this.buildToolAndContextOverheadSection(metrics));
     sections.push(this.buildRetrySummary(metrics));
     sections.push(this.buildEpochEfficiencySummary(aggregates));
 
@@ -160,6 +164,10 @@ export class ReportGenerator {
 
   // ─── Parallelism over time ─────────────────────────────────────────────
 
+  private formatUtcClock(epochSecond: number): string {
+    return new Date(epochSecond * 1000).toISOString().slice(11, 19);
+  }
+
   private buildParallelismSection(aggregates: MetricsAggregate): string {
     const lines: string[] = [
       '## Parallelism Over Time\n',
@@ -167,13 +175,189 @@ export class ReportGenerator {
     ];
 
     if (aggregates.parallelismOverTime.length > 0) {
-      lines.push('| Second (epoch) | Concurrency |');
+      const sorted = [...aggregates.parallelismOverTime].sort(
+        (a, b) => a.epochSecond - b.epochSecond,
+      );
+      const intervals: Array<{ startSec: number; endSec: number; concurrency: number }> = [];
+      for (const bucket of sorted) {
+        const prev = intervals[intervals.length - 1];
+        if (
+          prev &&
+          prev.concurrency === bucket.concurrency &&
+          bucket.epochSecond === prev.endSec + 1
+        ) {
+          prev.endSec = bucket.epochSecond;
+        } else {
+          intervals.push({
+            startSec: bucket.epochSecond,
+            endSec: bucket.epochSecond,
+            concurrency: bucket.concurrency,
+          });
+        }
+      }
+
+      lines.push('| Interval (UTC) | Concurrency |');
       lines.push('|---|---|');
-      for (const b of aggregates.parallelismOverTime) {
-        lines.push(`| ${b.epochSecond} | ${b.concurrency} |`);
+      for (const interval of intervals) {
+        const durationSec = interval.endSec - interval.startSec + 1;
+        const startClock = this.formatUtcClock(interval.startSec);
+        const endClock = this.formatUtcClock(interval.endSec);
+        lines.push(`| ${startClock} – ${endClock} (${durationSec}s) | ${interval.concurrency} |`);
       }
     } else {
       lines.push('_No parallelism data._');
+    }
+
+    lines.push('');
+    return lines.join('\n');
+  }
+
+  // ─── Efficiency & Waste Summary ────────────────────────────────────────
+
+  private buildEfficiencyWasteSection(aggregates: MetricsAggregate): string {
+    const promptTokens = aggregates.totalPromptTokens ?? 0;
+    const completionTokens = aggregates.totalCompletionTokens ?? 0;
+    const promptCompletionRatio = completionTokens > 0
+      ? `${(promptTokens / completionTokens).toFixed(2)}:1`
+      : 'N/A';
+    const cacheHitPct = ((aggregates.cacheHitRate ?? 0) * 100).toFixed(1);
+
+    const lines: string[] = [
+      '## Efficiency & Waste Summary\n',
+      '| Metric | Value |',
+      '|---|---|',
+      `| Cache hit rate | ${cacheHitPct}% |`,
+      `| Prompt / completion ratio | ${promptCompletionRatio} |`,
+      `| Fresh input tokens | ${(aggregates.totalFreshInputTokens ?? 0).toLocaleString()} |`,
+      `| Cached input tokens | ${(aggregates.totalCachedTokens ?? 0).toLocaleString()} |`,
+      `| Cache-write input tokens | ${(aggregates.totalCacheWriteTokens ?? 0).toLocaleString()} |`,
+      `| Wasted retry tokens | ${(aggregates.wastedRetryTokens ?? 0).toLocaleString()} |`,
+      `| Duplicate resume tokens | ${(aggregates.duplicateResumeTokens ?? 0).toLocaleString()} |`,
+      `| Zero-edit resolver count | ${aggregates.zeroEditResolverCount ?? 0} |`,
+      `| Cost per completed task | $${(aggregates.costPerCompletedTask ?? 0).toFixed(4)} |`,
+      `| Tokens per completed task | ${Math.round(aggregates.tokensPerCompletedTask ?? 0).toLocaleString()} |`,
+      '',
+    ];
+
+    return lines.join('\n');
+  }
+
+  // ─── Top 10 Most Expensive Tasks ───────────────────────────────────────
+
+  private buildTopExpensiveTasksSection(metrics: InvocationMetric[]): string {
+    const lines: string[] = ['## Top 10 Most Expensive Tasks\n'];
+
+    const byTask = new Map<
+      string,
+      { invocations: number; tokens: number; costUsd: number; durationMs: number }
+    >();
+    for (const m of metrics) {
+      if (!m.taskId) continue;
+      const entry = byTask.get(m.taskId) ?? {
+        invocations: 0,
+        tokens: 0,
+        costUsd: 0,
+        durationMs: 0,
+      };
+      entry.invocations += 1;
+      entry.tokens += m.tokensTotal;
+      entry.costUsd += m.costUsd;
+      entry.durationMs += m.durationMs;
+      byTask.set(m.taskId, entry);
+    }
+
+    if (byTask.size === 0) {
+      lines.push('_No task-level invocations recorded._\n');
+      return lines.join('\n');
+    }
+
+    const topTasks = [...byTask.entries()]
+      .sort((a, b) => b[1].costUsd - a[1].costUsd || b[1].tokens - a[1].tokens)
+      .slice(0, 10);
+
+    lines.push('| Task | Invocations | Tokens | Cost (USD) | Duration |');
+    lines.push('|---|---|---|---|---|');
+    for (const [taskId, stats] of topTasks) {
+      lines.push(
+        `| ${taskId} | ${stats.invocations} | ${stats.tokens.toLocaleString()} | $${stats.costUsd.toFixed(4)} | ${formatDuration(stats.durationMs)} |`,
+      );
+    }
+
+    lines.push('');
+    return lines.join('\n');
+  }
+
+  // ─── Tool Usage & Context Overhead by Agent ────────────────────────────
+
+  private buildToolAndContextOverheadSection(metrics: InvocationMetric[]): string {
+    const lines: string[] = ['## Tool Usage & Context Overhead by Agent\n'];
+
+    const byAgent = new Map<
+      string,
+      {
+        turnsSum: number;
+        turnsCount: number;
+        toolsSum: number;
+        toolsCount: number;
+        toolCounts: Map<string, number>;
+        contextBytesSum: number;
+        contextBytesCount: number;
+      }
+    >();
+
+    for (const m of metrics) {
+      let entry = byAgent.get(m.agentType);
+      if (!entry) {
+        entry = {
+          turnsSum: 0,
+          turnsCount: 0,
+          toolsSum: 0,
+          toolsCount: 0,
+          toolCounts: new Map(),
+          contextBytesSum: 0,
+          contextBytesCount: 0,
+        };
+        byAgent.set(m.agentType, entry);
+      }
+      if (m.turnCount != null) {
+        entry.turnsSum += m.turnCount;
+        entry.turnsCount += 1;
+      }
+      if (m.toolCallCount != null) {
+        entry.toolsSum += m.toolCallCount;
+        entry.toolsCount += 1;
+      }
+      if (m.toolCallsByName) {
+        for (const [toolName, count] of Object.entries(m.toolCallsByName)) {
+          entry.toolCounts.set(toolName, (entry.toolCounts.get(toolName) ?? 0) + count);
+        }
+      }
+      if (m.contextBytes != null) {
+        entry.contextBytesSum += m.contextBytes;
+        entry.contextBytesCount += 1;
+      }
+    }
+
+    if (byAgent.size === 0) {
+      lines.push('_No agent telemetry recorded._\n');
+      return lines.join('\n');
+    }
+
+    lines.push('| Agent | Avg Turns | Avg Tools | Top Tools | Avg Context (KB) |');
+    lines.push('|---|---|---|---|---|');
+    for (const agent of [...byAgent.keys()].sort()) {
+      const stats = byAgent.get(agent)!;
+      const avgTurns = stats.turnsCount > 0 ? (stats.turnsSum / stats.turnsCount).toFixed(1) : '—';
+      const avgTools = stats.toolsCount > 0 ? (stats.toolsSum / stats.toolsCount).toFixed(1) : '—';
+      const topTools = [...stats.toolCounts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 3)
+        .map(([name, count]) => `${name}(${count})`)
+        .join(', ') || '—';
+      const avgContextKb = stats.contextBytesCount > 0
+        ? (stats.contextBytesSum / stats.contextBytesCount / 1024).toFixed(1)
+        : '—';
+      lines.push(`| ${agent} | ${avgTurns} | ${avgTools} | ${topTools} | ${avgContextKb} |`);
     }
 
     lines.push('');

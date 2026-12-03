@@ -51,9 +51,12 @@ export class ProgressWriter {
   private totalTasks: number = 0;
   private totalEpochs: number = 0;
   private tokenUsage: { total: number; byPhase: Record<number, number>; byAgent: Record<string, number> } = { total: 0, byPhase: {}, byAgent: {} };
+  private costUsd?: number;
+  private cacheHitRate?: number;
   private startTime: Date = new Date();
   private agentStatuses: Map<string, string> = new Map();
   private cumulativeDurationMs: number = 0;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(private filePath: string, private readonly projectNameOverride?: string) {}
 
@@ -64,12 +67,14 @@ export class ProgressWriter {
     this.terminalExhaustion = undefined;
     this.epochPlan = [];
     this.totalEpochs = 0;
+    this.costUsd = undefined;
+    this.cacheHitRate = undefined;
     this.phases.clear();
     for (const [id, name] of PROGRESS_PHASES) {
       this.phases.set(id, { name, status: 'pending' });
     }
 
-    await this.write(config.projectName);
+    await this.enqueueWrite(config.projectName);
   }
 
   /** Reconstruct progress state from a checkpoint (used on resume). */
@@ -172,8 +177,20 @@ export class ProgressWriter {
   }
 
   /** Update token usage with full breakdown and flush to disk */
-  async setTokenUsage(data: { total: number; byPhase: Record<number, number>; byAgent: Record<string, number> }): Promise<void> {
+  async setTokenUsage(data: {
+    total: number;
+    byPhase: Record<number, number>;
+    byAgent: Record<string, number>;
+    costUsd?: number;
+    cacheHitRate?: number;
+  }): Promise<void> {
     this.tokenUsage = { total: data.total, byPhase: { ...data.byPhase }, byAgent: { ...data.byAgent } };
+    if (data.costUsd !== undefined) {
+      this.costUsd = data.costUsd;
+    }
+    if (data.cacheHitRate !== undefined) {
+      this.cacheHitRate = data.cacheHitRate;
+    }
     await this.writeCurrentState();
   }
 
@@ -239,7 +256,16 @@ export class ProgressWriter {
 
   private async writeCurrentState(): Promise<void> {
     const projectName = this.projectNameOverride ?? this.inferProjectNameFromPath();
-    await this.write(projectName);
+    await this.enqueueWrite(projectName);
+  }
+
+  private enqueueWrite(projectName: string): Promise<void> {
+    const next = this.writeQueue.then(
+      () => this.write(projectName),
+      () => this.write(projectName),
+    );
+    this.writeQueue = next;
+    return next;
   }
 
   private inferProjectNameFromPath(): string {
@@ -261,14 +287,28 @@ export class ProgressWriter {
     if (this.cumulativeDurationMs > Date.now() - this.startTime.getTime()) {
       md += `**Total Cumulative Duration:** ${formatDuration(this.cumulativeDurationMs)}\n`;
     }
-    md += `**Token Usage:** ${this.tokenUsage.total.toLocaleString()} tokens\n\n`;
+    let tokenHeader = `**Token Usage:** ${this.tokenUsage.total.toLocaleString()} tokens`;
+    if (this.costUsd !== undefined) {
+      tokenHeader += ` | **Cost:** $${this.costUsd.toFixed(4)}`;
+    }
+    if (this.cacheHitRate !== undefined) {
+      tokenHeader += ` | **Cache Hit Rate:** ${(this.cacheHitRate * 100).toFixed(1)}%`;
+    }
+    md += `${tokenHeader}\n\n`;
 
     // Token Usage breakdown
     const hasPhaseBreakdown = Object.keys(this.tokenUsage.byPhase).length > 0;
     const hasAgentBreakdown = Object.keys(this.tokenUsage.byAgent).length > 0;
     if (hasPhaseBreakdown || hasAgentBreakdown) {
       md += `## Token Usage\n\n`;
-      md += `**Total:** ${this.tokenUsage.total.toLocaleString()} tokens\n\n`;
+      let totalLine = `**Total:** ${this.tokenUsage.total.toLocaleString()} tokens`;
+      if (this.costUsd !== undefined) {
+        totalLine += ` | **Cost:** $${this.costUsd.toFixed(4)}`;
+      }
+      if (this.cacheHitRate !== undefined) {
+        totalLine += ` | **Cache Hit Rate:** ${(this.cacheHitRate * 100).toFixed(1)}%`;
+      }
+      md += `${totalLine}\n\n`;
       if (hasPhaseBreakdown) {
         md += `### By Phase\n\n`;
         md += `| Phase | Tokens |\n`;

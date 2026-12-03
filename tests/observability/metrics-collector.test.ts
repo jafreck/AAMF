@@ -515,4 +515,102 @@ describe('MetricsCollector', () => {
       expect(maxConcurrency).toBeLessThanOrEqual(1);
     });
   });
+
+  // ─── Cumulative resume dedup, per-run & efficiency metrics (O1 & O3) ──
+
+  describe('deduplication, per-run summaries, and efficiency/waste metrics', () => {
+    it('should deduplicate metrics by invocationId across repeated loadFromJsonl(dir, 0) calls', async () => {
+      collector.record(makeMetric({ runId: 'run-1', invocationId: 'inv-1', tokensTotal: 1000, costUsd: 0.01 }));
+      await collector.writeJsonl(tmpDir);
+      collector.record(makeMetric({ runId: 'run-1', invocationId: 'inv-2', tokensTotal: 2000, costUsd: 0.02 }));
+      await collector.writeJsonl(tmpDir);
+      // Write a duplicate line with inv-2 directly to JSONL
+      collector.record(makeMetric({ runId: 'run-1', invocationId: 'inv-2', tokensTotal: 2000, costUsd: 0.02 }));
+      await collector.writeJsonl(tmpDir);
+
+      const resumed = new MetricsCollector();
+      const firstLoad = await resumed.loadFromJsonl(tmpDir, 0);
+      expect(firstLoad.totalLines).toBe(3);
+      expect(firstLoad.loaded).toBe(2);
+      expect(resumed.getMetrics()).toHaveLength(2);
+
+      // Loading again from 0 must not duplicate already-loaded records
+      const secondLoad = await resumed.loadFromJsonl(tmpDir, 0);
+      expect(secondLoad.loaded).toBe(0);
+      expect(resumed.getMetrics()).toHaveLength(2);
+    });
+
+    it('should compute per-run summaries, cache hit rate, wasted retry tokens, duplicate resume tokens, and zero-edit resolver count', () => {
+      collector.record(makeMetric({
+        runId: 'run-1',
+        invocationId: 'inv-1',
+        phase: 4,
+        taskId: 'task-001',
+        agentType: 'code-migrator',
+        status: 'failed',
+        wasRetry: false,
+        tokensPrompt: 1000,
+        tokensCompletion: 200,
+        tokensTotal: 1200,
+        cachedTokens: 600,
+        cacheWriteTokens: 100,
+        costUsd: 0.05,
+      }));
+      collector.record(makeMetric({
+        runId: 'run-1',
+        invocationId: 'inv-2',
+        phase: 4,
+        taskId: 'task-001',
+        agentType: 'parity-failure-resolver',
+        status: 'success',
+        wasRetry: true,
+        invocationReason: 'parity-recovery',
+        filesModifiedCount: 0,
+        tokensPrompt: 1000,
+        tokensCompletion: 300,
+        tokensTotal: 1300,
+        cachedTokens: 800,
+        costUsd: 0.04,
+      }));
+      // Resumed run re-executes (phase 4, code-migrator, task-001)
+      collector.record(makeMetric({
+        runId: 'run-2',
+        invocationId: 'inv-3',
+        phase: 4,
+        taskId: 'task-001',
+        agentType: 'code-migrator',
+        status: 'success',
+        wasRetry: false,
+        tokensPrompt: 2000,
+        tokensCompletion: 500,
+        tokensTotal: 2500,
+        cachedTokens: 1000,
+        costUsd: 0.11,
+      }));
+
+      const agg = collector.getAggregates();
+      expect(agg.runCount).toBe(2);
+      expect(agg.byRun['run-1']).toEqual({ invocations: 2, tokens: 2500, costUsd: 0.09, retries: 1 });
+      expect(agg.byRun['run-2']).toEqual({ invocations: 1, tokens: 2500, costUsd: 0.11, retries: 0 });
+      expect(collector.getMetricsForRun('run-2')).toHaveLength(1);
+
+      expect(agg.totalPromptTokens).toBe(4000);
+      expect(agg.totalCompletionTokens).toBe(1000);
+      expect(agg.totalCachedTokens).toBe(2400);
+      expect(agg.totalCacheWriteTokens).toBe(100);
+      expect(agg.totalFreshInputTokens).toBe(1500);
+      expect(agg.cacheHitRate).toBeCloseTo(2400 / 4000, 10);
+      expect(agg.zeroEditResolverCount).toBe(1);
+      // inv-1 (failed: 1200) + inv-2 (wasRetry: 1300) = 2500
+      expect(agg.wastedRetryTokens).toBe(2500);
+      // inv-3 re-ran (4, code-migrator, task-001) in run-2 after run-1
+      expect(agg.duplicateResumeTokens).toBe(2500);
+      expect(agg.costPerCompletedTask).toBeCloseTo(0.20, 10);
+      expect(agg.tokensPerCompletedTask).toBe(5000);
+
+      const quick = collector.getCostAndCacheSummary();
+      expect(quick.totalCost).toBeCloseTo(0.20, 10);
+      expect(quick.cacheHitRate).toBeCloseTo(0.6, 10);
+    });
+  });
 });

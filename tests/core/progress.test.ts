@@ -335,6 +335,28 @@ describe('ProgressWriter', () => {
       expect(content).toContain('3,000');
     });
 
+    it('should render cost and cache hit rate when supplied to setTokenUsage and track live agent status', async () => {
+      await writer.initialize(config);
+      await writer.setAgentStatus('code-migrator:task-001', 'running');
+      await writer.setTokenUsage({
+        total: 10_000,
+        byPhase: { 4: 10_000 },
+        byAgent: { 'code-migrator': 10_000 },
+        costUsd: 0.1234,
+        cacheHitRate: 0.725,
+      });
+
+      let content = await readFile(progressFile, 'utf-8');
+      expect(content).toContain('**Cost:** $0.1234');
+      expect(content).toContain('**Cache Hit Rate:** 72.5%');
+      expect(content).toContain('## Active Agents');
+      expect(content).toContain('**code-migrator:task-001**: running');
+
+      await writer.setAgentStatus('code-migrator:task-001', null);
+      content = await readFile(progressFile, 'utf-8');
+      expect(content).not.toContain('## Active Agents');
+    });
+
     it('should not render Token Usage section when no breakdown data exists', async () => {
       await writer.initialize(config);
       await writer.setTokenUsage({ total: 0, byPhase: {}, byAgent: {} });

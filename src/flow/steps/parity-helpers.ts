@@ -4,7 +4,7 @@
  */
 
 import { join } from 'node:path';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import type {
   AgentResult,
   MigrationTask,
@@ -19,6 +19,7 @@ import type {
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { parseAamfOutput } from '../../agents/agent-output-schemas.js';
 import { normalizeSourcePath } from '../../core/task-projector.js';
+import { parseCopilotJsonl } from '../../core/copilot-backend.js';
 
 export class TerminalExhaustionError extends Error {
   constructor(public readonly details: TerminalExhaustionDetails) {
@@ -201,16 +202,34 @@ function rehydrateParityFromLog(ctx: MigrationFlowContext, taskId: string): Pari
     const taskLogDir = join(ctx.paths.logsAgentsDir, 'parity-verifier', taskId);
     let entries: string[];
     try { entries = readdirSync(taskLogDir); } catch { return undefined; }
-    const logFiles = entries.filter(f => f.endsWith('.log') && !f.endsWith('.live.log')).sort();
-    if (logFiles.length === 0) return undefined;
-    const latestLog = readFileSync(join(taskLogDir, logFiles[logFiles.length - 1]!), 'utf-8');
-    const parsed = parseAamfOutput(latestLog, ParityVerifierSchema);
-    if (!parsed.parsed) return undefined;
-    const { status, parity, issues } = parsed.data;
-    const data: ParityResultData = { status, parity, issues };
-    ctx.parityResults.set(taskId, data);
-    ctx.logger.info(`Rehydrated parity result for ${taskId} (${parity}, ${issues.length} issues)`);
-    return data;
+    const candidates = entries
+      .filter(f =>
+        f.endsWith('.events.jsonl')
+        || (f.endsWith('.log') && !f.endsWith('.live.log') && !f.endsWith('.stderr.log')),
+      )
+      .map(name => {
+        const fullPath = join(taskLogDir, name);
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(fullPath).mtimeMs; } catch { /* ignore */ }
+        return { name, fullPath, mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+    if (candidates.length === 0) return undefined;
+
+    for (const candidate of candidates) {
+      const raw = readFileSync(candidate.fullPath, 'utf-8');
+      const textToParse = candidate.name.endsWith('.events.jsonl')
+        ? parseCopilotJsonl(raw).textContent
+        : raw;
+      const parsed = parseAamfOutput(textToParse, ParityVerifierSchema);
+      if (!parsed.parsed) continue;
+      const { status, parity, issues } = parsed.data;
+      const data: ParityResultData = { status, parity, issues };
+      ctx.parityResults.set(taskId, data);
+      ctx.logger.info(`Rehydrated parity result for ${taskId} (${parity}, ${issues.length} issues)`);
+      return data;
+    }
+    return undefined;
   } catch (err) {
     ctx.logger.warn(`Failed to rehydrate parity for ${taskId}: ${(err as Error).message}`);
     return undefined;

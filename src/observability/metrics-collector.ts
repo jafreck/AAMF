@@ -31,6 +31,13 @@ export interface Phase4MetricsSnapshot {
   recoveryLoopTimeMs: number;
 }
 
+export interface RunMetricsSummary {
+  invocations: number;
+  tokens: number;
+  costUsd: number;
+  retries: number;
+}
+
 export interface MetricsAggregate {
   totalInvocations: number;
   invocationsByAgent: Record<string, number>;
@@ -39,8 +46,32 @@ export interface MetricsAggregate {
   retriesByPhase: Record<number, number>;
   totalTokens: number;
   totalCost: number;
+  /** Total prompt (input) tokens across all invocations. */
+  totalPromptTokens: number;
+  /** Total completion (output) tokens across all invocations. */
+  totalCompletionTokens: number;
+  /** Total non-cached, non-cache-write prompt tokens across all invocations. */
+  totalFreshInputTokens: number;
   /** Total cached input tokens across all invocations (when available). */
   totalCachedTokens: number;
+  /** Total cache-write input tokens across all invocations (when available). */
+  totalCacheWriteTokens: number;
+  /** Fraction of prompt tokens served from cache (0–1). */
+  cacheHitRate: number;
+  /** Number of parity-failure-resolver invocations that modified zero files. */
+  zeroEditResolverCount: number;
+  /** Total tokens spent on retries and failed attempts. */
+  wastedRetryTokens: number;
+  /** Total tokens spent re-running (phase, agentType, taskId) across different runIds. */
+  duplicateResumeTokens: number;
+  /** Total cost divided by completed Phase 4 tasks (0 if none completed). */
+  costPerCompletedTask: number;
+  /** Total tokens divided by completed Phase 4 tasks (0 if none completed). */
+  tokensPerCompletedTask: number;
+  /** Number of distinct runIds represented in the metrics. */
+  runCount: number;
+  /** Per-run breakdown keyed by runId. */
+  byRun: Record<string, RunMetricsSummary>;
   /** Total premium requests consumed across all invocations (Copilot only, when available). */
   totalPremiumRequests: number;
   /** Number of invocations where structured token usage was unavailable. */
@@ -121,6 +152,29 @@ export class MetricsCollector {
     return this.metrics;
   }
 
+  /** Return recorded metrics belonging to a specific runId. */
+  getMetricsForRun(runId: string): InvocationMetric[] {
+    return this.metrics.filter((m) => m.runId === runId);
+  }
+
+  /** Lightweight O(N) summary of cumulative cost and cache hit rate for live progress updates. */
+  getCostAndCacheSummary(): { totalCost: number; cacheHitRate: number } {
+    let totalCost = 0;
+    let totalPromptTokens = 0;
+    let totalCachedTokens = 0;
+    for (const m of this.metrics) {
+      totalCost += m.costUsd;
+      totalPromptTokens += m.tokensPrompt;
+      if (m.cachedTokens != null) {
+        totalCachedTokens += m.cachedTokens;
+      }
+    }
+    const cacheHitRate = totalPromptTokens > 0
+      ? Math.min(1, totalCachedTokens / totalPromptTokens)
+      : 0;
+    return { totalCost, cacheHitRate };
+  }
+
   /** Store phase-4 scheduler/build metrics captured by the orchestrator. */
   setPhase4Snapshot(snapshot: Phase4MetricsSnapshot): void {
     this.phase4Snapshot = snapshot;
@@ -169,13 +223,25 @@ export class MetricsCollector {
     const raw = await readFile(filePath, 'utf-8');
     const lines = raw.split('\n').filter((l) => l.trim().length > 0);
     const skip = Number.isFinite(skipCount) ? Math.max(0, Math.floor(skipCount!)) : 0;
+    const seenIds = new Set<string>(
+      this.metrics
+        .map((m) => m.invocationId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
     let loaded = 0;
     let skippedMalformed = 0;
     for (let i = skip; i < lines.length; i++) {
       try {
         const parsed: unknown = JSON.parse(lines[i]!);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          this.metrics.push(parsed as InvocationMetric);
+          const metric = parsed as InvocationMetric;
+          if (typeof metric.invocationId === 'string' && metric.invocationId.length > 0) {
+            if (seenIds.has(metric.invocationId)) {
+              continue;
+            }
+            seenIds.add(metric.invocationId);
+          }
+          this.metrics.push(metric);
           loaded++;
         } else {
           skippedMalformed++;
@@ -203,9 +269,19 @@ export class MetricsCollector {
     let totalRetries = 0;
     let totalTokens = 0;
     let totalCost = 0;
+    let totalPromptTokens = 0;
+    let totalCompletionTokens = 0;
+    let totalFreshInputTokens = 0;
     let totalCachedTokens = 0;
+    let totalCacheWriteTokens = 0;
     let totalPremiumRequests = 0;
     let missingUsageCount = 0;
+    let zeroEditResolverCount = 0;
+    let wastedRetryTokens = 0;
+    let duplicateResumeTokens = 0;
+
+    const byRun: Record<string, RunMetricsSummary> = {};
+    const firstRunByLogicalKey = new Map<string, string>();
 
     const escalationsByTier: Record<string, number> = {};
     let escalationCount = 0;
@@ -218,10 +294,15 @@ export class MetricsCollector {
       costByAgent[m.agentType] = (costByAgent[m.agentType] ?? 0) + m.costUsd;
       totalTokens += m.tokensTotal;
       totalCost += m.costUsd;
+      totalPromptTokens += m.tokensPrompt;
+      totalCompletionTokens += m.tokensCompletion;
 
-      if (m.cachedTokens != null) {
-        totalCachedTokens += m.cachedTokens;
-      }
+      const cached = m.cachedTokens ?? 0;
+      const cacheWrite = m.cacheWriteTokens ?? 0;
+      totalCachedTokens += cached;
+      totalCacheWriteTokens += cacheWrite;
+      totalFreshInputTokens += Math.max(0, m.tokensPrompt - cached - cacheWrite);
+
       if (m.premiumRequests != null) {
         totalPremiumRequests += m.premiumRequests;
       }
@@ -233,6 +314,31 @@ export class MetricsCollector {
         totalRetries++;
         retriesByAgent[m.agentType] = (retriesByAgent[m.agentType] ?? 0) + 1;
         retriesByPhase[m.phase] = (retriesByPhase[m.phase] ?? 0) + 1;
+      }
+
+      if (m.wasRetry || m.status === 'failed') {
+        wastedRetryTokens += m.tokensTotal;
+      }
+
+      if (m.agentType === 'parity-failure-resolver' && m.filesModifiedCount === 0) {
+        zeroEditResolverCount++;
+      }
+
+      if (m.runId) {
+        const runEntry = byRun[m.runId] ?? { invocations: 0, tokens: 0, costUsd: 0, retries: 0 };
+        runEntry.invocations += 1;
+        runEntry.tokens += m.tokensTotal;
+        runEntry.costUsd += m.costUsd;
+        if (m.wasRetry) runEntry.retries += 1;
+        byRun[m.runId] = runEntry;
+
+        const logicalKey = `${m.phase}|${m.agentType}|${m.taskId}`;
+        const firstRunId = firstRunByLogicalKey.get(logicalKey);
+        if (firstRunId === undefined) {
+          firstRunByLogicalKey.set(logicalKey, m.runId);
+        } else if (firstRunId !== m.runId) {
+          duplicateResumeTokens += m.tokensTotal;
+        }
       }
 
       if (m.routingTier && m.routingTier !== 'normal') {
@@ -247,6 +353,11 @@ export class MetricsCollector {
         totalEscalationCostUsd += m.escalationCostUsd;
       }
     }
+
+    const cacheHitRate = totalPromptTokens > 0
+      ? Math.min(1, totalCachedTokens / totalPromptTokens)
+      : 0;
+    const runCount = Object.keys(byRun).length;
 
     const parallelismOverTime = this.computeParallelism();
     const timeSeriesPeak = parallelismOverTime.reduce(
@@ -272,6 +383,12 @@ export class MetricsCollector {
     const buildTestInvocationsPerCompletedTask = completedPhase4Tasks > 0
       ? (buildCommandRuns + testCommandRuns) / completedPhase4Tasks
       : 0;
+    const costPerCompletedTask = completedPhase4Tasks > 0
+      ? totalCost / completedPhase4Tasks
+      : 0;
+    const tokensPerCompletedTask = completedPhase4Tasks > 0
+      ? totalTokens / completedPhase4Tasks
+      : 0;
 
     return {
       totalInvocations: this.metrics.length,
@@ -281,7 +398,19 @@ export class MetricsCollector {
       retriesByPhase,
       totalTokens,
       totalCost,
+      totalPromptTokens,
+      totalCompletionTokens,
+      totalFreshInputTokens,
       totalCachedTokens,
+      totalCacheWriteTokens,
+      cacheHitRate,
+      zeroEditResolverCount,
+      wastedRetryTokens,
+      duplicateResumeTokens,
+      costPerCompletedTask,
+      tokensPerCompletedTask,
+      runCount,
+      byRun,
       totalPremiumRequests,
       missingUsageCount,
       tokensByAgent,

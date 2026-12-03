@@ -58,6 +58,13 @@ export function parseCopilotJsonl(stdout: string): {
   failureKind?: 'rate-limit' | 'transport';
   retryAfterMs?: number;
   primaryErrorMessage?: string;
+  turnCount: number;
+  toolCallCount: number;
+  toolCallsByName: Record<string, number>;
+  toolOutputBytes: number;
+  filesModifiedCount?: number;
+  effectiveEffort?: string;
+  contextTier?: string;
 } {
   const parsed = frameworkParseCopilotJsonl(stdout);
 
@@ -125,16 +132,98 @@ export function parseCopilotJsonl(stdout: string): {
       }
     : undefined;
 
+  // Extract per-invocation telemetry from raw event stream
+  let assistantTurnCount = 0;
+  let modelCallCount = 0;
+  let toolOutputBytes = 0;
+  let effectiveEffort: string | undefined;
+  let contextTier: string | undefined;
+  const completedToolCounts: Record<string, number> = {};
+  const startedToolCounts: Record<string, number> = {};
+  let completedToolTotal = 0;
+  let startedToolTotal = 0;
+
+  for (const evt of parsed.events) {
+    if (evt.type === 'assistant.turn_start') {
+      assistantTurnCount++;
+    } else if (evt.type === 'model.call_start') {
+      modelCallCount++;
+    } else if (evt.type === 'tool.execution_start' && evt.data && typeof evt.data === 'object') {
+      const data = evt.data as Record<string, unknown>;
+      const toolName = typeof data.toolName === 'string'
+        ? data.toolName
+        : typeof data.name === 'string'
+          ? data.name
+          : 'unknown';
+      startedToolCounts[toolName] = (startedToolCounts[toolName] ?? 0) + 1;
+      startedToolTotal++;
+    } else if (evt.type === 'tool.execution_complete' && evt.data && typeof evt.data === 'object') {
+      const data = evt.data as Record<string, unknown>;
+      const toolName = typeof data.toolName === 'string'
+        ? data.toolName
+        : typeof data.name === 'string'
+          ? data.name
+          : 'unknown';
+      completedToolCounts[toolName] = (completedToolCounts[toolName] ?? 0) + 1;
+      completedToolTotal++;
+      const rawResult = data.result ?? data.output ?? data.toolResult;
+      if (typeof rawResult === 'string') {
+        toolOutputBytes += Buffer.byteLength(rawResult, 'utf-8');
+      } else if (rawResult && typeof rawResult === 'object') {
+        const resultObj = rawResult as Record<string, unknown>;
+        if (typeof resultObj.content === 'string') {
+          toolOutputBytes += Buffer.byteLength(resultObj.content, 'utf-8');
+        } else {
+          toolOutputBytes += Buffer.byteLength(JSON.stringify(rawResult), 'utf-8');
+        }
+      }
+    } else if (evt.type === 'session.start' && evt.data && typeof evt.data === 'object') {
+      const data = evt.data as Record<string, unknown>;
+      if (typeof data.reasoningEffort === 'string' && data.reasoningEffort.trim().length > 0) {
+        effectiveEffort = data.reasoningEffort;
+      }
+      if (typeof data.contextTier === 'string' && data.contextTier.trim().length > 0) {
+        contextTier = data.contextTier;
+      }
+    }
+  }
+
+  const turnCount = assistantTurnCount > 0 ? assistantTurnCount : modelCallCount;
+  const toolCalls = parsed.toolCalls.map(({ name, status }) => ({ name, status }));
+  let toolCallCount: number;
+  let toolCallsByName: Record<string, number>;
+  if (completedToolTotal > 0) {
+    toolCallCount = completedToolTotal;
+    toolCallsByName = completedToolCounts;
+  } else if (startedToolTotal > 0) {
+    toolCallCount = startedToolTotal;
+    toolCallsByName = startedToolCounts;
+  } else {
+    toolCallCount = toolCalls.length;
+    toolCallsByName = {};
+    for (const tc of toolCalls) {
+      toolCallsByName[tc.name] = (toolCallsByName[tc.name] ?? 0) + 1;
+    }
+  }
+  const filesModifiedCount = resultSummary?.codeChanges?.filesModified.length;
+
   return {
     events: parsed.events,
     textContent: parsed.textContent,
-    toolCalls: parsed.toolCalls.map(({ name, status }) => ({ name, status })),
+    toolCalls,
     resultSummary,
     errorEvents: parsed.errorEvents,
     sessionErrors,
     ...(failureKind !== undefined ? { failureKind } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(primaryErrorMessage !== undefined ? { primaryErrorMessage } : {}),
+    turnCount,
+    toolCallCount,
+    toolCallsByName,
+    toolOutputBytes,
+    ...(filesModifiedCount !== undefined ? { filesModifiedCount } : {}),
+    ...(effectiveEffort !== undefined ? { effectiveEffort } : {}),
+    ...(contextTier !== undefined ? { contextTier } : {}),
   };
 }
 

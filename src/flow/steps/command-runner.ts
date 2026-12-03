@@ -5,7 +5,7 @@
 
 import { join } from 'node:path';
 import { classifyCommandError, type ErrorClassifierOptions } from '@cadre-dev/framework/runtime';
-import type { MigrationTask } from '../../agents/types.js';
+import type { InvocationReason, MigrationTask } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
 import { ensureDir, atomicWrite } from '../../util/fs.js';
@@ -183,7 +183,14 @@ export async function runCommandWithRecovery(
         remediationContext: toAgentRemediationContext(remediationContext),
       },
     );
+    const recoveryReason: InvocationReason = retryScope === 'wave' ? 'epoch-convergence' : 'task-retry';
     const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, phase, task.id, task);
+    recoveryInv.extensions = {
+      ...recoveryInv.extensions,
+      attemptNumber: attempt,
+      maxAttempts,
+      invocationReason: recoveryReason,
+    };
     const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
     if (!recoveryResult.success) {
       ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`);
@@ -227,6 +234,12 @@ export async function runCommandWithRecovery(
       },
     );
     const reMigrateInv = buildInvocation(ctx, 'code-migrator', reMigrateCtx, phase, task.id, task);
+    reMigrateInv.extensions = {
+      ...reMigrateInv.extensions,
+      attemptNumber: attempt,
+      maxAttempts,
+      invocationReason: recoveryReason,
+    };
     const reMigrateResult = await launchAgentWithInfraRetry(ctx, reMigrateInv, signal);
     if (!reMigrateResult.success) {
       ctx.logger.warn(`Re-migration failed for ${task.id} on ${label} recovery attempt ${attempt}`);

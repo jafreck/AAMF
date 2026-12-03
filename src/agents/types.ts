@@ -63,6 +63,17 @@ export interface McpServerConfig {
  * run, including the context file path, progress directory, and optional
  * overrides such as timeout or extra arguments.
  */
+/** Canonical classification for why an agent invocation was launched. */
+export type InvocationReason =
+  | 'initial'
+  | 'infra-retry'
+  | 'task-retry'
+  | 'parity-recovery'
+  | 'parity-recheck'
+  | 'minor-repass'
+  | 'epoch-convergence'
+  | 'contract-retry';
+
 /** AAMF-specific extensions on AgentInvocation (not in the framework). */
 export interface AgentInvocationExtensions {
   /** Progress directory, typically `.aamf/migration/{projectName}`. */
@@ -81,10 +92,12 @@ export interface AgentInvocationExtensions {
   routingTier?: ModelTier;
   /** Human-readable reason for the routing decision. */
   routingReason?: string;
-  /** Current attempt number (1-based), set by RetryExecutor. */
+  /** Current attempt number (1-based), set by RetryExecutor or recovery loops. */
   attemptNumber?: number;
-  /** Maximum attempts allowed, set by RetryExecutor. */
+  /** Maximum attempts allowed, set by RetryExecutor or recovery loops. */
   maxAttempts?: number;
+  /** Why this invocation was launched (initial vs retry/recovery category). */
+  invocationReason?: InvocationReason;
 }
 
 export interface AgentInvocation {
@@ -175,6 +188,20 @@ export interface AgentResultExtensions {
   scenarioPromptByteLength?: number;
   /** Backend channel used to deliver stable scenario instructions. */
   promptDeliveryMode?: PromptDeliveryMode;
+  /** Number of assistant turns / model calls observed in the event stream. */
+  turnCount?: number;
+  /** Total number of tool calls observed in the event stream. */
+  toolCallCount?: number;
+  /** Per-tool call counts observed in the event stream. */
+  toolCallsByName?: Record<string, number>;
+  /** Total UTF-8 bytes of serialized tool outputs observed in the event stream. */
+  toolOutputBytes?: number;
+  /** Number of files modified by the invocation (from backend summary or output tracker). */
+  filesModifiedCount?: number;
+  /** Effective reasoning effort reported by the backend session. */
+  effectiveEffort?: string;
+  /** Effective context tier reported by the backend session. */
+  contextTier?: string;
 }
 
 /**
@@ -614,6 +641,8 @@ export interface InvocationMetric {
   maxAttempts: number;
   /** Whether this invocation is a retry of a previous attempt. */
   wasRetry: boolean;
+  /** Why this invocation was launched (initial vs retry/recovery category). */
+  invocationReason?: InvocationReason;
   /** Outcome of the invocation. */
   status: 'success' | 'failed' | 'cancelled';
   /** Model identifier used for this invocation. */
@@ -648,6 +677,22 @@ export interface InvocationMetric {
   scenarioPromptByteLength?: number;
   /** Backend channel used to deliver stable scenario instructions. */
   promptDeliveryMode?: PromptDeliveryMode;
+  /** Number of assistant turns / model calls observed in the event stream. */
+  turnCount?: number;
+  /** Total number of tool calls observed in the event stream. */
+  toolCallCount?: number;
+  /** Per-tool call counts observed in the event stream. */
+  toolCallsByName?: Record<string, number>;
+  /** Total UTF-8 bytes of serialized tool outputs observed in the event stream. */
+  toolOutputBytes?: number;
+  /** Number of files modified by the invocation. */
+  filesModifiedCount?: number;
+  /** Size in bytes of the invocation context JSON file. */
+  contextBytes?: number;
+  /** Effective reasoning effort reported by the backend session. */
+  effectiveEffort?: string;
+  /** Effective context tier reported by the backend session. */
+  contextTier?: string;
 }
 
 // ─── Model Routing ───────────────────────────────────────────────────────────
