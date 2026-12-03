@@ -21,6 +21,8 @@ import {
   finalizeTaskTransaction,
   finalizeEpochTransaction,
   ensureGitRepositoryReady,
+  publishAcceptedTransaction,
+  GitPublicationError,
   launchAgentWithEvents,
   recordTokens,
   checkBudget,
@@ -656,6 +658,166 @@ describe('Git automation helpers', () => {
       expect(spawnSpy).toHaveBeenCalled();
       const gitEnvPath = spawnSpy.mock.calls[0]?.[2]?.env?.PATH ?? '';
       expect(gitEnvPath.startsWith(`${homedir()}/aamf-git-bin${delimiter}`)).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('ensureGitRepositoryReady enforces autoInit=false and requireCleanExisting=true and handles real git publication error & idempotency paths', async () => {
+    // 1. Non-git target directory with autoInit=false throws clearly
+    env = await setupFlowTest(createMockLauncher(), {
+      options: { git: { enabled: true, autoInit: false } },
+    });
+    await expect(ensureGitRepositoryReady(env.ctx)).rejects.toThrow(/autoInit is false/);
+
+    // 2. autoInit=true initializes real git repo with .gitignore + initial commit
+    await env.cleanup();
+    env = await setupFlowTest(createMockLauncher(), {
+      options: { git: { enabled: true, autoInit: true } },
+    });
+    await ensureGitRepositoryReady(env.ctx);
+    // Clean existing repo passes requireCleanExisting=true
+    await expect(ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true })).resolves.toBeUndefined();
+
+    // Dirty existing repo fails requireCleanExisting=true
+    await writeFile(join(env.ctx.config.target.outputPath, 'dirty.txt'), 'uncommitted\n', 'utf-8');
+    await expect(ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true })).rejects.toThrow(
+      /requires a clean initial working tree/,
+    );
+    const { rm } = await import('node:fs/promises');
+    await rm(join(env.ctx.config.target.outputPath, 'dirty.txt'), { force: true });
+
+    // 3. publishAcceptedTransaction error guards: unknown scope, active scope, missing commitMessage
+    await expect(publishAcceptedTransaction(env.ctx, 'unknown-scope')).rejects.toThrow(GitPublicationError);
+    await env.ctx.targetChanges.begin('active-scope');
+    await expect(publishAcceptedTransaction(env.ctx, 'active-scope')).rejects.toThrow(
+      /refusing to publish an unaccepted transaction/,
+    );
+    await env.ctx.targetChanges.accept('active-scope'); // accepted without publish.commitMessage
+    await expect(publishAcceptedTransaction(env.ctx, 'active-scope')).rejects.toThrow(
+      /missing commit message/,
+    );
+
+    // 4. Empty accepted change set with allowEmpty=false marks published without commit;
+    //    calling publishAcceptedTransaction again on already-published returns cached SHA idempotently
+    const emptySha = await publishAcceptedTransaction(env.ctx, 'active-scope', {
+      commitMessage: 'chore: empty change',
+      allowEmpty: false,
+    });
+    expect(emptySha).toBeUndefined();
+    const againSha = await publishAcceptedTransaction(env.ctx, 'active-scope');
+    expect(againSha).toBeUndefined();
+    await env.ctx.targetChanges.release('active-scope');
+
+    // 5. Crash-recovery idempotency: commit already exists at HEAD matching commitMessage with 0 staged changes
+    await env.ctx.targetChanges.begin('crash-idempotent-scope');
+    await writeFile(join(env.ctx.config.target.outputPath, 'hello.ts'), 'export const hi = 1;\n', 'utf-8');
+    await env.ctx.targetChanges.accept('crash-idempotent-scope', {
+      publish: { commitMessage: 'feat: migrate hello.ts', allowEmpty: false },
+    });
+    const firstSha = await publishAcceptedTransaction(env.ctx, 'crash-idempotent-scope');
+    expect(firstSha).toBeTruthy();
+
+    // Simulate crash before markPublished by resetting the existing journal file's status back to 'accepted'
+    const journalEntry = await env.ctx.targetChanges.getJournalEntry('crash-idempotent-scope');
+    expect(journalEntry?.status).toBe('published');
+    const { readdir } = await import('node:fs/promises');
+    const journalDir = join(env.ctx.paths.stateDir, 'transaction-journal');
+    const journalFiles = (await readdir(journalDir)).filter(f => f.endsWith('.json'));
+    expect(journalFiles).toHaveLength(1);
+    const journalFile = join(journalDir, journalFiles[0]!);
+    await writeFile(
+      journalFile,
+      JSON.stringify({ ...journalEntry, status: 'accepted' }, null, 2),
+      'utf-8',
+    );
+    const idempotentSha = await publishAcceptedTransaction(env.ctx, 'crash-idempotent-scope');
+    expect(idempotentSha).toBe(firstSha);
+    await env.ctx.targetChanges.release('crash-idempotent-scope');
+
+    // 6. allowEmpty=true publishes an empty commit when stagedCount === 0
+    await env.ctx.targetChanges.begin('empty-commit-scope');
+    await env.ctx.targetChanges.accept('empty-commit-scope', {
+      publish: { commitMessage: 'chore: explicit empty commit', allowEmpty: true },
+    });
+    const emptyCommitSha = await publishAcceptedTransaction(env.ctx, 'empty-commit-scope');
+    expect(emptyCommitSha).toBeTruthy();
+    expect(emptyCommitSha).not.toBe(firstSha);
+    await env.ctx.targetChanges.release('empty-commit-scope');
+  });
+
+  it('wraps git init, config, status, add, diff, and commit subprocess failures in descriptive errors', async () => {
+    const spawnMod = await import('../../../src/util/process.js');
+
+    // Helper to run ensureGitRepositoryReady when a specific git subcommand fails
+    for (const failCmd of ['init', 'user.name', 'user.email', 'status'] as const) {
+      env = await setupFlowTest(createMockLauncher(), {
+        options: { git: { enabled: true, autoInit: true } },
+      });
+      const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+        const argStr = (args ?? []).join(' ');
+        if (argStr.includes('rev-parse --show-toplevel')) {
+          return failCmd === 'status'
+            ? { exitCode: 0, stdout: env.ctx.config.target.outputPath, stderr: '', killed: false, duration: 0 }
+            : { exitCode: 128, stdout: '', stderr: 'not a git repo', killed: false, duration: 0 };
+        }
+        if (argStr.includes(failCmd)) {
+          return { exitCode: 1, stdout: '', stderr: `${failCmd} failed`, killed: false, duration: 0 };
+        }
+        return { exitCode: 0, stdout: '', stderr: '', killed: false, duration: 0 };
+      });
+      try {
+        await expect(
+          ensureGitRepositoryReady(env.ctx, { requireCleanExisting: failCmd === 'status' }),
+        ).rejects.toThrow(new RegExp(`${failCmd} failed`));
+      } finally {
+        spawnSpy.mockRestore();
+        await env.cleanup();
+      }
+    }
+
+    // publishAcceptedTransaction failure paths: ensureGitRepositoryReady error, git add, git diff --cached, git commit
+    env = await setupFlowTest(createMockLauncher(), {
+      options: { git: { enabled: true, autoInit: true } },
+    });
+    await ensureGitRepositoryReady(env.ctx);
+    await env.ctx.targetChanges.begin('fail-pub');
+    await writeFile(join(env.ctx.config.target.outputPath, 'x.ts'), 'export const x = 1;\n', 'utf-8');
+    await env.ctx.targetChanges.accept('fail-pub', {
+      publish: { commitMessage: 'feat: x', allowEmpty: false },
+    });
+
+    for (const failStage of ['add', 'diff --cached', 'commit'] as const) {
+      const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+        const argStr = (args ?? []).join(' ');
+        if (argStr.includes('rev-parse --show-toplevel')) {
+          return { exitCode: 0, stdout: env.ctx.config.target.outputPath, stderr: '', killed: false, duration: 0 };
+        }
+        if (argStr.includes('check-ignore')) {
+          return { exitCode: 1, stdout: '', stderr: '', killed: false, duration: 0 };
+        }
+        if (argStr.includes(failStage)) {
+          return { exitCode: 1, stdout: '', stderr: `${failStage} broke`, killed: false, duration: 0 };
+        }
+        if (argStr.includes('diff --cached --name-only')) {
+          return { exitCode: 0, stdout: 'x.ts\n', stderr: '', killed: false, duration: 0 };
+        }
+        return { exitCode: 0, stdout: '', stderr: '', killed: false, duration: 0 };
+      });
+      try {
+        await expect(publishAcceptedTransaction(env.ctx, 'fail-pub')).rejects.toThrow(GitPublicationError);
+      } finally {
+        spawnSpy.mockRestore();
+      }
+    }
+
+    // ensureGitRepositoryReady error inside publishAcceptedTransaction is wrapped in GitPublicationError
+    env.ctx.config.options.git = { enabled: true, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false, authorName: 'AAMF', authorEmail: 'aamf@local' };
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 128, stdout: '', stderr: 'not a git repo', killed: false, duration: 0,
+    });
+    try {
+      await expect(publishAcceptedTransaction(env.ctx, 'fail-pub')).rejects.toThrow(GitPublicationError);
     } finally {
       spawnSpy.mockRestore();
     }

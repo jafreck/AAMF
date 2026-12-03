@@ -533,15 +533,9 @@ export async function runUnitOracleVerifyWithRecovery(
       continue;
     }
 
-    verifyResult = await runUnitOracleVerify(ctx, unitId, signal);
-    if (!verifyResult.passed) {
-      failureKind = 'oracle';
-      checkLabel = `unit-oracle:${unitId}`;
-      failureReport = verifyResult.outputPath ?? verifyResult.error;
-      failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? `Unit oracle verification failed for ${unitId}`;
-      continue;
-    }
-
+    // Re-build / lint / test the target BEFORE re-running the unit oracle so compiled
+    // languages (Rust, TypeScript, C#, Go, C++) execute freshly built artifacts and
+    // broken resolver patches fail fast on verification gates.
     if (options?.revalidateAfterFix) {
       try {
         await options.revalidateAfterFix();
@@ -549,8 +543,8 @@ export async function runUnitOracleVerifyWithRecovery(
         if (gateError instanceof MigrationError) {
           const gateSummary = gateError.result.error ?? gateError.message;
           ctx.logger.warn(
-            `Unit oracle for "${unitId}" passed on attempt ${attempt}/${maxAttempts}, ` +
-            `but post-recovery validation failed: ${gateSummary}`,
+            `Unit oracle recovery for "${unitId}" failed post-recovery validation on ` +
+            `attempt ${attempt}/${maxAttempts}: ${gateSummary}`,
           );
           verifyResult = {
             passed: false,
@@ -566,6 +560,15 @@ export async function runUnitOracleVerifyWithRecovery(
         }
         throw gateError;
       }
+    }
+
+    verifyResult = await runUnitOracleVerify(ctx, unitId, signal);
+    if (!verifyResult.passed) {
+      failureKind = 'oracle';
+      checkLabel = `unit-oracle:${unitId}`;
+      failureReport = verifyResult.outputPath ?? verifyResult.error;
+      failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? `Unit oracle verification failed for ${unitId}`;
+      continue;
     }
 
     ctx.logger.info(
@@ -689,15 +692,8 @@ export async function runOracleVerifyWithRecovery(
         continue;
       }
 
-      verifyResult = await runOracleVerify(ctx, signal);
-      if (!verifyResult.passed) {
-        failureKind = 'oracle';
-        checkLabel = 'oracle';
-        failureReport = verifyResult.outputPath ?? verifyResult.error;
-        failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? 'Oracle verification failed';
-        continue;
-      }
-
+      // Run build/lint/test gates BEFORE re-running the oracle so compiled targets
+      // rebuild freshly edited sources and broken resolver patches fail fast.
       try {
         await runPhaseVerificationGates(
           ctx,
@@ -711,8 +707,8 @@ export async function runOracleVerifyWithRecovery(
         if (gateError instanceof MigrationError) {
           const gateSummary = gateError.result.error ?? gateError.message;
           ctx.logger.warn(
-            `Oracle verification passed on attempt ${attempt}/${maxAttempts}, ` +
-            `but post-recovery verification gate failed: ${gateSummary}`,
+            `Oracle recovery failed post-recovery verification gate on attempt ${attempt}/${maxAttempts}: ` +
+            `${gateSummary}`,
           );
           verifyResult = {
             passed: false,
@@ -727,6 +723,15 @@ export async function runOracleVerifyWithRecovery(
           continue;
         }
         throw gateError;
+      }
+
+      verifyResult = await runOracleVerify(ctx, signal);
+      if (!verifyResult.passed) {
+        failureKind = 'oracle';
+        checkLabel = 'oracle';
+        failureReport = verifyResult.outputPath ?? verifyResult.error;
+        failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? 'Oracle verification failed';
+        continue;
       }
 
       await finalizePhaseTransaction(

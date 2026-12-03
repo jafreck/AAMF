@@ -12,6 +12,11 @@ import {
   ScenarioPromptCatalog,
   clearScenarioPromptCatalogCache,
 } from '../../src/agents/prompt-catalog.js';
+import {
+  projectClustersToTasks,
+  projectEmptySymbolTasks,
+} from '../../src/core/task-projector.js';
+import { buildEpochTaskBranch } from '../../src/flow/steps/phase4-substeps.js';
 import { MAX_PHASE } from '../../src/flow/phases.js';
 
 interface JsonSchemaObject {
@@ -232,5 +237,104 @@ describe('Prompt ↔ contract static consistency', () => {
     const e2eBody = stripOutputSchemaSection(catalog.get('e2e-test-crafter').instructions);
     expect(e2eBody).toContain('buildProfiles');
     expect(e2eBody).toContain('nonCodeAssets');
+  });
+
+  it('enforces buildEpochTaskBranch NEVER includes a test-writer node (post-compilation serial test writing)', () => {
+    const normalTask = {
+      id: 'task-normal',
+      name: 'Normal Task',
+      sourceFiles: ['src/a.c'],
+      targetFiles: ['target/src/a.rs'],
+      knowledgeBaseRef: 'mod-a',
+      dependencies: [],
+      complexity: 'simple' as const,
+      description: 'Migrate a.c',
+      acceptanceCriteria: ['compiles'],
+      parityChecks: ['matches semantics'],
+    };
+    const stubTask = {
+      ...normalTask,
+      id: 'task-stubs',
+      name: 'SCC [stubs] declarations',
+    };
+
+    const normalBranch = buildEpochTaskBranch(normalTask);
+    const stubBranch = buildEpochTaskBranch(stubTask);
+    const allBranchNodes = [...normalBranch, ...stubBranch];
+
+    expect(normalBranch.length).toBeGreaterThanOrEqual(2);
+    expect(stubBranch.length).toBeGreaterThanOrEqual(1);
+    for (const node of allBranchNodes) {
+      expect(node.id, `sync-epoch parallel branch node ${node.id} must never invoke test-writer`).not.toContain('test-writer');
+    }
+  });
+
+  it('keeps task-projector parityChecks aligned with parity-verifier behavioral equivalence (never demands identical signatures)', () => {
+    const legacySignatureDemand = 'Function signatures preserved across source→target boundary';
+    const fileIdToPath = new Map([[1, 'src/codec.c'], [2, 'src/empty.c']]);
+    const clusters = [
+      {
+        id: 'cluster-0',
+        symbols: [
+          { id: 1, fileId: 1, name: 'compress_block', kind: 'function', startLine: 1, endLine: 60 },
+          { id: 2, fileId: 1, name: 'CodecState', kind: 'struct', startLine: 61, endLine: 80 },
+        ],
+        totalLines: 80,
+        dependencies: new Set<string>(),
+        sccGroup: undefined,
+        isStubs: false,
+      },
+    ];
+
+    const { tasks } = projectClustersToTasks({
+      clusters,
+      fileIdToPath,
+      sourceRoot: '/src',
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+      fileToUnit: new Map(),
+    });
+    const emptyTasks = projectEmptySymbolTasks(
+      [{ path: 'src/empty.c' }],
+      'rust',
+      'target/src',
+      '/src',
+      new Map(),
+    );
+
+    const allTasks = [...tasks, ...emptyTasks];
+    expect(allTasks.length).toBeGreaterThanOrEqual(2);
+    for (const task of allTasks) {
+      expect(task.parityChecks).not.toContain(legacySignatureDemand);
+      expect(
+        task.parityChecks.some(check => /Function signatures preserved across/i.test(check)),
+        `Task ${task.id} parityChecks must not contradict parity-verifier behavioral equivalence`,
+      ).toBe(false);
+    }
+
+    const parityBody = stripOutputSchemaSection(catalog.get('parity-verifier').instructions);
+    expect(parityBody).toMatch(/behavioral equivalence/i);
+  });
+
+  it('validates interface-contract-designer payload paths and required contracts/errorTypes output fields', () => {
+    const prompt = catalog.get('interface-contract-designer');
+    const body = stripOutputSchemaSection(prompt.instructions);
+
+    expect(extractPayloadPaths(body)).toEqual(
+      expect.arrayContaining([
+        'dependencySummaryPath',
+        'unit',
+        'unit.id',
+        'unit.name',
+        'unit.targetPath',
+        'unit.sourceFiles',
+        'unit.dependsOn',
+        'upstreamContracts',
+      ]),
+    );
+
+    const embeddedSchema = extractEmbeddedOutputSchema(prompt.instructions);
+    expect(embeddedSchema?.properties?.contracts).toBeDefined();
+    expect(embeddedSchema?.properties?.errorTypes).toBeDefined();
   });
 });

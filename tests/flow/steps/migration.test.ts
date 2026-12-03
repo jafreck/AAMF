@@ -10,7 +10,16 @@ import { join, resolve } from 'node:path';
 import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { buildPhase4Subflow, computePhase4Concurrency } from '../../../src/flow/steps/migration.js';
-import { resolveTaskCommand } from '../../../src/flow/steps/phase4-substeps.js';
+import {
+  extractPhase4FailureSummary,
+  isQuarantinablePhase4Error,
+  quarantinePhase4Tasks,
+  recoverEpochValidationFailure,
+  resolveTaskCommand,
+  runBuildSubstep,
+  runFormatSubstep,
+  runMinorRepassSubstep,
+} from '../../../src/flow/steps/phase4-substeps.js';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
@@ -27,7 +36,12 @@ import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
 import type { AgentContext, AgentInvocation, AgentResult, MigrationTask } from '../../../src/agents/types.js';
 import { PHASE4_TASK_SUBSTEPS } from '../../../src/flow/phase4-substeps.js';
 import { ParityVerifierSchema } from '../../../src/agents/registry.js';
-import { checkParityResult, MigrationError } from '../../../src/flow/steps/shared.js';
+import {
+  BudgetExceededError,
+  checkParityResult,
+  MigrationError,
+  TerminalExhaustionError,
+} from '../../../src/flow/steps/shared.js';
 
 let env: FlowTestEnv;
 
@@ -1595,6 +1609,146 @@ describe('buildPhase4Subflow (Phase 4)', () => {
 
       await expect(runPhase4(env)).rejects.toThrow(/Token budget exceeded before task task-002/);
       expect(env.checkpoint.getQuarantinedTasks()).toEqual([]);
+    });
+
+    it('escalates model tier on retry in runMigrateSubstep and covers minor-repass revert, advisory commands, and quarantine helpers', async () => {
+      // 1. Model routing retry escalation (normal -> heavy -> critical) during code-migrator retries
+      let migratorCalls = 0;
+      const seenModels: Array<string | undefined> = [];
+      const launcherFn = createMockLauncher((inv) => {
+        if (inv.agent === 'code-migrator') {
+          migratorCalls++;
+          seenModels.push(inv.modelOverride);
+          if (migratorCalls <= 2) {
+            return { exitCode: 1, success: false, error: `logical fail ${migratorCalls}` };
+          }
+        }
+        return {};
+      });
+
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
+        models: {
+          default: 'claude-haiku-5.5',
+          routing: {
+            enabled: true,
+            heavy: 'gpt-6.2-sol',
+            critical: 'claude-opus-5.5',
+            heavyThreshold: 90,
+            criticalThreshold: 99,
+            escalateOnRetryAttempt: 1,
+          },
+        },
+        options: {
+          maxRetriesPerTask: 3,
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+        },
+      });
+      await runPhase4(env);
+      expect(migratorCalls).toBe(3);
+      expect(seenModels[0]).toBeUndefined(); // normal tier on attempt 1
+      expect(seenModels[1]).toBe('gpt-6.2-sol'); // escalated on retry 1
+
+      // 2. Quarantine helper edge cases
+      const abortCtrl = new AbortController();
+      abortCtrl.abort();
+      env.ctx.config.options.onTaskExhaustion = 'quarantine';
+      expect(isQuarantinablePhase4Error(env.ctx, new MigrationError(4, 'x', { phase: 4, name: 'x', success: false, duration: 0 }), abortCtrl.signal)).toBe(false);
+      expect(
+        isQuarantinablePhase4Error(
+          env.ctx,
+          new BudgetExceededError(4, 'Iterative Migration', {
+            phase: 4,
+            name: 'Iterative Migration',
+            success: false,
+            duration: 0,
+            error: 'budget exceeded',
+          }),
+        ),
+      ).toBe(false);
+      expect(extractPhase4FailureSummary(new TerminalExhaustionError({ reasonCode: 'task-retries-exhausted', summary: 'term fail' }))).toBe('term fail');
+      expect(extractPhase4FailureSummary(new Error('plain err'))).toBe('plain err');
+      expect(extractPhase4FailureSummary('raw string err')).toBe('raw string err');
+      expect(await quarantinePhase4Tasks(env.ctx, [SINGLE_AUTH_TASK], [])).toEqual([]);
+
+      // 3. runFormatSubstep warning + advisory build warning + recoverEpochValidationFailure incomplete error
+      env.ctx.config.target.formatCommand = 'exit 1';
+      env.ctx.config.target.buildCommand = 'exit 1';
+      env.ctx.config.options.qualityPolicy = 'advisory';
+      const warnSpy = vi.spyOn(env.logger, 'warn');
+      await runFormatSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal);
+      await runBuildSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Format failed'));
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Build check failed'));
+      await expect(
+        recoverEpochValidationFailure(env.ctx, 0, [SINGLE_AUTH_TASK], { success: false }, env.ctx.signal),
+      ).rejects.toThrow(/incomplete result/);
+
+      // 4. runMinorRepassSubstep revert branches:
+      //    (a) code-migrator fails -> restores preRepassTree and keeps existing minor issues
+      //    (b) re-pass introduces major issue -> reverts preRepassTree and restores prior parityResult
+      //    (c) re-pass parity-verifier returns unusable result -> reverts and throws MigrationError
+      await env.cleanup();
+      let repassMode: 'migrator-fail' | 'major-regression' | 'unusable-parity' = 'migrator-fail';
+      const repassLauncher = createMockLauncher((inv) => {
+        if (inv.agent === 'code-migrator') {
+          return repassMode === 'migrator-fail'
+            ? { exitCode: 1, success: false, error: 'repass compile fail' }
+            : {};
+        }
+        if (inv.agent === 'parity-verifier') {
+          if (repassMode === 'unusable-parity') {
+            return { exitCode: 1, success: false, error: 'parity verifier crashed' };
+          }
+          return {
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                status: 'completed',
+                parity: 'fail',
+                issues: [{
+                  severity: 'major',
+                  description: 'introduced bug',
+                  details: 'bad',
+                  sourceLocation: 'src/auth.c:1',
+                }],
+              },
+            },
+          };
+        }
+        return {};
+      });
+      env = await setupFlowTestWithTasks(repassLauncher, [SINGLE_AUTH_TASK], {
+        options: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+        },
+      });
+      const minorParity = {
+        status: 'completed' as const,
+        parity: 'partial' as const,
+        issues: [{
+          severity: 'minor' as const,
+          description: 'naming nit',
+          details: 'nit',
+          sourceLocation: 'src/auth.c:1',
+        }],
+      };
+      await env.ctx.targetChanges.begin(env.ctx.targetChanges.scopeForTask(SINGLE_AUTH_TASK.id));
+
+      env.ctx.parityResults.set(SINGLE_AUTH_TASK.id, minorParity);
+      repassMode = 'migrator-fail';
+      await runMinorRepassSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal);
+      expect(env.ctx.parityResults.get(SINGLE_AUTH_TASK.id)).toEqual(minorParity);
+
+      env.ctx.parityResults.set(SINGLE_AUTH_TASK.id, minorParity);
+      repassMode = 'major-regression';
+      await runMinorRepassSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal);
+      expect(env.ctx.parityResults.get(SINGLE_AUTH_TASK.id)).toEqual(minorParity);
+
+      env.ctx.parityResults.set(SINGLE_AUTH_TASK.id, minorParity);
+      repassMode = 'unusable-parity';
+      await expect(
+        runMinorRepassSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal),
+      ).rejects.toThrow(MigrationError);
     });
   });
 });
