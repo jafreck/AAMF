@@ -346,7 +346,7 @@ describe('Prompt ↔ contract static consistency', () => {
     const resolverBody = stripOutputSchemaSection(catalog.get('parity-failure-resolver').instructions);
     expect(resolverBody).toMatch(/Out-of-scope downstream callers/i);
     expect(resolverBody).toMatch(/scopeReduced.*true/i);
-    expect(resolverBody).toMatch(/already-migrated helper function inside `payload\.targetFiles`/i);
+    expect(resolverBody).toMatch(/already-migrated helper function inside `payload\.targetFiles` or in an already-migrated sibling file within the \*\*same compilation unit\*\*/i);
 
     const testWriterBody = stripOutputSchemaSection(catalog.get('test-writer').instructions);
     expect(testWriterBody).toMatch(/Targeted verification & unrelated test failures/i);
