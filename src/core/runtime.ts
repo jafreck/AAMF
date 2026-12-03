@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readdir, readFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import pLimit from 'p-limit';
 import { loadConfig, applyOverrides } from '../config/loader.js';
@@ -349,8 +350,16 @@ export class MigrationRuntime {
 
     const metricsCollector = new MetricsCollector();
     if (state.resumeCount > 0) {
-      const { totalLines } = await metricsCollector.loadFromJsonl(this.progressDir, state.metricsCount ?? 0);
-      state.metricsCount = Math.max(state.metricsCount ?? 0, totalLines);
+      const { totalLines, loaded } = await metricsCollector.loadFromJsonl(this.progressDir, 0);
+      state.metricsCount = totalLines;
+      if (loaded > 0) {
+        const resumedCostCache = metricsCollector.getCostAndCacheSummary();
+        await this.progress.setTokenUsage({
+          ...tokenTracker.toCheckpointData(),
+          costUsd: resumedCostCache.totalCost,
+          cacheHitRate: resumedCostCache.cacheHitRate,
+        });
+      }
     }
 
     const costEstimator = new CostEstimator();
@@ -582,7 +591,12 @@ export class MigrationRuntime {
               flowContext.phase4Snapshot.phase4DurationMs = phaseResult.duration;
               metricsCollector.setPhase4Snapshot(flowContext.phase4Snapshot);
             }
-            await this.progress.setTokenUsage(tokenTracker.toCheckpointData());
+            const costCache = metricsCollector.getCostAndCacheSummary();
+            await this.progress.setTokenUsage({
+              ...tokenTracker.toCheckpointData(),
+              costUsd: costCache.totalCost,
+              cacheHitRate: costCache.cacheHitRate,
+            });
           },
         },
       };
@@ -668,16 +682,22 @@ export class MigrationRuntime {
     };
 
     this.logger.event({ type: 'migration-completed', projectName: this.config.projectName, success: migrationResult.success, duration: totalDuration });
+    const finalCostCache = metricsCollector.getCostAndCacheSummary();
+    await this.progress.setTokenUsage({
+      ...tokenTracker.toCheckpointData(),
+      costUsd: finalCostCache.totalCost,
+      cacheHitRate: finalCostCache.cacheHitRate,
+    });
     this.progress.setCumulativeDuration(cumulativeDurationMs);
     await this.progress.finalize(migrationResult);
 
     // Write observability reports
+    const finalAggregates = metricsCollector.getAggregates(flowContext.peakConcurrency);
     try {
       await metricsCollector.writeSummary(this.progressDir, flowContext.peakConcurrency);
-      const aggregates = metricsCollector.getAggregates(flowContext.peakConcurrency);
       await reportGenerator.generate(
         this.paths.metricsDir, this.paths.reportsObservabilityDir,
-        metricsCollector.getMetrics(), aggregates,
+        metricsCollector.getMetrics(), finalAggregates,
         { quarantinedTasks: filteredQuarantined },
       );
     } catch (err) {
@@ -685,7 +705,7 @@ export class MigrationRuntime {
     }
 
     await this.logger.flush();
-    this.printSummary(migrationResult);
+    this.printSummary(migrationResult, finalAggregates);
     return migrationResult;
     } finally {
       await this.cleanupRuntimeResources();
@@ -731,6 +751,38 @@ export class MigrationRuntime {
     // Format status from checkpoint state
     const completedPhases = deriveCompletedPhases(state.__flowCheckpoint);
     const currentPhase = deriveCurrentPhase(state.__flowCheckpoint);
+
+    // Load summary metrics from invocations.jsonl (read-only, best-effort)
+    let aggregates: ReturnType<MetricsCollector['getAggregates']> | undefined;
+    try {
+      const collector = new MetricsCollector();
+      const { loaded } = await collector.loadFromJsonl(this.progressDir, 0);
+      if (loaded > 0) {
+        aggregates = collector.getAggregates();
+      }
+    } catch {
+      // Best-effort
+    }
+
+    // Inspect pending transaction journals (read-only, best-effort)
+    const pendingJournals: Array<{ scopeId: string; status: string }> = [];
+    try {
+      const journalDir = join(this.paths.stateDir ?? join(this.paths.root, 'state'), 'transaction-journal');
+      const files = (await readdir(journalDir)).filter(f => f.endsWith('.json'));
+      for (const file of files) {
+        try {
+          const parsed = JSON.parse(await readFile(join(journalDir, file), 'utf-8')) as Partial<TransactionJournalEntry>;
+          if (parsed.scopeId && parsed.status) {
+            pendingJournals.push({ scopeId: parsed.scopeId, status: parsed.status });
+          }
+        } catch {
+          pendingJournals.push({ scopeId: file, status: 'corrupt' });
+        }
+      }
+    } catch {
+      // No journal directory or unreadable
+    }
+
     let status = `\nProject: ${state.projectName}\n`;
     status += `Phase: ${currentPhase}/${MAX_PHASE}\n`;
     status += `Completed Phases: ${completedPhases.join(', ') || 'none'}\n`;
@@ -740,7 +792,32 @@ export class MigrationRuntime {
     if (state.quarantinedTasks && state.quarantinedTasks.length > 0) {
       status += `Quarantined Tasks: ${state.quarantinedTasks.length}\n`;
     }
-    status += `Token Usage: ${state.tokenUsage.total.toLocaleString()}\n`;
+    if (aggregates) {
+      const cachePct = (aggregates.cacheHitRate * 100).toFixed(1);
+      status += `Token Usage: ${state.tokenUsage.total.toLocaleString()} (Cost: ${CostEstimator.formatCost(aggregates.totalCost)}, Cache Hit: ${cachePct}%)\n`;
+      status += `Invocations: ${aggregates.totalInvocations} (Retries: ${aggregates.totalRetries})\n`;
+      if (aggregates.wastedRetryTokens > 0) {
+        status += `Wasted Retry Tokens: ${aggregates.wastedRetryTokens.toLocaleString()}\n`;
+      }
+      if (aggregates.duplicateResumeTokens > 0) {
+        status += `Duplicate Resume Tokens: ${aggregates.duplicateResumeTokens.toLocaleString()}\n`;
+      }
+    } else {
+      status += `Token Usage: ${state.tokenUsage.total.toLocaleString()}\n`;
+    }
+    if (pendingJournals.length > 0) {
+      const formatted = pendingJournals.map(j => `${j.scopeId} (${j.status})`).join(', ');
+      status += `Pending Transaction Journal: ${formatted}\n`;
+    }
+    if (state.terminalExhaustion) {
+      const te = state.terminalExhaustion;
+      const locParts = [
+        te.taskId ? `task=${te.taskId}` : undefined,
+        te.check ? `check=${te.check}` : undefined,
+      ].filter(Boolean);
+      const loc = locParts.length > 0 ? ` (${locParts.join(', ')})` : '';
+      status += `Terminal Exhaustion: ${te.reasonCode}${loc}${te.summary ? ` — ${te.summary}` : ''}\n`;
+    }
     status += `Started: ${state.startedAt}\n`;
     status += `Last Checkpoint: ${state.lastCheckpoint}\n`;
     status += `Resume Count: ${state.resumeCount}\n`;
@@ -824,7 +901,10 @@ export class MigrationRuntime {
     }
   }
 
-  private printSummary(result: MigrationResult): void {
+  private printSummary(
+    result: MigrationResult,
+    aggregates?: ReturnType<MetricsCollector['getAggregates']>,
+  ): void {
     console.log('\n' + '='.repeat(60));
     console.log(
       result.success
@@ -840,11 +920,19 @@ export class MigrationRuntime {
       console.log(`Total (all runs): ${formatDuration(result.cumulativeDuration)}`);
     }
     console.log(`Token Usage: ${result.tokenUsage.total.toLocaleString()}`);
-    
-    const model = this.config.models?.default ?? 'claude-sonnet-5.5';
-    const estimator = new CostEstimator();
-    const cost = estimator.estimateFromTotal(model, result.tokenUsage.total);
-    console.log(`Estimated Cost: ${CostEstimator.formatCost(cost.total)}`);
+
+    if (aggregates && aggregates.totalInvocations > 0) {
+      console.log(`Estimated Cost: ${CostEstimator.formatCost(aggregates.totalCost)}`);
+      const currentRun = aggregates.byRun[this.runId];
+      if (aggregates.runCount > 1 && currentRun !== undefined) {
+        console.log(`Current Run Cost: ${CostEstimator.formatCost(currentRun.costUsd)}`);
+      }
+    } else {
+      const model = this.config.models?.default ?? 'claude-sonnet-5.5';
+      const estimator = new CostEstimator();
+      const cost = estimator.estimateFromTotal(model, result.tokenUsage.total);
+      console.log(`Estimated Cost: ${CostEstimator.formatCost(cost.total)}`);
+    }
 
     console.log('\nPhases:');
     for (const phase of result.phases) {

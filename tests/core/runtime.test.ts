@@ -785,7 +785,149 @@ describe('MigrationRuntime', () => {
       expect(status).toContain('Failed Tasks: 1');
       expect(status).toContain('Blocked Tasks: 1');
       expect(status).toContain('Resume Count: 4');
+      expect(status).toContain('Terminal Exhaustion: task-retries-exhausted (task=failed)');
       await rm(root, { recursive: true, force: true });
+    });
+
+    it('enriches getStatus() with invocations.jsonl cost/cache/retry/waste metrics and pending transaction journals', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'aamf-status-rich-'));
+      const logger = new Logger({ logDir: join(root, 'logs'), level: 'error', console: false });
+      const checkpoint = new CheckpointManager(root, logger);
+      const state = await checkpoint.load('demo');
+      state.tokenUsage = { total: 10_000, byPhase: { 4: 10_000 }, byAgent: { 'code-migrator': 10_000 } };
+      await checkpoint.save(state);
+
+      // Write invocations.jsonl with 2 runs + retry + duplicate resume + cached tokens
+      const { MetricsCollector } = await import('../../src/observability/metrics-collector.js');
+      const mc = new MetricsCollector();
+      mc.record({
+        runId: 'run-a',
+        phase: 4,
+        taskId: 'task-1',
+        agentType: 'code-migrator',
+        invocationId: 'inv-a',
+        startTime: '2026-01-01T00:00:00.000Z',
+        endTime: '2026-01-01T00:00:05.000Z',
+        durationMs: 5000,
+        attemptNumber: 1,
+        maxAttempts: 3,
+        wasRetry: false,
+        status: 'failed',
+        model: 'claude-sonnet-5.5',
+        tokensPrompt: 4000,
+        tokensCompletion: 1000,
+        tokensTotal: 5000,
+        cachedTokens: 2000,
+        costUsd: 0.05,
+      });
+      await mc.writeJsonl(root);
+      mc.record({
+        runId: 'run-a',
+        phase: 4,
+        taskId: 'task-1',
+        agentType: 'code-migrator',
+        invocationId: 'inv-b',
+        startTime: '2026-01-01T00:00:10.000Z',
+        endTime: '2026-01-01T00:00:15.000Z',
+        durationMs: 5000,
+        attemptNumber: 2,
+        maxAttempts: 3,
+        wasRetry: true,
+        status: 'success',
+        model: 'claude-sonnet-5.5',
+        tokensPrompt: 4000,
+        tokensCompletion: 1000,
+        tokensTotal: 5000,
+        cachedTokens: 3000,
+        costUsd: 0.07,
+      });
+      await mc.writeJsonl(root);
+      mc.record({
+        runId: 'run-b',
+        phase: 4,
+        taskId: 'task-1',
+        agentType: 'code-migrator',
+        invocationId: 'inv-c',
+        startTime: '2026-01-01T00:01:00.000Z',
+        endTime: '2026-01-01T00:01:05.000Z',
+        durationMs: 5000,
+        attemptNumber: 1,
+        maxAttempts: 3,
+        wasRetry: false,
+        status: 'success',
+        model: 'claude-sonnet-5.5',
+        tokensPrompt: 4000,
+        tokensCompletion: 1000,
+        tokensTotal: 5000,
+        cachedTokens: 2500,
+        costUsd: 0.06,
+      });
+      await mc.writeJsonl(root);
+
+      // Write a pending transaction journal
+      const journalDir = join(root, 'state', 'transaction-journal');
+      await mkdir(journalDir, { recursive: true });
+      await writeFile(
+        join(journalDir, 'epoch-0.json'),
+        JSON.stringify({ scopeId: 'phase-4-epoch-0', status: 'active' }),
+        'utf-8',
+      );
+
+      const runtime = new MigrationRuntime() as any;
+      runtime.config = { projectName: 'demo' };
+      runtime.progressDir = root;
+      runtime.paths = { root, stateDir: join(root, 'state') };
+      runtime.checkpoint = new CheckpointManager(root, logger);
+
+      const status = await runtime.getStatus();
+      expect(status).toContain('Cost: $0.1800');
+      expect(status).toContain('Cache Hit: 62.5%');
+      expect(status).toContain('Invocations: 3 (Retries: 1)');
+      expect(status).toContain('Wasted Retry Tokens: 10,000');
+      expect(status).toContain('Duplicate Resume Tokens: 5,000');
+      expect(status).toContain('Pending Transaction Journal: phase-4-epoch-0 (active)');
+      await rm(root, { recursive: true, force: true });
+    });
+
+    it('prints cumulative and current-run cost in printSummary and falls back cleanly when aggregates are empty', () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        const runtime = new MigrationRuntime() as any;
+        runtime.config = { projectName: 'demo', models: { default: 'claude-sonnet-5.5' } };
+        runtime.runId = 'run-2';
+
+        const baseResult = {
+          success: true,
+          status: 'completed',
+          projectName: 'demo',
+          phases: [],
+          totalDuration: 1000,
+          tokenUsage: { total: 100_000, byPhase: {}, byAgent: {} },
+          failedTasks: [],
+          blockedTasks: [],
+        };
+
+        runtime.printSummary(baseResult, {
+          totalInvocations: 2,
+          totalCost: 0.45,
+          runCount: 2,
+          byRun: {
+            'run-1': { invocations: 1, tokens: 50_000, costUsd: 0.25, retries: 0 },
+            'run-2': { invocations: 1, tokens: 50_000, costUsd: 0.20, retries: 0 },
+          },
+        });
+        const output1 = logSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+        expect(output1).toContain('Estimated Cost: $0.4500');
+        expect(output1).toContain('Current Run Cost: $0.2000');
+
+        logSpy.mockClear();
+        runtime.printSummary(baseResult, undefined);
+        const output2 = logSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+        expect(output2).toContain('Estimated Cost: $');
+        expect(output2).not.toContain('Current Run Cost:');
+      } finally {
+        logSpy.mockRestore();
+      }
     });
 
     it('resets only from selected phase onward', async () => {

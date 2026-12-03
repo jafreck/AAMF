@@ -100,32 +100,56 @@ describe('CostEstimator', () => {
     expect(models).toContain('claude-sonnet-5');
   });
 
-  it('should calculate cached token cost at 50% of input price for claude-sonnet-5-5', () => {
+  it('should calculate cached token cost at 10% of input price for claude-sonnet-5-5', () => {
     const result = estimator.estimate('claude-sonnet-5-5', 0, 0, 1_000_000);
-    // input price = $3/M, cached = 50% = $1.50/M for 1M tokens
-    expect(result.cached).toBeCloseTo(1.50, 10);
-    expect(result.total).toBeCloseTo(1.50, 10);
+    // input price = $3/M, cached read = 10% = $0.30/M for 1M tokens
+    expect(result.cached).toBeCloseTo(0.30, 10);
+    expect(result.total).toBeCloseTo(0.30, 10);
   });
 
   it('should include cached cost in total', () => {
     const result = estimator.estimate('claude-sonnet-5-5', 1_000_000, 1_000_000, 1_000_000);
-    // All 1M prompt tokens are cached → input (non-cached) = 0, cached = 1.50, output = 15.00
+    // All 1M prompt tokens are cached → input (non-cached) = 0, cached = 0.30, output = 15.00
     expect(result.input).toBe(0);
     expect(result.output).toBe(15.00);
-    expect(result.cached).toBeCloseTo(1.50, 10);
-    expect(result.total).toBeCloseTo(16.50, 10);
+    expect(result.cached).toBeCloseTo(0.30, 10);
+    expect(result.total).toBeCloseTo(15.30, 10);
   });
 
   it('should correctly split cost between cached and non-cached input tokens', () => {
     // 2M prompt tokens total, 1M of which are cached
     const result = estimator.estimate('claude-sonnet-5-5', 2_000_000, 500_000, 1_000_000);
     // non-cached input: 1M * $3/M = $3.00
-    // cached input: 1M * $3/M * 0.5 = $1.50
+    // cached input: 1M * $3/M * 0.1 = $0.30
     // output: 500K * $15/M = $7.50
     expect(result.input).toBeCloseTo(3.00, 10);
-    expect(result.cached).toBeCloseTo(1.50, 10);
+    expect(result.cached).toBeCloseTo(0.30, 10);
     expect(result.output).toBeCloseTo(7.50, 10);
-    expect(result.total).toBeCloseTo(12.00, 10);
+    expect(result.total).toBeCloseTo(10.80, 10);
+  });
+
+  it('should apply per-model cache-write multipliers (1.25x for Claude, 1.0x for GPT/Gemini)', () => {
+    // Claude: 1M cache-write tokens at $3/M * 1.25 = $3.75
+    const claude = estimator.estimate('claude-sonnet-5.5', 1_000_000, 0, 0, 1_000_000);
+    expect(claude.input).toBeCloseTo(3.75, 10);
+    expect(claude.cached).toBe(0);
+    expect(claude.total).toBeCloseTo(3.75, 10);
+
+    // GPT: 1M cache-write tokens at $2/M * 1.0 = $2.00
+    const gpt = estimator.estimate('gpt-6.2-sol', 1_000_000, 0, 0, 1_000_000);
+    expect(gpt.input).toBeCloseTo(2.00, 10);
+    expect(gpt.total).toBeCloseTo(2.00, 10);
+  });
+
+  it('should respect custom cacheReadMultiplier and cacheWriteMultiplier in costOverrides', () => {
+    const custom = new CostEstimator({
+      'custom-cached': { input: 10.0, output: 20.0, cacheReadMultiplier: 0.25, cacheWriteMultiplier: 1.5 },
+    });
+    // 3M prompt = 1M fresh ($10) + 1M cache-write ($15) + 1M cache-read ($2.50), 0 output
+    const result = custom.estimate('custom-cached', 3_000_000, 0, 1_000_000, 1_000_000);
+    expect(result.input).toBeCloseTo(25.00, 10);
+    expect(result.cached).toBeCloseTo(2.50, 10);
+    expect(result.total).toBeCloseTo(27.50, 10);
   });
 
   it('should calculate correct pricing for claude-haiku-5.5', () => {

@@ -517,6 +517,12 @@ export async function runUnitOracleVerifyWithRecovery(
       PHASE.MIGRATION,
       unitTaskId,
     );
+    recoveryInv.extensions = {
+      ...recoveryInv.extensions,
+      attemptNumber: attempt,
+      maxAttempts,
+      invocationReason: 'parity-recovery',
+    };
     const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
 
     priorAttempts.push({
@@ -676,6 +682,12 @@ export async function runOracleVerifyWithRecovery(
         phase,
         taskId,
       );
+      recoveryInv.extensions = {
+        ...recoveryInv.extensions,
+        attemptNumber: attempt,
+        maxAttempts,
+        invocationReason: 'parity-recovery',
+      };
       const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
 
       priorAttempts.push({

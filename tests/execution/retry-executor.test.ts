@@ -493,6 +493,74 @@ describe('RetryExecutor', () => {
       expect(result.recoveryAttempted).toBe(true);
       expect(result.wasRetry).toBe(true);
     });
+
+    it('should tag invocationReason accurately across task retries, infra retries, and onExhausted recovery', async () => {
+      const seenReasons: Array<{ agent: string; attempt?: number; reason?: string }> = [];
+      let call = 0;
+      const launcher = async (inv: AgentInvocation): Promise<AgentResult> => {
+        call++;
+        seenReasons.push({
+          agent: inv.agent,
+          attempt: inv.extensions?.attemptNumber,
+          reason: inv.extensions?.invocationReason,
+        });
+        if (call === 1) {
+          // Transient rate-limit on attempt 1
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            exitCode: 1,
+            success: false,
+            outputPath: inv.outputPath,
+            error: '429 rate limit',
+            extensions: { failureKind: 'rate-limit' },
+          });
+        }
+        if (call === 2 || call === 3) {
+          // Logical failures exhausting maxAttempts=2
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            exitCode: 1,
+            success: false,
+            outputPath: inv.outputPath,
+            error: 'compile error',
+          });
+        }
+        // Recovery and post-recovery retry succeed
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          exitCode: 0,
+          success: true,
+          outputPath: inv.outputPath,
+        });
+      };
+
+      const logger = createSilentLogger(tempDir);
+      const executor = new RetryExecutor(launcher, logger, { sleep: async () => {} });
+      const result = await executor.executeWithRetry(makeInvocation(), {
+        maxAttempts: 2,
+        maxInfraRetries: 2,
+        initialDelayMs: 0,
+        onExhausted: async () => ({
+          agent: 'parity-failure-resolver',
+          contextPath: 'recovery.json',
+          outputPath: '',
+          phase: 4,
+          workItemId: 'task-001',
+        }),
+      });
+
+      expect(result.success).toBe(true);
+      expect(seenReasons).toEqual([
+        { agent: 'code-migrator', attempt: 1, reason: undefined },
+        { agent: 'code-migrator', attempt: 1, reason: 'infra-retry' },
+        { agent: 'code-migrator', attempt: 2, reason: 'task-retry' },
+        { agent: 'parity-failure-resolver', attempt: 1, reason: 'parity-recovery' },
+        { agent: 'code-migrator', attempt: 3, reason: 'task-retry' },
+      ]);
+    });
   });
 
   // ─── Independent Infrastructure Retry Budget ───────────────────────

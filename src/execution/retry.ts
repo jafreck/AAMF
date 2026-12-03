@@ -129,6 +129,7 @@ export class RetryExecutor {
     let totalAttempts = 0;
     let totalInfraRetries = 0;
     let recoveryAttempted = false;
+    let nextIsInfraRetry = false;
 
     const taskId = invocation.workItemId || undefined;
     const label = `${invocation.agent}${taskId ? ` (${taskId})` : ''}`;
@@ -184,18 +185,34 @@ export class RetryExecutor {
       },
       onInfraRetry: async (infraAttempt, err) => {
         totalInfraRetries += 1;
+        nextIsInfraRetry = true;
         if (err instanceof FailedInvocationError && options.onInfraRetry) {
           await options.onInfraRetry(infraAttempt, err.result.error ?? 'unknown error', err.result);
         }
       },
-      fn: async (attempt) => runInvocation({
-        ...invocation,
-        extensions: {
-          ...invocation.extensions,
-          attemptNumber: attempt,
-          maxAttempts: options.maxAttempts,
-        },
-      }),
+      fn: async (attempt) => {
+        const isInfraRetry = nextIsInfraRetry;
+        nextIsInfraRetry = false;
+        const preserveCallerMeta = options.maxAttempts === 1 && invocation.extensions?.attemptNumber !== undefined;
+        const effectiveAttempt = preserveCallerMeta ? invocation.extensions!.attemptNumber! : attempt;
+        const effectiveMaxAttempts = preserveCallerMeta
+          ? (invocation.extensions?.maxAttempts ?? options.maxAttempts)
+          : options.maxAttempts;
+        const effectiveReason = isInfraRetry
+          ? 'infra-retry'
+          : (!preserveCallerMeta && attempt > 1)
+            ? 'task-retry'
+            : (invocation.extensions?.invocationReason ?? (effectiveAttempt > 1 ? 'task-retry' : undefined));
+        return runInvocation({
+          ...invocation,
+          extensions: {
+            ...invocation.extensions,
+            attemptNumber: effectiveAttempt,
+            maxAttempts: effectiveMaxAttempts,
+            ...(effectiveReason ? { invocationReason: effectiveReason } : {}),
+          },
+        });
+      },
       onExhausted: options.onExhausted && taskId
         ? async (err) => {
             const errorStr = err instanceof FailedInvocationError
@@ -208,6 +225,7 @@ export class RetryExecutor {
             recoveryAttempted = true;
 
             const remainingInfra = Math.max(0, maxInfraRetries - totalInfraRetries);
+            let recNextIsInfraRetry = false;
             const recOutcome = await this.frameworkRetry.execute<AgentResult>({
               description: `${recoveryInvocation.agent} (${taskId})`,
               maxAttempts: 1,
@@ -224,16 +242,32 @@ export class RetryExecutor {
               },
               onInfraRetry: async (_n, e) => {
                 totalInfraRetries += 1;
+                recNextIsInfraRetry = true;
                 if (e instanceof FailedInvocationError && options.onInfraRetry) {
                   await options.onInfraRetry(totalInfraRetries, e.result.error ?? 'unknown error', e.result);
                 }
               },
-              fn: async () => runInvocation(recoveryInvocation),
+              fn: async () => {
+                const isInfra = recNextIsInfraRetry;
+                recNextIsInfraRetry = false;
+                return runInvocation({
+                  ...recoveryInvocation,
+                  extensions: {
+                    ...recoveryInvocation.extensions,
+                    attemptNumber: recoveryInvocation.extensions?.attemptNumber ?? 1,
+                    maxAttempts: recoveryInvocation.extensions?.maxAttempts ?? 1,
+                    invocationReason: isInfra
+                      ? 'infra-retry'
+                      : (recoveryInvocation.extensions?.invocationReason ?? 'parity-recovery'),
+                  },
+                });
+              },
             });
 
             if (recOutcome.success) {
               this.logger.info(`Recovery succeeded, retrying original task ${taskId}`);
               const retryRemainingInfra = Math.max(0, maxInfraRetries - totalInfraRetries);
+              let postRecNextIsInfraRetry = false;
               const postRecoveryOutcome = await this.frameworkRetry.execute<AgentResult>({
                 description: label,
                 maxAttempts: 1,
@@ -250,18 +284,24 @@ export class RetryExecutor {
                 },
                 onInfraRetry: async (_n, e) => {
                   totalInfraRetries += 1;
+                  postRecNextIsInfraRetry = true;
                   if (e instanceof FailedInvocationError && options.onInfraRetry) {
                     await options.onInfraRetry(totalInfraRetries, e.result.error ?? 'unknown error', e.result);
                   }
                 },
-                fn: async () => runInvocation({
-                  ...invocation,
-                  extensions: {
-                    ...invocation.extensions,
-                    attemptNumber: options.maxAttempts + 1,
-                    maxAttempts: options.maxAttempts,
-                  },
-                }),
+                fn: async () => {
+                  const isInfra = postRecNextIsInfraRetry;
+                  postRecNextIsInfraRetry = false;
+                  return runInvocation({
+                    ...invocation,
+                    extensions: {
+                      ...invocation.extensions,
+                      attemptNumber: options.maxAttempts + 1,
+                      maxAttempts: options.maxAttempts,
+                      invocationReason: isInfra ? 'infra-retry' : 'task-retry',
+                    },
+                  });
+                },
               });
               return postRecoveryOutcome.success ? (postRecoveryOutcome.result ?? null) : null;
             }

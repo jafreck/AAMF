@@ -58,6 +58,13 @@ export function parseCopilotJsonl(stdout: string): {
   failureKind?: 'rate-limit' | 'transport';
   retryAfterMs?: number;
   primaryErrorMessage?: string;
+  turnCount: number;
+  toolCallCount: number;
+  toolCallsByName: Record<string, number>;
+  toolOutputBytes: number;
+  filesModifiedCount?: number;
+  effectiveEffort?: string;
+  contextTier?: string;
 } {
   const parsed = frameworkParseCopilotJsonl(stdout);
 
@@ -125,16 +132,117 @@ export function parseCopilotJsonl(stdout: string): {
       }
     : undefined;
 
+  // Extract per-invocation telemetry from raw event stream
+  let assistantTurnCount = 0;
+  let modelCallCount = 0;
+  let toolOutputBytes = 0;
+  let effectiveEffort: string | undefined;
+  let contextTier: string | undefined;
+  const completedToolCounts: Record<string, number> = {};
+  const startedToolCounts: Record<string, number> = {};
+  const toolCallNameById = new Map<string, string>();
+  let completedToolTotal = 0;
+  let startedToolTotal = 0;
+
+  for (const evt of parsed.events) {
+    const data = evt.data && typeof evt.data === 'object' && !Array.isArray(evt.data)
+      ? (evt.data as Record<string, unknown>)
+      : undefined;
+
+    if (evt.type === 'assistant.turn_start') {
+      assistantTurnCount++;
+    } else if (evt.type === 'model.call_start') {
+      modelCallCount++;
+    } else if (evt.type === 'tool.execution_start' && data) {
+      const toolName = typeof data.toolName === 'string' && data.toolName.trim().length > 0
+        ? data.toolName
+        : typeof data.name === 'string' && data.name.trim().length > 0
+          ? data.name
+          : 'unknown';
+      if (typeof data.toolCallId === 'string' && data.toolCallId.length > 0 && toolName !== 'unknown') {
+        toolCallNameById.set(data.toolCallId, toolName);
+      }
+      startedToolCounts[toolName] = (startedToolCounts[toolName] ?? 0) + 1;
+      startedToolTotal++;
+    } else if (evt.type === 'tool.execution_complete' && data) {
+      const toolCallId = typeof data.toolCallId === 'string' ? data.toolCallId : undefined;
+      const toolName = typeof data.toolName === 'string' && data.toolName.trim().length > 0
+        ? data.toolName
+        : typeof data.name === 'string' && data.name.trim().length > 0
+          ? data.name
+          : (toolCallId ? toolCallNameById.get(toolCallId) : undefined) ?? 'unknown';
+      completedToolCounts[toolName] = (completedToolCounts[toolName] ?? 0) + 1;
+      completedToolTotal++;
+      const rawResult = data.result ?? data.output ?? data.toolResult;
+      if (typeof rawResult === 'string') {
+        toolOutputBytes += Buffer.byteLength(rawResult, 'utf-8');
+      } else if (rawResult && typeof rawResult === 'object') {
+        const resultObj = rawResult as Record<string, unknown>;
+        if (typeof resultObj.content === 'string' && resultObj.content.length > 0) {
+          toolOutputBytes += Buffer.byteLength(resultObj.content, 'utf-8');
+        } else if (typeof resultObj.detailedContent === 'string' && resultObj.detailedContent.length > 0) {
+          toolOutputBytes += Buffer.byteLength(resultObj.detailedContent, 'utf-8');
+        } else if (typeof resultObj.content !== 'string' && typeof resultObj.detailedContent !== 'string') {
+          const serialized = JSON.stringify(rawResult);
+          if (serialized) {
+            toolOutputBytes += Buffer.byteLength(serialized, 'utf-8');
+          }
+        }
+      }
+    } else if (evt.type === 'session.start' && data) {
+      const effortVal = typeof data.reasoningEffort === 'string'
+        ? data.reasoningEffort
+        : typeof data.effort === 'string'
+          ? data.effort
+          : undefined;
+      if (effortVal && effortVal.trim().length > 0) {
+        effectiveEffort = effortVal.trim();
+      }
+      if (typeof data.contextTier === 'string' && data.contextTier.trim().length > 0) {
+        contextTier = data.contextTier.trim();
+      }
+    }
+  }
+
+  const turnCount = assistantTurnCount > 0 ? assistantTurnCount : modelCallCount;
+  const toolCalls = parsed.toolCalls.map(({ name, status }) => ({ name, status }));
+  let toolCallCount: number;
+  let toolCallsByName: Record<string, number>;
+  if (completedToolTotal > 0) {
+    toolCallCount = completedToolTotal;
+    toolCallsByName = completedToolCounts;
+  } else if (startedToolTotal > 0) {
+    toolCallCount = startedToolTotal;
+    toolCallsByName = startedToolCounts;
+  } else {
+    // Legacy events (assistant.tool_call / assistant.tool_call_result) emit both 'called' and completion records
+    const completedLegacy = toolCalls.filter((tc) => tc.status !== 'called');
+    const sourceList = completedLegacy.length > 0 ? completedLegacy : toolCalls;
+    toolCallCount = sourceList.length;
+    toolCallsByName = {};
+    for (const tc of sourceList) {
+      toolCallsByName[tc.name] = (toolCallsByName[tc.name] ?? 0) + 1;
+    }
+  }
+  const filesModifiedCount = resultSummary?.codeChanges?.filesModified.length;
+
   return {
     events: parsed.events,
     textContent: parsed.textContent,
-    toolCalls: parsed.toolCalls.map(({ name, status }) => ({ name, status })),
+    toolCalls,
     resultSummary,
     errorEvents: parsed.errorEvents,
     sessionErrors,
     ...(failureKind !== undefined ? { failureKind } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(primaryErrorMessage !== undefined ? { primaryErrorMessage } : {}),
+    turnCount,
+    toolCallCount,
+    toolCallsByName,
+    toolOutputBytes,
+    ...(filesModifiedCount !== undefined ? { filesModifiedCount } : {}),
+    ...(effectiveEffort !== undefined ? { effectiveEffort } : {}),
+    ...(contextTier !== undefined ? { contextTier } : {}),
   };
 }
 

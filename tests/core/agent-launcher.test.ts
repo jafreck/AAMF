@@ -348,8 +348,11 @@ describe('AgentLauncher token usage post-processing', () => {
     const logDirectory = join(
       tempDir, '.aamf', 'migration', 'launcher-test', 'logs', 'agents', 'migration-planner', 'main',
     );
-    const [logFile] = (await readdir(logDirectory)).filter(file => file.endsWith('.log'));
-    expect(await readFile(join(logDirectory, logFile!), 'utf-8')).toContain(stdout);
+    const logFiles = await readdir(logDirectory);
+    const [eventsFile] = logFiles.filter(file => file.endsWith('.events.jsonl'));
+    expect(eventsFile).toBeDefined();
+    expect(logFiles.some(file => file.endsWith('.log'))).toBe(false);
+    expect(await readFile(join(logDirectory, eventsFile!), 'utf-8')).toContain('"type":"result"');
   });
 
   it('should use structured token usage only when no measured usage exists', async () => {

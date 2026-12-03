@@ -40,7 +40,19 @@ function makeAggregates(overrides?: Partial<MetricsAggregate>): MetricsAggregate
     retriesByPhase: {},
     totalTokens: 3000,
     totalCost: 0.09,
+    totalPromptTokens: 2000,
+    totalCompletionTokens: 1000,
+    totalFreshInputTokens: 2000,
     totalCachedTokens: 0,
+    totalCacheWriteTokens: 0,
+    cacheHitRate: 0,
+    zeroEditResolverCount: 0,
+    wastedRetryTokens: 0,
+    duplicateResumeTokens: 0,
+    costPerCompletedTask: 0.045,
+    tokensPerCompletedTask: 1500,
+    runCount: 1,
+    byRun: { 'run-001': { invocations: 2, tokens: 3000, costUsd: 0.09, retries: 0 } },
     totalPremiumRequests: 0,
     missingUsageCount: 0,
     tokensByAgent: { 'code-migrator': 1500, 'test-writer': 1500 },
@@ -303,18 +315,92 @@ describe('ReportGenerator', () => {
       expect(content).toContain('section test-writer');
     });
 
-    it('should show parallelism table with epoch seconds and concurrency', async () => {
+    it('should render run-length-encoded concurrency change-point intervals in UTC HH:MM:SS', async () => {
       const metrics = [makeMetric()];
+      // 1000s = 00:16:40 UTC, 1001s = 00:16:41, 1002s = 00:16:42, 1003s = 00:16:43
       const aggregates = makeAggregates({
         parallelismOverTime: [
           { epochSecond: 1000, concurrency: 1 },
           { epochSecond: 1001, concurrency: 3 },
+          { epochSecond: 1002, concurrency: 3 },
+          { epochSecond: 1003, concurrency: 3 },
         ],
       });
       await generator.generate(metricsDir, reportDir, metrics, aggregates);
       const content = await readFile(join(reportDir, 'index.md'), 'utf-8');
-      expect(content).toContain('| 1000 | 1 |');
-      expect(content).toContain('| 1001 | 3 |');
+      expect(content).toContain('| Interval (UTC) | Concurrency |');
+      expect(content).toContain('| 00:16:40 – 00:16:40 (1s) | 1 |');
+      expect(content).toContain('| 00:16:41 – 00:16:43 (3s) | 3 |');
+    });
+
+    it('should include UTC dates for multi-day parallelism intervals and deduplicate identical epoch seconds', async () => {
+      const metrics = [makeMetric()];
+      const day1 = Math.floor(Date.parse('2026-01-01T23:59:59Z') / 1000);
+      const day3 = Math.floor(Date.parse('2026-01-03T00:00:05Z') / 1000);
+      const aggregates = makeAggregates({
+        parallelismOverTime: [
+          { epochSecond: day1, concurrency: 1 },
+          { epochSecond: day1, concurrency: 2 },
+          { epochSecond: day3, concurrency: 1 },
+        ],
+      });
+      await generator.generate(metricsDir, reportDir, metrics, aggregates);
+      const content = await readFile(join(reportDir, 'index.md'), 'utf-8');
+      expect(content).toContain('| 2026-01-01 23:59:59 – 2026-01-01 23:59:59 (1s) | 2 |');
+      expect(content).toContain('| 2026-01-03 00:00:05 – 2026-01-03 00:00:05 (1s) | 1 |');
+    });
+
+    it('should render Efficiency & Waste Summary, Top 10 Most Expensive Tasks, and Tool Usage & Context Overhead', async () => {
+      const metrics = [
+        makeMetric({
+          taskId: 'task-expensive',
+          agentType: 'code-migrator',
+          tokensTotal: 50_000,
+          costUsd: 1.25,
+          durationMs: 12_000,
+          turnCount: 6,
+          toolCallCount: 10,
+          toolCallsByName: { view: 6, edit: 4 },
+          contextBytes: 4096,
+        }),
+        makeMetric({
+          taskId: 'task-cheap',
+          agentType: 'parity-verifier',
+          tokensTotal: 5_000,
+          costUsd: 0.10,
+          durationMs: 2_000,
+          turnCount: 2,
+          toolCallCount: 3,
+          toolCallsByName: { view: 3 },
+          contextBytes: 2048,
+        }),
+      ];
+      const aggregates = makeAggregates({
+        totalPromptTokens: 40_000,
+        totalCompletionTokens: 15_000,
+        totalFreshInputTokens: 10_000,
+        totalCachedTokens: 30_000,
+        totalCacheWriteTokens: 0,
+        cacheHitRate: 0.75,
+        wastedRetryTokens: 4_000,
+        duplicateResumeTokens: 1_500,
+        zeroEditResolverCount: 2,
+        costPerCompletedTask: 0.675,
+        tokensPerCompletedTask: 27_500,
+      });
+
+      await generator.generate(metricsDir, reportDir, metrics, aggregates);
+      const content = await readFile(join(reportDir, 'index.md'), 'utf-8');
+      expect(content).toContain('## Efficiency & Waste Summary');
+      expect(content).toContain('| Cache hit rate | 75.0% |');
+      expect(content).toContain('| Wasted retry tokens | 4,000 |');
+      expect(content).toContain('| Duplicate resume tokens | 1,500 |');
+      expect(content).toContain('| Zero-edit resolver count | 2 |');
+      expect(content).toContain('## Top 10 Most Expensive Tasks');
+      expect(content).toContain('| task-expensive | 1 | 50,000 | $1.2500 |');
+      expect(content).toContain('## Tool Usage & Context Overhead by Agent');
+      expect(content).toContain('| code-migrator | 6.0 | 10.0 | view(6), edit(4) | 4.0 |');
+      expect(content).toContain('| parity-verifier | 2.0 | 3.0 | view(3) | 2.0 |');
     });
 
     it('should show "No parallelism data" when parallelism buckets are empty', async () => {

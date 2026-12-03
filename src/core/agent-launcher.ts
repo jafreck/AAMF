@@ -358,7 +358,7 @@ export class AgentLauncher {
       this.projectRoot,
     );
 
-    // Copilot event summary
+    // Copilot event summary & telemetry
     if (parsedCopilot && parsedCopilot.events.length > 0) {
       agentResult.extensions.copilotEvents = {
         totalEvents: parsedCopilot.events.length,
@@ -366,6 +366,21 @@ export class AgentLauncher {
         resultSummary: parsedCopilot.resultSummary,
         errorCount: parsedCopilot.errorEvents.length,
       };
+      agentResult.extensions.turnCount = parsedCopilot.turnCount;
+      agentResult.extensions.toolCallCount = parsedCopilot.toolCallCount;
+      if (Object.keys(parsedCopilot.toolCallsByName).length > 0) {
+        agentResult.extensions.toolCallsByName = parsedCopilot.toolCallsByName;
+      }
+      agentResult.extensions.toolOutputBytes = parsedCopilot.toolOutputBytes;
+      if (parsedCopilot.filesModifiedCount !== undefined) {
+        agentResult.extensions.filesModifiedCount = parsedCopilot.filesModifiedCount;
+      }
+      if (parsedCopilot.effectiveEffort !== undefined) {
+        agentResult.extensions.effectiveEffort = parsedCopilot.effectiveEffort;
+      }
+      if (parsedCopilot.contextTier !== undefined) {
+        agentResult.extensions.contextTier = parsedCopilot.contextTier;
+      }
       if (!hasMeaningfulTokenUsage(agentResult.tokenUsage) && parsedCopilot.resultSummary?.tokenUsage) {
         agentResult.tokenUsage = parsedCopilot.resultSummary.tokenUsage;
         agentResult.extensions.tokenUsageSource = 'copilot-jsonl';
@@ -373,6 +388,13 @@ export class AgentLauncher {
       if (agentResult.extensions.premiumRequests == null && parsedCopilot.resultSummary?.premiumRequests != null) {
         agentResult.extensions.premiumRequests = parsedCopilot.resultSummary.premiumRequests;
       }
+    }
+
+    if (agentResult.extensions.filesModifiedCount !== undefined && agentResult.extensions.outputFiles !== undefined) {
+      agentResult.extensions.filesModifiedCount = Math.max(
+        agentResult.extensions.filesModifiedCount,
+        agentResult.extensions.outputFiles.length,
+      );
     }
 
     if (!hasMeaningfulTokenUsage(agentResult.tokenUsage) && parsedClaude?.tokenUsage) {
@@ -399,6 +421,15 @@ export class AgentLauncher {
       ) {
         agentResult.error = parsedCopilot.primaryErrorMessage;
       }
+    }
+
+    const isPreTransientInfra = preFailureKind === 'rate-limit' || preFailureKind === 'transport';
+    if (
+      agentResult.extensions.filesModifiedCount === undefined &&
+      agentResult.extensions.outputFiles !== undefined &&
+      (agentResult.extensions.outputFiles.length > 0 || !isPreTransientInfra)
+    ) {
+      agentResult.extensions.filesModifiedCount = agentResult.extensions.outputFiles.length;
     }
 
     const rawRetryAfterMs = agentResult.extensions.retryAfterMs

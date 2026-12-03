@@ -13,6 +13,7 @@ import type {
 } from '../context.js';
 import type {
   AgentResult,
+  InvocationReason,
   MigrationTask,
   PriorRecoveryAttempt,
   QuarantinedTaskRecord,
@@ -644,7 +645,14 @@ export async function runMigrateSubstep(
         attemptNumber: ctx.config.options.maxRetriesPerTask,
         ...taskScopePayload(task, ctx.config.source.path), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
-      return buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, task);
+      const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, task);
+      recoveryInv.extensions = {
+        ...recoveryInv.extensions,
+        attemptNumber: 1,
+        maxAttempts: 1,
+        invocationReason: 'parity-recovery',
+      };
+      return recoveryInv;
     },
   });
 
@@ -688,6 +696,9 @@ async function invokeParityVerifier(
   options?: {
     priorIssues?: Array<Record<string, unknown>>;
     modifiedFiles?: string[];
+    attemptNumber?: number;
+    maxAttempts?: number;
+    invocationReason?: InvocationReason;
   },
 ): Promise<AgentResult> {
   const parityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
@@ -697,9 +708,22 @@ async function invokeParityVerifier(
     ...(options?.priorIssues && options.priorIssues.length > 0 ? { priorIssues: options.priorIssues } : {}),
     ...(options?.modifiedFiles && options.modifiedFiles.length > 0 ? { modifiedFiles: options.modifiedFiles } : {}),
   });
+  const parityInv = buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id, task);
+  if (options && (
+    options.attemptNumber !== undefined
+    || options.maxAttempts !== undefined
+    || options.invocationReason !== undefined
+  )) {
+    parityInv.extensions = {
+      ...parityInv.extensions,
+      ...(options.attemptNumber !== undefined ? { attemptNumber: options.attemptNumber } : {}),
+      ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
+      ...(options.invocationReason !== undefined ? { invocationReason: options.invocationReason } : {}),
+    };
+  }
   const parityResult = await launchAgentWithInfraRetry(
     ctx,
-    buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id, task),
+    parityInv,
     signal,
   );
   return parityResult;
@@ -786,6 +810,12 @@ export async function runParityGateSubstep(
         ...taskScopePayload(task, ctx.config.source.path), remediationContext: toAgentRemediationContext(parityRemediation),
       });
       const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
+      recoveryInv.extensions = {
+        ...recoveryInv.extensions,
+        attemptNumber: attempt,
+        maxAttempts: maxParityRetries,
+        invocationReason: 'parity-recovery',
+      };
       const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
       const isNeedsReview = recoveryResult.extensions.structuredStatus === 'needs-review';
       const structuredOutputFiles = Array.isArray(recoveryResult.extensions.structuredOutput?.['outputFiles'])
@@ -831,6 +861,9 @@ export async function runParityGateSubstep(
       const reParityResult = await invokeParityVerifier(ctx, task, signal, {
         priorIssues: parityIssues.map(issue => ({ ...issue })),
         ...(resolverOutputFiles.length > 0 ? { modifiedFiles: resolverOutputFiles } : {}),
+        attemptNumber: attempt + 1,
+        maxAttempts: maxParityRetries + 1,
+        invocationReason: 'parity-recheck',
       });
       if (!isUsableParityResult(reParityResult)) {
         assertPhaseSuccess({
@@ -897,9 +930,16 @@ export async function runMinorRepassSubstep(
       remediationContext: toAgentRemediationContext(minorRemediation),
     });
     const preRepassTree = await ctx.targetChanges.captureSnapshotTree();
+    const repassInv = buildInvocation(ctx, 'code-migrator', repassCtx, PHASE.MIGRATION, task.id, task);
+    repassInv.extensions = {
+      ...repassInv.extensions,
+      attemptNumber: 1,
+      maxAttempts: 1,
+      invocationReason: 'minor-repass',
+    };
     const repassResult = await launchAgentWithInfraRetry(
       ctx,
-      buildInvocation(ctx, 'code-migrator', repassCtx, PHASE.MIGRATION, task.id, task),
+      repassInv,
       signal,
     );
     if (repassResult.success) {
@@ -907,6 +947,9 @@ export async function runMinorRepassSubstep(
       const reParityResult = await invokeParityVerifier(ctx, task, signal, {
         priorIssues: currentResult.issues.map(issue => ({ ...issue })),
         ...(repassModifiedFiles.length > 0 ? { modifiedFiles: repassModifiedFiles } : {}),
+        attemptNumber: 1,
+        maxAttempts: 1,
+        invocationReason: 'minor-repass',
       });
       if (!isUsableParityResult(reParityResult)) {
         await ctx.targetChanges.restoreSnapshotTree(preRepassTree);

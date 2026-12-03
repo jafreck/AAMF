@@ -557,6 +557,12 @@ export async function buildPhase3ContractsSubflow(
               PHASE.PLANNING,
               taskId,
             );
+            contractInv.extensions = {
+              ...contractInv.extensions,
+              attemptNumber: attempt,
+              maxAttempts: maxContractAttempts,
+              invocationReason: attempt > 1 ? 'contract-retry' : 'initial',
+            };
             const contractResult = await launchAgentWithInfraRetry(innerCtx, contractInv, c.signal);
 
             if (!contractResult.success) {

@@ -219,7 +219,7 @@ export function normalizeStructuredTokenUsage(raw: unknown): AgentResult['tokenU
   };
 }
 
-/** Shared helper: write stdout/stderr to a per-agent log file. */
+/** Shared helper: write agent invocation logs without duplicating JSONL event streams. */
 export async function writeAgentLog(
   logDir: string,
   agent: string,
@@ -232,15 +232,19 @@ export async function writeAgentLog(
   const targetDir = join(logDir, agent, taskId);
   await ensureDir(targetDir);
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const filename = invocationId ? `${invocationId}-${timestamp}.log` : `${timestamp}.log`;
-  const content = `=== STDOUT ===\n${stdout}\n\n=== STDERR ===\n${stderr}\n`;
-  await atomicWrite(join(targetDir, filename), content);
+  const prefix = invocationId ? `${invocationId}-${timestamp}` : timestamp;
 
   if (events && events.length > 0) {
-    const eventsFilename = invocationId ? `${invocationId}-${timestamp}.events.jsonl` : `${timestamp}.events.jsonl`;
     const eventsContent = events.map(e => JSON.stringify(e)).join('\n') + '\n';
-    await atomicWrite(join(targetDir, eventsFilename), eventsContent);
+    await atomicWrite(join(targetDir, `${prefix}.events.jsonl`), eventsContent);
+    if (stderr.trim().length > 0) {
+      await atomicWrite(join(targetDir, `${prefix}.stderr.log`), stderr);
+    }
+    return;
   }
+
+  const content = `=== STDOUT ===\n${stdout}\n\n=== STDERR ===\n${stderr}\n`;
+  await atomicWrite(join(targetDir, `${prefix}.log`), content);
 }
 
 export type OutputSnapshot = Map<string, string>;

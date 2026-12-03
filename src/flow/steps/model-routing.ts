@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { stat } from 'node:fs/promises';
 import type {
   AgentInvocation,
   AgentResult,
@@ -13,6 +14,7 @@ import type {
   RoutingDecision,
   ModelTier,
   InvocationMetric,
+  InvocationReason,
 } from '../../agents/types.js';
 import type { MigrationFlowContext } from '../context.js';
 import { assertAgentPhase, type PhaseId } from '../phases.js';
@@ -411,6 +413,15 @@ export function buildInvocation(
   };
 }
 
+const RETRY_INVOCATION_REASONS: ReadonlySet<InvocationReason> = new Set([
+  'infra-retry',
+  'task-retry',
+  'parity-recovery',
+  'parity-recheck',
+  'epoch-convergence',
+  'contract-retry',
+]);
+
 export async function launchAgentWithEvents(
   ctx: MigrationFlowContext,
   invocation: AgentInvocation,
@@ -420,6 +431,7 @@ export async function launchAgentWithEvents(
   const taggedInvocation = { ...invocation, invocationId };
   const startTime = new Date().toISOString();
   const taskId = invocation.workItemId || undefined;
+  const agentStatusKey = taskId ? `${invocation.agent}:${taskId}` : invocation.agent;
 
   ctx.logger.event({
     type: 'agent-launched', agent: invocation.agent,
@@ -430,10 +442,31 @@ export async function launchAgentWithEvents(
     throw new Error(`Agent ${invocation.agent} cancelled before launch`);
   }
 
+  const statusStartPromise = typeof ctx.progress?.setAgentStatus === 'function'
+    ? ctx.progress.setAgentStatus(agentStatusKey, 'running').catch(() => {})
+    : undefined;
+
   // Only forward this invocation's AbortSignal to the launcher so aborting one
   // invocation cancels only its own subprocess group rather than killing all
   // active processes across the entire run.
-  const result = await ctx.launcher.launchAgent(taggedInvocation, signal);
+  let result: AgentResult;
+  try {
+    result = await ctx.launcher.launchAgent(taggedInvocation, signal);
+  } finally {
+    if (statusStartPromise) {
+      await statusStartPromise;
+    }
+    if (typeof ctx.progress?.setAgentStatus === 'function') {
+      await ctx.progress.setAgentStatus(agentStatusKey, null).catch(() => {});
+    }
+  }
+
+  let contextBytes: number | undefined;
+  try {
+    contextBytes = (await stat(invocation.contextPath)).size;
+  } catch {
+    // Best-effort stat; context file may be synthetic in tests
+  }
 
   if (result.success) {
     ctx.logger.event({
@@ -471,6 +504,9 @@ export async function launchAgentWithEvents(
     : undefined;
   const attemptNumber = invocation.extensions?.attemptNumber ?? 1;
   const maxAttempts = invocation.extensions?.maxAttempts ?? 1;
+  const invocationReason: InvocationReason = invocation.extensions?.invocationReason
+    ?? (attemptNumber > 1 ? 'task-retry' : 'initial');
+  const wasRetry = attemptNumber > 1 || RETRY_INVOCATION_REASONS.has(invocationReason);
 
   const tokenUsageSource = result.extensions.tokenUsageSource
     ?? (result.tokenUsage ? undefined : 'unavailable' as const);
@@ -483,7 +519,8 @@ export async function launchAgentWithEvents(
     durationMs: result.duration,
     attemptNumber,
     maxAttempts,
-    wasRetry: attemptNumber > 1,
+    wasRetry,
+    invocationReason,
     status: result.success ? 'success' : 'failed',
     model,
     ...(effectiveEffort ? { effort: effectiveEffort } : {}),
@@ -498,17 +535,36 @@ export async function launchAgentWithEvents(
     ...(result.extensions.scenarioPromptSha256 ? { scenarioPromptSha256: result.extensions.scenarioPromptSha256 } : {}),
     ...(result.extensions.scenarioPromptByteLength != null ? { scenarioPromptByteLength: result.extensions.scenarioPromptByteLength } : {}),
     ...(result.extensions.promptDeliveryMode ? { promptDeliveryMode: result.extensions.promptDeliveryMode } : {}),
+    ...(result.extensions.turnCount != null ? { turnCount: result.extensions.turnCount } : {}),
+    ...(result.extensions.toolCallCount != null ? { toolCallCount: result.extensions.toolCallCount } : {}),
+    ...(result.extensions.toolCallsByName ? { toolCallsByName: result.extensions.toolCallsByName } : {}),
+    ...(result.extensions.toolOutputBytes != null ? { toolOutputBytes: result.extensions.toolOutputBytes } : {}),
+    ...(result.extensions.filesModifiedCount != null ? { filesModifiedCount: result.extensions.filesModifiedCount } : {}),
+    ...(contextBytes !== undefined ? { contextBytes } : {}),
+    ...(result.extensions.effectiveEffort ? { effectiveEffort: result.extensions.effectiveEffort } : {}),
+    ...(result.extensions.contextTier ? { contextTier: result.extensions.contextTier } : {}),
   };
 
   recordTokens(ctx, result, invocation.phase as PhaseId);
 
   ctx.metricsCollector.record(metric);
   try {
-    await ctx.metricsCollector.writeJsonl(ctx.paths.root);
+    await ctx.metricsCollector.writeJsonl(ctx.paths.root, metric);
     const st = ctx.checkpoint.getState();
     st.metricsCount = (st.metricsCount ?? 0) + 1;
   } catch {
     // Non-fatal
+  }
+
+  if (typeof ctx.progress?.setTokenUsage === 'function') {
+    const { totalCost, cacheHitRate } = typeof ctx.metricsCollector?.getCostAndCacheSummary === 'function'
+      ? ctx.metricsCollector.getCostAndCacheSummary()
+      : { totalCost: undefined, cacheHitRate: undefined };
+    await ctx.progress.setTokenUsage({
+      ...ctx.tokenTracker.toCheckpointData(),
+      ...(totalCost !== undefined ? { costUsd: totalCost } : {}),
+      ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+    }).catch(() => {});
   }
 
   return result;
