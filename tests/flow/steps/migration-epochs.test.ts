@@ -2085,4 +2085,49 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(committedFiles).toContain('src/t1.ts');
     expect(committedFiles).toContain('src/t2.ts');
   });
+
+  it('retries a transient logical test-writer failure before rolling back the epoch', async () => {
+    let testWriterAttempts = 0;
+    const task: MigrationTask = { ...makeTask('task-tw-retry'), targetFiles: ['src/mod.ts'] };
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'test-writer') {
+          testWriterAttempts++;
+          if (testWriterAttempts === 1) {
+            return {
+              ...base,
+              exitCode: 0,
+              success: false,
+              error: 'Agent reported status "needs-review"',
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'needs-review',
+                failureKind: 'review-required',
+                reviewRequired: true,
+              },
+            };
+          }
+          return base;
+        }
+        return base;
+      },
+      [task],
+      {
+        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+        options: {
+          executionMode: 'sync-epoch',
+          maxRetriesPerTask: 3,
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
+      },
+    );
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(testWriterAttempts).toBe(2);
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-tw-retry']);
+  });
 });
