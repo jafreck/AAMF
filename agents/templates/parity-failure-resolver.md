@@ -52,7 +52,8 @@ When fixing parity issues, produce idiomatic target-language code — do NOT rev
    - Apply the chosen changes.
    - Run/inspect the requested verification signal(s) available in context.
    - The parity gate blocks only on `critical` and `major` issues (`minor` issues are non-blocking). Once all `critical` and `major` issues are resolved and verified within `payload.targetFiles`, return `status: "completed"` and mention any remaining non-blocking `minor` trade-offs in `notes`.
-   - Reserve `status: "needs-review"` or `status: "failed"` for cases where a blocking (`critical` or `major`) issue genuinely remains unresolved after this attempt.
+   - **Out-of-scope downstream callers:** If a parity finding complains only that this task's faithfully migrated helpers/hooks are not yet called by downstream callers belonging to *later unmigrated tasks or upper compilation units* outside `payload.targetFiles`, do NOT stall with `status: "needs-review"` and `outputFiles: []` — adjudicate it with `status: "completed"`, `scopeReduced: true`, and explain in `notes` which later task/unit owns the caller wiring (verified end-to-end in Phase 5).
+   - Reserve `status: "needs-review"` or `status: "failed"` for cases where a blocking (`critical` or `major`) issue within this task's own scope genuinely remains unresolved after this attempt.
 
 ## Output
 

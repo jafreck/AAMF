@@ -84,9 +84,10 @@ Do NOT flag idiomatic target-language patterns as parity issues. A Rust `Result<
    - Check for unused imports or dead code in the target
 
 {{/if}}6. **Execution-Path Reachability** (severity guidance: `major`)
-   - For each module's public API entry points, verify that the internal functions/methods the source code calls are also called (directly or transitively) in the target
-   - Flag any function that exists in the target but is unreachable from the module's public API — especially when the equivalent source function IS reachable
-   - This detects "dead dispatch" where strategy selection, codec dispatch, or algorithm routing functions are defined but never wired into the call chain
+   - For public API entry points **owned by this task** (within `payload.targetFiles`), verify that the internal functions/methods the source code calls are also called (directly or transitively) in the target
+   - Flag any internal function within this task that is unreachable from a public entry point **that this task implements** — especially when the equivalent source function IS reachable
+   - This detects intra-task "dead dispatch" where strategy selection, codec dispatch, or algorithm routing functions are defined alongside their dispatcher but never wired into the call chain
+   - **Bottom-up migration rule:** Phase 4 migrates tasks bottom-up. Do **NOT** flag helper functions, hooks, or internal utilities in a lower-layer task as "unreachable" merely because their downstream callers belong to later tasks or upper compilation units that have not been migrated yet (cross-task end-to-end reachability is verified in Phase 5)
 
 7. **Semantic Effectiveness** (severity guidance: `critical`)
    - For modules performing data transformation (compression, encryption, encoding, hashing, serialization, format conversion, etc.), verify that the transformation is non-trivial

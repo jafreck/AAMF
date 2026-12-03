@@ -337,4 +337,14 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(embeddedSchema?.properties?.contracts).toBeDefined();
     expect(embeddedSchema?.properties?.errorTypes).toBeDefined();
   });
+
+  it('scopes Phase 4 reachability to task-owned entry points and allows scopeReduced adjudication for unmigrated downstream callers', () => {
+    const parityBody = stripOutputSchemaSection(catalog.get('parity-verifier').instructions);
+    expect(parityBody).toMatch(/Bottom-up migration rule/i);
+    expect(parityBody).toMatch(/downstream callers belong to later tasks or upper compilation units/i);
+
+    const resolverBody = stripOutputSchemaSection(catalog.get('parity-failure-resolver').instructions);
+    expect(resolverBody).toMatch(/Out-of-scope downstream callers/i);
+    expect(resolverBody).toMatch(/scopeReduced.*true/i);
+  });
 });
