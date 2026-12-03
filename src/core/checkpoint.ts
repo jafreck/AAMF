@@ -72,6 +72,13 @@ export interface CheckpointFailedTask {
   recoveryAttempted: boolean;
 }
 
+/** Persisted frozen epoch plan so Phase 4 resumes never renumber epoch IDs. */
+export interface FrozenEpochPlanEntry {
+  index: number;
+  levels: number[];
+  taskIds: string[];
+}
+
 /**
  * Persisted checkpoint state stored in `state/checkpoint.json`.
  *
@@ -111,6 +118,14 @@ export interface CheckpointState {
   subflowCheckpoints?: Record<string, SubflowCheckpointRecord>;
   /** Earliest phase whose executable snapshot must remain invalidated until next load. */
   invalidatedFromPhase?: number;
+  /** Per-subflow execution prefixes invalidated by scoped rollbacks, stripped during Cadre unwinding saves. */
+  invalidatedSubflowPrefixes?: Record<string, string[]>;
+  /** Frozen Phase 4 sync-epoch plan persisted on first build so resume preserves epoch numbering. */
+  frozenEpochPlan?: FrozenEpochPlanEntry[];
+  /** Shadow-Git working tree OID of the last accepted mid-epoch batch (for clean-tree resume checks). */
+  acceptedWorkingTreeOid?: string;
+  /** Shadow-Git working tree OID captured at the start of a multi-batch epoch (for full epoch Git diff at commit). */
+  epochBaselineTreeOid?: string;
 }
 
 const CHECKPOINT_VERSION = 2;
@@ -152,6 +167,131 @@ export function deriveCurrentPhase(flowCheckpoint: unknown): number {
   return completed[completed.length - 1]! + 1;
 }
 
+/**
+ * Derive Cadre's full checkpoint flowId (`state.checkpointId`) for a live
+ * execution context. Inside nested subflows, `flowCtx.flowId` is the short
+ * child flow ID (e.g. `phase-4-sync-epoch`), while Cadre checkpoints under
+ * `[...executionPathPrefix, flow.id].join('/')`.
+ */
+export function resolveCheckpointFlowId(
+  flowCtx: { flowId: string; executionPath: readonly string[] },
+): string {
+  const idx = flowCtx.executionPath.lastIndexOf(flowCtx.flowId);
+  if (idx >= 0) {
+    return flowCtx.executionPath.slice(0, idx + 1).join('/');
+  }
+  return flowCtx.flowId;
+}
+
+function matchesSnapshotFlowId(snapshotFlowId: string, refFlowId: string): boolean {
+  return snapshotFlowId === refFlowId || snapshotFlowId.endsWith(`/${refFlowId}`);
+}
+
+function normalizeExecutionIdForSnapshot(
+  snapshotFlowId: string,
+  refFlowId: string,
+  executionId: string,
+): string {
+  if (snapshotFlowId !== refFlowId && executionId.startsWith(`${refFlowId}/`)) {
+    return `${snapshotFlowId}${executionId.slice(refFlowId.length)}`;
+  }
+  return executionId;
+}
+
+/** Return whether a Cadre execution/output key matches an invalidated execution prefix. */
+export function matchesExecutionPrefix(id: string, prefix: string): boolean {
+  if (prefix.endsWith('/') || prefix.endsWith('-')) {
+    return id.startsWith(prefix) || id.includes(`/${prefix}`);
+  }
+  return (
+    id === prefix ||
+    id.startsWith(`${prefix}/`) ||
+    id.endsWith(`/${prefix}`) ||
+    id.includes(`/${prefix}/`)
+  );
+}
+
+function deriveRelativePrefixesForSnapshot(
+  snapshotFlowId: string,
+  prefixes: readonly string[],
+): string[] {
+  const relative: string[] = [];
+  for (const prefix of prefixes) {
+    const slashIdx = prefix.indexOf('/');
+    if (slashIdx > 0) {
+      const leading = prefix.slice(0, slashIdx);
+      if (matchesSnapshotFlowId(snapshotFlowId, leading)) {
+        const rest = prefix.slice(slashIdx + 1);
+        if (rest.length > 0) relative.push(rest);
+        continue;
+      }
+    }
+    if (snapshotFlowId && prefix.startsWith(`${snapshotFlowId}/`)) {
+      const rest = prefix.slice(snapshotFlowId.length + 1);
+      if (rest.length > 0) relative.push(rest);
+    }
+  }
+  return relative;
+}
+
+/**
+ * Strip all execution IDs, execution outputs, and step outputs matching any
+ * recorded invalidated prefix from a subflow snapshot, preserving all other
+ * (previously committed) epochs/batches.
+ */
+export function stripSubflowSnapshotPrefixes(
+  snapshot: SerialisableFlowSnapshot,
+  prefixes: readonly string[],
+): SerialisableFlowSnapshot {
+  if (prefixes.length === 0) return snapshot;
+  const matchesAny = (id: string) => prefixes.some(p => matchesExecutionPrefix(id, p));
+  const relativePrefixes = deriveRelativePrefixesForSnapshot(snapshot.flowId, prefixes);
+  const matchesRelativeOrFull = (key: string) =>
+    matchesAny(key) || relativePrefixes.some(p => matchesExecutionPrefix(key, p));
+
+  const removedExecutionIds: string[] = [];
+  const completedExecutionIds: string[] = [];
+  for (const id of snapshot.completedExecutionIds) {
+    if (matchesAny(id)) {
+      removedExecutionIds.push(id);
+    } else {
+      completedExecutionIds.push(id);
+    }
+  }
+
+  const executionOutputs: Record<string, unknown> = {};
+  if (snapshot.executionOutputs) {
+    for (const [key, value] of Object.entries(snapshot.executionOutputs)) {
+      if (matchesAny(key)) {
+        removedExecutionIds.push(key);
+      } else {
+        executionOutputs[key] = value;
+      }
+    }
+  }
+
+  const outputs: Record<string, unknown> = {};
+  if (snapshot.outputs) {
+    for (const [key, value] of Object.entries(snapshot.outputs)) {
+      if (matchesRelativeOrFull(key)) continue;
+      const ownedByRemoved = removedExecutionIds.some(id => id === key || id.endsWith(`/${key}`));
+      if (ownedByRemoved) {
+        const ownedBySurviving = completedExecutionIds.some(id => id === key || id.endsWith(`/${key}`));
+        if (!ownedBySurviving) continue;
+      }
+      outputs[key] = value;
+    }
+  }
+  return {
+    ...snapshot,
+    status: snapshot.status === 'failed' ? 'running' : snapshot.status,
+    error: snapshot.status === 'failed' ? undefined : snapshot.error,
+    completedExecutionIds,
+    outputs,
+    executionOutputs,
+  };
+}
+
 function toPersistedState(state: CheckpointState): CheckpointState {
   const persisted: CheckpointState = {
     projectName: state.projectName,
@@ -183,6 +323,18 @@ function toPersistedState(state: CheckpointState): CheckpointState {
     persisted.subflowCheckpoints = state.subflowCheckpoints;
   }
   if (state.invalidatedFromPhase !== undefined) persisted.invalidatedFromPhase = state.invalidatedFromPhase;
+  if (state.invalidatedSubflowPrefixes && Object.keys(state.invalidatedSubflowPrefixes).length > 0) {
+    persisted.invalidatedSubflowPrefixes = state.invalidatedSubflowPrefixes;
+  }
+  if (state.frozenEpochPlan && state.frozenEpochPlan.length > 0) {
+    persisted.frozenEpochPlan = state.frozenEpochPlan;
+  }
+  if (state.acceptedWorkingTreeOid !== undefined) {
+    persisted.acceptedWorkingTreeOid = state.acceptedWorkingTreeOid;
+  }
+  if (state.epochBaselineTreeOid !== undefined) {
+    persisted.epochBaselineTreeOid = state.epochBaselineTreeOid;
+  }
   return persisted;
 }
 
@@ -522,9 +674,14 @@ export class CheckpointManager {
       state.terminalExhaustion = undefined;
     }
 
-    state.tokenUsage = { total: 0, byPhase: {}, byAgent: {} };
-    state.metricsCount = 0;
-    state.cumulativeDurationMs = 0;
+    // Preserve prior-phase token accounting (< fromPhase), cumulative duration,
+    // and metricsCount; only drop phase >= fromPhase token entries and recompute total.
+    for (const phaseKey of Object.keys(state.tokenUsage.byPhase)) {
+      if (Number(phaseKey) >= fromPhase) {
+        delete state.tokenUsage.byPhase[Number(phaseKey)];
+      }
+    }
+    state.tokenUsage.total = Object.values(state.tokenUsage.byPhase).reduce((sum, n) => sum + n, 0);
 
     this.clearPhaseStateFrom(state, fromPhase, nodeIdToPhase);
 
@@ -563,25 +720,23 @@ export class CheckpointManager {
     const state = this.getState();
 
     // 1. Prune matching execution IDs in the target subflow snapshot (if specified)
-    if (options.subflowKey && state.subflowCheckpoints?.[options.subflowKey]) {
-      const record = state.subflowCheckpoints[options.subflowKey]!;
+    //    and record the invalidated prefix so Cadre's unwinding save strips only
+    //    the rolled-back epoch/batch without wiping prior committed epochs/batches.
+    if (options.subflowKey) {
       const prefix = options.executionPrefix;
       if (prefix) {
-        const matches = (id: string) => id === prefix || id.startsWith(prefix) || id.includes(`/${prefix}`);
-        record.snapshot.completedExecutionIds = record.snapshot.completedExecutionIds.filter(id => !matches(id));
-        if (record.snapshot.executionOutputs) {
-          for (const key of Object.keys(record.snapshot.executionOutputs)) {
-            if (matches(key)) delete record.snapshot.executionOutputs[key];
-          }
+        if (state.subflowCheckpoints?.[options.subflowKey]) {
+          const record = state.subflowCheckpoints[options.subflowKey]!;
+          record.snapshot = stripSubflowSnapshotPrefixes(record.snapshot, [prefix]);
+          record.snapshot.status = 'running';
+          record.snapshot.error = undefined;
         }
-        if (record.snapshot.outputs) {
-          for (const key of Object.keys(record.snapshot.outputs)) {
-            if (matches(key)) delete record.snapshot.outputs[key];
-          }
+        state.invalidatedSubflowPrefixes ??= {};
+        const existing = state.invalidatedSubflowPrefixes[options.subflowKey] ?? [];
+        if (!existing.includes(prefix)) {
+          state.invalidatedSubflowPrefixes[options.subflowKey] = [...existing, prefix];
         }
-        record.snapshot.status = 'running';
-        record.snapshot.error = undefined;
-      } else {
+      } else if (state.subflowCheckpoints?.[options.subflowKey]) {
         delete state.subflowCheckpoints[options.subflowKey];
       }
     }
@@ -633,7 +788,21 @@ export class CheckpointManager {
       }
     }
 
-    state.invalidatedFromPhase = Math.min(state.invalidatedFromPhase ?? options.ownerPhase, options.ownerPhase);
+    // Do NOT set `state.invalidatedFromPhase` for scoped subflow prefix invalidations
+    // (which would cause SubflowCheckpointAdapter.save() to delete the entire subflow snapshot),
+    // and for topLevelNodeId invalidations only invalidate strictly later phases so earlier
+    // completed nodes in the same phase (e.g. phase-3-strategy/reproject before phase-3-scaffold)
+    // survive Cadre's unwinding save.
+    if (options.subflowKey && options.executionPrefix) {
+      // Scoped subflow prefix invalidation is handled via `invalidatedSubflowPrefixes`.
+    } else if (options.topLevelNodeId) {
+      const nextPhase = options.ownerPhase + 1;
+      if (nextPhase <= MAX_PHASE) {
+        state.invalidatedFromPhase = Math.min(state.invalidatedFromPhase ?? nextPhase, nextPhase);
+      }
+    } else {
+      state.invalidatedFromPhase = Math.min(state.invalidatedFromPhase ?? options.ownerPhase, options.ownerPhase);
+    }
     await this.save(state);
   }
 
@@ -677,7 +846,7 @@ export class CheckpointManager {
     if (ref.subflowKey) {
       state.subflowCheckpoints ??= {};
       const existing = state.subflowCheckpoints[ref.subflowKey];
-      if (!existing || existing.snapshot.flowId !== ref.flowId) {
+      if (!existing || !matchesSnapshotFlowId(existing.snapshot.flowId, ref.flowId)) {
         state.subflowCheckpoints[ref.subflowKey] = {
           ownerPhase: ref.ownerPhase,
           snapshot: {
@@ -693,16 +862,26 @@ export class CheckpointManager {
       } else {
         existing.snapshot.outputs ??= {};
         existing.snapshot.executionOutputs ??= {};
-        if (!existing.snapshot.completedExecutionIds.includes(ref.executionId)) {
-          existing.snapshot.completedExecutionIds.push(ref.executionId);
+        const normalizedExecId = normalizeExecutionIdForSnapshot(
+          existing.snapshot.flowId,
+          ref.flowId,
+          ref.executionId,
+        );
+        if (!existing.snapshot.completedExecutionIds.includes(normalizedExecId)) {
+          existing.snapshot.completedExecutionIds.push(normalizedExecId);
         }
         existing.snapshot.updatedAt = now;
       }
     } else {
       const snapshot = this.ensureFlowSnapshot(state);
-      if (snapshot.flowId === ref.flowId) {
-        if (!snapshot.completedExecutionIds.includes(ref.executionId)) {
-          snapshot.completedExecutionIds.push(ref.executionId);
+      if (matchesSnapshotFlowId(snapshot.flowId, ref.flowId)) {
+        const normalizedExecId = normalizeExecutionIdForSnapshot(
+          snapshot.flowId,
+          ref.flowId,
+          ref.executionId,
+        );
+        if (!snapshot.completedExecutionIds.includes(normalizedExecId)) {
+          snapshot.completedExecutionIds.push(normalizedExecId);
         }
         snapshot.updatedAt = now;
       }
@@ -717,13 +896,29 @@ export class CheckpointManager {
     const state = this.getState();
     if (ref.subflowKey) {
       const record = state.subflowCheckpoints?.[ref.subflowKey];
-      if (!record || record.snapshot.flowId !== ref.flowId) return false;
-      return record.snapshot.completedExecutionIds.includes(ref.executionId);
+      if (!record || !matchesSnapshotFlowId(record.snapshot.flowId, ref.flowId)) return false;
+      const normalizedExecId = normalizeExecutionIdForSnapshot(
+        record.snapshot.flowId,
+        ref.flowId,
+        ref.executionId,
+      );
+      return (
+        record.snapshot.completedExecutionIds.includes(normalizedExecId) ||
+        record.snapshot.completedExecutionIds.includes(ref.executionId)
+      );
     }
-    if (!isFlowCheckpointSnapshot(state.__flowCheckpoint) || state.__flowCheckpoint.flowId !== ref.flowId) {
+    if (!isFlowCheckpointSnapshot(state.__flowCheckpoint) || !matchesSnapshotFlowId(state.__flowCheckpoint.flowId, ref.flowId)) {
       return false;
     }
-    return state.__flowCheckpoint.completedExecutionIds.includes(ref.executionId);
+    const normalizedExecId = normalizeExecutionIdForSnapshot(
+      state.__flowCheckpoint.flowId,
+      ref.flowId,
+      ref.executionId,
+    );
+    return (
+      state.__flowCheckpoint.completedExecutionIds.includes(normalizedExecId) ||
+      state.__flowCheckpoint.completedExecutionIds.includes(ref.executionId)
+    );
   }
 
   async resetAll(projectName = this.getState().projectName): Promise<void> {
@@ -771,6 +966,9 @@ export class CheckpointManager {
       state.quarantinedTasks = undefined;
       state.completedTaskDurationsMs = [];
       state.parityResults = undefined;
+      state.frozenEpochPlan = undefined;
+      state.acceptedWorkingTreeOid = undefined;
+      state.epochBaselineTreeOid = undefined;
     }
     if (state.subflowCheckpoints) {
       for (const [key, rec] of Object.entries(state.subflowCheckpoints)) {
@@ -780,6 +978,21 @@ export class CheckpointManager {
       }
       if (Object.keys(state.subflowCheckpoints).length === 0) {
         state.subflowCheckpoints = undefined;
+      }
+    }
+    if (state.invalidatedSubflowPrefixes) {
+      for (const key of Object.keys(state.invalidatedSubflowPrefixes)) {
+        const match = /^phase-(\d+)/.exec(key);
+        const phaseNum = match ? Number(match[1]) : undefined;
+        if (
+          (phaseNum !== undefined && phaseNum >= fromPhase) ||
+          !state.subflowCheckpoints?.[key]
+        ) {
+          delete state.invalidatedSubflowPrefixes[key];
+        }
+      }
+      if (Object.keys(state.invalidatedSubflowPrefixes).length === 0) {
+        state.invalidatedSubflowPrefixes = undefined;
       }
     }
     if (state.__flowCheckpoint && typeof state.__flowCheckpoint === 'object') {
@@ -910,6 +1123,18 @@ export class CheckpointManager {
     state.migrationIdentity ??= undefined;
     state.terminalExhaustion ??= undefined;
     state.invalidatedFromPhase ??= undefined;
+    if (state.invalidatedSubflowPrefixes && typeof state.invalidatedSubflowPrefixes !== 'object') {
+      state.invalidatedSubflowPrefixes = undefined;
+    }
+    if (state.frozenEpochPlan && !Array.isArray(state.frozenEpochPlan)) {
+      state.frozenEpochPlan = undefined;
+    }
+    if (state.acceptedWorkingTreeOid !== undefined && typeof state.acceptedWorkingTreeOid !== 'string') {
+      state.acceptedWorkingTreeOid = undefined;
+    }
+    if (state.epochBaselineTreeOid !== undefined && typeof state.epochBaselineTreeOid !== 'string') {
+      state.epochBaselineTreeOid = undefined;
+    }
     if (state.quarantinedTasks && !Array.isArray(state.quarantinedTasks)) {
       state.quarantinedTasks = undefined;
     }

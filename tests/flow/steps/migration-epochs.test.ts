@@ -6,6 +6,7 @@
  * build/test at epoch boundaries, and convergence recovery.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { TargetIndexer } from '../../../src/core/target-indexer.js';
@@ -15,7 +16,7 @@ import {
   computeEpochs,
 } from '../../../src/flow/steps/migration.js';
 import { buildWaveRecoveryTask } from '../../../src/flow/steps/phase4-substeps.js';
-import { MigrationError } from '../../../src/flow/steps/shared.js';
+import { MigrationError, ensureGitRepositoryReady } from '../../../src/flow/steps/shared.js';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
@@ -1863,6 +1864,10 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
     );
 
+    const flow = await buildPhase4Subflow(env.flowCtx);
+    expect(flow.nodes.some(n => n.id === 'epoch-0-parity-gate-task-a')).toBe(true);
+    expect(flow.nodes.some(n => n.id === 'epoch-0-parity-gate-task-b')).toBe(true);
+
     const result = await runPhase4(env);
     expect(result.status).toBe('completed');
     expect(maxConcurrentResolvers).toBe(1);
@@ -1871,5 +1876,211 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     const parityEndB = events.indexOf('parity-end:task-b');
     expect(firstResolverIdx).toBeGreaterThan(parityEndA);
     expect(firstResolverIdx).toBeGreaterThan(parityEndB);
+  });
+
+  it('persists frozenEpochPlan and reuses it across resume even when levelsPerSync changes', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('t1'), targetFiles: ['src/t1.ts'] },
+      { ...makeTask('t2', ['t1']), targetFiles: ['src/t2.ts'] },
+      { ...makeTask('t3', ['t2']), targetFiles: ['src/t3.ts'] },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+      },
+    });
+
+    // First build freezes 3 single-task epochs
+    const firstFlow = await buildPhase4Subflow(env.flowCtx);
+    expect(env.checkpoint.getState().frozenEpochPlan).toEqual([
+      { index: 0, levels: [0], taskIds: ['t1'] },
+      { index: 1, levels: [1], taskIds: ['t2'] },
+      { index: 2, levels: [2], taskIds: ['t3'] },
+    ]);
+    expect(firstFlow.nodes.some(n => n.id === 'epoch-2-commit')).toBe(true);
+
+    // Mutate config levelsPerSync=3 before resume — frozenEpochPlan must preserve 3 epochs
+    env.ctx.config.options.epochControl = {
+      ...env.ctx.config.options.epochControl,
+      levelsPerSync: 3,
+      testEveryNEpochs: 1,
+      preferCompilationUnitClosure: false,
+      maxConvergenceIterations: 1,
+    };
+    const resumedFlow = await buildPhase4Subflow(env.flowCtx);
+    expect(resumedFlow.nodes.some(n => n.id === 'epoch-2-commit')).toBe(true);
+    expect(env.ctx.phase4Snapshot?.plannedEpochCount).toBe(3);
+  });
+
+  it('checkpoints multi-batch epochs per batch so Batch 0 survives Batch 1 failure and clean-tree resume accepts matching acceptedWorkingTreeOid', async () => {
+    let failT2 = true;
+    const migratedCounts: Record<string, number> = {};
+    const tasks: MigrationTask[] = [
+      { ...makeTask('t1'), targetFiles: ['src/t1.ts'] },
+      { ...makeTask('t2', ['t1']), targetFiles: ['src/t2.ts'] },
+    ];
+
+    const baseLauncher = createMockLauncher();
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        if (inv.workItemId === 't2' && failT2 && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
+          if (inv.agent === 'code-migrator') {
+            migratedCounts[inv.workItemId] = (migratedCounts[inv.workItemId] ?? 0) + 1;
+          }
+          const base = await baseLauncher(inv);
+          return { ...base, success: false, exitCode: 1, error: 't2 failed' };
+        }
+        if (inv.agent === 'code-migrator') {
+          migratedCounts[inv.workItemId] = (migratedCounts[inv.workItemId] ?? 0) + 1;
+          const targetRel = inv.workItemId === 't1' ? 'src/t1.ts' : 'src/t2.ts';
+          await mkdir(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
+          await writeFile(join(env.ctx.config.target.outputPath, targetRel), `export const ${inv.workItemId} = true;\n`, 'utf-8');
+        }
+        return baseLauncher(inv);
+      },
+      tasks,
+      {
+        options: {
+          executionMode: 'sync-epoch',
+          maxRetriesPerTask: 1,
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+          epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+          git: {
+            enabled: true,
+            autoInit: true,
+            commitPerTask: false,
+            allowEmptyTaskCommits: false,
+            authorName: 'AAMF Test',
+            authorEmail: 'test@local.invalid',
+          },
+        },
+      },
+    );
+
+    const flow = await buildPhase4Subflow(env.flowCtx);
+    expect(flow.nodes.some(n => n.id === 'epoch-0-tasks-batch-0-parity-gate-t1')).toBe(true);
+    expect(flow.nodes.some(n => n.id === 'epoch-0-tasks-batch-1-parity-gate-t2')).toBe(true);
+
+    await ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true });
+
+    // Run 1: Batch 0 (t1) succeeds and is checkpointed; Batch 1 (t2) fails
+    await expect(runPhase4(env)).rejects.toThrow(/t2/);
+    expect(migratedCounts['t1']).toBe(1);
+    expect(migratedCounts['t2']).toBeGreaterThanOrEqual(1);
+    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeDefined();
+
+    // Batch 0 file survived on disk after Batch 1 rollback
+    const t1Content = await readFile(join(env.ctx.config.target.outputPath, 'src', 't1.ts'), 'utf-8');
+    expect(t1Content).toContain('export const t1 = true;');
+
+    // Clean-tree resume check accepts working tree matching acceptedWorkingTreeOid
+    await expect(
+      ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true }),
+    ).resolves.toBeUndefined();
+
+    // Unexpected dirty user file is still rejected by ensureGitRepositoryReady
+    const roguePath = join(env.ctx.config.target.outputPath, 'rogue-user-edit.txt');
+    await writeFile(roguePath, 'unexpected dirty file\n', 'utf-8');
+    await expect(
+      ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true }),
+    ).rejects.toThrow(/clean initial working tree/);
+    await unlink(roguePath);
+
+    // Run 2 (resume): Batch 0 (t1) must NOT re-run; only Batch 1 (t2) runs
+    failT2 = false;
+    const t2CallsBeforeResume = migratedCounts['t2']!;
+    const run2 = await runPhase4(env);
+    expect(run2.status).toBe('completed');
+    expect(migratedCounts['t1']).toBe(1);
+    expect(migratedCounts['t2']).toBe(t2CallsBeforeResume + 1);
+    expect(env.checkpoint.getState().completedTasks.sort()).toEqual(['t1', 't2']);
+    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeUndefined();
+    expect(env.checkpoint.getState().epochBaselineTreeOid).toBeUndefined();
+
+    // Epoch commit must have staged and committed BOTH Batch 0 (t1) and Batch 1 (t2), leaving git status clean
+    const statusAfterCommit = execFileSync('git', ['status', '--porcelain'], {
+      cwd: env.ctx.config.target.outputPath,
+      encoding: 'utf-8',
+    });
+    expect(statusAfterCommit.trim()).toBe('');
+    const committedFiles = execFileSync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], {
+      cwd: env.ctx.config.target.outputPath,
+      encoding: 'utf-8',
+    }).split('\n').filter(Boolean);
+    expect(committedFiles).toContain('src/t1.ts');
+    expect(committedFiles).toContain('src/t2.ts');
+  });
+
+  it('restores multi-batch epoch to epochBaselineTreeOid on non-quarantine post-batch failure so resume commits cleanly', async () => {
+    let failTestWriterOnce = true;
+    const tasks: MigrationTask[] = [
+      { ...makeTask('t1'), targetFiles: ['src/t1.ts'] },
+      { ...makeTask('t2', ['t1']), targetFiles: ['src/t2.ts'] },
+    ];
+
+    const baseLauncher = createMockLauncher();
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        if (inv.agent === 'test-writer' && inv.workItemId === 't2' && failTestWriterOnce) {
+          failTestWriterOnce = false;
+          const base = await baseLauncher(inv);
+          return { ...base, success: false, exitCode: 1, error: 'test-writer crashed on t2' };
+        }
+        if (inv.agent === 'code-migrator') {
+          const targetRel = inv.workItemId === 't1' ? 'src/t1.ts' : 'src/t2.ts';
+          await mkdir(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
+          await writeFile(join(env.ctx.config.target.outputPath, targetRel), `export const ${inv.workItemId} = true;\n`, 'utf-8');
+        }
+        return baseLauncher(inv);
+      },
+      tasks,
+      {
+        options: {
+          executionMode: 'sync-epoch',
+          maxRetriesPerTask: 1,
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+          epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+          git: {
+            enabled: true,
+            autoInit: true,
+            commitPerTask: false,
+            allowEmptyTaskCommits: false,
+            authorName: 'AAMF Test',
+            authorEmail: 'test@local.invalid',
+          },
+        },
+      },
+    );
+
+    await ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true });
+
+    // Run 1: both batches succeed, then post-batch test-writer fails -> full rollback to pre-Batch-0 baseline
+    await expect(runPhase4(env)).rejects.toThrow(/test-writer/);
+    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeUndefined();
+    expect(env.checkpoint.getState().epochBaselineTreeOid).toBeUndefined();
+    const statusAfterRollback = execFileSync('git', ['status', '--porcelain'], {
+      cwd: env.ctx.config.target.outputPath,
+      encoding: 'utf-8',
+    });
+    expect(statusAfterRollback.trim()).toBe('');
+
+    // Run 2 (resume): clean working tree, re-runs epoch, commits both files cleanly
+    await expect(ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true })).resolves.toBeUndefined();
+    const run2 = await runPhase4(env);
+    expect(run2.status).toBe('completed');
+    const statusAfterCommit = execFileSync('git', ['status', '--porcelain'], {
+      cwd: env.ctx.config.target.outputPath,
+      encoding: 'utf-8',
+    });
+    expect(statusAfterCommit.trim()).toBe('');
+    const committedFiles = execFileSync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], {
+      cwd: env.ctx.config.target.outputPath,
+      encoding: 'utf-8',
+    }).split('\n').filter(Boolean);
+    expect(committedFiles).toContain('src/t1.ts');
+    expect(committedFiles).toContain('src/t2.ts');
   });
 });

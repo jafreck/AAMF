@@ -9,17 +9,23 @@ import { join, resolve } from 'node:path';
 import { writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { runFinalParityCheck, runFinalParityIteration, noFixesNeeded } from '../../../src/flow/steps/final-parity.js';
+import { runFinalParityCheck, runFinalParityIteration, noFixesNeeded, finalParityUnitArtifactPath } from '../../../src/flow/steps/final-parity.js';
 import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import { launchE2eTestCrafter, launchE2eSuiteWriters, launchDocWriter } from '../../../src/flow/steps/finalization.js';
 import { execFileSync } from 'node:child_process';
-import { runIdiomaticRefactorPipeline } from '../../../src/flow/steps/idiomatic-refactor.js';
+import {
+  runIdiomaticRefactorPipeline,
+  runIdiomaticReview,
+  hasIdiomaticTasks,
+  idiomaticReviewUnitArtifactPath,
+} from '../../../src/flow/steps/idiomatic-refactor.js';
 import { finalizeAndReport } from '../../../src/flow/steps/completion.js';
 import { fileExists } from '../../../src/util/fs.js';
 import {
   setupFlowTest,
   setupFlowTestWithTasks,
   createMockLauncher,
+  makeAgentResult,
   writeE2eTestPlan,
 } from '../../helpers/flow-mocks.js';
 import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
@@ -1110,5 +1116,198 @@ describe('finalizeAndReport', () => {
     } finally {
       await rm(retentionRoot, { recursive: true, force: true });
     }
+  });
+
+  it('resumes multi-unit Phase 5 final-parity-check without re-running completed units', async () => {
+    let failUnit2Once = true;
+    const unitCalls: Record<string, number> = {};
+    env = await setupFlowTest(async (inv) => {
+      unitCalls[inv.workItemId] = (unitCalls[inv.workItemId] ?? 0) + 1;
+      if (inv.workItemId === 'unit-b' && failUnit2Once) {
+        failUnit2Once = false;
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId, success: false, exitCode: 1, error: 'unit-b parity check failed' });
+      }
+      return makeAgentResult({
+        agent: inv.agent,
+        workItemId: inv.workItemId,
+        extensions: {
+          outputParsed: true,
+          structuredOutput: {
+            status: 'completed',
+            fixes: inv.workItemId === 'unit-a'
+              ? [{ description: 'fix a', sourceFile: 'src/a.c', targetFile: 'src/a.rs' }]
+              : [],
+          },
+        },
+      });
+    }, {
+      options: {
+        maxParallelAgents: 1,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+      },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'unit-a', name: 'Unit A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'unit-b', name: 'Unit B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+      ]),
+    );
+
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(/unit-b/);
+    expect(unitCalls['unit-a']).toBe(1);
+    expect(unitCalls['unit-b']).toBe(1);
+
+    const resumed = await runFinalParityCheck(env.flowCtx);
+    expect(resumed.fixCount).toBe(1);
+    expect(unitCalls['unit-a']).toBe(1);
+    expect(unitCalls['unit-b']).toBe(2);
+  });
+
+  it('resumes multi-unit Phase 7 idiomatic-review without re-running completed units', async () => {
+    let failUnit2Once = true;
+    const unitCalls: Record<string, number> = {};
+    env = await setupFlowTest(async (inv) => {
+      unitCalls[inv.workItemId] = (unitCalls[inv.workItemId] ?? 0) + 1;
+      if (inv.workItemId === 'unit-b' && failUnit2Once) {
+        failUnit2Once = false;
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId, success: false, exitCode: 1, error: 'unit-b review failed' });
+      }
+      return makeAgentResult({
+        agent: inv.agent,
+        workItemId: inv.workItemId,
+        extensions: {
+          outputParsed: true,
+          structuredOutput: {
+            status: 'completed',
+            issues: inv.workItemId === 'unit-a'
+              ? [{ file: 'crates/a/src/lib.rs', location: '1:1', issue: 'non-idiomatic loop', suggestion: 'use iterator' }]
+              : [],
+          },
+        },
+      });
+    }, {
+      options: {
+        maxParallelAgents: 1,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+      },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'unit-a', name: 'Unit A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'unit-b', name: 'Unit B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+      ]),
+    );
+
+    await expect(runIdiomaticReview(env.flowCtx)).rejects.toThrow(/unit-b/);
+    expect(unitCalls['unit-a']).toBe(1);
+    expect(unitCalls['unit-b']).toBe(1);
+
+    const resumed = await runIdiomaticReview(env.flowCtx);
+    expect(resumed.issueCount).toBe(1);
+    expect(unitCalls['unit-a']).toBe(1);
+    expect(unitCalls['unit-b']).toBe(2);
+  });
+
+  it('isolates per-iteration sidecar files and subflow keys across Phase 5 and Phase 7 loop iterations and guards hasIdiomaticTasks', async () => {
+    let parityIter = 0;
+    let reviewIter = 0;
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        if (inv.workItemId === 'unit-a') parityIter++;
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: parityIter === 1 && inv.workItemId === 'unit-a'
+                ? [{ description: 'iter-1 fix', sourceFile: 'src/a.c', targetFile: 'src/a.rs' }]
+                : [],
+            },
+          },
+        });
+      }
+      if (inv.agent === 'idiomatic-reviewer') {
+        if (inv.workItemId === 'unit-a') reviewIter++;
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              issues: reviewIter === 1 && inv.workItemId === 'unit-a'
+                ? [{ file: 'crates/a/src/lib.rs', location: '1:1', issue: 'iter-1 issue', suggestion: 'fix' }]
+                : [],
+            },
+          },
+        });
+      }
+      return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+    }, {
+      options: {
+        maxParallelAgents: 1,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+      },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'unit-a', name: 'Unit A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'unit-b', name: 'Unit B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+      ]),
+    );
+
+    // Phase 5: iteration 1 vs iteration 2 use distinct checkpoint keys & sidecar files
+    const p5Iter1 = await runFinalParityCheck({
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-1', 'final-parity-check'],
+    });
+    const p5Iter2 = await runFinalParityCheck({
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-2', 'final-parity-check'],
+    });
+    expect(p5Iter1.fixCount).toBe(1);
+    expect(p5Iter2.fixCount).toBe(0);
+    expect(await fileExists(finalParityUnitArtifactPath(env.ctx, 'unit-a', 'iteration-1'))).toBe(true);
+    expect(await fileExists(finalParityUnitArtifactPath(env.ctx, 'unit-a', 'iteration-2'))).toBe(true);
+
+    // Phase 7: iteration 1 vs iteration 2 use distinct checkpoint keys & sidecar files
+    const p7Iter1 = await runIdiomaticReview({
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'idiomatic-refactor-loop', 'iteration-1', 'idiomatic-review'],
+    });
+    const p7Iter2 = await runIdiomaticReview({
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'idiomatic-refactor-loop', 'iteration-2', 'idiomatic-review'],
+    });
+    expect(p7Iter1.issueCount).toBe(1);
+    expect(p7Iter2.issueCount).toBe(0);
+    expect(await fileExists(idiomaticReviewUnitArtifactPath(env.ctx, 'unit-a', 'iteration-1'))).toBe(true);
+    expect(await fileExists(idiomaticReviewUnitArtifactPath(env.ctx, 'unit-a', 'iteration-2'))).toBe(true);
+
+    // Stale iteration-1 idiomatic-plan output must NOT trigger idiomatic-batches when iteration-2 review has 0 issues
+    const stalePlanCtx = {
+      ...env.flowCtx,
+      getStepOutput: <T,>(stepId: string): T | undefined => {
+        if (stepId === 'idiomatic-review') {
+          return { outputs: { 'idiomatic-review-aggregate': { issueCount: 0, reviewArtifact: 'r.json' } } } as T;
+        }
+        if (stepId === 'idiomatic-plan') {
+          return { taskCount: 3, taskArtifact: 't.json' } as T;
+        }
+        return undefined;
+      },
+    };
+    expect(hasIdiomaticTasks(stalePlanCtx)).toBe(false);
   });
 });

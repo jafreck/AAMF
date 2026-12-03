@@ -14,6 +14,7 @@ import {
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
+import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { PHASE } from '../phases.js';
@@ -280,7 +281,7 @@ export function buildPerTaskFlow(
           },
           {
             executionId: c.executionId,
-            flowId: c.flowId,
+            flowId: resolveCheckpointFlowId(c),
             ownerPhase: 4,
             subflowKey: 'phase-4',
           },

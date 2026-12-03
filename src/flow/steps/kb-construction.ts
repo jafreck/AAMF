@@ -8,16 +8,28 @@
 
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
+import {
+  FlowRunner,
+  defineFlow,
+  step,
+  type FlowDefinition,
+  type FlowExecutionContext,
+  type FlowNode,
+  type FlowRunnerOptions,
+} from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseResult } from '../../agents/types.js';
 import type { CondensedModule, DependencySummary } from '../../core/task-projector.js';
+import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import {
-  buildInvocation, launchAgentWithInfraRetry,
-  runParallelInvocations, assertPhaseSuccess,
+  buildInvocation,
+  launchAgentWithInfraRetry,
+  assertPhaseSuccess,
 } from './shared.js';
 import { ensureDir, fileExists, readJson } from '../../util/fs.js';
 import { PHASE } from '../phases.js';
+
+export const KB_CONSTRUCTION_FLOW_ID = 'phase-2-kb';
 
 const KB_FAST_PATH_MAX_FILES = 12;
 const KB_FAST_PATH_MAX_LINES = 2000;
@@ -386,11 +398,30 @@ async function listModuleDocs(modulesDir: string): Promise<string[]> {
   }
 }
 
-export async function launchKnowledgeBuilder(
-  flowCtx: FlowExecutionContext<MigrationFlowContext>,
-): Promise<PhaseResult> {
-  const ctx = flowCtx.context;
-  const start = Date.now();
+/** Runner options for the Phase 2 KB construction dynamic subflow. */
+export function computePhase2KbRunnerOptions(
+  ctx: MigrationFlowContext,
+): FlowRunnerOptions<MigrationFlowContext> {
+  return {
+    checkpoint: new SubflowCheckpointAdapter(
+      ctx.checkpoint,
+      KB_CONSTRUCTION_FLOW_ID,
+      PHASE.KB_CONSTRUCTION,
+    ),
+    concurrency: ctx.config.options.maxParallelAgents ?? 3,
+  };
+}
+
+/**
+ * Build the Phase 2 dynamic subflow (`phase-2-kb`):
+ * - Small/single-component codebases: single `kb-single` step.
+ * - Multi-chunk codebases: parallel per-chunk steps (`kb-chunk-0`, ..., `kb-chunk-N`)
+ *   followed by `kb-synthesis` reading module docs from disk.
+ */
+export async function buildKbConstructionSubflow(
+  parentCtx: FlowExecutionContext<MigrationFlowContext>,
+): Promise<FlowDefinition<MigrationFlowContext>> {
+  const ctx = parentCtx.context;
   const outputPath = ctx.paths.knowledgeBaseDir;
 
   // Pre-create output directories because knowledge-builder has write without execute.
@@ -401,20 +432,39 @@ export async function launchKnowledgeBuilder(
   const chunks = shouldUseChunkedKb(summary) ? buildKbChunks(summary) : [];
 
   if (chunks.length <= 1) {
-    const kbContext = await ctx.contextBuilder.buildContext('knowledge-builder', PHASE.KB_CONSTRUCTION);
-    const kbInv = buildInvocation(ctx, 'knowledge-builder', kbContext, PHASE.KB_CONSTRUCTION);
-    const kbResult = await launchAgentWithInfraRetry(ctx, kbInv, flowCtx.signal);
+    return defineFlow<MigrationFlowContext>(KB_CONSTRUCTION_FLOW_ID, [
+      step<MigrationFlowContext>({
+        id: 'kb-single',
+        run: async (c) => {
+          const start = Date.now();
+          const innerCtx = c.context;
+          const kbContext = await innerCtx.contextBuilder.buildContext('knowledge-builder', PHASE.KB_CONSTRUCTION);
+          const kbInv = buildInvocation(innerCtx, 'knowledge-builder', kbContext, PHASE.KB_CONSTRUCTION);
+          const kbResult = await launchAgentWithInfraRetry(innerCtx, kbInv, c.signal);
 
-    if (!kbResult.success) {
-      const failResult: PhaseResult = {
-        phase: 2, name: 'Knowledge Base Construction', success: false,
-        duration: Date.now() - start, error: kbResult.error,
-        exitCode: kbResult.exitCode ?? undefined, stderr: kbResult.stderr,
-      };
-      assertPhaseSuccess(failResult);
-    }
+          if (!kbResult.success) {
+            const failResult: PhaseResult = {
+              phase: 2,
+              name: 'Knowledge Base Construction',
+              success: false,
+              duration: Date.now() - start,
+              error: kbResult.error,
+              exitCode: kbResult.exitCode ?? undefined,
+              stderr: kbResult.stderr,
+            };
+            assertPhaseSuccess(failResult);
+          }
 
-    return { phase: 2, name: 'Knowledge Base Construction', success: true, outputPath, duration: Date.now() - start };
+          return {
+            phase: 2,
+            name: 'Knowledge Base Construction',
+            success: true,
+            outputPath,
+            duration: Date.now() - start,
+          } satisfies PhaseResult;
+        },
+      }),
+    ]);
   }
 
   const concurrency = ctx.config.options.maxParallelAgents ?? 3;
@@ -422,84 +472,142 @@ export async function launchKnowledgeBuilder(
     `Phase 2 chunked KB construction: ${chunks.length} chunk(s) across ${summary!.fileCount} files with concurrency ${concurrency}`,
   );
 
-  const chunkInvocations = await Promise.all(
-    chunks.map(async (chunk) => {
-      const chunkCtx = await ctx.contextBuilder.buildContext(
-        'knowledge-builder',
-        PHASE.KB_CONSTRUCTION,
-        chunk.chunkId,
-        {
-          moduleGroups: chunk.modules,
-          chunkScope: {
-            chunkId: chunk.chunkId,
-            moduleIds: chunk.moduleIds,
-            files: chunk.files,
-            crossChunkDependencies: chunk.crossChunkDependencies,
-          },
-        },
-      );
-      return buildInvocation(ctx, 'knowledge-builder', chunkCtx, PHASE.KB_CONSTRUCTION, chunk.chunkId);
+  let activeChunks = 0;
+  const nodes: FlowNode<MigrationFlowContext>[] = chunks.map((chunk) =>
+    step<MigrationFlowContext>({
+      id: chunk.chunkId,
+      run: async (c) => {
+        const start = Date.now();
+        const innerCtx = c.context;
+        activeChunks++;
+        innerCtx.peakConcurrency = Math.max(innerCtx.peakConcurrency, activeChunks);
+        try {
+          const chunkCtx = await innerCtx.contextBuilder.buildContext(
+            'knowledge-builder',
+            PHASE.KB_CONSTRUCTION,
+            chunk.chunkId,
+            {
+              moduleGroups: chunk.modules,
+              chunkScope: {
+                chunkId: chunk.chunkId,
+                moduleIds: chunk.moduleIds,
+                files: chunk.files,
+                crossChunkDependencies: chunk.crossChunkDependencies,
+              },
+            },
+          );
+          const chunkInv = buildInvocation(
+            innerCtx,
+            'knowledge-builder',
+            chunkCtx,
+            PHASE.KB_CONSTRUCTION,
+            chunk.chunkId,
+          );
+          const result = await launchAgentWithInfraRetry(innerCtx, chunkInv, c.signal);
+
+          if (!result.success) {
+            assertPhaseSuccess({
+              phase: 2,
+              name: 'Knowledge Base Construction',
+              success: false,
+              duration: Date.now() - start,
+              error: `Knowledge builder chunk ${chunk.chunkId} failed: ${result.error ?? 'unknown'}`,
+              exitCode: result.exitCode ?? undefined,
+              stderr: result.stderr,
+            });
+          }
+          return { chunkId: chunk.chunkId };
+        } finally {
+          activeChunks--;
+        }
+      },
     }),
   );
 
-  const chunkResults = await runParallelInvocations(ctx, PHASE.KB_CONSTRUCTION, chunkInvocations, {
-    concurrency,
-    launcher: inv => launchAgentWithInfraRetry(ctx, inv, flowCtx.signal),
+  nodes.push(
+    step<MigrationFlowContext>({
+      id: 'kb-synthesis',
+      dependsOn: chunks.map(c => c.chunkId),
+      run: async (c) => {
+        const start = Date.now();
+        const innerCtx = c.context;
+        const moduleDocs = await listModuleDocs(modulesDir);
+        innerCtx.logger.info(`Phase 2 synthesis: combining ${moduleDocs.length} module doc(s)`);
+
+        const synthCtx = await innerCtx.contextBuilder.buildContext(
+          'knowledge-builder',
+          PHASE.KB_CONSTRUCTION,
+          'kb-synthesis',
+          {
+            synthesisOnly: true,
+            moduleDocs,
+          },
+        );
+        const synthInv = buildInvocation(
+          innerCtx,
+          'knowledge-builder',
+          synthCtx,
+          PHASE.KB_CONSTRUCTION,
+          'kb-synthesis',
+        );
+        const synthResult = await launchAgentWithInfraRetry(innerCtx, synthInv, c.signal);
+
+        if (!synthResult.success) {
+          assertPhaseSuccess({
+            phase: 2,
+            name: 'Knowledge Base Construction',
+            success: false,
+            duration: Date.now() - start,
+            error: `Knowledge base synthesis failed: ${synthResult.error ?? 'unknown'}`,
+            exitCode: synthResult.exitCode ?? undefined,
+            stderr: synthResult.stderr,
+          });
+        }
+
+        if (!(await fileExists(join(outputPath, 'index.md')))) {
+          assertPhaseSuccess({
+            phase: 2,
+            name: 'Knowledge Base Construction',
+            success: false,
+            duration: Date.now() - start,
+            error: 'Knowledge base synthesis did not produce index.md',
+          });
+        }
+
+        return {
+          phase: 2,
+          name: 'Knowledge Base Construction',
+          success: true,
+          outputPath,
+          duration: Date.now() - start,
+        } satisfies PhaseResult;
+      },
+    }),
+  );
+
+  return defineFlow<MigrationFlowContext>(KB_CONSTRUCTION_FLOW_ID, nodes);
+}
+
+/** Convenience runner executing the Phase 2 KB subflow directly (used by direct step tests). */
+export async function launchKnowledgeBuilder(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): Promise<PhaseResult> {
+  const ctx = flowCtx.context;
+  const start = Date.now();
+  const subflowDef = await buildKbConstructionSubflow(flowCtx);
+  const runner = new FlowRunner<MigrationFlowContext>();
+  const runResult = await runner.run(subflowDef, ctx, {
+    ...computePhase2KbRunnerOptions(ctx),
     signal: flowCtx.signal,
   });
-
-  for (let i = 0; i < chunkResults.length; i++) {
-    const result = chunkResults[i]!;
-    if (!result.success) {
-      const chunk = chunks[i]!;
-      assertPhaseSuccess({
-        phase: 2,
-        name: 'Knowledge Base Construction',
-        success: false,
-        duration: Date.now() - start,
-        error: `Knowledge builder chunk ${chunk.chunkId} failed: ${result.error ?? 'unknown'}`,
-        exitCode: result.exitCode ?? undefined,
-        stderr: result.stderr,
-      });
-    }
+  if (runResult.status !== 'completed') {
+    throw runResult.error ?? new Error('Phase 2 knowledge base construction subflow failed');
   }
-
-  const moduleDocs = await listModuleDocs(modulesDir);
-  ctx.logger.info(`Phase 2 synthesis: combining ${moduleDocs.length} module doc(s)`);
-
-  const synthCtx = await ctx.contextBuilder.buildContext(
-    'knowledge-builder',
-    PHASE.KB_CONSTRUCTION,
-    'kb-synthesis',
-    {
-      synthesisOnly: true,
-      moduleDocs,
-    },
-  );
-  const synthInv = buildInvocation(ctx, 'knowledge-builder', synthCtx, PHASE.KB_CONSTRUCTION, 'kb-synthesis');
-  const synthResult = await launchAgentWithInfraRetry(ctx, synthInv, flowCtx.signal);
-
-  if (!synthResult.success) {
-    assertPhaseSuccess({
-      phase: 2,
-      name: 'Knowledge Base Construction',
-      success: false,
-      duration: Date.now() - start,
-      error: `Knowledge base synthesis failed: ${synthResult.error ?? 'unknown'}`,
-      exitCode: synthResult.exitCode ?? undefined,
-      stderr: synthResult.stderr,
-    });
-  }
-
-  if (!(await fileExists(join(outputPath, 'index.md')))) {
-    assertPhaseSuccess({
-      phase: 2,
-      name: 'Knowledge Base Construction',
-      success: false,
-      duration: Date.now() - start,
-      error: 'Knowledge base synthesis did not produce index.md',
-    });
-  }
-
-  return { phase: 2, name: 'Knowledge Base Construction', success: true, outputPath, duration: Date.now() - start };
+  return {
+    phase: 2,
+    name: 'Knowledge Base Construction',
+    success: true,
+    outputPath: ctx.paths.knowledgeBaseDir,
+    duration: Date.now() - start,
+  };
 }

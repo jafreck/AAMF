@@ -199,23 +199,50 @@ export async function buildPhase4Subflow(
 
   // 3. Build the nested Phase 4 flow
   const executionMode = ctx.config.options.executionMode ?? 'sync-epoch';
-  const compilationUnits = executionMode === 'sync-epoch'
-    ? await loadCompilationUnits(ctx)
-    : [];
-  const respectUnitOrder = ctx.config.options.epochControl?.respectCompilationUnitOrder ?? true;
-  const plannedEpochs = executionMode === 'sync-epoch'
-    ? computeEpochs(
+  let plannedEpochs: Epoch[] = [];
+  if (executionMode === 'sync-epoch') {
+    const taskById = new Map(sortedTasks.map(t => [t.id, t]));
+    const frozen = ctx.checkpoint.getState().frozenEpochPlan;
+    const canReuseFrozen = Boolean(
+      frozen &&
+      frozen.length > 0 &&
+      frozen.reduce((sum, entry) => sum + entry.taskIds.length, 0) === sortedTasks.length &&
+      frozen.every(entry => entry.taskIds.every(id => taskById.has(id))) &&
+      new Set(frozen.flatMap(entry => entry.taskIds)).size === sortedTasks.length,
+    );
+
+    if (canReuseFrozen && frozen) {
+      plannedEpochs = frozen.map(entry => ({
+        index: entry.index,
+        levels: [...entry.levels],
+        tasks: entry.taskIds.map(id => taskById.get(id)!),
+      }));
+      ctx.logger.info(
+        `Phase 4: reusing frozen epoch plan (${plannedEpochs.length} epoch(s)) from checkpoint`,
+      );
+    } else {
+      const compilationUnits = await loadCompilationUnits(ctx);
+      const respectUnitOrder = ctx.config.options.epochControl?.respectCompilationUnitOrder ?? true;
+      plannedEpochs = computeEpochs(
         sortedTasks,
         ctx.config.options.epochControl?.levelsPerSync ?? 2,
         ctx.config.options.epochControl?.preferCompilationUnitClosure ?? true,
         compilationUnits,
         respectUnitOrder,
-      )
-    : [];
-  if (executionMode === 'sync-epoch' && respectUnitOrder && compilationUnits.length > 1) {
-    ctx.logger.info(
-      `Scheduled ${plannedEpochs.length} epoch(s) bottom-up across ${compilationUnits.length} compilation unit(s)`,
-    );
+      );
+      if (respectUnitOrder && compilationUnits.length > 1) {
+        ctx.logger.info(
+          `Scheduled ${plannedEpochs.length} epoch(s) bottom-up across ${compilationUnits.length} compilation unit(s)`,
+        );
+      }
+      const state = ctx.checkpoint.getState();
+      state.frozenEpochPlan = plannedEpochs.map(ep => ({
+        index: ep.index,
+        levels: [...ep.levels],
+        taskIds: ep.tasks.map(t => t.id),
+      }));
+      await ctx.checkpoint.save(state);
+    }
   }
 
   if (executionMode === 'sync-epoch') {

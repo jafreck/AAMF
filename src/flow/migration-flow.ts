@@ -34,7 +34,10 @@ import {
 // Step implementations
 import { buildKbIndex } from './steps/kb-indexing.js';
 import { buildTaskGraphStep } from './steps/task-graph.js';
-import { launchKnowledgeBuilder } from './steps/kb-construction.js';
+import {
+  buildKbConstructionSubflow,
+  computePhase2KbRunnerOptions,
+} from './steps/kb-construction.js';
 import {
   runPhase3Strategy,
   shouldRunPhase3Adjudication,
@@ -42,11 +45,13 @@ import {
   runPhase3Reproject,
   runPhase3Scaffold,
   shouldRunPhase3Contracts,
-  runPhase3Contracts,
+  buildPhase3ContractsSubflow,
+  computePhase3ContractsRunnerOptions,
 } from './steps/planning.js';
 import { buildPhase4Subflow, computePhase4RunnerOptions } from './steps/migration.js';
 import {
-  runFinalParityCheck,
+  buildFinalParityCheckSubflow,
+  computePhase5CheckRunnerOptions,
   hasFinalParityFixes,
   buildFinalParityFixSubflow,
   computePhase5FixRunnerOptions,
@@ -60,7 +65,8 @@ import {
   launchDocWriter,
 } from './steps/finalization.js';
 import {
-  runIdiomaticReview,
+  buildIdiomaticReviewSubflow,
+  computePhase7ReviewRunnerOptions,
   hasIdiomaticIssues,
   runIdiomaticPlan,
   hasIdiomaticTasks,
@@ -124,11 +130,13 @@ export function createMigrationFlow(
       ],
     }),
 
-    // ── Phase 2 — Knowledge Base Construction + budget gate ──
-    step<MigrationFlowContext>({
+    // ── Phase 2 — Knowledge Base Construction (native resumable subflow) + budget gate ──
+    subflow<MigrationFlowContext, MigrationFlowContext>({
       id: 'kb-construction',
       dependsOn: ['oracle-capture'],
-      run: launchKnowledgeBuilder,
+      flow: buildKbConstructionSubflow,
+      contextMap: (ctx) => ctx.context,
+      runnerOptions: (ctx) => computePhase2KbRunnerOptions(ctx.context),
     }),
     gate<MigrationFlowContext>({
       id: 'budget-check-2',
@@ -168,9 +176,11 @@ export function createMigrationFlow(
       dependsOn: ['phase-3-scaffold'],
       when: shouldRunPhase3Contracts,
       then: [
-        step<MigrationFlowContext>({
+        subflow<MigrationFlowContext, MigrationFlowContext>({
           id: 'phase-3-contracts-run',
-          run: runPhase3Contracts,
+          flow: buildPhase3ContractsSubflow,
+          contextMap: (ctx) => ctx.context,
+          runnerOptions: (ctx) => computePhase3ContractsRunnerOptions(ctx.context),
         }),
       ],
     }),
@@ -205,9 +215,11 @@ export function createMigrationFlow(
       maxIterations: finalParityMaxIterations,
       requireConvergence: true,
       do: [
-        step<MigrationFlowContext>({
+        subflow<MigrationFlowContext, MigrationFlowContext>({
           id: 'final-parity-check',
-          run: runFinalParityCheck,
+          flow: buildFinalParityCheckSubflow,
+          contextMap: (ctx) => ctx.context,
+          runnerOptions: computePhase5CheckRunnerOptions,
         }),
         conditional<MigrationFlowContext>({
           id: 'final-parity-fix-gate',
@@ -275,9 +287,11 @@ export function createMigrationFlow(
           id: 'idiomatic-refactor-loop',
           maxIterations: idiomaticMaxIterations,
           do: [
-            step<MigrationFlowContext>({
+            subflow<MigrationFlowContext, MigrationFlowContext>({
               id: 'idiomatic-review',
-              run: runIdiomaticReview,
+              flow: buildIdiomaticReviewSubflow,
+              contextMap: (ctx) => ctx.context,
+              runnerOptions: computePhase7ReviewRunnerOptions,
             }),
             conditional<MigrationFlowContext>({
               id: 'idiomatic-plan-gate',
