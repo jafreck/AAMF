@@ -71,7 +71,7 @@
       "preferCompilationUnitClosure": false,
       "maxConvergenceIterations": 3
     },
-    "dryRun": true,
+    "dryRun": false,
     "resume": false,
     "git": {
       "enabled": true,
