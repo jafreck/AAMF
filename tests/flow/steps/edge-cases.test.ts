@@ -287,7 +287,7 @@ describe('launchMigrationPlanner — extended', () => {
     await writeFile(join(planningDir, 'compilation-units.json'), 'not json');
 
     await expect(launchMigrationPlanner(env.flowCtx)).rejects.toThrow(
-      /Failed to generate required scaffold/,
+      /Failed to re-project task graph/,
     );
     expect(await env.ctx.targetChanges.has('phase-3-scaffold')).toBe(false);
   });

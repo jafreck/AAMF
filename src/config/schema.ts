@@ -56,6 +56,10 @@ const KbValidationSchema = z.object({
   maxDirtyFiles: z.number().int().min(0).optional(),
 }).strict();
 
+export const EffortLevelSchema = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+export type EffortLevel = z.infer<typeof EffortLevelSchema>;
+
 export const SourceBuildProfileSchema = z.object({
   name: z.string().min(1),
   defines: z.array(z.string().min(1)).default([]),
@@ -157,6 +161,16 @@ export const MigrationConfigSchema = z.object({
     /** Model used for failure-recovery retries and parity-failure-resolver. */
     failureRecovery: z.string().optional(),
     /**
+     * Per-task complexity model overrides (`simple`, `moderate`, `complex`).
+     * Allows routine/simple tasks to use a less expensive model while reserving
+     * stronger models for moderate or complex tasks.
+     */
+    byComplexity: z.object({
+      simple: z.string().min(1).optional(),
+      moderate: z.string().min(1).optional(),
+      complex: z.string().min(1).optional(),
+    }).strict().optional(),
+    /**
      * Difficulty-based per-invocation routing policy.
      * When enabled, the orchestrator may override `models.default` for
      * heavy or critical tasks and agents.
@@ -168,6 +182,12 @@ export const MigrationConfigSchema = z.object({
       heavy: z.string().optional(),
       /** Model used for critical-tier tasks (score >= criticalThreshold). */
       critical: z.string().optional(),
+      /** Optional reasoning effort level for normal-tier tasks. */
+      normalEffort: EffortLevelSchema.optional(),
+      /** Optional reasoning effort level for heavy-tier tasks. */
+      heavyEffort: EffortLevelSchema.optional(),
+      /** Optional reasoning effort level for critical-tier tasks. */
+      criticalEffort: EffortLevelSchema.optional(),
       /** Score threshold (0–100) at which a task is promoted to heavy tier. */
       heavyThreshold: z.number().int().min(0).max(100).default(40),
       /** Score threshold (0–100) at which a task is promoted to critical tier. */
@@ -248,12 +268,21 @@ export const MigrationConfigSchema = z.object({
        * dependency order. Set to false for strict level boundaries. Default: true.
        */
       preferCompilationUnitClosure: z.boolean().default(true),
+      /**
+       * When true and `compilation-units.json` is present, schedule epochs
+       * bottom-up by compilation-unit DAG layer so lower-layer units finish
+       * migrating and testing before dependent upper-layer units begin
+       * (independent sibling units in the same layer still run in parallel).
+       * Default: true.
+       */
+      respectCompilationUnitOrder: z.boolean().default(true),
       /** Maximum validation/fix iterations per epoch sync point. 0 = unlimited. */
       maxConvergenceIterations: z.number().int().min(0).default(3),
     }).default({
       levelsPerSync: 2,
       testEveryNEpochs: 2,
       preferCompilationUnitClosure: true,
+      respectCompilationUnitOrder: true,
       maxConvergenceIterations: 3,
     }),
     /**
@@ -434,6 +463,7 @@ export const MigrationConfigSchema = z.object({
       levelsPerSync: 2,
       testEveryNEpochs: 2,
       preferCompilationUnitClosure: true,
+      respectCompilationUnitOrder: true,
       maxConvergenceIterations: 3,
     },
     finalParityMaxIterations: 3,
@@ -472,7 +502,27 @@ export const MigrationConfigSchema = z.object({
      * Controls how much reasoning the model applies to each request.
      * Only applies when `runtime` is `'copilot'`.
      */
-    effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
+    effort: EffortLevelSchema.optional(),
+    /**
+     * Per-task complexity effort overrides (`simple`, `moderate`, `complex`).
+     * Allows lightweight tasks to run with lower reasoning effort while reserving
+     * higher effort for complex tasks.
+     */
+    effortByComplexity: z.object({
+      simple: EffortLevelSchema.optional(),
+      moderate: EffortLevelSchema.optional(),
+      complex: EffortLevelSchema.optional(),
+    }).strict().optional(),
+    /**
+     * Per-agent effort overrides, keyed by AAMF agent scenario name
+     * (e.g. `code-migrator`, `parity-verifier`, `test-writer`).
+     */
+    effortByAgent: z.record(z.string().min(1), EffortLevelSchema).optional(),
+    /**
+     * Optional reasoning effort override used for `parity-failure-resolver`
+     * and escalated failure-recovery retries.
+     */
+    failureRecoveryEffort: EffortLevelSchema.optional(),
     /** Copilot CLI context mode (`--context` flag), such as `long_context`. */
     context: z.string().trim().min(1).optional(),
     /** Default timeout per agent invocation in milliseconds. */

@@ -701,6 +701,8 @@ describe('zstd executable policy harness (verify-zstd-rust.mjs)', () => {
       [
         '#![forbid(unsafe_code)]',
         '// Never use unsafe { ... }, *const u8, extern "C", or std::ffi here.',
+        'use std::ffi::{OsStr, OsString};',
+        'pub fn parse_arg(arg: &OsStr) -> OsString { arg.to_os_string() }',
         '/* Nested /* unsafe fn ignored() */ comment */',
         'pub fn parse<\'a>(input: &\'a [u8]) -> u32 {',
         '    let _note = "unsafe { } extern \\"C\\" *mut u8 std::ffi";',

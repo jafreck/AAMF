@@ -123,6 +123,7 @@ export function toFrameworkInvocation(inv: AgentInvocation): FrameworkInvocation
     outputPath: inv.outputPath,
     timeout: inv.timeout,
     modelOverride: inv.modelOverride,
+    ...(inv.effortOverride ? { effortOverride: inv.effortOverride } : {}),
     ...(mcpServers ? { mcpServers } : {}),
   } as FrameworkInvocation;
 }

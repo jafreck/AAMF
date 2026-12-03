@@ -49,6 +49,22 @@
       "*.gcno",
       "*.gcda",
       "*.md"
+    ],
+    "buildProfiles": [
+      {
+        "name": "safe-rust-scalar-default",
+        "defines": [
+          "XXH_NAMESPACE=ZSTD_",
+          "ZSTD_DISABLE_ASM=1",
+          "ZSTD_NO_INTRINSICS=1",
+          "DYNAMIC_BMI2=0",
+          "STATIC_BMI2=0",
+          "ZSTD_MULTITHREAD=1",
+          "ZSTD_LEGACY_SUPPORT=5"
+        ],
+        "platform": "unix-macos",
+        "notes": "Target pure safe Rust with scalar fallbacks (no inline assembly, BMI2/AVX2/NEON intrinsics, or raw-pointer SIMD). Enable standard Rust multithreading (std::thread/sync) for ZSTD_MULTITHREAD, legacy frame decoding (v0.5-v0.7) for ZSTD_LEGACY_SUPPORT=5, and standard Unix/macOS CLI file/stdio I/O (ignore Windows-only _WIN32/windres branches and optional external zlib/lzma/lz4 format wrappers)."
+      }
     ]
   },
   "target": {
@@ -56,7 +72,9 @@
     "framework": "stable",
     "outputPath": "tmp/zstd-rust-output",
     "buildCommand": "cargo build",
-    "testCommand": "cargo test"
+    "testCommand": "cargo test",
+    "unitBuildCommand": "cargo build -p {unit}",
+    "unitTestCommand": "cargo test -p {unit}"
   },
   "oracle": {
     "policyCommand": "node ../../verify-zstd-rust.mjs --policy",
@@ -66,7 +84,7 @@
   "options": {
     "qualityPolicy": "strict",
     "maxParallelAgents": 12,
-    "maxRetriesPerTask": 7,
+    "maxRetriesPerTask": 4,
     "reuseKb": false,
     "maxLinesPerTask": 2000,
     "tokenBudget": 1500000000,
@@ -75,9 +93,10 @@
       "enabled": true
     },
     "epochControl": {
-      "levelsPerSync": 1,
+      "levelsPerSync": 2,
       "testEveryNEpochs": 1,
       "preferCompilationUnitClosure": false,
+      "respectCompilationUnitOrder": true,
       "maxConvergenceIterations": 3
     },
     "dryRun": false,
@@ -132,13 +151,34 @@
     }
   },
   "models": {
-    "default": "gpt-6.2-astra",
-    "failureRecovery": "gpt-6.2-astra"
+    "default": "gpt-6.2-sol",
+    "failureRecovery": "gpt-6.2-sol",
+    "routing": {
+      "enabled": true,
+      "heavy": "gpt-6.2-sol",
+      "critical": "gpt-6.2-sol",
+      "heavyThreshold": 40,
+      "criticalThreshold": 70,
+      "heavyEffort": "high",
+      "criticalEffort": "xhigh",
+      "escalateOnRetryAttempt": 2
+    }
   },
   "agentBackend": {
     "runtime": "copilot",
     "cliCommand": "copilot",
-    "effort": "max",
+    "effort": "medium",
+    "effortByComplexity": {
+      "simple": "low",
+      "moderate": "medium",
+      "complex": "high"
+    },
+    "effortByAgent": {
+      "parity-verifier": "medium",
+      "test-writer": "low",
+      "documentation-writer": "medium"
+    },
+    "failureRecoveryEffort": "high",
     "context": "long_context",
     "timeout": 3600000,
     "phaseTimeouts": { "0": 1800000 }

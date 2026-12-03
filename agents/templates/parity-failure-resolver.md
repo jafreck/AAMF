@@ -51,7 +51,8 @@ When fixing parity issues, produce idiomatic target-language code — do NOT rev
 3. **Execute and Verify**
    - Apply the chosen changes.
    - Run/inspect the requested verification signal(s) available in context.
-   - If unresolved after this attempt, return `status: "needs-review"` or `status: "failed"` with precise notes.
+   - The parity gate blocks only on `critical` and `major` issues (`minor` issues are non-blocking). Once all `critical` and `major` issues are resolved and verified within `payload.targetFiles`, return `status: "completed"` and mention any remaining non-blocking `minor` trade-offs in `notes`.
+   - Reserve `status: "needs-review"` or `status: "failed"` for cases where a blocking (`critical` or `major`) issue genuinely remains unresolved after this attempt.
 
 ## Output
 
@@ -69,6 +70,7 @@ Do NOT write any markdown report file. Report the recovery outcome in the final 
 ## Constraints
 
 - Keep fixes minimal and task-scoped.
+- **Exclusive unit-root wiring:** You run at an exclusive barrier after parallel verification (no sibling agents are writing concurrently). If a blocking parity issue specifically requires wiring a module declaration or adding a public re-export in the owning compilation unit's shared root/barrel file (e.g., `lib.rs`, `mod.rs`, `index.ts`, `__init__.py`), you **may** make that minimal, additive edit to the unit's root barrel file while preserving all existing compiled contract exports and sibling module declarations — do not stall with `needs-review` solely because the re-export lives in the unit root. Never modify unrelated tasks or build manifests (`Cargo.toml`, `package.json`, `.csproj`, etc.).
 - When `taskScope.symbols` is present, only modify code for the listed symbols — the target file may contain code from other tasks that must not be altered.
 - Never modify upstream source-of-truth input artifacts unless explicitly requested.
 - Never claim success without a concrete verification signal from the provided context.

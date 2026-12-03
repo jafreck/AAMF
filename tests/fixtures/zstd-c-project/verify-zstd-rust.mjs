@@ -326,11 +326,11 @@ function checkRustFile(relPath, source) {
       message: 'prohibited raw pointer type (`*const` / `*mut`)',
     },
     {
-      re: /\b(?:std|core)\s*::\s*ffi\b/g,
+      re: /\bcore\s*::\s*ffi\b/g,
       message: 'prohibited FFI import/usage (`std::ffi` / `core::ffi`)',
     },
     {
-      re: /\b(?:std|core)\s*::\s*\{[^}]*\bffi\b[^}]*\}/g,
+      re: /\bcore\s*::\s*\{[^}]*\bffi\b[^}]*\}/g,
       message: 'prohibited FFI import/usage (`std::ffi` / `core::ffi`)',
     },
   ];
@@ -343,6 +343,54 @@ function checkRustFile(relPath, source) {
         line: lineNumberAtOffset(cleaned, match.index),
         message,
       });
+    }
+  }
+
+  // Allow pure safe Rust OS string types (`std::ffi::OsStr`, `std::ffi::OsString`)
+  // used by `std::env::args_os()` / `Path`, while rejecting all C FFI items under `std::ffi`.
+  const SAFE_STD_FFI_ITEM_RE = /^(?:OsStr|OsString)(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?$/;
+  const isSafeStdFfiSuffix = (afterFfi) => {
+    const single = afterFfi.match(/^\s*::\s*([A-Za-z_][A-Za-z0-9_]*)\b/);
+    if (single) {
+      return single[1] === 'OsStr' || single[1] === 'OsString';
+    }
+    const group = afterFfi.match(/^\s*::\s*\{([^}]*)\}/);
+    if (group) {
+      const items = group[1].split(',').map(s => s.trim()).filter(Boolean);
+      return items.length > 0 && items.every(item => SAFE_STD_FFI_ITEM_RE.test(item));
+    }
+    return false;
+  };
+
+  const stdFfiRe = /\bstd\s*::\s*ffi\b/g;
+  let stdFfiMatch;
+  while ((stdFfiMatch = stdFfiRe.exec(cleaned)) !== null) {
+    const afterFfi = cleaned.slice(stdFfiMatch.index + stdFfiMatch[0].length);
+    if (!isSafeStdFfiSuffix(afterFfi)) {
+      violations.push({
+        file: relPath,
+        line: lineNumberAtOffset(cleaned, stdFfiMatch.index),
+        message: 'prohibited FFI import/usage (`std::ffi` / `core::ffi`)',
+      });
+    }
+  }
+
+  const stdGroupedFfiRe = /\bstd\s*::\s*\{([^}]*\bffi\b[^}]*)\}/g;
+  let groupedMatch;
+  while ((groupedMatch = stdGroupedFfiRe.exec(cleaned)) !== null) {
+    const inner = groupedMatch[1];
+    const ffiInGroupRe = /\bffi\b/g;
+    let innerMatch;
+    while ((innerMatch = ffiInGroupRe.exec(inner)) !== null) {
+      const afterFfi = inner.slice(innerMatch.index + innerMatch[0].length);
+      if (!isSafeStdFfiSuffix(afterFfi)) {
+        violations.push({
+          file: relPath,
+          line: lineNumberAtOffset(cleaned, groupedMatch.index),
+          message: 'prohibited FFI import/usage (`std::ffi` / `core::ffi`)',
+        });
+        break;
+      }
     }
   }
 

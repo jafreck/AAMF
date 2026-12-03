@@ -6,6 +6,7 @@
  * migration tasks, and phase tracking.
  */
 
+import type { EffortLevel } from '../config/schema.js';
 import type {
   AgentName as ContractAgentName,
   AgentOutputByName,
@@ -20,6 +21,7 @@ import type {
 } from './scenarios/common.js';
 
 export type {
+  EffortLevel,
   AgentOutputByName,
   AgentPayloadByName,
   TypedAgentContext,
@@ -106,6 +108,9 @@ export interface AgentInvocation {
 
   /** Model override for this single invocation (e.g. fallback model on infra failures). */
   modelOverride?: string;
+
+  /** Reasoning effort override for this single invocation (Copilot `--effort` flag). */
+  effortOverride?: EffortLevel;
 
   /** Pre-generated invocation ID for log correlation; runners use this instead of generating their own. */
   invocationId?: string;
@@ -611,6 +616,8 @@ export interface InvocationMetric {
   status: 'success' | 'failed' | 'cancelled';
   /** Model identifier used for this invocation. */
   model: string;
+  /** Effective reasoning effort level used for this invocation, when configured. */
+  effort?: EffortLevel;
   /** Number of prompt (input) tokens consumed. */
   tokensPrompt: number;
   /** Number of completion (output) tokens consumed. */

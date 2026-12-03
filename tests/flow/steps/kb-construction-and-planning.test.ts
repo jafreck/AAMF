@@ -1104,4 +1104,119 @@ describe('runPhase3Contracts', () => {
     expect(result.success).toBe(true);
     expect(chunk0Calls).toBe(1);
   });
+
+  it('runPhase3Contracts remaps tasks-merged.json targetFiles from sourceFileMappings while rejecting invalid/manifest paths', async () => {
+    const units: CompilationUnit[] = [
+      {
+        id: 'core',
+        name: 'core',
+        targetPath: 'crates/core',
+        sourceFiles: ['lib/common/xxhash.c', 'lib/common/xxhash.h', 'lib/common/internal.c'],
+        dependsOn: [],
+      },
+    ];
+
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'interface-contract-designer') {
+        const contractFile = join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'xxhash.rs');
+        await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src'), { recursive: true });
+        await writeFile(contractFile, 'pub fn xxh64(_src: &[u8]) -> u64 { todo!() }\n', 'utf-8');
+        return {
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          exitCode: 0,
+          success: true,
+          timedOut: false,
+          duration: 10,
+          stdout: '',
+          stderr: '',
+          tokenUsage: { input: 10, output: 10 },
+          outputPath: inv.outputPath,
+          outputExists: true,
+          extensions: {
+            outputParsed: true,
+            outputFiles: ['crates/core/src/xxhash.rs'],
+            structuredOutput: {
+              status: 'completed',
+              outputFiles: ['crates/core/src/xxhash.rs'],
+              contracts: [
+                {
+                  name: 'xxh64',
+                  kind: 'function',
+                  modulePath: 'core::xxhash',
+                  signature: 'pub fn xxh64(_src: &[u8]) -> u64',
+                },
+              ],
+              errorTypes: [],
+              sourceFileMappings: {
+                'lib/common/xxhash.c': 'crates/core/src/xxhash.rs',
+                'lib/common/xxhash.h': 'src/xxhash.rs', // relative to unit.targetPath
+                'lib/common/internal.c': 'crates/core/Cargo.toml', // protected manifest — ignored
+                'lib/other/escape.c': '../../outside.rs', // escapes outputPath — ignored
+              },
+            },
+          },
+        };
+      }
+      return createMockLauncher()(inv);
+    }, {
+      target: { language: 'rust', buildCommand: undefined },
+      options: { interfaceContracts: { enabled: true } },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
+    const initialTasks = [
+      {
+        id: 'task-1',
+        name: 'xxhash',
+        sourceFiles: [
+          join(env.ctx.config.source.path, 'lib/common/xxhash.c'),
+          join(env.ctx.config.source.path, 'lib/common/xxhash.h'),
+        ],
+        targetFiles: [
+          join(env.ctx.config.target.outputPath, 'crates/core/src/lib/common/xxhash.rs'),
+        ],
+        knowledgeBaseRef: 'kb/xxhash',
+        dependencies: [],
+        complexity: 'simple',
+        description: 'Migrate xxhash',
+        acceptanceCriteria: [],
+        parityChecks: [],
+        compilationUnit: 'core',
+      },
+      {
+        id: 'task-2',
+        name: 'internal',
+        sourceFiles: [join(env.ctx.config.source.path, 'lib/common/internal.c')],
+        targetFiles: [join(env.ctx.config.target.outputPath, 'crates/core/src/lib/common/internal.rs')],
+        knowledgeBaseRef: 'kb/internal',
+        dependencies: [],
+        complexity: 'simple',
+        description: 'Migrate internal',
+        acceptanceCriteria: [],
+        parityChecks: [],
+        compilationUnit: 'core',
+      },
+    ];
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'), JSON.stringify(initialTasks, null, 2));
+
+    const result = await runPhase3Contracts(env.flowCtx);
+    expect(result.unitCount).toBe(1);
+
+    const updatedTasks = JSON.parse(
+      await readFile(join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'), 'utf-8'),
+    ) as Array<{ id: string; targetFiles: string[] }>;
+    expect(updatedTasks.find(t => t.id === 'task-1')?.targetFiles).toEqual([
+      join(env.ctx.config.target.outputPath, 'crates/core/src/xxhash.rs'),
+    ]);
+    // Manifest mapping was rejected so task-2 keeps its projected path
+    expect(updatedTasks.find(t => t.id === 'task-2')?.targetFiles).toEqual([
+      join(env.ctx.config.target.outputPath, 'crates/core/src/lib/common/internal.rs'),
+    ]);
+
+    const md = await readFile(result.contractsMarkdownPath!, 'utf-8');
+    expect(md).toContain('### Source-to-Target File Mappings');
+    expect(md).toContain('`lib/common/xxhash.c` → `crates/core/src/xxhash.rs`');
+  });
 });

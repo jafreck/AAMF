@@ -6,7 +6,7 @@
  */
 
 import { realpathSync } from 'node:fs';
-import { join, posix } from 'node:path';
+import { basename, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { computeNonOverlappingLines, type CodebaseSummary } from '@jafreck/lore';
 import type { MigrationTask, CompilationUnit } from '../agents/types.js';
 import { computeClusterLines, type Cluster, type SymbolInfo } from './scc-splitter.js';
@@ -109,6 +109,156 @@ export function mapSourceToTargetForUnit(
   }
 
   return join(unitDir, `${stem}${ext}`);
+}
+
+const PROTECTED_MANIFEST_NAMES = new Set([
+  'Cargo.toml',
+  'Cargo.lock',
+  'package.json',
+  'package-lock.json',
+  'tsconfig.json',
+  'go.mod',
+  'go.sum',
+  'pyproject.toml',
+  'pom.xml',
+  'build.gradle',
+  'build.gradle.kts',
+]);
+
+function isProtectedManifestFile(filePath: string): boolean {
+  const base = basename(filePath);
+  if (PROTECTED_MANIFEST_NAMES.has(base)) return true;
+  return base.endsWith('.csproj') || base.endsWith('.fsproj') || base.endsWith('.sln');
+}
+
+function isWithinDir(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '' && !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
+}
+
+export interface ContractSourceMappingInput {
+  unitId: string;
+  targetPath: string;
+  sourceFileMappings?: Record<string, string>;
+}
+
+/**
+ * Remap Phase 4 `MigrationTask.targetFiles` using authoritative
+ * `sourceFileMappings` emitted by Phase 3.5 `interface-contract-designer`.
+ *
+ * Ensures Phase 4 tasks write directly into pre-compiled interface-contract
+ * module files instead of creating disconnected duplicate files at raw
+ * source-mirrored paths. Unmapped source files retain their projected target
+ * paths. Mapped paths outside the owning unit's directory or targeting build
+ * manifests are safely ignored.
+ */
+export function remapTasksFromInterfaceContracts(options: {
+  tasks: MigrationTask[];
+  contracts: readonly ContractSourceMappingInput[];
+  units: readonly CompilationUnit[];
+  targetLanguage: string;
+  sourceRoot: string;
+  outputPath: string;
+}): {
+  tasks: MigrationTask[];
+  remappedTaskCount: number;
+  mappedSourceFileCount: number;
+} {
+  const { tasks, contracts, units, targetLanguage, sourceRoot, outputPath } = options;
+  const resolvedOutputRoot = resolve(outputPath);
+  const unitById = new Map(units.map(u => [u.id, u]));
+  const fileToUnit = units.length > 0 ? buildFileToUnitMap([...units], sourceRoot) : new Map<string, string>();
+  const lookupUnitId = (sf: string): string | undefined =>
+    fileToUnit.get(sf) ?? fileToUnit.get(normalizeSourcePath(sf, sourceRoot));
+
+  const sourceToTarget = new Map<string, string>();
+  for (const contract of contracts) {
+    const mappings = contract.sourceFileMappings;
+    if (!mappings) continue;
+    const normalizedUnitTarget = normalizeUnitTargetPath(contract.targetPath);
+    const unitRoot = normalizedUnitTarget === '.'
+      ? resolvedOutputRoot
+      : resolve(resolvedOutputRoot, normalizedUnitTarget);
+
+    for (const [rawSource, rawTarget] of Object.entries(mappings)) {
+      const normalizedSource = normalizeSourcePath(rawSource, sourceRoot);
+      if (!normalizedSource) continue;
+      const trimmedTarget = rawTarget.trim().replace(/\\/g, '/');
+      if (!trimmedTarget) continue;
+
+      let candidate: string;
+      if (isAbsolute(trimmedTarget)) {
+        candidate = resolve(trimmedTarget);
+      } else {
+        const fromOutput = resolve(resolvedOutputRoot, trimmedTarget);
+        if (isWithinDir(unitRoot, fromOutput)) {
+          candidate = fromOutput;
+        } else {
+          const fromUnit = resolve(unitRoot, trimmedTarget);
+          candidate = fromUnit;
+        }
+      }
+
+      if (!isWithinDir(resolvedOutputRoot, candidate) || !isWithinDir(unitRoot, candidate)) {
+        continue;
+      }
+      if (isProtectedManifestFile(candidate)) {
+        continue;
+      }
+
+      const relFromOutput = relative(resolvedOutputRoot, candidate);
+      sourceToTarget.set(normalizedSource, join(outputPath, relFromOutput));
+    }
+  }
+
+  if (sourceToTarget.size === 0) {
+    return { tasks, remappedTaskCount: 0, mappedSourceFileCount: 0 };
+  }
+
+  let remappedTaskCount = 0;
+  const remappedTasks = tasks.map(task => {
+    let changed = false;
+    const nextTargets: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < task.sourceFiles.length; i++) {
+      const sf = task.sourceFiles[i]!;
+      const normSf = normalizeSourcePath(sf, sourceRoot);
+      const mapped = sourceToTarget.get(normSf);
+      let resolvedTarget: string;
+      if (mapped) {
+        resolvedTarget = mapped;
+        if (!task.targetFiles.includes(mapped)) {
+          changed = true;
+        }
+      } else {
+        const unitId = lookupUnitId(sf) ?? task.compilationUnit;
+        const unit = unitId ? unitById.get(unitId) : undefined;
+        resolvedTarget = mapSourceToTargetForUnit(sf, targetLanguage, outputPath, sourceRoot, unit);
+      }
+      if (!seen.has(resolvedTarget)) {
+        seen.add(resolvedTarget);
+        nextTargets.push(resolvedTarget);
+      }
+    }
+    if (
+      !changed &&
+      nextTargets.length === task.targetFiles.length &&
+      nextTargets.every((t, idx) => t === task.targetFiles[idx])
+    ) {
+      return task;
+    }
+    remappedTaskCount++;
+    return {
+      ...task,
+      targetFiles: nextTargets,
+    };
+  });
+
+  return {
+    tasks: remappedTasks,
+    remappedTaskCount,
+    mappedSourceFileCount: sourceToTarget.size,
+  };
 }
 
 function fileBaseName(path: string): string {
@@ -228,6 +378,156 @@ export function buildFileToUnitMap(
   return fileToUnit;
 }
 
+/** Diagnostic record for cross-unit type-only edges excluded because they run counter to the strong unit DAG. */
+export interface ExcludedWeakTypeEdge {
+  fromUnit: string;
+  toUnit: string;
+  edgeCount: number;
+  samples: string[];
+}
+
+function canReachUnit(
+  adjacency: ReadonlyMap<string, ReadonlySet<string>>,
+  start: string,
+  target: string,
+): boolean {
+  if (start === target) return true;
+  const visited = new Set<string>([start]);
+  const queue: string[] = [start];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const neighbors = adjacency.get(current);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      if (next === target) return true;
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return false;
+}
+
+function buildStrongUnitAdjacency(
+  units: readonly CompilationUnit[],
+  symToUnit: ReadonlyMap<number, string>,
+  callEdges?: ReadonlyMap<number, ReadonlySet<number>>,
+): Map<string, Set<string>> {
+  const validIds = new Set(units.map(u => u.id));
+  const strongAdj = new Map<string, Set<string>>();
+  for (const unit of units) {
+    const deps = new Set<string>();
+    for (const depId of unit.dependsOn) {
+      if (depId !== unit.id && validIds.has(depId)) deps.add(depId);
+    }
+    strongAdj.set(unit.id, deps);
+  }
+  if (callEdges) {
+    for (const [fromSym, toSyms] of callEdges) {
+      const fromUnit = symToUnit.get(fromSym);
+      if (!fromUnit) continue;
+      const deps = strongAdj.get(fromUnit);
+      if (!deps) continue;
+      for (const toSym of toSyms) {
+        const toUnit = symToUnit.get(toSym);
+        if (toUnit && toUnit !== fromUnit) deps.add(toUnit);
+      }
+    }
+  }
+  return strongAdj;
+}
+
+/**
+ * Filter cross-unit `type_refs` that run strictly backward against the strong
+ * unit graph (`declaredDependsOn ∪ crossUnit(callEdges)`).
+ *
+ * Across source languages (C/C++ opaque forward-declaration typedefs, TS
+ * `import type`, Python `TYPE_CHECKING`, decoupled interfaces), a lower-layer
+ * unit may carry type-only mentions pointing to an upper-layer unit that
+ * already depends on it via declared unit dependencies or runtime calls.
+ * Excluding only those antiparallel type-only edges preserves all forward
+ * type dependencies and still allows genuine mutual type cycles between
+ * unrelated units to be detected.
+ */
+export function filterBackwardCrossUnitTypeEdges(options: {
+  units: CompilationUnit[];
+  sourceRoot: string;
+  symbols: SymbolInfo[];
+  callEdges: Map<number, Set<number>>;
+  typeEdges: Map<number, Set<number>>;
+  fileIdToPath: Map<number, string>;
+}): {
+  filteredTypeEdges: Map<number, Set<number>>;
+  excludedWeakTypeEdges: ExcludedWeakTypeEdge[];
+} {
+  const { units, sourceRoot, symbols, callEdges, typeEdges, fileIdToPath } = options;
+  const filteredTypeEdges = new Map<number, Set<number>>();
+  for (const sym of symbols) filteredTypeEdges.set(sym.id, new Set());
+
+  if (units.length === 0) {
+    for (const [fromSym, toSyms] of typeEdges) {
+      const target = filteredTypeEdges.get(fromSym);
+      if (!target) continue;
+      for (const toSym of toSyms) target.add(toSym);
+    }
+    return { filteredTypeEdges, excludedWeakTypeEdges: [] };
+  }
+
+  const fileToUnit = buildFileToUnitMap(units, sourceRoot);
+  const lookupUnitId = (sf: string): string | undefined =>
+    fileToUnit.get(sf) ?? fileToUnit.get(normalizeSourcePath(sf, sourceRoot));
+
+  const symById = new Map<number, SymbolInfo>();
+  const symToUnit = new Map<number, string>();
+  for (const sym of symbols) {
+    symById.set(sym.id, sym);
+    const path = fileIdToPath.get(sym.fileId);
+    if (!path) continue;
+    const unitId = lookupUnitId(path);
+    if (unitId) symToUnit.set(sym.id, unitId);
+  }
+
+  const strongAdj = buildStrongUnitAdjacency(units, symToUnit, callEdges);
+  const excludedByPair = new Map<string, { fromUnit: string; toUnit: string; edgeCount: number; samples: string[]; sampleSet: Set<string> }>();
+
+  for (const [fromSym, toSyms] of typeEdges) {
+    const target = filteredTypeEdges.get(fromSym);
+    const fromUnit = symToUnit.get(fromSym);
+    for (const toSym of toSyms) {
+      const toUnit = symToUnit.get(toSym);
+      if (fromUnit && toUnit && fromUnit !== toUnit && canReachUnit(strongAdj, toUnit, fromUnit)) {
+        const key = `${fromUnit}\0${toUnit}`;
+        let entry = excludedByPair.get(key);
+        if (!entry) {
+          entry = { fromUnit, toUnit, edgeCount: 0, samples: [], sampleSet: new Set() };
+          excludedByPair.set(key, entry);
+        }
+        entry.edgeCount++;
+        if (entry.samples.length < 5) {
+          const srcSym = symById.get(fromSym);
+          const dstSym = symById.get(toSym);
+          const srcFile = srcSym ? normalizeSourcePath(fileIdToPath.get(srcSym.fileId) ?? `file:${srcSym.fileId}`, sourceRoot) : `sym:${fromSym}`;
+          const dstFile = dstSym ? normalizeSourcePath(fileIdToPath.get(dstSym.fileId) ?? `file:${dstSym.fileId}`, sourceRoot) : `sym:${toSym}`;
+          const sample = `${srcFile}::${srcSym?.name ?? fromSym} -> ${dstFile}::${dstSym?.name ?? toSym}`;
+          if (!entry.sampleSet.has(sample)) {
+            entry.sampleSet.add(sample);
+            entry.samples.push(sample);
+          }
+        }
+        continue;
+      }
+      target?.add(toSym);
+    }
+  }
+
+  const excludedWeakTypeEdges: ExcludedWeakTypeEdge[] = [...excludedByPair.values()]
+    .sort((a, b) => a.fromUnit.localeCompare(b.fromUnit) || a.toUnit.localeCompare(b.toUnit))
+    .map(({ fromUnit, toUnit, edgeCount, samples }) => ({ fromUnit, toUnit, edgeCount, samples }));
+
+  return { filteredTypeEdges, excludedWeakTypeEdges };
+}
+
 /**
  * Validate structural integrity of a compilation-unit dependency graph:
  * - unique unit IDs
@@ -235,7 +535,10 @@ export function buildFileToUnitMap(
  * - no unknown `dependsOn` IDs
  * - strictly acyclic (no compilation-unit SCCs)
  */
-export function validateCompilationUnitGraph(units: CompilationUnit[]): void {
+export function validateCompilationUnitGraph(
+  units: CompilationUnit[],
+  edgeSamples?: ReadonlyMap<string, readonly string[]>,
+): void {
   if (units.length === 0) return;
 
   const validUnitIds = new Set<string>();
@@ -265,8 +568,24 @@ export function validateCompilationUnitGraph(units: CompilationUnit[]): void {
       .map(scc => [...scc].sort().join(' <-> '))
       .sort()
       .join('; ');
+    const details: string[] = [];
+    if (edgeSamples && edgeSamples.size > 0) {
+      for (const scc of cycles) {
+        const sccSet = new Set(scc);
+        for (const fromUnit of [...scc].sort()) {
+          for (const toUnit of adjacency.get(fromUnit) ?? []) {
+            if (!sccSet.has(toUnit)) continue;
+            const samples = edgeSamples.get(`${fromUnit}\0${toUnit}`);
+            if (samples && samples.length > 0) {
+              details.push(`${fromUnit} -> ${toUnit} [${samples.slice(0, 3).join(', ')}]`);
+            }
+          }
+        }
+      }
+    }
+    const detailSuffix = details.length > 0 ? ` (offending edges: ${details.join('; ')})` : '';
     throw new Error(
-      `Compilation unit dependency cycle detected: ${formatted}`,
+      `Compilation unit dependency cycle detected: ${formatted}${detailSuffix}`,
     );
   }
 }
@@ -277,7 +596,9 @@ export function validateCompilationUnits(
   sourceRoot: string,
   edgeContext?: {
     symbols: SymbolInfo[];
-    symbolEdges: Map<number, Set<number>>;
+    symbolEdges?: Map<number, Set<number>>;
+    callEdges?: Map<number, Set<number>>;
+    typeEdges?: Map<number, Set<number>>;
     fileIdToPath: Map<number, string>;
   },
 ): CompilationUnit[] {
@@ -307,7 +628,13 @@ export function validateCompilationUnits(
   }
 
   const actualCrossUnitDeps = new Map<string, Set<string>>();
-  const recordCrossUnitDep = (fromUnit: string | undefined, toUnit: string | undefined): void => {
+  const edgeSamples = new Map<string, string[]>();
+  const edgeSampleSets = new Map<string, Set<string>>();
+  const recordCrossUnitDep = (
+    fromUnit: string | undefined,
+    toUnit: string | undefined,
+    sample?: string,
+  ): void => {
     if (!fromUnit || !toUnit || fromUnit === toUnit) return;
     let deps = actualCrossUnitDeps.get(fromUnit);
     if (!deps) {
@@ -315,21 +642,85 @@ export function validateCompilationUnits(
       actualCrossUnitDeps.set(fromUnit, deps);
     }
     deps.add(toUnit);
+    if (sample) {
+      const key = `${fromUnit}\0${toUnit}`;
+      let list = edgeSamples.get(key);
+      let seen = edgeSampleSets.get(key);
+      if (!list || !seen) {
+        list = [];
+        seen = new Set();
+        edgeSamples.set(key, list);
+        edgeSampleSets.set(key, seen);
+      }
+      if (list.length < 5 && !seen.has(sample)) {
+        seen.add(sample);
+        list.push(sample);
+      }
+    }
   };
 
   if (edgeContext) {
+    const symById = new Map<number, SymbolInfo>();
     const symToUnit = new Map<number, string>();
     for (const sym of edgeContext.symbols) {
+      symById.set(sym.id, sym);
       const path = edgeContext.fileIdToPath.get(sym.fileId);
       if (!path) continue;
       const unitId = lookupUnitId(path);
       if (unitId) symToUnit.set(sym.id, unitId);
     }
-    for (const [fromSym, toSyms] of edgeContext.symbolEdges) {
-      const fromUnit = symToUnit.get(fromSym);
-      if (!fromUnit) continue;
-      for (const toSym of toSyms) {
-        recordCrossUnitDep(fromUnit, symToUnit.get(toSym));
+    const formatSymEdge = (fromSym: number, toSym: number): string => {
+      const srcSym = symById.get(fromSym);
+      const dstSym = symById.get(toSym);
+      const srcFile = srcSym
+        ? normalizeSourcePath(edgeContext.fileIdToPath.get(srcSym.fileId) ?? `file:${srcSym.fileId}`, sourceRoot)
+        : `sym:${fromSym}`;
+      const dstFile = dstSym
+        ? normalizeSourcePath(edgeContext.fileIdToPath.get(dstSym.fileId) ?? `file:${dstSym.fileId}`, sourceRoot)
+        : `sym:${toSym}`;
+      return `${srcFile}::${srcSym?.name ?? fromSym} -> ${dstFile}::${dstSym?.name ?? toSym}`;
+    };
+
+    if (edgeContext.callEdges || edgeContext.typeEdges) {
+      // Strong edges: all cross-unit runtime call edges always infer dependencies.
+      if (edgeContext.callEdges) {
+        for (const [fromSym, toSyms] of edgeContext.callEdges) {
+          const fromUnit = symToUnit.get(fromSym);
+          if (!fromUnit) continue;
+          for (const toSym of toSyms) {
+            const toUnit = symToUnit.get(toSym);
+            if (toUnit && toUnit !== fromUnit) {
+              recordCrossUnitDep(fromUnit, toUnit, formatSymEdge(fromSym, toSym));
+            }
+          }
+        }
+      }
+
+      // Weak type-only edges: infer dependency unless antiparallel to the strong
+      // graph (declaredDependsOn ∪ crossUnit(callEdges)).
+      if (edgeContext.typeEdges) {
+        const strongAdj = buildStrongUnitAdjacency(clonedUnits, symToUnit, edgeContext.callEdges);
+        for (const [fromSym, toSyms] of edgeContext.typeEdges) {
+          const fromUnit = symToUnit.get(fromSym);
+          if (!fromUnit) continue;
+          for (const toSym of toSyms) {
+            const toUnit = symToUnit.get(toSym);
+            if (!toUnit || toUnit === fromUnit) continue;
+            if (canReachUnit(strongAdj, toUnit, fromUnit)) continue;
+            recordCrossUnitDep(fromUnit, toUnit, formatSymEdge(fromSym, toSym));
+          }
+        }
+      }
+    } else if (edgeContext.symbolEdges) {
+      for (const [fromSym, toSyms] of edgeContext.symbolEdges) {
+        const fromUnit = symToUnit.get(fromSym);
+        if (!fromUnit) continue;
+        for (const toSym of toSyms) {
+          const toUnit = symToUnit.get(toSym);
+          if (toUnit && toUnit !== fromUnit) {
+            recordCrossUnitDep(fromUnit, toUnit, formatSymEdge(fromSym, toSym));
+          }
+        }
       }
     }
   } else {
@@ -353,7 +744,7 @@ export function validateCompilationUnits(
         if (!toUnits) continue;
         for (const fromUnit of fromUnits) {
           for (const toUnit of toUnits) {
-            recordCrossUnitDep(fromUnit, toUnit);
+            recordCrossUnitDep(fromUnit, toUnit, `${task.id} -> ${depId}`);
           }
         }
       }
@@ -395,7 +786,7 @@ export function validateCompilationUnits(
   }
 
   // Verify the enriched compilation-unit dependency graph is strictly acyclic
-  validateCompilationUnitGraph(clonedUnits);
+  validateCompilationUnitGraph(clonedUnits, edgeSamples);
 
   return clonedUnits;
 }
@@ -491,6 +882,8 @@ export function projectClustersToTasks(options: {
   maxLinesPerTask?: number;
   symbols?: SymbolInfo[];
   symbolEdges?: Map<number, Set<number>>;
+  callEdges?: Map<number, Set<number>>;
+  typeEdges?: Map<number, Set<number>>;
 }): { tasks: MigrationTask[]; sccs: string[][]; compilationUnits: CompilationUnit[] } {
   const {
     clusters,
@@ -503,6 +896,8 @@ export function projectClustersToTasks(options: {
     maxLinesPerTask,
     symbols,
     symbolEdges,
+    callEdges,
+    typeEdges,
   } = options;
 
   const missingFileIds = new Set<number>();
@@ -670,7 +1065,15 @@ export function projectClustersToTasks(options: {
     tasks,
     compilationUnits ?? [],
     sourceRoot,
-    symbols && symbolEdges ? { symbols, symbolEdges, fileIdToPath } : undefined,
+    symbols && (symbolEdges || callEdges || typeEdges)
+      ? {
+          symbols,
+          ...(symbolEdges ? { symbolEdges } : {}),
+          ...(callEdges ? { callEdges } : {}),
+          ...(typeEdges ? { typeEdges } : {}),
+          fileIdToPath,
+        }
+      : undefined,
   );
 
   // Detect task-level SCCs and absorb orphan stubs tasks

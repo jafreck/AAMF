@@ -263,9 +263,16 @@ export function getCopilotExcludedTools(
  * spawning, usage-file collection, JSONL parsing, and transient-error
  * normalization to Cadre.
  */
+export type AamfFrameworkInvocation = FrameworkInvocation & {
+  effortOverride?: NonNullable<BackendRuntimeConfig['agent']['copilot']>['effort'];
+};
+
 export class AamfCopilotBackend implements AgentBackend {
   readonly name = 'copilot';
   private readonly inner: FrameworkCopilotBackend;
+  private readonly baseConfig: BackendRuntimeConfig;
+  private readonly backendLogger: BackendLoggerLike;
+  private readonly innerByEffort = new Map<string, FrameworkCopilotBackend>();
   private readonly defaultModel: string | undefined;
 
   constructor(
@@ -274,6 +281,7 @@ export class AamfCopilotBackend implements AgentBackend {
     private readonly catalog: ScenarioPromptCatalog,
   ) {
     this.defaultModel = config.agent.model;
+    this.backendLogger = logger;
     const copilotConfig: BackendRuntimeConfig = {
       ...config,
       environment: {
@@ -290,7 +298,36 @@ export class AamfCopilotBackend implements AgentBackend {
         },
       },
     };
+    this.baseConfig = copilotConfig;
     this.inner = new FrameworkCopilotBackend(copilotConfig, logger);
+    const defaultEffort = copilotConfig.agent.copilot?.effort;
+    if (defaultEffort) {
+      this.innerByEffort.set(defaultEffort, this.inner);
+    }
+  }
+
+  private getBackendForEffort(
+    effortOverride?: NonNullable<BackendRuntimeConfig['agent']['copilot']>['effort'],
+  ): FrameworkCopilotBackend {
+    if (!effortOverride || effortOverride === this.baseConfig.agent.copilot?.effort) {
+      return this.inner;
+    }
+    let backend = this.innerByEffort.get(effortOverride);
+    if (!backend) {
+      const overrideConfig: BackendRuntimeConfig = {
+        ...this.baseConfig,
+        agent: {
+          ...this.baseConfig.agent,
+          copilot: {
+            ...this.baseConfig.agent.copilot,
+            effort: effortOverride,
+          },
+        },
+      };
+      backend = new FrameworkCopilotBackend(overrideConfig, this.backendLogger);
+      this.innerByEffort.set(effortOverride, backend);
+    }
+    return backend;
   }
 
   async init(): Promise<void> {
@@ -298,7 +335,7 @@ export class AamfCopilotBackend implements AgentBackend {
   }
 
   async invoke(
-    invocation: FrameworkInvocation,
+    invocation: AamfFrameworkInvocation,
     worktreePath: string,
     controls?: AgentInvocationOptions,
   ): Promise<FrameworkResult> {
@@ -319,6 +356,10 @@ export class AamfCopilotBackend implements AgentBackend {
       mcpServers,
     };
 
-    return this.inner.invoke(enrichedInvocation, worktreePath, controls);
+    return this.getBackendForEffort(invocation.effortOverride).invoke(
+      enrichedInvocation,
+      worktreePath,
+      controls,
+    );
   }
 }

@@ -38,6 +38,9 @@ Parity means **behavioral equivalence** — the migrated code must produce the s
 - Different memory management (e.g., ownership instead of malloc/free)
 - Merged or split functions, renamed identifiers, or reorganized types — as long as all behavior is preserved
 - Use of target-language standard library where the source used hand-rolled implementations
+- Unmigrated Phase 3.5 interface-contract stubs (`todo!()` / `unimplemented!()`) located in *other* files or compilation units outside `payload.targetFiles` that belong to separate tasks
+- For declaration-only headers or public API facade tasks whose full algorithmic bodies are owned by separate implementation tasks, deferring those bodies to their owning tasks while preserving the compiled interface contract and all header-defined types, constants, and inline helpers
+- When `interface-contracts.md` is present, omitting redundant source preprocessor-macro or alias re-exports at the compilation unit's root when the authoritative compiled contract already exposes the equivalent capability (e.g., a contracted version constant/string rather than separate legacy `MAJOR`/`MINOR`/`RELEASE` macros)
 
 Do NOT flag idiomatic target-language patterns as parity issues. A Rust `Result<T, E>` is equivalent to a C `int` return code + out-parameter if it conveys the same success/failure semantics.
 

@@ -14,10 +14,10 @@ import {
   type FlowNode,
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext, EpochValidationResult } from '../context.js';
-import type { MigrationTask } from '../../agents/types.js';
+import type { CompilationUnit, MigrationTask } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
-import { syncRustModuleTree } from '../../core/rust-module-sync.js';
+import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
 import {
@@ -34,7 +34,8 @@ import {
   updateTargetIndex,
 } from './shared.js';
 import {
-  buildEpochTaskBranch,
+  buildEpochMigrateBranch,
+  buildEpochParityVerifyBranch,
   completePhase4Tasks,
   extractPhase4FailureSummary,
   isQuarantinablePhase4Error,
@@ -66,27 +67,15 @@ export interface Epoch {
   levels: number[];
 }
 
-/**
- * Group tasks into sync-epochs from topological levels.
- *
- * Algorithm:
- *   1. Build topological levels via the shared DAG traversal.
- *   2. Merge `levelsPerSync` consecutive levels into each epoch.
- *   3. When `preferCompilationUnitClosure` is true, expand the epoch
- *      boundary to pull in tasks from the next level(s) that share a
- *      compilation unit with tasks already admitted, as long as that
- *      does not violate dependency order.
- *
- * Per-level wave-barrier behavior is represented by:
- *   `levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false`.
- */
-export function computeEpochs(
+function computeEpochsForSlice(
   tasks: MigrationTask[],
   levelsPerSync: number,
   preferCompilationUnitClosure: boolean,
-): Epoch[] {
+  startEpochIndex: number,
+  startLevelOffset: number,
+): { epochs: Epoch[]; levelsUsed: number } {
   const levels = computeTopologicalLayers(tasks, { missingDependencyPolicy: 'ignore' });
-  if (levels.length === 0) return [];
+  if (levels.length === 0) return { epochs: [], levelsUsed: 0 };
 
   const taskSet = new Set(tasks.map(t => t.id));
   const assigned = new Set<string>();
@@ -99,7 +88,7 @@ export function computeEpochs(
     const epochTasks: MigrationTask[] = [];
 
     for (let i = levelIdx; i < endIdx; i++) {
-      epochLevels.push(i);
+      epochLevels.push(startLevelOffset + i);
       for (const t of levels[i]!) {
         if (!assigned.has(t.id)) {
           epochTasks.push(t);
@@ -138,7 +127,7 @@ export function computeEpochs(
             epochTasks.push(t);
             epochTaskIds.add(t.id);
           }
-          epochLevels.push(nextLevelIdx);
+          epochLevels.push(startLevelOffset + nextLevelIdx);
 
           const remainingInLevel = candidateLevel.filter(
             t => !assigned.has(t.id) && !epochTaskIds.has(t.id),
@@ -159,7 +148,7 @@ export function computeEpochs(
     }
 
     epochs.push({
-      index: epochs.length,
+      index: startEpochIndex + epochs.length,
       tasks: epochTasks,
       levels: epochLevels,
     });
@@ -167,7 +156,96 @@ export function computeEpochs(
     levelIdx = nextLevelIdx;
   }
 
-  return epochs;
+  return { epochs, levelsUsed: levels.length };
+}
+
+/**
+ * Group tasks into sync-epochs from topological levels.
+ *
+ * When `respectCompilationUnitOrder` is true and `compilationUnits` defines a
+ * multi-layer unit DAG, tasks are partitioned bottom-up by compilation-unit
+ * topological layer first so lower-layer units finish migrating, building, and
+ * testing before dependent upper-layer units begin. Independent sibling units
+ * within the same unit layer still execute in parallel.
+ *
+ * Per-level wave-barrier behavior is represented by:
+ *   `levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false`.
+ */
+export function computeEpochs(
+  tasks: MigrationTask[],
+  levelsPerSync: number,
+  preferCompilationUnitClosure: boolean,
+  compilationUnits?: readonly CompilationUnit[],
+  respectCompilationUnitOrder: boolean = true,
+): Epoch[] {
+  if (tasks.length === 0) return [];
+
+  if (!respectCompilationUnitOrder || !compilationUnits || compilationUnits.length <= 1) {
+    return computeEpochsForSlice(tasks, levelsPerSync, preferCompilationUnitClosure, 0, 0).epochs;
+  }
+
+  const unitLayerById = new Map<string, number>();
+  const unitLayers = computeTopologicalLayers(
+    compilationUnits.map(unit => ({ id: unit.id, dependencies: unit.dependsOn })),
+    { missingDependencyPolicy: 'ignore' },
+  );
+  for (let layerIdx = 0; layerIdx < unitLayers.length; layerIdx++) {
+    for (const unit of unitLayers[layerIdx]!) {
+      unitLayerById.set(unit.id, layerIdx);
+    }
+  }
+  if (unitLayers.length <= 1) {
+    return computeEpochsForSlice(tasks, levelsPerSync, preferCompilationUnitClosure, 0, 0).epochs;
+  }
+
+  // Compute effective unit layer per task while preserving strict task-dependency
+  // validity even if any task depends on a task in a higher unit layer.
+  const taskById = new Map(tasks.map(t => [t.id, t]));
+  const effectiveLayerMemo = new Map<string, number>();
+  const visiting = new Set<string>();
+  const resolveEffectiveLayer = (taskId: string): number => {
+    const cached = effectiveLayerMemo.get(taskId);
+    if (cached !== undefined) return cached;
+    if (visiting.has(taskId)) return 0;
+    visiting.add(taskId);
+    const task = taskById.get(taskId);
+    let layer = task?.compilationUnit ? (unitLayerById.get(task.compilationUnit) ?? 0) : 0;
+    for (const depId of task?.dependencies ?? []) {
+      if (taskById.has(depId)) {
+        layer = Math.max(layer, resolveEffectiveLayer(depId));
+      }
+    }
+    visiting.delete(taskId);
+    effectiveLayerMemo.set(taskId, layer);
+    return layer;
+  };
+
+  const tasksByLayer = new Map<number, MigrationTask[]>();
+  for (const task of tasks) {
+    const layer = resolveEffectiveLayer(task.id);
+    const bucket = tasksByLayer.get(layer) ?? [];
+    bucket.push(task);
+    tasksByLayer.set(layer, bucket);
+  }
+
+  const sortedLayerIndices = [...tasksByLayer.keys()].sort((a, b) => a - b);
+  const allEpochs: Epoch[] = [];
+  let levelOffset = 0;
+
+  for (const layerIdx of sortedLayerIndices) {
+    const layerTasks = tasksByLayer.get(layerIdx)!;
+    const { epochs, levelsUsed } = computeEpochsForSlice(
+      layerTasks,
+      levelsPerSync,
+      preferCompilationUnitClosure,
+      allEpochs.length,
+      levelOffset,
+    );
+    allEpochs.push(...epochs);
+    levelOffset += levelsUsed;
+  }
+
+  return allEpochs;
 }
 
 function resolveUnitCommand(
@@ -422,28 +500,134 @@ export function buildSyncEpochFlow(
     }));
 
     if (epochStages.length === 1) {
+      const stageTasks = epochStages[0]!;
+      const migrateId = `${idPrefix}-migrate`;
+      const moduleSyncId = `${idPrefix}-module-sync`;
+      const parityVerifyId = `${idPrefix}-parity-verify`;
       nodes.push(parallel<MigrationFlowContext>({
-        id: tasksId,
+        id: migrateId,
         dependsOn: [startId],
-        branches: Object.fromEntries(epochStages[0]!.map(task => [
+        branches: Object.fromEntries(stageTasks.map(task => [
           task.id,
-          buildEpochTaskBranch(task, branchOptions),
+          buildEpochMigrateBranch(task, branchOptions),
         ])),
       }));
+      // Quiescent module-tree sync between parallel code generation and parity verification
+      // so compilers with explicit module registration (e.g. Rust mod declarations) compile
+      // newly created files before parity-verifier inspects them.
+      nodes.push(step<MigrationFlowContext>({
+        id: moduleSyncId,
+        dependsOn: [migrateId],
+        run: async (c) => {
+          if (isEpochSkipped(c.context)) return;
+          await syncTargetModuleTree(
+            c.context.config.target.language,
+            c.context.config.target.outputPath,
+            c.context.logger,
+          );
+        },
+      }));
+      const parityTasks = stageTasks.filter(task => !isStubsTask(task));
+      if (parityTasks.length > 0) {
+        // Read-only parity verification runs in parallel across all tasks in the stage.
+        nodes.push(parallel<MigrationFlowContext>({
+          id: parityVerifyId,
+          dependsOn: [moduleSyncId],
+          branches: Object.fromEntries(parityTasks.map(task => [
+            task.id,
+            buildEpochParityVerifyBranch(task, branchOptions),
+          ])),
+        }));
+        // Exclusive parity-gate runs serially after read-only verification so any
+        // parity-failure-resolver edits (including unit-root barrel re-exports)
+        // never race with sibling verifiers or resolvers.
+        nodes.push(step<MigrationFlowContext>({
+          id: tasksId,
+          dependsOn: [parityVerifyId],
+          run: async (c) => {
+            if (isEpochSkipped(c.context)) return;
+            for (const task of parityTasks) {
+              await runTrackedPhase4TaskSubstep(
+                c,
+                task,
+                'parity-gate',
+                () => runParityGateSubstep(c.context, task, c.signal),
+                {
+                  shouldSkip: () => branchOptions.shouldSkipTask(task.id),
+                  onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+                },
+              );
+            }
+          },
+        }));
+      } else {
+        nodes.push(step<MigrationFlowContext>({
+          id: tasksId,
+          dependsOn: [moduleSyncId],
+          run: async () => undefined,
+        }));
+      }
     } else {
       let batchDependency = startId;
       for (let batchIndex = 0; batchIndex < epochStages.length; batchIndex++) {
         const batch = epochStages[batchIndex]!;
-        const batchId = `${idPrefix}-tasks-batch-${batchIndex}`;
+        const migrateBatchId = `${idPrefix}-migrate-batch-${batchIndex}`;
+        const syncBatchId = `${idPrefix}-module-sync-batch-${batchIndex}`;
         nodes.push(parallel<MigrationFlowContext>({
-          id: batchId,
+          id: migrateBatchId,
           dependsOn: [batchDependency],
           branches: Object.fromEntries(batch.map(task => [
             task.id,
-            buildEpochTaskBranch(task, branchOptions),
+            buildEpochMigrateBranch(task, branchOptions),
           ])),
         }));
-        batchDependency = batchId;
+        nodes.push(step<MigrationFlowContext>({
+          id: syncBatchId,
+          dependsOn: [migrateBatchId],
+          run: async (c) => {
+            if (isEpochSkipped(c.context)) return;
+            await syncTargetModuleTree(
+              c.context.config.target.language,
+              c.context.config.target.outputPath,
+              c.context.logger,
+            );
+          },
+        }));
+        const parityTasks = batch.filter(task => !isStubsTask(task));
+        if (parityTasks.length > 0) {
+          const parityVerifyBatchId = `${idPrefix}-parity-verify-batch-${batchIndex}`;
+          const batchId = `${idPrefix}-tasks-batch-${batchIndex}`;
+          nodes.push(parallel<MigrationFlowContext>({
+            id: parityVerifyBatchId,
+            dependsOn: [syncBatchId],
+            branches: Object.fromEntries(parityTasks.map(task => [
+              task.id,
+              buildEpochParityVerifyBranch(task, branchOptions),
+            ])),
+          }));
+          nodes.push(step<MigrationFlowContext>({
+            id: batchId,
+            dependsOn: [parityVerifyBatchId],
+            run: async (c) => {
+              if (isEpochSkipped(c.context)) return;
+              for (const task of parityTasks) {
+                await runTrackedPhase4TaskSubstep(
+                  c,
+                  task,
+                  'parity-gate',
+                  () => runParityGateSubstep(c.context, task, c.signal),
+                  {
+                    shouldSkip: () => branchOptions.shouldSkipTask(task.id),
+                    onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+                  },
+                );
+              }
+            },
+          }));
+          batchDependency = batchId;
+        } else {
+          batchDependency = syncBatchId;
+        }
       }
       nodes.push(step<MigrationFlowContext>({
         id: tasksId,
@@ -497,6 +681,11 @@ export function buildSyncEpochFlow(
             await runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
               runMigrateSubstep(c.context, task, c.signal), replayOpts);
             if (failedInEpoch.size > 0) break;
+            await syncTargetModuleTree(
+              c.context.config.target.language,
+              c.context.config.target.outputPath,
+              c.context.logger,
+            );
             if (!isStubsTask(task)) {
               await runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
                 runParitySubstep(c.context, task, c.signal), replayOpts);
@@ -555,9 +744,11 @@ export function buildSyncEpochFlow(
       dependsOn: [minorRepassId],
       run: async (c) => {
         if (isEpochSkipped(c.context)) return;
-        if (c.context.config.target.language.toLowerCase() === 'rust') {
-          await syncRustModuleTree(c.context.config.target.outputPath, c.context.logger);
-        }
+        await syncTargetModuleTree(
+          c.context.config.target.language,
+          c.context.config.target.outputPath,
+          c.context.logger,
+        );
         const activeTaskIds = getActiveEpochTasks(c.context, epochTasks).map(t => t.id);
         c.context.logger.event({ type: 'epoch-completed', epoch: e, taskIds: activeTaskIds, duration: 0 });
         c.context.logger.event({ type: 'epoch-sync-entered', epoch: e });

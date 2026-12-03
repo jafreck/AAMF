@@ -15,7 +15,7 @@ import {
 import type { MigrationFlowContext } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
-import { syncRustModuleTree } from '../../core/rust-module-sync.js';
+import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { PHASE } from '../phases.js';
 import {
   assertBudgetAvailable,
@@ -77,9 +77,11 @@ export function buildPerTaskFlow(
         assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `task ${task.id}`);
         return runTrackedPhase4TaskSubstep(c, task, 'migrate', async () => {
           const result = await runMigrateSubstep(c.context, task, c.signal);
-          if (c.context.config.target.language.toLowerCase() === 'rust') {
-            await syncRustModuleTree(c.context.config.target.outputPath, c.context.logger);
-          }
+          await syncTargetModuleTree(
+            c.context.config.target.language,
+            c.context.config.target.outputPath,
+            c.context.logger,
+          );
           return result;
         }, { allTasks: tasks });
       },

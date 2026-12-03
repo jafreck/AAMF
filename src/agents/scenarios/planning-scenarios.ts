@@ -40,6 +40,7 @@ export const UnitInterfaceContractSchema = z.object({
   outputFiles: z.array(z.string().min(1)).default([]),
   contracts: z.array(InterfaceContractExportSchema).default([]),
   errorTypes: z.array(z.string().trim().min(1)).default([]),
+  sourceFileMappings: z.record(z.string().min(1), z.string().min(1)).optional(),
   notes: z.string().optional(),
 });
 
@@ -51,6 +52,9 @@ export const InterfaceContractDesignerSchema = AamfOutputBase.extend({
   ),
   errorTypes: z.array(z.string().trim().min(1)).default([]).describe(
     'Primary public error types or enums defined for this compilation unit.',
+  ),
+  sourceFileMappings: z.record(z.string().min(1), z.string().min(1)).default({}).describe(
+    'Optional map from source file path (from payload.unit.sourceFiles, relative to source root or verbatim) to the target file path (relative to target output root, inside payload.unit.targetPath) where Phase 4 code-migrator tasks should implement that source file.',
   ),
 });
 

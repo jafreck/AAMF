@@ -12,9 +12,11 @@
 import type { Database } from '@jafreck/lore';
 import type { MigrationTask, CompilationUnit } from '../agents/types.js';
 import {
+  buildCallEdgeMap,
   buildMigrationClusters,
-  buildSymbolEdgeMap,
+  buildTypeEdgeMap,
   findSCCs,
+  mergeSymbolEdgeMaps,
 } from './graph-clustering.js';
 import {
   estimateLinesPerStub,
@@ -22,6 +24,7 @@ import {
 } from './scc-splitter.js';
 import {
   buildFileToUnitMap,
+  filterBackwardCrossUnitTypeEdges,
   normalizeSourcePath,
   projectClustersToTasks,
   projectEmptySymbolTasks,
@@ -29,9 +32,10 @@ import {
   validateCompilationUnits,
   type CondensedModule,
   type DependencySummary,
+  type ExcludedWeakTypeEdge,
 } from './task-projector.js';
 
-export { findSCCs, type CondensedModule, type DependencySummary };
+export { findSCCs, type CondensedModule, type DependencySummary, type ExcludedWeakTypeEdge };
 
 // ─── Public Types ────────────────────────────────────────────────────────────
 
@@ -48,6 +52,7 @@ export interface TaskGraphResult {
   tasks: MigrationTask[];
   sccs: string[][];
   compilationUnits: CompilationUnit[];
+  excludedWeakTypeEdges?: ExcludedWeakTypeEdge[];
 }
 
 // ─── Non-Truncating Lore SQL Queries ─────────────────────────────────────────
@@ -187,12 +192,28 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
 
     // Delegate symbol-level SCC detection to Lore's SQL-backed graph analysis,
     // then apply AAMF's file-respecting packing and stub-first splitting.
-    const symbolSCCs = lore.detectSymbolCycles(db);
-    const edges = buildSymbolEdgeMap(
-      symInfos,
-      loadAllResolvedCallEdges(db),
-      loadAllResolvedTypeRefs(db),
-    );
+    const callEdges = buildCallEdgeMap(symInfos, loadAllResolvedCallEdges(db));
+    const rawTypeEdges = buildTypeEdgeMap(symInfos, loadAllResolvedTypeRefs(db));
+    let typeEdges = rawTypeEdges;
+    let excludedWeakTypeEdges: ExcludedWeakTypeEdge[] = [];
+
+    if (compilationUnits && compilationUnits.length > 0) {
+      const partitioned = filterBackwardCrossUnitTypeEdges({
+        units: compilationUnits,
+        sourceRoot,
+        symbols: symInfos,
+        callEdges,
+        typeEdges: rawTypeEdges,
+        fileIdToPath,
+      });
+      typeEdges = partitioned.filteredTypeEdges;
+      excludedWeakTypeEdges = partitioned.excludedWeakTypeEdges;
+    }
+
+    const edges = mergeSymbolEdgeMaps(symInfos, callEdges, typeEdges);
+    const symbolSCCs = excludedWeakTypeEdges.length > 0
+      ? lore.findStronglyConnectedComponents(symInfos.map(s => s.id), edges)
+      : lore.detectSymbolCycles(db);
 
     const linesPerStub = estimateLinesPerStub(targetLanguage);
     const clusters = buildMigrationClusters(
@@ -205,7 +226,7 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
       fileIdToUnit,
     );
 
-    return projectClustersToTasks({
+    const projected = projectClustersToTasks({
       clusters,
       fileIdToPath,
       targetLanguage,
@@ -216,7 +237,13 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
       maxLinesPerTask,
       symbols: symInfos,
       symbolEdges: edges,
+      callEdges,
+      typeEdges,
     });
+    return {
+      ...projected,
+      ...(excludedWeakTypeEdges.length > 0 ? { excludedWeakTypeEdges } : {}),
+    };
   } finally {
     db.close();
   }
