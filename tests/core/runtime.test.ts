@@ -797,7 +797,7 @@ describe('MigrationRuntime', () => {
       state.tokenUsage = { total: 10_000, byPhase: { 4: 10_000 }, byAgent: { 'code-migrator': 10_000 } };
       await checkpoint.save(state);
 
-      // Write invocations.jsonl with 2 runs + retry + cached tokens
+      // Write invocations.jsonl with 2 runs + retry + duplicate resume + cached tokens
       const { MetricsCollector } = await import('../../src/observability/metrics-collector.js');
       const mc = new MetricsCollector();
       mc.record({
@@ -822,13 +822,13 @@ describe('MigrationRuntime', () => {
       });
       await mc.writeJsonl(root);
       mc.record({
-        runId: 'run-b',
+        runId: 'run-a',
         phase: 4,
         taskId: 'task-1',
         agentType: 'code-migrator',
         invocationId: 'inv-b',
-        startTime: '2026-01-01T00:01:00.000Z',
-        endTime: '2026-01-01T00:01:05.000Z',
+        startTime: '2026-01-01T00:00:10.000Z',
+        endTime: '2026-01-01T00:00:15.000Z',
         durationMs: 5000,
         attemptNumber: 2,
         maxAttempts: 3,
@@ -840,6 +840,27 @@ describe('MigrationRuntime', () => {
         tokensTotal: 5000,
         cachedTokens: 3000,
         costUsd: 0.07,
+      });
+      await mc.writeJsonl(root);
+      mc.record({
+        runId: 'run-b',
+        phase: 4,
+        taskId: 'task-1',
+        agentType: 'code-migrator',
+        invocationId: 'inv-c',
+        startTime: '2026-01-01T00:01:00.000Z',
+        endTime: '2026-01-01T00:01:05.000Z',
+        durationMs: 5000,
+        attemptNumber: 1,
+        maxAttempts: 3,
+        wasRetry: false,
+        status: 'success',
+        model: 'claude-sonnet-5.5',
+        tokensPrompt: 4000,
+        tokensCompletion: 1000,
+        tokensTotal: 5000,
+        cachedTokens: 2500,
+        costUsd: 0.06,
       });
       await mc.writeJsonl(root);
 
@@ -859,13 +880,54 @@ describe('MigrationRuntime', () => {
       runtime.checkpoint = new CheckpointManager(root, logger);
 
       const status = await runtime.getStatus();
-      expect(status).toContain('Cost: $0.1200');
+      expect(status).toContain('Cost: $0.1800');
       expect(status).toContain('Cache Hit: 62.5%');
-      expect(status).toContain('Invocations: 2 (Retries: 1)');
+      expect(status).toContain('Invocations: 3 (Retries: 1)');
       expect(status).toContain('Wasted Retry Tokens: 10,000');
       expect(status).toContain('Duplicate Resume Tokens: 5,000');
       expect(status).toContain('Pending Transaction Journal: phase-4-epoch-0 (active)');
       await rm(root, { recursive: true, force: true });
+    });
+
+    it('prints cumulative and current-run cost in printSummary and falls back cleanly when aggregates are empty', () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        const runtime = new MigrationRuntime() as any;
+        runtime.config = { projectName: 'demo', models: { default: 'claude-sonnet-5.5' } };
+        runtime.runId = 'run-2';
+
+        const baseResult = {
+          success: true,
+          status: 'completed',
+          projectName: 'demo',
+          phases: [],
+          totalDuration: 1000,
+          tokenUsage: { total: 100_000, byPhase: {}, byAgent: {} },
+          failedTasks: [],
+          blockedTasks: [],
+        };
+
+        runtime.printSummary(baseResult, {
+          totalInvocations: 2,
+          totalCost: 0.45,
+          runCount: 2,
+          byRun: {
+            'run-1': { invocations: 1, tokens: 50_000, costUsd: 0.25, retries: 0 },
+            'run-2': { invocations: 1, tokens: 50_000, costUsd: 0.20, retries: 0 },
+          },
+        });
+        const output1 = logSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+        expect(output1).toContain('Estimated Cost: $0.4500');
+        expect(output1).toContain('Current Run Cost: $0.2000');
+
+        logSpy.mockClear();
+        runtime.printSummary(baseResult, undefined);
+        const output2 = logSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+        expect(output2).toContain('Estimated Cost: $');
+        expect(output2).not.toContain('Current Run Cost:');
+      } finally {
+        logSpy.mockRestore();
+      }
     });
 
     it('resets only from selected phase onward', async () => {

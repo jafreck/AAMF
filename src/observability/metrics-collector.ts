@@ -141,6 +141,8 @@ const SUMMARY_FILE = 'summary.json';
 export class MetricsCollector {
   private metrics: InvocationMetric[] = [];
   private phase4Snapshot?: Phase4MetricsSnapshot;
+  private writeQueue: Promise<void> = Promise.resolve();
+  private needsLeadingNewline = false;
 
   /** Record a single invocation metric into the in-memory store. */
   record(metric: InvocationMetric): void {
@@ -160,17 +162,18 @@ export class MetricsCollector {
   /** Lightweight O(N) summary of cumulative cost and cache hit rate for live progress updates. */
   getCostAndCacheSummary(): { totalCost: number; cacheHitRate: number } {
     let totalCost = 0;
-    let totalPromptTokens = 0;
+    let totalEffectivePromptTokens = 0;
     let totalCachedTokens = 0;
     for (const m of this.metrics) {
       totalCost += m.costUsd;
-      totalPromptTokens += m.tokensPrompt;
-      if (m.cachedTokens != null) {
-        totalCachedTokens += m.cachedTokens;
-      }
+      const prompt = Math.max(0, m.tokensPrompt);
+      const cached = Math.max(0, m.cachedTokens ?? 0);
+      const cacheWrite = Math.max(0, m.cacheWriteTokens ?? 0);
+      totalCachedTokens += cached;
+      totalEffectivePromptTokens += Math.max(prompt, cached + cacheWrite);
     }
-    const cacheHitRate = totalPromptTokens > 0
-      ? Math.min(1, totalCachedTokens / totalPromptTokens)
+    const cacheHitRate = totalEffectivePromptTokens > 0
+      ? Math.min(1, totalCachedTokens / totalEffectivePromptTokens)
       : 0;
     return { totalCost, cacheHitRate };
   }
@@ -181,16 +184,25 @@ export class MetricsCollector {
   }
 
   /**
-   * Append the last recorded metric as a single JSON line to
-   * `<dir>/metrics/invocations.jsonl`. Does not rewrite the full file.
+   * Append a recorded metric (defaulting to the last recorded metric) as a single
+   * JSON line to `<dir>/metrics/invocations.jsonl`. Serialized to prevent
+   * concurrent appends from dropping or duplicating entries.
    */
-  async writeJsonl(dir: string): Promise<void> {
-    const metricsDir = join(dir, 'metrics');
-    await ensureDir(metricsDir);
-    const filePath = join(metricsDir, JSONL_FILE);
-    const last = this.metrics[this.metrics.length - 1];
-    if (!last) return;
-    await appendFile(filePath, JSON.stringify(last) + '\n', 'utf-8');
+  async writeJsonl(dir: string, metric?: InvocationMetric): Promise<void> {
+    // Capture synchronously before any await so concurrent callers cannot overwrite `last`.
+    const entry = metric ?? this.metrics[this.metrics.length - 1];
+    if (!entry) return;
+    const serialized = JSON.stringify(entry);
+    const next = this.writeQueue.then(async () => {
+      const metricsDir = join(dir, 'metrics');
+      await ensureDir(metricsDir);
+      const filePath = join(metricsDir, JSONL_FILE);
+      const prefix = this.needsLeadingNewline ? '\n' : '';
+      this.needsLeadingNewline = false;
+      await appendFile(filePath, `${prefix}${serialized}\n`, 'utf-8');
+    });
+    this.writeQueue = next.catch(() => undefined);
+    await next;
   }
 
   /**
@@ -221,6 +233,9 @@ export class MetricsCollector {
       return { totalLines: 0, loaded: 0, skippedMalformed: 0 };
     }
     const raw = await readFile(filePath, 'utf-8');
+    if (raw.length > 0 && !raw.endsWith('\n')) {
+      this.needsLeadingNewline = true;
+    }
     const lines = raw.split('\n').filter((l) => l.trim().length > 0);
     const skip = Number.isFinite(skipCount) ? Math.max(0, Math.floor(skipCount!)) : 0;
     const seenIds = new Set<string>(
@@ -270,6 +285,7 @@ export class MetricsCollector {
     let totalTokens = 0;
     let totalCost = 0;
     let totalPromptTokens = 0;
+    let totalEffectivePromptTokens = 0;
     let totalCompletionTokens = 0;
     let totalFreshInputTokens = 0;
     let totalCachedTokens = 0;
@@ -294,14 +310,17 @@ export class MetricsCollector {
       costByAgent[m.agentType] = (costByAgent[m.agentType] ?? 0) + m.costUsd;
       totalTokens += m.tokensTotal;
       totalCost += m.costUsd;
-      totalPromptTokens += m.tokensPrompt;
-      totalCompletionTokens += m.tokensCompletion;
+      const prompt = Math.max(0, m.tokensPrompt);
+      const cached = Math.max(0, m.cachedTokens ?? 0);
+      const cacheWrite = Math.max(0, m.cacheWriteTokens ?? 0);
+      const effectivePrompt = Math.max(prompt, cached + cacheWrite);
+      totalPromptTokens += prompt;
+      totalEffectivePromptTokens += effectivePrompt;
+      totalCompletionTokens += Math.max(0, m.tokensCompletion);
 
-      const cached = m.cachedTokens ?? 0;
-      const cacheWrite = m.cacheWriteTokens ?? 0;
       totalCachedTokens += cached;
       totalCacheWriteTokens += cacheWrite;
-      totalFreshInputTokens += Math.max(0, m.tokensPrompt - cached - cacheWrite);
+      totalFreshInputTokens += Math.max(0, effectivePrompt - cached - cacheWrite);
 
       if (m.premiumRequests != null) {
         totalPremiumRequests += m.premiumRequests;
@@ -316,7 +335,8 @@ export class MetricsCollector {
         retriesByPhase[m.phase] = (retriesByPhase[m.phase] ?? 0) + 1;
       }
 
-      if (m.wasRetry || m.status === 'failed') {
+      const isRetryOrFailed = m.wasRetry || m.status === 'failed';
+      if (isRetryOrFailed) {
         wastedRetryTokens += m.tokensTotal;
       }
 
@@ -336,7 +356,7 @@ export class MetricsCollector {
         const firstRunId = firstRunByLogicalKey.get(logicalKey);
         if (firstRunId === undefined) {
           firstRunByLogicalKey.set(logicalKey, m.runId);
-        } else if (firstRunId !== m.runId) {
+        } else if (firstRunId !== m.runId && !isRetryOrFailed) {
           duplicateResumeTokens += m.tokensTotal;
         }
       }
@@ -354,8 +374,8 @@ export class MetricsCollector {
       }
     }
 
-    const cacheHitRate = totalPromptTokens > 0
-      ? Math.min(1, totalCachedTokens / totalPromptTokens)
+    const cacheHitRate = totalEffectivePromptTokens > 0
+      ? Math.min(1, totalCachedTokens / totalEffectivePromptTokens)
       : 0;
     const runCount = Object.keys(byRun).length;
 
@@ -445,49 +465,71 @@ export class MetricsCollector {
   // ─── Private helpers ─────────────────────────────────────────────────────
 
   /**
-   * Compute 1-second-bucketed concurrency from the startTime/endTime of
-   * each metric.
+   * Compute 1-second-bucketed peak concurrency from the startTime/endTime of
+   * each metric, jumping over idle gaps so multi-day resumed migrations stay O(active seconds).
    */
   private computeParallelism(): ParallelismBucket[] {
     if (this.metrics.length === 0) return [];
 
-    // Build a sorted event list: +1 at start, -1 at end
+    // Build a sorted event list: +1 at start, -1 at end (min 1ms span for zero-duration metrics)
     const events: Array<{ time: number; delta: number }> = [];
     for (const m of this.metrics) {
       const start = new Date(m.startTime).getTime();
-      const end = new Date(m.endTime).getTime();
+      const rawEnd = new Date(m.endTime).getTime();
+      if (!Number.isFinite(start) || !Number.isFinite(rawEnd)) continue;
+      const end = rawEnd > start ? rawEnd : start + 1;
       events.push({ time: start, delta: 1 });
       events.push({ time: end, delta: -1 });
     }
+    if (events.length === 0) return [];
+
+    // Process end events (-1) before start events (+1) at identical timestamps
     events.sort((a, b) => a.time - b.time || a.delta - b.delta);
 
-    const minEpochMs = events[0]!.time;
-    const maxEpochMs = events[events.length - 1]!.time;
-    const minSecond = Math.floor(minEpochMs / 1000);
-    const maxSecond = Math.floor(maxEpochMs / 1000);
+    const minSecond = Math.floor(events[0]!.time / 1000);
+    const maxSecond = Math.floor(events[events.length - 1]!.time / 1000);
 
-    // Sweep through events and record concurrency per second bucket
-    const buckets = new Map<number, number>();
+    const result: ParallelismBucket[] = [];
     let concurrency = 0;
     let eventIdx = 0;
+    let sec = minSecond;
 
-    for (let sec = minSecond; sec <= maxSecond; sec++) {
+    while (sec <= maxSecond && (eventIdx < events.length || concurrency > 0)) {
       const bucketStart = sec * 1000;
       const bucketEnd = bucketStart + 1000;
 
-      // Process all events up to and including this bucket
-      while (eventIdx < events.length && events[eventIdx]!.time < bucketEnd) {
-        concurrency += events[eventIdx]!.delta;
+      // Drain invocations ending exactly at or before bucketStart before measuring peak for this second
+      while (
+        eventIdx < events.length &&
+        events[eventIdx]!.time <= bucketStart &&
+        events[eventIdx]!.delta < 0
+      ) {
+        concurrency = Math.max(0, concurrency + events[eventIdx]!.delta);
         eventIdx++;
       }
 
-      buckets.set(sec, Math.max(concurrency, buckets.get(sec) ?? 0));
+      let bucketPeak = concurrency;
+      while (eventIdx < events.length && events[eventIdx]!.time < bucketEnd) {
+        concurrency = Math.max(0, concurrency + events[eventIdx]!.delta);
+        if (concurrency > bucketPeak) {
+          bucketPeak = concurrency;
+        }
+        eventIdx++;
+      }
+
+      if (bucketPeak > 0) {
+        result.push({ epochSecond: sec, concurrency: bucketPeak });
+      }
+
+      if (concurrency === 0) {
+        if (eventIdx >= events.length) break;
+        const nextEventSecond = Math.floor(events[eventIdx]!.time / 1000);
+        sec = Math.max(sec + 1, nextEventSecond);
+      } else {
+        sec++;
+      }
     }
 
-    const result: ParallelismBucket[] = [];
-    for (const [epochSecond, conc] of buckets) {
-      result.push({ epochSecond, concurrency: conc });
-    }
     return result;
   }
 }

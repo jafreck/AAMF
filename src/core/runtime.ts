@@ -350,8 +350,16 @@ export class MigrationRuntime {
 
     const metricsCollector = new MetricsCollector();
     if (state.resumeCount > 0) {
-      const { totalLines } = await metricsCollector.loadFromJsonl(this.progressDir, 0);
+      const { totalLines, loaded } = await metricsCollector.loadFromJsonl(this.progressDir, 0);
       state.metricsCount = totalLines;
+      if (loaded > 0) {
+        const resumedCostCache = metricsCollector.getCostAndCacheSummary();
+        await this.progress.setTokenUsage({
+          ...tokenTracker.toCheckpointData(),
+          costUsd: resumedCostCache.totalCost,
+          cacheHitRate: resumedCostCache.cacheHitRate,
+        });
+      }
     }
 
     const costEstimator = new CostEstimator();
@@ -684,10 +692,9 @@ export class MigrationRuntime {
     await this.progress.finalize(migrationResult);
 
     // Write observability reports
-    let finalAggregates: ReturnType<MetricsCollector['getAggregates']> | undefined;
+    const finalAggregates = metricsCollector.getAggregates(flowContext.peakConcurrency);
     try {
       await metricsCollector.writeSummary(this.progressDir, flowContext.peakConcurrency);
-      finalAggregates = metricsCollector.getAggregates(flowContext.peakConcurrency);
       await reportGenerator.generate(
         this.paths.metricsDir, this.paths.reportsObservabilityDir,
         metricsCollector.getMetrics(), finalAggregates,

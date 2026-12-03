@@ -331,4 +331,30 @@ describe('output-artifact-tracker snapshotOutputFiles & detectOutputFiles', () =
     ].join('\n');
     expect(parseCopilotJsonl(fallbackLines).turnCount).toBe(3);
   });
+
+  it('parseCopilotJsonl resolves toolName via toolCallId, falls back to detailedContent, and tolerates malformed/partial events', () => {
+    const lines = [
+      JSON.stringify({ type: 'session.start', data: null }),
+      JSON.stringify({ type: 'tool.execution_start', data: { toolCallId: 'call-1', toolName: 'bash' } }),
+      // Real Copilot CLI omits toolName on tool.execution_complete and may populate detailedContent
+      JSON.stringify({
+        type: 'tool.execution_complete',
+        data: { toolCallId: 'call-1', success: true, result: { content: '', detailedContent: 'detailed-output' } },
+      }),
+      JSON.stringify({ type: 'tool.execution_complete', data: [] }),
+      '{"type":"assistant.message","truncated',
+    ].join('\n');
+
+    const parsed = parseCopilotJsonl(lines);
+    expect(parsed.toolCallCount).toBe(1);
+    expect(parsed.toolCallsByName).toEqual({ bash: 1 });
+    expect(parsed.toolOutputBytes).toBe(Buffer.byteLength('detailed-output', 'utf-8'));
+
+    // Empty stdout should cleanly yield zero telemetry
+    const empty = parseCopilotJsonl('');
+    expect(empty.turnCount).toBe(0);
+    expect(empty.toolCallCount).toBe(0);
+    expect(empty.toolCallsByName).toEqual({});
+    expect(empty.toolOutputBytes).toBe(0);
+  });
 });

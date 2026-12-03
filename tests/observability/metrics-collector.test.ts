@@ -612,5 +612,126 @@ describe('MetricsCollector', () => {
       expect(quick.totalCost).toBeCloseTo(0.20, 10);
       expect(quick.cacheHitRate).toBeCloseTo(0.6, 10);
     });
+
+    it('should not double-count retry/failed invocations in duplicateResumeTokens and should ignore undefined filesModifiedCount', () => {
+      collector.record(makeMetric({
+        runId: 'run-1',
+        invocationId: 'inv-1',
+        phase: 4,
+        taskId: 'task-001',
+        agentType: 'code-migrator',
+        status: 'failed',
+        wasRetry: false,
+        tokensTotal: 1000,
+      }));
+      // Retry in run-2 for the same logical key should count only in wastedRetryTokens, not duplicateResumeTokens
+      collector.record(makeMetric({
+        runId: 'run-2',
+        invocationId: 'inv-2',
+        phase: 4,
+        taskId: 'task-001',
+        agentType: 'code-migrator',
+        status: 'success',
+        wasRetry: true,
+        tokensTotal: 2000,
+      }));
+      // Resolver without filesModifiedCount must NOT be counted as zero-edit
+      collector.record(makeMetric({
+        runId: 'run-2',
+        invocationId: 'inv-3',
+        phase: 4,
+        taskId: 'task-001',
+        agentType: 'parity-failure-resolver',
+        status: 'success',
+        wasRetry: true,
+        tokensTotal: 500,
+      }));
+
+      const agg = collector.getAggregates();
+      expect(agg.wastedRetryTokens).toBe(3500);
+      expect(agg.duplicateResumeTokens).toBe(0);
+      expect(agg.wastedRetryTokens + agg.duplicateResumeTokens).toBeLessThanOrEqual(agg.totalTokens);
+      expect(agg.zeroEditResolverCount).toBe(0);
+    });
+
+    it('should handle cachedTokens > tokensPrompt consistently in getAggregates and getCostAndCacheSummary', () => {
+      collector.record(makeMetric({
+        invocationId: 'inv-anom',
+        tokensPrompt: 500,
+        cachedTokens: 1000,
+        tokensCompletion: 100,
+        tokensTotal: 600,
+        costUsd: 0.01,
+      }));
+      collector.record(makeMetric({
+        invocationId: 'inv-norm',
+        tokensPrompt: 1500,
+        cachedTokens: 0,
+        tokensCompletion: 100,
+        tokensTotal: 1600,
+        costUsd: 0.02,
+      }));
+
+      const agg = collector.getAggregates();
+      // effectivePrompt = max(500, 1000) + 1500 = 2500 -> cacheHitRate = 1000 / 2500 = 0.4
+      expect(agg.cacheHitRate).toBeCloseTo(0.4, 10);
+      expect(agg.totalFreshInputTokens).toBe(1500);
+      expect(collector.getCostAndCacheSummary().cacheHitRate).toBeCloseTo(0.4, 10);
+    });
+
+    it('should serialize concurrent writeJsonl calls without dropping entries and recover after truncated line lacking newline', async () => {
+      const metricsDir = join(tmpDir, 'metrics');
+      await mkdir(metricsDir, { recursive: true });
+      await writeFile(
+        join(metricsDir, 'invocations.jsonl'),
+        `${JSON.stringify(makeMetric({ invocationId: 'inv-prev', tokensTotal: 100 }))}\n{"invocationId":"inv-trunc"`,
+        'utf-8',
+      );
+
+      const resumed = new MetricsCollector();
+      const loaded = await resumed.loadFromJsonl(tmpDir, 0);
+      expect(loaded).toEqual({ totalLines: 2, loaded: 1, skippedMalformed: 1 });
+
+      const m1 = makeMetric({ invocationId: 'inv-p1', tokensTotal: 200 });
+      const m2 = makeMetric({ invocationId: 'inv-p2', tokensTotal: 300 });
+      const m3 = makeMetric({ invocationId: 'inv-p3', tokensTotal: 400 });
+      resumed.record(m1);
+      resumed.record(m2);
+      resumed.record(m3);
+      await Promise.all([
+        resumed.writeJsonl(tmpDir, m1),
+        resumed.writeJsonl(tmpDir, m2),
+        resumed.writeJsonl(tmpDir, m3),
+      ]);
+
+      const reloaded = new MetricsCollector();
+      await reloaded.loadFromJsonl(tmpDir, 0);
+      expect(reloaded.getMetrics().map((m) => m.invocationId)).toEqual([
+        'inv-prev',
+        'inv-p1',
+        'inv-p2',
+        'inv-p3',
+      ]);
+    });
+
+    it('should handle zero-duration, sub-second, and multi-day gap invocations cleanly in computeParallelism', () => {
+      collector.record(makeMetric({
+        invocationId: 'inv-zero',
+        startTime: '2026-01-01T00:00:00.000Z',
+        endTime: '2026-01-01T00:00:00.000Z',
+      }));
+      collector.record(makeMetric({
+        invocationId: 'inv-day5',
+        startTime: '2026-01-06T00:00:00.100Z',
+        endTime: '2026-01-06T00:00:00.400Z',
+      }));
+
+      const agg = collector.getAggregates();
+      // Should only emit the 2 active seconds, NOT 432,000 idle buckets
+      expect(agg.parallelismOverTime).toHaveLength(2);
+      expect(agg.parallelismOverTime[0]!.concurrency).toBe(1);
+      expect(agg.parallelismOverTime[1]!.concurrency).toBe(1);
+      expect(agg.peakParallelInvocations).toBe(1);
+    });
   });
 });

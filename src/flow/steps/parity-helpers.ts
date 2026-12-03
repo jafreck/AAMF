@@ -197,6 +197,8 @@ export function resolverReducedScope(result: AgentResult): boolean {
   return (result.extensions.structuredOutput as Record<string, unknown>).scopeReduced === true;
 }
 
+const LOG_TIMESTAMP_RE = /(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)(?=\.events\.jsonl$|\.log$)/;
+
 function rehydrateParityFromLog(ctx: MigrationFlowContext, taskId: string): ParityResultData | undefined {
   try {
     const taskLogDir = join(ctx.paths.logsAgentsDir, 'parity-verifier', taskId);
@@ -211,23 +213,33 @@ function rehydrateParityFromLog(ctx: MigrationFlowContext, taskId: string): Pari
         const fullPath = join(taskLogDir, name);
         let mtimeMs = 0;
         try { mtimeMs = statSync(fullPath).mtimeMs; } catch { /* ignore */ }
-        return { name, fullPath, mtimeMs };
+        const timestamp = LOG_TIMESTAMP_RE.exec(name)?.[1];
+        return { name, fullPath, mtimeMs, timestamp };
       })
-      .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+      .sort((a, b) => {
+        if (a.timestamp && b.timestamp && a.timestamp !== b.timestamp) {
+          return b.timestamp.localeCompare(a.timestamp);
+        }
+        return b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name);
+      });
     if (candidates.length === 0) return undefined;
 
     for (const candidate of candidates) {
-      const raw = readFileSync(candidate.fullPath, 'utf-8');
-      const textToParse = candidate.name.endsWith('.events.jsonl')
-        ? parseCopilotJsonl(raw).textContent
-        : raw;
-      const parsed = parseAamfOutput(textToParse, ParityVerifierSchema);
-      if (!parsed.parsed) continue;
-      const { status, parity, issues } = parsed.data;
-      const data: ParityResultData = { status, parity, issues };
-      ctx.parityResults.set(taskId, data);
-      ctx.logger.info(`Rehydrated parity result for ${taskId} (${parity}, ${issues.length} issues)`);
-      return data;
+      try {
+        const raw = readFileSync(candidate.fullPath, 'utf-8');
+        const textToParse = candidate.name.endsWith('.events.jsonl')
+          ? parseCopilotJsonl(raw).textContent
+          : raw;
+        const parsed = parseAamfOutput(textToParse, ParityVerifierSchema);
+        if (!parsed.parsed) continue;
+        const { status, parity, issues } = parsed.data;
+        const data: ParityResultData = { status, parity, issues };
+        ctx.parityResults.set(taskId, data);
+        ctx.logger.info(`Rehydrated parity result for ${taskId} (${parity}, ${issues.length} issues)`);
+        return data;
+      } catch {
+        // Ignore unreadable/corrupt candidate and continue to older logs
+      }
     }
     return undefined;
   } catch (err) {

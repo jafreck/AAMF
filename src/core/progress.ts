@@ -69,6 +69,7 @@ export class ProgressWriter {
     this.totalEpochs = 0;
     this.costUsd = undefined;
     this.cacheHitRate = undefined;
+    this.agentStatuses.clear();
     this.phases.clear();
     for (const [id, name] of PROGRESS_PHASES) {
       this.phases.set(id, { name, status: 'pending' });
@@ -260,11 +261,8 @@ export class ProgressWriter {
   }
 
   private enqueueWrite(projectName: string): Promise<void> {
-    const next = this.writeQueue.then(
-      () => this.write(projectName),
-      () => this.write(projectName),
-    );
-    this.writeQueue = next;
+    const next = this.writeQueue.then(() => this.write(projectName));
+    this.writeQueue = next.catch(() => undefined);
     return next;
   }
 

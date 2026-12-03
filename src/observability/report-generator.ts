@@ -164,8 +164,9 @@ export class ReportGenerator {
 
   // ─── Parallelism over time ─────────────────────────────────────────────
 
-  private formatUtcClock(epochSecond: number): string {
-    return new Date(epochSecond * 1000).toISOString().slice(11, 19);
+  private formatUtcClock(epochSecond: number, includeDate: boolean): string {
+    const iso = new Date(epochSecond * 1000).toISOString();
+    return includeDate ? `${iso.slice(0, 10)} ${iso.slice(11, 19)}` : iso.slice(11, 19);
   }
 
   private buildParallelismSection(aggregates: MetricsAggregate): string {
@@ -175,34 +176,49 @@ export class ReportGenerator {
     ];
 
     if (aggregates.parallelismOverTime.length > 0) {
-      const sorted = [...aggregates.parallelismOverTime].sort(
-        (a, b) => a.epochSecond - b.epochSecond,
-      );
-      const intervals: Array<{ startSec: number; endSec: number; concurrency: number }> = [];
-      for (const bucket of sorted) {
-        const prev = intervals[intervals.length - 1];
-        if (
-          prev &&
-          prev.concurrency === bucket.concurrency &&
-          bucket.epochSecond === prev.endSec + 1
-        ) {
-          prev.endSec = bucket.epochSecond;
-        } else {
-          intervals.push({
-            startSec: bucket.epochSecond,
-            endSec: bucket.epochSecond,
-            concurrency: bucket.concurrency,
-          });
-        }
+      const dedupedBySec = new Map<number, number>();
+      for (const bucket of aggregates.parallelismOverTime) {
+        if (!Number.isFinite(bucket.epochSecond)) continue;
+        const sec = Math.floor(bucket.epochSecond);
+        dedupedBySec.set(sec, Math.max(dedupedBySec.get(sec) ?? 0, bucket.concurrency));
       }
+      const sorted = [...dedupedBySec.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([epochSecond, concurrency]) => ({ epochSecond, concurrency }));
 
-      lines.push('| Interval (UTC) | Concurrency |');
-      lines.push('|---|---|');
-      for (const interval of intervals) {
-        const durationSec = interval.endSec - interval.startSec + 1;
-        const startClock = this.formatUtcClock(interval.startSec);
-        const endClock = this.formatUtcClock(interval.endSec);
-        lines.push(`| ${startClock} – ${endClock} (${durationSec}s) | ${interval.concurrency} |`);
+      if (sorted.length > 0) {
+        const firstDate = new Date(sorted[0]!.epochSecond * 1000).toISOString().slice(0, 10);
+        const lastDate = new Date(sorted[sorted.length - 1]!.epochSecond * 1000).toISOString().slice(0, 10);
+        const includeDate = firstDate !== lastDate;
+
+        const intervals: Array<{ startSec: number; endSec: number; concurrency: number }> = [];
+        for (const bucket of sorted) {
+          const prev = intervals[intervals.length - 1];
+          if (
+            prev &&
+            prev.concurrency === bucket.concurrency &&
+            bucket.epochSecond === prev.endSec + 1
+          ) {
+            prev.endSec = bucket.epochSecond;
+          } else {
+            intervals.push({
+              startSec: bucket.epochSecond,
+              endSec: bucket.epochSecond,
+              concurrency: bucket.concurrency,
+            });
+          }
+        }
+
+        lines.push('| Interval (UTC) | Concurrency |');
+        lines.push('|---|---|');
+        for (const interval of intervals) {
+          const durationSec = interval.endSec - interval.startSec + 1;
+          const startClock = this.formatUtcClock(interval.startSec, includeDate);
+          const endClock = this.formatUtcClock(interval.endSec, includeDate);
+          lines.push(`| ${startClock} – ${endClock} (${durationSec}s) | ${interval.concurrency} |`);
+        }
+      } else {
+        lines.push('_No parallelism data._');
       }
     } else {
       lines.push('_No parallelism data._');

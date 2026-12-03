@@ -390,8 +390,11 @@ export class AgentLauncher {
       }
     }
 
-    if (agentResult.extensions.filesModifiedCount === undefined && agentResult.extensions.outputFiles !== undefined) {
-      agentResult.extensions.filesModifiedCount = agentResult.extensions.outputFiles.length;
+    if (agentResult.extensions.filesModifiedCount !== undefined && agentResult.extensions.outputFiles !== undefined) {
+      agentResult.extensions.filesModifiedCount = Math.max(
+        agentResult.extensions.filesModifiedCount,
+        agentResult.extensions.outputFiles.length,
+      );
     }
 
     if (!hasMeaningfulTokenUsage(agentResult.tokenUsage) && parsedClaude?.tokenUsage) {
@@ -418,6 +421,15 @@ export class AgentLauncher {
       ) {
         agentResult.error = parsedCopilot.primaryErrorMessage;
       }
+    }
+
+    const isPreTransientInfra = preFailureKind === 'rate-limit' || preFailureKind === 'transport';
+    if (
+      agentResult.extensions.filesModifiedCount === undefined &&
+      agentResult.extensions.outputFiles !== undefined &&
+      (agentResult.extensions.outputFiles.length > 0 || !isPreTransientInfra)
+    ) {
+      agentResult.extensions.filesModifiedCount = agentResult.extensions.outputFiles.length;
     }
 
     const rawRetryAfterMs = agentResult.extensions.retryAfterMs

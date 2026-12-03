@@ -357,6 +357,27 @@ describe('ProgressWriter', () => {
       expect(content).not.toContain('## Active Agents');
     });
 
+    it('should serialize parallel agent status updates without losing final state', async () => {
+      await writer.initialize(config);
+      await Promise.all([
+        writer.setAgentStatus('code-migrator:task-1', 'running'),
+        writer.setAgentStatus('code-migrator:task-2', 'running'),
+        writer.setAgentStatus('code-migrator:task-3', 'running'),
+      ]);
+      const midContent = await readFile(progressFile, 'utf-8');
+      expect(midContent).toContain('**code-migrator:task-1**: running');
+      expect(midContent).toContain('**code-migrator:task-2**: running');
+      expect(midContent).toContain('**code-migrator:task-3**: running');
+
+      await Promise.all([
+        writer.setAgentStatus('code-migrator:task-1', null),
+        writer.setAgentStatus('code-migrator:task-2', null),
+        writer.setAgentStatus('code-migrator:task-3', null),
+      ]);
+      const endContent = await readFile(progressFile, 'utf-8');
+      expect(endContent).not.toContain('## Active Agents');
+    });
+
     it('should not render Token Usage section when no breakdown data exists', async () => {
       await writer.initialize(config);
       await writer.setTokenUsage({ total: 0, byPhase: {}, byAgent: {} });

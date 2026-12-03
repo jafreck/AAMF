@@ -333,6 +333,23 @@ describe('ReportGenerator', () => {
       expect(content).toContain('| 00:16:41 – 00:16:43 (3s) | 3 |');
     });
 
+    it('should include UTC dates for multi-day parallelism intervals and deduplicate identical epoch seconds', async () => {
+      const metrics = [makeMetric()];
+      const day1 = Math.floor(Date.parse('2026-01-01T23:59:59Z') / 1000);
+      const day3 = Math.floor(Date.parse('2026-01-03T00:00:05Z') / 1000);
+      const aggregates = makeAggregates({
+        parallelismOverTime: [
+          { epochSecond: day1, concurrency: 1 },
+          { epochSecond: day1, concurrency: 2 },
+          { epochSecond: day3, concurrency: 1 },
+        ],
+      });
+      await generator.generate(metricsDir, reportDir, metrics, aggregates);
+      const content = await readFile(join(reportDir, 'index.md'), 'utf-8');
+      expect(content).toContain('| 2026-01-01 23:59:59 – 2026-01-01 23:59:59 (1s) | 2 |');
+      expect(content).toContain('| 2026-01-03 00:00:05 – 2026-01-03 00:00:05 (1s) | 1 |');
+    });
+
     it('should render Efficiency & Waste Summary, Top 10 Most Expensive Tasks, and Tool Usage & Context Overhead', async () => {
       const metrics = [
         makeMetric({

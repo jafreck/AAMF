@@ -647,6 +647,31 @@ describe('launchAgentWithEvents', () => {
     expect(recorded.effectiveEffort).toBe('high');
     expect(recorded.contextTier).toBe('default');
   });
+
+  it('should clear live agent status when launcher throws', async () => {
+    const launcherFn = createMockLauncher(() => {
+      throw new Error('boom');
+    });
+    env = await setupFlowTest(launcherFn);
+    const statusCalls: Array<[string, string | null]> = [];
+    vi.spyOn(env.ctx.progress, 'setAgentStatus').mockImplementation(async (agent, status) => {
+      statusCalls.push([agent, status]);
+    });
+
+    await expect(launchAgentWithEvents(env.ctx, {
+      agent: 'code-migrator',
+      contextPath: join(env.tempDir, 'ctx.json'),
+      outputPath: '',
+      phase: 4,
+      workItemId: 'task-err',
+      timeout: 300_000,
+    })).rejects.toThrow('boom');
+
+    expect(statusCalls).toEqual([
+      ['code-migrator:task-err', 'running'],
+      ['code-migrator:task-err', null],
+    ]);
+  });
 });
 
 // ─── Git Automation ──────────────────────────────────────────────────────────
@@ -1036,5 +1061,47 @@ describe('checkParityResult rehydration', () => {
 
     expect(checkParityResult(env.ctx, 'task-jsonl')).toBe(true);
     expect(env.ctx.parityResults.get('task-jsonl')).toMatchObject({ status: 'completed', parity: 'pass' });
+  });
+
+  it('prefers the newest embedded timestamp when mixing .events.jsonl and .log files and tolerates empty .events.jsonl', async () => {
+    env = await setupFlowTest(createMockLauncher());
+    const logDir = join(env.ctx.paths.logsAgentsDir, 'parity-verifier', 'task-mixed');
+    await mkdir(logDir, { recursive: true });
+
+    const failBlock = `\`\`\`aamf-json\n${JSON.stringify({
+      status: 'completed',
+      parity: 'fail',
+      issues: [{ severity: 'major', description: 'old', details: 'd', sourceLocation: 'a:1' }],
+    })}\n\`\`\``;
+    const passBlock = `\`\`\`aamf-json\n${JSON.stringify({
+      status: 'completed',
+      parity: 'pass',
+      issues: [],
+    })}\n\`\`\``;
+
+    // Older .log has lexicographically larger UUID prefix; newer .events.jsonl has smaller UUID prefix;
+    // newest .events.jsonl is empty/partial and must be skipped gracefully.
+    const oldLog = join(logDir, 'ffff-2026-01-01T00-00-01-000Z.log');
+    const newerJsonl = join(logDir, '0000-2026-01-01T00-00-05-000Z.events.jsonl');
+    const emptyNewest = join(logDir, '1111-2026-01-01T00-00-09-000Z.events.jsonl');
+    await writeFile(oldLog, failBlock, 'utf-8');
+    await writeFile(
+      newerJsonl,
+      `${JSON.stringify({ type: 'assistant.message', data: { content: passBlock } })}\n`,
+      'utf-8',
+    );
+    await writeFile(emptyNewest, '{"truncated', 'utf-8');
+
+    // Force identical mtime on all three files so timestamp ordering is genuinely tested
+    const { utimes } = await import('node:fs/promises');
+    const fixedTime = new Date('2026-01-02T00:00:00.000Z');
+    await Promise.all([
+      utimes(oldLog, fixedTime, fixedTime),
+      utimes(newerJsonl, fixedTime, fixedTime),
+      utimes(emptyNewest, fixedTime, fixedTime),
+    ]);
+
+    expect(checkParityResult(env.ctx, 'task-mixed')).toBe(true);
+    expect(env.ctx.parityResults.get('task-mixed')).toMatchObject({ status: 'completed', parity: 'pass' });
   });
 });

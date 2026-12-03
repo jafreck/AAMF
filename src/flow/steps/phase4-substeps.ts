@@ -645,7 +645,14 @@ export async function runMigrateSubstep(
         attemptNumber: ctx.config.options.maxRetriesPerTask,
         ...taskScopePayload(task, ctx.config.source.path), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
-      return buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, task);
+      const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, task);
+      recoveryInv.extensions = {
+        ...recoveryInv.extensions,
+        attemptNumber: 1,
+        maxAttempts: 1,
+        invocationReason: 'parity-recovery',
+      };
+      return recoveryInv;
     },
   });
 

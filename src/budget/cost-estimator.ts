@@ -105,12 +105,14 @@ export class CostEstimator {
       costOverrides: frameworkOverrides,
       pricingUnit: 'per-1m',
       defaultInputRatio: AAMF_DEFAULT_INPUT_RATIO,
-      cacheDiscount: DEFAULT_CACHE_READ_MULTIPLIER,
+      cacheDiscount: 1 - DEFAULT_CACHE_READ_MULTIPLIER,
     });
   }
 
   private resolvePricing(model: string): ModelPricingEntry {
-    return this.pricingTable[model] ?? this.pricingTable['default']!;
+    return Object.hasOwn(this.pricingTable, model)
+      ? this.pricingTable[model]!
+      : this.pricingTable['default']!;
   }
 
   /**
@@ -128,16 +130,22 @@ export class CostEstimator {
     cacheWriteTokens?: number,
   ): { input: number; output: number; cached: number; total: number } {
     const pricing = this.resolvePricing(model);
-    const cacheRead = cachedInputTokens !== undefined && cachedInputTokens > 0 ? cachedInputTokens : 0;
-    const cacheWrite = cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? cacheWriteTokens : 0;
+    const safePrompt = Number.isFinite(promptTokens) && promptTokens > 0 ? promptTokens : 0;
+    const safeCompletion = Number.isFinite(completionTokens) && completionTokens > 0 ? completionTokens : 0;
+    const cacheRead = cachedInputTokens !== undefined && Number.isFinite(cachedInputTokens) && cachedInputTokens > 0
+      ? cachedInputTokens
+      : 0;
+    const cacheWrite = cacheWriteTokens !== undefined && Number.isFinite(cacheWriteTokens) && cacheWriteTokens > 0
+      ? cacheWriteTokens
+      : 0;
     // Ensure effectivePrompt >= cacheRead + cacheWrite so fresh input never goes negative
-    const effectivePrompt = Math.max(promptTokens, cacheRead + cacheWrite);
+    const effectivePrompt = Math.max(safePrompt, cacheRead + cacheWrite);
     const freshInput = effectivePrompt - cacheRead - cacheWrite;
 
     const freshInputCost = (freshInput / 1_000_000) * pricing.input;
     const cacheWriteCost = (cacheWrite / 1_000_000) * pricing.input * pricing.cacheWriteMultiplier;
     const cachedCost = (cacheRead / 1_000_000) * pricing.input * pricing.cacheReadMultiplier;
-    const outputCost = (completionTokens / 1_000_000) * pricing.output;
+    const outputCost = (safeCompletion / 1_000_000) * pricing.output;
     const inputCost = freshInputCost + cacheWriteCost;
     return {
       input: inputCost,

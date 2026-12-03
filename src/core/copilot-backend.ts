@@ -140,30 +140,37 @@ export function parseCopilotJsonl(stdout: string): {
   let contextTier: string | undefined;
   const completedToolCounts: Record<string, number> = {};
   const startedToolCounts: Record<string, number> = {};
+  const toolCallNameById = new Map<string, string>();
   let completedToolTotal = 0;
   let startedToolTotal = 0;
 
   for (const evt of parsed.events) {
+    const data = evt.data && typeof evt.data === 'object' && !Array.isArray(evt.data)
+      ? (evt.data as Record<string, unknown>)
+      : undefined;
+
     if (evt.type === 'assistant.turn_start') {
       assistantTurnCount++;
     } else if (evt.type === 'model.call_start') {
       modelCallCount++;
-    } else if (evt.type === 'tool.execution_start' && evt.data && typeof evt.data === 'object') {
-      const data = evt.data as Record<string, unknown>;
-      const toolName = typeof data.toolName === 'string'
+    } else if (evt.type === 'tool.execution_start' && data) {
+      const toolName = typeof data.toolName === 'string' && data.toolName.trim().length > 0
         ? data.toolName
-        : typeof data.name === 'string'
+        : typeof data.name === 'string' && data.name.trim().length > 0
           ? data.name
           : 'unknown';
+      if (typeof data.toolCallId === 'string' && data.toolCallId.length > 0 && toolName !== 'unknown') {
+        toolCallNameById.set(data.toolCallId, toolName);
+      }
       startedToolCounts[toolName] = (startedToolCounts[toolName] ?? 0) + 1;
       startedToolTotal++;
-    } else if (evt.type === 'tool.execution_complete' && evt.data && typeof evt.data === 'object') {
-      const data = evt.data as Record<string, unknown>;
-      const toolName = typeof data.toolName === 'string'
+    } else if (evt.type === 'tool.execution_complete' && data) {
+      const toolCallId = typeof data.toolCallId === 'string' ? data.toolCallId : undefined;
+      const toolName = typeof data.toolName === 'string' && data.toolName.trim().length > 0
         ? data.toolName
-        : typeof data.name === 'string'
+        : typeof data.name === 'string' && data.name.trim().length > 0
           ? data.name
-          : 'unknown';
+          : (toolCallId ? toolCallNameById.get(toolCallId) : undefined) ?? 'unknown';
       completedToolCounts[toolName] = (completedToolCounts[toolName] ?? 0) + 1;
       completedToolTotal++;
       const rawResult = data.result ?? data.output ?? data.toolResult;
@@ -171,19 +178,28 @@ export function parseCopilotJsonl(stdout: string): {
         toolOutputBytes += Buffer.byteLength(rawResult, 'utf-8');
       } else if (rawResult && typeof rawResult === 'object') {
         const resultObj = rawResult as Record<string, unknown>;
-        if (typeof resultObj.content === 'string') {
+        if (typeof resultObj.content === 'string' && resultObj.content.length > 0) {
           toolOutputBytes += Buffer.byteLength(resultObj.content, 'utf-8');
-        } else {
-          toolOutputBytes += Buffer.byteLength(JSON.stringify(rawResult), 'utf-8');
+        } else if (typeof resultObj.detailedContent === 'string' && resultObj.detailedContent.length > 0) {
+          toolOutputBytes += Buffer.byteLength(resultObj.detailedContent, 'utf-8');
+        } else if (typeof resultObj.content !== 'string' && typeof resultObj.detailedContent !== 'string') {
+          const serialized = JSON.stringify(rawResult);
+          if (serialized) {
+            toolOutputBytes += Buffer.byteLength(serialized, 'utf-8');
+          }
         }
       }
-    } else if (evt.type === 'session.start' && evt.data && typeof evt.data === 'object') {
-      const data = evt.data as Record<string, unknown>;
-      if (typeof data.reasoningEffort === 'string' && data.reasoningEffort.trim().length > 0) {
-        effectiveEffort = data.reasoningEffort;
+    } else if (evt.type === 'session.start' && data) {
+      const effortVal = typeof data.reasoningEffort === 'string'
+        ? data.reasoningEffort
+        : typeof data.effort === 'string'
+          ? data.effort
+          : undefined;
+      if (effortVal && effortVal.trim().length > 0) {
+        effectiveEffort = effortVal.trim();
       }
       if (typeof data.contextTier === 'string' && data.contextTier.trim().length > 0) {
-        contextTier = data.contextTier;
+        contextTier = data.contextTier.trim();
       }
     }
   }
@@ -199,9 +215,12 @@ export function parseCopilotJsonl(stdout: string): {
     toolCallCount = startedToolTotal;
     toolCallsByName = startedToolCounts;
   } else {
-    toolCallCount = toolCalls.length;
+    // Legacy events (assistant.tool_call / assistant.tool_call_result) emit both 'called' and completion records
+    const completedLegacy = toolCalls.filter((tc) => tc.status !== 'called');
+    const sourceList = completedLegacy.length > 0 ? completedLegacy : toolCalls;
+    toolCallCount = sourceList.length;
     toolCallsByName = {};
-    for (const tc of toolCalls) {
+    for (const tc of sourceList) {
       toolCallsByName[tc.name] = (toolCallsByName[tc.name] ?? 0) + 1;
     }
   }
