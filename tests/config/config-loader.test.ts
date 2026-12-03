@@ -111,6 +111,7 @@ describe('Config Loader', () => {
       levelsPerSync: 2,
       testEveryNEpochs: 2,
       preferCompilationUnitClosure: true,
+      respectCompilationUnitOrder: true,
       maxConvergenceIterations: 3,
     });
     expect(config.options.qualityPolicy).toBe('strict');
@@ -143,6 +144,7 @@ describe('Config Loader', () => {
       levelsPerSync: 1,
       testEveryNEpochs: 1,
       preferCompilationUnitClosure: false,
+      respectCompilationUnitOrder: true,
       maxConvergenceIterations: 6,
     });
   });

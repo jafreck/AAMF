@@ -8,6 +8,7 @@ import type {
   AgentInvocation,
   AgentResult,
   AgentName,
+  EffortLevel,
   MigrationTask,
   RoutingDecision,
   ModelTier,
@@ -150,16 +151,31 @@ function globToRegex(pattern: string): RegExp {
   return new RegExp(`^${regexStr}$`);
 }
 
+function getComplexityModel(
+  ctx: MigrationFlowContext,
+  task: MigrationTask | undefined,
+): string | undefined {
+  if (!task) return undefined;
+  return ctx.config.models?.byComplexity?.[task.complexity];
+}
+
 export function selectModelForInvocation(
   ctx: MigrationFlowContext,
   task: MigrationTask | undefined,
   agent: AgentName,
 ): RoutingDecision {
   const routing = getRoutingConfig(ctx);
-  const defaultModel = getDefaultRoutingModel(ctx);
+  const complexityModel = getComplexityModel(ctx, task);
+  const defaultModel = complexityModel ?? getDefaultRoutingModel(ctx);
 
   if (!routing?.enabled) {
-    return { tier: 'normal', selectedModel: defaultModel, reason: 'routing-disabled', score: 0, escalated: false };
+    return {
+      tier: 'normal',
+      selectedModel: defaultModel,
+      reason: complexityModel ? `complexity-${task!.complexity}` : 'routing-disabled',
+      score: 0,
+      escalated: false,
+    };
   }
 
   let score = 0;
@@ -192,7 +208,13 @@ export function selectModelForInvocation(
   if (score >= routing.heavyThreshold) {
     return { tier: 'heavy', selectedModel: routing.heavy ?? defaultModel, reason: 'score-heavy', score, escalated: false };
   }
-  return { tier: 'normal', selectedModel: defaultModel, reason: 'score-normal', score, escalated: false };
+  return {
+    tier: 'normal',
+    selectedModel: defaultModel,
+    reason: complexityModel ? `complexity-${task!.complexity}` : 'score-normal',
+    score,
+    escalated: false,
+  };
 }
 
 export function applyRoutingCaps(
@@ -210,6 +232,64 @@ export function applyRoutingCaps(
     incrementalCostUsd: computeEscalationIncrementalCost(ctx, decision.selectedModel),
     taskId,
   });
+}
+
+/**
+ * Resolve the effective reasoning effort level for a single agent invocation.
+ *
+ * Precedence (most specific first):
+ *   1. `agentBackend.failureRecoveryEffort` (recovery agent or failure-recovery escalation)
+ *   2. Escalated tier effort (`models.routing.criticalEffort` / `heavyEffort`)
+ *   3. `agentBackend.effortByAgent[agent]`
+ *   4. `agentBackend.effortByComplexity[task.complexity]`
+ *   5. `models.routing.normalEffort` (when routing is enabled)
+ *   6. `agentBackend.effort` (global default)
+ */
+export function selectEffortForInvocation(
+  ctx: MigrationFlowContext,
+  task: MigrationTask | undefined,
+  agent: AgentName,
+  options?: {
+    taskId?: string;
+    routingTier?: ModelTier;
+    isFailureRecovery?: boolean;
+  },
+): EffortLevel | undefined {
+  const backend = ctx.config.agentBackend;
+  const routing = getRoutingConfig(ctx);
+
+  // 1. Failure-recovery override
+  if ((options?.isFailureRecovery || agent === 'parity-failure-resolver') && backend.failureRecoveryEffort) {
+    return backend.failureRecoveryEffort;
+  }
+
+  // 2. Escalated routing tier effort (heavy / critical)
+  if (routing?.enabled) {
+    if (options?.routingTier === 'critical' && routing.criticalEffort) {
+      return routing.criticalEffort;
+    }
+    if (options?.routingTier === 'heavy' && routing.heavyEffort) {
+      return routing.heavyEffort;
+    }
+  }
+
+  // 3. Per-agent override
+  const agentEffort = backend.effortByAgent?.[agent];
+  if (agentEffort) return agentEffort;
+
+  // 4. Task complexity override
+  if (task && backend.effortByComplexity) {
+    const complexityEffort = backend.effortByComplexity[task.complexity];
+    if (complexityEffort) return complexityEffort;
+  }
+
+  // 5. Normal routing tier effort
+  if (routing?.enabled && routing.normalEffort) {
+    return routing.normalEffort;
+  }
+
+  // 6. Global backend default
+  return backend.effort;
 }
 
 // ─── Agent Invocation Building & Metrics ───────────────────────────────
@@ -235,8 +315,9 @@ export function buildInvocation(
 
   const failureRecoveryOverride = agent === 'parity-failure-resolver'
     ? getFailureRecoveryModel(ctx) : undefined;
+  const complexityModelOverride = !failureRecoveryOverride ? getComplexityModel(ctx, task) : undefined;
 
-  let modelOverride = failureRecoveryOverride;
+  let modelOverride = failureRecoveryOverride ?? complexityModelOverride;
   let routingTier: ModelTier | undefined;
   let routingReason: string | undefined;
 
@@ -268,6 +349,12 @@ export function buildInvocation(
     }
   }
 
+  const effortOverride = selectEffortForInvocation(ctx, task, agent, {
+    taskId,
+    routingTier,
+    isFailureRecovery: agent === 'parity-failure-resolver',
+  });
+
   return {
     agent,
     contextPath: contextInfo.contextPath,
@@ -276,6 +363,7 @@ export function buildInvocation(
     workItemId: taskId ?? '',
     timeout,
     ...(modelOverride ? { modelOverride } : {}),
+    ...(effortOverride ? { effortOverride } : {}),
     extensions: {
       progressDir: ctx.paths.root,
       ...(routingTier ? { routingTier, routingReason } : {}),
@@ -351,6 +439,7 @@ export async function launchAgentWithEvents(
   const tokenUsageSource = result.extensions.tokenUsageSource
     ?? (result.tokenUsage ? undefined : 'unavailable' as const);
 
+  const effectiveEffort = invocation.effortOverride ?? ctx.config.agentBackend.effort;
   const metric: InvocationMetric = {
     runId: ctx.runId, phase: invocation.phase,
     taskId: taskId ?? '', agentType: invocation.agent,
@@ -360,7 +449,9 @@ export async function launchAgentWithEvents(
     maxAttempts,
     wasRetry: attemptNumber > 1,
     status: result.success ? 'success' : 'failed',
-    model, tokensPrompt: tokensInput, tokensCompletion: tokensOutput, tokensTotal,
+    model,
+    ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+    tokensPrompt: tokensInput, tokensCompletion: tokensOutput, tokensTotal,
     costUsd: costEstimate.total,
     ...(result.tokenUsage?.cachedInput != null ? { cachedTokens: result.tokenUsage.cachedInput } : {}),
     ...(result.tokenUsage?.cacheWriteInput != null ? { cacheWriteTokens: result.tokenUsage.cacheWriteInput } : {}),

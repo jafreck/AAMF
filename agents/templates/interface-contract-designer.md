@@ -36,6 +36,7 @@ During Phase 4, multiple `code-migrator` invocations run in parallel across comp
    - Populate `contracts` in your `aamf-json` output with every exported public type, struct, enum, error, trait, interface, constant, module, or function signature introduced for this unit (including exact `name`, `kind`, `modulePath`, and `signature`)
    - Populate `errorTypes` with the primary public error type names defined for this unit
    - Populate `outputFiles` with every file created or modified inside `payload.unit.targetPath`
+   - Populate `sourceFileMappings` with a complete map from **every** source file in `payload.unit.sourceFiles` (relative to source root or verbatim) to the clean, idiomatic target file path (relative to the target repository root, inside `payload.unit.targetPath`) where Phase 4 `code-migrator` tasks should implement it. Map public source files to the compiled contract modules you authored, and choose clean idiomatic module paths for internal/private source files as well — avoiding redundant source-root nesting and avoiding collisions with target-language reserved entry/root names (e.g., `src/lib/...`, `src/main/...`, `src/bin/...`, `src/mod/...` in Rust, or package root barrels unless that file is genuinely the sole implementation module for that source).
    - Do **not** write `interface-contracts.json` or `interface-contracts.md` yourself — the AAMF runtime persists them from your structured output after verifying the transaction
 
 ## Constraints

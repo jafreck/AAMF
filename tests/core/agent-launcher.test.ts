@@ -2159,4 +2159,57 @@ describe('AgentLauncher output file detection edge cases', () => {
     expect(result.success).toBe(true);
     expect(result.extensions.outputFiles).toEqual([pkgPath, stubPath].sort());
   });
+
+  it('forwards per-invocation effortOverride as --effort to Copilot CLI', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'aamf-effort-override-'));
+    try {
+      const targetDir = join(tmpDir, 'target-effort');
+      const contextPath = join(tmpDir, 'context-effort.json');
+      const argsCapturePath = join(tmpDir, 'captured-args.json');
+      const fakeCopilot = join(tmpDir, 'fake-copilot.cjs');
+      await mkdir(targetDir, { recursive: true });
+      const targetFile = join(targetDir, 'out.rs');
+      await writeFile(contextPath, JSON.stringify({
+        agent: 'code-migrator',
+        outputPath: targetDir,
+        config: { target: { outputPath: targetDir } },
+        payload: { targetFiles: [targetFile] },
+      }));
+      const responseContent = '```aamf-json\n' + JSON.stringify({ status: 'completed', outputFiles: [targetFile] }) + '\n```';
+      await writeFile(fakeCopilot, [
+        '#!/usr/bin/env node',
+        "const fs = require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(argsCapturePath)}, JSON.stringify(process.argv.slice(2)));`,
+        `fs.writeFileSync(${JSON.stringify(targetFile)}, 'pub fn ok() -> u32 { 1 }\\n');`,
+        `process.stdout.write(JSON.stringify({ type: 'assistant.message', data: { content: ${JSON.stringify(responseContent)} } }) + '\\n');`,
+        `process.stdout.write(JSON.stringify({ type: 'result', exitCode: 0, usage: { inputTokens: 10, outputTokens: 5 } }) + '\\n');`,
+      ].join('\n'));
+      await chmod(fakeCopilot, 0o755);
+
+      const catalog = await ScenarioPromptCatalog.load();
+      const config = createMockConfig({
+        target: { language: 'rust', outputPath: targetDir },
+        agentBackend: { runtime: 'copilot', cliCommand: fakeCopilot, effort: 'medium', timeout: 30_000 },
+      });
+      const launcher = new AgentLauncher(config, tmpDir, createSilentLogger(tmpDir), catalog);
+      await launcher.init();
+
+      const result = await launcher.launchAgent({
+        agent: 'code-migrator',
+        workItemId: 'task-1',
+        phase: 4,
+        contextPath,
+        outputPath: targetDir,
+        effortOverride: 'low',
+      });
+
+      expect(result.success).toBe(true);
+      const capturedArgs = JSON.parse(await readFile(argsCapturePath, 'utf-8')) as string[];
+      const effortIdx = capturedArgs.indexOf('--effort');
+      expect(effortIdx).toBeGreaterThanOrEqual(0);
+      expect(capturedArgs[effortIdx + 1]).toBe('low');
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

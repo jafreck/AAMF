@@ -1973,4 +1973,145 @@ describe('findSCCs', () => {
       { moduleIds: ['c2'], totalLines: 40 },
     ]);
   });
+
+  it('excludes backward cross-unit type_refs running counter to the strong unit DAG while preserving forward type_refs and catching real call/type cycles', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'aamf-weak-type-'));
+    try {
+      const dbPath = join(tmpDir, 'weak-type-backedge.db');
+      const db = createTestDb(dbPath);
+      try {
+        const fCore = insertFile(db, '/src/core/public.h');
+        const fLegacy = insertFile(db, '/src/legacy/compat.c');
+        const fCodec = insertFile(db, '/src/codec/impl.c');
+        const fApp = insertFile(db, '/src/app/main.c');
+
+        const sCoreHandle = insertSymbol(db, fCore, 'PublicHandle', 'class', 1, 20);
+        const sCoreHelper = insertSymbol(db, fCore, 'core_helper', 'function', 21, 50);
+        const sLegacyHandle = insertSymbol(db, fLegacy, 'LegacyHandle', 'class', 1, 20);
+        const sLegacyDecode = insertSymbol(db, fLegacy, 'legacy_decode', 'function', 21, 60);
+        const sCodecImpl = insertSymbol(db, fCodec, 'ImplStruct', 'class', 1, 40);
+        const sCodecRun = insertSymbol(db, fCodec, 'codec_run', 'function', 41, 100);
+        const sAppMain = insertSymbol(db, fApp, 'app_main', 'function', 1, 50);
+
+        // Strong runtime call DAG: app -> codec -> legacy -> core, codec -> core
+        insertRef(db, sLegacyDecode, 'core_helper', 30, sCoreHelper);
+        insertRef(db, sCodecRun, 'core_helper', 50, sCoreHelper);
+        insertRef(db, sCodecRun, 'legacy_decode', 60, sLegacyDecode);
+        insertRef(db, sAppMain, 'codec_run', 20, sCodecRun);
+
+        // Forward type_ref not declared in app.dependsOn: app -> core (should still be inferred!)
+        insertTypeRef(db, fApp, 'PublicHandle', 10, sAppMain, sCoreHandle);
+
+        // Weak backward type_refs running counter to strong DAG (e.g., opaque forward decls / tag collision):
+        // core -> codec and legacy -> codec
+        insertTypeRef(db, fCore, 'ImplStruct', 5, sCoreHandle, sCodecImpl);
+        insertTypeRef(db, fLegacy, 'ImplStruct', 5, sLegacyHandle, sCodecImpl);
+      } finally {
+        db.close();
+      }
+
+      const units: CompilationUnit[] = [
+        { id: 'core', name: 'core', targetPath: 'crates/core', sourceFiles: ['/src/core/public.h'], dependsOn: [] },
+        { id: 'legacy', name: 'legacy', targetPath: 'crates/legacy', sourceFiles: ['/src/legacy/compat.c'], dependsOn: ['core'] },
+        { id: 'codec', name: 'codec', targetPath: 'crates/codec', sourceFiles: ['/src/codec/impl.c'], dependsOn: ['core', 'legacy'] },
+        // Deliberately omit 'core' from app.dependsOn to confirm forward type_refs are still inferred
+        { id: 'app', name: 'app', targetPath: 'crates/app', sourceFiles: ['/src/app/main.c'], dependsOn: ['codec'] },
+      ];
+
+      const result = await buildTaskGraph({
+        ...DEFAULT_OPTIONS,
+        kbDbPath: dbPath,
+        compilationUnits: units,
+      });
+
+      expect(result.sccs).toEqual([]);
+      expect(result.compilationUnits.find(u => u.id === 'core')?.dependsOn).toEqual([]);
+      expect(result.compilationUnits.find(u => u.id === 'legacy')?.dependsOn).toEqual(['core']);
+      expect(result.compilationUnits.find(u => u.id === 'codec')?.dependsOn).toEqual(['core', 'legacy']);
+      expect(result.compilationUnits.find(u => u.id === 'app')?.dependsOn).toEqual(['codec', 'core']);
+      expect(result.excludedWeakTypeEdges).toEqual([
+        {
+          fromUnit: 'core',
+          toUnit: 'codec',
+          edgeCount: 1,
+          samples: ['core/public.h::PublicHandle -> codec/impl.c::ImplStruct'],
+        },
+        {
+          fromUnit: 'legacy',
+          toUnit: 'codec',
+          edgeCount: 1,
+          samples: ['legacy/compat.c::LegacyHandle -> codec/impl.c::ImplStruct'],
+        },
+      ]);
+
+      // Lower-layer core/legacy tasks must not depend on upper-layer codec tasks
+      const taskById = new Map(result.tasks.map(t => [t.id, t]));
+      for (const task of result.tasks) {
+        if (task.compilationUnit === 'core' || task.compilationUnit === 'legacy') {
+          for (const depId of task.dependencies) {
+            expect(taskById.get(depId)?.compilationUnit).not.toBe('codec');
+          }
+        }
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('still rejects mutual cross-unit runtime call cycles and unrelated mutual type cycles with offending edges', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'aamf-real-cycle-'));
+    try {
+      // 1. Mutual runtime calls across units still throw with offending edge samples
+      const callCycleDb = join(tmpDir, 'call-cycle.db');
+      const db1 = createTestDb(callCycleDb);
+      try {
+        const fA = insertFile(db1, '/src/a.ts', 'typescript');
+        const fB = insertFile(db1, '/src/b.ts', 'typescript');
+        const sA = insertSymbol(db1, fA, 'fnA', 'function', 1, 30);
+        const sB = insertSymbol(db1, fB, 'fnB', 'function', 1, 30);
+        insertRef(db1, sA, 'fnB', 10, sB);
+        insertRef(db1, sB, 'fnA', 10, sA);
+      } finally {
+        db1.close();
+      }
+
+      await expect(
+        buildTaskGraph({
+          ...DEFAULT_OPTIONS,
+          kbDbPath: callCycleDb,
+          compilationUnits: [
+            { id: 'unit-a', name: 'A', targetPath: 'packages/a', sourceFiles: ['/src/a.ts'], dependsOn: [] },
+            { id: 'unit-b', name: 'B', targetPath: 'packages/b', sourceFiles: ['/src/b.ts'], dependsOn: ['unit-a'] },
+          ],
+        }),
+      ).rejects.toThrow(/Compilation unit dependency cycle detected: unit-a <-> unit-b.*a\.ts::fnA -> b\.ts::fnB/);
+
+      // 2. Mutual type_refs between two units with no strong ordering still throw
+      const typeCycleDb = join(tmpDir, 'mutual-type-cycle.db');
+      const db2 = createTestDb(typeCycleDb);
+      try {
+        const fA = insertFile(db2, '/src/a.py', 'python');
+        const fB = insertFile(db2, '/src/b.py', 'python');
+        const sA = insertSymbol(db2, fA, 'TypeA', 'class', 1, 20);
+        const sB = insertSymbol(db2, fB, 'TypeB', 'class', 1, 20);
+        insertTypeRef(db2, fA, 'TypeB', 5, sA, sB);
+        insertTypeRef(db2, fB, 'TypeA', 5, sB, sA);
+      } finally {
+        db2.close();
+      }
+
+      await expect(
+        buildTaskGraph({
+          ...DEFAULT_OPTIONS,
+          kbDbPath: typeCycleDb,
+          compilationUnits: [
+            { id: 'pkg-a', name: 'A', targetPath: 'pkgs/a', sourceFiles: ['/src/a.py'], dependsOn: [] },
+            { id: 'pkg-b', name: 'B', targetPath: 'pkgs/b', sourceFiles: ['/src/b.py'], dependsOn: [] },
+          ],
+        }),
+      ).rejects.toThrow(/Compilation unit dependency cycle detected: pkg-a <-> pkg-b.*a\.py::TypeA -> b\.py::TypeB/);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

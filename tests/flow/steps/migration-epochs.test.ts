@@ -1625,4 +1625,251 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       'task-root',
     ]);
   });
+
+  it('runs target module-tree sync after parallel migrate and before parity-verifier in sync-epoch mode', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['crates/core/src/alpha.rs'], compilationUnit: 'core' },
+      { ...makeTask('task-b'), targetFiles: ['crates/core/src/beta.rs'], compilationUnit: 'core' },
+    ];
+    let libRsAtParityA = '';
+    let libRsAtParityB = '';
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const crateSrc = join(env.ctx.config.target.outputPath, 'crates', 'core', 'src');
+        if (inv.agent === 'code-migrator' && inv.workItemId === 'task-a') {
+          await writeFile(join(crateSrc, 'alpha.rs'), 'pub fn alpha() -> u32 { 1 }\n', 'utf-8');
+        }
+        if (inv.agent === 'code-migrator' && inv.workItemId === 'task-b') {
+          await writeFile(join(crateSrc, 'beta.rs'), 'pub fn beta() -> u32 { 2 }\n', 'utf-8');
+        }
+        if (inv.agent === 'parity-verifier' && inv.workItemId === 'task-a') {
+          libRsAtParityA = await readFile(join(crateSrc, 'lib.rs'), 'utf-8');
+        }
+        if (inv.agent === 'parity-verifier' && inv.workItemId === 'task-b') {
+          libRsAtParityB = await readFile(join(crateSrc, 'lib.rs'), 'utf-8');
+        }
+        return createMockLauncher()(inv);
+      },
+      tasks,
+      {
+        target: {
+          language: 'rust',
+          buildCommand: undefined,
+          testCommand: undefined,
+        },
+        options: {
+          executionMode: 'sync-epoch',
+          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
+      },
+    );
+
+    const crateDir = join(env.ctx.config.target.outputPath, 'crates', 'core');
+    await mkdir(join(crateDir, 'src'), { recursive: true });
+    await writeFile(join(crateDir, 'Cargo.toml'), '[package]\nname = "core"\nversion = "0.1.0"\nedition = "2021"\n', 'utf-8');
+    await writeFile(join(crateDir, 'src', 'lib.rs'), '//! core\n', 'utf-8');
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(libRsAtParityA).toContain('pub mod alpha;');
+    expect(libRsAtParityA).toContain('pub mod beta;');
+    expect(libRsAtParityB).toContain('pub mod alpha;');
+    expect(libRsAtParityB).toContain('pub mod beta;');
+  });
+
+  it('schedules epochs bottom-up by compilation-unit DAG layer while running independent sibling units in parallel', () => {
+    const units = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['a.c', 'b.c'], dependsOn: [] },
+      { id: 'legacy', name: 'Legacy', targetPath: 'crates/legacy', sourceFiles: ['l.c'], dependsOn: ['core'] },
+      { id: 'extra', name: 'Extra', targetPath: 'crates/extra', sourceFiles: ['e.c'], dependsOn: ['core'] },
+      { id: 'cli', name: 'CLI', targetPath: 'crates/cli', sourceFiles: ['m.c'], dependsOn: ['legacy', 'extra'] },
+    ];
+    // Notice cli-header and extra-root have 0 task-level dependencies!
+    const tasks: MigrationTask[] = [
+      { ...makeTask('core-1'), compilationUnit: 'core' },
+      { ...makeTask('core-2', ['core-1']), compilationUnit: 'core' },
+      { ...makeTask('legacy-1', ['core-1']), compilationUnit: 'legacy' },
+      { ...makeTask('extra-root'), compilationUnit: 'extra' },
+      { ...makeTask('cli-header'), compilationUnit: 'cli' },
+    ];
+
+    const layered = computeEpochs(tasks, 1, false, units, true);
+    // Layer 0 (core): epoch 0 = [core-1], epoch 1 = [core-2]
+    // Layer 1 (legacy + extra in parallel): epoch 2 = [legacy-1, extra-root]
+    // Layer 2 (cli): epoch 3 = [cli-header]
+    expect(layered.map(ep => ep.tasks.map(t => t.id))).toEqual([
+      ['core-1'],
+      ['core-2'],
+      ['legacy-1', 'extra-root'],
+      ['cli-header'],
+    ]);
+
+    // When disabled, all 0-dep tasks land together in Epoch 0 regardless of unit layer
+    const unlayered = computeEpochs(tasks, 1, false, units, false);
+    expect(unlayered[0]!.tasks.map(t => t.id)).toEqual(['core-1', 'extra-root', 'cli-header']);
+  });
+
+  it('re-verifies parity when parity-failure-resolver modifies files and returns needs-review, passing if only minor issues remain', async () => {
+    let parityCalls = 0;
+    let resolverCalls = 0;
+    const task: MigrationTask = { ...makeTask('task-debug'), targetFiles: ['src/debug.ts'] };
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'parity-verifier') {
+          parityCalls++;
+          if (parityCalls === 1) {
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                structuredOutput: {
+                  status: 'completed',
+                  taskId: 'task-debug',
+                  outputFiles: [],
+                  parity: 'partial',
+                  issues: [
+                    { severity: 'major', description: 'Missing runtime assertion', details: 'd', sourceLocation: 'a:1' },
+                    { severity: 'minor', description: 'Minor build cfg ergonomics', details: 'd', sourceLocation: 'a:2' },
+                  ],
+                },
+              },
+            };
+          }
+          // After resolver fixed the major issue, only the non-blocking minor issue remains
+          return {
+            ...base,
+            extensions: {
+              outputParsed: true,
+              structuredStatus: 'completed',
+              structuredOutput: {
+                status: 'completed',
+                taskId: 'task-debug',
+                outputFiles: [],
+                parity: 'partial',
+                issues: [
+                  { severity: 'minor', description: 'Minor build cfg ergonomics', details: 'd', sourceLocation: 'a:2' },
+                ],
+              },
+            },
+          };
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          resolverCalls++;
+          return {
+            ...base,
+            success: false,
+            error: 'Agent reported status "needs-review"',
+            extensions: {
+              outputParsed: true,
+              structuredStatus: 'needs-review',
+              failureKind: 'review-required',
+              reviewRequired: true,
+              outputFiles: ['src/debug.ts'],
+              structuredOutput: {
+                status: 'needs-review',
+                outputFiles: ['src/debug.ts'],
+                taskId: 'task-debug',
+                failureType: 'parity',
+                strategyApplied: 'Fixed major assertion issue; left minor cfg ergonomics',
+                attempts: 1,
+                scopeReduced: false,
+                notes: 'Major issue fixed; minor issue deferred.',
+              },
+            },
+          };
+        }
+        return base;
+      },
+      [task],
+      {
+        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+        options: {
+          executionMode: 'sync-epoch',
+          maxRetriesPerTask: 3,
+          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
+      },
+    );
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(resolverCalls).toBe(1);
+    // 1 initial parity check + 1 re-verification after resolver's needs-review edits + 1 post-minor-repass check
+    expect(parityCalls).toBe(3);
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-debug']);
+  });
+
+  it('runs parity-gate (parity-failure-resolver) serially after all parallel parity-verifier checks finish', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
+      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
+    ];
+    const events: string[] = [];
+    const seenInitialParity = new Set<string>();
+    let activeResolvers = 0;
+    let maxConcurrentResolvers = 0;
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'parity-verifier') {
+          events.push(`parity-start:${inv.workItemId}`);
+          if (!seenInitialParity.has(inv.workItemId)) {
+            seenInitialParity.add(inv.workItemId);
+            await new Promise(r => setTimeout(r, 15));
+            events.push(`parity-end:${inv.workItemId}`);
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                structuredOutput: {
+                  status: 'completed',
+                  taskId: inv.workItemId,
+                  outputFiles: [],
+                  parity: 'partial',
+                  issues: [{ severity: 'major', description: 'needs re-export', details: 'd', sourceLocation: 'a:1' }],
+                },
+              },
+            };
+          }
+          events.push(`parity-end:${inv.workItemId}`);
+          return base;
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          activeResolvers++;
+          maxConcurrentResolvers = Math.max(maxConcurrentResolvers, activeResolvers);
+          events.push(`resolver-start:${inv.workItemId}`);
+          await new Promise(r => setTimeout(r, 10));
+          events.push(`resolver-end:${inv.workItemId}`);
+          activeResolvers--;
+          return base;
+        }
+        return base;
+      },
+      tasks,
+      {
+        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+        options: {
+          executionMode: 'sync-epoch',
+          maxParallelAgents: 4,
+          maxRetriesPerTask: 2,
+          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
+      },
+    );
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(maxConcurrentResolvers).toBe(1);
+    const firstResolverIdx = events.findIndex(e => e.startsWith('resolver-start:'));
+    const parityEndA = events.indexOf('parity-end:task-a');
+    const parityEndB = events.indexOf('parity-end:task-b');
+    expect(firstResolverIdx).toBeGreaterThan(parityEndA);
+    expect(firstResolverIdx).toBeGreaterThan(parityEndB);
+  });
 });

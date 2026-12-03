@@ -29,7 +29,9 @@ describe('syncRustModuleTree', () => {
     expect(first.cratesScanned).toBe(1);
     expect(first.declarationsAdded).toBe(4); // lib, common, bits, mem
 
-    expect(await readFile(join(commonCrate, 'src', 'lib.rs'), 'utf-8')).toBe('//! Common crate\npub mod lib;\n');
+    expect(await readFile(join(commonCrate, 'src', 'lib.rs'), 'utf-8')).toBe(
+      '//! Common crate\n#[path = "lib/mod.rs"]\npub mod lib;\n',
+    );
     expect(await readFile(join(commonCrate, 'src', 'lib', 'mod.rs'), 'utf-8')).toBe('pub mod common;\n');
     expect(await readFile(join(commonCrate, 'src', 'lib', 'common', 'mod.rs'), 'utf-8')).toBe('pub mod bits;\npub mod mem;\n');
 

@@ -135,6 +135,7 @@ describe('MigrationConfigSchema', () => {
       levelsPerSync: 2,
       testEveryNEpochs: 2,
       preferCompilationUnitClosure: true,
+      respectCompilationUnitOrder: true,
       maxConvergenceIterations: 3,
     });
     expect(result.options.qualityPolicy).toBe('strict');

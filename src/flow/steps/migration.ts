@@ -31,6 +31,7 @@ import {
   RETRY_OVERHEAD_MULTIPLIER,
   getConfiguredRuntimeModel,
   assertPhaseSuccess,
+  loadCompilationUnits,
 } from './shared.js';
 import { buildPerTaskFlow, PER_TASK_FLOW_ID } from './phase4-per-task.js';
 import {
@@ -198,13 +199,24 @@ export async function buildPhase4Subflow(
 
   // 3. Build the nested Phase 4 flow
   const executionMode = ctx.config.options.executionMode ?? 'sync-epoch';
+  const compilationUnits = executionMode === 'sync-epoch'
+    ? await loadCompilationUnits(ctx)
+    : [];
+  const respectUnitOrder = ctx.config.options.epochControl?.respectCompilationUnitOrder ?? true;
   const plannedEpochs = executionMode === 'sync-epoch'
     ? computeEpochs(
         sortedTasks,
         ctx.config.options.epochControl?.levelsPerSync ?? 2,
         ctx.config.options.epochControl?.preferCompilationUnitClosure ?? true,
+        compilationUnits,
+        respectUnitOrder,
       )
     : [];
+  if (executionMode === 'sync-epoch' && respectUnitOrder && compilationUnits.length > 1) {
+    ctx.logger.info(
+      `Scheduled ${plannedEpochs.length} epoch(s) bottom-up across ${compilationUnits.length} compilation unit(s)`,
+    );
+  }
 
   if (executionMode === 'sync-epoch') {
     for (let epochIndex = 0; epochIndex < plannedEpochs.length; epochIndex++) {

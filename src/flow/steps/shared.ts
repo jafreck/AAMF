@@ -28,6 +28,7 @@ export {
   getDefaultRoutingModel,
   isTransientModelFailure,
   selectModelForInvocation,
+  selectEffortForInvocation,
   applyRoutingCaps,
   buildInvocation,
   launchAgentWithEvents,

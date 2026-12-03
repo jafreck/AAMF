@@ -177,6 +177,7 @@ async function ensureModuleDeclaration(
   parentFile: string,
   childIdent: string,
   updatedFiles: Set<string>,
+  explicitPathAttr?: string,
 ): Promise<boolean> {
   let existing = '';
   const exists = await pathExistsAsFile(parentFile);
@@ -186,7 +187,9 @@ async function ensureModuleDeclaration(
       return false;
     }
   }
-  const decl = `pub mod ${childIdent};\n`;
+  const decl = explicitPathAttr
+    ? `#[path = "${explicitPathAttr}"]\npub mod ${childIdent};\n`
+    : `pub mod ${childIdent};\n`;
   const nextContent = !exists
     ? decl
     : existing.length === 0
@@ -243,8 +246,19 @@ export async function syncRustModuleTree(
       for (let depth = 0; depth < moduleSegments.length; depth++) {
         const childIdent = idents[depth]!;
         let parentFile: string;
+        let explicitPathAttr: string | undefined;
         if (depth === 0) {
           parentFile = crateRootFile;
+          // Inside `src/lib.rs`, a bare `pub mod lib;` triggers rustc E0761
+          // (ambiguous between `src/lib.rs` and `src/lib/mod.rs`); same for
+          // `pub mod main;` inside `src/main.rs`. Disambiguate with `#[path]`.
+          const bareSegment = moduleSegments[0]!;
+          if (
+            (crateRootFile === libRs && bareSegment === 'lib') ||
+            (crateRootFile === mainRs && bareSegment === 'main')
+          ) {
+            explicitPathAttr = `${bareSegment}/mod.rs`;
+          }
         } else {
           const parentSegments = moduleSegments.slice(0, depth);
           const parentDir = join(srcDir, ...parentSegments);
@@ -258,7 +272,7 @@ export async function syncRustModuleTree(
             ? rust2018Sibling
             : join(parentDir, 'mod.rs');
         }
-        if (await ensureModuleDeclaration(parentFile, childIdent, updatedFiles)) {
+        if (await ensureModuleDeclaration(parentFile, childIdent, updatedFiles, explicitPathAttr)) {
           declarationsAdded++;
         }
       }
@@ -275,5 +289,26 @@ export async function syncRustModuleTree(
     cratesScanned: srcDirs.length,
     filesUpdated: [...updatedFiles].sort(),
     declarationsAdded,
+  };
+}
+
+/**
+ * Target-language module-tree synchronization hook run at exclusive quiescent
+ * barriers between parallel code generation and verification. Languages with
+ * implicit directory-based module discovery (Go, Java, C#, etc.) are no-ops;
+ * Rust requires explicit `mod` declarations from `src/lib.rs`/`src/main.rs`.
+ */
+export async function syncTargetModuleTree(
+  targetLanguage: string,
+  targetRoot: string,
+  logger?: Logger,
+): Promise<RustModuleSyncResult> {
+  if (targetLanguage.toLowerCase() === 'rust') {
+    return syncRustModuleTree(targetRoot, logger);
+  }
+  return {
+    cratesScanned: 0,
+    filesUpdated: [],
+    declarationsAdded: 0,
   };
 }

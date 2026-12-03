@@ -67,19 +67,13 @@ export function findConnectedComponents(
 // ─── Directed Symbol Edge Map ───────────────────────────────────────────────
 
 /**
- * Build a directed symbol-level adjacency map from Lore's resolved call and
- * type reference edges, used by AAMF's migration-specific SCC/cluster splitters.
+ * Build a directed symbol-level adjacency map from Lore's resolved call edges.
  */
-export function buildSymbolEdgeMap(
+export function buildCallEdgeMap(
   symbols: SymbolInfo[],
   resolvedCallEdges: Array<{
     caller_id: number;
     callee_id: number | null;
-    resolution_method: string;
-  }>,
-  resolvedTypeRefs: Array<{
-    symbol_id: number | null;
-    type_id: number | null;
     resolution_method: string;
   }>,
 ): Map<number, Set<number>> {
@@ -100,6 +94,25 @@ export function buildSymbolEdgeMap(
     edges.get(ref.caller_id)!.add(ref.callee_id);
   }
 
+  return edges;
+}
+
+/**
+ * Build a directed symbol-level adjacency map from Lore's resolved type
+ * reference edges.
+ */
+export function buildTypeEdgeMap(
+  symbols: SymbolInfo[],
+  resolvedTypeRefs: Array<{
+    symbol_id: number | null;
+    type_id: number | null;
+    resolution_method: string;
+  }>,
+): Map<number, Set<number>> {
+  const symIds = new Set(symbols.map(s => s.id));
+  const edges = new Map<number, Set<number>>();
+  for (const sym of symbols) edges.set(sym.id, new Set());
+
   for (const ref of resolvedTypeRefs) {
     if (
       ref.symbol_id == null ||
@@ -115,6 +128,49 @@ export function buildSymbolEdgeMap(
   }
 
   return edges;
+}
+
+/**
+ * Merge multiple symbol-level adjacency maps into a single map.
+ */
+export function mergeSymbolEdgeMaps(
+  symbols: SymbolInfo[],
+  ...maps: Array<Map<number, Set<number>>>
+): Map<number, Set<number>> {
+  const merged = new Map<number, Set<number>>();
+  for (const sym of symbols) merged.set(sym.id, new Set());
+  for (const map of maps) {
+    for (const [from, tos] of map) {
+      const target = merged.get(from);
+      if (!target) continue;
+      for (const to of tos) target.add(to);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Build a directed symbol-level adjacency map from Lore's resolved call and
+ * type reference edges, used by AAMF's migration-specific SCC/cluster splitters.
+ */
+export function buildSymbolEdgeMap(
+  symbols: SymbolInfo[],
+  resolvedCallEdges: Array<{
+    caller_id: number;
+    callee_id: number | null;
+    resolution_method: string;
+  }>,
+  resolvedTypeRefs: Array<{
+    symbol_id: number | null;
+    type_id: number | null;
+    resolution_method: string;
+  }>,
+): Map<number, Set<number>> {
+  return mergeSymbolEdgeMaps(
+    symbols,
+    buildCallEdgeMap(symbols, resolvedCallEdges),
+    buildTypeEdgeMap(symbols, resolvedTypeRefs),
+  );
 }
 
 // ─── Lore SCCs → File-Respecting Migration Clusters ─────────────────────────

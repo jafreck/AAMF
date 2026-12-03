@@ -12,7 +12,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { readdir, realpath } from 'node:fs/promises';
 import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
-import type { PhaseResult, CompilationUnit } from '../../agents/types.js';
+import type { PhaseResult, CompilationUnit, MigrationTask } from '../../agents/types.js';
 import {
   AdjudicatorSchema,
   InterfaceContractDesignerSchema,
@@ -25,8 +25,9 @@ import {
 } from './shared.js';
 import { atomicWrite, ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
-import { syncRustModuleTree } from '../../core/rust-module-sync.js';
+import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
+import { remapTasksFromInterfaceContracts } from '../../core/task-projector.js';
 import { topologicalSort } from '../../execution/task-graph.js';
 import { persistTaskGraphArtifacts, type TaskGraphArtifactRef } from './task-graph.js';
 import { PHASE } from '../phases.js';
@@ -189,6 +190,13 @@ export async function runPhase3Reproject(
       outputPath: ctx.config.target.outputPath,
       compilationUnits: units,
     });
+    for (const excluded of graphResult.excludedWeakTypeEdges ?? []) {
+      const sampleText = excluded.samples.length > 0 ? ` (${excluded.samples.join(', ')})` : '';
+      ctx.logger.warn(
+        `Excluded ${excluded.edgeCount} backward cross-unit type_ref(s) ${excluded.fromUnit} -> ${excluded.toUnit} ` +
+        `running counter to the strong unit DAG${sampleText}`,
+      );
+    }
     const reprojectedTaskGraph = await persistTaskGraphArtifacts(ctx, graphResult);
     ctx.logger.info(
       `Re-projected task graph: ${graphResult.tasks.length} task(s), ` +
@@ -203,7 +211,7 @@ export async function runPhase3Reproject(
     assertPhaseSuccess({
       phase: 3, name: 'Migration Strategy', success: false,
       duration: Date.now() - start,
-      error: `Failed to generate required scaffold: ${err instanceof Error ? err.message : String(err)}`,
+      error: `Failed to re-project task graph: ${err instanceof Error ? err.message : String(err)}`,
     });
     return { compilationUnitCount: 0 }; // unreachable
   }
@@ -354,6 +362,16 @@ export function renderInterfaceContractsMarkdown(
       }
       lines.push('');
     }
+
+    const mappingEntries = Object.entries(unit.sourceFileMappings ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    if (mappingEntries.length > 0) {
+      lines.push('### Source-to-Target File Mappings');
+      lines.push('');
+      for (const [src, dst] of mappingEntries) {
+        lines.push(`- \`${src}\` → \`${dst}\``);
+      }
+      lines.push('');
+    }
   }
 
   return lines.join('\n');
@@ -497,10 +515,12 @@ export async function runPhase3Contracts(
         ];
         for (const file of unitOutputFiles) modifiedFiles.add(file);
 
-        if (ctx.config.target.language.toLowerCase() === 'rust') {
-          const syncResult = await syncRustModuleTree(ctx.config.target.outputPath, ctx.logger);
-          for (const file of syncResult.filesUpdated) modifiedFiles.add(file);
-        }
+        const syncResult = await syncTargetModuleTree(
+          ctx.config.target.language,
+          ctx.config.target.outputPath,
+          ctx.logger,
+        );
+        for (const file of syncResult.filesUpdated) modifiedFiles.add(file);
 
         if (!ctx.config.target.buildCommand) {
           break;
@@ -543,6 +563,7 @@ export async function runPhase3Contracts(
         outputFiles: unitOutputFiles,
         contracts: parsedData!.contracts,
         errorTypes: parsedData!.errorTypes,
+        sourceFileMappings: parsedData!.sourceFileMappings ?? {},
         ...(parsedData!.notes ? { notes: parsedData!.notes } : {}),
       };
       allContracts.push(unitContract);
@@ -562,6 +583,8 @@ export async function runPhase3Contracts(
 
     const contractsJsonPath = join(planningDir, 'interface-contracts.json');
     const contractsMarkdownPath = join(planningDir, 'interface-contracts.md');
+    const mergedTasksPath = join(planningDir, 'tasks-merged.json');
+    const canonicalSourceRoot = await realpath(ctx.config.source.path).catch(() => ctx.config.source.path);
 
     await finalizePhaseTransaction(
       ctx,
@@ -571,6 +594,24 @@ export async function runPhase3Contracts(
       async (accepted) => {
         await writeJson(contractsJsonPath, allContracts);
         await atomicWrite(contractsMarkdownPath, renderInterfaceContractsMarkdown(allContracts));
+        if (await fileExists(mergedTasksPath)) {
+          const existingTasks = await readJson<MigrationTask[]>(mergedTasksPath);
+          const remapped = remapTasksFromInterfaceContracts({
+            tasks: existingTasks,
+            contracts: allContracts,
+            units: orderedUnits,
+            targetLanguage: ctx.config.target.language,
+            sourceRoot: canonicalSourceRoot,
+            outputPath: ctx.config.target.outputPath,
+          });
+          if (remapped.remappedTaskCount > 0) {
+            await writeJson(mergedTasksPath, remapped.tasks);
+            ctx.logger.info(
+              `Remapped targetFiles for ${remapped.remappedTaskCount} task(s) from ` +
+              `${remapped.mappedSourceFileCount} interface-contract source file mapping(s)`,
+            );
+          }
+        }
         const indexedFiles = resolveIndexedTargetFiles(
           ctx,
           accepted.changedPaths,

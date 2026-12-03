@@ -22,6 +22,7 @@ import { toAgentRemediationContext } from '../../agents/types.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
+import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import {
   BudgetExceededError,
   MigrationError,
@@ -43,6 +44,7 @@ import {
   getFailureRecoveryModel,
   isTransientModelFailure,
   selectModelForInvocation,
+  selectEffortForInvocation,
   applyRoutingCaps,
   storeParityResult,
   checkParityResult,
@@ -405,7 +407,7 @@ export interface EpochTaskBranchOptions {
   onTaskQuarantineFailure?: (taskId: string, summary: string) => void;
 }
 
-export function buildEpochTaskBranch(
+export function buildEpochMigrateBranch(
   task: MigrationTask,
   options?: EpochTaskBranchOptions,
 ): FlowNode<MigrationFlowContext>[] {
@@ -416,28 +418,68 @@ export function buildEpochTaskBranch(
       }
     : undefined;
 
-  const branchSteps: FlowNode<MigrationFlowContext>[] = [
+  return [
     step<MigrationFlowContext>({
       id: `${task.id}/migrate`,
       run: (c) => runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
         runMigrateSubstep(c.context, task, c.signal), substepOpts),
     }),
   ];
-  if (!isStubsTask(task)) {
-    branchSteps.push(
-      step<MigrationFlowContext>({
-        id: `${task.id}/parity`,
-        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
-          runParitySubstep(c.context, task, c.signal), substepOpts),
-      }),
-      step<MigrationFlowContext>({
-        id: `${task.id}/parity-gate`,
-        run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-          runParityGateSubstep(c.context, task, c.signal), substepOpts),
-      }),
-    );
-  }
-  return branchSteps;
+}
+
+export function buildEpochParityVerifyBranch(
+  task: MigrationTask,
+  options?: EpochTaskBranchOptions,
+): FlowNode<MigrationFlowContext>[] {
+  if (isStubsTask(task)) return [];
+
+  const substepOpts: TrackedPhase4SubstepOptions | undefined = options
+    ? {
+        shouldSkip: options.shouldSkipTask ? () => options.shouldSkipTask!(task.id) : undefined,
+        onQuarantinedFailure: options.onTaskQuarantineFailure,
+      }
+    : undefined;
+
+  return [
+    step<MigrationFlowContext>({
+      id: `${task.id}/parity`,
+      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
+        runParitySubstep(c.context, task, c.signal), substepOpts),
+    }),
+  ];
+}
+
+export function buildEpochParityBranch(
+  task: MigrationTask,
+  options?: EpochTaskBranchOptions,
+): FlowNode<MigrationFlowContext>[] {
+  if (isStubsTask(task)) return [];
+
+  const substepOpts: TrackedPhase4SubstepOptions | undefined = options
+    ? {
+        shouldSkip: options.shouldSkipTask ? () => options.shouldSkipTask!(task.id) : undefined,
+        onQuarantinedFailure: options.onTaskQuarantineFailure,
+      }
+    : undefined;
+
+  return [
+    ...buildEpochParityVerifyBranch(task, options),
+    step<MigrationFlowContext>({
+      id: `${task.id}/parity-gate`,
+      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
+        runParityGateSubstep(c.context, task, c.signal), substepOpts),
+    }),
+  ];
+}
+
+export function buildEpochTaskBranch(
+  task: MigrationTask,
+  options?: EpochTaskBranchOptions,
+): FlowNode<MigrationFlowContext>[] {
+  return [
+    ...buildEpochMigrateBranch(task, options),
+    ...buildEpochParityBranch(task, options),
+  ];
 }
 
 // ─── Substep Functions ───────────────────────────────────────────────
@@ -509,6 +551,14 @@ export async function runMigrateSubstep(
             }, task.id);
             if (retryDecision.tier !== 'normal') {
               migratorInv.modelOverride = retryDecision.selectedModel;
+              const escalatedEffort = selectEffortForInvocation(ctx, task, 'code-migrator', {
+                taskId: task.id,
+                routingTier: retryDecision.tier,
+                isFailureRecovery: true,
+              });
+              if (escalatedEffort) {
+                migratorInv.effortOverride = escalatedEffort;
+              }
               migratorInv.extensions = {
                 ...migratorInv.extensions,
                 routingTier: retryDecision.tier,
@@ -518,7 +568,10 @@ export async function runMigrateSubstep(
                 computeEscalationIncrementalCost(ctx, retryDecision.selectedModel),
                 task.id,
               );
-              ctx.logger.warn(`Escalating ${task.id} to ${retryDecision.selectedModel} after ${attempt} retries`);
+              ctx.logger.warn(
+                `Escalating ${task.id} to ${retryDecision.selectedModel}` +
+                `${escalatedEffort ? ` (effort=${escalatedEffort})` : ''} after ${attempt} retries`,
+              );
             }
           }
         }
@@ -546,7 +599,7 @@ export async function runMigrateSubstep(
         kbEntry: task.knowledgeBaseRef, attemptNumber: ctx.config.options.maxRetriesPerTask,
         ...taskScopePayload(task), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
-      return buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId);
+      return buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, task);
     },
   });
 
@@ -583,7 +636,7 @@ async function invokeParityVerifier(
   });
   const parityResult = await launchAgentWithInfraRetry(
     ctx,
-    buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id),
+    buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id, task),
     signal,
   );
   return parityResult;
@@ -617,7 +670,7 @@ export async function runTestWriterSubstep(
   });
   const testResult = await launchAgentWithInfraRetry(
     ctx,
-    buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id),
+    buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id, task),
     signal,
   );
   if (!testResult.success) {
@@ -666,12 +719,39 @@ export async function runParityGateSubstep(
         kbEntry: task.knowledgeBaseRef, attemptNumber: attempt,
         ...taskScopePayload(task), remediationContext: toAgentRemediationContext(parityRemediation),
       });
-      const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id);
+      const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
       const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
-      if (!recoveryResult.success) { ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`); continue; }
+      const isNeedsReview = recoveryResult.extensions.structuredStatus === 'needs-review';
+      const declaredOutputFiles = Array.isArray(recoveryResult.extensions.structuredOutput?.outputFiles)
+        ? (recoveryResult.extensions.structuredOutput.outputFiles as unknown[]).filter(
+            (f): f is string => typeof f === 'string' && f.length > 0,
+          )
+        : [];
+      const resolverModifiedFiles =
+        (recoveryResult.extensions.outputFiles?.length ?? 0) > 0 || declaredOutputFiles.length > 0;
+
       if (resolverReducedScope(recoveryResult)) {
         ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
         parityPassed = true; break;
+      }
+      if (!recoveryResult.success) {
+        if (isNeedsReview && resolverModifiedFiles) {
+          ctx.logger.info(
+            `Parity-failure-resolver modified target file(s) for ${task.id} before returning needs-review ` +
+            `on attempt ${attempt} — re-verifying parity to refresh issue state`,
+          );
+        } else {
+          ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`);
+          continue;
+        }
+      }
+
+      if (resolverModifiedFiles) {
+        await syncTargetModuleTree(
+          ctx.config.target.language,
+          ctx.config.target.outputPath,
+          ctx.logger,
+        );
       }
 
       const reParityResult = await invokeParityVerifier(ctx, task, signal);
@@ -728,7 +808,7 @@ export async function runMinorRepassSubstep(
     const preRepassTree = await ctx.targetChanges.captureSnapshotTree();
     const repassResult = await launchAgentWithInfraRetry(
       ctx,
-      buildInvocation(ctx, 'code-migrator', repassCtx, PHASE.MIGRATION, task.id),
+      buildInvocation(ctx, 'code-migrator', repassCtx, PHASE.MIGRATION, task.id, task),
       signal,
     );
     if (repassResult.success) {

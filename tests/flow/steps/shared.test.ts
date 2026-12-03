@@ -643,4 +643,70 @@ describe('buildInvocation', () => {
     const inv = buildInvocation(ctx, 'knowledge-builder', { contextPath: '/tmp/ctx.json', outputPath: '/tmp/out' }, 2);
     expect(inv.extensions?.mcpConfig).toBeUndefined();
   });
+
+  it('resolves model and effort by task complexity, agent role, routing tier, and failure recovery by precedence', () => {
+    const ctx = mockContext({
+      models: {
+        default: 'gpt-6.2-sol',
+        failureRecovery: 'gpt-6.2-sol',
+        byComplexity: {
+          simple: 'gpt-6-luna',
+          moderate: 'gpt-6.2-sol',
+          complex: 'gpt-6.2-sol',
+        },
+        routing: {
+          enabled: true,
+          heavy: 'gpt-6.2-sol',
+          critical: 'gpt-6.2-sol',
+          heavyThreshold: 40,
+          criticalThreshold: 70,
+          heavyEffort: 'high',
+          criticalEffort: 'xhigh',
+          maxEscalatedTasks: 0,
+          maxEscalationCostUsd: 0,
+          escalateOnRetryAttempt: 2,
+        },
+      },
+      agentBackend: {
+        runtime: 'copilot',
+        timeout: 300_000,
+        effort: 'medium',
+        effortByComplexity: { simple: 'low', moderate: 'medium', complex: 'high' },
+        effortByAgent: { 'test-writer': 'minimal', 'parity-verifier': 'medium' },
+        failureRecoveryEffort: 'high',
+      },
+    });
+    const baseTask = {
+      id: 'task-simple',
+      name: 'Simple',
+      sourceFiles: ['a.c'],
+      targetFiles: ['a.rs'],
+      knowledgeBaseRef: 'kb/a',
+      dependencies: [],
+      complexity: 'simple' as const,
+      description: 'simple',
+      acceptanceCriteria: [],
+      parityChecks: [],
+    };
+    const info = { contextPath: '/tmp/ctx.json', outputPath: '/tmp/out' };
+
+    // Complexity simple -> byComplexity model (gpt-6-luna) + effortByComplexity (low)
+    const simpleInv = buildInvocation(ctx, 'code-migrator', info, 4, 'task-simple', baseTask);
+    expect(simpleInv.modelOverride).toBe('gpt-6-luna');
+    expect(simpleInv.effortOverride).toBe('low');
+
+    // Per-agent effort override beats complexity effort
+    expect(buildInvocation(ctx, 'test-writer', info, 4, 'task-simple', baseTask).effortOverride).toBe('minimal');
+
+    // Routing heavy tier (complex + many deps -> score >= 40) -> heavy model & heavyEffort
+    const heavyTask = { ...baseTask, id: 'task-heavy', complexity: 'complex' as const, dependencies: ['d1', 'd2', 'd3', 'd4'] };
+    const heavyInv = buildInvocation(ctx, 'code-migrator', info, 4, 'task-heavy', heavyTask);
+    expect(heavyInv.modelOverride).toBe('gpt-6.2-sol');
+    expect(heavyInv.effortOverride).toBe('high');
+
+    // Failure recovery agent -> failureRecovery model & failureRecoveryEffort
+    const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', info, 4, 'task-simple', baseTask);
+    expect(recoveryInv.modelOverride).toBe('gpt-6.2-sol');
+    expect(recoveryInv.effortOverride).toBe('high');
+  });
 });
