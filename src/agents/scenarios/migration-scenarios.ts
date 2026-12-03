@@ -130,7 +130,7 @@ export const testWriterScenario = defineScenario({
     taskScope: TaskScopeSchema.optional(),
   }).passthrough(),
   outputSchema: TestWriterSchema,
-  artifactPolicy: 'required',
+  artifactPolicy: 'structured-only',
   requireTaskId: true,
   phases: [4, 6],
   capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),

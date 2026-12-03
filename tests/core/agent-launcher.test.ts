@@ -2215,4 +2215,53 @@ describe('AgentLauncher output file detection edge cases', () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('allows test-writer to complete cleanly with empty outputFiles when no new test file is needed', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'aamf-test-writer-noop-'));
+    try {
+      const targetDir = join(tmpDir, 'target');
+      const contextPath = join(tmpDir, 'context-tw.json');
+      const fakeCopilot = join(tmpDir, 'fake-copilot-tw.cjs');
+      await mkdir(targetDir, { recursive: true });
+      await writeFile(contextPath, JSON.stringify({
+        agent: 'test-writer',
+        outputPath: targetDir,
+        config: { target: { outputPath: targetDir } },
+        payload: { targetFiles: [join(targetDir, 'src/types.rs')] },
+      }));
+      const responseContent = '```aamf-json\n' + JSON.stringify({
+        status: 'completed',
+        taskId: 'task-15-0',
+        outputFiles: [],
+      }) + '\n```';
+      await writeFile(fakeCopilot, [
+        '#!/usr/bin/env node',
+        `process.stdout.write(JSON.stringify({ type: 'assistant.message', data: { content: ${JSON.stringify(responseContent)} } }) + '\\n');`,
+        `process.stdout.write(JSON.stringify({ type: 'result', exitCode: 0, usage: { inputTokens: 10, outputTokens: 5 } }) + '\\n');`,
+      ].join('\n'));
+      await chmod(fakeCopilot, 0o755);
+
+      const catalog = await ScenarioPromptCatalog.load();
+      const config = createMockConfig({
+        target: { language: 'rust', outputPath: targetDir },
+        agentBackend: { runtime: 'copilot', cliCommand: fakeCopilot, timeout: 30_000 },
+      });
+      const launcher = new AgentLauncher(config, tmpDir, createSilentLogger(tmpDir), catalog);
+      await launcher.init();
+
+      const result = await launcher.launchAgent({
+        agent: 'test-writer',
+        workItemId: 'task-15-0',
+        phase: 4,
+        contextPath,
+        outputPath: targetDir,
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.extensions.outputFiles).toEqual([]);
+      expect(result.extensions.failureKind).toBeUndefined();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

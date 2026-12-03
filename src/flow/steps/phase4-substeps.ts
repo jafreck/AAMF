@@ -755,11 +755,31 @@ export async function runTestWriterSubstep(
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
     testType: 'unit', ...taskScopePayload(task, ctx.config.source.path),
   });
-  const testResult = await launchAgentWithInfraRetry(
-    ctx,
-    buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id, task),
-    signal,
+  const testInv = buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id, task);
+  const backoff = ctx.config.options.rateLimitBackoff;
+  const maxTestWriterAttempts = Math.max(1, Math.min(2, ctx.config.options.maxRetriesPerTask));
+  const retryExec = new RetryExecutor(
+    invocation => launchAgentWithEvents(ctx, invocation, signal),
+    ctx.logger,
+    { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
   );
+  const testResult = await retryExec.executeWithRetry(testInv, {
+    maxAttempts: maxTestWriterAttempts,
+    maxInfraRetries: backoff.maxInfraRetries,
+    initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
+    maxDelayMs: backoff.maxDelayMs,
+    signal,
+    onRetry: async (attempt, error) => {
+      await recordRetryTarget(ctx, {
+        scope: 'task',
+        attempt,
+        maxAttempts: maxTestWriterAttempts,
+        taskId: task.id,
+        check: 'test-writer',
+        summary: error,
+      });
+    },
+  });
   if (!testResult.success) {
     assertPhaseSuccess({
       phase: 4, name: 'Iterative Migration', success: false, duration: 0,
