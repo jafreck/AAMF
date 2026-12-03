@@ -29,6 +29,7 @@ export {
   isTransientModelFailure,
   selectModelForInvocation,
   selectEffortForInvocation,
+  selectContextForInvocation,
   applyRoutingCaps,
   buildInvocation,
   launchAgentWithEvents,

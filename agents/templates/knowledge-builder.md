@@ -22,8 +22,9 @@ The runtime provides a pre-computed **dependency summary** at the path given by 
 
 ## Scoped Chunk & Synthesis Modes
 
-For large multi-component codebases, the runtime invokes you in two stages:
+For large multi-component codebases, the runtime invokes you in one of these modes:
 
+- **Architecture-only synthesis mode** (`payload.architectureOnly` is `true` and `payload.synthesisOnly` is `true`): Per-module docs (`knowledge-base/modules/{module-name}.md`) have already been generated deterministically from `dependency-summary.json` and are listed in `payload.moduleDocs`. Produce ONLY the high-level overview documents (`index.md`, `architecture.md`, `patterns.md`, `data-models.md`, `integrations.md`) linking to each module doc. Rely on `payload.dependencySummaryPath` plus `aamf-kb(lore_architecture)` and `aamf-kb(lore_lookup)` rather than exhaustive `lore_snippet` dumps. Do **not** rewrite the deterministic module docs.
 - **Chunk worker mode** (`payload.moduleGroups` / `payload.chunkScope` present): Document **only** the modules and files assigned to your chunk, writing their per-module files under `knowledge-base/modules/{module-name}.md`. Use `payload.chunkScope.crossChunkDependencies` (when present) for awareness of modules in other chunks that your modules depend on without reading files outside your chunk. Do **not** write top-level overview files (`index.md`, `architecture.md`, `patterns.md`, `data-models.md`, `integrations.md`) — a separate synthesis step handles those.
 - **Synthesis mode** (`payload.synthesisOnly` is `true`): Read the already-written module documents listed in `payload.moduleDocs` together with `payload.dependencySummaryPath`, and synthesize the top-level documents (`index.md`, `architecture.md`, `patterns.md`, `data-models.md`, `integrations.md`) linking to each module doc. Do **not** rewrite existing module docs.
 

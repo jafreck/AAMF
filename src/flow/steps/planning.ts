@@ -9,7 +9,7 @@
  */
 
 import { isAbsolute, join, resolve } from 'node:path';
-import { readdir, realpath } from 'node:fs/promises';
+import { readdir, realpath, rm } from 'node:fs/promises';
 import {
   FlowRunner,
   defineFlow,
@@ -26,6 +26,7 @@ import {
   InterfaceContractDesignerSchema,
   type UnitInterfaceContract,
 } from '../../agents/registry.js';
+import { resolveUnitContractSlicePath } from '../../agents/scenarios/common.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import {
@@ -450,6 +451,7 @@ export async function buildPhase3ContractsSubflow(
     units.map(unit => ({ ...unit, dependencies: unit.dependsOn })),
   ).map(({ dependencies: _deps, ...unit }): CompilationUnit => unit);
   const unitsById = new Map(orderedUnits.map(u => [u.id, u]));
+  const contractsDir = join(planningDir, 'contracts');
   const contractsJsonPath = join(planningDir, 'interface-contracts.json');
   const contractsMarkdownPath = join(planningDir, 'interface-contracts.md');
 
@@ -480,6 +482,7 @@ export async function buildPhase3ContractsSubflow(
 
         try {
           await ensureDir(planningDir);
+          await ensureDir(contractsDir);
           assertBudgetAvailable(
             innerCtx,
             PHASE.PLANNING,
@@ -489,6 +492,26 @@ export async function buildPhase3ContractsSubflow(
 
           const persistedContracts = await loadPersistedInterfaceContracts(contractsJsonPath);
           const upstreamContracts = collectUpstreamContracts(unit, unitsById, persistedContracts);
+          const compactUpstreamContracts: UnitInterfaceContract[] = upstreamContracts.map(u => ({
+            unitId: u.unitId,
+            unitName: u.unitName,
+            targetPath: u.targetPath,
+            dependsOn: u.dependsOn,
+            outputFiles: u.outputFiles,
+            errorTypes: u.errorTypes,
+            contracts: [],
+            ...(u.notes ? { notes: u.notes } : {}),
+          }));
+          // Each unit slice already includes its transitive upstream contracts, so
+          // referencing direct dependencies' contract files covers all upstream contracts concisely.
+          const upstreamContractFiles: string[] = [];
+          for (const depId of unit.dependsOn) {
+            const depSlicePath = resolveUnitContractSlicePath(planningDir, depId);
+            if (depSlicePath && await fileExists(depSlicePath)) {
+              upstreamContractFiles.push(depSlicePath);
+            }
+          }
+
           const taskId = `contract-${unit.id}`;
           innerCtx.logger.info(
             `Designing target interface contracts for compilation unit "${unit.id}" ` +
@@ -522,7 +545,8 @@ export async function buildPhase3ContractsSubflow(
               taskId,
               {
                 unit,
-                upstreamContracts,
+                upstreamContracts: compactUpstreamContracts,
+                ...(upstreamContractFiles.length > 0 ? { upstreamContractFiles } : {}),
                 ...(buildFailure ? { buildFailure } : {}),
               },
             );
@@ -642,6 +666,15 @@ export async function buildPhase3ContractsSubflow(
             `validated target interface contracts (${unit.id})`,
             async (accepted) => {
               await writeJson(contractsJsonPath, updatedContracts);
+              // Write per-unit markdown slice immediately so downstream units can reference it via inputFiles.
+              const unitSlicePath = resolveUnitContractSlicePath(planningDir, unit.id);
+              if (unitSlicePath) {
+                await ensureDir(contractsDir);
+                await atomicWrite(
+                  unitSlicePath,
+                  renderInterfaceContractsMarkdown([...upstreamContracts, unitContract]),
+                );
+              }
               const indexedFiles = resolveIndexedTargetFiles(
                 innerCtx,
                 accepted.changedPaths,
@@ -660,6 +693,10 @@ export async function buildPhase3ContractsSubflow(
 
           return { unitId: unit.id, contractCount: unitContract.contracts.length };
         } catch (error) {
+          const failedSlicePath = resolveUnitContractSlicePath(planningDir, unit.id);
+          if (failedSlicePath) {
+            await rm(failedSlicePath, { force: true }).catch(() => {});
+          }
           await rollbackPhaseCandidate(innerCtx, unitScope, PHASE.PLANNING, {
             onlyIfPending: true,
             subflowKey: PHASE3_CONTRACTS_FLOW_ID,
@@ -706,6 +743,18 @@ export async function buildPhase3ContractsSubflow(
           innerCtx.logger.info(
             `Remapped targetFiles for ${remapped.remappedTaskCount} task(s) from ` +
             `${remapped.mappedSourceFileCount} interface-contract source file mapping(s)`,
+          );
+        }
+      }
+      await ensureDir(contractsDir);
+      for (const unitContract of allContracts) {
+        const unitDef = unitsById.get(unitContract.unitId);
+        const upstream = unitDef ? collectUpstreamContracts(unitDef, unitsById, allContracts) : [];
+        const slicePath = resolveUnitContractSlicePath(planningDir, unitContract.unitId);
+        if (slicePath) {
+          await atomicWrite(
+            slicePath,
+            renderInterfaceContractsMarkdown([...upstream, unitContract]),
           );
         }
       }

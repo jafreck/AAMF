@@ -132,6 +132,25 @@ export interface ScenarioContextBuildInput {
   readonly helpers: ScenarioContextHelpers;
 }
 
+export function sanitizeContractSliceFilename(unitId: string): string {
+  const cleaned = unitId
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^\.+/, '_');
+  return cleaned.length > 0 ? cleaned : '_unit';
+}
+
+export function resolveUnitContractSlicePath(
+  artifactsPlanningDir: string,
+  unitId: string,
+): string | undefined {
+  const trimmed = unitId.trim();
+  if (trimmed.length === 0) return undefined;
+  const contractsDir = resolve(artifactsPlanningDir, 'contracts');
+  const candidate = resolve(contractsDir, `${sanitizeContractSliceFilename(trimmed)}.md`);
+  return isPathInsideRoot(contractsDir, candidate) ? candidate : undefined;
+}
+
 export function createScenarioContextHelpers(
   config: MigrationConfig,
   progressDir: string,
@@ -182,13 +201,19 @@ export function createScenarioContextHelpers(
   const getTaskScope = (payload?: Record<string, unknown>): Record<string, unknown> | undefined =>
     isRecord(payload?.taskScope) ? (payload!.taskScope as Record<string, unknown>) : undefined;
 
-  const getPhase4ContextFiles = (taskPlanSlice?: string): string[] => {
+  const getPhase4ContextFiles = (taskPlanSlice?: string, compilationUnit?: string): string[] => {
     const files: string[] = [];
     if (taskPlanSlice) files.push(taskPlanSlice);
+    const unitContractSlice = compilationUnit
+      ? resolveUnitContractSlicePath(paths.artifactsPlanningDir, compilationUnit)
+      : undefined;
+    const contractFile = unitContractSlice && existsSync(unitContractSlice)
+      ? unitContractSlice
+      : join(paths.artifactsPlanningDir, 'interface-contracts.md');
     const candidates = [
       paths.strategyFile,
       paths.adjudicationResultFile,
-      join(paths.artifactsPlanningDir, 'interface-contracts.md'),
+      contractFile,
       join(paths.knowledgeBaseDir, 'index.md'),
       join(paths.knowledgeBaseDir, 'patterns.md'),
     ];
@@ -208,10 +233,14 @@ export function createScenarioContextHelpers(
       includeTaskPlanSlice && typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
         ? payload.taskPlanSlice
         : undefined;
+    const taskScope = getTaskScope(payload);
+    const compilationUnit = typeof taskScope?.compilationUnit === 'string' && taskScope.compilationUnit.length > 0
+      ? taskScope.compilationUnit
+      : undefined;
     return {
       sourceFiles,
       targetFiles,
-      inputFiles: [...sourceFiles, ...targetFiles, ...getPhase4ContextFiles(taskPlanSlice)],
+      inputFiles: [...sourceFiles, ...targetFiles, ...getPhase4ContextFiles(taskPlanSlice, compilationUnit)],
     };
   };
 

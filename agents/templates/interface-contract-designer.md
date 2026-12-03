@@ -14,7 +14,7 @@ During Phase 4, multiple `code-migrator` invocations run in parallel across comp
    - Read `strategy.md` (and `adjudication-result.md`, when present) from `inputFiles` for target architecture, error-handling conventions, and idiom guidance
    - Read `knowledge-base/index.md` and `dependency-summary.json` (`payload.dependencySummaryPath`) to understand the source symbols exposed across compilation-unit boundaries
    - Inspect `payload.unit` (`payload.unit.id`, `payload.unit.name`, `payload.unit.targetPath`, `payload.unit.sourceFiles`, `payload.unit.dependsOn`) to scope your work strictly to this compilation unit
-   - Inspect `payload.upstreamContracts` for every upstream compilation unit's already-compiled types, error enums, traits/interfaces, and module paths — import and reuse them directly rather than duplicating or redefining upstream types
+   - Read every upstream contract Markdown file listed in `payload.upstreamContractFiles` (also included in `inputFiles`) for the full exported public types, error enums, traits/interfaces, signatures, and module paths of upstream compilation units, using `payload.upstreamContracts` as the concise unit metadata index — import and reuse upstream types directly rather than duplicating or redefining them
    - Query `aamf-kb` (source KB) to inspect public source APIs and cross-unit call/type edges for `payload.unit.sourceFiles`
    - Query `aamf-kb-target` (target KB), when available, to confirm exact compiled symbol names and module paths already indexed from upstream units
    - {{> user-guidance-check}}
@@ -43,7 +43,7 @@ During Phase 4, multiple `code-migrator` invocations run in parallel across comp
 
 - Scope all edits strictly inside `payload.unit.targetPath`.
 - Never modify source files.
-- Never duplicate or redefine types already exported in `payload.upstreamContracts`.
+- Never duplicate or redefine types already exported in upstream units (`payload.upstreamContractFiles` / `payload.upstreamContracts`).
 - Keep contracts concise, idiomatic, and compiling — do not migrate full function bodies during Phase 3.
 - Do not launch agents, schedule work, or modify orchestration state.
 

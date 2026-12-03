@@ -540,7 +540,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
               description: 'Parity difference', details: 'Requires a follow-up', sourceLocation: 'src/auth.py:1',
             }],
           },
-        }), [SINGLE_AUTH_TASK], { options: { qualityPolicy: 'strict', maxRetriesPerTask: 2 } });
+        }), [SINGLE_AUTH_TASK], { options: { qualityPolicy: 'strict', maxRetriesPerTask: 2, minorRepass: stage === 'minor-repass' } });
         const baseLauncher = env.mockLauncher.fn;
         env.mockLauncher.fn = async invocation => {
           const result = await baseLauncher(invocation);
@@ -716,7 +716,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           },
         },
       );
-      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK]);
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], { options: { minorRepass: true } });
 
       const result = await runPhase4(env);
 
@@ -777,7 +777,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         }
         return makeAgentResult({ agent: invocation.agent, workItemId: invocation.workItemId });
       };
-      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK]);
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], { options: { minorRepass: true } });
       targetFile = join(env.ctx.config.target.outputPath, 'src', 'auth.ts');
 
       const result = await runPhase4(env);
@@ -1719,6 +1719,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       });
       env = await setupFlowTestWithTasks(repassLauncher, [SINGLE_AUTH_TASK], {
         options: {
+          minorRepass: true,
           rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
         },
       });

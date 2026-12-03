@@ -50,24 +50,43 @@ const LANGUAGE_EXTENSIONS: Record<string, string> = {
 const SRC_SUBDIR_LANGUAGES = new Set(['rust', 'typescript', 'javascript']);
 
 export function normalizeSourcePath(sourcePath: string, sourceRoot: string): string {
+  const stripRoot = (candidatePath: string, roots: readonly string[]): string | undefined => {
+    for (const root of roots) {
+      const normalizedRoot = root.endsWith('/') ? root.slice(0, -1) : root;
+      if (candidatePath === normalizedRoot) {
+        return '';
+      }
+      if (candidatePath.startsWith(`${normalizedRoot}/`)) {
+        return candidatePath.slice(normalizedRoot.length + 1);
+      }
+    }
+    return undefined;
+  };
+
   let relativePath = sourcePath.replace(/\\/g, '/');
   const rawRoot = sourceRoot.replace(/\\/g, '/');
   const candidateRoots = [rawRoot];
+  const resolvedRoot = resolve(sourceRoot).replace(/\\/g, '/');
+  if (!candidateRoots.includes(resolvedRoot)) candidateRoots.push(resolvedRoot);
   try {
     const canonicalRoot = realpathSync(sourceRoot).replace(/\\/g, '/');
-    if (canonicalRoot !== rawRoot) candidateRoots.push(canonicalRoot);
+    if (!candidateRoots.includes(canonicalRoot)) candidateRoots.push(canonicalRoot);
   } catch {
-    // Non-existent synthetic sourceRoot in unit tests — use raw sourceRoot only.
+    // Non-existent synthetic sourceRoot in unit tests — use raw/resolved roots only.
   }
-  for (const root of candidateRoots) {
-    const normalizedRoot = root.endsWith('/') ? root.slice(0, -1) : root;
-    if (relativePath === normalizedRoot) {
-      relativePath = '';
-      break;
-    }
-    if (relativePath.startsWith(`${normalizedRoot}/`)) {
-      relativePath = relativePath.slice(normalizedRoot.length + 1);
-      break;
+
+  const stripped = stripRoot(relativePath, candidateRoots);
+  if (stripped !== undefined) {
+    relativePath = stripped;
+  } else if (isAbsolute(sourcePath)) {
+    try {
+      const canonicalPath = realpathSync(sourcePath).replace(/\\/g, '/');
+      const strippedCanonical = stripRoot(canonicalPath, candidateRoots);
+      if (strippedCanonical !== undefined) {
+        relativePath = strippedCanonical;
+      }
+    } catch {
+      // Non-existent synthetic sourcePath in unit tests.
     }
   }
   const normalized = posix.normalize(relativePath).replace(/^\.\//, '');
@@ -855,7 +874,7 @@ export function projectEmptySymbolTasks(
       name: fileBaseName(f.path),
       sourceFiles: [f.path],
       targetFiles: [targetFile],
-      knowledgeBaseRef: `kb/${f.path}`,
+      knowledgeBaseRef: `kb/${normalizeSourcePath(f.path, sourceRoot) || f.path}`,
       dependencies: [],
       complexity: 'simple' as const,
       description: `Migrate ${f.path}`,
@@ -953,11 +972,12 @@ export function projectClustersToTasks(options: {
       }
     }
 
-    // Compute per-file line ranges for all tasks
+    // Compute per-file line ranges for all tasks (keyed by normalized source-relative path)
     const fileRanges: Record<string, { start: number; end: number }> = {};
     for (const sym of cluster.symbols) {
-      const path = fileIdToPath.get(sym.fileId);
-      if (!path) continue;
+      const rawPath = fileIdToPath.get(sym.fileId);
+      if (!rawPath) continue;
+      const path = normalizeSourcePath(rawPath, sourceRoot) || rawPath;
       const existing = fileRanges[path];
       if (existing) {
         existing.start = Math.min(existing.start, sym.startLine);
@@ -971,7 +991,7 @@ export function projectClustersToTasks(options: {
     let lineRange: { start: number; end: number } | undefined;
     if (clusterFiles.size === 1) {
       const onlyFile = sourceFiles[0]!;
-      lineRange = fileRanges[onlyFile];
+      lineRange = fileRanges[normalizeSourcePath(onlyFile, sourceRoot) || onlyFile];
     } else if (sourceFiles.length > 0) {
       let bestFile: string | undefined;
       let bestSpan = 0;
@@ -991,19 +1011,24 @@ export function projectClustersToTasks(options: {
         ? cluster.symbols[0]!.name
         : `${repNames}${symbolNames.length > 5 ? ` (+${symbolNames.length - 5})` : ''}`;
 
-    const symbolEntries = cluster.symbols.map(s => ({
-      name: s.name,
-      kind: s.kind,
-      file: fileIdToPath.get(s.fileId) ?? `file:${s.fileId}`,
-      startLine: s.startLine,
-      endLine: s.endLine,
-    }));
+    const symbolEntries = cluster.symbols.map(s => {
+      const rawFile = fileIdToPath.get(s.fileId);
+      const file = rawFile !== undefined
+        ? (normalizeSourcePath(rawFile, sourceRoot) || rawFile)
+        : `file:${s.fileId}`;
+      return {
+        name: s.name,
+        kind: s.kind,
+        file,
+        startLine: s.startLine,
+        endLine: s.endLine,
+      };
+    });
     const totalLines = isStubs ? cluster.totalLines : computeClusterLines(cluster.symbols);
 
-    const kbRef = symbolEntries
-      .map(s => `kb/${s.file}#L${s.startLine}-L${s.endLine}`)
-      .filter((v, idx, a) => a.indexOf(v) === idx)
-      .join(', ');
+    const kbRef = [...new Set(
+      sourceFiles.map(sf => `kb/${normalizeSourcePath(sf, sourceRoot) || sf}`),
+    )].join(', ');
 
     tasks.push({
       id: taskId,
@@ -1059,7 +1084,7 @@ export function projectClustersToTasks(options: {
   fixUnreachableTasks(tasks);
 
   // Micro-task elision (preserves unique symbol ownership across tasks)
-  elideMicroTasks(tasks, maxLinesPerTask);
+  elideMicroTasks(tasks, sourceRoot, maxLinesPerTask);
 
   const validatedUnits = validateCompilationUnits(
     tasks,
@@ -1178,7 +1203,7 @@ function recomputeTaskRangesFromSymbols(task: MigrationTask): void {
   }
 }
 
-function mergeElidedIntoOwner(owner: MigrationTask, elided: MigrationTask): void {
+function mergeElidedIntoOwner(owner: MigrationTask, elided: MigrationTask, sourceRoot: string): void {
   const combinedSymbols = [...(owner.symbols ?? []), ...(elided.symbols ?? [])];
   if (combinedSymbols.length > 0) {
     owner.symbols = combinedSymbols;
@@ -1195,17 +1220,15 @@ function mergeElidedIntoOwner(owner: MigrationTask, elided: MigrationTask): void
   owner.totalLines = combinedLines;
   owner.complexity = estimateComplexity(combinedLines);
 
-  const absorbedRefs = new Set<string>();
-  for (const sym of elided.symbols ?? []) {
-    absorbedRefs.add(`kb/${sym.file}#L${sym.startLine}-L${sym.endLine}`);
+  const existingRefs = new Set(
+    owner.knowledgeBaseRef
+      ? owner.knowledgeBaseRef.split(',').map(r => r.trim()).filter(Boolean)
+      : [],
+  );
+  for (const sf of elided.sourceFiles) {
+    existingRefs.add(`kb/${normalizeSourcePath(sf, sourceRoot) || sf}`);
   }
-  for (const ref of [...absorbedRefs].sort()) {
-    if (!owner.knowledgeBaseRef.includes(ref)) {
-      owner.knowledgeBaseRef = owner.knowledgeBaseRef
-        ? `${owner.knowledgeBaseRef}, ${ref}`
-        : ref;
-    }
-  }
+  owner.knowledgeBaseRef = [...existingRefs].sort().join(', ');
 
   // Merge parity checks and acceptance criteria while keeping symbol summary current
   for (const check of elided.parityChecks) {
@@ -1232,7 +1255,7 @@ function mergeElidedIntoOwner(owner: MigrationTask, elided: MigrationTask): void
   }
 }
 
-function elideMicroTasks(tasks: MigrationTask[], maxLinesPerTask?: number): void {
+function elideMicroTasks(tasks: MigrationTask[], sourceRoot: string, maxLinesPerTask?: number): void {
   const MICRO_ELISION_LINES = 30;
   const taskMap = new Map<string, MigrationTask>(tasks.map(t => [t.id, t]));
   const taskOrder = new Map<string, number>(tasks.map((t, idx) => [t.id, idx]));
@@ -1318,7 +1341,7 @@ function elideMicroTasks(tasks: MigrationTask[], maxLinesPerTask?: number): void
     const elidedDependants = [...(dependants.get(elided.id) ?? [])];
 
     // Transfer symbols, files, ranges, totalLines, and metadata to the single owner
-    mergeElidedIntoOwner(owner, elided);
+    mergeElidedIntoOwner(owner, elided, sourceRoot);
 
     // Owner inherits elided's dependencies (excluding itself and elided)
     const ownerDeps = new Set(owner.dependencies);

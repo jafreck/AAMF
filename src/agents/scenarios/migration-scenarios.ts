@@ -88,6 +88,8 @@ export const parityVerifierScenario = defineScenario({
     targetFiles: PathArraySchema,
     taskScope: TaskScopeSchema.optional(),
     taskPlanSlice: z.string().optional(),
+    priorIssues: z.array(LooseObjectSchema).optional(),
+    modifiedFiles: PathArraySchema.optional(),
   }).passthrough(),
   outputSchema: ParityVerifierSchema,
   artifactPolicy: 'structured-only',
@@ -98,6 +100,8 @@ export const parityVerifierScenario = defineScenario({
   buildContext: ({ taskId, payload, helpers }) => {
     const { sourceFiles, targetFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, true);
     const taskScope = helpers.getTaskScope(payload);
+    const priorIssues = Array.isArray(payload?.priorIssues) ? payload.priorIssues : undefined;
+    const modifiedFiles = helpers.getStringArray(payload?.modifiedFiles);
     return {
       inputFiles,
       outputPath: helpers.config.target.outputPath,
@@ -106,6 +110,8 @@ export const parityVerifierScenario = defineScenario({
         sourceFiles,
         targetFiles,
         ...(taskScope ? { taskScope } : {}),
+        ...(priorIssues && priorIssues.length > 0 ? { priorIssues } : {}),
+        ...(modifiedFiles.length > 0 ? { modifiedFiles } : {}),
       },
     };
   },

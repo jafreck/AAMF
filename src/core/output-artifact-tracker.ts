@@ -284,7 +284,7 @@ async function resolveContextOutputScope(contextPath: string, projectRoot?: stri
   if (!context) return [];
 
   const targetRoot = context.config?.target?.outputPath;
-  if (context.agent === 'test-writer') {
+  if (context.agent === 'test-writer' || context.agent === 'parity-failure-resolver') {
     return targetRoot ? [resolve(targetRoot)] : [];
   }
   if (context.agent === 'idiomatic-refactorer') {
@@ -391,23 +391,42 @@ export async function attributeDeclaredTestOutputs(
   changedFiles: string[],
   projectRoot?: string,
 ): Promise<string[]> {
-  if (agent !== 'test-writer') return changedFiles;
+  if (agent !== 'test-writer' && agent !== 'parity-failure-resolver') return changedFiles;
 
   const context = await readArtifactContext(contextPath);
   const targetRoot = context?.config?.target?.outputPath;
   if (!targetRoot) return [];
 
   const parsed = parseAamfOutput(stdout, getOutputSchema(agent));
-  if (!parsed.parsed) return [];
-  const outputFiles = (parsed.data as Record<string, unknown>).outputFiles;
-  if (!Array.isArray(outputFiles)) return [];
+  const declaredFiles = new Set<string>();
+  if (parsed.parsed) {
+    const outputFiles = (parsed.data as Record<string, unknown>).outputFiles;
+    if (Array.isArray(outputFiles)) {
+      for (const path of outputFiles) {
+        if (typeof path !== 'string') continue;
+        const normalized = normalizeInsideRoot(targetRoot, path, projectRoot);
+        if (normalized) declaredFiles.add(normalized);
+      }
+    }
+  }
 
-  const declaredFiles = new Set(
-    outputFiles
-      .filter((path): path is string => typeof path === 'string')
-      .flatMap(path => normalizeInsideRoot(targetRoot, path, projectRoot) ?? []),
-  );
-  return changedFiles.filter(path => declaredFiles.has(resolve(path)));
+  if (agent === 'test-writer') {
+    if (!parsed.parsed) return [];
+    return changedFiles.filter(path => declaredFiles.has(resolve(path)));
+  }
+
+  // parity-failure-resolver: attribute changes to declared payload.targetFiles
+  // plus any additional targetRoot files (e.g. crate root lib.rs) explicitly
+  // reported in structured outputFiles, avoiding cross-task leakage in parallel epochs.
+  const allowedFiles = new Set<string>(declaredFiles);
+  const targetFiles = Array.isArray(context.payload?.targetFiles)
+    ? context.payload.targetFiles.filter((path): path is string => typeof path === 'string')
+    : [];
+  for (const path of targetFiles) {
+    const normalized = normalizeInsideRoot(targetRoot, path, projectRoot);
+    if (normalized) allowedFiles.add(normalized);
+  }
+  return changedFiles.filter(path => allowedFiles.has(resolve(path)));
 }
 
 /** Finalise an AgentResult by parsing aamf-json output and estimating tokens. */

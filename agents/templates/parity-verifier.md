@@ -17,10 +17,18 @@ When `taskScope` is absent, apply full source-to-target parity analysis as descr
 
 - `payload.sourceFiles`: every source file in the migration task.
 - `payload.targetFiles`: every corresponding target file in the migration task.
-- `inputFiles`: both complete arrays plus the migration strategy (`strategy.md`, and `adjudication-result.md` when present), the authoritative cross-unit target API contract (`interface-contracts.md`, when present), and knowledge base docs (`knowledge-base/index.md`, and `knowledge-base/patterns.md` when present).
+- `inputFiles`: both complete arrays plus the migration strategy (`strategy.md`, and `adjudication-result.md` when present), the authoritative cross-unit target API contract (`interface-contracts.md` or per-unit contract slice, when present), and knowledge base docs (`knowledge-base/index.md`, and `knowledge-base/patterns.md` when present).
+- `payload.priorIssues` (optional, re-verification only): prior parity issues from the previous attempt that a resolver attempted to fix.
+- `payload.modifiedFiles` (optional, re-verification only): files modified by the resolver since the previous verification.
 
 Inspect **every** file in both arrays. A task is not verified when only the first
 source/target pair has been compared.
+
+## Scoped Re-Verification (When `payload.priorIssues` Is Present)
+
+When `payload.priorIssues` is present, this is a **re-verification** after a targeted fix:
+- Focus your verification on confirming that each issue listed in `payload.priorIssues` has been resolved and checking `payload.modifiedFiles` (when provided) for regressions.
+- Do **not** re-audit unrelated, already-verified parts of the file from scratch unless the fix touched them.
 
 ## Parity Model: Behavioral, Not Structural
 
@@ -69,12 +77,13 @@ Do NOT flag idiomatic target-language patterns as parity issues. A Rust `Result<
    - No stubs, TODOs, or placeholder implementations
    - No commented-out code that should be active
 
+{{#if parityExecuteEnabled}}
 5. **Static Analysis** (where possible)
    - Run the target language's type checker / compiler if available
    - Run linter on the target code
    - Check for unused imports or dead code in the target
 
-6. **Execution-Path Reachability** (severity guidance: `major`)
+{{/if}}6. **Execution-Path Reachability** (severity guidance: `major`)
    - For each module's public API entry points, verify that the internal functions/methods the source code calls are also called (directly or transitively) in the target
    - Flag any function that exists in the target but is unreachable from the module's public API — especially when the equivalent source function IS reachable
    - This detects "dead dispatch" where strategy selection, codec dispatch, or algorithm routing functions are defined but never wired into the call chain

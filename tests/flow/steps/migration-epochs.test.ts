@@ -1508,6 +1508,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         options: {
           executionMode: 'sync-epoch',
           onTaskExhaustion: 'quarantine',
+          minorRepass: true,
           maxRetriesPerTask: 1,
           rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
           epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
@@ -1791,6 +1792,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         options: {
           executionMode: 'sync-epoch',
           maxRetriesPerTask: 3,
+          minorRepass: true,
           epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
         },
       },

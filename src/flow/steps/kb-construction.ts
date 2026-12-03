@@ -22,6 +22,10 @@ import type { PhaseResult } from '../../agents/types.js';
 import type { CondensedModule, DependencySummary } from '../../core/task-projector.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import {
+  generateDeterministicKnowledgeBase,
+  generateDeterministicModuleDocs,
+} from '../../core/deterministic-kb.js';
+import {
   buildInvocation,
   launchAgentWithInfraRetry,
   assertPhaseSuccess,
@@ -33,8 +37,8 @@ export const KB_CONSTRUCTION_FLOW_ID = 'phase-2-kb';
 
 const KB_FAST_PATH_MAX_FILES = 12;
 const KB_FAST_PATH_MAX_LINES = 2000;
-const KB_CHUNK_MAX_FILES = 15;
-const KB_CHUNK_MAX_LINES = 3000;
+const KB_CHUNK_MAX_FILES = 30;
+const KB_CHUNK_MAX_LINES = 8000;
 
 export interface CrossChunkDependency {
   moduleId: string;
@@ -429,6 +433,111 @@ export async function buildKbConstructionSubflow(
   await ensureDir(modulesDir);
 
   const summary = await loadDependencySummary(ctx);
+  const mode = ctx.config.options.kbConstructionMode ?? 'architecture-only';
+
+  if (mode === 'deterministic') {
+    return defineFlow<MigrationFlowContext>(KB_CONSTRUCTION_FLOW_ID, [
+      step<MigrationFlowContext>({
+        id: 'kb-deterministic',
+        run: async (c) => {
+          const start = Date.now();
+          const innerCtx = c.context;
+          innerCtx.logger.info(
+            'Phase 2 deterministic KB construction: generating knowledge base from dependency summary (0 LLM invocations)',
+          );
+          await generateDeterministicKnowledgeBase(summary, outputPath, {
+            projectName: innerCtx.config.projectName,
+            sourceLanguage: innerCtx.config.source.language,
+            targetLanguage: innerCtx.config.target.language,
+            sourceRoot: innerCtx.config.source.path,
+          });
+          return {
+            phase: 2,
+            name: 'Knowledge Base Construction',
+            success: true,
+            outputPath,
+            duration: Date.now() - start,
+          } satisfies PhaseResult;
+        },
+      }),
+    ]);
+  }
+
+  if (mode === 'architecture-only' && summary && Array.isArray(summary.modules) && summary.modules.length > 0) {
+    return defineFlow<MigrationFlowContext>(KB_CONSTRUCTION_FLOW_ID, [
+      step<MigrationFlowContext>({
+        id: 'kb-deterministic-modules',
+        run: async (c) => {
+          const innerCtx = c.context;
+          const moduleDocs = await generateDeterministicModuleDocs(summary, outputPath, {
+            sourceRoot: innerCtx.config.source.path,
+          });
+          innerCtx.logger.info(
+            `Phase 2 architecture-only KB construction: generated ${moduleDocs.length} deterministic module doc(s); invoking single architecture synthesis pass`,
+          );
+          return { moduleDocs };
+        },
+      }),
+      step<MigrationFlowContext>({
+        id: 'kb-synthesis',
+        dependsOn: ['kb-deterministic-modules'],
+        run: async (c) => {
+          const start = Date.now();
+          const innerCtx = c.context;
+          const moduleDocs = await listModuleDocs(modulesDir);
+          const synthCtx = await innerCtx.contextBuilder.buildContext(
+            'knowledge-builder',
+            PHASE.KB_CONSTRUCTION,
+            'kb-synthesis',
+            {
+              synthesisOnly: true,
+              architectureOnly: true,
+              moduleDocs,
+            },
+          );
+          const synthInv = buildInvocation(
+            innerCtx,
+            'knowledge-builder',
+            synthCtx,
+            PHASE.KB_CONSTRUCTION,
+            'kb-synthesis',
+          );
+          const synthResult = await launchAgentWithInfraRetry(innerCtx, synthInv, c.signal);
+
+          if (!synthResult.success) {
+            assertPhaseSuccess({
+              phase: 2,
+              name: 'Knowledge Base Construction',
+              success: false,
+              duration: Date.now() - start,
+              error: `Knowledge base architecture synthesis failed: ${synthResult.error ?? 'unknown'}`,
+              exitCode: synthResult.exitCode ?? undefined,
+              stderr: synthResult.stderr,
+            });
+          }
+
+          if (!(await fileExists(join(outputPath, 'index.md')))) {
+            assertPhaseSuccess({
+              phase: 2,
+              name: 'Knowledge Base Construction',
+              success: false,
+              duration: Date.now() - start,
+              error: 'Knowledge base architecture synthesis did not produce index.md',
+            });
+          }
+
+          return {
+            phase: 2,
+            name: 'Knowledge Base Construction',
+            success: true,
+            outputPath,
+            duration: Date.now() - start,
+          } satisfies PhaseResult;
+        },
+      }),
+    ]);
+  }
+
   const chunks = shouldUseChunkedKb(summary) ? buildKbChunks(summary) : [];
 
   if (chunks.length <= 1) {

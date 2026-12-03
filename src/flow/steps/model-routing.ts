@@ -165,17 +165,18 @@ export function selectModelForInvocation(
   agent: AgentName,
 ): RoutingDecision {
   const routing = getRoutingConfig(ctx);
-  const complexityModel = getComplexityModel(ctx, task);
-  const defaultModel = complexityModel ?? getDefaultRoutingModel(ctx);
+  const defaultModel = getDefaultRoutingModel(ctx);
+  const byAgentModel = ctx.config.models?.byAgent?.[agent];
+  const byComplexityModel = getComplexityModel(ctx, task);
+  const baselineModel = byAgentModel ?? byComplexityModel ?? defaultModel;
+  const baselineReason = byAgentModel
+    ? 'model-by-agent'
+    : byComplexityModel
+      ? 'model-by-complexity'
+      : 'routing-disabled';
 
   if (!routing?.enabled) {
-    return {
-      tier: 'normal',
-      selectedModel: defaultModel,
-      reason: complexityModel ? `complexity-${task!.complexity}` : 'routing-disabled',
-      score: 0,
-      escalated: false,
-    };
+    return { tier: 'normal', selectedModel: baselineModel, reason: baselineReason, score: 0, escalated: false };
   }
 
   let score = 0;
@@ -192,26 +193,31 @@ export function selectModelForInvocation(
   }
   score = Math.round(Math.min(score, 100));
 
+  // Explicit per-agent model pin takes precedence over task-score escalation.
+  if (byAgentModel) {
+    return { tier: 'normal', selectedModel: byAgentModel, reason: 'model-by-agent', score, escalated: false };
+  }
+
   if (task && routing.criticalTaskPatterns?.length) {
     for (const pattern of routing.criticalTaskPatterns) {
       if (globToRegex(pattern).test(task.id)) {
-        return { tier: 'critical', selectedModel: routing.critical ?? defaultModel, reason: 'critical-task-pattern', score, escalated: false };
+        return { tier: 'critical', selectedModel: routing.critical ?? baselineModel, reason: 'critical-task-pattern', score, escalated: false };
       }
     }
   }
   if (routing.criticalAgents?.length && routing.criticalAgents.includes(agent)) {
-    return { tier: 'critical', selectedModel: routing.critical ?? defaultModel, reason: 'critical-agent', score, escalated: false };
+    return { tier: 'critical', selectedModel: routing.critical ?? baselineModel, reason: 'critical-agent', score, escalated: false };
   }
   if (score >= routing.criticalThreshold) {
-    return { tier: 'critical', selectedModel: routing.critical ?? defaultModel, reason: 'score-critical', score, escalated: false };
+    return { tier: 'critical', selectedModel: routing.critical ?? baselineModel, reason: 'score-critical', score, escalated: false };
   }
   if (score >= routing.heavyThreshold) {
-    return { tier: 'heavy', selectedModel: routing.heavy ?? defaultModel, reason: 'score-heavy', score, escalated: false };
+    return { tier: 'heavy', selectedModel: routing.heavy ?? baselineModel, reason: 'score-heavy', score, escalated: false };
   }
   return {
     tier: 'normal',
-    selectedModel: defaultModel,
-    reason: complexityModel ? `complexity-${task!.complexity}` : 'score-normal',
+    selectedModel: baselineModel,
+    reason: byComplexityModel ? 'model-by-complexity' : 'score-normal',
     score,
     escalated: false,
   };
@@ -239,17 +245,16 @@ export function applyRoutingCaps(
  *
  * Precedence (most specific first):
  *   1. `agentBackend.failureRecoveryEffort` (recovery agent or failure-recovery escalation)
- *   2. Escalated tier effort (`models.routing.criticalEffort` / `heavyEffort`)
- *   3. `agentBackend.effortByAgent[agent]`
+ *   2. `agentBackend.effortByAgent[agent]` (explicit per-agent pin takes precedence over routing tiers)
+ *   3. Routing tier effort (`models.routing.criticalEffort` / `heavyEffort` / `normalEffort` when routing is enabled and a tier is provided)
  *   4. `agentBackend.effortByComplexity[task.complexity]`
- *   5. `models.routing.normalEffort` (when routing is enabled)
- *   6. `agentBackend.effort` (global default)
+ *   5. `agentBackend.effort` (global default)
  */
 export function selectEffortForInvocation(
   ctx: MigrationFlowContext,
   task: MigrationTask | undefined,
   agent: AgentName,
-  options?: {
+  tierOrOptions?: ModelTier | {
     taskId?: string;
     routingTier?: ModelTier;
     isFailureRecovery?: boolean;
@@ -257,39 +262,52 @@ export function selectEffortForInvocation(
 ): EffortLevel | undefined {
   const backend = ctx.config.agentBackend;
   const routing = getRoutingConfig(ctx);
+  const routingTier = typeof tierOrOptions === 'string' ? tierOrOptions : tierOrOptions?.routingTier;
+  const isFailureRecovery = typeof tierOrOptions === 'object' ? tierOrOptions.isFailureRecovery : false;
 
   // 1. Failure-recovery override
-  if ((options?.isFailureRecovery || agent === 'parity-failure-resolver') && backend.failureRecoveryEffort) {
+  if ((isFailureRecovery || agent === 'parity-failure-resolver') && backend.failureRecoveryEffort) {
     return backend.failureRecoveryEffort;
   }
 
-  // 2. Escalated routing tier effort (heavy / critical)
-  if (routing?.enabled) {
-    if (options?.routingTier === 'critical' && routing.criticalEffort) {
-      return routing.criticalEffort;
-    }
-    if (options?.routingTier === 'heavy' && routing.heavyEffort) {
-      return routing.heavyEffort;
-    }
-  }
-
-  // 3. Per-agent override
+  // 2. Explicit per-agent override takes precedence over tier routing
   const agentEffort = backend.effortByAgent?.[agent];
   if (agentEffort) return agentEffort;
 
+  // 3. Routing tier effort (when routing is enabled and tier was computed)
+  if (routing?.enabled && routingTier) {
+    if (routingTier === 'critical' && routing.criticalEffort) return routing.criticalEffort;
+    if (routingTier === 'heavy' && routing.heavyEffort) return routing.heavyEffort;
+    if (routingTier === 'normal' && routing.normalEffort) return routing.normalEffort;
+  }
+
   // 4. Task complexity override
-  if (task && backend.effortByComplexity) {
-    const complexityEffort = backend.effortByComplexity[task.complexity];
-    if (complexityEffort) return complexityEffort;
+  if (task && backend.effortByComplexity?.[task.complexity]) {
+    return backend.effortByComplexity[task.complexity];
   }
 
-  // 5. Normal routing tier effort
-  if (routing?.enabled && routing.normalEffort) {
-    return routing.normalEffort;
-  }
-
-  // 6. Global backend default
+  // 5. Global backend default
   return backend.effort;
+}
+
+export function selectContextForInvocation(
+  ctx: MigrationFlowContext,
+  task: MigrationTask | undefined,
+  agent: AgentName,
+): string | null | undefined {
+  const backend = ctx.config.agentBackend;
+  if (backend.contextByAgent && Object.hasOwn(backend.contextByAgent, agent)) {
+    return backend.contextByAgent[agent];
+  }
+  if (backend.longContextLineThreshold !== undefined) {
+    const taskLines = task?.totalLines
+      ?? (task?.lineRange ? Math.max(0, task.lineRange.end - task.lineRange.start + 1) : 0);
+    if (task && taskLines >= backend.longContextLineThreshold) {
+      return backend.context ?? 'long_context';
+    }
+    return undefined;
+  }
+  return backend.context;
 }
 
 // ─── Agent Invocation Building & Metrics ───────────────────────────────
@@ -308,16 +326,19 @@ export function buildInvocation(
     ? ctx.kbServer.mcpConfig : undefined;
   const kbDbPath = (hasScenarioCapability(agent, 'source-kb') && ctx.kbServer)
     ? ctx.paths.kbDbFile : undefined;
-  const targetMcpConfig = (hasScenarioCapability(agent, 'target-kb') && ctx.targetKbServer)
-    ? ctx.targetKbServer.mcpConfig : undefined;
-  const targetKbDbPath = (hasScenarioCapability(agent, 'target-kb') && ctx.targetKbServer)
+  const targetKbReady = Boolean(
+    ctx.targetKbServer &&
+    (!ctx.targetIndexer || ctx.targetIndexer.hasIndexedFiles),
+  );
+  const targetMcpConfig = (hasScenarioCapability(agent, 'target-kb') && targetKbReady)
+    ? ctx.targetKbServer!.mcpConfig : undefined;
+  const targetKbDbPath = (hasScenarioCapability(agent, 'target-kb') && targetKbReady)
     ? ctx.paths.kbTargetDbFile : undefined;
 
   const failureRecoveryOverride = agent === 'parity-failure-resolver'
     ? getFailureRecoveryModel(ctx) : undefined;
-  const complexityModelOverride = !failureRecoveryOverride ? getComplexityModel(ctx, task) : undefined;
 
-  let modelOverride = failureRecoveryOverride ?? complexityModelOverride;
+  let modelOverride = failureRecoveryOverride;
   let routingTier: ModelTier | undefined;
   let routingReason: string | undefined;
 
@@ -346,6 +367,19 @@ export function buildInvocation(
         selectedModel: decision.selectedModel,
         reason: decision.reason, score: decision.score,
       });
+    } else if (
+      decision.selectedModel !== getDefaultRoutingModel(ctx) &&
+      decision.selectedModel !== 'unknown'
+    ) {
+      modelOverride = decision.selectedModel;
+    }
+  } else if (!failureRecoveryOverride) {
+    const decision = selectModelForInvocation(ctx, task, agent);
+    if (
+      decision.selectedModel !== getDefaultRoutingModel(ctx) &&
+      decision.selectedModel !== 'unknown'
+    ) {
+      modelOverride = decision.selectedModel;
     }
   }
 
@@ -354,6 +388,7 @@ export function buildInvocation(
     routingTier,
     isFailureRecovery: agent === 'parity-failure-resolver',
   });
+  const contextOverride = selectContextForInvocation(ctx, task, agent);
 
   return {
     agent,
@@ -364,6 +399,7 @@ export function buildInvocation(
     timeout,
     ...(modelOverride ? { modelOverride } : {}),
     ...(effortOverride ? { effortOverride } : {}),
+    ...(contextOverride !== undefined ? { contextOverride } : {}),
     extensions: {
       progressDir: ctx.paths.root,
       ...(routingTier ? { routingTier, routingReason } : {}),

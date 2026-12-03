@@ -388,9 +388,11 @@ describe('compiled-target multi-unit deterministic simulation', () => {
       expect(phase4MigratorTraces.length).toBeGreaterThanOrEqual(4);
       expect(phase4ParityTraces.length).toBeGreaterThanOrEqual(4);
       for (const trace of [...phase4MigratorTraces, ...phase4ParityTraces]) {
+        const unitId = (trace.context.payload?.taskScope as { compilationUnit?: string } | undefined)?.compilationUnit;
+        const expectedSuffix = unitId ? `/contracts/${unitId}.md` : '/interface-contracts.md';
         expect(
-          trace.context.inputFiles.some(f => f.replace(/\\/g, '/').endsWith('/interface-contracts.md')),
-          `Expected interface-contracts.md in ${trace.invocation.agent} inputFiles`,
+          trace.context.inputFiles.some(f => f.replace(/\\/g, '/').endsWith(expectedSuffix)),
+          `Expected ${expectedSuffix} in ${trace.invocation.agent} inputFiles`,
         ).toBe(true);
         expect(trace.context.buildProfiles).toEqual(buildProfiles);
         expect(trace.context.nonCodeAssets).toEqual(nonCodeAssets);

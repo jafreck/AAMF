@@ -109,9 +109,11 @@ export interface AgentInvocation {
   /** Model override for this single invocation (e.g. fallback model on infra failures). */
   modelOverride?: string;
 
-  /** Reasoning effort override for this single invocation (Copilot `--effort` flag). */
+  /** Reasoning effort override for this single invocation (Copilot CLI `--effort`). */
   effortOverride?: EffortLevel;
 
+  /** Context tier override for this single invocation (Copilot CLI `--context`; `null` explicitly disables global context). */
+  contextOverride?: string | null;
   /** Pre-generated invocation ID for log correlation; runners use this instead of generating their own. */
   invocationId?: string;
 

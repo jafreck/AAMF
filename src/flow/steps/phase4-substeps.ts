@@ -496,7 +496,7 @@ export async function runMigrateSubstep(
   }
   const migratorCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-    kbEntry: task.knowledgeBaseRef, ...taskScopePayload(task),
+    ...taskScopePayload(task, ctx.config.source.path),
     ...(remediationContext ? { remediationContext: toAgentRemediationContext(remediationContext) } : {}),
   });
   const migratorInv = buildInvocation(ctx, 'code-migrator', migratorCtx, PHASE.MIGRATION, task.id, task);
@@ -512,6 +512,7 @@ export async function runMigrateSubstep(
     { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
   );
 
+  const retryPriorAttempts: PriorRecoveryAttempt[] = [...(remediationContext?.priorAttempts ?? [])];
   const migratorResult = await retryExec.executeWithRetry(migratorInv, {
     maxAttempts: ctx.config.options.maxRetriesPerTask,
     maxInfraRetries: backoff.maxInfraRetries,
@@ -531,47 +532,84 @@ export async function runMigrateSubstep(
         taskId: task.id, wave: remediationContext?.failureTarget.wave,
         check: remediationContext?.failureTarget.check ?? 'code-migrator', summary: error,
       });
+      retryPriorAttempts.push({
+        attempt,
+        issueCount: 1,
+        unresolvedIssues: [normalizeFailureSummary(error)],
+      });
+      const retryRemediation = buildRemediationContext({
+        failureKind: remediationContext?.failureKind ?? 'task-retry',
+        failureSummary: error,
+        taskId: task.id,
+        wave: remediationContext?.failureTarget.wave,
+        check: remediationContext?.failureTarget.check ?? 'code-migrator',
+        artifactPaths: [...new Set([
+          ...(remediationContext?.artifactPaths ?? []),
+          ...task.sourceFiles,
+          ...task.targetFiles,
+        ])],
+        expectedSuccessCondition: remediationContext?.expectedSuccessCondition ?? `code-migrator succeeds for ${task.id}`,
+      });
+      if (remediationContext?.adjudicationReportPath) {
+        retryRemediation.adjudicationReportPath = remediationContext.adjudicationReportPath;
+      }
+      if (remediationContext?.resolverNotes) {
+        retryRemediation.resolverNotes = remediationContext.resolverNotes;
+      }
+      if (remediationContext?.parityIssues) {
+        retryRemediation.parityIssues = remediationContext.parityIssues;
+      }
+      retryRemediation.priorAttempts = [...retryPriorAttempts];
+      const retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
+        sourceFiles: task.sourceFiles,
+        targetFiles: task.targetFiles,
+        ...taskScopePayload(task, ctx.config.source.path),
+        remediationContext: toAgentRemediationContext(retryRemediation),
+      });
+      migratorInv.contextPath = retryContext.contextPath;
+      migratorInv.outputPath = retryContext.outputPath;
       if (fallbackModel && isTransientModelFailure(error) && migratorInv.modelOverride !== fallbackModel) {
         migratorInv.modelOverride = fallbackModel;
         ctx.logger.warn(`Switching ${task.id} code-migrator to fallback model: ${fallbackModel}`);
       } else if (initialRoutingDecision) {
         const currentRouting = ctx.config.models?.routing;
-        if (!currentRouting) return;
-        const escalateAt = currentRouting.escalateOnRetryAttempt ?? 2;
-        if (attempt >= escalateAt) {
-          const targetTier = initialRoutingDecision.tier === 'normal'
-            ? 'heavy' as const : initialRoutingDecision.tier === 'heavy' ? 'critical' as const : 'critical' as const;
-          const escalatedModel = targetTier === 'critical'
-            ? (currentRouting.critical ?? currentRouting.heavy)
-            : currentRouting.heavy;
-          if (escalatedModel) {
-            const retryDecision = applyRoutingCaps(ctx, {
-              ...initialRoutingDecision, tier: targetTier, selectedModel: escalatedModel,
-              reason: `${initialRoutingDecision.reason}:retry-escalation`, escalated: true,
-            }, task.id);
-            if (retryDecision.tier !== 'normal') {
-              migratorInv.modelOverride = retryDecision.selectedModel;
-              const escalatedEffort = selectEffortForInvocation(ctx, task, 'code-migrator', {
-                taskId: task.id,
-                routingTier: retryDecision.tier,
-                isFailureRecovery: true,
-              });
-              if (escalatedEffort) {
-                migratorInv.effortOverride = escalatedEffort;
+        if (currentRouting) {
+          const escalateAt = currentRouting.escalateOnRetryAttempt ?? 2;
+          if (attempt >= escalateAt) {
+            const targetTier = initialRoutingDecision.tier === 'normal'
+              ? 'heavy' as const : initialRoutingDecision.tier === 'heavy' ? 'critical' as const : 'critical' as const;
+            const escalatedModel = targetTier === 'critical'
+              ? (currentRouting.critical ?? currentRouting.heavy)
+              : currentRouting.heavy;
+            if (escalatedModel) {
+              const retryDecision = applyRoutingCaps(ctx, {
+                ...initialRoutingDecision, tier: targetTier, selectedModel: escalatedModel,
+                reason: `${initialRoutingDecision.reason}:retry-escalation`, escalated: true,
+              }, task.id);
+              if (retryDecision.tier !== 'normal') {
+                migratorInv.modelOverride = retryDecision.selectedModel;
+                const escalatedEffort = selectEffortForInvocation(ctx, task, 'code-migrator', {
+                  taskId: task.id,
+                  routingTier: retryDecision.tier,
+                  isFailureRecovery: true,
+                });
+                if (escalatedEffort) {
+                  migratorInv.effortOverride = escalatedEffort;
+                }
+                migratorInv.extensions = {
+                  ...migratorInv.extensions,
+                  routingTier: retryDecision.tier,
+                  routingReason: retryDecision.reason,
+                };
+                ctx.routingBudget.recordEscalation(
+                  computeEscalationIncrementalCost(ctx, retryDecision.selectedModel),
+                  task.id,
+                );
+                ctx.logger.warn(
+                  `Escalating ${task.id} to ${retryDecision.selectedModel}` +
+                  `${escalatedEffort ? ` (effort=${escalatedEffort})` : ''} after ${attempt} retries`,
+                );
               }
-              migratorInv.extensions = {
-                ...migratorInv.extensions,
-                routingTier: retryDecision.tier,
-                routingReason: retryDecision.reason,
-              };
-              ctx.routingBudget.recordEscalation(
-                computeEscalationIncrementalCost(ctx, retryDecision.selectedModel),
-                task.id,
-              );
-              ctx.logger.warn(
-                `Escalating ${task.id} to ${retryDecision.selectedModel}` +
-                `${escalatedEffort ? ` (effort=${escalatedEffort})` : ''} after ${attempt} retries`,
-              );
             }
           }
         }
@@ -584,20 +622,27 @@ export async function runMigrateSubstep(
         failureSummary: lastError, taskId,
         wave: remediationContext?.failureTarget.wave,
         check: remediationContext?.failureTarget.check ?? 'code-migrator',
-        artifactPaths: [...task.sourceFiles, ...task.targetFiles],
-        expectedSuccessCondition: `code-migrator succeeds for ${taskId}`,
+        artifactPaths: [...new Set([
+          ...(remediationContext?.artifactPaths ?? []),
+          ...task.sourceFiles,
+          ...task.targetFiles,
+        ])],
+        expectedSuccessCondition: remediationContext?.expectedSuccessCondition ?? `code-migrator succeeds for ${taskId}`,
       });
+      if (retryPriorAttempts.length > 0) {
+        retryExhaustionRemediation.priorAttempts = [...retryPriorAttempts];
+      }
       const retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-        kbEntry: task.knowledgeBaseRef, ...taskScopePayload(task),
+        ...taskScopePayload(task, ctx.config.source.path),
         remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
       migratorInv.contextPath = retryContext.contextPath;
       migratorInv.outputPath = retryContext.outputPath;
       const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, taskId, {
         failureReport: lastError, sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-        kbEntry: task.knowledgeBaseRef, attemptNumber: ctx.config.options.maxRetriesPerTask,
-        ...taskScopePayload(task), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
+        attemptNumber: ctx.config.options.maxRetriesPerTask,
+        ...taskScopePayload(task, ctx.config.source.path), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
       return buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, task);
     },
@@ -626,13 +671,31 @@ function isUsableParityResult(result: AgentResult | undefined): boolean {
   );
 }
 
+function fingerprintBlockingParityIssues(
+  issues: ReadonlyArray<{ severity: string; sourceLocation: string; description: string }>,
+): Set<string> {
+  return new Set(
+    issues
+      .filter(i => i.severity !== 'minor')
+      .map(i => `${i.severity}|${i.sourceLocation.trim()}|${i.description.trim().replace(/\s+/g, ' ').toLowerCase()}`),
+  );
+}
+
 async function invokeParityVerifier(
   ctx: MigrationFlowContext,
   task: MigrationTask,
   signal: AbortSignal,
+  options?: {
+    priorIssues?: Array<Record<string, unknown>>;
+    modifiedFiles?: string[];
+  },
 ): Promise<AgentResult> {
   const parityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
-    sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, ...taskScopePayload(task),
+    sourceFiles: task.sourceFiles,
+    targetFiles: task.targetFiles,
+    ...taskScopePayload(task, ctx.config.source.path),
+    ...(options?.priorIssues && options.priorIssues.length > 0 ? { priorIssues: options.priorIssues } : {}),
+    ...(options?.modifiedFiles && options.modifiedFiles.length > 0 ? { modifiedFiles: options.modifiedFiles } : {}),
   });
   const parityResult = await launchAgentWithInfraRetry(
     ctx,
@@ -665,8 +728,8 @@ export async function runTestWriterSubstep(
   signal: AbortSignal,
 ): Promise<void> {
   const testCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.MIGRATION, task.id, {
-    sourceFiles: task.sourceFiles, targetFiles: task.targetFiles, kbEntry: task.knowledgeBaseRef,
-    testType: 'unit', ...taskScopePayload(task),
+    sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
+    testType: 'unit', ...taskScopePayload(task, ctx.config.source.path),
   });
   const testResult = await launchAgentWithInfraRetry(
     ctx,
@@ -694,6 +757,9 @@ export async function runParityGateSubstep(
 
   if (!parityPassed && gateMode === 'enforce') {
     const priorAttempts: PriorRecoveryAttempt[] = [];
+    let previousBlockingFingerprints = fingerprintBlockingParityIssues(
+      ctx.parityResults.get(task.id)?.issues ?? [],
+    );
     for (let attempt = 1; attempt <= maxParityRetries; attempt++) {
       const issueSummary = getParityIssueSummary(ctx, task.id);
       const enrichedSummary = issueSummary
@@ -716,19 +782,22 @@ export async function runParityGateSubstep(
 
       const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, task.id, {
         failureReport: enrichedSummary, sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-        kbEntry: task.knowledgeBaseRef, attemptNumber: attempt,
-        ...taskScopePayload(task), remediationContext: toAgentRemediationContext(parityRemediation),
+        attemptNumber: attempt,
+        ...taskScopePayload(task, ctx.config.source.path), remediationContext: toAgentRemediationContext(parityRemediation),
       });
       const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
       const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
       const isNeedsReview = recoveryResult.extensions.structuredStatus === 'needs-review';
-      const declaredOutputFiles = Array.isArray(recoveryResult.extensions.structuredOutput?.outputFiles)
-        ? (recoveryResult.extensions.structuredOutput.outputFiles as unknown[]).filter(
-            (f): f is string => typeof f === 'string' && f.length > 0,
+      const structuredOutputFiles = Array.isArray(recoveryResult.extensions.structuredOutput?.['outputFiles'])
+        ? (recoveryResult.extensions.structuredOutput['outputFiles'] as unknown[]).filter(
+            (file): file is string => typeof file === 'string' && file.length > 0,
           )
         : [];
-      const resolverModifiedFiles =
-        (recoveryResult.extensions.outputFiles?.length ?? 0) > 0 || declaredOutputFiles.length > 0;
+      const resolverOutputFiles = [...new Set([
+        ...(recoveryResult.extensions.outputFiles ?? []),
+        ...structuredOutputFiles,
+      ])];
+      const resolverModifiedFiles = resolverOutputFiles.length > 0;
 
       if (resolverReducedScope(recoveryResult)) {
         ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
@@ -740,6 +809,11 @@ export async function runParityGateSubstep(
             `Parity-failure-resolver modified target file(s) for ${task.id} before returning needs-review ` +
             `on attempt ${attempt} — re-verifying parity to refresh issue state`,
           );
+        } else if (!resolverModifiedFiles) {
+          ctx.logger.warn(
+            `Parity-failure-resolver made no edits for ${task.id} on attempt ${attempt}; halting retries to avoid no-op loop`,
+          );
+          break;
         } else {
           ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`);
           continue;
@@ -754,7 +828,10 @@ export async function runParityGateSubstep(
         );
       }
 
-      const reParityResult = await invokeParityVerifier(ctx, task, signal);
+      const reParityResult = await invokeParityVerifier(ctx, task, signal, {
+        priorIssues: parityIssues.map(issue => ({ ...issue })),
+        ...(resolverOutputFiles.length > 0 ? { modifiedFiles: resolverOutputFiles } : {}),
+      });
       if (!isUsableParityResult(reParityResult)) {
         assertPhaseSuccess({
           phase: 4, name: 'Iterative Migration', success: false, duration: 0,
@@ -767,6 +844,19 @@ export async function runParityGateSubstep(
       parityPassed = checkParityResult(ctx, task.id);
       if (parityPassed) { ctx.logger.info(`Parity recovered for ${task.id} on attempt ${attempt}`); break; }
       const storedResult = ctx.parityResults.get(task.id);
+      const currentBlockingFingerprints = fingerprintBlockingParityIssues(storedResult?.issues ?? []);
+      if (
+        attempt >= 2 &&
+        previousBlockingFingerprints.size > 0 &&
+        currentBlockingFingerprints.size >= previousBlockingFingerprints.size &&
+        [...previousBlockingFingerprints].every(fp => currentBlockingFingerprints.has(fp))
+      ) {
+        ctx.logger.warn(
+          `Parity blocking issues stagnated for ${task.id} on attempt ${attempt}; halting retries`,
+        );
+        break;
+      }
+      previousBlockingFingerprints = currentBlockingFingerprints;
       const unresolvedIssues = (storedResult?.issues ?? []).filter(i => i.severity !== 'minor').map(i => i.description);
       priorAttempts.push({ attempt, issueCount: storedResult?.issues?.length ?? 0, unresolvedIssues, fullIssues: storedResult?.issues });
     }
@@ -789,6 +879,7 @@ export async function runMinorRepassSubstep(
   task: MigrationTask,
   signal: AbortSignal,
 ): Promise<void> {
+  if (ctx.config.options.minorRepass !== true) return;
   const currentResult = ctx.parityResults.get(task.id);
   if (currentResult && currentResult.status !== 'needs-review' &&
     currentResult.issues.length > 0 && currentResult.issues.every(i => i.severity === 'minor')) {
@@ -802,7 +893,7 @@ export async function runMinorRepassSubstep(
     });
     const repassCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
       sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-      kbEntry: task.knowledgeBaseRef, ...taskScopePayload(task),
+      ...taskScopePayload(task, ctx.config.source.path),
       remediationContext: toAgentRemediationContext(minorRemediation),
     });
     const preRepassTree = await ctx.targetChanges.captureSnapshotTree();
@@ -812,7 +903,11 @@ export async function runMinorRepassSubstep(
       signal,
     );
     if (repassResult.success) {
-      const reParityResult = await invokeParityVerifier(ctx, task, signal);
+      const repassModifiedFiles = repassResult.extensions.outputFiles ?? [];
+      const reParityResult = await invokeParityVerifier(ctx, task, signal, {
+        priorIssues: currentResult.issues.map(issue => ({ ...issue })),
+        ...(repassModifiedFiles.length > 0 ? { modifiedFiles: repassModifiedFiles } : {}),
+      });
       if (!isUsableParityResult(reParityResult)) {
         await ctx.targetChanges.restoreSnapshotTree(preRepassTree);
         assertPhaseSuccess({
