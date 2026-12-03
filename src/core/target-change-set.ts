@@ -154,6 +154,7 @@ export type TargetChangeRecovery =
       scopeId: string;
       taskIds: string[];
       executionScopePrefix?: string;
+      completionRef?: TransactionCompletionRef;
     }
   | {
       outcome: 'accepted-pending-publish';
@@ -413,6 +414,8 @@ export class TargetChangeSetManager {
       publish?: { commitMessage: string; allowEmpty?: boolean };
       completionRef?: TransactionCompletionRef;
       releaseImmediately?: boolean;
+      /** Optional earlier shadow-Git tree OID to diff against (e.g. start of a multi-batch epoch). */
+      diffBaselineTree?: string;
     } = {},
   ): Promise<TransactionAcceptResult> {
     const entry = await this.readJournal(scopeId);
@@ -425,7 +428,8 @@ export class TargetChangeSetManager {
     if (entry.status === 'active') {
       await this.assertGitMetadataUnchanged(scopeId, entry.gitFingerprint);
       const candidateTree = await this.captureSnapshotTree();
-      const diff = await this.diffTrees(entry.baselineTree, candidateTree);
+      const diffBase = options.diffBaselineTree ?? entry.baselineTree;
+      const diff = await this.diffTrees(diffBase, candidateTree);
 
       const updated: TransactionJournalEntry = {
         ...entry,
@@ -584,6 +588,7 @@ export class TargetChangeSetManager {
         scopeId: entry.scopeId,
         taskIds: entry.taskIds,
         executionScopePrefix: entry.executionScopePrefix,
+        ...(entry.completionRef ? { completionRef: entry.completionRef } : {}),
       };
     }
 

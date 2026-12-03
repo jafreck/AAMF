@@ -22,6 +22,7 @@ import type { AgentResult, E2eSuiteBrief } from '../../agents/types.js';
 import { E2eSuiteBriefSchema, E2eTestCrafterSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
+import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import {
@@ -186,11 +187,14 @@ export async function buildE2eSuiteBatchesSubflow(
         }
         const batchCompletionRef = {
           executionId: c.executionId,
-          flowId: c.flowId,
+          flowId: resolveCheckpointFlowId(c),
           ownerPhase: PHASE.FINALIZATION,
           subflowKey: E2E_SUITES_SUBFLOW_KEY,
         };
-        await innerCtx.targetChanges.begin(batchScope, { completionRef: batchCompletionRef });
+        await innerCtx.targetChanges.begin(batchScope, {
+          executionScopePrefix: `${E2E_SUITES_FLOW_ID}/${stableBatchId}`,
+          completionRef: batchCompletionRef,
+        });
         try {
           await ensureDir(join(innerCtx.config.target.outputPath, 'e2e'));
           const batchResults = batch.length === 1

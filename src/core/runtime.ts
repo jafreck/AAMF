@@ -293,7 +293,7 @@ export class MigrationRuntime {
       recoveredBeforeLoad?.outcome === 'rolled-back' &&
       (this.config.options.resume || impliedResume)
     ) {
-      await this.invalidateRecoveredChangeSet(recoveredBeforeLoad);
+      await this.invalidateRecoveredChangeSet(recoveredBeforeLoad, startupTargetChanges);
     }
 
     // Apply --from-phase reset before anything else
@@ -433,6 +433,8 @@ export class MigrationRuntime {
       (recoveredBeforeLoad.outcome === 'accepted-pending-publish' ||
         recoveredBeforeLoad.outcome === 'published-pending-release')
     ) {
+      const isMidEpochBatch = /^phase-4-epoch-\d+-batch-\d+$/.test(recoveredBeforeLoad.scopeId);
+      const isFullPhase4Epoch = /^phase-4-epoch-\d+$/.test(recoveredBeforeLoad.scopeId);
       if (
         recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&
         recoveredBeforeLoad.entry.publication?.required
@@ -441,20 +443,42 @@ export class MigrationRuntime {
       }
       const resuming = Boolean(this.config.options.resume || impliedResume);
       if (resuming) {
-        if (
-          recoveredBeforeLoad.taskIds.length > 0 &&
-          (this.fromPhase === undefined || this.fromPhase > 4)
-        ) {
-          await this.checkpoint.completeTasks(
-            recoveredBeforeLoad.taskIds.map(taskId => ({ taskId })),
-          );
-        }
-        const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
-        if (
-          completionRef &&
-          (this.fromPhase === undefined || completionRef.ownerPhase < this.fromPhase)
-        ) {
-          await this.checkpoint.recordCompletedExecution(completionRef);
+        if (isMidEpochBatch) {
+          if (this.fromPhase === undefined || this.fromPhase > 4) {
+            if (recoveredBeforeLoad.entry.candidateTree) {
+              const cpState = this.checkpoint.getState();
+              cpState.acceptedWorkingTreeOid = recoveredBeforeLoad.entry.candidateTree;
+              await this.checkpoint.save(cpState);
+            }
+            const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
+            if (completionRef) {
+              await this.checkpoint.recordCompletedExecution(completionRef);
+            }
+          }
+        } else {
+          if (
+            recoveredBeforeLoad.taskIds.length > 0 &&
+            (this.fromPhase === undefined || this.fromPhase > 4)
+          ) {
+            await this.checkpoint.completeTasks(
+              recoveredBeforeLoad.taskIds.map(taskId => ({ taskId })),
+            );
+          }
+          if (isFullPhase4Epoch && (this.fromPhase === undefined || this.fromPhase > 4)) {
+            const cpState = this.checkpoint.getState();
+            if (cpState.acceptedWorkingTreeOid !== undefined || cpState.epochBaselineTreeOid !== undefined) {
+              cpState.acceptedWorkingTreeOid = undefined;
+              cpState.epochBaselineTreeOid = undefined;
+              await this.checkpoint.save(cpState);
+            }
+          }
+          const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
+          if (
+            completionRef &&
+            (this.fromPhase === undefined || completionRef.ownerPhase < this.fromPhase)
+          ) {
+            await this.checkpoint.recordCompletedExecution(completionRef);
+          }
         }
       }
       await targetChanges.release(recoveredBeforeLoad.scopeId);
@@ -949,19 +973,59 @@ export class MigrationRuntime {
     const recoveredChangeSet = await context.targetChanges?.recoverPending().catch(() => undefined);
     if (recoveredChangeSet?.outcome === 'rolled-back') {
       if (context.targetIndexer) await settle(() => context.targetIndexer!.invalidate());
-      await settle(() => this.invalidateRecoveredChangeSet(recoveredChangeSet));
+      await settle(() => this.invalidateRecoveredChangeSet(recoveredChangeSet, context.targetChanges));
     }
   }
 
   private async invalidateRecoveredChangeSet(
     recovery: import('./target-change-set.js').TargetChangeRecovery,
+    targetChanges?: TargetChangeSetManager,
   ): Promise<void> {
     const { scopeId } = recovery;
+    const isFullPhase4Epoch = /^phase-4-epoch-\d+$/.test(scopeId);
+    if (isFullPhase4Epoch && targetChanges) {
+      const cpState = this.checkpoint.getState();
+      if (cpState.epochBaselineTreeOid) {
+        await targetChanges.restoreSnapshotTree(cpState.epochBaselineTreeOid);
+        cpState.acceptedWorkingTreeOid = undefined;
+        cpState.epochBaselineTreeOid = undefined;
+        await this.checkpoint.save(cpState);
+      }
+    }
     if (scopeId.startsWith('phase-4-') || recovery.taskIds.length > 0) {
       await this.checkpoint.invalidatePhase4Tasks(
         recovery.taskIds,
         nodeIdToPhase,
         recovery.executionScopePrefix,
+      );
+      return;
+    }
+    if (
+      recovery.outcome === 'rolled-back' &&
+      recovery.completionRef?.subflowKey &&
+      recovery.executionScopePrefix
+    ) {
+      await this.checkpoint.invalidateExecutionScope(
+        {
+          ownerPhase: recovery.completionRef.ownerPhase,
+          subflowKey: recovery.completionRef.subflowKey,
+          executionPrefix: recovery.executionScopePrefix,
+        },
+        nodeIdToPhase,
+      );
+      return;
+    }
+    if (scopeId === 'phase-3-scaffold') {
+      await this.checkpoint.invalidateExecutionScope(
+        { ownerPhase: 3, topLevelNodeId: 'phase-3-scaffold' },
+        nodeIdToPhase,
+      );
+      return;
+    }
+    if (scopeId === 'phase-6-docs') {
+      await this.checkpoint.invalidateExecutionScope(
+        { ownerPhase: 6, topLevelNodeId: 'documentation-writer' },
+        nodeIdToPhase,
       );
       return;
     }

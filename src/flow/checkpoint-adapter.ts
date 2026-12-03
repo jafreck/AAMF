@@ -9,7 +9,11 @@ import {
   type FlowCheckpointAdapter,
   type FlowCheckpointSnapshot,
 } from '@cadre-dev/framework/flow';
-import type { CheckpointManager, SerialisableFlowSnapshot } from '../core/checkpoint.js';
+import {
+  stripSubflowSnapshotPrefixes,
+  type CheckpointManager,
+  type SerialisableFlowSnapshot,
+} from '../core/checkpoint.js';
 import type { MigrationFlowContext } from './context.js';
 import { nodeIdToPhase } from './phase-registry.js';
 
@@ -87,6 +91,19 @@ export class SubflowCheckpointAdapter implements FlowCheckpointAdapter<Migration
   async load(flowId: string): Promise<FlowCheckpointSnapshot<MigrationFlowContext> | null> {
     const state = this.checkpoint.getState();
     const record = state.subflowCheckpoints?.[this.scopeKey];
+    const pendingPrefixes = state.invalidatedSubflowPrefixes?.[this.scopeKey];
+
+    if (pendingPrefixes && pendingPrefixes.length > 0) {
+      if (record && record.snapshot.flowId === flowId) {
+        record.snapshot = stripSubflowSnapshotPrefixes(record.snapshot, pendingPrefixes);
+      }
+      delete state.invalidatedSubflowPrefixes![this.scopeKey];
+      if (Object.keys(state.invalidatedSubflowPrefixes!).length === 0) {
+        state.invalidatedSubflowPrefixes = undefined;
+      }
+      await this.checkpoint.save(state);
+    }
+
     if (!record || record.snapshot.flowId !== flowId) return null;
     const stored = record.snapshot;
     return {
@@ -107,10 +124,15 @@ export class SubflowCheckpointAdapter implements FlowCheckpointAdapter<Migration
       await this.checkpoint.save(state);
       return;
     }
+    let serialisable = toSerialisable(snapshot);
+    const pendingPrefixes = state.invalidatedSubflowPrefixes?.[this.scopeKey];
+    if (pendingPrefixes && pendingPrefixes.length > 0) {
+      serialisable = stripSubflowSnapshotPrefixes(serialisable, pendingPrefixes);
+    }
     state.subflowCheckpoints ??= {};
     state.subflowCheckpoints[this.scopeKey] = {
       ownerPhase: this.ownerPhase,
-      snapshot: toSerialisable(snapshot),
+      snapshot: serialisable,
     };
     await this.checkpoint.save(state);
   }

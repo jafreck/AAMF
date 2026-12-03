@@ -183,6 +183,20 @@ export async function ensureGitRepositoryReady(
       throw new Error(`Unable to inspect target Git status: ${status.stderr || status.stdout}`);
     }
     if (status.stdout.trim().length > 0) {
+      const acceptedOid = ctx.checkpoint.getState().acceptedWorkingTreeOid;
+      if (acceptedOid && ctx.targetChanges) {
+        const staged = await runGit(ctx, ['diff', '--cached', '--name-only']);
+        const hasStagedChanges = !staged.success || staged.stdout.trim().length > 0;
+        if (!hasStagedChanges) {
+          const currentTreeOid = await ctx.targetChanges.captureSnapshotTree();
+          if (currentTreeOid === acceptedOid) {
+            ctx.logger.info(
+              `Target working tree matches accepted mid-epoch shadow-Git checkpoint (${acceptedOid.slice(0, 12)}); continuing resume`,
+            );
+            return;
+          }
+        }
+      }
       throw new Error(
         `Automatic Git publication requires a clean initial working tree and index in ${ctx.config.target.outputPath}. ` +
         'Commit or stash existing target changes, or set options.git.enabled=false (shadow-Git snapshots will still protect dirty files).',
@@ -300,6 +314,7 @@ export async function finalizeAcceptedTransaction(
     onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>;
     completionRef?: TransactionCompletionRef;
     isAlreadyCompleted?: () => boolean;
+    diffBaselineTree?: string;
   },
 ): Promise<TransactionAcceptResult | undefined> {
   const existingEntry = await ctx.targetChanges.getJournalEntry(scopeId);
@@ -326,6 +341,7 @@ export async function finalizeAcceptedTransaction(
         ? { publish: { commitMessage: options.commitMessage, allowEmpty: options.allowEmpty ?? false } }
         : {}),
       ...(resolvedCompletionRef ? { completionRef: resolvedCompletionRef } : {}),
+      ...(options.diffBaselineTree ? { diffBaselineTree: options.diffBaselineTree } : {}),
     },
   );
   if (shouldPublish) {
@@ -387,6 +403,7 @@ export async function finalizeEpochTransaction(
   taskIds: string[],
   onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
   completionRef?: TransactionCompletionRef,
+  options?: { diffBaselineTree?: string },
 ): Promise<TransactionAcceptResult | undefined> {
   const taskList = taskIds.join(', ');
   return finalizeAcceptedTransaction(ctx, scopeId, {
@@ -394,6 +411,7 @@ export async function finalizeEpochTransaction(
     allowEmpty: false,
     onBeforeRelease,
     completionRef,
+    diffBaselineTree: options?.diffBaselineTree,
     isAlreadyCompleted: () => {
       if (taskIds.length === 0) return false;
       const completed = new Set(ctx.checkpoint.getState().completedTasks);

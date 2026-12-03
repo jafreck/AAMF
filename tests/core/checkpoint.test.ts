@@ -477,4 +477,36 @@ describe('CheckpointManager (native-flow execution authority)', () => {
     expect(resumed.getQuarantinedTasks()).toEqual([]);
     expect(resumed.getState().blockedTasks).toEqual([]);
   });
+
+  it('preserves prior-phase tokenUsage, cumulativeDurationMs, and metricsCount on resetFromPhase(N > 0)', async () => {
+    await manager.load('test-project');
+    await manager.completePhase(0, 'out/p0');
+    await manager.completePhase(1, 'out/p1');
+    await manager.completePhase(2, 'out/p2');
+    await manager.completePhase(3, 'out/p3');
+    await manager.completePhase(4, 'out/p4');
+
+    await manager.addTokenUsage('knowledge-builder', 2, 1000);
+    await manager.addTokenUsage('migration-planner', 3, 2000);
+    await manager.addTokenUsage('code-migrator', 4, 5000);
+    await manager.addTokenUsage('final-parity-checker', 5, 1500);
+    const state = manager.getState();
+    state.cumulativeDurationMs = 42_000;
+    state.metricsCount = 12;
+    await manager.save(state);
+
+    await manager.resetFromPhase(4, nodeIdToPhase);
+    const afterReset4 = manager.getState();
+    expect(afterReset4.tokenUsage.byPhase).toEqual({ 2: 1000, 3: 2000 });
+    expect(afterReset4.tokenUsage.total).toBe(3000);
+    expect(afterReset4.cumulativeDurationMs).toBe(42_000);
+    expect(afterReset4.metricsCount).toBe(12);
+
+    // resetFromPhase(0) performs resetAll and zeroes everything
+    await manager.resetFromPhase(0, nodeIdToPhase);
+    const afterReset0 = manager.getState();
+    expect(afterReset0.tokenUsage).toEqual({ total: 0, byPhase: {}, byAgent: {} });
+    expect(afterReset0.cumulativeDurationMs).toBe(0);
+    expect(afterReset0.metricsCount).toBe(0);
+  });
 });

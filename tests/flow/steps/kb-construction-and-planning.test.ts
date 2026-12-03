@@ -5,7 +5,7 @@
  * Tests the individual step functions that replaced the orchestrator's
  * executePhase3() and executePhase4() methods.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { join } from 'node:path';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { openDb, presentationLineToStorage } from '@jafreck/lore';
@@ -30,6 +30,7 @@ import {
   setupFlowTest,
   createMockLauncher,
   createFailingLauncher,
+  makeAgentResult,
 } from '../../helpers/flow-mocks.js';
 import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
 
@@ -132,6 +133,7 @@ describe('launchKnowledgeBuilder', () => {
 
     // Large single-component codebase (connectedComponents.length === 1)
     env.mockLauncher.invocations.length = 0;
+    await env.checkpoint.resetAll();
     const singleCompSummary: DependencySummary = {
       fileCount: 40,
       totalLines: 12000,
@@ -1218,5 +1220,141 @@ describe('runPhase3Contracts', () => {
     const md = await readFile(result.contractsMarkdownPath!, 'utf-8');
     expect(md).toContain('### Source-to-Target File Mappings');
     expect(md).toContain('`lib/common/xxhash.c` → `crates/core/src/xxhash.rs`');
+  });
+
+  it('resumes chunked KB construction without re-running already-completed chunks', async () => {
+    let failChunk1Once = true;
+    const chunkCalls: Record<string, number> = {};
+    env = await setupFlowTest(async (inv) => {
+      const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
+      if (ctxJson.payload?.synthesisOnly === true) {
+        await writeFile(join(env.ctx.paths.knowledgeBaseDir, 'index.md'), '# KB Index\n');
+        return createMockLauncher()(inv);
+      }
+      const scope = ctxJson.payload?.chunkScope as { chunkId: string } | undefined;
+      const chunkId = scope?.chunkId ?? 'unknown';
+      chunkCalls[chunkId] = (chunkCalls[chunkId] ?? 0) + 1;
+      if (chunkId === 'kb-chunk-1' && failChunk1Once) {
+        failChunk1Once = false;
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId, success: false, exitCode: 1, error: 'chunk 1 failed' });
+      }
+      await writeFile(join(env.ctx.paths.knowledgeBaseDir, 'modules', `${chunkId}.md`), `# ${chunkId}\n`);
+      return createMockLauncher()(inv);
+    }, {
+      options: {
+        maxParallelAgents: 1,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+      },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify({
+      fileCount: 20,
+      totalLines: 5000,
+      modules: [
+        { id: 'c0', files: Array.from({ length: 10 }, (_, i) => `a/f${i}.c`), lines: 2500, symbolCount: 20, symbols: [], dependsOn: [] },
+        { id: 'c1', files: Array.from({ length: 10 }, (_, i) => `b/f${i}.c`), lines: 2500, symbolCount: 20, symbols: [], dependsOn: [] },
+      ],
+      connectedComponents: [
+        { moduleIds: ['c0'], totalLines: 2500 },
+        { moduleIds: ['c1'], totalLines: 2500 },
+      ],
+      sccs: [],
+      fileMetrics: {},
+    }));
+
+    await expect(launchKnowledgeBuilder(env.flowCtx)).rejects.toThrow(/chunk kb-chunk-1 failed/);
+    expect(chunkCalls['kb-chunk-0']).toBe(1);
+    expect(chunkCalls['kb-chunk-1']).toBe(1);
+
+    // Resume: kb-chunk-0 must NOT re-run; only kb-chunk-1 and kb-synthesis run
+    const resumed = await launchKnowledgeBuilder(env.flowCtx);
+    expect(resumed.success).toBe(true);
+    expect(chunkCalls['kb-chunk-0']).toBe(1);
+    expect(chunkCalls['kb-chunk-1']).toBe(2);
+  });
+
+  it('resumes Phase 3.5 per-unit contracts without re-running completed units and prefers unitBuildCommand', async () => {
+    let failAppOnce = true;
+    const unitCalls: Record<string, number> = {};
+    const seenUpstreamByUnit: Record<string, string[]> = {};
+    const buildCommandsSeen: string[] = [];
+
+    env = await setupFlowTest(async (inv) => {
+      const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
+      const unit = ctxJson.payload?.unit as CompilationUnit;
+      const upstream = (ctxJson.payload?.upstreamContracts as Array<{ unitId: string }>) ?? [];
+      unitCalls[unit.id] = (unitCalls[unit.id] ?? 0) + 1;
+      seenUpstreamByUnit[unit.id] = upstream.map(u => u.unitId);
+
+      if (unit.id === 'app' && failAppOnce) {
+        failAppOnce = false;
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId, success: false, exitCode: 1, error: 'app contract failed' });
+      }
+      const contractPath = join(env.ctx.config.target.outputPath, unit.targetPath, 'src', 'contract.rs');
+      await mkdir(join(env.ctx.config.target.outputPath, unit.targetPath, 'src'), { recursive: true });
+      await writeFile(contractPath, `pub struct ${unit.id}Api;\n`, 'utf-8');
+      return makeAgentResult({
+        agent: inv.agent,
+        workItemId: inv.workItemId,
+        extensions: {
+          outputParsed: true,
+          outputFiles: [join(unit.targetPath, 'src', 'contract.rs')],
+          structuredOutput: {
+            status: 'completed',
+            unitId: unit.id,
+            outputFiles: [join(unit.targetPath, 'src', 'contract.rs')],
+            contracts: [{ name: `${unit.id}Api`, kind: 'struct', modulePath: `${unit.id}::contract`, signature: `pub struct ${unit.id}Api` }],
+            errorTypes: [],
+          },
+        },
+      });
+    }, {
+      target: {
+        language: 'rust',
+        outputPath: '/tmp/target',
+        buildCommand: 'cargo check --workspace',
+        unitBuildCommand: 'cargo check -p {unit} --manifest-path {unitPath}/Cargo.toml',
+      },
+      options: {
+        maxRetriesPerTask: 1,
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+        interfaceContracts: { enabled: true },
+        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+      },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+        { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core'] },
+      ]),
+    );
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      buildCommandsSeen.push((args ?? []).join(' '));
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      await expect(runPhase3Contracts(env.flowCtx)).rejects.toThrow(/app contract failed/);
+      expect(unitCalls['core']).toBe(1);
+      expect(unitCalls['app']).toBe(1);
+
+      // Resume: core is NOT re-run, app reloads core from interface-contracts.json
+      const result = await runPhase3Contracts(env.flowCtx);
+      expect(result.unitCount).toBe(2);
+      expect(result.contractCount).toBe(2);
+      expect(unitCalls['core']).toBe(1);
+      expect(unitCalls['app']).toBe(2);
+      expect(seenUpstreamByUnit['app']).toEqual(['core']);
+      expect(buildCommandsSeen.some(cmd => cmd.includes('cargo check -p core --manifest-path crates/core/Cargo.toml'))).toBe(true);
+      expect(buildCommandsSeen.some(cmd => cmd.includes('cargo check -p app --manifest-path crates/app/Cargo.toml'))).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
   });
 });
