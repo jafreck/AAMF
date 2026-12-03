@@ -2015,8 +2015,9 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(committedFiles).toContain('src/t2.ts');
   });
 
-  it('restores multi-batch epoch to epochBaselineTreeOid on non-quarantine post-batch failure so resume commits cleanly', async () => {
+  it('preserves accepted multi-batch migrations on post-batch test-writer failure so resume skips completed batches and commits cleanly', async () => {
     let failTestWriterOnce = true;
+    const migratedCounts: Record<string, number> = {};
     const tasks: MigrationTask[] = [
       { ...makeTask('t1'), targetFiles: ['src/t1.ts'] },
       { ...makeTask('t2', ['t1']), targetFiles: ['src/t2.ts'] },
@@ -2031,6 +2032,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           return { ...base, success: false, exitCode: 1, error: 'test-writer crashed on t2' };
         }
         if (inv.agent === 'code-migrator') {
+          migratedCounts[inv.workItemId] = (migratedCounts[inv.workItemId] ?? 0) + 1;
           const targetRel = inv.workItemId === 't1' ? 'src/t1.ts' : 'src/t2.ts';
           await mkdir(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
           await writeFile(join(env.ctx.config.target.outputPath, targetRel), `export const ${inv.workItemId} = true;\n`, 'utf-8');
@@ -2059,20 +2061,23 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
 
     await ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true });
 
-    // Run 1: both batches succeed, then post-batch test-writer fails -> full rollback to pre-Batch-0 baseline
+    // Run 1: both batches succeed, then post-batch test-writer fails -> rolls back only post-batch scope
     await expect(runPhase4(env)).rejects.toThrow(/test-writer/);
-    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeUndefined();
-    expect(env.checkpoint.getState().epochBaselineTreeOid).toBeUndefined();
-    const statusAfterRollback = execFileSync('git', ['status', '--porcelain'], {
-      cwd: env.ctx.config.target.outputPath,
-      encoding: 'utf-8',
-    });
-    expect(statusAfterRollback.trim()).toBe('');
+    expect(migratedCounts['t1']).toBe(1);
+    expect(migratedCounts['t2']).toBe(1);
+    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeDefined();
+    expect(env.checkpoint.getState().epochBaselineTreeOid).toBeDefined();
+    expect(await readFile(join(env.ctx.config.target.outputPath, 'src', 't1.ts'), 'utf-8')).toContain('export const t1 = true;');
+    expect(await readFile(join(env.ctx.config.target.outputPath, 'src', 't2.ts'), 'utf-8')).toContain('export const t2 = true;');
 
-    // Run 2 (resume): clean working tree, re-runs epoch, commits both files cleanly
+    // Run 2 (resume): working tree matches acceptedWorkingTreeOid; skips completed batches and commits cleanly
     await expect(ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true })).resolves.toBeUndefined();
     const run2 = await runPhase4(env);
     expect(run2.status).toBe('completed');
+    expect(migratedCounts['t1']).toBe(1);
+    expect(migratedCounts['t2']).toBe(1);
+    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeUndefined();
+    expect(env.checkpoint.getState().epochBaselineTreeOid).toBeUndefined();
     const statusAfterCommit = execFileSync('git', ['status', '--porcelain'], {
       cwd: env.ctx.config.target.outputPath,
       encoding: 'utf-8',
@@ -2129,5 +2134,51 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(result.status).toBe('completed');
     expect(testWriterAttempts).toBe(2);
     expect(env.checkpoint.getState().completedTasks).toEqual(['task-tw-retry']);
+  });
+
+  it('passes resolved unitTestCommand to test-writer payload when task has a compilationUnit', async () => {
+    let seenTestCommand: string | undefined;
+    const task: MigrationTask = {
+      ...makeTask('task-unit-tw'),
+      targetFiles: ['crates/zstd-legacy/src/v01.rs'],
+      compilationUnit: 'zstd-legacy',
+    };
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        if (inv.agent === 'test-writer') {
+          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+            payload?: { testCommand?: string };
+          };
+          seenTestCommand = ctxJson.payload?.testCommand;
+        }
+        return createMockLauncher()(inv);
+      },
+      [task],
+      {
+        target: {
+          language: 'rust',
+          buildCommand: undefined,
+          testCommand: 'cargo test',
+          unitTestCommand: 'cargo test -p {unit}',
+        },
+        options: {
+          executionMode: 'sync-epoch',
+          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
+      },
+    );
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0,
+    });
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(seenTestCommand).toBe('cargo test -p zstd-legacy');
+    } finally {
+      spawnSpy.mockRestore();
+    }
   });
 });

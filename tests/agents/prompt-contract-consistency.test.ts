@@ -346,5 +346,9 @@ describe('Prompt ↔ contract static consistency', () => {
     const resolverBody = stripOutputSchemaSection(catalog.get('parity-failure-resolver').instructions);
     expect(resolverBody).toMatch(/Out-of-scope downstream callers/i);
     expect(resolverBody).toMatch(/scopeReduced.*true/i);
+
+    const testWriterBody = stripOutputSchemaSection(catalog.get('test-writer').instructions);
+    expect(testWriterBody).toMatch(/Targeted verification & unrelated test failures/i);
+    expect(testWriterBody).toMatch(/do NOT return `status: "needs-review"` solely because unrelated test files/i);
   });
 });

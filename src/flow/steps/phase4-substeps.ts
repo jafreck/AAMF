@@ -254,7 +254,7 @@ export async function rollbackScopeCandidate(
   scopeId: string,
   taskIds: readonly string[] = [],
   executionPrefix?: string,
-  options?: { preserveFlowCheckpoint?: boolean },
+  options?: { preserveFlowCheckpoint?: boolean; executionPrefixes?: readonly string[] },
 ): Promise<void> {
   const entry = await ctx.targetChanges.getJournalEntry(scopeId);
   if (!entry || entry.status !== 'active') return;
@@ -264,7 +264,8 @@ export async function rollbackScopeCandidate(
     await ctx.checkpoint.invalidatePhase4Tasks(
       taskIds.length > 0 ? taskIds : entry.taskIds,
       nodeIdToPhase,
-      executionPrefix ?? entry.executionScopePrefix,
+      options?.executionPrefixes ? undefined : (executionPrefix ?? entry.executionScopePrefix),
+      options?.executionPrefixes,
     );
   }
 }
@@ -751,9 +752,12 @@ export async function runTestWriterSubstep(
   task: MigrationTask,
   signal: AbortSignal,
 ): Promise<void> {
+  const resolvedTestCommand = await resolveTaskCommand(ctx, 'test', task);
   const testCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-    testType: 'unit', ...taskScopePayload(task, ctx.config.source.path),
+    testType: 'unit',
+    ...(resolvedTestCommand ? { testCommand: resolvedTestCommand } : {}),
+    ...taskScopePayload(task, ctx.config.source.path),
   });
   const testInv = buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id, task);
   const backoff = ctx.config.options.rateLimitBackoff;
