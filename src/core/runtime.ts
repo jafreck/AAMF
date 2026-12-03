@@ -13,7 +13,7 @@ import { CostEstimator } from '../budget/cost-estimator.js';
 import { TokenTracker } from '../budget/token-tracker.js';
 import { fileExists } from '../util/fs.js';
 import { formatDuration } from '../util/format.js';
-import { killAllActiveProcesses } from '../util/process.js';
+import { ProcessScope } from '../util/process.js';
 import { buildRuntimePaths } from './runtime-paths.js';
 import { MigrationRunLock, canonicalizeTargetPath, resolveCanonicalTargetLockPath } from './run-lock.js';
 import { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
@@ -74,6 +74,11 @@ export interface RuntimeDependencies {
     promptCatalog: ScenarioPromptCatalog,
   ) => RuntimeAgentLauncher;
   terminateActiveProcesses?: () => Promise<void>;
+  createTargetChanges?: (
+    targetRoot: string,
+    stateDir: string,
+    logger: Logger,
+  ) => TargetChangeSetManager;
 }
 
 function resolveRecoveryCompletionRef(
@@ -157,6 +162,7 @@ export class MigrationRuntime {
   private shutdownInProgress = false;
   private resourcesCleaned = false;
   private activeFlowRun?: Promise<unknown>;
+  private processScope = new ProcessScope();
 
   constructor(private readonly dependencies: RuntimeDependencies = {}) {}
 
@@ -246,6 +252,11 @@ export class MigrationRuntime {
 
   async run(): Promise<MigrationResult> {
     await this.acquireRunLock();
+    this.processScope = new ProcessScope();
+    return this.processScope.run(() => this.runMigration());
+  }
+
+  private async runMigration(): Promise<MigrationResult> {
     this.resourcesCleaned = false;
     this.setupShutdownHandlers();
 
@@ -257,7 +268,9 @@ export class MigrationRuntime {
     let startupTargetChanges: TargetChangeSetManager | undefined;
     let recoveredBeforeLoad: import('./target-change-set.js').TargetChangeRecovery | undefined;
     if (!this.config.options.dryRun) {
-      startupTargetChanges = new TargetChangeSetManager(
+      const createTargetChanges = this.dependencies.createTargetChanges
+        ?? ((...args: ConstructorParameters<typeof TargetChangeSetManager>) => new TargetChangeSetManager(...args));
+      startupTargetChanges = createTargetChanges(
         this.config.target.outputPath,
         this.paths.stateDir ?? join(this.paths.root, 'state'),
         this.logger,
@@ -369,7 +382,7 @@ export class MigrationRuntime {
     const buildLimiter = pLimit(bc === 0 ? this.config.options.maxParallelAgents : bc);
     const gitLimiter = pLimit(1);
     this.abortController = new AbortController();
-    const terminateActiveProcesses = this.dependencies.terminateActiveProcesses ?? killAllActiveProcesses;
+    const terminateActiveProcesses = () => this.terminateActiveProcesses();
 
     // Target codebase indexer
     const targetExecution = this.config.options.kbIndex?.execution;
@@ -720,7 +733,7 @@ export class MigrationRuntime {
   /** Request cancellation of the active Cadre run without sending a process signal. */
   async cancel(): Promise<void> {
     this.abortController?.abort();
-    await (this.dependencies.terminateActiveProcesses ?? killAllActiveProcesses)();
+    await this.terminateActiveProcesses();
   }
 
   /** Release any resources owned by this runtime instance. Safe to call repeatedly. */
@@ -978,7 +991,7 @@ export class MigrationRuntime {
 
       try {
         this.abortController?.abort();
-        await (this.dependencies.terminateActiveProcesses ?? killAllActiveProcesses)();
+        await this.terminateActiveProcesses();
         if (this.activeFlowRun) {
           await Promise.race([
             this.activeFlowRun.then(() => undefined, () => undefined),
@@ -1043,11 +1056,7 @@ export class MigrationRuntime {
 
     // Agent/command processes must stop mutating files before servers or
     // embedders begin teardown.
-    await settle(
-      context.terminateActiveProcesses
-        ?? this.dependencies.terminateActiveProcesses
-        ?? killAllActiveProcesses,
-    );
+    await settle(context.terminateActiveProcesses ?? (() => this.terminateActiveProcesses()));
 
     const targetServer = context.targetKbServer;
     context.targetKbServer = undefined;
@@ -1066,6 +1075,14 @@ export class MigrationRuntime {
       if (context.targetIndexer) await settle(() => context.targetIndexer!.invalidate());
       await settle(() => this.invalidateRecoveredChangeSet(recoveredChangeSet, context.targetChanges));
     }
+  }
+
+  private async terminateActiveProcesses(): Promise<void> {
+    this.abortController?.abort();
+    await Promise.all([
+      this.processScope.terminate(),
+      this.dependencies.terminateActiveProcesses?.(),
+    ]);
   }
 
   private async invalidateRecoveredChangeSet(

@@ -1,50 +1,48 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { execSync } from 'node:child_process';
+import { describe, expect } from 'vitest';
+import { exec as execCallback } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { fileExists } from '../../src/util/fs.js';
 import {
-  CheckpointCorruptionError,
+  CompiledScriptedLauncher,
+  gitExec,
+  initTargetGitRepo,
+  IDIOMATIC_BOUNDS_TS,
+} from '../helpers/compiled-simulation-harness.js';
+import {
   CheckpointManager,
+  CheckpointCorruptionError,
   MigrationIdentityMismatchError,
 } from '../../src/core/checkpoint.js';
-import { ActiveMigrationRunError } from '../../src/core/run-lock.js';
-import { MigrationRuntime } from '../../src/core/runtime.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
-import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
-import { TargetIndexer } from '../../src/core/target-indexer.js';
 import type { MigrationFlowContext } from '../../src/flow/context.js';
-import { PHASE } from '../../src/flow/phases.js';
-import { startTargetKbServer } from '../../src/flow/steps/kb-server-lifecycle.js';
 import {
   checkParityResult,
   getParityIssueSummary,
   hasNonMinorParityIssues,
 } from '../../src/flow/steps/parity-helpers.js';
+import { Logger } from '../../src/logging/logger.js';
+import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
+import { ActiveMigrationRunError } from '../../src/core/run-lock.js';
+import { TargetIndexer } from '../../src/core/target-indexer.js';
+import { PHASE } from '../../src/flow/phases.js';
+import { startTargetKbServer } from '../../src/flow/steps/kb-server-lifecycle.js';
 import {
   resolveIndexedTargetFiles,
   rollbackPhaseCandidate,
   updateTargetIndex,
 } from '../../src/flow/steps/shared.js';
-import { Logger } from '../../src/logging/logger.js';
-import { fileExists } from '../../src/util/fs.js';
-import {
-  CompiledScriptedLauncher,
-  IDIOMATIC_BOUNDS_TS,
-  createCompiledSimulationFixture,
-  gitExec,
-  initTargetGitRepo,
-} from '../helpers/compiled-simulation-harness.js';
+import { simulationTest as it } from '../helpers/simulation-scenario.js';
 
-const temporaryRoots: string[] = [];
+it.aroundEach(async (runTest, { scenario }) => scenario.run(runTest), 120_000);
 
-afterEach(async () => {
-  vi.restoreAllMocks();
-  await Promise.all(
-    temporaryRoots.splice(0).map(root =>
-      rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
-    ),
-  );
-});
+const exec = promisify(execCallback);
+
+async function verifyTargetBuildAndTests(targetDir: string, buildCommand: string, testCommand: string): Promise<void> {
+  await exec(buildCommand, { cwd: targetDir });
+  await exec(testCommand, { cwd: targetDir });
+}
 
 async function parseMcpResponseBody(res: Response): Promise<Record<string, unknown>> {
   const contentType = res.headers.get('content-type') ?? '';
@@ -108,14 +106,9 @@ async function queryLoreHttpSearch(url: string, query: string): Promise<string> 
   return (result?.content ?? []).map(item => item.text ?? '').join('\n');
 }
 
-function verifyTargetBuildAndTests(targetDir: string, buildCommand: string, testCommand: string): void {
-  execSync(buildCommand, { cwd: targetDir, stdio: 'pipe' });
-  execSync(testCommand, { cwd: targetDir, stdio: 'pipe' });
-}
-
-describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
-  it('boundary 1 (mid-Phase 3): rolls back on adjudicator failure and resumes cleanly through Phase 8', async () => {
-    const fixture = await createCompiledSimulationFixture({
+describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suite', () => {
+  it('boundary 1 (mid-Phase 3): rolls back on adjudicator failure and resumes cleanly through Phase 8', async ({ scenario }) => {
+    const fixture = await scenario.createFixture({
       projectName: 'chaos-phase3',
       executionMode: 'per-task',
       maxParallelAgents: 1,
@@ -124,7 +117,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       idiomaticRefactor: true,
       withOracle: true,
     });
-    temporaryRoots.push(fixture.root);
+
     const baselineHead = await initTargetGitRepo(fixture.targetDir);
 
     const failingLauncher = new CompiledScriptedLauncher({
@@ -133,18 +126,18 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
           ? 'injected mid-Phase-3 adjudicator crash'
           : undefined,
     });
-    const firstRun = new MigrationRuntime({ createAgentLauncher: () => failingLauncher });
+    const firstRun = scenario.createRuntime({ createAgentLauncher: () => failingLauncher });
     await firstRun.initialize({ configPath: fixture.configPath, logLevel: 'error', silentConsole: true });
     const failed = await firstRun.run();
 
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 3, success: false }));
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(baselineHead);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(baselineHead);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await fileExists(join(fixture.targetDir, 'packages', 'core', 'package.json'))).toBe(false);
 
     const resumeLauncher = new CompiledScriptedLauncher();
-    const resumedRun = new MigrationRuntime({ createAgentLauncher: () => resumeLauncher });
+    const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
     await resumedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -155,13 +148,13 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 3)).toBe(true);
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(baselineHead);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(baselineHead);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
   }, 60_000);
 
-  it('boundary 2 (mid-Phase 4 task): rolls back git-tree on test-writer failure and resumes cleanly', async () => {
-    const fixture = await createCompiledSimulationFixture({
+  it('boundary 2 (mid-Phase 4 task): rolls back git-tree on test-writer failure and resumes cleanly', async ({ scenario }) => {
+    const fixture = await scenario.createFixture({
       projectName: 'chaos-phase4-task',
       executionMode: 'per-task',
       maxParallelAgents: 1,
@@ -170,14 +163,14 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       idiomaticRefactor: false,
       withOracle: true,
     });
-    temporaryRoots.push(fixture.root);
+
     await initTargetGitRepo(fixture.targetDir);
 
-    const setupRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+    const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 3, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase3Head = gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    const phase3Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
 
     const writtenByMigrator: string[] = [];
     const failingLauncher = new CompiledScriptedLauncher({
@@ -192,7 +185,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
           ? 'injected mid-Phase-4 test-writer failure'
           : undefined,
     });
-    const crashedRun = new MigrationRuntime({ createAgentLauncher: () => failingLauncher });
+    const crashedRun = scenario.createRuntime({ createAgentLauncher: () => failingLauncher });
     await crashedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -204,14 +197,14 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 4, success: false }));
     expect(writtenByMigrator.length).toBeGreaterThan(0);
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase3Head);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase3Head);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     for (const file of writtenByMigrator) {
       expect(await fileExists(file)).toBe(false);
     }
 
     const resumeLauncher = new CompiledScriptedLauncher();
-    const resumedRun = new MigrationRuntime({ createAgentLauncher: () => resumeLauncher });
+    const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
     await resumedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -222,13 +215,13 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 4)).toBe(true);
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase3Head);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase3Head);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
   }, 60_000);
 
-  it('boundary 3 (mid-Phase 4 parity → parity-gate): persists parityResults across crash without log scraping and resolves on resume', async () => {
-    const fixture = await createCompiledSimulationFixture({
+  it('boundary 3 (mid-Phase 4 parity → parity-gate): persists parityResults across crash without log scraping and resolves on resume', async ({ scenario }) => {
+    const fixture = await scenario.createFixture({
       projectName: 'chaos-phase4-parity',
       executionMode: 'per-task',
       maxParallelAgents: 1,
@@ -237,13 +230,13 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       idiomaticRefactor: false,
       withOracle: true,
     });
-    temporaryRoots.push(fixture.root);
+
     await initTargetGitRepo(fixture.targetDir);
 
-    const setupRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+    const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 3, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase3Head = gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
+    const phase3Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
 
     let blockedTaskId: string | undefined;
     const blockingIssueDescription = 'Injected blocking parity mismatch on first task';
@@ -273,7 +266,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
           : undefined,
     });
 
-    const crashedRun = new MigrationRuntime({ createAgentLauncher: () => crashingLauncher });
+    const crashedRun = scenario.createRuntime({ createAgentLauncher: () => crashingLauncher });
     await crashedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -284,8 +277,8 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(failed.success).toBe(false);
     expect(blockedTaskId).toBeDefined();
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase3Head);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase3Head);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
 
     // Delete ALL agent log files before inspection & resume to prove log scraping is not used.
     const paths = buildRuntimePaths(fixture.root, fixture.projectName);
@@ -346,7 +339,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       },
     });
 
-    const resumedRun = new MigrationRuntime({ createAgentLauncher: () => resumeLauncher });
+    const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
     await resumedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -357,13 +350,13 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.some(inv => inv.agent === 'parity-failure-resolver')).toBe(true);
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase3Head);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase3Head);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
   }, 60_000);
 
-  it('boundary 4 (mid-Phase 5): rolls back dirty fix candidate on Phase 5 failure and resumes cleanly', async () => {
-    const fixture = await createCompiledSimulationFixture({
+  it('boundary 4 (mid-Phase 5): rolls back dirty fix candidate on Phase 5 failure and resumes cleanly', async ({ scenario }) => {
+    const fixture = await scenario.createFixture({
       projectName: 'chaos-phase5',
       executionMode: 'per-task',
       maxParallelAgents: 1,
@@ -372,13 +365,13 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       idiomaticRefactor: false,
       withOracle: true,
     });
-    temporaryRoots.push(fixture.root);
+
     await initTargetGitRepo(fixture.targetDir);
 
-    const setupRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+    const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 4, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase4Head = gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
+    const phase4Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
     const boundsPath = join(fixture.targetDir, 'packages', 'core', 'src', 'core', 'bounds.ts');
     const prePhase5Bounds = await readFile(boundsPath, 'utf-8');
 
@@ -413,7 +406,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
           : undefined,
     });
 
-    const crashedRun = new MigrationRuntime({ createAgentLauncher: () => failingLauncher });
+    const crashedRun = scenario.createRuntime({ createAgentLauncher: () => failingLauncher });
     await crashedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -424,12 +417,12 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 5, success: false }));
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase4Head);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase4Head);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await readFile(boundsPath, 'utf-8')).toBe(prePhase5Bounds);
 
     const resumeLauncher = new CompiledScriptedLauncher();
-    const resumedRun = new MigrationRuntime({ createAgentLauncher: () => resumeLauncher });
+    const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
     await resumedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -440,12 +433,12 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 5)).toBe(true);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
   }, 60_000);
 
-  it('boundary 5 (mid-Phase 6): rolls back broken E2E test on promotePhase6Changes failure and resumes cleanly', async () => {
-    const fixture = await createCompiledSimulationFixture({
+  it('boundary 5 (mid-Phase 6): rolls back broken E2E test on promotePhase6Changes failure and resumes cleanly', async ({ scenario }) => {
+    const fixture = await scenario.createFixture({
       projectName: 'chaos-phase6',
       executionMode: 'per-task',
       maxParallelAgents: 1,
@@ -454,13 +447,13 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       idiomaticRefactor: false,
       withOracle: true,
     });
-    temporaryRoots.push(fixture.root);
+
     await initTargetGitRepo(fixture.targetDir);
 
-    const setupRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+    const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 5, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase5Head = gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
+    const phase5Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
 
     const brokenE2ePath = join(fixture.targetDir, 'tests', 'e2e', 'workflow.test.mjs');
     const failingLauncher = new CompiledScriptedLauncher({
@@ -483,7 +476,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       },
     });
 
-    const crashedRun = new MigrationRuntime({ createAgentLauncher: () => failingLauncher });
+    const crashedRun = scenario.createRuntime({ createAgentLauncher: () => failingLauncher });
     await crashedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -494,12 +487,12 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 6, success: false }));
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase5Head);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase5Head);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await fileExists(brokenE2ePath)).toBe(false);
 
     const resumeLauncher = new CompiledScriptedLauncher();
-    const resumedRun = new MigrationRuntime({ createAgentLauncher: () => resumeLauncher });
+    const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
     await resumedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -510,14 +503,14 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 6)).toBe(true);
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase5Head);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase5Head);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await fileExists(brokenE2ePath)).toBe(true);
-    verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
   }, 60_000);
 
-  it('boundary 6 (mid-Phase 7): rolls back broken TypeScript refactor on build gate failure and resumes cleanly', async () => {
-    const fixture = await createCompiledSimulationFixture({
+  it('boundary 6 (mid-Phase 7): rolls back broken TypeScript refactor on build gate failure and resumes cleanly', async ({ scenario }) => {
+    const fixture = await scenario.createFixture({
       projectName: 'chaos-phase7',
       executionMode: 'per-task',
       maxParallelAgents: 1,
@@ -526,13 +519,13 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       idiomaticRefactor: true,
       withOracle: true,
     });
-    temporaryRoots.push(fixture.root);
+
     await initTargetGitRepo(fixture.targetDir);
 
-    const setupRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+    const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 6, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase6Head = gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
+    const phase6Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
     const boundsPath = join(fixture.targetDir, 'packages', 'core', 'src', 'core', 'bounds.ts');
     const prePhase7Bounds = await readFile(boundsPath, 'utf-8');
 
@@ -551,7 +544,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       },
     });
 
-    const crashedRun = new MigrationRuntime({ createAgentLauncher: () => brokenRefactorLauncher });
+    const crashedRun = scenario.createRuntime({ createAgentLauncher: () => brokenRefactorLauncher });
     await crashedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -562,15 +555,15 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 7, success: false }));
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase6Head);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase6Head);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await readFile(boundsPath, 'utf-8')).toBe(prePhase7Bounds);
 
     // Target MUST still compile and pass all tests immediately after Phase 7 rollback!
-    verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
 
     const resumeLauncher = new CompiledScriptedLauncher();
-    const resumedRun = new MigrationRuntime({ createAgentLauncher: () => resumeLauncher });
+    const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
     await resumedRun.initialize({
       configPath: fixture.configPath,
       resume: true,
@@ -581,135 +574,117 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 7)).toBe(true);
-    expect(gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase6Head);
-    expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase6Head);
+    expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await readFile(boundsPath, 'utf-8')).toBe(IDIOMATIC_BOUNDS_TS);
-    verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
   }, 60_000);
 
-  it(
-    'boundary 7 (crash between accept/markPublished and Cadre post-node checkpoint save): resumes idempotently with zero duplicate commits',
-    async () => {
-      // Case 7a: crash right after durable `accept()` (before Git publish & Cadre checkpoint save)
-      // Case 7b: crash right after `markPublished()` (Git commit exists, before `release()` & Cadre checkpoint save)
-      for (const crashPoint of ['after-accept', 'after-publish'] as const) {
-        const fixture = await createCompiledSimulationFixture({
-          projectName: `chaos-tx-${crashPoint}`,
-          executionMode: 'per-task',
-          maxParallelAgents: 1,
-          maxRetriesPerTask: 1,
-          git: true,
-          idiomaticRefactor: false,
-          withOracle: true,
-        });
-        temporaryRoots.push(fixture.root);
-        await initTargetGitRepo(fixture.targetDir);
+  it.for(['after-accept', 'after-publish'] as const)(
+    'boundary 7 (%s, before Cadre checkpoint save): resumes idempotently with zero duplicate commits',
+    { timeout: 90_000 },
+    async (crashPoint, { scenario }) => {
+      const fixture = await scenario.createFixture({
+        projectName: `chaos-tx-${crashPoint}`,
+        executionMode: 'per-task',
+        maxParallelAgents: 1,
+        maxRetriesPerTask: 1,
+        git: true,
+        idiomaticRefactor: false,
+        withOracle: true,
+      });
 
-        const setupRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
-        await setupRun.initialize({ configPath: fixture.configPath, phase: 3, logLevel: 'error', silentConsole: true });
-        expect((await setupRun.run()).success).toBe(true);
-        const phase3CommitCount = Number(gitExec(fixture.targetDir, 'rev-list', '--count', 'HEAD'));
+      await initTargetGitRepo(fixture.targetDir);
 
-        let crashedOnce = false;
-        let crashedScope: string | undefined;
-        if (crashPoint === 'after-accept') {
-          const origAccept = Object.getOwnPropertyDescriptor(
-            TargetChangeSetManager.prototype,
-            'accept',
-          )!.value as TargetChangeSetManager['accept'];
-          vi.spyOn(TargetChangeSetManager.prototype, 'accept').mockImplementation(async function (
-            this: TargetChangeSetManager,
-            scopeId,
-            options,
-          ) {
-            const result = await origAccept.call(this, scopeId, options);
-            if (!crashedOnce && scopeId.startsWith('phase-4-task-')) {
-              crashedOnce = true;
-              crashedScope = scopeId;
-              throw new Error('simulated process crash between accept() and publish/checkpoint');
-            }
-            return result;
-          });
-        } else {
-          const origRelease = Object.getOwnPropertyDescriptor(
-            TargetChangeSetManager.prototype,
-            'release',
-          )!.value as TargetChangeSetManager['release'];
-          vi.spyOn(TargetChangeSetManager.prototype, 'release').mockImplementation(async function (
-            this: TargetChangeSetManager,
-            scopeId,
-          ) {
-            if (!crashedOnce && scopeId.startsWith('phase-4-task-')) {
-              crashedOnce = true;
-              crashedScope = scopeId;
-              throw new Error('simulated process crash between markPublished() and release/checkpoint');
-            }
-            return origRelease.call(this, scopeId);
-          });
+      const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+      await setupRun.initialize({ configPath: fixture.configPath, phase: 3, logLevel: 'error', silentConsole: true });
+      expect((await setupRun.run()).success).toBe(true);
+      const phase3CommitCount = Number(await gitExec(fixture.targetDir, 'rev-list', '--count', 'HEAD'));
+
+      let crashedOnce = false;
+      let crashedScope: string | undefined;
+      class CrashingTargetChanges extends TargetChangeSetManager {
+        override async accept(...args: Parameters<TargetChangeSetManager['accept']>) {
+          const result = await super.accept(...args);
+          if (crashPoint === 'after-accept' && !crashedOnce && args[0].startsWith('phase-4-task-')) {
+            crashedOnce = true;
+            crashedScope = args[0];
+            throw new Error('simulated process crash between accept() and publish/checkpoint');
+          }
+          return result;
         }
 
-        const crashingRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
-        await crashingRun.initialize({
-          configPath: fixture.configPath,
-          resume: true,
-          logLevel: 'error',
-          silentConsole: true,
-        });
-        const crashedResult = await crashingRun.run();
-        expect(crashedOnce).toBe(true);
-        expect(crashedScope).toBeDefined();
-        expect(crashedResult.success).toBe(false);
-
-        const paths = buildRuntimePaths(fixture.root, fixture.projectName);
-        const probeLogger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
-        const txInspector = new TargetChangeSetManager(fixture.targetDir, paths.stateDir, probeLogger);
-        const journalBeforeResume = await txInspector.getJournalEntry(crashedScope!);
-        expect(journalBeforeResume?.status).toBe(crashPoint === 'after-accept' ? 'accepted' : 'published');
-        if (crashPoint === 'after-publish') {
-          expect(Number(gitExec(fixture.targetDir, 'rev-list', '--count', 'HEAD'))).toBe(phase3CommitCount + 1);
+        override async release(scopeId: string): Promise<void> {
+          if (crashPoint === 'after-publish' && !crashedOnce && scopeId.startsWith('phase-4-task-')) {
+            crashedOnce = true;
+            crashedScope = scopeId;
+            throw new Error('simulated process crash between markPublished() and release/checkpoint');
+          }
+          return super.release(scopeId);
         }
-        await probeLogger.flush();
-
-        // Restore spies and resume through real MigrationRuntime.run()
-        vi.restoreAllMocks();
-        const resumeLauncher = new CompiledScriptedLauncher();
-        const resumedRun = new MigrationRuntime({ createAgentLauncher: () => resumeLauncher });
-        await resumedRun.initialize({
-          configPath: fixture.configPath,
-          resume: true,
-          logLevel: 'error',
-          silentConsole: true,
-        });
-        const resumed = await resumedRun.run();
-
-        expect(resumed.success).toBe(true);
-        expect(resumed.phases.some(p => (p.error ?? '').includes('Cannot accept unknown target transaction'))).toBe(false);
-        expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-
-        // Verify ZERO duplicate task commits exist in target git history.
-        const commitSubjects = gitExec(fixture.targetDir, 'log', '--format=%s').split('\n').filter(Boolean);
-        const crashedTaskId = crashedScope!.replace(/^phase-4-task-/, '');
-        const taskCommits = commitSubjects.filter(subject => subject.includes(crashedTaskId));
-        expect(taskCommits).toHaveLength(1);
-        expect(new Set(commitSubjects).size).toBe(commitSubjects.length);
-
-        verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
       }
+
+      const crashingRun = scenario.createRuntime({
+        createAgentLauncher: () => new CompiledScriptedLauncher(),
+        createTargetChanges: (...args) => new CrashingTargetChanges(...args),
+      });
+      await crashingRun.initialize({
+        configPath: fixture.configPath,
+        resume: true,
+        logLevel: 'error',
+        silentConsole: true,
+      });
+      const crashedResult = await crashingRun.run();
+      expect(crashedOnce).toBe(true);
+      expect(crashedScope).toBeDefined();
+      expect(crashedResult.success).toBe(false);
+
+      const paths = buildRuntimePaths(fixture.root, fixture.projectName);
+      const probeLogger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
+      const txInspector = new TargetChangeSetManager(fixture.targetDir, paths.stateDir, probeLogger);
+      const journalBeforeResume = await txInspector.getJournalEntry(crashedScope!);
+      expect(journalBeforeResume?.status).toBe(crashPoint === 'after-accept' ? 'accepted' : 'published');
+      if (crashPoint === 'after-publish') {
+        expect(Number(await gitExec(fixture.targetDir, 'rev-list', '--count', 'HEAD'))).toBe(phase3CommitCount + 1);
+      }
+      await probeLogger.flush();
+
+      const resumeLauncher = new CompiledScriptedLauncher();
+      const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
+      await resumedRun.initialize({
+        configPath: fixture.configPath,
+        resume: true,
+        logLevel: 'error',
+        silentConsole: true,
+      });
+      const resumed = await resumedRun.run();
+
+      expect(resumed.success).toBe(true);
+      expect(resumed.phases.some(p => (p.error ?? '').includes('Cannot accept unknown target transaction'))).toBe(false);
+      expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+
+      // Verify ZERO duplicate task commits exist in target git history.
+      const commitSubjects = (await gitExec(fixture.targetDir, 'log', '--format=%s')).split('\n').filter(Boolean);
+      const crashedTaskId = crashedScope!.replace(/^phase-4-task-/, '');
+      const taskCommits = commitSubjects.filter(subject => subject.includes(crashedTaskId));
+      expect(taskCommits).toHaveLength(1);
+      expect(new Set(commitSubjects).size).toBe(commitSubjects.length);
+
+      await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
     },
-    90_000,
   );
 
   it(
     'boundary 8 (same-process rollback + targetKbServer resurrection): serves fresh symbols over real HTTP MCP and drops rolled-back & deleted symbols',
-    async () => {
-      const fixture = await createCompiledSimulationFixture({
+    async ({ scenario }) => {
+      const fixture = await scenario.createFixture({
         projectName: 'chaos-target-kb-resurrect',
         executionMode: 'per-task',
         git: false,
         idiomaticRefactor: false,
         withOracle: false,
       });
-      temporaryRoots.push(fixture.root);
+
       await mkdir(join(fixture.targetDir, 'src'), { recursive: true });
       await writeFile(
         join(fixture.targetDir, 'tsconfig.json'),
@@ -819,8 +794,8 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
   it(
     'boundary 9 (fail-closed resume & migration identity enforcement): recovers from backup, rejects double corruption, and rejects target.outputPath drift',
-    async () => {
-      const fixture = await createCompiledSimulationFixture({
+    async ({ scenario }) => {
+      const fixture = await scenario.createFixture({
         projectName: 'chaos-fail-closed-resume',
         executionMode: 'per-task',
         maxParallelAgents: 1,
@@ -828,10 +803,9 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
         idiomaticRefactor: false,
         withOracle: false,
       });
-      temporaryRoots.push(fixture.root);
 
       // Run through Phase 1 so both checkpoint.json and checkpoint.backup.json exist.
-      const initialRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+      const initialRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
       await initialRun.initialize({ configPath: fixture.configPath, phase: 1, logLevel: 'error', silentConsole: true });
       expect((await initialRun.run()).success).toBe(true);
 
@@ -845,7 +819,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       expect(await fileExists(paths.checkpointFile)).toBe(false);
 
       const backupResumeLauncher = new CompiledScriptedLauncher();
-      const backupResumeRun = new MigrationRuntime({ createAgentLauncher: () => backupResumeLauncher });
+      const backupResumeRun = scenario.createRuntime({ createAgentLauncher: () => backupResumeLauncher });
       await backupResumeRun.initialize({
         configPath: fixture.configPath,
         resume: true,
@@ -862,7 +836,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       await writeFile(paths.checkpointFile, '{corrupted-primary', 'utf-8');
       await writeFile(paths.checkpointBackupFile, '{corrupted-backup', 'utf-8');
 
-      const corruptRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+      const corruptRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
       await corruptRun.initialize({
         configPath: fixture.configPath,
         resume: true,
@@ -881,7 +855,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
       const driftedConfigPath = join(fixture.root, 'migration-drifted.config.json');
       await writeFile(driftedConfigPath, JSON.stringify(rawCfg, null, 2), 'utf-8');
 
-      const driftedRun = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+      const driftedRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
       await driftedRun.initialize({
         configPath: driftedConfigPath,
         resume: true,
@@ -895,8 +869,8 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
 
   it(
     'boundary 10 (concurrent MigrationRunLock contention): second MigrationRuntime rejects with ActiveMigrationRunError while first completes cleanly',
-    async () => {
-      const fixture = await createCompiledSimulationFixture({
+    async ({ scenario }) => {
+      const fixture = await scenario.createFixture({
         projectName: 'chaos-run-lock',
         executionMode: 'per-task',
         maxParallelAgents: 1,
@@ -904,7 +878,6 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
         idiomaticRefactor: false,
         withOracle: false,
       });
-      temporaryRoots.push(fixture.root);
 
       let notifyHoldingLock: (() => void) | undefined;
       const firstIsHoldingLock = new Promise<void>((resolve) => {
@@ -924,7 +897,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
         },
       });
 
-      const firstRuntime = new MigrationRuntime({ createAgentLauncher: () => firstLauncher });
+      const firstRuntime = scenario.createRuntime({ createAgentLauncher: () => firstLauncher });
       await firstRuntime.initialize({
         configPath: fixture.configPath,
         phase: 2,
@@ -932,7 +905,7 @@ describe('crash-at-every-boundary fault-injection & resume chaos suite', () => {
         silentConsole: true,
       });
 
-      const secondRuntime = new MigrationRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+      const secondRuntime = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
       await secondRuntime.initialize({
         configPath: fixture.configPath,
         phase: 2,

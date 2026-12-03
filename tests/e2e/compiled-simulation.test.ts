@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { describe, expect } from 'vitest';
+import { execFile as execFileCallback } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { openReadOnly, detectSymbolCycles } from '@jafreck/lore';
 import type { MigrationTask } from '../../src/agents/types.js';
-import { MigrationRuntime } from '../../src/core/runtime.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
 import { RecordingAgentLauncher, ReplayingAgentLauncher } from '../../src/core/replay-backend.js';
 import { fileExists } from '../../src/util/fs.js';
@@ -13,22 +13,15 @@ import {
   CompiledScriptedLauncher,
   IDIOMATIC_BOUNDS_TS,
   TS_SOURCES,
-  createCompiledSimulationFixture,
   gitExec,
   initTargetGitRepo,
   type InvocationTrace,
 } from '../helpers/compiled-simulation-harness.js';
+import { simulationTest as it } from '../helpers/simulation-scenario.js';
 
-const temporaryRoots: string[] = [];
+it.aroundEach(async (runTest, { scenario }) => scenario.run(runTest), 120_000);
 
-afterEach(async () => {
-  vi.restoreAllMocks();
-  await Promise.all(
-    temporaryRoots.splice(0).map(root =>
-      rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
-    ),
-  );
-});
+const execFile = promisify(execFileCallback);
 
 function assertDagExecutionOrder(
   tasks: readonly MigrationTask[],
@@ -85,11 +78,12 @@ function assertDagExecutionOrder(
   }
 }
 
-describe('compiled-target multi-unit deterministic simulation', () => {
-  it.each(['per-task', 'sync-epoch'] as const)(
+describe.concurrent('compiled-target multi-unit deterministic simulation', () => {
+  it.for(['per-task', 'sync-epoch'] as const)(
     'runs preflight + Phases 0–8 with real compilation, tests, lint, oracle, and idiomatic refactor in %s mode',
-    async (executionMode) => {
-      const fixture = await createCompiledSimulationFixture({
+    { timeout: 60_000 },
+    async (executionMode, { scenario }) => {
+      const fixture = await scenario.createFixture({
         projectName: `sim-${executionMode}`,
         executionMode,
         maxParallelAgents: 2,
@@ -97,14 +91,9 @@ describe('compiled-target multi-unit deterministic simulation', () => {
         withOracle: true,
         withLint: true,
       });
-      temporaryRoots.push(fixture.root);
-
-      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(
-        new Error('External network access is forbidden in compiled simulation'),
-      );
 
       const launcher = new CompiledScriptedLauncher();
-      const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
+      const runtime = scenario.createRuntime({ createAgentLauncher: () => launcher });
       await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error', silentConsole: true });
 
       // 1. $0 deterministic preflight readiness check
@@ -125,7 +114,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
       const result = await runtime.run();
       expect(result.success).toBe(true);
       expect(result.phases.map(p => p.phase)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
-      expect(fetchSpy).not.toHaveBeenCalled();
+      scenario.expectNoNetworkRequests();
 
       // 3. Verify Phase 3 adjudication + multi-unit re-projection + context threading
       expect(launcher.invocations.some(i => i.agent === 'adjudicator')).toBe(true);
@@ -187,11 +176,10 @@ describe('compiled-target multi-unit deterministic simulation', () => {
       expect(await fileExists(join(fixture.targetDir, 'tests/e2e/workflow.test.mjs'))).toBe(true);
       expect(await fileExists(join(fixture.targetDir, 'docs/migration-guide.md'))).toBe(true);
     },
-    60_000,
   );
 
-  it('records a full compiled migration and replays it deterministically into a fresh workspace', async () => {
-    const recordFixture = await createCompiledSimulationFixture({
+  it('records a full compiled migration and replays it deterministically into a fresh workspace', async ({ scenario }) => {
+    const recordFixture = await scenario.createFixture({
       projectName: 'sim-record-replay',
       executionMode: 'per-task',
       maxParallelAgents: 2,
@@ -199,11 +187,6 @@ describe('compiled-target multi-unit deterministic simulation', () => {
       withOracle: true,
       withLint: true,
     });
-    temporaryRoots.push(recordFixture.root);
-
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(
-      new Error('External network access is forbidden in record/replay simulation'),
-    );
 
     const transcriptPath = join(recordFixture.root, 'recorded-transcript.jsonl');
     const recordPaths = buildRuntimePaths(recordFixture.root, recordFixture.projectName);
@@ -213,14 +196,14 @@ describe('compiled-target multi-unit deterministic simulation', () => {
       artifactsRoot: recordPaths.root,
     });
 
-    const recordRuntime = new MigrationRuntime({ createAgentLauncher: () => recorder });
+    const recordRuntime = scenario.createRuntime({ createAgentLauncher: () => recorder });
     await recordRuntime.initialize({ configPath: recordFixture.configPath, logLevel: 'error', silentConsole: true });
     const recordedResult = await recordRuntime.run();
     expect(recordedResult.success).toBe(true);
 
     // Prepare a brand-new workspace copying only the source repo, scripts, and config.
     const replayRoot = await realpath(await mkdtemp(join(tmpdir(), 'aamf-sim-replay-')));
-    temporaryRoots.push(replayRoot);
+    scenario.trackRoot(replayRoot);
     await cp(recordFixture.sourceDir, join(replayRoot, 'source'), { recursive: true });
     await cp(recordFixture.scriptsDir, join(replayRoot, 'scripts'), { recursive: true });
 
@@ -241,27 +224,27 @@ describe('compiled-target multi-unit deterministic simulation', () => {
       artifactsRoot: replayPaths.root,
     });
 
-    const replayRuntime = new MigrationRuntime({ createAgentLauncher: () => replayer });
+    const replayRuntime = scenario.createRuntime({ createAgentLauncher: () => replayer });
     await replayRuntime.initialize({ configPath: replayConfigPath, logLevel: 'error', silentConsole: true });
     const replayedResult = await replayRuntime.run();
 
     expect(replayedResult.success).toBe(true);
     expect(replayedResult.phases.map(p => p.phase)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    scenario.expectNoNetworkRequests();
     expect(replayer.replayedCount).toBeGreaterThan(0);
     expect(() => replayer.assertAllConsumed()).not.toThrow();
 
     // Verify identical compiled, tested, and oracle-verified output between recorded and replayed workspaces.
-    const recordCliOut = execFileSync(
+    const recordCliOut = (await execFile(
       process.execPath,
       [join(recordFixture.targetDir, 'packages/app/dist/app/cli.js')],
       { cwd: recordFixture.targetDir, encoding: 'utf-8' },
-    ).trim();
-    const replayCliOut = execFileSync(
+    )).stdout.trim();
+    const replayCliOut = (await execFile(
       process.execPath,
       [join(replayTargetDir, 'packages/app/dist/app/cli.js')],
       { cwd: replayTargetDir, encoding: 'utf-8' },
-    ).trim();
+    )).stdout.trim();
     expect(replayCliOut).toBe(recordCliOut);
     expect(await readFile(join(replayTargetDir, 'packages/core/src/core/bounds.ts'), 'utf-8')).toBe(
       IDIOMATIC_BOUNDS_TS,
@@ -270,7 +253,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
 
   it(
     'integrates interface contracts, build profiles, non-code assets, unit/policy/post-refactor oracles, and concurrent epoch invariants in sync-epoch mode',
-    async () => {
+    async ({ scenario }) => {
       const buildProfiles = [
         { name: 'portable', defines: ['NO_SIMD', 'STRICT_MATH'], platform: 'posix', notes: 'Deterministic scalar path' },
       ];
@@ -278,7 +261,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
         { path: 'assets/golden-vectors.json', kind: 'corpus' as const, targetPath: 'tests/fixtures/golden-vectors.json' },
       ];
 
-      const fixture = await createCompiledSimulationFixture({
+      const fixture = await scenario.createFixture({
         projectName: 'sim-large-scale-features',
         executionMode: 'sync-epoch',
         maxParallelAgents: 2,
@@ -297,11 +280,6 @@ describe('compiled-target multi-unit deterministic simulation', () => {
           maxConvergenceIterations: 2,
         },
       });
-      temporaryRoots.push(fixture.root);
-
-      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(
-        new Error('External network access is forbidden in compiled simulation'),
-      );
 
       // Barrier to prove sibling code-migrator tasks in epoch 0 genuinely overlap concurrently.
       let activeMigrators = 0;
@@ -332,7 +310,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
         },
       });
 
-      const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
+      const runtime = scenario.createRuntime({ createAgentLauncher: () => launcher });
       await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error', silentConsole: true });
 
       // 1. Preflight validates nonCodeAssets, buildProfiles, policyCommand, and unitVerifyCommands.
@@ -356,7 +334,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
       const result = await runtime.run();
       expect(result.success).toBe(true);
       expect(result.phases.map(p => p.phase)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
-      expect(fetchSpy).not.toHaveBeenCalled();
+      scenario.expectNoNetworkRequests();
 
       // 3. Verify Phase 3.5 interface-contract-designer ran in topological unit order (core -> app)
       //    and persisted interface-contracts.{json,md}.
@@ -445,8 +423,8 @@ describe('compiled-target multi-unit deterministic simulation', () => {
 
   it(
     'runs onTaskExhaustion: quarantine end-to-end with real Git rollback, transitive dependent skipping, partial status, and handoff report',
-    async () => {
-      const fixture = await createCompiledSimulationFixture({
+    async ({ scenario }) => {
+      const fixture = await scenario.createFixture({
         projectName: 'sim-quarantine-e2e',
         executionMode: 'per-task',
         maxParallelAgents: 1,
@@ -457,7 +435,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
         withLint: true,
         onTaskExhaustion: 'quarantine',
       });
-      temporaryRoots.push(fixture.root);
+
       await initTargetGitRepo(fixture.targetDir);
 
       let parityTaskId: string | undefined;
@@ -519,7 +497,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
         },
       });
 
-      const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
+      const runtime = scenario.createRuntime({ createAgentLauncher: () => launcher });
       await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error', silentConsole: true });
       const result = await runtime.run();
 
@@ -529,7 +507,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
       expect(parityTaskId).toBeDefined();
 
       // 2. Failing task rolled back cleanly and Git working tree is completely clean.
-      expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+      expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
       expect(await fileExists(parityTargetFile)).toBe(false);
 
       // 3. Root-cause task and all transitive dependents recorded in quarantinedTasks.
@@ -545,7 +523,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
       // 4. Independent task (`core/bounds.py`) still migrated, compiled, tested, and committed cleanly.
       const boundsTarget = join(fixture.targetDir, 'packages/core/src/core/bounds.ts');
       expect(await fileExists(boundsTarget)).toBe(true);
-      const gitLog = gitExec(fixture.targetDir, 'log', '--oneline');
+      const gitLog = await gitExec(fixture.targetDir, 'log', '--oneline');
       expect(gitLog.split('\n').length).toBeGreaterThanOrEqual(3);
 
       // 5. Generated observability report (reports/observability/index.md) contains
@@ -565,8 +543,8 @@ describe('compiled-target multi-unit deterministic simulation', () => {
 
   it(
     'recovers and commits a sync-epoch on the final allowed convergence iteration with diagnostic task narrowing',
-    async () => {
-      const fixture = await createCompiledSimulationFixture({
+    async ({ scenario }) => {
+      const fixture = await scenario.createFixture({
         projectName: 'sim-final-iter-repair',
         executionMode: 'sync-epoch',
         maxParallelAgents: 2,
@@ -582,7 +560,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
           maxConvergenceIterations: 1,
         },
       });
-      temporaryRoots.push(fixture.root);
+
       await initTargetGitRepo(fixture.targetDir);
 
       let injectedCompileBug = false;
@@ -609,13 +587,13 @@ describe('compiled-target multi-unit deterministic simulation', () => {
         },
       });
 
-      const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
+      const runtime = scenario.createRuntime({ createAgentLauncher: () => launcher });
       await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error', silentConsole: true });
       const result = await runtime.run();
 
       expect(injectedCompileBug).toBe(true);
       expect(result.success).toBe(true);
-      expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+      expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
 
       // Diagnostic-driven narrowing must scope parity-failure-resolver strictly to bounds.ts
       // (and NOT drag in sibling parity.ts from the same epoch).
@@ -634,8 +612,8 @@ describe('compiled-target multi-unit deterministic simulation', () => {
 
   it(
     'catches a post-Phase-7 semantic regression (compiles & passes tests, fails differential oracle) via post-refactor-oracle-verify',
-    async () => {
-      const fixture = await createCompiledSimulationFixture({
+    async ({ scenario }) => {
+      const fixture = await scenario.createFixture({
         projectName: 'sim-post-phase7-oracle-catch',
         executionMode: 'per-task',
         maxParallelAgents: 1,
@@ -645,7 +623,7 @@ describe('compiled-target multi-unit deterministic simulation', () => {
         withOracle: true,
         withLint: true,
       });
-      temporaryRoots.push(fixture.root);
+
       await initTargetGitRepo(fixture.targetDir);
 
       const cliPath = join(fixture.targetDir, 'packages/app/src/app/cli.ts');
@@ -715,12 +693,12 @@ describe('compiled-target multi-unit deterministic simulation', () => {
         },
       });
 
-      const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
+      const runtime = scenario.createRuntime({ createAgentLauncher: () => launcher });
       await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error', silentConsole: true });
       const result = await runtime.run();
 
       expect(result.success).toBe(true);
-      expect(gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
+      expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
 
       // Prove post-refactor-oracle-verify caught the semantic regression AFTER Phase 7 refactor
       // and triggered parity-failure-resolver in Phase 7 to restore oracle compliance.
