@@ -196,6 +196,8 @@ export async function buildPhase4Subflow(
 
   // 2. Topological sort — SCC-aware
   const sortedTasks = sortTasksSccAware(tasks, discovered!.sccs);
+  const compilationUnits = await loadCompilationUnits(ctx);
+  ctx.phase4TaskGraph = { tasks: sortedTasks, compilationUnits };
 
   // 3. Build the nested Phase 4 flow
   const executionMode = ctx.config.options.executionMode ?? 'sync-epoch';
@@ -221,7 +223,6 @@ export async function buildPhase4Subflow(
         `Phase 4: reusing frozen epoch plan (${plannedEpochs.length} epoch(s)) from checkpoint`,
       );
     } else {
-      const compilationUnits = await loadCompilationUnits(ctx);
       const respectUnitOrder = ctx.config.options.epochControl?.respectCompilationUnitOrder ?? true;
       plannedEpochs = computeEpochs(
         sortedTasks,

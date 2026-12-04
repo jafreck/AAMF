@@ -336,22 +336,44 @@ describe('Prompt ↔ contract static consistency', () => {
     const embeddedSchema = extractEmbeddedOutputSchema(prompt.instructions);
     expect(embeddedSchema?.properties?.contracts).toBeDefined();
     expect(embeddedSchema?.properties?.errorTypes).toBeDefined();
+    expect(embeddedSchema?.properties?.designDecisions).toBeDefined();
   });
 
-  it('scopes Phase 4 reachability to task-owned entry points and allows scopeReduced adjudication for unmigrated downstream callers', () => {
+  it('scopes Phase 4 reachability to task-owned entry points and documents unitContext & contract-aware acceptance criteria', () => {
     const parityBody = stripOutputSchemaSection(catalog.get('parity-verifier').instructions);
     expect(parityBody).toMatch(/Bottom-up migration rule/i);
     expect(parityBody).toMatch(/downstream callers belong to later tasks or upper compilation units/i);
+    expect(parityBody).toMatch(/Unmigrated collaborator stubs/i);
     expect(parityBody).toMatch(/Split-file sibling tasks/i);
     expect(parityBody).toMatch(/modifications \(additive or breaking\) to an already-completed upstream compilation unit's API or contract/i);
+    expect(parityBody).toMatch(/private or encapsulated internal state on opaque upstream types/i);
+    expect(parityBody).toMatch(/unitContext/);
+    expect(parityBody).toMatch(/sameFileTasks/);
 
     const resolverBody = stripOutputSchemaSection(catalog.get('parity-failure-resolver').instructions);
     expect(resolverBody).toMatch(/Out-of-scope contract boundaries & unmigrated tasks/i);
+    expect(resolverBody).toMatch(/unmigrated Phase 3\.5 scaffold stubs or collaborator types/i);
+    expect(resolverBody).toMatch(/private\/encapsulated internals of an already-completed upstream compilation unit/i);
     expect(resolverBody).toMatch(/scopeReduced.*true/i);
     expect(resolverBody).toMatch(/already-migrated helper function inside `payload\.targetFiles` or in an already-migrated sibling file within the \*\*same compilation unit\*\*/i);
 
     const testWriterBody = stripOutputSchemaSection(catalog.get('test-writer').instructions);
     expect(testWriterBody).toMatch(/Targeted verification & unrelated test failures/i);
     expect(testWriterBody).toMatch(/do NOT return `status: "needs-review"` solely because unrelated test files/i);
+
+    const projected = projectClustersToTasks({
+      clusters: [{
+        id: 'c0',
+        symbols: [{ id: 1, name: 'init', kind: 'function', fileId: 1, startLine: 1, endLine: 20 }],
+        dependencies: new Set(),
+        totalLines: 20,
+      }],
+      fileIdToPath: new Map([[1, 'src/mod.c']]),
+      sourceRoot: '/src',
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+      fileToUnit: new Map(),
+    });
+    expect(projected.tasks[0]?.acceptanceCriteria[0]).toMatch(/Observable domain behavior preserved for symbols in scope.*compiled interface contract/i);
   });
 });

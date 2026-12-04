@@ -20,6 +20,7 @@ import type { EmbeddingProvider, LoreHttpServer } from '@jafreck/lore';
 import type { TargetIndexer } from '../core/target-indexer.js';
 import type { TargetChangeSetManager } from '../core/target-change-set.js';
 import type { RoutingBudgetTracker } from './steps/model-routing.js';
+import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 
 export type { ParityResultData };
 
@@ -108,4 +109,9 @@ export interface MigrationFlowContext {
   readonly routingBudget: RoutingBudgetTracker;
   /** Phase 4 observability counters */
   phase4Snapshot?: Phase4MetricsSnapshot;
+  /** Phase 4 task graph and compilation units cached for compact per-task unit/sibling context */
+  phase4TaskGraph?: {
+    tasks: readonly MigrationTask[];
+    compilationUnits: readonly CompilationUnit[];
+  };
 }

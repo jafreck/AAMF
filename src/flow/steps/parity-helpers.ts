@@ -58,7 +58,57 @@ export function buildRemediationContext(input: {
   };
 }
 
-export function taskScopePayload(task: MigrationTask, sourceRoot?: string): Record<string, unknown> {
+function buildUnitContext(
+  task: MigrationTask,
+  sourceRoot: string | undefined,
+  ctx: MigrationFlowContext | undefined,
+): {
+  unitId: string;
+  targetPath: string;
+  upstreamUnits: string[];
+  sameFileTasks: Array<{ taskId: string; status: 'completed' | 'pending'; symbolsPreview: string[] }>;
+} | undefined {
+  const graph = ctx?.phase4TaskGraph;
+  if (!graph) return undefined;
+
+  const unit = task.compilationUnit
+    ? graph.compilationUnits.find(u => u.id === task.compilationUnit)
+    : undefined;
+
+  const normalizeSrc = (filePath: string): string =>
+    sourceRoot ? (normalizeSourcePath(filePath, sourceRoot) || filePath) : filePath;
+  const taskSourceSet = new Set(task.sourceFiles.map(normalizeSrc));
+  const taskTargetSet = new Set(task.targetFiles);
+  const completedSet = new Set(ctx.checkpoint.getState().completedTasks);
+
+  const sameFileTasks: Array<{ taskId: string; status: 'completed' | 'pending'; symbolsPreview: string[] }> = [];
+  for (const other of graph.tasks) {
+    if (other.id === task.id) continue;
+    const sharesSource = other.sourceFiles.some(sf => taskSourceSet.has(normalizeSrc(sf)));
+    const sharesTarget = other.targetFiles.some(tf => taskTargetSet.has(tf));
+    if (!sharesSource && !sharesTarget) continue;
+    sameFileTasks.push({
+      taskId: other.id,
+      status: completedSet.has(other.id) ? 'completed' : 'pending',
+      symbolsPreview: (other.symbols ?? []).map(s => s.name).slice(0, 8),
+    });
+  }
+
+  if (!unit && sameFileTasks.length === 0) return undefined;
+
+  return {
+    unitId: unit?.id ?? task.compilationUnit ?? 'default',
+    targetPath: unit?.targetPath ?? '.',
+    upstreamUnits: unit ? [...unit.dependsOn] : [],
+    sameFileTasks,
+  };
+}
+
+export function taskScopePayload(
+  task: MigrationTask,
+  sourceRoot?: string,
+  ctx?: MigrationFlowContext,
+): Record<string, unknown> {
   let symbols: Array<Record<string, unknown>> | undefined;
   if (task.symbols && task.symbols.length > 0) {
     const singleFile = task.sourceFiles.length === 1;
@@ -81,6 +131,7 @@ export function taskScopePayload(task: MigrationTask, sourceRoot?: string): Reco
       return { name: sym.name, kind: sym.kind, file: normalizedFile, startLine: sym.startLine, endLine: sym.endLine };
     });
   }
+  const unitContext = buildUnitContext(task, sourceRoot, ctx);
   return {
     taskScope: {
       description: task.description,
@@ -90,6 +141,7 @@ export function taskScopePayload(task: MigrationTask, sourceRoot?: string): Reco
       ...(symbols ? { symbols } : {}),
       ...(task.knowledgeBaseRef ? { knowledgeBaseRef: task.knowledgeBaseRef } : {}),
       ...(task.compilationUnit ? { compilationUnit: task.compilationUnit } : {}),
+      ...(unitContext ? { unitContext } : {}),
     },
   };
 }

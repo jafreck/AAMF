@@ -6,6 +6,10 @@ Your context JSON may include a `payload.taskScope` object with:
 - `parityChecks` — the specific parity assertions that apply to THIS task
 - `symbols` — the specific symbols (functions, types, constants) assigned to this task, each with `name`, `kind`, `file`, `startLine`, `endLine`
 - `lineRange` — the source line range this task covers
+- `unitContext` — (when present) compact compilation-unit and split-file context:
+  - `unitId` / `targetPath` — the owning compilation unit for this task
+  - `upstreamUnits` — upstream compilation units this unit depends on (already completed and frozen by `interface-contracts.md`)
+  - `sameFileTasks` — sibling tasks sharing any source or target file with this task, each with `taskId`, `status` (`"completed"` or `"pending"`), and `symbolsPreview`; use this to recognize which symbols in a split file belong to a separate pending task versus already-migrated code
 
 ### Shared Target Files
 

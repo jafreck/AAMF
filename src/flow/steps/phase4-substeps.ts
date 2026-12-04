@@ -498,7 +498,7 @@ export async function runMigrateSubstep(
   }
   const migratorCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-    ...taskScopePayload(task, ctx.config.source.path),
+    ...taskScopePayload(task, ctx.config.source.path, ctx),
     ...(remediationContext ? { remediationContext: toAgentRemediationContext(remediationContext) } : {}),
   });
   const migratorInv = buildInvocation(ctx, 'code-migrator', migratorCtx, PHASE.MIGRATION, task.id, task);
@@ -565,7 +565,7 @@ export async function runMigrateSubstep(
       const retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles,
         targetFiles: task.targetFiles,
-        ...taskScopePayload(task, ctx.config.source.path),
+        ...taskScopePayload(task, ctx.config.source.path, ctx),
         remediationContext: toAgentRemediationContext(retryRemediation),
       });
       migratorInv.contextPath = retryContext.contextPath;
@@ -636,7 +636,7 @@ export async function runMigrateSubstep(
       }
       const retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-        ...taskScopePayload(task, ctx.config.source.path),
+        ...taskScopePayload(task, ctx.config.source.path, ctx),
         remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
       migratorInv.contextPath = retryContext.contextPath;
@@ -644,7 +644,7 @@ export async function runMigrateSubstep(
       const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, taskId, {
         failureReport: lastError, sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
         attemptNumber: ctx.config.options.maxRetriesPerTask,
-        ...taskScopePayload(task, ctx.config.source.path), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
+        ...taskScopePayload(task, ctx.config.source.path, ctx), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
       const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, task);
       recoveryInv.extensions = {
@@ -705,7 +705,7 @@ async function invokeParityVerifier(
   const parityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles,
     targetFiles: task.targetFiles,
-    ...taskScopePayload(task, ctx.config.source.path),
+    ...taskScopePayload(task, ctx.config.source.path, ctx),
     ...(options?.priorIssues && options.priorIssues.length > 0 ? { priorIssues: options.priorIssues } : {}),
     ...(options?.modifiedFiles && options.modifiedFiles.length > 0 ? { modifiedFiles: options.modifiedFiles } : {}),
   });
@@ -773,7 +773,7 @@ export async function runTestWriterSubstep(
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
     testType: 'unit',
     ...(resolvedTestCommand ? { testCommand: resolvedTestCommand } : {}),
-    ...taskScopePayload(task, ctx.config.source.path),
+    ...taskScopePayload(task, ctx.config.source.path, ctx),
   });
   const testInv = buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id, task);
   const backoff = ctx.config.options.rateLimitBackoff;
@@ -847,7 +847,7 @@ export async function runParityGateSubstep(
       const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, task.id, {
         failureReport: enrichedSummary, sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
         attemptNumber: attempt,
-        ...taskScopePayload(task, ctx.config.source.path), remediationContext: toAgentRemediationContext(parityRemediation),
+        ...taskScopePayload(task, ctx.config.source.path, ctx), remediationContext: toAgentRemediationContext(parityRemediation),
       });
       const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
       recoveryInv.extensions = {
@@ -966,7 +966,7 @@ export async function runMinorRepassSubstep(
     });
     const repassCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
       sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-      ...taskScopePayload(task, ctx.config.source.path),
+      ...taskScopePayload(task, ctx.config.source.path, ctx),
       remediationContext: toAgentRemediationContext(minorRemediation),
     });
     const preRepassTree = await ctx.targetChanges.captureSnapshotTree();

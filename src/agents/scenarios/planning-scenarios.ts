@@ -32,6 +32,20 @@ export const InterfaceContractExportSchema = z.object({
 
 export type InterfaceContractExport = z.infer<typeof InterfaceContractExportSchema>;
 
+export const InterfaceDesignDecisionSchema = z.object({
+  sourcePattern: z.string().trim().min(1).describe(
+    'Source API family, symbol group, or language mechanism intentionally replaced, consolidated, or excluded by the target contract',
+  ),
+  targetRepresentation: z.string().trim().min(1).describe(
+    'Authoritative target-language representation (or explicit intentional omission)',
+  ),
+  rationale: z.string().trim().min(1).describe(
+    'Why the target contract replaces, consolidates, or omits the source pattern',
+  ),
+});
+
+export type InterfaceDesignDecision = z.infer<typeof InterfaceDesignDecisionSchema>;
+
 export const UnitInterfaceContractSchema = z.object({
   unitId: z.string().trim().min(1),
   unitName: z.string().trim().min(1),
@@ -41,6 +55,7 @@ export const UnitInterfaceContractSchema = z.object({
   contracts: z.array(InterfaceContractExportSchema).default([]),
   errorTypes: z.array(z.string().trim().min(1)).default([]),
   sourceFileMappings: z.record(z.string().min(1), z.string().min(1)).optional(),
+  designDecisions: z.array(InterfaceDesignDecisionSchema).optional(),
   notes: z.string().optional(),
 });
 
@@ -55,6 +70,9 @@ export const InterfaceContractDesignerSchema = AamfOutputBase.extend({
   ),
   sourceFileMappings: z.record(z.string().min(1), z.string().min(1)).default({}).describe(
     'Optional map from source file path (from payload.unit.sourceFiles, relative to source root or verbatim) to the target file path (relative to target output root, inside payload.unit.targetPath) where Phase 4 code-migrator tasks should implement that source file.',
+  ),
+  designDecisions: z.array(InterfaceDesignDecisionSchema).default([]).describe(
+    'Explicit architectural decisions documenting source API families, lifecycle/resource-management mechanisms, or profile-excluded components intentionally replaced, consolidated, or omitted by this unit contract.',
   ),
 });
 
