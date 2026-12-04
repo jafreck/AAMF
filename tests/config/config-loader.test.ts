@@ -195,4 +195,26 @@ describe('Config Loader', () => {
     expect(config.options.kbIndex?.execution.allowSubprocessExecution).toBe(true);
     expect(config.options.tokenBudget).toBeGreaterThanOrEqual(2_000_000);
   });
+
+  it('loads the CoreCLR fixture with checkout-relative scope and large epoch tasks', async () => {
+    const fixtureDir = join(import.meta.dirname, '..', 'fixtures', 'coreclr-cpp-project');
+    const config = await loadConfig(join(fixtureDir, 'migration.config.json'));
+
+    expect(config.source.path).toBe(join(fixtureDir, 'runtime-src', 'runtime'));
+    expect(config.source.language).toBe('cpp');
+    expect(config.source.languages).toEqual(['cpp', 'c']);
+    expect(config.source.includePatterns).toEqual(['src/coreclr/**/*.{c,cc,cpp,cxx,h,hh,hpp,hxx,inl}']);
+    expect(config.source.entryPoints?.every(path => path.startsWith('src/coreclr/'))).toBe(true);
+    expect(config.target.outputPath).toBe(join(fixtureDir, 'tmp', 'coreclr-rust-output'));
+    expect(config.target.language).toBe('rust');
+    expect(config.options.maxLinesPerTask).toBeGreaterThanOrEqual(20_000);
+    expect(config.options.executionMode).toBe('sync-epoch');
+    expect(config.options.epochControl).toMatchObject({
+      levelsPerSync: 2,
+      testEveryNEpochs: 1,
+      respectCompilationUnitOrder: true,
+    });
+    expect(config.options.testWriterScope).toBe('per-epoch-unit');
+    expect(config.options.interfaceContracts?.enabled).toBe(true);
+  });
 });

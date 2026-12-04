@@ -1,0 +1,171 @@
+{
+  "projectName": "coreclr-to-rust",
+  "guidance": [
+    "Rewrite the native C/C++ CoreCLR implementation under src/coreclr in Rust. Do not wrap, embed, link against, or delegate execution to the original CoreCLR implementation.",
+    "Preserve ECMA-335 metadata and IL semantics, managed execution, JIT behavior, garbage collection, exception handling, threading, interop, and the public hosting/debugging/profiling contracts. Preserve observable behavior rather than mechanically transliterating C++.",
+    "Use an idiomatic Cargo workspace with dependency-ordered crates for runtime subsystems. Establish explicit interfaces between the VM, GC, JIT, metadata, PAL, and hosting layers before parallel implementation.",
+    "Prefer safe Rust. Isolate unavoidable unsafe code for JIT executable memory, GC object layout, ABI boundaries, platform services, and architecture-specific operations behind small documented abstractions with safety invariants and focused tests. OS FFI is permitted; using the original CLR as the implementation is not.",
+    "The source checkout root is dotnet/runtime so native compilation commands, generated headers, build support, licenses, and reference tests remain accessible. Only native sources under src/coreclr are migration tasks; do not rewrite Mono, the managed class libraries, SDK, or unrelated native libraries.",
+    "Treat System.Private.CoreLib and src/tests as reference inputs, not C++ migration tasks. Preserve assembly, generated-table, .def, and .inc semantics used by the native runtime, and explicitly plan platform/architecture branches that are not covered by the local compilation database.",
+    "Keep the upstream MIT license and applicable third-party notices. Use upstream runtime tests and managed test programs to validate the Rust runtime; passing Cargo tests alone is not evidence of full CLR compatibility.",
+    "At epoch boundaries, validate cross-crate contracts and repair integration failures before advancing. Never replace unimplemented runtime behavior with success-shaped stubs."
+  ],
+  "source": {
+    "path": "./runtime-src/runtime",
+    "language": "cpp",
+    "branch": "aamf-coreclr-fixture",
+    "languages": ["cpp", "c"],
+    "includePatterns": [
+      "src/coreclr/**/*.{c,cc,cpp,cxx,h,hh,hpp,hxx,inl}"
+    ],
+    "entryPoints": [
+      "src/coreclr/dlls/mscoree/exports.cpp",
+      "src/coreclr/vm/ceemain.cpp",
+      "src/coreclr/jit/ee_il_dll.cpp",
+      "src/coreclr/gc/gc.cpp",
+      "src/coreclr/pal/src/init/pal.cpp",
+      "src/coreclr/hosts/corerun/corerun.cpp"
+    ],
+    "excludePatterns": [
+      ".git",
+      ".dotnet",
+      ".nuget",
+      ".cache",
+      "artifacts",
+      "CMakeFiles",
+      "*.o",
+      "*.a",
+      "*.so",
+      "*.dylib",
+      "*.dll",
+      "*.exe",
+      "*.pdb"
+    ],
+    "nonCodeAssets": [
+      {
+        "path": "LICENSE.TXT",
+        "kind": "asset",
+        "targetPath": "LICENSE.TXT",
+        "notes": "Retain the upstream MIT license."
+      },
+      {
+        "path": "THIRD-PARTY-NOTICES.TXT",
+        "kind": "asset",
+        "targetPath": "THIRD-PARTY-NOTICES.TXT",
+        "notes": "Retain notices applicable to migrated runtime components."
+      },
+      {
+        "path": "src/coreclr/System.Private.CoreLib",
+        "kind": "asset",
+        "notes": "Managed core library reference; not part of the native C++ rewrite."
+      },
+      {
+        "path": "src/tests",
+        "kind": "fixture",
+        "notes": "Upstream managed/runtime tests for behavioral parity and future differential verification."
+      }
+    ]
+  },
+  "target": {
+    "language": "rust",
+    "framework": "stable",
+    "outputPath": "./tmp/coreclr-rust-output",
+    "buildCommand": "cargo build --workspace",
+    "testCommand": "cargo test --workspace",
+    "unitBuildCommand": "cargo build -p {unit}",
+    "unitTestCommand": "cargo test -p {unit}",
+    "formatCommand": "cargo fmt --all",
+    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings"
+  },
+  "options": {
+    "qualityPolicy": "strict",
+    "maxParallelAgents": 12,
+    "buildConcurrency": 1,
+    "maxRetriesPerTask": 4,
+    "maxLinesPerTask": 20000,
+    "tokenBudget": 2000000000,
+    "commandTimeout": 1800000,
+    "kbConstructionMode": "architecture-only",
+    "executionMode": "sync-epoch",
+    "testWriterScope": "per-epoch-unit",
+    "interfaceContracts": {
+      "enabled": true
+    },
+    "epochControl": {
+      "levelsPerSync": 2,
+      "testEveryNEpochs": 1,
+      "preferCompilationUnitClosure": false,
+      "respectCompilationUnitOrder": true,
+      "maxConvergenceIterations": 5
+    },
+    "dryRun": false,
+    "resume": false,
+    "git": {
+      "enabled": true,
+      "autoInit": true
+    },
+    "kbIndex": {
+      "embeddings": {
+        "enabled": false
+      },
+      "lsp": {
+        "enabled": false
+      },
+      "execution": {
+        "allowSubprocessExecution": true
+      },
+      "validation": {
+        "profile": "migration-grade",
+        "requiredGlobs": [
+          "src/coreclr/vm/ceemain.cpp",
+          "src/coreclr/gc/gc.cpp",
+          "src/coreclr/jit/ee_il_dll.cpp"
+        ],
+        "thresholds": {
+          "minCallRefs": 1
+        },
+        "requiredSymbols": [
+          {
+            "name": "EEStartup",
+            "path": "src/coreclr/vm/ceemain.cpp",
+            "kind": "function"
+          }
+        ]
+      }
+    }
+  },
+  "models": {
+    "default": "gemini-4-neon",
+    "failureRecovery": "gemini-4-neon",
+    "routing": {
+      "enabled": false
+    }
+  },
+  "agentBackend": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "effort": "medium",
+    "effortByAgent": {
+      "knowledge-builder": "max",
+      "migration-planner": "max",
+      "adjudicator": "max",
+      "interface-contract-designer": "max",
+      "code-migrator": "medium",
+      "parity-verifier": "max",
+      "test-writer": "medium",
+      "parity-failure-resolver": "max",
+      "final-parity-checker": "max",
+      "e2e-test-crafter": "max",
+      "documentation-writer": "low",
+      "idiomatic-reviewer": "max",
+      "idiomatic-planner": "max",
+      "idiomatic-refactorer": "medium"
+    },
+    "failureRecoveryEffort": "max",
+    "context": "long_context",
+    "timeout": 7200000,
+    "phaseTimeouts": {
+      "0": 14400000
+    }
+  }
+}

@@ -1,4 +1,8 @@
 import { describe, it, expect } from 'vitest';
+import { join } from 'node:path';
+import { loadConfig } from '../../../src/config/loader.js';
+import { AGENT_NAMES } from '../../../src/agents/registry.js';
+import { selectEffortForInvocation } from '../../../src/flow/steps/model-routing.js';
 import {
   classifyError,
   MigrationError,
@@ -118,6 +122,49 @@ function mockTask(overrides: Partial<MigrationTask> = {}): MigrationTask {
     ...overrides,
   };
 }
+
+describe('CoreCLR fixture invocation policy', () => {
+  it('uses Gemini 4 Neon for every scenario and task complexity', async () => {
+    const config = await loadConfig(join(
+      import.meta.dirname, '..', '..', 'fixtures', 'coreclr-cpp-project', 'migration.config.json',
+    ));
+    const ctx = mockContext({ config });
+
+    for (const agent of AGENT_NAMES) {
+      expect(selectModelForInvocation(ctx, undefined, agent).selectedModel).toBe('gemini-4-neon');
+      for (const complexity of ['simple', 'moderate', 'complex'] as const) {
+        const task = mockTask({
+          complexity,
+          lineRange: { start: 1, end: config.options.maxLinesPerTask },
+          dependencies: Array.from({ length: 10 }, (_, index) => `dependency-${index}`),
+        });
+        expect(selectModelForInvocation(ctx, task, agent).selectedModel).toBe('gemini-4-neon');
+      }
+    }
+    expect(getFailureRecoveryModel(ctx)).toBe('gemini-4-neon');
+  });
+
+  it('keeps planning and boundary recovery at max effort without slowing routine implementation', async () => {
+    const config = await loadConfig(join(
+      import.meta.dirname, '..', '..', 'fixtures', 'coreclr-cpp-project', 'migration.config.json',
+    ));
+    const ctx = mockContext({ config });
+    const task = mockTask({ complexity: 'complex', lineRange: { start: 1, end: 20_000 } });
+
+    for (const agent of [
+      'knowledge-builder', 'migration-planner', 'adjudicator', 'interface-contract-designer',
+      'parity-verifier', 'parity-failure-resolver', 'final-parity-checker', 'e2e-test-crafter',
+      'idiomatic-reviewer', 'idiomatic-planner',
+    ] as const) {
+      expect(selectEffortForInvocation(ctx, task, agent)).toBe('max');
+    }
+    for (const agent of ['code-migrator', 'test-writer', 'idiomatic-refactorer'] as const) {
+      expect(selectEffortForInvocation(ctx, task, agent)).toBe('medium');
+      expect(selectEffortForInvocation(ctx, task, agent, { isFailureRecovery: true })).toBe('max');
+    }
+    expect(selectEffortForInvocation(ctx, task, 'documentation-writer')).toBe('low');
+  });
+});
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
