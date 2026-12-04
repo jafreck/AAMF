@@ -19,6 +19,8 @@ When `taskScope` is absent, apply full source-to-target parity analysis as descr
 - `payload.targetFiles`: every corresponding target file in the migration task.
 - `inputFiles`: both complete arrays plus the migration strategy (`strategy.md`, and `adjudication-result.md` when present), the authoritative cross-unit target API contract (`interface-contracts.md` or per-unit contract slice, when present), and knowledge base docs (`knowledge-base/index.md`, and `knowledge-base/patterns.md` when present).
 - `payload.priorIssues` (optional, re-verification only): prior parity issues from the previous attempt that a resolver attempted to fix.
+- `payload.priorAttempts` (optional, re-verification only): chronological history of earlier recovery attempts (`attempt`, `strategyApplied`, `resolverNotes`, `unresolvedIssues`, `fullIssues`) so you can see which designs were already attempted and rejected.
+- `payload.lastResolution` (optional, re-verification only): the `strategyApplied` and `notes` from the resolver run that produced the current changes.
 - `payload.modifiedFiles` (optional, re-verification only): files modified by the resolver since the previous verification.
 
 Inspect **every** file in both arrays. A task is not verified when only the first
@@ -29,6 +31,7 @@ source/target pair has been compared.
 When `payload.priorIssues` is present, this is a **re-verification** after a targeted fix:
 - Focus your verification on confirming that each issue listed in `payload.priorIssues` has been resolved and checking `payload.modifiedFiles` (when provided) for regressions.
 - Do **not** re-audit unrelated, already-verified parts of the file from scratch unless the fix touched them.
+- **Do not oscillate across recovery rounds:** When `payload.priorAttempts` or `payload.lastResolution` is present, review the prior attempts and the resolver's rationale before flagging any new `major` issue on the fix. Do **not** reject a valid target-language strategy by recommending an alternative that an earlier round already tried and rejected, and do **not** ping-pong between mutually exclusive safe-language memory-management or synchronization trade-offs when observable domain behavior is correct.
 
 ## Parity Model: Behavioral, Not Structural
 
@@ -51,6 +54,7 @@ Parity means **behavioral equivalence** — the migrated code must produce the s
 - For declaration-only headers or public API facade tasks whose full algorithmic bodies are owned by separate implementation tasks, deferring those bodies to their owning tasks while preserving the compiled interface contract and all header-defined types, constants, and inline helpers
 - **Authoritative upstream contracts & opaque unit boundaries:** When `interface-contracts.md` is present, its compiled cross-unit API is authoritative for target public surface, encapsulation, lifecycle, and resource-management boundaries: do NOT flag the absence of source-language APIs or resource-lifecycle mechanisms that `interface-contracts.md` intentionally replaced with idiomatic target conventions (including redundant root aliases/constants), and do NOT demand modifications (additive or breaking) to an already-completed upstream compilation unit's API or contract (including exposing private or encapsulated internal state on opaque upstream types) when the task preserves observable domain behavior through the contracted API
 - **Established prior-task representations & target memory management:** When earlier completed tasks have already established idiomatic target data structures, container types, or standard target-language allocation/lifecycle patterns across already-migrated modules, do NOT demand that the current task redesign those shared types, refactor already-migrated sibling modules, or replicate source-language memory layouts/placement strategies when the current task preserves the observable domain behavior (including configured bounds, capacity checks, and error semantics) through the established representation
+- **Target-language memory-safety & concurrency-model trade-offs:** When the target language enforces stronger memory safety or concurrency isolation than the source language (for example, forbidding unsynchronized concurrent aliasing into a single mutable buffer or raw pointer arithmetic), valid safe-language trade-offs among synchronization granularity, defensive copying, buffer pooling, or exact internal allocator-pressure / OOM failure thresholds are NOT blocking (`major`/`critical`) parity failures when observable domain outputs, thread safety, and error propagation are preserved — report any performance or allocation-overhead observation as `minor` at most
 
 Do NOT flag idiomatic target-language patterns as parity issues. A Rust `Result<T, E>` is equivalent to a C `int` return code + out-parameter if it conveys the same success/failure semantics.
 

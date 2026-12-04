@@ -89,6 +89,8 @@ export const parityVerifierScenario = defineScenario({
     taskScope: TaskScopeSchema.optional(),
     taskPlanSlice: z.string().optional(),
     priorIssues: z.array(LooseObjectSchema).optional(),
+    priorAttempts: z.array(LooseObjectSchema).optional(),
+    lastResolution: LooseObjectSchema.optional(),
     modifiedFiles: PathArraySchema.optional(),
   }).passthrough(),
   outputSchema: ParityVerifierSchema,
@@ -101,6 +103,10 @@ export const parityVerifierScenario = defineScenario({
     const { sourceFiles, targetFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, true);
     const taskScope = helpers.getTaskScope(payload);
     const priorIssues = Array.isArray(payload?.priorIssues) ? payload.priorIssues : undefined;
+    const priorAttempts = Array.isArray(payload?.priorAttempts) ? payload.priorAttempts : undefined;
+    const lastResolution = payload?.lastResolution && typeof payload.lastResolution === 'object' && !Array.isArray(payload.lastResolution)
+      ? payload.lastResolution as Record<string, unknown>
+      : undefined;
     const modifiedFiles = helpers.getStringArray(payload?.modifiedFiles);
     return {
       inputFiles,
@@ -111,6 +117,8 @@ export const parityVerifierScenario = defineScenario({
         targetFiles,
         ...(taskScope ? { taskScope } : {}),
         ...(priorIssues && priorIssues.length > 0 ? { priorIssues } : {}),
+        ...(priorAttempts && priorAttempts.length > 0 ? { priorAttempts } : {}),
+        ...(lastResolution && Object.keys(lastResolution).length > 0 ? { lastResolution } : {}),
         ...(modifiedFiles.length > 0 ? { modifiedFiles } : {}),
       },
     };

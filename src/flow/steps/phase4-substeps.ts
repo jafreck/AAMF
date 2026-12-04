@@ -696,6 +696,8 @@ async function invokeParityVerifier(
   signal: AbortSignal,
   options?: {
     priorIssues?: Array<Record<string, unknown>>;
+    priorAttempts?: PriorRecoveryAttempt[];
+    lastResolution?: { strategyApplied?: string; notes?: string };
     modifiedFiles?: string[];
     attemptNumber?: number;
     maxAttempts?: number;
@@ -707,6 +709,10 @@ async function invokeParityVerifier(
     targetFiles: task.targetFiles,
     ...taskScopePayload(task, ctx.config.source.path, ctx),
     ...(options?.priorIssues && options.priorIssues.length > 0 ? { priorIssues: options.priorIssues } : {}),
+    ...(options?.priorAttempts && options.priorAttempts.length > 0 ? { priorAttempts: options.priorAttempts } : {}),
+    ...(options?.lastResolution && (options.lastResolution.strategyApplied || options.lastResolution.notes)
+      ? { lastResolution: options.lastResolution }
+      : {}),
     ...(options?.modifiedFiles && options.modifiedFiles.length > 0 ? { modifiedFiles: options.modifiedFiles } : {}),
   });
   const parityInv = buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id, task);
@@ -898,8 +904,24 @@ export async function runParityGateSubstep(
         );
       }
 
+      const structuredOutput = recoveryResult.extensions.structuredOutput as Record<string, unknown> | undefined;
+      const strategyApplied = typeof structuredOutput?.['strategyApplied'] === 'string' && structuredOutput['strategyApplied'].trim().length > 0
+        ? structuredOutput['strategyApplied'].trim()
+        : undefined;
+      const resolverNotes = typeof structuredOutput?.['notes'] === 'string' && structuredOutput['notes'].trim().length > 0
+        ? structuredOutput['notes'].trim()
+        : undefined;
+      const lastResolution = (strategyApplied || resolverNotes)
+        ? {
+            ...(strategyApplied ? { strategyApplied } : {}),
+            ...(resolverNotes ? { notes: resolverNotes } : {}),
+          }
+        : undefined;
+
       const reParityResult = await invokeParityVerifier(ctx, task, signal, {
         priorIssues: parityIssues.map(issue => ({ ...issue })),
+        ...(priorAttempts.length > 0 ? { priorAttempts: priorAttempts.map(a => ({ ...a })) } : {}),
+        ...(lastResolution ? { lastResolution } : {}),
         ...(resolverOutputFiles.length > 0 ? { modifiedFiles: resolverOutputFiles } : {}),
         attemptNumber: attempt + 1,
         maxAttempts: maxParityRetries + 1,
@@ -931,7 +953,14 @@ export async function runParityGateSubstep(
       }
       previousBlockingFingerprints = currentBlockingFingerprints;
       const unresolvedIssues = (storedResult?.issues ?? []).filter(i => i.severity !== 'minor').map(i => i.description);
-      priorAttempts.push({ attempt, issueCount: storedResult?.issues?.length ?? 0, unresolvedIssues, fullIssues: storedResult?.issues });
+      priorAttempts.push({
+        attempt,
+        issueCount: storedResult?.issues?.length ?? 0,
+        unresolvedIssues,
+        ...(strategyApplied ? { strategyApplied } : {}),
+        ...(resolverNotes ? { resolverNotes } : {}),
+        fullIssues: storedResult?.issues,
+      });
     }
     if (!parityPassed) {
       if (hasNonMinorParityIssues(ctx, task.id)) {

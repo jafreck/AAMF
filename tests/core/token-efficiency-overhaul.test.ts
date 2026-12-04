@@ -416,6 +416,108 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
     expect(seenVerifierContexts[0]?.payload?.modifiedFiles).toEqual(['src/auth.rs']);
   });
 
+  it('forwards lastResolution and priorAttempts history to parity-verifier on multi-round re-verification', async () => {
+    let resolverCalls = 0;
+    let verifierCalls = 0;
+    const seenVerifierContexts: AgentContext[] = [];
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'parity-failure-resolver') {
+        resolverCalls++;
+        return {
+          success: true,
+          extensions: {
+            outputParsed: true,
+            outputFiles: ['src/auth.rs'],
+            structuredOutput: {
+              status: 'completed',
+              outputFiles: ['src/auth.rs'],
+              strategyApplied: resolverCalls === 1 ? 'Use bounded buffer pool' : 'Use single ring buffer',
+              notes: resolverCalls === 1 ? 'Avoids per-job allocation' : 'Reuses byte capacity across restarts',
+            },
+          },
+        };
+      }
+      if (inv.agent === 'parity-verifier') {
+        verifierCalls++;
+        if (verifierCalls === 1) {
+          return {
+            success: true,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: ParityVerifierSchema.parse({
+                status: 'completed',
+                outputFiles: [],
+                parity: 'partial',
+                issues: [{
+                  severity: 'major',
+                  description: 'Pool reallocates on resize',
+                  details: 'Different issue fingerprint on round 1',
+                  sourceLocation: 'src/auth.c:20',
+                }],
+              }),
+            },
+          };
+        }
+        return {
+          success: true,
+          extensions: {
+            outputParsed: true,
+            structuredOutput: ParityVerifierSchema.parse({
+              status: 'completed',
+              outputFiles: [],
+              parity: 'pass',
+              issues: [],
+            }),
+          },
+        };
+      }
+      return {};
+    });
+
+    env = await setupFlowTestWithTasks(async (inv) => {
+      if (inv.agent === 'parity-verifier') {
+        seenVerifierContexts.push(JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext);
+      }
+      return baseLauncher(inv);
+    }, [sampleTask], { options: { maxRetriesPerTask: 4, qualityPolicy: 'strict' } });
+
+    env.ctx.parityResults.set(sampleTask.id, {
+      status: 'completed',
+      parity: 'partial',
+      issues: [{
+        severity: 'major',
+        description: 'Initial allocation issue',
+        details: 'Initial details',
+        sourceLocation: 'src/auth.c:10',
+      }],
+    });
+
+    await runParityGateSubstep(env.ctx, sampleTask, env.ctx.signal);
+    expect(resolverCalls).toBe(2);
+    expect(verifierCalls).toBe(2);
+
+    // Round 1 re-check gets lastResolution, no priorAttempts yet
+    expect(seenVerifierContexts[0]?.payload?.lastResolution).toEqual({
+      strategyApplied: 'Use bounded buffer pool',
+      notes: 'Avoids per-job allocation',
+    });
+    expect(seenVerifierContexts[0]?.payload?.priorAttempts).toBeUndefined();
+
+    // Round 2 re-check gets both lastResolution and round 1's priorAttempts entry
+    expect(seenVerifierContexts[1]?.payload?.lastResolution).toEqual({
+      strategyApplied: 'Use single ring buffer',
+      notes: 'Reuses byte capacity across restarts',
+    });
+    expect(seenVerifierContexts[1]?.payload?.priorAttempts).toEqual([
+      expect.objectContaining({
+        attempt: 1,
+        strategyApplied: 'Use bounded buffer pool',
+        resolverNotes: 'Avoids per-job allocation',
+        unresolvedIssues: ['Pool reallocates on resize'],
+      }),
+    ]);
+  });
+
   it('passes prior error feedback via remediationContext on code-migrator retries and does not duplicate kbEntry', async () => {
     const seenContexts: AgentContext[] = [];
     let calls = 0;
