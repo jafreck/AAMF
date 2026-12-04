@@ -50,37 +50,19 @@ export async function loadConfig(configPath: string): Promise<MigrationConfig> {
     );
   }
 
-    const config: MigrationConfig = {
-      ...result.data,
-      source: {
-        ...result.data.source,
-        path: resolve(baseDir, result.data.source.path),
-      },
-      target: {
-        ...result.data.target,
-        outputPath: resolve(baseDir, result.data.target.outputPath),
-      },
-    };
-
-    return deepFreeze(config);
-}
-
-/**
- * Create a mutable shallow-ish clone of a config, merging CLI overrides
- * into `options` without mutating the original.
- */
-export function applyOverrides(
-  config: MigrationConfig,
-  overrides: { dryRun?: boolean; resume?: boolean },
-): MigrationConfig {
-    return deepFreeze({
-    ...config,
-    options: {
-      ...config.options,
-      ...(overrides.dryRun !== undefined && { dryRun: overrides.dryRun }),
-      ...(overrides.resume !== undefined && { resume: overrides.resume }),
+  const config: MigrationConfig = {
+    ...result.data,
+    source: {
+      ...result.data.source,
+      path: resolve(baseDir, result.data.source.path),
     },
-  });
+    target: {
+      ...result.data.target,
+      outputPath: resolve(baseDir, result.data.target.outputPath),
+    },
+  };
+
+  return deepFreeze(config);
 }
 
 function deepFreeze<T>(value: T): T {

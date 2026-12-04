@@ -167,7 +167,7 @@ export async function buildE2eSuiteBatchesSubflow(
     });
   }
 
-  const maxConcurrency = ctx.config.options.maxE2eSuiteConcurrency ?? ctx.config.options.maxParallelAgents;
+  const maxConcurrency = ctx.config.execution.maxE2eSuiteConcurrency ?? ctx.config.execution.maxParallelAgents;
   const batches = partitionSuitesIntoSafeBatches(suites, ctx.config.target.outputPath, maxConcurrency);
 
   const nodes: FlowNode<MigrationFlowContext>[] = [];
@@ -320,15 +320,15 @@ export async function launchDocWriter(
 // ─── Helpers ──────────────────────────────────────────────────────────
 
 function createSuiteRetryRunner(ctx: MigrationFlowContext, signal: AbortSignal) {
-  const backoff = ctx.config.options.rateLimitBackoff;
+  const backoff = ctx.config.agent.rateLimitBackoff;
   const retryExec = new RetryExecutor(
     inv => launchAgentWithEvents(ctx, inv, signal),
     ctx.logger,
     { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
   );
   return (inv: ReturnType<typeof buildInvocation>) => retryExec.executeWithRetry(inv, {
-    maxAttempts: ctx.config.options.maxRetriesPerTask,
-    maxInfraRetries: backoff.maxInfraRetries,
+    maxAttempts: ctx.config.execution.maxRetriesPerTask,
+    maxInfraRetries: backoff.maxRetries,
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,
@@ -350,8 +350,8 @@ async function executeSingleSuite(
 }
 
 function assertSuiteBudgetAvailable(ctx: MigrationFlowContext, suiteId: string): void {
-  if (!ctx.config.options.tokenBudget) return;
-  const threshold = ctx.tokenTracker.checkThreshold(ctx.config.options.tokenBudget);
+  if (!ctx.config.execution.tokenBudget) return;
+  const threshold = ctx.tokenTracker.checkThreshold(ctx.config.execution.tokenBudget);
   if (threshold === 'exceeded') {
     assertPhaseSuccess({
       phase: 6,

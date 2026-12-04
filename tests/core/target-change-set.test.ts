@@ -195,7 +195,7 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
       outputPath: '', outputExists: false, extensions: {},
     }), {
-      options: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
+      target: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
 
     try {
@@ -250,7 +250,7 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
       outputPath: '', outputExists: false, extensions: {},
     }), {
-      options: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
+      target: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
 
     try {
@@ -296,7 +296,7 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
       outputPath: '', outputExists: false, extensions: {},
     }), {
-      options: { git: { enabled: true, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false } },
+      target: { git: { enabled: true, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
 
     try {
@@ -326,10 +326,8 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
       outputPath: '', outputExists: false, extensions: {},
     }), {
-      options: {
-        executionMode: 'per-task',
-        git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false },
-      },
+      target: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
+      pipeline: { migration: { mode: 'per-task' } },
     });
 
     try {
@@ -489,7 +487,7 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
       outputPath: '', outputExists: false, extensions: {},
     }), {
-      options: { git: { enabled: false, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false } },
+      target: { git: { enabled: false, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
 
     try {
@@ -549,10 +547,8 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       timedOut: false, duration: 1, stdout: '', stderr: '', tokenUsage: null,
       outputPath: '', outputExists: false, extensions: {},
     }), {
-      options: {
-        executionMode: 'per-task',
-        git: { enabled: true, autoInit: true, commitPerTask: false, allowEmptyTaskCommits: false },
-      },
+      target: { git: { enabled: true, autoInit: true, commitPerTask: false, allowEmptyTaskCommits: false } },
+      pipeline: { migration: { mode: 'per-task' } },
     });
 
     try {

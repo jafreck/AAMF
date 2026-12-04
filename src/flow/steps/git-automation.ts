@@ -39,28 +39,28 @@ export class GitPublicationError extends Error {
 }
 
 export function isGitAutomationEnabled(ctx: MigrationFlowContext): boolean {
-  return ctx.config.options.git?.enabled === true;
+  return ctx.config.target.git.enabled === true;
 }
 
 /**
  * Validate that Git automation settings are compatible with the configured
  * Phase 4 execution mode.
  *
- * When `options.git.enabled === true`, automatic Git publication requires a
+ * When `target.git.enabled === true`, automatic Git publication requires a
  * clean working tree across resumes and commits per accepted transaction.
- * Leaving `options.git.commitPerTask === false` in `per-task` mode skips
+ * Leaving `target.git.commitPerTask === false` in `per-task` mode skips
  * publishing accepted tasks, leaving uncommitted files in the working tree
  * that break subsequent resume preconditions.
  */
 export function assertValidGitConfiguration(config: MigrationConfig): void {
-  const gitCfg = config.options?.git;
-  if (gitCfg?.enabled !== true) return;
-  const executionMode = config.options?.executionMode ?? 'sync-epoch';
+  const gitCfg = config.target.git;
+  if (gitCfg.enabled !== true) return;
+  const executionMode = config.pipeline.migration.mode;
   if (executionMode === 'per-task' && gitCfg.commitPerTask === false) {
     throw new Error(
-      'Invalid Git automation configuration: options.git.enabled=true with options.git.commitPerTask=false ' +
-      'is incompatible with executionMode="per-task" because uncommitted per-task changes leave the target working tree dirty across resume. ' +
-      'Set options.git.commitPerTask=true, switch to executionMode="sync-epoch", or set options.git.enabled=false.',
+      'Invalid Git automation configuration: target.git.enabled=true with target.git.commitPerTask=false ' +
+      'is incompatible with pipeline.migration.mode="per-task" because uncommitted per-task changes leave the target working tree dirty across resume. ' +
+      'Set target.git.commitPerTask=true, switch to pipeline.migration.mode="sync-epoch", or set target.git.enabled=false.',
     );
   }
 }
@@ -137,7 +137,7 @@ export async function ensureGitRepositoryReady(
 ): Promise<void> {
   if (!isGitAutomationEnabled(ctx)) return;
   assertValidGitConfiguration(ctx.config);
-  const gitCfg = ctx.config.options.git;
+  const gitCfg = ctx.config.target.git;
   await ensureDir(ctx.config.target.outputPath);
   const outputPath = await resolveCanonicalPath(ctx.config.target.outputPath);
   const probe = await runGit(ctx, ['rev-parse', '--show-toplevel']);
@@ -147,7 +147,7 @@ export async function ensureGitRepositoryReady(
     if (!gitCfg?.autoInit) {
       throw new Error(
         `Automatic Git publication is enabled for ${ctx.config.target.outputPath}, ` +
-        'but it is not a Git repository and options.git.autoInit is false.',
+        'but it is not a Git repository and target.git.autoInit is false.',
       );
     }
     const init = await runGit(ctx, ['init']);
@@ -199,7 +199,7 @@ export async function ensureGitRepositoryReady(
       }
       throw new Error(
         `Automatic Git publication requires a clean initial working tree and index in ${ctx.config.target.outputPath}. ` +
-        'Commit or stash existing target changes, or set options.git.enabled=false (shadow-Git snapshots will still protect dirty files).',
+        'Commit or stash existing target changes, or set target.git.enabled=false (shadow-Git snapshots will still protect dirty files).',
       );
     }
   }
@@ -384,8 +384,8 @@ export async function finalizeTaskTransaction(
   onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
   completionRef?: TransactionCompletionRef,
 ): Promise<TransactionAcceptResult | undefined> {
-  const publish = isGitAutomationEnabled(ctx) && ctx.config.options.git?.commitPerTask !== false;
-  const allowEmpty = ctx.config.options.git?.allowEmptyTaskCommits ?? true;
+  const publish = isGitAutomationEnabled(ctx) && ctx.config.target.git.commitPerTask !== false;
+  const allowEmpty = ctx.config.target.git.allowEmptyTaskCommits ?? true;
   return finalizeAcceptedTransaction(ctx, scopeId, {
     commitMessage: `aamf: complete ${task.id} - ${task.name}`,
     allowEmpty,

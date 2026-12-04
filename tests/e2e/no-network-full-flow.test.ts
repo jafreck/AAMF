@@ -64,35 +64,38 @@ async function createFixture(options: { git?: boolean; executionMode?: 'per-task
       language: 'typescript',
       framework: 'none',
       outputPath: './target',
-    },
-    models: { default: 'scripted' },
-    options: {
-      qualityPolicy: 'strict',
-      maxParallelAgents: 2,
-      maxRetriesPerTask: 1,
-      maxLinesPerTask: 500,
-      invocationDelayMs: 0,
-      buildConcurrency: 1,
-      executionMode: options.executionMode ?? 'per-task',
-      reuseKb: false,
       git: {
         enabled: options.git ?? false,
         autoInit: true,
         commitPerTask: true,
         allowEmptyTaskCommits: false,
       },
-      idiomaticRefactor: { enabled: false },
-      kbIndex: {
-        logLevel: 'error',
-        embeddings: { enabled: false },
-        lsp: { enabled: false },
-        execution: { allowSubprocessExecution: true },
-      },
     },
-    agentBackend: {
+    agent: {
       runtime: 'copilot',
       cliCommand: 'must-not-run',
+      model: 'scripted',
       timeout: 5_000,
+      invocationDelayMs: 0,
+    },
+    kb: {
+      reuse: false,
+      logLevel: 'error',
+      embeddings: { enabled: false },
+      execution: { allowSubprocessExecution: true },
+    },
+    execution: {
+      maxParallelAgents: 2,
+      maxRetriesPerTask: 1,
+      buildConcurrency: 1,
+    },
+    pipeline: {
+      maxLinesPerTask: 500,
+      migration: {
+        mode: options.executionMode ?? 'per-task',
+        qualityPolicy: 'strict',
+      },
+      idiomaticRefactor: { enabled: false },
     },
     environment: { inheritShellPath: false, extraPath: [] },
   }, null, 2), 'utf-8');

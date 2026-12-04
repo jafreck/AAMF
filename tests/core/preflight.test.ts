@@ -259,16 +259,18 @@ describe('runPreflight', () => {
         outputPath: join(projectRoot, 'target'),
         buildCommand: 'fake-build',
         testCommand: 'fake-test',
+        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
       oracle: {
         captureCommand: 'fake-oracle capture',
         verifyCommand: 'fake-oracle verify',
       },
-      agentBackend: { runtime: 'copilot', cliCommand: 'fake-copilot', timeout: 300_000 },
-      options: {
-        maxLinesPerTask: 250,
+      agent: { runtime: 'copilot', cliCommand: 'fake-copilot', timeout: 300_000 },
+      execution: {
         tokenBudget: 100_000, // intentionally below expected forecast to exercise warning
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+      },
+      pipeline: {
+        maxLinesPerTask: 250,
       },
     });
 
@@ -355,11 +357,9 @@ describe('runPreflight', () => {
         outputPath: join(projectRoot, 'target'),
         buildCommand: 'missing-cargo build',
         testCommand: 'missing-cargo test',
-      },
-      agentBackend: { runtime: 'claude-code', cliCommand: 'missing-claude-cli', timeout: 300_000 },
-      options: {
         git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
+      agent: { runtime: 'claude-code', cliCommand: 'missing-claude-cli', timeout: 300_000 },
     });
 
     const report = await runPreflight({
@@ -391,11 +391,12 @@ describe('runPreflight', () => {
     const config = createMockConfig({
       projectName: 'preflight-skip',
       source: { path: sourceDir, language: 'python' },
-      target: { language: 'typescript', outputPath: join(projectRoot, 'target') },
-      agentBackend: { runtime: 'copilot', cliCommand: 'echo', timeout: 300_000 },
-      options: {
+      target: {
+        language: 'typescript',
+        outputPath: join(projectRoot, 'target'),
         git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
+      agent: { runtime: 'copilot', cliCommand: 'echo', timeout: 300_000 },
     });
 
     const skipped = await runPreflight({
@@ -463,11 +464,8 @@ describe('runPreflight', () => {
       JSON.stringify({
         projectName: 'preflight-e2e',
         source: { path: sourceDir, language: 'python', entryPoints: ['calc.py'] },
-        target: { language: 'typescript', outputPath: targetDir },
-        agentBackend: { runtime: 'copilot', cliCommand: 'echo' },
-        options: {
-          git: { enabled: false },
-        },
+        target: { language: 'typescript', outputPath: targetDir, git: { enabled: false } },
+        agent: { runtime: 'copilot', cliCommand: 'echo' },
       }, null, 2),
       'utf-8',
     );
@@ -520,11 +518,12 @@ describe('runPreflight', () => {
 
     const baseConfig = {
       projectName: 'preflight-assets',
-      target: { language: 'rust', outputPath: join(projectRoot, 'target') },
-      agentBackend: { runtime: 'copilot' as const, cliCommand: 'echo', timeout: 300_000 },
-      options: {
+      target: {
+        language: 'rust',
+        outputPath: join(projectRoot, 'target'),
         git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
+      agent: { runtime: 'copilot' as const, cliCommand: 'echo', timeout: 300_000 },
     };
 
     // Valid assets (both directory and file) + buildProfiles
@@ -619,7 +618,11 @@ describe('runPreflight', () => {
     const config = createMockConfig({
       projectName: 'preflight-oracle',
       source: { path: sourceDir, language: 'c' },
-      target: { language: 'rust', outputPath: join(projectRoot, 'target') },
+      target: {
+        language: 'rust',
+        outputPath: join(projectRoot, 'target'),
+        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+      },
       oracle: {
         policyCommand: 'fake-policy --check',
         unitVerifyCommands: {
@@ -627,10 +630,7 @@ describe('runPreflight', () => {
           fse: 'missing-fse-oracle --test',
         },
       },
-      agentBackend: { runtime: 'copilot', cliCommand: 'fake-cli', timeout: 300_000 },
-      options: {
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
-      },
+      agent: { runtime: 'copilot', cliCommand: 'fake-cli', timeout: 300_000 },
     });
 
     const report = await runPreflight({

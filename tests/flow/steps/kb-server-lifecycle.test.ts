@@ -105,7 +105,7 @@ describe('KB server failure policy', () => {
 
   it('scales MCP server session headroom with maxParallelAgents and logs effective bounds', async () => {
     env = await setupFlowTest(createMockLauncher(), {
-      options: { maxParallelAgents: 12 },
+      execution: { maxParallelAgents: 12 },
     });
     serverMocks.start.mockResolvedValue(undefined);
     const infoSpy = vi.spyOn(env.logger, 'info');
@@ -127,9 +127,9 @@ describe('KB server failure policy', () => {
     );
   });
 
-  it('uses at least 256 maxSessions for low concurrency and preserves explicit kbIndex.server overrides', async () => {
+  it('uses at least 256 maxSessions for low concurrency and preserves explicit kb.server overrides', async () => {
     env = await setupFlowTest(createMockLauncher(), {
-      options: { maxParallelAgents: 2 },
+      execution: { maxParallelAgents: 2 },
     });
     expect(resolveLoreServerOptions(env.ctx)).toMatchObject({
       maxSessions: 256,
@@ -139,14 +139,12 @@ describe('KB server failure policy', () => {
 
     await env.cleanup();
     env = await setupFlowTest(createMockLauncher(), {
-      options: {
-        maxParallelAgents: 12,
-        kbIndex: {
-          server: {
-            maxSessions: 128,
-            sessionIdleTimeoutMs: 0,
-            sessionSweepIntervalMs: 15_000,
-          },
+      execution: { maxParallelAgents: 12 },
+      kb: {
+        server: {
+          maxSessions: 128,
+          sessionIdleTimeoutMs: 0,
+          sessionSweepIntervalMs: 15_000,
         },
       },
     });

@@ -22,45 +22,45 @@
     "formatCommand": "dotnet format",
     "lintCommand": "dotnet format --verify-no-changes"
   },
-  "options": {
-    "qualityPolicy": "strict",
-    "maxParallelAgents": 3,
-    "maxRetriesPerTask": 2,
-    "maxLinesPerTask": 500,
-    "executionMode": "sync-epoch",
-    "epochControl": {
-      "levelsPerSync": 1,
-      "testEveryNEpochs": 1,
-      "preferCompilationUnitClosure": false,
-      "maxConvergenceIterations": 3
-    },
-    "tokenBudget": 500000,
-    "dryRun": false,
-    "resume": false,
-    "idiomaticRefactor": {
-      "enabled": true,
-      "maxIterations": 3
-    },
-    "kbIndex": {
-      "embeddings": {
-        "enabled": true
-      }
-    }
-  },
-  "models": {
-    "default": "claude-sonnet-5.5",
+  "agent": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "model": "claude-sonnet-5.5",
+    "effort": "high",
+    "timeout": 1800000,
     "routing": {
       "enabled": true,
-      "heavy": "claude-opus-5.5",
-      "critical": "claude-opus-5.5",
+      "heavy": { "model": "claude-opus-5.5" },
+      "critical": { "model": "claude-opus-5.5" },
       "heavyThreshold": 30,
       "criticalThreshold": 55
     }
   },
-  "agentBackend": {
-    "runtime": "copilot",
-    "cliCommand": "copilot",
-    "effort": "high",
-    "timeout": 1800000
+  "kb": {
+    "embeddings": {
+      "enabled": true
+    }
+  },
+  "execution": {
+    "maxParallelAgents": 3,
+    "maxRetriesPerTask": 2,
+    "tokenBudget": 500000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 500,
+    "migration": {
+      "mode": "sync-epoch",
+      "qualityPolicy": "strict",
+      "epochs": {
+        "levelsPerSync": 1,
+        "testEveryNEpochs": 1,
+        "preferCompilationUnitClosure": false,
+        "maxConvergenceIterations": 3
+      }
+    },
+    "idiomaticRefactor": {
+      "enabled": true,
+      "maxIterations": 3
+    }
   }
 }

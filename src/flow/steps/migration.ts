@@ -114,8 +114,8 @@ function sortTasksSccAware(
  * working tree; parallel generation happens inside sync-epoch transactions.
  */
 export function computePhase4Concurrency(ctx: MigrationFlowContext): number {
-  const mode = ctx.config.options.executionMode ?? 'sync-epoch';
-  return mode === 'per-task' ? 1 : ctx.config.options.maxParallelAgents;
+  const mode = ctx.config.pipeline.migration.mode;
+  return mode === 'per-task' ? 1 : ctx.config.execution.maxParallelAgents;
 }
 
 /**
@@ -160,7 +160,7 @@ export async function buildPhase4Subflow(
   }
 
   // 1b. Validate maxLinesPerTask
-  const maxLines = ctx.config.options.maxLinesPerTask;
+  const maxLines = ctx.config.pipeline.maxLinesPerTask;
   for (const task of tasks) {
     if (task.lineRange) continue;
     for (const src of task.sourceFiles) {
@@ -185,9 +185,9 @@ export async function buildPhase4Subflow(
     `projected cost: ${CostEstimator.formatCost(projected.total)} (${model})`,
   );
   await ctx.progress.appendEvent(`Phase 4 projection: ${taskCount} tasks, ~${CostEstimator.formatCost(projected.total)} estimated`);
-  if (ctx.config.options.tokenBudget) {
+  if (ctx.config.execution.tokenBudget) {
     const currentUsage = ctx.tokenTracker.getTotal();
-    if (currentUsage + estimatedTotalTokens > ctx.config.options.tokenBudget) {
+    if (currentUsage + estimatedTotalTokens > ctx.config.execution.tokenBudget) {
       ctx.logger.warn(
         `Projected Phase 4 usage (${estimatedTotalTokens.toLocaleString()}) plus current (${currentUsage.toLocaleString()}) exceeds budget`,
       );
@@ -200,7 +200,7 @@ export async function buildPhase4Subflow(
   ctx.phase4TaskGraph = { tasks: sortedTasks, compilationUnits };
 
   // 3. Build the nested Phase 4 flow
-  const executionMode = ctx.config.options.executionMode ?? 'sync-epoch';
+  const executionMode = ctx.config.pipeline.migration.mode;
   let plannedEpochs: Epoch[] = [];
   if (executionMode === 'sync-epoch') {
     const taskById = new Map(sortedTasks.map(t => [t.id, t]));
@@ -223,11 +223,11 @@ export async function buildPhase4Subflow(
         `Phase 4: reusing frozen epoch plan (${plannedEpochs.length} epoch(s)) from checkpoint`,
       );
     } else {
-      const respectUnitOrder = ctx.config.options.epochControl?.respectCompilationUnitOrder ?? true;
+      const respectUnitOrder = ctx.config.pipeline.migration.epochs.respectCompilationUnitOrder;
       plannedEpochs = computeEpochs(
         sortedTasks,
-        ctx.config.options.epochControl?.levelsPerSync ?? 2,
-        ctx.config.options.epochControl?.preferCompilationUnitClosure ?? true,
+        ctx.config.pipeline.migration.epochs.levelsPerSync,
+        ctx.config.pipeline.migration.epochs.preferCompilationUnitClosure,
         compilationUnits,
         respectUnitOrder,
       );
@@ -287,12 +287,12 @@ export async function buildPhase4Subflow(
   if (plannedEpochs.length > 0) {
     const epochTaskIds = plannedEpochs.map(ep => ep.tasks.map(t => t.id));
     await ctx.progress.setEpochPlan(epochTaskIds);
-    const testEveryN = ctx.config.options.epochControl?.testEveryNEpochs ?? 2;
+    const testEveryN = ctx.config.pipeline.migration.epochs.testEveryNEpochs;
     ctx.logger.info(
       `Phase 4 epoch plan: ${plannedEpochs.length} epoch(s) for ${sortedTasks.length} task(s) ` +
-      `(levelsPerSync=${ctx.config.options.epochControl?.levelsPerSync ?? 2}, ` +
+      `(levelsPerSync=${ctx.config.pipeline.migration.epochs.levelsPerSync}, ` +
       `testEvery=${testEveryN}, ` +
-      `compilationUnitClosure=${ctx.config.options.epochControl?.preferCompilationUnitClosure ?? true})`,
+      `compilationUnitClosure=${ctx.config.pipeline.migration.epochs.preferCompilationUnitClosure})`,
     );
     await ctx.progress.appendEvent(
       `Phase 4 epoch plan published: ${plannedEpochs.length} epoch(s) precomputed ahead of execution`,

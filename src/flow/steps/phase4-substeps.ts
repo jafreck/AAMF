@@ -114,7 +114,7 @@ export function isQuarantinablePhase4Error(
   error: unknown,
   signal?: AbortSignal,
 ): boolean {
-  if (ctx.config.options.onTaskExhaustion !== 'quarantine') return false;
+  if (ctx.config.pipeline.migration.onTaskExhaustion !== 'quarantine') return false;
   if (signal?.aborted || ctx.signal.aborted) return false;
   if (error instanceof BudgetExceededError) return false;
   if (!checkBudget(ctx)) return false;
@@ -503,11 +503,11 @@ export async function runMigrateSubstep(
   });
   const migratorInv = buildInvocation(ctx, 'code-migrator', migratorCtx, PHASE.MIGRATION, task.id, task);
   const fallbackModel = getFailureRecoveryModel(ctx);
-  const routing = ctx.config.models?.routing;
+  const routing = ctx.config.agent.routing;
   const initialRoutingDecision = routing?.enabled
     ? selectModelForInvocation(ctx, task, 'code-migrator') : undefined;
 
-  const backoff = ctx.config.options.rateLimitBackoff;
+  const backoff = ctx.config.agent.rateLimitBackoff;
   const retryExec = new RetryExecutor(
     invocation => launchAgentWithEvents(ctx, invocation, signal),
     ctx.logger,
@@ -516,8 +516,8 @@ export async function runMigrateSubstep(
 
   const retryPriorAttempts: PriorRecoveryAttempt[] = [...(remediationContext?.priorAttempts ?? [])];
   const migratorResult = await retryExec.executeWithRetry(migratorInv, {
-    maxAttempts: ctx.config.options.maxRetriesPerTask,
-    maxInfraRetries: backoff.maxInfraRetries,
+    maxAttempts: ctx.config.execution.maxRetriesPerTask,
+    maxInfraRetries: backoff.maxRetries,
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,
@@ -530,7 +530,7 @@ export async function runMigrateSubstep(
     onRetry: async (attempt, error) => {
       await recordRetryTarget(ctx, {
         scope: remediationContext?.failureKind === 'wave-convergence' ? 'wave' : 'task',
-        attempt, maxAttempts: ctx.config.options.maxRetriesPerTask,
+        attempt, maxAttempts: ctx.config.execution.maxRetriesPerTask,
         taskId: task.id, wave: remediationContext?.failureTarget.wave,
         check: remediationContext?.failureTarget.check ?? 'code-migrator', summary: error,
       });
@@ -574,15 +574,15 @@ export async function runMigrateSubstep(
         migratorInv.modelOverride = fallbackModel;
         ctx.logger.warn(`Switching ${task.id} code-migrator to fallback model: ${fallbackModel}`);
       } else if (initialRoutingDecision) {
-        const currentRouting = ctx.config.models?.routing;
+        const currentRouting = ctx.config.agent.routing;
         if (currentRouting) {
           const escalateAt = currentRouting.escalateOnRetryAttempt ?? 2;
           if (attempt >= escalateAt) {
             const targetTier = initialRoutingDecision.tier === 'normal'
               ? 'heavy' as const : initialRoutingDecision.tier === 'heavy' ? 'critical' as const : 'critical' as const;
             const escalatedModel = targetTier === 'critical'
-              ? (currentRouting.critical ?? currentRouting.heavy)
-              : currentRouting.heavy;
+              ? (currentRouting.critical?.model ?? currentRouting.heavy?.model)
+              : currentRouting.heavy?.model;
             if (escalatedModel) {
               const retryDecision = applyRoutingCaps(ctx, {
                 ...initialRoutingDecision, tier: targetTier, selectedModel: escalatedModel,
@@ -643,7 +643,7 @@ export async function runMigrateSubstep(
       migratorInv.outputPath = retryContext.outputPath;
       const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, taskId, {
         failureReport: lastError, sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-        attemptNumber: ctx.config.options.maxRetriesPerTask,
+        attemptNumber: ctx.config.execution.maxRetriesPerTask,
         ...taskScopePayload(task, ctx.config.source.path, ctx), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
       const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, task);
@@ -662,7 +662,7 @@ export async function runMigrateSubstep(
       reasonCode: 'task-retries-exhausted', taskId: task.id,
       check: remediationContext?.failureTarget.check ?? 'code-migrator',
       wave: remediationContext?.failureTarget.wave,
-      summary: migratorResult.error ?? `code-migrator failed after ${ctx.config.options.maxRetriesPerTask} retries`,
+      summary: migratorResult.error ?? `code-migrator failed after ${ctx.config.execution.maxRetriesPerTask} retries`,
     });
   }
   return { durationMs: migratorResult.duration };
@@ -782,8 +782,8 @@ export async function runTestWriterSubstep(
     ...taskScopePayload(task, ctx.config.source.path, ctx),
   });
   const testInv = buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id, task);
-  const backoff = ctx.config.options.rateLimitBackoff;
-  const maxTestWriterAttempts = Math.max(1, Math.min(2, ctx.config.options.maxRetriesPerTask));
+  const backoff = ctx.config.agent.rateLimitBackoff;
+  const maxTestWriterAttempts = Math.max(1, Math.min(2, ctx.config.execution.maxRetriesPerTask));
   const retryExec = new RetryExecutor(
     invocation => launchAgentWithEvents(ctx, invocation, signal),
     ctx.logger,
@@ -791,7 +791,7 @@ export async function runTestWriterSubstep(
   );
   const testResult = await retryExec.executeWithRetry(testInv, {
     maxAttempts: maxTestWriterAttempts,
-    maxInfraRetries: backoff.maxInfraRetries,
+    maxInfraRetries: backoff.maxRetries,
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,
@@ -822,7 +822,7 @@ export async function runParityGateSubstep(
   signal: AbortSignal,
 ): Promise<void> {
   const gateMode = getQualityGateMode(ctx);
-  const maxParityRetries = ctx.config.options.maxRetriesPerTask;
+  const maxParityRetries = ctx.config.execution.maxRetriesPerTask;
   let parityPassed = checkParityResult(ctx, task.id);
 
   if (!parityPassed && gateMode === 'enforce') {
@@ -972,7 +972,7 @@ export async function runParityGateSubstep(
       ctx.logger.info(`Parity for ${task.id} has only minor issues after retries, proceeding`);
     }
   } else if (!parityPassed) {
-    ctx.logger.warn(`Parity check failed for ${task.id}, deferring enforcement (qualityPolicy=${ctx.config.options.qualityPolicy})`);
+    ctx.logger.warn(`Parity check failed for ${task.id}, deferring enforcement (qualityPolicy=${ctx.config.pipeline.migration.qualityPolicy})`);
   }
 }
 
@@ -981,7 +981,7 @@ export async function runMinorRepassSubstep(
   task: MigrationTask,
   signal: AbortSignal,
 ): Promise<void> {
-  if (ctx.config.options.minorRepass !== true) return;
+  if (ctx.config.pipeline.migration.minorRepass !== true) return;
   const currentResult = ctx.parityResults.get(task.id);
   if (currentResult && currentResult.status !== 'needs-review' &&
     currentResult.issues.length > 0 && currentResult.issues.every(i => i.severity === 'minor')) {

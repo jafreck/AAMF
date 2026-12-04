@@ -165,19 +165,19 @@ function scipScopeFor(env: FlowTestEnv) {
 }
 
 function executionFor(env: FlowTestEnv) {
-  const execution = env.ctx.config.options.kbIndex?.execution;
+  const execution = env.ctx.config.kb.execution;
   return {
-    allowSubprocessExecution: execution?.allowSubprocessExecution ?? false,
-    allowBuildExecution: execution?.allowBuildExecution ?? false,
-    allowCustomIndexerCommands: execution?.allowCustomIndexerCommands ?? false,
-    allowCustomLspCommands: execution?.allowCustomLspCommands ?? false,
-    allowAutoInstall: execution?.allowAutoInstall ?? false,
-    allowedCwdRoots: (execution?.allowedCwdRoots ?? []).map(root => resolve(env.tempDir, root)),
+    allowSubprocessExecution: execution.allowSubprocessExecution ?? false,
+    allowBuildExecution: execution.allowBuildExecution ?? false,
+    allowCustomIndexerCommands: execution.allowCustomIndexerCommands ?? false,
+    allowCustomLspCommands: false,
+    allowAutoInstall: execution.allowAutoInstall ?? false,
+    allowedCwdRoots: (execution.allowedCwdRoots ?? []).map(root => resolve(env.tempDir, root)),
   };
 }
 
 function migrationGradePolicy(env: FlowTestEnv) {
-  const configured = env.ctx.config.options.kbIndex?.validation;
+  const configured = env.ctx.config.kb.validation;
   const requiredGlobs = [...new Set([
     ...(env.ctx.config.source.entryPoints ?? []),
     ...(configured?.requiredGlobs ?? []),
@@ -226,7 +226,7 @@ async function createKbHarness(overrides: Record<string, unknown> = {}): Promise
   const env = await setupFlowTest(createMockLauncher(), {
     ...typedOverrides,
     source: { path: 'source', ...typedOverrides.source },
-    options: { maxRetriesPerTask: 1, ...typedOverrides.options },
+    execution: { maxRetriesPerTask: 1, ...typedOverrides.execution },
   });
   await mkdir(join(env.tempDir, 'source'), { recursive: true });
   environments.push(env);
@@ -235,7 +235,7 @@ async function createKbHarness(overrides: Record<string, unknown> = {}): Promise
 
 async function fingerprintFor(env: FlowTestEnv): Promise<string> {
   const sourceRoot = join(env.tempDir, 'source');
-  const embeddings = env.ctx.config.options.kbIndex?.embeddings;
+  const embeddings = env.ctx.config.kb.embeddings;
   const embeddingModel = embeddings?.enabled
     ? (embeddings.model ?? 'Qwen/Qwen3-Embedding-0.6B')
     : undefined;
@@ -830,7 +830,7 @@ describe('buildKbIndex', () => {
   });
 
   it('reuses an existing KB only when its content fingerprint and validation match', async () => {
-    const env = await createKbHarness({ options: { reuseKb: true } });
+    const env = await createKbHarness({ kb: { reuse: true } });
     await writeFile(env.ctx.paths.kbDbFile, 'existing-kb');
     const expectedFingerprint = await fingerprintFor(env);
     loreMocks.getLoreMeta.mockReturnValue(expectedFingerprint);
@@ -859,9 +859,9 @@ describe('buildKbIndex', () => {
 
   it('initializes the configured embedding provider before serving a reused KB', async () => {
     const env = await createKbHarness({
-      options: {
-        reuseKb: true,
-        kbIndex: { embeddings: { enabled: true, model: 'test/cache-model' } },
+      kb: {
+        reuse: true,
+        embeddings: { enabled: true, model: 'test/cache-model' },
       },
     });
     await writeFile(env.ctx.paths.kbDbFile, 'existing-kb');
@@ -884,9 +884,9 @@ describe('buildKbIndex', () => {
 
   it('rebuilds a matching cache when configured embeddings were not persisted', async () => {
     const env = await createKbHarness({
-      options: {
-        reuseKb: true,
-        kbIndex: { embeddings: { enabled: true, model: 'test/cache-model' } },
+      kb: {
+        reuse: true,
+        embeddings: { enabled: true, model: 'test/cache-model' },
       },
     });
     await writeFile(env.ctx.paths.kbDbFile, 'existing-kb');
@@ -901,7 +901,7 @@ describe('buildKbIndex', () => {
   });
 
   it.each(['missing', 'v2'])('rebuilds a schema-compatible cache with a %s identity', async (identityKind) => {
-    const env = await createKbHarness({ options: { reuseKb: true } });
+    const env = await createKbHarness({ kb: { reuse: true } });
     await writeFile(env.ctx.paths.kbDbFile, 'legacy-kb');
     const currentFingerprint = await fingerprintFor(env);
     loreMocks.getLoreMeta.mockImplementation((_db, key) =>
@@ -922,13 +922,11 @@ describe('buildKbIndex', () => {
 
   it('persists and immediately reuses a post-build identity when Lore generates a compdb', async () => {
     const env = await createKbHarness({
-      options: {
-        reuseKb: true,
-        kbIndex: {
-          execution: {
-            allowSubprocessExecution: true,
-            allowBuildExecution: true,
-          },
+      kb: {
+        reuse: true,
+        execution: {
+          allowSubprocessExecution: true,
+          allowBuildExecution: true,
         },
       },
     });
@@ -1011,12 +1009,10 @@ describe('buildKbIndex', () => {
 
   it('rejects Lore widening indexer execution from a separate build grant', async () => {
     const env = await createKbHarness({
-      options: {
-        kbIndex: {
-          execution: {
-            allowSubprocessExecution: false,
-            allowBuildExecution: true,
-          },
+      kb: {
+        execution: {
+          allowSubprocessExecution: false,
+          allowBuildExecution: true,
         },
       },
     });
@@ -1032,7 +1028,7 @@ describe('buildKbIndex', () => {
     });
 
     await expect(buildKbIndex(env.flowCtx)).rejects.toThrow(
-      'Lore widened process execution beyond options.kbIndex.execution.allowSubprocessExecution',
+      'Lore widened process execution beyond kb.execution.allowSubprocessExecution',
     );
 
     expect(loreMocks.build).not.toHaveBeenCalled();
@@ -1049,23 +1045,20 @@ describe('buildKbIndex', () => {
         excludePatterns: ['vendor'],
       },
       target: { language: 'python' },
-      options: {
-        kbIndex: {
-          logLevel: 'info',
-          embeddings: { enabled: true, model: 'test/embedding-model' },
-          lsp: { enabled: false },
-          execution: { allowSubprocessExecution: true },
-          validation: {
-            requiredSymbols: [
-              { name: 'create', path: 'lib/create.c', kind: 'function' },
-              { name: 'create_advanced', path: 'lib/create.c', kind: 'function' },
-            ],
-            requiredCalls: [{
-              caller: { name: 'create', path: 'lib/create.c', kind: 'function' },
-              callee: { name: 'create_advanced', path: 'lib/create.c', kind: 'function' },
-              resolutionMethod: 'scip_definition',
-            }],
-          },
+      kb: {
+        logLevel: 'info',
+        embeddings: { enabled: true, model: 'test/embedding-model' },
+        execution: { allowSubprocessExecution: true },
+        validation: {
+          requiredSymbols: [
+            { name: 'create', path: 'lib/create.c', kind: 'function' },
+            { name: 'create_advanced', path: 'lib/create.c', kind: 'function' },
+          ],
+          requiredCalls: [{
+            caller: { name: 'create', path: 'lib/create.c', kind: 'function' },
+            callee: { name: 'create_advanced', path: 'lib/create.c', kind: 'function' },
+            resolutionMethod: 'scip_definition',
+          }],
         },
       },
     });
@@ -1126,10 +1119,8 @@ describe('buildKbIndex', () => {
 
   it('disposes a failed configured embedding provider and halts before indexing', async () => {
     const env = await createKbHarness({
-      options: {
-        kbIndex: {
-          embeddings: { enabled: true, model: 'broken/model' },
-        },
+      kb: {
+        embeddings: { enabled: true, model: 'broken/model' },
       },
     });
     loreMocks.providerInit.mockRejectedValue('model unavailable');
@@ -1146,7 +1137,7 @@ describe('buildKbIndex', () => {
   });
 
   it('rebuilds when a reusable database cannot be opened', async () => {
-    const env = await createKbHarness({ options: { reuseKb: true } });
+    const env = await createKbHarness({ kb: { reuse: true } });
     await writeFile(env.ctx.paths.kbDbFile, 'corrupt');
     loreMocks.openDb
       .mockImplementationOnce(() => { throw new Error('corrupt database'); })
@@ -1209,7 +1200,7 @@ describe('buildKbIndex', () => {
   it('rejects precomputed C indexes when Lore reports SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED under strict policy', async () => {
     const env = await createKbHarness({
       source: { language: 'c', languages: ['c'], includePatterns: ['src/**/*.{c,h}'] },
-      options: { kbIndex: { execution: { allowSubprocessExecution: true } } },
+      kb: { execution: { allowSubprocessExecution: true } },
     });
     await writeFile(env.ctx.paths.kbDbFile, 'last-valid-kb');
     loreMocks.validateIndex.mockReturnValue({
@@ -1262,7 +1253,7 @@ describe('buildKbIndex', () => {
   });
 
   it('rebuilds a matching cached index that fails migration-grade validation', async () => {
-    const env = await createKbHarness({ options: { reuseKb: true } });
+    const env = await createKbHarness({ kb: { reuse: true } });
     await writeFile(env.ctx.paths.kbDbFile, 'degraded-kb');
     loreMocks.getLoreMeta.mockReturnValue(await fingerprintFor(env));
     loreMocks.validateIndex
@@ -1286,7 +1277,7 @@ describe('buildKbIndex', () => {
 
   it('retries a failed index build only after the retry delay', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const env = await createKbHarness({ options: { maxRetriesPerTask: 2 } });
+    const env = await createKbHarness({ execution: { maxRetriesPerTask: 2 } });
     let markFirstAttemptStarted!: () => void;
     const firstAttemptStarted = new Promise<void>(resolve => {
       markFirstAttemptStarted = resolve;
@@ -1326,7 +1317,7 @@ describe('buildKbIndex', () => {
   });
 
   it('rejects a fulfilled build whose persisted index is degraded', async () => {
-    const env = await createKbHarness({ options: { maxRetriesPerTask: 3 } });
+    const env = await createKbHarness({ execution: { maxRetriesPerTask: 3 } });
     loreMocks.validateIndex.mockReturnValue({
       ...healthyReport(),
       ok: false,
@@ -1349,7 +1340,7 @@ describe('buildKbIndex', () => {
   });
 
   it('rejects and logs a SCIP build denied by host execution policy', async () => {
-    const env = await createKbHarness({ options: { maxRetriesPerTask: 3 } });
+    const env = await createKbHarness({ execution: { maxRetriesPerTask: 3 } });
     const report = {
       ...healthyReport(),
       ok: false,
@@ -1403,9 +1394,7 @@ describe('buildKbIndex', () => {
 
   it('does not mutate process.env.PATH during build (Lore handles hoisted SCIP bins per subprocess)', async () => {
     const env = await createKbHarness({
-      options: {
-        kbIndex: { execution: { allowSubprocessExecution: true } },
-      },
+      kb: { execution: { allowSubprocessExecution: true } },
     });
     const originalPath = process.env.PATH;
     const strippedPath = '/usr/bin:/bin';
@@ -1432,9 +1421,7 @@ describe('buildKbIndex', () => {
 
   it('restores PATH even when builder.build() throws under allowSubprocessExecution', async () => {
     const env = await createKbHarness({
-      options: {
-        kbIndex: { execution: { allowSubprocessExecution: true } },
-      },
+      kb: { execution: { allowSubprocessExecution: true } },
     });
     const originalPath = process.env.PATH;
     const strippedPath = '/usr/bin:/bin';
@@ -1451,9 +1438,7 @@ describe('buildKbIndex', () => {
 
   it('does not augment PATH when allowSubprocessExecution is false', async () => {
     const env = await createKbHarness({
-      options: {
-        kbIndex: { execution: { allowSubprocessExecution: false } },
-      },
+      kb: { execution: { allowSubprocessExecution: false } },
     });
     const originalPath = process.env.PATH;
     const strippedPath = '/usr/bin:/bin';

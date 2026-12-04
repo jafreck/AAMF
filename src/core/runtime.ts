@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import pLimit from 'p-limit';
-import { loadConfig, applyOverrides } from '../config/loader.js';
+import { loadConfig } from '../config/loader.js';
 import { isParityVerifierExecuteEnabled, MigrationConfig } from '../config/schema.js';
 import { CheckpointManager, deriveCompletedPhases, deriveCurrentPhase } from './checkpoint.js';
 import { AgentLauncher } from './agent-launcher.js';
@@ -149,6 +149,8 @@ export class MigrationRuntime {
   private progressDir!: string;
   private paths!: ReturnType<typeof buildRuntimePaths>;
   private projectRoot!: string;
+  private dryRun = false;
+  private resume = false;
   private phase?: number;
   private fromPhase?: number;
   private runId!: string;
@@ -168,14 +170,11 @@ export class MigrationRuntime {
 
   async initialize(options: RuntimeOptions): Promise<void> {
     // 1. Load config
-    const rawConfig = await loadConfig(options.configPath);
+    this.config = await loadConfig(options.configPath);
     this.projectRoot = dirname(resolve(options.configPath));
 
-    // Apply CLI overrides immutably
-    this.config = applyOverrides(rawConfig, {
-      dryRun: options.dryRun,
-      resume: options.resume,
-    });
+    this.dryRun = Boolean(options.dryRun);
+    this.resume = Boolean(options.resume);
     this.phase = options.phase;
     this.fromPhase = options.fromPhase;
 
@@ -267,7 +266,7 @@ export class MigrationRuntime {
     const impliedResume = this.fromPhase !== undefined;
     let startupTargetChanges: TargetChangeSetManager | undefined;
     let recoveredBeforeLoad: import('./target-change-set.js').TargetChangeRecovery | undefined;
-    if (!this.config.options.dryRun) {
+    if (!this.dryRun) {
       const createTargetChanges = this.dependencies.createTargetChanges
         ?? ((...args: ConstructorParameters<typeof TargetChangeSetManager>) => new TargetChangeSetManager(...args));
       startupTargetChanges = createTargetChanges(
@@ -287,7 +286,7 @@ export class MigrationRuntime {
         );
       }
     }
-    if (!this.config.options.dryRun && !this.config.options.resume && !impliedResume) {
+    if (!this.dryRun && !this.resume && !impliedResume) {
       await clearFreshRunArtifacts(this.paths, {
         preserveKb: true,
       });
@@ -298,17 +297,17 @@ export class MigrationRuntime {
             sourcePath: await canonicalizeTargetPath(this.config.source.path),
             targetOutputPath: await canonicalizeTargetPath(this.config.target.outputPath),
             targetLanguage: this.config.target.language,
-            executionMode: this.config.options.executionMode ?? 'sync-epoch',
+            executionMode: this.config.pipeline.migration.mode,
           }
         : undefined;
     await this.checkpoint.load(this.config.projectName, {
-      fresh: !this.config.options.resume && !impliedResume,
-      reuseKb: this.config.options.reuseKb,
+      fresh: !this.resume && !impliedResume,
+      reuseKb: this.config.kb.reuse,
       ...(expectedIdentity ? { expectedIdentity } : {}),
     });
     if (
       recoveredBeforeLoad?.outcome === 'rolled-back' &&
-      (this.config.options.resume || impliedResume)
+      (this.resume || impliedResume)
     ) {
       await this.invalidateRecoveredChangeSet(recoveredBeforeLoad, startupTargetChanges);
     }
@@ -319,7 +318,7 @@ export class MigrationRuntime {
     }
 
     // Initialize progress
-    if (!this.config.options.resume && !impliedResume) {
+    if (!this.resume && !impliedResume) {
       await this.progress.initialize(this.config);
     } else {
       // Reconstruct progress state from checkpoint on resume
@@ -328,9 +327,9 @@ export class MigrationRuntime {
     }
 
     // Dry run: validate config (+ lightweight toolchain check when fully initialized)
-    if (this.config.options.dryRun) {
+    if (this.dryRun) {
       this.logger.info('Dry run mode — config validated, no migration will be performed');
-      if (this.projectRoot && this.config.source && this.config.target && this.config.agentBackend) {
+      if (this.projectRoot && this.config.source && this.config.target && this.config.agent) {
         const preflight = await runPreflight({
           config: this.config,
           projectRoot: this.projectRoot,
@@ -378,14 +377,14 @@ export class MigrationRuntime {
     const costEstimator = new CostEstimator();
     const reportGenerator = new ReportGenerator();
     const contextBuilder = new ContextBuilder(this.config, this.progressDir, this.paths);
-    const bc = this.config.options.buildConcurrency ?? 1;
-    const buildLimiter = pLimit(bc === 0 ? this.config.options.maxParallelAgents : bc);
+    const bc = this.config.execution.buildConcurrency ?? 1;
+    const buildLimiter = pLimit(bc === 0 ? this.config.execution.maxParallelAgents : bc);
     const gitLimiter = pLimit(1);
     this.abortController = new AbortController();
     const terminateActiveProcesses = () => this.terminateActiveProcesses();
 
     // Target codebase indexer
-    const targetExecution = this.config.options.kbIndex?.execution;
+    const targetExecution = this.config.kb.execution;
     const targetIndexer = new TargetIndexer(
       this.paths.kbTargetDbFile,
       this.config.target.outputPath,
@@ -466,7 +465,7 @@ export class MigrationRuntime {
       ) {
         await publishAcceptedTransaction(flowContext, recoveredBeforeLoad.scopeId);
       }
-      const resuming = Boolean(this.config.options.resume || impliedResume);
+      const resuming = Boolean(this.resume || impliedResume);
       if (resuming) {
         if (isMidEpochBatch) {
           if (this.fromPhase === undefined || this.fromPhase > 4) {
@@ -527,8 +526,8 @@ export class MigrationRuntime {
 
     // Select the flow definition — truncate if --phase was specified
     const fullFlow = createMigrationFlow({
-      finalParityMaxIterations: this.config.options.finalParityMaxIterations,
-      idiomaticMaxIterations: this.config.options.idiomaticRefactor?.maxIterations,
+      finalParityMaxIterations: this.config.pipeline.finalParity.maxIterations,
+      idiomaticMaxIterations: this.config.pipeline.idiomaticRefactor?.maxIterations,
     });
     const flow = this.phase != null
       ? buildFlowUpToPhase(this.phase, fullFlow)
@@ -863,7 +862,7 @@ export class MigrationRuntime {
     await stateLock.acquire();
     this.runLock = stateLock;
 
-    if (!this.config.options.dryRun) {
+    if (!this.dryRun) {
       const { canonicalTargetPath, lockPath } = await resolveCanonicalTargetLockPath(
         this.config.target.outputPath,
       );
@@ -941,7 +940,7 @@ export class MigrationRuntime {
         console.log(`Current Run Cost: ${CostEstimator.formatCost(currentRun.costUsd)}`);
       }
     } else {
-      const model = this.config.models?.default ?? 'claude-sonnet-5.5';
+      const model = this.config.agent.model ?? 'claude-sonnet-5.5';
       const estimator = new CostEstimator();
       const cost = estimator.estimateFromTotal(model, result.tokenUsage.total);
       console.log(`Estimated Cost: ${CostEstimator.formatCost(cost.total)}`);

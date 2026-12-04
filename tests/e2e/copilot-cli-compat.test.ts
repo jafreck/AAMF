@@ -70,10 +70,10 @@ describe.skipIf(!runCliCompat)('Copilot CLI compatibility smoke test', () => {
         projectName: 'copilot-cli-compat',
         source: { path: './source', language: 'python' },
         target: { language: 'typescript', outputPath: './target' },
-        models: { default: 'claude-haiku-5.5' },
-        agentBackend: {
+        agent: {
           runtime: 'copilot',
           cliCommand: 'copilot',
+          model: 'claude-haiku-5.5',
           timeout: 180_000,
         },
       }, null, 2),

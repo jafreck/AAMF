@@ -163,8 +163,8 @@ describe('createMockConfig', () => {
     expect(config.projectName).toBe('test-project');
     expect(config.source.language).toBe('python');
     expect(config.target.language).toBe('typescript');
-    expect(config.options.maxParallelAgents).toBeGreaterThan(0);
-    expect(config.options.dryRun).toBe(false);
+    expect(config.execution.maxParallelAgents).toBeGreaterThan(0);
+    expect(config.target.git.enabled).toBe(false);
   });
 
   it('should apply overrides', () => {

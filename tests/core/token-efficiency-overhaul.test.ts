@@ -168,7 +168,7 @@ describe('T1 — Context JSON compaction, per-unit contracts, and prompt dedupli
       }
       return baseLauncher(inv);
     }, {
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
 
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
@@ -254,7 +254,7 @@ describe('T2 — Deterministic and architecture-only Phase 2 KB modes', () => {
 
   it('generates complete deterministic KB with zero LLM invocations in deterministic mode', async () => {
     env = await setupFlowTest(createMockLauncher(), {
-      options: { kbConstructionMode: 'deterministic' },
+      kb: { constructionMode: 'deterministic' },
     });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(sampleSummary));
@@ -280,7 +280,7 @@ describe('T2 — Deterministic and architecture-only Phase 2 KB modes', () => {
       await writeFile(join(env!.ctx.paths.knowledgeBaseDir, 'index.md'), '# Index\n');
       return baseLauncher(inv);
     }, {
-      options: { kbConstructionMode: 'architecture-only' },
+      kb: { constructionMode: 'architecture-only' },
     });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(sampleSummary));
@@ -334,7 +334,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
         };
       }
       return {};
-    }), [sampleTask], { options: { maxRetriesPerTask: 3, qualityPolicy: 'strict' } });
+    }), [sampleTask], { execution: { maxRetriesPerTask: 3 }, pipeline: { migration: { qualityPolicy: 'strict' } } });
 
     env.ctx.parityResults.set(sampleTask.id, {
       status: 'completed',
@@ -395,7 +395,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
         seenVerifierContexts.push(JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext);
       }
       return baseLauncher(inv);
-    }, [sampleTask], { options: { maxRetriesPerTask: 4, qualityPolicy: 'strict' } });
+    }, [sampleTask], { execution: { maxRetriesPerTask: 4 }, pipeline: { migration: { qualityPolicy: 'strict' } } });
 
     env.ctx.parityResults.set(sampleTask.id, {
       status: 'completed',
@@ -479,7 +479,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
         seenVerifierContexts.push(JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext);
       }
       return baseLauncher(inv);
-    }, [sampleTask], { options: { maxRetriesPerTask: 4, qualityPolicy: 'strict' } });
+    }, [sampleTask], { execution: { maxRetriesPerTask: 4 }, pipeline: { migration: { qualityPolicy: 'strict' } } });
 
     env.ctx.parityResults.set(sampleTask.id, {
       status: 'completed',
@@ -536,9 +536,9 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
       }
       return baseLauncher(inv);
     }, [sampleTask], {
-      options: {
-        maxRetriesPerTask: 3,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+      execution: { maxRetriesPerTask: 3 },
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
       },
     });
 
@@ -576,7 +576,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
       projectName: 'demo',
       source: { path: '/src', language: 'c' },
       target: { language: 'rust', outputPath: '/out' },
-      options: { executionMode: 'per-task' },
+      pipeline: { migration: { mode: 'per-task' } },
     });
     expect(isParityVerifierExecuteEnabled(perTaskConfig)).toBe(true);
 
@@ -602,10 +602,12 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
       { ...sampleTask, id: 'task-c', sourceFiles: ['src/c.c'], targetFiles: ['src/c.rs'], compilationUnit: 'app' },
     ];
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-      options: {
-        executionMode: 'sync-epoch',
-        testWriterScope: 'per-epoch-unit',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          testWriterScope: 'per-epoch-unit',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
       },
     });
 
@@ -651,28 +653,28 @@ describe('T4 — Model/effort/context routing, (effort,context) backend cache, a
 
   it('routes models byAgent/byComplexity, effort by precedence, and dynamic longContextLineThreshold', async () => {
     env = await setupFlowTest(createMockLauncher(), {
-      models: {
-        default: 'claude-sonnet-4.5',
-        byAgent: { 'test-writer': 'claude-haiku-4.5' },
-        byComplexity: { simple: 'gpt-4o-mini', complex: 'claude-opus-4.5' },
+      agent: {
+        runtime: 'copilot',
+        model: 'claude-sonnet-4.5',
+        effort: 'medium',
+        context: 'long_context',
+        longContextLineThreshold: 400,
+        byAgent: {
+          'test-writer': { model: 'claude-haiku-4.5' },
+          'documentation-writer': { effort: 'low' },
+          'migration-planner': { context: 'long_context' },
+        },
+        byComplexity: {
+          simple: { model: 'gpt-4o-mini', effort: 'minimal' },
+          complex: { model: 'claude-opus-4.5', effort: 'high' },
+        },
+        failureRecovery: { effort: 'xhigh' },
         routing: {
           enabled: true,
-          heavy: 'claude-sonnet-4.5',
-          critical: 'claude-opus-4.5',
-          normalEffort: 'low',
-          heavyEffort: 'medium',
-          criticalEffort: 'high',
+          normal: { effort: 'low' },
+          heavy: { model: 'claude-sonnet-4.5', effort: 'medium' },
+          critical: { model: 'claude-opus-4.5', effort: 'high' },
         },
-      },
-      agentBackend: {
-        runtime: 'copilot',
-        effort: 'medium',
-        effortByAgent: { 'documentation-writer': 'low' },
-        effortByComplexity: { simple: 'minimal', complex: 'high' },
-        failureRecoveryEffort: 'xhigh',
-        context: 'long_context',
-        contextByAgent: { 'migration-planner': 'long_context' },
-        longContextLineThreshold: 400,
       },
     });
 
@@ -807,7 +809,7 @@ describe('Adversarial review regression checks (T1–T4)', () => {
     expect(modContent).toContain('| `src/a.c` | 40 | 2 |');
 
     env = await setupFlowTest(createMockLauncher(), {
-      options: { kbConstructionMode: 'architecture-only' },
+      kb: { constructionMode: 'architecture-only' },
     });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(summary));
@@ -879,19 +881,18 @@ describe('Adversarial review regression checks (T1–T4)', () => {
       }
       return baseLauncher(inv);
     }, [task], {
-      models: {
-        default: 'claude-sonnet-4.5',
+      agent: {
+        model: 'claude-sonnet-4.5',
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
         routing: {
           enabled: true,
-          heavy: 'claude-opus-4.5',
-          normalEffort: 'low',
-          heavyEffort: 'high',
+          normal: { effort: 'low' },
+          heavy: { model: 'claude-opus-4.5', effort: 'high' },
           escalateOnRetryAttempt: 2,
         },
       },
-      options: {
+      execution: {
         maxRetriesPerTask: 3,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
       },
     });
 
@@ -966,10 +967,12 @@ describe('Adversarial review regression checks (T1–T4)', () => {
       },
     ];
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-      options: {
-        executionMode: 'sync-epoch',
-        testWriterScope: 'per-epoch-unit',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          testWriterScope: 'per-epoch-unit',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
       },
     });
     const subflow = await buildPhase4Subflow(env.flowCtx);
@@ -999,25 +1002,24 @@ describe('Adversarial review regression checks (T1–T4)', () => {
       parityChecks: [],
     };
     env = await setupFlowTest(createMockLauncher(), {
-      models: {
-        default: 'claude-sonnet-4.5',
-        byAgent: { 'parity-verifier': 'claude-haiku-4.5' },
+      agent: {
+        runtime: 'copilot',
+        model: 'claude-sonnet-4.5',
+        effort: 'medium',
+        context: 'long_context',
+        byAgent: {
+          'parity-verifier': { model: 'claude-haiku-4.5', effort: 'low' },
+          'documentation-writer': { effort: 'low' },
+          'test-writer': { context: null },
+        },
         routing: {
           enabled: true,
-          heavy: 'claude-sonnet-4.5',
-          critical: 'claude-opus-4.5',
-          normalEffort: 'medium',
-          heavyEffort: 'high',
+          normal: { effort: 'medium' },
+          heavy: { model: 'claude-sonnet-4.5', effort: 'high' },
+          critical: { model: 'claude-opus-4.5' },
           heavyThreshold: 30,
           criticalThreshold: 60,
         },
-      },
-      agentBackend: {
-        runtime: 'copilot',
-        effort: 'medium',
-        effortByAgent: { 'documentation-writer': 'low', 'parity-verifier': 'low' },
-        context: 'long_context',
-        contextByAgent: { 'test-writer': null },
       },
     });
 

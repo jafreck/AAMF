@@ -196,7 +196,7 @@ export async function runPhase3Reproject(
     const graphResult = await buildTaskGraph({
       kbDbPath: ctx.paths.kbDbFile,
       sourceRoot: canonicalSourceRoot,
-      maxLinesPerTask: ctx.config.options.maxLinesPerTask,
+      maxLinesPerTask: ctx.config.pipeline.maxLinesPerTask,
       targetLanguage: ctx.config.target.language,
       outputPath: ctx.config.target.outputPath,
       compilationUnits: units,
@@ -316,7 +316,7 @@ export async function runPhase3Scaffold(
 export function shouldRunPhase3Contracts(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): boolean {
-  return flowCtx.context.config.options.interfaceContracts?.enabled === true;
+  return flowCtx.context.config.pipeline.interfaceContracts?.enabled === true;
 }
 
 function collectUpstreamContracts(
@@ -528,7 +528,7 @@ export async function buildPhase3ContractsSubflow(
             `(${i + 1}/${orderedUnits.length}, ${upstreamContracts.length} upstream contract(s))…`,
           );
 
-          const maxContractAttempts = Math.max(1, innerCtx.config.options.maxRetriesPerTask);
+          const maxContractAttempts = Math.max(1, innerCtx.config.execution.maxRetriesPerTask);
           let buildFailure: { error: string; logPath?: string; attempt: number } | undefined;
           let parsedData: ReturnType<typeof InterfaceContractDesignerSchema.parse> | undefined;
           let unitOutputFiles: string[] = [];

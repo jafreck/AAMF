@@ -272,7 +272,7 @@ export async function rebuildTargetIndexWithScip(
   logContext: string,
 ): Promise<void> {
   if (!ctx.targetIndexer) return;
-  if (ctx.config.options.kbIndex?.execution?.allowSubprocessExecution !== true) return;
+  if (ctx.config.kb.execution.allowSubprocessExecution !== true) return;
   await ctx.gitLimiter(async () => {
     try {
       await ctx.targetIndexer!.rebuildWithScip();
@@ -298,7 +298,7 @@ export async function runParallelInvocations(
     launcher?: (invocation: AgentInvocation) => Promise<AgentResult>;
   },
 ): Promise<AgentResult[]> {
-  const concurrency = options.concurrency ?? ctx.config.options.maxParallelAgents ?? 3;
+  const concurrency = options.concurrency ?? ctx.config.execution.maxParallelAgents ?? 3;
   const launcher = options.launcher ?? (inv => launchAgentWithEvents(ctx, inv, options.signal));
   const executor = new ParallelExecutor(concurrency, launcher, ctx.logger);
   const results = await executor.executeAll(invocations);
@@ -309,29 +309,29 @@ export async function runParallelInvocations(
 // ─── Quality Gate & Budget Helpers ─────────────────────────────────────
 
 export function getQualityGateMode(ctx: MigrationFlowContext): QualityGateMode {
-  return ctx.config.options.qualityPolicy === 'advisory' ? 'advisory' : 'enforce';
+  return ctx.config.pipeline.migration.qualityPolicy === 'advisory' ? 'advisory' : 'enforce';
 }
 
 /** Returns true if budget is OK, false if exceeded. */
 export function checkBudget(ctx: MigrationFlowContext): boolean {
-  if (!ctx.config.options.tokenBudget) return true;
-  const threshold = ctx.tokenTracker.checkThreshold(ctx.config.options.tokenBudget);
+  if (!ctx.config.execution.tokenBudget) return true;
+  const threshold = ctx.tokenTracker.checkThreshold(ctx.config.execution.tokenBudget);
   if (threshold === 'exceeded') {
     ctx.logger.event({
       type: 'budget-exceeded',
       usage: ctx.tokenTracker.getTotal(),
-      budget: ctx.config.options.tokenBudget,
+      budget: ctx.config.execution.tokenBudget,
     });
     return false;
   }
   if (threshold === 'warning') {
     const pct = Math.round(
-      (ctx.tokenTracker.getTotal() / ctx.config.options.tokenBudget) * 100,
+      (ctx.tokenTracker.getTotal() / ctx.config.execution.tokenBudget) * 100,
     );
     ctx.logger.event({
       type: 'budget-warning',
       usage: ctx.tokenTracker.getTotal(),
-      budget: ctx.config.options.tokenBudget,
+      budget: ctx.config.execution.tokenBudget,
       percentage: pct,
     });
   }
@@ -340,7 +340,7 @@ export function checkBudget(ctx: MigrationFlowContext): boolean {
 
 /**
  * Enforce the configured token budget immediately, failing the phase with a
- * {@link MigrationError} if usage already exceeds `options.tokenBudget`.
+ * {@link MigrationError} if usage already exceeds `execution.tokenBudget`.
  */
 export function assertBudgetAvailable(
   ctx: MigrationFlowContext,
@@ -350,7 +350,7 @@ export function assertBudgetAvailable(
 ): void {
   if (!checkBudget(ctx)) {
     const usage = ctx.tokenTracker.getTotal();
-    const budget = ctx.config.options.tokenBudget ?? 0;
+    const budget = ctx.config.execution.tokenBudget ?? 0;
     throw new BudgetExceededError(phase, phaseName, {
       phase,
       name: phaseName,

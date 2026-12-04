@@ -188,7 +188,7 @@ async function initializeKbEmbedder(
   lore: LoreModule,
   embeddingModelName: string | undefined,
 ): Promise<void> {
-  const embCfg = ctx.config.options.kbIndex?.embeddings;
+  const embCfg = ctx.config.kb.embeddings;
   if (!embCfg?.enabled || ctx.embedder) return;
   const model = embeddingModelName ?? lore.DEFAULT_EMBEDDING_MODEL;
   ctx.logger.info(`Embeddings enabled (model: ${model})`);
@@ -267,7 +267,7 @@ export async function buildKbIndex(
   const lore = await loadLore();
 
   // ── Fingerprint guard (read-only) ──
-  if (ctx.config.options.reuseKb && await fileExists(kbDbPath)) {
+  if (ctx.config.kb.reuse && await fileExists(kbDbPath)) {
     try {
       const db = lore.openReadOnly(kbDbPath);
       try {
@@ -300,7 +300,7 @@ export async function buildKbIndex(
       ctx.logger.warn(`Cached KB could not be validated; rebuilding: ${error instanceof Error ? error.message : String(error)}`);
     }
   } else if (await fileExists(kbDbPath)) {
-    ctx.logger.info('KB reuse disabled by options.reuseKb=false; rebuilding');
+    ctx.logger.info('KB reuse disabled by kb.reuse=false; rebuilding');
   }
 
   ctx.logger.info('Phase 0 rebuilt — source fingerprint changed or no existing KB');
@@ -308,15 +308,15 @@ export async function buildKbIndex(
   await initializeKbEmbedder(ctx, lore, embeddingModelName);
 
   // ── Logger init ──
-  const loreLogLevel = ctx.config.options.kbIndex?.logLevel ?? 'debug';
+  const loreLogLevel = ctx.config.kb.logLevel ?? 'debug';
   lore.initLogger({
     level: lore.LOG_LEVEL_NAMES[loreLogLevel] ?? lore.LogLevel.DEBUG,
     logFile: ctx.paths.loreLogFile,
   });
 
   // ── Retry loop ──
-  const maxAttempts = ctx.config.options.maxRetriesPerTask;
-  const timeout = ctx.config.agentBackend.phaseTimeouts?.[0] ?? DEFAULT_INDEX_TIMEOUT_MS;
+  const maxAttempts = ctx.config.execution.maxRetriesPerTask;
+  const timeout = ctx.config.kb.indexTimeout ?? DEFAULT_INDEX_TIMEOUT_MS;
   let lastErr: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -348,7 +348,7 @@ export async function buildKbIndex(
       if (execution.allowSubprocessExecution !== true &&
           (effective.execution.allowIndexerExecution || effective.execution.allowLspExecution)) {
         throw new Error(
-          'Lore widened process execution beyond options.kbIndex.execution.allowSubprocessExecution; ' +
+          'Lore widened process execution beyond kb.execution.allowSubprocessExecution; ' +
           'authorize subprocess execution explicitly in addition to any build, custom-command, or installation grant',
         );
       }

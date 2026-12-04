@@ -75,97 +75,94 @@
     "unitBuildCommand": "cargo build -p {unit}",
     "unitTestCommand": "cargo test -p {unit}",
     "formatCommand": "cargo fmt --all",
-    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings"
-  },
-  "options": {
-    "qualityPolicy": "strict",
-    "maxParallelAgents": 12,
-    "buildConcurrency": 1,
-    "maxRetriesPerTask": 4,
-    "maxLinesPerTask": 5000,
-    "tokenBudget": 2000000000,
-    "commandTimeout": 1800000,
-    "kbConstructionMode": "architecture-only",
-    "executionMode": "sync-epoch",
-    "testWriterScope": "per-epoch-unit",
-    "interfaceContracts": {
-      "enabled": true
-    },
-    "epochControl": {
-      "levelsPerSync": 2,
-      "testEveryNEpochs": 1,
-      "preferCompilationUnitClosure": false,
-      "respectCompilationUnitOrder": true,
-      "maxConvergenceIterations": 5
-    },
-    "dryRun": false,
-    "resume": false,
+    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
     "git": {
       "enabled": true,
       "autoInit": true
-    },
-    "kbIndex": {
-      "embeddings": {
-        "enabled": false
-      },
-      "lsp": {
-        "enabled": false
-      },
-      "execution": {
-        "allowSubprocessExecution": true
-      },
-      "validation": {
-        "profile": "migration-grade",
-        "requiredGlobs": [
-          "src/coreclr/vm/ceemain.cpp",
-          "src/coreclr/gc/gc.cpp",
-          "src/coreclr/jit/ee_il_dll.cpp"
-        ],
-        "thresholds": {
-          "minCallRefs": 1
-        },
-        "requiredSymbols": [
-          {
-            "name": "EEStartup",
-            "path": "src/coreclr/vm/ceemain.cpp",
-            "kind": "function"
-          }
-        ]
-      }
     }
   },
-  "models": {
-    "default": "gemini-4-neon",
-    "failureRecovery": "gemini-4-neon",
+  "agent": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "model": "gemini-4-neon",
+    "effort": "medium",
+    "context": "long_context",
+    "timeout": 7200000,
+    "byAgent": {
+      "knowledge-builder": { "effort": "max" },
+      "migration-planner": { "effort": "max" },
+      "adjudicator": { "effort": "max" },
+      "interface-contract-designer": { "effort": "max" },
+      "code-migrator": { "effort": "medium" },
+      "parity-verifier": { "effort": "max" },
+      "test-writer": { "effort": "medium" },
+      "parity-failure-resolver": { "effort": "max" },
+      "final-parity-checker": { "effort": "max" },
+      "e2e-test-crafter": { "effort": "max" },
+      "documentation-writer": { "effort": "low" },
+      "idiomatic-reviewer": { "effort": "max" },
+      "idiomatic-planner": { "effort": "max" },
+      "idiomatic-refactorer": { "effort": "medium" }
+    },
+    "failureRecovery": {
+      "model": "gemini-4-neon",
+      "effort": "max"
+    },
     "routing": {
       "enabled": false
     }
   },
-  "agentBackend": {
-    "runtime": "copilot",
-    "cliCommand": "copilot",
-    "effort": "medium",
-    "effortByAgent": {
-      "knowledge-builder": "max",
-      "migration-planner": "max",
-      "adjudicator": "max",
-      "interface-contract-designer": "max",
-      "code-migrator": "medium",
-      "parity-verifier": "max",
-      "test-writer": "medium",
-      "parity-failure-resolver": "max",
-      "final-parity-checker": "max",
-      "e2e-test-crafter": "max",
-      "documentation-writer": "low",
-      "idiomatic-reviewer": "max",
-      "idiomatic-planner": "max",
-      "idiomatic-refactorer": "medium"
+  "kb": {
+    "constructionMode": "architecture-only",
+    "indexTimeout": 14400000,
+    "embeddings": {
+      "enabled": false
     },
-    "failureRecoveryEffort": "max",
-    "context": "long_context",
-    "timeout": 7200000,
-    "phaseTimeouts": {
-      "0": 14400000
+    "execution": {
+      "allowSubprocessExecution": true
+    },
+    "validation": {
+      "profile": "migration-grade",
+      "requiredGlobs": [
+        "src/coreclr/vm/ceemain.cpp",
+        "src/coreclr/gc/gc.cpp",
+        "src/coreclr/jit/ee_il_dll.cpp"
+      ],
+      "thresholds": {
+        "minCallRefs": 1
+      },
+      "requiredSymbols": [
+        {
+          "name": "EEStartup",
+          "path": "src/coreclr/vm/ceemain.cpp",
+          "kind": "function"
+        }
+      ]
+    }
+  },
+  "execution": {
+    "maxParallelAgents": 12,
+    "buildConcurrency": 1,
+    "maxRetriesPerTask": 4,
+    "commandTimeout": 1800000,
+    "tokenBudget": 2000000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 5000,
+    "interfaceContracts": {
+      "enabled": true
+    },
+    "migration": {
+      "mode": "sync-epoch",
+      "qualityPolicy": "strict",
+      "testWriterScope": "per-epoch-unit",
+      "epochs": {
+        "levelsPerSync": 2,
+        "testEveryNEpochs": 1,
+        "preferCompilationUnitClosure": false,
+        "respectCompilationUnitOrder": true,
+        "maxConvergenceIterations": 5
+      }
     }
   }
 }

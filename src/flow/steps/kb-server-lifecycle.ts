@@ -15,16 +15,16 @@ export const LORE_SESSIONS_PER_PARALLEL_AGENT = 32;
 
 /**
  * Compute effective HTTP MCP server options for Lore, scaling session headroom
- * with `maxParallelAgents` while preserving any explicit `kbIndex.server`
+ * with `maxParallelAgents` while preserving any explicit `kb.server`
  * overrides provided by the operator.
  */
 export function resolveLoreServerOptions(ctx: MigrationFlowContext): LoreHttpServerOptions {
-  const maxParallelAgents = ctx.config.options.maxParallelAgents ?? 3;
+  const maxParallelAgents = ctx.config.execution.maxParallelAgents ?? 3;
   const scaledMaxSessions = Math.max(
     DEFAULT_LORE_SERVER_MAX_SESSIONS,
     maxParallelAgents * LORE_SESSIONS_PER_PARALLEL_AGENT,
   );
-  const configured = ctx.config.options.kbIndex?.server;
+  const configured = ctx.config.kb.server;
   return {
     ...(configured ?? {}),
     maxSessions: configured?.maxSessions ?? scaledMaxSessions,
@@ -43,7 +43,7 @@ async function createAndStartLoreServer(
   },
 ): Promise<{ server: LoreHttpServer; serverOptions: LoreHttpServerOptions }> {
   const lore = await import('@jafreck/lore');
-  const loreLogLevel = ctx.config.options.kbIndex?.logLevel ?? 'debug';
+  const loreLogLevel = ctx.config.kb.logLevel ?? 'debug';
   const serverOptions = resolveLoreServerOptions(ctx);
   const server = new lore.LoreHttpServer(
     options.dbFile,

@@ -374,7 +374,7 @@ export type TerminalReasonCode =
   | 'parity-non-minor-exhausted'
   | 'command-recovery-exhausted';
 
-/** Why a Phase 4 task was quarantined under `options.onTaskExhaustion = 'quarantine'`. */
+/** Why a Phase 4 task was quarantined under `pipeline.migration.onTaskExhaustion = 'quarantine'`. */
 export type QuarantineReason = 'exhausted' | 'upstream-quarantined';
 
 /** Persisted record for a Phase 4 task quarantined during graceful degradation. */

@@ -103,7 +103,7 @@ AAMF delegates flow orchestration and process primitives to `@cadre-dev/framewor
 Migration units are derived deterministically from Lore's indexed symbol graph before any code-writing agent runs:
 
 1. **Structural indexing (Phase 0):** `@jafreck/lore` builds a SCIP-only SQLite index (`kb.db`) containing files, symbols, resolved call edges, and type-reference edges. LSP is explicitly disabled.
-2. **Clustering & SCC handling (Phase 1):** Lore's `clusterSymbols` and `buildCodebaseSummary` contract strongly connected components (mutually dependent symbols) and greedily merge neighboring clusters up to `options.maxLinesPerTask`. Oversized cyclic regions are split into `[stubs]` tasks followed by sequential implementation chunks.
+2. **Clustering & SCC handling (Phase 1):** Lore's `clusterSymbols` and `buildCodebaseSummary` contract strongly connected components (mutually dependent symbols) and greedily merge neighboring clusters up to `pipeline.maxLinesPerTask`. Oversized cyclic regions are split into `[stubs]` tasks followed by sequential implementation chunks.
 3. **Compilation-unit projection (Phase 3):** After `migration-planner` defines target `compilation-units.json`, AAMF deterministically re-projects target paths and compilation-unit boundaries onto the Phase 1 task graph while preserving Lore dependency edges, then scaffolds target directories and build manifests.
 4. **Incremental target KB (Phases 4–7):** As tasks and epochs are accepted, `TargetIndexer` incrementally indexes `target.outputPath` into `kb-target.db`, served alongside `kb.db` so downstream agents inspect already-migrated target symbols directly.
 
@@ -111,13 +111,13 @@ Migration units are derived deterministically from Lore's indexed symbol graph b
 
 All target mutations run inside AAMF's shadow-Git transaction engine (`TargetChangeSetManager`), which snapshots the managed baseline tree into a private Git store, validates candidate changes, rolls back cleanly on failure or crash recovery, and separates durable acceptance from optional user-visible Git commits.
 
-Phase 4 supports two scheduler policies via `options.executionMode`:
+Phase 4 supports two scheduler policies via `pipeline.migration.mode`:
 
-- **`sync-epoch` (default):** Groups consecutive topological levels into epochs (`epochControl.levelsPerSync`), optionally expanding boundaries to keep compilation units intact (`preferCompilationUnitClosure`). Inside each epoch:
+- **`sync-epoch` (default):** Groups consecutive topological levels into epochs (`pipeline.migration.epochs.levelsPerSync`), optionally expanding boundaries to keep compilation units intact (`preferCompilationUnitClosure`). Inside each epoch:
   1. Snapshot baseline into the shadow-Git store.
-  2. Run non-overlapping task batches in parallel (up to `maxParallelAgents`).
+  2. Run non-overlapping task batches in parallel (up to `execution.maxParallelAgents`).
   3. At the exclusive quiescent barrier, run minor parity repasses, formatting, build/lint, and tests (every `testEveryNEpochs` epochs and on the final epoch).
-  4. On validation failure, run bounded recovery iterations up to `epochControl.maxConvergenceIterations` (`0` = unlimited).
+  4. On validation failure, run bounded recovery iterations up to `pipeline.migration.epochs.maxConvergenceIterations` (`0` = unlimited).
   5. Durably accept the validated tree, update `kb-target.db`, optionally publish a Git commit of only the accepted change set, and checkpoint completion.
   - Set `levelsPerSync: 1`, `testEveryNEpochs: 1`, and `preferCompilationUnitClosure: false` for strict single-level barrier validation.
 - **`per-task`:** Runs one serial transaction and validation boundary per task (format → build → lint → parity → unit tests → target re-index → accept/commit) in topological order. Useful for fine-grained debugging.
@@ -138,11 +138,11 @@ Phase 4 supports two scheduler policies via `options.executionMode`:
 | 7 | **Idiomatic Refactor** | `idiomatic-reviewer`, `idiomatic-planner`, `idiomatic-refactorer` | Yes | Yes |
 | 8 | **Completion** | *(runtime summary)* | No | Yes |
 
-Execution order is 0→1→2→3→4→5→6→7→8. Phase 7 requires `options.idiomaticRefactor.enabled`. All active phases are critical — failure in any phase halts the flow.
+Execution order is 0→1→2→3→4→5→6→7→8. Phase 7 requires `pipeline.idiomaticRefactor.enabled`. All active phases are critical — failure in any phase halts the flow.
 
 ### Execution Details by Phase
 
-- **Phase 0 — KB Indexing:** Derives a host-owned SCIP scope from `source.languages`, `source.includePatterns`, and `source.excludePatterns`; builds a migration-grade structural index with explicit execution grants (`kbIndex.execution`); validates required facts and v3 content/config/toolchain identity before reuse (rebuilding in a candidate database to preserve the last valid KB); optionally initializes embeddings; and starts an in-process `LoreHttpServer` (`aamf-kb`) for the duration of the run.
+- **Phase 0 — KB Indexing:** Derives a host-owned SCIP scope from `source.languages`, `source.includePatterns`, and `source.excludePatterns`; builds a migration-grade structural index with explicit execution grants (`kb.execution`); validates required facts and v3 content/config/toolchain identity before reuse (rebuilding in a candidate database to preserve the last valid KB); optionally initializes embeddings; and starts an in-process `LoreHttpServer` (`aamf-kb`) for the duration of the run.
 - **Phase 1 — Task Graph Construction:** Builds `dependency-summary.json`, `tasks-merged.json`, `sccs.json`, and initial `compilation-units.json` from `kb.db`. When `oracle.captureCommand` is configured, executes it in `source.path` to capture golden reference fixtures.
 - **Phase 2 — Knowledge Base Construction:** Invokes `knowledge-builder` to author concise, decision-oriented documentation under `knowledge-base/`. Small or single-component repositories (≤12 files and ≤2,000 lines, or 1 connected component) run in a single invocation; larger multi-component codebases run balanced parallel chunk workers followed by a synthesis pass.
 - **Phase 3 — Migration Strategy:** Runs five native steps:
@@ -150,10 +150,10 @@ Execution order is 0→1→2→3→4→5→6→7→8. Phase 7 requires `options.
   2. `phase-3-adjudication` *(conditional)*: When `competing-strategies.md` exists, the read-only `adjudicator` returns a structured `decision` in `aamf-json`, and AAMF persists `artifacts/adjudication/adjudication-result.md`.
   3. `phase-3-reproject`: Re-projects the Lore task graph with compilation-unit assignments and target paths.
   4. `phase-3-scaffold`: Generates target directories and build manifests (Rust, C#, Go, TypeScript/JavaScript, or generic directories) inside a bounded shadow-Git transaction and runs optional build verification.
-  5. `phase-3-contracts` *(conditional)*: When `options.interfaceContracts.enabled` is `true`, invokes `interface-contract-designer` per compilation unit in topological dependency order inside a shadow-Git transaction, verifies compilation with `buildCommand`, persists `artifacts/planning/interface-contracts.{json,md}`, and indexes compiled contract symbols into `aamf-kb-target`.
+  5. `phase-3-contracts` *(conditional)*: When `pipeline.interfaceContracts.enabled` is `true`, invokes `interface-contract-designer` per compilation unit in topological dependency order inside a shadow-Git transaction, verifies compilation with `buildCommand`, persists `artifacts/planning/interface-contracts.{json,md}`, and indexes compiled contract symbols into `aamf-kb-target`.
 - **Phase 4 — Iterative Migration:** Executes the task graph in `sync-epoch` or `per-task` mode with deterministic checks (`formatCommand`, `buildCommand`/`unitBuildCommand`, `lintCommand`, `testCommand`/`unitTestCommand`), `parity-verifier` checks (skipped on `[stubs]` tasks), `test-writer` unit tests, `parity-failure-resolver` escalation on exhausted retries, and optional difficulty-based model routing (`normal`, `heavy`, `critical` tiers capped by `maxEscalatedTasks` and `maxEscalationCostUsd`).
 - **Phase 5 — Final Parity Verification:** Loops up to 3 iterations (`requireConvergence: true`) running `final-parity-checker` (whole-repo or parallel per compilation unit) followed by bounded `code-migrator` fix batches until zero fixes remain. When `oracle.verifyCommand` or `oracle.differentialCommand` is configured, executes the oracle checks after parity convergence with `parity-failure-resolver` recovery on mismatch.
-- **Phase 6 — E2E Testing & Documentation:** Runs sequentially: `e2e-test-crafter` emits a validated suite plan (`e2e-test-plan.json`), AAMF executes non-overlapping `test-writer` suite batches bounded by `options.maxE2eSuiteConcurrency`, and `documentation-writer` produces target repository guides and inline docs.
+- **Phase 6 — E2E Testing & Documentation:** Runs sequentially: `e2e-test-crafter` emits a validated suite plan (`e2e-test-plan.json`), AAMF executes non-overlapping `test-writer` suite batches bounded by `execution.maxE2eSuiteConcurrency`, and `documentation-writer` produces target repository guides and inline docs.
 - **Phase 7 — Idiomatic Refactor *(optional)*:** Runs up to `idiomaticRefactor.maxIterations` cycles (`0` = unlimited): chunked read-only `idiomatic-reviewer` per compilation unit → `idiomatic-planner` dependency-ordered refactoring DAG → bounded `idiomatic-refactorer` batches with verification and commits.
 - **Phase 8 — Completion:** Writes the final progress summary and generates the observability report.
 
@@ -184,7 +184,7 @@ AAMF defines 14 self-contained scenarios in `AGENT_REGISTRY` (`src/agents/scenar
 
 ### Agent Runtime Support
 
-Selected via `agentBackend.runtime`:
+Selected via `agent.runtime`:
 
 | Runtime | Stable scenario instructions | Dynamic invocation request | MCP Config Flags |
 |---------|------------------------------|----------------------------|------------------|
@@ -222,12 +222,12 @@ Both servers shut down cleanly in a `finally` block when the run finishes or abo
 
 ### Retries & Failure Recovery
 
-- **Agent retries:** Task failures retry up to `options.maxRetriesPerTask` (default: `3`), escalating model tier when configured and invoking `parity-failure-resolver` on exhaustion.
-- **Infrastructure & rate-limit retries:** Transport/rate-limit errors (`options.rateLimitBackoff`, default up to 10 retries with exponential backoff and `Retry-After` handling) and command infrastructure errors (`options.maxInfraRetries`, default: `3` for file locks, OOM, disk-full, network, timeout, permissions) retry independently without consuming `maxRetriesPerTask`.
+- **Agent retries:** Task failures retry up to `execution.maxRetriesPerTask` (default: `3`), escalating model tier when configured and invoking `parity-failure-resolver` on exhaustion.
+- **Infrastructure & rate-limit retries:** Transport/rate-limit errors (`agent.rateLimitBackoff`, default up to 10 retries with exponential backoff and `Retry-After` handling) and command infrastructure errors (`execution.commandInfraRetries`, default: `3` for file locks, OOM, disk-full, network, timeout, permissions) retry independently without consuming `maxRetriesPerTask`.
 
 ### Token Budget & Cost Estimation
 
-When `options.tokenBudget` is configured, `TokenTracker` records aggregate token usage per phase, agent, and task and enforces thresholds at inter-phase gates:
+When `execution.tokenBudget` is configured, `TokenTracker` records aggregate token usage per phase, agent, and task and enforces thresholds at inter-phase gates:
 
 | Budget Usage | Action |
 |--------------|--------|

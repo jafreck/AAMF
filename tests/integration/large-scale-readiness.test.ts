@@ -172,7 +172,8 @@ describe('large-scale readiness: Lore HTTP MCP server sustained fan-out sessions
         projectName: 'mcp-fanout',
         source: { path: dir, language: 'c' },
         target: { language: 'rust', outputPath: join(dir, 'target') },
-        options: { maxParallelAgents: 12, kbIndex: { logLevel: 'error' } },
+        kb: { logLevel: 'error' },
+        execution: { maxParallelAgents: 12 },
       }),
       paths,
       logger,
@@ -203,10 +204,8 @@ describe('large-scale readiness: Lore HTTP MCP server sustained fan-out sessions
         projectName: 'mcp-fanout',
         source: { path: dir, language: 'c' },
         target: { language: 'rust', outputPath: join(dir, 'target') },
-        options: {
-          maxParallelAgents: 12,
-          kbIndex: { logLevel: 'error', server: { maxSessions: 3 } },
-        },
+        kb: { logLevel: 'error', server: { maxSessions: 3 } },
+        execution: { maxParallelAgents: 12 },
       }),
       paths,
       logger,
@@ -437,18 +436,22 @@ describe('real AgentLauncher + output-artifact-tracker + TokenTracker integratio
       projectName: 'real-launcher-test',
       source: { path: sourceDir, language: 'c' },
       target: { language: 'rust', outputPath: targetDir },
-      options: {
-        maxParallelAgents: 2,
-        maxRetriesPerTask: options.maxRetriesPerTask ?? 2,
-        tokenBudget: options.tokenBudget,
+      agent: {
+        runtime: 'copilot',
+        cliCommand: process.execPath,
+        timeout: 10_000,
         rateLimitBackoff: {
           initialDelayMs: 0,
           maxDelayMs: 0,
           backoffMultiplier: 1,
-          maxInfraRetries: options.maxInfraRetries ?? 2,
+          maxRetries: options.maxInfraRetries ?? 2,
         },
       },
-      agentBackend: { runtime: 'copilot', cliCommand: process.execPath, timeout: 10_000 },
+      execution: {
+        maxParallelAgents: 2,
+        maxRetriesPerTask: options.maxRetriesPerTask ?? 2,
+        tokenBudget: options.tokenBudget,
+      },
     });
 
     const paths = buildRuntimePaths(root, config.projectName);

@@ -68,14 +68,14 @@ migration.config.json → MigrationRuntime (run locks + preflight)
 | 4 | Iterative Migration | `code-migrator`, `parity-verifier`, `test-writer`, `parity-failure-resolver` | `sync-epoch` (default) or serial `per-task` mode; shadow-Git transactions; incremental `aamf-kb-target` |
 | 5 | Final Parity Verification | `final-parity-checker`, `code-migrator`, `parity-failure-resolver` | Convergence loop (max 3 iterations) + optional `oracle.verifyCommand` / `oracle.differentialCommand` |
 | 6 | E2E Testing & Documentation | `e2e-test-crafter`, `test-writer`, `documentation-writer` | Suite plan → bounded `test-writer` batches → documentation |
-| 7 | Idiomatic Refactor *(optional)* | `idiomatic-reviewer`, `idiomatic-planner`, `idiomatic-refactorer` | Enabled via `options.idiomaticRefactor.enabled` |
+| 7 | Idiomatic Refactor *(optional)* | `idiomatic-reviewer`, `idiomatic-planner`, `idiomatic-refactorer` | Enabled via `pipeline.idiomaticRefactor.enabled` |
 | 8 | Completion | *(runtime summary)* | Final progress summary & observability report |
 
 Execution order: 0→1→2→3→4→5→6→7→8. All phases are critical — failure in any phase halts the flow.
 
 ## Agent Runtimes & Scenario Contracts
 
-AAMF supports two CLI backends (`agentBackend.runtime`):
+AAMF supports two CLI backends (`agent.runtime`):
 
 | Runtime | Stable scenario instructions | Dynamic request | MCP flags |
 |---------|------------------------------|-----------------|-----------|

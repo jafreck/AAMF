@@ -74,115 +74,112 @@
     "buildCommand": "cargo build",
     "testCommand": "cargo test",
     "unitBuildCommand": "cargo build -p {unit}",
-    "unitTestCommand": "cargo test -p {unit}"
+    "unitTestCommand": "cargo test -p {unit}",
+    "git": {
+      "enabled": true,
+      "autoInit": true
+    }
   },
   "oracle": {
     "policyCommand": "node ../../verify-zstd-rust.mjs --policy",
     "differentialCommand": "node verify-zstd-rust.mjs --differential",
     "timeout": 300000
   },
-  "options": {
-    "qualityPolicy": "strict",
-    "maxParallelAgents": 12,
-    "maxRetriesPerTask": 4,
-    "reuseKb": false,
-    "maxLinesPerTask": 2000,
-    "tokenBudget": 1500000000,
-    "executionMode": "sync-epoch",
-    "testWriterScope": "per-epoch-unit",
-    "interfaceContracts": {
-      "enabled": true
+  "agent": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "context": "long_context",
+    "timeout": 3600000,
+    "byComplexity": {
+      "simple": { "effort": "medium" },
+      "moderate": { "effort": "high" },
+      "complex": { "effort": "xhigh" }
     },
-    "epochControl": {
-      "levelsPerSync": 2,
-      "testEveryNEpochs": 1,
-      "preferCompilationUnitClosure": false,
-      "respectCompilationUnitOrder": true,
-      "maxConvergenceIterations": 3
+    "byAgent": {
+      "parity-verifier": { "effort": "high" },
+      "test-writer": { "effort": "medium" },
+      "documentation-writer": { "effort": "medium" }
     },
-    "dryRun": false,
-    "resume": false,
-    "git": {
+    "failureRecovery": {
+      "model": "gpt-6.2-sol",
+      "effort": "xhigh"
+    },
+    "routing": {
       "enabled": true,
-      "autoInit": true
+      "normal": { "effort": "medium" },
+      "heavy": { "model": "gpt-6.2-sol", "effort": "high" },
+      "critical": { "model": "gpt-6.2-sol", "effort": "xhigh" },
+      "heavyThreshold": 40,
+      "criticalThreshold": 70,
+      "escalateOnRetryAttempt": 2
+    }
+  },
+  "kb": {
+    "reuse": false,
+    "indexTimeout": 1800000,
+    "embeddings": {
+      "enabled": false
     },
-    "kbIndex": {
-      "embeddings": {
-        "enabled": false
+    "execution": {
+      "allowSubprocessExecution": true
+    },
+    "validation": {
+      "profile": "migration-grade",
+      "thresholds": {
+        "minCallRefs": 1
       },
-      "lsp": {
-        "enabled": false
-      },
-      "execution": {
-        "allowSubprocessExecution": true
-      },
-      "validation": {
-        "profile": "migration-grade",
-        "thresholds": {
-          "minCallRefs": 1
+      "requiredSymbols": [
+        {
+          "name": "ZSTD_createCCtx",
+          "path": "lib/compress/zstd_compress.c",
+          "kind": "function"
         },
-        "requiredSymbols": [
-          {
+        {
+          "name": "ZSTD_createCCtx_advanced",
+          "path": "lib/compress/zstd_compress.c",
+          "kind": "function"
+        }
+      ],
+      "requiredCalls": [
+        {
+          "caller": {
             "name": "ZSTD_createCCtx",
             "path": "lib/compress/zstd_compress.c",
             "kind": "function"
           },
-          {
+          "callee": {
             "name": "ZSTD_createCCtx_advanced",
             "path": "lib/compress/zstd_compress.c",
             "kind": "function"
-          }
-        ],
-        "requiredCalls": [
-          {
-            "caller": {
-              "name": "ZSTD_createCCtx",
-              "path": "lib/compress/zstd_compress.c",
-              "kind": "function"
-            },
-            "callee": {
-              "name": "ZSTD_createCCtx_advanced",
-              "path": "lib/compress/zstd_compress.c",
-              "kind": "function"
-            },
-            "resolutionMethod": "scip_definition"
-          }
-        ]
+          },
+          "resolutionMethod": "scip_definition"
+        }
+      ]
+    }
+  },
+  "execution": {
+    "maxParallelAgents": 12,
+    "maxRetriesPerTask": 4,
+    "tokenBudget": 1500000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 2000,
+    "interfaceContracts": {
+      "enabled": true
+    },
+    "migration": {
+      "mode": "sync-epoch",
+      "qualityPolicy": "strict",
+      "testWriterScope": "per-epoch-unit",
+      "epochs": {
+        "levelsPerSync": 2,
+        "testEveryNEpochs": 1,
+        "preferCompilationUnitClosure": false,
+        "respectCompilationUnitOrder": true,
+        "maxConvergenceIterations": 3
       }
     }
-  },
-  "models": {
-    "default": "gpt-6.2-sol",
-    "failureRecovery": "gpt-6.2-sol",
-    "routing": {
-      "enabled": true,
-      "heavy": "gpt-6.2-sol",
-      "critical": "gpt-6.2-sol",
-      "heavyThreshold": 40,
-      "criticalThreshold": 70,
-      "normalEffort": "medium",
-      "heavyEffort": "high",
-      "criticalEffort": "xhigh",
-      "escalateOnRetryAttempt": 2
-    }
-  },
-  "agentBackend": {
-    "runtime": "copilot",
-    "cliCommand": "copilot",
-    "effort": "high",
-    "effortByComplexity": {
-      "simple": "medium",
-      "moderate": "high",
-      "complex": "xhigh"
-    },
-    "effortByAgent": {
-      "parity-verifier": "high",
-      "test-writer": "medium",
-      "documentation-writer": "medium"
-    },
-    "failureRecoveryEffort": "xhigh",
-    "context": "long_context",
-    "timeout": 3600000,
-    "phaseTimeouts": { "0": 1800000 }
   }
 }

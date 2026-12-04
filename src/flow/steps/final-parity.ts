@@ -127,7 +127,7 @@ async function launchFinalParityFixWithRetry(
   fixTaskId: string,
   signal: AbortSignal,
 ): Promise<AgentResult> {
-  const backoff = ctx.config.options.rateLimitBackoff;
+  const backoff = ctx.config.agent.rateLimitBackoff;
   const fallbackModel = getFailureRecoveryModel(ctx);
   const retryExec = new RetryExecutor(
     inv => launchAgentWithEvents(ctx, inv, signal),
@@ -135,8 +135,8 @@ async function launchFinalParityFixWithRetry(
     { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
   );
   return retryExec.executeWithRetry(invocation, {
-    maxAttempts: ctx.config.options.maxRetriesPerTask,
-    maxInfraRetries: backoff.maxInfraRetries,
+    maxAttempts: ctx.config.execution.maxRetriesPerTask,
+    maxInfraRetries: backoff.maxRetries,
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,
@@ -150,7 +150,7 @@ async function launchFinalParityFixWithRetry(
       await recordRetryTarget(ctx, {
         scope: 'parity',
         attempt,
-        maxAttempts: ctx.config.options.maxRetriesPerTask,
+        maxAttempts: ctx.config.execution.maxRetriesPerTask,
         taskId: fixTaskId,
         check: 'final-parity-fix',
         summary: error,
@@ -285,7 +285,7 @@ export function computePhase5CheckRunnerOptions(
   const scopeKey = `phase-5-check:${flowCtx.executionPath.join('/')}`;
   return {
     checkpoint: new SubflowCheckpointAdapter(flowCtx.context.checkpoint, scopeKey, PHASE.FINAL_PARITY),
-    concurrency: flowCtx.context.config.options.maxParallelAgents ?? 3,
+    concurrency: flowCtx.context.config.execution.maxParallelAgents ?? 3,
   };
 }
 
@@ -354,7 +354,7 @@ export async function buildFinalParityCheckSubflow(
     ]);
   }
 
-  const concurrency = ctx.config.options.maxParallelAgents ?? 3;
+  const concurrency = ctx.config.execution.maxParallelAgents ?? 3;
   const iterationTag = extractIterationTag(parentCtx.executionPath);
   ctx.logger.info(
     `Phase 5 chunked parity check: ${units.length} compilation unit(s) with concurrency ${concurrency}`,

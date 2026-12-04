@@ -438,7 +438,7 @@ export function finaliseResult(
   agentResult: AgentResult,
   stdout: string,
   stderr: string,
-  _runtime: MigrationConfig['agentBackend']['runtime'],
+  _runtime: MigrationConfig['agent']['runtime'],
   logger: Logger,
   rawStdout: string,
   maxDelayMs: number,

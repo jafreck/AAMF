@@ -94,14 +94,14 @@ export interface KbIndexInputs {
 }
 
 export function resolveLoreExecutionOptions(
-  configuredExecution: IndexExecutionOptions | undefined,
+  configuredExecution: Omit<IndexExecutionOptions, 'allowCustomLspCommands'> | undefined,
   projectRoot: string,
 ): IndexExecutionOptions {
   return {
     allowSubprocessExecution: configuredExecution?.allowSubprocessExecution ?? false,
     allowBuildExecution: configuredExecution?.allowBuildExecution ?? false,
     allowCustomIndexerCommands: configuredExecution?.allowCustomIndexerCommands ?? false,
-    allowCustomLspCommands: configuredExecution?.allowCustomLspCommands ?? false,
+    allowCustomLspCommands: false,
     allowAutoInstall: configuredExecution?.allowAutoInstall ?? false,
     allowedCwdRoots: (configuredExecution?.allowedCwdRoots ?? [])
       .map(root => resolve(projectRoot, root)),
@@ -112,7 +112,7 @@ export async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<K
   const resolvedSourcePath = resolve(ctx.projectRoot, ctx.config.source.path);
   const sourceRoot = await realpath(resolvedSourcePath).catch(() => resolvedSourcePath);
   const sourceRevision = await resolveSourceRevision(sourceRoot);
-  const embCfg = ctx.config.options.kbIndex?.embeddings;
+  const embCfg = ctx.config.kb.embeddings;
   const embeddingModelName = embCfg?.enabled
     ? (embCfg.model ?? 'Qwen/Qwen3-Embedding-0.6B') : undefined;
   const includeGlobs = [...ctx.config.source.includePatterns];
@@ -132,11 +132,11 @@ export async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<K
     excludeGlobs,
   };
   const execution = resolveLoreExecutionOptions(
-    ctx.config.options.kbIndex?.execution,
+    ctx.config.kb.execution,
     ctx.projectRoot,
   );
   const entryPoints = ctx.config.source.entryPoints ?? [];
-  const configuredValidation = ctx.config.options.kbIndex?.validation;
+  const configuredValidation = ctx.config.kb.validation;
   const requiredGlobs = [...new Set([
     ...entryPoints,
     ...(configuredValidation?.requiredGlobs ?? []),

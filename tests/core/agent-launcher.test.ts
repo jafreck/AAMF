@@ -77,28 +77,28 @@ describe('backend process controls', () => {
 
 describe('buildBackendRuntimeConfig', () => {
   it('should map copilot runtime to "copilot" backend', () => {
-    const config = createMockConfig({ agentBackend: { runtime: 'copilot', cliCommand: 'copilot', timeout: 300_000 } });
+    const config = createMockConfig({ agent: { runtime: 'copilot', cliCommand: 'copilot', timeout: 300_000 } });
     const rtConfig = buildBackendRuntimeConfig(config);
     expect(rtConfig.agent.backend).toBe('copilot');
     expect(rtConfig.agent.timeout).toBe(300_000);
   });
 
   it('should map claude-code runtime to "claude" backend', () => {
-    const config = createMockConfig({ agentBackend: { runtime: 'claude-code', cliCommand: 'claude', timeout: 600_000 } });
+    const config = createMockConfig({ agent: { runtime: 'claude-code', cliCommand: 'claude', timeout: 600_000 } });
     const rtConfig = buildBackendRuntimeConfig(config);
     expect(rtConfig.agent.backend).toBe('claude');
     expect(rtConfig.agent.timeout).toBe(600_000);
   });
 
   it('should pass through model', () => {
-    const config = createMockConfig({ models: { default: 'gpt-6.2-sol' }, agentBackend: { runtime: 'copilot', timeout: 300_000 } });
+    const config = createMockConfig({ agent: { model: 'gpt-6.2-sol', runtime: 'copilot', timeout: 300_000 } });
     const rtConfig = buildBackendRuntimeConfig(config);
     expect(rtConfig.agent.model).toBe('gpt-6.2-sol');
   });
 
   it('should include copilot cliCommand for copilot backend', () => {
     const config = createMockConfig({
-      agentBackend: { runtime: 'copilot', cliCommand: '/usr/local/bin/copilot', timeout: 300_000 },
+      agent: { runtime: 'copilot', cliCommand: '/usr/local/bin/copilot', timeout: 300_000 },
     });
     const rtConfig = buildBackendRuntimeConfig(config);
     expect(rtConfig.agent.copilot?.cliCommand).toBe('/usr/local/bin/copilot');
@@ -108,7 +108,7 @@ describe('buildBackendRuntimeConfig', () => {
 
   it('should include claude cliCommand for claude backend', () => {
     const config = createMockConfig({
-      agentBackend: { runtime: 'claude-code', cliCommand: '/usr/local/bin/claude', timeout: 300_000 },
+      agent: { runtime: 'claude-code', cliCommand: '/usr/local/bin/claude', timeout: 300_000 },
     });
     const rtConfig = buildBackendRuntimeConfig(config);
     expect(rtConfig.agent.claude?.cliCommand).toBe('/usr/local/bin/claude');
@@ -464,7 +464,7 @@ describe('AgentLauncher token usage post-processing', () => {
 
   it('should not regex-scrape stderr for Claude usage when structured envelope usage is absent', async () => {
     const { launcher, contextPath } = await createHarness({
-      agentBackend: { runtime: 'claude-code', cliCommand: 'claude' },
+      agent: { runtime: 'claude-code', cliCommand: 'claude' },
     });
     const launchAgent = vi.fn().mockResolvedValue({
       exitCode: 0,
@@ -489,7 +489,7 @@ describe('AgentLauncher token usage post-processing', () => {
 
   it('should unwrap Claude JSON results for validation while preserving the raw envelope in results and logs', async () => {
     const { launcher, contextPath, tempDir } = await createHarness({
-      agentBackend: { runtime: 'claude-code', cliCommand: 'claude' },
+      agent: { runtime: 'claude-code', cliCommand: 'claude' },
     });
     const assistantText = `Completed\n${COMPLETED_ADJUDICATION}`;
     const rawEnvelope = JSON.stringify({
@@ -648,7 +648,7 @@ describe('AgentLauncher token usage post-processing', () => {
 
   it('parses structured output from the Claude JSON result envelope', async () => {
     const { launcher, contextPath } = await createHarness({
-      agentBackend: { runtime: 'claude-code', cliCommand: 'claude' },
+      agent: { runtime: 'claude-code', cliCommand: 'claude' },
     });
     const stdout = JSON.stringify({
       result: '```aamf-json\n{"status":"completed","fixes":[]}\n```',
@@ -1132,7 +1132,7 @@ describe('AgentLauncher token usage post-processing', () => {
     try {
       const contextPath = join(tempDir, 'context.json');
       await writeFile(contextPath, JSON.stringify({ agent: 'knowledge-builder' }), 'utf-8');
-      const config = createMockConfig({ options: { invocationDelayMs: 100 } });
+      const config = createMockConfig({ agent: { invocationDelayMs: 100 } });
       const logger = createSilentLogger(tempDir);
       const catalog = await ScenarioPromptCatalog.load();
       let clock = 1_000;
@@ -1314,12 +1314,12 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
 
   it('clamps extracted retryAfterMs to configured maxDelayMs and propagates failureKind on AgentResult', async () => {
     const { launcher, contextPath, invokeMock } = await createGateHarness({
-      options: {
+      agent: {
         rateLimitBackoff: {
           initialDelayMs: 60_000,
           maxDelayMs: 3_600_000,
           backoffMultiplier: 2,
-          maxInfraRetries: 10,
+          maxRetries: 10,
         },
       },
     });
@@ -1394,12 +1394,12 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
     const contextPath = join(tempDir, 'context.json');
     await writeFile(contextPath, JSON.stringify({ agent: 'adjudicator' }), 'utf-8');
     const config = createMockConfig({
-      options: {
+      agent: {
         rateLimitBackoff: {
           initialDelayMs: 60_000,
           maxDelayMs: 7_200_000,
           backoffMultiplier: 2,
-          maxInfraRetries: 10,
+          maxRetries: 10,
         },
       },
     });
@@ -1508,12 +1508,12 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
 
   it('escalates exponential backoff across consecutive hits and resets on success', async () => {
     const { launcher, logger, contextPath, sleepCalls, invokeMock } = await createGateHarness({
-      options: {
+      agent: {
         rateLimitBackoff: {
           initialDelayMs: 60_000,
           maxDelayMs: 200_000,
           backoffMultiplier: 2,
-          maxInfraRetries: 10,
+          maxRetries: 10,
         },
       },
     });
@@ -1578,12 +1578,12 @@ describe('AgentLauncher rate-limit circuit breaker and shared gate', () => {
   it('activates shared gate on transport failure storm and ignores isolated single 503', async () => {
     const { launcher, contextPath, sleepCalls, invokeMock } = await createGateHarness(
       {
-        options: {
+        agent: {
           rateLimitBackoff: {
             initialDelayMs: 30_000,
             maxDelayMs: 120_000,
             backoffMultiplier: 2,
-            maxInfraRetries: 10,
+            maxRetries: 10,
           },
         },
       },
@@ -1751,8 +1751,8 @@ process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
     process.env.ORIGINAL_XDG_CURRENT_DESKTOP = 'vscode';
 
     const config = createMockConfig({
-      models: { default: 'gpt-6.2-astra' },
-      agentBackend: {
+      agent: {
+        model: 'gpt-6.2-astra',
         runtime: 'copilot',
         cliCommand: fakeCli,
         timeout: 300_000,
@@ -2009,8 +2009,7 @@ process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
 
     const backendLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     const config = createMockConfig({
-      models: { default: 'claude-default' },
-      agentBackend: { runtime: 'claude-code', cliCommand: fakeCli, timeout: 300_000 },
+      agent: { model: 'claude-default', runtime: 'claude-code', cliCommand: fakeCli, timeout: 300_000 },
     });
     const backend = createAgentBackend(freshBuildBackendRuntimeConfig(config), backendLogger);
     await backend.init();
@@ -2091,7 +2090,7 @@ process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
 describe('buildBackendRuntimeConfig Copilot option passthrough', () => {
   it('should include effort and context in copilot config when set', () => {
     const config = createMockConfig({
-      agentBackend: {
+      agent: {
         runtime: 'copilot',
         timeout: 300_000,
         effort: 'max',
@@ -2105,7 +2104,7 @@ describe('buildBackendRuntimeConfig Copilot option passthrough', () => {
 
   it('should not include effort or context when not set', () => {
     const config = createMockConfig({
-      agentBackend: { runtime: 'copilot', timeout: 300_000 },
+      agent: { runtime: 'copilot', timeout: 300_000 },
     });
     const rtConfig = buildBackendRuntimeConfig(config);
     expect((rtConfig.agent.copilot as any)?.effort).toBeUndefined();
@@ -2146,7 +2145,7 @@ describe('AgentLauncher output file detection edge cases', () => {
     const catalog = await ScenarioPromptCatalog.load();
     const config = createMockConfig({
       target: { language: 'typescript', outputPath: targetDir },
-      agentBackend: { runtime: 'claude-code', cliCommand: fakeCli, timeout: 30_000 },
+      agent: { runtime: 'claude-code', cliCommand: fakeCli, timeout: 30_000 },
     });
     const launcher = new AgentLauncher(config, tempDir, createSilentLogger(tempDir), catalog);
     await launcher.init();
@@ -2192,7 +2191,7 @@ describe('AgentLauncher output file detection edge cases', () => {
       const catalog = await ScenarioPromptCatalog.load();
       const config = createMockConfig({
         target: { language: 'rust', outputPath: targetDir },
-        agentBackend: { runtime: 'copilot', cliCommand: fakeCopilot, effort: 'medium', timeout: 30_000 },
+        agent: { runtime: 'copilot', cliCommand: fakeCopilot, effort: 'medium', timeout: 30_000 },
       });
       const launcher = new AgentLauncher(config, tmpDir, createSilentLogger(tmpDir), catalog);
       await launcher.init();
@@ -2244,7 +2243,7 @@ describe('AgentLauncher output file detection edge cases', () => {
       const catalog = await ScenarioPromptCatalog.load();
       const config = createMockConfig({
         target: { language: 'rust', outputPath: targetDir },
-        agentBackend: { runtime: 'copilot', cliCommand: fakeCopilot, timeout: 30_000 },
+        agent: { runtime: 'copilot', cliCommand: fakeCopilot, timeout: 30_000 },
       });
       const launcher = new AgentLauncher(config, tmpDir, createSilentLogger(tmpDir), catalog);
       await launcher.init();

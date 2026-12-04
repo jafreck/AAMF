@@ -438,9 +438,7 @@ describe('runFinalParityIteration', () => {
       return {};
     });
     env = await setupFlowTestWithTasks(launcherFn, undefined, {
-      options: {
-        kbIndex: { execution: { allowSubprocessExecution: true } },
-      },
+      kb: { execution: { allowSubprocessExecution: true } },
     });
 
     const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
@@ -556,15 +554,17 @@ describe('runFinalParityIteration', () => {
     });
 
     env = await setupFlowTestWithTasks(launcherFn, undefined, {
-      models: { failureRecovery: 'claude-opus-5.5' },
-      options: {
-        maxRetriesPerTask: 3,
+      agent: {
+        failureRecovery: { model: 'claude-opus-5.5' },
         rateLimitBackoff: {
           initialDelayMs: 0,
           maxDelayMs: 0,
           backoffMultiplier: 2,
-          maxInfraRetries: 3,
+          maxRetries: 3,
         },
+      },
+      execution: {
+        maxRetriesPerTask: 3,
       },
     });
 
@@ -603,14 +603,16 @@ describe('runFinalParityIteration', () => {
         buildCommand: 'npm run build',
         testCommand: 'npm test',
       },
-      options: {
-        maxRetriesPerTask: 2,
+      agent: {
         rateLimitBackoff: {
           initialDelayMs: 0,
           maxDelayMs: 0,
           backoffMultiplier: 2,
-          maxInfraRetries: 2,
+          maxRetries: 2,
         },
+      },
+      execution: {
+        maxRetriesPerTask: 2,
       },
     });
 
@@ -713,7 +715,7 @@ describe('launchE2eSuiteWriters', () => {
   it('should skip completed suite batches via native subflow checkpoint on resume', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { maxE2eSuiteConcurrency: 1 },
+      execution: { maxE2eSuiteConcurrency: 1 },
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 
@@ -783,7 +785,7 @@ describe('launchDocWriter', () => {
       return {};
     });
     env = await setupFlowTest(launcherFn, {
-      options: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
+      target: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
     const targetDir = env.ctx.config.target.outputPath;
     await mkdir(targetDir, { recursive: true });
@@ -1069,7 +1071,7 @@ describe('runIdiomaticRefactorPipeline', () => {
       return {};
     });
     env = await setupFlowTest(launcherFn, {
-      options: { idiomaticRefactor: { enabled: true, maxIterations: 3 } },
+      pipeline: { idiomaticRefactor: { enabled: true, maxIterations: 3 } },
     });
 
     const result = await runIdiomaticRefactorPipeline(env.flowCtx);
@@ -1141,9 +1143,11 @@ describe('finalizeAndReport', () => {
         },
       });
     }, {
-      options: {
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+      },
+      execution: {
         maxParallelAgents: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
       },
     });
 
@@ -1189,9 +1193,11 @@ describe('finalizeAndReport', () => {
         },
       });
     }, {
-      options: {
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+      },
+      execution: {
         maxParallelAgents: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
       },
     });
 
@@ -1252,9 +1258,11 @@ describe('finalizeAndReport', () => {
       }
       return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
     }, {
-      options: {
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+      },
+      execution: {
         maxParallelAgents: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
       },
     });
 

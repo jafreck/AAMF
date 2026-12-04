@@ -19,7 +19,7 @@ async function writeConfig(targetOutputPath = './target', projectName = 'preflig
     projectName,
     source: { path: './source', language: 'python' },
     target: { language: 'typescript', outputPath: targetOutputPath },
-    agentBackend: { runtime: 'copilot', cliCommand: 'definitely-not-an-agent-cli' },
+    agent: { runtime: 'copilot', cliCommand: 'definitely-not-an-agent-cli' },
   }), 'utf8');
   return configPath;
 }

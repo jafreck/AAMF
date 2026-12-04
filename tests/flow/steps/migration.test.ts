@@ -91,7 +91,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           lintCommand: 'lint',
           testCommand: 'test',
         },
-        options: { executionMode: 'per-task', qualityPolicy: 'advisory' },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
       });
       const spawnMod = await import('../../../src/util/process.js');
       const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
@@ -112,7 +112,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
 
     it('binds per-task shadow-Git scopes when built through the production subflow', async () => {
       env = await setupFlowTestWithTasks(createMockLauncher(), [SINGLE_AUTH_TASK], {
-        options: { executionMode: 'per-task' },
+        pipeline: { migration: { mode: 'per-task' } },
       });
       await buildPhase4Subflow(env.flowCtx);
       expect(env.ctx.targetChanges.scopeForTask('task-001')).toBe('phase-4-task-task-001');
@@ -172,7 +172,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         { ...makeTask('task-002'), targetFiles: ['src/shared.ts'] },
       ];
       env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-        options: { executionMode: 'per-task', maxParallelAgents: 2, qualityPolicy: 'advisory' },
+        execution: { maxParallelAgents: 2 },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
       });
 
       const flow = await buildPhase4Subflow(env.flowCtx);
@@ -188,7 +189,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         { ...makeTask('task-002'), targetFiles: ['src/two.ts'] },
       ];
       env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-        options: { executionMode: 'per-task', maxParallelAgents: 2, qualityPolicy: 'advisory' },
+        execution: { maxParallelAgents: 2 },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
       });
 
       expect(computePhase4Concurrency(env.ctx)).toBe(1);
@@ -211,7 +213,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         { ...makeTask('task-002'), targetFiles: ['src/two.ts'] },
       ];
       env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-        options: { executionMode: 'per-task', maxParallelAgents: 1, qualityPolicy: 'advisory' },
+        execution: { maxParallelAgents: 1 },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
       });
 
       expect(computePhase4Concurrency(env.ctx)).toBe(1);
@@ -238,7 +241,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           lintCommand: 'npm run lint',
           testCommand: 'npm test',
         },
-        options: { executionMode: 'per-task', qualityPolicy: 'strict' },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'strict' } },
       });
 
       const spawnMod = await import('../../../src/util/process.js');
@@ -275,7 +278,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         name: '[stubs] auth_init, auth_verify',
       };
       env = await setupFlowTestWithTasks(createMockLauncher(), [stubsTask], {
-        options: { executionMode: 'per-task', qualityPolicy: 'strict' },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'strict' } },
       });
 
       const result = await runPhase4(env);
@@ -303,7 +306,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           unitBuildCommand: 'cargo check -p {unit} --manifest-path {unitPath}/Cargo.toml',
           unitTestCommand: 'cargo test -p {unit}',
         },
-        options: { executionMode: 'per-task', qualityPolicy: 'advisory' },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
       });
       await writeFile(
         join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
@@ -349,7 +352,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         tokenUsage: { input: 400, output: 200 },
       }));
       env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
-        options: { tokenBudget: 1000 },
+        execution: { tokenBudget: 1000 },
       });
 
       // Phase 4 itself completes — the budget gate runs after via the flow DSL
@@ -390,7 +393,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         };
       });
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        options: { executionMode, qualityPolicy, maxRetriesPerTask: 2 },
+        execution: { maxRetriesPerTask: 2 },
+        pipeline: { migration: { mode: executionMode, qualityPolicy } },
       });
 
       const result = await runPhase4(env);
@@ -434,7 +438,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         },
       });
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        options: { executionMode: 'sync-epoch', qualityPolicy, maxRetriesPerTask },
+        execution: { maxRetriesPerTask },
+        pipeline: { migration: { mode: 'sync-epoch', qualityPolicy } },
       });
       const eventSpy = vi.spyOn(env.logger, 'event');
 
@@ -461,7 +466,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
             }),
           },
         },
-      }), [SINGLE_AUTH_TASK], { options: { executionMode, qualityPolicy: 'advisory' } });
+      }), [SINGLE_AUTH_TASK], { pipeline: { migration: { mode: executionMode, qualityPolicy: 'advisory' } } });
       const warnSpy = vi.spyOn(env.logger, 'warn');
 
       const result = await runPhase4(env);
@@ -488,7 +493,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         'parity-failure-resolver': {
           extensions: { outputParsed: true, structuredOutput: { status: 'completed', scopeReduced: true } },
         },
-      }), [SINGLE_AUTH_TASK], { options: { qualityPolicy: 'strict', maxRetriesPerTask: 2 } });
+      }), [SINGLE_AUTH_TASK], { execution: { maxRetriesPerTask: 2 }, pipeline: { migration: { qualityPolicy: 'strict' } } });
 
       const result = await runPhase4(env);
 
@@ -540,7 +545,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
               description: 'Parity difference', details: 'Requires a follow-up', sourceLocation: 'src/auth.py:1',
             }],
           },
-        }), [SINGLE_AUTH_TASK], { options: { qualityPolicy: 'strict', maxRetriesPerTask: 2, minorRepass: stage === 'minor-repass' } });
+        }), [SINGLE_AUTH_TASK], { execution: { maxRetriesPerTask: 2 }, pipeline: { migration: { qualityPolicy: 'strict', minorRepass: stage === 'minor-repass' } } });
         const baseLauncher = env.mockLauncher.fn;
         env.mockLauncher.fn = async invocation => {
           const result = await baseLauncher(invocation);
@@ -575,7 +580,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       env = await setupFlowTestWithTasks(createMockLauncher({
         'test-writer': { success: false, exitCode, error: 'test-writer failed', extensions: { failureKind } },
       }), [SINGLE_AUTH_TASK], {
-        options: { executionMode: 'sync-epoch', qualityPolicy: 'strict', maxRetriesPerTask: 2 },
+        execution: { maxRetriesPerTask: 2 },
+        pipeline: { migration: { mode: 'sync-epoch', qualityPolicy: 'strict' } },
       });
 
       await expect(runPhase4(env)).rejects.toThrow('test-writer failed');
@@ -614,7 +620,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         return result;
       };
       env = await setupFlowTestWithTasks(launcherFn, [task], {
-        options: { maxRetriesPerTask: 1 },
+        execution: { maxRetriesPerTask: 1 },
       });
 
       const result = await runPhase4(env);
@@ -659,7 +665,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         },
       );
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        options: { maxRetriesPerTask: 2 },
+        execution: { maxRetriesPerTask: 2 },
       });
 
       // Will throw because parity failures are terminal after retries
@@ -716,7 +722,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           },
         },
       );
-      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], { options: { minorRepass: true } });
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], { pipeline: { migration: { minorRepass: true } } });
 
       const result = await runPhase4(env);
 
@@ -777,7 +783,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         }
         return makeAgentResult({ agent: invocation.agent, workItemId: invocation.workItemId });
       };
-      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], { options: { minorRepass: true } });
+      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], { pipeline: { migration: { minorRepass: true } } });
       targetFile = join(env.ctx.config.target.outputPath, 'src', 'auth.ts');
 
       const result = await runPhase4(env);
@@ -808,7 +814,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         return {};
       });
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        options: { maxRetriesPerTask: 2 },
+        execution: { maxRetriesPerTask: 2 },
       });
 
       await expect(runPhase4(env)).rejects.toThrow();
@@ -822,7 +828,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           outputPath: env?.tempDir ?? '/tmp/target',
           buildCommand: 'npm run build',
         },
-        options: { maxRetriesPerTask: 2 },
+        execution: { maxRetriesPerTask: 2 },
       });
 
       // Mock spawnWithTimeout to always fail builds
@@ -861,8 +867,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         return {};
       });
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        models: { failureRecovery: 'claude-haiku-5.5' },
-        agentBackend: { runtime: 'copilot' },
+        agent: { runtime: 'copilot', failureRecovery: { model: 'claude-haiku-5.5' } },
       });
 
       await runPhase4(env);
@@ -881,12 +886,12 @@ describe('buildPhase4Subflow (Phase 4)', () => {
     it('should route a task matching criticalTaskPatterns to criticalModel', async () => {
       const launcherFn = createMockLauncher();
       env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
-        models: {
-          default: 'claude-haiku-5.5',
+        agent: {
+          model: 'claude-haiku-5.5',
           routing: {
             enabled: true,
-            heavy: 'gpt-6.2-sol',
-            critical: 'claude-opus-5.5',
+            heavy: { model: 'gpt-6.2-sol' },
+            critical: { model: 'claude-opus-5.5' },
             heavyThreshold: 40,
             criticalThreshold: 70,
             criticalTaskPatterns: ['task-001'],
@@ -906,12 +911,12 @@ describe('buildPhase4Subflow (Phase 4)', () => {
     it('should downgrade to normal when maxCriticalTasks is reached', async () => {
       const launcherFn = createMockLauncher();
       env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
-        models: {
-          default: 'claude-haiku-5.5',
+        agent: {
+          model: 'claude-haiku-5.5',
           routing: {
             enabled: true,
-            heavy: 'gpt-6.2-sol',
-            critical: 'claude-opus-5.5',
+            heavy: { model: 'gpt-6.2-sol' },
+            critical: { model: 'claude-opus-5.5' },
             heavyThreshold: 40,
             criticalThreshold: 70,
             criticalTaskPatterns: ['task-*'],
@@ -934,8 +939,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
     it('should not set modelOverride when routing is disabled', async () => {
       const launcherFn = createMockLauncher();
       env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
-        models: {
-          default: 'claude-haiku-5.5',
+        agent: {
+          model: 'claude-haiku-5.5',
           routing: {
             enabled: false,
             criticalTaskPatterns: ['task-*'],
@@ -1028,7 +1033,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
     it('should skip completed substeps on resume', async () => {
       const launcherFn = createMockLauncher();
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        options: { executionMode: 'per-task' },
+        pipeline: { migration: { mode: 'per-task' } },
       });
 
       // Pre-populate the Phase 4 nested flow checkpoint with completed execution IDs.
@@ -1071,7 +1076,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
     it('should use phaseTimeouts[4] independently for Phase 4 agents', async () => {
       const launcherFn = createMockLauncher();
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        agentBackend: {
+        agent: {
           runtime: 'copilot',
           timeout: 300_000,
           phaseTimeouts: { 4: 60_000, 5: 90_000 },
@@ -1209,16 +1214,16 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       });
 
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        options: {
-          maxRetriesPerTask: 2,
-          qualityPolicy: 'strict',
+        agent: {
           rateLimitBackoff: {
             initialDelayMs: 0,
             maxDelayMs: 0,
             backoffMultiplier: 2,
-            maxInfraRetries: 5,
+            maxRetries: 5,
           },
         },
+        execution: { maxRetriesPerTask: 2 },
+        pipeline: { migration: { qualityPolicy: 'strict' } },
       });
 
       const result = await runPhase4(env);
@@ -1247,15 +1252,15 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       });
 
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        options: {
-          maxRetriesPerTask: 3,
+        agent: {
           rateLimitBackoff: {
             initialDelayMs: 0,
             maxDelayMs: 0,
             backoffMultiplier: 2,
-            maxInfraRetries: 3,
+            maxRetries: 3,
           },
         },
+        execution: { maxRetriesPerTask: 3 },
       });
 
       await expect(runPhase4(env)).rejects.toThrow(/429 rate_limit persistent outage/);
@@ -1281,11 +1286,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       };
 
       env = await setupFlowTestWithTasks(launcherFn, tasks, {
-        options: {
-          executionMode: 'per-task',
-          qualityPolicy: 'advisory',
-          kbIndex: { execution: { allowSubprocessExecution: true } },
-        },
+        kb: { execution: { allowSubprocessExecution: true } },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
       });
 
       const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
@@ -1378,17 +1380,16 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       });
 
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        options: {
-          executionMode: 'per-task',
-          qualityPolicy: 'strict',
-          maxRetriesPerTask: 2,
+        agent: {
           rateLimitBackoff: {
             initialDelayMs: 0,
             maxDelayMs: 0,
             backoffMultiplier: 2,
-            maxInfraRetries: 2,
+            maxRetries: 2,
           },
         },
+        execution: { maxRetriesPerTask: 2 },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'strict' } },
       });
 
       const result = await runPhase4(env);
@@ -1407,11 +1408,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         tokenUsage: { input: 600, output: 400 }, // 1000 per invocation -> 3000 for task-001
       }));
       env = await setupFlowTestWithTasks(launcherFn, tasks, {
-        options: {
-          executionMode: 'per-task',
-          qualityPolicy: 'advisory',
-          tokenBudget: 1500,
-        },
+        execution: { tokenBudget: 1500 },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
       });
 
       let caught: unknown;
@@ -1451,11 +1449,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
             huf: 'echo "$AAMF_UNIT_ID" >> huf-runs.log && test -f huf.ok || (echo "huf mismatch" >&2; exit 1)',
           },
         },
-        options: {
-          executionMode: 'per-task',
-          qualityPolicy: 'advisory',
-          maxRetriesPerTask: 2,
-        },
+        execution: { maxRetriesPerTask: 2 },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
       });
       await mkdir(env.ctx.config.target.outputPath, { recursive: true });
 
@@ -1479,11 +1474,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
             core: 'echo "core mismatch" >&2; exit 1',
           },
         },
-        options: {
-          executionMode: 'per-task',
-          qualityPolicy: 'advisory',
-          maxRetriesPerTask: 1,
-        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
       });
       await mkdir(env.ctx.config.target.outputPath, { recursive: true });
 
@@ -1507,11 +1499,11 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         return {};
       });
       env = await setupFlowTestWithTasks(launcherFn, tasks, {
-        options: {
-          executionMode: 'per-task',
-          maxRetriesPerTask: 1,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxInfraRetries: 0 },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxRetries: 0 },
         },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: { migration: { mode: 'per-task' } },
       });
 
       await expect(runPhase4(env)).rejects.toThrow(/task-fail|permanent failure/);
@@ -1547,12 +1539,11 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       };
 
       env = await setupFlowTestWithTasks(launcherFn, tasks, {
-        options: {
-          executionMode: 'per-task',
-          onTaskExhaustion: 'quarantine',
-          maxRetriesPerTask: 1,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxInfraRetries: 0 },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxRetries: 0 },
         },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: { migration: { mode: 'per-task', onTaskExhaustion: 'quarantine' } },
       });
 
       const result = await runPhase4(env);
@@ -1599,12 +1590,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         tokenUsage: { input: 600, output: 400 },
       }));
       env = await setupFlowTestWithTasks(launcherFn, tasks, {
-        options: {
-          executionMode: 'per-task',
-          onTaskExhaustion: 'quarantine',
-          qualityPolicy: 'advisory',
-          tokenBudget: 1500,
-        },
+        execution: { tokenBudget: 1500 },
+        pipeline: { migration: { mode: 'per-task', onTaskExhaustion: 'quarantine', qualityPolicy: 'advisory' } },
       });
 
       await expect(runPhase4(env)).rejects.toThrow(/Token budget exceeded before task task-002/);
@@ -1627,21 +1614,19 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       });
 
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        models: {
-          default: 'claude-haiku-5.5',
+        agent: {
+          model: 'claude-haiku-5.5',
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
           routing: {
             enabled: true,
-            heavy: 'gpt-6.2-sol',
-            critical: 'claude-opus-5.5',
+            heavy: { model: 'gpt-6.2-sol' },
+            critical: { model: 'claude-opus-5.5' },
             heavyThreshold: 90,
             criticalThreshold: 99,
             escalateOnRetryAttempt: 1,
           },
         },
-        options: {
-          maxRetriesPerTask: 3,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-        },
+        execution: { maxRetriesPerTask: 3 },
       });
       await runPhase4(env);
       expect(migratorCalls).toBe(3);
@@ -1651,7 +1636,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       // 2. Quarantine helper edge cases
       const abortCtrl = new AbortController();
       abortCtrl.abort();
-      env.ctx.config.options.onTaskExhaustion = 'quarantine';
+      env.ctx.config.pipeline.migration.onTaskExhaustion = 'quarantine';
       expect(isQuarantinablePhase4Error(env.ctx, new MigrationError(4, 'x', { phase: 4, name: 'x', success: false, duration: 0 }), abortCtrl.signal)).toBe(false);
       expect(
         isQuarantinablePhase4Error(
@@ -1673,7 +1658,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       // 3. runFormatSubstep warning + advisory build warning + recoverEpochValidationFailure incomplete error
       env.ctx.config.target.formatCommand = 'exit 1';
       env.ctx.config.target.buildCommand = 'exit 1';
-      env.ctx.config.options.qualityPolicy = 'advisory';
+      env.ctx.config.pipeline.migration.qualityPolicy = 'advisory';
       const warnSpy = vi.spyOn(env.logger, 'warn');
       await runFormatSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal);
       await runBuildSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal);
@@ -1718,10 +1703,10 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         return {};
       });
       env = await setupFlowTestWithTasks(repassLauncher, [SINGLE_AUTH_TASK], {
-        options: {
-          minorRepass: true,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
         },
+        pipeline: { migration: { minorRepass: true } },
       });
       const minorParity = {
         status: 'completed' as const,

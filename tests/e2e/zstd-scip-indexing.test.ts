@@ -72,17 +72,19 @@ describe.runIf(runRequested)('zstd SCIP indexing and task graph', () => {
       target: {
         language: config.target.language,
         framework: config.target.framework,
+        git: { ...config.target.git, enabled: false },
       },
-      options: {
-        ...config.options,
+      agent: config.agent,
+      kb: {
+        ...config.kb,
+        reuse: false,
+        indexTimeout: 20 * 60_000,
+      },
+      execution: {
+        ...config.execution,
         maxRetriesPerTask: 1,
-        reuseKb: false,
-        git: { ...config.options.git, enabled: false },
       },
-      agentBackend: {
-        ...config.agentBackend,
-        phaseTimeouts: { ...config.agentBackend.phaseTimeouts, 0: 20 * 60_000 },
-      },
+      pipeline: config.pipeline,
     });
   });
 
@@ -120,7 +122,7 @@ describe.runIf(runRequested)('zstd SCIP indexing and task graph', () => {
       includeGlobs: config.source.includePatterns,
       excludeGlobs: config.source.excludePatterns,
     };
-    const configuredValidation = config.options.kbIndex?.validation;
+    const configuredValidation = config.kb.validation;
     const validationPolicy: IndexValidationPolicy = {
       profile: 'migration-grade',
       includeGlobs: config.source.includePatterns,
@@ -253,7 +255,7 @@ describe.runIf(runRequested)('zstd SCIP indexing and task graph', () => {
     const graphOptions = {
       kbDbPath: dbPath,
       sourceRoot,
-      maxLinesPerTask: config.options.maxLinesPerTask,
+      maxLinesPerTask: config.pipeline.maxLinesPerTask,
       targetLanguage: config.target.language,
       outputPath: config.target.outputPath,
     };

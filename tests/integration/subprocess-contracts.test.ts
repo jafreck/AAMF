@@ -170,35 +170,38 @@ async function createSubprocessFixture(options: {
       language: 'typescript',
       framework: 'none',
       outputPath: './target',
-    },
-    models: { default: 'claude-haiku-5.5' },
-    options: {
-      qualityPolicy: 'strict',
-      maxParallelAgents: 1,
-      maxRetriesPerTask: 1,
-      maxLinesPerTask: 500,
-      invocationDelayMs: 0,
-      buildConcurrency: 1,
-      executionMode: 'per-task',
-      reuseKb: false,
       git: {
         enabled: options.git ?? false,
         autoInit: true,
         commitPerTask: true,
         allowEmptyTaskCommits: false,
       },
-      idiomaticRefactor: { enabled: false },
-      kbIndex: {
-        logLevel: 'error',
-        embeddings: { enabled: false },
-        lsp: { enabled: false },
-        execution: { allowSubprocessExecution: true },
-      },
     },
-    agentBackend: {
+    agent: {
       runtime: 'copilot',
       cliCommand,
+      model: 'claude-haiku-5.5',
       timeout: 30_000,
+      invocationDelayMs: 0,
+    },
+    kb: {
+      reuse: false,
+      logLevel: 'error',
+      embeddings: { enabled: false },
+      execution: { allowSubprocessExecution: true },
+    },
+    execution: {
+      maxParallelAgents: 1,
+      maxRetriesPerTask: 1,
+      buildConcurrency: 1,
+    },
+    pipeline: {
+      maxLinesPerTask: 500,
+      migration: {
+        mode: 'per-task',
+        qualityPolicy: 'strict',
+      },
+      idiomaticRefactor: { enabled: false },
     },
     environment: { inheritShellPath: false, extraPath: [] },
   }, null, 2), 'utf-8');

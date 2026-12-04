@@ -78,12 +78,14 @@ describe('Real SCIP Phase 0 -> Phase 1 integration', () => {
           excludePatterns: ['node_modules', 'dist'],
         },
         target: { language: 'rust' },
-        options: {
+        kb: {
+          execution: { allowSubprocessExecution: true },
+        },
+        execution: {
           maxRetriesPerTask: 1,
+        },
+        pipeline: {
           maxLinesPerTask: 12,
-          kbIndex: {
-            execution: { allowSubprocessExecution: true },
-          },
         },
       });
       environments.push(env);
@@ -291,12 +293,14 @@ describe('Real SCIP Phase 0 -> Phase 1 integration', () => {
           excludePatterns: ['__pycache__', '.venv'],
         },
         target: { language: 'typescript' },
-        options: {
+        kb: {
+          execution: { allowSubprocessExecution: true },
+        },
+        execution: {
           maxRetriesPerTask: 1,
+        },
+        pipeline: {
           maxLinesPerTask: 10,
-          kbIndex: {
-            execution: { allowSubprocessExecution: true },
-          },
         },
       });
       environments.push(env);
