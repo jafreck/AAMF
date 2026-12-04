@@ -347,6 +347,7 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(parityBody).toMatch(/Split-file sibling tasks/i);
     expect(parityBody).toMatch(/modifications \(additive or breaking\) to an already-completed upstream compilation unit's API or contract/i);
     expect(parityBody).toMatch(/private or encapsulated internal state on opaque upstream types/i);
+    expect(parityBody).toMatch(/Established prior-task representations & target memory management/i);
     expect(parityBody).toMatch(/unitContext/);
     expect(parityBody).toMatch(/sameFileTasks/);
 
@@ -354,6 +355,7 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(resolverBody).toMatch(/Out-of-scope contract boundaries & unmigrated tasks/i);
     expect(resolverBody).toMatch(/unmigrated Phase 3\.5 scaffold stubs or collaborator types/i);
     expect(resolverBody).toMatch(/private\/encapsulated internals of an already-completed upstream compilation unit/i);
+    expect(resolverBody).toMatch(/refactoring shared data structures already established by prior completed tasks/i);
     expect(resolverBody).toMatch(/scopeReduced.*true/i);
     expect(resolverBody).toMatch(/already-migrated helper function inside `payload\.targetFiles` or in an already-migrated sibling file within the \*\*same compilation unit\*\*/i);
 
