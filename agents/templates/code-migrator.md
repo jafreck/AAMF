@@ -101,6 +101,12 @@ During Phase 4, other files and compilation units that have not yet been migrate
 - If `payload.sourceFiles` is a declaration-only header or public API facade whose underlying algorithm implementations belong to separate tasks/files, migrate all constants, types, validation, wrappers, and inline/macro logic belonging to `payload.targetFiles` while preserving the compiled interface contract, verify that `payload.targetFiles` compiles cleanly and passes unit tests scoped to your task's own behavior, and return `status: "completed"`.
 - Reserve `status: "needs-review"` strictly for genuine unresolvable migration blockers inside `payload.sourceFiles` / `payload.targetFiles` themselves — never for unmigrated stubs outside your write scope.
 
+### Target-Platform & Constraint-Impossible Capabilities
+
+When the migration's declared constraints or policies (such as memory-safety, no-FFI, sandbox, or permitted-dependency restrictions) make a low-level OS or platform mechanism from the source strictly unavailable in the target language's permitted APIs (for example, raw async signal traps, low-level crash-signal handlers, or unexposed raw OS syscalls):
+- **Do NOT violate the declared constraints** and **do NOT stall with `status: "needs-review"`** asking for permission to relax them.
+- Implement all achievable domain behavior using the **closest idiomatic safe target equivalent** (such as scoped cleanup/finalization guards, open-handle I/O operations instead of pathname-only syscalls, or standard runtime error/crash reporting), document the exact platform/constraint boundary in concise inline comments and `notes`, verify the migrated code with scoped tests, and return `status: "completed"`.
+
 If you encounter a genuine blocker within your assigned task that you cannot migrate correctly:
 1. Document the issue clearly in your task output
 2. Mark the task as "needs-review" (not failed)
