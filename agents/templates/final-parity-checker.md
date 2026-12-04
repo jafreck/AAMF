@@ -53,13 +53,15 @@ For each fix in the `fixes` array:
 - `description`: one-line summary of the gap or issue
 - `details`: 1-3 sentences explaining the specific discrepancy. Be concise.
 - `sourceFile`: the source file where the correct behavior is defined
-- `targetFile`: the target file where the gap exists (or that is missing)
+- `targetFile`: the primary target file where the gap exists (or that is missing)
+- `targetFiles` (optional): additional target files that must be modified together with `targetFile` when a cross-module or cross-file integration fix spans multiple files
 - `sourceLocation` (required): the source file path and line range (e.g., `src/codec.c:120-145`). Use just the file path if whole-file.
 - `targetLocation` (optional): the target file path and line range (e.g., `src/codec.rs:80-95`). Omit entirely if the target code/file was not produced at all.
 
-## Target-Platform & Constraint-Impossible Capabilities
+## Planning Artifacts, Target-Platform & Constraint-Impossible Capabilities
 
-Check `guidance`, `buildProfiles`, and `payload.priorResolutions` (when present) before flagging a gap as `"critical"` or `"major"`:
+Check `strategy.md`, `adjudication-result.md`, `interface-contracts.md` (or the per-unit contract slice in `inputFiles`, when present), `guidance`, `buildProfiles`, and `payload.priorResolutions` (when present) before flagging a gap as `"critical"` or `"major"`:
+- Treat `interface-contracts.md` (when present) as authoritative for cross-unit public API surface, encapsulation, lifecycle, and documented design decisions — do **not** flag the absence of source-language APIs or mechanisms intentionally replaced by the compiled target contract.
 - Do **not** report blocking (`"critical"`/`"major"`) fixes for source features explicitly excluded by `buildProfiles` (e.g., disabled legacy versions, excluded platform branches, disabled SIMD/assembly/optional wrappers).
 - Do **not** report blocking (`"critical"`/`"major"`) fixes for low-level OS or platform mechanisms (such as raw async signal traps, crash-signal handlers, inline assembly, raw-pointer memory layouts, or unexposed OS syscalls) that are strictly unavailable under the migration's declared safety, no-FFI, sandbox, or permitted-dependency `guidance` when the closest idiomatic safe equivalent is already implemented.
 - When `payload.priorResolutions` is present, inspect entries previously adjudicated as constraint-impossible / out-of-scope (`scopeReduced: true`) and do **not** re-report them unless new evidence demonstrates a concrete, implementable functional regression.

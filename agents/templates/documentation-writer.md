@@ -62,7 +62,7 @@ None — this is a **leaf agent**.
 ## Context Window Management
 
 - **Start with the knowledge base** — read the architecture doc, module summaries, and patterns catalog. These were designed as compact representations of the codebase.
-- Read the migration plan and parity reports for migration-specific context.
+- Read `strategy.md` and `interface-contracts.md` (when present in `inputFiles`) for migration-specific context and design decisions.
 - Write each documentation file completely before starting the next.
 - For API reference generation, use Lore tools for exhaustive signatures and dependencies.
 - Keep markdown/API docs concise and reader-oriented.

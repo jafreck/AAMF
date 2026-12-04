@@ -1018,6 +1018,66 @@ describe('runFinalParityIteration', () => {
       ]),
     );
   });
+
+  it('deduplicates cross-unit overlapping target line ranges and forwards multi-file targetFiles to parity-failure-resolver', async () => {
+    const resolverContexts: Array<Record<string, unknown>> = [];
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [
+                {
+                  severity: 'major',
+                  description: 'Wire prepared dictionary into encoder',
+                  details: 'Codec reports panic on prepared dictionary.',
+                  sourceFile: 'src/codec.c',
+                  targetFile: 'crates/codec/src/encode.rs',
+                  targetFiles: ['crates/codec/src/dict.rs'],
+                  sourceLocation: 'src/codec.c:100-120',
+                  targetLocation: 'crates/codec/src/encode.rs:4079-4085',
+                },
+                {
+                  severity: 'critical',
+                  description: 'Trainer blocked by prepared dictionary stub',
+                  details: 'Trainer reports overlapping line range for the same stub.',
+                  sourceFile: 'src/trainer.c',
+                  targetFile: 'crates/codec/src/encode.rs',
+                  targetFiles: ['crates/codec/src/lib.rs'],
+                  sourceLocation: 'src/trainer.c:50-70',
+                  targetLocation: 'crates/codec/src/encode.rs:4076-4085',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return {};
+    });
+
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as Record<string, unknown>;
+        resolverContexts.push((ctxJson.payload as Record<string, unknown>) ?? {});
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn);
+    const result = await runFinalParityIteration(env.flowCtx);
+
+    // Both overlapping cross-unit fixes targeting dict.rs merge into a single fix carrying all targetFiles
+    expect(result).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
+    expect(resolverContexts).toHaveLength(1);
+    const resolvedTargets = resolverContexts[0]?.targetFiles as string[];
+    expect(resolvedTargets).toEqual(expect.arrayContaining([
+      resolve(env.ctx.config.target.outputPath, 'crates/codec/src/dict.rs'),
+      resolve(env.ctx.config.target.outputPath, 'crates/codec/src/encode.rs'),
+      resolve(env.ctx.config.target.outputPath, 'crates/codec/src/lib.rs'),
+    ]));
+  });
 });
 
 describe('noFixesNeeded', () => {
