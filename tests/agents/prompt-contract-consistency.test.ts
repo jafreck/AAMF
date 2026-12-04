@@ -342,9 +342,10 @@ describe('Prompt ↔ contract static consistency', () => {
     const parityBody = stripOutputSchemaSection(catalog.get('parity-verifier').instructions);
     expect(parityBody).toMatch(/Bottom-up migration rule/i);
     expect(parityBody).toMatch(/downstream callers belong to later tasks or upper compilation units/i);
+    expect(parityBody).toMatch(/Split-file sibling tasks/i);
 
     const resolverBody = stripOutputSchemaSection(catalog.get('parity-failure-resolver').instructions);
-    expect(resolverBody).toMatch(/Out-of-scope downstream callers/i);
+    expect(resolverBody).toMatch(/Out-of-scope unmigrated tasks/i);
     expect(resolverBody).toMatch(/scopeReduced.*true/i);
     expect(resolverBody).toMatch(/already-migrated helper function inside `payload\.targetFiles` or in an already-migrated sibling file within the \*\*same compilation unit\*\*/i);
 

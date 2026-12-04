@@ -2181,4 +2181,47 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       spawnSpy.mockRestore();
     }
   });
+
+  it('retries parity-verifier once on a structured-output parse failure before failing the epoch', async () => {
+    let parityAttempts = 0;
+    const task: MigrationTask = { ...makeTask('task-pv-parse'), targetFiles: ['src/block.ts'] };
+
+    env = await setupFlowTestWithTasks(
+      createMockLauncher(),
+      [task],
+      {
+        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+        options: {
+          executionMode: 'sync-epoch',
+          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
+      },
+    );
+    const baseLauncher = env.mockLauncher.fn;
+    env.mockLauncher.fn = async (inv) => {
+      const base = await baseLauncher(inv);
+      if (inv.agent === 'parity-verifier') {
+        parityAttempts++;
+        if (parityAttempts === 1) {
+          return {
+            ...base,
+            exitCode: 0,
+            success: false,
+            error: 'aamf-json parse failed: malformed JSON in aamf-json block',
+            extensions: {
+              outputParsed: false,
+              parseError: 'malformed JSON in aamf-json block',
+              failureKind: 'structured-output',
+            },
+          };
+        }
+      }
+      return base;
+    };
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(parityAttempts).toBe(2);
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-pv-parse']);
+  });
 });
