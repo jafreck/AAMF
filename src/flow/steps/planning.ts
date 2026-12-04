@@ -383,6 +383,16 @@ export function renderInterfaceContractsMarkdown(
       }
       lines.push('');
     }
+
+    const decisions = unit.designDecisions ?? [];
+    if (decisions.length > 0) {
+      lines.push('### Design Decisions & Replaced Source APIs');
+      lines.push('');
+      for (const decision of decisions) {
+        lines.push(`- **${decision.sourcePattern}** → ${decision.targetRepresentation} — ${decision.rationale}`);
+      }
+      lines.push('');
+    }
   }
 
   return lines.join('\n');
@@ -657,6 +667,9 @@ export async function buildPhase3ContractsSubflow(
             contracts: parsedData!.contracts,
             errorTypes: parsedData!.errorTypes,
             sourceFileMappings: parsedData!.sourceFileMappings ?? {},
+            ...(parsedData!.designDecisions && parsedData!.designDecisions.length > 0
+              ? { designDecisions: parsedData!.designDecisions }
+              : {}),
             ...(parsedData!.notes ? { notes: parsedData!.notes } : {}),
           };
 

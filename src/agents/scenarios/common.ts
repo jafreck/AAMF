@@ -44,6 +44,16 @@ export const TaskScopeSchema = z.object({
   lineRange: z.object({ start: z.number().int(), end: z.number().int() }).optional(),
   symbols: z.array(LooseObjectSchema).optional(),
   compilationUnit: z.string().min(1).optional(),
+  unitContext: z.object({
+    unitId: z.string().min(1),
+    targetPath: z.string().min(1),
+    upstreamUnits: z.array(z.string().min(1)),
+    sameFileTasks: z.array(z.object({
+      taskId: z.string().min(1),
+      status: z.enum(['completed', 'pending']),
+      symbolsPreview: z.array(z.string().min(1)),
+    })),
+  }).optional(),
 }).passthrough();
 
 export const RemediationContextSchema = z.object({

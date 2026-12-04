@@ -18,9 +18,11 @@ import {
   AdjudicatorDecisionSchema,
   AdjudicatorSchema,
   InterfaceContractExportSchema,
+  InterfaceDesignDecisionSchema,
   UnitInterfaceContractSchema,
   InterfaceContractDesignerSchema,
   type InterfaceContractExport,
+  type InterfaceDesignDecision,
   type UnitInterfaceContract,
 } from './scenarios/planning-scenarios.js';
 import {
@@ -58,9 +60,11 @@ export {
   AdjudicatorDecisionSchema,
   AdjudicatorSchema,
   InterfaceContractExportSchema,
+  InterfaceDesignDecisionSchema,
   UnitInterfaceContractSchema,
   InterfaceContractDesignerSchema,
   type InterfaceContractExport,
+  type InterfaceDesignDecision,
   type UnitInterfaceContract,
   CodeMigratorSchema,
   ParityVerifierSchema,
