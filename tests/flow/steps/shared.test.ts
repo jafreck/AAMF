@@ -149,7 +149,10 @@ describe('CoreCLR fixture invocation policy', () => {
       import.meta.dirname, '..', '..', 'fixtures', 'coreclr-cpp-project', 'migration.config.json',
     ));
     const ctx = mockContext({ config });
-    const task = mockTask({ complexity: 'complex', lineRange: { start: 1, end: 20_000 } });
+    const task = mockTask({
+      complexity: 'complex',
+      lineRange: { start: 1, end: config.options.maxLinesPerTask },
+    });
 
     for (const agent of [
       'knowledge-builder', 'migration-planner', 'adjudicator', 'interface-contract-designer',

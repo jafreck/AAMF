@@ -82,7 +82,7 @@
     "maxParallelAgents": 12,
     "buildConcurrency": 1,
     "maxRetriesPerTask": 4,
-    "maxLinesPerTask": 20000,
+    "maxLinesPerTask": 5000,
     "tokenBudget": 2000000000,
     "commandTimeout": 1800000,
     "kbConstructionMode": "architecture-only",

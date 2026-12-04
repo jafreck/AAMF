@@ -21,9 +21,11 @@ agent runs automatically.
 - Phase 4 uses **sync epochs**: two dependency levels per epoch, compilation-unit
   ordering, build/test validation every epoch, up to five convergence attempts,
   and consolidated test writing per epoch/unit. Interface contracts are enabled.
-- The task-size ceiling is **20,000 source lines**, with 12 parallel agents and
-  serialized Cargo verification. This is a ceiling, not a required task size;
-  dependency/SCC boundaries can still produce smaller tasks.
+- The task-size setting is **5,000 source lines**, with 12 parallel agents and
+  serialized Cargo verification. This is a splitting/packing limit, not a strict
+  ceiling: the splitter may preserve oversized individual functions, while
+  dependency/SCC boundaries can produce smaller tasks. Scale throughput through
+  parallel tasks and epochs rather than oversized individual assignments.
 - Long context, two-hour agent invocations, a four-hour Phase 0 timeout, and
   30-minute verification commands accommodate the source size. The token budget
   is **2 billion tokens**, a deliberately large ceiling, not a cost estimate.

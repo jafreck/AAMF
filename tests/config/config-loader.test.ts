@@ -207,7 +207,7 @@ describe('Config Loader', () => {
     expect(config.source.entryPoints?.every(path => path.startsWith('src/coreclr/'))).toBe(true);
     expect(config.target.outputPath).toBe(join(fixtureDir, 'tmp', 'coreclr-rust-output'));
     expect(config.target.language).toBe('rust');
-    expect(config.options.maxLinesPerTask).toBeGreaterThanOrEqual(20_000);
+    expect(config.options.maxLinesPerTask).toBe(5_000);
     expect(config.options.executionMode).toBe('sync-epoch');
     expect(config.options.epochControl).toMatchObject({
       levelsPerSync: 2,
