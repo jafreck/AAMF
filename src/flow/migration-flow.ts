@@ -48,6 +48,7 @@ import {
   buildPhase3ContractsSubflow,
   computePhase3ContractsRunnerOptions,
 } from './steps/planning.js';
+import { runPhase3ScheduleReport } from './steps/schedule-report.js';
 import { buildPhase4Subflow, computePhase4RunnerOptions } from './steps/migration.js';
 import {
   buildFinalParityCheckSubflow,
@@ -184,9 +185,14 @@ export function createMigrationFlow(
         }),
       ],
     }),
+    step<MigrationFlowContext>({
+      id: 'phase-3-schedule-report',
+      dependsOn: ['phase-3-contracts'],
+      run: runPhase3ScheduleReport,
+    }),
     gate<MigrationFlowContext>({
       id: 'budget-check-3',
-      dependsOn: ['phase-3-contracts'],
+      dependsOn: ['phase-3-schedule-report'],
       evaluate: budgetOk,
     }),
 

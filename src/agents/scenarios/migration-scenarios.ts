@@ -51,6 +51,7 @@ export const codeMigratorScenario = defineScenario({
     taskId: z.string().min(1),
     sourceFiles: PathArraySchema,
     targetFiles: PathArraySchema,
+    readOnlyContextFiles: PathArraySchema.optional(),
     taskScope: TaskScopeSchema.optional(),
     remediationContext: RemediationContextSchema.optional(),
     kbEntry: z.string().optional(),
@@ -62,7 +63,7 @@ export const codeMigratorScenario = defineScenario({
   phases: [4, 5],
   capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
   buildContext: ({ taskId, payload, helpers }) => {
-    const { sourceFiles, targetFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, true);
+    const { sourceFiles, targetFiles, readOnlyContextFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, true);
     const taskScope = helpers.getTaskScope(payload);
     const remediationContext = helpers.getRemediationContext(payload);
     return {
@@ -72,6 +73,7 @@ export const codeMigratorScenario = defineScenario({
         taskId,
         sourceFiles,
         targetFiles,
+        ...(readOnlyContextFiles.length > 0 ? { readOnlyContextFiles } : {}),
         ...(taskScope ? { taskScope } : {}),
         remediationContext,
       },
@@ -86,6 +88,7 @@ export const parityVerifierScenario = defineScenario({
     taskId: z.string().min(1),
     sourceFiles: PathArraySchema,
     targetFiles: PathArraySchema,
+    readOnlyContextFiles: PathArraySchema.optional(),
     taskScope: TaskScopeSchema.optional(),
     taskPlanSlice: z.string().optional(),
     priorIssues: z.array(LooseObjectSchema).optional(),
@@ -100,7 +103,7 @@ export const parityVerifierScenario = defineScenario({
   phases: [4],
   capabilities: capabilities('read', 'search', 'execute', 'source-kb', 'target-kb'),
   buildContext: ({ taskId, payload, helpers }) => {
-    const { sourceFiles, targetFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, true);
+    const { sourceFiles, targetFiles, readOnlyContextFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, true);
     const taskScope = helpers.getTaskScope(payload);
     const priorIssues = Array.isArray(payload?.priorIssues) ? payload.priorIssues : undefined;
     const priorAttempts = Array.isArray(payload?.priorAttempts) ? payload.priorAttempts : undefined;
@@ -115,6 +118,7 @@ export const parityVerifierScenario = defineScenario({
         taskId,
         sourceFiles,
         targetFiles,
+        ...(readOnlyContextFiles.length > 0 ? { readOnlyContextFiles } : {}),
         ...(taskScope ? { taskScope } : {}),
         ...(priorIssues && priorIssues.length > 0 ? { priorIssues } : {}),
         ...(priorAttempts && priorAttempts.length > 0 ? { priorAttempts } : {}),

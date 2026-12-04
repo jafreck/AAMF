@@ -18,6 +18,7 @@ export const NODE_PHASES: Readonly<Record<string, number>> = {
   'phase-3-scaffold': 3,
   'phase-3-contracts': 3,
   'phase-3-contracts-run': 3,
+  'phase-3-schedule-report': 3,
   'budget-check-3': 3,
   'iterative-migration': 4,
   'budget-check-4': 4,

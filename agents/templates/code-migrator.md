@@ -8,6 +8,7 @@ The target repository has been **pre-scaffolded** with directory structure, buil
 - **Write strictly into `payload.targetFiles`** — do NOT invent arbitrary new module files or directory paths outside `payload.targetFiles`. Untracked files bypass artifact tracking and race with sibling tasks running in the same epoch; structural reorganization belongs in Phase 7.
 - **Do not recreate build files** (`Cargo.toml`, `.csproj`, `go.mod`, `package.json`, etc.) unless they are explicitly listed in `payload.targetFiles` or missing.
 - **Avoid uncoordinated edits to shared root files** (`lib.rs`, `mod.rs`, `index.ts`, `__init__.py`, etc.) unless they are explicitly assigned in `payload.targetFiles`. Sibling tasks may run concurrently in the same epoch; modifying shared module-index files outside your assigned targets causes write races.
+- **Treat `payload.readOnlyContextFiles` as strictly read-only.** When present, these are shared Phase 3.5 module facade/type-definition files (e.g., `src/gc/mod.rs`) wired for split-file symbol-scope ownership. Read them to use shared types, struct fields, and re-exports, and write your implementation strictly inside `payload.targetFiles`.
 - If a target file already exists with stubs from a prior `[stubs]` task, **replace the stubs with real implementations** rather than creating duplicate files.
 
 {{> lore-index-first-principle}}

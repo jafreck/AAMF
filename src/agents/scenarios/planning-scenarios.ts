@@ -46,6 +46,39 @@ export const InterfaceDesignDecisionSchema = z.object({
 
 export type InterfaceDesignDecision = z.infer<typeof InterfaceDesignDecisionSchema>;
 
+export const SymbolTargetMappingSchema = z.object({
+  taskId: z.string().trim().min(1).optional().describe(
+    'Exact Phase 4 task ID (from payload.unitTasks) owned by this target implementation submodule.',
+  ),
+  sourceFile: z.string().trim().min(1).describe(
+    'Source file path (from payload.unit.sourceFiles, relative to source root or verbatim).',
+  ),
+  symbols: z.array(z.string().trim().min(1)).optional().describe(
+    'Optional symbol-name subset within sourceFile routed to targetFile when taskId is omitted.',
+  ),
+  targetFile: z.string().trim().min(1).describe(
+    'Exclusive target implementation submodule path (relative to target output root, inside payload.unit.targetPath).',
+  ),
+  facadeFile: z.string().trim().min(1).optional().describe(
+    'Optional read-only shared facade/type-definition file (e.g. src/gc/mod.rs) wired in Phase 3.5 that exposes this submodule.',
+  ),
+}).refine(
+  entry => Boolean(entry.taskId || (entry.symbols && entry.symbols.length > 0)),
+  { message: 'symbolTargetMappings entry must specify taskId or non-empty symbols' },
+);
+
+export type SymbolTargetMapping = z.infer<typeof SymbolTargetMappingSchema>;
+
+export const UnitTaskOwnershipSummarySchema = z.object({
+  taskId: z.string().min(1),
+  sourceFiles: PathArraySchema,
+  symbolNames: z.array(z.string().min(1)).default([]),
+  totalLines: z.number().int().nonnegative().optional(),
+  sameLevelPeers: z.array(z.string().min(1)).default([]),
+});
+
+export type UnitTaskOwnershipSummary = z.infer<typeof UnitTaskOwnershipSummarySchema>;
+
 export const UnitInterfaceContractSchema = z.object({
   unitId: z.string().trim().min(1),
   unitName: z.string().trim().min(1),
@@ -55,6 +88,7 @@ export const UnitInterfaceContractSchema = z.object({
   contracts: z.array(InterfaceContractExportSchema).default([]),
   errorTypes: z.array(z.string().trim().min(1)).default([]),
   sourceFileMappings: z.record(z.string().min(1), z.string().min(1)).optional(),
+  symbolTargetMappings: z.array(SymbolTargetMappingSchema).optional(),
   designDecisions: z.array(InterfaceDesignDecisionSchema).optional(),
   notes: z.string().optional(),
 });
@@ -70,6 +104,9 @@ export const InterfaceContractDesignerSchema = AamfOutputBase.extend({
   ),
   sourceFileMappings: z.record(z.string().min(1), z.string().min(1)).default({}).describe(
     'Optional map from source file path (from payload.unit.sourceFiles, relative to source root or verbatim) to the target file path (relative to target output root, inside payload.unit.targetPath) where Phase 4 code-migrator tasks should implement that source file.',
+  ),
+  symbolTargetMappings: z.array(SymbolTargetMappingSchema).default([]).describe(
+    'Optional symbol/task-scope overrides mapping independent Phase 4 tasks carved from a monolithic source file onto disjoint target implementation submodules (and optional read-only facadeFile) inside payload.unit.targetPath.',
   ),
   designDecisions: z.array(InterfaceDesignDecisionSchema).default([]).describe(
     'Explicit architectural decisions documenting source API families, lifecycle/resource-management mechanisms, or profile-excluded components intentionally replaced, consolidated, or omitted by this unit contract.',
@@ -210,6 +247,7 @@ export const interfaceContractDesignerScenario = defineScenario({
     unit: CompilationUnitPayloadSchema,
     upstreamContracts: z.array(UnitInterfaceContractSchema).default([]),
     upstreamContractFiles: PathArraySchema.optional(),
+    unitTasks: z.array(UnitTaskOwnershipSummarySchema).optional(),
     dependencySummaryPath: z.string().min(1),
   }).passthrough(),
   outputSchema: InterfaceContractDesignerSchema,
@@ -222,6 +260,7 @@ export const interfaceContractDesignerScenario = defineScenario({
       ? helpers.resolveTargetPath(unit.targetPath)
       : helpers.config.target.outputPath;
     const upstreamContractFiles = helpers.getStringArray(payload?.upstreamContractFiles).filter(f => f.length > 0);
+    const unitTasks = Array.isArray(payload?.unitTasks) ? payload.unitTasks : undefined;
     const inputFiles = [
       helpers.paths.strategyFile,
       join(helpers.paths.knowledgeBaseDir, 'index.md'),
@@ -238,6 +277,7 @@ export const interfaceContractDesignerScenario = defineScenario({
         dependencySummaryPath: helpers.paths.dependencySummaryFile,
         upstreamContracts: Array.isArray(payload?.upstreamContracts) ? payload.upstreamContracts : [],
         ...(upstreamContractFiles.length > 0 ? { upstreamContractFiles } : {}),
+        ...(unitTasks && unitTasks.length > 0 ? { unitTasks } : {}),
       },
     };
   },

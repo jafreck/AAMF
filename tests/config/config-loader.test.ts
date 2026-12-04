@@ -216,5 +216,9 @@ describe('Config Loader', () => {
     });
     expect(config.options.testWriterScope).toBe('per-epoch-unit');
     expect(config.options.interfaceContracts?.enabled).toBe(true);
+    const joinedGuidance = (config.guidance ?? []).join('\n');
+    expect(joinedGuidance).toContain('safe migration parallelism');
+    expect(joinedGuidance).toContain('distinct target-file ownership');
+    expect(joinedGuidance).toContain('serialization bottlenecks');
   });
 });

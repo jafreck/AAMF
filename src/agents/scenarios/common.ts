@@ -132,7 +132,7 @@ export interface ScenarioContextHelpers {
   extractPhase4TaskInputs(
     payload: Record<string, unknown> | undefined,
     includeTaskPlanSlice: boolean,
-  ): { sourceFiles: string[]; targetFiles: string[]; inputFiles: string[] };
+  ): { sourceFiles: string[]; targetFiles: string[]; readOnlyContextFiles: string[]; inputFiles: string[] };
   buildExecutionStrategy(): ExecutionStrategy;
 }
 
@@ -239,6 +239,8 @@ export function createScenarioContextHelpers(
   ) => {
     const sourceFiles = getStringArray(payload?.sourceFiles);
     const targetFiles = getStringArray(payload?.targetFiles);
+    const readOnlyContextFiles = getStringArray(payload?.readOnlyContextFiles)
+      .filter(file => !targetFiles.includes(file));
     const taskPlanSlice =
       includeTaskPlanSlice && typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
         ? payload.taskPlanSlice
@@ -247,10 +249,17 @@ export function createScenarioContextHelpers(
     const compilationUnit = typeof taskScope?.compilationUnit === 'string' && taskScope.compilationUnit.length > 0
       ? taskScope.compilationUnit
       : undefined;
+    const inputFiles = Array.from(new Set([
+      ...sourceFiles,
+      ...targetFiles,
+      ...readOnlyContextFiles,
+      ...getPhase4ContextFiles(taskPlanSlice, compilationUnit),
+    ]));
     return {
       sourceFiles,
       targetFiles,
-      inputFiles: [...sourceFiles, ...targetFiles, ...getPhase4ContextFiles(taskPlanSlice, compilationUnit)],
+      readOnlyContextFiles,
+      inputFiles,
     };
   };
 
