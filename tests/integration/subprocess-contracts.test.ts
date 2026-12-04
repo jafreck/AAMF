@@ -376,7 +376,7 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(parityChecks[0]!.status).toBe('needs-review');
     expect(parityChecks[1]!.status).toBe('completed');
 
-    const phase5Fixes = trace.filter(entry => entry.agent === 'code-migrator' && entry.phase === 5);
+    const phase5Fixes = trace.filter(entry => entry.agent === 'parity-failure-resolver' && entry.phase === 5);
     expect(phase5Fixes).toHaveLength(2);
     expect(phase5Fixes[0]!.targetFiles).toEqual([join(fixture.targetDir, 'calculator.ts')]);
     expect(phase5Fixes[0]!.actions).toContain(`write:${join(fixture.targetDir, 'calculator.ts')}`);

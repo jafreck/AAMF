@@ -771,10 +771,22 @@ export class CheckpointManager {
           (seg) => {
             if (seg === targetNode) return true;
             const p = nodeIdToPhase(seg);
-            return p > options.ownerPhase || (p === options.ownerPhase && seg === PHASE_BOUNDARY_NODE_IDS[options.ownerPhase]);
+            return p > options.ownerPhase;
           },
           { forceResetStatus: true },
         );
+        // Strip only the exact top-level boundary completion for ownerPhase (not descendant
+        // segments, which would wipe sibling branches inside container nodes like
+        // `idiomatic-refactor-gate`).
+        const boundaryNode = PHASE_BOUNDARY_NODE_IDS[options.ownerPhase];
+        if (boundaryNode && boundaryNode !== targetNode) {
+          const boundaryExecId = `${invalidated.flowId}/${boundaryNode}`;
+          invalidated.completedExecutionIds = invalidated.completedExecutionIds.filter(
+            id => id !== boundaryExecId,
+          );
+          delete invalidated.executionOutputs[boundaryExecId];
+          delete invalidated.outputs[boundaryNode];
+        }
         state.__flowCheckpoint = invalidated;
       } else {
         filterFlowCheckpointFromPhase(

@@ -237,6 +237,45 @@ export function runFakeCopilotCli(scenarioConfigPath) {
       break;
     }
 
+    case 'parity-failure-resolver': {
+      const targetFiles = Array.isArray(context.payload?.targetFiles)
+        ? context.payload.targetFiles.filter(item => typeof item === 'string')
+        : [];
+      const deleteMatches = Array.isArray(scenario.deleteTargetFilesMatching)
+        ? scenario.deleteTargetFilesMatching
+        : [];
+
+      for (const rawTargetFile of targetFiles) {
+        const resolvedPath = resolveTargetPath(rawTargetFile);
+        const shouldDelete = deleteMatches.some(pattern => resolvedPath.endsWith(pattern));
+        if (shouldDelete) {
+          if (!existsSync(resolvedPath)) {
+            process.stderr.write(`Fake Copilot CLI error: expected file to delete does not exist: ${resolvedPath}\n`);
+            process.exit(1);
+          }
+          unlinkSync(resolvedPath);
+          actions.push(`delete:${resolvedPath}`);
+        } else {
+          mkdirSync(dirname(resolvedPath), { recursive: true });
+          const symbol = (context.taskId ?? 'migration').replace(/[^a-zA-Z0-9_$]/g, '_');
+          const content = context.phase === 5
+            ? `export const ${symbol} = 'remediated-in-phase-5';\n`
+            : `export const ${symbol} = true;\n`;
+          writeFileSync(resolvedPath, content, 'utf-8');
+          actions.push(`write:${resolvedPath}`);
+        }
+      }
+
+      structuredOutput = {
+        ...structuredOutput,
+        failureType: context.payload?.failureType ?? 'parity',
+        strategyApplied: 'Applied Phase 5 parity fix',
+        attempts: context.payload?.attemptNumber ?? 1,
+        scopeReduced: false,
+      };
+      break;
+    }
+
     case 'parity-verifier': {
       structuredOutput = {
         ...structuredOutput,

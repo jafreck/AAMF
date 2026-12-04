@@ -151,10 +151,19 @@ export const testWriterScenario = defineScenario({
       const outputPath = brief.outputLocation && typeof brief.outputLocation === 'string'
         ? helpers.resolveInsideTarget(brief.outputLocation)
         : out;
+      const effectiveTestCommand =
+        typeof payload?.testCommand === 'string' && payload.testCommand.length > 0
+          ? payload.testCommand
+          : helpers.config.target.testCommand;
       return {
         inputFiles: [...targetFiles, ...kbRefs],
         outputPath,
-        agentPayload: { taskId, testType: 'e2e', e2eSuiteBrief: brief },
+        agentPayload: {
+          taskId,
+          testType: 'e2e',
+          e2eSuiteBrief: brief,
+          ...(effectiveTestCommand ? { testCommand: effectiveTestCommand } : {}),
+        },
       };
     }
     const { sourceFiles, targetFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, false);
@@ -198,7 +207,7 @@ export const parityFailureResolverScenario = defineScenario({
   outputSchema: ParityFailureResolverSchema,
   artifactPolicy: 'structured-only',
   requireTaskId: true,
-  phases: [4, 5, 7],
+  phases: [4, 5, 6, 7],
   capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
   buildContext: ({ taskId, payload, helpers }) => {
     const { sourceFiles, targetFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, false);

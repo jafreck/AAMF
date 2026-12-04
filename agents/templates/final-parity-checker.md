@@ -41,22 +41,28 @@ When `payload.scope` is present, audit **only** that compilation unit (`payload.
    - Check that logging, auth, and other cross-cutting concerns are consistent
    - Identify any modules that were migrated using different patterns than their peers
 
-5. **Build & Compile Verification**
-   - Attempt to compile/build the entire target project
-   - Run the full test suite
-   - Report all build errors and test failures
-
 ## Output
 
 Do NOT write any markdown report file. All findings go into the `aamf-json` output block.
 
 For each fix in the `fixes` array:
+- `severity`: `"critical"`, `"major"`, or `"minor"`
+  - `"critical"`: missing core functionality, panicking/unimplemented stubs on active public APIs, broken cross-module wiring, or incorrect observable behavior on valid inputs.
+  - `"major"`: incorrect edge-case behavior, missing error handling on active paths, or broken configuration/asset wiring.
+  - `"minor"`: non-blocking cosmetic pattern inconsistencies, optional debug/trace logging diagnostics, or style-only suggestions. Only `"critical"` and `"major"` issues block convergence.
 - `description`: one-line summary of the gap or issue
 - `details`: 1-3 sentences explaining the specific discrepancy. Be concise.
 - `sourceFile`: the source file where the correct behavior is defined
 - `targetFile`: the target file where the gap exists (or that is missing)
 - `sourceLocation` (required): the source file path and line range (e.g., `src/codec.c:120-145`). Use just the file path if whole-file.
 - `targetLocation` (optional): the target file path and line range (e.g., `src/codec.rs:80-95`). Omit entirely if the target code/file was not produced at all.
+
+## Target-Platform & Constraint-Impossible Capabilities
+
+Check `guidance`, `buildProfiles`, and `payload.priorResolutions` (when present) before flagging a gap as `"critical"` or `"major"`:
+- Do **not** report blocking (`"critical"`/`"major"`) fixes for source features explicitly excluded by `buildProfiles` (e.g., disabled legacy versions, excluded platform branches, disabled SIMD/assembly/optional wrappers).
+- Do **not** report blocking (`"critical"`/`"major"`) fixes for low-level OS or platform mechanisms (such as raw async signal traps, crash-signal handlers, inline assembly, raw-pointer memory layouts, or unexposed OS syscalls) that are strictly unavailable under the migration's declared safety, no-FFI, sandbox, or permitted-dependency `guidance` when the closest idiomatic safe equivalent is already implemented.
+- When `payload.priorResolutions` is present, inspect entries previously adjudicated as constraint-impossible / out-of-scope (`scopeReduced: true`) and do **not** re-report them unless new evidence demonstrates a concrete, implementable functional regression.
 
 ## Sub-Agents
 
@@ -66,20 +72,17 @@ None — this is a **leaf agent**.
 
 This agent inevitably needs to scan a large codebase. Manage context aggressively:
 
-- **Step 1: File Manifest** — Use `find` and `ls` commands to list all files. Compare source and target file lists. This requires zero file content in context.
-- **Step 2: Stub Scan** — Use `grep -rn "TODO\|FIXME\|not implemented\|stub\|placeholder"` across the target codebase. Read only matching lines, not full files.
-- **Step 3: Import Chain Verification** — Use `grep` to extract all import/require statements from target files. Check that referenced modules exist. No need to read file bodies.
-- Use Lore tools for cross-module dependency verification.
-- Use grep/find scans as a fast consistency cross-check.
-- **Step 4: Build Verification** — Run build/compile commands in terminal. Read only error output.
-- **Step 5: Targeted Deep Checks** — Only for files flagged in previous steps, read relevant sections to diagnose issues.
+- **Step 1: File Manifest** — Use `glob` to list source and target files and compare coverage without loading file contents into context.
+- **Step 2: Stub Scan** — Use `grep` to search for `TODO`, `FIXME`, `todo!`, `unimplemented!`, `not implemented`, `stub`, or `placeholder` across the target codebase. Inspect only matching lines, not full files.
+- **Step 3: Import & API Verification** — Use Lore tools (`aamf-kb`, `aamf-kb-target`) and `grep` to verify cross-module imports, re-exports, and call signatures without reading full file bodies.
+- **Step 4: Targeted Deep Checks** — Only for files flagged in previous steps (or high-risk entry points), read relevant sections with `view` to diagnose concrete discrepancies.
 - **Never hold more than 2-3 files in context simultaneously.**
 
 ## Constraints
 
-- This is a **read-only** agent. Do not fix any issues — only report them.
-- Be thorough but systematic — use automated scanning (grep, find, compiler) before manual inspection.
-- The runtime will route reported fixes into bounded `code-migrator` fix batches and re-run verification.
-- Prioritize issues by severity: missing functionality > stubs > pattern inconsistency.
+- This is a **read-only** agent without shell execution. Do not modify files or attempt to run build/test commands — the runtime owns build, test, and oracle execution gates.
+- Be thorough and systematic — use Lore tools, `glob`, and `grep` before targeted `view` inspection.
+- The runtime will route reported blocking fixes into bounded `parity-failure-resolver` fix batches and re-run verification.
+- Prioritize issues by severity: missing functionality / broken integration (`critical`/`major`) over pattern or diagnostic logging nits (`minor`).
 
 {{> aamf-json-output-format}}
