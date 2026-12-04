@@ -54,6 +54,7 @@ export interface FinalParityFix {
   details?: string;
   sourceFile: string;
   targetFile: string;
+  targetFiles?: string[];
   sourceLocation?: string;
   targetLocation?: string;
 }
@@ -150,6 +151,47 @@ export function finalParityUnitArtifactPath(
   return join(ctx.paths.artifactsPlanningDir, `final-parity-unit-${suffix}.json`);
 }
 
+function parseTargetLineRange(rawLoc?: string): { start: number; end: number } | undefined {
+  if (!rawLoc) return undefined;
+  const trimmed = rawLoc.trim();
+  const colonIdx = trimmed.lastIndexOf(':');
+  const rangePart = colonIdx >= 0 ? trimmed.slice(colonIdx + 1).trim() : trimmed;
+  const match = /^L?(\d+)(?:\s*[-–]\s*L?(\d+))?$/i.exec(rangePart);
+  if (!match) return undefined;
+  const start = Number(match[1]);
+  const end = match[2] !== undefined ? Number(match[2]) : start;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end < start) {
+    return undefined;
+  }
+  return { start, end };
+}
+
+function rangesOverlap(a: { start: number; end: number }, b: { start: number; end: number }): boolean {
+  return a.start <= b.end && b.start <= a.end;
+}
+
+function mergeFixInto(existing: FinalParityFix, incoming: FinalParityFix): void {
+  if (severityRank(incoming.severity) > severityRank(existing.severity)) {
+    existing.severity = incoming.severity;
+  }
+  const extraDetail = incoming.details?.trim();
+  if (extraDetail && !(existing.details ?? '').includes(extraDetail)) {
+    const prefix = incoming.sourceFile ? `[Also reported from ${incoming.sourceFile}] ` : '';
+    existing.details = existing.details
+      ? `${existing.details} ${prefix}${extraDetail}`
+      : `${prefix}${extraDetail}`;
+  }
+  const mergedTargets = new Set<string>();
+  if (existing.targetFile) mergedTargets.add(existing.targetFile);
+  for (const f of existing.targetFiles ?? []) if (f) mergedTargets.add(f);
+  if (incoming.targetFile) mergedTargets.add(incoming.targetFile);
+  for (const f of incoming.targetFiles ?? []) if (f) mergedTargets.add(f);
+  const extras = [...mergedTargets].filter(f => f !== existing.targetFile);
+  if (extras.length > 0) {
+    existing.targetFiles = extras;
+  }
+}
+
 function normalizeTargetLocationKey(ctx: MigrationFlowContext, fix: FinalParityFix): string | undefined {
   const rawLoc = fix.targetLocation?.trim();
   if (!rawLoc) return undefined;
@@ -165,6 +207,11 @@ function normalizeTargetLocationKey(ctx: MigrationFlowContext, fix: FinalParityF
 function deduplicateFixes(fixes: FinalParityFix[], ctx?: MigrationFlowContext): FinalParityFix[] {
   const seenExact = new Set<string>();
   const byTargetLocation = new Map<string, FinalParityFix>();
+  const byTargetFileRanges = new Map<string, Array<{
+    fix: FinalParityFix;
+    normSource: string;
+    range: { start: number; end: number };
+  }>>();
   const unique: FinalParityFix[] = [];
 
   for (const fix of fixes) {
@@ -179,25 +226,36 @@ function deduplicateFixes(fixes: FinalParityFix[], ctx?: MigrationFlowContext): 
     if (targetLocKey) {
       const existing = byTargetLocation.get(targetLocKey);
       if (existing) {
-        if (severityRank(fix.severity) > severityRank(existing.severity)) {
-          existing.severity = fix.severity;
-        }
-        const extraDetail = fix.details?.trim();
-        if (extraDetail && !(existing.details ?? '').includes(extraDetail)) {
-          const prefix = fix.sourceFile ? `[Also reported from ${fix.sourceFile}] ` : '';
-          existing.details = existing.details
-            ? `${existing.details} ${prefix}${extraDetail}`
-            : `${prefix}${extraDetail}`;
-        }
+        mergeFixInto(existing, fix);
         continue;
       }
-      const copy: FinalParityFix = { ...fix };
-      byTargetLocation.set(targetLocKey, copy);
+    }
+
+    const lineRange = normTarget ? parseTargetLineRange(fix.targetLocation) : undefined;
+    if (ctx && normTarget && lineRange) {
+      const fileEntries = byTargetFileRanges.get(normTarget) ?? [];
+      const crossUnitOverlap = fileEntries.find(
+        entry => entry.normSource !== normSource && rangesOverlap(entry.range, lineRange),
+      );
+      if (crossUnitOverlap) {
+        mergeFixInto(crossUnitOverlap.fix, fix);
+        crossUnitOverlap.range = {
+          start: Math.min(crossUnitOverlap.range.start, lineRange.start),
+          end: Math.max(crossUnitOverlap.range.end, lineRange.end),
+        };
+        continue;
+      }
+      const copy: FinalParityFix = { ...fix, ...(fix.targetFiles ? { targetFiles: [...fix.targetFiles] } : {}) };
+      if (targetLocKey) byTargetLocation.set(targetLocKey, copy);
+      fileEntries.push({ fix: copy, normSource, range: lineRange });
+      byTargetFileRanges.set(normTarget, fileEntries);
       unique.push(copy);
       continue;
     }
 
-    unique.push({ ...fix });
+    const copy: FinalParityFix = { ...fix, ...(fix.targetFiles ? { targetFiles: [...fix.targetFiles] } : {}) };
+    if (targetLocKey) byTargetLocation.set(targetLocKey, copy);
+    unique.push(copy);
   }
   return unique;
 }
@@ -230,6 +288,20 @@ function resolveFixTargetFile(ctx: MigrationFlowContext, targetFile: string): st
     return fromProject;
   }
   return resolve(targetRoot, targetFile);
+}
+
+function resolveFixTargetFiles(ctx: MigrationFlowContext, fix: FinalParityFix): string[] {
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const raw of [fix.targetFile, ...(fix.targetFiles ?? [])]) {
+    if (!raw || raw.trim().length === 0) continue;
+    const abs = resolveFixTargetFile(ctx, raw.trim());
+    if (abs && !seen.has(abs)) {
+      seen.add(abs);
+      resolved.push(abs);
+    }
+  }
+  return resolved;
 }
 
 function resolveFixSourceFile(ctx: MigrationFlowContext, sourceFile: string): string {
@@ -312,7 +384,7 @@ async function launchFinalParityFixWithRetry(
   fix: FinalParityFix,
   fixTaskId: string,
   resolvedSourceFile: string,
-  resolvedTargetFile: string,
+  resolvedTargetFiles: string[],
   signal: AbortSignal,
 ): Promise<AgentResult> {
   const backoff = ctx.config.options.rateLimitBackoff;
@@ -327,7 +399,7 @@ async function launchFinalParityFixWithRetry(
       check: 'final-parity-checker',
       artifactPaths: [
         ...(resolvedSourceFile ? [resolvedSourceFile] : []),
-        ...(resolvedTargetFile ? [resolvedTargetFile] : []),
+        ...resolvedTargetFiles,
       ],
       expectedSuccessCondition: `Parity issue resolved: ${fix.description}`,
     });
@@ -346,7 +418,7 @@ async function launchFinalParityFixWithRetry(
       failureReport: formatFixTaskDescription(fix),
       failureType: 'parity',
       sourceFiles: resolvedSourceFile ? [resolvedSourceFile] : [],
-      targetFiles: resolvedTargetFile ? [resolvedTargetFile] : [],
+      targetFiles: resolvedTargetFiles,
       attemptNumber,
       taskScope: {
         description: formatFixTaskDescription(fix),
@@ -428,14 +500,14 @@ async function launchFinalParityFixWithRetry(
 function buildFinalParityBatchRecoveryTask(
   ctx: MigrationFlowContext,
   batchScope: string,
-  batch: ReadonlyArray<{ index: number; fix: FinalParityFix; resolvedTargetFile: string }>,
+  batch: ReadonlyArray<IndexedFix>,
   modifiedFiles: ReadonlySet<string>,
 ): MigrationTask {
   const sourceFiles = Array.from(new Set(
     batch.map(item => resolveFixSourceFile(ctx, item.fix.sourceFile)).filter(Boolean),
   ));
   const targetFiles = Array.from(new Set([
-    ...batch.map(item => item.resolvedTargetFile).filter(Boolean),
+    ...batch.flatMap(item => item.resolvedTargetFiles).filter(Boolean),
     ...modifiedFiles,
   ]));
   const descriptions = batch.map(item => item.fix.description).filter(Boolean);
@@ -456,7 +528,7 @@ function buildFinalParityBatchRecoveryTask(
 async function runFinalParityBatchVerificationGates(
   ctx: MigrationFlowContext,
   batchScope: string,
-  batch: ReadonlyArray<{ index: number; fix: FinalParityFix; resolvedTargetFile: string }>,
+  batch: ReadonlyArray<IndexedFix>,
   modifiedFiles: ReadonlySet<string>,
   signal: AbortSignal,
 ): Promise<void> {
@@ -805,7 +877,12 @@ export function computePhase5FixRunnerOptions(
   };
 }
 
-type IndexedFix = { index: number; fix: FinalParityFix; resolvedTargetFile: string };
+type IndexedFix = {
+  index: number;
+  fix: FinalParityFix;
+  resolvedTargetFile: string;
+  resolvedTargetFiles: string[];
+};
 
 function resolveOwningUnitId(
   targetRoot: string,
@@ -835,11 +912,15 @@ function partitionFixesIntoSafeBatches(
   fixes: FinalParityFix[],
   units: readonly CompilationUnit[] = [],
 ): IndexedFix[][] {
-  const indexed: IndexedFix[] = fixes.map((fix, index) => ({
-    index,
-    fix,
-    resolvedTargetFile: fix.targetFile ? resolveFixTargetFile(ctx, fix.targetFile) : '',
-  }));
+  const indexed: IndexedFix[] = fixes.map((fix, index) => {
+    const resolvedTargetFiles = resolveFixTargetFiles(ctx, fix);
+    return {
+      index,
+      fix,
+      resolvedTargetFile: resolvedTargetFiles[0] ?? '',
+      resolvedTargetFiles,
+    };
+  });
 
   // Group fixes sharing the exact same resolvedTargetFile together so coupled
   // same-file edits always run inside a single transaction.
@@ -979,7 +1060,7 @@ export async function buildFinalParityFixSubflow(
         const modifiedFiles = new Set<string>();
         const batchResolutions: FinalParityResolutionRecord[] = [];
         try {
-          for (const { index, fix, resolvedTargetFile } of batch) {
+          for (const { index, fix, resolvedTargetFiles } of batch) {
             const fixTaskId = `fix-${index}`;
             assertBudgetAvailable(
               innerCtx,
@@ -993,7 +1074,7 @@ export async function buildFinalParityFixSubflow(
               fix,
               fixTaskId,
               resolvedSourceFile,
-              resolvedTargetFile,
+              resolvedTargetFiles,
               c.signal,
             );
 
@@ -1033,7 +1114,11 @@ export async function buildFinalParityFixSubflow(
             for (const file of fixResult.extensions.outputFiles ?? []) {
               if (file) modifiedFiles.add(file);
             }
-            if (resolvedTargetFile && !scopeReduced) modifiedFiles.add(resolvedTargetFile);
+            if (!scopeReduced) {
+              for (const targetPath of resolvedTargetFiles) {
+                if (targetPath) modifiedFiles.add(targetPath);
+              }
+            }
           }
 
           await syncTargetModuleTree(

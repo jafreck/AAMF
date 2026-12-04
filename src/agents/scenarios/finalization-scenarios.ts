@@ -22,6 +22,7 @@ export const FinalParityCheckerSchema = AamfOutputBase.extend({
     details: z.string(),
     sourceFile: z.string().min(1),
     targetFile: z.string().min(1),
+    targetFiles: z.array(z.string().min(1)).optional(),
     sourceLocation: z.string(),
     targetLocation: z.string().optional(),
   })).default([]),
@@ -65,7 +66,6 @@ export const finalParityCheckerScenario = defineScenario({
   buildContext: ({ payload, helpers }) => {
     const src = helpers.config.source.path;
     const out = helpers.config.target.outputPath;
-    const migrationPlan = helpers.paths.migrationPlanFile;
     const scope = helpers.isRecord(payload?.scope) ? payload.scope : undefined;
     if (scope) {
       const scopedSourceFiles = helpers.getStringArray(scope.sourceFiles)
@@ -74,17 +74,20 @@ export const finalParityCheckerScenario = defineScenario({
       const targetPath = typeof scope.targetPath === 'string' && scope.targetPath.length > 0
         ? helpers.resolveTargetPath(scope.targetPath)
         : out;
+      const unitId = typeof scope.unitId === 'string' && scope.unitId.length > 0
+        ? scope.unitId
+        : undefined;
       return {
         inputFiles: [
           ...(scopedSourceFiles.length > 0 ? scopedSourceFiles : [src]),
           targetPath,
-          migrationPlan,
+          ...helpers.getPlanningContextFiles(unitId),
         ],
         outputPath: out,
       };
     }
     return {
-      inputFiles: [src, out, migrationPlan],
+      inputFiles: [src, out, ...helpers.getPlanningContextFiles()],
       outputPath: out,
     };
   },
@@ -126,7 +129,7 @@ export const documentationWriterScenario = defineScenario({
   phases: [6],
   capabilities: capabilities('read', 'search', 'write', 'source-kb', 'target-kb'),
   buildContext: ({ helpers }) => ({
-    inputFiles: [helpers.paths.knowledgeBaseDir, helpers.paths.migrationPlanFile],
+    inputFiles: [helpers.paths.knowledgeBaseDir, ...helpers.getPlanningContextFiles()],
     outputPath: join(helpers.config.target.outputPath, 'docs'),
   }),
 });

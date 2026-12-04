@@ -356,6 +356,11 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(parityBody).toMatch(/unitContext/);
     expect(parityBody).toMatch(/sameFileTasks/);
 
+    const finalParityBody = stripOutputSchemaSection(catalog.get('final-parity-checker').instructions);
+    expect(finalParityBody).toMatch(/strategy\.md/);
+    expect(finalParityBody).toMatch(/interface-contracts\.md/);
+    expect(finalParityBody).toMatch(/targetFiles/);
+
     const migratorBody = stripOutputSchemaSection(catalog.get('code-migrator').instructions);
     expect(migratorBody).toMatch(/Target-Platform & Constraint-Impossible Capabilities/i);
     expect(migratorBody).toMatch(/closest idiomatic safe target equivalent/i);

@@ -821,17 +821,29 @@ describe('ContextBuilder', () => {
       expect(context.payload?.remediationContext).toBeUndefined();
     });
 
-    it('should route final-parity-checker to source + output + plan', async () => {
+    it('should route final-parity-checker to source + output + existing planning artifacts (excluding nonexistent migration-plan.md)', async () => {
+      await ensureDir(paths.artifactsPlanningDir);
+      await writeFile(paths.strategyFile, '# Strategy\n', 'utf-8');
+      const contractsFile = join(paths.artifactsPlanningDir, 'interface-contracts.md');
+      await writeFile(contractsFile, '# Contracts\n', 'utf-8');
+
       const { contextPath } = await builder.buildContext('final-parity-checker', 5);
       const context = await readJson<AgentContext>(contextPath);
 
       expect(context.inputFiles).toContain('/tmp/source');
       expect(context.inputFiles).toContain('/tmp/target');
-      expect(context.inputFiles.some((f: string) => f.includes('migration-plan.md'))).toBe(true);
+      expect(context.inputFiles).toContain(paths.strategyFile);
+      expect(context.inputFiles).toContain(contractsFile);
+      expect(context.inputFiles).not.toContain(paths.migrationPlanFile);
       expect(context).not.toHaveProperty('outputPath');
     });
 
-    it('should scope final-parity-checker to unit sourceFiles and targetPath when payload.scope is provided', async () => {
+    it('should scope final-parity-checker to unit sourceFiles, targetPath, and per-unit contract slice when payload.scope is provided', async () => {
+      await ensureDir(join(paths.artifactsPlanningDir, 'contracts'));
+      await writeFile(paths.strategyFile, '# Strategy\n', 'utf-8');
+      const unitSlice = join(paths.artifactsPlanningDir, 'contracts', 'core.md');
+      await writeFile(unitSlice, '# Core Contracts\n', 'utf-8');
+
       const { contextPath } = await builder.buildContext('final-parity-checker', 5, 'core', {
         scope: {
           unitId: 'core',
@@ -846,6 +858,9 @@ describe('ContextBuilder', () => {
       expect(context.inputFiles).toContain('/tmp/source/src/core.c');
       expect(context.inputFiles).toContain('/tmp/source/src/util.c');
       expect(context.inputFiles).toContain('/tmp/target/crates/core');
+      expect(context.inputFiles).toContain(paths.strategyFile);
+      expect(context.inputFiles).toContain(unitSlice);
+      expect(context.inputFiles).not.toContain(paths.migrationPlanFile);
       expect(context.inputFiles).not.toContain('/tmp/source');
       expect(context.inputFiles).not.toContain('/tmp/target');
       expect(context.payload?.scope).toEqual({
@@ -885,12 +900,19 @@ describe('ContextBuilder', () => {
       expect(context.outputPath).toBeUndefined();
     });
 
-    it('should route documentation-writer to KB + plan', async () => {
+    it('should route documentation-writer to KB + existing planning artifacts (excluding nonexistent migration-plan.md)', async () => {
+      await ensureDir(paths.artifactsPlanningDir);
+      await writeFile(paths.strategyFile, '# Strategy\n', 'utf-8');
+      const contractsFile = join(paths.artifactsPlanningDir, 'interface-contracts.md');
+      await writeFile(contractsFile, '# Contracts\n', 'utf-8');
+
       const { contextPath } = await builder.buildContext('documentation-writer', 6);
       const context = await readJson<AgentContext>(contextPath);
 
       expect(context.inputFiles.some((f: string) => f.includes('knowledge-base'))).toBe(true);
-      expect(context.inputFiles.some((f: string) => f.includes('migration-plan.md'))).toBe(true);
+      expect(context.inputFiles).toContain(paths.strategyFile);
+      expect(context.inputFiles).toContain(contractsFile);
+      expect(context.inputFiles).not.toContain(paths.migrationPlanFile);
       // No longer includes final-parity-report.md — structured data only
       expect(context.inputFiles.every((f: string) => !f.includes('final-parity-report.md'))).toBe(true);
       expect(context.outputPath).toContain('docs');
