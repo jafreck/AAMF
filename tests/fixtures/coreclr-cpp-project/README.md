@@ -37,23 +37,29 @@ agent runs automatically.
 
 ## Prepare the source
 
-Run these commands from the AAMF repository root. The fixture pins an upstream
-commit rather than following a moving branch:
+Run these commands from the AAMF repository root to fetch the **latest**
+upstream `dotnet/runtime` `main` commit onto the local `aamf-coreclr-fixture`
+branch (then keep that checked-out commit fixed for the duration of the
+migration and any `--resume` runs):
 
 ```bash
 mkdir -p tests/fixtures/coreclr-cpp-project/runtime-src/runtime
 git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime init -b aamf-coreclr-fixture
 git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime remote add origin https://github.com/dotnet/runtime.git
-git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime fetch --depth 1 origin 6d574553e558082e62acb45eec182efb57f44762
-git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime checkout -b aamf-coreclr-fixture FETCH_HEAD
+git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime fetch --depth 1 origin main
+git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime checkout -B aamf-coreclr-fixture FETCH_HEAD
+git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime log -1 --format='%H %ci %s'
 ```
 
-These are first-time setup commands; reuse the checkout on subsequent runs.
+These are first-time setup commands; once Phase 0 starts, reuse the same commit
+on subsequent `--resume` runs so Lore indexing and checkpoints remain consistent.
+To refresh to a newer upstream `main` before starting a fresh migration, re-run
+the `fetch` and `checkout -B` commands above and rebuild `compile_commands.json`.
 The checkout and generated migration output are ignored by Git.
 
 Install the upstream platform prerequisites from the
-[runtime workflow guide](https://github.com/dotnet/runtime/blob/6d574553e558082e62acb45eec182efb57f44762/docs/workflow/README.md)
-and [CoreCLR build guide](https://github.com/dotnet/runtime/blob/6d574553e558082e62acb45eec182efb57f44762/docs/workflow/building/coreclr/README.md),
+[runtime workflow guide](https://github.com/dotnet/runtime/blob/main/docs/workflow/README.md)
+and [CoreCLR build guide](https://github.com/dotnet/runtime/blob/main/docs/workflow/building/coreclr/README.md),
 including Clang, CMake, Ninja, and Python. Also install the Rust stable toolchain
 with rustfmt and Clippy, a Lore-compatible `scip-clang`, Node.js 24+, and an
 authenticated Copilot CLI with access to `gemini-4-neon` and long context.
