@@ -179,7 +179,7 @@ export async function runCommandWithRecovery(
         failureType: label,
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
         attemptNumber: attempt,
-        ...taskScopePayload(task, ctx.config.source.path),
+        ...taskScopePayload(task, ctx.config.source.path, ctx),
         remediationContext: toAgentRemediationContext(remediationContext),
       },
     );
@@ -229,7 +229,7 @@ export async function runCommandWithRecovery(
       'code-migrator', phase, task.id,
       {
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-        ...taskScopePayload(task, ctx.config.source.path),
+        ...taskScopePayload(task, ctx.config.source.path, ctx),
         remediationContext: toAgentRemediationContext(reMigrateRemediation),
       },
     );

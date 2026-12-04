@@ -1360,4 +1360,66 @@ describe('runPhase3Contracts', () => {
       spawnSpy.mockRestore();
     }
   });
+
+  it('persists designDecisions in interface-contracts.json and renders them into interface-contracts.md and unit slices', async () => {
+    const units: CompilationUnit[] = [
+      { id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'interface-contract-designer') {
+        const contractFile = join(env.ctx.config.target.outputPath, 'packages', 'core', 'src', 'index.ts');
+        await mkdir(join(env.ctx.config.target.outputPath, 'packages', 'core', 'src'), { recursive: true });
+        await writeFile(contractFile, 'export interface Handle { readonly id: number }\n', 'utf-8');
+        return {
+          ...(await createMockLauncher()(inv)),
+          extensions: {
+            outputParsed: true,
+            outputFiles: ['packages/core/src/index.ts'],
+            structuredOutput: {
+              status: 'completed',
+              outputFiles: ['packages/core/src/index.ts'],
+              contracts: [{ name: 'Handle', kind: 'interface', modulePath: 'core', signature: 'export interface Handle { readonly id: number }' }],
+              errorTypes: [],
+              sourceFileMappings: { 'src/core.c': 'packages/core/src/index.ts' },
+              designDecisions: [
+                {
+                  sourcePattern: 'Manual create/destroy lifecycle hooks',
+                  targetRepresentation: 'Standard language ownership and garbage collection',
+                  rationale: 'Idiomatic target resource management eliminates manual deallocation APIs',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return createMockLauncher()(inv);
+    }, {
+      target: { language: 'typescript', buildCommand: undefined },
+      options: { interfaceContracts: { enabled: true } },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
+
+    const result = await runPhase3Contracts(env.flowCtx);
+    expect(result.unitCount).toBe(1);
+
+    const persistedJson = JSON.parse(await readFile(result.contractsJsonPath!, 'utf-8')) as Array<{
+      designDecisions?: Array<{ sourcePattern: string; targetRepresentation: string; rationale: string }>;
+    }>;
+    expect(persistedJson[0]?.designDecisions).toEqual([
+      {
+        sourcePattern: 'Manual create/destroy lifecycle hooks',
+        targetRepresentation: 'Standard language ownership and garbage collection',
+        rationale: 'Idiomatic target resource management eliminates manual deallocation APIs',
+      },
+    ]);
+
+    const md = await readFile(result.contractsMarkdownPath!, 'utf-8');
+    expect(md).toContain('### Design Decisions & Replaced Source APIs');
+    expect(md).toContain('Manual create/destroy lifecycle hooks');
+    const unitSlice = await readFile(join(env.ctx.paths.artifactsPlanningDir, 'contracts', 'core.md'), 'utf-8');
+    expect(unitSlice).toContain('### Design Decisions & Replaced Source APIs');
+    expect(unitSlice).toContain('Standard language ownership and garbage collection');
+  });
 });

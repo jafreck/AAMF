@@ -307,11 +307,14 @@ function describeCluster(cluster: Cluster, fileIdToPath: Map<number, string>): s
   return `Migrate ${symNames} across ${fileList.length} file(s)`;
 }
 
+const SYMBOL_SCOPE_ACCEPTANCE_PREFIX =
+  'Observable domain behavior preserved for symbols in scope (using idiomatic target constructs and the compiled interface contract, when present): ';
+
 function buildAcceptanceCriteria(cluster: Cluster): string[] {
   const criteria: string[] = [];
   const symbolNames = cluster.symbols.map(s => s.name).slice(0, 10);
   if (symbolNames.length > 0) {
-    criteria.push(`All symbols correctly migrated: ${symbolNames.join(', ')}`);
+    criteria.push(`${SYMBOL_SCOPE_ACCEPTANCE_PREFIX}${symbolNames.join(', ')}`);
   }
   criteria.push('Call-site signatures match upstream dependency contracts');
   criteria.push('Target code compiles without type errors');
@@ -349,7 +352,7 @@ function buildParityChecks(cluster: Cluster): string[] {
   );
   if (hasFunctions) {
     checks.push(
-      'All source code paths and branches are reachable in the target — no dead dispatch or unreachable algorithm branches',
+      'All in-scope domain code paths and branches are reachable in the target — no dead dispatch or unreachable algorithm branches',
     );
     checks.push(
       'No hollow implementations: functions must produce non-trivial, input-dependent output matching the source semantics (not zeros, defaults, or pass-through copies)',
@@ -1236,7 +1239,7 @@ function mergeElidedIntoOwner(owner: MigrationTask, elided: MigrationTask, sourc
       owner.parityChecks.push(check);
     }
   }
-  const symbolPrefix = 'All symbols correctly migrated: ';
+  const symbolPrefix = SYMBOL_SCOPE_ACCEPTANCE_PREFIX;
   const allSymNames = (owner.symbols ?? []).map(s => s.name).slice(0, 10);
   if (allSymNames.length > 0) {
     const symLine = `${symbolPrefix}${allSymNames.join(', ')}`;

@@ -2224,4 +2224,76 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(parityAttempts).toBe(2);
     expect(env.checkpoint.getState().completedTasks).toEqual(['task-pv-parse']);
   });
+
+  it('injects taskScope.unitContext with upstreamUnits and live sameFileTasks status into Phase 4 contexts', async () => {
+    const tasks: MigrationTask[] = [
+      {
+        ...makeTask('task-core'),
+        sourceFiles: ['src/core.c'],
+        targetFiles: ['packages/core/src/core.ts'],
+        compilationUnit: 'core',
+        symbols: [{ name: 'coreInit', kind: 'function', file: 'src/core.c', startLine: 1, endLine: 10 }],
+      },
+      {
+        ...makeTask('task-split-a', ['task-core']),
+        sourceFiles: ['src/codec.c'],
+        targetFiles: ['packages/codec/src/codec.ts'],
+        compilationUnit: 'codec',
+        symbols: [{ name: 'decodeHeader', kind: 'function', file: 'src/codec.c', startLine: 1, endLine: 40 }],
+      },
+      {
+        ...makeTask('task-split-b', ['task-split-a']),
+        sourceFiles: ['src/codec.c'],
+        targetFiles: ['packages/codec/src/codec.ts'],
+        compilationUnit: 'codec',
+        symbols: [{ name: 'decodeBlock', kind: 'function', file: 'src/codec.c', startLine: 41, endLine: 120 }],
+      },
+    ];
+    const units = [
+      { id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      { id: 'codec', name: 'Codec', targetPath: 'packages/codec', sourceFiles: ['src/codec.c'], dependsOn: ['core'] },
+    ];
+
+    const seenUnitContext = new Map<string, unknown>();
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+      options: {
+        executionMode: 'sync-epoch',
+        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+      },
+    });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify(units, null, 2),
+    );
+    const baseLauncher = env.mockLauncher.fn;
+    env.mockLauncher.fn = async (inv) => {
+      if (inv.agent === 'parity-verifier' && (inv.workItemId === 'task-split-a' || inv.workItemId === 'task-split-b')) {
+        const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+          payload?: { taskScope?: { unitContext?: unknown } };
+        };
+        seenUnitContext.set(inv.workItemId, ctxJson.payload?.taskScope?.unitContext);
+      }
+      return baseLauncher(inv);
+    };
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(seenUnitContext.get('task-split-a')).toEqual({
+      unitId: 'codec',
+      targetPath: 'packages/codec',
+      upstreamUnits: ['core'],
+      sameFileTasks: [
+        { taskId: 'task-split-b', status: 'pending', symbolsPreview: ['decodeBlock'] },
+      ],
+    });
+    expect(seenUnitContext.get('task-split-b')).toEqual({
+      unitId: 'codec',
+      targetPath: 'packages/codec',
+      upstreamUnits: ['core'],
+      sameFileTasks: [
+        { taskId: 'task-split-a', status: 'completed', symbolsPreview: ['decodeHeader'] },
+      ],
+    });
+  });
 });
