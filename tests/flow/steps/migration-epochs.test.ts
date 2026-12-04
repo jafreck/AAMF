@@ -2187,27 +2187,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     const task: MigrationTask = { ...makeTask('task-pv-parse'), targetFiles: ['src/block.ts'] };
 
     env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.agent === 'parity-verifier') {
-          parityAttempts++;
-          if (parityAttempts === 1) {
-            return {
-              ...base,
-              exitCode: 0,
-              success: false,
-              error: 'aamf-json parse failed: malformed JSON in aamf-json block',
-              extensions: {
-                outputParsed: false,
-                parseError: 'malformed JSON in aamf-json block',
-                failureKind: 'structured-output',
-              },
-            };
-          }
-          return base;
-        }
-        return base;
-      },
+      createMockLauncher(),
       [task],
       {
         target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
@@ -2217,6 +2197,27 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         },
       },
     );
+    const baseLauncher = env.mockLauncher.fn;
+    env.mockLauncher.fn = async (inv) => {
+      const base = await baseLauncher(inv);
+      if (inv.agent === 'parity-verifier') {
+        parityAttempts++;
+        if (parityAttempts === 1) {
+          return {
+            ...base,
+            exitCode: 0,
+            success: false,
+            error: 'aamf-json parse failed: malformed JSON in aamf-json block',
+            extensions: {
+              outputParsed: false,
+              parseError: 'malformed JSON in aamf-json block',
+              failureKind: 'structured-output',
+            },
+          };
+        }
+      }
+      return base;
+    };
 
     const result = await runPhase4(env);
     expect(result.status).toBe('completed');

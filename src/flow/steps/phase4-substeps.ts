@@ -729,6 +729,7 @@ async function invokeParityVerifier(
   );
   if (
     !isUsableParityResult(parityResult) &&
+    parityResult.extensions.outputParsed === false &&
     parityResult.extensions.failureKind === 'structured-output' &&
     !signal.aborted
   ) {
