@@ -350,6 +350,10 @@ export interface PriorRecoveryAttempt {
   issueCount: number;
   /** Descriptions of non-minor issues that remained unresolved. */
   unresolvedIssues: string[];
+  /** Strategy applied by the resolver during this attempt, when available. */
+  strategyApplied?: string;
+  /** Concise notes reported by the resolver during this attempt, when available. */
+  resolverNotes?: string;
   /** Full parity issues from this attempt, enabling the resolver to avoid regressions. */
   fullIssues?: Array<{
     severity: string;
