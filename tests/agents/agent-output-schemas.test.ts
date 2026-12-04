@@ -311,6 +311,34 @@ describe('Per-agent output schemas', () => {
         expect(parsed.data.outputFiles).toEqual(['src/lib.rs']);
       }
     });
+
+    it('ignores an unclosed truncated aamf-json fence from an aborted stream before a complete block', () => {
+      const stdout = [
+        '```aamf-json',
+        '{',
+        '  "status": "completed",',
+        '  "notes": "Aborted mid-stream without closing quote or fence',
+        '```aamf-json',
+        '{',
+        '  "status": "completed",',
+        '  "outputFiles": ["crates/codec/src/block.rs"],',
+        '  "notes": "Final complete response"',
+        '}',
+        '```',
+        '',
+        '```rust',
+        'fn unrelated_example() {}',
+        '```',
+      ].join('\n');
+
+      const parsed = parseAamfOutput(stdout, CodeMigratorSchema);
+      expect(parsed.parsed).toBe(true);
+      if (parsed.parsed) {
+        expect(parsed.data.status).toBe('completed');
+        expect(parsed.data.outputFiles).toEqual(['crates/codec/src/block.rs']);
+        expect(parsed.data.notes).toBe('Final complete response');
+      }
+    });
   });
 
 });

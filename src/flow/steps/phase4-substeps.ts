@@ -722,11 +722,26 @@ async function invokeParityVerifier(
       ...(options.invocationReason !== undefined ? { invocationReason: options.invocationReason } : {}),
     };
   }
-  const parityResult = await launchAgentWithInfraRetry(
+  let parityResult = await launchAgentWithInfraRetry(
     ctx,
     parityInv,
     signal,
   );
+  if (
+    !isUsableParityResult(parityResult) &&
+    parityResult.extensions.failureKind === 'structured-output' &&
+    !signal.aborted
+  ) {
+    ctx.logger.warn(
+      `Parity-verifier structured output parse failed for ${task.id} ` +
+      `(${parityResult.error ?? parityResult.extensions.parseError ?? 'unknown'}); retrying once`,
+    );
+    parityResult = await launchAgentWithInfraRetry(
+      ctx,
+      parityInv,
+      signal,
+    );
+  }
   return parityResult;
 }
 

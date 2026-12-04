@@ -39,6 +39,49 @@ export const KbIndexerOutput = AamfOutputBase.extend({
 
 // ─── Parsing helpers ─────────────────────────────────────────────────────────
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Isolate the last complete, non-nested fenced block for `marker`.
+ *
+ * When a streamed CLI retries mid-response, an aborted stream may leave an
+ * unclosed opening fence (e.g. `` ```aamf-json\n{... ``) immediately before a
+ * subsequent complete fenced block. Pairing each opening fence only with a
+ * closing fence that appears BEFORE the next opening fence guarantees an
+ * aborted stream cannot swallow or corrupt a later valid block.
+ */
+function isolateLastCompleteFencedBlock(content: string, marker: string): string | null {
+  const escaped = escapeRegExp(marker);
+  const openRe = new RegExp('```' + escaped + '[ \\t]*\\r?\\n', 'g');
+  const closeRe = /\r?\n```[ \t]*(?=\r?\n|$)/g;
+
+  const opens: Array<{ start: number; bodyStart: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = openRe.exec(content)) !== null) {
+    opens.push({ start: match.index, bodyStart: match.index + match[0].length });
+  }
+  if (opens.length === 0) return null;
+
+  const closes: Array<{ start: number; end: number }> = [];
+  while ((match = closeRe.exec(content)) !== null) {
+    closes.push({ start: match.index, end: match.index + match[0].length });
+  }
+  if (closes.length === 0) return null;
+
+  let lastBlock: string | null = null;
+  for (let i = 0; i < opens.length; i++) {
+    const open = opens[i]!;
+    const nextOpenStart = i + 1 < opens.length ? opens[i + 1]!.start : Infinity;
+    const closing = closes.find(c => c.start >= open.bodyStart && c.start < nextOpenStart);
+    if (closing) {
+      lastBlock = content.slice(open.start, closing.end);
+    }
+  }
+  return lastBlock;
+}
+
 /**
  * Extract and validate the last ```aamf-json (or ```cadre-json) fenced block
  * from agent stdout.
@@ -51,7 +94,8 @@ export function parseAamfOutput<T extends z.ZodTypeAny>(
   stdout: string,
   schema: T,
 ): { data: z.infer<T>; parsed: true } | { parsed: false; error: string } {
-  const nativeResult = extractCadreJsonWithError(stdout, 'aamf-json', { select: 'last' });
+  const isolatedNative = isolateLastCompleteFencedBlock(stdout, 'aamf-json');
+  const nativeResult = extractCadreJsonWithError(isolatedNative ?? stdout, 'aamf-json', { select: 'last' });
   let raw: unknown;
 
   if (nativeResult.parseError === null) {
@@ -59,7 +103,8 @@ export function parseAamfOutput<T extends z.ZodTypeAny>(
   } else if (nativeResult.parseError !== 'No aamf-json block found') {
     return { parsed: false, error: `malformed JSON in aamf-json block: ${nativeResult.parseError}` };
   } else {
-    const cadreResult = extractCadreJsonWithError(stdout, 'cadre-json', { select: 'last' });
+    const isolatedCadre = isolateLastCompleteFencedBlock(stdout, 'cadre-json');
+    const cadreResult = extractCadreJsonWithError(isolatedCadre ?? stdout, 'cadre-json', { select: 'last' });
     if (cadreResult.parseError === null) {
       raw = cadreResult.parsed;
     } else if (cadreResult.parseError !== 'No cadre-json block found') {
