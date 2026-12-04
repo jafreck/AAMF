@@ -46,6 +46,7 @@ sqlite-src/
 jq-src/
 lz4-src/
 tests/fixtures/zstd-c-project/zstd-src/
+tests/fixtures/coreclr-cpp-project/runtime-src/
 
 # Misc
 *.tgz

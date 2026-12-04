@@ -327,6 +327,8 @@ npx lore mcp --db .aamf/migration/<project>/kb.db --http
 
 See [docs/configuration.md](docs/configuration.md) for the complete configuration field reference, CLI options, troubleshooting guide, and contributor testing/coverage details.
 
+For a large native-runtime migration example, see the [CoreCLR C++ to Rust fixture](tests/fixtures/coreclr-cpp-project/README.md), with Gemini 4 Neon, max-effort planning/recovery, sync epochs, and a 5,000-line task-size setting.
+
 ---
 
 ## License
