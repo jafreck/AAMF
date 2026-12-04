@@ -8,7 +8,7 @@
  * Native Cadre checkpoints own skip-on-resume; no Phase6Cursor or fabricated resume results exist.
  */
 
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   defineFlow,
   step,
@@ -18,17 +18,19 @@ import {
   type FlowRunnerOptions,
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
-import type { AgentResult, E2eSuiteBrief } from '../../agents/types.js';
+import type { AgentResult, E2eSuiteBrief, MigrationTask } from '../../agents/types.js';
 import { E2eSuiteBriefSchema, E2eTestCrafterSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
+import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import {
+  assertBudgetAvailable,
   buildInvocation, launchAgentWithEvents, launchAgentWithInfraRetry,
-  finalizePhaseTransaction, rollbackPhaseCandidate, runParallelInvocations, runPhaseVerificationGates,
-  assertPhaseSuccess,
+  finalizePhaseTransaction, rollbackPhaseCandidate, runCommand, runCommandWithRecovery,
+  runParallelInvocations, runPhaseVerificationGates, assertPhaseSuccess,
 } from './shared.js';
 import { PHASE } from '../phases.js';
 
@@ -73,6 +75,7 @@ export async function launchE2eTestCrafter(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<E2ePlanOutput> {
   const ctx = flowCtx.context;
+  assertBudgetAvailable(ctx, PHASE.FINALIZATION, 'E2E Testing & Documentation', 'e2e-test-plan');
   const e2eCtx = await ctx.contextBuilder.buildContext('e2e-test-crafter', PHASE.FINALIZATION, undefined, { planOnly: true });
   const crafterResult = await launchAgentWithInfraRetry(
     ctx,
@@ -196,7 +199,12 @@ export async function buildE2eSuiteBatchesSubflow(
           completionRef: batchCompletionRef,
         });
         try {
-          await ensureDir(join(innerCtx.config.target.outputPath, 'e2e'));
+          for (const suite of batch) {
+            const suiteDir = suite.outputLocation.trim().length > 0
+              ? dirname(resolve(innerCtx.config.target.outputPath, suite.outputLocation))
+              : join(innerCtx.config.target.outputPath, 'e2e');
+            await ensureDir(suiteDir);
+          }
           const batchResults = batch.length === 1
             ? [await executeSingleSuite(innerCtx, batch[0]!, c.signal)]
             : await executeParallelSuiteBatch(innerCtx, batch, c.signal);
@@ -209,11 +217,17 @@ export async function buildE2eSuiteBatchesSubflow(
             });
           }
 
-          await runPhaseVerificationGates(
+          await syncTargetModuleTree(
+            innerCtx.config.target.language,
+            innerCtx.config.target.outputPath,
+            innerCtx.logger,
+          );
+
+          await runPhase6BatchVerificationGates(
             innerCtx,
-            PHASE.FINALIZATION,
-            'E2E Testing & Documentation',
             batchScope,
+            batch,
+            batchResults,
             c.signal,
           );
 
@@ -266,6 +280,7 @@ export async function launchDocWriter(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<AgentResult> {
   const ctx = flowCtx.context;
+  assertBudgetAvailable(ctx, PHASE.FINALIZATION, 'E2E Testing & Documentation', 'documentation-writer');
   const docsScope = 'phase-6-docs';
   const docsCompletionRef = {
     executionId: flowCtx.executionId,
@@ -277,11 +292,21 @@ export async function launchDocWriter(
     await ensureDir(join(ctx.config.target.outputPath, 'docs'));
 
     const docCtx = await ctx.contextBuilder.buildContext('documentation-writer', PHASE.FINALIZATION);
-    const docResult = await launchAgentWithInfraRetry(
-      ctx,
-      buildInvocation(ctx, 'documentation-writer', docCtx, PHASE.FINALIZATION),
-      flowCtx.signal,
+    const docInv = buildInvocation(ctx, 'documentation-writer', docCtx, PHASE.FINALIZATION);
+    const backoff = ctx.config.options.rateLimitBackoff;
+    const maxDocAttempts = Math.max(1, Math.min(2, ctx.config.options.maxRetriesPerTask));
+    const retryExec = new RetryExecutor(
+      inv => launchAgentWithEvents(ctx, inv, flowCtx.signal),
+      ctx.logger,
+      { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
     );
+    const docResult = await retryExec.executeWithRetry(docInv, {
+      maxAttempts: maxDocAttempts,
+      maxInfraRetries: backoff.maxInfraRetries,
+      initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
+      maxDelayMs: backoff.maxDelayMs,
+      signal: flowCtx.signal,
+    });
 
     if (!docResult.success) {
       assertPhaseSuccess({
@@ -319,6 +344,96 @@ export async function launchDocWriter(
 
 // ─── Helpers ──────────────────────────────────────────────────────────
 
+function buildPhase6BatchRecoveryTask(
+  ctx: MigrationFlowContext,
+  batchScope: string,
+  batch: readonly E2eSuiteBrief[],
+  batchResults: readonly AgentResult[],
+): MigrationTask {
+  const targetRoot = ctx.config.target.outputPath;
+  const targetFiles = Array.from(new Set([
+    ...batch.flatMap(suite => suite.targetFiles.map(file => resolve(targetRoot, file))),
+    ...batch
+      .filter(suite => suite.outputLocation.trim().length > 0)
+      .map(suite => resolve(targetRoot, suite.outputLocation)),
+    ...batchResults.flatMap(r => r.extensions.outputFiles ?? []),
+  ].filter(Boolean)));
+  const names = batch.map(s => s.name || s.id).filter(Boolean);
+  return {
+    id: batchScope,
+    name: `Phase 6 E2E ${batchScope} gate recovery`,
+    sourceFiles: [],
+    targetFiles,
+    knowledgeBaseRef: batchScope,
+    dependencies: [],
+    complexity: 'moderate',
+    description: `Recover verification gate failure after writing E2E test suite(s): ${names.join(', ')}`,
+    acceptanceCriteria: names.length > 0 ? names : [`${batchScope} verification gates pass`],
+    parityChecks: ['phase-6-e2e-gate'],
+  };
+}
+
+async function runPhase6BatchVerificationGates(
+  ctx: MigrationFlowContext,
+  batchScope: string,
+  batch: readonly E2eSuiteBrief[],
+  batchResults: readonly AgentResult[],
+  signal: AbortSignal,
+): Promise<void> {
+  const checks: Array<{ label: 'build' | 'lint' | 'test'; command?: string }> = [
+    { label: 'build', command: ctx.config.target.buildCommand },
+    { label: 'lint', command: ctx.config.target.lintCommand },
+    { label: 'test', command: ctx.config.target.testCommand },
+  ];
+  const configuredChecks = checks.filter(
+    (c): c is { label: 'build' | 'lint' | 'test'; command: string } => Boolean(c.command),
+  );
+  const recoveryTask = buildPhase6BatchRecoveryTask(ctx, batchScope, batch, batchResults);
+  const artifactPaths = [...recoveryTask.targetFiles];
+
+  let needsRegressionRecheck = false;
+
+  for (let idx = 0; idx < configuredChecks.length; idx++) {
+    const check = configuredChecks[idx]!;
+    const result = await runCommand(ctx, check.label, check.command, batchScope, signal);
+    if (result.success) continue;
+
+    const recovered = await runCommandWithRecovery(ctx, check.label, check.command, recoveryTask, {
+      initialFailure: result,
+      phase: PHASE.FINALIZATION,
+      retryScope: 'command',
+      artifactPaths,
+      failureSummary: result.error ?? `Phase 6 ${check.label} gate failed`,
+      expectedSuccessCondition: `Phase 6 ${check.label} gate passes for ${batchScope}`,
+      suppressTerminalOnExhaustion: true,
+      signal,
+    });
+    if (!recovered) {
+      assertPhaseSuccess({
+        phase: 6,
+        name: 'E2E Testing & Documentation',
+        success: false,
+        duration: 0,
+        error: `Phase 6 ${check.label} gate failed: ${result.error ?? 'unknown'}`,
+      });
+    }
+    if (idx > 0) {
+      needsRegressionRecheck = true;
+    }
+  }
+
+  if (needsRegressionRecheck) {
+    await runPhaseVerificationGates(
+      ctx,
+      PHASE.FINALIZATION,
+      'E2E Testing & Documentation',
+      batchScope,
+      signal,
+      { includeFormat: true },
+    );
+  }
+}
+
 function createSuiteRetryRunner(ctx: MigrationFlowContext, signal: AbortSignal) {
   const backoff = ctx.config.options.rateLimitBackoff;
   const retryExec = new RetryExecutor(
@@ -336,7 +451,10 @@ function createSuiteRetryRunner(ctx: MigrationFlowContext, signal: AbortSignal) 
 }
 
 async function buildSuiteInvocation(ctx: MigrationFlowContext, suite: E2eSuiteBrief) {
-  const suiteCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.FINALIZATION, suite.id, { e2eSuiteBrief: suite });
+  const suiteCtx = await ctx.contextBuilder.buildContext('test-writer', PHASE.FINALIZATION, suite.id, {
+    e2eSuiteBrief: suite,
+    ...(ctx.config.target.testCommand ? { testCommand: ctx.config.target.testCommand } : {}),
+  });
   return buildInvocation(ctx, 'test-writer', suiteCtx, PHASE.FINALIZATION, suite.id);
 }
 

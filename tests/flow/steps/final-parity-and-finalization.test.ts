@@ -53,7 +53,7 @@ describe('runFinalParityIteration', () => {
     expect(result).toEqual({ detected: 0, applied: 0, failed: 0, remaining: 0 });
   });
 
-  it('should return fixes count and launch code-migrator for each fix', async () => {
+  it('should return fixes count and launch parity-failure-resolver for each fix', async () => {
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'final-parity-checker') {
         return {
@@ -72,10 +72,10 @@ describe('runFinalParityIteration', () => {
     const result = await runFinalParityIteration(env.flowCtx);
 
     expect(result).toEqual({ detected: 2, applied: 2, failed: 0, remaining: 2 });
-    const codeMigratorInPhase6 = env.mockLauncher.invocations.filter(
-      i => i.agent === 'code-migrator' && i.phase === 5,
+    const resolverInPhase5 = env.mockLauncher.invocations.filter(
+      i => i.agent === 'parity-failure-resolver' && i.phase === 5,
     );
-    expect(codeMigratorInPhase6).toHaveLength(2);
+    expect(resolverInPhase5).toHaveLength(2);
   });
 
   it('should resume from native Phase 5 subflow checkpoint skipping completed fix batches', async () => {
@@ -84,8 +84,8 @@ describe('runFinalParityIteration', () => {
         return {
           extensions: { outputParsed: true, structuredOutput: {
             fixes: [
-              { description: 'fix a', sourceFile: 'src/a.py', targetFile: 'src/shared.ts' },
-              { description: 'fix b', sourceFile: 'src/b.py', targetFile: 'src/shared.ts' },
+              { description: 'fix a', sourceFile: 'src/a.py', targetFile: 'src/a.ts' },
+              { description: 'fix b', sourceFile: 'src/b.py', targetFile: 'src/b.ts' },
             ],
           } },
         };
@@ -116,7 +116,7 @@ describe('runFinalParityIteration', () => {
 
     // Only fix-batch-1 (fix-1) runs; fix-batch-0 (fix-0) is natively skipped!
     const fixTaskIds = env.mockLauncher.invocations
-      .filter(i => i.agent === 'code-migrator' && i.phase === 5)
+      .filter(i => i.agent === 'parity-failure-resolver' && i.phase === 5)
       .map(i => i.workItemId);
     expect(fixTaskIds).toContain('fix-1');
     expect(fixTaskIds).not.toContain('fix-0');
@@ -154,7 +154,7 @@ describe('runFinalParityIteration', () => {
     const result = await runFinalParityIteration(env.flowCtx);
 
     expect(result).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
-    expect(env.mockLauncher.invocations.filter(i => i.agent === 'code-migrator' && i.phase === 5)).toHaveLength(1);
+    expect(env.mockLauncher.invocations.filter(i => i.agent === 'parity-failure-resolver' && i.phase === 5)).toHaveLength(1);
   });
 
   it('should still fail when final-parity-checker reports needs-review with no actionable fixes', async () => {
@@ -242,7 +242,7 @@ describe('runFinalParityIteration', () => {
           },
         };
       }
-      if (inv.agent === 'code-migrator') {
+      if (inv.agent === 'parity-failure-resolver' && inv.workItemId.startsWith('fix-')) {
         mkdirSync(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
         writeFileSync(join(env.ctx.config.target.outputPath, 'src', 'a.ts'), 'broken fix\n');
       }
@@ -377,8 +377,8 @@ describe('runFinalParityIteration', () => {
     expect(coreCtx.inputFiles).not.toContain(env.ctx.config.source.path);
     expect(coreCtx.inputFiles).not.toContain(env.ctx.config.target.outputPath);
 
-    // Exactly 3 code-migrator invocations for the 3 deduplicated fixes
-    const fixInvs = env.mockLauncher.invocations.filter(i => i.agent === 'code-migrator' && i.phase === 5);
+    // Exactly 3 parity-failure-resolver invocations for the 3 deduplicated fixes
+    const fixInvs = env.mockLauncher.invocations.filter(i => i.agent === 'parity-failure-resolver' && i.phase === 5);
     expect(fixInvs).toHaveLength(3);
     // Tokens recorded for both checkers (150 + 180) and all 3 fixes (3 * 75 = 225)
     expect(env.ctx.tokenTracker.getTotal()).toBe(555);
@@ -479,7 +479,7 @@ describe('runFinalParityIteration', () => {
       return {};
     });
     const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
-      if (inv.agent === 'code-migrator') {
+      if (inv.agent === 'parity-failure-resolver') {
         const outDir = env.ctx.config.target.outputPath;
         await mkdir(join(outDir, 'src'), { recursive: true });
         await writeFile(join(outDir, 'src/auth.ts'), 'export const fixed = true;\n');
@@ -532,7 +532,7 @@ describe('runFinalParityIteration', () => {
           },
         };
       }
-      if (inv.agent === 'code-migrator' && inv.phase === 5) {
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
         fixAttempts++;
         if (fixAttempts === 1) {
           return {
@@ -573,7 +573,7 @@ describe('runFinalParityIteration', () => {
     expect(checkerAttempts).toBe(2);
     expect(fixAttempts).toBe(3);
 
-    const fixInvs = env.mockLauncher.invocations.filter(i => i.agent === 'code-migrator' && i.phase === 5);
+    const fixInvs = env.mockLauncher.invocations.filter(i => i.agent === 'parity-failure-resolver' && i.phase === 5);
     expect(fixInvs).toHaveLength(3);
     expect(fixInvs[1]?.modelOverride).toBe('claude-opus-5.5');
   });
@@ -590,7 +590,7 @@ describe('runFinalParityIteration', () => {
           },
         };
       }
-      if (inv.agent === 'code-migrator' && inv.phase === 5) {
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5 && inv.workItemId === 'fix-0') {
         mkdirSync(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
         writeFileSync(join(env.ctx.config.target.outputPath, 'src', 'a.ts'), 'export const fixed = 1;\n');
       }
@@ -634,9 +634,9 @@ describe('runFinalParityIteration', () => {
     try {
       const result = await runFinalParityIteration(env.flowCtx);
       expect(result).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
-      // Recovery invoked parity-failure-resolver in Phase 5
+      // Recovery invoked parity-failure-resolver for gate recovery in Phase 5
       const resolvers = env.mockLauncher.invocations.filter(
-        i => i.agent === 'parity-failure-resolver' && i.phase === 5,
+        i => i.agent === 'parity-failure-resolver' && i.phase === 5 && i.workItemId.startsWith('phase-5-fix-batch'),
       );
       expect(resolvers).toHaveLength(1);
       // Build ran initially AND re-verified after test recovery
@@ -647,6 +647,376 @@ describe('runFinalParityIteration', () => {
     } finally {
       spawnSpy.mockRestore();
     }
+  });
+
+  it('executes chunked unit final-parity-checker steps concurrently (peakConcurrency >= 2)', async () => {
+    let entered = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>(resolve => { releaseBarrier = resolve; });
+
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+      }
+      return {};
+    });
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      if (inv.agent === 'final-parity-checker') {
+        entered++;
+        if (entered === 2) releaseBarrier();
+        await Promise.race([
+          barrier,
+          new Promise<void>(resolve => setTimeout(resolve, 1000)),
+        ]);
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      options: { maxParallelAgents: 4 },
+    });
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.py'], dependsOn: [] },
+      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.py'], dependsOn: ['core'] },
+    ]));
+
+    const result = await runFinalParityCheck(env.flowCtx);
+    expect(result.fixCount).toBe(0);
+    expect(env.ctx.peakConcurrency).toBeGreaterThanOrEqual(2);
+  });
+
+  it('retries final-parity-checker once on structured-output parse failure and rebuilds targetIndexer via tree-sitter fallback when SCIP is disabled', async () => {
+    let checkerCalls = 0;
+    const rawLauncher = async (inv: Parameters<Parameters<typeof setupFlowTest>[0]>[0]) => {
+      if (inv.agent === 'final-parity-checker') {
+        checkerCalls++;
+        if (checkerCalls === 1) {
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            success: false,
+            exitCode: 0,
+            error: 'malformed JSON in aamf-json block',
+            extensions: {
+              outputParsed: false,
+              failureKind: 'structured-output',
+              structuredOutput: undefined,
+            },
+          });
+        }
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          extensions: { outputParsed: true, structuredOutput: { status: 'completed', fixes: [] } },
+        });
+      }
+      return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+    };
+    env = await setupFlowTest(rawLauncher, {
+      options: {
+        kbIndex: { execution: { allowSubprocessExecution: false } },
+      },
+    });
+    vi.spyOn(env.ctx.launcher, 'launchAgent').mockImplementation(rawLauncher);
+    const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
+    const indexer = new TargetIndexer(
+      env.ctx.paths.kbTargetDbFile,
+      env.ctx.config.target.outputPath,
+      env.logger,
+      vi.fn().mockResolvedValue(builder),
+      { execution: { allowSubprocessExecution: false } },
+    );
+    const buildSpy = vi.spyOn(indexer, 'build');
+    env.ctx.targetIndexer = indexer;
+
+    const result = await runFinalParityCheck(env.flowCtx);
+    expect(result.fixCount).toBe(0);
+    expect(checkerCalls).toBe(2);
+    expect(buildSpy).toHaveBeenCalledTimes(1);
+    expect(indexer.isBuilt).toBe(true);
+  });
+
+  it('forwards fix details, locations, and resolved sourceFile to parity-failure-resolver and syncs Rust modules before verification gates', async () => {
+    const capturedContexts: Array<Record<string, unknown>> = [];
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              fixes: [{
+                description: 'Wire prepared dictionary into encoder',
+                details: 'CompressionDictionary::new panics and encode.rs rejects registered dictionaries.',
+                sourceFile: 'lib/compress/zstd_compress.c',
+                targetFile: 'crates/codec/src/dictionary.rs',
+                sourceLocation: 'lib/compress/zstd_compress.c:5551-5600',
+                targetLocation: 'crates/codec/src/dictionary.rs:25-48',
+              }],
+            },
+          },
+        };
+      }
+      return {};
+    });
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as Record<string, unknown>;
+        capturedContexts.push(ctxJson);
+        const crateSrc = join(env.ctx.config.target.outputPath, 'crates', 'codec', 'src');
+        await mkdir(crateSrc, { recursive: true });
+        await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'codec', 'Cargo.toml'), '[package]\nname = "codec"\nversion = "0.1.0"\n');
+        await writeFile(join(crateSrc, 'lib.rs'), 'pub mod existing;\n');
+        await writeFile(join(crateSrc, 'dictionary.rs'), 'pub struct CompressionDictionary;\n');
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      target: {
+        language: 'rust',
+        outputPath: '/tmp/target',
+        buildCommand: 'cargo build',
+      },
+    });
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0,
+    });
+
+    try {
+      await runFinalParityIteration(env.flowCtx);
+      expect(capturedContexts).toHaveLength(1);
+      const payload = capturedContexts[0]!.payload as {
+        sourceFiles: string[];
+        taskScope: { description: string };
+        remediationContext: { parityIssues: Array<Record<string, unknown>> };
+      };
+      expect(payload.sourceFiles).toEqual([resolve(env.ctx.config.source.path, 'lib/compress/zstd_compress.c')]);
+      expect(payload.taskScope.description).toContain('CompressionDictionary::new panics');
+      expect(payload.taskScope.description).toContain('lib/compress/zstd_compress.c:5551-5600');
+      expect(payload.taskScope.description).toContain('crates/codec/src/dictionary.rs:25-48');
+      expect(payload.remediationContext.parityIssues).toEqual([
+        expect.objectContaining({
+          description: 'Wire prepared dictionary into encoder',
+          details: 'CompressionDictionary::new panics and encode.rs rejects registered dictionaries.',
+          sourceLocation: 'lib/compress/zstd_compress.c:5551-5600',
+          targetLocation: 'crates/codec/src/dictionary.rs:25-48',
+        }),
+      ]);
+
+      const libRs = await readFile(join(env.ctx.config.target.outputPath, 'crates', 'codec', 'src', 'lib.rs'), 'utf-8');
+      expect(libRs).toContain('mod dictionary;');
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('re-runs deterministic verification gates even when both build (idx 0) and test (idx 1) required recovery', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              fixes: [{ description: 'Fix bug', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+            },
+          },
+        };
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        testCommand: 'npm test',
+      },
+      options: {
+        maxRetriesPerTask: 2,
+        rateLimitBackoff: {
+          initialDelayMs: 0,
+          maxDelayMs: 0,
+          backoffMultiplier: 2,
+          maxInfraRetries: 2,
+        },
+      },
+    });
+
+    let buildRuns = 0;
+    let testRuns = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('build')) {
+        buildRuns++;
+        // Initial build fails (idx 0), recovery passes (run 2), final regression re-check passes (run 3)
+        if (buildRuns === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'tsc error', killed: false, duration: 0 };
+        }
+        return { exitCode: 0, stdout: 'built', stderr: '', killed: false, duration: 0 };
+      }
+      testRuns++;
+      // Initial test fails (idx 1), recovery passes (run 2), final regression re-check passes (run 3)
+      if (testRuns === 1) {
+        return { exitCode: 1, stdout: '', stderr: 'test error', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'tested', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      await runFinalParityIteration(env.flowCtx);
+      // Previously buildRuns stayed at 2 because passedBeforeRecovery was 0 after build recovered.
+      expect(buildRuns).toBe(3);
+      expect(testRuns).toBe(3);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('halts Phase 5 immediately with BudgetExceededError when tokenBudget is exhausted', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      options: { tokenBudget: 100 },
+    });
+    env.ctx.tokenTracker.record('code-migrator', 4, 150);
+
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(/Token budget exceeded/);
+    expect(env.mockLauncher.invocations).toHaveLength(0);
+  });
+
+  it('treats minor fixes as non-blocking advisories, merges exact targetLocation duplicates, and forwards scopeReduced resolutions to subsequent checks', async () => {
+    const checkerPayloads: Array<Record<string, unknown>> = [];
+    let iter = 0;
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        if (iter === 0) {
+          return {
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                status: 'completed',
+                fixes: [
+                  {
+                    severity: 'minor',
+                    description: 'Omitted debug log line',
+                    details: 'Optional debug tracing.',
+                    sourceFile: 'src/a.c',
+                    targetFile: 'crates/core/src/a.rs',
+                    sourceLocation: 'src/a.c:10',
+                  },
+                  {
+                    severity: 'major',
+                    description: 'Stubbed dictionary constructor',
+                    details: 'Constructor panics.',
+                    sourceFile: 'src/compress.c',
+                    targetFile: 'crates/codec/src/dict.rs',
+                    sourceLocation: 'src/compress.c:100',
+                    targetLocation: 'crates/codec/src/dict.rs:25-48',
+                  },
+                  {
+                    severity: 'critical',
+                    description: 'Prepared dictionary blocked for training',
+                    details: 'Training optimizer also blocked.',
+                    sourceFile: 'src/train.c',
+                    targetFile: 'crates/codec/src/dict.rs',
+                    sourceLocation: 'src/train.c:50',
+                    targetLocation: 'crates/codec/src/dict.rs:25-48',
+                  },
+                  {
+                    severity: 'major',
+                    description: 'Raw async signal handler',
+                    details: 'Cannot install raw POSIX signal trap in safe language.',
+                    sourceFile: 'src/cli.c',
+                    targetFile: 'crates/app/src/cli.rs',
+                    sourceLocation: 'src/cli.c:20',
+                    targetLocation: 'crates/app/src/cli.rs:10-20',
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [{
+                severity: 'minor',
+                description: 'Style nit only',
+                details: 'Non-blocking nit.',
+                sourceFile: 'src/a.c',
+                targetFile: 'crates/core/src/a.rs',
+                sourceLocation: 'src/a.c:12',
+              }],
+            },
+          },
+        };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        if (inv.workItemId === 'fix-1') {
+          return {
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                status: 'completed',
+                outputFiles: [],
+                failureType: 'parity',
+                strategyApplied: 'Adjudicated constraint boundary',
+                attempts: 1,
+                scopeReduced: true,
+                notes: 'Raw async signal traps are forbidden by no-FFI policy; Drop cleanup is verified.',
+              },
+            },
+          };
+        }
+      }
+      return {};
+    });
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      if (inv.agent === 'final-parity-checker') {
+        const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as Record<string, unknown>;
+        checkerPayloads.push((ctxJson.payload as Record<string, unknown>) ?? {});
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn);
+    // Iteration 1: 4 raw fixes -> 1 minor advisory + 2 merged blocking fixes (dict.rs merged + cli.rs)
+    const first = await runFinalParityIteration(env.flowCtx);
+    expect(first).toEqual({ detected: 2, applied: 2, failed: 0, remaining: 2 });
+
+    const advisories = JSON.parse(
+      await readFile(join(env.ctx.paths.artifactsPlanningDir, 'final-parity-advisories.json'), 'utf-8'),
+    ) as Array<{ description: string }>;
+    expect(advisories.map(a => a.description)).toEqual(['Omitted debug log line']);
+
+    const history = JSON.parse(
+      await readFile(join(env.ctx.paths.artifactsPlanningDir, 'final-parity-history.json'), 'utf-8'),
+    ) as Array<{ description: string; scopeReduced: boolean }>;
+    expect(history).toEqual(expect.arrayContaining([
+      expect.objectContaining({ description: 'Raw async signal handler', scopeReduced: true }),
+    ]));
+
+    // Iteration 2: receives priorResolutions and converges cleanly with only a minor finding
+    iter = 1;
+    const second = await runFinalParityCheck({
+      ...env.flowCtx,
+      executionPath: [...env.flowCtx.executionPath, 'iteration-2'],
+    });
+    expect(second.fixCount).toBe(0);
+    expect(checkerPayloads[1]?.priorResolutions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ description: 'Raw async signal handler', scopeReduced: true }),
+      ]),
+    );
   });
 });
 
@@ -746,6 +1116,64 @@ describe('launchE2eSuiteWriters', () => {
       .map(i => i.workItemId);
     expect(suiteIds).not.toContain('suite-001');
     expect(suiteIds).toContain('suite-002');
+  });
+
+  it('creates only the suite output parent directory (not root e2e/), passes testCommand, and recovers Phase 6 suite gate failures', async () => {
+    let seenTestWriterContext: Record<string, unknown> | undefined;
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'test-writer') {
+        const outPath = join(env.ctx.config.target.outputPath, 'crates', 'app', 'tests', 'e2e_cli.rs');
+        mkdirSync(join(env.ctx.config.target.outputPath, 'crates', 'app', 'tests'), { recursive: true });
+        writeFileSync(outPath, '#[test] fn smoke() {}\n');
+      }
+      return {};
+    });
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      if (inv.agent === 'test-writer') {
+        seenTestWriterContext = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as Record<string, unknown>;
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTest(launcherFn, {
+      target: {
+        language: 'rust',
+        outputPath: '/tmp/target',
+        buildCommand: 'cargo build',
+        testCommand: 'cargo test',
+      },
+      options: { maxRetriesPerTask: 2 },
+    });
+    await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [{
+      id: 'suite-cli',
+      name: 'CLI E2E',
+      outputLocation: 'crates/app/tests/e2e_cli.rs',
+    }]);
+
+    let testRuns = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('test')) {
+        testRuns++;
+        if (testRuns === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'e2e test compile error', killed: false, duration: 0 };
+        }
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const res = await launchE2eSuiteWriters(env.flowCtx);
+      expect(res).toEqual({ suites: 1, completed: 1 });
+      expect((seenTestWriterContext?.payload as Record<string, unknown>)?.testCommand).toBe('cargo test');
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'e2e'))).toBe(false);
+      expect(
+        env.mockLauncher.invocations.some(i => i.agent === 'parity-failure-resolver' && i.phase === 6),
+      ).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
   });
 
   it('should fail when the required suite plan does not exist', async () => {

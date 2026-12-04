@@ -15,6 +15,10 @@ import type {
   RetryTargetDetails,
 } from '../context.js';
 import { PHASE, type PhaseId } from '../phases.js';
+import { PHASE_NAMES } from '../phase-registry.js';
+import { AGENT_REGISTRY } from '../../agents/registry.js';
+import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import { assertBudgetAvailable } from './phase-errors.js';
 import {
   buildInvocation,
   getRuntimeTimeout,
@@ -150,7 +154,14 @@ export async function runCommandWithRecovery(
   if (cmdResult.success) return true;
 
   // Code-quality recovery loop
+  const phaseName = PHASE_NAMES[phase] ?? `Phase ${phase}`;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    assertBudgetAvailable(
+      ctx,
+      phase,
+      phaseName,
+      `${label} recovery for ${task.id} (attempt ${attempt}/${maxAttempts})`,
+    );
     if (ctx.phase4Snapshot) ctx.phase4Snapshot.commandRecoveryAttempts++;
     const attemptSummary = (attempt === 1 ? options?.failureSummary : undefined)
       ?? cmdResult.error
@@ -197,6 +208,12 @@ export async function runCommandWithRecovery(
       continue;
     }
 
+    await syncTargetModuleTree(
+      ctx.config.target.language,
+      ctx.config.target.outputPath,
+      ctx.logger,
+    );
+
     // Re-verify immediately — skip redundant code-migrator when the resolver fixed it.
     cmdResult = await runCommand(ctx, label, command, task.id, signal);
     if (cmdResult.success) {
@@ -204,6 +221,17 @@ export async function runCommandWithRecovery(
       ctx.logger.info(`${label} recovered for ${task.id} on attempt ${attempt} via parity-failure-resolver`);
       return true;
     }
+
+    if (!(AGENT_REGISTRY['code-migrator'].phases as readonly number[]).includes(phase)) {
+      continue;
+    }
+
+    assertBudgetAvailable(
+      ctx,
+      phase,
+      phaseName,
+      `${label} code-migrator recovery for ${task.id} (attempt ${attempt}/${maxAttempts})`,
+    );
 
     const rawNotes = recoveryResult.extensions.structuredOutput?.['notes'];
     const resolverNotes = typeof rawNotes === 'string' && rawNotes.trim().length > 0
@@ -245,6 +273,12 @@ export async function runCommandWithRecovery(
       ctx.logger.warn(`Re-migration failed for ${task.id} on ${label} recovery attempt ${attempt}`);
       continue;
     }
+
+    await syncTargetModuleTree(
+      ctx.config.target.language,
+      ctx.config.target.outputPath,
+      ctx.logger,
+    );
 
     cmdResult = await runCommand(ctx, label, command, task.id, signal);
     if (cmdResult.success) {

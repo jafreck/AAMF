@@ -672,6 +672,115 @@ describe('runUnitOracleVerify and runUnitOracleVerifyWithRecovery', () => {
     expect(recovered.passed).toBe(true);
     expect(attempts).toBe(2);
   });
+
+  it('restores pre-attempt tree on failed resolver attempt, forwards strategyApplied/resolverNotes, and enforces tokenBudget', async () => {
+    let attempts = 0;
+    const { env: testEnv, targetDir } = await createOracleEnv(
+      { verifyCommand: 'test -f oracle.ok && ! test -f corrupt.tmp || (echo "oracle mismatch" >&2; exit 1)' },
+      async (inv) => {
+        attempts++;
+        if (attempts === 1) {
+          // Crashed resolver leaves corrupt.tmp on disk — must be restored before Attempt 2!
+          await writeFile(join(targetDir, 'corrupt.tmp'), 'partial garbage\n', 'utf-8');
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            success: false,
+            exitCode: 1,
+            error: 'resolver crashed mid-edit',
+          });
+        }
+        if (attempts === 2) {
+          // Attempt 2 succeeds logically (preserving its edit) with structured metadata, but oracle still fails
+          await writeFile(join(targetDir, 'step2.ok'), 'ok\n', 'utf-8');
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                status: 'completed',
+                strategyApplied: 'Added step2 marker',
+                notes: 'Still need oracle.ok',
+              },
+            },
+          });
+        }
+        // Attempt 3 sees step2.ok preserved AND corrupt.tmp cleaned up
+        await writeFile(join(targetDir, 'oracle.ok'), 'ok\n', 'utf-8');
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      3,
+    );
+
+    const result = await runOracleVerifyWithRecovery(testEnv.ctx, testEnv.ctx.signal);
+    expect(result.passed).toBe(true);
+    expect(attempts).toBe(3);
+
+    // Attempt 3 context received Attempt 2's strategyApplied & resolverNotes in priorAttempts
+    const thirdCtx = JSON.parse(await readFile(testEnv.mockLauncher.invocations[2]!.contextPath, 'utf-8')) as {
+      payload?: {
+        remediationContext?: {
+          priorAttempts?: Array<{ attempt: number; strategyApplied?: string; resolverNotes?: string }>;
+        };
+      };
+    };
+    const attempt2Record = thirdCtx.payload?.remediationContext?.priorAttempts?.find(a => a.attempt === 2);
+    expect(attempt2Record?.strategyApplied).toBe('Added step2 marker');
+    expect(attempt2Record?.resolverNotes).toBe('Still need oracle.ok');
+
+    // Budget enforcement inside runOracleVerifyWithRecovery
+    const { env: budgetEnv } = await createOracleEnv(
+      { verifyCommand: 'exit 1' },
+      async (inv) => makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId }),
+      2,
+    );
+    budgetEnv.ctx.config.options.tokenBudget = 100;
+    budgetEnv.ctx.tokenTracker.record('code-migrator', 4, 200);
+    await expect(runOracleVerifyWithRecovery(budgetEnv.ctx, budgetEnv.ctx.signal)).rejects.toThrow(
+      /Token budget exceeded/,
+    );
+    expect(budgetEnv.mockLauncher.invocations).toHaveLength(0);
+  });
+
+  it('preserves final-parity-loop checkpoint when Phase 5 oracle rollback fires', async () => {
+    const { env: testEnv } = await createOracleEnv(
+      { verifyCommand: 'echo "mismatch" >&2; exit 1' },
+      async (inv) => makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId }),
+      1,
+    );
+    const state = testEnv.checkpoint.getState();
+    state.__flowCheckpoint = {
+      flowId: 'aamf-migration',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: [
+        'aamf-migration/final-parity-loop',
+        'aamf-migration/final-parity-convergence-gate',
+        'aamf-migration/oracle-verify',
+        'aamf-migration/e2e-test-plan',
+      ],
+      outputs: {
+        'final-parity-loop': { ok: true },
+        'final-parity-convergence-gate': true,
+        'oracle-verify': { passed: true },
+        'e2e-test-plan': { suiteCount: 1 },
+      },
+      executionOutputs: {},
+    };
+    await testEnv.checkpoint.save(state);
+
+    await expect(runOracleVerifyWithRecovery(testEnv.ctx, testEnv.ctx.signal)).rejects.toThrow(
+      /Oracle verification failed/,
+    );
+
+    const after = testEnv.checkpoint.getState().__flowCheckpoint!;
+    expect(after.completedExecutionIds).toContain('aamf-migration/final-parity-loop');
+    expect(after.completedExecutionIds).toContain('aamf-migration/final-parity-convergence-gate');
+    expect(after.completedExecutionIds).not.toContain('aamf-migration/oracle-verify');
+    expect(after.completedExecutionIds).not.toContain('aamf-migration/e2e-test-plan');
+  });
 });
 
 describe('zstd executable policy harness (verify-zstd-rust.mjs)', () => {

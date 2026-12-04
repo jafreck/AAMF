@@ -62,7 +62,7 @@ export const PHASE_BOUNDARY_NODE_IDS: readonly string[] = [
   'budget-check-2',
   'budget-check-3',
   'budget-check-4',
-  'final-parity-convergence-gate',
+  'oracle-verify',
   'documentation-writer',
   'idiomatic-refactor-gate',
   'completion',
