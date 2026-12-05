@@ -1633,6 +1633,44 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(seenModels[0]).toBeUndefined(); // normal tier on attempt 1
       expect(seenModels[1]).toBe('gpt-6.2-sol'); // escalated on retry 1
 
+      // 1b. Effort-only retry escalation when routing tier specifies effort without overriding model
+      await env.cleanup();
+      let effortOnlyCalls = 0;
+      const seenEffortOnlyModels: Array<string | undefined> = [];
+      const seenEffortOnlyEfforts: Array<string | undefined> = [];
+      const effortOnlyLauncher = createMockLauncher((inv) => {
+        if (inv.agent === 'code-migrator') {
+          effortOnlyCalls++;
+          seenEffortOnlyModels.push(inv.modelOverride);
+          seenEffortOnlyEfforts.push(inv.effortOverride);
+          if (effortOnlyCalls === 1) {
+            return { exitCode: 1, success: false, error: 'effort-only logical fail' };
+          }
+        }
+        return {};
+      });
+      env = await setupFlowTestWithTasks(effortOnlyLauncher, [SINGLE_AUTH_TASK], {
+        agent: {
+          model: 'gpt-6.2-sol',
+          effort: 'high',
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+          routing: {
+            enabled: true,
+            normal: { effort: 'high' },
+            heavy: { effort: 'xhigh' },
+            critical: { effort: 'max' },
+            heavyThreshold: 90,
+            criticalThreshold: 99,
+            escalateOnRetryAttempt: 1,
+          },
+        },
+        execution: { maxRetriesPerTask: 3 },
+      });
+      await runPhase4(env);
+      expect(effortOnlyCalls).toBe(2);
+      expect(seenEffortOnlyModels[1]).toBe('gpt-6.2-sol');
+      expect(seenEffortOnlyEfforts[1]).toBe('xhigh');
+
       // 2. Quarantine helper edge cases
       const abortCtrl = new AbortController();
       abortCtrl.abort();

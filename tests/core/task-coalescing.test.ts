@@ -1034,4 +1034,39 @@ describe('Phase 3.5 -> Post-Contract Coalescing -> Schedule Report integration',
     ) as MigrationTask[];
     expect(secondMerged).toEqual(firstMerged);
   });
+
+  it('scales complexity thresholds proportionally when maxLinesPerTask > 1000 during post-contract coalescing', () => {
+    const t1 = makeTask('t1', {
+      sourceFiles: ['/src/a.c'],
+      targetFiles: ['/out/crates/core/src/a.rs'],
+      symbols: [makeSymbol('fn_a', '/src/a.c', 1, 700)],
+      totalLines: 700,
+    });
+    const t2 = makeTask('t2', {
+      sourceFiles: ['/src/a.c'],
+      targetFiles: ['/out/crates/core/src/a.rs'],
+      dependencies: ['t1'],
+      symbols: [makeSymbol('fn_b', '/src/a.c', 701, 1500)],
+      totalLines: 800,
+    });
+
+    const scaled = coalescePostContractTasks({
+      tasks: [t1, t2],
+      maxLinesPerTask: 3000,
+      maxParallelAgents: 4,
+    });
+    expect(scaled.tasks).toHaveLength(1);
+    expect(scaled.tasks[0]!.totalLines).toBe(1500);
+    // For maxLinesPerTask = 3000: simple <= 750, moderate <= 1800, complex > 1800
+    expect(scaled.tasks[0]!.complexity).toBe('moderate');
+
+    const defaultScale = coalescePostContractTasks({
+      tasks: [t1, t2],
+      maxLinesPerTask: 1000,
+      coalesceMaxLines: 1600,
+      maxParallelAgents: 4,
+    });
+    expect(defaultScale.tasks).toHaveLength(1);
+    expect(defaultScale.tasks[0]!.complexity).toBe('complex');
+  });
 });

@@ -509,7 +509,17 @@ function fileBaseName(path: string): string {
   return dotIdx >= 0 ? name.slice(0, dotIdx) : name;
 }
 
-function estimateComplexity(lineCount: number): 'simple' | 'moderate' | 'complex' {
+function estimateComplexity(
+  lineCount: number,
+  maxLinesPerTask?: number,
+): 'simple' | 'moderate' | 'complex' {
+  if (maxLinesPerTask !== undefined && maxLinesPerTask > 1000) {
+    const simpleCap = Math.round(maxLinesPerTask * 0.25);
+    const moderateCap = Math.round(maxLinesPerTask * 0.6);
+    if (lineCount <= simpleCap) return 'simple';
+    if (lineCount <= moderateCap) return 'moderate';
+    return 'complex';
+  }
   if (lineCount <= 100) return 'simple';
   if (lineCount <= 300) return 'moderate';
   return 'complex';
@@ -1262,7 +1272,7 @@ export function projectClustersToTasks(options: {
       targetFiles: uniqueTargets,
       knowledgeBaseRef: kbRef,
       dependencies: [], // populated below
-      complexity: isStubs ? 'simple' : estimateComplexity(cluster.totalLines),
+      complexity: isStubs ? 'simple' : estimateComplexity(cluster.totalLines, maxLinesPerTask),
       description: isStubs
         ? `Emit type signatures and placeholder function bodies for ${symbolNames.length} symbols`
         : describeCluster(cluster, fileIdToPath),
@@ -1428,7 +1438,12 @@ function recomputeTaskRangesFromSymbols(task: MigrationTask): void {
   }
 }
 
-function mergeElidedIntoOwner(owner: MigrationTask, elided: MigrationTask, sourceRoot: string): void {
+function mergeElidedIntoOwner(
+  owner: MigrationTask,
+  elided: MigrationTask,
+  sourceRoot: string,
+  maxLinesPerTask?: number,
+): void {
   const combinedSymbols = [...(owner.symbols ?? []), ...(elided.symbols ?? [])];
   if (combinedSymbols.length > 0) {
     owner.symbols = combinedSymbols;
@@ -1443,7 +1458,7 @@ function mergeElidedIntoOwner(owner: MigrationTask, elided: MigrationTask, sourc
     ? computeTaskSymbolLines(combinedSymbols)
     : (owner.totalLines ?? 0) + (elided.totalLines ?? 0);
   owner.totalLines = combinedLines;
-  owner.complexity = estimateComplexity(combinedLines);
+  owner.complexity = estimateComplexity(combinedLines, maxLinesPerTask);
 
   const existingRefs = new Set(
     owner.knowledgeBaseRef
@@ -1566,7 +1581,7 @@ function elideMicroTasks(tasks: MigrationTask[], sourceRoot: string, maxLinesPer
     const elidedDependants = [...(dependants.get(elided.id) ?? [])];
 
     // Transfer symbols, files, ranges, totalLines, and metadata to the single owner
-    mergeElidedIntoOwner(owner, elided, sourceRoot);
+    mergeElidedIntoOwner(owner, elided, sourceRoot, maxLinesPerTask);
 
     // Owner inherits elided's dependencies (excluding itself and elided)
     const ownerDeps = new Set(owner.dependencies);
@@ -1729,6 +1744,8 @@ export interface TargetFileCoalesceOptions {
   tasks: readonly MigrationTask[];
   /** Hard upper cap on actual symbol lines per coalesced task (default: 1200). */
   maxLines?: number;
+  /** Configured `pipeline.maxLinesPerTask` used to scale complexity thresholds for large-task budgets. */
+  maxLinesPerTask?: number;
   /** Hard upper cap on symbol count per coalesced task (default: 180). */
   maxSymbols?: number;
   /**
@@ -1756,6 +1773,8 @@ export interface SmallTaskBatchingOptions {
   tasks: readonly MigrationTask[];
   /** Configured concurrency limit; layer parallelism never drops below this floor when enough work exists. */
   maxParallelAgents: number;
+  /** Configured `pipeline.maxLinesPerTask` used to scale complexity thresholds for large-task budgets. */
+  maxLinesPerTask?: number;
   /** Tasks with actual lines <= this threshold are eligible for small-task batching (default: 250). */
   smallTaskMaxLines?: number;
   /** Maximum actual symbol lines for a batched multi-file task (default: 700). */
@@ -1911,7 +1930,11 @@ function mergeExplicitFileRanges(
   }
 }
 
-function mergeCoalescedTaskIntoKeeper(keeper: MigrationTask, absorbed: MigrationTask): void {
+function mergeCoalescedTaskIntoKeeper(
+  keeper: MigrationTask,
+  absorbed: MigrationTask,
+  maxLinesPerTask?: number,
+): void {
   const combinedLines = estimateCombinedTaskLines(keeper, absorbed);
   const combinedSymbols = [...(keeper.symbols ?? []), ...(absorbed.symbols ?? [])];
   if (combinedSymbols.length > 0) {
@@ -1951,7 +1974,7 @@ function mergeCoalescedTaskIntoKeeper(keeper: MigrationTask, absorbed: Migration
   }
 
   keeper.totalLines = combinedLines;
-  keeper.complexity = estimateComplexity(combinedLines);
+  keeper.complexity = estimateComplexity(combinedLines, maxLinesPerTask);
 
   const kbRefs = new Set<string>();
   for (const raw of [keeper.knowledgeBaseRef, absorbed.knowledgeBaseRef]) {
@@ -2001,7 +2024,10 @@ interface TaskDagContraction {
   getRemainingTasks: () => MigrationTask[];
 }
 
-function createTaskDagContraction(tasks: readonly MigrationTask[]): TaskDagContraction {
+function createTaskDagContraction(
+  tasks: readonly MigrationTask[],
+  maxLinesPerTask?: number,
+): TaskDagContraction {
   const clonedTasks = tasks.map(cloneMigrationTask);
   const taskMap = new Map<string, MigrationTask>();
   const orderById = new Map<string, number>();
@@ -2082,7 +2108,7 @@ function createTaskDagContraction(tasks: readonly MigrationTask[]): TaskDagContr
     const absorbedDeps = [...(deps.get(absorbedId) ?? [])];
     const absorbedRev = [...(revDeps.get(absorbedId) ?? [])];
 
-    mergeCoalescedTaskIntoKeeper(keeper, absorbed);
+    mergeCoalescedTaskIntoKeeper(keeper, absorbed, maxLinesPerTask);
 
     // Union outbound dependencies onto keeper (excluding self and absorbed).
     const nextKeeperDepList = new Set<string>([
@@ -2173,7 +2199,7 @@ export function coalesceTasksByTargetFiles(
 ): TargetFileCoalesceResult {
   const maxLines = options.maxLines ?? DEFAULT_COALESCE_MAX_LINES;
   const maxSymbols = options.maxSymbols ?? DEFAULT_COALESCE_MAX_SYMBOLS;
-  const dag = createTaskDagContraction(options.tasks);
+  const dag = createTaskDagContraction(options.tasks, options.maxLinesPerTask);
 
   const symbolMappedSet = new Set<string>(options.symbolMappedTaskIds ?? []);
   const symbolTargetsByTask = new Map<string, Set<string>>();
@@ -2396,7 +2422,7 @@ export function coalesceSmallSiblingTasks(
   const batchMaxSymbols = options.batchMaxSymbols ?? DEFAULT_SMALL_TASK_BATCH_MAX_SYMBOLS;
   const protectedSymbolMapped = new Set<string>(options.symbolMappedTaskIds ?? []);
 
-  const dag = createTaskDagContraction(options.tasks);
+  const dag = createTaskDagContraction(options.tasks, options.maxLinesPerTask);
   if (dag.clonedTasks.length <= 1) {
     return { tasks: dag.getRemainingTasks(), mergedTaskCount: 0, mergeCount: 0 };
   }
@@ -2574,6 +2600,7 @@ export function coalescePostContractTasks(
   const targetPass = coalesceTasksByTargetFiles({
     tasks: options.tasks,
     maxLines: coalesceMaxLines,
+    maxLinesPerTask: options.maxLinesPerTask,
     maxSymbols: coalesceMaxSymbols,
     symbolMappedTaskIds: options.symbolMappedTaskIds,
     symbolMappedTargetsByTask: options.symbolMappedTargetsByTask,
@@ -2582,6 +2609,7 @@ export function coalescePostContractTasks(
   const smallPass = coalesceSmallSiblingTasks({
     tasks: targetPass.tasks,
     maxParallelAgents: options.maxParallelAgents,
+    maxLinesPerTask: options.maxLinesPerTask,
     smallTaskMaxLines,
     batchMaxLines: smallTaskBatchMaxLines,
     batchMaxSymbols: smallTaskBatchMaxSymbols,
