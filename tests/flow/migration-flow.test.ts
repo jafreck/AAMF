@@ -32,6 +32,7 @@ describe('migrationFlow', () => {
     expect(ids).toContain('phase-3-contracts');
     expect(ids).toContain('phase-3-schedule-report');
     expect(ids).toContain('iterative-migration');
+    expect(ids).toContain('final-parity-entry-gate');
     expect(ids).toContain('final-parity-loop');
     expect(ids).toContain('e2e-suite-batches');
     expect(ids).toContain('documentation-writer');
@@ -61,7 +62,8 @@ describe('migrationFlow', () => {
     expect(ids.indexOf('phase-3-contracts')).toBeLessThan(ids.indexOf('phase-3-schedule-report'));
     expect(ids.indexOf('phase-3-schedule-report')).toBeLessThan(ids.indexOf('budget-check-3'));
     expect(ids.indexOf('phase-3-contracts')).toBeLessThan(ids.indexOf('iterative-migration'));
-    expect(ids.indexOf('iterative-migration')).toBeLessThan(ids.indexOf('final-parity-loop'));
+    expect(ids.indexOf('iterative-migration')).toBeLessThan(ids.indexOf('final-parity-entry-gate'));
+    expect(ids.indexOf('final-parity-entry-gate')).toBeLessThan(ids.indexOf('final-parity-loop'));
     expect(ids.indexOf('final-parity-loop')).toBeLessThan(ids.indexOf('e2e-suite-batches'));
     expect(ids.indexOf('e2e-suite-batches')).toBeLessThan(ids.indexOf('documentation-writer'));
   });
@@ -131,7 +133,8 @@ describe('nodeIdToPhase', () => {
     expect(nodeIdToPhase('budget-check-4')).toBe(4);
   });
 
-  it('should return 5 for final-parity-loop, final-parity-check, final-parity-fix-batches, and oracle-verify', () => {
+  it('should return 5 for final-parity-entry-gate, final-parity-loop, final-parity-check, final-parity-fix-batches, and oracle-verify', () => {
+    expect(nodeIdToPhase('final-parity-entry-gate')).toBe(5);
     expect(nodeIdToPhase('final-parity-loop')).toBe(5);
     expect(nodeIdToPhase('final-parity-check')).toBe(5);
     expect(nodeIdToPhase('final-parity-fix-batches')).toBe(5);
@@ -200,6 +203,7 @@ describe('buildFlowUpToPhase', () => {
   it('should truncate to phase 5 (up through oracle-verify)', () => {
     const flow = buildFlowUpToPhase(5);
     const ids = flow.nodes.map((n) => n.id);
+    expect(ids).toContain('final-parity-entry-gate');
     expect(ids).toContain('final-parity-loop');
     expect(ids).toContain('final-parity-convergence-gate');
     expect(ids).toContain('oracle-verify');
@@ -401,10 +405,20 @@ describe('final-parity-loop convergence semantics', () => {
 
   it('converges cleanly with finalParityMaxIterations=1 when iteration 1 fixes and iteration 2 verifies 0 fixes', async () => {
     let checkerCalls = 0;
+    let fixEdits = 0;
     flowEnv = await setupFlowTest(
       async (inv) => {
         if (inv.agent === 'final-parity-checker') {
           checkerCalls++;
+          const fixes = checkerCalls === 1
+            ? [{
+              severity: 'major',
+              description: 'Fix missing bounds check',
+              sourceFile: 'src/a.py',
+              targetFile: 'src/a.ts',
+              sourceLocation: 'src/a.py:10',
+            }]
+            : [];
           return makeAgentResult({
             agent: inv.agent,
             workItemId: inv.workItemId,
@@ -412,18 +426,20 @@ describe('final-parity-loop convergence semantics', () => {
               outputParsed: true,
               structuredOutput: {
                 status: 'completed',
-                fixes: checkerCalls === 1
-                  ? [{
-                    severity: 'major',
-                    description: 'Fix missing bounds check',
-                    sourceFile: 'src/a.py',
-                    targetFile: 'src/a.ts',
-                    sourceLocation: 'src/a.py:10',
-                  }]
-                  : [],
+                fixes,
+                coverage: [{
+                  scopeId: inv.workItemId || 'whole-repo',
+                  status: fixes.length > 0 ? 'failed' : 'passed',
+                  evidence: `Checked scope on iteration ${checkerCalls}`,
+                }],
               },
             },
           });
+        }
+        if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+          fixEdits++;
+          await mkdir(join(flowEnv!.ctx.config.target.outputPath, 'src'), { recursive: true });
+          await writeFile(join(flowEnv!.ctx.config.target.outputPath, 'src', 'a.ts'), `export const fix = ${fixEdits};\n`);
         }
         return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
       },
@@ -450,6 +466,7 @@ describe('final-parity-loop convergence semantics', () => {
 
   it('skips fix batches on the final verification-only pass and fails convergence when iteration 2 still finds a blocking fix', async () => {
     let checkerCalls = 0;
+    let fixEdits = 0;
     flowEnv = await setupFlowTest(
       async (inv) => {
         if (inv.agent === 'final-parity-checker') {
@@ -468,9 +485,19 @@ describe('final-parity-loop convergence semantics', () => {
                   targetFile: 'src/a.ts',
                   sourceLocation: 'src/a.py:10',
                 }],
+                coverage: [{
+                  scopeId: inv.workItemId || 'whole-repo',
+                  status: 'failed',
+                  evidence: `Checked scope on iteration ${checkerCalls}`,
+                }],
               },
             },
           });
+        }
+        if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+          fixEdits++;
+          await mkdir(join(flowEnv!.ctx.config.target.outputPath, 'src'), { recursive: true });
+          await writeFile(join(flowEnv!.ctx.config.target.outputPath, 'src', 'a.ts'), `export const fix = ${fixEdits};\n`);
         }
         return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
       },
@@ -493,5 +520,120 @@ describe('final-parity-loop convergence semantics', () => {
       i => i.agent === 'parity-failure-resolver' && i.phase === 5,
     );
     expect(fixInvocations).toHaveLength(1);
+  });
+
+  function extractPhase5FullWithOracle(finalParityMaxIterations = 1) {
+    const full = createMigrationFlow({ finalParityMaxIterations });
+    const entryGate = full.nodes.find(n => n.id === 'final-parity-entry-gate')!;
+    const loopNode = full.nodes.find(n => n.id === 'final-parity-loop')!;
+    const convergenceGate = full.nodes.find(n => n.id === 'final-parity-convergence-gate')!;
+    const oracleNode = full.nodes.find(n => n.id === 'oracle-verify')!;
+    return defineFlow<MigrationFlowContext>('phase-5-with-oracle', [
+      { ...entryGate, dependsOn: undefined } as FlowNode<MigrationFlowContext>,
+      loopNode,
+      convergenceGate,
+      oracleNode,
+    ]);
+  }
+
+  it('keeps final parity audit and oracle independent: oracle-pass + audit-fail fails before oracle', async () => {
+    flowEnv = await setupFlowTest(
+      async (inv) => {
+        if (inv.agent === 'final-parity-checker') {
+          // Empty fixes with missing coverage MUST fail closed even though oracle passes
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: { status: 'completed', fixes: [], coverage: [] },
+            },
+          });
+        }
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      {
+        oracle: { policyCommand: 'exit 0' },
+        target: {
+          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        },
+        pipeline: { finalParity: { maxIterations: 1 } },
+      },
+    );
+    await mkdir(flowEnv.ctx.config.target.outputPath, { recursive: true });
+
+    const runner = new FlowRunner<MigrationFlowContext>();
+    await expect(runner.run(extractPhase5FullWithOracle(1), flowEnv.ctx)).rejects.toThrow(/failed closed/);
+  });
+
+  it('keeps final parity audit and oracle independent: audit-pass + oracle-fail fails Phase 5', async () => {
+    flowEnv = await setupFlowTest(
+      async (inv) => {
+        if (inv.agent === 'final-parity-checker') {
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                status: 'completed',
+                fixes: [],
+                coverage: [{ scopeId: 'whole-repo', status: 'passed', evidence: 'Verified whole repo' }],
+              },
+            },
+          });
+        }
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      {
+        oracle: { policyCommand: 'echo "oracle mismatch" >&2; exit 1' },
+        execution: { maxRetriesPerTask: 1 },
+        target: {
+          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        },
+        pipeline: { finalParity: { maxIterations: 1 } },
+      },
+    );
+    await mkdir(flowEnv.ctx.config.target.outputPath, { recursive: true });
+
+    const runner = new FlowRunner<MigrationFlowContext>();
+    await expect(runner.run(extractPhase5FullWithOracle(1), flowEnv.ctx)).rejects.toThrow(/oracle/i);
+  });
+
+  it('keeps final parity audit and oracle independent: both passing completes Phase 5', async () => {
+    flowEnv = await setupFlowTest(
+      async (inv) => {
+        if (inv.agent === 'final-parity-checker') {
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                status: 'completed',
+                fixes: [],
+                coverage: [{ scopeId: 'whole-repo', status: 'passed', evidence: 'Verified whole repo' }],
+              },
+            },
+          });
+        }
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      {
+        oracle: { policyCommand: 'exit 0' },
+        target: {
+          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        },
+        pipeline: { finalParity: { maxIterations: 1 } },
+      },
+    );
+    await mkdir(flowEnv.ctx.config.target.outputPath, { recursive: true });
+
+    const runner = new FlowRunner<MigrationFlowContext>();
+    const result = await runner.run(extractPhase5FullWithOracle(1), flowEnv.ctx);
+    expect(result.status).toBe('completed');
+    expect(
+      flowEnv.mockLauncher.invocations.filter(i => i.agent === 'final-parity-checker'),
+    ).toHaveLength(1);
   });
 });

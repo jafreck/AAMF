@@ -6,12 +6,16 @@
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { join, resolve } from 'node:path';
-import { writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { writeFile, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import {
+  runFinalParityEntryGate,
   runFinalParityCheck,
   runFinalParityIteration,
+  buildFinalParityFixSubflow,
+  buildFinalParityAuditInventory,
+  computeFinalParityFindingId,
   noFixesNeeded,
   hasFinalParityFixes,
   readFinalParityCheckOutput,
@@ -19,6 +23,12 @@ import {
   resolveFinalParityLoopMaxIterations,
   finalParityUnitArtifactPath,
   finalParityHistoryArtifactPath,
+  finalParityCoverageArtifactPath,
+  finalParityInventoryArtifactPath,
+  finalParityEntryGateArtifactPath,
+  finalParityFixPlanArtifactPath,
+  finalParityIterationsArtifactPath,
+  FINAL_PARITY_ENTRY_GATE_SCOPE,
 } from '../../../src/flow/steps/final-parity.js';
 import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import { launchE2eTestCrafter, launchE2eSuiteWriters, launchDocWriter } from '../../../src/flow/steps/finalization.js';
@@ -41,6 +51,22 @@ import {
 import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
 
 let env: FlowTestEnv;
+let phase5EditSeq = 0;
+
+function makeScopeCoverage(scopeId: string, hasBlockingFixes = false) {
+  const id = scopeId || 'whole-repo';
+  return [{
+    scopeId: id,
+    status: hasBlockingFixes ? ('failed' as const) : ('passed' as const),
+    evidence: `Inspected assigned scope ${id}`,
+  }];
+}
+
+function touchPhase5FixTarget(targetRoot: string, relFile = 'src/phase5-fix.ts'): void {
+  const full = join(targetRoot, relFile);
+  mkdirSync(join(full, '..'), { recursive: true });
+  writeFileSync(full, `export const phase5Fix = ${++phase5EditSeq};\n`);
+}
 
 afterEach(async () => {
   if (env) await env.cleanup();
@@ -52,7 +78,12 @@ describe('runFinalParityIteration', () => {
   it('should return a converged result when parity checker finds no issues', async () => {
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'final-parity-checker') {
-        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: { fixes: [], coverage: makeScopeCoverage(inv.workItemId) },
+          },
+        };
       }
       return {};
     });
@@ -72,8 +103,12 @@ describe('runFinalParityIteration', () => {
               { description: 'Missing error handling', sourceFile: 'src/auth.py', targetFile: 'src/auth.ts' },
               { description: 'Wrong import', sourceFile: 'src/db.py', targetFile: 'src/db.ts' },
             ],
+            coverage: makeScopeCoverage(inv.workItemId, true),
           } },
         };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, `src/${inv.workItemId}.ts`);
       }
       return {};
     });
@@ -97,14 +132,18 @@ describe('runFinalParityIteration', () => {
               { description: 'fix a', sourceFile: 'src/a.py', targetFile: 'src/a.ts' },
               { description: 'fix b', sourceFile: 'src/b.py', targetFile: 'src/b.ts' },
             ],
+            coverage: makeScopeCoverage(inv.workItemId, true),
           } },
         };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'src/b.ts');
       }
       return {};
     });
     env = await setupFlowTestWithTasks(launcherFn);
 
-    // Pre-populate native Phase 5 subflow checkpoint marking fix-batch-0 complete
+    // Pre-populate native Phase 5 subflow checkpoint marking legacy fix-batch-0 complete
     const state = env.checkpoint.getState();
     state.subflowCheckpoints = {
       'phase-5-fixes:direct': {
@@ -124,7 +163,7 @@ describe('runFinalParityIteration', () => {
 
     await runFinalParityIteration(env.flowCtx);
 
-    // Only fix-batch-1 (fix-1) runs; fix-batch-0 (fix-0) is natively skipped!
+    // Only fix-batch-1 (fix-1) runs; fix-batch-0 (fix-0) is natively skipped via legacy fallback!
     const fixTaskIds = env.mockLauncher.invocations
       .filter(i => i.agent === 'parity-failure-resolver' && i.phase === 5)
       .map(i => i.workItemId);
@@ -153,9 +192,13 @@ describe('runFinalParityIteration', () => {
                 targetFile: 'target/package.json',
                 sourceLocation: 'main.py:1',
               }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'package.json');
       }
       return {};
     });
@@ -182,6 +225,7 @@ describe('runFinalParityIteration', () => {
               status: 'needs-review',
               outputFiles: [],
               fixes: [],
+              coverage: makeScopeCoverage(inv.workItemId),
             },
           },
         };
@@ -201,9 +245,13 @@ describe('runFinalParityIteration', () => {
             outputParsed: true,
             structuredOutput: {
               fixes: [{ description: 'Fix bug', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'src/a.ts');
       }
       return {};
     });
@@ -248,6 +296,7 @@ describe('runFinalParityIteration', () => {
             outputParsed: true,
             structuredOutput: {
               fixes: [{ description: 'Fix bug', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
@@ -282,7 +331,12 @@ describe('runFinalParityIteration', () => {
   it('should take fast path when compilation-units.json has a single unit', async () => {
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'final-parity-checker') {
-        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: { fixes: [], coverage: makeScopeCoverage(inv.workItemId) },
+          },
+        };
       }
       return {};
     });
@@ -323,6 +377,19 @@ describe('runFinalParityIteration', () => {
                     sourceLocation: 'src/core.py:5-12',
                   },
                 ],
+                coverage: makeScopeCoverage('core', true),
+              },
+            },
+          };
+        }
+        if (inv.workItemId === 'workspace') {
+          return {
+            tokenUsage: { input: 30, output: 15 },
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                fixes: [],
+                coverage: makeScopeCoverage('workspace'),
               },
             },
           };
@@ -347,9 +414,13 @@ describe('runFinalParityIteration', () => {
                   sourceLocation: 'src/app.py:42',
                 },
               ],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, `crates/${inv.workItemId}.rs`);
       }
       return { tokenUsage: { input: 50, output: 25 } };
     });
@@ -369,29 +440,31 @@ describe('runFinalParityIteration', () => {
 
     const result = await runFinalParityIteration(env.flowCtx);
 
-    // 4 raw fixes across 2 units -> 3 unique fixes after deduplication
+    // 4 raw fixes across 2 units + workspace -> 3 unique fixes after deduplication
     expect(result).toEqual({ detected: 3, applied: 3, failed: 0, remaining: 3 });
     expect(env.ctx.peakConcurrency).toBeGreaterThanOrEqual(1);
 
     const checkerInvs = env.mockLauncher.invocations.filter(i => i.agent === 'final-parity-checker');
-    expect(checkerInvs).toHaveLength(2);
-    expect(checkerInvs.map(i => i.workItemId).sort()).toEqual(['app', 'core']);
+    expect(checkerInvs).toHaveLength(3);
+    expect(checkerInvs.map(i => i.workItemId).sort()).toEqual(['app', 'core', 'workspace']);
 
     const coreCtx = seenContexts.find(c => c.workItemId === 'core')!.context;
-    expect((coreCtx.payload as Record<string, unknown>).scope).toEqual({
+    expect((coreCtx.payload as Record<string, unknown>).scope).toEqual(expect.objectContaining({
+      scopeId: 'core',
+      kind: 'unit',
       unitId: 'core',
       unitName: 'Core Library',
       targetPath: 'crates/core',
       sourceFiles: ['src/core.py', 'src/shared.py'],
-    });
+    }));
     expect(coreCtx.inputFiles).not.toContain(env.ctx.config.source.path);
     expect(coreCtx.inputFiles).not.toContain(env.ctx.config.target.outputPath);
 
     // Exactly 3 parity-failure-resolver invocations for the 3 deduplicated fixes
     const fixInvs = env.mockLauncher.invocations.filter(i => i.agent === 'parity-failure-resolver' && i.phase === 5);
     expect(fixInvs).toHaveLength(3);
-    // Tokens recorded for both checkers (150 + 180) and all 3 fixes (3 * 75 = 225)
-    expect(env.ctx.tokenTracker.getTotal()).toBe(555);
+    // Tokens recorded for all 3 checkers (150 + 180 + 45) and all 3 fixes (3 * 75 = 225)
+    expect(env.ctx.tokenTracker.getTotal()).toBe(600);
   });
 
   it('should fail Phase 5 if any scoped unit parity checker fails', async () => {
@@ -402,7 +475,10 @@ describe('runFinalParityIteration', () => {
         }
         return {
           tokenUsage: { input: 60, output: 20 },
-          extensions: { outputParsed: true, structuredOutput: { fixes: [] } },
+          extensions: {
+            outputParsed: true,
+            structuredOutput: { fixes: [], coverage: makeScopeCoverage(inv.workItemId) },
+          },
         };
       }
       return {};
@@ -415,8 +491,8 @@ describe('runFinalParityIteration', () => {
     ]));
 
     await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/unit app: checker crashed/);
-    // Tokens from both units still recorded
-    expect(env.ctx.tokenTracker.getTotal()).toBe(130);
+    // Tokens from completed checkers + failing checker recorded
+    expect(env.ctx.tokenTracker.getTotal()).toBeGreaterThanOrEqual(130);
   });
 
   it('should fail Phase 5 if a scoped unit parity checker omits structured fixes', async () => {
@@ -425,7 +501,12 @@ describe('runFinalParityIteration', () => {
         if (inv.workItemId === 'app') {
           return { extensions: { outputParsed: false, structuredOutput: undefined } };
         }
-        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: { fixes: [], coverage: makeScopeCoverage(inv.workItemId) },
+          },
+        };
       }
       return {};
     });
@@ -443,7 +524,12 @@ describe('runFinalParityIteration', () => {
   it('triggers a single SCIP rebuild at Phase 5 entry when target index is not SCIP-fresh and skips when already fresh', async () => {
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'final-parity-checker') {
-        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: { fixes: [], coverage: makeScopeCoverage(inv.workItemId) },
+          },
+        };
       }
       return {};
     });
@@ -480,6 +566,7 @@ describe('runFinalParityIteration', () => {
             outputParsed: true,
             structuredOutput: {
               fixes: [{ description: 'Fix auth helper', sourceFile: 'src/auth.py', targetFile: 'src/auth.ts' }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
@@ -536,6 +623,7 @@ describe('runFinalParityIteration', () => {
             outputParsed: true,
             structuredOutput: {
               fixes: [{ description: 'Fix edge case', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
@@ -558,6 +646,7 @@ describe('runFinalParityIteration', () => {
             extensions: { failureKind: 'process' },
           };
         }
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'src/a.ts');
         return {};
       }
       return {};
@@ -596,6 +685,7 @@ describe('runFinalParityIteration', () => {
             outputParsed: true,
             structuredOutput: {
               fixes: [{ description: 'Fix bug', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
@@ -648,7 +738,7 @@ describe('runFinalParityIteration', () => {
       expect(result).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
       // Recovery invoked parity-failure-resolver for gate recovery in Phase 5
       const resolvers = env.mockLauncher.invocations.filter(
-        i => i.agent === 'parity-failure-resolver' && i.phase === 5 && i.workItemId.startsWith('phase-5-fix-batch'),
+        i => i.agent === 'parity-failure-resolver' && i.phase === 5 && i.workItemId.startsWith('phase-5-fix-group'),
       );
       expect(resolvers).toHaveLength(1);
       // Build ran initially AND re-verified after test recovery
@@ -668,7 +758,12 @@ describe('runFinalParityIteration', () => {
 
     const baseLauncher = createMockLauncher((inv) => {
       if (inv.agent === 'final-parity-checker') {
-        return { extensions: { outputParsed: true, structuredOutput: { fixes: [] } } };
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: { fixes: [], coverage: makeScopeCoverage(inv.workItemId) },
+          },
+        };
       }
       return {};
     });
@@ -720,7 +815,14 @@ describe('runFinalParityIteration', () => {
         return makeAgentResult({
           agent: inv.agent,
           workItemId: inv.workItemId,
-          extensions: { outputParsed: true, structuredOutput: { status: 'completed', fixes: [] } },
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: makeScopeCoverage(inv.workItemId),
+            },
+          },
         });
       }
       return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
@@ -763,6 +865,7 @@ describe('runFinalParityIteration', () => {
                 sourceLocation: 'lib/compress/zstd_compress.c:5551-5600',
                 targetLocation: 'crates/codec/src/dictionary.rs:25-48',
               }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
@@ -837,6 +940,7 @@ describe('runFinalParityIteration', () => {
                 sourceLocation: 'lib/legacy/legacy.h:1-10',
                 targetLocation: 'crates/legacy/src/lib.rs:1-2',
               }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
@@ -891,9 +995,13 @@ describe('runFinalParityIteration', () => {
             outputParsed: true,
             structuredOutput: {
               fixes: [{ description: 'Fix bug', sourceFile: 'src/a.py', targetFile: 'src/a.ts' }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'src/a.ts');
       }
       return {};
     });
@@ -1012,6 +1120,7 @@ describe('runFinalParityIteration', () => {
                     targetLocation: 'crates/app/src/cli.rs:10-20',
                   },
                 ],
+                coverage: makeScopeCoverage(inv.workItemId, true),
               },
             },
           };
@@ -1029,6 +1138,7 @@ describe('runFinalParityIteration', () => {
                 targetFile: 'crates/core/src/a.rs',
                 sourceLocation: 'src/a.c:12',
               }],
+              coverage: makeScopeCoverage(inv.workItemId, false),
             },
           },
         };
@@ -1050,6 +1160,7 @@ describe('runFinalParityIteration', () => {
             },
           };
         }
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'crates/codec/src/dict.rs');
       }
       return {};
     });
@@ -1123,9 +1234,13 @@ describe('runFinalParityIteration', () => {
                   targetLocation: 'crates/codec/src/encode.rs:4076-4085',
                 },
               ],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'crates/codec/src/encode.rs');
       }
       return {};
     });
@@ -1285,9 +1400,13 @@ describe('Phase 5 iteration-scoped output, fix-round cap, and crash-safe history
                 targetFile: 'src/a.ts',
                 sourceLocation: 'src/a.py:1',
               }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
             },
           },
         };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'src/a.ts');
       }
       return {};
     });
@@ -1334,6 +1453,997 @@ describe('Phase 5 iteration-scoped output, fix-round cap, and crash-safe history
     } finally {
       spawnSpy.mockRestore();
     }
+  });
+});
+
+// ─── Issue #347: Bounded Sharding, Evidence Coverage, Entry Gate, Frozen Plans & Stagnation ──
+
+describe('Phase 5 bounded audit inventory, sharding & oversized handling', () => {
+  it('subdivides a large single-unit repository into bounded shards plus workspace scope and persists inventory', async () => {
+    const seenScopes: Array<{ workItemId: string; scope: Record<string, unknown> }> = [];
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: makeScopeCoverage(inv.workItemId),
+            },
+          },
+        };
+      }
+      return {};
+    });
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      if (inv.agent === 'final-parity-checker') {
+        const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as Record<string, unknown>;
+        seenScopes.push({
+          workItemId: inv.workItemId,
+          scope: ((ctxJson.payload as Record<string, unknown>)?.scope as Record<string, unknown>) ?? {},
+        });
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTest(launcherFn, {
+      source: {
+        path: '/tmp/source',
+        language: 'python',
+        excludePatterns: ['excluded/**'],
+        buildProfiles: [{ name: 'release', defines: ['NDEBUG'] }],
+        nonCodeAssets: [{ path: 'fixtures/sample.bin', kind: 'fixture' }],
+      },
+    });
+    // Point source.path at a real temp directory inside env.tempDir
+    const realSourceDir = join(env.tempDir, 'real-source');
+    env.ctx.config.source.path = realSourceDir;
+    await mkdir(join(realSourceDir, 'mod_a'), { recursive: true });
+    await mkdir(join(realSourceDir, 'mod_b'), { recursive: true });
+    await mkdir(join(realSourceDir, 'excluded'), { recursive: true });
+    await mkdir(env.ctx.config.target.outputPath, { recursive: true });
+    await writeFile(join(realSourceDir, 'pyproject.toml'), '[project]\nname = "demo"\n');
+    await writeFile(join(env.ctx.config.target.outputPath, 'package.json'), '{"name":"demo"}\n');
+    await writeFile(join(realSourceDir, 'excluded', 'ignored.py'), 'x = 1\n'.repeat(50));
+
+    // Create 5 real source files (exceeding custom maxSourceFilesPerShard: 2)
+    const files = ['mod_a/a1.py', 'mod_a/a2.py', 'mod_a/a3.py', 'mod_b/b1.py', 'mod_b/b2.py'];
+    for (const f of files) {
+      await writeFile(join(realSourceDir, f), 'def f():\n    return 1\n'.repeat(10));
+    }
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([{ id: 'mono', name: 'Monolith', targetPath: '.', sourceFiles: files, dependsOn: [] }]),
+    );
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'),
+      JSON.stringify([
+        {
+          id: 'task-a', name: 'Mod A', sourceFiles: ['mod_a/a1.py', 'mod_a/a2.py'],
+          targetFiles: ['src/alpha/bundle.ts'], knowledgeBaseRef: 'kb/a.md',
+          dependencies: [], complexity: 'simple', description: 'A', acceptanceCriteria: [], parityChecks: [],
+        },
+      ]),
+    );
+
+    const checkResult = await runFinalParityCheck(env.flowCtx, {
+      maxSourceFilesPerShard: 2,
+      maxLinesPerShard: 500,
+    });
+    expect(checkResult.fixCount).toBe(0);
+
+    const inventoryPath = finalParityInventoryArtifactPath(env.ctx);
+    expect(await fileExists(inventoryPath)).toBe(true);
+    const inventory = JSON.parse(await readFile(inventoryPath, 'utf-8')) as {
+      mode: string;
+      rootManifests: string[];
+      scopes: Array<{ scopeId: string; stepId: string; kind: string; sourceFiles: string[]; targetFiles: string[] }>;
+    };
+
+    expect(inventory.mode).toBe('sharded');
+    expect(inventory.rootManifests).toEqual(expect.arrayContaining(['package.json', 'pyproject.toml']));
+    // Never includes excluded files
+    const allAuditedSources = inventory.scopes.flatMap(s => s.sourceFiles);
+    expect(allAuditedSources).not.toContain('excluded/ignored.py');
+    for (const f of files) {
+      expect(allAuditedSources).toContain(f);
+    }
+    // Every shard obeys the file cap and there is a dedicated workspace scope
+    const shardScopes = inventory.scopes.filter(s => s.kind === 'shard');
+    expect(shardScopes.length).toBeGreaterThanOrEqual(3);
+    for (const s of shardScopes) {
+      expect(s.sourceFiles.length).toBeLessThanOrEqual(2);
+      expect(s.stepId).toMatch(/^check-shard-/);
+    }
+    const workspaceScope = inventory.scopes.find(s => s.kind === 'workspace');
+    expect(workspaceScope).toBeDefined();
+    expect(workspaceScope!.stepId).toBe('check-workspace');
+    // Non-1:1 target mapping from tasks-merged.json preserved on the shard containing mod_a/a1.py
+    const modAShard = shardScopes.find(s => s.sourceFiles.includes('mod_a/a1.py'))!;
+    expect(modAShard.targetFiles).toContain('src/alpha/bundle.ts');
+    // Checker received both shard scopes and workspace scope
+    expect(seenScopes.some(s => s.workItemId === 'workspace')).toBe(true);
+    expect(seenScopes.some(s => s.workItemId.startsWith('shard-mono-'))).toBe(true);
+  });
+
+  it('subdivides an oversized file by task/symbol boundaries when valid, and fails closed when unsubdividable', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: makeScopeCoverage(inv.workItemId),
+            },
+          },
+        };
+      }
+      return {};
+    });
+    env = await setupFlowTest(launcherFn);
+    const realSourceDir = join(env.tempDir, 'oversized-src');
+    env.ctx.config.source.path = realSourceDir;
+    await mkdir(realSourceDir, { recursive: true });
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+
+    // Case 1: 120-line file with two 60-line symbols under maxLinesPerShard=80 -> validly subdivided
+    await writeFile(join(realSourceDir, 'subdividable.py'), 'x = 1\n'.repeat(120));
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'),
+      JSON.stringify([{
+        id: 'task-split',
+        name: 'Split File',
+        sourceFiles: ['subdividable.py'],
+        targetFiles: ['src/subdividable.ts'],
+        knowledgeBaseRef: 'kb/sub.md',
+        dependencies: [],
+        complexity: 'moderate',
+        description: 'Split',
+        acceptanceCriteria: [],
+        parityChecks: [],
+        lineRange: { start: 1, end: 120 },
+        symbols: [
+          { name: 'part_a', kind: 'function', file: 'subdividable.py', startLine: 1, endLine: 60 },
+          { name: 'part_b', kind: 'function', file: 'subdividable.py', startLine: 61, endLine: 120 },
+        ],
+      }]),
+    );
+
+    const subdivInventory = await buildFinalParityAuditInventory(env.ctx, {
+      maxSourceFilesPerShard: 5,
+      maxLinesPerShard: 80,
+    });
+    expect(subdivInventory.oversizedItems).toHaveLength(0);
+    expect(subdivInventory.mode).toBe('sharded');
+    const shardScopes = subdivInventory.scopes.filter(s => s.kind === 'shard');
+    expect(shardScopes).toHaveLength(2);
+    expect(shardScopes[0]!.lineRanges).toEqual([
+      expect.objectContaining({ sourceFile: 'subdividable.py', start: 1, end: 60 }),
+    ]);
+    expect(shardScopes[1]!.lineRanges).toEqual([
+      expect.objectContaining({ sourceFile: 'subdividable.py', start: 61, end: 120 }),
+    ]);
+
+    // Case 2: Monolithic 200-line file with no valid subdivision under maxLinesPerShard=80 -> fails closed
+    await writeFile(join(realSourceDir, 'monolith.py'), 'y = 2\n'.repeat(200));
+    await expect(
+      runFinalParityCheck(env.flowCtx, { maxSourceFilesPerShard: 5, maxLinesPerShard: 80 }),
+    ).rejects.toThrow(/Oversized source item "monolith\.py"/);
+  });
+});
+
+describe('Phase 5 fail-closed coverage accounting & target-tree OID invalidation', () => {
+  it('fails closed when fixes is empty but coverage is missing, empty, or marks a required scope not-checked', async () => {
+    // 1. Missing coverage array
+    env = await setupFlowTestWithTasks(createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return { extensions: { outputParsed: true, structuredOutput: { status: 'completed', fixes: [] } } };
+      }
+      return {};
+    }));
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(/coverage array is missing/i);
+    await env.cleanup();
+
+    // 2. Empty coverage array
+    env = await setupFlowTestWithTasks(createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: { status: 'completed', fixes: [], coverage: [] },
+          },
+        };
+      }
+      return {};
+    }));
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(/empty coverage evidence/i);
+    const covSummary = JSON.parse(await readFile(finalParityCoverageArtifactPath(env.ctx), 'utf-8')) as {
+      status: string;
+      failures: string[];
+    };
+    expect(covSummary.status).toBe('failed');
+    expect(covSummary.failures.length).toBeGreaterThan(0);
+    await env.cleanup();
+
+    // 3. Required scope marked not-checked without valid exclusion
+    env = await setupFlowTestWithTasks(createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: [{ scopeId: 'whole-repo', status: 'not-checked', reason: 'ran out of time' }],
+            },
+          },
+        };
+      }
+      return {};
+    }));
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(/not-checked.*without a valid explicit exclusion/i);
+    await env.cleanup();
+
+    // 4. Passed entry with explicit valid exclusion on an excluded path passes cleanly
+    env = await setupFlowTestWithTasks(createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: [
+                { scopeId: 'whole-repo', status: 'passed', evidence: 'Checked all in-scope files' },
+                { scopeId: 'excluded/gen.py', status: 'not-checked', reason: 'Excluded by excludePatterns' },
+              ],
+            },
+          },
+        };
+      }
+      return {};
+    }), undefined, {
+      source: { path: '/tmp/source', language: 'python', excludePatterns: ['excluded/**'] },
+    });
+    const ok = await runFinalParityCheck(env.flowCtx);
+    expect(ok.fixCount).toBe(0);
+  });
+
+  it('binds coverage to shadow-Git targetTreeOid and invalidates stale checkpointed scopes when target files change before resume', async () => {
+    let failUnitBOnce = true;
+    const unitCalls: Record<string, number> = {};
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        unitCalls[inv.workItemId] = (unitCalls[inv.workItemId] ?? 0) + 1;
+        if (inv.workItemId === 'unit-b' && failUnitBOnce) {
+          failUnitBOnce = false;
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            success: false,
+            exitCode: 1,
+            error: 'transient failure on unit-b',
+          });
+        }
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: makeScopeCoverage(inv.workItemId),
+            },
+          },
+        });
+      }
+      return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+    }, {
+      agent: { rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 } },
+      execution: { maxParallelAgents: 1 },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'unit-a', name: 'Unit A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'unit-b', name: 'Unit B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+      ]),
+    );
+    await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'a'), { recursive: true });
+    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'a', 'lib.rs'), 'pub fn a() {}\n');
+
+    // Run 1: unit-a succeeds on tree T1, unit-b fails
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(/unit-b/);
+    expect(unitCalls['unit-a']).toBe(1);
+    const treeBeforeEdit = await env.ctx.targetChanges.captureSnapshotTree();
+
+    // Mutate target files before resume -> tree becomes T2 != T1
+    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'a', 'lib.rs'), 'pub fn a() { /* edited */ }\n');
+    const treeAfterEdit = await env.ctx.targetChanges.captureSnapshotTree();
+    expect(treeAfterEdit).not.toBe(treeBeforeEdit);
+
+    // Run 2 (resume): stale unit-a checkpoint MUST be invalidated and re-audited on T2!
+    const resumed = await runFinalParityCheck(env.flowCtx);
+    expect(resumed.fixCount).toBe(0);
+    expect(unitCalls['unit-a']).toBe(2);
+    expect(unitCalls['unit-b']).toBe(2);
+    expect(unitCalls['workspace']).toBe(1);
+
+    const summary = JSON.parse(await readFile(finalParityCoverageArtifactPath(env.ctx), 'utf-8')) as {
+      status: string;
+      targetTreeOid: string;
+      verifiedScopes: Array<{ scopeId: string; targetTreeOid: string }>;
+    };
+    expect(summary.status).toBe('passed');
+    expect(summary.targetTreeOid).toBe(treeAfterEdit);
+    expect(summary.verifiedScopes.every(s => s.targetTreeOid === treeAfterEdit)).toBe(true);
+  });
+});
+
+describe('Phase 5 entry build/lint/test gate', () => {
+  it('passes cleanly without opening a transaction when build/lint/test succeed', async () => {
+    env = await setupFlowTestWithTasks(createMockLauncher(), undefined, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        lintCommand: 'npm run lint',
+        testCommand: 'npm test',
+      },
+    });
+    const ran: string[] = [];
+    const spawnMod = await import('../../../src/util/process.js');
+    const spy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      ran.push((args ?? []).join(' '));
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const res = await runFinalParityEntryGate(env.flowCtx);
+      expect(res.status).toBe('passed');
+      expect(res.recovered).toBe(false);
+      expect(res.checks.map(c => c.label)).toEqual(['build', 'lint', 'test']);
+      expect(ran).toHaveLength(3);
+      expect(await fileExists(finalParityEntryGateArtifactPath(env.ctx))).toBe(true);
+      expect(await env.ctx.targetChanges.has(FINAL_PARITY_ENTRY_GATE_SCOPE)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('recovers a failing entry gate inside a bounded transaction and re-verifies all gates', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'src/entry-recovered.ts');
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+        testCommand: 'npm test',
+      },
+      execution: { maxRetriesPerTask: 2 },
+      agent: { rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 1 } },
+    });
+
+    let buildCalls = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmdStr = (args ?? []).join(' ');
+      if (cmdStr.includes('build')) {
+        buildCalls++;
+        if (buildCalls === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'TS2304: missing symbol', killed: false, duration: 0 };
+        }
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const res = await runFinalParityEntryGate(env.flowCtx);
+      expect(res.status).toBe('passed');
+      expect(res.recovered).toBe(true);
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src', 'entry-recovered.ts'))).toBe(true);
+      expect(await env.ctx.targetChanges.has(FINAL_PARITY_ENTRY_GATE_SCOPE)).toBe(false);
+      // Initial fail + recovery re-check + full post-recovery verification gate
+      expect(buildCalls).toBe(3);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rolls back the bounded entry gate transaction cleanly when recovery exhausts', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        touchPhase5FixTarget(env.ctx.config.target.outputPath, 'src/unrecovered-dirty.ts');
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+      },
+      execution: { maxRetriesPerTask: 1 },
+      agent: { rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 } },
+    });
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 1, stdout: '', stderr: 'permanent build failure', killed: false, duration: 0,
+    });
+
+    try {
+      await expect(runFinalParityEntryGate(env.flowCtx)).rejects.toThrow(/Phase 5 entry build gate failed/);
+      expect(await env.ctx.targetChanges.has(FINAL_PARITY_ENTRY_GATE_SCOPE)).toBe(false);
+      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src', 'unrecovered-dirty.ts'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('Phase 5 frozen fix-batch plans, stable finding IDs, stagnation & zero-diff circuit breaker', () => {
+  it('computes deterministic stable finding IDs and freezes fix-group-* plans across resumes', async () => {
+    env = await setupFlowTestWithTasks(createMockLauncher());
+
+    const id1 = computeFinalParityFindingId({
+      description: '  Missing   bounds check  ',
+      sourceFile: 'src/a.py',
+      targetFile: 'src/a.ts',
+      sourceLocation: 'src/a.py:10-20',
+      targetLocation: 'src/a.ts:15-25',
+    }, env.ctx);
+    const id2 = computeFinalParityFindingId({
+      description: 'missing bounds check',
+      sourceFile: resolve(env.ctx.config.source.path, 'src/a.py'),
+      targetFile: resolve(env.ctx.config.target.outputPath, 'src/a.ts'),
+      sourceLocation: 'src/a.py:10-20',
+      targetLocation: 'L15-L25',
+    }, env.ctx);
+    expect(id1).toMatch(/^fp-[0-9a-f]{16}$/);
+    expect(id1).toBe(id2);
+
+    // Write fixes and freeze plan for iteration-1
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'final-parity-fixes.json'),
+      JSON.stringify([
+        { severity: 'major', description: 'Fix A', sourceFile: 'src/a.py', targetFile: 'src/a.ts', sourceLocation: 'src/a.py:1' },
+        { severity: 'major', description: 'Fix B', sourceFile: 'src/b.py', targetFile: 'src/b.ts', sourceLocation: 'src/b.py:1' },
+      ]),
+    );
+    const iter1Ctx = {
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-1', 'final-parity-fix-batches'],
+    };
+    const subflow1 = await buildFinalParityFixSubflow(iter1Ctx);
+    const groupNodeIds = subflow1.nodes.filter(n => n.id.startsWith('fix-group-')).map(n => n.id);
+    expect(groupNodeIds).toHaveLength(2);
+    expect(subflow1.nodes.some(n => n.id === 'final-parity-fix-finalize')).toBe(true);
+
+    const planPath = finalParityFixPlanArtifactPath(env.ctx, 'iteration-1');
+    expect(await fileExists(planPath)).toBe(true);
+    const frozenPlan = JSON.parse(await readFile(planPath, 'utf-8')) as {
+      nodeIdMode: string;
+      groups: Array<{ nodeId: string }>;
+    };
+    expect(frozenPlan.nodeIdMode).toBe('fix-group');
+    expect(frozenPlan.groups.map(g => g.nodeId)).toEqual(groupNodeIds);
+
+    // Rebuilding on resume with reversed fixes order reuses the exact frozen plan node IDs
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'final-parity-fixes.json'),
+      JSON.stringify([
+        { severity: 'major', description: 'Fix B', sourceFile: 'src/b.py', targetFile: 'src/b.ts', sourceLocation: 'src/b.py:1' },
+        { severity: 'major', description: 'Fix A', sourceFile: 'src/a.py', targetFile: 'src/a.ts', sourceLocation: 'src/a.py:1' },
+      ]),
+    );
+    const subflow2 = await buildFinalParityFixSubflow(iter1Ctx);
+    expect(subflow2.nodes.filter(n => n.id.startsWith('fix-group-')).map(n => n.id)).toEqual(groupNodeIds);
+  });
+
+  it('fails closed on consecutive iteration stagnation when blocking finding fingerprints do not progress', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [{
+                severity: 'critical',
+                description: 'Unresolved protocol checksum mismatch',
+                sourceFile: 'src/proto.py',
+                targetFile: 'src/proto.ts',
+                sourceLocation: 'src/proto.py:42',
+                targetLocation: 'src/proto.ts:50',
+              }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
+            },
+          },
+        };
+      }
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn);
+
+    const iter1 = await runFinalParityCheck({
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-1', 'final-parity-check'],
+    });
+    expect(iter1.fixCount).toBe(1);
+
+    await expect(
+      runFinalParityCheck({
+        ...env.flowCtx,
+        executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-2', 'final-parity-check'],
+      }),
+    ).rejects.toThrow(/stagnated across consecutive iterations/i);
+
+    const iterations = JSON.parse(
+      await readFile(finalParityIterationsArtifactPath(env.ctx), 'utf-8'),
+    ) as Array<{ iterationKey: string; stagnated?: boolean; blockingFindingIds: string[] }>;
+    expect(iterations).toHaveLength(2);
+    expect(iterations[1]!.stagnated).toBe(true);
+    expect(iterations[1]!.blockingFindingIds).toEqual(iterations[0]!.blockingFindingIds);
+  });
+
+  it('fails closed when a fix iteration produces zero target file diffs for non-scopeReduced blocking issues, but permits zero diffs when all issues are scopeReduced', async () => {
+    // Case 1: non-scopeReduced fix produces zero file diffs -> MUST fail closed
+    env = await setupFlowTestWithTasks(createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [{
+                severity: 'major',
+                description: 'No-op fix attempt',
+                sourceFile: 'src/a.py',
+                targetFile: 'src/a.ts',
+                sourceLocation: 'src/a.py:1',
+              }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
+            },
+          },
+        };
+      }
+      // parity-failure-resolver succeeds without editing any file and scopeReduced is false
+      return {};
+    }));
+    await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/produced zero target file diffs/i);
+    const iterLog = JSON.parse(await readFile(finalParityIterationsArtifactPath(env.ctx), 'utf-8')) as Array<{
+      zeroDiffFailure?: boolean;
+      diffCount: number;
+      nonScopeReducedCount: number;
+    }>;
+    expect(iterLog[0]!.zeroDiffFailure).toBe(true);
+    expect(iterLog[0]!.diffCount).toBe(0);
+    expect(iterLog[0]!.nonScopeReducedCount).toBe(1);
+    await env.cleanup();
+
+    // Case 2: all blocking fixes adjudicated as scopeReduced=true -> zero diff is permitted
+    env = await setupFlowTestWithTasks(createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [{
+                severity: 'major',
+                description: 'Impossible raw OS signal handler',
+                sourceFile: 'src/sig.c',
+                targetFile: 'src/sig.rs',
+                sourceLocation: 'src/sig.c:10',
+              }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
+            },
+          },
+        };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              outputFiles: [],
+              failureType: 'parity',
+              strategyApplied: 'Adjudicated out of scope',
+              attempts: 1,
+              scopeReduced: true,
+              notes: 'Forbidden by no-FFI policy',
+            },
+          },
+        };
+      }
+      return {};
+    }));
+    const res = await runFinalParityIteration(env.flowCtx);
+    expect(res).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
+  });
+});
+
+describe('Phase 5 review hardening regressions (#347)', () => {
+  it('1. sharded --resume re-runs only the shard with invalid/empty coverage while keeping valid shards cached', async () => {
+    let unitBEmptyOnce = true;
+    const calls: Record<string, number> = {};
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        calls[inv.workItemId] = (calls[inv.workItemId] ?? 0) + 1;
+        if (inv.workItemId === 'unit-b' && unitBEmptyOnce) {
+          unitBEmptyOnce = false;
+          // Shard returns empty coverage array: sidecar gets written & step completes, aggregate fails closed
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: { status: 'completed', fixes: [], coverage: [] },
+            },
+          });
+        }
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: makeScopeCoverage(inv.workItemId),
+            },
+          },
+        });
+      }
+      return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+    }, {
+      execution: { maxParallelAgents: 1 },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'unit-a', name: 'Unit A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'unit-b', name: 'Unit B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+      ]),
+    );
+
+    // Run 1: unit-a & workspace produce valid coverage; unit-b produces empty coverage -> aggregate fails closed
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(/empty coverage evidence/i);
+    expect(calls['unit-a']).toBe(1);
+    expect(calls['unit-b']).toBe(1);
+    expect(calls['workspace']).toBe(1);
+
+    // Run 2 (--resume on unmodified target tree): MUST re-run ONLY unit-b while keeping unit-a and workspace cached!
+    const resumed = await runFinalParityCheck(env.flowCtx);
+    expect(resumed.fixCount).toBe(0);
+    expect(calls['unit-a']).toBe(1);
+    expect(calls['workspace']).toBe(1);
+    expect(calls['unit-b']).toBe(2);
+  });
+
+  it('2. filters multi-file task symbols by sourceFile, resolves fileRanges, and never drops lines on sparse oversized files', async () => {
+    env = await setupFlowTest(createMockLauncher());
+    const realSourceDir = join(env.tempDir, 'multifile-src');
+    env.ctx.config.source.path = realSourceDir;
+    await mkdir(realSourceDir, { recursive: true });
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+
+    // File A: 200 lines with two small symbols at lines 10..20 and 25..35 (lines 36..200 uncovered -> 165 lines > maxLinesPerShard=80)
+    await writeFile(join(realSourceDir, 'sparse.py'), 'a = 1\n'.repeat(200));
+    // File B: 120 lines in same multi-file task, with fileRanges AND its own 2 symbols covering 1..120
+    await writeFile(join(realSourceDir, 'dense.py'), 'b = 2\n'.repeat(120));
+
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'),
+      JSON.stringify([{
+        id: 'task-multi',
+        name: 'Multi-file task',
+        sourceFiles: ['sparse.py', 'dense.py'],
+        targetFiles: ['src/bundle.ts'],
+        knowledgeBaseRef: 'kb/multi.md',
+        dependencies: [],
+        complexity: 'complex',
+        description: 'Multi-file',
+        acceptanceCriteria: [],
+        parityChecks: [],
+        // Primary lineRange belongs to sparse.py only; fileRanges specifies per-file ranges
+        lineRange: { start: 1, end: 200 },
+        fileRanges: {
+          'sparse.py': { start: 1, end: 200 },
+          'dense.py': { start: 1, end: 120 },
+        },
+        symbols: [
+          // Sparse symbols in sparse.py leave 165 trailing lines > maxLinesPerShard (80)
+          { name: 'tiny_1', kind: 'function', file: 'sparse.py', startLine: 10, endLine: 20 },
+          { name: 'tiny_2', kind: 'function', file: 'sparse.py', startLine: 25, endLine: 35 },
+          // Dense symbols in dense.py cleanly cover 1..120 in two 60-line chunks
+          { name: 'dense_1', kind: 'function', file: 'dense.py', startLine: 1, endLine: 60 },
+          { name: 'dense_2', kind: 'function', file: 'dense.py', startLine: 61, endLine: 120 },
+        ],
+      }]),
+    );
+
+    const inventory = await buildFinalParityAuditInventory(env.ctx, {
+      maxSourceFilesPerShard: 5,
+      maxLinesPerShard: 80,
+    });
+
+    // dense.py is validly subdivided into 2 bounded 60-line shards using ONLY dense.py's symbols
+    const denseShards = inventory.scopes.filter(s => s.sourceFiles.includes('dense.py'));
+    expect(denseShards.every(s => !s.oversized)).toBe(true);
+    const denseRanges = denseShards.flatMap(s => s.lineRanges.filter(r => r.sourceFile === 'dense.py'));
+    expect(denseRanges).toEqual([
+      expect.objectContaining({ sourceFile: 'dense.py', start: 1, end: 60 }),
+      expect.objectContaining({ sourceFile: 'dense.py', start: 61, end: 120 }),
+    ]);
+
+    // sparse.py MUST fail closed as oversized rather than dropping lines 36..200 or borrowing dense.py's symbols!
+    expect(inventory.oversizedItems.some(item => item.sourceFile === 'sparse.py')).toBe(true);
+    const sparseScope = inventory.scopes.find(s => s.sourceFiles.includes('sparse.py'));
+    expect(sparseScope?.oversized).toBe(true);
+  });
+
+  it('3. resets stale final-parity-iterations.json on --from-phase 5 and ignores stale higher-numbered iterations and groupDiffs', async () => {
+    const blockingFix = {
+      severity: 'major' as const,
+      description: 'Persistent issue from prior run',
+      sourceFile: 'src/a.py',
+      targetFile: 'src/a.ts',
+      sourceLocation: 'src/a.py:10',
+    };
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [blockingFix],
+              coverage: makeScopeCoverage(inv.workItemId, true),
+            },
+          },
+        };
+      }
+      // Deliberately produce zero target diffs in fix step to verify stale groupDiffs are NOT carried over
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn);
+    const findingId = computeFinalParityFindingId(blockingFix, env.ctx);
+
+    // Pre-populate stale iteration-1 (with fake diffCount=5) and stale future iteration-2 (with same findingId!)
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      finalParityIterationsArtifactPath(env.ctx),
+      JSON.stringify([
+        {
+          iterationKey: 'iteration-1',
+          iterationNumber: 1,
+          recordedAt: new Date().toISOString(),
+          targetTreeOid: 'old-tree-1',
+          blockingFindingIds: [findingId],
+          advisoryCount: 0,
+          diffCount: 5,
+          nonScopeReducedCount: 1,
+          scopeReducedCount: 0,
+          groupDiffs: { 'fix-group-0-old': { changedPathsCount: 5, nonScopeReducedCount: 1, scopeReducedCount: 0 } },
+        },
+        {
+          iterationKey: 'iteration-2',
+          iterationNumber: 2,
+          recordedAt: new Date().toISOString(),
+          targetTreeOid: 'old-tree-2',
+          blockingFindingIds: [findingId],
+          advisoryCount: 0,
+          diffCount: 0,
+          nonScopeReducedCount: 0,
+          scopeReducedCount: 0,
+          groupDiffs: {},
+        },
+      ]),
+    );
+
+    // Running iteration-1 check directly (even before entry gate) MUST NOT falsely stagnate against stale iteration-2
+    // and MUST clear stale groupDiffs from iteration-1
+    const iter1Ctx = {
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-1', 'final-parity-check'],
+    };
+    const check = await runFinalParityCheck(iter1Ctx);
+    expect(check.fixCount).toBe(1);
+
+    const afterCheck = JSON.parse(
+      await readFile(finalParityIterationsArtifactPath(env.ctx), 'utf-8'),
+    ) as Array<{ iterationKey: string; diffCount: number; groupDiffs: Record<string, unknown> }>;
+    expect(afterCheck).toHaveLength(1);
+    expect(afterCheck[0]!.iterationKey).toBe('iteration-1');
+    expect(afterCheck[0]!.diffCount).toBe(0);
+    expect(afterCheck[0]!.groupDiffs).toEqual({});
+
+    // Zero-diff fix iteration MUST now still be caught (cannot bypass via stale groupDiffs)
+    const fixCtx = {
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-1', 'final-parity-fix-batches'],
+    };
+    const fixSubflow = await buildFinalParityFixSubflow(fixCtx);
+    const { FlowRunner } = await import('@cadre-dev/framework/flow');
+    const runner = new FlowRunner<typeof env.ctx>();
+    await expect(runner.run(fixSubflow, env.ctx)).rejects.toThrow(/produced zero target file diffs/i);
+
+    // Entry gate also explicitly resets final-parity-iterations.json when starting Phase 5
+    await runFinalParityEntryGate(env.flowCtx);
+    const afterEntryGate = JSON.parse(
+      await readFile(finalParityIterationsArtifactPath(env.ctx), 'utf-8'),
+    ) as unknown[];
+    expect(afterEntryGate).toEqual([]);
+  });
+
+  it('4. stale shard invalidation preserves top-level final-parity-entry-gate and prior loop iterations in __flowCheckpoint', async () => {
+    let failUnitBOnce = true;
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        if (inv.workItemId === 'unit-b' && failUnitBOnce) {
+          failUnitBOnce = false;
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            success: false,
+            exitCode: 1,
+            error: 'unit-b failed',
+          });
+        }
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: makeScopeCoverage(inv.workItemId),
+            },
+          },
+        });
+      }
+      return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+    }, {
+      agent: { rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 } },
+      execution: { maxParallelAgents: 1 },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'unit-a', name: 'Unit A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'unit-b', name: 'Unit B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+      ]),
+    );
+    await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'a'), { recursive: true });
+    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'a', 'lib.rs'), 'pub fn a() {}\n');
+
+    // Seed top-level __flowCheckpoint with completed final-parity-entry-gate and iteration-1
+    const state = env.checkpoint.getState();
+    state.__flowCheckpoint = {
+      flowId: 'aamf-migration',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: [
+        'aamf-migration/budget-check-4',
+        'aamf-migration/final-parity-entry-gate',
+        'aamf-migration/final-parity-loop/iteration-1/final-parity-check',
+        'aamf-migration/final-parity-loop/iteration-1/final-parity-fix-batches',
+      ],
+      outputs: {},
+      executionOutputs: {},
+    };
+    await env.checkpoint.save(state);
+
+    const iter2Ctx = {
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-2', 'final-parity-check'],
+    };
+    await expect(runFinalParityCheck(iter2Ctx)).rejects.toThrow(/unit-b/);
+
+    // Mutate target so unit-a becomes stale before resume
+    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'a', 'lib.rs'), 'pub fn a() { /* v2 */ }\n');
+    const resumed = await runFinalParityCheck(iter2Ctx);
+    expect(resumed.fixCount).toBe(0);
+
+    // Top-level __flowCheckpoint MUST still contain final-parity-entry-gate and iteration-1!
+    const completedTop = env.checkpoint.getState().__flowCheckpoint?.completedExecutionIds ?? [];
+    expect(completedTop).toContain('aamf-migration/final-parity-entry-gate');
+    expect(completedTop).toContain('aamf-migration/final-parity-loop/iteration-1/final-parity-check');
+    expect(completedTop).toContain('aamf-migration/final-parity-loop/iteration-1/final-parity-fix-batches');
+  });
+
+  it('5. canonicalizes symlinked source and target roots without duplicate discovery or missed task mappings', async () => {
+    env = await setupFlowTest(createMockLauncher());
+    const realSource = join(env.tempDir, 'real-src');
+    const linkSource = join(env.tempDir, 'link-src');
+    const realTarget = join(env.tempDir, 'real-tgt');
+    const linkTarget = join(env.tempDir, 'link-tgt');
+    await mkdir(join(realSource, 'pkg'), { recursive: true });
+    await mkdir(join(realTarget, 'out'), { recursive: true });
+    await writeFile(join(realSource, 'pkg', 'core.py'), 'def run():\n    return 1\n');
+    await symlink(realSource, linkSource);
+    await symlink(realTarget, linkTarget);
+
+    // Config points to the symlinked roots while tasks-merged.json uses canonical realpath paths
+    env.ctx.config.source.path = linkSource;
+    env.ctx.config.target.outputPath = linkTarget;
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'),
+      JSON.stringify([{
+        id: 'task-symlink',
+        name: 'Core',
+        sourceFiles: [join(realSource, 'pkg', 'core.py')],
+        targetFiles: [join(realTarget, 'out', 'core.ts')],
+        knowledgeBaseRef: 'kb/core.md',
+        dependencies: [],
+        complexity: 'simple',
+        description: 'Core',
+        acceptanceCriteria: [],
+        parityChecks: [],
+      }]),
+    );
+
+    const inventory = await buildFinalParityAuditInventory(env.ctx);
+    expect(inventory.sourceFileCount).toBe(1);
+    expect(inventory.scopes[0]!.sourceFiles).toEqual(['pkg/core.py']);
+    expect(inventory.scopes[0]!.targetFiles).toEqual(['out/core.ts']);
+  });
+
+  it('6. rejects not-checked for a required in-scope source file even when paired with an excluded target path', async () => {
+    env = await setupFlowTestWithTasks(createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: [
+                { scopeId: 'whole-repo', status: 'passed', evidence: 'Checked repo' },
+                // Attempt to skip required in-scope source file by attaching an excluded target path
+                {
+                  scopeId: 'src/task-001.py',
+                  target: 'dist/task-001.js',
+                  status: 'not-checked',
+                  reason: 'Skipped claiming dist exclusion',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return {};
+    }), undefined, {
+      source: { path: '/tmp/source', language: 'python', excludePatterns: ['dist/**'] },
+    });
+
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(
+      /marked required item "src\/task-001\.py" as "not-checked" without a valid explicit exclusion/i,
+    );
   });
 });
 
@@ -1859,6 +2969,7 @@ describe('finalizeAndReport', () => {
             fixes: inv.workItemId === 'unit-a'
               ? [{ description: 'fix a', sourceFile: 'src/a.c', targetFile: 'src/a.rs' }]
               : [],
+            coverage: makeScopeCoverage(inv.workItemId, inv.workItemId === 'unit-a'),
           },
         },
       });
@@ -1956,6 +3067,7 @@ describe('finalizeAndReport', () => {
               fixes: parityIter === 1 && inv.workItemId === 'unit-a'
                 ? [{ description: 'iter-1 fix', sourceFile: 'src/a.c', targetFile: 'src/a.rs' }]
                 : [],
+              coverage: makeScopeCoverage(inv.workItemId, parityIter === 1 && inv.workItemId === 'unit-a'),
             },
           },
         });

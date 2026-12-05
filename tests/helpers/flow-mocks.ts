@@ -92,7 +92,18 @@ export function withParityPassOutput(
     }
     if (inv.agent === 'final-parity-checker') {
       if (!result.extensions.structuredOutput || !Array.isArray((result.extensions.structuredOutput as any).fixes)) {
-        result.extensions.structuredOutput = { ...(result.extensions.structuredOutput ?? {}), fixes: [] };
+        const scopeId = inv.workItemId || 'whole-repo';
+        result.extensions.structuredOutput = {
+          ...(result.extensions.structuredOutput ?? {}),
+          fixes: [],
+          coverage: [
+            {
+              scopeId,
+              status: 'passed',
+              evidence: `Verified assigned scope ${scopeId}`,
+            },
+          ],
+        };
         result.extensions.outputParsed = true;
       }
     }
