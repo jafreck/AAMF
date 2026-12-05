@@ -261,9 +261,9 @@ describe('deterministic no-network full flow', () => {
   }, 60_000);
 
   it.each([
-    { name: 'fails after repeated non-convergence', fixesBeforeClean: Number.POSITIVE_INFINITY, success: false, expectedChecks: 3 },
-    { name: 'converges on the final allowed iteration', fixesBeforeClean: 2, success: true, expectedChecks: 3 },
-  ])('$name', async ({ fixesBeforeClean, success, expectedChecks }) => {
+    { name: 'fails after repeated non-convergence', fixesBeforeClean: Number.POSITIVE_INFINITY, success: false, expectedChecks: 4, expectedFixes: 3 },
+    { name: 'converges on the final allowed iteration', fixesBeforeClean: 3, success: true, expectedChecks: 4, expectedFixes: 3 },
+  ])('$name', async ({ fixesBeforeClean, success, expectedChecks, expectedFixes }) => {
     const fixture = await createFixture();
     let finalParityChecks = 0;
     const launcher = new ScriptedAgentLauncher({
@@ -291,6 +291,10 @@ describe('deterministic no-network full flow', () => {
 
     expect(result.success).toBe(success);
     expect(finalParityChecks).toBe(expectedChecks);
+    const phase5Fixes = launcher.invocations.filter(
+      invocation => invocation.phase === 5 && invocation.agent === 'parity-failure-resolver',
+    );
+    expect(phase5Fixes).toHaveLength(expectedFixes);
     const phase6Invocations = launcher.invocations.filter(invocation => invocation.phase === 6);
     expect(phase6Invocations.length > 0).toBe(success);
   }, 60_000);

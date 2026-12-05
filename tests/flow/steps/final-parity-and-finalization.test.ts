@@ -9,7 +9,17 @@ import { join, resolve } from 'node:path';
 import { writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { runFinalParityCheck, runFinalParityIteration, noFixesNeeded, finalParityUnitArtifactPath } from '../../../src/flow/steps/final-parity.js';
+import {
+  runFinalParityCheck,
+  runFinalParityIteration,
+  noFixesNeeded,
+  hasFinalParityFixes,
+  readFinalParityCheckOutput,
+  extractIterationNumber,
+  resolveFinalParityLoopMaxIterations,
+  finalParityUnitArtifactPath,
+  finalParityHistoryArtifactPath,
+} from '../../../src/flow/steps/final-parity.js';
 import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import { launchE2eTestCrafter, launchE2eSuiteWriters, launchDocWriter } from '../../../src/flow/steps/finalization.js';
 import { execFileSync } from 'node:child_process';
@@ -1161,6 +1171,167 @@ describe('noFixesNeeded', () => {
     env = await setupFlowTest(launcherFn);
     (env.flowCtx as any).getStepOutput = () => null;
     expect(noFixesNeeded(env.flowCtx)).toBe(false);
+  });
+});
+
+describe('Phase 5 iteration-scoped output, fix-round cap, and crash-safe history persistence', () => {
+  function mockFlowCtx(
+    base: FlowTestEnv['flowCtx'],
+    overrides: {
+      executionPath: readonly string[];
+      stepOutput?: unknown;
+      executionOutputs?: Record<string, unknown>;
+    },
+  ): FlowTestEnv['flowCtx'] {
+    const execMap = overrides.executionOutputs ?? {};
+    return {
+      ...base,
+      executionPath: overrides.executionPath,
+      executionOutputs: execMap,
+      getStepOutput: <T = unknown>() => overrides.stepOutput as T | undefined,
+      getExecutionOutput: <T = unknown>(id: string) => execMap[id] as T | undefined,
+    };
+  }
+
+  it('reads current iteration execution output without falling back to stale earlier iteration output', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTest(launcherFn, {
+      options: { finalParityMaxIterations: 1 },
+    });
+
+    const staleIter1 = { fixCount: 2, fixesPath: '/tmp/fixes.json' };
+    const iter2Clean = { fixCount: 0, fixesPath: '/tmp/fixes.json' };
+
+    // Iteration 2 with missing iteration-2 execution output must NOT read stale iteration-1 step output
+    const missingIter2Ctx = mockFlowCtx(env.flowCtx, {
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-2', 'final-parity-fix-gate'],
+      stepOutput: staleIter1,
+      executionOutputs: {
+        'aamf-migration/final-parity-loop/iteration-1/final-parity-check': staleIter1,
+      },
+    });
+    expect(readFinalParityCheckOutput(missingIter2Ctx)).toBeUndefined();
+    expect(noFixesNeeded(missingIter2Ctx)).toBe(false);
+    expect(hasFinalParityFixes(missingIter2Ctx)).toBe(false);
+
+    // Iteration 2 with fresh iteration-2 execution output reads iteration-2 rather than stale step output
+    const freshIter2Ctx = mockFlowCtx(env.flowCtx, {
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-2', 'final-parity-fix-gate'],
+      stepOutput: staleIter1,
+      executionOutputs: {
+        'aamf-migration/final-parity-loop/iteration-1/final-parity-check': staleIter1,
+        'aamf-migration/final-parity-loop/iteration-2/final-parity-check': iter2Clean,
+      },
+    });
+    expect(readFinalParityCheckOutput(freshIter2Ctx)).toEqual(iter2Clean);
+    expect(noFixesNeeded(freshIter2Ctx)).toBe(true);
+
+    // Post-loop context (no iteration-K segment) falls back cleanly to getStepOutput
+    const postLoopCtx = mockFlowCtx(env.flowCtx, {
+      executionPath: ['aamf-migration', 'final-parity-convergence-gate'],
+      stepOutput: iter2Clean,
+    });
+    expect(readFinalParityCheckOutput(postLoopCtx)).toEqual(iter2Clean);
+  });
+
+  it('caps hasFinalParityFixes after maxFixRounds while allowing unlimited rounds when finalParityMaxIterations=0', async () => {
+    const launcherFn = createMockLauncher();
+    env = await setupFlowTest(launcherFn, {
+      options: { finalParityMaxIterations: 0 },
+    });
+    expect(resolveFinalParityLoopMaxIterations(0)).toBe(Infinity);
+    expect(resolveFinalParityLoopMaxIterations(1)).toBe(2);
+    expect(resolveFinalParityLoopMaxIterations(undefined)).toBe(4);
+    expect(extractIterationNumber(['aamf-migration', 'final-parity-loop', 'iteration-10', 'final-parity-fix-gate'])).toBe(10);
+    expect(extractIterationNumber(['aamf-migration', 'final-parity-convergence-gate'])).toBeUndefined();
+
+    const iter10Ctx = mockFlowCtx(env.flowCtx, {
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-10', 'final-parity-fix-gate'],
+      executionOutputs: {
+        'aamf-migration/final-parity-loop/iteration-10/final-parity-check': { fixCount: 1, fixesPath: '/tmp/fixes.json' },
+      },
+    });
+    expect(hasFinalParityFixes(iter10Ctx)).toBe(true);
+
+    env.ctx.config.options.finalParityMaxIterations = 2;
+    expect(hasFinalParityFixes(mockFlowCtx(env.flowCtx, {
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-2', 'final-parity-fix-gate'],
+      executionOutputs: {
+        'aamf-migration/final-parity-loop/iteration-2/final-parity-check': { fixCount: 1, fixesPath: '/tmp/fixes.json' },
+      },
+    }))).toBe(true);
+    expect(hasFinalParityFixes(mockFlowCtx(env.flowCtx, {
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-3', 'final-parity-fix-gate'],
+      executionOutputs: {
+        'aamf-migration/final-parity-loop/iteration-3/final-parity-check': { fixCount: 1, fixesPath: '/tmp/fixes.json' },
+      },
+    }))).toBe(false);
+  });
+
+  it('persists final-parity-history.json before recordCompletedExecution and never pollutes it on rollback', async () => {
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [{
+                severity: 'major',
+                description: 'Persist history before checkpoint completion',
+                sourceFile: 'src/a.py',
+                targetFile: 'src/a.ts',
+                sourceLocation: 'src/a.py:1',
+              }],
+            },
+          },
+        };
+      }
+      return {};
+    });
+
+    env = await setupFlowTestWithTasks(launcherFn);
+    const historyPath = finalParityHistoryArtifactPath(env.ctx);
+    let historyExistedAtRecordCompleted = false;
+    let historyContentsAtRecordCompleted: Array<{ description: string }> = [];
+    const origRecord = env.checkpoint.recordCompletedExecution.bind(env.checkpoint);
+    const recordSpy = vi.spyOn(env.checkpoint, 'recordCompletedExecution').mockImplementation(async (ref) => {
+      historyExistedAtRecordCompleted = await fileExists(historyPath);
+      if (historyExistedAtRecordCompleted) {
+        historyContentsAtRecordCompleted = JSON.parse(await readFile(historyPath, 'utf-8'));
+      }
+      return origRecord(ref);
+    });
+
+    await runFinalParityIteration(env.flowCtx);
+    expect(recordSpy).toHaveBeenCalledTimes(1);
+    expect(historyExistedAtRecordCompleted).toBe(true);
+    expect(historyContentsAtRecordCompleted).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ description: 'Persist history before checkpoint completion' }),
+      ]),
+    );
+    await env.cleanup();
+
+    // Now verify rollback on verification gate failure never writes history
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      target: {
+        language: 'typescript',
+        outputPath: '/tmp/target',
+        buildCommand: 'npm run build',
+      },
+    });
+    const rollbackHistoryPath = finalParityHistoryArtifactPath(env.ctx);
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 1, stdout: '', stderr: 'compile error', killed: false, duration: 0,
+    });
+    try {
+      await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/Phase 5 build gate failed/);
+      expect(await fileExists(rollbackHistoryPath)).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
   });
 });
 

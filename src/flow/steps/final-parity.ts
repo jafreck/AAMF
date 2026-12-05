@@ -41,12 +41,25 @@ import {
   resolveIndexedTargetFiles, rebuildTargetIndexWithScip, getFailureRecoveryModel,
   isTransientModelFailure, recordRetryTarget, resolverReducedScope,
 } from './shared.js';
+import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
 
 export const FINAL_PARITY_CHECK_FLOW_ID = 'phase-5-check';
 export const FINAL_PARITY_FIXES_FLOW_ID = 'phase-5-fix-batches';
+export const DEFAULT_FINAL_PARITY_MAX_ITERATIONS = 3;
 
 const MAX_FIXES_PER_UNIT_BATCH = 4;
+const ITERATION_SEGMENT_RE = /^(?:iteration|iter)-(\d+)$/;
+
+/**
+ * Interpret `finalParityMaxIterations` (default 3, 0 = unlimited) as up to `N`
+ * fix rounds, giving `final-parity-loop` `N + 1` iterations so the Nth fix
+ * round is always followed by a verification-only convergence check pass.
+ */
+export function resolveFinalParityLoopMaxIterations(configured?: number): number {
+  const maxFixRounds = resolveLoopMaxIterations(configured, DEFAULT_FINAL_PARITY_MAX_ITERATIONS);
+  return Number.isFinite(maxFixRounds) ? maxFixRounds + 1 : Number.POSITIVE_INFINITY;
+}
 
 export interface FinalParityFix {
   severity?: 'critical' | 'major' | 'minor';
@@ -137,7 +150,28 @@ function isBlockingFinalParityFix(fix: FinalParityFix): boolean {
 function extractIterationTag(executionPath: readonly string[]): string | undefined {
   for (let i = executionPath.length - 1; i >= 0; i--) {
     const seg = executionPath[i]!;
-    if (/^(?:iteration-\d+|iter-\d+)$/.test(seg)) return seg;
+    if (ITERATION_SEGMENT_RE.test(seg)) return seg;
+  }
+  return undefined;
+}
+
+function extractIterationPrefix(executionPath: readonly string[]): string | undefined {
+  for (let i = executionPath.length - 1; i >= 0; i--) {
+    if (ITERATION_SEGMENT_RE.test(executionPath[i]!)) {
+      return executionPath.slice(0, i + 1).join('/');
+    }
+  }
+  return undefined;
+}
+
+/** Extract the 1-based loop iteration number from a FlowRunner executionPath, if present. */
+export function extractIterationNumber(executionPath: readonly string[]): number | undefined {
+  for (let i = executionPath.length - 1; i >= 0; i--) {
+    const match = ITERATION_SEGMENT_RE.exec(executionPath[i]!);
+    if (match) {
+      const num = Number(match[1]);
+      if (Number.isInteger(num) && num >= 1) return num;
+    }
   }
   return undefined;
 }
@@ -596,10 +630,7 @@ async function runFinalParityBatchVerificationGates(
   }
 }
 
-function readFinalParityCheckOutput(
-  flowCtx: FlowExecutionContext<MigrationFlowContext>,
-): FinalParityCheckResult | undefined {
-  const raw = flowCtx.getStepOutput<unknown>('final-parity-check');
+function parseFinalParityCheckOutput(raw: unknown): FinalParityCheckResult | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
   if (typeof obj['fixCount'] === 'number' && typeof obj['fixesPath'] === 'string') {
@@ -616,6 +647,17 @@ function readFinalParityCheckOutput(
     }
   }
   return undefined;
+}
+
+export function readFinalParityCheckOutput(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): FinalParityCheckResult | undefined {
+  const iterationPrefix = extractIterationPrefix(flowCtx.executionPath);
+  if (iterationPrefix) {
+    const scopedRaw = flowCtx.getExecutionOutput?.<unknown>(`${iterationPrefix}/final-parity-check`);
+    return parseFinalParityCheckOutput(scopedRaw);
+  }
+  return parseFinalParityCheckOutput(flowCtx.getStepOutput<unknown>('final-parity-check'));
 }
 
 /** Compute runner options for the dynamic Phase 5 per-unit parity check subflow. */
@@ -863,7 +905,20 @@ export function hasFinalParityFixes(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): boolean {
   const out = readFinalParityCheckOutput(flowCtx);
-  return (out?.fixCount ?? 0) > 0;
+  if ((out?.fixCount ?? 0) <= 0) return false;
+  const maxFixRounds = resolveLoopMaxIterations(
+    flowCtx.context.config.options.finalParityMaxIterations,
+    DEFAULT_FINAL_PARITY_MAX_ITERATIONS,
+  );
+  if (!Number.isFinite(maxFixRounds)) return true;
+  const iteration = extractIterationNumber(flowCtx.executionPath);
+  if (iteration !== undefined && iteration > maxFixRounds) {
+    flowCtx.context.logger.warn(
+      `Phase 5 iteration ${iteration} is the final verification-only pass (maxFixRounds=${maxFixRounds}); skipping fix batches with ${out!.fixCount} remaining blocking issue(s)`,
+    );
+    return false;
+  }
+  return true;
 }
 
 /** Compute runner options for the dynamic Phase 5 fix-batches subflow (serial bounded batches). */
@@ -1151,10 +1206,10 @@ export async function buildFinalParityFixSubflow(
                 indexedFiles,
                 `Phase 5 target index update (${batchScope})`,
               );
+              await appendFinalParityHistory(innerCtx, batchResolutions);
             },
             batchCompletionRef,
           );
-          await appendFinalParityHistory(innerCtx, batchResolutions);
           return { applied: batch.length };
         } catch (error) {
           await rollbackPhaseCandidate(innerCtx, batchScope, PHASE.FINAL_PARITY, {
