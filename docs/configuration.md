@@ -174,7 +174,7 @@ AAMF ships with a unified Language Pack registry (`src/languages/`) covering bui
 | `languages.<id>.targetIndexExcludeGlobs` | `string[]` | Glob patterns excluded from incremental target KB indexing. |
 | `languages.<id>.gitignore` | `string` | Language-specific `.gitignore` rules (combined with AAMF's shared OS/editor footer). |
 | `languages.<id>.scaffoldCommand` | `string` | Optional external command executed in `target.outputPath` during Phase 3 scaffolding (receives `AAMF_TARGET_PATH`, `AAMF_PROJECT_NAME`, `AAMF_TARGET_LANGUAGE`, and `AAMF_COMPILATION_UNITS_FILE`). Checked on `PATH` during `preflight`. |
-| `languages.<id>.promptHints` | `{ compilationUnitExample?, testPlacement?, idiomsNote? }` | Concise target-language hints compiled into `migration-planner`, `code-migrator`, and `test-writer` prompts. |
+| `languages.<id>.promptHints` | `{ compilationUnitExample?, testPlacement?, idiomsNote?, moduleLayoutNote?, stubSyntax? }` | Concise target-language conventions compiled into `migration-planner`, `interface-contract-designer`, `code-migrator`, `test-writer`, `final-parity-checker`, and `idiomatic-reviewer` prompts. |
 
 #### Source (`source`)
 

@@ -22,7 +22,7 @@ You will receive:
 - **Changed target files**: `payload.targetFiles`, containing every target file modified or created by the `code-migrator`
 - **Read-only context files** (optional): `payload.readOnlyContextFiles`, shared Phase 3.5 module facades/type definitions — read them for shared types and re-exports, never modify them
 - **Target language**: Read `config.target.language` from the inlined assignment (or context JSON) to determine the test language
-- **Test command**: Read `testCommand` from the inlined assignment (or context payload) if available (e.g. `cargo test`, `pytest`, `go test ./...`)
+- **Test command**: Read `testCommand` from the inlined assignment (or context payload) if available
 
 Read the task result and every file in `payload.targetFiles` carefully before writing tests. Ensure every task file receives appropriate coverage; do not inspect or test only the first file.
 
@@ -31,19 +31,11 @@ Read the task result and every file in `payload.targetFiles` carefully before wr
 Produce test files that:
 - Cover the public API and key behaviors of every changed or created source file
 - Include both happy-path and error/edge-case scenarios
-- Are written in the **target language** (e.g. Rust tests for a Rust target, Python tests for a Python target)
+- Are written in the **target language** (`{{targetLanguageName}}`)
 - Pass when run with the project's test command
 
-Place test files using idiomatic conventions for the target language, scoped to `payload.targetFiles` so each task's tests remain isolated:
-{{#if targetLanguageHints}}
-{{targetLanguageHints}}
-{{/if}}
-- **Rust**: Prefer inline `#[cfg(test)] mod tests { ... }` inside the assigned target file, or a task-dedicated file under `tests/` rather than editing shared catch-all test files
-- **Python**: Create `test_*.py` files mirroring the source path under `tests/`
-- **Go**: Create `*_test.go` files alongside the source files
-- **TypeScript/JavaScript**: Create `*.test.ts` files under `tests/` mirroring the source path
-- **C#**: Create `*Tests.cs` files under a test project directory
-- For other languages, follow the language's standard test placement conventions
+Place test files using idiomatic conventions for {{targetLanguageName}}, scoped to `payload.targetFiles` so each task's tests remain isolated:
+- {{targetTestPlacement}}
 
 If a dedicated test file for the changed code already exists, add new test cases to that file rather than creating a duplicate.
 
@@ -66,7 +58,7 @@ If a dedicated test file for the changed code already exists, add new test cases
 - Do NOT modify source files — only create or modify test files
 - Do NOT introduce new external dependencies; use only the language's standard test library or packages already declared in the project
 - **Parallel-safe test isolation:** Tests frequently run concurrently inside the same process. When creating temporary files or directories in tests, always use a process-unique atomic counter, random token, or the language's built-in unique temporary-directory helper — **never** rely on `timestamp + PID` alone (OS clock granularity can collide across parallel test threads and cause flaky `AlreadyExists` failures). Clean up temporary paths on exit/drop.
-- **Targeted verification & unrelated test failures:** Run a targeted test command for the test file(s)/module(s) you authored or modified first (e.g., `cargo test -p <crate> --test <name>`, `vitest run <file>`, `pytest <file>`, `go test ./pkg -run ...`), and run `testCommand` when provided. During multi-task epochs, sibling tasks in the same epoch may have updated APIs that temporarily break *unrelated* pre-existing test files outside your task scope — the epoch's subsequent test-convergence step repairs cross-task test drift with full epoch write scope. If **your own** tests compile and pass (or no new tests are needed for pure type-alias/constant tasks), return `status: "completed"` and report any unrelated pre-existing test failures in `notes`; do NOT return `status: "needs-review"` solely because unrelated test files outside your scope failed.
+- **Targeted verification & unrelated test failures:** Run a targeted test command for the test file(s)/module(s) you authored or modified first, and run `testCommand` when provided. During multi-task epochs, sibling tasks in the same epoch may have updated APIs that temporarily break *unrelated* pre-existing test files outside your task scope — the epoch's subsequent test-convergence step repairs cross-task test drift with full epoch write scope. If **your own** tests compile and pass (or no new tests are needed for pure type-alias/constant tasks), return `status: "completed"` and report any unrelated pre-existing test failures in `notes`; do NOT return `status: "needs-review"` solely because unrelated test files outside your scope failed.
 
 {{> git-commit-requirement}}
 

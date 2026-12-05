@@ -116,8 +116,10 @@ target/
 *.exe`,
     promptHints: {
       compilationUnitExample: 'crates/core (one Cargo workspace crate per unit)',
-      testPlacement: 'Prefer inline `#[cfg(test)] mod tests { ... }` inside the assigned target file, or a task-dedicated file under `tests/` rather than editing shared catch-all test files',
+      testPlacement: 'Prefer inline `#[cfg(test)] mod tests { ... }` inside the assigned target file, or a task-dedicated file under `tests/` rather than editing shared catch-all test files.',
       idiomsNote: 'Use ownership/borrowing, `Result`/`Option`, traits, and standard collections (`Vec`, `HashMap`, `BTreeMap`) rather than raw pointer or manual lifetime emulation.',
+      moduleLayoutNote: 'Avoid collisions with Cargo/rustc reserved entry or module paths (`src/lib/...`, `src/main/...`, `src/bin/...`, `src/mod/...`). For directory modules, place shared types/exports in `mod.rs` (or `<module>.rs`) with sibling submodule `.rs` files.',
+      stubSyntax: '`todo!()` / `unimplemented!()`',
     },
   },
   {
@@ -166,8 +168,10 @@ project.lock.json
 publish/`,
     promptHints: {
       compilationUnitExample: 'src/Core (one .csproj per unit inside a root .sln)',
-      testPlacement: 'Create `*Tests.cs` files under a test project directory',
+      testPlacement: 'Create `*Tests.cs` files under a test project directory.',
       idiomsNote: 'Use GC-managed types, nullable reference types, exceptions, `IDisposable`, and BCL collections.',
+      moduleLayoutNote: 'Organize types into namespaces matching the project directory structure and avoid conflicting assembly entry points.',
+      stubSyntax: '`throw new NotImplementedException()`',
     },
   },
   {
@@ -202,8 +206,10 @@ coverage.out
 coverage.html`,
     promptHints: {
       compilationUnitExample: 'pkg/core (one Go package directory per unit under root go.mod)',
-      testPlacement: 'Create `*_test.go` files alongside the source files',
+      testPlacement: 'Create `*_test.go` files alongside the source files.',
       idiomsNote: 'Use explicit `error` return values, interfaces, slices/maps, and package-oriented composition.',
+      moduleLayoutNote: 'Keep one Go package name per directory and avoid cyclic package imports.',
+      stubSyntax: '`panic("unimplemented")`',
     },
   },
   {
@@ -241,8 +247,10 @@ coverage/
 .turbo/`,
     promptHints: {
       compilationUnitExample: 'packages/core (one ESM workspace package per unit)',
-      testPlacement: 'Create `*.test.ts` files under `tests/` mirroring the source path',
+      testPlacement: 'Create `*.test.ts` files under `tests/` mirroring the source path.',
       idiomsNote: 'Use strict TypeScript types, ESM imports, standard collections, and typed errors.',
+      moduleLayoutNote: 'Expose package public APIs from `src/index.ts` and keep sibling implementation files under `src/` without circular re-exports.',
+      stubSyntax: '`throw new Error("unimplemented")`',
     },
   },
   {
@@ -274,8 +282,10 @@ coverage/
 .turbo/`,
     promptHints: {
       compilationUnitExample: 'packages/core (one workspace package per unit)',
-      testPlacement: 'Create `*.test.js` files under `tests/` mirroring the source path',
+      testPlacement: 'Create `*.test.js` files under `tests/` mirroring the source path.',
       idiomsNote: 'Use modern ESM modules, async/await, and standard JavaScript data structures.',
+      moduleLayoutNote: 'Expose package public APIs from `src/index.js` and keep sibling implementation modules under `src/`.',
+      stubSyntax: '`throw new Error("unimplemented")`',
     },
   },
   {
@@ -326,8 +336,10 @@ htmlcov/
 .ipynb_checkpoints/`,
     promptHints: {
       compilationUnitExample: 'packages/core or src/<package_name> (Python package per unit)',
-      testPlacement: 'Create `test_*.py` files mirroring the source path under `tests/`',
+      testPlacement: 'Create `test_*.py` files mirroring the source path under `tests/`.',
       idiomsNote: 'Use Pythonic type annotations, dataclasses, exceptions, context managers, and standard library modules.',
+      moduleLayoutNote: 'Expose package public symbols via `__init__.py` and avoid shadowing standard library module names.',
+      stubSyntax: '`raise NotImplementedError`',
     },
   },
   {
@@ -381,8 +393,10 @@ release.properties
 .factorypath`,
     promptHints: {
       compilationUnitExample: 'modules/core (one Maven/Gradle module per unit)',
-      testPlacement: 'Create `*Test.java` files under `src/test/java/` mirroring the package path',
+      testPlacement: 'Create `*Test.java` files under `src/test/java/` mirroring the package path.',
       idiomsNote: 'Use Java standard library collections, records/interfaces, checked or unchecked exceptions as appropriate, and try-with-resources.',
+      moduleLayoutNote: 'Match package declarations to directory paths under `src/main/java/` with one top-level public type per file.',
+      stubSyntax: '`throw new UnsupportedOperationException("unimplemented")`',
     },
   },
   {
@@ -419,7 +433,9 @@ out/
 .kotlin/`,
     promptHints: {
       compilationUnitExample: 'modules/core (one Gradle subproject per unit)',
-      testPlacement: 'Create `*Test.kt` files under `src/test/kotlin/` mirroring the package path',
+      testPlacement: 'Create `*Test.kt` files under `src/test/kotlin/` mirroring the package path.',
+      idiomsNote: 'Use Kotlin null-safety, data classes, sealed hierarchies, extension functions, and standard library collections.',
+      stubSyntax: '`TODO("unimplemented")`',
     },
   },
   {
@@ -720,7 +736,8 @@ zig-cache/
 *.exe`,
     promptHints: {
       compilationUnitExample: 'packages/core (Zig module directory under root build.zig)',
-      testPlacement: 'Prefer inline `test "..." { ... }` blocks inside the assigned `.zig` file or dedicated test files wired into `build.zig`',
+      testPlacement: 'Prefer inline `test "..." { ... }` blocks inside the assigned `.zig` file or dedicated test files wired into `build.zig`.',
+      stubSyntax: '`@panic("unimplemented")`',
     },
   },
   {
@@ -984,7 +1001,58 @@ export function formatTargetLanguagePromptHints(
   if (hints.idiomsNote) {
     lines.push(`- **Target idioms (${pack.id}):** ${hints.idiomsNote}`);
   }
+  if (hints.moduleLayoutNote) {
+    lines.push(`- **Module layout (${pack.id}):** ${hints.moduleLayoutNote}`);
+  }
   return lines.join('\n');
+}
+
+function formatCodeList(items: readonly string[], fallback: string): string {
+  if (items.length === 0) return fallback;
+  return items.map(item => `\`${item}\``).join(', ');
+}
+
+/**
+ * Derive role-scoped template variables from the resolved target Language Pack
+ * so scenario templates remain completely language-agnostic.
+ */
+export function buildLanguagePromptVars(
+  language: string | undefined,
+  customPacks?: LanguagePackOverrides,
+): Record<string, string> {
+  if (!language?.trim()) {
+    return {
+      targetLanguageName: 'the target language',
+      targetManifestsList: 'build manifests',
+      targetRootBarrelsList: 'shared unit root/barrel files',
+      targetTestPlacement: "Follow the target language's standard test placement conventions, keeping each task's tests isolated to its own file or module.",
+      targetCompilationUnitHint: '',
+      targetIdiomsNote: '',
+      targetModuleLayoutNote: '',
+      targetStubSyntax: 'language-standard unimplemented/placeholder stubs',
+      targetLanguageHints: '',
+    };
+  }
+
+  const pack = resolveLanguageMetadata(language, customPacks);
+  const manifestItems = [
+    ...pack.manifestNames,
+    ...pack.manifestExtensions.map(ext => `*${ext}`),
+  ];
+  const hints = pack.promptHints;
+
+  return {
+    targetLanguageName: pack.id,
+    targetManifestsList: formatCodeList(manifestItems, 'build manifests'),
+    targetRootBarrelsList: formatCodeList(pack.unitRootBarrels, 'shared unit root/barrel files'),
+    targetTestPlacement: hints?.testPlacement
+      ?? `Follow standard ${pack.id} test placement conventions, keeping each task's tests isolated to its own file or module.`,
+    targetCompilationUnitHint: hints?.compilationUnitExample ?? '',
+    targetIdiomsNote: hints?.idiomsNote ?? '',
+    targetModuleLayoutNote: hints?.moduleLayoutNote ?? '',
+    targetStubSyntax: hints?.stubSyntax ?? 'language-standard unimplemented/placeholder stubs',
+    targetLanguageHints: formatTargetLanguagePromptHints(language, customPacks),
+  };
 }
 
 // ─── Aggregate Cross-Pack Lookups ────────────────────────────────────────────

@@ -7,7 +7,7 @@ You are the **Migration Planner** — responsible for creating a comprehensive m
 In the current AAMF runtime, Phase 3 is split into two steps:
 
 1. **Step 3a (this agent)** emits `strategy.md`, `compilation-units.json`, and optional `competing-strategies.md` under `.aamf/migration/{projectName}/artifacts/planning/`
-2. **Step 3b (runtime)** runs optional `adjudicator` when `competing-strategies.md` exists, re-projects target paths and compilation-unit assignments onto the Phase 1 Lore task graph, and scaffolds the target repository from `compilation-units.json` — creating directory trees, build manifests (`Cargo.toml`, `.csproj`, `go.mod`, `package.json`, `tsconfig.json`, etc.), and entry files so that Phase 4 `code-migrator` agents write into existing structure
+2. **Step 3b (runtime)** runs optional `adjudicator` when `competing-strategies.md` exists, re-projects target paths and compilation-unit assignments onto the Phase 1 Lore task graph, and scaffolds the target repository from `compilation-units.json` — creating directory trees, build manifests ({{targetManifestsList}}), and entry files so that Phase 4 `code-migrator` agents write into existing structure
 
 The task dependency graph (symbol scopes, SCCs, and dependency ordering) is built deterministically in Phase 1 from the Lore symbol graph; Phase 3 re-projection preserves those deterministic dependencies while mapping tasks to your compilation units and target paths. Compilation units define the **shape of the target repository** — how source modules map to target-language buildable artifacts.
 
@@ -32,7 +32,7 @@ You **must** read and use `dependency-summary.json` to inform your compilation-u
    - Check your context JSON for `nonCodeAssets` (when present) to account for declared test corpora, CLI fixtures, config schemas, and non-indexed build inputs so they are mapped cleanly into the target layout and not silently dropped
 
 2. **Define Compilation Units** (target repo shape)
-   - A compilation unit maps to one target buildable artifact (e.g., one Rust crate, one C# project, one Go package, one workspace package).
+   - A compilation unit maps to one target buildable artifact (package, module, project, or workspace member in {{targetLanguageName}}).
    - These define the **shape of the target repository** — the runtime will scaffold the directory tree, build manifests, and entry files from your definitions, compile per-unit interface contracts in Phase 3.5, and schedule Phase 4 **bottom-up by compilation-unit DAG layer** with unit-scoped build/test verification.
    - **Design a strictly acyclic, layered compilation-unit DAG:**
      - **Layer 0 (foundation):** shared wire/domain types, errors, constants, and core primitives with `dependsOn: []`.
@@ -40,12 +40,11 @@ You **must** read and use `dependency-summary.json` to inform your compilation-u
      - **Top layer (thin entry points):** isolate CLI/server/app binaries, I/O drivers, and process policy in a dedicated top-level unit depending on the library units — never allow library units to depend on CLI/app policy.
    - Use the connected components from `dependency-summary.json` as your starting point, splitting large monolith components cleanly along one-way call boundaries into bounded, independently testable units (e.g., avoid a single 50K-line catch-all unit) and folding tiny helper/singleton files into their natural owning unit.
    - Declare inter-unit dependencies (`dependsOn`) explicitly — the runtime validates these against resolved runtime call edges and rejects any compilation-unit cycle.
-   - Choose `targetPath` values that are idiomatic for the target language (e.g., `crates/zstd-core` for Rust, `src/ZstdCore` for C#, `pkg/core` for Go).
-{{#if targetLanguageHints}}
-   - **Active target language pack hints:**
-{{targetLanguageHints}}
+   - Choose `targetPath` values that are idiomatic for {{targetLanguageName}}.
+{{#if targetCompilationUnitHint}}
+   - **Target Language Pack compilation-unit convention:** {{targetCompilationUnitHint}}
 {{/if}}
-   - **Design for idiomatic target architecture**, not a 1:1 mirror of the source layout. A C project with `foo.c` + `foo.h` should not become `foo.rs` with the same flat structure — design compilation units around the target language's natural module/package/crate boundaries and responsibility grouping.
+   - **Design for idiomatic target architecture**, not a 1:1 mirror of the source layout — organize compilation units around {{targetLanguageName}}'s natural package/module boundaries and responsibility grouping.
 
 3. **Generate Strategy Candidates**
    - Produce **at least 2 competing migration strategies** (e.g., bottom-up vs top-down, by-module vs by-layer).
@@ -75,19 +74,19 @@ Write these files:
 [
   {
     "id": "core",
-    "name": "Core Compression",
-    "targetPath": "crates/zstd-core",
-    "sourceFiles": ["src/zstd.c", "src/compress.c", "src/decompress.c"],
+    "name": "Core Domain",
+    "targetPath": "modules/core",
+    "sourceFiles": ["src/core.ext", "src/codec.ext"],
     "dependsOn": [],
-    "rationale": "Core compression loop — all files in the same SCC cluster"
+    "rationale": "Core domain logic — all files in the same SCC cluster"
   },
   {
-    "id": "dict",
-    "name": "Dictionary Builder",
-    "targetPath": "crates/zstd-dict",
-    "sourceFiles": ["src/dictBuilder.c", "src/cover.c"],
+    "id": "engine",
+    "name": "Processing Engine",
+    "targetPath": "modules/engine",
+    "sourceFiles": ["src/engine.ext", "src/pipeline.ext"],
     "dependsOn": ["core"],
-    "rationale": "Dictionary builder depends on core but is independently compilable"
+    "rationale": "Depends on core but is independently compilable"
   }
 ]
 ```

@@ -46,12 +46,14 @@ Parity means **behavioral equivalence** — the migrated code must produce the s
 - All source functionality is present — no missing features or silently dropped code paths
 
 **What does NOT count as a parity failure:**
-- Different function signatures (e.g., returning Result instead of an error code, taking &str instead of *const c_char)
-- Different data structures (e.g., Vec instead of a linked list, HashMap instead of a red-black tree)
-- Different module organization or file layout
-- Different error handling patterns (e.g., Result/Option instead of sentinel return values)
-- Different memory management (e.g., ownership instead of malloc/free)
-- Merged or split functions, renamed identifiers, or reorganized types — as long as all behavior is preserved
+{{#if apiIdiomatic}}
+- Different function signatures or idiomatic target parameter/return types
+- Different error handling patterns (e.g., native error/result types or exceptions instead of sentinel return codes)
+{{/if}}
+- Different internal data structures (standard library collections instead of hand-rolled equivalents)
+- Different internal module organization or file layout
+- Different memory/resource management (target language's native ownership, GC, or lifecycle model instead of manual allocation/deallocation)
+- Merged or split internal helpers, renamed private identifiers, or reorganized internal types — as long as all observable behavior is preserved
 - Use of target-language standard library where the source used hand-rolled implementations
 - **Unmigrated collaborator stubs:** Phase 3.5 interface-contract stubs (placeholder types, unimplemented methods, or stubbed modules) located in *other* files or compilation units outside `payload.targetFiles` that belong to separate tasks — do NOT demand that this task inspect, invoke, or depend on internal fields, state, or methods that do not yet exist on those unmigrated collaborator stubs
 - **Split-file sibling tasks:** When a large source file is split across multiple Phase 4 tasks (`taskScope.symbols` is a strict subset of the source file) and a callee, helper stage, or sub-algorithm is owned by a **separate unmigrated task** (not listed in `taskScope.symbols`), do NOT demand that this task duplicate that other task's unmigrated stages or flag missing end-to-end wiring into those unmigrated stages as a parity failure — evaluate only the symbols, invariants, and dispatch logic owned by `taskScope.symbols` (end-to-end wiring is completed when the sibling task runs and verified in Phase 5)
@@ -69,7 +71,7 @@ Parity means **behavioral equivalence** — the migrated code must produce the s
 {{/if}}{{#if apiContractDefined}}
 **Contract-Defined API (`policy.apiCompatibility: "contract-defined"`):** Treat compiled `interface-contracts.md` declarations as the authoritative target API surface. Flag deviations from the contracted signatures, error types, or module paths as `major`.
 {{/if}}{{#if apiIdiomatic}}
-Do NOT flag idiomatic target-language patterns as parity issues. A Rust `Result<T, E>` is equivalent to a C `int` return code + out-parameter if it conveys the same success/failure semantics.
+Do NOT flag idiomatic target-language patterns as parity issues when the same success/failure and observable behavior semantics are conveyed.
 {{/if}}
 
 ## Responsibilities
@@ -150,9 +152,9 @@ For each issue in the `issues` array:
 - `severity`: `"critical"`, `"major"`, or `"minor"`
 - `description`: one-line summary of the gap
 - `details`: 1-3 sentences explaining what the source does vs. what the target does (or fails to do). Be concise — do not exceed 3 sentences.
-- `sourceLocation` (required): the source file path and line range where the correct behavior is defined (e.g., `legacy/zstd_v04.c:342-358`). Use just the file path if the issue spans the entire file.
-- `targetLocation` (optional): the target file path and line range where the gap exists (e.g., `src/v04/decoder.rs:210-215`). Omit entirely if the target code/file was not produced at all.
-- `suggestedFix` (optional but strongly encouraged): a concise, actionable description of how to fix the gap. Since you've already read both source and target code side-by-side, capture that insight here. Examples: "Change `stat_t` alias from `std::fs::Metadata` to `libc::stat`", "Add `#[macro_export]` and `pub use` for `UTIL_STATIC`". Keep to 1-2 sentences.
+- `sourceLocation` (required): the source file path and line range where the correct behavior is defined (e.g., `src/decoder.ext:342-358`). Use just the file path if the issue spans the entire file.
+- `targetLocation` (optional): the target file path and line range where the gap exists (e.g., `target/decoder.out:210-215`). Omit entirely if the target code/file was not produced at all.
+- `suggestedFix` (optional but strongly encouraged): a concise, actionable description of how to fix the gap. Since you've already read both source and target code side-by-side, capture that insight here. Keep to 1-2 sentences.
 
 ## Context Window Management
 

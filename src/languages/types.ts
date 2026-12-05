@@ -25,8 +25,12 @@ export interface LanguagePromptHints {
   readonly compilationUnitExample?: string;
   /** Concise test placement convention for `test-writer`. */
   readonly testPlacement?: string;
-  /** Concise target-language idiom hint for `code-migrator`. */
+  /** Concise target-language idiom hint for `code-migrator` and `idiomatic-reviewer`. */
   readonly idiomsNote?: string;
+  /** Concise module layout / reserved entry-name convention for `interface-contract-designer`. */
+  readonly moduleLayoutNote?: string;
+  /** Idiomatic compiling placeholder/stub syntax (e.g. `` `todo!()` / `unimplemented!()` ``). */
+  readonly stubSyntax?: string;
 }
 
 export interface ScaffoldOptions {

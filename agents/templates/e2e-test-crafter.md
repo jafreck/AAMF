@@ -26,7 +26,7 @@ The Cadre flow assigns each planned suite to a separate `test-writer` node after
   - `purpose`: what the suite validates
   - `targetFiles`: paths to migrated target files under test (entry points, routes, controllers)
   - `kbReferences`: paths to relevant knowledge base documents
-  - `framework`: testing framework to use (e.g., Vitest, Jest, Playwright, pytest, cargo test, go test, dotnet test)
+  - `framework`: testing framework idiomatic for {{targetLanguageName}} (compatible with the configured `payload.testCommand`)
   - `outputLocation`: where test files should be written, chosen inside a test directory that the target project's build/workspace configuration and configured `payload.testCommand` automatically discover and execute (e.g., an existing package/workspace member's `tests/` directory or the project's configured test root — do NOT invent an unreferenced top-level directory that the project's test runner ignores)
   - `scenarios`: concise scenario descriptions covering both happy paths and critical failure paths
 - Do **not** write files to disk; AAMF persists the validated structured suite plan directly.
@@ -55,10 +55,10 @@ Return the validated suite plan inside the `suites` field of your final `aamf-js
       "id": "suite-001",
       "name": "Core CLI Workflow",
       "purpose": "Validates primary end-to-end user workflows",
-      "targetFiles": ["src/cli.ts"],
+      "targetFiles": ["<target-entry-file>"],
       "kbReferences": ["knowledge-base/architecture.md"],
-      "framework": "vitest",
-      "outputLocation": "e2e/core-workflow.test.ts",
+      "framework": "<target-test-framework>",
+      "outputLocation": "<test-dir>/core-workflow.<ext>",
       "scenarios": [
         "Happy path: processes valid input and returns expected output",
         "Error handling: rejects malformed input with non-zero exit code"

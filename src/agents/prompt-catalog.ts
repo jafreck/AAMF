@@ -10,6 +10,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ACTIVE_AGENT_NAMES, AGENT_REGISTRY } from './registry.js';
 import type { AgentName, JsonSchema, ScenarioCapability } from './types.js';
+import { buildLanguagePromptVars } from '../languages/metadata.js';
 
 /** Conservative limit that keeps injected prompts well below process argument limits. */
 export const MAX_SCENARIO_PROMPT_BYTES = 128 * 1024;
@@ -243,7 +244,7 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
       waiversAllowed: 'true',
       waiversDisallowed: '',
       waiversRecordAndReport: '',
-      targetLanguageHints: '',
+      ...buildLanguagePromptVars(undefined),
     };
 
     const body = stripSchemaSections(await resolveTemplateDirectives(raw, templateDir, {

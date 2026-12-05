@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { normalizeSourceExcludePatterns } from './source-scope.js';
-import { formatTargetLanguagePromptHints } from '../languages/metadata.js';
+import { buildLanguagePromptVars } from '../languages/metadata.js';
 
 const IndexCoverageThresholdsSchema = z.object({
   minFiles: z.number().int().min(0).optional(),
@@ -102,6 +102,8 @@ export const LanguagePromptHintsSchema = z.object({
   compilationUnitExample: z.string().min(1).optional(),
   testPlacement: z.string().min(1).optional(),
   idiomsNote: z.string().min(1).optional(),
+  moduleLayoutNote: z.string().min(1).optional(),
+  stubSyntax: z.string().min(1).optional(),
 }).strict();
 
 /**
@@ -585,7 +587,7 @@ export function resolveMigrationPolicy(
  */
 export function buildPromptCatalogVars(config: MigrationConfig): Record<string, string> {
   const policy = resolveMigrationPolicy(config);
-  const targetLanguageHints = formatTargetLanguagePromptHints(
+  const languageVars = buildLanguagePromptVars(
     config.target.language,
     config.languages,
   );
@@ -601,6 +603,6 @@ export function buildPromptCatalogVars(config: MigrationConfig): Record<string, 
     waiversAllowed: policy.waivers !== 'disallow' ? 'true' : '',
     waiversDisallowed: policy.waivers === 'disallow' ? 'true' : '',
     waiversRecordAndReport: policy.waivers === 'record-and-report' ? 'true' : '',
-    targetLanguageHints,
+    ...languageVars,
   };
 }

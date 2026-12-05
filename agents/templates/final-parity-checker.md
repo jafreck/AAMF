@@ -101,7 +101,7 @@ None — this is a **leaf agent**.
 This agent inevitably needs to scan a large codebase. Manage context aggressively:
 
 - **Step 1: File Manifest** — Use `glob` to list source and target files and compare coverage without loading file contents into context.
-- **Step 2: Stub Scan** — Use `grep` to search for `TODO`, `FIXME`, `todo!`, `unimplemented!`, `not implemented`, `stub`, or `placeholder` across the target codebase. Inspect only matching lines, not full files.
+- **Step 2: Stub Scan** — Use `grep` to search for `TODO`, `FIXME`, `not implemented`, `stub`, `placeholder`, and target-language stub markers ({{targetStubSyntax}}) across the target codebase. Inspect only matching lines, not full files.
 - **Step 3: Import & API Verification** — Use Lore tools (`aamf-kb`, `aamf-kb-target`) and `grep` to verify cross-module imports, re-exports, and call signatures without reading full file bodies.
 - **Step 4: Targeted Deep Checks** — Only for files flagged in previous steps (or high-risk entry points), read relevant sections with `view` to diagnose concrete discrepancies.
 - **Never hold more than 2-3 files in context simultaneously.**
