@@ -17,6 +17,7 @@ When `taskScope` is absent, apply full source-to-target parity analysis as descr
 
 - `payload.sourceFiles`: every source file in the migration task.
 - `payload.targetFiles`: every corresponding target file in the migration task.
+- `payload.readOnlyContextFiles` (optional): shared Phase 3.5 module facade/type-definition files wired for split-file symbol-scope ownership; read them to verify shared types, fields, and re-exports alongside `payload.targetFiles`.
 - `inputFiles`: both complete arrays plus the migration strategy (`strategy.md`, and `adjudication-result.md` when present), the authoritative cross-unit target API contract (`interface-contracts.md` or per-unit contract slice, when present), and knowledge base docs (`knowledge-base/index.md`, and `knowledge-base/patterns.md` when present).
 - `payload.priorIssues` (optional, re-verification only): prior parity issues from the previous attempt that a resolver attempted to fix.
 - `payload.priorAttempts` (optional, re-verification only): chronological history of earlier recovery attempts (`attempt`, `strategyApplied`, `resolverNotes`, `unresolvedIssues`, `fullIssues`) so you can see which designs were already attempted and rejected.

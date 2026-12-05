@@ -496,8 +496,12 @@ export async function runMigrateSubstep(
   if (!ctx.targetChanges.isSharedTaskScope(task.id)) {
     await ctx.targetChanges.begin(changeScope, { taskIds: [task.id] });
   }
+  const readOnlyFacades = task.facadeFiles && task.facadeFiles.length > 0
+    ? { readOnlyContextFiles: task.facadeFiles }
+    : {};
   const migratorCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
+    ...readOnlyFacades,
     ...taskScopePayload(task, ctx.config.source.path, ctx),
     ...(remediationContext ? { remediationContext: toAgentRemediationContext(remediationContext) } : {}),
   });
@@ -565,6 +569,7 @@ export async function runMigrateSubstep(
       const retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles,
         targetFiles: task.targetFiles,
+        ...readOnlyFacades,
         ...taskScopePayload(task, ctx.config.source.path, ctx),
         remediationContext: toAgentRemediationContext(retryRemediation),
       });
@@ -636,6 +641,7 @@ export async function runMigrateSubstep(
       }
       const retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
+        ...readOnlyFacades,
         ...taskScopePayload(task, ctx.config.source.path, ctx),
         remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
@@ -707,6 +713,7 @@ async function invokeParityVerifier(
   const parityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles,
     targetFiles: task.targetFiles,
+    ...(task.facadeFiles && task.facadeFiles.length > 0 ? { readOnlyContextFiles: task.facadeFiles } : {}),
     ...taskScopePayload(task, ctx.config.source.path, ctx),
     ...(options?.priorIssues && options.priorIssues.length > 0 ? { priorIssues: options.priorIssues } : {}),
     ...(options?.priorAttempts && options.priorAttempts.length > 0 ? { priorAttempts: options.priorAttempts } : {}),
@@ -995,6 +1002,7 @@ export async function runMinorRepassSubstep(
     });
     const repassCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
       sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
+      ...(task.facadeFiles && task.facadeFiles.length > 0 ? { readOnlyContextFiles: task.facadeFiles } : {}),
       ...taskScopePayload(task, ctx.config.source.path, ctx),
       remediationContext: toAgentRemediationContext(minorRemediation),
     });

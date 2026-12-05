@@ -144,10 +144,28 @@ const PROTECTED_MANIFEST_NAMES = new Set([
   'build.gradle.kts',
 ]);
 
+const UNIT_ROOT_BARREL_REL_PATHS = new Set([
+  'lib.rs',
+  'main.rs',
+  'src/lib.rs',
+  'src/main.rs',
+  'index.ts',
+  'src/index.ts',
+  'index.js',
+  'src/index.js',
+  '__init__.py',
+  'src/__init__.py',
+]);
+
 function isProtectedManifestFile(filePath: string): boolean {
   const base = basename(filePath);
   if (PROTECTED_MANIFEST_NAMES.has(base)) return true;
   return base.endsWith('.csproj') || base.endsWith('.fsproj') || base.endsWith('.sln');
+}
+
+function isUnitRootBarrelFile(candidate: string, unitRoot: string): boolean {
+  const rel = relative(unitRoot, candidate).replace(/\\/g, '/');
+  return UNIT_ROOT_BARREL_REL_PATHS.has(rel);
 }
 
 function isWithinDir(root: string, candidate: string): boolean {
@@ -155,21 +173,75 @@ function isWithinDir(root: string, candidate: string): boolean {
   return rel !== '' && !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
 }
 
+function resolveValidatedUnitTargetPath(
+  rawTarget: string,
+  resolvedOutputRoot: string,
+  unitRoot: string,
+  outputPath: string,
+): { resolved: string; outputRelativeJoin: string } | undefined {
+  const trimmedTarget = rawTarget.trim().replace(/\\/g, '/');
+  if (!trimmedTarget) return undefined;
+
+  let candidate: string;
+  if (isAbsolute(trimmedTarget)) {
+    candidate = resolve(trimmedTarget);
+  } else {
+    const fromOutput = resolve(resolvedOutputRoot, trimmedTarget);
+    candidate = isWithinDir(unitRoot, fromOutput)
+      ? fromOutput
+      : resolve(unitRoot, trimmedTarget);
+  }
+
+  if (!isWithinDir(resolvedOutputRoot, candidate) || !isWithinDir(unitRoot, candidate)) {
+    return undefined;
+  }
+  if (isProtectedManifestFile(candidate)) {
+    return undefined;
+  }
+
+  const relFromOutput = relative(resolvedOutputRoot, candidate);
+  return {
+    resolved: candidate,
+    outputRelativeJoin: join(outputPath, relFromOutput),
+  };
+}
+
+export interface ContractSymbolTargetMappingInput {
+  taskId?: string;
+  sourceFile: string;
+  symbols?: string[];
+  targetFile: string;
+  facadeFile?: string;
+}
+
 export interface ContractSourceMappingInput {
   unitId: string;
   targetPath: string;
   sourceFileMappings?: Record<string, string>;
+  symbolTargetMappings?: ContractSymbolTargetMappingInput[];
+}
+
+interface ResolvedSymbolTargetMapping {
+  targetFile: string;
+  facadeFile?: string;
 }
 
 /**
- * Remap Phase 4 `MigrationTask.targetFiles` using authoritative
- * `sourceFileMappings` emitted by Phase 3.5 `interface-contract-designer`.
+ * Remap Phase 4 `MigrationTask.targetFiles` (and optional read-only `facadeFiles`)
+ * using authoritative `symbolTargetMappings` and `sourceFileMappings` emitted by
+ * Phase 3.5 `interface-contract-designer`.
  *
- * Ensures Phase 4 tasks write directly into pre-compiled interface-contract
- * module files instead of creating disconnected duplicate files at raw
- * source-mirrored paths. Unmapped source files retain their projected target
- * paths. Mapped paths outside the owning unit's directory or targeting build
- * manifests are safely ignored.
+ * Resolution precedence per `(task, sourceFile)`:
+ *   1. Exact `(task.id, sourceFile)` match in `symbolTargetMappings`.
+ *   2. Symbol-set match in `symbolTargetMappings` when every symbol of `task`
+ *      in `sourceFile` is covered.
+ *   3. File-level `sourceFileMappings[sourceFile]`.
+ *   4. Default projected target path from `mapSourceToTargetForUnit`.
+ *
+ * Safety invariants: mapped paths outside the owning unit's directory or
+ * targeting build manifests are ignored; symbol-scope mappings targeting unit
+ * root barrels (`src/lib.rs`, `index.ts`, etc.) or declared shared facades are
+ * rejected so parallel tasks never contend on shared roots.
  */
 export function remapTasksFromInterfaceContracts(options: {
   tasks: MigrationTask[];
@@ -182,6 +254,8 @@ export function remapTasksFromInterfaceContracts(options: {
   tasks: MigrationTask[];
   remappedTaskCount: number;
   mappedSourceFileCount: number;
+  symbolMappedTaskCount: number;
+  symbolTargetMappingCount: number;
 } {
   const { tasks, contracts, units, targetLanguage, sourceRoot, outputPath } = options;
   const resolvedOutputRoot = resolve(outputPath);
@@ -191,92 +265,212 @@ export function remapTasksFromInterfaceContracts(options: {
     fileToUnit.get(sf) ?? fileToUnit.get(normalizeSourcePath(sf, sourceRoot));
 
   const sourceToTarget = new Map<string, string>();
+  const declaredFacades = new Set<string>();
+  const rawSymbolMappings: Array<{
+    taskId?: string;
+    sourceFile: string;
+    symbols?: string[];
+    targetResolved: string;
+    targetJoin: string;
+    facadeJoin?: string;
+    unitRoot: string;
+  }> = [];
+
   for (const contract of contracts) {
-    const mappings = contract.sourceFileMappings;
-    if (!mappings) continue;
     const normalizedUnitTarget = normalizeUnitTargetPath(contract.targetPath);
     const unitRoot = normalizedUnitTarget === '.'
       ? resolvedOutputRoot
       : resolve(resolvedOutputRoot, normalizedUnitTarget);
 
-    for (const [rawSource, rawTarget] of Object.entries(mappings)) {
-      const normalizedSource = normalizeSourcePath(rawSource, sourceRoot);
-      if (!normalizedSource) continue;
-      const trimmedTarget = rawTarget.trim().replace(/\\/g, '/');
-      if (!trimmedTarget) continue;
+    if (contract.sourceFileMappings) {
+      for (const [rawSource, rawTarget] of Object.entries(contract.sourceFileMappings)) {
+        const normalizedSource = normalizeSourcePath(rawSource, sourceRoot);
+        if (!normalizedSource) continue;
+        const validated = resolveValidatedUnitTargetPath(rawTarget, resolvedOutputRoot, unitRoot, outputPath);
+        if (!validated) continue;
+        sourceToTarget.set(normalizedSource, validated.outputRelativeJoin);
+      }
+    }
 
-      let candidate: string;
-      if (isAbsolute(trimmedTarget)) {
-        candidate = resolve(trimmedTarget);
-      } else {
-        const fromOutput = resolve(resolvedOutputRoot, trimmedTarget);
-        if (isWithinDir(unitRoot, fromOutput)) {
-          candidate = fromOutput;
-        } else {
-          const fromUnit = resolve(unitRoot, trimmedTarget);
-          candidate = fromUnit;
+    if (contract.symbolTargetMappings) {
+      for (const entry of contract.symbolTargetMappings) {
+        const normalizedSource = normalizeSourcePath(entry.sourceFile, sourceRoot);
+        if (!normalizedSource) continue;
+        const validatedTarget = resolveValidatedUnitTargetPath(entry.targetFile, resolvedOutputRoot, unitRoot, outputPath);
+        if (!validatedTarget) continue;
+        if (isUnitRootBarrelFile(validatedTarget.resolved, unitRoot)) continue;
+
+        let facadeJoin: string | undefined;
+        if (entry.facadeFile) {
+          const validatedFacade = resolveValidatedUnitTargetPath(entry.facadeFile, resolvedOutputRoot, unitRoot, outputPath);
+          if (validatedFacade) {
+            declaredFacades.add(validatedFacade.resolved);
+            facadeJoin = validatedFacade.outputRelativeJoin;
+          }
         }
-      }
 
-      if (!isWithinDir(resolvedOutputRoot, candidate) || !isWithinDir(unitRoot, candidate)) {
-        continue;
-      }
-      if (isProtectedManifestFile(candidate)) {
-        continue;
-      }
+        const cleanedSymbols = entry.symbols?.map(s => s.trim()).filter(Boolean);
+        const trimmedTaskId = entry.taskId?.trim();
+        if (!trimmedTaskId && (!cleanedSymbols || cleanedSymbols.length === 0)) continue;
 
-      const relFromOutput = relative(resolvedOutputRoot, candidate);
-      sourceToTarget.set(normalizedSource, join(outputPath, relFromOutput));
+        rawSymbolMappings.push({
+          ...(trimmedTaskId ? { taskId: trimmedTaskId } : {}),
+          sourceFile: normalizedSource,
+          ...(cleanedSymbols && cleanedSymbols.length > 0 ? { symbols: cleanedSymbols } : {}),
+          targetResolved: validatedTarget.resolved,
+          targetJoin: validatedTarget.outputRelativeJoin,
+          ...(facadeJoin ? { facadeJoin } : {}),
+          unitRoot,
+        });
+      }
     }
   }
 
-  if (sourceToTarget.size === 0) {
-    return { tasks, remappedTaskCount: 0, mappedSourceFileCount: 0 };
+  // Reject symbol-scope target mappings that point at any declared shared facade
+  // so parallel tasks never write concurrently to a facade owned by Phase 3.5.
+  const symbolMappingsByTaskFile = new Map<string, ResolvedSymbolTargetMapping[]>();
+  const symbolMappingsByFileSymbol = new Map<string, ResolvedSymbolTargetMapping>();
+  let symbolTargetMappingCount = 0;
+
+  for (const mapping of rawSymbolMappings) {
+    if (declaredFacades.has(mapping.targetResolved)) continue;
+    const resolvedEntry: ResolvedSymbolTargetMapping = {
+      targetFile: mapping.targetJoin,
+      ...(mapping.facadeJoin ? { facadeFile: mapping.facadeJoin } : {}),
+    };
+    symbolTargetMappingCount++;
+
+    if (mapping.taskId) {
+      const key = `${mapping.taskId}\0${mapping.sourceFile}`;
+      const list = symbolMappingsByTaskFile.get(key) ?? [];
+      list.push(resolvedEntry);
+      symbolMappingsByTaskFile.set(key, list);
+    }
+    if (mapping.symbols) {
+      for (const symbolName of mapping.symbols) {
+        symbolMappingsByFileSymbol.set(`${mapping.sourceFile}\0${symbolName}`, resolvedEntry);
+      }
+    }
+  }
+
+  if (sourceToTarget.size === 0 && symbolTargetMappingCount === 0) {
+    return {
+      tasks,
+      remappedTaskCount: 0,
+      mappedSourceFileCount: 0,
+      symbolMappedTaskCount: 0,
+      symbolTargetMappingCount: 0,
+    };
   }
 
   let remappedTaskCount = 0;
+  let symbolMappedTaskCount = 0;
   const remappedTasks = tasks.map(task => {
-    let changed = false;
     const nextTargets: string[] = [];
-    const seen = new Set<string>();
+    const seenTargets = new Set<string>();
+    const nextFacades: string[] = [];
+    const seenFacades = new Set<string>();
+    let usedSymbolMapping = false;
+
+    const addTarget = (path: string): void => {
+      if (!seenTargets.has(path)) {
+        seenTargets.add(path);
+        nextTargets.push(path);
+      }
+    };
+    const addFacade = (path: string | undefined): void => {
+      if (path && !seenFacades.has(path)) {
+        seenFacades.add(path);
+        nextFacades.push(path);
+      }
+    };
+
     for (let i = 0; i < task.sourceFiles.length; i++) {
       const sf = task.sourceFiles[i]!;
       const normSf = normalizeSourcePath(sf, sourceRoot);
-      const mapped = sourceToTarget.get(normSf);
-      let resolvedTarget: string;
-      if (mapped) {
-        resolvedTarget = mapped;
-        if (!task.targetFiles.includes(mapped)) {
-          changed = true;
+
+      // 1. Exact (taskId, sourceFile) symbol-scope mapping
+      const taskMatches = symbolMappingsByTaskFile.get(`${task.id}\0${normSf}`);
+      if (taskMatches && taskMatches.length > 0) {
+        usedSymbolMapping = true;
+        for (const match of taskMatches) {
+          addTarget(match.targetFile);
+          addFacade(match.facadeFile);
         }
-      } else {
-        const unitId = lookupUnitId(sf) ?? task.compilationUnit;
-        const unit = unitId ? unitById.get(unitId) : undefined;
-        resolvedTarget = mapSourceToTargetForUnit(sf, targetLanguage, outputPath, sourceRoot, unit);
+        continue;
       }
-      if (!seen.has(resolvedTarget)) {
-        seen.add(resolvedTarget);
-        nextTargets.push(resolvedTarget);
+
+      // 2. Symbol-set match when every task symbol in this source file is covered
+      const fileSymbols = (task.symbols ?? []).filter(sym =>
+        normalizeSourcePath(sym.file, sourceRoot) === normSf,
+      );
+      if (fileSymbols.length > 0) {
+        const matchedEntries: ResolvedSymbolTargetMapping[] = [];
+        let allCovered = true;
+        for (const sym of fileSymbols) {
+          const match = symbolMappingsByFileSymbol.get(`${normSf}\0${sym.name}`);
+          if (!match) {
+            allCovered = false;
+            break;
+          }
+          matchedEntries.push(match);
+        }
+        if (allCovered && matchedEntries.length > 0) {
+          usedSymbolMapping = true;
+          for (const match of matchedEntries) {
+            addTarget(match.targetFile);
+            addFacade(match.facadeFile);
+          }
+          continue;
+        }
       }
+
+      // 3. File-level sourceFileMappings fallback
+      const mapped = sourceToTarget.get(normSf);
+      if (mapped) {
+        addTarget(mapped);
+        continue;
+      }
+
+      // 4. Default unit projection fallback
+      const unitId = lookupUnitId(sf) ?? task.compilationUnit;
+      const unit = unitId ? unitById.get(unitId) : undefined;
+      addTarget(mapSourceToTargetForUnit(sf, targetLanguage, outputPath, sourceRoot, unit));
     }
-    if (
-      !changed &&
+
+    const filteredFacades = nextFacades.filter(f => !seenTargets.has(f));
+    if (usedSymbolMapping) symbolMappedTaskCount++;
+
+    const prevFacades = task.facadeFiles ?? [];
+    const targetsUnchanged =
       nextTargets.length === task.targetFiles.length &&
-      nextTargets.every((t, idx) => t === task.targetFiles[idx])
-    ) {
+      nextTargets.every((t, idx) => t === task.targetFiles[idx]);
+    const facadesUnchanged =
+      filteredFacades.length === prevFacades.length &&
+      filteredFacades.every((f, idx) => f === prevFacades[idx]);
+
+    if (targetsUnchanged && facadesUnchanged) {
       return task;
     }
     remappedTaskCount++;
-    return {
+    const updated: MigrationTask = {
       ...task,
       targetFiles: nextTargets,
     };
+    if (filteredFacades.length > 0) {
+      updated.facadeFiles = filteredFacades;
+    } else {
+      delete updated.facadeFiles;
+    }
+    return updated;
   });
 
   return {
     tasks: remappedTasks,
     remappedTaskCount,
     mappedSourceFileCount: sourceToTarget.size,
+    symbolMappedTaskCount,
+    symbolTargetMappingCount,
   };
 }
 

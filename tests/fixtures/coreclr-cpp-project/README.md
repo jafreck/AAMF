@@ -37,23 +37,29 @@ agent runs automatically.
 
 ## Prepare the source
 
-Run these commands from the AAMF repository root. The fixture pins an upstream
-commit rather than following a moving branch:
+Run these commands from the AAMF repository root to fetch the **latest**
+upstream `dotnet/runtime` `main` commit onto the local `aamf-coreclr-fixture`
+branch (then keep that checked-out commit fixed for the duration of the
+migration and any `--resume` runs):
 
 ```bash
 mkdir -p tests/fixtures/coreclr-cpp-project/runtime-src/runtime
 git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime init -b aamf-coreclr-fixture
 git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime remote add origin https://github.com/dotnet/runtime.git
-git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime fetch --depth 1 origin 6d574553e558082e62acb45eec182efb57f44762
-git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime checkout -b aamf-coreclr-fixture FETCH_HEAD
+git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime fetch --depth 1 origin main
+git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime checkout -B aamf-coreclr-fixture FETCH_HEAD
+git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime log -1 --format='%H %ci %s'
 ```
 
-These are first-time setup commands; reuse the checkout on subsequent runs.
+These are first-time setup commands; once Phase 0 starts, reuse the same commit
+on subsequent `--resume` runs so Lore indexing and checkpoints remain consistent.
+To refresh to a newer upstream `main` before starting a fresh migration, re-run
+the `fetch` and `checkout -B` commands above and rebuild `compile_commands.json`.
 The checkout and generated migration output are ignored by Git.
 
 Install the upstream platform prerequisites from the
-[runtime workflow guide](https://github.com/dotnet/runtime/blob/6d574553e558082e62acb45eec182efb57f44762/docs/workflow/README.md)
-and [CoreCLR build guide](https://github.com/dotnet/runtime/blob/6d574553e558082e62acb45eec182efb57f44762/docs/workflow/building/coreclr/README.md),
+[runtime workflow guide](https://github.com/dotnet/runtime/blob/main/docs/workflow/README.md)
+and [CoreCLR build guide](https://github.com/dotnet/runtime/blob/main/docs/workflow/building/coreclr/README.md),
 including Clang, CMake, Ninja, and Python. Also install the Rust stable toolchain
 with rustfmt and Clippy, a Lore-compatible `scip-clang`, Node.js 24+, and an
 authenticated Copilot CLI with access to `gemini-4-neon` and long context.
@@ -87,11 +93,44 @@ From the AAMF repository root:
 ```bash
 npm run build
 node dist/index.js preflight -c tests/fixtures/coreclr-cpp-project/migration.config.json --json
-node dist/index.js migrate -c tests/fixtures/coreclr-cpp-project/migration.config.json
 
-# Continue an interrupted migration without discarding its checkpoint.
+# Stage 1: run through Phase 3 (planning, scaffolding, interface contracts, and schedule report)
+# and review the resulting plan before committing Phase 4 tokens.
+node dist/index.js migrate -c tests/fixtures/coreclr-cpp-project/migration.config.json --phase 3
+
+# Stage 2: once the plan is approved, resume into Phases 4–8 (or continue an interrupted run)
+# without discarding the checkpoint.
 node dist/index.js migrate -c tests/fixtures/coreclr-cpp-project/migration.config.json --resume
 ```
+
+### Pre-Phase-4 review gate
+
+Before launching Stage 2 (`--resume`), inspect the planning artifacts under
+`tests/fixtures/coreclr-cpp-project/.aamf/migration/coreclr-to-rust/artifacts/planning/`,
+starting with `schedule-report.md` (and machine-readable `schedule-report.json`),
+`compilation-units.json`, `strategy.md`, and `interface-contracts.md`:
+
+- **Compilation-unit DAG depth and sibling-unit width:** verify peer subsystems
+  sit in parallel layers where real source dependencies allow rather than in an
+  unnecessary linear crate chain, while keeping genuine cycles together.
+- **Effective generation-stage widths:** inspect stage widths *after*
+  target-file conflict batching (not just raw task-DAG width or
+  `maxParallelAgents`), and check the share of stages and tasks forced into
+  singletons.
+- **Target-file contention hotspots:** inspect target files claimed by many
+  tasks or causing intra-level conflicts. During Phase 3.5, `interface-contract-designer`
+  receives multi-task source files and `sameLevelPeers` via `unitTasks` and can
+  emit `symbolTargetMappings` (a shared read-only facade module plus dedicated
+  submodules per task) to give independent tasks from monolithic C++ files
+  exclusive target-file ownership.
+- **Compiled interface contracts:** confirm foundational types and cross-crate
+  interfaces have clear ownership and compile cleanly.
+
+If the plan has avoidable serialization, refine `guidance` and re-run Phase 3
+only (`--from-phase 3 --phase 3`). If serialization reflects real dependencies,
+explicitly accept it before resuming. Keep `respectCompilationUnitOrder`,
+`interfaceContracts`, and epoch validation enabled; only adjust `epochControl`
+after the unit graph and file ownership look sound.
 
 The target Cargo workspace is written to `tmp/coreclr-rust-output` relative to
 this fixture, and run state lives in its `.aamf` directory. No full CLR migration
