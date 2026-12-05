@@ -11,7 +11,7 @@
  */
 
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isExcludedManagedDir } from './target-change-set.js';
 import type { Logger } from '../logging/logger.js';
 
@@ -34,6 +34,15 @@ export interface RustModuleSyncResult {
   cratesScanned: number;
   filesUpdated: string[];
   declarationsAdded: number;
+}
+
+export interface SyncModuleTreeOptions {
+  /**
+   * When provided, only declare modules for files whose resolved path is in
+   * this set. Pre-existing undeclared files (such as profile-excluded modules
+   * whose declarations were intentionally removed) are left untouched.
+   */
+  onlyFiles?: readonly string[] | ReadonlySet<string>;
 }
 
 async function pathExistsAsFile(filePath: string): Promise<boolean> {
@@ -210,7 +219,15 @@ async function ensureModuleDeclaration(
 export async function syncRustModuleTree(
   targetRoot: string,
   logger?: Logger,
+  options?: SyncModuleTreeOptions,
 ): Promise<RustModuleSyncResult> {
+  const onlyFilesSet = options?.onlyFiles !== undefined
+    ? new Set([...options.onlyFiles].map(file => resolve(file)))
+    : undefined;
+  if (onlyFilesSet && onlyFilesSet.size === 0) {
+    return { cratesScanned: 0, filesUpdated: [], declarationsAdded: 0 };
+  }
+
   const srcDirs = await discoverRustCrateSrcDirs(targetRoot);
   const updatedFiles = new Set<string>();
   let declarationsAdded = 0;
@@ -227,6 +244,7 @@ export async function syncRustModuleTree(
 
     const rsFiles = await collectRsFiles(srcDir, srcDir);
     for (const filePath of rsFiles) {
+      if (onlyFilesSet && !onlyFilesSet.has(resolve(filePath))) continue;
       const rel = relative(srcDir, filePath).replaceAll('\\', '/');
       if (rel === 'lib.rs' || rel === 'main.rs' || rel === 'mod.rs') continue;
 
@@ -302,13 +320,38 @@ export async function syncTargetModuleTree(
   targetLanguage: string,
   targetRoot: string,
   logger?: Logger,
+  options?: SyncModuleTreeOptions,
 ): Promise<RustModuleSyncResult> {
   if (targetLanguage.toLowerCase() === 'rust') {
-    return syncRustModuleTree(targetRoot, logger);
+    return syncRustModuleTree(targetRoot, logger, options);
   }
   return {
     cratesScanned: 0,
     filesUpdated: [],
     declarationsAdded: 0,
   };
+}
+
+/**
+ * Synchronize module declarations ONLY for files newly added in the currently
+ * active target transaction. Prevents serial recovery/fix phases from
+ * re-declaring pre-existing files whose module declarations an agent
+ * intentionally removed (e.g., profile-excluded legacy/platform modules).
+ */
+export async function syncTransactionAddedTargetModules(
+  targetLanguage: string,
+  targetRoot: string,
+  targetChanges?: { listAddedFilesInActiveTransaction(): Promise<string[] | undefined> },
+  logger?: Logger,
+): Promise<RustModuleSyncResult> {
+  if (targetLanguage.toLowerCase() !== 'rust') {
+    return { cratesScanned: 0, filesUpdated: [], declarationsAdded: 0 };
+  }
+  const addedFiles = await targetChanges?.listAddedFilesInActiveTransaction();
+  return syncTargetModuleTree(
+    targetLanguage,
+    targetRoot,
+    logger,
+    addedFiles !== undefined ? { onlyFiles: addedFiles } : undefined,
+  );
 }

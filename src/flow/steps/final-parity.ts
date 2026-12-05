@@ -31,7 +31,7 @@ import { topologicalSort } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
-import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import { syncTransactionAddedTargetModules } from '../../core/rust-module-sync.js';
 import { ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import {
   assertBudgetAvailable,
@@ -1121,9 +1121,10 @@ export async function buildFinalParityFixSubflow(
             }
           }
 
-          await syncTargetModuleTree(
+          await syncTransactionAddedTargetModules(
             innerCtx.config.target.language,
             innerCtx.config.target.outputPath,
+            innerCtx.targetChanges,
             innerCtx.logger,
           );
 

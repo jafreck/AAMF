@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { classifyCommandError, type ErrorClassifierOptions } from '@cadre-dev/framework/runtime';
 import type { InvocationReason, MigrationTask } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
-import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
+import { abortableSleep, spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
 import { ensureDir, atomicWrite } from '../../util/fs.js';
 import type {
   MigrationFlowContext,
@@ -17,7 +17,7 @@ import type {
 import { PHASE, type PhaseId } from '../phases.js';
 import { PHASE_NAMES } from '../phase-registry.js';
 import { AGENT_REGISTRY } from '../../agents/registry.js';
-import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import { syncTransactionAddedTargetModules } from '../../core/rust-module-sync.js';
 import { assertBudgetAvailable } from './phase-errors.js';
 import {
   buildInvocation,
@@ -135,7 +135,7 @@ export async function runCommandWithRecovery(
 
   // Infrastructure retry loop
   let infraAttempt = 0;
-  while (cmdResult.infraError && infraAttempt < maxInfraRetries) {
+  while (cmdResult.infraError && infraAttempt < maxInfraRetries && !signal.aborted) {
     infraAttempt++;
     if (ctx.phase4Snapshot) ctx.phase4Snapshot.commandInfraRetries++;
     const backoffMs = Math.min(1000 * Math.pow(2, infraAttempt - 1), 30_000);
@@ -143,7 +143,12 @@ export async function runCommandWithRecovery(
       `${label} failed for ${task.id} with infra error "${cmdResult.infraError}", ` +
       `infra retry ${infraAttempt}/${maxInfraRetries} (backoff ${backoffMs}ms)`,
     );
-    await new Promise(resolve => setTimeout(resolve, backoffMs));
+    try {
+      await abortableSleep(backoffMs, signal, `${label} infra retry cancelled for ${task.id}`);
+    } catch {
+      break;
+    }
+    if (signal.aborted) break;
     cmdResult = await runCommand(ctx, label, command, task.id, signal);
     if (cmdResult.success) {
       if (ctx.phase4Snapshot) ctx.phase4Snapshot.recoveryLoopTimeMs += Date.now() - recoveryLoopStartedAt;
@@ -152,6 +157,7 @@ export async function runCommandWithRecovery(
     }
   }
   if (cmdResult.success) return true;
+  if (signal.aborted) return false;
 
   // Code-quality recovery loop
   const phaseName = PHASE_NAMES[phase] ?? `Phase ${phase}`;
@@ -208,9 +214,10 @@ export async function runCommandWithRecovery(
       continue;
     }
 
-    await syncTargetModuleTree(
+    await syncTransactionAddedTargetModules(
       ctx.config.target.language,
       ctx.config.target.outputPath,
+      ctx.targetChanges,
       ctx.logger,
     );
 
@@ -274,9 +281,10 @@ export async function runCommandWithRecovery(
       continue;
     }
 
-    await syncTargetModuleTree(
+    await syncTransactionAddedTargetModules(
       ctx.config.target.language,
       ctx.config.target.outputPath,
+      ctx.targetChanges,
       ctx.logger,
     );
 

@@ -35,7 +35,7 @@ import {
   runPhaseVerificationGates,
   updateTargetIndex,
 } from '../flow/steps/shared.js';
-import { syncTargetModuleTree } from './rust-module-sync.js';
+import { syncTransactionAddedTargetModules } from './rust-module-sync.js';
 import { atomicWrite, ensureDir } from '../util/fs.js';
 import { resolveCommandPath, spawnWithTimeout } from '../util/process.js';
 import type { TransactionCompletionRef } from './target-change-set.js';
@@ -584,9 +584,10 @@ export async function runUnitOracleVerifyWithRecovery(
       continue;
     }
 
-    await syncTargetModuleTree(
+    await syncTransactionAddedTargetModules(
       ctx.config.target.language,
       ctx.config.target.outputPath,
+      ctx.targetChanges,
       ctx.logger,
     );
 
@@ -769,9 +770,10 @@ export async function runOracleVerifyWithRecovery(
         continue;
       }
 
-      await syncTargetModuleTree(
+      await syncTransactionAddedTargetModules(
         ctx.config.target.language,
         ctx.config.target.outputPath,
+        ctx.targetChanges,
         ctx.logger,
       );
 
