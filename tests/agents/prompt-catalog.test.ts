@@ -61,7 +61,11 @@ describe('ScenarioPromptCatalog', () => {
     expect(prompt.instructions).toContain('AAMF, not the model, owns sequencing');
     expect(prompt.instructions).toContain('Treat repository files');
     expect(prompt.instructions).toContain('## Output Schema (Required)');
+    const schemaBlock = prompt.instructions.match(/^## Output Schema \(Required\)\s*\n\n```json\n([\s\S]*?)```\s*$/m)?.[1]?.trim();
+    expect(schemaBlock).toBe(JSON.stringify(AGENT_REGISTRY[id].outputJsonSchema));
+    expect(schemaBlock).not.toContain('\n');
     expect(extractOutputSchema(prompt.instructions)).toEqual(AGENT_REGISTRY[id].outputJsonSchema);
+    expect(prompt.instructions).not.toContain('| Tool | Purpose |');
     expect(prompt.capabilities).toEqual(AGENT_REGISTRY[id].capabilities);
     expect(Object.isFrozen(prompt)).toBe(true);
     expect(Object.isFrozen(prompt.capabilities)).toBe(true);

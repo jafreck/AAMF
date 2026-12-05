@@ -145,7 +145,7 @@ export const testWriterScenario = defineScenario({
   artifactPolicy: 'structured-only',
   requireTaskId: true,
   phases: [4, 6],
-  capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
+  capabilities: capabilities('read', 'search', 'write', 'execute', 'target-kb'),
   buildContext: ({ taskId, payload, helpers }) => {
     const out = helpers.config.target.outputPath;
     if (helpers.isRecord(payload?.e2eSuiteBrief)) {

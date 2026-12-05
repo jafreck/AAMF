@@ -24,8 +24,12 @@ import { abortableSleep, withProcessSignal } from '../util/process.js';
 import { buildRuntimePaths } from './runtime-paths.js';
 import {
   AamfCopilotBackend,
+  PHASE4_EXCLUDED_LORE_TOOLS,
+  PHASE4_SLIM_LORE_SCENARIOS,
+  PHASE4_SLIM_LORE_TOOLS,
   buildScenarioInvocationRequest,
   getCopilotExcludedTools,
+  isPhase4SlimLoreInvocation,
   parseCopilotJsonl,
   summarizeToolCalls,
   type CopilotSessionError,
@@ -46,10 +50,14 @@ import {
 } from './output-artifact-tracker.js';
 
 export {
+  PHASE4_EXCLUDED_LORE_TOOLS,
+  PHASE4_SLIM_LORE_SCENARIOS,
+  PHASE4_SLIM_LORE_TOOLS,
   RateLimitGate,
   buildScenarioInvocationRequest,
   classifyTransientFailure,
   getCopilotExcludedTools,
+  isPhase4SlimLoreInvocation,
   parseCopilotJsonl,
   parseRetryAfterMs,
   type CopilotSessionError,

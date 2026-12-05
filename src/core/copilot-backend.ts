@@ -296,17 +296,62 @@ export function buildScenarioInvocationRequest(
   ].join('\n');
 }
 
+/**
+ * High-signal Lore MCP tools exposed to Phase 4 iterative migration scenarios.
+ * Keeping Phase 4 on this slim allowlist avoids loading ~9 unused Lore tool
+ * schemas per MCP server on every turn while preserving full Lore tools for
+ * planning, architecture, final parity, E2E, docs, and refactoring phases.
+ */
+export const PHASE4_SLIM_LORE_TOOLS = [
+  'lore_lookup',
+  'lore_search',
+  'lore_dependents',
+  'lore_snippet',
+] as const;
+
+/** Lore MCP tools excluded from Phase 4 slim invocations (still available in Phases 2/3/5/6/7). */
+export const PHASE4_EXCLUDED_LORE_TOOLS = [
+  'lore_architecture',
+  'lore_graph',
+  'lore_trace',
+  'lore_metrics',
+  'lore_blame',
+  'lore_history',
+  'lore_diff',
+  'lore_cohesion',
+  'lore_structure',
+] as const;
+
+/** Scenarios that receive the slim Lore MCP tool profile during Phase 4. */
+export const PHASE4_SLIM_LORE_SCENARIOS: ReadonlySet<AgentName> = new Set([
+  'code-migrator',
+  'parity-verifier',
+  'parity-failure-resolver',
+  'test-writer',
+]);
+
+/** Return true when this invocation should use the slim Phase 4 Lore MCP tool profile. */
+export function isPhase4SlimLoreInvocation(agent: AgentName, phase: number): boolean {
+  return phase === 4 && PHASE4_SLIM_LORE_SCENARIOS.has(agent);
+}
+
 export function getAuthorizedMcpServers(
   capabilities: readonly ScenarioCapability[],
   servers: FrameworkInvocation['mcpServers'],
+  options: { allowedLoreTools?: readonly string[] } = {},
 ): Record<string, Record<string, unknown>> | undefined {
   if (!servers) return undefined;
+  const withToolFilter = (cfg: Record<string, unknown>): Record<string, unknown> => (
+    options.allowedLoreTools && options.allowedLoreTools.length > 0
+      ? { ...cfg, tools: [...options.allowedLoreTools] }
+      : cfg
+  );
   const authorized: Record<string, Record<string, unknown>> = {};
   if (capabilities.includes('source-kb') && servers['aamf-kb']) {
-    authorized['aamf-kb'] = servers['aamf-kb'];
+    authorized['aamf-kb'] = withToolFilter(servers['aamf-kb']);
   }
   if (capabilities.includes('target-kb') && servers['aamf-kb-target']) {
-    authorized['aamf-kb-target'] = servers['aamf-kb-target'];
+    authorized['aamf-kb-target'] = withToolFilter(servers['aamf-kb-target']);
   }
   return Object.keys(authorized).length > 0 ? authorized : undefined;
 }
@@ -314,6 +359,7 @@ export function getAuthorizedMcpServers(
 // ─── Copilot CLI tool restrictions & thin Cadre backend adapter ──────────────
 
 const COPILOT_DELEGATION_TOOLS = ['task', 'list_agents', 'read_agent', 'write_agent'] as const;
+const COPILOT_WEB_TOOLS = ['web_fetch', 'web_search'] as const;
 const COPILOT_UNIX_SHELL_TOOLS = ['bash', 'read_bash', 'stop_bash', 'list_bash'] as const;
 const COPILOT_WINDOWS_SHELL_TOOLS = ['powershell', 'read_powershell', 'stop_powershell', 'list_powershell'] as const;
 
@@ -338,7 +384,7 @@ export function getCopilotExcludedTools(
   const capabilities = new Set(capabilityList);
   const profile = classifyCopilotToolProfile(options.model);
   const platform = options.platform ?? process.platform;
-  const excluded: string[] = [...COPILOT_DELEGATION_TOOLS];
+  const excluded: string[] = [...COPILOT_DELEGATION_TOOLS, ...COPILOT_WEB_TOOLS];
   if (!capabilities.has('read')) excluded.push('view');
   if (!capabilities.has('search')) {
     excluded.push('glob');
@@ -459,7 +505,8 @@ export class AamfCopilotBackend implements AgentBackend {
     worktreePath: string,
     controls?: AgentInvocationOptions,
   ): Promise<FrameworkResult> {
-    const scenario = this.catalog.get(requireAgentName(invocation.agent));
+    const agentName = requireAgentName(invocation.agent);
+    const scenario = this.catalog.get(agentName);
     const model = invocation.modelOverride ?? this.defaultModel;
     const denyTools: string[] = [];
     if (!scenario.capabilities.includes('write')) denyTools.push('write');
@@ -471,7 +518,12 @@ export class AamfCopilotBackend implements AgentBackend {
       : (invocation.contextOverride ?? this.defaultContext);
     const backend = await this.getOrCreateBackend(effectiveEffort, effectiveContext);
 
-    const mcpServers = getAuthorizedMcpServers(scenario.capabilities, invocation.mcpServers);
+    const slimLore = isPhase4SlimLoreInvocation(agentName, invocation.phase);
+    const mcpServers = getAuthorizedMcpServers(
+      scenario.capabilities,
+      invocation.mcpServers,
+      slimLore ? { allowedLoreTools: PHASE4_SLIM_LORE_TOOLS } : undefined,
+    );
     const enrichedInvocation: FrameworkInvocation = {
       ...invocation,
       systemPrompt: scenario.instructions,
