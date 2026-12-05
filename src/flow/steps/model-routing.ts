@@ -4,7 +4,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
 import type {
   AgentInvocation,
   AgentResult,
@@ -21,6 +23,7 @@ import { assertAgentPhase, type PhaseId } from '../phases.js';
 import { hasScenarioCapability } from '../../agents/registry.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { classifyTransientFailure } from '../../core/output-artifact-tracker.js';
+import { isPathInsideRoot } from '../../util/fs.js';
 
 /** Hardcoded average token estimate per migration task for cost projections. */
 export const AVG_TOKENS_PER_TASK = 100_000;
@@ -293,6 +296,107 @@ export function selectEffortForInvocation(
   return agentCfg.effort;
 }
 
+function countTextLines(content: string): number {
+  if (content.length === 0) return 0;
+  let lines = 0;
+  for (let i = 0; i < content.length; i++) {
+    if (content.charCodeAt(i) === 10) lines++;
+  }
+  if (content.charCodeAt(content.length - 1) !== 10) lines++;
+  return lines;
+}
+
+function countExistingFileLines(
+  filePaths: readonly string[],
+  targetOutputPath: string | undefined,
+  projectRoot: string | undefined,
+  seen: Set<string>,
+  options: { allowProjectRootFallbackOutsideTarget?: boolean } = {},
+): number {
+  let total = 0;
+  const resolvedOutputRoot = targetOutputPath
+    ? (isAbsolute(targetOutputPath) || !projectRoot
+        ? resolve(targetOutputPath)
+        : resolve(projectRoot, targetOutputPath))
+    : undefined;
+
+  for (const rawPath of filePaths) {
+    if (!rawPath) continue;
+    const candidates: string[] = [];
+    if (isAbsolute(rawPath)) {
+      candidates.push(resolve(rawPath));
+    } else {
+      if (resolvedOutputRoot) candidates.push(resolve(resolvedOutputRoot, rawPath));
+      if (projectRoot) {
+        const projectCandidate = resolve(projectRoot, rawPath);
+        const allowProjectCandidate =
+          options.allowProjectRootFallbackOutsideTarget ||
+          !resolvedOutputRoot ||
+          isPathInsideRoot(resolvedOutputRoot, projectCandidate);
+        if (allowProjectCandidate && !candidates.includes(projectCandidate)) {
+          candidates.push(projectCandidate);
+        }
+      }
+    }
+
+    for (const candidate of candidates) {
+      if (seen.has(candidate)) break;
+      try {
+        const content = readFileSync(candidate, 'utf-8');
+        seen.add(candidate);
+        total += countTextLines(content);
+        break;
+      } catch {
+        // File does not exist yet or cannot be read; fall through gracefully.
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * Compute the effective line count used to gate `agent.longContextLineThreshold`:
+ * `sourceLines + existingTargetFileLines + readOnlyContextFileLines`.
+ *
+ * Counts existing `task.targetFiles` and `task.facadeFiles` (plus any explicit
+ * `readOnlyContextFiles`) on disk when present, deduplicating resolved paths and
+ * gracefully ignoring missing or unreadable files. Relative paths in
+ * `task.targetFiles` and `task.facadeFiles` only fall back to `projectRoot`
+ * when the resolved path stays inside `target.outputPath`, preventing missing
+ * target files from matching same-named source files in `projectRoot`.
+ */
+export function computeEffectiveContextLines(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  extraReadOnlyContextFiles?: readonly string[],
+): number {
+  const sourceLines = task.totalLines
+    ?? (task.lineRange ? Math.max(0, task.lineRange.end - task.lineRange.start + 1) : 0);
+  const seen = new Set<string>();
+  const targetOutputPath = ctx.config.target?.outputPath;
+  const projectRoot = ctx.projectRoot;
+  const existingTargetFileLines = countExistingFileLines(
+    task.targetFiles ?? [],
+    targetOutputPath,
+    projectRoot,
+    seen,
+  );
+  const facadeFileLines = countExistingFileLines(
+    task.facadeFiles ?? [],
+    targetOutputPath,
+    projectRoot,
+    seen,
+  );
+  const extraReadOnlyFileLines = countExistingFileLines(
+    extraReadOnlyContextFiles ?? [],
+    targetOutputPath,
+    projectRoot,
+    seen,
+    { allowProjectRootFallbackOutsideTarget: true },
+  );
+  return sourceLines + existingTargetFileLines + facadeFileLines + extraReadOnlyFileLines;
+}
+
 /**
  * Resolve the effective Copilot CLI context mode for a single agent invocation.
  *
@@ -301,7 +405,7 @@ export function selectEffortForInvocation(
  *   2. `agent.byAgent[agent].context` (`null` explicitly disables inherited context)
  *   3. Routing tier context (`agent.routing.{critical|heavy|normal}.context`)
  *   4. `agent.byComplexity[task.complexity].context`
- *   5. `agent.longContextLineThreshold` dynamic gating
+ *   5. `agent.longContextLineThreshold` dynamic gating (against `sourceLines + existingTargetFileLines + readOnlyContextFileLines`)
  *   6. `agent.context` (global default)
  */
 export function selectContextForInvocation(
@@ -311,12 +415,14 @@ export function selectContextForInvocation(
   tierOrOptions?: ModelTier | {
     routingTier?: ModelTier;
     isFailureRecovery?: boolean;
+    readOnlyContextFiles?: readonly string[];
   },
 ): string | null | undefined {
   const agentCfg = ctx.config.agent;
   const routing = getRoutingConfig(ctx);
   const routingTier = typeof tierOrOptions === 'string' ? tierOrOptions : tierOrOptions?.routingTier;
   const isFailureRecovery = typeof tierOrOptions === 'object' ? tierOrOptions.isFailureRecovery : false;
+  const extraReadOnlyContextFiles = typeof tierOrOptions === 'object' ? tierOrOptions.readOnlyContextFiles : undefined;
 
   if ((isFailureRecovery || agent === 'parity-failure-resolver') && agentCfg.failureRecovery?.context !== undefined) {
     return agentCfg.failureRecovery.context;
@@ -333,9 +439,10 @@ export function selectContextForInvocation(
     return agentCfg.byComplexity[task.complexity]!.context;
   }
   if (agentCfg.longContextLineThreshold !== undefined) {
-    const taskLines = task?.totalLines
-      ?? (task?.lineRange ? Math.max(0, task.lineRange.end - task.lineRange.start + 1) : 0);
-    if (task && taskLines >= agentCfg.longContextLineThreshold) {
+    const effectiveLines = task
+      ? computeEffectiveContextLines(ctx, task, extraReadOnlyContextFiles)
+      : 0;
+    if (task && effectiveLines >= agentCfg.longContextLineThreshold) {
       return agentCfg.context ?? 'long_context';
     }
     return undefined;

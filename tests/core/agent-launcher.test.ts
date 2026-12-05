@@ -14,16 +14,20 @@ import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   AgentLauncher,
+  PHASE4_EXCLUDED_LORE_TOOLS,
+  PHASE4_SLIM_LORE_TOOLS,
   RateLimitGate,
   buildBackendRuntimeConfig,
   buildScenarioInvocationRequest,
   classifyTransientFailure,
   getCopilotExcludedTools,
+  isPhase4SlimLoreInvocation,
   parseCopilotJsonl,
   parseRetryAfterMs,
   toFrameworkInvocation,
   registerAamfAgentBackends,
 } from '../../src/core/agent-launcher.js';
+import { getAuthorizedMcpServers } from '../../src/core/copilot-backend.js';
 import { createMockConfig, createSilentLogger } from '../helpers/mocks.js';
 import type { AgentInvocation } from '../../src/agents/types.js';
 import { TokenTracker } from '../../src/budget/token-tracker.js';
@@ -225,6 +229,16 @@ describe('toFrameworkInvocation', () => {
       extensions,
     }));
     expect(targetOnly.mcpServers).toEqual({
+      'aamf-kb-target': { type: 'http', url: 'http://localhost:3001/mcp' },
+    });
+
+    const testWriter = toFrameworkInvocation(baseInvocation({
+      agent: 'test-writer',
+      extensions,
+    }));
+    expect(AGENT_REGISTRY['test-writer'].capabilities).not.toContain('source-kb');
+    expect(AGENT_REGISTRY['test-writer'].capabilities).toContain('target-kb');
+    expect(testWriter.mcpServers).toEqual({
       'aamf-kb-target': { type: 'http', url: 'http://localhost:3001/mcp' },
     });
   });
@@ -1880,7 +1894,7 @@ process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
         '--output-format', 'json',
         '--allow-all-tools',
         '--allow-all-paths',
-        '--excluded-tools=task,list_agents,read_agent,write_agent',
+        '--excluded-tools=task,list_agents,read_agent,write_agent,web_fetch,web_search',
         '--model', 'gpt-6.2-sol',
         '--effort', 'max',
         '--context', 'long_context',
@@ -1943,6 +1957,7 @@ process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
     const gpt62Unix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-6.2-sol', platform: 'darwin' });
     expect(gpt62Unix).toEqual([
       'task', 'list_agents', 'read_agent', 'write_agent',
+      'web_fetch', 'web_search',
       'apply_patch',
       'bash', 'read_bash', 'stop_bash', 'list_bash',
     ]);
@@ -1954,12 +1969,15 @@ process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
 
     const gpt62AstraUnix = getCopilotExcludedTools(readOnlyCaps, { model: 'gpt-6.2-astra', platform: 'linux' });
     expect(gpt62AstraUnix).toContain('apply_patch');
+    expect(gpt62AstraUnix).toContain('web_fetch');
+    expect(gpt62AstraUnix).toContain('web_search');
     expect(gpt62AstraUnix).not.toContain('create');
     expect(gpt62AstraUnix).not.toContain('edit');
 
     const claudeWin = getCopilotExcludedTools(readOnlyCaps, { model: 'claude-sonnet-5.5', platform: 'win32' });
     expect(claudeWin).toEqual([
       'task', 'list_agents', 'read_agent', 'write_agent',
+      'web_fetch', 'web_search',
       'create', 'edit',
       'powershell', 'read_powershell', 'stop_powershell', 'list_powershell',
     ]);
@@ -1967,8 +1985,11 @@ process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
     expect(claudeWin).not.toContain('bash');
     expect(claudeWin).not.toContain('write_powershell');
 
+    const fullCaps = getCopilotExcludedTools(AGENT_REGISTRY['code-migrator'].capabilities, { model: 'claude-sonnet-5.5', platform: 'linux' });
+    expect(fullCaps).toEqual(['task', 'list_agents', 'read_agent', 'write_agent', 'web_fetch', 'web_search']);
+
     const unknownModel = getCopilotExcludedTools(readOnlyCaps, { platform: 'linux' });
-    expect(unknownModel).toEqual(expect.arrayContaining(['apply_patch', 'create', 'edit', 'bash']));
+    expect(unknownModel).toEqual(expect.arrayContaining(['web_fetch', 'web_search', 'apply_patch', 'create', 'edit', 'bash']));
     expect(unknownModel).not.toContain('shell');
     expect(unknownModel).not.toContain('shell_session');
 
@@ -1981,6 +2002,130 @@ process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
     expect(noSearchClaude).toContain('glob');
     expect(noSearchClaude).toContain('grep');
     expect(noSearchClaude).not.toContain('rg');
+  });
+
+  it('scopes Phase 4 Lore MCP servers to the 4 slim tools while keeping full Lore tools for non-Phase-4 invocations', async () => {
+    expect(isPhase4SlimLoreInvocation('code-migrator', 4)).toBe(true);
+    expect(isPhase4SlimLoreInvocation('parity-verifier', 4)).toBe(true);
+    expect(isPhase4SlimLoreInvocation('parity-failure-resolver', 4)).toBe(true);
+    expect(isPhase4SlimLoreInvocation('test-writer', 4)).toBe(true);
+    expect(isPhase4SlimLoreInvocation('code-migrator', 5)).toBe(false);
+    expect(isPhase4SlimLoreInvocation('test-writer', 6)).toBe(false);
+    expect(isPhase4SlimLoreInvocation('migration-planner', 3)).toBe(false);
+    expect(isPhase4SlimLoreInvocation('final-parity-checker', 5)).toBe(false);
+
+    const servers = {
+      'aamf-kb': { type: 'http', url: 'http://localhost:3000/mcp' },
+      'aamf-kb-target': { type: 'http', url: 'http://localhost:3001/mcp' },
+    };
+    const slimMigratorServers = getAuthorizedMcpServers(
+      AGENT_REGISTRY['code-migrator'].capabilities,
+      servers,
+      { allowedLoreTools: PHASE4_SLIM_LORE_TOOLS },
+    );
+    expect(slimMigratorServers).toEqual({
+      'aamf-kb': { type: 'http', url: 'http://localhost:3000/mcp', tools: [...PHASE4_SLIM_LORE_TOOLS] },
+      'aamf-kb-target': { type: 'http', url: 'http://localhost:3001/mcp', tools: [...PHASE4_SLIM_LORE_TOOLS] },
+    });
+
+    const slimTestWriterServers = getAuthorizedMcpServers(
+      AGENT_REGISTRY['test-writer'].capabilities,
+      servers,
+      { allowedLoreTools: PHASE4_SLIM_LORE_TOOLS },
+    );
+    expect(slimTestWriterServers).toEqual({
+      'aamf-kb-target': { type: 'http', url: 'http://localhost:3001/mcp', tools: [...PHASE4_SLIM_LORE_TOOLS] },
+    });
+
+    // End-to-end Copilot CLI arg verification: Phase 4 gets tools allowlist; Phase 3 keeps full tools
+    const { resetAgentBackendFactories, createAgentBackend } = await import('@cadre-dev/framework/runtime');
+    resetAgentBackendFactories();
+    const catalog = await ScenarioPromptCatalog.load();
+    registerAamfAgentBackends(catalog);
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-slim-mcp-'));
+    const fakeCli = join(tempDir, 'fake-copilot.mjs');
+    const callsLog = join(tempDir, 'calls.jsonl');
+    await writeFile(
+      fakeCli,
+      `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
+`,
+      'utf-8',
+    );
+    await chmod(fakeCli, 0o755);
+
+    const backendLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const backend = createAgentBackend(
+      buildBackendRuntimeConfig(createMockConfig({
+        agent: { runtime: 'copilot', cliCommand: fakeCli, timeout: 60_000 },
+      })),
+      backendLogger,
+    );
+    await backend.init();
+    const contextPath = join(tempDir, 'context.json');
+    const outputPath = join(tempDir, 'out');
+    await writeFile(contextPath, JSON.stringify({ outputPath }));
+
+    try {
+      await backend.invoke({
+        agent: 'code-migrator',
+        workItemId: 'task-p4',
+        phase: 4,
+        contextPath,
+        outputPath,
+        mcpServers: servers,
+      }, tempDir);
+
+      await backend.invoke({
+        agent: 'test-writer',
+        workItemId: 'task-p4-tw',
+        phase: 4,
+        contextPath,
+        outputPath,
+        mcpServers: servers,
+      }, tempDir);
+
+      await backend.invoke({
+        agent: 'migration-planner',
+        workItemId: 'plan',
+        phase: 3,
+        contextPath,
+        outputPath,
+        mcpServers: servers,
+      }, tempDir);
+
+      const calls = (await readFile(callsLog, 'utf-8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as string[]);
+
+      const collectMcpConfigs = (argv: string[]) => {
+        const result: Record<string, Record<string, unknown>> = {};
+        for (let i = 0; i < argv.length; i++) {
+          if (argv[i] === '--additional-mcp-config' && argv[i + 1]) {
+            const parsed = JSON.parse(argv[i + 1]!) as { mcpServers: Record<string, Record<string, unknown>> };
+            Object.assign(result, parsed.mcpServers);
+          }
+        }
+        return result;
+      };
+
+      expect(collectMcpConfigs(calls[0]!)).toEqual({
+        'aamf-kb': { type: 'http', url: 'http://localhost:3000/mcp', tools: [...PHASE4_SLIM_LORE_TOOLS] },
+        'aamf-kb-target': { type: 'http', url: 'http://localhost:3001/mcp', tools: [...PHASE4_SLIM_LORE_TOOLS] },
+      });
+      expect(collectMcpConfigs(calls[1]!)).toEqual({
+        'aamf-kb-target': { type: 'http', url: 'http://localhost:3001/mcp', tools: [...PHASE4_SLIM_LORE_TOOLS] },
+      });
+      expect(collectMcpConfigs(calls[2]!)).toEqual({
+        'aamf-kb': { type: 'http', url: 'http://localhost:3000/mcp' },
+      });
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('should invoke a fake Claude CLI with separated prompts, strict tools and MCP, model override, and JSON usage', async () => {
@@ -2051,7 +2196,12 @@ process.stdout.write('{"type":"result","data":{"exitCode":0}}\\n');
     expect(codeArgs[codeArgs.indexOf('--tools') + 1]).toBe('Read,Glob,Grep,Edit,Write,Bash');
     expect(codeArgs[codeArgs.indexOf('--allowedTools') + 1]).toContain('mcp__aamf-kb__*');
     expect(codeArgs[codeArgs.indexOf('--allowedTools') + 1]).toContain('mcp__aamf-kb-target__*');
-    expect(codeArgs[codeArgs.indexOf('--disallowedTools') + 1]).toBe('Task,TaskOutput,Agent');
+    const codeDisallowed = codeArgs[codeArgs.indexOf('--disallowedTools') + 1]!.split(',');
+    expect(codeDisallowed).toEqual([
+      'Task', 'TaskOutput', 'Agent',
+      ...PHASE4_EXCLUDED_LORE_TOOLS.map(tool => `mcp__aamf-kb__${tool}`),
+      ...PHASE4_EXCLUDED_LORE_TOOLS.map(tool => `mcp__aamf-kb-target__${tool}`),
+    ]);
     expect(codeArgs).toContain('--strict-mcp-config');
     expect(codeArgs).toEqual(expect.arrayContaining(['--model', 'claude-override']));
     const mcpConfig = JSON.parse(codeArgs[codeArgs.indexOf('--mcp-config') + 1]!) as { mcpServers: Record<string, unknown> };
