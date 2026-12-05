@@ -39,6 +39,7 @@ export {
   selectModelForInvocation,
   selectEffortForInvocation,
   selectContextForInvocation,
+  computeEffectiveContextLines,
   applyRoutingCaps,
   buildInvocation,
   launchAgentWithEvents,

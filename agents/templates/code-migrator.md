@@ -38,7 +38,7 @@ When `taskScope` is absent, migrate the full source file scope as described belo
 
 2. **Read Source Code**
    - Read only the source file(s) specified in the task — nothing else
-   - When a `lineRange` is specified in `taskScope`, **start** by reading that range — but also resolve any dependencies it references (types, constants, helpers, imports) using source KB Lore tools (`lore_lookup`, `lore_graph`) or targeted reads outside the range
+   - When a `lineRange` is specified in `taskScope`, **start** by reading that range — but also resolve any dependencies it references (types, constants, helpers, imports) using source KB Lore tools (`lore_lookup`, `lore_search`, `lore_dependents`, `lore_snippet`) or targeted reads outside the range
    - Query the target KB (`aamf-kb-target`) with `lore_search` to discover how dependency symbols from prior tasks were ported — use their actual target names, types, and module paths rather than guessing
    - Do NOT read the entire file when a line range is specified; instead expand only as needed to understand the code within scope
 
@@ -126,7 +126,7 @@ Return only this invocation's status, modified files, and notes in the required 
 
 - **Only read the files specified in your task** — never browse the broader codebase.
 - Read the knowledge base document for your module FIRST (this is a compact summary). Only then read the actual source file(s).
-- Use source KB Lore tools (`lore_lookup`, `lore_graph` on `aamf-kb`) for fast symbol/dependency lookup instead of expanding context with broad markdown inventories.
+- Use source KB Lore tools (`lore_lookup`, `lore_dependents`, `lore_search`, `lore_snippet` on `aamf-kb`) for fast symbol/dependency lookup instead of expanding context with broad markdown inventories.
 - Use target KB Lore tools (`lore_search`, `lore_lookup` on `aamf-kb-target`) to check how dependency symbols were migrated by prior tasks before writing your own imports or type references.
 - When `taskScope.lineRange` is present, treat it as a **focus hint**: start there, then use Lore tools to resolve types, constants, and helpers referenced by the code in range. Do not load the entire file.
 - If the task involves multiple source files, process them one at a time: read source → write target → move to next.

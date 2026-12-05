@@ -23,6 +23,7 @@ import { runPhase3Contracts } from '../../src/flow/steps/planning.js';
 import { buildRemediationContext, taskScopePayload } from '../../src/flow/steps/parity-helpers.js';
 import {
   buildInvocation,
+  computeEffectiveContextLines,
   selectContextForInvocation,
   selectEffortForInvocation,
   selectModelForInvocation,
@@ -1047,5 +1048,74 @@ describe('Adversarial review regression checks (T1–T4)', () => {
     expect(twInv.contextOverride).toBeNull();
     const fwInv = toFrameworkInvocation(twInv) as unknown as { contextOverride?: string | null };
     expect(fwInv.contextOverride).toBeNull();
+  });
+
+  it('T4: selectContextForInvocation evaluates longContextLineThreshold against sourceLines + existingTargetFileLines + readOnlyContextFileLines', async () => {
+    env = await setupFlowTest(createMockLauncher(), {
+      agent: {
+        runtime: 'copilot',
+        model: 'claude-sonnet-5.5',
+        context: 'long_context',
+        longContextLineThreshold: 400,
+        byAgent: {
+          'test-writer': { context: null },
+        },
+      },
+    });
+
+    const targetDir = env.ctx.config.target.outputPath;
+    await mkdir(join(targetDir, 'src', 'gc'), { recursive: true });
+    // Existing target file (220 lines) + shared facade file (150 lines)
+    await writeFile(
+      join(targetDir, 'src', 'gc', 'sweep.rs'),
+      Array.from({ length: 220 }, (_, i) => `fn line_${i}() {}`).join('\n') + '\n',
+    );
+    await writeFile(
+      join(targetDir, 'src', 'gc', 'mod.rs'),
+      Array.from({ length: 150 }, (_, i) => `pub const C_${i}: usize = ${i};`).join('\n') + '\n',
+    );
+
+    const taskWithMissingFiles: MigrationTask = {
+      id: 'task-small-missing',
+      name: 'small with missing files',
+      sourceFiles: ['src/gc/sweep.c'],
+      targetFiles: ['src/gc/does_not_exist.rs'],
+      facadeFiles: ['src/gc/missing_facade.rs'],
+      knowledgeBaseRef: 'kb/src/gc/sweep.c',
+      dependencies: [],
+      complexity: 'simple',
+      totalLines: 80,
+      description: 'Small task before files exist',
+      acceptanceCriteria: [],
+      parityChecks: [],
+    };
+    // Missing files gracefully contribute 0 lines -> 80 < 400 -> no long_context
+    expect(computeEffectiveContextLines(env.ctx, taskWithMissingFiles)).toBe(80);
+    expect(selectContextForInvocation(env.ctx, taskWithMissingFiles, 'code-migrator')).toBeUndefined();
+
+    const taskWithExistingTargetAndFacade: MigrationTask = {
+      ...taskWithMissingFiles,
+      id: 'task-existing-target-facade',
+      targetFiles: ['src/gc/sweep.rs'],
+      facadeFiles: ['src/gc/mod.rs'],
+      totalLines: 80,
+    };
+    // 80 source + 220 existing target + 150 facade = 450 >= 400 -> long_context
+    expect(computeEffectiveContextLines(env.ctx, taskWithExistingTargetAndFacade)).toBe(450);
+    expect(selectContextForInvocation(env.ctx, taskWithExistingTargetAndFacade, 'code-migrator')).toBe('long_context');
+
+    // Duplicate path across targetFiles and facadeFiles is not double-counted
+    const taskWithDuplicateFacade: MigrationTask = {
+      ...taskWithExistingTargetAndFacade,
+      targetFiles: ['src/gc/sweep.rs'],
+      facadeFiles: [join(targetDir, 'src', 'gc', 'sweep.rs')],
+      totalLines: 80,
+    };
+    // 80 source + 220 target (deduplicated) = 300 < 400
+    expect(computeEffectiveContextLines(env.ctx, taskWithDuplicateFacade)).toBe(300);
+    expect(selectContextForInvocation(env.ctx, taskWithDuplicateFacade, 'code-migrator')).toBeUndefined();
+
+    // Explicit agent.byAgent.<role>.context still takes precedence over longContextLineThreshold
+    expect(selectContextForInvocation(env.ctx, taskWithExistingTargetAndFacade, 'test-writer')).toBeNull();
   });
 });
