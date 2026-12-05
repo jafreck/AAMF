@@ -48,6 +48,7 @@ import {
   selectEffortForInvocation,
   applyRoutingCaps,
   storeParityResult,
+  resolveParityResult,
   checkParityResult,
   hasNonMinorParityIssues,
   getParityIssueSummary,
@@ -823,6 +824,261 @@ export async function runTestWriterSubstep(
   }
 }
 
+export interface ParityResolveRoundOutput {
+  status: 'skipped' | 'passed' | 'scope-reduced' | 'needs-recheck' | 'retry-next' | 'halted';
+  /** Blocking issue fingerprints captured before this round's resolver ran. */
+  priorBlockingFingerprints?: string[];
+  /** Snapshot of parity issues before this round's resolver ran (for recheck priorIssues). */
+  priorIssues?: Array<Record<string, unknown>>;
+  /** Accumulated prior recovery attempts from earlier rounds. */
+  priorAttempts?: PriorRecoveryAttempt[];
+  /** Files modified by parity-failure-resolver in this round. */
+  modifiedFiles?: string[];
+  /** Strategy and notes reported by parity-failure-resolver in this round. */
+  lastResolution?: { strategyApplied?: string; notes?: string };
+  /** Whether parity-failure-resolver edited at least one file in this round. */
+  resolverModifiedFiles?: boolean;
+}
+
+export interface ParityRecheckRoundOutput {
+  status: 'skipped' | 'passed' | 'failed' | 'halted';
+  /** Updated prior recovery attempts including this round (when status === 'failed'). */
+  priorAttempts?: PriorRecoveryAttempt[];
+  /** Blocking issue fingerprints after this round's recheck. */
+  blockingFingerprints?: string[];
+}
+
+/**
+ * Execute a single serial `parity-failure-resolver` attempt for a task failing parity.
+ * Returns structured round metadata suitable for persistence in Cadre step outputs
+ * so the subsequent read-only `parity-recheck` step can run in parallel and resume cleanly.
+ */
+export async function runParityResolveAttempt(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  signal: AbortSignal,
+  options: {
+    attempt: number;
+    maxAttempts: number;
+    priorAttempts?: PriorRecoveryAttempt[];
+    priorBlockingFingerprints?: string[];
+  },
+): Promise<ParityResolveRoundOutput> {
+  const { attempt, maxAttempts } = options;
+  const priorAttempts = options.priorAttempts ?? [];
+  const storedParityResult = resolveParityResult(ctx, task.id);
+  const parityIssues = storedParityResult?.issues ?? [];
+  const blockingFingerprints = options.priorBlockingFingerprints
+    ?? [...fingerprintBlockingParityIssues(parityIssues)];
+  const issueSummary = getParityIssueSummary(ctx, task.id);
+  const enrichedSummary = issueSummary
+    ? `Parity verification failed for ${task.id}: ${issueSummary}`
+    : `Parity verification failed for ${task.id}`;
+  const parityRemediation = buildRemediationContext({
+    failureKind: 'parity',
+    failureSummary: enrichedSummary,
+    taskId: task.id,
+    check: 'parity-verifier',
+    artifactPaths: [...task.sourceFiles, ...task.targetFiles],
+    expectedSuccessCondition: `Parity checks pass for ${task.id}`,
+  });
+  parityRemediation.parityIssues = parityIssues;
+  if (priorAttempts.length > 0) parityRemediation.priorAttempts = [...priorAttempts];
+
+  await recordRetryTarget(ctx, {
+    scope: 'parity',
+    attempt,
+    maxAttempts,
+    taskId: task.id,
+    check: 'parity-verifier',
+    summary: enrichedSummary,
+  });
+
+  const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, task.id, {
+    failureReport: enrichedSummary,
+    sourceFiles: task.sourceFiles,
+    targetFiles: task.targetFiles,
+    attemptNumber: attempt,
+    ...taskScopePayload(task, ctx.config.source.path, ctx),
+    remediationContext: toAgentRemediationContext(parityRemediation),
+  });
+  const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
+  recoveryInv.extensions = {
+    ...recoveryInv.extensions,
+    attemptNumber: attempt,
+    maxAttempts,
+    invocationReason: 'parity-recovery',
+  };
+  const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
+  const isNeedsReview = recoveryResult.extensions.structuredStatus === 'needs-review';
+  const structuredOutputFiles = Array.isArray(recoveryResult.extensions.structuredOutput?.['outputFiles'])
+    ? (recoveryResult.extensions.structuredOutput['outputFiles'] as unknown[]).filter(
+        (file): file is string => typeof file === 'string' && file.length > 0,
+      )
+    : [];
+  const resolverOutputFiles = [...new Set([
+    ...(recoveryResult.extensions.outputFiles ?? []),
+    ...structuredOutputFiles,
+  ])];
+  const resolverModifiedFiles = resolverOutputFiles.length > 0;
+
+  if (resolverReducedScope(recoveryResult)) {
+    ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
+    return { status: 'scope-reduced', resolverModifiedFiles };
+  }
+  if (!recoveryResult.success) {
+    if (isNeedsReview && resolverModifiedFiles) {
+      ctx.logger.info(
+        `Parity-failure-resolver modified target file(s) for ${task.id} before returning needs-review ` +
+        `on attempt ${attempt} — re-verifying parity to refresh issue state`,
+      );
+    } else if (!resolverModifiedFiles) {
+      ctx.logger.warn(
+        `Parity-failure-resolver made no edits for ${task.id} on attempt ${attempt}; halting retries to avoid no-op loop`,
+      );
+      return { status: 'halted', resolverModifiedFiles: false };
+    } else {
+      ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`);
+      return {
+        status: 'retry-next',
+        resolverModifiedFiles,
+        priorBlockingFingerprints: blockingFingerprints,
+        ...(priorAttempts.length > 0 ? { priorAttempts: priorAttempts.map(a => ({ ...a })) } : {}),
+      };
+    }
+  }
+
+  const structuredOutput = recoveryResult.extensions.structuredOutput as Record<string, unknown> | undefined;
+  const strategyApplied = typeof structuredOutput?.['strategyApplied'] === 'string' && structuredOutput['strategyApplied'].trim().length > 0
+    ? structuredOutput['strategyApplied'].trim()
+    : undefined;
+  const resolverNotes = typeof structuredOutput?.['notes'] === 'string' && structuredOutput['notes'].trim().length > 0
+    ? structuredOutput['notes'].trim()
+    : undefined;
+  const lastResolution = (strategyApplied || resolverNotes)
+    ? {
+        ...(strategyApplied ? { strategyApplied } : {}),
+        ...(resolverNotes ? { notes: resolverNotes } : {}),
+      }
+    : undefined;
+
+  return {
+    status: 'needs-recheck',
+    resolverModifiedFiles,
+    priorBlockingFingerprints: blockingFingerprints,
+    priorIssues: parityIssues.map(issue => ({ ...issue })),
+    ...(priorAttempts.length > 0 ? { priorAttempts: priorAttempts.map(a => ({ ...a })) } : {}),
+    ...(lastResolution ? { lastResolution } : {}),
+    ...(resolverOutputFiles.length > 0 ? { modifiedFiles: resolverOutputFiles } : {}),
+  };
+}
+
+/**
+ * Execute a single read-only `parity-recheck` invocation after a resolver round.
+ * Safe to invoke concurrently across sibling tasks once the module tree is synced.
+ */
+export async function runParityRecheckAttempt(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  signal: AbortSignal,
+  options: {
+    attempt: number;
+    maxAttempts: number;
+    resolveOutput: ParityResolveRoundOutput;
+  },
+): Promise<ParityRecheckRoundOutput> {
+  const { attempt, maxAttempts, resolveOutput } = options;
+  const priorAttempts = resolveOutput.priorAttempts ?? [];
+
+  const reParityResult = await invokeParityVerifier(ctx, task, signal, {
+    ...(resolveOutput.priorIssues && resolveOutput.priorIssues.length > 0
+      ? { priorIssues: resolveOutput.priorIssues }
+      : {}),
+    ...(priorAttempts.length > 0 ? { priorAttempts: priorAttempts.map(a => ({ ...a })) } : {}),
+    ...(resolveOutput.lastResolution ? { lastResolution: resolveOutput.lastResolution } : {}),
+    ...(resolveOutput.modifiedFiles && resolveOutput.modifiedFiles.length > 0
+      ? { modifiedFiles: resolveOutput.modifiedFiles }
+      : {}),
+    attemptNumber: attempt + 1,
+    maxAttempts: maxAttempts + 1,
+    invocationReason: 'parity-recheck',
+  });
+  if (!isUsableParityResult(reParityResult)) {
+    assertPhaseSuccess({
+      phase: 4, name: 'Iterative Migration', success: false, duration: 0,
+      error: reParityResult.error ?? `Parity re-verification failed for ${task.id}`,
+      exitCode: reParityResult.exitCode ?? undefined,
+      stderr: reParityResult.stderr,
+    });
+  }
+  await storeParityResult(ctx, reParityResult, task.id);
+  if (checkParityResult(ctx, task.id)) {
+    ctx.logger.info(`Parity recovered for ${task.id} on attempt ${attempt}`);
+    return { status: 'passed' };
+  }
+
+  const storedResult = resolveParityResult(ctx, task.id);
+  const currentBlockingFingerprints = fingerprintBlockingParityIssues(storedResult?.issues ?? []);
+  const previousBlockingFingerprints = new Set(resolveOutput.priorBlockingFingerprints ?? []);
+  if (
+    attempt >= 2 &&
+    previousBlockingFingerprints.size > 0 &&
+    currentBlockingFingerprints.size >= previousBlockingFingerprints.size &&
+    [...previousBlockingFingerprints].every(fp => currentBlockingFingerprints.has(fp))
+  ) {
+    ctx.logger.warn(
+      `Parity blocking issues stagnated for ${task.id} on attempt ${attempt}; halting retries`,
+    );
+    return {
+      status: 'halted',
+      blockingFingerprints: [...currentBlockingFingerprints],
+    };
+  }
+
+  const unresolvedIssues = (storedResult?.issues ?? [])
+    .filter(i => i.severity !== 'minor')
+    .map(i => i.description);
+  const strategyApplied = resolveOutput.lastResolution?.strategyApplied;
+  const resolverNotes = resolveOutput.lastResolution?.notes;
+  const nextPriorAttempts: PriorRecoveryAttempt[] = [
+    ...priorAttempts,
+    {
+      attempt,
+      issueCount: storedResult?.issues?.length ?? 0,
+      unresolvedIssues,
+      ...(strategyApplied ? { strategyApplied } : {}),
+      ...(resolverNotes ? { resolverNotes } : {}),
+      fullIssues: storedResult?.issues,
+    },
+  ];
+  return {
+    status: 'failed',
+    priorAttempts: nextPriorAttempts,
+    blockingFingerprints: [...currentBlockingFingerprints],
+  };
+}
+
+/**
+ * Enforce terminal parity gate exhaustion when a task did not recover parity.
+ */
+export async function enforceParityGateOutcome(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  maxAttempts: number,
+  parityPassed: boolean,
+): Promise<void> {
+  if (parityPassed) return;
+  if (hasNonMinorParityIssues(ctx, task.id)) {
+    await raiseTerminalExhaustion(ctx, {
+      reasonCode: 'parity-non-minor-exhausted',
+      taskId: task.id,
+      check: 'parity-verifier',
+      summary: `Parity still has blocking issues after ${maxAttempts} attempt(s)`,
+    });
+  }
+  ctx.logger.info(`Parity for ${task.id} has only minor issues after retries, proceeding`);
+}
+
 export async function runParityGateSubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,
@@ -833,77 +1089,30 @@ export async function runParityGateSubstep(
   let parityPassed = checkParityResult(ctx, task.id);
 
   if (!parityPassed && gateMode === 'enforce') {
-    const priorAttempts: PriorRecoveryAttempt[] = [];
-    let previousBlockingFingerprints = fingerprintBlockingParityIssues(
-      ctx.parityResults.get(task.id)?.issues ?? [],
-    );
+    let priorAttempts: PriorRecoveryAttempt[] = [];
+    let priorBlockingFingerprints = [
+      ...fingerprintBlockingParityIssues(resolveParityResult(ctx, task.id)?.issues ?? []),
+    ];
     for (let attempt = 1; attempt <= maxParityRetries; attempt++) {
-      const issueSummary = getParityIssueSummary(ctx, task.id);
-      const enrichedSummary = issueSummary
-        ? `Parity verification failed for ${task.id}: ${issueSummary}`
-        : `Parity verification failed for ${task.id}`;
-      const storedParityResult = ctx.parityResults.get(task.id);
-      const parityIssues = storedParityResult?.issues ?? [];
-      const parityRemediation = buildRemediationContext({
-        failureKind: 'parity', failureSummary: enrichedSummary, taskId: task.id,
-        check: 'parity-verifier', artifactPaths: [...task.sourceFiles, ...task.targetFiles],
-        expectedSuccessCondition: `Parity checks pass for ${task.id}`,
-      });
-      parityRemediation.parityIssues = parityIssues;
-      if (priorAttempts.length > 0) parityRemediation.priorAttempts = [...priorAttempts];
-
-      await recordRetryTarget(ctx, {
-        scope: 'parity', attempt, maxAttempts: maxParityRetries,
-        taskId: task.id, check: 'parity-verifier', summary: enrichedSummary,
-      });
-
-      const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, task.id, {
-        failureReport: enrichedSummary, sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-        attemptNumber: attempt,
-        ...taskScopePayload(task, ctx.config.source.path, ctx), remediationContext: toAgentRemediationContext(parityRemediation),
-      });
-      const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
-      recoveryInv.extensions = {
-        ...recoveryInv.extensions,
-        attemptNumber: attempt,
+      const resolveOut = await runParityResolveAttempt(ctx, task, signal, {
+        attempt,
         maxAttempts: maxParityRetries,
-        invocationReason: 'parity-recovery',
-      };
-      const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
-      const isNeedsReview = recoveryResult.extensions.structuredStatus === 'needs-review';
-      const structuredOutputFiles = Array.isArray(recoveryResult.extensions.structuredOutput?.['outputFiles'])
-        ? (recoveryResult.extensions.structuredOutput['outputFiles'] as unknown[]).filter(
-            (file): file is string => typeof file === 'string' && file.length > 0,
-          )
-        : [];
-      const resolverOutputFiles = [...new Set([
-        ...(recoveryResult.extensions.outputFiles ?? []),
-        ...structuredOutputFiles,
-      ])];
-      const resolverModifiedFiles = resolverOutputFiles.length > 0;
-
-      if (resolverReducedScope(recoveryResult)) {
-        ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
-        parityPassed = true; break;
+        priorAttempts,
+        priorBlockingFingerprints,
+      });
+      if (resolveOut.status === 'scope-reduced') {
+        parityPassed = true;
+        break;
       }
-      if (!recoveryResult.success) {
-        if (isNeedsReview && resolverModifiedFiles) {
-          ctx.logger.info(
-            `Parity-failure-resolver modified target file(s) for ${task.id} before returning needs-review ` +
-            `on attempt ${attempt} — re-verifying parity to refresh issue state`,
-          );
-        } else if (!resolverModifiedFiles) {
-          ctx.logger.warn(
-            `Parity-failure-resolver made no edits for ${task.id} on attempt ${attempt}; halting retries to avoid no-op loop`,
-          );
-          break;
-        } else {
-          ctx.logger.warn(`Parity-failure-resolver failed for ${task.id} on attempt ${attempt}`);
-          continue;
-        }
+      if (resolveOut.status === 'halted') {
+        break;
+      }
+      if (resolveOut.status === 'retry-next') {
+        priorBlockingFingerprints = resolveOut.priorBlockingFingerprints ?? priorBlockingFingerprints;
+        continue;
       }
 
-      if (resolverModifiedFiles) {
+      if (resolveOut.resolverModifiedFiles) {
         await syncTargetModuleTree(
           ctx.config.target.language,
           ctx.config.target.outputPath,
@@ -911,73 +1120,22 @@ export async function runParityGateSubstep(
         );
       }
 
-      const structuredOutput = recoveryResult.extensions.structuredOutput as Record<string, unknown> | undefined;
-      const strategyApplied = typeof structuredOutput?.['strategyApplied'] === 'string' && structuredOutput['strategyApplied'].trim().length > 0
-        ? structuredOutput['strategyApplied'].trim()
-        : undefined;
-      const resolverNotes = typeof structuredOutput?.['notes'] === 'string' && structuredOutput['notes'].trim().length > 0
-        ? structuredOutput['notes'].trim()
-        : undefined;
-      const lastResolution = (strategyApplied || resolverNotes)
-        ? {
-            ...(strategyApplied ? { strategyApplied } : {}),
-            ...(resolverNotes ? { notes: resolverNotes } : {}),
-          }
-        : undefined;
-
-      const reParityResult = await invokeParityVerifier(ctx, task, signal, {
-        priorIssues: parityIssues.map(issue => ({ ...issue })),
-        ...(priorAttempts.length > 0 ? { priorAttempts: priorAttempts.map(a => ({ ...a })) } : {}),
-        ...(lastResolution ? { lastResolution } : {}),
-        ...(resolverOutputFiles.length > 0 ? { modifiedFiles: resolverOutputFiles } : {}),
-        attemptNumber: attempt + 1,
-        maxAttempts: maxParityRetries + 1,
-        invocationReason: 'parity-recheck',
+      const recheckOut = await runParityRecheckAttempt(ctx, task, signal, {
+        attempt,
+        maxAttempts: maxParityRetries,
+        resolveOutput: resolveOut,
       });
-      if (!isUsableParityResult(reParityResult)) {
-        assertPhaseSuccess({
-          phase: 4, name: 'Iterative Migration', success: false, duration: 0,
-          error: reParityResult.error ?? `Parity re-verification failed for ${task.id}`,
-          exitCode: reParityResult.exitCode ?? undefined,
-          stderr: reParityResult.stderr,
-        });
-      }
-      await storeParityResult(ctx, reParityResult, task.id);
-      parityPassed = checkParityResult(ctx, task.id);
-      if (parityPassed) { ctx.logger.info(`Parity recovered for ${task.id} on attempt ${attempt}`); break; }
-      const storedResult = ctx.parityResults.get(task.id);
-      const currentBlockingFingerprints = fingerprintBlockingParityIssues(storedResult?.issues ?? []);
-      if (
-        attempt >= 2 &&
-        previousBlockingFingerprints.size > 0 &&
-        currentBlockingFingerprints.size >= previousBlockingFingerprints.size &&
-        [...previousBlockingFingerprints].every(fp => currentBlockingFingerprints.has(fp))
-      ) {
-        ctx.logger.warn(
-          `Parity blocking issues stagnated for ${task.id} on attempt ${attempt}; halting retries`,
-        );
+      if (recheckOut.status === 'passed') {
+        parityPassed = true;
         break;
       }
-      previousBlockingFingerprints = currentBlockingFingerprints;
-      const unresolvedIssues = (storedResult?.issues ?? []).filter(i => i.severity !== 'minor').map(i => i.description);
-      priorAttempts.push({
-        attempt,
-        issueCount: storedResult?.issues?.length ?? 0,
-        unresolvedIssues,
-        ...(strategyApplied ? { strategyApplied } : {}),
-        ...(resolverNotes ? { resolverNotes } : {}),
-        fullIssues: storedResult?.issues,
-      });
-    }
-    if (!parityPassed) {
-      if (hasNonMinorParityIssues(ctx, task.id)) {
-        await raiseTerminalExhaustion(ctx, {
-          reasonCode: 'parity-non-minor-exhausted', taskId: task.id, check: 'parity-verifier',
-          summary: `Parity still has blocking issues after ${maxParityRetries} attempt(s)`,
-        });
+      if (recheckOut.status === 'halted') {
+        break;
       }
-      ctx.logger.info(`Parity for ${task.id} has only minor issues after retries, proceeding`);
+      priorBlockingFingerprints = recheckOut.blockingFingerprints ?? priorBlockingFingerprints;
+      priorAttempts = recheckOut.priorAttempts ?? priorAttempts;
     }
+    await enforceParityGateOutcome(ctx, task, maxParityRetries, parityPassed);
   } else if (!parityPassed) {
     ctx.logger.warn(`Parity check failed for ${task.id}, deferring enforcement (qualityPolicy=${ctx.config.pipeline.migration.qualityPolicy})`);
   }

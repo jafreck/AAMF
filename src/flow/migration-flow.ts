@@ -51,6 +51,7 @@ import {
 import { runPhase3ScheduleReport } from './steps/schedule-report.js';
 import { buildPhase4Subflow, computePhase4RunnerOptions } from './steps/migration.js';
 import {
+  runFinalParityEntryGate,
   buildFinalParityCheckSubflow,
   computePhase5CheckRunnerOptions,
   hasFinalParityFixes,
@@ -215,10 +216,15 @@ export function createMigrationFlow(
       evaluate: budgetOk,
     }),
 
-    // ── Phase 5 — Final Parity Verification (native check -> fix batches -> fresh check) ──
+    // ── Phase 5 — Final Parity Verification (entry build/lint/test gate -> check -> fix batches -> fresh check) ──
+    step<MigrationFlowContext>({
+      id: 'final-parity-entry-gate',
+      dependsOn: ['budget-check-4'],
+      run: runFinalParityEntryGate,
+    }),
     loop<MigrationFlowContext>({
       id: 'final-parity-loop',
-      dependsOn: ['budget-check-4'],
+      dependsOn: ['final-parity-entry-gate'],
       maxIterations: finalParityMaxIterations,
       requireConvergence: true,
       do: [

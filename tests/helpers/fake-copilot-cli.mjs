@@ -310,12 +310,22 @@ export function runFakeCopilotCli(scenarioConfigPath) {
       const checkCount = (state.finalParityCheckCount ?? 0) + 1;
       state.finalParityCheckCount = checkCount;
       writeState(state);
+      const scopeId = (context.payload?.scope && typeof context.payload.scope.scopeId === 'string')
+        ? context.payload.scope.scopeId
+        : (context.taskId || 'whole-repo');
 
       if (scenario.phase5NeedsReview && checkCount === 1) {
         structuredOutput = {
           ...structuredOutput,
           status: 'needs-review',
           fixes: scenario.phase5NeedsReview.fixes,
+          coverage: [
+            {
+              scopeId,
+              status: 'failed',
+              evidence: `Detected parity gaps in ${scopeId}`,
+            },
+          ],
         };
       } else {
         if (scenario.phase5NeedsReview?.verifyDeletedFile) {
@@ -336,6 +346,13 @@ export function runFakeCopilotCli(scenarioConfigPath) {
         structuredOutput = {
           ...structuredOutput,
           fixes: [],
+          coverage: [
+            {
+              scopeId,
+              status: 'passed',
+              evidence: `Verified assigned scope ${scopeId}`,
+            },
+          ],
         };
       }
       break;

@@ -11,6 +11,11 @@ import { computeNonOverlappingLines, type CodebaseSummary } from '@jafreck/lore'
 import type { MigrationTask, CompilationUnit } from '../agents/types.js';
 import { computeClusterLines, type Cluster, type SymbolInfo } from './scc-splitter.js';
 import { findSCCs } from './graph-clustering.js';
+import {
+  computeTopologicalLayers,
+  selectNonOverlappingBatch,
+  stripSccInternalDependencies,
+} from '../execution/task-graph.js';
 
 /** A module in the condensed dependency summary for the planner agent. */
 export interface CondensedModule {
@@ -256,6 +261,10 @@ export function remapTasksFromInterfaceContracts(options: {
   mappedSourceFileCount: number;
   symbolMappedTaskCount: number;
   symbolTargetMappingCount: number;
+  /** Task IDs whose targetFiles were explicitly assigned via `symbolTargetMappings` (#338). */
+  symbolMappedTaskIds: string[];
+  /** Per-task targetFiles explicitly assigned via `symbolTargetMappings` (#338). */
+  symbolMappedTargetsByTask: Record<string, string[]>;
 } {
   const { tasks, contracts, units, targetLanguage, sourceRoot, outputPath } = options;
   const resolvedOutputRoot = resolve(outputPath);
@@ -360,22 +369,35 @@ export function remapTasksFromInterfaceContracts(options: {
       mappedSourceFileCount: 0,
       symbolMappedTaskCount: 0,
       symbolTargetMappingCount: 0,
+      symbolMappedTaskIds: [],
+      symbolMappedTargetsByTask: {},
     };
   }
 
   let remappedTaskCount = 0;
   let symbolMappedTaskCount = 0;
+  const symbolMappedTaskIds: string[] = [];
+  const symbolMappedTargetsByTask: Record<string, string[]> = {};
   const remappedTasks = tasks.map(task => {
     const nextTargets: string[] = [];
     const seenTargets = new Set<string>();
     const nextFacades: string[] = [];
     const seenFacades = new Set<string>();
+    const symbolTargets: string[] = [];
+    const seenSymbolTargets = new Set<string>();
     let usedSymbolMapping = false;
 
     const addTarget = (path: string): void => {
       if (!seenTargets.has(path)) {
         seenTargets.add(path);
         nextTargets.push(path);
+      }
+    };
+    const addSymbolTarget = (path: string): void => {
+      addTarget(path);
+      if (!seenSymbolTargets.has(path)) {
+        seenSymbolTargets.add(path);
+        symbolTargets.push(path);
       }
     };
     const addFacade = (path: string | undefined): void => {
@@ -394,7 +416,7 @@ export function remapTasksFromInterfaceContracts(options: {
       if (taskMatches && taskMatches.length > 0) {
         usedSymbolMapping = true;
         for (const match of taskMatches) {
-          addTarget(match.targetFile);
+          addSymbolTarget(match.targetFile);
           addFacade(match.facadeFile);
         }
         continue;
@@ -418,7 +440,7 @@ export function remapTasksFromInterfaceContracts(options: {
         if (allCovered && matchedEntries.length > 0) {
           usedSymbolMapping = true;
           for (const match of matchedEntries) {
-            addTarget(match.targetFile);
+            addSymbolTarget(match.targetFile);
             addFacade(match.facadeFile);
           }
           continue;
@@ -439,7 +461,11 @@ export function remapTasksFromInterfaceContracts(options: {
     }
 
     const filteredFacades = nextFacades.filter(f => !seenTargets.has(f));
-    if (usedSymbolMapping) symbolMappedTaskCount++;
+    if (usedSymbolMapping) {
+      symbolMappedTaskCount++;
+      symbolMappedTaskIds.push(task.id);
+      symbolMappedTargetsByTask[task.id] = symbolTargets;
+    }
 
     const prevFacades = task.facadeFiles ?? [];
     const targetsUnchanged =
@@ -471,6 +497,8 @@ export function remapTasksFromInterfaceContracts(options: {
     mappedSourceFileCount: sourceToTarget.size,
     symbolMappedTaskCount,
     symbolTargetMappingCount,
+    symbolMappedTaskIds,
+    symbolMappedTargetsByTask,
   };
 }
 
@@ -1678,4 +1706,892 @@ function detectTaskSCCsWithStubs(tasks: MigrationTask[]): string[][] {
   }
 
   return sccs;
+}
+
+// ─── Post-Phase-3.5 Target-File & Small-Task Coalescing (#343) ──────────────
+
+/** Default hard upper cap on actual symbol lines when coalescing tasks sharing targetFiles post-Phase-3.5. */
+export const DEFAULT_COALESCE_MAX_LINES = 1200;
+
+/** Default hard upper cap on symbol count when coalescing tasks sharing targetFiles post-Phase-3.5. */
+export const DEFAULT_COALESCE_MAX_SYMBOLS = 180;
+
+/** Default actual symbol-line threshold below which a task is eligible for same-layer small-task batching. */
+export const DEFAULT_SMALL_TASK_MAX_LINES = 250;
+
+/** Default combined actual symbol-line cap when batching small sibling tasks in a layer. */
+export const DEFAULT_SMALL_TASK_BATCH_MAX_LINES = 700;
+
+/** Default combined symbol-count cap when batching small sibling tasks in a layer. */
+export const DEFAULT_SMALL_TASK_BATCH_MAX_SYMBOLS = 120;
+
+export interface TargetFileCoalesceOptions {
+  tasks: readonly MigrationTask[];
+  /** Hard upper cap on actual symbol lines per coalesced task (default: 1200). */
+  maxLines?: number;
+  /** Hard upper cap on symbol count per coalesced task (default: 180). */
+  maxSymbols?: number;
+  /**
+   * Task IDs whose targetFiles were explicitly resolved via Phase 3.5
+   * `symbolTargetMappings` (#338). Two symbol-mapped tasks assigned distinct
+   * target submodules are never merged.
+   */
+  symbolMappedTaskIds?: ReadonlySet<string> | readonly string[];
+  /**
+   * Optional per-task map of targetFiles explicitly assigned via Phase 3.5
+   * `symbolTargetMappings` (#338).
+   */
+  symbolMappedTargetsByTask?: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface TargetFileCoalesceResult {
+  tasks: MigrationTask[];
+  mergedTaskCount: number;
+  mergeCount: number;
+  /** Remaining symbol-mapped task IDs after absorbing any merged tasks. */
+  symbolMappedTaskIds: string[];
+}
+
+export interface SmallTaskBatchingOptions {
+  tasks: readonly MigrationTask[];
+  /** Configured concurrency limit; layer parallelism never drops below this floor when enough work exists. */
+  maxParallelAgents: number;
+  /** Tasks with actual lines <= this threshold are eligible for small-task batching (default: 250). */
+  smallTaskMaxLines?: number;
+  /** Maximum actual symbol lines for a batched multi-file task (default: 700). */
+  batchMaxLines?: number;
+  /** Maximum symbol count for a batched multi-file task (default: 120). */
+  batchMaxSymbols?: number;
+  /**
+   * Task IDs whose targetFiles were explicitly assigned via Phase 3.5
+   * `symbolTargetMappings` (#338). These tasks are never folded during small-task batching.
+   */
+  symbolMappedTaskIds?: ReadonlySet<string> | readonly string[];
+}
+
+export interface SmallTaskBatchingResult {
+  tasks: MigrationTask[];
+  mergedTaskCount: number;
+  mergeCount: number;
+}
+
+export interface PostContractCoalesceOptions {
+  tasks: readonly MigrationTask[];
+  maxLinesPerTask: number;
+  maxParallelAgents: number;
+  coalesceMaxLines?: number;
+  coalesceMaxSymbols?: number;
+  smallTaskMaxLines?: number;
+  smallTaskBatchMaxLines?: number;
+  smallTaskBatchMaxSymbols?: number;
+  symbolMappedTaskIds?: ReadonlySet<string> | readonly string[];
+  symbolMappedTargetsByTask?: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface PostContractCoalesceResult {
+  tasks: MigrationTask[];
+  targetFileMerges: number;
+  smallTaskMerges: number;
+  totalMergedTasks: number;
+}
+
+function isStubsTaskName(name: string): boolean {
+  return name.startsWith('[stubs]');
+}
+
+function normalizeTargetFileKey(filePath: string): string {
+  return resolve(filePath.replace(/\\/g, '/'));
+}
+
+function cloneMigrationTask(task: MigrationTask): MigrationTask {
+  return {
+    ...task,
+    sourceFiles: [...task.sourceFiles],
+    targetFiles: [...task.targetFiles],
+    ...(task.facadeFiles ? { facadeFiles: [...task.facadeFiles] } : {}),
+    dependencies: [...task.dependencies],
+    acceptanceCriteria: [...task.acceptanceCriteria],
+    parityChecks: [...task.parityChecks],
+    ...(task.symbols ? { symbols: task.symbols.map(s => ({ ...s })) } : {}),
+    ...(task.lineRange ? { lineRange: { ...task.lineRange } } : {}),
+    ...(task.fileRanges
+      ? {
+          fileRanges: Object.fromEntries(
+            Object.entries(task.fileRanges).map(([k, v]) => [k, { ...v }]),
+          ),
+        }
+      : {}),
+  };
+}
+
+function taskActualLines(task: MigrationTask): number {
+  const syms = task.symbols ?? [];
+  if (syms.length > 0) return computeTaskSymbolLines(syms);
+  return task.totalLines ?? 0;
+}
+
+function estimateCombinedTaskLines(a: MigrationTask, b: MigrationTask): number {
+  const aSyms = a.symbols ?? [];
+  const bSyms = b.symbols ?? [];
+  if (aSyms.length > 0 && bSyms.length > 0) {
+    return computeTaskSymbolLines([...aSyms, ...bSyms]);
+  }
+  return taskActualLines(a) + taskActualLines(b);
+}
+
+function combinedTaskSymbolCount(a: MigrationTask, b: MigrationTask): number {
+  return (a.symbols?.length ?? 0) + (b.symbols?.length ?? 0);
+}
+
+function mergeExplicitFileRanges(
+  keeper: MigrationTask,
+  absorbed: MigrationTask,
+  keeperOriginalSourceFiles: readonly string[],
+): void {
+  const mergedRanges: Record<string, { start: number; end: number }> = {};
+  const addRange = (file: string, range: { start: number; end: number }): void => {
+    const existing = mergedRanges[file];
+    if (existing) {
+      existing.start = Math.min(existing.start, range.start);
+      existing.end = Math.max(existing.end, range.end);
+    } else {
+      mergedRanges[file] = { start: range.start, end: range.end };
+    }
+  };
+  const inputs: Array<{ task: MigrationTask; originalSourceFiles: readonly string[] }> = [
+    { task: keeper, originalSourceFiles: keeperOriginalSourceFiles },
+    { task: absorbed, originalSourceFiles: absorbed.sourceFiles },
+  ];
+  for (const { task, originalSourceFiles } of inputs) {
+    if (task.fileRanges) {
+      for (const [f, r] of Object.entries(task.fileRanges)) addRange(f, r);
+    } else if (task.lineRange && originalSourceFiles.length === 1) {
+      addRange(originalSourceFiles[0]!, task.lineRange);
+    }
+  }
+
+  const rangeFiles = Object.keys(mergedRanges);
+  if (rangeFiles.length === 0) {
+    delete keeper.fileRanges;
+    if (keeper.sourceFiles.length > 1) {
+      delete keeper.lineRange;
+    }
+    return;
+  }
+
+  if (keeper.sourceFiles.length === 1 && rangeFiles.length === 1) {
+    keeper.lineRange = mergedRanges[rangeFiles[0]!];
+    delete keeper.fileRanges;
+    return;
+  }
+
+  keeper.fileRanges = mergedRanges;
+  const coversAllSourceFiles = rangeFiles.length >= keeper.sourceFiles.length
+    && keeper.sourceFiles.every(sf =>
+      Object.prototype.hasOwnProperty.call(mergedRanges, sf)
+      || rangeFiles.some(rf => sf.endsWith(`/${rf}`) || rf.endsWith(`/${sf}`)),
+    );
+  if (coversAllSourceFiles) {
+    let bestFile: string | undefined;
+    let bestSpan = 0;
+    for (const [f, r] of Object.entries(mergedRanges)) {
+      const span = r.end - r.start + 1;
+      if (span > bestSpan) {
+        bestSpan = span;
+        bestFile = f;
+      }
+    }
+    if (bestFile) {
+      keeper.lineRange = mergedRanges[bestFile];
+    } else {
+      delete keeper.lineRange;
+    }
+  } else {
+    delete keeper.lineRange;
+  }
+}
+
+function mergeCoalescedTaskIntoKeeper(keeper: MigrationTask, absorbed: MigrationTask): void {
+  const combinedLines = estimateCombinedTaskLines(keeper, absorbed);
+  const combinedSymbols = [...(keeper.symbols ?? []), ...(absorbed.symbols ?? [])];
+  if (combinedSymbols.length > 0) {
+    keeper.symbols = combinedSymbols;
+  }
+
+  const keeperOriginalSourceFiles = [...keeper.sourceFiles];
+  keeper.sourceFiles = [...new Set([...keeper.sourceFiles, ...absorbed.sourceFiles])].sort();
+  keeper.targetFiles = [...new Set([...keeper.targetFiles, ...absorbed.targetFiles])].sort();
+
+  // Union facadeFiles (#338) while keeping them strictly disjoint from targetFiles.
+  const targetRawSet = new Set(keeper.targetFiles);
+  const targetKeySet = new Set(keeper.targetFiles.map(normalizeTargetFileKey));
+  const mergedFacades = [
+    ...new Set([...(keeper.facadeFiles ?? []), ...(absorbed.facadeFiles ?? [])]),
+  ]
+    .filter(f => !targetRawSet.has(f) && !targetKeySet.has(normalizeTargetFileKey(f)))
+    .sort();
+  if (mergedFacades.length > 0) {
+    keeper.facadeFiles = mergedFacades;
+  } else {
+    delete keeper.facadeFiles;
+  }
+
+  if (combinedSymbols.length > 0) {
+    recomputeTaskRangesFromSymbols(keeper);
+    const symNames = combinedSymbols.map(s => s.name);
+    const repNames = symNames.slice(0, 5).join(', ');
+    keeper.name = combinedSymbols.length === 1
+      ? symNames[0]!
+      : `${repNames}${symNames.length > 5 ? ` (+${symNames.length - 5})` : ''}`;
+    keeper.description = keeper.sourceFiles.length === 1
+      ? `Migrate ${repNames} from ${keeper.sourceFiles[0]}`
+      : `Migrate ${repNames} across ${keeper.sourceFiles.length} file(s)`;
+  } else {
+    mergeExplicitFileRanges(keeper, absorbed, keeperOriginalSourceFiles);
+  }
+
+  keeper.totalLines = combinedLines;
+  keeper.complexity = estimateComplexity(combinedLines);
+
+  const kbRefs = new Set<string>();
+  for (const raw of [keeper.knowledgeBaseRef, absorbed.knowledgeBaseRef]) {
+    if (!raw) continue;
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) kbRefs.add(trimmed);
+    }
+  }
+  keeper.knowledgeBaseRef = [...kbRefs].sort().join(', ');
+
+  for (const check of absorbed.parityChecks) {
+    if (!keeper.parityChecks.includes(check)) {
+      keeper.parityChecks.push(check);
+    }
+  }
+  const symbolPrefix = SYMBOL_SCOPE_ACCEPTANCE_PREFIX;
+  if (combinedSymbols.length > 0) {
+    const symLine = `${symbolPrefix}${combinedSymbols.map(s => s.name).slice(0, 10).join(', ')}`;
+    const existingIdx = keeper.acceptanceCriteria.findIndex(c => c.startsWith(symbolPrefix));
+    if (existingIdx >= 0) {
+      keeper.acceptanceCriteria[existingIdx] = symLine;
+    } else {
+      keeper.acceptanceCriteria.unshift(symLine);
+    }
+  }
+  for (const criterion of absorbed.acceptanceCriteria) {
+    if (criterion.startsWith(symbolPrefix)) continue;
+    if (!keeper.acceptanceCriteria.includes(criterion)) {
+      keeper.acceptanceCriteria.push(criterion);
+    }
+  }
+}
+
+interface TaskDagContraction {
+  clonedTasks: MigrationTask[];
+  taskMap: Map<string, MigrationTask>;
+  orderById: Map<string, number>;
+  deps: Map<string, Set<string>>;
+  revDeps: Map<string, Set<string>>;
+  sccs: string[][];
+  cyclicTaskIds: Set<string>;
+  stubsTaskIds: Set<string>;
+  stubsDepSignature: (taskId: string) => string;
+  wouldCreateCycle: (aId: string, bId: string) => boolean;
+  contract: (keeperId: string, absorbedId: string) => void;
+  getRemainingTasks: () => MigrationTask[];
+}
+
+function createTaskDagContraction(tasks: readonly MigrationTask[]): TaskDagContraction {
+  const clonedTasks = tasks.map(cloneMigrationTask);
+  const taskMap = new Map<string, MigrationTask>();
+  const orderById = new Map<string, number>();
+  const deps = new Map<string, Set<string>>();
+  const revDeps = new Map<string, Set<string>>();
+  const stubsTaskIds = new Set<string>();
+
+  for (let i = 0; i < clonedTasks.length; i++) {
+    const task = clonedTasks[i]!;
+    taskMap.set(task.id, task);
+    orderById.set(task.id, i);
+    deps.set(task.id, new Set());
+    revDeps.set(task.id, new Set());
+    if (isStubsTaskName(task.name)) stubsTaskIds.add(task.id);
+  }
+
+  for (const task of clonedTasks) {
+    for (const depId of task.dependencies) {
+      if (depId !== task.id && taskMap.has(depId)) {
+        deps.get(task.id)!.add(depId);
+        revDeps.get(depId)!.add(task.id);
+      }
+    }
+  }
+
+  const adj = new Map<string, string[]>();
+  for (const [id, depSet] of deps) adj.set(id, [...depSet]);
+  const sccs = findSCCs(clonedTasks.map(t => t.id), adj);
+  const cyclicTaskIds = new Set<string>(sccs.flat());
+
+  const stubsDepSignature = (taskId: string): string => {
+    const taskDeps = deps.get(taskId);
+    if (!taskDeps || taskDeps.size === 0) return '';
+    const stubDeps: string[] = [];
+    for (const dep of taskDeps) {
+      if (stubsTaskIds.has(dep)) stubDeps.push(dep);
+    }
+    return stubDeps.sort().join('\0');
+  };
+
+  const hasIndirectPath = (src: string, dst: string): boolean => {
+    const srcDeps = deps.get(src);
+    const dstRev = revDeps.get(dst);
+    if (!srcDeps || srcDeps.size === 0 || !dstRev || dstRev.size === 0) return false;
+    if (srcDeps.size === 1 && srcDeps.has(dst)) return false;
+    if (dstRev.size === 1 && dstRev.has(src)) return false;
+
+    const visited = new Set<string>([src]);
+    const queue: string[] = [];
+    for (const next of srcDeps) {
+      if (next !== dst) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const curr = queue[head++]!;
+      const nexts = deps.get(curr);
+      if (!nexts) continue;
+      for (const n of nexts) {
+        if (n === dst) return true;
+        if (!visited.has(n)) {
+          visited.add(n);
+          queue.push(n);
+        }
+      }
+    }
+    return false;
+  };
+
+  const wouldCreateCycle = (aId: string, bId: string): boolean =>
+    hasIndirectPath(aId, bId) || hasIndirectPath(bId, aId);
+
+  const contract = (keeperId: string, absorbedId: string): void => {
+    const keeper = taskMap.get(keeperId)!;
+    const absorbed = taskMap.get(absorbedId)!;
+    const absorbedDeps = [...(deps.get(absorbedId) ?? [])];
+    const absorbedRev = [...(revDeps.get(absorbedId) ?? [])];
+
+    mergeCoalescedTaskIntoKeeper(keeper, absorbed);
+
+    // Union outbound dependencies onto keeper (excluding self and absorbed).
+    const nextKeeperDepList = new Set<string>([
+      ...keeper.dependencies,
+      ...absorbed.dependencies,
+    ]);
+    nextKeeperDepList.delete(keeperId);
+    nextKeeperDepList.delete(absorbedId);
+    keeper.dependencies = [...nextKeeperDepList].sort();
+
+    // Update live graph edges for keeper's outbound deps.
+    const keeperDeps = deps.get(keeperId)!;
+    const keeperRev = revDeps.get(keeperId)!;
+    keeperDeps.delete(absorbedId);
+    keeperRev.delete(absorbedId);
+    for (const depId of absorbedDeps) {
+      revDeps.get(depId)?.delete(absorbedId);
+      if (depId !== keeperId) {
+        keeperDeps.add(depId);
+        revDeps.get(depId)?.add(keeperId);
+      }
+    }
+
+    // Rewire every inbound dependant of absorbedId to point to keeperId.
+    for (const consumerId of absorbedRev) {
+      deps.get(consumerId)?.delete(absorbedId);
+      if (consumerId === keeperId) continue;
+      deps.get(consumerId)?.add(keeperId);
+      keeperRev.add(consumerId);
+      const consumer = taskMap.get(consumerId);
+      if (consumer) {
+        const updated = new Set(consumer.dependencies);
+        updated.delete(absorbedId);
+        updated.add(keeperId);
+        consumer.dependencies = [...updated].sort();
+      }
+    }
+
+    deps.delete(absorbedId);
+    revDeps.delete(absorbedId);
+    taskMap.delete(absorbedId);
+  };
+
+  const getRemainingTasks = (): MigrationTask[] =>
+    clonedTasks.filter(t => taskMap.has(t.id));
+
+  return {
+    clonedTasks,
+    taskMap,
+    orderById,
+    deps,
+    revDeps,
+    sccs,
+    cyclicTaskIds,
+    stubsTaskIds,
+    stubsDepSignature,
+    wouldCreateCycle,
+    contract,
+    getRemainingTasks,
+  };
+}
+
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
+/**
+ * Post-Phase-3.5 cycle-aware target-file coalescing (#343).
+ *
+ * After `remapTasksFromInterfaceContracts` resolves final `targetFiles`, merges
+ * cycle-safe tasks within the same compilation unit that STILL share one or
+ * more `targetFiles` (and therefore cannot execute concurrently in Phase 4),
+ * subject to strict correctness guardrails:
+ *  - Never merges two tasks explicitly separated onto distinct exclusive
+ *    submodules via Phase 3.5 `symbolTargetMappings` (#338).
+ *  - Enforces hard actual-line (`maxLines`) and symbol-count (`maxSymbols`) caps.
+ *  - Never crosses compilation-unit boundaries, never introduces a DAG cycle,
+ *    never merges `[stubs]` tasks, and never mixes different SCC stub/impl semantics.
+ *  - Unions `facadeFiles` (#338) while keeping them strictly excluded from `targetFiles`.
+ *  - Rewires all inbound and outbound task dependencies across the graph.
+ */
+export function coalesceTasksByTargetFiles(
+  options: TargetFileCoalesceOptions,
+): TargetFileCoalesceResult {
+  const maxLines = options.maxLines ?? DEFAULT_COALESCE_MAX_LINES;
+  const maxSymbols = options.maxSymbols ?? DEFAULT_COALESCE_MAX_SYMBOLS;
+  const dag = createTaskDagContraction(options.tasks);
+
+  const symbolMappedSet = new Set<string>(options.symbolMappedTaskIds ?? []);
+  const symbolTargetsByTask = new Map<string, Set<string>>();
+  if (options.symbolMappedTargetsByTask) {
+    for (const [tid, targets] of Object.entries(options.symbolMappedTargetsByTask)) {
+      if (!dag.taskMap.has(tid)) continue;
+      symbolMappedSet.add(tid);
+      symbolTargetsByTask.set(tid, new Set(targets.map(normalizeTargetFileKey)));
+    }
+  }
+  for (const tid of symbolMappedSet) {
+    if (!symbolTargetsByTask.has(tid)) {
+      const task = dag.taskMap.get(tid);
+      if (task) {
+        symbolTargetsByTask.set(tid, new Set(task.targetFiles.map(normalizeTargetFileKey)));
+      }
+    }
+  }
+
+  const violatesSymbolTargetSeparation = (aId: string, bId: string): boolean => {
+    const aMapped = symbolMappedSet.has(aId);
+    const bMapped = symbolMappedSet.has(bId);
+    if (!aMapped && !bMapped) return false;
+
+    if (aMapped && bMapped) {
+      const aTargets = symbolTargetsByTask.get(aId) ?? new Set<string>();
+      const bTargets = symbolTargetsByTask.get(bId) ?? new Set<string>();
+      // #338 invariant: never merge tasks explicitly separated onto distinct submodules.
+      return !sameStringSet(aTargets, bTargets);
+    }
+
+    // One task is symbol-mapped and the other is not: do not allow the merge to
+    // pull in a target file exclusively owned by a *different* symbol-mapped task.
+    const mappedId = aMapped ? aId : bId;
+    const unmappedId = aMapped ? bId : aId;
+    const mappedTargets = symbolTargetsByTask.get(mappedId) ?? new Set<string>();
+    const unmappedTask = dag.taskMap.get(unmappedId)!;
+    const unmappedTargetKeys = unmappedTask.targetFiles.map(normalizeTargetFileKey);
+    for (const [otherMappedId, otherTargets] of symbolTargetsByTask) {
+      if (otherMappedId === mappedId || !dag.taskMap.has(otherMappedId)) continue;
+      if (sameStringSet(otherTargets, mappedTargets)) continue;
+      for (const tk of unmappedTargetKeys) {
+        if (otherTargets.has(tk)) return true;
+      }
+    }
+    return false;
+  };
+
+  const canCoalescePair = (aId: string, bId: string): boolean => {
+    if (aId === bId) return false;
+    const a = dag.taskMap.get(aId);
+    const b = dag.taskMap.get(bId);
+    if (!a || !b) return false;
+    if (dag.stubsTaskIds.has(aId) || dag.stubsTaskIds.has(bId)) return false;
+    if (dag.cyclicTaskIds.has(aId) || dag.cyclicTaskIds.has(bId)) return false;
+    if (a.targetFiles.length === 0 || b.targetFiles.length === 0) return false;
+    if (a.compilationUnit !== b.compilationUnit) return false;
+    if (dag.stubsDepSignature(aId) !== dag.stubsDepSignature(bId)) return false;
+    if (violatesSymbolTargetSeparation(aId, bId)) return false;
+    if (estimateCombinedTaskLines(a, b) > maxLines) return false;
+    if (combinedTaskSymbolCount(a, b) > maxSymbols) return false;
+    if (dag.wouldCreateCycle(aId, bId)) return false;
+    return true;
+  };
+
+  let mergeCount = 0;
+  let progress = true;
+  while (progress) {
+    progress = false;
+
+    const byTargetFile = new Map<string, string[]>();
+    for (const task of dag.clonedTasks) {
+      if (!dag.taskMap.has(task.id)) continue;
+      if (dag.stubsTaskIds.has(task.id) || dag.cyclicTaskIds.has(task.id)) continue;
+      if (task.targetFiles.length === 0) continue;
+      const seenKeys = new Set<string>();
+      for (const tf of task.targetFiles) {
+        const key = normalizeTargetFileKey(tf);
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        const list = byTargetFile.get(key) ?? [];
+        list.push(task.id);
+        byTargetFile.set(key, list);
+      }
+    }
+
+    const sharedGroups = [...byTargetFile.entries()]
+      .filter(([, ids]) => ids.length >= 2)
+      .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+
+    for (const [, ids] of sharedGroups) {
+      // Find the best valid pair within this shared target file:
+      // prioritize direct dependency chains (sequential tasks) over same-level siblings,
+      // then prefer smaller combined line count and earlier input order.
+      let bestPair: { keeperId: string; absorbedId: string; isDirectEdge: boolean; combinedLines: number; orderKey: number } | undefined;
+
+      for (let i = 0; i < ids.length; i++) {
+        const aId = ids[i]!;
+        if (!dag.taskMap.has(aId)) continue;
+        for (let j = i + 1; j < ids.length; j++) {
+          const bId = ids[j]!;
+          if (!dag.taskMap.has(bId)) continue;
+          if (!canCoalescePair(aId, bId)) continue;
+
+          const aDependsOnB = dag.deps.get(aId)?.has(bId) ?? false;
+          const bDependsOnA = dag.deps.get(bId)?.has(aId) ?? false;
+          const isDirectEdge = aDependsOnB || bDependsOnA;
+          // Prefer keeping the upstream task ID on a direct dependency edge; otherwise earlier order.
+          const [keeperId, absorbedId] = aDependsOnB
+            ? [bId, aId]
+            : bDependsOnA
+              ? [aId, bId]
+              : (dag.orderById.get(aId)! <= dag.orderById.get(bId)! ? [aId, bId] : [bId, aId]);
+
+          const combinedLines = estimateCombinedTaskLines(
+            dag.taskMap.get(keeperId)!,
+            dag.taskMap.get(absorbedId)!,
+          );
+          const orderKey = dag.orderById.get(keeperId)! * dag.clonedTasks.length + dag.orderById.get(absorbedId)!;
+
+          const better = !bestPair
+            || (isDirectEdge && !bestPair.isDirectEdge)
+            || (isDirectEdge === bestPair.isDirectEdge && combinedLines < bestPair.combinedLines)
+            || (isDirectEdge === bestPair.isDirectEdge && combinedLines === bestPair.combinedLines && orderKey < bestPair.orderKey);
+          if (better) {
+            bestPair = { keeperId, absorbedId, isDirectEdge, combinedLines, orderKey };
+          }
+        }
+      }
+
+      if (bestPair) {
+        dag.contract(bestPair.keeperId, bestPair.absorbedId);
+        if (symbolMappedSet.has(bestPair.absorbedId)) {
+          symbolMappedSet.add(bestPair.keeperId);
+          const mergedSet = new Set<string>([
+            ...(symbolTargetsByTask.get(bestPair.keeperId) ?? []),
+            ...(symbolTargetsByTask.get(bestPair.absorbedId) ?? []),
+          ]);
+          symbolTargetsByTask.set(bestPair.keeperId, mergedSet);
+          symbolMappedSet.delete(bestPair.absorbedId);
+          symbolTargetsByTask.delete(bestPair.absorbedId);
+        }
+        mergeCount++;
+        progress = true;
+        break;
+      }
+    }
+  }
+
+  const remaining = dag.getRemainingTasks();
+  const remainingSymbolMapped = [...symbolMappedSet]
+    .filter(id => dag.taskMap.has(id))
+    .sort((a, b) => (dag.orderById.get(a) ?? 0) - (dag.orderById.get(b) ?? 0));
+
+  return {
+    tasks: remaining,
+    mergedTaskCount: options.tasks.length - remaining.length,
+    mergeCount,
+    symbolMappedTaskIds: remainingSymbolMapped,
+  };
+}
+
+function sourceDirOf(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/');
+  const lastSlash = normalized.lastIndexOf('/');
+  return lastSlash >= 0 ? normalized.slice(0, lastSlash) : '.';
+}
+
+function sharesSourceDirectory(a: MigrationTask, b: MigrationTask): boolean {
+  const aDirs = new Set(a.sourceFiles.map(sourceDirOf));
+  return b.sourceFiles.some(sf => aDirs.has(sourceDirOf(sf)));
+}
+
+function computeSafeParallelWidth(layerTasks: readonly MigrationTask[]): number {
+  if (layerTasks.length === 0) return 0;
+  const known = layerTasks.filter(t => t.targetFiles.length > 0);
+  if (known.length === 0) return 1;
+  return selectNonOverlappingBatch(known, t => t.targetFiles.map(normalizeTargetFileKey)).length;
+}
+
+function simulatedSafeParallelWidthAfterMerge(
+  unitLayerTasks: readonly MigrationTask[],
+  aId: string,
+  bId: string,
+): number {
+  const a = unitLayerTasks.find(t => t.id === aId)!;
+  const b = unitLayerTasks.find(t => t.id === bId)!;
+  const mergedTargets = [...new Set([...a.targetFiles, ...b.targetFiles])];
+  const simulated: MigrationTask[] = [];
+  for (const t of unitLayerTasks) {
+    if (t.id === bId) continue;
+    if (t.id === aId) {
+      simulated.push({ ...t, targetFiles: mergedTargets });
+    } else {
+      simulated.push(t);
+    }
+  }
+  return computeSafeParallelWidth(simulated);
+}
+
+/**
+ * Parallelism-preserving small-task sibling batching (#343).
+ *
+ * Folds remaining small sibling tasks (actual lines <= `smallTaskMaxLines`) in
+ * the same compilation unit and topological layer into cohesive multi-file
+ * tasks up to `batchMaxLines` / `batchMaxSymbols`, while strictly enforcing:
+ *  - Never merging tasks explicitly split via Phase 3.5 `symbolTargetMappings` (#338).
+ *  - Never crossing compilation-unit boundaries, never merging `[stubs]` tasks,
+ *    never mixing different SCC stub/impl semantics, and never introducing cycles.
+ *  - Preserving at least `maxParallelAgents` independent tasks (and safe
+ *    non-overlapping stage width) in each `(compilationUnit, layer)` whenever
+ *    the layer has enough work so Phase 4 concurrency is never reduced.
+ */
+export function coalesceSmallSiblingTasks(
+  options: SmallTaskBatchingOptions,
+): SmallTaskBatchingResult {
+  const parallelFloor = Math.max(1, options.maxParallelAgents);
+  const smallTaskMaxLines = options.smallTaskMaxLines ?? DEFAULT_SMALL_TASK_MAX_LINES;
+  const batchMaxLines = options.batchMaxLines ?? DEFAULT_SMALL_TASK_BATCH_MAX_LINES;
+  const batchMaxSymbols = options.batchMaxSymbols ?? DEFAULT_SMALL_TASK_BATCH_MAX_SYMBOLS;
+  const protectedSymbolMapped = new Set<string>(options.symbolMappedTaskIds ?? []);
+
+  const dag = createTaskDagContraction(options.tasks);
+  if (dag.clonedTasks.length <= 1) {
+    return { tasks: dag.getRemainingTasks(), mergedTaskCount: 0, mergeCount: 0 };
+  }
+
+  // Track tasks that originated as eligible small tasks so balanced multi-file
+  // batches can keep absorbing small siblings up to `batchMaxLines`.
+  const eligibleSmallIds = new Set<string>();
+  for (const task of dag.clonedTasks) {
+    if (dag.stubsTaskIds.has(task.id)) continue;
+    if (dag.cyclicTaskIds.has(task.id)) continue;
+    if (protectedSymbolMapped.has(task.id)) continue;
+    if (task.targetFiles.length === 0) continue;
+    const lines = taskActualLines(task);
+    if (lines > 0 && lines <= smallTaskMaxLines) {
+      eligibleSmallIds.add(task.id);
+    }
+  }
+
+  if (eligibleSmallIds.size < 2) {
+    return { tasks: dag.getRemainingTasks(), mergedTaskCount: 0, mergeCount: 0 };
+  }
+
+  const layers = computeTopologicalLayers(
+    stripSccInternalDependencies(dag.clonedTasks, dag.sccs),
+    { missingDependencyPolicy: 'ignore' },
+  );
+
+  let mergeCount = 0;
+
+  for (const layer of layers) {
+    if (layer.length <= parallelFloor) continue;
+
+    // Partition layer by compilation unit so merges never cross unit boundaries
+    // and each unit's own layer preserves the parallelism floor.
+    const byUnit = new Map<string, string[]>();
+    for (const task of layer) {
+      const unitKey = task.compilationUnit ?? '';
+      const list = byUnit.get(unitKey) ?? [];
+      list.push(task.id);
+      byUnit.set(unitKey, list);
+    }
+
+    for (const unitLayerIds of byUnit.values()) {
+      if (unitLayerIds.length <= parallelFloor) continue;
+
+      const liveIds = unitLayerIds.filter(id => dag.taskMap.has(id));
+      const initialParallelWidth = computeSafeParallelWidth(
+        liveIds.map(id => dag.taskMap.get(id)!),
+      );
+      const minParallelWidth = Math.min(initialParallelWidth, parallelFloor);
+
+      // Compute an ideal target bin size that balances across `parallelFloor`
+      // when concurrency is the binding constraint while packing tightly up to
+      // `batchMaxLines` when the line cap is the binding constraint.
+      const initialEligibleIds = liveIds.filter(id => eligibleSmallIds.has(id));
+      const nonEligibleCount = liveIds.length - initialEligibleIds.length;
+      const totalEligibleLines = initialEligibleIds.reduce(
+        (sum, id) => sum + taskActualLines(dag.taskMap.get(id)!),
+        0,
+      );
+      const targetEligibleBins = Math.max(1, parallelFloor - nonEligibleCount);
+      const minBinsByCap = Math.max(1, Math.ceil(totalEligibleLines / batchMaxLines));
+      const targetBins = Math.max(targetEligibleBins, minBinsByCap);
+      const idealBinLines = Math.min(batchMaxLines, Math.ceil(totalEligibleLines / targetBins));
+
+      while (liveIds.length > parallelFloor) {
+        const eligibleLive = liveIds
+          .filter(id => eligibleSmallIds.has(id) && dag.taskMap.has(id))
+          .sort((a, b) =>
+            taskActualLines(dag.taskMap.get(a)!) - taskActualLines(dag.taskMap.get(b)!)
+            || dag.orderById.get(a)! - dag.orderById.get(b)!,
+          );
+        if (eligibleLive.length < 2) break;
+
+        const currentLayerTasks = liveIds.map(id => dag.taskMap.get(id)!);
+        let bestPair: {
+          keeperId: string;
+          absorbedId: string;
+          sameDir: boolean;
+          fitsIdeal: boolean;
+          combinedLines: number;
+          orderKey: number;
+        } | undefined;
+
+        for (let i = 0; i < eligibleLive.length; i++) {
+          const aId = eligibleLive[i]!;
+          const a = dag.taskMap.get(aId)!;
+          for (let j = i + 1; j < eligibleLive.length; j++) {
+            const bId = eligibleLive[j]!;
+            const b = dag.taskMap.get(bId)!;
+
+            if (dag.stubsDepSignature(aId) !== dag.stubsDepSignature(bId)) continue;
+            const combinedLines = estimateCombinedTaskLines(a, b);
+            if (combinedLines > batchMaxLines) continue;
+            if (combinedTaskSymbolCount(a, b) > batchMaxSymbols) continue;
+            if (dag.wouldCreateCycle(aId, bId)) continue;
+
+            const [keeperId, absorbedId] = dag.orderById.get(aId)! <= dag.orderById.get(bId)!
+              ? [aId, bId]
+              : [bId, aId];
+            const simulatedWidth = simulatedSafeParallelWidthAfterMerge(
+              currentLayerTasks,
+              keeperId,
+              absorbedId,
+            );
+            if (simulatedWidth < minParallelWidth) continue;
+
+            const sameDir = sharesSourceDirectory(a, b);
+            const fitsIdeal = combinedLines <= idealBinLines;
+            const orderKey = dag.orderById.get(keeperId)! * dag.clonedTasks.length + dag.orderById.get(absorbedId)!;
+
+            const better = !bestPair
+              || (sameDir && !bestPair.sameDir)
+              || (sameDir === bestPair.sameDir && fitsIdeal && !bestPair.fitsIdeal)
+              || (
+                sameDir === bestPair.sameDir
+                && fitsIdeal === bestPair.fitsIdeal
+                && (fitsIdeal
+                  ? combinedLines > bestPair.combinedLines
+                  : combinedLines < bestPair.combinedLines)
+              )
+              || (
+                sameDir === bestPair.sameDir
+                && fitsIdeal === bestPair.fitsIdeal
+                && combinedLines === bestPair.combinedLines
+                && orderKey < bestPair.orderKey
+              );
+            if (better) {
+              bestPair = { keeperId, absorbedId, sameDir, fitsIdeal, combinedLines, orderKey };
+            }
+          }
+        }
+
+        if (!bestPair) break;
+
+        dag.contract(bestPair.keeperId, bestPair.absorbedId);
+        eligibleSmallIds.delete(bestPair.absorbedId);
+        const removeIdx = liveIds.indexOf(bestPair.absorbedId);
+        if (removeIdx >= 0) liveIds.splice(removeIdx, 1);
+        mergeCount++;
+      }
+    }
+  }
+
+  const remaining = dag.getRemainingTasks();
+  return {
+    tasks: remaining,
+    mergedTaskCount: options.tasks.length - remaining.length,
+    mergeCount,
+  };
+}
+
+/**
+ * Combined post-Phase-3.5 coalescing pipeline (#343):
+ *   1. Cycle-aware target-file coalescing for tasks still sharing `targetFiles`
+ *      after `remapTasksFromInterfaceContracts`.
+ *   2. Parallelism-preserving small-task sibling batching within the same
+ *      compilation unit and topological layer.
+ *
+ * Strictly preserves `#338` `symbolTargetMappings` / `facadeFiles`, compilation
+ * unit boundaries, `[stubs]` semantics, DAG acyclicity, and `maxParallelAgents`
+ * layer concurrency.
+ */
+export function coalescePostContractTasks(
+  options: PostContractCoalesceOptions,
+): PostContractCoalesceResult {
+  const coalesceMaxLines = options.coalesceMaxLines
+    ?? Math.max(options.maxLinesPerTask, DEFAULT_COALESCE_MAX_LINES);
+  const coalesceMaxSymbols = options.coalesceMaxSymbols ?? DEFAULT_COALESCE_MAX_SYMBOLS;
+  const smallTaskMaxLines = options.smallTaskMaxLines ?? DEFAULT_SMALL_TASK_MAX_LINES;
+  const smallTaskBatchMaxLines = options.smallTaskBatchMaxLines
+    ?? Math.min(coalesceMaxLines, Math.max(options.maxLinesPerTask, DEFAULT_SMALL_TASK_BATCH_MAX_LINES));
+  const smallTaskBatchMaxSymbols = options.smallTaskBatchMaxSymbols ?? DEFAULT_SMALL_TASK_BATCH_MAX_SYMBOLS;
+
+  const targetPass = coalesceTasksByTargetFiles({
+    tasks: options.tasks,
+    maxLines: coalesceMaxLines,
+    maxSymbols: coalesceMaxSymbols,
+    symbolMappedTaskIds: options.symbolMappedTaskIds,
+    symbolMappedTargetsByTask: options.symbolMappedTargetsByTask,
+  });
+
+  const smallPass = coalesceSmallSiblingTasks({
+    tasks: targetPass.tasks,
+    maxParallelAgents: options.maxParallelAgents,
+    smallTaskMaxLines,
+    batchMaxLines: smallTaskBatchMaxLines,
+    batchMaxSymbols: smallTaskBatchMaxSymbols,
+    symbolMappedTaskIds: targetPass.symbolMappedTaskIds,
+  });
+
+  return {
+    tasks: smallPass.tasks,
+    targetFileMerges: targetPass.mergeCount,
+    smallTaskMerges: smallPass.mergeCount,
+    totalMergedTasks: targetPass.mergedTaskCount + smallPass.mergedTaskCount,
+  };
 }

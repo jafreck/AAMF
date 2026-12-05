@@ -15,9 +15,21 @@ import {
   defineScenario,
 } from './common.js';
 
+export const FinalParityCoverageEntrySchema = z.object({
+  scopeId: z.string().min(1),
+  target: z.string().min(1).optional(),
+  status: z.enum(['passed', 'failed', 'not-checked']),
+  evidence: z.string().min(1).optional(),
+  reason: z.string().min(1).optional(),
+});
+
+export type FinalParityCoverageEntry = z.infer<typeof FinalParityCoverageEntrySchema>;
+
 export const FinalParityCheckerSchema = AamfOutputBase.extend({
   fixes: z.array(z.object({
+    id: z.string().min(1).optional(),
     severity: z.enum(['critical', 'major', 'minor']).default('major'),
+    confidence: z.enum(['high', 'medium', 'low']).optional(),
     description: z.string().min(1),
     details: z.string(),
     sourceFile: z.string().min(1),
@@ -26,6 +38,7 @@ export const FinalParityCheckerSchema = AamfOutputBase.extend({
     sourceLocation: z.string(),
     targetLocation: z.string().optional(),
   })).default([]),
+  coverage: z.array(FinalParityCoverageEntrySchema).default([]),
 });
 
 export const E2eSuiteBriefSchema = z.object({
@@ -51,10 +64,22 @@ export const finalParityCheckerScenario = defineScenario({
   description: 'Performs a comprehensive post-migration audit to ensure the entire migrated codebase is complete with no gaps, stubs, or behavioral differences.',
   payloadSchema: z.object({
     scope: z.object({
+      scopeId: z.string().min(1).optional(),
+      kind: z.enum(['whole-repo', 'unit', 'shard', 'workspace']).optional(),
       unitId: z.string().min(1).optional(),
       unitName: z.string().min(1).optional(),
       targetPath: z.string().min(1).optional(),
       sourceFiles: PathArraySchema.optional(),
+      targetFiles: PathArraySchema.optional(),
+      lineRanges: z.array(z.object({
+        sourceFile: z.string().min(1),
+        start: z.number().int().min(1),
+        end: z.number().int().min(1),
+        taskId: z.string().min(1).optional(),
+      })).optional(),
+      rootManifests: PathArraySchema.optional(),
+      crossUnitBoundaries: z.array(LooseObjectSchema).optional(),
+      exclusions: z.array(z.string()).optional(),
     }).passthrough().optional(),
     priorResolutions: z.array(LooseObjectSchema).optional(),
   }).passthrough(),
@@ -68,18 +93,42 @@ export const finalParityCheckerScenario = defineScenario({
     const out = helpers.config.target.outputPath;
     const scope = helpers.isRecord(payload?.scope) ? payload.scope : undefined;
     if (scope) {
+      const kind = typeof scope.kind === 'string' ? scope.kind : undefined;
+      if (kind === 'whole-repo') {
+        return {
+          inputFiles: [src, out, ...helpers.getPlanningContextFiles()],
+          outputPath: out,
+        };
+      }
       const scopedSourceFiles = helpers.getStringArray(scope.sourceFiles)
         .filter(file => file.length > 0)
         .map(file => helpers.resolveSourcePath(file));
+      const scopedTargetFiles = helpers.getStringArray(scope.targetFiles)
+        .filter(file => file.length > 0)
+        .map(file => helpers.resolveTargetPath(file));
       const targetPath = typeof scope.targetPath === 'string' && scope.targetPath.length > 0
         ? helpers.resolveTargetPath(scope.targetPath)
         : out;
       const unitId = typeof scope.unitId === 'string' && scope.unitId.length > 0
         ? scope.unitId
         : undefined;
+
+      if (kind === 'workspace') {
+        return {
+          inputFiles: [
+            ...scopedSourceFiles,
+            ...scopedTargetFiles,
+            out,
+            ...helpers.getPlanningContextFiles(),
+          ],
+          outputPath: out,
+        };
+      }
+
       return {
         inputFiles: [
           ...(scopedSourceFiles.length > 0 ? scopedSourceFiles : [src]),
+          ...scopedTargetFiles,
           targetPath,
           ...helpers.getPlanningContextFiles(unitId),
         ],

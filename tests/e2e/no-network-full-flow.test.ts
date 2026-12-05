@@ -184,6 +184,7 @@ describe('deterministic no-network full flow', () => {
       'aamf-migration/phase-3-strategy',
       'aamf-migration/phase-3-reproject',
       'aamf-migration/phase-3-scaffold',
+      'aamf-migration/final-parity-entry-gate',
       'aamf-migration/final-parity-loop',
       'aamf-migration/final-parity-convergence-gate',
       'aamf-migration/e2e-suite-batches',
@@ -277,8 +278,8 @@ describe('deterministic no-network full flow', () => {
         return {
           ...defaultOutput,
           fixes: [{
-            description: 'Injected blocking parity gap',
-            details: 'The deterministic harness keeps this gap open for convergence testing.',
+            description: `Injected blocking parity gap #${finalParityChecks}`,
+            details: 'The deterministic harness rotates gaps across iterations for convergence testing.',
             sourceFile: join(fixture.root, 'source', 'calculator.py'),
             targetFile: join(fixture.targetDir, 'calculator.ts'),
             sourceLocation: 'calculator.py:1-2',

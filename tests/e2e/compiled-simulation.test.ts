@@ -155,9 +155,9 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
       expect(tasks.some(t => t.dependencies.length > 0)).toBe(true);
       assertDagExecutionOrder(tasks, launcher.traces, executionMode);
 
-      // 5. Verify chunked multi-unit Phase 5 final-parity-checker (once per compilation unit)
+      // 5. Verify chunked multi-unit Phase 5 final-parity-checker (once per compilation unit + workspace)
       const phase5Checkers = launcher.invocations.filter(i => i.agent === 'final-parity-checker');
-      expect(phase5Checkers.map(i => i.workItemId).sort()).toEqual(['app', 'core']);
+      expect(phase5Checkers.map(i => i.workItemId).sort()).toEqual(['app', 'core', 'workspace']);
 
       // 6. Verify differential oracle captured expected & verified actual identically
       const oracleDir = join(paths.artifactsDir, 'oracle');

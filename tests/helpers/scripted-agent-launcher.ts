@@ -121,10 +121,21 @@ export class ScriptedAgentLauncher {
         }
         break;
       }
+      case 'parity-failure-resolver': {
+        if (context.phase === 5) {
+          const targetFiles = this.stringArray(context.payload?.targetFiles);
+          const editSeq = this.invocations.length;
+          for (const targetFile of targetFiles) {
+            const path = this.resolveTargetFile(context, targetFile);
+            const symbol = (context.taskId ?? 'fix').replace(/[^a-zA-Z0-9_$]/g, '_');
+            await write(path, `export const ${symbol}_phase5_${editSeq} = true;\n`);
+          }
+        }
+        break;
+      }
       case 'e2e-test-crafter':
       case 'adjudicator':
       case 'parity-verifier':
-      case 'parity-failure-resolver':
       case 'final-parity-checker':
       case 'idiomatic-reviewer':
       case 'idiomatic-planner':
@@ -174,7 +185,21 @@ export class ScriptedAgentLauncher {
       return { ...base, parity: 'pass', issues: [] };
     }
     if (context.agent === 'final-parity-checker') {
-      return { ...base, fixes: [] };
+      const scope = this.record(context.payload?.scope);
+      const scopeId = typeof scope?.scopeId === 'string' && scope.scopeId.length > 0
+        ? scope.scopeId
+        : (context.taskId || 'whole-repo');
+      return {
+        ...base,
+        fixes: [],
+        coverage: [
+          {
+            scopeId,
+            status: 'passed',
+            evidence: `Verified assigned scope ${scopeId}`,
+          },
+        ],
+      };
     }
     if (context.agent === 'idiomatic-reviewer') {
       return { ...base, issues: [] };
