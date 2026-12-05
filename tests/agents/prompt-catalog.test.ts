@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ACTIVE_AGENT_NAMES, AGENT_REGISTRY } from '../../src/agents/registry.js';
 import {
   MAX_SCENARIO_PROMPT_BYTES,
+  SCENARIO_CONTRACT,
   ScenarioPromptCatalog,
   clearScenarioPromptCatalogCache,
   resolveTemplateDirectives,
@@ -73,6 +74,9 @@ describe('ScenarioPromptCatalog', () => {
 
   it('computes deterministic SHA-256 and UTF-8 byte metadata', async () => {
     const prompt = (await ScenarioPromptCatalog.load()).get('code-migrator');
+    expect(prompt.contract).toBe(SCENARIO_CONTRACT);
+    expect(prompt.instructions).toBe(`${prompt.contract}\n\n${prompt.roleInstructions}\n`);
+    expect(prompt.roleInstructions).not.toContain('# AAMF Scenario Contract');
     expect(prompt.sha256).toBe(createHash('sha256').update(prompt.instructions, 'utf-8').digest('hex'));
     expect(prompt.byteLength).toBe(Buffer.byteLength(prompt.instructions, 'utf-8'));
     expect(prompt.byteLength).toBeLessThanOrEqual(MAX_SCENARIO_PROMPT_BYTES);

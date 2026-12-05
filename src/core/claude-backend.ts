@@ -12,7 +12,7 @@ import type { AgentResult, ScenarioCapability } from '../agents/types.js';
 import type { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
 import {
   PHASE4_EXCLUDED_LORE_TOOLS,
-  buildScenarioInvocationRequest,
+  assembleScenarioInvocation,
   getAuthorizedMcpServers,
   isPhase4SlimLoreInvocation,
   requireAgentName,
@@ -116,10 +116,11 @@ export class AamfClaudeBackend implements AgentBackend {
       ...Object.keys(mcpServers ?? {}).map(name => `mcp__${name}__*`),
     ];
 
+    const { systemPrompt, prompt } = assembleScenarioInvocation(scenario, invocation, worktreePath);
     const enrichedInvocation: FrameworkInvocation = {
       ...invocation,
-      systemPrompt: scenario.instructions,
-      prompt: buildScenarioInvocationRequest(invocation, worktreePath),
+      systemPrompt,
+      prompt,
       builtInTools,
       allowedTools,
       disallowedTools: [...CLAUDE_DELEGATION_TOOLS, ...disallowedLoreTools],

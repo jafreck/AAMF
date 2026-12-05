@@ -9,6 +9,7 @@
 import { z } from 'zod';
 import { AamfOutputBase } from '../agent-output-schemas.js';
 import {
+  InlineContextSectionSchema,
   LooseObjectSchema,
   PathArraySchema,
   RemediationContextSchema,
@@ -56,6 +57,7 @@ export const codeMigratorScenario = defineScenario({
     remediationContext: RemediationContextSchema.optional(),
     kbEntry: z.string().optional(),
     taskPlanSlice: z.string().optional(),
+    inlineContextSections: z.array(InlineContextSectionSchema).optional(),
   }).passthrough(),
   outputSchema: CodeMigratorSchema,
   artifactPolicy: 'required',
@@ -63,7 +65,14 @@ export const codeMigratorScenario = defineScenario({
   phases: [4, 5],
   capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
   buildContext: ({ taskId, payload, helpers }) => {
-    const { sourceFiles, targetFiles, readOnlyContextFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, true);
+    const { sourceFiles, targetFiles, readOnlyContextFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, {
+      includeTaskPlanSlice: true,
+      includeStrategy: true,
+      includeAdjudication: true,
+      includeContracts: true,
+      includeKbIndex: true,
+      includeKbPatterns: true,
+    });
     const taskScope = helpers.getTaskScope(payload);
     const remediationContext = helpers.getRemediationContext(payload);
     return {
@@ -95,6 +104,7 @@ export const parityVerifierScenario = defineScenario({
     priorAttempts: z.array(LooseObjectSchema).optional(),
     lastResolution: LooseObjectSchema.optional(),
     modifiedFiles: PathArraySchema.optional(),
+    inlineContextSections: z.array(InlineContextSectionSchema).optional(),
   }).passthrough(),
   outputSchema: ParityVerifierSchema,
   artifactPolicy: 'structured-only',
@@ -103,13 +113,25 @@ export const parityVerifierScenario = defineScenario({
   phases: [4],
   capabilities: capabilities('read', 'search', 'execute', 'source-kb', 'target-kb'),
   buildContext: ({ taskId, payload, helpers }) => {
-    const { sourceFiles, targetFiles, readOnlyContextFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, true);
-    const taskScope = helpers.getTaskScope(payload);
     const priorIssues = Array.isArray(payload?.priorIssues) ? payload.priorIssues : undefined;
     const priorAttempts = Array.isArray(payload?.priorAttempts) ? payload.priorAttempts : undefined;
     const lastResolution = payload?.lastResolution && typeof payload.lastResolution === 'object' && !Array.isArray(payload.lastResolution)
       ? payload.lastResolution as Record<string, unknown>
       : undefined;
+    const isRecheck = Boolean(
+      (priorIssues && priorIssues.length > 0)
+      || (priorAttempts && priorAttempts.length > 0)
+      || (lastResolution && Object.keys(lastResolution).length > 0),
+    );
+    const { sourceFiles, targetFiles, readOnlyContextFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, {
+      includeTaskPlanSlice: true,
+      includeStrategy: !isRecheck,
+      includeAdjudication: !isRecheck,
+      includeContracts: true,
+      includeKbIndex: false,
+      includeKbPatterns: !isRecheck,
+    });
+    const taskScope = helpers.getTaskScope(payload);
     const modifiedFiles = helpers.getStringArray(payload?.modifiedFiles);
     return {
       inputFiles,
@@ -136,10 +158,12 @@ export const testWriterScenario = defineScenario({
     taskId: z.string().min(1),
     sourceFiles: PathArraySchema.optional(),
     targetFiles: PathArraySchema.optional(),
+    readOnlyContextFiles: PathArraySchema.optional(),
     testType: z.enum(['unit', 'e2e']),
     e2eSuiteBrief: LooseObjectSchema.optional(),
     testCommand: z.string().optional(),
     taskScope: TaskScopeSchema.optional(),
+    inlineContextSections: z.array(InlineContextSectionSchema).optional(),
   }).passthrough(),
   outputSchema: TestWriterSchema,
   artifactPolicy: 'structured-only',
@@ -170,7 +194,14 @@ export const testWriterScenario = defineScenario({
         },
       };
     }
-    const { sourceFiles, targetFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, false);
+    const { sourceFiles, targetFiles, readOnlyContextFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, {
+      includeTaskPlanSlice: false,
+      includeStrategy: false,
+      includeAdjudication: false,
+      includeContracts: true,
+      includeKbIndex: false,
+      includeKbPatterns: false,
+    });
     const taskScope = helpers.getTaskScope(payload);
     const parityReport = typeof payload?.parityReport === 'string' && payload.parityReport.length > 0
       ? [payload.parityReport]
@@ -180,12 +211,19 @@ export const testWriterScenario = defineScenario({
         ? payload.testCommand
         : helpers.config.target.testCommand;
     return {
-      inputFiles: [...sourceFiles, ...targetFiles, ...parityReport, ...inputFiles.slice(sourceFiles.length + targetFiles.length)],
+      inputFiles: Array.from(new Set([
+        ...sourceFiles,
+        ...targetFiles,
+        ...readOnlyContextFiles,
+        ...parityReport,
+        ...inputFiles,
+      ])),
       outputPath: out,
       agentPayload: {
         taskId,
         sourceFiles,
         targetFiles,
+        ...(readOnlyContextFiles.length > 0 ? { readOnlyContextFiles } : {}),
         testType: payload?.testType ?? 'unit',
         e2eSuiteBrief: undefined,
         ...(effectiveTestCommand ? { testCommand: effectiveTestCommand } : {}),
@@ -202,11 +240,13 @@ export const parityFailureResolverScenario = defineScenario({
     taskId: z.string().min(1),
     sourceFiles: PathArraySchema,
     targetFiles: PathArraySchema,
+    readOnlyContextFiles: PathArraySchema.optional(),
     failureType: z.string().optional(),
     failureReport: z.string().optional(),
     attemptNumber: z.number().int().min(1),
     taskScope: TaskScopeSchema.optional(),
     remediationContext: RemediationContextSchema.optional(),
+    inlineContextSections: z.array(InlineContextSectionSchema).optional(),
   }).passthrough(),
   outputSchema: ParityFailureResolverSchema,
   artifactPolicy: 'structured-only',
@@ -214,7 +254,14 @@ export const parityFailureResolverScenario = defineScenario({
   phases: [4, 5, 6, 7],
   capabilities: capabilities('read', 'search', 'write', 'execute', 'source-kb', 'target-kb'),
   buildContext: ({ taskId, payload, helpers }) => {
-    const { sourceFiles, targetFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, false);
+    const { sourceFiles, targetFiles, readOnlyContextFiles, inputFiles } = helpers.extractPhase4TaskInputs(payload, {
+      includeTaskPlanSlice: false,
+      includeStrategy: true,
+      includeAdjudication: true,
+      includeContracts: true,
+      includeKbIndex: false,
+      includeKbPatterns: true,
+    });
     const taskScope = helpers.getTaskScope(payload);
     const remediationContext = helpers.getRemediationContext(payload);
     return {
@@ -224,6 +271,7 @@ export const parityFailureResolverScenario = defineScenario({
         taskId,
         sourceFiles,
         targetFiles,
+        ...(readOnlyContextFiles.length > 0 ? { readOnlyContextFiles } : {}),
         failureType: payload?.failureType,
         failureReport: payload?.failureReport,
         attemptNumber: payload?.attemptNumber ?? 1,

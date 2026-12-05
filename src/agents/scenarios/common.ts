@@ -37,6 +37,13 @@ export const PathArraySchema = z.array(z.string().min(1));
 export const StringArraySchema = z.array(z.string());
 export const LooseObjectSchema = z.object({}).passthrough();
 
+export const InlineContextSectionSchema = z.object({
+  title: z.string().min(1),
+  content: z.string(),
+});
+
+export type InlineContextSection = z.infer<typeof InlineContextSectionSchema>;
+
 export const TaskScopeSchema = z.object({
   description: z.string().optional(),
   acceptanceCriteria: StringArraySchema.optional(),
@@ -108,9 +115,19 @@ export const AgentContextBaseSchema = z.object({
   guidance: z.array(z.string().min(1)).optional(),
   buildProfiles: z.array(SourceBuildProfileSchema).optional(),
   nonCodeAssets: z.array(SourceNonCodeAssetSchema).optional(),
+  inlineContextSections: z.array(InlineContextSectionSchema).optional(),
 });
 
 // ─── Shared Context-Construction Helpers ─────────────────────────────────────
+
+export interface Phase4TaskInputOptions {
+  includeTaskPlanSlice?: boolean;
+  includeStrategy?: boolean;
+  includeAdjudication?: boolean;
+  includeContracts?: boolean;
+  includeKbIndex?: boolean;
+  includeKbPatterns?: boolean;
+}
 
 export interface ScenarioContextParts {
   inputFiles: string[];
@@ -132,7 +149,7 @@ export interface ScenarioContextHelpers {
   getPlanningContextFiles(compilationUnit?: string): string[];
   extractPhase4TaskInputs(
     payload: Record<string, unknown> | undefined,
-    includeTaskPlanSlice: boolean,
+    options?: boolean | Phase4TaskInputOptions,
   ): { sourceFiles: string[]; targetFiles: string[]; readOnlyContextFiles: string[]; inputFiles: string[] };
   buildExecutionStrategy(): ExecutionStrategy;
 }
@@ -212,18 +229,23 @@ export function createScenarioContextHelpers(
   const getTaskScope = (payload?: Record<string, unknown>): Record<string, unknown> | undefined =>
     isRecord(payload?.taskScope) ? (payload!.taskScope as Record<string, unknown>) : undefined;
 
-  const getPlanningContextFiles = (compilationUnit?: string): string[] => {
+  const getPlanningContextFiles = (
+    compilationUnit?: string,
+    opts?: { includeStrategy?: boolean; includeAdjudication?: boolean; includeContracts?: boolean },
+  ): string[] => {
+    const includeStrategy = opts?.includeStrategy ?? true;
+    const includeAdjudication = opts?.includeAdjudication ?? true;
+    const includeContracts = opts?.includeContracts ?? true;
     const unitContractSlice = compilationUnit
       ? resolveUnitContractSlicePath(paths.artifactsPlanningDir, compilationUnit)
       : undefined;
     const contractFile = unitContractSlice && existsSync(unitContractSlice)
       ? unitContractSlice
       : join(paths.artifactsPlanningDir, 'interface-contracts.md');
-    const candidates = [
-      paths.strategyFile,
-      paths.adjudicationResultFile,
-      contractFile,
-    ];
+    const candidates: string[] = [];
+    if (includeStrategy) candidates.push(paths.strategyFile);
+    if (includeAdjudication) candidates.push(paths.adjudicationResultFile);
+    if (includeContracts) candidates.push(contractFile);
     const files: string[] = [];
     for (const candidate of candidates) {
       if (existsSync(candidate) && !files.includes(candidate)) files.push(candidate);
@@ -231,14 +253,24 @@ export function createScenarioContextHelpers(
     return files;
   };
 
-  const getPhase4ContextFiles = (taskPlanSlice?: string, compilationUnit?: string): string[] => {
+  const getPhase4ContextFiles = (
+    taskPlanSlice?: string,
+    compilationUnit?: string,
+    opts?: Phase4TaskInputOptions,
+  ): string[] => {
+    const includeKbIndex = opts?.includeKbIndex ?? true;
+    const includeKbPatterns = opts?.includeKbPatterns ?? true;
     const files: string[] = [];
     if (taskPlanSlice) files.push(taskPlanSlice);
-    files.push(...getPlanningContextFiles(compilationUnit));
-    for (const candidate of [
-      join(paths.knowledgeBaseDir, 'index.md'),
-      join(paths.knowledgeBaseDir, 'patterns.md'),
-    ]) {
+    files.push(...getPlanningContextFiles(compilationUnit, {
+      includeStrategy: opts?.includeStrategy,
+      includeAdjudication: opts?.includeAdjudication,
+      includeContracts: opts?.includeContracts,
+    }));
+    const kbCandidates: string[] = [];
+    if (includeKbIndex) kbCandidates.push(join(paths.knowledgeBaseDir, 'index.md'));
+    if (includeKbPatterns) kbCandidates.push(join(paths.knowledgeBaseDir, 'patterns.md'));
+    for (const candidate of kbCandidates) {
       if (existsSync(candidate)) files.push(candidate);
     }
     return files;
@@ -246,14 +278,17 @@ export function createScenarioContextHelpers(
 
   const extractPhase4TaskInputs = (
     payload: Record<string, unknown> | undefined,
-    includeTaskPlanSlice: boolean,
+    options: boolean | Phase4TaskInputOptions = false,
   ) => {
+    const resolvedOpts: Phase4TaskInputOptions = typeof options === 'boolean'
+      ? { includeTaskPlanSlice: options }
+      : options;
     const sourceFiles = getStringArray(payload?.sourceFiles);
     const targetFiles = getStringArray(payload?.targetFiles);
     const readOnlyContextFiles = getStringArray(payload?.readOnlyContextFiles)
       .filter(file => !targetFiles.includes(file));
     const taskPlanSlice =
-      includeTaskPlanSlice && typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
+      resolvedOpts.includeTaskPlanSlice && typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
         ? payload.taskPlanSlice
         : undefined;
     const taskScope = getTaskScope(payload);
@@ -264,7 +299,7 @@ export function createScenarioContextHelpers(
       ...sourceFiles,
       ...targetFiles,
       ...readOnlyContextFiles,
-      ...getPhase4ContextFiles(taskPlanSlice, compilationUnit),
+      ...getPhase4ContextFiles(taskPlanSlice, compilationUnit, resolvedOpts),
     ]));
     return {
       sourceFiles,

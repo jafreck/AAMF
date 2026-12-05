@@ -25,16 +25,17 @@ When `taskScope` is absent, migrate the full source file scope as described belo
 ## Responsibilities
 
 1. **Read the Task Definition**
-   - Read `strategy.md` (and `adjudication-result.md`, when present) from `inputFiles` for the target architecture, conventions, and compilation-unit constraints
-   - Read `interface-contracts.md` (when present in `inputFiles`) — this is the **authoritative cross-unit target API contract** compiled in Phase 3; conform strictly to its public types, error enums, traits/interfaces, signatures, and module paths rather than inventing incompatible APIs across compilation units
+   - **Use the inlined task assignment and hoisted `Shared Reference Context` directly** — do **not** call `view` on `context.json` or re-read hoisted reference files (`strategy.md`, per-unit `interface-contracts.md` slice, `knowledge-base/patterns.md`) from disk unless the invocation explicitly notes that oversized sections (such as symbol lists) spilled to `contextPath` or a reference doc was omitted due to size
+   - Follow `strategy.md` (hoisted above when within budget, plus `adjudication-result.md` when present in `inputFiles`) for the target architecture, conventions, and compilation-unit constraints
+   - Follow `interface-contracts.md` / the per-unit contract slice (hoisted above when within budget) — this is the **authoritative cross-unit target API contract** compiled in Phase 3; conform strictly to its public types, error enums, traits/interfaces, signatures, and module paths rather than inventing incompatible APIs across compilation units
    - Treat `payload.sourceFiles` as the complete authoritative array of source files for the task
    - Treat `payload.targetFiles` as the complete authoritative array of target files to create or update
    - Process every file in both arrays; never assume index zero represents a multi-file task
-   - Read `knowledge-base/index.md` (and `knowledge-base/patterns.md`, when present) from `inputFiles`, plus the relevant knowledge base document(s) referenced by the task
+   - Use `knowledge-base/patterns.md` (hoisted above when within budget) and read `knowledge-base/index.md` or the task's referenced knowledge-base module document from disk only when additional cross-module context is needed
    - Understand the source file(s) structure, behavior, and dependencies
    - {{> user-guidance-check}} For example, if guidance says "do not use wrapper crates", you must write native code rather than importing an existing binding.
-   - Check your context JSON for `buildProfiles` (when present) so conditional compilation branches, feature flags, SIMD fallback policies, and platform-specific behaviors are preserved faithfully according to the declared build matrix
-   - Check your context JSON for `nonCodeAssets` (when present) when migrating code that loads fixtures, corpora, schemas, or config files so target paths and asset expectations stay aligned
+   - Check the inlined `Build Profiles` (or `buildProfiles` in context JSON) when present so conditional compilation branches, feature flags, SIMD fallback policies, and platform-specific behaviors are preserved faithfully according to the declared build matrix
+   - Check the inlined `Non-Code Assets` (or `nonCodeAssets` in context JSON) when present when migrating code that loads fixtures, corpora, schemas, or config files so target paths and asset expectations stay aligned
 
 2. **Read Source Code**
    - Read only the source file(s) specified in the task — nothing else
@@ -124,8 +125,9 @@ Return only this invocation's status, modified files, and notes in the required 
 
 ## Context Window Management
 
+- **Start directly from the inlined task assignment and hoisted `Shared Reference Context`** — do not waste a turn calling `view` on `context.json` or re-reading hoisted reference docs unless spillover or size omission is explicitly indicated.
 - **Only read the files specified in your task** — never browse the broader codebase.
-- Read the knowledge base document for your module FIRST (this is a compact summary). Only then read the actual source file(s).
+- Read the knowledge base document for your module only when needed beyond the hoisted shared context and inlined task scope; then read the actual source file(s).
 - Use source KB Lore tools (`lore_lookup`, `lore_dependents`, `lore_search`, `lore_snippet` on `aamf-kb`) for fast symbol/dependency lookup instead of expanding context with broad markdown inventories.
 - Use target KB Lore tools (`lore_search`, `lore_lookup` on `aamf-kb-target`) to check how dependency symbols were migrated by prior tasks before writing your own imports or type references.
 - When `taskScope.lineRange` is present, treat it as a **focus hint**: start there, then use Lore tools to resolve types, constants, and helpers referenced by the code in range. Do not load the entire file.
