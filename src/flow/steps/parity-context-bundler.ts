@@ -193,30 +193,24 @@ export function mergeLineWindows(windows: readonly LineWindow[]): LineWindow[] {
 
 async function resolveVerifiedFileInsideRoot(
   candidateAbs: string,
-  rootAbs: string,
   realRoot: string,
 ): Promise<{ absPath: string; displayPath: string } | undefined> {
-  if (!isPathInsideRoot(rootAbs, candidateAbs) && !isPathInsideRoot(realRoot, candidateAbs)) {
-    return undefined;
-  }
-  let st;
-  try {
-    st = await lstat(candidateAbs);
-  } catch {
-    return undefined;
-  }
-  if (!st.isFile() && !st.isSymbolicLink()) return undefined;
-
   let realCandidate: string;
   try {
     realCandidate = await realpath(candidateAbs);
+  } catch {
+    return undefined;
+  }
+
+  if (!isPathInsideRoot(realRoot, realCandidate)) return undefined;
+
+  try {
     const targetStat = await lstat(realCandidate);
     if (!targetStat.isFile() || targetStat.size > MAX_READABLE_FILE_BYTES) return undefined;
   } catch {
     return undefined;
   }
 
-  if (!isPathInsideRoot(realRoot, realCandidate)) return undefined;
   const rel = relative(realRoot, realCandidate).replaceAll('\\', '/');
   if (!rel || rel === '.' || rel.startsWith('..')) return undefined;
   return { absPath: realCandidate, displayPath: rel };
@@ -248,12 +242,12 @@ export async function resolveSafeFilePath(
   const primaryCandidate = isAbsolute(normalizedInput)
     ? resolve(normalizedInput)
     : resolve(rootAbs, normalizedInput);
-  const primaryMatch = await resolveVerifiedFileInsideRoot(primaryCandidate, rootAbs, realRoot);
+  const primaryMatch = await resolveVerifiedFileInsideRoot(primaryCandidate, realRoot);
   if (primaryMatch) return primaryMatch;
 
   if (projectRoot && !isAbsolute(normalizedInput)) {
     const projectCandidate = resolve(projectRoot, normalizedInput);
-    return resolveVerifiedFileInsideRoot(projectCandidate, rootAbs, realRoot);
+    return resolveVerifiedFileInsideRoot(projectCandidate, realRoot);
   }
 
   return undefined;
@@ -554,6 +548,65 @@ export async function buildResolverInlineContextSections(
   return sections;
 }
 
+async function normalizeExplicitDiffPaths(
+  rawPaths: readonly string[],
+  targetRoot: string,
+  projectRoot?: string,
+): Promise<string[]> {
+  const targetRootAbs = resolve(targetRoot);
+  const realTargetRoot = await realpath(targetRootAbs).catch(() => targetRootAbs);
+  const realProjectRoot = projectRoot ? await realpath(resolve(projectRoot)).catch(() => resolve(projectRoot)) : undefined;
+  const result: string[] = [];
+
+  for (const rawPath of rawPaths) {
+    const trimmed = rawPath.trim();
+    if (!trimmed) continue;
+    if (process.platform !== 'win32' && isWindowsDrivePath(trimmed)) {
+      result.push(trimmed);
+      continue;
+    }
+    const posixInput = trimmed.replaceAll('\\', '/');
+    if (isAbsolute(posixInput) || !projectRoot) {
+      result.push(trimmed);
+      continue;
+    }
+
+    const targetCandidate = resolve(targetRootAbs, posixInput);
+    const targetCandidateExists = isPathInsideRoot(targetRootAbs, targetCandidate)
+      && await lstat(targetCandidate).then(() => true).catch(() => false);
+    if (targetCandidateExists) {
+      result.push(trimmed);
+      continue;
+    }
+
+    const projectCandidate = resolve(projectRoot, posixInput);
+    if (isPathInsideRoot(targetRootAbs, projectCandidate)) {
+      result.push(projectCandidate);
+      continue;
+    }
+    if (isPathInsideRoot(realTargetRoot, projectCandidate)) {
+      result.push(projectCandidate);
+      continue;
+    }
+    if (realProjectRoot) {
+      const realProjectCandidate = resolve(realProjectRoot, posixInput);
+      if (isPathInsideRoot(realTargetRoot, realProjectCandidate)) {
+        result.push(realProjectCandidate);
+        continue;
+      }
+    }
+    const resolvedProjectCandidate = await realpath(projectCandidate).catch(() => undefined);
+    if (resolvedProjectCandidate && isPathInsideRoot(realTargetRoot, resolvedProjectCandidate)) {
+      result.push(resolvedProjectCandidate);
+      continue;
+    }
+
+    result.push(trimmed);
+  }
+
+  return result;
+}
+
 /**
  * Build deterministic `inlineContextSections` for `parity-verifier [parity-recheck]`:
  * exact pre-resolver vs. post-resolver unified shadow-Git diff plus cited source
@@ -570,10 +623,10 @@ export async function buildRecheckInlineContextSections(
     .map(issue => issue.sourceLocation)
     .filter((loc): loc is string => typeof loc === 'string' && loc.trim().length > 0);
 
-  const citedTargetPaths = blocking
-    .map(issue => (typeof issue.targetLocation === 'string' ? parseCitedLocation(issue.targetLocation)?.filePath : undefined))
-    .filter((p): p is string => typeof p === 'string' && p.length > 0);
-  const effectiveDiffPaths = [...new Set([...(input.diffPaths ?? []), ...citedTargetPaths])];
+  const hasExplicitDiffPaths = Boolean(input.diffPaths && input.diffPaths.length > 0);
+  const explicitDiffPaths = hasExplicitDiffPaths
+    ? await normalizeExplicitDiffPaths(input.diffPaths!, input.targetRoot, input.projectRoot)
+    : undefined;
 
   const sourcePrepared = await prepareCitedFileWindows(sourceLocations, input.sourceRoot, {
     contextLines: input.contextLines,
@@ -596,13 +649,14 @@ export async function buildRecheckInlineContextSections(
   const diffRawBudget = Math.max(0, diffSectionBudget - fenceOverheadBytes);
 
   let formattedDiff = '';
-  if (input.targetChanges && input.preResolveTree && input.postResolveTree && diffRawBudget > 0) {
+  const skipBlankExplicitPaths = hasExplicitDiffPaths && (explicitDiffPaths?.length ?? 0) === 0;
+  if (!skipBlankExplicitPaths && input.targetChanges && input.preResolveTree && input.postResolveTree && diffRawBudget > 0) {
     try {
       const diffResult = await input.targetChanges.diffTreesUnified(
         input.preResolveTree,
         input.postResolveTree,
         {
-          paths: effectiveDiffPaths.length > 0 ? effectiveDiffPaths : undefined,
+          ...(hasExplicitDiffPaths ? { paths: explicitDiffPaths } : {}),
           contextLines: input.diffContextLines ?? 3,
           maxBytes: diffRawBudget,
         },

@@ -3622,6 +3622,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
               'pub fn hash_init(seed: i32) -> i32 {\n    seed * 31 + 7\n}\n',
               'utf-8',
             );
+            // Also edit unit-root barrel lib.rs outside task.targetFiles and omit it from outputFiles
+            await writeFile(
+              join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'lib.rs'),
+              'pub mod hash;\npub use hash::hash_init;\n',
+              'utf-8',
+            );
             return {
               ...base,
               extensions: {
@@ -3633,7 +3639,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
                   outputFiles: ['crates/core/src/hash.rs'],
                   taskId: 'task-hash',
                   failureType: 'parity',
-                  strategyApplied: 'Add +7 offset to hash_init',
+                  strategyApplied: 'Add +7 offset to hash_init and re-export from lib.rs',
                   attempts: 1,
                   scopeReduced: false,
                   notes: 'Matched source formula.',
@@ -3703,7 +3709,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     const resumed = await runPhase4(env);
     expect(resumed.status).toBe('completed');
 
-    // Resumed parity-recheck still produced the exact unified diff (isolated from task-other) + cited source excerpts
+    // Resumed parity-recheck still produced the exact unified diff (including barrel lib.rs omitted from outputFiles, isolated from task-other) + cited source excerpts
     const recheckSections = resumedRecheckContextJson?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
     expect(recheckSections?.map(s => s.title)).toEqual([
       'Pre-to-Post Resolver Unified Diff',
@@ -3711,6 +3717,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     ]);
     expect(recheckSections?.[0]?.content).toContain('-    seed * 31');
     expect(recheckSections?.[0]?.content).toContain('+    seed * 31 + 7');
+    expect(recheckSections?.[0]?.content).toContain('+pub use hash::hash_init;');
     expect(recheckSections?.[0]?.content).not.toContain('other_fn');
     expect(recheckSections?.[1]?.content).toContain('return seed * 31 + 7;');
 

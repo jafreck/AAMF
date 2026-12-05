@@ -1047,7 +1047,6 @@ export async function runParityRecheckAttempt(
     targetChanges: ctx.targetChanges,
     preResolveTree: resolveOutput.preResolveTree,
     postResolveTree: resolveOutput.postResolveTree,
-    diffPaths: [...task.targetFiles, ...(resolveOutput.modifiedFiles ?? [])],
   });
 
   const reParityResult = await invokeParityVerifier(ctx, task, signal, {

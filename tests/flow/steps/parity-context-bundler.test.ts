@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -325,5 +325,89 @@ describe('parity-context-bundler — excerpt extraction, security confinement & 
     const combinedBytes = cappedSections.reduce((sum, s) => sum + Buffer.byteLength(s.content, 'utf-8'), 0);
     expect(combinedBytes).toBeLessThanOrEqual(tightBudget);
     expect(cappedSections[0]!.content).toContain('diff truncated');
+  });
+
+  it('resolves symlink-aliased cited paths against a canonicalized rootDir while rejecting escapes outside rootDir', async () => {
+    const root = await makeTempDir('aamf-bundler-symlink-alias-');
+    const realProject = join(root, 'real-project');
+    const aliasProject = join(root, 'alias-project');
+    const realTarget = join(realProject, 'target');
+    await mkdir(join(realTarget, 'src'), { recursive: true });
+    await writeFile(join(realTarget, 'src', 'hash.rs'), 'pub fn hash() -> u32 { 7 }\n', 'utf-8');
+    await writeFile(join(root, 'outside.rs'), 'pub fn secret() -> u32 { 0 }\n', 'utf-8');
+    await symlink(realProject, aliasProject);
+    await symlink(join(root, 'outside.rs'), join(realTarget, 'src', 'escape.rs'));
+
+    const canonicalTargetRoot = await realpath(realTarget);
+    const aliasedFile = join(aliasProject, 'target', 'src', 'hash.rs');
+
+    // Direct symlink-aliased absolute path resolves cleanly against canonicalized rootDir
+    const resolvedDirect = await resolveSafeFilePath(aliasedFile, canonicalTargetRoot);
+    expect(resolvedDirect?.displayPath).toBe('src/hash.rs');
+
+    // projectRoot-relative path through symlink-aliased projectRoot also resolves cleanly
+    const resolvedViaProject = await resolveSafeFilePath('target/src/hash.rs', canonicalTargetRoot, aliasProject);
+    expect(resolvedViaProject?.displayPath).toBe('src/hash.rs');
+
+    // Symlink escape pointing outside rootDir remains rejected
+    expect(await resolveSafeFilePath('src/escape.rs', canonicalTargetRoot)).toBeUndefined();
+    expect(await resolveSafeFilePath(join(aliasProject, 'target', 'src', 'escape.rs'), canonicalTargetRoot)).toBeUndefined();
+
+    const excerpts = await extractCitedExcerpts([`${aliasedFile}:1`, 'src/escape.rs:1'], canonicalTargetRoot);
+    expect(excerpts.fileCount).toBe(1);
+    expect(excerpts.content).toContain('pub fn hash() -> u32 { 7 }');
+    expect(excerpts.content).not.toContain('secret');
+  });
+
+  it('normalizes projectRoot-relative explicit diffPaths and does not suppress unscoped diffs on malformed targetLocation', async () => {
+    const projectRoot = await makeTempDir('aamf-bundler-diffpaths-');
+    const srcRoot = join(projectRoot, 'source');
+    const targetRoot = join(projectRoot, 'target-sub');
+    const stateDir = join(projectRoot, 'state');
+    await mkdir(join(srcRoot, 'lib'), { recursive: true });
+    await mkdir(join(targetRoot, 'src'), { recursive: true });
+    await writeFile(join(srcRoot, 'lib', 'a.c'), 'int a(void) { return 1; }\n', 'utf-8');
+    await writeFile(join(targetRoot, 'src', 'a.rs'), 'pub fn a() -> i32 { 0 }\n', 'utf-8');
+    await writeFile(join(targetRoot, 'src', 'lib.rs'), 'pub mod a;\n', 'utf-8');
+
+    const targetChanges = new TargetChangeSetManager(targetRoot, stateDir, createSilentLogger(projectRoot));
+    const preTree = await targetChanges.captureSnapshotTree();
+
+    await writeFile(join(targetRoot, 'src', 'a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf-8');
+    await writeFile(join(targetRoot, 'src', 'lib.rs'), 'pub mod a;\npub use a::a;\n', 'utf-8');
+    const postTree = await targetChanges.captureSnapshotTree();
+
+    // 1. Explicit projectRoot-relative diffPath inside subdirectory targetRoot resolves and scopes cleanly
+    const scoped = await buildRecheckInlineContextSections({
+      priorIssues: [{ severity: 'major', sourceLocation: 'lib/a.c:1' }],
+      sourceRoot: srcRoot,
+      targetRoot,
+      projectRoot,
+      targetChanges,
+      preResolveTree: preTree,
+      postResolveTree: postTree,
+      diffPaths: ['target-sub/src/a.rs'],
+    });
+    expect(scoped[0]?.title).toBe('Pre-to-Post Resolver Unified Diff');
+    expect(scoped[0]?.content).toContain('+pub fn a() -> i32 { 1 }');
+    expect(scoped[0]?.content).not.toContain('pub use a::a;');
+
+    // 2. Omitting diffPaths captures all modified files (including barrel lib.rs) even when priorIssues has malformed/out-of-root targetLocation
+    const unscoped = await buildRecheckInlineContextSections({
+      priorIssues: [{
+        severity: 'major',
+        sourceLocation: 'lib/a.c:1',
+        targetLocation: '../../../nonexistent/outside.rs:99',
+      }],
+      sourceRoot: srcRoot,
+      targetRoot,
+      projectRoot,
+      targetChanges,
+      preResolveTree: preTree,
+      postResolveTree: postTree,
+    });
+    expect(unscoped[0]?.title).toBe('Pre-to-Post Resolver Unified Diff');
+    expect(unscoped[0]?.content).toContain('+pub fn a() -> i32 { 1 }');
+    expect(unscoped[0]?.content).toContain('+pub use a::a;');
   });
 });
