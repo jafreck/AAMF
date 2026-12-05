@@ -20,6 +20,7 @@ import { ParityVerifierSchema } from '../../agents/registry.js';
 import { parseAamfOutput } from '../../agents/agent-output-schemas.js';
 import { normalizeSourcePath } from '../../core/task-projector.js';
 import { parseCopilotJsonl } from '../../core/copilot-backend.js';
+import { collectBuildProfileHints } from './build-profile-hints.js';
 
 export class TerminalExhaustionError extends Error {
   constructor(public readonly details: TerminalExhaustionDetails) {
@@ -167,6 +168,12 @@ export function taskScopePayload(
     });
   }
   const unitContext = buildUnitContext(task, sourceRoot, ctx);
+  const buildProfileHints = collectBuildProfileHints({
+    buildProfiles: ctx?.config?.source?.buildProfiles,
+    kbDbPath: ctx?.paths?.kbDbFile,
+    sourceFiles: task.sourceFiles,
+    sourceRoot: sourceRoot ?? ctx?.config?.source?.path,
+  });
   const acceptanceCriteria = filterNonBoilerplate(
     task.acceptanceCriteria,
     DEFAULT_BOILERPLATE_ACCEPTANCE_CRITERIA,
@@ -185,6 +192,7 @@ export function taskScopePayload(
       ...(task.knowledgeBaseRef ? { knowledgeBaseRef: task.knowledgeBaseRef } : {}),
       ...(task.compilationUnit ? { compilationUnit: task.compilationUnit } : {}),
       ...(unitContext ? { unitContext } : {}),
+      ...(buildProfileHints ? { buildProfileHints } : {}),
     },
   };
 }

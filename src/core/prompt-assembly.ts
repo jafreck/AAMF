@@ -400,6 +400,56 @@ export function formatCompactSymbolIndex(symbols: readonly Record<string, unknow
   return lines;
 }
 
+/**
+ * Render `taskScope.buildProfileHints` in a compact, deterministic plain-text
+ * checklist format for inlined Phase 4 payloads.
+ */
+export function formatCompactBuildProfileHints(hints: Record<string, unknown>): string[] {
+  const rawMatches = Array.isArray(hints.matches) ? hints.matches.filter(isRecord) : [];
+  if (rawMatches.length === 0) return [];
+
+  const totalMatches = typeof hints.totalMatches === 'number' && hints.totalMatches >= rawMatches.length
+    ? hints.totalMatches
+    : rawMatches.length;
+  const truncated = hints.truncated === true || totalMatches > rawMatches.length;
+
+  const heading = truncated
+    ? `### Build Profile Symbol Hints (${rawMatches.length} of ${totalMatches} matched in source scope — truncated)`
+    : `### Build Profile Symbol Hints (${rawMatches.length} matched in source scope)`;
+
+  const lines: string[] = [heading];
+  for (const match of rawMatches) {
+    const name = typeof match.name === 'string' && match.name.length > 0 ? match.name : '<anonymous>';
+    const kind = typeof match.kind === 'string' && match.kind.length > 0 ? match.kind : 'symbol';
+    const file = typeof match.file === 'string' && match.file.length > 0 ? match.file : '<unknown>';
+    const start = typeof match.startLine === 'number' ? match.startLine : undefined;
+    const end = typeof match.endLine === 'number' ? match.endLine : undefined;
+    const linePart = start !== undefined && end !== undefined
+      ? (start === end ? `:L${start}` : `:L${start}-L${end}`)
+      : start !== undefined
+        ? `:L${start}`
+        : '';
+
+    const profiles = getStringArray(match.profiles);
+    const defines = getStringArray(match.defines);
+    const details: string[] = [];
+    if (profiles.length > 0) details.push(`profiles: ${profiles.join(', ')}`);
+    if (defines.length > 0) details.push(`defines: ${defines.join(', ')}`);
+    const suffix = details.length > 0 ? ` — ${details.join('; ')}` : '';
+
+    lines.push(`- ${file}${linePart} \`${name}\` (${kind})${suffix}`);
+  }
+
+  if (truncated) {
+    const omitted = Math.max(0, totalMatches - rawMatches.length);
+    if (omitted > 0) {
+      lines.push(`- ... (${omitted} additional match${omitted === 1 ? '' : 'es'} omitted due to hint size cap)`);
+    }
+  }
+
+  return lines;
+}
+
 function extractInlineContextSections(
   contextData: Record<string, unknown>,
   payload: Record<string, unknown> | undefined,
@@ -575,6 +625,13 @@ function renderInlinePhase4Body(params: {
 
   if (Array.isArray(contextData.buildProfiles) && contextData.buildProfiles.length > 0) {
     sections.push(`### Build Profiles\n${JSON.stringify(contextData.buildProfiles)}`);
+  }
+
+  if (isRecord(taskScope?.buildProfileHints)) {
+    const hintLines = formatCompactBuildProfileHints(taskScope.buildProfileHints);
+    if (hintLines.length > 0) {
+      sections.push(hintLines.join('\n'));
+    }
   }
 
   if (Array.isArray(contextData.nonCodeAssets) && contextData.nonCodeAssets.length > 0) {
