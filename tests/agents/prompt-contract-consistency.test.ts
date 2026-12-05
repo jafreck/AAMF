@@ -13,6 +13,10 @@ import {
   clearScenarioPromptCatalogCache,
 } from '../../src/agents/prompt-catalog.js';
 import {
+  PHASE4_EXCLUDED_LORE_TOOLS,
+  PHASE4_SLIM_LORE_SCENARIOS,
+} from '../../src/core/copilot-backend.js';
+import {
   projectClustersToTasks,
   projectEmptySymbolTasks,
 } from '../../src/core/task-projector.js';
@@ -93,7 +97,8 @@ describe('Prompt ↔ contract static consistency', () => {
       const body = stripOutputSchemaSection(prompt.instructions);
 
       expect(prompt.byteLength).toBeLessThanOrEqual(MAX_SCENARIO_PROMPT_BYTES);
-      expect(prompt.instructions).not.toMatch(/\{\{|\}\}/);
+      expect(body).not.toMatch(/\{\{|\}\}/);
+      expect(prompt.instructions).not.toMatch(/\{\{/);
       expect(prompt.instructions).toContain('## Output Format');
       expect(prompt.instructions).toContain('## Output Schema (Required)');
 
@@ -402,4 +407,33 @@ describe('Prompt ↔ contract static consistency', () => {
     });
     expect(projected.tasks[0]?.acceptanceCriteria[0]).toMatch(/Observable domain behavior preserved for symbols in scope.*compiled interface contract/i);
   });
+
+  it.each([...PHASE4_SLIM_LORE_SCENARIOS])(
+    'Phase 4 scenario %s never references excluded Lore MCP tools',
+    (agent) => {
+      const body = stripOutputSchemaSection(catalog.get(agent).instructions);
+      for (const excludedTool of PHASE4_EXCLUDED_LORE_TOOLS) {
+        expect(
+          body,
+          `Phase 4 scenario "${agent}" must not instruct agents to call excluded Lore tool "${excludedTool}"`,
+        ).not.toMatch(new RegExp(`\\b${excludedTool}\\b`));
+      }
+    },
+  );
+
+  it.each(ACTIVE_AGENT_NAMES.filter(agent => !hasScenarioCapability(agent, 'source-kb')))(
+    'scenario %s without source-kb capability does not instruct calling aamf-kb',
+    (agent) => {
+      const body = stripOutputSchemaSection(catalog.get(agent).instructions);
+      expect(body).not.toMatch(/\baamf-kb\b(?!-target)/);
+    },
+  );
+
+  it.each(ACTIVE_AGENT_NAMES.filter(agent => !hasScenarioCapability(agent, 'target-kb')))(
+    'scenario %s without target-kb capability does not instruct calling aamf-kb-target',
+    (agent) => {
+      const body = stripOutputSchemaSection(catalog.get(agent).instructions);
+      expect(body).not.toMatch(/\baamf-kb-target\b/);
+    },
+  );
 });

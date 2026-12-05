@@ -175,7 +175,7 @@ export function validateScenarioOutputJsonSchema(id: AgentName, schema: JsonSche
 }
 
 function renderOutputSchema(schema: JsonSchema): string {
-  return `## Output Schema (Required)\n\n\`\`\`json\n${JSON.stringify(schema, null, 2)}\n\`\`\``;
+  return `## Output Schema (Required)\n\n\`\`\`json\n${JSON.stringify(schema)}\n\`\`\``;
 }
 
 async function compilePrompts(options: PromptCatalogOptions): Promise<readonly ScenarioPrompt[]> {
@@ -220,10 +220,21 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
     const parityExecuteEnabled = Object.hasOwn(vars, 'parityExecuteEnabled')
       ? (Boolean(vars.parityExecuteEnabled) && vars.parityExecuteEnabled !== 'false')
       : true;
+    const baseCapabilities = [...AGENT_REGISTRY[id].capabilities];
+    const effectiveCapabilities = (id === 'parity-verifier' && !parityExecuteEnabled)
+      ? baseCapabilities.filter(cap => cap !== 'execute')
+      : baseCapabilities;
+    const hasSourceKb = effectiveCapabilities.includes('source-kb');
+    const hasTargetKb = effectiveCapabilities.includes('target-kb');
+
     const body = stripSchemaSections(await resolveTemplateDirectives(raw, templateDir, {
       agentName: id,
       ...vars,
       parityExecuteEnabled: parityExecuteEnabled ? 'true' : '',
+      hasSourceKb: hasSourceKb ? 'true' : '',
+      hasTargetKb: hasTargetKb ? 'true' : '',
+      sourceKbOnly: hasSourceKb && !hasTargetKb ? 'true' : '',
+      targetKbOnly: !hasSourceKb && hasTargetKb ? 'true' : '',
     })).trim();
     const schema = AGENT_REGISTRY[id].outputJsonSchema;
     validateScenarioOutputJsonSchema(id, schema);
@@ -235,11 +246,6 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
         `Scenario prompt "${id}" is ${byteLength} bytes, exceeding the ${maxPromptBytes}-byte limit`,
       );
     }
-
-    const baseCapabilities = [...AGENT_REGISTRY[id].capabilities];
-    const effectiveCapabilities = (id === 'parity-verifier' && !parityExecuteEnabled)
-      ? baseCapabilities.filter(cap => cap !== 'execute')
-      : baseCapabilities;
 
     return Object.freeze({
       id,

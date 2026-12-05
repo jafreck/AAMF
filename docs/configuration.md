@@ -48,9 +48,11 @@ Relative paths in `source.path` and `target.outputPath` are resolved relative to
     "model": "claude-sonnet-5.5",
     "effort": "high",
     "context": "long_context",
+    "longContextLineThreshold": 500,
     "timeout": 300000,
     "byAgent": {
-      "test-writer": { "effort": "medium" },
+      "migration-planner": { "context": "long_context" },
+      "test-writer": { "effort": "medium", "context": null },
       "documentation-writer": { "effort": "low", "context": null }
     },
     "byComplexity": {
@@ -208,7 +210,7 @@ Every profile override uses the same `AgentProfile` shape: `{ model?: string, ef
 | `agent.model` | `string` | — | Baseline model used for all invocations unless a profile override applies. |
 | `agent.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | — | Baseline Copilot CLI reasoning effort (`--effort`). Only applies when `runtime` is `'copilot'`. |
 | `agent.context` | `string` | — | Baseline Copilot CLI context mode (`--context`), such as `long_context`. |
-| `agent.longContextLineThreshold` | `integer (≥1)` | — | When set, apply `agent.context` (or `'long_context'`) dynamically only to tasks whose line count meets or exceeds this threshold unless overridden by a profile. |
+| `agent.longContextLineThreshold` | `integer (≥1)` | — | When set, apply `agent.context` (or `'long_context'`) dynamically only to tasks whose effective line count (`sourceLines + existingTargetFileLines + readOnlyContextFileLines`, counting existing `task.targetFiles` and `task.facadeFiles` on disk when present) meets or exceeds this threshold unless overridden by a profile (for example `agent.byAgent.<role>.context` or `agent.failureRecovery.context`). |
 | `agent.timeout` | `integer (≥1)` | `300000` | Default per-agent invocation timeout in ms (5 minutes). |
 | `agent.phaseTimeouts` | `Record<number, integer>` | — | Per-phase agent invocation timeout overrides in ms, keyed by phase number. (Phase 0 KB indexing uses `kb.indexTimeout`.) |
 | `agent.invocationDelayMs` | `integer (≥0)` | `0` | Delay in ms between consecutive agent invocations. |

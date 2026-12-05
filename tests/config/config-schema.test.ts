@@ -468,6 +468,18 @@ describe('MigrationConfigSchema', () => {
       expect(isParityVerifierExecuteEnabled(perTaskDefault)).toBe(true);
 
       const syncEpochDefault = MigrationConfigSchema.parse(validConfig);
+      expect(syncEpochDefault.pipeline.migration.testWriterScope).toBe('per-task');
+
+      const perUnitParsed = MigrationConfigSchema.parse({
+        ...validConfig,
+        pipeline: { migration: { testWriterScope: 'per-unit' } },
+      });
+      expect(perUnitParsed.pipeline.migration.testWriterScope).toBe('per-unit');
+
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        pipeline: { migration: { testWriterScope: 'per-file' } },
+      }).success).toBe(false);
       expect(isParityVerifierExecuteEnabled(syncEpochDefault)).toBe(false);
 
       expect(MigrationConfigSchema.safeParse({

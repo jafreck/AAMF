@@ -19,6 +19,7 @@ import {
   computeLineSpan,
   consolidateSameFileClusters,
   recomputeInterClusterDependencies,
+  SAME_FILE_RAW_SPAN_MULTIPLIER,
   splitOversizedClusters,
   splitOversizedSCC,
   splitTaskLevelSCCs,
@@ -351,12 +352,15 @@ export function buildMigrationClusters(
     clusterRevDeps.delete(mergeId);
   };
 
+  const maxRawSpan = maxLines * SAME_FILE_RAW_SPAN_MULTIPLIER;
+
   consolidateSameFileClusters(
     clusterMap,
     clusterFileIds,
     mergeClusters,
     maxLines,
     wouldCreateCycle,
+    maxRawSpan,
   );
 
   const sameCompilationUnit = (a: Cluster, b: Cluster): boolean => {
@@ -412,7 +416,9 @@ export function buildMigrationClusters(
           const sourceCluster = clusterMap.get(sid);
           if (!sourceCluster) continue;
           if (!sameCompilationUnit(sourceCluster, headerCluster)) continue;
-          if (computeLineSpan([...sourceCluster.symbols, ...headerCluster.symbols]) > maxLines) continue;
+          const combinedSymbols = [...sourceCluster.symbols, ...headerCluster.symbols];
+          if (computeClusterLines(combinedSymbols) > maxLines) continue;
+          if (computeLineSpan(combinedSymbols) > maxRawSpan) continue;
           if (wouldCreateCycle(sid, hid)) continue;
 
           const isConnected =
@@ -432,7 +438,7 @@ export function buildMigrationClusters(
     }
   }
 
-  // Step 2b: Same-directory micro-cluster folding (<= 20 lines) into a majority
+  // Step 2b: Same-directory micro-cluster folding (<= 20 actual symbol lines) into a majority
   // connected neighbor in the same directory so tiny helpers don't spawn standalone tasks.
   const MICRO_TASK_LINES = 20;
   const getFileDir = (fid: number): string => {
@@ -444,7 +450,7 @@ export function buildMigrationClusters(
   while (folded) {
     folded = false;
     for (const [cid, cluster] of clusterMap) {
-      if (cluster.isStubs || cluster.sccGroup !== undefined || computeLineSpan(cluster.symbols) > MICRO_TASK_LINES) continue;
+      if (cluster.isStubs || cluster.sccGroup !== undefined || computeClusterLines(cluster.symbols) > MICRO_TASK_LINES) continue;
       const myDirs = new Set(cluster.symbols.map(s => getFileDir(s.fileId)));
       const neighborCounts = new Map<string, number>();
       for (const [fromSym, toSyms] of edges) {
@@ -468,10 +474,12 @@ export function buildMigrationClusters(
       const target = clusterMap.get(bestNeighbor)!;
       if (target.isStubs || target.sccGroup !== undefined) continue;
       const sharesDir = target.symbols.some(s => myDirs.has(getFileDir(s.fileId)));
+      const combinedSymbols = [...cluster.symbols, ...target.symbols];
       if (
         sharesDir
         && sameCompilationUnit(target, cluster)
-        && computeLineSpan([...cluster.symbols, ...target.symbols]) <= maxLines
+        && computeClusterLines(combinedSymbols) <= maxLines
+        && computeLineSpan(combinedSymbols) <= maxRawSpan
         && !wouldCreateCycle(bestNeighbor, cid)
       ) {
         mergeClusters(bestNeighbor, cid);

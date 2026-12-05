@@ -191,7 +191,7 @@ export async function storeParityResult(
   }
 }
 
-function resolveParityResult(ctx: MigrationFlowContext, taskId: string): ParityResultData | undefined {
+export function resolveParityResult(ctx: MigrationFlowContext, taskId: string): ParityResultData | undefined {
   const cached = ctx.parityResults.get(taskId);
   if (cached) return cached;
   const persisted = typeof ctx.checkpoint?.getParityResult === 'function'
