@@ -44,6 +44,22 @@ export const InlineContextSectionSchema = z.object({
 
 export type InlineContextSection = z.infer<typeof InlineContextSectionSchema>;
 
+export const BuildProfileSymbolMatchSchema = z.object({
+  name: z.string().min(1),
+  kind: z.string().min(1),
+  file: z.string().min(1),
+  startLine: z.number().int(),
+  endLine: z.number().int(),
+  profiles: z.array(z.string().min(1)),
+  defines: z.array(z.string().min(1)),
+});
+
+export const BuildProfileHintsSchema = z.object({
+  matches: z.array(BuildProfileSymbolMatchSchema),
+  totalMatches: z.number().int().min(0),
+  truncated: z.boolean(),
+});
+
 export const TaskScopeSchema = z.object({
   description: z.string().optional(),
   acceptanceCriteria: StringArraySchema.optional(),
@@ -61,6 +77,7 @@ export const TaskScopeSchema = z.object({
       symbolsPreview: z.array(z.string().min(1)),
     })),
   }).optional(),
+  buildProfileHints: BuildProfileHintsSchema.optional(),
 }).passthrough();
 
 export const RemediationContextSchema = z.object({
