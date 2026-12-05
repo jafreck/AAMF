@@ -23,6 +23,7 @@ import { assertAgentPhase, type PhaseId } from '../phases.js';
 import { hasScenarioCapability } from '../../agents/registry.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { classifyTransientFailure } from '../../core/output-artifact-tracker.js';
+import { isPathInsideRoot } from '../../util/fs.js';
 
 /** Hardcoded average token estimate per migration task for cost projections. */
 export const AVG_TOKENS_PER_TASK = 100_000;
@@ -310,6 +311,7 @@ function countExistingFileLines(
   targetOutputPath: string | undefined,
   projectRoot: string | undefined,
   seen: Set<string>,
+  options: { allowProjectRootFallbackOutsideTarget?: boolean } = {},
 ): number {
   let total = 0;
   const resolvedOutputRoot = targetOutputPath
@@ -327,7 +329,13 @@ function countExistingFileLines(
       if (resolvedOutputRoot) candidates.push(resolve(resolvedOutputRoot, rawPath));
       if (projectRoot) {
         const projectCandidate = resolve(projectRoot, rawPath);
-        if (!candidates.includes(projectCandidate)) candidates.push(projectCandidate);
+        const allowProjectCandidate =
+          options.allowProjectRootFallbackOutsideTarget ||
+          !resolvedOutputRoot ||
+          isPathInsideRoot(resolvedOutputRoot, projectCandidate);
+        if (allowProjectCandidate && !candidates.includes(projectCandidate)) {
+          candidates.push(projectCandidate);
+        }
       }
     }
 
@@ -352,7 +360,10 @@ function countExistingFileLines(
  *
  * Counts existing `task.targetFiles` and `task.facadeFiles` (plus any explicit
  * `readOnlyContextFiles`) on disk when present, deduplicating resolved paths and
- * gracefully ignoring missing or unreadable files.
+ * gracefully ignoring missing or unreadable files. Relative paths in
+ * `task.targetFiles` and `task.facadeFiles` only fall back to `projectRoot`
+ * when the resolved path stays inside `target.outputPath`, preventing missing
+ * target files from matching same-named source files in `projectRoot`.
  */
 export function computeEffectiveContextLines(
   ctx: MigrationFlowContext,
@@ -370,17 +381,20 @@ export function computeEffectiveContextLines(
     projectRoot,
     seen,
   );
-  const readOnlyFiles = [
-    ...(task.facadeFiles ?? []),
-    ...(extraReadOnlyContextFiles ?? []),
-  ];
-  const readOnlyContextFileLines = countExistingFileLines(
-    readOnlyFiles,
+  const facadeFileLines = countExistingFileLines(
+    task.facadeFiles ?? [],
     targetOutputPath,
     projectRoot,
     seen,
   );
-  return sourceLines + existingTargetFileLines + readOnlyContextFileLines;
+  const extraReadOnlyFileLines = countExistingFileLines(
+    extraReadOnlyContextFiles ?? [],
+    targetOutputPath,
+    projectRoot,
+    seen,
+    { allowProjectRootFallbackOutsideTarget: true },
+  );
+  return sourceLines + existingTargetFileLines + facadeFileLines + extraReadOnlyFileLines;
 }
 
 /**

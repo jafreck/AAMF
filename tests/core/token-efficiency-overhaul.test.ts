@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { MigrationConfigSchema, isParityVerifierExecuteEnabled } from '../../src/config/schema.js';
@@ -1117,5 +1117,87 @@ describe('Adversarial review regression checks (T1–T4)', () => {
 
     // Explicit agent.byAgent.<role>.context still takes precedence over longContextLineThreshold
     expect(selectContextForInvocation(env.ctx, taskWithExistingTargetAndFacade, 'test-writer')).toBeNull();
+
+    // Missing target/facade files must NOT fall back to reading same-named source files in projectRoot
+    await mkdir(join(env.ctx.projectRoot, 'src', 'same-name'), { recursive: true });
+    await writeFile(
+      join(env.ctx.projectRoot, 'src', 'same-name', 'index.ts'),
+      Array.from({ length: 500 }, (_, i) => `export const s_${i} = ${i};`).join('\n') + '\n',
+    );
+    await writeFile(
+      join(env.ctx.projectRoot, 'src', 'same-name', 'facade.ts'),
+      Array.from({ length: 500 }, (_, i) => `export const f_${i} = ${i};`).join('\n') + '\n',
+    );
+    const taskWithMissingTargetMatchingProjectRoot: MigrationTask = {
+      ...taskWithMissingFiles,
+      id: 'task-same-name-source',
+      targetFiles: ['src/same-name/index.ts'],
+      facadeFiles: ['src/same-name/facade.ts'],
+      totalLines: 80,
+    };
+    expect(computeEffectiveContextLines(env.ctx, taskWithMissingTargetMatchingProjectRoot)).toBe(80);
+    expect(selectContextForInvocation(env.ctx, taskWithMissingTargetMatchingProjectRoot, 'code-migrator')).toBeUndefined();
+
+    // projectRoot-relative target path that DOES resolve inside target.outputPath still resolves and deduplicates
+    const targetDirName = relative(env.ctx.projectRoot, targetDir);
+    const taskWithProjectRelativeTarget: MigrationTask = {
+      ...taskWithMissingFiles,
+      id: 'task-project-relative-target',
+      targetFiles: [`${targetDirName}/src/gc/sweep.rs`, 'src/gc/sweep.rs'],
+      facadeFiles: [`${targetDirName}/src/gc/mod.rs`],
+      totalLines: 80,
+    };
+    // 80 source + 220 target (deduplicated across both forms) + 150 facade = 450 >= 400
+    expect(computeEffectiveContextLines(env.ctx, taskWithProjectRelativeTarget)).toBe(450);
+    expect(selectContextForInvocation(env.ctx, taskWithProjectRelativeTarget, 'code-migrator')).toBe('long_context');
+
+    // Explicit extraReadOnlyContextFiles outside target.outputPath (e.g. planning artifacts under projectRoot) still resolve
+    await mkdir(join(env.ctx.projectRoot, '.aamf', 'planning'), { recursive: true });
+    await writeFile(
+      join(env.ctx.projectRoot, '.aamf', 'planning', 'contract.md'),
+      Array.from({ length: 350 }, (_, i) => `contract line ${i}`).join('\n') + '\n',
+    );
+    expect(computeEffectiveContextLines(
+      env.ctx,
+      taskWithMissingFiles,
+      ['.aamf/planning/contract.md'],
+    )).toBe(430);
+    expect(selectContextForInvocation(env.ctx, taskWithMissingFiles, 'code-migrator', {
+      readOnlyContextFiles: ['.aamf/planning/contract.md'],
+    })).toBe('long_context');
+  });
+
+  it('T4: buildBackendRuntimeConfig suppresses default Copilot --context when longContextLineThreshold is configured so below-threshold tasks omit --context', async () => {
+    const { buildBackendRuntimeConfig } = await import('../../src/core/agent-launcher.js');
+    env = await setupFlowTest(createMockLauncher(), {
+      agent: {
+        runtime: 'copilot',
+        model: 'claude-sonnet-5.5',
+        context: 'long_context',
+        longContextLineThreshold: 400,
+      },
+    });
+    const rtConfig = buildBackendRuntimeConfig(env.ctx.config);
+    expect(rtConfig.agent.copilot?.context).toBeUndefined();
+
+    const smallTask: MigrationTask = {
+      id: 'task-below',
+      name: 'below',
+      sourceFiles: ['src/small.c'],
+      targetFiles: ['src/small.rs'],
+      knowledgeBaseRef: 'kb/src/small.c',
+      dependencies: [],
+      complexity: 'simple',
+      totalLines: 100,
+      description: 'Below threshold',
+      acceptanceCriteria: [],
+      parityChecks: [],
+    };
+    const smallInv = buildInvocation(env.ctx, 'code-migrator', { contextPath: '/tmp/c.json', outputPath: '/tmp/out' }, 4, smallTask.id, smallTask);
+    expect(smallInv.contextOverride).toBeUndefined();
+
+    const largeTask: MigrationTask = { ...smallTask, id: 'task-above', totalLines: 500 };
+    const largeInv = buildInvocation(env.ctx, 'code-migrator', { contextPath: '/tmp/c.json', outputPath: '/tmp/out' }, 4, largeTask.id, largeTask);
+    expect(largeInv.contextOverride).toBe('long_context');
   });
 });
