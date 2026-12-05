@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { join, resolve } from 'node:path';
-import { writeFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { writeFile, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import {
@@ -2076,6 +2076,374 @@ describe('Phase 5 frozen fix-batch plans, stable finding IDs, stagnation & zero-
     }));
     const res = await runFinalParityIteration(env.flowCtx);
     expect(res).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
+  });
+});
+
+describe('Phase 5 review hardening regressions (#347)', () => {
+  it('1. sharded --resume re-runs only the shard with invalid/empty coverage while keeping valid shards cached', async () => {
+    let unitBEmptyOnce = true;
+    const calls: Record<string, number> = {};
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        calls[inv.workItemId] = (calls[inv.workItemId] ?? 0) + 1;
+        if (inv.workItemId === 'unit-b' && unitBEmptyOnce) {
+          unitBEmptyOnce = false;
+          // Shard returns empty coverage array: sidecar gets written & step completes, aggregate fails closed
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: { status: 'completed', fixes: [], coverage: [] },
+            },
+          });
+        }
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: makeScopeCoverage(inv.workItemId),
+            },
+          },
+        });
+      }
+      return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+    }, {
+      execution: { maxParallelAgents: 1 },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'unit-a', name: 'Unit A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'unit-b', name: 'Unit B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+      ]),
+    );
+
+    // Run 1: unit-a & workspace produce valid coverage; unit-b produces empty coverage -> aggregate fails closed
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(/empty coverage evidence/i);
+    expect(calls['unit-a']).toBe(1);
+    expect(calls['unit-b']).toBe(1);
+    expect(calls['workspace']).toBe(1);
+
+    // Run 2 (--resume on unmodified target tree): MUST re-run ONLY unit-b while keeping unit-a and workspace cached!
+    const resumed = await runFinalParityCheck(env.flowCtx);
+    expect(resumed.fixCount).toBe(0);
+    expect(calls['unit-a']).toBe(1);
+    expect(calls['workspace']).toBe(1);
+    expect(calls['unit-b']).toBe(2);
+  });
+
+  it('2. filters multi-file task symbols by sourceFile, resolves fileRanges, and never drops lines on sparse oversized files', async () => {
+    env = await setupFlowTest(createMockLauncher());
+    const realSourceDir = join(env.tempDir, 'multifile-src');
+    env.ctx.config.source.path = realSourceDir;
+    await mkdir(realSourceDir, { recursive: true });
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+
+    // File A: 200 lines with two small symbols at lines 10..20 and 25..35 (lines 36..200 uncovered -> 165 lines > maxLinesPerShard=80)
+    await writeFile(join(realSourceDir, 'sparse.py'), 'a = 1\n'.repeat(200));
+    // File B: 120 lines in same multi-file task, with fileRanges AND its own 2 symbols covering 1..120
+    await writeFile(join(realSourceDir, 'dense.py'), 'b = 2\n'.repeat(120));
+
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'),
+      JSON.stringify([{
+        id: 'task-multi',
+        name: 'Multi-file task',
+        sourceFiles: ['sparse.py', 'dense.py'],
+        targetFiles: ['src/bundle.ts'],
+        knowledgeBaseRef: 'kb/multi.md',
+        dependencies: [],
+        complexity: 'complex',
+        description: 'Multi-file',
+        acceptanceCriteria: [],
+        parityChecks: [],
+        // Primary lineRange belongs to sparse.py only; fileRanges specifies per-file ranges
+        lineRange: { start: 1, end: 200 },
+        fileRanges: {
+          'sparse.py': { start: 1, end: 200 },
+          'dense.py': { start: 1, end: 120 },
+        },
+        symbols: [
+          // Sparse symbols in sparse.py leave 165 trailing lines > maxLinesPerShard (80)
+          { name: 'tiny_1', kind: 'function', file: 'sparse.py', startLine: 10, endLine: 20 },
+          { name: 'tiny_2', kind: 'function', file: 'sparse.py', startLine: 25, endLine: 35 },
+          // Dense symbols in dense.py cleanly cover 1..120 in two 60-line chunks
+          { name: 'dense_1', kind: 'function', file: 'dense.py', startLine: 1, endLine: 60 },
+          { name: 'dense_2', kind: 'function', file: 'dense.py', startLine: 61, endLine: 120 },
+        ],
+      }]),
+    );
+
+    const inventory = await buildFinalParityAuditInventory(env.ctx, {
+      maxSourceFilesPerShard: 5,
+      maxLinesPerShard: 80,
+    });
+
+    // dense.py is validly subdivided into 2 bounded 60-line shards using ONLY dense.py's symbols
+    const denseShards = inventory.scopes.filter(s => s.sourceFiles.includes('dense.py'));
+    expect(denseShards.every(s => !s.oversized)).toBe(true);
+    const denseRanges = denseShards.flatMap(s => s.lineRanges.filter(r => r.sourceFile === 'dense.py'));
+    expect(denseRanges).toEqual([
+      expect.objectContaining({ sourceFile: 'dense.py', start: 1, end: 60 }),
+      expect.objectContaining({ sourceFile: 'dense.py', start: 61, end: 120 }),
+    ]);
+
+    // sparse.py MUST fail closed as oversized rather than dropping lines 36..200 or borrowing dense.py's symbols!
+    expect(inventory.oversizedItems.some(item => item.sourceFile === 'sparse.py')).toBe(true);
+    const sparseScope = inventory.scopes.find(s => s.sourceFiles.includes('sparse.py'));
+    expect(sparseScope?.oversized).toBe(true);
+  });
+
+  it('3. resets stale final-parity-iterations.json on --from-phase 5 and ignores stale higher-numbered iterations and groupDiffs', async () => {
+    const blockingFix = {
+      severity: 'major' as const,
+      description: 'Persistent issue from prior run',
+      sourceFile: 'src/a.py',
+      targetFile: 'src/a.ts',
+      sourceLocation: 'src/a.py:10',
+    };
+    const launcherFn = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [blockingFix],
+              coverage: makeScopeCoverage(inv.workItemId, true),
+            },
+          },
+        };
+      }
+      // Deliberately produce zero target diffs in fix step to verify stale groupDiffs are NOT carried over
+      return {};
+    });
+    env = await setupFlowTestWithTasks(launcherFn);
+    const findingId = computeFinalParityFindingId(blockingFix, env.ctx);
+
+    // Pre-populate stale iteration-1 (with fake diffCount=5) and stale future iteration-2 (with same findingId!)
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      finalParityIterationsArtifactPath(env.ctx),
+      JSON.stringify([
+        {
+          iterationKey: 'iteration-1',
+          iterationNumber: 1,
+          recordedAt: new Date().toISOString(),
+          targetTreeOid: 'old-tree-1',
+          blockingFindingIds: [findingId],
+          advisoryCount: 0,
+          diffCount: 5,
+          nonScopeReducedCount: 1,
+          scopeReducedCount: 0,
+          groupDiffs: { 'fix-group-0-old': { changedPathsCount: 5, nonScopeReducedCount: 1, scopeReducedCount: 0 } },
+        },
+        {
+          iterationKey: 'iteration-2',
+          iterationNumber: 2,
+          recordedAt: new Date().toISOString(),
+          targetTreeOid: 'old-tree-2',
+          blockingFindingIds: [findingId],
+          advisoryCount: 0,
+          diffCount: 0,
+          nonScopeReducedCount: 0,
+          scopeReducedCount: 0,
+          groupDiffs: {},
+        },
+      ]),
+    );
+
+    // Running iteration-1 check directly (even before entry gate) MUST NOT falsely stagnate against stale iteration-2
+    // and MUST clear stale groupDiffs from iteration-1
+    const iter1Ctx = {
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-1', 'final-parity-check'],
+    };
+    const check = await runFinalParityCheck(iter1Ctx);
+    expect(check.fixCount).toBe(1);
+
+    const afterCheck = JSON.parse(
+      await readFile(finalParityIterationsArtifactPath(env.ctx), 'utf-8'),
+    ) as Array<{ iterationKey: string; diffCount: number; groupDiffs: Record<string, unknown> }>;
+    expect(afterCheck).toHaveLength(1);
+    expect(afterCheck[0]!.iterationKey).toBe('iteration-1');
+    expect(afterCheck[0]!.diffCount).toBe(0);
+    expect(afterCheck[0]!.groupDiffs).toEqual({});
+
+    // Zero-diff fix iteration MUST now still be caught (cannot bypass via stale groupDiffs)
+    const fixCtx = {
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-1', 'final-parity-fix-batches'],
+    };
+    const fixSubflow = await buildFinalParityFixSubflow(fixCtx);
+    const { FlowRunner } = await import('@cadre-dev/framework/flow');
+    const runner = new FlowRunner<typeof env.ctx>();
+    await expect(runner.run(fixSubflow, env.ctx)).rejects.toThrow(/produced zero target file diffs/i);
+
+    // Entry gate also explicitly resets final-parity-iterations.json when starting Phase 5
+    await runFinalParityEntryGate(env.flowCtx);
+    const afterEntryGate = JSON.parse(
+      await readFile(finalParityIterationsArtifactPath(env.ctx), 'utf-8'),
+    ) as unknown[];
+    expect(afterEntryGate).toEqual([]);
+  });
+
+  it('4. stale shard invalidation preserves top-level final-parity-entry-gate and prior loop iterations in __flowCheckpoint', async () => {
+    let failUnitBOnce = true;
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        if (inv.workItemId === 'unit-b' && failUnitBOnce) {
+          failUnitBOnce = false;
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            success: false,
+            exitCode: 1,
+            error: 'unit-b failed',
+          });
+        }
+        return makeAgentResult({
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: makeScopeCoverage(inv.workItemId),
+            },
+          },
+        });
+      }
+      return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+    }, {
+      agent: { rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 } },
+      execution: { maxParallelAgents: 1 },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'unit-a', name: 'Unit A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'unit-b', name: 'Unit B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+      ]),
+    );
+    await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'a'), { recursive: true });
+    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'a', 'lib.rs'), 'pub fn a() {}\n');
+
+    // Seed top-level __flowCheckpoint with completed final-parity-entry-gate and iteration-1
+    const state = env.checkpoint.getState();
+    state.__flowCheckpoint = {
+      flowId: 'aamf-migration',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: [
+        'aamf-migration/budget-check-4',
+        'aamf-migration/final-parity-entry-gate',
+        'aamf-migration/final-parity-loop/iteration-1/final-parity-check',
+        'aamf-migration/final-parity-loop/iteration-1/final-parity-fix-batches',
+      ],
+      outputs: {},
+      executionOutputs: {},
+    };
+    await env.checkpoint.save(state);
+
+    const iter2Ctx = {
+      ...env.flowCtx,
+      executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-2', 'final-parity-check'],
+    };
+    await expect(runFinalParityCheck(iter2Ctx)).rejects.toThrow(/unit-b/);
+
+    // Mutate target so unit-a becomes stale before resume
+    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'a', 'lib.rs'), 'pub fn a() { /* v2 */ }\n');
+    const resumed = await runFinalParityCheck(iter2Ctx);
+    expect(resumed.fixCount).toBe(0);
+
+    // Top-level __flowCheckpoint MUST still contain final-parity-entry-gate and iteration-1!
+    const completedTop = env.checkpoint.getState().__flowCheckpoint?.completedExecutionIds ?? [];
+    expect(completedTop).toContain('aamf-migration/final-parity-entry-gate');
+    expect(completedTop).toContain('aamf-migration/final-parity-loop/iteration-1/final-parity-check');
+    expect(completedTop).toContain('aamf-migration/final-parity-loop/iteration-1/final-parity-fix-batches');
+  });
+
+  it('5. canonicalizes symlinked source and target roots without duplicate discovery or missed task mappings', async () => {
+    env = await setupFlowTest(createMockLauncher());
+    const realSource = join(env.tempDir, 'real-src');
+    const linkSource = join(env.tempDir, 'link-src');
+    const realTarget = join(env.tempDir, 'real-tgt');
+    const linkTarget = join(env.tempDir, 'link-tgt');
+    await mkdir(join(realSource, 'pkg'), { recursive: true });
+    await mkdir(join(realTarget, 'out'), { recursive: true });
+    await writeFile(join(realSource, 'pkg', 'core.py'), 'def run():\n    return 1\n');
+    await symlink(realSource, linkSource);
+    await symlink(realTarget, linkTarget);
+
+    // Config points to the symlinked roots while tasks-merged.json uses canonical realpath paths
+    env.ctx.config.source.path = linkSource;
+    env.ctx.config.target.outputPath = linkTarget;
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'),
+      JSON.stringify([{
+        id: 'task-symlink',
+        name: 'Core',
+        sourceFiles: [join(realSource, 'pkg', 'core.py')],
+        targetFiles: [join(realTarget, 'out', 'core.ts')],
+        knowledgeBaseRef: 'kb/core.md',
+        dependencies: [],
+        complexity: 'simple',
+        description: 'Core',
+        acceptanceCriteria: [],
+        parityChecks: [],
+      }]),
+    );
+
+    const inventory = await buildFinalParityAuditInventory(env.ctx);
+    expect(inventory.sourceFileCount).toBe(1);
+    expect(inventory.scopes[0]!.sourceFiles).toEqual(['pkg/core.py']);
+    expect(inventory.scopes[0]!.targetFiles).toEqual(['out/core.ts']);
+  });
+
+  it('6. rejects not-checked for a required in-scope source file even when paired with an excluded target path', async () => {
+    env = await setupFlowTestWithTasks(createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [],
+              coverage: [
+                { scopeId: 'whole-repo', status: 'passed', evidence: 'Checked repo' },
+                // Attempt to skip required in-scope source file by attaching an excluded target path
+                {
+                  scopeId: 'src/task-001.py',
+                  target: 'dist/task-001.js',
+                  status: 'not-checked',
+                  reason: 'Skipped claiming dist exclusion',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return {};
+    }), undefined, {
+      source: { path: '/tmp/source', language: 'python', excludePatterns: ['dist/**'] },
+    });
+
+    await expect(runFinalParityCheck(env.flowCtx)).rejects.toThrow(
+      /marked required item "src\/task-001\.py" as "not-checked" without a valid explicit exclusion/i,
+    );
   });
 });
 

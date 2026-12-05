@@ -7,15 +7,16 @@
  * source files, `buildProfiles`, `nonCodeAssets`, and `excludePatterns`.
  */
 
+import { realpathSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import type { MigrationFlowContext } from '../context.js';
 import type { CompilationUnit, MigrationTask } from '../../agents/types.js';
 import type { UnitInterfaceContract } from '../../agents/registry.js';
 import type { SourceBuildProfile, SourceNonCodeAsset } from '../../config/schema.js';
 import { ALWAYS_EXCLUDED_DIRS } from '../../core/target-change-set.js';
 import { topologicalSort } from '../../execution/task-graph.js';
-import { ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
+import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 
 export const DEFAULT_MAX_SOURCE_FILES_PER_SHARD = 12;
 export const DEFAULT_MAX_LINES_PER_SHARD = 3_000;
@@ -146,21 +147,79 @@ function isRootManifestFilename(filename: string): boolean {
 }
 
 function toPosixPath(p: string): string {
-  return p.replaceAll('\\', '/').replace(/^\.\//, '');
+  const slashes = p.replaceAll('\\', '/');
+  if (!slashes) return '';
+  const normalized = posix.normalize(slashes);
+  return normalized === '.' ? '' : normalized.replace(/^\.\//, '');
+}
+
+function collectCandidateRoots(rootDir: string): string[] {
+  const roots: string[] = [];
+  const addRoot = (candidate: string) => {
+    const clean = candidate.replaceAll('\\', '/').replace(/\/+$/, '');
+    if (clean && !roots.includes(clean)) roots.push(clean);
+  };
+  addRoot(rootDir);
+  addRoot(resolve(rootDir));
+  try {
+    addRoot(realpathSync(rootDir));
+  } catch {
+    // Non-existent synthetic root in unit tests
+  }
+  // Prefer longest matching prefix first
+  roots.sort((a, b) => b.length - a.length);
+  return roots;
+}
+
+function stripAnyRoot(candidatePath: string, roots: readonly string[]): string | undefined {
+  for (const root of roots) {
+    if (candidatePath === root) return '';
+    if (candidatePath.startsWith(`${root}/`)) {
+      return toPosixPath(candidatePath.slice(root.length + 1));
+    }
+  }
+  return undefined;
 }
 
 function normalizeRelativeToRoot(rawPath: string, rootDir: string): string {
   const trimmed = rawPath.trim();
   if (!trimmed) return '';
+  const candidateRoots = collectCandidateRoots(rootDir);
+  const rawPosix = trimmed.replaceAll('\\', '/');
+
   if (isAbsolute(trimmed)) {
-    const absRoot = resolve(rootDir);
-    const absPath = resolve(trimmed);
-    if (isPathInsideRoot(absRoot, absPath)) {
-      return toPosixPath(relative(absRoot, absPath));
+    const candidates: string[] = [];
+    try {
+      candidates.push(realpathSync(trimmed).replaceAll('\\', '/'));
+    } catch {
+      // File may not exist on disk (e.g., synthetic path or uncreated target)
     }
-    return toPosixPath(absPath);
+    const resolved = resolve(trimmed).replaceAll('\\', '/');
+    if (!candidates.includes(resolved)) candidates.push(resolved);
+    if (!candidates.includes(rawPosix)) candidates.push(rawPosix);
+
+    for (const candidate of candidates) {
+      const stripped = stripAnyRoot(candidate, candidateRoots);
+      if (stripped !== undefined) return stripped;
+    }
+
+    // Fallback: resolve canonical parent directory when file doesn't exist yet
+    try {
+      const parentReal = realpathSync(dirname(trimmed)).replaceAll('\\', '/');
+      const leaf = posix.basename(rawPosix);
+      const joined = `${parentReal.replace(/\/+$/, '')}/${leaf}`;
+      const stripped = stripAnyRoot(joined, candidateRoots);
+      if (stripped !== undefined) return stripped;
+    } catch {
+      // Ignore non-existent parent
+    }
+
+    return toPosixPath(resolved);
   }
-  return toPosixPath(trimmed);
+
+  const strippedDirect = stripAnyRoot(rawPosix, candidateRoots);
+  if (strippedDirect !== undefined) return strippedDirect;
+  return toPosixPath(rawPosix);
 }
 
 /**
@@ -339,40 +398,107 @@ function spanLines(range?: { start: number; end: number }): number | undefined {
 }
 
 /**
- * Attempt to subdivide an oversized single-file task item along symbol boundaries.
- * Returns subdivided items if every symbol fits within `maxLinesPerShard`;
- * otherwise returns `undefined` so the item is marked explicitly oversized.
+ * Resolve a task's line range for `sourceFile`, preferring `task.fileRanges`
+ * and falling back to `task.lineRange` ONLY for single-file tasks.
+ */
+function resolveTaskRangeForSourceFile(
+  task: MigrationTask,
+  sourceFile: string,
+  sourceRoot: string,
+): { start: number; end: number } | undefined {
+  if (task.fileRanges) {
+    for (const [rawKey, range] of Object.entries(task.fileRanges)) {
+      if (normalizeRelativeToRoot(rawKey, sourceRoot) === sourceFile && spanLines(range) !== undefined) {
+        return range;
+      }
+    }
+  }
+  if (task.sourceFiles.length === 1 && spanLines(task.lineRange) !== undefined) {
+    return task.lineRange;
+  }
+  return undefined;
+}
+
+/**
+ * Attempt to subdivide an oversized span `[fullSpan.start, fullSpan.end]` of
+ * `sourceFile` along symbol boundaries belonging strictly to `sourceFile`.
+ *
+ * Guarantees:
+ * - Only symbols whose normalized `file` matches `sourceFile` are considered.
+ * - Subdivided chunks partition the ENTIRE `[fullSpan.start, fullSpan.end]`
+ *   span contiguously with zero uncovered lines dropped.
+ * - Every resulting chunk has `estimatedLines <= maxLinesPerShard`.
+ * - Never collapses an oversized span into a single non-oversized chunk
+ *   (requires `chunks.length >= 2`); returns `undefined` otherwise so the
+ *   caller fails closed by marking the item `oversized: true`.
  */
 function trySubdivideTaskBySymbols(
   sourceFile: string,
+  sourceRoot: string,
   task: MigrationTask,
   targetFiles: string[],
   unitId: string | undefined,
+  fullSpan: { start: number; end: number },
   maxLinesPerShard: number,
 ): AuditInventoryItem[] | undefined {
+  const fullLines = fullSpan.end - fullSpan.start + 1;
+  if (fullLines <= maxLinesPerShard) return undefined;
+
   const symbols = (task.symbols ?? [])
-    .filter(s => Number.isFinite(s.startLine) && Number.isFinite(s.endLine) && s.endLine >= s.startLine)
+    .filter(s =>
+      normalizeRelativeToRoot(s.file, sourceRoot) === sourceFile &&
+      Number.isFinite(s.startLine) &&
+      Number.isFinite(s.endLine) &&
+      s.endLine >= s.startLine &&
+      s.endLine >= fullSpan.start &&
+      s.startLine <= fullSpan.end,
+    )
+    .map(s => ({
+      name: s.name,
+      startLine: Math.max(fullSpan.start, s.startLine),
+      endLine: Math.min(fullSpan.end, s.endLine),
+    }))
     .sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine || a.name.localeCompare(b.name));
 
   if (symbols.length < 2) return undefined;
 
+  // Merge overlapping symbols into atomic non-overlapping symbol intervals
+  const atomicIntervals: Array<{ start: number; end: number }> = [];
   for (const sym of symbols) {
-    const symLines = sym.endLine - sym.startLine + 1;
-    if (symLines > maxLinesPerShard) {
+    const prev = atomicIntervals[atomicIntervals.length - 1];
+    if (prev && sym.startLine <= prev.end) {
+      prev.end = Math.max(prev.end, sym.endLine);
+    } else {
+      atomicIntervals.push({ start: sym.startLine, end: sym.endLine });
+    }
+  }
+  if (atomicIntervals.length < 2) return undefined;
+
+  // Extend atomic intervals to partition the full [fullSpan.start, fullSpan.end]
+  // contiguously (leading lines -> first interval, gaps -> preceding interval,
+  // trailing lines -> last interval) so NO line is ever dropped.
+  const partitionSpans: Array<{ start: number; end: number }> = atomicIntervals.map((iv, idx) => ({
+    start: idx === 0 ? fullSpan.start : iv.start,
+    end: idx === atomicIntervals.length - 1
+      ? fullSpan.end
+      : atomicIntervals[idx + 1]!.start - 1,
+  }));
+
+  for (const part of partitionSpans) {
+    if (part.end < part.start || (part.end - part.start + 1) > maxLinesPerShard) {
       return undefined;
     }
   }
 
+  // Greedily pack adjacent partition spans up to maxLinesPerShard
   const directory = toPosixPath(dirname(sourceFile));
   const chunks: AuditInventoryItem[] = [];
-  let chunkStart = symbols[0]!.startLine;
-  let chunkEnd = symbols[0]!.endLine;
-  let chunkIdx = 0;
+  let chunkStart = partitionSpans[0]!.start;
+  let chunkEnd = partitionSpans[0]!.end;
 
-  for (let i = 1; i < symbols.length; i++) {
-    const sym = symbols[i]!;
-    const proposedEnd = Math.max(chunkEnd, sym.endLine);
-    const proposedLines = proposedEnd - chunkStart + 1;
+  for (let i = 1; i < partitionSpans.length; i++) {
+    const part = partitionSpans[i]!;
+    const proposedLines = part.end - chunkStart + 1;
     if (proposedLines > maxLinesPerShard) {
       chunks.push({
         itemId: `task:${task.id}:${sourceFile}:${chunkStart}-${chunkEnd}`,
@@ -385,11 +511,10 @@ function trySubdivideTaskBySymbols(
         directory,
         oversized: false,
       });
-      chunkIdx++;
-      chunkStart = sym.startLine;
-      chunkEnd = sym.endLine;
+      chunkStart = part.start;
+      chunkEnd = part.end;
     } else {
-      chunkEnd = proposedEnd;
+      chunkEnd = part.end;
     }
   }
 
@@ -405,10 +530,39 @@ function trySubdivideTaskBySymbols(
     oversized: false,
   });
 
-  // Require real subdivision into multiple bounded chunks
-  return chunks.length > 1 || (chunkIdx === 0 && chunks[0]!.estimatedLines <= maxLinesPerShard)
-    ? chunks
-    : undefined;
+  // Never collapse an oversized span into a single chunk
+  if (chunks.length < 2) return undefined;
+  return chunks;
+}
+
+/**
+ * Compute uncovered line intervals within `[1, totalLines]` given a list of
+ * covered inclusive ranges.
+ */
+function findUncoveredLineRanges(
+  totalLines: number,
+  coveredRanges: ReadonlyArray<{ start: number; end: number }>,
+): Array<{ start: number; end: number }> {
+  if (totalLines <= 0) return [];
+  const clamped = coveredRanges
+    .map(r => ({ start: Math.max(1, r.start), end: Math.min(totalLines, r.end) }))
+    .filter(r => r.end >= r.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const gaps: Array<{ start: number; end: number }> = [];
+  let cursor = 1;
+  for (const r of clamped) {
+    if (r.start > cursor) {
+      gaps.push({ start: cursor, end: r.start - 1 });
+    }
+    if (r.end >= cursor) {
+      cursor = r.end + 1;
+    }
+  }
+  if (cursor <= totalLines) {
+    gaps.push({ start: cursor, end: totalLines });
+  }
+  return gaps;
 }
 
 function buildTaskTargetIndex(
@@ -519,21 +673,29 @@ async function buildItemsForSourceFiles(
     const coveringTasks = tasksBySource.get(sourceFile) ?? [];
     const directory = toPosixPath(dirname(sourceFile));
 
-    const tasksWithRanges = coveringTasks.filter(t => spanLines(t.lineRange) !== undefined);
+    const tasksWithRanges = coveringTasks
+      .map(task => ({ task, range: resolveTaskRangeForSourceFile(task, sourceFile, sourceRoot) }))
+      .filter((entry): entry is { task: MigrationTask; range: { start: number; end: number } } =>
+        entry.range !== undefined,
+      );
 
     // Subdivide by distinct task line ranges when multiple tasks partition the file
     if (tasksWithRanges.length > 1) {
-      for (const task of tasksWithRanges) {
-        const range = task.lineRange!;
+      tasksWithRanges.sort(
+        (a, b) => a.range.start - b.range.start || a.range.end - b.range.end || a.task.id.localeCompare(b.task.id),
+      );
+      for (const { task, range } of tasksWithRanges) {
         const estimatedLines = spanLines(range)!;
         const targetFiles = resolveItemTargetFiles(sourceFile, [task], contractTargetsBySource, targetRoot);
 
         if (estimatedLines > maxLinesPerShard) {
           const subdivided = trySubdivideTaskBySymbols(
             sourceFile,
+            sourceRoot,
             task,
             targetFiles,
             unitId,
+            range,
             maxLinesPerShard,
           );
           if (subdivided) {
@@ -568,23 +730,59 @@ async function buildItemsForSourceFiles(
           });
         }
       }
+
+      // Ensure any lines on disk outside the task line ranges are never silently dropped
+      if (diskLines !== undefined && diskLines > 0) {
+        const uncoveredGaps = findUncoveredLineRanges(diskLines, tasksWithRanges.map(e => e.range));
+        const allTaskTargets = resolveItemTargetFiles(sourceFile, coveringTasks, contractTargetsBySource, targetRoot);
+        for (const gap of uncoveredGaps) {
+          const gapLines = gap.end - gap.start + 1;
+          const isOversizedGap = gapLines > maxLinesPerShard;
+          items.push({
+            itemId: `file:${sourceFile}:${gap.start}-${gap.end}`,
+            sourceFile,
+            lineRange: { start: gap.start, end: gap.end },
+            estimatedLines: gapLines,
+            taskIds: [],
+            targetFiles: allTaskTargets,
+            unitId,
+            directory,
+            oversized: isOversizedGap,
+            ...(isOversizedGap
+              ? {
+                  oversizedReason:
+                    `Uncovered source range "${sourceFile}:${gap.start}-${gap.end}" (${gapLines} lines) ` +
+                    `exceeds shard limit (${maxLinesPerShard} lines) and has no valid task/symbol subdivision`,
+                }
+              : {}),
+          });
+        }
+      }
       continue;
     }
 
     // Single task or un-tasked file
     const singleTask = coveringTasks.length === 1 ? coveringTasks[0] : undefined;
-    const singleRangeSpan = singleTask ? spanLines(singleTask.lineRange) : undefined;
+    const singleTaskRange = singleTask
+      ? resolveTaskRangeForSourceFile(singleTask, sourceFile, sourceRoot)
+      : undefined;
+    const singleRangeSpan = spanLines(singleTaskRange);
     const estimatedLines = diskLines ?? singleRangeSpan ?? 1;
     const targetFiles = resolveItemTargetFiles(sourceFile, coveringTasks, contractTargetsBySource, targetRoot);
     const taskIds = coveringTasks.map(t => t.id).sort();
 
     if (estimatedLines > maxLinesPerShard) {
       if (singleTask) {
+        const fullSpan = diskLines !== undefined && diskLines > 0
+          ? { start: 1, end: diskLines }
+          : (singleTaskRange ?? { start: 1, end: estimatedLines });
         const subdivided = trySubdivideTaskBySymbols(
           sourceFile,
+          sourceRoot,
           singleTask,
           targetFiles,
           unitId,
+          fullSpan,
           maxLinesPerShard,
         );
         if (subdivided) {
@@ -597,7 +795,7 @@ async function buildItemsForSourceFiles(
           ? `task:${singleTask.id}:${sourceFile}`
           : `file:${sourceFile}`,
         sourceFile,
-        ...(singleTask?.lineRange ? { lineRange: singleTask.lineRange } : {}),
+        ...(singleTaskRange ? { lineRange: singleTaskRange } : {}),
         estimatedLines,
         taskIds,
         targetFiles,
@@ -614,7 +812,7 @@ async function buildItemsForSourceFiles(
     items.push({
       itemId: singleTask ? `task:${singleTask.id}:${sourceFile}` : `file:${sourceFile}`,
       sourceFile,
-      ...(singleTask?.lineRange ? { lineRange: singleTask.lineRange } : {}),
+      ...(singleTaskRange ? { lineRange: singleTaskRange } : {}),
       estimatedLines,
       taskIds,
       targetFiles,

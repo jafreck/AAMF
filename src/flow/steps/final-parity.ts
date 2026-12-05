@@ -37,7 +37,7 @@ import {
 import { topologicalSort } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
-import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
+import { resolveCheckpointFlowId, stripSubflowSnapshotPrefixes } from '../../core/checkpoint.js';
 import { syncTransactionAddedTargetModules } from '../../core/rust-module-sync.js';
 import { ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import {
@@ -49,7 +49,6 @@ import {
   isTransientModelFailure, recordRetryTarget, resolverReducedScope,
 } from './shared.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
-import { nodeIdToPhase } from '../phase-registry.js';
 import { PHASE } from '../phases.js';
 import {
   DEFAULT_MAX_LINES_PER_SHARD,
@@ -947,6 +946,8 @@ export async function runFinalParityEntryGate(
 
   const initialTreeOid = await ctx.targetChanges.captureSnapshotTree();
   await ensureDir(ctx.paths.artifactsPlanningDir);
+  // Reset Phase 5 iteration tracking at Phase 5 entry so --from-phase 5 starts clean
+  await saveFinalParityIterations(ctx, []);
 
   if (configuredChecks.length === 0) {
     const skipped: FinalParityEntryGateResult = {
@@ -1151,24 +1152,29 @@ function isValidExplicitExclusion(
   entry: FinalParityCoverageEntry,
   scope: AuditScope,
   inventory: FinalParityAuditInventory,
+  sourceRoot?: string,
 ): boolean {
   // A required audit scope as a whole can never opt itself out via not-checked
   if (entry.scopeId === scope.scopeId) return false;
   if (scope.unitId && entry.scopeId === scope.unitId) return false;
 
-  const normEntryScope = normalizePosixRelPath(entry.scopeId);
+  const normEntryScope = normalizePosixRelPath(entry.scopeId, sourceRoot);
+  // Reject not-checked upfront for any required in-scope source file regardless of target path
+  if (scope.sourceFiles.includes(normEntryScope) || scope.sourceFiles.includes(entry.scopeId)) {
+    return false;
+  }
+
   const normEntryTarget = entry.target ? normalizePosixRelPath(entry.target) : undefined;
 
   if (isExcludedByPatterns(normEntryScope, inventory.exclusions)) return true;
   if (normEntryTarget && isExcludedByPatterns(normEntryTarget, inventory.exclusions)) return true;
 
-  // Allow explicit exclusion citing a configured buildProfile only if the item is not
-  // one of the scope's required in-scope source files, or explicitly names a configured profile
+  // Allow explicit exclusion citing a configured buildProfile for non-in-scope items
   const reasonLower = (entry.reason ?? '').toLowerCase();
   const citesProfile = inventory.buildProfiles.some(
     p => reasonLower.includes(p.name.toLowerCase()),
   );
-  if (citesProfile && !scope.sourceFiles.includes(normEntryScope)) return true;
+  if (citesProfile) return true;
 
   return false;
 }
@@ -1178,6 +1184,7 @@ function validateScopeCoverage(
   sidecar: FinalParityScopeSidecar | undefined,
   currentTreeOid: string,
   inventory: FinalParityAuditInventory,
+  sourceRoot?: string,
 ): { result: FinalParityScopeCoverageResult; failure?: string } {
   if (scope.oversized) {
     const reason = scope.oversizedReason
@@ -1292,7 +1299,7 @@ function validateScopeCoverage(
         diagnostics.push(
           `Scope "${scope.scopeId}" coverage entry "${entry.scopeId}" is marked "not-checked" without a reason`,
         );
-      } else if (!isValidExplicitExclusion(entry, scope, inventory)) {
+      } else if (!isValidExplicitExclusion(entry, scope, inventory, sourceRoot)) {
         hasInvalidNotChecked = true;
         diagnostics.push(
           `Scope "${scope.scopeId}" marked required item "${entry.scopeId}" as "not-checked" without a valid explicit exclusion (reason: ${entry.reason})`,
@@ -1402,8 +1409,12 @@ async function persistCoverageSummary(
 
 /**
  * Before executing/resuming a check subflow, invalidate any previously
- * checkpointed check step whose sidecar was recorded for a different
- * shadow-Git target tree OID so resumed checkpoints never certify stale code.
+ * checkpointed check step whose sidecar is missing, was recorded for a
+ * different shadow-Git target tree OID, or failed coverage validation.
+ *
+ * Updates ONLY the target subflow checkpoint (`state.subflowCheckpoints[subflowScopeKey]`)
+ * so top-level Phase 5 checkpoint progress (such as `final-parity-entry-gate`
+ * and completed prior loop iterations) is never wiped on disk.
  */
 async function invalidateStaleCheckSubflowProgress(
   ctx: MigrationFlowContext,
@@ -1411,8 +1422,10 @@ async function invalidateStaleCheckSubflowProgress(
   inventory: FinalParityAuditInventory,
   iterationTag?: string,
 ): Promise<void> {
-  const snapshot = ctx.checkpoint.getState().subflowCheckpoints?.[subflowScopeKey]?.snapshot;
-  const completedIds = new Set(snapshot?.completedExecutionIds ?? []);
+  const state = ctx.checkpoint.getState();
+  const record = state.subflowCheckpoints?.[subflowScopeKey];
+  const completedIds = new Set(record?.snapshot?.completedExecutionIds ?? []);
+  const prefixesToStrip: string[] = [];
   let invalidatedAny = false;
 
   for (const scope of inventory.scopes) {
@@ -1421,43 +1434,45 @@ async function invalidateStaleCheckSubflowProgress(
     const stepPrefix = `${FINAL_PARITY_CHECK_FLOW_ID}/${scope.stepId}`;
     const wasCheckpointed = [...completedIds].some(id => id === stepPrefix || id.endsWith(`/${scope.stepId}`));
 
-    const isStale = Boolean(sidecar && sidecar.targetTreeOid !== inventory.targetTreeOid) ||
-      (wasCheckpointed && !sidecar);
+    const treeMismatch = Boolean(sidecar && sidecar.targetTreeOid !== inventory.targetTreeOid);
+    const missingSidecar = wasCheckpointed && !sidecar;
+    const coverageFailure =
+      !scope.oversized && (Boolean(sidecar) || wasCheckpointed)
+        ? validateScopeCoverage(scope, sidecar, inventory.targetTreeOid, inventory, ctx.config.source.path).failure
+        : undefined;
 
-    if (isStale) {
+    if (treeMismatch || missingSidecar || Boolean(coverageFailure)) {
       invalidatedAny = true;
       ctx.logger.info(
-        `Invalidating stale Phase 5 check scope "${scope.scopeId}" ` +
-        `(recorded tree=${sidecar?.targetTreeOid?.slice(0, 12) || 'missing'}, current tree=${inventory.targetTreeOid.slice(0, 12)})`,
+        `Invalidating Phase 5 check scope "${scope.scopeId}" before resume ` +
+        `(${coverageFailure ?? `recorded tree=${sidecar?.targetTreeOid?.slice(0, 12) || 'missing'}, current tree=${inventory.targetTreeOid.slice(0, 12)}`})`,
       );
       if (await fileExists(sidecarPath)) {
         await rm(sidecarPath, { force: true });
       }
       if (wasCheckpointed) {
-        await ctx.checkpoint.invalidateExecutionScope(
-          {
-            ownerPhase: PHASE.FINAL_PARITY,
-            subflowKey: subflowScopeKey,
-            executionPrefix: stepPrefix,
-          },
-          nodeIdToPhase,
-        );
+        prefixesToStrip.push(stepPrefix);
       }
     }
   }
 
   if (invalidatedAny) {
-    await ctx.checkpoint.invalidateExecutionScope(
-      {
-        ownerPhase: PHASE.FINAL_PARITY,
-        subflowKey: subflowScopeKey,
-        executionPrefix: `${FINAL_PARITY_CHECK_FLOW_ID}/final-parity-aggregate`,
-      },
-      nodeIdToPhase,
-    );
+    prefixesToStrip.push(`${FINAL_PARITY_CHECK_FLOW_ID}/final-parity-aggregate`);
+    if (record) {
+      record.snapshot = stripSubflowSnapshotPrefixes(record.snapshot, prefixesToStrip);
+      record.snapshot.status = 'running';
+      record.snapshot.error = undefined;
+    }
+    state.invalidatedSubflowPrefixes ??= {};
+    const existing = state.invalidatedSubflowPrefixes[subflowScopeKey] ?? [];
+    const additions = prefixesToStrip.filter(p => !existing.includes(p));
+    if (additions.length > 0) {
+      state.invalidatedSubflowPrefixes[subflowScopeKey] = [...existing, ...additions];
+    }
+    await ctx.checkpoint.save(state);
     await invalidateFinalParityCoverage(
       ctx,
-      'Target tree changed before resumed Phase 5 audit',
+      'Stale or invalid Phase 5 scope coverage invalidated before resume',
       inventory.targetTreeOid,
     );
   }
@@ -1472,17 +1487,20 @@ async function recordCheckIterationAndCheckStagnation(
 ): Promise<void> {
   const iterationTag = extractIterationTag(executionPath);
   const records = await loadFinalParityIterations(ctx);
-  const iterationNumber = extractIterationNumber(executionPath) ?? (records.length + 1);
+  const explicitIterNum = extractIterationNumber(executionPath);
+  const iterationNumber = explicitIterNum ?? (records.length + 1);
   const iterationKey = iterationTag ?? `direct-${iterationNumber}`;
 
   const blockingFindingIds = [...new Set(
     blockingFixes.map(f => computeFinalParityFindingId(f, ctx)),
   )].sort();
 
-  const existingIdx = records.findIndex(r => r.iterationKey === iterationKey);
-  const previousRecord = [...records]
-    .reverse()
-    .find(r => r.iterationKey !== iterationKey);
+  // Retain only strictly earlier iterations so re-entering Phase 5 (e.g. --from-phase 5)
+  // never compares against stale higher-numbered records or carries over stale groupDiffs.
+  const priorRecords = records
+    .filter(r => r.iterationNumber < iterationNumber)
+    .sort((a, b) => a.iterationNumber - b.iterationNumber);
+  const previousRecord = priorRecords[priorRecords.length - 1];
 
   const stagnated =
     blockingFindingIds.length > 0 &&
@@ -1490,7 +1508,6 @@ async function recordCheckIterationAndCheckStagnation(
     previousRecord.blockingFindingIds.length === blockingFindingIds.length &&
     previousRecord.blockingFindingIds.every((id, idx) => id === blockingFindingIds[idx]);
 
-  const existing = existingIdx >= 0 ? records[existingIdx] : undefined;
   const nextRecord: FinalParityIterationRecord = {
     iterationKey,
     iterationNumber,
@@ -1498,20 +1515,14 @@ async function recordCheckIterationAndCheckStagnation(
     targetTreeOid,
     blockingFindingIds,
     advisoryCount,
-    diffCount: existing?.diffCount ?? 0,
-    nonScopeReducedCount: existing?.nonScopeReducedCount ?? 0,
-    scopeReducedCount: existing?.scopeReducedCount ?? 0,
-    groupDiffs: existing?.groupDiffs ?? {},
+    diffCount: 0,
+    nonScopeReducedCount: 0,
+    scopeReducedCount: 0,
+    groupDiffs: {},
     ...(stagnated ? { stagnated: true } : {}),
   };
 
-  const nextRecords = [...records];
-  if (existingIdx >= 0) {
-    nextRecords[existingIdx] = nextRecord;
-  } else {
-    nextRecords.push(nextRecord);
-  }
-  await saveFinalParityIterations(ctx, nextRecords);
+  await saveFinalParityIterations(ctx, [...priorRecords, nextRecord]);
 
   if (stagnated) {
     const sampleDescriptions = blockingFixes.slice(0, 5).map(f => `${f.id ?? computeFinalParityFindingId(f, ctx)}: ${f.description}`);
@@ -1733,7 +1744,13 @@ export async function buildFinalParityCheckSubflow(
           await writeJson(sidecarPath, sidecar);
 
           const postTreeOid = await innerCtx.targetChanges.captureSnapshotTree();
-          const validated = validateScopeCoverage(soleScope, sidecar, postTreeOid, inventory);
+          const validated = validateScopeCoverage(
+            soleScope,
+            sidecar,
+            postTreeOid,
+            inventory,
+            innerCtx.config.source.path,
+          );
           const failures: string[] = [];
           if (!coverageParsed.valid) {
             failures.push(`Scope "${soleScope.scopeId}": ${coverageParsed.error}`);
@@ -1927,6 +1944,7 @@ export async function buildFinalParityCheckSubflow(
           sidecar,
           currentTreeOid,
           inventory,
+          innerCtx.config.source.path,
         );
         verifiedScopes.push(scopeCoverage);
         if (failure) {
