@@ -591,9 +591,11 @@ export async function runMigrateSubstep(
           if (attempt >= escalateAt) {
             const targetTier = initialRoutingDecision.tier === 'normal'
               ? 'heavy' as const : initialRoutingDecision.tier === 'heavy' ? 'critical' as const : 'critical' as const;
-            const escalatedModel = targetTier === 'critical'
-              ? (currentRouting.critical?.model ?? currentRouting.heavy?.model)
-              : currentRouting.heavy?.model;
+            const targetTierProfile = targetTier === 'critical'
+              ? (currentRouting.critical ?? currentRouting.heavy)
+              : currentRouting.heavy;
+            const escalatedModel = targetTierProfile?.model
+              ?? (targetTierProfile?.effort ? initialRoutingDecision.selectedModel : undefined);
             if (escalatedModel) {
               const retryDecision = applyRoutingCaps(ctx, {
                 ...initialRoutingDecision, tier: targetTier, selectedModel: escalatedModel,

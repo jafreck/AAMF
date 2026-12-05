@@ -1,0 +1,301 @@
+{
+  "projectName": "sqlite-to-rust",
+  "guidance": [
+    "Rewrite SQLite in pure native Rust. Do NOT use, wrap, embed, link against, or delegate to the original C SQLite library or any SQLite/FFI wrapper crates (such as rusqlite, libsqlite3-sys, sqlite, sqlite3-sys, sqlite3-src, sqlx, diesel, bindgen, cc, cmake, or pkg-config).",
+    "Core SQLite engine crates (tokenizer, SQL parser, AST/resolver, query planner/where, VDBE bytecode compiler and VM, B-tree, pager, WAL, OS/VFS, FTS3/FTS4/FTS5, R-tree, JSON, math functions, session/RBU) MUST be idiomatic safe Rust with ZERO `unsafe` blocks, ZERO raw pointers, and ZERO `extern \"C\"` declarations.",
+    "Provide one dedicated, strictly isolated C-ABI binding crate at `crates/sqlite-capi` (`crate-type = [\"cdylib\", \"staticlib\", \"rlib\"]`, lib name `sqlite3_capi`) exporting the standard `sqlite3_*` C API matching `generated/sqlite3.h`. Only `crates/sqlite-capi` may use `unsafe` and `extern \"C\"` to marshal C pointers/strings/callbacks onto the safe Rust engine crates so the differential oracle can link SQLite's unmodified upstream Tcl test harness (`tclsqlite.c` + `test/*.test`) and `sqllogictest` runner identically against both C reference and Rust target.",
+    "Preserve externally observable SQL semantics, SQLite3 database file format compatibility (B-tree pages, headers, freelist, overflow pages, rollback journal, WAL/WAL-index), type affinity, collation, transactions, locking, busy handlers, PRAGMAs, error codes, virtual tables, authorizers, hooks, backup API, and incremental BLOB I/O rather than mechanically transliterating C pointers or macros.",
+    "Optimize the Cargo workspace architecture for safe migration parallelism without removing real dependencies. Prefer independent peer crates at the same DAG layer over unnecessary linear chains while keeping mutually dependent components (such as the SQL compiler/planner/expr/select/where cycle) cleanly scoped together.",
+    "Give independent implementation tasks distinct target-file ownership by splitting monolithic C files (such as `src/vdbe.c`, `src/btree.c`, `src/pager.c`, `src/select.c`, `src/expr.c`, `src/where.c`, `src/build.c`, `src/pragma.c`, `generated/fts5.c`, and `ext/rbu/sqlite3rbu.c`) into a pre-compiled facade module plus dedicated submodules via `symbolTargetMappings` in Phase 3.5 so same-level tasks can execute in parallel safely.",
+    "In `strategy.md`, document serialization bottlenecks, target-file hotspots, the `crates/sqlite-capi` C-ABI surface required by `tclsqlite.c` and the oracle test suite, and why each compilation-unit dependency is necessary.",
+    "Retain the upstream SQLite public-domain dedication / license notice (`LICENSE.md`). Never replace unimplemented SQL, VDBE, B-tree, pager, or C-ABI behavior with success-shaped stubs."
+  ],
+  "source": {
+    "path": "./sqlite-src/sqlite",
+    "language": "c",
+    "branch": "aamf-sqlite-fixture",
+    "languages": ["c"],
+    "includePatterns": [
+      "src/**/*.{c,h}",
+      "ext/fts3/**/*.{c,h}",
+      "ext/rtree/**/*.{c,h}",
+      "ext/session/**/*.{c,h}",
+      "generated/**/*.{c,h}"
+    ],
+    "entryPoints": [
+      "src/main.c",
+      "src/vdbe.c",
+      "src/btree.c",
+      "src/pager.c",
+      "src/select.c",
+      "generated/parse.c"
+    ],
+    "excludePatterns": [
+      ".git",
+      ".lore-compdb",
+      "art",
+      "autoconf",
+      "autosetup",
+      "contrib",
+      "doc",
+      "mptest",
+      "test",
+      "tool",
+      "src/test*.c",
+      "src/test*.h",
+      "src/tclsqlite.c",
+      "src/tclsqlite.h",
+      "src/shell.c.in",
+      "src/os_win.c",
+      "src/os_win.h",
+      "src/os_kv.c",
+      "src/mutex_w32.c",
+      "src/mem0.c",
+      "src/mem2.c",
+      "src/mem3.c",
+      "src/mem5.c",
+      "src/carray.c",
+      "src/dbpage.c",
+      "src/dbstat.c",
+      "src/notify.c",
+      "src/treeview.c",
+      "src/vdbevtab.c",
+      "src/msvc.h",
+      "src/vxworks.h",
+      "src/hwtime.h",
+      "ext/fts3/fts3_icu.c",
+      "ext/fts3/fts3_term.c",
+      "ext/fts3/fts3_test.c",
+      "ext/rtree/geopoly.c",
+      "ext/rtree/sqlite3rtree.h",
+      "ext/rtree/test_rtreedoc.c",
+      "ext/session/changeset.c",
+      "ext/session/changesetfuzz.c",
+      "ext/session/session_speed_test.c",
+      "ext/session/test_session.c",
+      "ext/rbu",
+      "ext/expert",
+      "ext/fts5",
+      "ext/icu",
+      "ext/intck",
+      "ext/jni",
+      "ext/misc",
+      "ext/qrf",
+      "ext/recover",
+      "ext/vec1",
+      "ext/wasm",
+      "generated/fts5.h",
+      "*.o",
+      "*.lo",
+      "*.la",
+      "*.a",
+      "*.so",
+      "*.so.*",
+      "*.dylib",
+      "*.dll",
+      "*.exe",
+      "*.dSYM",
+      "*.pc",
+      "*.md"
+    ],
+    "buildProfiles": [
+      {
+        "name": "safe-rust-unix-default",
+        "defines": [
+          "SQLITE_ENABLE_FTS3",
+          "SQLITE_ENABLE_FTS4",
+          "SQLITE_ENABLE_FTS5",
+          "SQLITE_ENABLE_MATH_FUNCTIONS",
+          "SQLITE_ENABLE_PERCENTILE",
+          "SQLITE_ENABLE_PREUPDATE_HOOK",
+          "SQLITE_ENABLE_RTREE",
+          "SQLITE_ENABLE_SESSION",
+          "SQLITE_THREADSAFE=1"
+        ],
+        "platform": "unix-macos",
+        "notes": "Target pure safe Rust engine crates using standard Rust std::fs / std::sync / std::thread for Unix/macOS VFS and mutexes (ignore Windows-only os_win.c / mutex_w32.c and ICU external library branches). Keep generated Lemon parser tables (`generated/parse.c`), opcode tables (`generated/opcodes.c`), and FTS5 (`generated/fts5.c`) in scope; expose the public `sqlite3_*` C ABI exclusively through `crates/sqlite-capi`."
+      }
+    ],
+    "nonCodeAssets": [
+      {
+        "path": "LICENSE.md",
+        "kind": "asset",
+        "targetPath": "LICENSE.md",
+        "notes": "Retain upstream SQLite public-domain dedication."
+      },
+      {
+        "path": "src/parse.y",
+        "kind": "schema",
+        "notes": "Authoritative Lemon SQL grammar specification used to generate `generated/parse.c`."
+      },
+      {
+        "path": "src/tclsqlite.c",
+        "kind": "fixture",
+        "notes": "Upstream public C-API Tcl binding used by the oracle to drive both C reference and Rust target."
+      },
+      {
+        "path": "test",
+        "kind": "fixture",
+        "notes": "Upstream SQLite Tcl reference test suite executed identically against C reference and Rust target by the oracle."
+      }
+    ]
+  },
+  "target": {
+    "language": "rust",
+    "framework": "stable",
+    "outputPath": "./tmp/sqlite-rust-output",
+    "buildCommand": "cargo build --workspace",
+    "testCommand": "cargo test --workspace",
+    "unitBuildCommand": "cargo build -p {unit}",
+    "unitTestCommand": "cargo test -p {unit}",
+    "formatCommand": "cargo fmt --all",
+    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
+    "git": {
+      "enabled": true,
+      "autoInit": true
+    }
+  },
+  "oracle": {
+    "captureCommand": "node ../../verify-sqlite-rust.mjs --capture",
+    "policyCommand": "node ../../verify-sqlite-rust.mjs --policy",
+    "differentialCommand": "node verify-sqlite-rust.mjs --differential",
+    "timeout": 1800000
+  },
+  "agent": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "context": "long_context",
+    "timeout": 3600000,
+    "byAgent": {
+      "knowledge-builder": { "model": "gpt-6.2-astra", "effort": "max" },
+      "migration-planner": { "model": "gpt-6.2-astra", "effort": "max" },
+      "adjudicator": { "model": "gpt-6.2-astra", "effort": "max" },
+      "interface-contract-designer": { "model": "gpt-6.2-astra", "effort": "max" },
+      "idiomatic-planner": { "model": "gpt-6.2-astra", "effort": "max" },
+      "final-parity-checker": { "effort": "max" },
+      "idiomatic-reviewer": { "effort": "max" },
+      "e2e-test-crafter": { "effort": "xhigh" },
+      "documentation-writer": { "effort": "high" }
+    },
+    "byComplexity": {
+      "simple": { "effort": "high" },
+      "moderate": { "effort": "xhigh" },
+      "complex": { "effort": "max" }
+    },
+    "failureRecovery": {
+      "model": "gpt-6.2-sol",
+      "effort": "max"
+    },
+    "routing": {
+      "enabled": true,
+      "normal": { "effort": "high" },
+      "heavy": { "model": "gpt-6.2-sol", "effort": "xhigh" },
+      "critical": { "model": "gpt-6.2-sol", "effort": "max" },
+      "heavyThreshold": 65,
+      "criticalThreshold": 85,
+      "escalateOnRetryAttempt": 2
+    }
+  },
+  "kb": {
+    "constructionMode": "architecture-only",
+    "reuse": false,
+    "indexTimeout": 3600000,
+    "embeddings": {
+      "enabled": false
+    },
+    "execution": {
+      "allowSubprocessExecution": true
+    },
+    "validation": {
+      "profile": "migration-grade",
+      "requiredGlobs": [
+        "src/main.c",
+        "src/vdbe.c",
+        "src/btree.c",
+        "src/pager.c",
+        "src/select.c",
+        "generated/parse.c"
+      ],
+      "thresholds": {
+        "minCallRefs": 1
+      },
+      "requiredSymbols": [
+        {
+          "name": "sqlite3_open",
+          "path": "src/main.c",
+          "kind": "function"
+        },
+        {
+          "name": "sqlite3_open_v2",
+          "path": "src/main.c",
+          "kind": "function"
+        },
+        {
+          "name": "sqlite3VdbeExec",
+          "path": "src/vdbe.c",
+          "kind": "function"
+        },
+        {
+          "name": "sqlite3BtreeOpen",
+          "path": "src/btree.c",
+          "kind": "function"
+        },
+        {
+          "name": "sqlite3PagerOpen",
+          "path": "src/pager.c",
+          "kind": "function"
+        },
+        {
+          "name": "sqlite3Select",
+          "path": "src/select.c",
+          "kind": "function"
+        }
+      ],
+      "requiredCalls": [
+        {
+          "caller": {
+            "name": "sqlite3_open",
+            "path": "src/main.c",
+            "kind": "function"
+          },
+          "callee": {
+            "name": "openDatabase",
+            "path": "src/main.c",
+            "kind": "function"
+          },
+          "resolutionMethod": "scip_definition"
+        }
+      ]
+    }
+  },
+  "execution": {
+    "maxParallelAgents": 12,
+    "buildConcurrency": 1,
+    "maxRetriesPerTask": 4,
+    "commandTimeout": 1800000,
+    "tokenBudget": 2000000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 3000,
+    "interfaceContracts": {
+      "enabled": true
+    },
+    "migration": {
+      "mode": "sync-epoch",
+      "qualityPolicy": "strict",
+      "testWriterScope": "per-epoch-unit",
+      "epochs": {
+        "levelsPerSync": 2,
+        "testEveryNEpochs": 1,
+        "preferCompilationUnitClosure": false,
+        "respectCompilationUnitOrder": true,
+        "maxConvergenceIterations": 5
+      }
+    },
+    "finalParity": {
+      "maxIterations": 5
+    }
+  }
+}

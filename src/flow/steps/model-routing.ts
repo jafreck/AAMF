@@ -188,9 +188,11 @@ export function selectModelForInvocation(
   if (task) {
     score += Math.min(task.sourceFiles.length, 10) * 1.5;
     score += Math.min(task.targetFiles.length, 10);
-    if (task.lineRange) {
-      const span = task.lineRange.end - task.lineRange.start;
-      score += Math.min(span / 1000, 1) * 20;
+    const taskLines = task.totalLines
+      ?? (task.lineRange ? Math.max(0, task.lineRange.end - task.lineRange.start) : 0);
+    if (taskLines > 0) {
+      const lineNorm = Math.max(1000, ctx.config.pipeline?.maxLinesPerTask ?? 1000);
+      score += Math.min(taskLines / lineNorm, 1) * 20;
     }
     score += Math.min(task.dependencies.length, 10) * 1.5;
     const complexityScores: Record<string, number> = { simple: 0, moderate: 20, complex: 40 };

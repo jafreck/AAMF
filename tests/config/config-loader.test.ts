@@ -206,6 +206,37 @@ describe('Config Loader', () => {
     expect(joinedGuidance).toContain('serialization bottlenecks');
   });
 
+  it('loads the SQLite-to-Rust fixture with 3k tasks, frontier planning, difficulty-scaled reasoning, 1M context, and C-ABI oracle', async () => {
+    const fixtureDir = join(import.meta.dirname, '..', 'fixtures', 'sqlite-rust-project');
+    const config = await loadConfig(join(fixtureDir, 'migration.config.json'));
+
+    expect(config.projectName).toBe('sqlite-to-rust');
+    expect(config.source.path).toBe(join(fixtureDir, 'sqlite-src', 'sqlite'));
+    expect(config.source.language).toBe('c');
+    expect(config.target.outputPath).toBe(join(fixtureDir, 'tmp', 'sqlite-rust-output'));
+    expect(config.target.language).toBe('rust');
+    expect(config.oracle?.captureCommand).toContain('verify-sqlite-rust.mjs --capture');
+    expect(config.oracle?.policyCommand).toContain('verify-sqlite-rust.mjs --policy');
+    expect(config.oracle?.differentialCommand).toContain('verify-sqlite-rust.mjs --differential');
+    expect(config.pipeline.maxLinesPerTask).toBe(3_000);
+    expect(config.pipeline.interfaceContracts?.enabled).toBe(true);
+    expect(config.agent.model).toBe('gpt-6.2-sol');
+    expect(config.agent.context).toBe('long_context');
+    expect(config.agent.byAgent?.['migration-planner']).toEqual({ model: 'gpt-6.2-astra', effort: 'max' });
+    expect(config.agent.byAgent?.['interface-contract-designer']).toEqual({ model: 'gpt-6.2-astra', effort: 'max' });
+    expect(config.agent.routing).toMatchObject({
+      enabled: true,
+      normal: { effort: 'high' },
+      heavy: { model: 'gpt-6.2-sol', effort: 'xhigh' },
+      critical: { model: 'gpt-6.2-sol', effort: 'max' },
+      heavyThreshold: 65,
+      criticalThreshold: 85,
+    });
+    const joinedGuidance = (config.guidance ?? []).join('\n');
+    expect(joinedGuidance).toContain('crates/sqlite-capi');
+    expect(joinedGuidance).toContain('symbolTargetMappings');
+  });
+
   it('loads and validates all checked-in fixture configs', async () => {
     const fixturesDir = join(import.meta.dirname, '..', 'fixtures');
     const configs = [
@@ -215,6 +246,7 @@ describe('Config Loader', () => {
       'lz4-c-project/migration.config.json',
       'protobuf-upb-project/migration.config.json',
       'sqlite-c-project/migration.config.json',
+      'sqlite-rust-project/migration.config.json',
       'tiny-python-project/migration.config.json',
       'tmux-c-project/migration.config.json',
       'zstd-c-project/migration.config.json',

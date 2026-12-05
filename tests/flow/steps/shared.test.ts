@@ -158,6 +158,72 @@ describe('CoreCLR fixture invocation policy', () => {
   });
 });
 
+describe('SQLite-to-Rust fixture invocation policy', () => {
+  it('routes planning steps to frontier gpt-6.2-astra at max effort and scales gpt-6.2-sol reasoning across high/xhigh/max with 1M context', async () => {
+    const config = await loadConfig(join(
+      import.meta.dirname, '..', '..', 'fixtures', 'sqlite-rust-project', 'migration.config.json',
+    ));
+    const ctx = mockContext({ config });
+
+    // Every planning agent uses frontier gpt-6.2-astra at max effort + 1M context.
+    for (const agent of [
+      'knowledge-builder', 'migration-planner', 'adjudicator',
+      'interface-contract-designer', 'idiomatic-planner',
+    ] as const) {
+      const decision = selectModelForInvocation(ctx, undefined, agent);
+      expect(decision.selectedModel).toBe('gpt-6.2-astra');
+      expect(selectEffortForInvocation(ctx, undefined, agent, decision.tier)).toBe('max');
+      expect(ctx.config.agent.context).toBe('long_context');
+    }
+
+    // Execution scales reasoning with task difficulty on gpt-6.2-sol across high -> xhigh -> max.
+    const smallTask = mockTask({
+      complexity: 'simple',
+      totalLines: 700,
+      sourceFiles: ['src/bitvec.c'],
+      targetFiles: ['crates/sqlite-util/src/bitvec.rs'],
+      dependencies: ['task-0'],
+    });
+    const mediumTask = mockTask({
+      complexity: 'complex',
+      totalLines: 2_200,
+      sourceFiles: ['src/pager.c', 'src/pager.h', 'src/pcache.c'],
+      targetFiles: ['crates/sqlite-pager/src/pager.rs', 'crates/sqlite-pager/src/pcache.rs'],
+      dependencies: ['t1', 't2', 't3', 't4'],
+    });
+    const hardTask = mockTask({
+      complexity: 'complex',
+      totalLines: 2_950,
+      sourceFiles: ['src/vdbe.c', 'src/vdbeaux.c', 'src/vdbeapi.c', 'src/vdbemem.c', 'src/vdbesort.c'],
+      targetFiles: ['crates/sqlite-vdbe/src/vdbe.rs', 'crates/sqlite-vdbe/src/vdbeaux.rs', 'crates/sqlite-vdbe/src/vdbeapi.rs', 'crates/sqlite-vdbe/src/vdbemem.rs', 'crates/sqlite-vdbe/src/vdbesort.rs'],
+      dependencies: ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10'],
+    });
+
+    const dSmall = selectModelForInvocation(ctx, smallTask, 'code-migrator');
+    const dMedium = selectModelForInvocation(ctx, mediumTask, 'code-migrator');
+    const dHard = selectModelForInvocation(ctx, hardTask, 'code-migrator');
+
+    expect(dSmall.selectedModel).toBe('gpt-6.2-sol');
+    expect(dMedium.selectedModel).toBe('gpt-6.2-sol');
+    expect(dHard.selectedModel).toBe('gpt-6.2-sol');
+    expect(dSmall.tier).toBe('normal');
+    expect(dMedium.tier).toBe('heavy');
+    expect(dHard.tier).toBe('critical');
+    expect(selectEffortForInvocation(ctx, smallTask, 'code-migrator', dSmall.tier)).toBe('high');
+    expect(selectEffortForInvocation(ctx, mediumTask, 'code-migrator', dMedium.tier)).toBe('xhigh');
+    expect(selectEffortForInvocation(ctx, hardTask, 'code-migrator', dHard.tier)).toBe('max');
+
+    // Parity verification also scales with task difficulty, while final parity & recovery stay at max.
+    expect(selectEffortForInvocation(ctx, smallTask, 'parity-verifier', dSmall.tier)).toBe('high');
+    expect(selectEffortForInvocation(ctx, mediumTask, 'parity-verifier', dMedium.tier)).toBe('xhigh');
+    expect(selectEffortForInvocation(ctx, hardTask, 'parity-verifier', dHard.tier)).toBe('max');
+    expect(selectEffortForInvocation(ctx, smallTask, 'code-migrator', { routingTier: dSmall.tier, isFailureRecovery: true })).toBe('max');
+    expect(selectEffortForInvocation(ctx, smallTask, 'parity-failure-resolver')).toBe('max');
+    expect(selectEffortForInvocation(ctx, undefined, 'final-parity-checker')).toBe('max');
+    expect(getFailureRecoveryModel(ctx)).toBe('gpt-6.2-sol');
+  });
+});
+
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 describe('Constants', () => {
