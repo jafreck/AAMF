@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { MigrationConfigSchema, isParityVerifierExecuteEnabled } from '../../src/config/schema.js';
@@ -23,6 +23,7 @@ import { runPhase3Contracts } from '../../src/flow/steps/planning.js';
 import { buildRemediationContext, taskScopePayload } from '../../src/flow/steps/parity-helpers.js';
 import {
   buildInvocation,
+  computeEffectiveContextLines,
   selectContextForInvocation,
   selectEffortForInvocation,
   selectModelForInvocation,
@@ -1047,5 +1048,156 @@ describe('Adversarial review regression checks (T1–T4)', () => {
     expect(twInv.contextOverride).toBeNull();
     const fwInv = toFrameworkInvocation(twInv) as unknown as { contextOverride?: string | null };
     expect(fwInv.contextOverride).toBeNull();
+  });
+
+  it('T4: selectContextForInvocation evaluates longContextLineThreshold against sourceLines + existingTargetFileLines + readOnlyContextFileLines', async () => {
+    env = await setupFlowTest(createMockLauncher(), {
+      agent: {
+        runtime: 'copilot',
+        model: 'claude-sonnet-5.5',
+        context: 'long_context',
+        longContextLineThreshold: 400,
+        byAgent: {
+          'test-writer': { context: null },
+        },
+      },
+    });
+
+    const targetDir = env.ctx.config.target.outputPath;
+    await mkdir(join(targetDir, 'src', 'gc'), { recursive: true });
+    // Existing target file (220 lines) + shared facade file (150 lines)
+    await writeFile(
+      join(targetDir, 'src', 'gc', 'sweep.rs'),
+      Array.from({ length: 220 }, (_, i) => `fn line_${i}() {}`).join('\n') + '\n',
+    );
+    await writeFile(
+      join(targetDir, 'src', 'gc', 'mod.rs'),
+      Array.from({ length: 150 }, (_, i) => `pub const C_${i}: usize = ${i};`).join('\n') + '\n',
+    );
+
+    const taskWithMissingFiles: MigrationTask = {
+      id: 'task-small-missing',
+      name: 'small with missing files',
+      sourceFiles: ['src/gc/sweep.c'],
+      targetFiles: ['src/gc/does_not_exist.rs'],
+      facadeFiles: ['src/gc/missing_facade.rs'],
+      knowledgeBaseRef: 'kb/src/gc/sweep.c',
+      dependencies: [],
+      complexity: 'simple',
+      totalLines: 80,
+      description: 'Small task before files exist',
+      acceptanceCriteria: [],
+      parityChecks: [],
+    };
+    // Missing files gracefully contribute 0 lines -> 80 < 400 -> no long_context
+    expect(computeEffectiveContextLines(env.ctx, taskWithMissingFiles)).toBe(80);
+    expect(selectContextForInvocation(env.ctx, taskWithMissingFiles, 'code-migrator')).toBeUndefined();
+
+    const taskWithExistingTargetAndFacade: MigrationTask = {
+      ...taskWithMissingFiles,
+      id: 'task-existing-target-facade',
+      targetFiles: ['src/gc/sweep.rs'],
+      facadeFiles: ['src/gc/mod.rs'],
+      totalLines: 80,
+    };
+    // 80 source + 220 existing target + 150 facade = 450 >= 400 -> long_context
+    expect(computeEffectiveContextLines(env.ctx, taskWithExistingTargetAndFacade)).toBe(450);
+    expect(selectContextForInvocation(env.ctx, taskWithExistingTargetAndFacade, 'code-migrator')).toBe('long_context');
+
+    // Duplicate path across targetFiles and facadeFiles is not double-counted
+    const taskWithDuplicateFacade: MigrationTask = {
+      ...taskWithExistingTargetAndFacade,
+      targetFiles: ['src/gc/sweep.rs'],
+      facadeFiles: [join(targetDir, 'src', 'gc', 'sweep.rs')],
+      totalLines: 80,
+    };
+    // 80 source + 220 target (deduplicated) = 300 < 400
+    expect(computeEffectiveContextLines(env.ctx, taskWithDuplicateFacade)).toBe(300);
+    expect(selectContextForInvocation(env.ctx, taskWithDuplicateFacade, 'code-migrator')).toBeUndefined();
+
+    // Explicit agent.byAgent.<role>.context still takes precedence over longContextLineThreshold
+    expect(selectContextForInvocation(env.ctx, taskWithExistingTargetAndFacade, 'test-writer')).toBeNull();
+
+    // Missing target/facade files must NOT fall back to reading same-named source files in projectRoot
+    await mkdir(join(env.ctx.projectRoot, 'src', 'same-name'), { recursive: true });
+    await writeFile(
+      join(env.ctx.projectRoot, 'src', 'same-name', 'index.ts'),
+      Array.from({ length: 500 }, (_, i) => `export const s_${i} = ${i};`).join('\n') + '\n',
+    );
+    await writeFile(
+      join(env.ctx.projectRoot, 'src', 'same-name', 'facade.ts'),
+      Array.from({ length: 500 }, (_, i) => `export const f_${i} = ${i};`).join('\n') + '\n',
+    );
+    const taskWithMissingTargetMatchingProjectRoot: MigrationTask = {
+      ...taskWithMissingFiles,
+      id: 'task-same-name-source',
+      targetFiles: ['src/same-name/index.ts'],
+      facadeFiles: ['src/same-name/facade.ts'],
+      totalLines: 80,
+    };
+    expect(computeEffectiveContextLines(env.ctx, taskWithMissingTargetMatchingProjectRoot)).toBe(80);
+    expect(selectContextForInvocation(env.ctx, taskWithMissingTargetMatchingProjectRoot, 'code-migrator')).toBeUndefined();
+
+    // projectRoot-relative target path that DOES resolve inside target.outputPath still resolves and deduplicates
+    const targetDirName = relative(env.ctx.projectRoot, targetDir);
+    const taskWithProjectRelativeTarget: MigrationTask = {
+      ...taskWithMissingFiles,
+      id: 'task-project-relative-target',
+      targetFiles: [`${targetDirName}/src/gc/sweep.rs`, 'src/gc/sweep.rs'],
+      facadeFiles: [`${targetDirName}/src/gc/mod.rs`],
+      totalLines: 80,
+    };
+    // 80 source + 220 target (deduplicated across both forms) + 150 facade = 450 >= 400
+    expect(computeEffectiveContextLines(env.ctx, taskWithProjectRelativeTarget)).toBe(450);
+    expect(selectContextForInvocation(env.ctx, taskWithProjectRelativeTarget, 'code-migrator')).toBe('long_context');
+
+    // Explicit extraReadOnlyContextFiles outside target.outputPath (e.g. planning artifacts under projectRoot) still resolve
+    await mkdir(join(env.ctx.projectRoot, '.aamf', 'planning'), { recursive: true });
+    await writeFile(
+      join(env.ctx.projectRoot, '.aamf', 'planning', 'contract.md'),
+      Array.from({ length: 350 }, (_, i) => `contract line ${i}`).join('\n') + '\n',
+    );
+    expect(computeEffectiveContextLines(
+      env.ctx,
+      taskWithMissingFiles,
+      ['.aamf/planning/contract.md'],
+    )).toBe(430);
+    expect(selectContextForInvocation(env.ctx, taskWithMissingFiles, 'code-migrator', {
+      readOnlyContextFiles: ['.aamf/planning/contract.md'],
+    })).toBe('long_context');
+  });
+
+  it('T4: buildBackendRuntimeConfig suppresses default Copilot --context when longContextLineThreshold is configured so below-threshold tasks omit --context', async () => {
+    const { buildBackendRuntimeConfig } = await import('../../src/core/agent-launcher.js');
+    env = await setupFlowTest(createMockLauncher(), {
+      agent: {
+        runtime: 'copilot',
+        model: 'claude-sonnet-5.5',
+        context: 'long_context',
+        longContextLineThreshold: 400,
+      },
+    });
+    const rtConfig = buildBackendRuntimeConfig(env.ctx.config);
+    expect(rtConfig.agent.copilot?.context).toBeUndefined();
+
+    const smallTask: MigrationTask = {
+      id: 'task-below',
+      name: 'below',
+      sourceFiles: ['src/small.c'],
+      targetFiles: ['src/small.rs'],
+      knowledgeBaseRef: 'kb/src/small.c',
+      dependencies: [],
+      complexity: 'simple',
+      totalLines: 100,
+      description: 'Below threshold',
+      acceptanceCriteria: [],
+      parityChecks: [],
+    };
+    const smallInv = buildInvocation(env.ctx, 'code-migrator', { contextPath: '/tmp/c.json', outputPath: '/tmp/out' }, 4, smallTask.id, smallTask);
+    expect(smallInv.contextOverride).toBeUndefined();
+
+    const largeTask: MigrationTask = { ...smallTask, id: 'task-above', totalLines: 500 };
+    const largeInv = buildInvocation(env.ctx, 'code-migrator', { contextPath: '/tmp/c.json', outputPath: '/tmp/out' }, 4, largeTask.id, largeTask);
+    expect(largeInv.contextOverride).toBe('long_context');
   });
 });

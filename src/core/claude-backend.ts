@@ -11,8 +11,10 @@ import {
 import type { AgentResult, ScenarioCapability } from '../agents/types.js';
 import type { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
 import {
+  PHASE4_EXCLUDED_LORE_TOOLS,
   buildScenarioInvocationRequest,
   getAuthorizedMcpServers,
+  isPhase4SlimLoreInvocation,
   requireAgentName,
 } from './copilot-backend.js';
 
@@ -99,9 +101,16 @@ export class AamfClaudeBackend implements AgentBackend {
     worktreePath: string,
     controls?: AgentInvocationOptions,
   ): Promise<FrameworkResult> {
-    const scenario = this.catalog.get(requireAgentName(invocation.agent));
+    const agentName = requireAgentName(invocation.agent);
+    const scenario = this.catalog.get(agentName);
     const builtInTools = getClaudeBuiltInTools(scenario.capabilities);
     const mcpServers = getAuthorizedMcpServers(scenario.capabilities, invocation.mcpServers);
+    const slimLore = isPhase4SlimLoreInvocation(agentName, invocation.phase);
+    const disallowedLoreTools = slimLore
+      ? Object.keys(mcpServers ?? {}).flatMap(name =>
+          PHASE4_EXCLUDED_LORE_TOOLS.map(tool => `mcp__${name}__${tool}`),
+        )
+      : [];
     const allowedTools = [
       ...builtInTools,
       ...Object.keys(mcpServers ?? {}).map(name => `mcp__${name}__*`),
@@ -113,7 +122,7 @@ export class AamfClaudeBackend implements AgentBackend {
       prompt: buildScenarioInvocationRequest(invocation, worktreePath),
       builtInTools,
       allowedTools,
-      disallowedTools: [...CLAUDE_DELEGATION_TOOLS],
+      disallowedTools: [...CLAUDE_DELEGATION_TOOLS, ...disallowedLoreTools],
       mcpServers,
       strictMcpConfig: Boolean(mcpServers),
     };
