@@ -646,6 +646,21 @@ export class TargetChangeSetManager {
     return { added: added.sort(), modified: modified.sort(), deleted: deleted.sort(), allChanged };
   }
 
+  /**
+   * Return absolute paths of managed files newly added since the active
+   * transaction's baseline snapshot, or `undefined` when no active transaction
+   * exists. Used by serial phases so module-tree sync only declares newly
+   * created modules and never re-adds declarations intentionally removed for
+   * pre-existing files.
+   */
+  async listAddedFilesInActiveTransaction(): Promise<string[] | undefined> {
+    const active = (await this.listJournals()).find(entry => entry.status === 'active');
+    if (!active) return undefined;
+    const currentTree = await this.captureSnapshotTree();
+    const diff = await this.diffTrees(active.baselineTree, currentTree);
+    return diff.added.map(relPath => resolve(this.targetRoot, relPath));
+  }
+
   /** Capture the current managed target working tree into the shadow-Git store. */
   async captureSnapshotTree(): Promise<string> {
     await this.ensureShadowStore();

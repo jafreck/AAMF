@@ -80,4 +80,25 @@ describe('syncRustModuleTree', () => {
     expect(result.declarationsAdded).toBe(1);
     expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toBe('pub mod r#type;\n');
   });
+
+  it('respects onlyFiles so intentionally removed declarations for pre-existing modules are never re-added', async () => {
+    await mkdir(join(tempDir, 'src'), { recursive: true });
+    await writeFile(join(tempDir, 'Cargo.toml'), '[package]\nname = "legacy"\nversion = "0.1.0"\nedition = "2021"\n');
+    await writeFile(join(tempDir, 'src', 'lib.rs'), 'pub mod v05;\n');
+    await writeFile(join(tempDir, 'src', 'v01.rs'), 'pub fn decode_v01() {}\n');
+    await writeFile(join(tempDir, 'src', 'v05.rs'), 'pub fn decode_v05() {}\n');
+    await writeFile(join(tempDir, 'src', 'v06.rs'), 'pub fn decode_v06() {}\n');
+
+    // Empty onlyFiles -> no-op, v01.rs stays excluded
+    const emptyRes = await syncRustModuleTree(tempDir, undefined, { onlyFiles: [] });
+    expect(emptyRes.declarationsAdded).toBe(0);
+    expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toBe('pub mod v05;\n');
+
+    // Only newly added v06.rs is declared; pre-existing undeclared v01.rs stays excluded
+    const filteredRes = await syncRustModuleTree(tempDir, undefined, {
+      onlyFiles: [join(tempDir, 'src', 'v06.rs')],
+    });
+    expect(filteredRes.declarationsAdded).toBe(1);
+    expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toBe('pub mod v05;\npub mod v06;\n');
+  });
 });

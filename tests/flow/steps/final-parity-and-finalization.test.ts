@@ -812,6 +812,67 @@ describe('runFinalParityIteration', () => {
     }
   });
 
+  it('does not re-declare pre-existing excluded Rust modules when a Phase 5 fix intentionally removes them', async () => {
+    const baseLauncher = createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              fixes: [{
+                description: 'Exclude legacy v01 module from crate root',
+                details: 'Remove pub mod v01 while retaining v01.rs on disk.',
+                sourceFile: 'lib/legacy/legacy.h',
+                targetFile: 'crates/legacy/src/lib.rs',
+                sourceLocation: 'lib/legacy/legacy.h:1-10',
+                targetLocation: 'crates/legacy/src/lib.rs:1-2',
+              }],
+            },
+          },
+        };
+      }
+      return {};
+    });
+    const launcherFn = async (inv: Parameters<typeof baseLauncher>[0]) => {
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        const crateSrc = join(env.ctx.config.target.outputPath, 'crates', 'legacy', 'src');
+        // Resolver intentionally removes `pub mod v01;` while keeping `v01.rs` on disk
+        await writeFile(join(crateSrc, 'lib.rs'), 'pub mod v05;\n');
+      }
+      return baseLauncher(inv);
+    };
+
+    env = await setupFlowTestWithTasks(launcherFn, undefined, {
+      target: {
+        language: 'rust',
+        outputPath: '/tmp/target',
+        buildCommand: 'cargo build',
+      },
+    });
+    // Pre-populate baseline crate BEFORE Phase 5 transaction starts
+    const crateRoot = join(env.ctx.config.target.outputPath, 'crates', 'legacy');
+    const crateSrc = join(crateRoot, 'src');
+    await mkdir(crateSrc, { recursive: true });
+    await writeFile(join(crateRoot, 'Cargo.toml'), '[package]\nname = "legacy"\nversion = "0.1.0"\n');
+    await writeFile(join(crateSrc, 'lib.rs'), 'pub mod v01;\npub mod v05;\n');
+    await writeFile(join(crateSrc, 'v01.rs'), 'pub fn legacy_v01() {}\n');
+    await writeFile(join(crateSrc, 'v05.rs'), 'pub fn legacy_v05() {}\n');
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0,
+    });
+
+    try {
+      await runFinalParityIteration(env.flowCtx);
+      const libRs = await readFile(join(crateSrc, 'lib.rs'), 'utf-8');
+      expect(libRs).toBe('pub mod v05;\n');
+      expect(libRs).not.toContain('v01');
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
   it('re-runs deterministic verification gates even when both build (idx 0) and test (idx 1) required recovery', async () => {
     const launcherFn = createMockLauncher((inv) => {
       if (inv.agent === 'final-parity-checker') {
