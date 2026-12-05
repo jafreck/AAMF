@@ -360,6 +360,10 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(finalParityBody).toMatch(/strategy\.md/);
     expect(finalParityBody).toMatch(/interface-contracts\.md/);
     expect(finalParityBody).toMatch(/targetFiles/);
+    expect(finalParityBody).toMatch(/Preserve blocking \(`"critical"`\/`"major"`\) severity whenever `interface-contracts\.md`, an explicit resource-limit\/capacity contract, or an explicit error specification promises recoverable allocation or resource-exhaustion errors/i);
+    expect(finalParityBody).toMatch(/Only demote uncontracted internal allocator-pressure/i);
+    expect(finalParityBody).toMatch(/without ignoring genuine newly exposed functional regressions/i);
+    expect(finalParityBody).toMatch(/unless new concrete evidence demonstrates an implementable functional regression/i);
 
     const migratorBody = stripOutputSchemaSection(catalog.get('code-migrator').instructions);
     expect(migratorBody).toMatch(/Target-Platform & Constraint-Impossible Capabilities/i);
