@@ -19,7 +19,7 @@ import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt } from '../..
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
-import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import { syncTargetModuleTree } from '../../languages/index.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
 import {

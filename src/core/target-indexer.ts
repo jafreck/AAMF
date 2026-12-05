@@ -13,6 +13,8 @@
 import { rm } from 'node:fs/promises';
 import type { IndexExecutionOptions } from '@jafreck/lore';
 import type { Logger } from '../logging/logger.js';
+import { getTargetIndexExcludeGlobs } from '../languages/metadata.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
 
 export interface TargetIndexBuilder {
   build(): Promise<void>;
@@ -26,19 +28,13 @@ export interface TargetIndexerOptions {
   excludeGlobs?: readonly string[];
   /** Enable SCIP semantic indexing when constructing a builder. */
   scip?: boolean;
+  /** Target language used to resolve pack-specific build-cache exclusions. */
+  targetLanguage?: string;
+  /** Optional custom/overridden language packs from `migration.config.json`. */
+  customPacks?: LanguagePackOverrides;
 }
 
-export const DEFAULT_TARGET_EXCLUDE_GLOBS = [
-  'node_modules/**',
-  'target/**',
-  'dist/**',
-  'build/**',
-  '.git/**',
-  '__pycache__/**',
-  '.venv/**',
-  'bin/**',
-  'obj/**',
-] as const;
+export const DEFAULT_TARGET_EXCLUDE_GLOBS = getTargetIndexExcludeGlobs();
 
 export type TargetIndexBuilderFactory = (
   dbPath: string,
@@ -57,7 +53,7 @@ interface PendingIndexRequest {
 const createLoreBuilder: TargetIndexBuilderFactory = async (dbPath, rootDir, options) => {
   const lore = await import('@jafreck/lore');
   const excludeGlobs = [...new Set([
-    ...DEFAULT_TARGET_EXCLUDE_GLOBS,
+    ...getTargetIndexExcludeGlobs(options?.targetLanguage, options?.customPacks),
     ...(options?.excludeGlobs ?? []),
   ])];
   return new lore.IndexBuilder(

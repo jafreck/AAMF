@@ -10,8 +10,12 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import {
+  ApiCompatibilitySchema,
+  FfiPolicySchema,
+  MigrationStyleSchema,
   SourceBuildProfileSchema,
   SourceNonCodeAssetSchema,
+  WaiverPolicySchema,
   type MigrationConfig,
 } from '../../config/schema.js';
 import type { RuntimePaths } from '../../core/runtime-paths.js';
@@ -114,6 +118,16 @@ export const ExecutionStrategySchema = z.object({
 
 export type ExecutionStrategy = z.infer<typeof ExecutionStrategySchema>;
 
+export const ResolvedMigrationPolicyContextSchema = z.object({
+  style: MigrationStyleSchema,
+  ffi: FfiPolicySchema,
+  apiCompatibility: ApiCompatibilitySchema,
+  waivers: WaiverPolicySchema,
+  prohibitedDependencies: z.array(z.string().min(1)).default([]),
+  allowedDependencies: z.array(z.string().min(1)).optional(),
+  nonFunctionalRequirements: z.array(z.string().min(1)).default([]),
+});
+
 export const AgentContextBaseSchema = z.object({
   agent: z.string().min(1),
   projectName: z.string().min(1),
@@ -130,6 +144,7 @@ export const AgentContextBaseSchema = z.object({
   inputFiles: PathArraySchema,
   outputPath: z.string().min(1),
   guidance: z.array(z.string().min(1)).optional(),
+  policy: ResolvedMigrationPolicyContextSchema.optional(),
   buildProfiles: z.array(SourceBuildProfileSchema).optional(),
   nonCodeAssets: z.array(SourceNonCodeAssetSchema).optional(),
   inlineContextSections: z.array(InlineContextSectionSchema).optional(),

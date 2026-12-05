@@ -233,7 +233,21 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
     const hasSourceKb = effectiveCapabilities.includes('source-kb');
     const hasTargetKb = effectiveCapabilities.includes('target-kb');
 
+    const defaultPolicyVars: Record<string, string> = {
+      ffiForbid: 'true',
+      ffiAllowInternal: '',
+      ffiAllow: '',
+      apiIdiomatic: 'true',
+      apiStrict: '',
+      apiContractDefined: '',
+      waiversAllowed: 'true',
+      waiversDisallowed: '',
+      waiversRecordAndReport: '',
+      targetLanguageHints: '',
+    };
+
     const body = stripSchemaSections(await resolveTemplateDirectives(raw, templateDir, {
+      ...defaultPolicyVars,
       agentName: id,
       ...vars,
       parityExecuteEnabled: parityExecuteEnabled ? 'true' : '',

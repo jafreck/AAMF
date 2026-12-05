@@ -4,6 +4,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { ContextBuilder } from '../../src/agents/context-builder.js';
 import { AgentContext } from '../../src/agents/types.js';
+import { assembleScenarioInvocation } from '../../src/core/prompt-assembly.js';
+import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
 import { createMockConfig } from '../helpers/mocks.js';
 import { ensureDir, fileExists, readJson } from '../../src/util/fs.js';
 import type { RuntimePaths } from '../../src/core/runtime-paths.js';
@@ -112,6 +114,55 @@ describe('ContextBuilder', () => {
       const context = await readJson<AgentContext>(contextPath);
 
       expect(context.taskId).toBe('task-001');
+    });
+
+    it('should inject resolved migration policy when configured and render it inline for Phase 4', async () => {
+      const policyConfig = createMockConfig({
+        policy: {
+          style: 'safe-bindings',
+          apiCompatibility: 'contract-defined',
+          waivers: 'disallow',
+          prohibitedDependencies: ['raw-wrapper'],
+          allowedDependencies: ['thiserror'],
+          nonFunctionalRequirements: ['No raw pointers in public API'],
+        },
+      });
+      const policyBuilder = new ContextBuilder(policyConfig, progressDir, paths);
+      const { contextPath } = await policyBuilder.buildContext('code-migrator', 4, 'task-policy', {
+        sourceFiles: ['src/codec.c'],
+        targetFiles: ['src/codec.rs'],
+      });
+      const context = await readJson<AgentContext & { policy?: Record<string, unknown> }>(contextPath);
+      expect(context.policy).toEqual({
+        style: 'safe-bindings',
+        ffi: 'allow-internal',
+        apiCompatibility: 'contract-defined',
+        waivers: 'disallow',
+        prohibitedDependencies: ['raw-wrapper'],
+        allowedDependencies: ['thiserror'],
+        nonFunctionalRequirements: ['No raw pointers in public API'],
+      });
+
+      const catalog = await ScenarioPromptCatalog.load();
+      const assembled = assembleScenarioInvocation(
+        catalog.get('code-migrator'),
+        {
+          agent: 'code-migrator',
+          workItemId: 'task-policy',
+          phase: 4,
+          contextPath,
+          outputPath: '/tmp/target',
+        },
+        tempDir,
+      );
+      expect(assembled.prompt).toContain('### Migration Policy');
+      expect(assembled.prompt).toContain('- Style: safe-bindings');
+      expect(assembled.prompt).toContain('- FFI policy: allow-internal');
+      expect(assembled.prompt).toContain('- API compatibility: contract-defined');
+      expect(assembled.prompt).toContain('- Waiver policy: disallow');
+      expect(assembled.prompt).toContain('- Prohibited dependencies: raw-wrapper');
+      expect(assembled.prompt).toContain('- Allowed dependencies: thiserror');
+      expect(assembled.prompt).toContain('No raw pointers in public API');
     });
   });
 

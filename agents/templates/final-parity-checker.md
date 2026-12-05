@@ -80,11 +80,16 @@ Separate demonstrated behavioral regressions (`"critical"`/`"major"`) from advis
 
 ## Planning Artifacts, Target-Platform & Constraint-Impossible Capabilities
 
-Check `strategy.md`, `adjudication-result.md`, `interface-contracts.md` (or the per-unit contract slice in `inputFiles`, when present), `guidance`, `buildProfiles`, and `payload.priorResolutions` (when present) before flagging a gap as `"critical"` or `"major"`:
+Check `strategy.md`, `adjudication-result.md`, `interface-contracts.md` (or the per-unit contract slice in `inputFiles`, when present), `guidance`, `policy`, `buildProfiles`, and `payload.priorResolutions` (when present) before flagging a gap as `"critical"` or `"major"`:
 - Treat `interface-contracts.md` (when present) as authoritative for cross-unit public API surface, encapsulation, lifecycle, and documented design decisions — do **not** flag the absence of source-language APIs or mechanisms intentionally replaced by the compiled target contract.
+- Enforce `policy.prohibitedDependencies`, `policy.allowedDependencies` (when set), `policy.ffi`, and `policy.nonFunctionalRequirements` as blocking (`"critical"`/`"major"`) findings when violated.
 - Do **not** report blocking (`"critical"`/`"major"`) fixes for source features explicitly excluded by `buildProfiles` (e.g., disabled legacy versions, excluded platform branches, disabled SIMD/assembly/optional wrappers).
+{{#if waiversAllowed}}
 - **Target-language memory-management & allocation idioms:** Preserve blocking (`"critical"`/`"major"`) severity whenever `interface-contracts.md`, an explicit resource-limit/capacity contract, or an explicit error specification promises recoverable allocation or resource-exhaustion errors. Only demote uncontracted internal allocator-pressure, standard target-language heap allocation/container construction, defensive copying, or internal OOM-abort implementation differences to `"minor"` at most when observable domain behavior and contracted error/bounds checks are preserved.
 - Do **not** report blocking (`"critical"`/`"major"`) fixes for low-level OS or platform mechanisms (such as raw async signal traps, crash-signal handlers, inline assembly, raw-pointer memory layouts, or unexposed OS syscalls) that are strictly unavailable under the migration's declared safety, no-FFI, sandbox, or permitted-dependency `guidance` when the closest idiomatic safe equivalent is already implemented.
+{{/if}}{{#if waiversDisallowed}}
+- **Strict waiver policy (`policy.waivers: "disallow"`):** Do NOT auto-demote unmet OS/platform capabilities, allocation/resource semantics, or `policy.nonFunctionalRequirements` to `"minor"` — report them as blocking (`"critical"`/`"major"`) so they are resolved or escalated explicitly.
+{{/if}}
 - **Scoped re-verification (`payload.priorResolutions` present):** When `payload.priorResolutions` is present, this is a follow-up convergence check after targeted fixes. Focus on confirming that previously reported blocking issues were resolved and checking touched files and cross-unit boundaries for regressions, without ignoring genuine newly exposed functional regressions. Do **not** re-report entries already adjudicated as constraint-impossible / out-of-scope (`scopeReduced: true`) unless new concrete evidence demonstrates an implementable functional regression, and do **not** hunt from scratch for speculative allocator-pressure, performance, or style nits.
 
 ## Sub-Agents

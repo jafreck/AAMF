@@ -505,6 +505,31 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(env.checkpoint.getState().completedTasks).toEqual([SINGLE_AUTH_TASK.id]);
     });
 
+    it('should reject resolver scopeReduced waivers when policy.waivers is "disallow"', async () => {
+      env = await setupFlowTestWithTasks(createMockLauncher({
+        'parity-verifier': {
+          success: false,
+          extensions: {
+            outputParsed: true, structuredStatus: 'needs-review', failureKind: 'review-required',
+            structuredOutput: ParityVerifierSchema.parse({
+              status: 'needs-review', outputFiles: [], parity: 'partial',
+              issues: [{ severity: 'major', description: 'Unmet requirement', details: 'Must be fixed, not waived', sourceLocation: 'src/auth.py:1' }],
+            }),
+          },
+        },
+        'parity-failure-resolver': {
+          extensions: { outputParsed: true, structuredOutput: { status: 'completed', scopeReduced: true, outputFiles: [] } },
+        },
+      }), [SINGLE_AUTH_TASK], {
+        policy: { style: 'native-rewrite', apiCompatibility: 'idiomatic', waivers: 'disallow', prohibitedDependencies: [], nonFunctionalRequirements: [] },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: { migration: { qualityPolicy: 'strict' } },
+      });
+
+      await expect(runPhase4(env)).rejects.toThrow(/parity-non-minor-exhausted/);
+      expect(env.checkpoint.getState().completedTasks).toEqual([]);
+    });
+
     const unusableParityResults: Array<{ label: string; overrides: Partial<AgentResult> }> = [
       { label: 'nonzero exit with review output', overrides: { exitCode: 1 } },
       { label: 'timeout with review output', overrides: { timedOut: true } },

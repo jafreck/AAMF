@@ -134,6 +134,8 @@ export function createMockConfig(overrides?: MockConfigOverrides): MigrationConf
         ...(overrides?.target?.git ?? {}),
       },
     },
+    ...(overrides?.policy !== undefined ? { policy: overrides.policy } : {}),
+    ...(overrides?.languages !== undefined ? { languages: overrides.languages } : {}),
     ...(overrides?.oracle !== undefined ? { oracle: overrides.oracle } : {}),
     agent: {
       runtime: 'copilot',

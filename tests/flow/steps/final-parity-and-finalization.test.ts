@@ -2077,6 +2077,56 @@ describe('Phase 5 frozen fix-batch plans, stable finding IDs, stagnation & zero-
     const res = await runFinalParityIteration(env.flowCtx);
     expect(res).toEqual({ detected: 1, applied: 1, failed: 0, remaining: 1 });
   });
+
+  it('rejects Phase 5 scopeReduced waivers when policy.waivers is "disallow"', async () => {
+    env = await setupFlowTest(createMockLauncher((inv) => {
+      if (inv.agent === 'final-parity-checker') {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              fixes: [{
+                severity: 'major',
+                description: 'Required signal behavior',
+                sourceFile: 'src/sig.c',
+                targetFile: 'src/sig.rs',
+                sourceLocation: 'src/sig.c:10',
+              }],
+              coverage: makeScopeCoverage(inv.workItemId, true),
+            },
+          },
+        };
+      }
+      if (inv.agent === 'parity-failure-resolver' && inv.phase === 5) {
+        return {
+          extensions: {
+            outputParsed: true,
+            structuredOutput: {
+              status: 'completed',
+              outputFiles: [],
+              failureType: 'parity',
+              strategyApplied: 'Adjudicated out of scope',
+              attempts: 1,
+              scopeReduced: true,
+              notes: 'Attempted waiver',
+            },
+          },
+        };
+      }
+      return {};
+    }), {
+      policy: {
+        style: 'native-rewrite',
+        apiCompatibility: 'idiomatic',
+        waivers: 'disallow',
+        prohibitedDependencies: [],
+        nonFunctionalRequirements: [],
+      },
+    });
+
+    await expect(runFinalParityIteration(env.flowCtx)).rejects.toThrow(/prohibited by policy\.waivers="disallow"/);
+  });
 });
 
 describe('Phase 5 review hardening regressions (#347)', () => {

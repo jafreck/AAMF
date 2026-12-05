@@ -7,7 +7,7 @@
  */
 
 import { join } from 'node:path';
-import type { MigrationConfig } from '../config/schema.js';
+import { resolveMigrationPolicy, type MigrationConfig } from '../config/schema.js';
 import type { RuntimePaths } from '../core/runtime-paths.js';
 import type { PhaseId } from '../flow/phases.js';
 import { ensureDir, writeJson } from '../util/fs.js';
@@ -114,6 +114,7 @@ export class ContextBuilder {
         },
       },
       ...(this.config.guidance?.length ? { guidance: this.config.guidance } : {}),
+      ...(this.config.policy ? { policy: resolveMigrationPolicy(this.config) } : {}),
       ...(this.config.source.buildProfiles?.length ? { buildProfiles: this.config.source.buildProfiles } : {}),
       ...(this.config.source.nonCodeAssets?.length ? { nonCodeAssets: this.config.source.nonCodeAssets } : {}),
       inputFiles: Array.from(new Set(inputFiles)),

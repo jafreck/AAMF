@@ -41,6 +41,10 @@ You **must** read and use `dependency-summary.json` to inform your compilation-u
    - Use the connected components from `dependency-summary.json` as your starting point, splitting large monolith components cleanly along one-way call boundaries into bounded, independently testable units (e.g., avoid a single 50K-line catch-all unit) and folding tiny helper/singleton files into their natural owning unit.
    - Declare inter-unit dependencies (`dependsOn`) explicitly — the runtime validates these against resolved runtime call edges and rejects any compilation-unit cycle.
    - Choose `targetPath` values that are idiomatic for the target language (e.g., `crates/zstd-core` for Rust, `src/ZstdCore` for C#, `pkg/core` for Go).
+{{#if targetLanguageHints}}
+   - **Active target language pack hints:**
+{{targetLanguageHints}}
+{{/if}}
    - **Design for idiomatic target architecture**, not a 1:1 mirror of the source layout. A C project with `foo.c` + `foo.h` should not become `foo.rs` with the same flat structure — design compilation units around the target language's natural module/package/crate boundaries and responsibility grouping.
 
 3. **Generate Strategy Candidates**

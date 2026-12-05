@@ -64,9 +64,29 @@ When `taskScope` is absent, migrate the full source file scope as described belo
 
 ## Migration Guidelines
 
+{{#if targetLanguageHints}}
+### Target Language Pack Conventions
+
+{{targetLanguageHints}}
+
+{{/if}}{{#if apiStrict}}
+### Strict API Compatibility Principle (`policy.apiCompatibility: "strict"`)
+
+Preserve the source project's public API surface, operation names, parameter shapes, and error semantics as closely as the target language permits, while still writing clean, well-structured target code.
+{{/if}}{{#if apiContractDefined}}
+### Contract-Defined API Principle (`policy.apiCompatibility: "contract-defined"`)
+
+Conform strictly to the compiled cross-unit target API declarations in `interface-contracts.md` (types, error enums, traits/interfaces, signatures, and module paths). Do not diverge from contracted public APIs.
+{{/if}}{{#if apiIdiomatic}}
 ### Idiomatic-First Principle
 
 Your primary goal is to produce code that a skilled developer in the **target language** would write from scratch given the same requirements. Do NOT transliterate source-language constructs into the target — instead, express the same behavior using the target language's native idioms, type system, error handling, and standard library.
+{{/if}}
+{{#if ffiAllowInternal}}
+**Safe-Bindings Posture (`policy.ffi: "allow-internal"`):** You may wrap the source library via internal FFI bindings confined to private/internal modules, while exposing a memory-safe, ergonomic public API in the target language. Enforce all lifecycle, null-check, aliasing, and error-translation invariants at the FFI boundary.
+{{/if}}{{#if ffiAllow}}
+**Incremental Bridge Posture (`policy.ffi: "allow"`):** Controlled delegation or bridging to legacy modules is permitted where specified by the migration strategy and guidance, while honoring any `policy.prohibitedDependencies` and `policy.allowedDependencies` rules.
+{{/if}}
 
 Concretely:
 - **Data structures.** Replace source-language containers (C linked lists, manual arrays, red-black trees) with the target language's standard equivalents (Vec, BTreeMap, HashMap, etc.). Do not port intrusive data structures when the standard library provides the same semantics.
@@ -107,9 +127,13 @@ During Phase 4, other files and compilation units that have not yet been migrate
 
 ### Target-Platform & Constraint-Impossible Capabilities
 
+{{#if waiversAllowed}}
 When the migration's declared constraints or policies (such as memory-safety, no-FFI, sandbox, or permitted-dependency restrictions) make a low-level OS or platform mechanism from the source strictly unavailable in the target language's permitted APIs (for example, raw async signal traps, low-level crash-signal handlers, or unexposed raw OS syscalls):
 - **Do NOT violate the declared constraints** and **do NOT stall with `status: "needs-review"`** asking for permission to relax them.
 - Implement all achievable domain behavior using the **closest idiomatic safe target equivalent** (such as scoped cleanup/finalization guards, open-handle I/O operations instead of pathname-only syscalls, or standard runtime error/crash reporting), document the exact platform/constraint boundary in concise inline comments and `notes`, verify the migrated code with scoped tests, and return `status: "completed"`.
+{{/if}}{{#if waiversDisallowed}}
+Under the active strict waiver policy (`policy.waivers: "disallow"`), do **NOT** silently approximate or waive source capabilities that conflict with declared constraints. If a required capability cannot be implemented without violating declared constraints, document the exact conflict clearly and return `status: "needs-review"` so the operator can make an explicit decision.
+{{/if}}
 
 If you encounter a genuine blocker within your assigned task that you cannot migrate correctly:
 1. Document the issue clearly in your task output

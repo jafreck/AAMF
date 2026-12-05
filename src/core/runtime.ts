@@ -3,7 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import pLimit from 'p-limit';
 import { loadConfig } from '../config/loader.js';
-import { isParityVerifierExecuteEnabled, MigrationConfig } from '../config/schema.js';
+import { buildPromptCatalogVars, MigrationConfig } from '../config/schema.js';
 import { CheckpointManager, deriveCompletedPhases, deriveCurrentPhase } from './checkpoint.js';
 import { AgentLauncher } from './agent-launcher.js';
 import { ProgressWriter } from './progress.js';
@@ -78,6 +78,7 @@ export interface RuntimeDependencies {
     targetRoot: string,
     stateDir: string,
     logger: Logger,
+    customPacks?: MigrationConfig['languages'],
   ) => TargetChangeSetManager;
 }
 
@@ -227,10 +228,7 @@ export class MigrationRuntime {
     // 6. Compile and validate bundled scenario instructions in memory.
     // This also runs during dry-run initialization and performs no prompt writes.
     this.promptCatalog = await ScenarioPromptCatalog.load({
-      vars: {
-        loreEnabled: 'true',
-        parityExecuteEnabled: isParityVerifierExecuteEnabled(this.config) ? 'true' : '',
-      },
+      vars: buildPromptCatalogVars(this.config),
     });
     this.promptCatalog.validateRequired(ACTIVE_AGENT_NAMES);
     this.logger.info(`Loaded ${this.promptCatalog.size} bundled scenario prompts`);
@@ -273,6 +271,7 @@ export class MigrationRuntime {
         this.config.target.outputPath,
         this.paths.stateDir ?? join(this.paths.root, 'state'),
         this.logger,
+        this.config.languages,
       );
       recoveredBeforeLoad = await startupTargetChanges.recoverPending();
       if (recoveredBeforeLoad?.outcome === 'rolled-back') {
@@ -390,9 +389,11 @@ export class MigrationRuntime {
       this.config.target.outputPath,
       this.logger,
       undefined,
-      targetExecution
-        ? { execution: resolveLoreExecutionOptions(targetExecution, this.projectRoot) }
-        : undefined,
+      {
+        ...(targetExecution ? { execution: resolveLoreExecutionOptions(targetExecution, this.projectRoot) } : {}),
+        targetLanguage: this.config.target.language,
+        ...(this.config.languages ? { customPacks: this.config.languages } : {}),
+      },
     );
     const targetChanges = startupTargetChanges!;
     if (recoveredBeforeLoad?.outcome === 'rolled-back') {

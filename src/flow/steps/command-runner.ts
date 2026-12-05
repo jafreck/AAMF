@@ -17,7 +17,7 @@ import type {
 import { PHASE, type PhaseId } from '../phases.js';
 import { PHASE_NAMES } from '../phase-registry.js';
 import { AGENT_REGISTRY } from '../../agents/registry.js';
-import { syncTransactionAddedTargetModules } from '../../core/rust-module-sync.js';
+import { syncTransactionAddedTargetModules } from '../../languages/index.js';
 import { assertBudgetAvailable } from './phase-errors.js';
 import {
   buildInvocation,

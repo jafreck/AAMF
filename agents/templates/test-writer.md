@@ -35,6 +35,9 @@ Produce test files that:
 - Pass when run with the project's test command
 
 Place test files using idiomatic conventions for the target language, scoped to `payload.targetFiles` so each task's tests remain isolated:
+{{#if targetLanguageHints}}
+{{targetLanguageHints}}
+{{/if}}
 - **Rust**: Prefer inline `#[cfg(test)] mod tests { ... }` inside the assigned target file, or a task-dedicated file under `tests/` rather than editing shared catch-all test files
 - **Python**: Create `test_*.py` files mirroring the source path under `tests/`
 - **Go**: Create `*_test.go` files alongside the source files

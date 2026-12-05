@@ -15,6 +15,8 @@ import type { CompilationUnit, MigrationTask } from '../../agents/types.js';
 import type { UnitInterfaceContract } from '../../agents/registry.js';
 import type { SourceBuildProfile, SourceNonCodeAsset } from '../../config/schema.js';
 import { ALWAYS_EXCLUDED_DIRS } from '../../core/target-change-set.js';
+import { isProtectedManifestFilename } from '../../languages/metadata.js';
+import type { LanguagePackOverrides } from '../../languages/types.js';
 import { topologicalSort } from '../../execution/task-graph.js';
 import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 
@@ -106,44 +108,11 @@ export interface BuildAuditInventoryOptions {
   targetTreeOid?: string;
 }
 
-const ROOT_MANIFEST_EXACT_NAMES = new Set([
-  'package.json',
-  'tsconfig.json',
-  'Cargo.toml',
-  'Cargo.lock',
-  'pyproject.toml',
-  'setup.py',
-  'setup.cfg',
-  'go.mod',
-  'go.work',
-  'pom.xml',
-  'build.gradle',
-  'build.gradle.kts',
-  'settings.gradle',
-  'settings.gradle.kts',
-  'CMakeLists.txt',
-  'Makefile',
-  'GNUmakefile',
-  'meson.build',
-  'deno.json',
-  'deno.jsonc',
-  'composer.json',
-  'Gemfile',
-  'mix.exs',
-  'stack.yaml',
-  'cabal.project',
-  'BUILD.bazel',
-  'WORKSPACE',
-  'WORKSPACE.bazel',
-  'MODULE.bazel',
-  'flake.nix',
-]);
-
-const ROOT_MANIFEST_EXTENSIONS = ['.sln', '.csproj', '.fsproj', '.vbproj', '.cabal'] as const;
-
-function isRootManifestFilename(filename: string): boolean {
-  if (ROOT_MANIFEST_EXACT_NAMES.has(filename)) return true;
-  return ROOT_MANIFEST_EXTENSIONS.some(ext => filename.endsWith(ext));
+function isRootManifestFilename(
+  filename: string,
+  customPacks?: LanguagePackOverrides,
+): boolean {
+  return isProtectedManifestFilename(filename, customPacks);
 }
 
 function toPosixPath(p: string): string {
@@ -319,6 +288,7 @@ async function loadPersistedContracts(ctx: MigrationFlowContext): Promise<UnitIn
 async function walkSourceFiles(
   sourceRoot: string,
   excludePatterns: readonly string[],
+  customPacks?: LanguagePackOverrides,
 ): Promise<{ files: string[]; rootManifests: string[] }> {
   const files: string[] = [];
   const rootManifests: string[] = [];
@@ -346,7 +316,7 @@ async function walkSourceFiles(
       if (entry.isDirectory()) {
         await visit(fullPath, depth + 1);
       } else if (entry.isFile()) {
-        if (depth === 0 && isRootManifestFilename(entry.name)) {
+        if (depth === 0 && isRootManifestFilename(entry.name, customPacks)) {
           rootManifests.push(relPath);
         }
         files.push(relPath);
@@ -360,11 +330,14 @@ async function walkSourceFiles(
   return { files, rootManifests };
 }
 
-async function discoverTargetRootManifests(targetRoot: string): Promise<string[]> {
+async function discoverTargetRootManifests(
+  targetRoot: string,
+  customPacks?: LanguagePackOverrides,
+): Promise<string[]> {
   try {
     const entries = await readdir(targetRoot, { withFileTypes: true });
     return entries
-      .filter(entry => entry.isFile() && isRootManifestFilename(entry.name))
+      .filter(entry => entry.isFile() && isRootManifestFilename(entry.name, customPacks))
       .map(entry => toPosixPath(entry.name))
       .sort();
   } catch {
@@ -972,8 +945,8 @@ export async function buildFinalParityAuditInventory(
     loadPersistedCompilationUnits(ctx),
     loadPersistedTasks(ctx),
     loadPersistedContracts(ctx),
-    walkSourceFiles(sourceRoot, exclusions),
-    discoverTargetRootManifests(targetRoot),
+    walkSourceFiles(sourceRoot, exclusions, ctx.config.languages),
+    discoverTargetRootManifests(targetRoot, ctx.config.languages),
   ]);
 
   const targetTreeOid = options.targetTreeOid ?? await ctx.targetChanges.captureSnapshotTree();

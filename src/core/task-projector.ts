@@ -16,6 +16,12 @@ import {
   selectNonOverlappingBatch,
   stripSccInternalDependencies,
 } from '../execution/task-graph.js';
+import {
+  getUnitRootBarrelRelPaths,
+  isProtectedManifestFilename,
+  resolveLanguageMetadata,
+} from '../languages/metadata.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
 
 /** A module in the condensed dependency summary for the planner agent. */
 export interface CondensedModule {
@@ -45,14 +51,6 @@ export interface DependencySummary {
   /** Per-file metrics for context. */
   fileMetrics: Record<string, { lines: number; symbolCount: number }>;
 }
-
-const LANGUAGE_EXTENSIONS: Record<string, string> = {
-  rust: '.rs', typescript: '.ts', javascript: '.js', csharp: '.cs', 'c#': '.cs',
-  python: '.py', go: '.go', golang: '.go', java: '.java', kotlin: '.kt',
-  swift: '.swift', cpp: '.cpp', c: '.c',
-};
-
-const SRC_SUBDIR_LANGUAGES = new Set(['rust', 'typescript', 'javascript']);
 
 export function normalizeSourcePath(sourcePath: string, sourceRoot: string): string {
   const stripRoot = (candidatePath: string, roots: readonly string[]): string | undefined => {
@@ -110,9 +108,10 @@ export function mapSourceToTargetForUnit(
   outputPath: string,
   sourceRoot: string,
   unit?: CompilationUnit,
+  customPacks?: LanguagePackOverrides,
 ): string {
-  const lang = targetLanguage.toLowerCase();
-  const ext = LANGUAGE_EXTENSIONS[lang] ?? `.${targetLanguage}`;
+  const pack = resolveLanguageMetadata(targetLanguage, customPacks);
+  const ext = pack.sourceExtension;
   const relativePath = normalizeSourcePath(sourcePath, sourceRoot);
   const dotIdx = relativePath.lastIndexOf('.');
   const lastSlash = relativePath.lastIndexOf('/');
@@ -127,7 +126,7 @@ export function mapSourceToTargetForUnit(
     ? outputPath
     : join(outputPath, normalizedTargetPath);
 
-  if (SRC_SUBDIR_LANGUAGES.has(lang)) {
+  if (pack.usesSrcSubdir) {
     const srcRelativeStem = stem.startsWith('src/') ? stem.slice('src/'.length) : stem;
     return join(unitDir, 'src', `${srcRelativeStem}${ext}`);
   }
@@ -135,42 +134,17 @@ export function mapSourceToTargetForUnit(
   return join(unitDir, `${stem}${ext}`);
 }
 
-const PROTECTED_MANIFEST_NAMES = new Set([
-  'Cargo.toml',
-  'Cargo.lock',
-  'package.json',
-  'package-lock.json',
-  'tsconfig.json',
-  'go.mod',
-  'go.sum',
-  'pyproject.toml',
-  'pom.xml',
-  'build.gradle',
-  'build.gradle.kts',
-]);
-
-const UNIT_ROOT_BARREL_REL_PATHS = new Set([
-  'lib.rs',
-  'main.rs',
-  'src/lib.rs',
-  'src/main.rs',
-  'index.ts',
-  'src/index.ts',
-  'index.js',
-  'src/index.js',
-  '__init__.py',
-  'src/__init__.py',
-]);
-
-function isProtectedManifestFile(filePath: string): boolean {
-  const base = basename(filePath);
-  if (PROTECTED_MANIFEST_NAMES.has(base)) return true;
-  return base.endsWith('.csproj') || base.endsWith('.fsproj') || base.endsWith('.sln');
+function isProtectedManifestFile(filePath: string, customPacks?: LanguagePackOverrides): boolean {
+  return isProtectedManifestFilename(basename(filePath), customPacks);
 }
 
-function isUnitRootBarrelFile(candidate: string, unitRoot: string): boolean {
+function isUnitRootBarrelFile(
+  candidate: string,
+  unitRoot: string,
+  customPacks?: LanguagePackOverrides,
+): boolean {
   const rel = relative(unitRoot, candidate).replace(/\\/g, '/');
-  return UNIT_ROOT_BARREL_REL_PATHS.has(rel);
+  return getUnitRootBarrelRelPaths(customPacks).has(rel);
 }
 
 function isWithinDir(root: string, candidate: string): boolean {
@@ -183,6 +157,7 @@ function resolveValidatedUnitTargetPath(
   resolvedOutputRoot: string,
   unitRoot: string,
   outputPath: string,
+  customPacks?: LanguagePackOverrides,
 ): { resolved: string; outputRelativeJoin: string } | undefined {
   const trimmedTarget = rawTarget.trim().replace(/\\/g, '/');
   if (!trimmedTarget) return undefined;
@@ -200,7 +175,7 @@ function resolveValidatedUnitTargetPath(
   if (!isWithinDir(resolvedOutputRoot, candidate) || !isWithinDir(unitRoot, candidate)) {
     return undefined;
   }
-  if (isProtectedManifestFile(candidate)) {
+  if (isProtectedManifestFile(candidate, customPacks)) {
     return undefined;
   }
 
@@ -255,6 +230,7 @@ export function remapTasksFromInterfaceContracts(options: {
   targetLanguage: string;
   sourceRoot: string;
   outputPath: string;
+  customPacks?: LanguagePackOverrides;
 }): {
   tasks: MigrationTask[];
   remappedTaskCount: number;
@@ -266,7 +242,7 @@ export function remapTasksFromInterfaceContracts(options: {
   /** Per-task targetFiles explicitly assigned via `symbolTargetMappings` (#338). */
   symbolMappedTargetsByTask: Record<string, string[]>;
 } {
-  const { tasks, contracts, units, targetLanguage, sourceRoot, outputPath } = options;
+  const { tasks, contracts, units, targetLanguage, sourceRoot, outputPath, customPacks } = options;
   const resolvedOutputRoot = resolve(outputPath);
   const unitById = new Map(units.map(u => [u.id, u]));
   const fileToUnit = units.length > 0 ? buildFileToUnitMap([...units], sourceRoot) : new Map<string, string>();
@@ -295,7 +271,7 @@ export function remapTasksFromInterfaceContracts(options: {
       for (const [rawSource, rawTarget] of Object.entries(contract.sourceFileMappings)) {
         const normalizedSource = normalizeSourcePath(rawSource, sourceRoot);
         if (!normalizedSource) continue;
-        const validated = resolveValidatedUnitTargetPath(rawTarget, resolvedOutputRoot, unitRoot, outputPath);
+        const validated = resolveValidatedUnitTargetPath(rawTarget, resolvedOutputRoot, unitRoot, outputPath, customPacks);
         if (!validated) continue;
         sourceToTarget.set(normalizedSource, validated.outputRelativeJoin);
       }
@@ -305,13 +281,13 @@ export function remapTasksFromInterfaceContracts(options: {
       for (const entry of contract.symbolTargetMappings) {
         const normalizedSource = normalizeSourcePath(entry.sourceFile, sourceRoot);
         if (!normalizedSource) continue;
-        const validatedTarget = resolveValidatedUnitTargetPath(entry.targetFile, resolvedOutputRoot, unitRoot, outputPath);
+        const validatedTarget = resolveValidatedUnitTargetPath(entry.targetFile, resolvedOutputRoot, unitRoot, outputPath, customPacks);
         if (!validatedTarget) continue;
-        if (isUnitRootBarrelFile(validatedTarget.resolved, unitRoot)) continue;
+        if (isUnitRootBarrelFile(validatedTarget.resolved, unitRoot, customPacks)) continue;
 
         let facadeJoin: string | undefined;
         if (entry.facadeFile) {
-          const validatedFacade = resolveValidatedUnitTargetPath(entry.facadeFile, resolvedOutputRoot, unitRoot, outputPath);
+          const validatedFacade = resolveValidatedUnitTargetPath(entry.facadeFile, resolvedOutputRoot, unitRoot, outputPath, customPacks);
           if (validatedFacade) {
             declaredFacades.add(validatedFacade.resolved);
             facadeJoin = validatedFacade.outputRelativeJoin;
@@ -457,7 +433,7 @@ export function remapTasksFromInterfaceContracts(options: {
       // 4. Default unit projection fallback
       const unitId = lookupUnitId(sf) ?? task.compilationUnit;
       const unit = unitId ? unitById.get(unitId) : undefined;
-      addTarget(mapSourceToTargetForUnit(sf, targetLanguage, outputPath, sourceRoot, unit));
+      addTarget(mapSourceToTargetForUnit(sf, targetLanguage, outputPath, sourceRoot, unit, customPacks));
     }
 
     const filteredFacades = nextFacades.filter(f => !seenTargets.has(f));
@@ -1098,12 +1074,13 @@ export function projectEmptySymbolTasks(
   sourceRoot: string,
   fileToUnit: Map<string, string>,
   compilationUnits?: CompilationUnit[],
+  customPacks?: LanguagePackOverrides,
 ): MigrationTask[] {
   const unitById = new Map((compilationUnits ?? []).map(u => [u.id, u]));
   return files.map((f, idx) => {
     const unitId = fileToUnit.get(f.path) ?? fileToUnit.get(normalizeSourcePath(f.path, sourceRoot));
     const unit = unitId ? unitById.get(unitId) : undefined;
-    const targetFile = mapSourceToTargetForUnit(f.path, targetLanguage, outputPath, sourceRoot, unit);
+    const targetFile = mapSourceToTargetForUnit(f.path, targetLanguage, outputPath, sourceRoot, unit, customPacks);
     return {
       id: `task-${idx}-0`,
       name: fileBaseName(f.path),
@@ -1138,6 +1115,7 @@ export function projectClustersToTasks(options: {
   symbolEdges?: Map<number, Set<number>>;
   callEdges?: Map<number, Set<number>>;
   typeEdges?: Map<number, Set<number>>;
+  customPacks?: LanguagePackOverrides;
 }): { tasks: MigrationTask[]; sccs: string[][]; compilationUnits: CompilationUnit[] } {
   const {
     clusters,
@@ -1152,6 +1130,7 @@ export function projectClustersToTasks(options: {
     symbolEdges,
     callEdges,
     typeEdges,
+    customPacks,
   } = options;
 
   const missingFileIds = new Set<number>();
@@ -1190,7 +1169,7 @@ export function projectClustersToTasks(options: {
     const targetFiles = sourceFiles.map(sf => {
       const sfUnitId = lookupUnitId(sf);
       const sfUnit = sfUnitId ? unitById.get(sfUnitId) : undefined;
-      return mapSourceToTargetForUnit(sf, targetLanguage, outputPath, sourceRoot, sfUnit);
+      return mapSourceToTargetForUnit(sf, targetLanguage, outputPath, sourceRoot, sfUnit, customPacks);
     });
     const uniqueTargets = [...new Set(targetFiles)];
 
