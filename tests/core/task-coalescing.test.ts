@@ -16,12 +16,18 @@ import {
   coalesceTasksByTargetFiles,
   remapTasksFromInterfaceContracts,
 } from '../../src/core/task-projector.js';
-import { runPhase3Contracts } from '../../src/flow/steps/planning.js';
+import {
+  buildPhase3ContractsSubflow,
+  runPhase3Contracts,
+} from '../../src/flow/steps/planning.js';
 import {
   runPhase3ScheduleReport,
   type Phase4ScheduleReport,
 } from '../../src/flow/steps/schedule-report.js';
-import { topologicalSort } from '../../src/execution/task-graph.js';
+import {
+  selectNonOverlappingBatch,
+  topologicalSort,
+} from '../../src/execution/task-graph.js';
 import { createMockLauncher, setupFlowTest, type FlowTestEnv } from '../helpers/flow-mocks.js';
 
 function makeTask(id: string, overrides: Partial<MigrationTask> = {}): MigrationTask {
@@ -421,6 +427,56 @@ describe('Post-Phase-3.5: coalesceTasksByTargetFiles', () => {
       '/out/crates/gc/src/gc/mod.rs',
     ]);
   });
+
+  it('preserves both explicit lineRanges in fileRanges when merging two single-file symbolless tasks', () => {
+    const a = makeTask('a', {
+      sourceFiles: ['/src/src/a.c'],
+      targetFiles: ['/out/crates/core/src/shared.rs'],
+      lineRange: { start: 1, end: 50 },
+      totalLines: 50,
+    });
+    const b = makeTask('b', {
+      sourceFiles: ['/src/src/b.c'],
+      targetFiles: ['/out/crates/core/src/shared.rs'],
+      lineRange: { start: 10, end: 80 },
+      totalLines: 71,
+    });
+
+    const result = coalesceTasksByTargetFiles({ tasks: [a, b] });
+    expect(result.mergeCount).toBe(1);
+    expect(result.tasks).toHaveLength(1);
+    const merged = result.tasks[0]!;
+    expect(merged.sourceFiles).toEqual(['/src/src/a.c', '/src/src/b.c']);
+    expect(merged.fileRanges).toEqual({
+      '/src/src/a.c': { start: 1, end: 50 },
+      '/src/src/b.c': { start: 10, end: 80 },
+    });
+    expect(merged.lineRange).toEqual({ start: 10, end: 80 });
+  });
+
+  it('clears stale single-file lineRange when merging a symbolless task with lineRange and one without', () => {
+    const withRange = makeTask('with-range', {
+      sourceFiles: ['/src/src/a.c'],
+      targetFiles: ['/out/crates/core/src/shared.rs'],
+      lineRange: { start: 1, end: 50 },
+      totalLines: 50,
+    });
+    const withoutRange = makeTask('without-range', {
+      sourceFiles: ['/src/src/b.c'],
+      targetFiles: ['/out/crates/core/src/shared.rs'],
+      totalLines: 60,
+    });
+
+    const result = coalesceTasksByTargetFiles({ tasks: [withRange, withoutRange] });
+    expect(result.mergeCount).toBe(1);
+    expect(result.tasks).toHaveLength(1);
+    const merged = result.tasks[0]!;
+    expect(merged.sourceFiles).toEqual(['/src/src/a.c', '/src/src/b.c']);
+    expect(merged.fileRanges).toEqual({
+      '/src/src/a.c': { start: 1, end: 50 },
+    });
+    expect(merged.lineRange).toBeUndefined();
+  });
 });
 
 // ─── Part 3: Parallelism-Preserving Small-Task Sibling Batching ─────────────
@@ -583,6 +639,29 @@ describe('Part 3: coalesceSmallSiblingTasks parallelism-preserving batching', ()
     const updatedConsumer = result.tasks.find(t => t.id === 'consumer')!;
     expect(updatedConsumer.dependencies.sort()).toEqual(remainingLeaves.map(l => l.id).sort());
     expect(() => topologicalSort(result.tasks)).not.toThrow();
+  });
+
+  it('simulates parallel width at keeperId position so out-of-order merges never drop greedy batch width below maxParallelAgents', () => {
+    // t0 (T1, 100L) and t4 (T2, 50L) are small; t4 sorts before t0 by line count.
+    // Merging them places {T1, T2} at keeperId = t0's earlier position, which would drop
+    // selectNonOverlappingBatch width from 3 ([t0, t1, t3]) down to 2 ([t0+t4, t3]).
+    const tasks: MigrationTask[] = [
+      makeTask('t0', { targetFiles: ['/out/crates/core/src/t1.rs'], totalLines: 100 }),
+      makeTask('t1', { targetFiles: ['/out/crates/core/src/t2.rs'], totalLines: 500 }),
+      makeTask('t2', { targetFiles: ['/out/crates/core/src/t1.rs'], totalLines: 500 }),
+      makeTask('t3', { targetFiles: ['/out/crates/core/src/t3.rs'], totalLines: 500 }),
+      makeTask('t4', { targetFiles: ['/out/crates/core/src/t2.rs'], totalLines: 50 }),
+    ];
+
+    const initialWidth = selectNonOverlappingBatch(tasks, t => t.targetFiles).length;
+    expect(initialWidth).toBe(3);
+
+    const result = coalesceSmallSiblingTasks({ tasks, maxParallelAgents: 3 });
+    expect(result.mergeCount).toBe(0);
+    expect(result.tasks).toHaveLength(5);
+
+    const postWidth = selectNonOverlappingBatch(result.tasks, t => t.targetFiles).length;
+    expect(postWidth).toBeGreaterThanOrEqual(3);
   });
 });
 
@@ -818,5 +897,141 @@ describe('Phase 3.5 -> Post-Contract Coalescing -> Schedule Report integration',
     });
     expect(coalesced.totalMergedTasks).toBe(0);
     expect(coalesced.tasks).toHaveLength(2);
+  });
+
+  it('contracts-finalize is idempotent across simulated crash & --resume retry via tasks-pre-contracts.json snapshot', async () => {
+    const units: CompilationUnit[] = [
+      {
+        id: 'core',
+        name: 'Core',
+        targetPath: 'crates/core',
+        sourceFiles: ['src/gc.cpp', 'src/gc_extra.cpp', 'src/codec.cpp'],
+        dependsOn: [],
+      },
+    ];
+
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'interface-contract-designer') {
+        const gcDir = join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'gc');
+        await mkdir(gcDir, { recursive: true });
+        await writeFile(join(gcDir, 'mod.rs'), 'pub mod alloc;\npub mod mark;\n', 'utf-8');
+        await writeFile(join(gcDir, 'alloc.rs'), 'pub fn alloc() {}\n', 'utf-8');
+        await writeFile(join(gcDir, 'mark.rs'), 'pub fn mark() {}\n', 'utf-8');
+        return {
+          ...(await createMockLauncher()(inv)),
+          extensions: {
+            outputParsed: true,
+            outputFiles: [
+              'crates/core/src/gc/mod.rs',
+              'crates/core/src/gc/alloc.rs',
+              'crates/core/src/gc/mark.rs',
+            ],
+            structuredOutput: {
+              status: 'completed',
+              outputFiles: [
+                'crates/core/src/gc/mod.rs',
+                'crates/core/src/gc/alloc.rs',
+                'crates/core/src/gc/mark.rs',
+              ],
+              contracts: [
+                { name: 'Gc', kind: 'struct', modulePath: 'core::gc', signature: 'pub struct Gc' },
+              ],
+              errorTypes: [],
+              sourceFileMappings: {
+                'src/codec.cpp': 'crates/core/src/codec.rs',
+              },
+              symbolTargetMappings: [
+                {
+                  taskId: 'gc-alloc-1',
+                  sourceFile: 'src/gc.cpp',
+                  targetFile: 'crates/core/src/gc/alloc.rs',
+                  facadeFile: 'crates/core/src/gc/mod.rs',
+                },
+                {
+                  taskId: 'gc-alloc-2',
+                  sourceFile: 'src/gc_extra.cpp',
+                  targetFile: 'crates/core/src/gc/alloc.rs',
+                  facadeFile: 'crates/core/src/gc/mod.rs',
+                },
+                {
+                  taskId: 'gc-mark',
+                  sourceFile: 'src/gc.cpp',
+                  targetFile: 'crates/core/src/gc/mark.rs',
+                  facadeFile: 'crates/core/src/gc/mod.rs',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return createMockLauncher()(inv);
+    }, {
+      target: { language: 'rust', buildCommand: undefined, testCommand: undefined },
+      execution: { maxParallelAgents: 4 },
+      pipeline: {
+        maxLinesPerTask: 500,
+        interfaceContracts: { enabled: true },
+      },
+    });
+
+    const planningDir = env.ctx.paths.artifactsPlanningDir;
+    await mkdir(planningDir, { recursive: true });
+    await writeFile(join(planningDir, 'compilation-units.json'), JSON.stringify(units, null, 2));
+
+    const srcRoot = env.ctx.config.source.path;
+    const outRoot = env.ctx.config.target.outputPath;
+    const baselineTasks: MigrationTask[] = [
+      // gc-alloc-1 and gc-alloc-2 both map via taskId to gc/alloc.rs -> gc-alloc-2 is absorbed into gc-alloc-1.
+      // Without an immutable pre-contract snapshot, a retry would lose gc-alloc-2's taskId mapping and
+      // emit a spurious default-projected targetFile for src/gc_extra.cpp!
+      makeTask('gc-alloc-1', {
+        sourceFiles: [join(srcRoot, 'src/gc.cpp')],
+        targetFiles: [join(outRoot, 'crates/core/src/gc.rs')],
+        symbols: [makeSymbol('gc_alloc_soh', 'src/gc.cpp', 1, 120)],
+        totalLines: 120,
+      }),
+      makeTask('gc-alloc-2', {
+        sourceFiles: [join(srcRoot, 'src/gc_extra.cpp')],
+        targetFiles: [join(outRoot, 'crates/core/src/gc_extra.rs')],
+        dependencies: ['gc-alloc-1'],
+        symbols: [makeSymbol('gc_alloc_loh', 'src/gc_extra.cpp', 1, 120)],
+        totalLines: 120,
+      }),
+      makeTask('gc-mark', {
+        sourceFiles: [join(srcRoot, 'src/gc.cpp')],
+        targetFiles: [join(outRoot, 'crates/core/src/gc.rs')],
+        symbols: [makeSymbol('gc_mark', 'src/gc.cpp', 121, 260)],
+        totalLines: 140,
+      }),
+    ];
+    await writeFile(join(planningDir, 'tasks-merged.json'), JSON.stringify(baselineTasks, null, 2));
+
+    // First full Phase 3.5 run
+    await runPhase3Contracts(env.flowCtx);
+    const firstSnapshot = JSON.parse(
+      await readFile(join(planningDir, 'tasks-pre-contracts.json'), 'utf-8'),
+    ) as MigrationTask[];
+    const firstMerged = JSON.parse(
+      await readFile(join(planningDir, 'tasks-merged.json'), 'utf-8'),
+    ) as MigrationTask[];
+
+    expect(firstSnapshot).toEqual(baselineTasks);
+    expect(firstMerged.map(t => t.id)).toEqual(['gc-alloc-1', 'gc-mark']);
+    const firstAlloc = firstMerged.find(t => t.id === 'gc-alloc-1')!;
+    expect(firstAlloc.targetFiles).toEqual([join(outRoot, 'crates/core/src/gc/alloc.rs')]);
+    expect(firstAlloc.facadeFiles).toEqual([join(outRoot, 'crates/core/src/gc/mod.rs')]);
+
+    // Simulate a crash right after writing tasks-merged.json and a --resume retry of contracts-finalize
+    const subflow = await buildPhase3ContractsSubflow(env.flowCtx);
+    const finalizeNode = subflow.nodes.find(n => n.id === 'contracts-finalize');
+    expect(finalizeNode && finalizeNode.kind === 'step').toBe(true);
+    if (finalizeNode && finalizeNode.kind === 'step') {
+      await finalizeNode.run(env.flowCtx);
+    }
+
+    const secondMerged = JSON.parse(
+      await readFile(join(planningDir, 'tasks-merged.json'), 'utf-8'),
+    ) as MigrationTask[];
+    expect(secondMerged).toEqual(firstMerged);
   });
 });

@@ -1843,7 +1843,11 @@ function combinedTaskSymbolCount(a: MigrationTask, b: MigrationTask): number {
   return (a.symbols?.length ?? 0) + (b.symbols?.length ?? 0);
 }
 
-function mergeExplicitFileRanges(keeper: MigrationTask, absorbed: MigrationTask): void {
+function mergeExplicitFileRanges(
+  keeper: MigrationTask,
+  absorbed: MigrationTask,
+  keeperOriginalSourceFiles: readonly string[],
+): void {
   const mergedRanges: Record<string, { start: number; end: number }> = {};
   const addRange = (file: string, range: { start: number; end: number }): void => {
     const existing = mergedRanges[file];
@@ -1854,19 +1858,40 @@ function mergeExplicitFileRanges(keeper: MigrationTask, absorbed: MigrationTask)
       mergedRanges[file] = { start: range.start, end: range.end };
     }
   };
-  for (const task of [keeper, absorbed]) {
+  const inputs: Array<{ task: MigrationTask; originalSourceFiles: readonly string[] }> = [
+    { task: keeper, originalSourceFiles: keeperOriginalSourceFiles },
+    { task: absorbed, originalSourceFiles: absorbed.sourceFiles },
+  ];
+  for (const { task, originalSourceFiles } of inputs) {
     if (task.fileRanges) {
       for (const [f, r] of Object.entries(task.fileRanges)) addRange(f, r);
-    } else if (task.lineRange && task.sourceFiles.length === 1) {
-      addRange(task.sourceFiles[0]!, task.lineRange);
+    } else if (task.lineRange && originalSourceFiles.length === 1) {
+      addRange(originalSourceFiles[0]!, task.lineRange);
     }
   }
-  const files = Object.keys(mergedRanges);
-  if (files.length === 1) {
-    keeper.lineRange = mergedRanges[files[0]!];
+
+  const rangeFiles = Object.keys(mergedRanges);
+  if (rangeFiles.length === 0) {
     delete keeper.fileRanges;
-  } else if (files.length > 1) {
-    keeper.fileRanges = mergedRanges;
+    if (keeper.sourceFiles.length > 1) {
+      delete keeper.lineRange;
+    }
+    return;
+  }
+
+  if (keeper.sourceFiles.length === 1 && rangeFiles.length === 1) {
+    keeper.lineRange = mergedRanges[rangeFiles[0]!];
+    delete keeper.fileRanges;
+    return;
+  }
+
+  keeper.fileRanges = mergedRanges;
+  const coversAllSourceFiles = rangeFiles.length >= keeper.sourceFiles.length
+    && keeper.sourceFiles.every(sf =>
+      Object.prototype.hasOwnProperty.call(mergedRanges, sf)
+      || rangeFiles.some(rf => sf.endsWith(`/${rf}`) || rf.endsWith(`/${sf}`)),
+    );
+  if (coversAllSourceFiles) {
     let bestFile: string | undefined;
     let bestSpan = 0;
     for (const [f, r] of Object.entries(mergedRanges)) {
@@ -1876,7 +1901,13 @@ function mergeExplicitFileRanges(keeper: MigrationTask, absorbed: MigrationTask)
         bestFile = f;
       }
     }
-    if (bestFile) keeper.lineRange = mergedRanges[bestFile];
+    if (bestFile) {
+      keeper.lineRange = mergedRanges[bestFile];
+    } else {
+      delete keeper.lineRange;
+    }
+  } else {
+    delete keeper.lineRange;
   }
 }
 
@@ -1887,6 +1918,7 @@ function mergeCoalescedTaskIntoKeeper(keeper: MigrationTask, absorbed: Migration
     keeper.symbols = combinedSymbols;
   }
 
+  const keeperOriginalSourceFiles = [...keeper.sourceFiles];
   keeper.sourceFiles = [...new Set([...keeper.sourceFiles, ...absorbed.sourceFiles])].sort();
   keeper.targetFiles = [...new Set([...keeper.targetFiles, ...absorbed.targetFiles])].sort();
 
@@ -1915,7 +1947,7 @@ function mergeCoalescedTaskIntoKeeper(keeper: MigrationTask, absorbed: Migration
       ? `Migrate ${repNames} from ${keeper.sourceFiles[0]}`
       : `Migrate ${repNames} across ${keeper.sourceFiles.length} file(s)`;
   } else {
-    mergeExplicitFileRanges(keeper, absorbed);
+    mergeExplicitFileRanges(keeper, absorbed, keeperOriginalSourceFiles);
   }
 
   keeper.totalLines = combinedLines;
@@ -2462,14 +2494,18 @@ export function coalesceSmallSiblingTasks(
             if (combinedTaskSymbolCount(a, b) > batchMaxSymbols) continue;
             if (dag.wouldCreateCycle(aId, bId)) continue;
 
-            const simulatedWidth = simulatedSafeParallelWidthAfterMerge(currentLayerTasks, aId, bId);
+            const [keeperId, absorbedId] = dag.orderById.get(aId)! <= dag.orderById.get(bId)!
+              ? [aId, bId]
+              : [bId, aId];
+            const simulatedWidth = simulatedSafeParallelWidthAfterMerge(
+              currentLayerTasks,
+              keeperId,
+              absorbedId,
+            );
             if (simulatedWidth < minParallelWidth) continue;
 
             const sameDir = sharesSourceDirectory(a, b);
             const fitsIdeal = combinedLines <= idealBinLines;
-            const [keeperId, absorbedId] = dag.orderById.get(aId)! <= dag.orderById.get(bId)!
-              ? [aId, bId]
-              : [bId, aId];
             const orderKey = dag.orderById.get(keeperId)! * dag.clonedTasks.length + dag.orderById.get(absorbedId)!;
 
             const better = !bestPair
