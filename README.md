@@ -14,10 +14,23 @@ AAMF is a TypeScript runtime that orchestrates purpose-built AI agents to migrat
 
 ## Projects Ported Using AAMF
 
-| Project | Source | Target | Model | Highlights | Repository |
-|---------|--------|--------|-------|------------|------------|
-| [zstd](https://github.com/facebook/zstd) 1.5.7 compression library & CLI | C (114 files) | Pure safe Rust (5 crates, 91 `.rs` files, 75.5k LOC) | `gpt-6.2-sol` / `gpt-6.2-astra` | **Zero `unsafe` code**, bit-for-bit identical compressed output (`-1`..`-19`, `-T4`, `--long`, `--train`/`-D`), 734 tests, 586.4M tokens across 11 agent roles (947 invocations) · [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
-| lz4 compression library | C | Rust | `claude-sonnet-4.6` | Bit-for-bit identical compressed output across block, HC, and frame modes | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+| Project | Source | Target | Model(s) | Migration Cost (Tokens) | Highlights | Repository |
+|---------|--------|--------|----------|-------------------------|------------|------------|
+| [zstd](https://github.com/facebook/zstd) 1.5.7 compression library & CLI | C (114 files) | Pure safe Rust (5 crates, 91 `.rs` files, 75.5k LOC) | `gpt-6.2-sol`, `gpt-6.2-astra` | **594.3M total** (`53.8M` uncached in · `533.7M` cached in · `6.8M` out; `~$323` est. public API cost) | **Zero `unsafe` code**, bit-for-bit identical compressed output (`-1`..`-19`, `-T4`, `--long`, `--train`/`-D`), 734 tests across 11 agent roles (947 invocations) · [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
+| lz4 compression library | C | Rust | `claude-sonnet-4.6` | `-` | Bit-for-bit identical compressed output across block, HC, and frame modes | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+
+<details>
+<summary><strong>zstdr token breakdown by model (all 947 invocations, including retries/rollbacks)</strong></summary>
+
+| Model | Invocations | Uncached Input | Cached Input | Output | Total Tokens |
+|-------|------------:|---------------:|-------------:|-------:|-------------:|
+| `gpt-6.2-sol` | 874 | 48,846,653 | 487,571,387 | 5,661,286 | 542,079,326 |
+| `gpt-6.2-astra` | 73 | 4,992,599 | 46,139,721 | 1,110,580 | 52,242,900 |
+| **Total** | **947** | **53,839,252** | **533,711,108** | **6,771,866** | **594,322,226** |
+
+*Estimated total cost assuming public API pricing ($2.00 / 1M uncached input, $0.20 / 1M cached input, $16.00 / 1M output): **~$323** (`~$286` `gpt-6.2-sol` + `~$37` `gpt-6.2-astra`). Accepted-checkpoint total excluding rolled-back attempts: 586,367,665 tokens.*
+
+</details>
 
 ---
 
