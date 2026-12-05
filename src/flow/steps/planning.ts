@@ -39,7 +39,11 @@ import { atomicWrite, ensureDir, fileExists, readJson, writeJson } from '../../u
 import { generateScaffold } from '../../core/scaffold.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
-import { normalizeSourcePath, remapTasksFromInterfaceContracts } from '../../core/task-projector.js';
+import {
+  coalescePostContractTasks,
+  normalizeSourcePath,
+  remapTasksFromInterfaceContracts,
+} from '../../core/task-projector.js';
 import { computeTopologicalLayers, topologicalSort } from '../../execution/task-graph.js';
 import { persistTaskGraphArtifacts, type TaskGraphArtifactRef } from './task-graph.js';
 import { PHASE } from '../phases.js';
@@ -859,15 +863,30 @@ export async function buildPhase3ContractsSubflow(
           sourceRoot: canonicalSourceRoot,
           outputPath: innerCtx.config.target.outputPath,
         });
-        if (remapped.remappedTaskCount > 0) {
-          await writeJson(mergedTasksPath, remapped.tasks);
-          const symbolSuffix = remapped.symbolTargetMappingCount > 0
-            ? ` and ${remapped.symbolTargetMappingCount} symbol-scope mapping(s) (${remapped.symbolMappedTaskCount} task(s))`
-            : '';
-          innerCtx.logger.info(
-            `Remapped targetFiles for ${remapped.remappedTaskCount} task(s) from ` +
-            `${remapped.mappedSourceFileCount} interface-contract source file mapping(s)${symbolSuffix}`,
-          );
+        const coalesced = coalescePostContractTasks({
+          tasks: remapped.tasks,
+          maxLinesPerTask: innerCtx.config.pipeline.maxLinesPerTask,
+          maxParallelAgents: innerCtx.config.execution.maxParallelAgents,
+          symbolMappedTaskIds: remapped.symbolMappedTaskIds,
+          symbolMappedTargetsByTask: remapped.symbolMappedTargetsByTask,
+        });
+        if (remapped.remappedTaskCount > 0 || coalesced.totalMergedTasks > 0) {
+          await writeJson(mergedTasksPath, coalesced.tasks);
+          if (remapped.remappedTaskCount > 0) {
+            const symbolSuffix = remapped.symbolTargetMappingCount > 0
+              ? ` and ${remapped.symbolTargetMappingCount} symbol-scope mapping(s) (${remapped.symbolMappedTaskCount} task(s))`
+              : '';
+            innerCtx.logger.info(
+              `Remapped targetFiles for ${remapped.remappedTaskCount} task(s) from ` +
+              `${remapped.mappedSourceFileCount} interface-contract source file mapping(s)${symbolSuffix}`,
+            );
+          }
+          if (coalesced.totalMergedTasks > 0) {
+            innerCtx.logger.info(
+              `Coalesced ${existingTasks.length} → ${coalesced.tasks.length} task(s) post-Phase-3.5 ` +
+              `(${coalesced.targetFileMerges} target-file merge(s), ${coalesced.smallTaskMerges} small-task batch merge(s))`,
+            );
+          }
         }
       }
       await ensureDir(contractsDir);
