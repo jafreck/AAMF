@@ -35,6 +35,13 @@ export interface Cluster {
 /** Default multiplier allowing moderately large single symbols to stay intact without mid-function slicing. */
 export const SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER = 2;
 
+/**
+ * Default multiplier bounding raw bounding-box span during same-file packing
+ * so non-contiguous/interleaved symbol clusters stay cohesive without forcing
+ * an agent to scan across an excessively wide source gap.
+ */
+export const SAME_FILE_RAW_SPAN_MULTIPLIER = 3;
+
 /** Estimated lines per stub signature by target language. */
 export function estimateLinesPerStub(targetLanguage: string): number {
   switch (targetLanguage.toLowerCase()) {
@@ -204,11 +211,15 @@ export function splitOversizedSCC(
 }
 
 /**
- * Pass A2: cycle-aware same-file consolidation.
+ * Pass A2: fixed-point, cycle-aware same-file consolidation.
  *
- * Groups single-file clusters by file, sorts by start line, and greedily
- * packs consecutive clusters into compatible open groups up to `maxLines`
- * without introducing inter-cluster dependency cycles.
+ * Groups single-file clusters by file, sorts by start line, and packs
+ * compatible clusters primarily by actual non-overlapping symbol lines
+ * (`computeClusterLines <= maxLines`) with a generous soft raw-span guard
+ * (`computeLineSpan <= maxRawSpan`, defaulting to `maxLines * SAME_FILE_RAW_SPAN_MULTIPLIER`).
+ * Iterates open-group merges to a fixed point so out-of-order intra-file
+ * declaration chains merge once intermediate symbols are absorbed, while
+ * strictly preserving cycle safety (`!wouldCreateCycle`).
  */
 export function consolidateSameFileClusters(
   clusterMap: Map<string, Cluster>,
@@ -216,6 +227,7 @@ export function consolidateSameFileClusters(
   mergeClusters: (keepId: string, mergeId: string) => void,
   maxLines: number,
   wouldCreateCycle?: (a: string, b: string) => boolean,
+  maxRawSpan: number = maxLines * SAME_FILE_RAW_SPAN_MULTIPLIER,
 ): void {
   const fileToClusters = new Map<number, string[]>();
   for (const [cid, cluster] of clusterMap) {
@@ -228,6 +240,17 @@ export function consolidateSameFileClusters(
     fileToClusters.set(fid, list);
   }
 
+  const canMerge = (anchorId: string, candidateId: string): boolean => {
+    const anchorCluster = clusterMap.get(anchorId);
+    const candidateCluster = clusterMap.get(candidateId);
+    if (!anchorCluster || !candidateCluster) return false;
+    const combinedSymbols = [...anchorCluster.symbols, ...candidateCluster.symbols];
+    if (computeClusterLines(combinedSymbols) > maxLines) return false;
+    if (computeLineSpan(combinedSymbols) > maxRawSpan) return false;
+    if (wouldCreateCycle?.(anchorId, candidateId)) return false;
+    return true;
+  };
+
   for (const [_fid, cids] of fileToClusters) {
     if (cids.length <= 1) continue;
 
@@ -235,25 +258,19 @@ export function consolidateSameFileClusters(
     cids.sort((a, b) => {
       const aMin = Math.min(...clusterMap.get(a)!.symbols.map(s => s.startLine));
       const bMin = Math.min(...clusterMap.get(b)!.symbols.map(s => s.startLine));
-      return aMin - bMin;
+      return aMin - bMin || a.localeCompare(b);
     });
 
-    // Greedy packing against open groups: merge into the most recent compatible
-    // group whose combined line span fits within maxLines without introducing a cycle.
+    // Pass 1: greedy packing against open groups in start-line order.
     const openGroups: string[] = [cids[0]!];
     for (let i = 1; i < cids.length; i++) {
       const next = cids[i]!;
       if (!clusterMap.has(next)) continue;
-      const nextCluster = clusterMap.get(next)!;
 
       let merged = false;
       for (let g = openGroups.length - 1; g >= 0; g--) {
         const anchor = openGroups[g]!;
-        const anchorCluster = clusterMap.get(anchor);
-        if (!anchorCluster) continue;
-        const mergedSpan = computeLineSpan([...anchorCluster.symbols, ...nextCluster.symbols]);
-        if (mergedSpan > maxLines) continue;
-        if (wouldCreateCycle?.(anchor, next)) continue;
+        if (!canMerge(anchor, next)) continue;
         mergeClusters(anchor, next);
         merged = true;
         break;
@@ -261,6 +278,30 @@ export function consolidateSameFileClusters(
 
       if (!merged) {
         openGroups.push(next);
+      }
+    }
+
+    // Pass 2+: fixed-point re-consolidation across open groups once
+    // intermediate intra-file symbols have been absorbed into neighbors.
+    let progress = true;
+    while (progress && openGroups.length > 1) {
+      progress = false;
+      for (let j = 1; j < openGroups.length; j++) {
+        const candidate = openGroups[j]!;
+        if (!clusterMap.has(candidate)) {
+          openGroups.splice(j, 1);
+          j--;
+          continue;
+        }
+        for (let g = j - 1; g >= 0; g--) {
+          const anchor = openGroups[g]!;
+          if (!canMerge(anchor, candidate)) continue;
+          mergeClusters(anchor, candidate);
+          openGroups.splice(j, 1);
+          j--;
+          progress = true;
+          break;
+        }
       }
     }
   }

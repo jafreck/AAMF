@@ -39,7 +39,11 @@ import { atomicWrite, ensureDir, fileExists, readJson, writeJson } from '../../u
 import { generateScaffold } from '../../core/scaffold.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
-import { normalizeSourcePath, remapTasksFromInterfaceContracts } from '../../core/task-projector.js';
+import {
+  coalescePostContractTasks,
+  normalizeSourcePath,
+  remapTasksFromInterfaceContracts,
+} from '../../core/task-projector.js';
 import { computeTopologicalLayers, topologicalSort } from '../../execution/task-graph.js';
 import { persistTaskGraphArtifacts, type TaskGraphArtifactRef } from './task-graph.js';
 import { PHASE } from '../phases.js';
@@ -210,6 +214,9 @@ export async function runPhase3Reproject(
       );
     }
     const reprojectedTaskGraph = await persistTaskGraphArtifacts(ctx, graphResult);
+    // Clear any stale pre-contract baseline snapshot from an earlier run so
+    // Phase 3.5 captures the freshly re-projected tasks-merged.json.
+    await rm(join(planningDir, 'tasks-pre-contracts.json'), { force: true }).catch(() => {});
     ctx.logger.info(
       `Re-projected task graph: ${graphResult.tasks.length} task(s), ` +
       `${graphResult.sccs.length} SCC(s), ${graphResult.compilationUnits.length} compilation unit(s)`,
@@ -613,10 +620,14 @@ export async function buildPhase3ContractsSubflow(
           }
 
           let unitTasks: UnitTaskOwnershipSummary[] = [];
+          const preContractTasksPath = join(planningDir, 'tasks-pre-contracts.json');
           const mergedTasksPath = join(planningDir, 'tasks-merged.json');
-          if (await fileExists(mergedTasksPath)) {
+          const ownershipSourcePath = (await fileExists(preContractTasksPath))
+            ? preContractTasksPath
+            : mergedTasksPath;
+          if (await fileExists(ownershipSourcePath)) {
             const canonicalSourceRoot = await realpath(innerCtx.config.source.path).catch(() => innerCtx.config.source.path);
-            const allTasks = await readJson<MigrationTask[]>(mergedTasksPath);
+            const allTasks = await readJson<MigrationTask[]>(ownershipSourcePath);
             unitTasks = buildUnitTaskOwnershipSummaries(allTasks, unit.id, canonicalSourceRoot);
           }
 
@@ -847,29 +858,6 @@ export async function buildPhase3ContractsSubflow(
       await ensureDir(planningDir);
       const allContracts = await loadPersistedInterfaceContracts(contractsJsonPath);
       await atomicWrite(contractsMarkdownPath, renderInterfaceContractsMarkdown(allContracts));
-      const mergedTasksPath = join(planningDir, 'tasks-merged.json');
-      if (await fileExists(mergedTasksPath)) {
-        const canonicalSourceRoot = await realpath(innerCtx.config.source.path).catch(() => innerCtx.config.source.path);
-        const existingTasks = await readJson<MigrationTask[]>(mergedTasksPath);
-        const remapped = remapTasksFromInterfaceContracts({
-          tasks: existingTasks,
-          contracts: allContracts,
-          units: orderedUnits,
-          targetLanguage: innerCtx.config.target.language,
-          sourceRoot: canonicalSourceRoot,
-          outputPath: innerCtx.config.target.outputPath,
-        });
-        if (remapped.remappedTaskCount > 0) {
-          await writeJson(mergedTasksPath, remapped.tasks);
-          const symbolSuffix = remapped.symbolTargetMappingCount > 0
-            ? ` and ${remapped.symbolTargetMappingCount} symbol-scope mapping(s) (${remapped.symbolMappedTaskCount} task(s))`
-            : '';
-          innerCtx.logger.info(
-            `Remapped targetFiles for ${remapped.remappedTaskCount} task(s) from ` +
-            `${remapped.mappedSourceFileCount} interface-contract source file mapping(s)${symbolSuffix}`,
-          );
-        }
-      }
       await ensureDir(contractsDir);
       for (const unitContract of allContracts) {
         const unitDef = unitsById.get(unitContract.unitId);
@@ -897,6 +885,56 @@ export async function buildPhase3ContractsSubflow(
           'Phase 3 target index update (phase-3-contracts)',
         );
       }
+
+      // Persist an immutable pre-contract snapshot once before remapping & coalescing so
+      // retries on --resume always re-derive tasks-merged.json idempotently from the same baseline.
+      const mergedTasksPath = join(planningDir, 'tasks-merged.json');
+      const preContractTasksPath = join(planningDir, 'tasks-pre-contracts.json');
+      const hasPreContractSnapshot = await fileExists(preContractTasksPath);
+      if (hasPreContractSnapshot || await fileExists(mergedTasksPath)) {
+        const canonicalSourceRoot = await realpath(innerCtx.config.source.path).catch(() => innerCtx.config.source.path);
+        const baselineTasks = hasPreContractSnapshot
+          ? await readJson<MigrationTask[]>(preContractTasksPath)
+          : await readJson<MigrationTask[]>(mergedTasksPath);
+        if (!hasPreContractSnapshot) {
+          await writeJson(preContractTasksPath, baselineTasks);
+        }
+
+        const remapped = remapTasksFromInterfaceContracts({
+          tasks: baselineTasks,
+          contracts: allContracts,
+          units: orderedUnits,
+          targetLanguage: innerCtx.config.target.language,
+          sourceRoot: canonicalSourceRoot,
+          outputPath: innerCtx.config.target.outputPath,
+        });
+        const coalesced = coalescePostContractTasks({
+          tasks: remapped.tasks,
+          maxLinesPerTask: innerCtx.config.pipeline.maxLinesPerTask,
+          maxParallelAgents: innerCtx.config.execution.maxParallelAgents,
+          symbolMappedTaskIds: remapped.symbolMappedTaskIds,
+          symbolMappedTargetsByTask: remapped.symbolMappedTargetsByTask,
+        });
+        if (remapped.remappedTaskCount > 0 || coalesced.totalMergedTasks > 0) {
+          await writeJson(mergedTasksPath, coalesced.tasks);
+          if (remapped.remappedTaskCount > 0) {
+            const symbolSuffix = remapped.symbolTargetMappingCount > 0
+              ? ` and ${remapped.symbolTargetMappingCount} symbol-scope mapping(s) (${remapped.symbolMappedTaskCount} task(s))`
+              : '';
+            innerCtx.logger.info(
+              `Remapped targetFiles for ${remapped.remappedTaskCount} task(s) from ` +
+              `${remapped.mappedSourceFileCount} interface-contract source file mapping(s)${symbolSuffix}`,
+            );
+          }
+          if (coalesced.totalMergedTasks > 0) {
+            innerCtx.logger.info(
+              `Coalesced ${baselineTasks.length} → ${coalesced.tasks.length} task(s) post-Phase-3.5 ` +
+              `(${coalesced.targetFileMerges} target-file merge(s), ${coalesced.smallTaskMerges} small-task batch merge(s))`,
+            );
+          }
+        }
+      }
+
       const contractCount = allContracts.reduce((sum, u) => sum + u.contracts.length, 0);
       innerCtx.logger.info(
         `Compiled and persisted ${contractCount} interface contract(s) across ${allContracts.length} compilation unit(s)`,
