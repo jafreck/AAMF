@@ -3512,6 +3512,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     });
 
     const writeFixtureFiles = async (e: FlowTestEnv) => {
+      e.ctx.config.source.path = join(e.tempDir, 'source');
       await mkdir(join(e.ctx.config.source.path, 'lib'), { recursive: true });
       await writeFile(
         join(e.ctx.config.source.path, 'lib', 'hash.c'),
