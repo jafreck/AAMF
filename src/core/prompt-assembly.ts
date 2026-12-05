@@ -400,6 +400,77 @@ export function formatCompactSymbolIndex(symbols: readonly Record<string, unknow
   return lines;
 }
 
+function sanitizeSingleLineHintText(value: string): string {
+  return sanitizeUntrustedReferenceContent(value)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/ {2,}/g, ' ')
+    .trim();
+}
+
+function formatInlineCodeSpan(value: string): string {
+  const clean = sanitizeSingleLineHintText(value);
+  let maxRun = 0;
+  for (const match of clean.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  const fence = '`'.repeat(maxRun + 1);
+  const padded = clean.startsWith('`') || clean.endsWith('`') ? ` ${clean} ` : clean;
+  return `${fence}${padded}${fence}`;
+}
+
+/**
+ * Render `taskScope.buildProfileHints` in a compact, deterministic plain-text
+ * checklist format for inlined Phase 4 payloads.
+ */
+export function formatCompactBuildProfileHints(hints: Record<string, unknown>): string[] {
+  const rawMatches = Array.isArray(hints.matches) ? hints.matches.filter(isRecord) : [];
+  if (rawMatches.length === 0) return [];
+
+  const totalMatches = typeof hints.totalMatches === 'number' && hints.totalMatches >= rawMatches.length
+    ? hints.totalMatches
+    : rawMatches.length;
+  const truncated = hints.truncated === true || totalMatches > rawMatches.length;
+
+  const heading = truncated
+    ? `### Build Profile Symbol Hints (${rawMatches.length} of ${totalMatches} matched in source scope — truncated)`
+    : `### Build Profile Symbol Hints (${rawMatches.length} matched in source scope)`;
+
+  const lines: string[] = [heading];
+  for (const match of rawMatches) {
+    const rawName = typeof match.name === 'string' ? sanitizeSingleLineHintText(match.name) : '';
+    const name = rawName.length > 0 ? rawName : '<anonymous>';
+    const rawKind = typeof match.kind === 'string' ? sanitizeSingleLineHintText(match.kind) : '';
+    const kind = rawKind.length > 0 ? rawKind : 'symbol';
+    const rawFile = typeof match.file === 'string' ? sanitizeSingleLineHintText(match.file) : '';
+    const file = rawFile.length > 0 ? rawFile : '<unknown>';
+    const start = typeof match.startLine === 'number' ? match.startLine : undefined;
+    const end = typeof match.endLine === 'number' ? match.endLine : undefined;
+    const linePart = start !== undefined && end !== undefined
+      ? (start === end ? `:L${start}` : `:L${start}-L${end}`)
+      : start !== undefined
+        ? `:L${start}`
+        : '';
+
+    const profiles = getStringArray(match.profiles).map(sanitizeSingleLineHintText).filter(s => s.length > 0);
+    const defines = getStringArray(match.defines).map(sanitizeSingleLineHintText).filter(s => s.length > 0);
+    const details: string[] = [];
+    if (profiles.length > 0) details.push(`profiles: ${profiles.join(', ')}`);
+    if (defines.length > 0) details.push(`defines: ${defines.join(', ')}`);
+    const suffix = details.length > 0 ? ` — ${details.join('; ')}` : '';
+
+    lines.push(`- ${file}${linePart} ${formatInlineCodeSpan(name)} (${kind})${suffix}`);
+  }
+
+  if (truncated) {
+    const omitted = Math.max(0, totalMatches - rawMatches.length);
+    if (omitted > 0) {
+      lines.push(`- ... (${omitted} additional match${omitted === 1 ? '' : 'es'} omitted due to hint size cap)`);
+    }
+  }
+
+  return lines;
+}
+
 function extractInlineContextSections(
   contextData: Record<string, unknown>,
   payload: Record<string, unknown> | undefined,
@@ -575,6 +646,13 @@ function renderInlinePhase4Body(params: {
 
   if (Array.isArray(contextData.buildProfiles) && contextData.buildProfiles.length > 0) {
     sections.push(`### Build Profiles\n${JSON.stringify(contextData.buildProfiles)}`);
+  }
+
+  if (isRecord(taskScope?.buildProfileHints)) {
+    const hintLines = formatCompactBuildProfileHints(taskScope.buildProfileHints);
+    if (hintLines.length > 0) {
+      sections.push(hintLines.join('\n'));
+    }
   }
 
   if (Array.isArray(contextData.nonCodeAssets) && contextData.nonCodeAssets.length > 0) {

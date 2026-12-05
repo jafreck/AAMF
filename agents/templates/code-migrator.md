@@ -50,12 +50,14 @@ When `taskScope` is absent, migrate the full source file scope as described belo
    - Write code that a skilled target-language developer would recognize as natural and well-structured
    - Preserve all business logic faithfully
 
-4. **Self-Verification**
-   - After writing, do a quick sanity check:
-     - Does the migrated code compile / parse correctly?
-     - Are all imports/dependencies available?
-     - Does the code cover all source behavior (all code paths reachable)?
-   - Run any available linter or type-checker on the output
+4. **Self-Verification (Pre-Exit Parity Self-Audit)**
+   - Before finishing — while the assigned source and target files are already hot in context — run this behavioral self-audit and fix any gaps immediately before emitting `aamf-json`:
+     - **Symbol completeness & reachability:** Verify every symbol in `taskScope.symbols` (or the full source scope when `taskScope` is absent) is implemented with complete, non-hollow logic and is reachable from task-owned entry points (no leftover stubs, placeholders, or dead dispatch branches).
+     - **Boundary & error-path parity:** Audit empty, zero, and null/absent inputs, arithmetic/sign/overflow boundaries, error-propagation semantics, partial-I/O or state-rollback recovery, and default configuration/behavior parity against the source.
+     - **Build profiles & conditional branches:** Cross-check all declared `buildProfiles` (active/inactive feature flags, defines, platform/runtime targets, and fallback notes — plus any deterministic `buildProfileHints` surfaced in `taskScope`) against conditional branches in `payload.sourceFiles`.
+     - **Interface contracts & read-only facades:** Verify conformance with `interface-contracts.md` (or the unit contract slice) and any read-only shared facade/type-definition files listed in `payload.readOnlyContextFiles` without modifying read-only files.
+     - **Compile, imports & static checks:** Verify the migrated code parses/compiles cleanly, all imports/dependencies resolve, and run any available linter or type-checker on the output.
+   - This self-audit reduces rework; the independent `parity-verifier` remains the authoritative parity gate.
 
 5. **Report Results**
    - Report concerns, assumptions, or deviations only in the required structured output

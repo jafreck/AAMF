@@ -450,4 +450,38 @@ describe('Prompt ↔ contract static consistency', () => {
       expect(body).toMatch(/read `contextPath` from disk/i);
     },
   );
+
+  it('includes a strictly language-agnostic hot-cache Step 4 pre-exit parity self-audit checklist in code-migrator', () => {
+    const body = stripOutputSchemaSection(catalog.get('code-migrator').instructions);
+    const step4Start = body.indexOf('4. **Self-Verification');
+    const step5Start = body.indexOf('5. **Report Results**');
+    expect(step4Start).toBeGreaterThan(-1);
+    expect(step5Start).toBeGreaterThan(step4Start);
+
+    const step4 = body.slice(step4Start, step5Start);
+
+    // Required behavioral checklist coverage
+    expect(step4).toMatch(/Pre-Exit Parity Self-Audit/i);
+    expect(step4).toMatch(/taskScope\.symbols/);
+    expect(step4).toMatch(/non-hollow/i);
+    expect(step4).toMatch(/reachable from task-owned entry points/i);
+    expect(step4).toMatch(/empty.*zero.*null/i);
+    expect(step4).toMatch(/overflow/i);
+    expect(step4).toMatch(/error-propagation/i);
+    expect(step4).toMatch(/partial-I\/O|state-rollback/i);
+    expect(step4).toMatch(/default configuration\/behavior parity/i);
+    expect(step4).toMatch(/buildProfiles/);
+    expect(step4).toMatch(/buildProfileHints/);
+    expect(step4).toMatch(/payload\.sourceFiles/);
+    expect(step4).toMatch(/interface-contracts\.md/);
+    expect(step4).toMatch(/payload\.readOnlyContextFiles/);
+    expect(step4).toMatch(/fix any gaps immediately before emitting `aamf-json`/i);
+    expect(step4).toMatch(/`parity-verifier` remains the authoritative parity gate/i);
+
+    // Strictly language-agnostic: zero source/target language, OS, ISA, or preprocessor-specific names in Step 4
+    expect(step4).not.toMatch(
+      /\b(rust|cargo|rustc|c\+\+|cpp|golang|python|java|javascript|typescript|csharp|linux|windows|macos|darwin|posix|unix|win32|simd|avx\d*|sse\d*|neon|x86|arm64|gcc|clang|msvc|cmake|ifdef|ifndef|elif|pragma|macro|cfg)\b/i,
+    );
+    expect(step4).not.toMatch(/#\s*(if|ifdef|ifndef|define|elif|endif|pragma)\b/i);
+  });
 });
