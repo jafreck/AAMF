@@ -20,7 +20,7 @@ import { ParityVerifierSchema } from '../../agents/registry.js';
 import { parseAamfOutput } from '../../agents/agent-output-schemas.js';
 import { normalizeSourcePath } from '../../core/task-projector.js';
 import { parseCopilotJsonl } from '../../core/copilot-backend.js';
-import { collectBuildProfileHints } from './build-profile-hints.js';
+import { collectBuildProfileHints, type BuildProfileHints } from './build-profile-hints.js';
 
 export class TerminalExhaustionError extends Error {
   constructor(public readonly details: TerminalExhaustionDetails) {
@@ -140,6 +140,49 @@ function filterNonBoilerplate(
   return entries.filter(entry => !boilerplate.has(entry.trim()));
 }
 
+const buildProfileHintsCache = new WeakMap<MigrationFlowContext, Map<string, BuildProfileHints | undefined>>();
+
+function getCachedBuildProfileHints(
+  task: MigrationTask,
+  sourceRoot: string | undefined,
+  ctx: MigrationFlowContext | undefined,
+): BuildProfileHints | undefined {
+  if (!ctx || typeof ctx !== 'object') return undefined;
+  const buildProfiles = ctx.config?.source?.buildProfiles;
+  const kbDbPath = ctx.paths?.kbDbFile;
+  if (!kbDbPath || !buildProfiles || buildProfiles.length === 0 || task.sourceFiles.length === 0) {
+    return undefined;
+  }
+
+  const resolvedSourceRoot = sourceRoot ?? ctx.config?.source?.path;
+  const normalizedFiles = Array.from(
+    new Set(
+      task.sourceFiles.map(sf => (
+        resolvedSourceRoot ? (normalizeSourcePath(sf, resolvedSourceRoot) || sf) : sf
+      )),
+    ),
+  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const cacheKey = JSON.stringify([kbDbPath, resolvedSourceRoot ?? '', normalizedFiles, buildProfiles]);
+  let ctxCache = buildProfileHintsCache.get(ctx);
+  if (!ctxCache) {
+    ctxCache = new Map();
+    buildProfileHintsCache.set(ctx, ctxCache);
+  }
+  if (ctxCache.has(cacheKey)) {
+    return ctxCache.get(cacheKey);
+  }
+
+  const hints = collectBuildProfileHints({
+    buildProfiles,
+    kbDbPath,
+    sourceFiles: task.sourceFiles,
+    sourceRoot: resolvedSourceRoot,
+  });
+  ctxCache.set(cacheKey, hints);
+  return hints;
+}
+
 export function taskScopePayload(
   task: MigrationTask,
   sourceRoot?: string,
@@ -168,12 +211,7 @@ export function taskScopePayload(
     });
   }
   const unitContext = buildUnitContext(task, sourceRoot, ctx);
-  const buildProfileHints = collectBuildProfileHints({
-    buildProfiles: ctx?.config?.source?.buildProfiles,
-    kbDbPath: ctx?.paths?.kbDbFile,
-    sourceFiles: task.sourceFiles,
-    sourceRoot: sourceRoot ?? ctx?.config?.source?.path,
-  });
+  const buildProfileHints = getCachedBuildProfileHints(task, sourceRoot, ctx);
   const acceptanceCriteria = filterNonBoilerplate(
     task.acceptanceCriteria,
     DEFAULT_BOILERPLATE_ACCEPTANCE_CRITERIA,

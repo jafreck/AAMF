@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb, presentationLineToStorage, type Database } from '@jafreck/lore';
@@ -67,33 +67,104 @@ describe('build-profile-hints', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it('normalizes define assignments and deduplicates non-generic profile identifiers', () => {
+  it('normalizes define assignments, strips -D//D/-U/! prefixes, and deduplicates across profiles', () => {
     expect(normalizeDefineIdentifier('FOO=1')).toBe('FOO');
     expect(normalizeDefineIdentifier('  BAR_FLAG = "enabled" ')).toBe('BAR_FLAG');
     expect(normalizeDefineIdentifier('FUNC_FLAG(x)=x')).toBe('FUNC_FLAG');
+    expect(normalizeDefineIdentifier('-DFOO=1')).toBe('FOO');
+    expect(normalizeDefineIdentifier('-D FOO=1')).toBe('FOO');
+    expect(normalizeDefineIdentifier('/DFOO=1')).toBe('FOO');
+    expect(normalizeDefineIdentifier('-UFOO')).toBe('FOO');
+    expect(normalizeDefineIdentifier('!DEBUG')).toBe('DEBUG');
+    expect(normalizeDefineIdentifier('-DZSTD_LEGACY_SUPPORT=5')).toBe('ZSTD_LEGACY_SUPPORT');
+    expect(normalizeDefineIdentifier('-D ZSTD_LEGACY_SUPPORT=5')).toBe('ZSTD_LEGACY_SUPPORT');
     expect(normalizeDefineIdentifier('   ')).toBeUndefined();
+    expect(normalizeDefineIdentifier('-D')).toBeUndefined();
+    expect(normalizeDefineIdentifier('!')).toBeUndefined();
 
     const extracted = extractBuildProfileIdentifiers([
-      { name: 'release', defines: ['ENABLE_MT=1', 'LEGACY_LEVEL=5'] },
-      { name: 'default-release', defines: ['ENABLE_MT=0'] },
-      { name: 'streaming-codec', defines: [] },
+      { name: 'release', defines: ['ENABLE_MT=1', 'LEGACY_LEVEL=5', 'ZSTD_NO_ASM=1'] },
+      { name: 'default-release', defines: ['-DENABLE_MT=0', '!ZSTD_NO_ASM', '!DEBUG'] },
+      { name: 'streaming-codec', defines: ['/DLEGACY_LEVEL=3', '-UENABLE_MT'] },
     ]);
 
     // Generic profile names ('release', 'default-release') are skipped; defines and non-generic profile names are kept
     expect(extracted.map(e => e.identifier)).toEqual([
+      'DEBUG',
       'ENABLE_MT',
       'LEGACY_LEVEL',
+      'ZSTD_NO_ASM',
       'streaming-codec',
     ]);
     const mt = extracted.find(e => e.identifier === 'ENABLE_MT')!;
     expect(mt.fromDefine).toBe(true);
-    expect(mt.profiles).toEqual(['default-release', 'release']);
-    expect(mt.defines).toEqual(['ENABLE_MT=0', 'ENABLE_MT=1']);
+    expect(mt.profiles).toEqual(['default-release', 'release', 'streaming-codec']);
+    expect(mt.defines).toEqual(['-DENABLE_MT=0', '-UENABLE_MT', 'ENABLE_MT=1']);
+
+    const noAsm = extracted.find(e => e.identifier === 'ZSTD_NO_ASM')!;
+    expect(noAsm.profiles).toEqual(['default-release', 'release']);
+    expect(noAsm.defines).toEqual(['!ZSTD_NO_ASM', 'ZSTD_NO_ASM=1']);
+
+    const debug = extracted.find(e => e.identifier === 'DEBUG')!;
+    expect(debug.profiles).toEqual(['default-release']);
+    expect(debug.defines).toEqual(['!DEBUG']);
 
     const streaming = extracted.find(e => e.identifier === 'streaming-codec')!;
     expect(streaming.fromDefine).toBe(false);
     expect(streaming.profiles).toEqual(['streaming-codec']);
     expect(streaming.defines).toEqual([]);
+  });
+
+  it('matches prefixed defines (-D/-U/!) and canonical realpath paths on symlinked sourceRoot', async () => {
+    const realRoot = join(tempDir, 'real-repo');
+    const linkRoot = join(tempDir, 'link-repo');
+    await mkdir(join(realRoot, 'lib'), { recursive: true });
+    await writeFile(join(realRoot, 'lib', 'codec.src'), '// source\n');
+    await symlink(realRoot, linkRoot, 'dir');
+
+    const canonicalRoot = await realpath(realRoot);
+    const dbPath = join(tempDir, 'symlink-kb.db');
+    const db = createTestLoreDb(dbPath);
+    // Lore stores realpath-canonicalized paths in `files.path`
+    const f1 = insertFile(db, join(canonicalRoot, 'lib', 'codec.src'));
+    insertSymbol(db, f1, 'ZSTD_NO_ASM', 'constant', 10, 10);
+    insertSymbol(db, f1, 'DEBUG', 'constant', 20, 20);
+    db.close();
+
+    // Pass symlinked sourceRoot and duplicate sourceFiles entries
+    const symlinkedFile = join(linkRoot, 'lib', 'codec.src');
+    const hints = collectBuildProfileHints({
+      buildProfiles: [
+        { name: 'scalar', defines: ['-DZSTD_NO_ASM=1', '!DEBUG'] },
+        { name: 'native', defines: ['!ZSTD_NO_ASM'] },
+      ],
+      kbDbPath: dbPath,
+      sourceFiles: [symlinkedFile, symlinkedFile],
+      sourceRoot: linkRoot,
+    });
+
+    expect(hints).toBeDefined();
+    expect(hints!.totalMatches).toBe(2);
+    expect(hints!.matches).toEqual([
+      {
+        name: 'ZSTD_NO_ASM',
+        kind: 'constant',
+        file: 'lib/codec.src',
+        startLine: 10,
+        endLine: 10,
+        profiles: ['native', 'scalar'],
+        defines: ['!ZSTD_NO_ASM', '-DZSTD_NO_ASM=1'],
+      },
+      {
+        name: 'DEBUG',
+        kind: 'constant',
+        file: 'lib/codec.src',
+        startLine: 20,
+        endLine: 20,
+        profiles: ['scalar'],
+        defines: ['!DEBUG'],
+      },
+    ]);
   });
 
   it('deterministically queries Lore SQLite for matching symbols scoped strictly to task.sourceFiles', () => {
@@ -328,5 +399,15 @@ describe('build-profile-hints', () => {
     const unmatchedScope = taskScopePayload(unmatchedTask, env.ctx.config.source.path, env.ctx).taskScope as Record<string, unknown>;
     expect(unmatchedScope.buildProfileHints).toBeUndefined();
     expect(Object.hasOwn(unmatchedScope, 'buildProfileHints')).toBe(false);
+
+    // Memoization per ctx avoids reopening SQLite on repeated taskScopePayload calls
+    await rm(env.ctx.paths.kbDbFile, { force: true });
+    const repeatedScope = taskScopePayload(task, env.ctx.config.source.path, env.ctx).taskScope as Record<string, unknown>;
+    expect(repeatedScope.buildProfileHints).toEqual(taskScope.buildProfileHints);
+
+    // A distinct ctx object does not reuse the prior ctx's cache and sees the deleted DB gracefully
+    const freshCtx = { ...env.ctx };
+    const freshScope = taskScopePayload(task, env.ctx.config.source.path, freshCtx).taskScope as Record<string, unknown>;
+    expect(freshScope.buildProfileHints).toBeUndefined();
   });
 });

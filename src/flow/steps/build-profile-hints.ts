@@ -10,11 +10,10 @@
  * the Lore SQLite DB does not exist or cannot be queried, or zero symbols match.
  */
 
-import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, posix, resolve } from 'node:path';
 import { openReadOnly, storageLineToPresentation } from '@jafreck/lore';
 import type { SourceBuildProfile } from '../../config/schema.js';
-import { normalizeSourcePath } from '../../core/task-projector.js';
 
 interface ReadOnlySqliteDb {
   prepare(sql: string): {
@@ -160,12 +159,17 @@ export function tokenizeIdentifier(value: string): string[] {
     .filter(token => token.length > 0);
 }
 
-/** Normalize a raw define entry (e.g. `FOO=1`, `BAR(x)=2`) into its bare identifier. */
+/**
+ * Normalize a raw define entry (e.g. `FOO=1`, `-DFOO=1`, `-D FOO=1`, `/DFOO=1`,
+ * `-UFOO`, `!FOO`, `BAR(x)=2`) into its bare identifier.
+ */
 export function normalizeDefineIdentifier(rawDefine: string): string | undefined {
   const trimmed = rawDefine.trim();
   if (trimmed.length === 0) return undefined;
-  const eqIdx = trimmed.indexOf('=');
-  const lhs = (eqIdx >= 0 ? trimmed.slice(0, eqIdx) : trimmed).trim();
+  const withoutPrefix = trimmed.replace(/^(?:[-/][DU]\s*|!+\s*)/, '').trim();
+  if (withoutPrefix.length === 0) return undefined;
+  const eqIdx = withoutPrefix.indexOf('=');
+  const lhs = (eqIdx >= 0 ? withoutPrefix.slice(0, eqIdx) : withoutPrefix).trim();
   const parenIdx = lhs.indexOf('(');
   const ident = (parenIdx >= 0 ? lhs.slice(0, parenIdx) : lhs).trim();
   if (ident.length === 0 || /\s/.test(ident) || !/[A-Za-z_]/.test(ident)) {
@@ -308,11 +312,74 @@ export function matchesProfileIdentifier(
   return containsContiguousTokens(symbolTokens, declared.tokens);
 }
 
-function normalizeDisplayPath(filePath: string, sourceRoot?: string): string {
-  const normalized = sourceRoot
-    ? (normalizeSourcePath(filePath, sourceRoot) || filePath)
-    : filePath;
-  return normalized.replace(/\\/g, '/').replace(/^\.\//, '');
+interface SourceRootVariants {
+  /** Unique raw/resolved/canonical root paths for joining candidate DB paths. */
+  readonly fsRoots: readonly string[];
+  /** Unique forward-slash roots (without trailing slash) for prefix stripping. */
+  readonly posixRoots: readonly string[];
+}
+
+function buildSourceRootVariants(sourceRoot?: string): SourceRootVariants {
+  if (!sourceRoot) return { fsRoots: [], posixRoots: [] };
+
+  const fsRoots: string[] = [];
+  const posixRoots: string[] = [];
+  const addRoot = (candidate: string) => {
+    if (!candidate) return;
+    if (!fsRoots.includes(candidate)) fsRoots.push(candidate);
+    const asPosix = candidate.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (asPosix && !posixRoots.includes(asPosix)) posixRoots.push(asPosix);
+  };
+
+  addRoot(sourceRoot);
+  addRoot(resolve(sourceRoot));
+  try {
+    addRoot(realpathSync(sourceRoot));
+  } catch {
+    // Non-existent synthetic sourceRoot in unit tests — use raw/resolved roots only.
+  }
+
+  return { fsRoots, posixRoots };
+}
+
+function stripPosixRoot(candidatePath: string, posixRoots: readonly string[]): string | undefined {
+  for (const root of posixRoots) {
+    if (candidatePath === root) return '';
+    if (candidatePath.startsWith(`${root}/`)) {
+      return candidatePath.slice(root.length + 1);
+    }
+  }
+  return undefined;
+}
+
+function normalizePathWithRoots(
+  filePath: string,
+  posixRoots: readonly string[],
+  allowCanonicalizeInput: boolean,
+): string {
+  const cleanRaw = filePath.replace(/\\/g, '/');
+  let relativePath = cleanRaw;
+
+  const stripped = stripPosixRoot(relativePath, posixRoots);
+  if (stripped !== undefined) {
+    relativePath = stripped;
+  } else if (allowCanonicalizeInput && posixRoots.length > 0 && isAbsolute(filePath)) {
+    try {
+      const canonical = realpathSync(filePath).replace(/\\/g, '/');
+      const strippedCanonical = stripPosixRoot(canonical, posixRoots);
+      if (strippedCanonical !== undefined) {
+        relativePath = strippedCanonical;
+      }
+    } catch {
+      // Non-existent synthetic path in unit tests.
+    }
+  }
+
+  const normalized = posix.normalize(relativePath).replace(/^\.\//, '');
+  if (normalized === '' || normalized === '.') {
+    return cleanRaw.replace(/^\.\//, '');
+  }
+  return normalized;
 }
 
 function hasEffectiveViews(db: ReadOnlySqliteDb): boolean {
@@ -341,21 +408,29 @@ function resolveMatchingFileIds(
   sourceFiles: readonly string[],
   sourceRoot?: string,
 ): Map<number, string> {
+  const { fsRoots, posixRoots } = buildSourceRootVariants(sourceRoot);
+  const uniqueTargetNormPaths = new Set<string>();
   const normalizedTargets = new Set<string>();
   const queryCandidates = new Set<string>();
 
   for (const sf of sourceFiles) {
     const cleanRaw = sf.replace(/\\/g, '/').replace(/^\.\//, '');
-    const norm = normalizeDisplayPath(sf, sourceRoot);
-    if (norm.length > 0) normalizedTargets.add(norm);
+    const norm = normalizePathWithRoots(sf, posixRoots, true);
+    if (norm.length > 0) {
+      uniqueTargetNormPaths.add(norm);
+      normalizedTargets.add(norm);
+    }
     if (cleanRaw.length > 0) normalizedTargets.add(cleanRaw);
 
     for (const candidate of [sf, cleanRaw, norm]) {
       if (candidate.length > 0) queryCandidates.add(candidate);
     }
-    if (sourceRoot && norm.length > 0) {
-      queryCandidates.add(join(sourceRoot, norm));
-      queryCandidates.add(resolve(sourceRoot, norm));
+    if (norm.length > 0) {
+      for (const root of fsRoots) {
+        const joined = join(root, norm);
+        queryCandidates.add(joined);
+        queryCandidates.add(joined.replace(/\\/g, '/'));
+      }
     }
   }
 
@@ -365,7 +440,7 @@ function resolveMatchingFileIds(
   const matchedNormalizedPaths = new Set<string>();
 
   const recordRow = (row: FileIdRow) => {
-    const displayPath = normalizeDisplayPath(row.path, sourceRoot);
+    const displayPath = normalizePathWithRoots(row.path, posixRoots, false);
     const cleanRowPath = row.path.replace(/\\/g, '/').replace(/^\.\//, '');
     if (normalizedTargets.has(displayPath) || normalizedTargets.has(cleanRowPath)) {
       matched.set(row.id, displayPath);
@@ -373,7 +448,7 @@ function resolveMatchingFileIds(
     }
   };
 
-  // Fast indexed lookup by exact candidate paths first.
+  // Fast indexed lookup by exact candidate paths (including canonical realpath root) first.
   const candidateList = [...queryCandidates];
   if (candidateList.length > 0 && candidateList.length <= MAX_SQL_IN_PARAMS) {
     const placeholders = candidateList.map(() => '?').join(', ');
@@ -385,8 +460,8 @@ function resolveMatchingFileIds(
     }
   }
 
-  // Fallback normalized scan when paths differ by symlinks or root formatting.
-  if (matchedNormalizedPaths.size < sourceFiles.length) {
+  // Fallback normalized scan only when some unique target files remain unmatched.
+  if (matchedNormalizedPaths.size < uniqueTargetNormPaths.size) {
     const allRows = db
       .prepare(`SELECT id, path FROM ${filesTable} ORDER BY id ASC`)
       .all() as FileIdRow[];

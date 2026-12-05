@@ -400,6 +400,24 @@ export function formatCompactSymbolIndex(symbols: readonly Record<string, unknow
   return lines;
 }
 
+function sanitizeSingleLineHintText(value: string): string {
+  return sanitizeUntrustedReferenceContent(value)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/ {2,}/g, ' ')
+    .trim();
+}
+
+function formatInlineCodeSpan(value: string): string {
+  const clean = sanitizeSingleLineHintText(value);
+  let maxRun = 0;
+  for (const match of clean.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  const fence = '`'.repeat(maxRun + 1);
+  const padded = clean.startsWith('`') || clean.endsWith('`') ? ` ${clean} ` : clean;
+  return `${fence}${padded}${fence}`;
+}
+
 /**
  * Render `taskScope.buildProfileHints` in a compact, deterministic plain-text
  * checklist format for inlined Phase 4 payloads.
@@ -419,9 +437,12 @@ export function formatCompactBuildProfileHints(hints: Record<string, unknown>): 
 
   const lines: string[] = [heading];
   for (const match of rawMatches) {
-    const name = typeof match.name === 'string' && match.name.length > 0 ? match.name : '<anonymous>';
-    const kind = typeof match.kind === 'string' && match.kind.length > 0 ? match.kind : 'symbol';
-    const file = typeof match.file === 'string' && match.file.length > 0 ? match.file : '<unknown>';
+    const rawName = typeof match.name === 'string' ? sanitizeSingleLineHintText(match.name) : '';
+    const name = rawName.length > 0 ? rawName : '<anonymous>';
+    const rawKind = typeof match.kind === 'string' ? sanitizeSingleLineHintText(match.kind) : '';
+    const kind = rawKind.length > 0 ? rawKind : 'symbol';
+    const rawFile = typeof match.file === 'string' ? sanitizeSingleLineHintText(match.file) : '';
+    const file = rawFile.length > 0 ? rawFile : '<unknown>';
     const start = typeof match.startLine === 'number' ? match.startLine : undefined;
     const end = typeof match.endLine === 'number' ? match.endLine : undefined;
     const linePart = start !== undefined && end !== undefined
@@ -430,14 +451,14 @@ export function formatCompactBuildProfileHints(hints: Record<string, unknown>): 
         ? `:L${start}`
         : '';
 
-    const profiles = getStringArray(match.profiles);
-    const defines = getStringArray(match.defines);
+    const profiles = getStringArray(match.profiles).map(sanitizeSingleLineHintText).filter(s => s.length > 0);
+    const defines = getStringArray(match.defines).map(sanitizeSingleLineHintText).filter(s => s.length > 0);
     const details: string[] = [];
     if (profiles.length > 0) details.push(`profiles: ${profiles.join(', ')}`);
     if (defines.length > 0) details.push(`defines: ${defines.join(', ')}`);
     const suffix = details.length > 0 ? ` — ${details.join('; ')}` : '';
 
-    lines.push(`- ${file}${linePart} \`${name}\` (${kind})${suffix}`);
+    lines.push(`- ${file}${linePart} ${formatInlineCodeSpan(name)} (${kind})${suffix}`);
   }
 
   if (truncated) {
