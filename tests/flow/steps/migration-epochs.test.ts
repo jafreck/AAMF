@@ -3136,4 +3136,362 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       targetFiles: ['src/u1.ts', 'src/u2.ts'],
     });
   });
+
+  it('still runs per-unit test-writer, validates, and commits earlier-epoch unit tests when all tasks in the unit final epoch are quarantined', async () => {
+    const tasks: MigrationTask[] = [
+      {
+        ...makeTask('core-1'),
+        sourceFiles: ['src/core1.c'],
+        targetFiles: ['crates/core/src/core1.rs'],
+        compilationUnit: 'core',
+      },
+      {
+        ...makeTask('core-2', ['core-1']),
+        sourceFiles: ['src/core2.c'],
+        targetFiles: ['crates/core/src/core2.rs'],
+        compilationUnit: 'core',
+      },
+    ];
+    const testWriterPayloads: Array<{ workItemId: string; payload: Record<string, unknown> }> = [];
+    const executedCommands: string[] = [];
+
+    const baseLauncher = createMockLauncher();
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        if (inv.workItemId === 'core-2' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
+          const base = await baseLauncher(inv);
+          return { ...base, success: false, exitCode: 1, error: 'core-2 failed migration' };
+        }
+        if (inv.agent === 'code-migrator' && inv.workItemId === 'core-1') {
+          await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src'), { recursive: true });
+          await writeFile(join(env.ctx.config.target.outputPath, 'crates/core/src/core1.rs'), 'pub fn core1() {}\n');
+        }
+        if (inv.agent === 'test-writer') {
+          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+            payload?: Record<string, unknown>;
+          };
+          testWriterPayloads.push({ workItemId: inv.workItemId, payload: ctxJson.payload ?? {} });
+          await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'core', 'tests'), { recursive: true });
+          await writeFile(
+            join(env.ctx.config.target.outputPath, 'crates/core/tests/core1_test.rs'),
+            '#[test] fn test_core1() {}\n',
+          );
+        }
+        return baseLauncher(inv);
+      },
+      tasks,
+      {
+        target: {
+          language: 'rust',
+          buildCommand: 'cargo build',
+          testCommand: 'cargo test',
+          git: {
+            enabled: true,
+            autoInit: true,
+            commitPerTask: false,
+            allowEmptyTaskCommits: false,
+            authorName: 'AAMF Test',
+            authorEmail: 'test@local.invalid',
+          },
+        },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'quarantine',
+            testWriterScope: 'per-unit',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
+        },
+      },
+    );
+    await ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true });
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const realSpawn = spawnMod.spawnWithTimeout;
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args, opts) => {
+      if (cmd === 'git') {
+        return realSpawn(cmd, args, opts);
+      }
+      executedCommands.push(`${cmd} ${(args ?? []).join(' ')}`.trim());
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(env.checkpoint.getState().completedTasks).toEqual(['core-1']);
+      expect(env.checkpoint.isTaskQuarantined('core-2')).toBe(true);
+
+      // Even though Epoch 1's only task (core-2) was quarantined, per-unit test-writer still ran for core-1
+      expect(testWriterPayloads).toHaveLength(1);
+      expect(testWriterPayloads[0]!.workItemId).toBe('core-1');
+      expect(testWriterPayloads[0]!.payload).toMatchObject({
+        sourceFiles: ['src/core1.c'],
+        targetFiles: ['crates/core/src/core1.rs'],
+      });
+      // Build + test validation ran in Epoch 1 for the newly written unit tests
+      expect(executedCommands.filter(c => c.includes('cargo test')).length).toBeGreaterThanOrEqual(2);
+
+      // The unit test file was cleanly committed in Epoch 1's shadow-Git transaction
+      const gitStatus = execFileSync('git', ['status', '--porcelain'], {
+        cwd: env.ctx.config.target.outputPath,
+        encoding: 'utf-8',
+      });
+      expect(gitStatus.trim()).toBe('');
+      const committedFiles = execFileSync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], {
+        cwd: env.ctx.config.target.outputPath,
+        encoding: 'utf-8',
+      }).split('\n').filter(Boolean);
+      expect(committedFiles).toContain('crates/core/tests/core1_test.rs');
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('runs unit-scoped test validation on non-multiple unit-completion epochs when testWriterScope is per-unit and testEveryNEpochs is 2', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('core-1'), sourceFiles: ['src/core1.c'], targetFiles: ['crates/core/src/core1.rs'], compilationUnit: 'core' },
+      { ...makeTask('util-1'), sourceFiles: ['src/util1.c'], targetFiles: ['crates/util/src/util1.rs'], compilationUnit: 'util' },
+      { ...makeTask('core-2', ['core-1']), sourceFiles: ['src/core2.c'], targetFiles: ['crates/core/src/core2.rs'], compilationUnit: 'core' },
+      { ...makeTask('api-1', ['core-2', 'util-1']), sourceFiles: ['src/api1.c'], targetFiles: ['crates/api/src/api1.rs'], compilationUnit: 'api' },
+    ];
+    const units = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core1.c', 'src/core2.c'], dependsOn: [] },
+      { id: 'util', name: 'Util', targetPath: 'crates/util', sourceFiles: ['src/util1.c'], dependsOn: [] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['src/api1.c'], dependsOn: ['core', 'util'] },
+    ];
+    const timeline: string[] = [];
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        if (inv.agent === 'test-writer') {
+          timeline.push(`test-writer:${inv.workItemId}`);
+        }
+        return createMockLauncher()(inv);
+      },
+      tasks,
+      {
+        target: {
+          language: 'rust',
+          buildCommand: 'cargo build',
+          testCommand: 'cargo test',
+          unitBuildCommand: 'cargo check -p {unit}',
+          unitTestCommand: 'cargo test -p {unit}',
+        },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            testWriterScope: 'per-unit',
+            epochs: {
+              levelsPerSync: 1,
+              testEveryNEpochs: 2,
+              preferCompilationUnitClosure: false,
+              respectCompilationUnitOrder: true,
+              maxConvergenceIterations: 1,
+            },
+          },
+        },
+      },
+    );
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify(units, null, 2),
+    );
+    const origEvent = env.logger.event.bind(env.logger);
+    vi.spyOn(env.logger, 'event').mockImplementation((ev) => {
+      if (ev.type === 'epoch-sync-released') {
+        timeline.push(`epoch-released:${ev.epoch}`);
+      }
+      origEvent(ev);
+    });
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args) => {
+      const fullCmd = `${cmd} ${(args ?? []).join(' ')}`.trim();
+      timeline.push(`cmd:${fullCmd}`);
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+
+      const epoch0ReleaseIdx = timeline.indexOf('epoch-released:0');
+      const epoch0Events = timeline.slice(0, epoch0ReleaseIdx);
+      const utilTestWriterIdx = epoch0Events.indexOf('test-writer:util-1');
+      const utilUnitTestIdx = epoch0Events.findIndex(e => e.includes('cargo test -p util'));
+      // Epoch 0 is a non-multiple of testEveryNEpochs=2, yet util's unit-scoped tests ran after test-writer and BEFORE commit
+      expect(utilTestWriterIdx).toBeGreaterThan(-1);
+      expect(utilUnitTestIdx).toBeGreaterThan(utilTestWriterIdx);
+      // Full-workspace cargo test did NOT run on non-periodic Epoch 0 (stayed unit-scoped)
+      expect(epoch0Events.some(e => e.endsWith('cargo test'))).toBe(false);
+
+      // Periodic Epoch 1 and final Epoch 2 ran full-workspace cargo test
+      const postEpoch0Events = timeline.slice(epoch0ReleaseIdx + 1);
+      expect(postEpoch0Events.filter(e => e.endsWith('cargo test')).length).toBeGreaterThanOrEqual(2);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('includes earlier-epoch completing unit tasks in test-validate, test-recovery context, and quarantine attribution without blaming sibling units', async () => {
+    const units = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core1.c', 'src/core2.c'], dependsOn: [] },
+      { id: 'util', name: 'Util', targetPath: 'crates/util', sourceFiles: ['src/util1.c'], dependsOn: [] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['src/api1.c'], dependsOn: ['util'] },
+    ];
+    const buildTasks = (): MigrationTask[] => [
+      { ...makeTask('core-1'), sourceFiles: ['src/core1.c'], targetFiles: ['crates/core/src/core1.rs'], compilationUnit: 'core' },
+      { ...makeTask('core-2', ['core-1']), sourceFiles: ['src/core2.c'], targetFiles: ['crates/core/src/core2.rs'], compilationUnit: 'core' },
+      { ...makeTask('util-1', ['core-1']), sourceFiles: ['src/util1.c'], targetFiles: ['crates/util/src/util1.rs'], compilationUnit: 'util' },
+      { ...makeTask('api-1', ['util-1']), sourceFiles: ['src/api1.c'], targetFiles: ['crates/api/src/api1.rs'], compilationUnit: 'api' },
+    ];
+
+    // Part A: Epoch 1 has core-2 (quarantined) + util-1 (active). Unit `core` completes via earlier-epoch core-1.
+    // Unit-scoped test-validate MUST test `core`, and test-recovery MUST include core-1's source/target files.
+    const executedCommands: string[] = [];
+    let coreTestWriterRan = false;
+    let coreTestFailuresRemaining = 1;
+    let testRecoveryPayload: Record<string, unknown> | undefined;
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.workItemId === 'core-2' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
+          return { ...base, success: false, exitCode: 1, error: 'core-2 failed migration' };
+        }
+        if (inv.agent === 'test-writer' && inv.workItemId === 'core-1') {
+          coreTestWriterRan = true;
+        }
+        if (inv.agent === 'parity-failure-resolver' && inv.workItemId === 'wave-1') {
+          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+            payload?: Record<string, unknown>;
+          };
+          testRecoveryPayload = ctxJson.payload;
+        }
+        return base;
+      },
+      buildTasks(),
+      {
+        target: {
+          language: 'rust',
+          buildCommand: 'cargo build',
+          testCommand: 'cargo test',
+          unitBuildCommand: 'cargo check -p {unit}',
+          unitTestCommand: 'cargo test -p {unit}',
+        },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'quarantine',
+            testWriterScope: 'per-unit',
+            epochs: {
+              levelsPerSync: 1,
+              testEveryNEpochs: 1,
+              preferCompilationUnitClosure: false,
+              respectCompilationUnitOrder: false,
+              maxConvergenceIterations: 2,
+            },
+          },
+        },
+      },
+    );
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify(units, null, 2),
+    );
+
+    const spawnMod = await import('../../../src/util/process.js');
+    let spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args) => {
+      const fullCmd = `${cmd} ${(args ?? []).join(' ')}`.trim();
+      executedCommands.push(fullCmd);
+      if (coreTestWriterRan && fullCmd.includes('cargo test -p core') && coreTestFailuresRemaining > 0) {
+        coreTestFailuresRemaining--;
+        return { exitCode: 1, stdout: '', stderr: 'test core1_test failed', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const resA = await runPhase4(env);
+      expect(resA.status).toBe('completed');
+      expect(env.checkpoint.isTaskQuarantined('core-2')).toBe(true);
+      // Unit-scoped test validation in Epoch 1 executed for BOTH util and completing unit core
+      expect(executedCommands.filter(c => c.includes('cargo test -p core')).length).toBeGreaterThanOrEqual(2);
+      expect(executedCommands.some(c => c.includes('cargo test -p util'))).toBe(true);
+      // Test recovery context included earlier-epoch core-1 files
+      expect(testRecoveryPayload?.sourceFiles).toContain('src/core1.c');
+      expect(testRecoveryPayload?.targetFiles).toContain('crates/core/src/core1.rs');
+    } finally {
+      spawnSpy.mockRestore();
+      await env.cleanup();
+    }
+
+    // Part B: Same multi-unit Epoch 1, but per-unit test-writer for `core` fails fatally under quarantine.
+    // Quarantine rootCauseTaskId MUST be attributed to `core-1` (from unit `core`), NOT innocent sibling `util-1`.
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.workItemId === 'core-2' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
+          return { ...base, success: false, exitCode: 1, error: 'core-2 failed migration' };
+        }
+        if (inv.agent === 'test-writer' && inv.workItemId === 'core-1') {
+          return { ...base, success: false, exitCode: 1, error: 'core test-writer exhausted' };
+        }
+        return base;
+      },
+      buildTasks(),
+      {
+        target: { language: 'rust', buildCommand: undefined, testCommand: undefined },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'quarantine',
+            testWriterScope: 'per-unit',
+            epochs: {
+              levelsPerSync: 1,
+              testEveryNEpochs: 1,
+              preferCompilationUnitClosure: false,
+              respectCompilationUnitOrder: false,
+              maxConvergenceIterations: 1,
+            },
+          },
+        },
+      },
+    );
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify(units, null, 2),
+    );
+    spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
+      exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0,
+    });
+
+    try {
+      const resB = await runPhase4(env);
+      expect(resB.status).toBe('completed');
+      const quarantined = env.checkpoint.getState().quarantinedTasks ?? [];
+      expect(quarantined).toContainEqual(
+        expect.objectContaining({ taskId: 'core-1', reason: 'exhausted', rootCauseTaskId: 'core-1' }),
+      );
+      expect(quarantined).toContainEqual(
+        expect.objectContaining({ taskId: 'util-1', reason: 'upstream-quarantined', rootCauseTaskId: 'core-1' }),
+      );
+      expect(quarantined.some(q => q.taskId === 'util-1' && q.reason === 'exhausted')).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
 });
