@@ -74,6 +74,7 @@ export {
   recordRetryTarget,
   raiseTerminalExhaustion,
   storeParityResult,
+  resolveParityResult,
   checkParityResult,
   hasNonMinorParityIssues,
   getParityIssueSummary,

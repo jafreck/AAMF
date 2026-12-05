@@ -309,7 +309,7 @@ const Phase4MigrationConfigSchema = z.object({
    */
   onTaskExhaustion: z.enum(['halt', 'quarantine']).default('halt'),
   /** Granularity of Phase 4 `test-writer` invocations in `sync-epoch` mode. */
-  testWriterScope: z.enum(['per-task', 'per-epoch-unit']).default('per-task'),
+  testWriterScope: z.enum(['per-task', 'per-epoch-unit', 'per-unit']).default('per-task'),
   /**
    * Whether `parity-verifier` is granted shell execution (`execute` capability).
    * Defaults to `false` in `sync-epoch` mode and `true` in `per-task` mode.
