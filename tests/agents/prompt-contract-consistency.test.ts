@@ -356,6 +356,9 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(parityBody).toMatch(/Target-language memory-safety & concurrency-model trade-offs/i);
     expect(parityBody).toMatch(/Constraint-impossible OS\/platform capabilities/i);
     expect(parityBody).toMatch(/Do not oscillate across recovery rounds/i);
+    expect(parityBody).toMatch(/anti-tunnel-vision/i);
+    expect(parityBody).toMatch(/pre-resolver vs\. post-resolver unified diff/i);
+    expect(parityBody).toMatch(/inspect surrounding callers, state, and invariants via `view`\/`rg`/i);
     expect(parityBody).toMatch(/payload\.priorAttempts/);
     expect(parityBody).toMatch(/payload\.lastResolution/);
     expect(parityBody).toMatch(/unitContext/);
@@ -387,6 +390,7 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(resolverBody).toMatch(/strictly unavailable under the migration's declared safety, no-FFI, sandbox, or dependency constraints/i);
     expect(resolverBody).toMatch(/scopeReduced.*true/i);
     expect(resolverBody).toMatch(/already-migrated helper function inside `payload\.targetFiles` or in an already-migrated sibling file within the \*\*same compilation unit\*\*/i);
+    expect(resolverBody).toMatch(/cited source\/target excerpts are pre-bundled in the prompt/i);
 
     const testWriterBody = stripOutputSchemaSection(catalog.get('test-writer').instructions);
     expect(testWriterBody).toMatch(/Targeted verification & unrelated test failures/i);

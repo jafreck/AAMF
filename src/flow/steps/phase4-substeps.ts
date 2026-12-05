@@ -20,10 +20,15 @@ import type {
   RemediationContext,
 } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
+import type { InlineContextSection } from '../../agents/scenarios/common.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import {
+  buildRecheckInlineContextSections,
+  buildResolverInlineContextSections,
+} from './parity-context-bundler.js';
 import {
   BudgetExceededError,
   MigrationError,
@@ -706,6 +711,7 @@ async function invokeParityVerifier(
     priorAttempts?: PriorRecoveryAttempt[];
     lastResolution?: { strategyApplied?: string; notes?: string };
     modifiedFiles?: string[];
+    inlineContextSections?: InlineContextSection[];
     attemptNumber?: number;
     maxAttempts?: number;
     invocationReason?: InvocationReason;
@@ -722,6 +728,9 @@ async function invokeParityVerifier(
       ? { lastResolution: options.lastResolution }
       : {}),
     ...(options?.modifiedFiles && options.modifiedFiles.length > 0 ? { modifiedFiles: options.modifiedFiles } : {}),
+    ...(options?.inlineContextSections && options.inlineContextSections.length > 0
+      ? { inlineContextSections: options.inlineContextSections }
+      : {}),
   });
   const parityInv = buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id, task);
   if (options && (
@@ -838,6 +847,10 @@ export interface ParityResolveRoundOutput {
   lastResolution?: { strategyApplied?: string; notes?: string };
   /** Whether parity-failure-resolver edited at least one file in this round. */
   resolverModifiedFiles?: boolean;
+  /** Shadow-Git tree OID captured immediately before parity-failure-resolver ran. */
+  preResolveTree?: string;
+  /** Shadow-Git tree OID captured immediately after parity-failure-resolver completed. */
+  postResolveTree?: string;
 }
 
 export interface ParityRecheckRoundOutput {
@@ -894,13 +907,32 @@ export async function runParityResolveAttempt(
     summary: enrichedSummary,
   });
 
+  const resolverInlineSections = await buildResolverInlineContextSections({
+    parityIssues,
+    sourceRoot: ctx.config.source.path,
+    targetRoot: ctx.config.target.outputPath,
+    projectRoot: ctx.projectRoot,
+  });
+
+  let preResolveTree: string | undefined;
+  try {
+    preResolveTree = await ctx.targetChanges.captureSnapshotTree();
+  } catch (err) {
+    ctx.logger.warn(
+      `Failed to capture pre-resolver target snapshot for ${task.id}: ` +
+      `${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
   const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, task.id, {
     failureReport: enrichedSummary,
     sourceFiles: task.sourceFiles,
     targetFiles: task.targetFiles,
+    ...(task.facadeFiles && task.facadeFiles.length > 0 ? { readOnlyContextFiles: task.facadeFiles } : {}),
     attemptNumber: attempt,
     ...taskScopePayload(task, ctx.config.source.path, ctx),
     remediationContext: toAgentRemediationContext(parityRemediation),
+    ...(resolverInlineSections.length > 0 ? { inlineContextSections: resolverInlineSections } : {}),
   });
   const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
   recoveryInv.extensions = {
@@ -948,6 +980,18 @@ export async function runParityResolveAttempt(
     }
   }
 
+  let postResolveTree: string | undefined;
+  if (preResolveTree) {
+    try {
+      postResolveTree = await ctx.targetChanges.captureSnapshotTree();
+    } catch (err) {
+      ctx.logger.warn(
+        `Failed to capture post-resolver target snapshot for ${task.id}: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   const structuredOutput = recoveryResult.extensions.structuredOutput as Record<string, unknown> | undefined;
   const strategyApplied = typeof structuredOutput?.['strategyApplied'] === 'string' && structuredOutput['strategyApplied'].trim().length > 0
     ? structuredOutput['strategyApplied'].trim()
@@ -970,6 +1014,8 @@ export async function runParityResolveAttempt(
     ...(priorAttempts.length > 0 ? { priorAttempts: priorAttempts.map(a => ({ ...a })) } : {}),
     ...(lastResolution ? { lastResolution } : {}),
     ...(resolverOutputFiles.length > 0 ? { modifiedFiles: resolverOutputFiles } : {}),
+    ...(preResolveTree ? { preResolveTree } : {}),
+    ...(postResolveTree ? { postResolveTree } : {}),
   };
 }
 
@@ -989,6 +1035,19 @@ export async function runParityRecheckAttempt(
 ): Promise<ParityRecheckRoundOutput> {
   const { attempt, maxAttempts, resolveOutput } = options;
   const priorAttempts = resolveOutput.priorAttempts ?? [];
+  const recheckInlineSections = await buildRecheckInlineContextSections({
+    priorIssues: (resolveOutput.priorIssues ?? []) as Array<{
+      severity?: string;
+      sourceLocation?: string;
+      targetLocation?: string;
+    }>,
+    sourceRoot: ctx.config.source.path,
+    targetRoot: ctx.config.target.outputPath,
+    projectRoot: ctx.projectRoot,
+    targetChanges: ctx.targetChanges,
+    preResolveTree: resolveOutput.preResolveTree,
+    postResolveTree: resolveOutput.postResolveTree,
+  });
 
   const reParityResult = await invokeParityVerifier(ctx, task, signal, {
     ...(resolveOutput.priorIssues && resolveOutput.priorIssues.length > 0
@@ -999,6 +1058,7 @@ export async function runParityRecheckAttempt(
     ...(resolveOutput.modifiedFiles && resolveOutput.modifiedFiles.length > 0
       ? { modifiedFiles: resolveOutput.modifiedFiles }
       : {}),
+    ...(recheckInlineSections.length > 0 ? { inlineContextSections: recheckInlineSections } : {}),
     attemptNumber: attempt + 1,
     maxAttempts: maxAttempts + 1,
     invocationReason: 'parity-recheck',

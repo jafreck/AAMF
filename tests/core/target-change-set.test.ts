@@ -595,4 +595,61 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       await env.cleanup();
     }
   });
+
+  it('diffTreesUnified computes deterministic unified diffs with path filtering, empty/binary handling, and byte truncation', async () => {
+    const root = await makeTempDir('aamf-shadow-unified-diff-');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(targetDir, 'src'), { recursive: true });
+    await writeFile(join(targetDir, 'src', 'a.rs'), 'fn a() -> u32 {\n    1\n}\n', 'utf-8');
+    await writeFile(join(targetDir, 'src', 'b.rs'), 'fn b() -> u32 {\n    2\n}\n', 'utf-8');
+    await writeFile(join(targetDir, 'src', 'blob.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+
+    const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
+    const tree1 = await mgr.captureSnapshotTree();
+
+    // Identical trees -> empty diff
+    expect(await mgr.diffTreesUnified(tree1, tree1)).toEqual({ diff: '', truncated: false });
+
+    await writeFile(join(targetDir, 'src', 'a.rs'), 'fn a() -> u32 {\n    42\n}\n', 'utf-8');
+    await writeFile(join(targetDir, 'src', 'b.rs'), 'fn b() -> u32 {\n    99\n}\n', 'utf-8');
+    await writeFile(join(targetDir, 'src', 'blob.bin'), Buffer.from([0x00, 0x05, 0x06, 0xfe]));
+    const tree2 = await mgr.captureSnapshotTree();
+
+    // Unfiltered diff includes all changed files (and binary marker cleanly)
+    const full = await mgr.diffTreesUnified(tree1, tree2);
+    expect(full.truncated).toBe(false);
+    expect(full.diff).toContain('a/src/a.rs');
+    expect(full.diff).toContain('-    1');
+    expect(full.diff).toContain('+    42');
+    expect(full.diff).toContain('a/src/b.rs');
+    expect(full.diff).toContain('Binary files a/src/blob.bin and b/src/blob.bin differ');
+
+    // Scoped path filter accepts relative & absolute inside targetRoot and ignores paths outside targetRoot
+    const scoped = await mgr.diffTreesUnified(tree1, tree2, {
+      paths: ['src/a.rs', join(targetDir, 'src', 'a.rs'), '../outside.rs', '/etc/passwd'],
+    });
+    expect(scoped.truncated).toBe(false);
+    expect(scoped.diff).toContain('a/src/a.rs');
+    expect(scoped.diff).not.toContain('a/src/b.rs');
+
+    // All scoped paths outside targetRoot -> empty diff (never leaks full-tree diff)
+    expect(await mgr.diffTreesUnified(tree1, tree2, { paths: ['../outside.rs', '/etc/passwd'] })).toEqual({
+      diff: '',
+      truncated: false,
+    });
+
+    // Huge diff truncated strictly within maxBytes with explicit notice
+    await writeFile(
+      join(targetDir, 'src', 'a.rs'),
+      Array.from({ length: 200 }, (_, i) => `fn line_${i}() -> &'static str { "${'α'.repeat(30)}" }`).join('\n') + '\n',
+      'utf-8',
+    );
+    const tree3 = await mgr.captureSnapshotTree();
+    const capped = await mgr.diffTreesUnified(tree1, tree3, { paths: ['src/a.rs'], maxBytes: 400 });
+    expect(capped.truncated).toBe(true);
+    expect(Buffer.byteLength(capped.diff, 'utf-8')).toBeLessThanOrEqual(400);
+    expect(capped.diff).toContain('diff truncated at 400 bytes');
+    expect(capped.diff).not.toContain('\uFFFD');
+  });
 });
