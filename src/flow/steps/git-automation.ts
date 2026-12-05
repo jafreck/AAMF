@@ -166,7 +166,7 @@ export async function ensureGitRepositoryReady(
 
     const gitignorePath = join(outputPath, '.gitignore');
     if (!(await fileExists(gitignorePath))) {
-      const content = gitignoreForLanguage(ctx.config.target.language);
+      const content = gitignoreForLanguage(ctx.config.target.language, ctx.config.languages);
       await atomicWrite(gitignorePath, content);
       ctx.logger.info(`Wrote .gitignore for "${ctx.config.target.language}"`);
       const addIgnore = await runGit(ctx, ['add', '--', '.gitignore']);

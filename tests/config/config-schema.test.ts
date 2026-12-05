@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
   MigrationConfigSchema,
+  buildPromptCatalogVars,
   isParityVerifierExecuteEnabled,
+  resolveMigrationPolicy,
 } from '../../src/config/schema.js';
 
 describe('MigrationConfigSchema', () => {
@@ -523,6 +525,95 @@ describe('MigrationConfigSchema', () => {
       expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { captureCommand: '' } }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { timeout: 0 } }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { unknownOption: true } }).success).toBe(false);
+    });
+  });
+
+  describe('Migration Policy & Language Pack Overrides', () => {
+    it('derives sensible defaults for omitted policy and style-specific FFI defaults', () => {
+      const base = MigrationConfigSchema.parse(validConfig);
+      expect(base.policy).toBeUndefined();
+      expect(resolveMigrationPolicy(base)).toEqual({
+        style: 'native-rewrite',
+        ffi: 'forbid',
+        apiCompatibility: 'idiomatic',
+        waivers: 'allow-constraint-impossible',
+        prohibitedDependencies: [],
+        nonFunctionalRequirements: [],
+      });
+
+      const bindings = MigrationConfigSchema.parse({
+        ...validConfig,
+        policy: { style: 'safe-bindings' },
+      });
+      expect(resolveMigrationPolicy(bindings).ffi).toBe('allow-internal');
+
+      const strangler = MigrationConfigSchema.parse({
+        ...validConfig,
+        policy: { style: 'incremental-strangler' },
+      });
+      expect(resolveMigrationPolicy(strangler).ffi).toBe('allow');
+
+      const explicitOverride = MigrationConfigSchema.parse({
+        ...validConfig,
+        policy: {
+          style: 'safe-bindings',
+          ffi: 'forbid',
+          apiCompatibility: 'strict',
+          waivers: 'disallow',
+          prohibitedDependencies: ['libz-sys'],
+          allowedDependencies: ['thiserror'],
+          nonFunctionalRequirements: ['Throughput within 10% of C'],
+        },
+      });
+      expect(resolveMigrationPolicy(explicitOverride)).toEqual({
+        style: 'safe-bindings',
+        ffi: 'forbid',
+        apiCompatibility: 'strict',
+        waivers: 'disallow',
+        prohibitedDependencies: ['libz-sys'],
+        allowedDependencies: ['thiserror'],
+        nonFunctionalRequirements: ['Throughput within 10% of C'],
+      });
+
+      const vars = buildPromptCatalogVars(explicitOverride);
+      expect(vars.ffiForbid).toBe('true');
+      expect(vars.ffiAllowInternal).toBe('');
+      expect(vars.apiStrict).toBe('true');
+      expect(vars.apiIdiomatic).toBe('');
+      expect(vars.waiversDisallowed).toBe('true');
+      expect(vars.waiversAllowed).toBe('');
+      expect(vars.targetLanguageHints).toContain('typescript');
+    });
+
+    it('validates custom languages packs and rejects unknown keys strictly', () => {
+      const parsed = MigrationConfigSchema.parse({
+        ...validConfig,
+        target: { language: 'zig', outputPath: './out' },
+        languages: {
+          zig: {
+            sourceExtension: '.zig',
+            usesSrcSubdir: true,
+            estimatedLinesPerStub: 4,
+            manifestNames: ['build.zig'],
+            scaffoldCommand: 'zig init',
+            promptHints: { testPlacement: 'Inline test blocks' },
+          },
+        },
+      });
+      expect(parsed.languages?.zig?.scaffoldCommand).toBe('zig init');
+
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        policy: { style: 'invalid-style' },
+      }).success).toBe(false);
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        policy: { unknownField: true },
+      }).success).toBe(false);
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        languages: { zig: { unknownKey: true } },
+      }).success).toBe(false);
     });
   });
 });

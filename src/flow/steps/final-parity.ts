@@ -38,7 +38,8 @@ import { topologicalSort } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { resolveCheckpointFlowId, stripSubflowSnapshotPrefixes } from '../../core/checkpoint.js';
-import { syncTransactionAddedTargetModules } from '../../core/rust-module-sync.js';
+import { syncTransactionAddedTargetModules } from '../../languages/index.js';
+import { resolveMigrationPolicy } from '../../config/schema.js';
 import { ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import {
   assertBudgetAvailable,
@@ -2398,6 +2399,18 @@ export async function buildFinalParityFixSubflow(
             }
 
             const scopeReduced = resolverReducedScope(fixResult);
+            const waiversPolicy = resolveMigrationPolicy(innerCtx.config).waivers;
+            if (scopeReduced && waiversPolicy === 'disallow') {
+              assertPhaseSuccess({
+                phase: 5,
+                name: 'Final Parity Verification',
+                success: false,
+                duration: 0,
+                error:
+                  `Phase 5 ${fixTaskId} (${findingId}) attempted scopeReduced=true waiver, ` +
+                  `which is prohibited by policy.waivers="disallow": ${fix.description}`,
+              });
+            }
             if (scopeReduced) {
               scopeReducedCount++;
             } else {
@@ -2411,8 +2424,12 @@ export async function buildFinalParityFixSubflow(
               ? structured['notes'].trim()
               : undefined;
             if (scopeReduced) {
-              innerCtx.logger.info(
-                `Phase 5 ${fixTaskId} (${findingId}) adjudicated as out-of-scope / constraint-impossible (scopeReduced=true): ${fix.description}`,
+              const logFn = waiversPolicy === 'record-and-report'
+                ? innerCtx.logger.warn.bind(innerCtx.logger)
+                : innerCtx.logger.info.bind(innerCtx.logger);
+              const prefix = waiversPolicy === 'record-and-report' ? '[WAIVER] ' : '';
+              logFn(
+                `${prefix}Phase 5 ${fixTaskId} (${findingId}) adjudicated as out-of-scope / constraint-impossible (scopeReduced=true): ${fix.description}`,
               );
             }
             batchResolutions.push({

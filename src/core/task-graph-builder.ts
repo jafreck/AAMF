@@ -11,6 +11,7 @@
 
 import type { Database } from '@jafreck/lore';
 import type { MigrationTask, CompilationUnit } from '../agents/types.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
 import {
   buildCallEdgeMap,
   buildMigrationClusters,
@@ -46,6 +47,7 @@ export interface TaskGraphBuilderOptions {
   targetLanguage: string;
   outputPath: string;
   compilationUnits?: CompilationUnit[];
+  customPacks?: LanguagePackOverrides;
 }
 
 export interface TaskGraphResult {
@@ -136,7 +138,7 @@ export async function buildDependencySummary(
  * followed by AAMF's migration-specific stub/span splitting and task projection.
  */
 export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<TaskGraphResult> {
-  const { kbDbPath, sourceRoot, maxLinesPerTask, targetLanguage, outputPath, compilationUnits } = options;
+  const { kbDbPath, sourceRoot, maxLinesPerTask, targetLanguage, outputPath, compilationUnits, customPacks } = options;
 
   const lore = await import('@jafreck/lore');
   const db = lore.openReadOnly(kbDbPath);
@@ -185,7 +187,15 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
     }
 
     if (symInfos.length === 0) {
-      const tasks = projectEmptySymbolTasks(files, targetLanguage, outputPath, sourceRoot, fileToUnit, compilationUnits);
+      const tasks = projectEmptySymbolTasks(
+        files,
+        targetLanguage,
+        outputPath,
+        sourceRoot,
+        fileToUnit,
+        compilationUnits,
+        customPacks,
+      );
       const validatedUnits = validateCompilationUnits(tasks, compilationUnits ?? [], sourceRoot);
       return { tasks, sccs: [], compilationUnits: validatedUnits };
     }
@@ -215,7 +225,7 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
       ? lore.findStronglyConnectedComponents(symInfos.map(s => s.id), edges)
       : lore.detectSymbolCycles(db);
 
-    const linesPerStub = estimateLinesPerStub(targetLanguage);
+    const linesPerStub = estimateLinesPerStub(targetLanguage, customPacks);
     const clusters = buildMigrationClusters(
       symInfos,
       symbolSCCs,
@@ -239,6 +249,7 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
       symbolEdges: edges,
       callEdges,
       typeEdges,
+      customPacks,
     });
     return {
       ...projected,

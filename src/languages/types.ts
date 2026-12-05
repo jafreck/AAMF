@@ -1,0 +1,160 @@
+/**
+ * Declarative Language Pack interfaces for AAMF.
+ *
+ * A Language Pack consolidates every language-specific convention AAMF needs
+ * (file extensions, directory layout, protected build manifests, shared root
+ * barrels, build/cache exclusions, `.gitignore` rules, stub sizing, scaffolding,
+ * post-generation module-tree synchronization, and concise prompt hints) into
+ * a single extensible definition.
+ *
+ * @module languages/types
+ */
+
+import type { CompilationUnit } from '../agents/types.js';
+import type { Logger } from '../logging/logger.js';
+
+export interface LanguageBuildMarker {
+  /** Directory name that represents build output when a sibling marker file exists (e.g. `target`). */
+  readonly dir: string;
+  /** Sibling manifest files whose presence confirms `dir` is build output (e.g. `Cargo.toml`, `pom.xml`). */
+  readonly markerFiles: readonly string[];
+}
+
+export interface LanguagePromptHints {
+  /** Concise example of idiomatic compilation-unit target paths (e.g. `crates/core`). */
+  readonly compilationUnitExample?: string;
+  /** Concise test placement convention for `test-writer`. */
+  readonly testPlacement?: string;
+  /** Concise target-language idiom hint for `code-migrator` and `idiomatic-reviewer`. */
+  readonly idiomsNote?: string;
+  /** Concise module layout / reserved entry-name convention for `interface-contract-designer`. */
+  readonly moduleLayoutNote?: string;
+  /** Idiomatic compiling placeholder/stub syntax (e.g. `` `todo!()` / `unimplemented!()` ``). */
+  readonly stubSyntax?: string;
+}
+
+export interface ScaffoldOptions {
+  /** Absolute path to the target output root. */
+  outputPath: string;
+  /** Target language (e.g. "rust", "csharp", "go", "typescript", or a custom pack ID). */
+  targetLanguage: string;
+  /** Target framework hint, if any. */
+  targetFramework?: string;
+  /** Project name for root-level manifests. */
+  projectName: string;
+  /** The compilation units to scaffold. */
+  compilationUnits: CompilationUnit[];
+  /** Optional build command — if set the scaffold can be verified by running it. */
+  buildCommand?: string;
+  /** Optional custom or overridden language packs from `migration.config.json`. */
+  customPacks?: LanguagePackOverrides;
+  /** Optional path to the serialized `compilation-units.json` file (passed to `scaffoldCommand`). */
+  compilationUnitsFile?: string;
+  /** Optional PATH override for external `scaffoldCommand` execution. */
+  resolvedPath?: string;
+  /** Optional timeout in ms for external `scaffoldCommand` execution. */
+  commandTimeoutMs?: number;
+  /** Optional cancellation signal for external `scaffoldCommand` execution. */
+  signal?: AbortSignal;
+}
+
+export interface ScaffoldResult {
+  /** Total files created. */
+  filesCreated: number;
+  /** Total directories created. */
+  dirsCreated: number;
+  /** Files that were skipped because they already exist. */
+  filesSkipped: number;
+}
+
+export type LanguageScaffoldFn = (
+  options: ScaffoldOptions,
+  result: ScaffoldResult,
+  logger: Logger,
+) => Promise<void>;
+
+export interface SyncModuleTreeOptions {
+  /**
+   * When provided, only declare modules for files whose resolved path is in
+   * this set. Pre-existing undeclared files (such as profile-excluded modules
+   * whose declarations were intentionally removed) are left untouched.
+   */
+  onlyFiles?: readonly string[] | ReadonlySet<string>;
+}
+
+export interface ModuleSyncResult {
+  cratesScanned: number;
+  filesUpdated: string[];
+  declarationsAdded: number;
+}
+
+export type LanguageModuleSyncFn = (
+  targetRoot: string,
+  logger?: Logger,
+  options?: SyncModuleTreeOptions,
+) => Promise<ModuleSyncResult>;
+
+/**
+ * Pure declarative metadata for a language pack (no runtime/core imports).
+ */
+export interface LanguagePackMetadata {
+  /** Canonical lowercase identifier (e.g. `rust`, `csharp`, `typescript`, `zig`). */
+  readonly id: string;
+  /** Alternate names or abbreviations mapped to this pack (e.g. `rs`, `c#`, `golang`). */
+  readonly aliases: readonly string[];
+  /** Primary source file extension including leading dot (e.g. `.rs`, `.ts`). */
+  readonly sourceExtension: string;
+  /** Whether compilation units place source files under a `src/` subdirectory by default. */
+  readonly usesSrcSubdir: boolean;
+  /** Estimated lines per generated stub signature during SCC stub splitting. */
+  readonly estimatedLinesPerStub: number;
+  /** Exact build-manifest filenames protected from task target remapping and tracked as root manifests. */
+  readonly manifestNames: readonly string[];
+  /** Build-manifest filename extensions (including leading dot, e.g. `.csproj`, `.sln`). */
+  readonly manifestExtensions: readonly string[];
+  /** Relative paths inside a compilation unit that represent shared root/barrel files. */
+  readonly unitRootBarrels: readonly string[];
+  /** Heavy dependency/build/cache directory names excluded from shadow-Git snapshots. */
+  readonly excludedDirs: readonly string[];
+  /** Conditional build output directories recognized by sibling marker files (e.g. `target/` next to `Cargo.toml`). */
+  readonly buildOutputMarkers: readonly LanguageBuildMarker[];
+  /** Glob patterns excluded from incremental target KB indexing. */
+  readonly targetIndexExcludeGlobs: readonly string[];
+  /** Language-specific `.gitignore` block (without the shared OS/editor footer). */
+  readonly gitignoreSection?: string;
+  /** Optional external scaffold command executed in `target.outputPath` instead of built-in scaffolding. */
+  readonly scaffoldCommand?: string;
+  /** Concise prompt hints injected for this target language when compiled into scenario prompts. */
+  readonly promptHints?: LanguagePromptHints;
+}
+
+/**
+ * Full resolved language pack including optional built-in scaffolding and
+ * post-generation module-tree synchronization hooks.
+ */
+export interface LanguagePack extends LanguagePackMetadata {
+  readonly scaffold?: LanguageScaffoldFn;
+  readonly syncModuleTree?: LanguageModuleSyncFn;
+}
+
+/**
+ * Declarative config override or brand-new custom language pack provided via
+ * `migration.config.json` (`languages.<id>`).
+ */
+export interface LanguagePackOverride {
+  readonly aliases?: readonly string[];
+  readonly sourceExtension?: string;
+  readonly usesSrcSubdir?: boolean;
+  readonly estimatedLinesPerStub?: number;
+  readonly manifestNames?: readonly string[];
+  readonly manifestExtensions?: readonly string[];
+  readonly unitRootBarrels?: readonly string[];
+  readonly excludedDirs?: readonly string[];
+  readonly buildOutputMarkers?: readonly LanguageBuildMarker[];
+  readonly targetIndexExcludeGlobs?: readonly string[];
+  readonly gitignore?: string;
+  readonly scaffoldCommand?: string;
+  readonly promptHints?: LanguagePromptHints;
+}
+
+export type LanguagePackOverrides = Readonly<Record<string, LanguagePackOverride>>;

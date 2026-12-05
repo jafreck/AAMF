@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ACTIVE_AGENT_NAMES, AGENT_REGISTRY } from '../../src/agents/registry.js';
+import { MigrationConfigSchema, buildPromptCatalogVars } from '../../src/config/schema.js';
 import {
   MAX_SCENARIO_PROMPT_BYTES,
   SCENARIO_CONTRACT,
@@ -250,5 +251,54 @@ describe('scenario template directive resolution', () => {
     const afterStat = await stat(partialPath);
     expect(await readFile(partialPath, 'utf-8')).toBe(before);
     expect(afterStat.size).toBe(beforeStat.size);
+  });
+
+  it('compiles policy-steered conditionals and target language pack hints cleanly', async () => {
+    const safeBindingsCfg = MigrationConfigSchema.parse({
+      projectName: 'bindings-demo',
+      source: { path: './c-src', language: 'c' },
+      target: { language: 'rust', outputPath: './rs-out' },
+      policy: {
+        style: 'safe-bindings',
+        apiCompatibility: 'contract-defined',
+        waivers: 'disallow',
+      },
+    });
+    const bindingsCatalog = await ScenarioPromptCatalog.load({
+      vars: buildPromptCatalogVars(safeBindingsCfg),
+    });
+
+    const verifier = bindingsCatalog.get('parity-verifier').instructions;
+    expect(verifier).toContain('Safe-Bindings FFI Boundary Check');
+    expect(verifier).not.toContain('FFI Delegation Detection');
+    expect(verifier).toContain('Strict waiver policy (`policy.waivers: "disallow"`)');
+    expect(verifier).toContain('Contract-Defined API');
+
+    const migrator = bindingsCatalog.get('code-migrator').instructions;
+    expect(migrator).toContain('Safe-Bindings Posture');
+    expect(migrator).toContain('Contract-Defined API Principle');
+    expect(migrator).toContain('Target Language Pack Conventions');
+    expect(migrator).toContain('crates/core');
+
+    const resolver = bindingsCatalog.get('parity-failure-resolver').instructions;
+    expect(resolver).toContain('Self-waivers via `scopeReduced: true` are **prohibited**');
+
+    const finalChecker = bindingsCatalog.get('final-parity-checker').instructions;
+    expect(finalChecker).toContain('Strict waiver policy (`policy.waivers: "disallow"`)');
+
+    const stranglerCfg = MigrationConfigSchema.parse({
+      projectName: 'strangler-demo',
+      source: { path: './legacy', language: 'java' },
+      target: { language: 'kotlin', outputPath: './kt-out' },
+      policy: {
+        style: 'incremental-strangler',
+        apiCompatibility: 'strict',
+      },
+    });
+    const stranglerCatalog = await ScenarioPromptCatalog.load({
+      vars: buildPromptCatalogVars(stranglerCfg),
+    });
+    expect(stranglerCatalog.get('parity-verifier').instructions).toContain('Dependency & Policy Compliance Check');
+    expect(stranglerCatalog.get('code-migrator').instructions).toContain('Strict API Compatibility Principle');
   });
 });

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { normalizeSourceExcludePatterns } from './source-scope.js';
+import { buildLanguagePromptVars } from '../languages/metadata.js';
 
 const IndexCoverageThresholdsSchema = z.object({
   minFiles: z.number().int().min(0).optional(),
@@ -91,6 +92,115 @@ export const SourceNonCodeAssetSchema = z.object({
 }).strict();
 
 export type SourceNonCodeAsset = z.infer<typeof SourceNonCodeAssetSchema>;
+
+export const LanguageBuildMarkerSchema = z.object({
+  dir: z.string().min(1),
+  markerFiles: z.array(z.string().min(1)).min(1),
+}).strict();
+
+export const LanguagePromptHintsSchema = z.object({
+  compilationUnitExample: z.string().min(1).optional(),
+  testPlacement: z.string().min(1).optional(),
+  idiomsNote: z.string().min(1).optional(),
+  moduleLayoutNote: z.string().min(1).optional(),
+  stubSyntax: z.string().min(1).optional(),
+}).strict();
+
+/**
+ * Declarative language pack override or brand-new custom language pack
+ * declared in `migration.config.json` under `languages.<id>`.
+ */
+export const LanguagePackOverrideSchema = z.object({
+  aliases: z.array(z.string().min(1)).optional(),
+  sourceExtension: z.string().min(1).optional(),
+  usesSrcSubdir: z.boolean().optional(),
+  estimatedLinesPerStub: z.number().int().min(1).optional(),
+  manifestNames: z.array(z.string().min(1)).optional(),
+  manifestExtensions: z.array(z.string().min(1)).optional(),
+  unitRootBarrels: z.array(z.string().min(1)).optional(),
+  excludedDirs: z.array(z.string().min(1)).optional(),
+  buildOutputMarkers: z.array(LanguageBuildMarkerSchema).optional(),
+  targetIndexExcludeGlobs: z.array(z.string().min(1)).optional(),
+  gitignore: z.string().min(1).optional(),
+  scaffoldCommand: z.string().min(1).optional(),
+  promptHints: LanguagePromptHintsSchema.optional(),
+}).strict();
+
+export type LanguagePackOverrideConfig = z.infer<typeof LanguagePackOverrideSchema>;
+
+export const MigrationStyleSchema = z.enum([
+  'native-rewrite',
+  'idiomatic-redesign',
+  'safe-bindings',
+  'incremental-strangler',
+  'framework-upgrade',
+]);
+
+export type MigrationStyle = z.infer<typeof MigrationStyleSchema>;
+
+export const FfiPolicySchema = z.enum([
+  'forbid',
+  'allow-internal',
+  'allow',
+]);
+
+export type FfiPolicy = z.infer<typeof FfiPolicySchema>;
+
+export const ApiCompatibilitySchema = z.enum([
+  'idiomatic',
+  'strict',
+  'contract-defined',
+]);
+
+export type ApiCompatibility = z.infer<typeof ApiCompatibilitySchema>;
+
+export const WaiverPolicySchema = z.enum([
+  'allow-constraint-impossible',
+  'record-and-report',
+  'disallow',
+]);
+
+export type WaiverPolicy = z.infer<typeof WaiverPolicySchema>;
+
+/**
+ * Structured, steerable migration policy replacing hardcoded scenario assumptions.
+ * When omitted, defaults preserve AAMF's native-rewrite idiomatic behavior.
+ */
+export const MigrationPolicySchema = z.object({
+  /** High-level migration posture governing code generation and parity expectations. */
+  style: MigrationStyleSchema.default('native-rewrite'),
+  /**
+   * Policy for FFI or wrapper delegation to the source library.
+   * Defaults to `'allow-internal'` for `safe-bindings`, `'allow'` for
+   * `incremental-strangler`, and `'forbid'` otherwise.
+   */
+  ffi: FfiPolicySchema.optional(),
+  /** Target API surface posture (`idiomatic`, `strict`, or `contract-defined`). */
+  apiCompatibility: ApiCompatibilitySchema.default('idiomatic'),
+  /**
+   * Governs whether `parity-failure-resolver` may self-adjudicate constraint-impossible
+   * gaps with `scopeReduced: true` (`disallow` enforces runtime rejection of waivers).
+   */
+  waivers: WaiverPolicySchema.default('allow-constraint-impossible'),
+  /** Packages, crates, or libraries explicitly prohibited in the migrated target. */
+  prohibitedDependencies: z.array(z.string().min(1)).default([]),
+  /** Optional allowlist of external dependencies permitted in the migrated target. */
+  allowedDependencies: z.array(z.string().min(1)).optional(),
+  /** Non-functional requirements (latency, memory, binary compatibility, zero-unsafe, etc.). */
+  nonFunctionalRequirements: z.array(z.string().min(1)).default([]),
+}).strict();
+
+export type MigrationPolicy = z.infer<typeof MigrationPolicySchema>;
+
+export interface ResolvedMigrationPolicy {
+  readonly style: MigrationStyle;
+  readonly ffi: FfiPolicy;
+  readonly apiCompatibility: ApiCompatibility;
+  readonly waivers: WaiverPolicy;
+  readonly prohibitedDependencies: readonly string[];
+  readonly allowedDependencies?: readonly string[];
+  readonly nonFunctionalRequirements: readonly string[];
+}
 
 const TargetGitSchema = z.object({
   /** Enable automatic git init/add/commit operations. */
@@ -348,6 +458,16 @@ export const MigrationConfigSchema = z.object({
    * agent's context JSON.
    */
   guidance: z.array(z.string().min(1)).optional(),
+  /**
+   * Optional structured migration policy steering style, FFI rules, API
+   * compatibility, waiver enforcement, dependency constraints, and NFRs.
+   */
+  policy: MigrationPolicySchema.optional(),
+  /**
+   * Optional declarative language packs (extending or overriding built-in packs
+   * or adding new target languages without modifying AAMF source).
+   */
+  languages: z.record(z.string().min(1), LanguagePackOverrideSchema).optional(),
   source: z.object({
     path: z.string(),
     language: z.string(),
@@ -433,4 +553,56 @@ export function isParityVerifierExecuteEnabled(config: MigrationConfig): boolean
     return config.pipeline.migration.parityVerifierExecute;
   }
   return config.pipeline.migration.mode === 'per-task';
+}
+
+/**
+ * Derive the effective migration policy with deterministic defaults from
+ * `config.policy` (or default native-rewrite / idiomatic / forbid-FFI settings
+ * when omitted).
+ */
+export function resolveMigrationPolicy(
+  config?: Pick<MigrationConfig, 'policy'>,
+): ResolvedMigrationPolicy {
+  const raw = config?.policy;
+  const style: MigrationStyle = raw?.style ?? 'native-rewrite';
+  const defaultFfi: FfiPolicy = style === 'safe-bindings'
+    ? 'allow-internal'
+    : style === 'incremental-strangler'
+      ? 'allow'
+      : 'forbid';
+  return {
+    style,
+    ffi: raw?.ffi ?? defaultFfi,
+    apiCompatibility: raw?.apiCompatibility ?? 'idiomatic',
+    waivers: raw?.waivers ?? 'allow-constraint-impossible',
+    prohibitedDependencies: raw?.prohibitedDependencies ?? [],
+    ...(raw?.allowedDependencies !== undefined ? { allowedDependencies: raw.allowedDependencies } : {}),
+    nonFunctionalRequirements: raw?.nonFunctionalRequirements ?? [],
+  };
+}
+
+/**
+ * Build the deterministic template variable map passed to `ScenarioPromptCatalog.load`
+ * from a resolved `MigrationConfig`.
+ */
+export function buildPromptCatalogVars(config: MigrationConfig): Record<string, string> {
+  const policy = resolveMigrationPolicy(config);
+  const languageVars = buildLanguagePromptVars(
+    config.target.language,
+    config.languages,
+  );
+  return {
+    loreEnabled: 'true',
+    parityExecuteEnabled: isParityVerifierExecuteEnabled(config) ? 'true' : '',
+    ffiForbid: policy.ffi === 'forbid' ? 'true' : '',
+    ffiAllowInternal: policy.ffi === 'allow-internal' ? 'true' : '',
+    ffiAllow: policy.ffi === 'allow' ? 'true' : '',
+    apiIdiomatic: policy.apiCompatibility === 'idiomatic' ? 'true' : '',
+    apiStrict: policy.apiCompatibility === 'strict' ? 'true' : '',
+    apiContractDefined: policy.apiCompatibility === 'contract-defined' ? 'true' : '',
+    waiversAllowed: policy.waivers !== 'disallow' ? 'true' : '',
+    waiversDisallowed: policy.waivers === 'disallow' ? 'true' : '',
+    waiversRecordAndReport: policy.waivers === 'record-and-report' ? 'true' : '',
+    ...languageVars,
+  };
 }

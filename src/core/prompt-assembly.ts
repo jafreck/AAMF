@@ -644,6 +644,38 @@ function renderInlinePhase4Body(params: {
     sections.push(['### Project Guidance', ...guidance.map(g => `- ${g}`)].join('\n'));
   }
 
+  if (isRecord(contextData.policy)) {
+    const policyLines: string[] = ['### Migration Policy'];
+    if (typeof contextData.policy.style === 'string') {
+      policyLines.push(`- Style: ${contextData.policy.style}`);
+    }
+    if (typeof contextData.policy.ffi === 'string') {
+      policyLines.push(`- FFI policy: ${contextData.policy.ffi}`);
+    }
+    if (typeof contextData.policy.apiCompatibility === 'string') {
+      policyLines.push(`- API compatibility: ${contextData.policy.apiCompatibility}`);
+    }
+    if (typeof contextData.policy.waivers === 'string') {
+      policyLines.push(`- Waiver policy: ${contextData.policy.waivers}`);
+    }
+    const prohibitedDeps = getStringArray(contextData.policy.prohibitedDependencies);
+    if (prohibitedDeps.length > 0) {
+      policyLines.push(`- Prohibited dependencies: ${prohibitedDeps.join(', ')}`);
+    }
+    const allowedDeps = getStringArray(contextData.policy.allowedDependencies);
+    if (allowedDeps.length > 0) {
+      policyLines.push(`- Allowed dependencies: ${allowedDeps.join(', ')}`);
+    }
+    const nfrs = getStringArray(contextData.policy.nonFunctionalRequirements);
+    if (nfrs.length > 0) {
+      policyLines.push('- Non-functional requirements:');
+      for (const req of nfrs) policyLines.push(`  - ${req}`);
+    }
+    if (policyLines.length > 1) {
+      sections.push(policyLines.join('\n'));
+    }
+  }
+
   if (Array.isArray(contextData.buildProfiles) && contextData.buildProfiles.length > 0) {
     sections.push(`### Build Profiles\n${JSON.stringify(contextData.buildProfiles)}`);
   }

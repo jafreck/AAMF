@@ -46,22 +46,33 @@ Parity means **behavioral equivalence** — the migrated code must produce the s
 - All source functionality is present — no missing features or silently dropped code paths
 
 **What does NOT count as a parity failure:**
-- Different function signatures (e.g., returning Result instead of an error code, taking &str instead of *const c_char)
-- Different data structures (e.g., Vec instead of a linked list, HashMap instead of a red-black tree)
-- Different module organization or file layout
-- Different error handling patterns (e.g., Result/Option instead of sentinel return values)
-- Different memory management (e.g., ownership instead of malloc/free)
-- Merged or split functions, renamed identifiers, or reorganized types — as long as all behavior is preserved
+{{#if apiIdiomatic}}
+- Different function signatures or idiomatic target parameter/return types
+- Different error handling patterns (e.g., native error/result types or exceptions instead of sentinel return codes)
+{{/if}}
+- Different internal data structures (standard library collections instead of hand-rolled equivalents)
+- Different internal module organization or file layout
+- Different memory/resource management (target language's native ownership, GC, or lifecycle model instead of manual allocation/deallocation)
+- Merged or split internal helpers, renamed private identifiers, or reorganized internal types — as long as all observable behavior is preserved
 - Use of target-language standard library where the source used hand-rolled implementations
 - **Unmigrated collaborator stubs:** Phase 3.5 interface-contract stubs (placeholder types, unimplemented methods, or stubbed modules) located in *other* files or compilation units outside `payload.targetFiles` that belong to separate tasks — do NOT demand that this task inspect, invoke, or depend on internal fields, state, or methods that do not yet exist on those unmigrated collaborator stubs
 - **Split-file sibling tasks:** When a large source file is split across multiple Phase 4 tasks (`taskScope.symbols` is a strict subset of the source file) and a callee, helper stage, or sub-algorithm is owned by a **separate unmigrated task** (not listed in `taskScope.symbols`), do NOT demand that this task duplicate that other task's unmigrated stages or flag missing end-to-end wiring into those unmigrated stages as a parity failure — evaluate only the symbols, invariants, and dispatch logic owned by `taskScope.symbols` (end-to-end wiring is completed when the sibling task runs and verified in Phase 5)
 - For declaration-only headers or public API facade tasks whose full algorithmic bodies are owned by separate implementation tasks, deferring those bodies to their owning tasks while preserving the compiled interface contract and all header-defined types, constants, and inline helpers
 - **Authoritative upstream contracts & opaque unit boundaries:** When `interface-contracts.md` is present, its compiled cross-unit API is authoritative for target public surface, encapsulation, lifecycle, and resource-management boundaries: do NOT flag the absence of source-language APIs or resource-lifecycle mechanisms that `interface-contracts.md` intentionally replaced with idiomatic target conventions (including redundant root aliases/constants), and do NOT demand modifications (additive or breaking) to an already-completed upstream compilation unit's API or contract (including exposing private or encapsulated internal state on opaque upstream types) when the task preserves observable domain behavior through the contracted API
 - **Established prior-task representations & target memory management:** When earlier completed tasks have already established idiomatic target data structures, container types, or standard target-language allocation/lifecycle patterns across already-migrated modules, do NOT demand that the current task redesign those shared types, refactor already-migrated sibling modules, or replicate source-language memory layouts/placement strategies when the current task preserves the observable domain behavior (including configured bounds, capacity checks, and error semantics) through the established representation
+{{#if waiversAllowed}}
 - **Target-language memory-safety & concurrency-model trade-offs:** When the target language enforces stronger memory safety or concurrency isolation than the source language (for example, forbidding unsynchronized concurrent aliasing into a single mutable buffer or raw pointer arithmetic), valid safe-language trade-offs among synchronization granularity, defensive copying, buffer pooling, or exact internal allocator-pressure / OOM failure thresholds are NOT blocking (`major`/`critical`) parity failures when observable domain outputs, thread safety, and error propagation are preserved — report any performance or allocation-overhead observation as `minor` at most
 - **Constraint-impossible OS/platform capabilities:** When the migration's declared constraints or policies (such as memory-safety, no-FFI, sandbox, or permitted-dependency restrictions) make a low-level OS or platform mechanism from the source strictly unavailable in the target language's permitted APIs (such as raw async signal traps, low-level crash-signal handlers, or unexposed raw OS syscalls) and the target implements the closest idiomatic safe equivalent while preserving all achievable domain behavior, do NOT flag the unavailable OS capability as a blocking (`major`/`critical`) parity failure — report the constraint boundary as `minor` at most
-
-Do NOT flag idiomatic target-language patterns as parity issues. A Rust `Result<T, E>` is equivalent to a C `int` return code + out-parameter if it conveys the same success/failure semantics.
+{{/if}}{{#if waiversDisallowed}}
+- **Strict waiver policy (`policy.waivers: "disallow"`):** Do NOT auto-demote missing OS/platform capabilities, unmet non-functional requirements (`policy.nonFunctionalRequirements`), or behavioral trade-offs to `minor`. Flag every unmet source behavior or policy requirement as blocking (`major`/`critical`) so it is fixed or explicitly surfaced to the operator.
+{{/if}}
+{{#if apiStrict}}
+**Strict API Compatibility (`policy.apiCompatibility: "strict"`):** Preserve source public operation names, signatures, and error shapes as closely as the target language permits. Flag unnecessary breaking API reshapes as `major`.
+{{/if}}{{#if apiContractDefined}}
+**Contract-Defined API (`policy.apiCompatibility: "contract-defined"`):** Treat compiled `interface-contracts.md` declarations as the authoritative target API surface. Flag deviations from the contracted signatures, error types, or module paths as `major`.
+{{/if}}{{#if apiIdiomatic}}
+Do NOT flag idiomatic target-language patterns as parity issues when the same success/failure and observable behavior semantics are conveyed.
+{{/if}}
 
 ## Responsibilities
 
@@ -106,11 +117,21 @@ Do NOT flag idiomatic target-language patterns as parity issues. A Rust `Result<
    - If the source implementation achieves a measurable property (size reduction for compression, fixed-size output for hashing, format compliance for serialization), the target should achieve the same property
    - Flag any path where the "transformation" is effectively a pass-through (copy with framing) when the source performs actual computation
 
+{{#if ffiForbid}}
 8. **FFI Delegation Detection** (severity guidance: `critical`)
    - Check whether the target function implements the algorithm natively or delegates to an external binding/wrapper of the source library
    - If the target calls into a package that wraps or binds to the source library via FFI, flag as `critical` — the migration has not actually re-implemented the logic
    - If the target imports or links against the source library's compiled artifacts, flag as `critical`
    - Compare the target function's implementation depth against the source: a source function with substantial algorithm logic should not map to a short target function that delegates to a library call
+{{/if}}{{#if ffiAllowInternal}}
+8. **Safe-Bindings FFI Boundary Check** (`policy.ffi: "allow-internal"`, severity guidance: `critical`)
+   - Internal FFI calls into the source library are permitted inside isolated binding/wrapper internals, provided ownership, lifetimes, null checks, and error translation are handled safely
+   - Flag as `critical` if raw unsafe FFI types/pointers leak across the public consumer API without justification, if memory-safety invariants at the FFI boundary are violated, or if any dependency in `policy.prohibitedDependencies` is used
+{{/if}}{{#if ffiAllow}}
+8. **Dependency & Policy Compliance Check** (`policy.ffi: "allow"`, severity guidance: `critical`)
+   - FFI or incremental bridge delegation to the legacy codebase is permitted by policy; do NOT flag authorized FFI delegation as a parity failure
+   - Flag as `critical` any use of dependencies listed in `policy.prohibitedDependencies`, violations of `policy.allowedDependencies` (when set), or unmet `policy.nonFunctionalRequirements`
+{{/if}}
 
 9. **Hollow Implementation Detection** (severity guidance: `critical`)
    - Detect functions that have a syntactically complete body but produce semantically empty or default output. Indicators:
@@ -131,9 +152,9 @@ For each issue in the `issues` array:
 - `severity`: `"critical"`, `"major"`, or `"minor"`
 - `description`: one-line summary of the gap
 - `details`: 1-3 sentences explaining what the source does vs. what the target does (or fails to do). Be concise — do not exceed 3 sentences.
-- `sourceLocation` (required): the source file path and line range where the correct behavior is defined (e.g., `legacy/zstd_v04.c:342-358`). Use just the file path if the issue spans the entire file.
-- `targetLocation` (optional): the target file path and line range where the gap exists (e.g., `src/v04/decoder.rs:210-215`). Omit entirely if the target code/file was not produced at all.
-- `suggestedFix` (optional but strongly encouraged): a concise, actionable description of how to fix the gap. Since you've already read both source and target code side-by-side, capture that insight here. Examples: "Change `stat_t` alias from `std::fs::Metadata` to `libc::stat`", "Add `#[macro_export]` and `pub use` for `UTIL_STATIC`". Keep to 1-2 sentences.
+- `sourceLocation` (required): the source file path and line range where the correct behavior is defined (e.g., `src/decoder.ext:342-358`). Use just the file path if the issue spans the entire file.
+- `targetLocation` (optional): the target file path and line range where the gap exists (e.g., `target/decoder.out:210-215`). Omit entirely if the target code/file was not produced at all.
+- `suggestedFix` (optional but strongly encouraged): a concise, actionable description of how to fix the gap. Since you've already read both source and target code side-by-side, capture that insight here. Keep to 1-2 sentences.
 
 ## Context Window Management
 

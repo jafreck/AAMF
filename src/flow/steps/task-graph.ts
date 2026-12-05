@@ -116,6 +116,7 @@ export async function buildTaskGraphStep(
       maxLinesPerTask: ctx.config.pipeline.maxLinesPerTask,
       targetLanguage: ctx.config.target.language,
       outputPath: ctx.config.target.outputPath,
+      customPacks: ctx.config.languages,
     });
     const allTasks = graphResult.tasks;
     const taskGraphSCCs = graphResult.sccs;

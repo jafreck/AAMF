@@ -35,7 +35,7 @@ import {
   runPhaseVerificationGates,
   updateTargetIndex,
 } from '../flow/steps/shared.js';
-import { syncTransactionAddedTargetModules } from './rust-module-sync.js';
+import { syncTransactionAddedTargetModules } from '../languages/index.js';
 import { atomicWrite, ensureDir } from '../util/fs.js';
 import { resolveCommandPath, spawnWithTimeout } from '../util/process.js';
 import type { TransactionCompletionRef } from './target-change-set.js';

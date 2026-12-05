@@ -1,0 +1,10 @@
+/**
+ * Public entry point for AAMF's declarative Language Pack registry.
+ *
+ * @module languages
+ */
+
+export * from './types.js';
+export * from './metadata.js';
+export * from './scaffolders.js';
+export * from './registry.js';

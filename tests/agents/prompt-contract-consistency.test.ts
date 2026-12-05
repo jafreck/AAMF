@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
   ACTIVE_AGENT_NAMES,
@@ -12,6 +15,7 @@ import {
   ScenarioPromptCatalog,
   clearScenarioPromptCatalogCache,
 } from '../../src/agents/prompt-catalog.js';
+import { MigrationConfigSchema, buildPromptCatalogVars } from '../../src/config/schema.js';
 import {
   PHASE4_EXCLUDED_LORE_TOOLS,
   PHASE4_SLIM_LORE_SCENARIOS,
@@ -230,8 +234,67 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(body).toContain('buildProfiles');
     expect(body).toContain('nonCodeAssets');
     expect(body).toMatch(/Phase 7/);
-    expect(body).toMatch(/lib\.rs.*mod\.rs/i);
+    expect(body).toMatch(/shared root files/i);
     expect(body).not.toMatch(/single C file with 20 functions may become multiple Rust modules/i);
+  });
+
+  it('keeps raw scenario templates free of hardcoded language-specific guidance and injects target conventions exclusively from the active Language Pack', async () => {
+    const templateDir = fileURLToPath(new URL('../../agents/templates/', import.meta.url));
+    const entries = (await readdir(templateDir)).filter(f => f.endsWith('.md'));
+    const forbiddenHardcodedPatterns = [
+      /\bCargo\.toml\b/i,
+      /\blib\.rs\b/i,
+      /\bmod\.rs\b/i,
+      /\b\.csproj\b/i,
+      /\bgo\.mod\b/i,
+      /\b__init__\.py\b/i,
+      /\bpytest\b/i,
+      /\bvitest\b/i,
+      /\bcargo\s+(?:fmt|test)\b/i,
+      /\bzstd\b/i,
+      /\blibc::/i,
+      /\*const c_char|\*mut c_char|\bc_int\b/i,
+      /\b#\[macro_export\]/i,
+      /\btodo!\(\)|\bunimplemented!\(\)/i,
+    ];
+
+    for (const file of entries) {
+      const raw = await readFile(join(templateDir, file), 'utf-8');
+      for (const pattern of forbiddenHardcodedPatterns) {
+        expect(
+          raw,
+          `Raw template "${file}" must stay language-agnostic (move language-specific rules to src/languages/metadata.ts); matched ${pattern}`,
+        ).not.toMatch(pattern);
+      }
+    }
+
+    // Compiled Rust prompts pull Rust pack rules (and not Python/Go/TS rules)
+    const rustCfg = MigrationConfigSchema.parse({
+      projectName: 'rust-check',
+      source: { path: './src', language: 'c' },
+      target: { language: 'rust', outputPath: './out' },
+    });
+    const rustCatalog = await ScenarioPromptCatalog.load({ vars: buildPromptCatalogVars(rustCfg) });
+    expect(rustCatalog.get('code-migrator').instructions).toContain('`Cargo.toml`');
+    expect(rustCatalog.get('code-migrator').instructions).toContain('`src/lib.rs`');
+    expect(rustCatalog.get('test-writer').instructions).toContain('#[cfg(test)]');
+    expect(rustCatalog.get('test-writer').instructions).not.toContain('test_*.py');
+    expect(rustCatalog.get('interface-contract-designer').instructions).toContain('`src/lib/...`');
+    expect(rustCatalog.get('final-parity-checker').instructions).toContain('`todo!()`');
+
+    // Compiled Python prompts pull Python pack rules (and not Rust rules)
+    const pyCfg = MigrationConfigSchema.parse({
+      projectName: 'py-check',
+      source: { path: './src', language: 'java' },
+      target: { language: 'python', outputPath: './out' },
+    });
+    const pyCatalog = await ScenarioPromptCatalog.load({ vars: buildPromptCatalogVars(pyCfg) });
+    expect(pyCatalog.get('code-migrator').instructions).toContain('`pyproject.toml`');
+    expect(pyCatalog.get('code-migrator').instructions).toContain('`__init__.py`');
+    expect(pyCatalog.get('code-migrator').instructions).not.toContain('Cargo.toml');
+    expect(pyCatalog.get('test-writer').instructions).toContain('test_*.py');
+    expect(pyCatalog.get('test-writer').instructions).not.toContain('#[cfg(test)]');
+    expect(pyCatalog.get('interface-contract-designer').instructions).toContain('`raise NotImplementedError`');
   });
 
   it('references interface-contracts.md in parity-verifier and profiles/assets in planners', () => {

@@ -10,6 +10,8 @@
  */
 
 import { computeNonOverlappingLines } from '@jafreck/lore';
+import { resolveLanguageMetadata } from '../languages/metadata.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
 
 export interface SymbolInfo {
   id: number;
@@ -42,18 +44,12 @@ export const SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER = 2;
  */
 export const SAME_FILE_RAW_SPAN_MULTIPLIER = 3;
 
-/** Estimated lines per stub signature by target language. */
-export function estimateLinesPerStub(targetLanguage: string): number {
-  switch (targetLanguage.toLowerCase()) {
-    case 'c': return 3;
-    case 'rust': return 5;
-    case 'c++': case 'cpp': return 6;
-    case 'csharp': case 'c#': return 5;
-    case 'typescript': case 'ts': return 4;
-    case 'java': return 4;
-    case 'go': case 'golang': return 3;
-    default: return 4;
-  }
+/** Estimated lines per stub signature by target language (via Language Pack registry). */
+export function estimateLinesPerStub(
+  targetLanguage: string,
+  customPacks?: LanguagePackOverrides,
+): number {
+  return resolveLanguageMetadata(targetLanguage, customPacks).estimatedLinesPerStub;
 }
 
 /**

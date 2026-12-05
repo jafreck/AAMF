@@ -30,6 +30,7 @@ import {
 import { Logger } from '../logging/logger.js';
 import { fileExists, writeJson } from '../util/fs.js';
 import { resolveCommandPath } from '../util/process.js';
+import { resolveLanguageMetadata } from '../languages/metadata.js';
 import { buildRuntimePaths, type RuntimePaths } from './runtime-paths.js';
 import {
   buildDependencySummary,
@@ -517,6 +518,7 @@ async function defaultRunPhase0And1(
       maxLinesPerTask: config.pipeline.maxLinesPerTask,
       targetLanguage: config.target.language,
       outputPath: config.target.outputPath,
+      customPacks: config.languages,
     });
     return { healthReport, taskGraph, dependencySummary };
   } catch (err) {
@@ -656,6 +658,10 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   const toolchainSpecs: Array<{ name: string; command: string }> = [];
   if (config.target.git.enabled !== false) {
     toolchainSpecs.push({ name: 'git', command: 'git' });
+  }
+  const targetPack = resolveLanguageMetadata(config.target.language, config.languages);
+  if (targetPack.scaffoldCommand) {
+    toolchainSpecs.push({ name: `languages.${targetPack.id}.scaffoldCommand`, command: targetPack.scaffoldCommand });
   }
   const optionalCommands: Array<[string, string | undefined]> = [
     ['target.buildCommand', config.target.buildCommand],
