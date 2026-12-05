@@ -165,20 +165,21 @@ describe('ContextBuilder', () => {
           outputPath: '/tmp/target',
           buildCommand: 'cargo build',
           testCommand: 'cargo test',
+          git: { enabled: false, autoInit: true, commitPerTask: true, authorName: 'AAMF Migration Bot', authorEmail: 'aamf@local.invalid' },
         },
-        options: {
+        execution: {
           maxParallelAgents: 5,
           maxRetriesPerTask: 2,
-          maxLinesPerTask: 500,
-          dryRun: false,
-          resume: false,
-          invocationDelayMs: 0,
           buildConcurrency: 1,
-          maxInfraRetries: 3,
-          qualityPolicy: 'strict' as const,
-          executionMode: 'sync-epoch' as const,
-          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 5 },
-          git: { enabled: false, autoInit: true, commitPerTask: true, authorName: 'AAMF Migration Bot', authorEmail: 'aamf@local.invalid' },
+          commandInfraRetries: 3,
+        },
+        pipeline: {
+          maxLinesPerTask: 500,
+          migration: {
+            qualityPolicy: 'strict' as const,
+            mode: 'sync-epoch' as const,
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 5 },
+          },
         },
       });
       const b = new ContextBuilder(config, progressDir, paths);
@@ -202,9 +203,11 @@ describe('ContextBuilder', () => {
 
     it('should preserve unlimited epoch convergence in migration-planner executionStrategy', async () => {
       const config = createMockConfig({
-        options: {
-          executionMode: 'sync-epoch' as const,
-          epochControl: { levelsPerSync: 2, testEveryNEpochs: 2, preferCompilationUnitClosure: true, maxConvergenceIterations: 0 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch' as const,
+            epochs: { levelsPerSync: 2, testEveryNEpochs: 2, preferCompilationUnitClosure: true, maxConvergenceIterations: 0 },
+          },
         },
       });
       const b = new ContextBuilder(config, progressDir, paths);

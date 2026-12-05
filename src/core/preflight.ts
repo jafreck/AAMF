@@ -510,11 +510,11 @@ async function defaultRunPhase0And1(
 
   try {
     const canonicalSourceRoot = await realpath(config.source.path).catch(() => config.source.path);
-    const dependencySummary = await buildDependencySummary(paths.kbDbFile, config.options.maxLinesPerTask);
+    const dependencySummary = await buildDependencySummary(paths.kbDbFile, config.pipeline.maxLinesPerTask);
     const taskGraph = await buildTaskGraph({
       kbDbPath: paths.kbDbFile,
       sourceRoot: canonicalSourceRoot,
-      maxLinesPerTask: config.options.maxLinesPerTask,
+      maxLinesPerTask: config.pipeline.maxLinesPerTask,
       targetLanguage: config.target.language,
       outputPath: config.target.outputPath,
     });
@@ -627,11 +627,11 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   const findExec = deps.findExecutable ?? findExecutableOnPath;
 
   // 2. Agent CLI availability
-  const cliCommand = config.agentBackend.cliCommand;
+  const cliCommand = config.agent.cliCommand;
   const cliResolution = await findExec(cliCommand, effectivePath, projectRoot);
   if (cliResolution.resolvedPath) {
     checks.push({
-      name: `agent-cli (${config.agentBackend.runtime})`,
+      name: `agent-cli (${config.agent.runtime})`,
       category: 'agent-cli',
       status: 'ok',
       message: `Found ${cliResolution.executable} at ${cliResolution.resolvedPath}`,
@@ -640,9 +640,9 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       resolvedPath: cliResolution.resolvedPath,
     });
   } else {
-    const msg = `Agent CLI "${cliResolution.executable}" (${config.agentBackend.runtime}) not found on PATH`;
+    const msg = `Agent CLI "${cliResolution.executable}" (${config.agent.runtime}) not found on PATH`;
     checks.push({
-      name: `agent-cli (${config.agentBackend.runtime})`,
+      name: `agent-cli (${config.agent.runtime})`,
       category: 'agent-cli',
       status: 'missing',
       message: msg,
@@ -654,7 +654,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
 
   // 3. Target toolchain & oracle commands
   const toolchainSpecs: Array<{ name: string; command: string }> = [];
-  if (config.options.git?.enabled !== false) {
+  if (config.target.git.enabled !== false) {
     toolchainSpecs.push({ name: 'git', command: 'git' });
   }
   const optionalCommands: Array<[string, string | undefined]> = [
@@ -816,18 +816,18 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       if (largestSccSize > 1) {
         warnings.push(`Detected ${sccs.length} SCC(s) with cyclic dependencies (largest SCC: ${largestSccSize} task(s))`);
       }
-      if (lineStats.max > config.options.maxLinesPerTask) {
+      if (lineStats.max > config.pipeline.maxLinesPerTask) {
         warnings.push(
-          `Largest task has ${lineStats.max} lines, exceeding maxLinesPerTask (${config.options.maxLinesPerTask})`,
+          `Largest task has ${lineStats.max} lines, exceeding maxLinesPerTask (${config.pipeline.maxLinesPerTask})`,
         );
       }
 
-      const model = config.models?.default ?? 'claude-sonnet-5.5';
+      const model = config.agent.model ?? 'claude-sonnet-5.5';
       costForecast = computeCostForecast(graphMetrics.taskCount, model);
 
-      if (config.options.tokenBudget && config.options.tokenBudget < costForecast.tokens.expected) {
+      if (config.execution.tokenBudget && config.execution.tokenBudget < costForecast.tokens.expected) {
         warnings.push(
-          `Configured tokenBudget (${config.options.tokenBudget.toLocaleString()}) is below expected token forecast (${costForecast.tokens.expected.toLocaleString()})`,
+          `Configured tokenBudget (${config.execution.tokenBudget.toLocaleString()}) is below expected token forecast (${costForecast.tokens.expected.toLocaleString()})`,
         );
       }
     }

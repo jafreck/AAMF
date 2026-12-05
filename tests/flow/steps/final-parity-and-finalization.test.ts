@@ -448,9 +448,7 @@ describe('runFinalParityIteration', () => {
       return {};
     });
     env = await setupFlowTestWithTasks(launcherFn, undefined, {
-      options: {
-        kbIndex: { execution: { allowSubprocessExecution: true } },
-      },
+      kb: { execution: { allowSubprocessExecution: true } },
     });
 
     const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
@@ -566,15 +564,17 @@ describe('runFinalParityIteration', () => {
     });
 
     env = await setupFlowTestWithTasks(launcherFn, undefined, {
-      models: { failureRecovery: 'claude-opus-5.5' },
-      options: {
-        maxRetriesPerTask: 3,
+      agent: {
+        failureRecovery: { model: 'claude-opus-5.5' },
         rateLimitBackoff: {
           initialDelayMs: 0,
           maxDelayMs: 0,
           backoffMultiplier: 2,
-          maxInfraRetries: 3,
+          maxRetries: 3,
         },
+      },
+      execution: {
+        maxRetriesPerTask: 3,
       },
     });
 
@@ -613,14 +613,16 @@ describe('runFinalParityIteration', () => {
         buildCommand: 'npm run build',
         testCommand: 'npm test',
       },
-      options: {
-        maxRetriesPerTask: 2,
+      agent: {
         rateLimitBackoff: {
           initialDelayMs: 0,
           maxDelayMs: 0,
           backoffMultiplier: 2,
-          maxInfraRetries: 2,
+          maxRetries: 2,
         },
+      },
+      execution: {
+        maxRetriesPerTask: 2,
       },
     });
 
@@ -683,7 +685,7 @@ describe('runFinalParityIteration', () => {
     };
 
     env = await setupFlowTestWithTasks(launcherFn, undefined, {
-      options: { maxParallelAgents: 4 },
+      execution: { maxParallelAgents: 4 },
     });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
@@ -724,9 +726,7 @@ describe('runFinalParityIteration', () => {
       return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
     };
     env = await setupFlowTest(rawLauncher, {
-      options: {
-        kbIndex: { execution: { allowSubprocessExecution: false } },
-      },
+      kb: { execution: { allowSubprocessExecution: false } },
     });
     vi.spyOn(env.ctx.launcher, 'launchAgent').mockImplementation(rawLauncher);
     const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
@@ -904,13 +904,15 @@ describe('runFinalParityIteration', () => {
         buildCommand: 'npm run build',
         testCommand: 'npm test',
       },
-      options: {
+      execution: {
         maxRetriesPerTask: 2,
+      },
+      agent: {
         rateLimitBackoff: {
           initialDelayMs: 0,
           maxDelayMs: 0,
           backoffMultiplier: 2,
-          maxInfraRetries: 2,
+          maxRetries: 2,
         },
       },
     });
@@ -954,7 +956,7 @@ describe('runFinalParityIteration', () => {
       return {};
     });
     env = await setupFlowTestWithTasks(launcherFn, undefined, {
-      options: { tokenBudget: 100 },
+      execution: { tokenBudget: 100 },
     });
     env.ctx.tokenTracker.record('code-migrator', 4, 150);
 
@@ -1196,7 +1198,7 @@ describe('Phase 5 iteration-scoped output, fix-round cap, and crash-safe history
   it('reads current iteration execution output without falling back to stale earlier iteration output', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { finalParityMaxIterations: 1 },
+      pipeline: { finalParity: { maxIterations: 1 } },
     });
 
     const staleIter1 = { fixCount: 2, fixesPath: '/tmp/fixes.json' };
@@ -1237,7 +1239,7 @@ describe('Phase 5 iteration-scoped output, fix-round cap, and crash-safe history
   it('caps hasFinalParityFixes after maxFixRounds while allowing unlimited rounds when finalParityMaxIterations=0', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { finalParityMaxIterations: 0 },
+      pipeline: { finalParity: { maxIterations: 0 } },
     });
     expect(resolveFinalParityLoopMaxIterations(0)).toBe(Infinity);
     expect(resolveFinalParityLoopMaxIterations(1)).toBe(2);
@@ -1253,7 +1255,7 @@ describe('Phase 5 iteration-scoped output, fix-round cap, and crash-safe history
     });
     expect(hasFinalParityFixes(iter10Ctx)).toBe(true);
 
-    env.ctx.config.options.finalParityMaxIterations = 2;
+    env.ctx.config.pipeline.finalParity.maxIterations = 2;
     expect(hasFinalParityFixes(mockFlowCtx(env.flowCtx, {
       executionPath: ['aamf-migration', 'final-parity-loop', 'iteration-2', 'final-parity-fix-gate'],
       executionOutputs: {
@@ -1375,7 +1377,7 @@ describe('launchE2eSuiteWriters', () => {
   it('should skip completed suite batches via native subflow checkpoint on resume', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { maxE2eSuiteConcurrency: 1 },
+      execution: { maxE2eSuiteConcurrency: 1 },
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 
@@ -1434,7 +1436,7 @@ describe('launchE2eSuiteWriters', () => {
         buildCommand: 'cargo build',
         testCommand: 'cargo test',
       },
-      options: { maxRetriesPerTask: 2 },
+      execution: { maxRetriesPerTask: 2 },
     });
     await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [{
       id: 'suite-cli',
@@ -1503,7 +1505,7 @@ describe('launchDocWriter', () => {
       return {};
     });
     env = await setupFlowTest(launcherFn, {
-      options: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
+      target: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
     const targetDir = env.ctx.config.target.outputPath;
     await mkdir(targetDir, { recursive: true });
@@ -1789,7 +1791,7 @@ describe('runIdiomaticRefactorPipeline', () => {
       return {};
     });
     env = await setupFlowTest(launcherFn, {
-      options: { idiomaticRefactor: { enabled: true, maxIterations: 3 } },
+      pipeline: { idiomaticRefactor: { enabled: true, maxIterations: 3 } },
     });
 
     const result = await runIdiomaticRefactorPipeline(env.flowCtx);
@@ -1861,9 +1863,11 @@ describe('finalizeAndReport', () => {
         },
       });
     }, {
-      options: {
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+      },
+      execution: {
         maxParallelAgents: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
       },
     });
 
@@ -1909,9 +1913,11 @@ describe('finalizeAndReport', () => {
         },
       });
     }, {
-      options: {
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+      },
+      execution: {
         maxParallelAgents: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
       },
     });
 
@@ -1972,9 +1978,11 @@ describe('finalizeAndReport', () => {
       }
       return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
     }, {
-      options: {
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+      },
+      execution: {
         maxParallelAgents: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
       },
     });
 

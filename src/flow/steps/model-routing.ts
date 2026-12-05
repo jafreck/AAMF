@@ -104,27 +104,27 @@ export class RoutingBudgetTracker {
 // ─── Runtime Model & Timeout Helpers ───────────────────────────────────
 
 export function getConfiguredRuntimeModel(ctx: MigrationFlowContext): string {
-  return ctx.config.models?.default ?? 'cli-default';
+  return ctx.config.agent.model ?? 'cli-default';
 }
 
 export function getRuntimeTimeout(ctx: MigrationFlowContext): number {
-  return ctx.config.agentBackend.timeout;
+  return ctx.config.agent.timeout;
 }
 
 export function getPhaseTimeout(ctx: MigrationFlowContext, phase: PhaseId): number {
-  return ctx.config.agentBackend.phaseTimeouts?.[phase] ?? getRuntimeTimeout(ctx);
+  return ctx.config.agent.phaseTimeouts?.[phase] ?? getRuntimeTimeout(ctx);
 }
 
 export function getFailureRecoveryModel(ctx: MigrationFlowContext): string | undefined {
-  return ctx.config.models?.failureRecovery;
+  return ctx.config.agent.failureRecovery?.model;
 }
 
 export function getDefaultRoutingModel(ctx: MigrationFlowContext): string {
-  return ctx.config.models?.default ?? 'unknown';
+  return ctx.config.agent.model ?? 'unknown';
 }
 
 function getRoutingConfig(ctx: MigrationFlowContext) {
-  return ctx.config.models?.routing;
+  return ctx.config.agent.routing;
 }
 
 export function computeEscalationIncrementalCost(
@@ -158,7 +158,7 @@ function getComplexityModel(
   task: MigrationTask | undefined,
 ): string | undefined {
   if (!task) return undefined;
-  return ctx.config.models?.byComplexity?.[task.complexity];
+  return ctx.config.agent.byComplexity?.[task.complexity]?.model;
 }
 
 export function selectModelForInvocation(
@@ -168,7 +168,7 @@ export function selectModelForInvocation(
 ): RoutingDecision {
   const routing = getRoutingConfig(ctx);
   const defaultModel = getDefaultRoutingModel(ctx);
-  const byAgentModel = ctx.config.models?.byAgent?.[agent];
+  const byAgentModel = ctx.config.agent.byAgent?.[agent]?.model;
   const byComplexityModel = getComplexityModel(ctx, task);
   const baselineModel = byAgentModel ?? byComplexityModel ?? defaultModel;
   const baselineReason = byAgentModel
@@ -203,23 +203,24 @@ export function selectModelForInvocation(
   if (task && routing.criticalTaskPatterns?.length) {
     for (const pattern of routing.criticalTaskPatterns) {
       if (globToRegex(pattern).test(task.id)) {
-        return { tier: 'critical', selectedModel: routing.critical ?? baselineModel, reason: 'critical-task-pattern', score, escalated: false };
+        return { tier: 'critical', selectedModel: routing.critical?.model ?? baselineModel, reason: 'critical-task-pattern', score, escalated: false };
       }
     }
   }
   if (routing.criticalAgents?.length && routing.criticalAgents.includes(agent)) {
-    return { tier: 'critical', selectedModel: routing.critical ?? baselineModel, reason: 'critical-agent', score, escalated: false };
+    return { tier: 'critical', selectedModel: routing.critical?.model ?? baselineModel, reason: 'critical-agent', score, escalated: false };
   }
   if (score >= routing.criticalThreshold) {
-    return { tier: 'critical', selectedModel: routing.critical ?? baselineModel, reason: 'score-critical', score, escalated: false };
+    return { tier: 'critical', selectedModel: routing.critical?.model ?? baselineModel, reason: 'score-critical', score, escalated: false };
   }
   if (score >= routing.heavyThreshold) {
-    return { tier: 'heavy', selectedModel: routing.heavy ?? baselineModel, reason: 'score-heavy', score, escalated: false };
+    return { tier: 'heavy', selectedModel: routing.heavy?.model ?? baselineModel, reason: 'score-heavy', score, escalated: false };
   }
+  const normalModel = routing.normal?.model ?? baselineModel;
   return {
     tier: 'normal',
-    selectedModel: baselineModel,
-    reason: byComplexityModel ? 'model-by-complexity' : 'score-normal',
+    selectedModel: normalModel,
+    reason: routing.normal?.model ? 'score-normal' : (byComplexityModel ? 'model-by-complexity' : 'score-normal'),
     score,
     escalated: false,
   };
@@ -246,11 +247,11 @@ export function applyRoutingCaps(
  * Resolve the effective reasoning effort level for a single agent invocation.
  *
  * Precedence (most specific first):
- *   1. `agentBackend.failureRecoveryEffort` (recovery agent or failure-recovery escalation)
- *   2. `agentBackend.effortByAgent[agent]` (explicit per-agent pin takes precedence over routing tiers)
- *   3. Routing tier effort (`models.routing.criticalEffort` / `heavyEffort` / `normalEffort` when routing is enabled and a tier is provided)
- *   4. `agentBackend.effortByComplexity[task.complexity]`
- *   5. `agentBackend.effort` (global default)
+ *   1. `agent.failureRecovery.effort` (recovery agent or failure-recovery escalation)
+ *   2. `agent.byAgent[agent].effort` (explicit per-agent pin takes precedence over routing tiers)
+ *   3. Routing tier effort (`agent.routing.{critical|heavy|normal}.effort` when routing is enabled and a tier is provided)
+ *   4. `agent.byComplexity[task.complexity].effort`
+ *   5. `agent.effort` (global default)
  */
 export function selectEffortForInvocation(
   ctx: MigrationFlowContext,
@@ -262,54 +263,84 @@ export function selectEffortForInvocation(
     isFailureRecovery?: boolean;
   },
 ): EffortLevel | undefined {
-  const backend = ctx.config.agentBackend;
+  const agentCfg = ctx.config.agent;
   const routing = getRoutingConfig(ctx);
   const routingTier = typeof tierOrOptions === 'string' ? tierOrOptions : tierOrOptions?.routingTier;
   const isFailureRecovery = typeof tierOrOptions === 'object' ? tierOrOptions.isFailureRecovery : false;
 
   // 1. Failure-recovery override
-  if ((isFailureRecovery || agent === 'parity-failure-resolver') && backend.failureRecoveryEffort) {
-    return backend.failureRecoveryEffort;
+  if ((isFailureRecovery || agent === 'parity-failure-resolver') && agentCfg.failureRecovery?.effort) {
+    return agentCfg.failureRecovery.effort;
   }
 
   // 2. Explicit per-agent override takes precedence over tier routing
-  const agentEffort = backend.effortByAgent?.[agent];
+  const agentEffort = agentCfg.byAgent?.[agent]?.effort;
   if (agentEffort) return agentEffort;
 
   // 3. Routing tier effort (when routing is enabled and tier was computed)
   if (routing?.enabled && routingTier) {
-    if (routingTier === 'critical' && routing.criticalEffort) return routing.criticalEffort;
-    if (routingTier === 'heavy' && routing.heavyEffort) return routing.heavyEffort;
-    if (routingTier === 'normal' && routing.normalEffort) return routing.normalEffort;
+    if (routingTier === 'critical' && routing.critical?.effort) return routing.critical.effort;
+    if (routingTier === 'heavy' && routing.heavy?.effort) return routing.heavy.effort;
+    if (routingTier === 'normal' && routing.normal?.effort) return routing.normal.effort;
   }
 
   // 4. Task complexity override
-  if (task && backend.effortByComplexity?.[task.complexity]) {
-    return backend.effortByComplexity[task.complexity];
+  if (task && agentCfg.byComplexity?.[task.complexity]?.effort) {
+    return agentCfg.byComplexity[task.complexity]!.effort;
   }
 
-  // 5. Global backend default
-  return backend.effort;
+  // 5. Global agent default
+  return agentCfg.effort;
 }
 
+/**
+ * Resolve the effective Copilot CLI context mode for a single agent invocation.
+ *
+ * Precedence (most specific first):
+ *   1. `agent.failureRecovery.context` (recovery agent or failure-recovery escalation)
+ *   2. `agent.byAgent[agent].context` (`null` explicitly disables inherited context)
+ *   3. Routing tier context (`agent.routing.{critical|heavy|normal}.context`)
+ *   4. `agent.byComplexity[task.complexity].context`
+ *   5. `agent.longContextLineThreshold` dynamic gating
+ *   6. `agent.context` (global default)
+ */
 export function selectContextForInvocation(
   ctx: MigrationFlowContext,
   task: MigrationTask | undefined,
   agent: AgentName,
+  tierOrOptions?: ModelTier | {
+    routingTier?: ModelTier;
+    isFailureRecovery?: boolean;
+  },
 ): string | null | undefined {
-  const backend = ctx.config.agentBackend;
-  if (backend.contextByAgent && Object.hasOwn(backend.contextByAgent, agent)) {
-    return backend.contextByAgent[agent];
+  const agentCfg = ctx.config.agent;
+  const routing = getRoutingConfig(ctx);
+  const routingTier = typeof tierOrOptions === 'string' ? tierOrOptions : tierOrOptions?.routingTier;
+  const isFailureRecovery = typeof tierOrOptions === 'object' ? tierOrOptions.isFailureRecovery : false;
+
+  if ((isFailureRecovery || agent === 'parity-failure-resolver') && agentCfg.failureRecovery?.context !== undefined) {
+    return agentCfg.failureRecovery.context;
   }
-  if (backend.longContextLineThreshold !== undefined) {
+  const agentProfile = agentCfg.byAgent?.[agent];
+  if (agentProfile && agentProfile.context !== undefined) {
+    return agentProfile.context;
+  }
+  if (routing?.enabled && routingTier) {
+    const tierContext = routing[routingTier]?.context;
+    if (tierContext !== undefined) return tierContext;
+  }
+  if (task && agentCfg.byComplexity?.[task.complexity]?.context !== undefined) {
+    return agentCfg.byComplexity[task.complexity]!.context;
+  }
+  if (agentCfg.longContextLineThreshold !== undefined) {
     const taskLines = task?.totalLines
       ?? (task?.lineRange ? Math.max(0, task.lineRange.end - task.lineRange.start + 1) : 0);
-    if (task && taskLines >= backend.longContextLineThreshold) {
-      return backend.context ?? 'long_context';
+    if (task && taskLines >= agentCfg.longContextLineThreshold) {
+      return agentCfg.context ?? 'long_context';
     }
     return undefined;
   }
-  return backend.context;
+  return agentCfg.context;
 }
 
 // ─── Agent Invocation Building & Metrics ───────────────────────────────
@@ -390,7 +421,10 @@ export function buildInvocation(
     routingTier,
     isFailureRecovery: agent === 'parity-failure-resolver',
   });
-  const contextOverride = selectContextForInvocation(ctx, task, agent);
+  const contextOverride = selectContextForInvocation(ctx, task, agent, {
+    routingTier,
+    isFailureRecovery: agent === 'parity-failure-resolver',
+  });
 
   return {
     agent,
@@ -511,7 +545,7 @@ export async function launchAgentWithEvents(
   const tokenUsageSource = result.extensions.tokenUsageSource
     ?? (result.tokenUsage ? undefined : 'unavailable' as const);
 
-  const effectiveEffort = invocation.effortOverride ?? ctx.config.agentBackend.effort;
+  const effectiveEffort = invocation.effortOverride ?? ctx.config.agent.effort;
   const metric: InvocationMetric = {
     runId: ctx.runId, phase: invocation.phase,
     taskId: taskId ?? '', agentType: invocation.agent,
@@ -582,14 +616,14 @@ export function recordTokens(ctx: MigrationFlowContext, result: AgentResult, pha
 /**
  * Launch an agent invocation with transparent retries for transient
  * infrastructure failures (`rate-limit` / `transport`) using the independent
- * `rateLimitBackoff.maxInfraRetries` budget, without retrying logical failures.
+ * `agent.rateLimitBackoff.maxRetries` budget, without retrying logical failures.
  */
 export async function launchAgentWithInfraRetry(
   ctx: MigrationFlowContext,
   invocation: AgentInvocation,
   signal: AbortSignal = ctx.signal,
 ): Promise<AgentResult> {
-  const backoff = ctx.config.options.rateLimitBackoff;
+  const backoff = ctx.config.agent.rateLimitBackoff;
   const retryExec = new RetryExecutor(
     inv => launchAgentWithEvents(ctx, inv, signal),
     ctx.logger,
@@ -597,7 +631,7 @@ export async function launchAgentWithInfraRetry(
   );
   return retryExec.executeWithRetry(invocation, {
     maxAttempts: 1,
-    maxInfraRetries: backoff.maxInfraRetries,
+    maxInfraRetries: backoff.maxRetries,
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,

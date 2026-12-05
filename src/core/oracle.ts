@@ -98,7 +98,7 @@ function getOraclePaths(ctx: MigrationFlowContext): { oracleDir: string; oracleL
 function resolveOracleTimeout(ctx: MigrationFlowContext): number {
   const oracleTimeout = ctx.config.oracle?.timeout;
   if (oracleTimeout !== undefined && oracleTimeout > 0) return oracleTimeout;
-  const commandTimeout = ctx.config.options.commandTimeout;
+  const commandTimeout = ctx.config.execution.commandTimeout;
   return commandTimeout > 0 ? commandTimeout : getRuntimeTimeout(ctx);
 }
 
@@ -479,7 +479,7 @@ export async function runUnitOracleVerifyWithRecovery(
   let verifyResult = await runUnitOracleVerify(ctx, unitId, signal);
   if (verifyResult.passed) return verifyResult;
 
-  const maxAttempts = ctx.config.options.maxRetriesPerTask;
+  const maxAttempts = ctx.config.execution.maxRetriesPerTask;
   const priorAttempts: PriorRecoveryAttempt[] = [];
   const unitTaskId = `unit-oracle-${unitId}`;
   const unitSourceFiles = options?.tasks && options.tasks.length > 0
@@ -650,7 +650,7 @@ export async function runUnitOracleVerifyWithRecovery(
 
 /**
  * Run oracle verification and, on failure, invoke `parity-failure-resolver`
- * up to `options.maxRetriesPerTask` times with the exact oracle diff log,
+ * up to `execution.maxRetriesPerTask` times with the exact oracle diff log,
  * re-verify BOTH the oracle and mandatory target build/lint/test gates before
  * accepting the recovery transaction. Throws {@link MigrationError} if still failing.
  */
@@ -675,7 +675,7 @@ export async function runOracleVerifyWithRecovery(
   let verifyResult = await runOracleVerify(ctx, signal);
   if (verifyResult.passed) return verifyResult;
 
-  const maxAttempts = ctx.config.options.maxRetriesPerTask;
+  const maxAttempts = ctx.config.execution.maxRetriesPerTask;
   const priorAttempts: PriorRecoveryAttempt[] = [];
   await ctx.targetChanges.begin(oracleScope, completionRef ? { completionRef } : undefined);
 

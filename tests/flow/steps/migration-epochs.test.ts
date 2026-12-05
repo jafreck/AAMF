@@ -174,10 +174,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
   it('should complete all tasks in sync-epoch mode', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
-        qualityPolicy: 'advisory',
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
 
@@ -205,10 +207,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
 
   it('should skip completed epoch tasks after checkpoint reload', async () => {
     env = await setupFlowTestWithTasks(createMockLauncher(), DEFAULT_PLANNING_TASKS, {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
     const spawnMod = await import('../../../src/util/process.js');
@@ -231,10 +235,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
   it('should emit epoch lifecycle events', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
 
@@ -265,10 +271,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
   it('should publish epoch plan before execution', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
 
@@ -286,11 +294,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
   it('should publish git commit only at epoch acceptance boundary in sync-epoch mode', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
-        git: { enabled: false, autoInit: false, commitPerTask: true },
+      target: { git: { enabled: false, autoInit: false, commitPerTask: true } },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
 
@@ -315,11 +325,9 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     // sync-epoch should behave like wave-barrier for concurrency
     const mockConfig = {
       config: {
-        options: {
-          executionMode: 'sync-epoch' as const,
-          maxParallelAgents: 4,
-          git: { enabled: true },
-        },
+        target: { git: { enabled: true } },
+        execution: { maxParallelAgents: 4 },
+        pipeline: { migration: { mode: 'sync-epoch' as const } },
       },
     } as unknown as MigrationFlowContext;
 
@@ -345,10 +353,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         buildCommand: 'npm run build',
         testCommand: 'npm test',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 2, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 2, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
 
@@ -384,11 +394,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         outputPath: '/tmp/target',
         buildCommand: 'npm run build',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 3 },
-        qualityPolicy: 'strict',
-        maxRetriesPerTask: 3,
+      execution: { maxRetriesPerTask: 3 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 3 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -420,11 +432,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         buildCommand: 'npm run build',
         lintCommand: 'npm run lint',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 3 },
-        qualityPolicy: 'strict',
-        maxRetriesPerTask: 2,
+      execution: { maxRetriesPerTask: 2 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 3 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -487,11 +501,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     };
 
     env = await setupFlowTestWithTasks(launcherFn, tasks, {
-      options: {
-        executionMode: 'sync-epoch',
-        maxParallelAgents: 3,
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
+      execution: { maxParallelAgents: 3 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
 
@@ -511,11 +527,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         outputPath: '/tmp/target',
         buildCommand: 'npm run build',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
-        qualityPolicy: 'strict',
-        maxRetriesPerTask: 1,
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -555,10 +573,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     };
 
     env = await setupFlowTestWithTasks(launcherFn, tasks, {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
 
@@ -602,12 +622,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
 
     const scipCallsAtEpoch: number[] = [];
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
-        kbIndex: {
-          execution: { allowSubprocessExecution: true },
+      kb: { execution: { allowSubprocessExecution: true } },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
         },
       },
     });
@@ -643,12 +663,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     ];
 
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
-        kbIndex: {
-          execution: { allowSubprocessExecution: false },
+      kb: { execution: { allowSubprocessExecution: false } },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
         },
       },
     });
@@ -678,11 +698,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         outputPath: '/tmp/target',
         buildCommand: 'npm run build',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'strict',
-        maxRetriesPerTask: 1,
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -717,11 +739,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         buildCommand: 'npm run build',
         lintCommand: 'npm run lint',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'strict',
-        maxRetriesPerTask: 1,
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -757,11 +781,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         buildCommand: 'npm run build',
         testCommand: 'npm test',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'strict',
-        maxRetriesPerTask: 1,
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -829,11 +855,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         lintCommand: 'npm run lint',
         testCommand: 'npm test',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        maxParallelAgents: 3,
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'strict',
+      execution: { maxParallelAgents: 3 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -943,11 +971,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         outputPath: '/tmp/target',
         buildCommand: 'npm run build',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
-        qualityPolicy: 'strict',
-        maxRetriesPerTask: 1,
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -991,10 +1021,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         unitBuildCommand: 'cargo build -p {unit}',
         unitTestCommand: 'cargo test -p {unit}',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 2, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-        qualityPolicy: 'strict',
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 2, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -1037,10 +1069,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         unitBuildCommand: 'cargo build -p {unit}',
         unitTestCommand: 'cargo test -p {unit}',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-        qualityPolicy: 'strict',
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          qualityPolicy: 'strict',
+        },
       },
     });
 
@@ -1076,11 +1110,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       tokenUsage: { input: 600, output: 400 }, // 1000 tokens per invocation (3 agents in epoch 0 = 3000 tokens)
     }));
     env = await setupFlowTestWithTasks(launcherFn, tasks, {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
-        tokenBudget: 1500,
+      execution: { tokenBudget: 1500 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
 
@@ -1120,11 +1156,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           xxhash: 'echo "$AAMF_UNIT_ID" >> unit-oracle-runs.log && test -f xxhash.ok || (echo "xxhash vector mismatch" >&2; exit 1)',
         },
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
-        maxRetriesPerTask: 2,
+      execution: { maxRetriesPerTask: 2 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
     await mkdir(env.ctx.config.target.outputPath, { recursive: true });
@@ -1161,11 +1199,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           fse: 'echo "fse table mismatch" >&2; exit 1',
         },
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
-        maxRetriesPerTask: 1,
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
 
@@ -1201,18 +1241,22 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     };
 
     env = await setupFlowTestWithTasks(launcherFn, tasks, {
-      options: {
-        executionMode: 'sync-epoch',
-        onTaskExhaustion: 'quarantine',
-        maxRetriesPerTask: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxInfraRetries: 0 },
-        epochControl: {
-          levelsPerSync: 1,
-          testEveryNEpochs: 1,
-          preferCompilationUnitClosure: false,
-          maxConvergenceIterations: 1,
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxRetries: 0 },
+      },
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          onTaskExhaustion: 'quarantine',
+          epochs: {
+            levelsPerSync: 1,
+            testEveryNEpochs: 1,
+            preferCompilationUnitClosure: false,
+            maxConvergenceIterations: 1,
+          },
+          qualityPolicy: 'strict',
         },
-        qualityPolicy: 'strict',
       },
     });
 
@@ -1272,18 +1316,22 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         outputPath: '/tmp/target',
         buildCommand: 'npm run build',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        onTaskExhaustion: 'quarantine',
-        maxRetriesPerTask: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxInfraRetries: 0 },
-        epochControl: {
-          levelsPerSync: 1,
-          testEveryNEpochs: 1,
-          preferCompilationUnitClosure: true,
-          maxConvergenceIterations: 1,
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxRetries: 0 },
+      },
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          onTaskExhaustion: 'quarantine',
+          epochs: {
+            levelsPerSync: 1,
+            testEveryNEpochs: 1,
+            preferCompilationUnitClosure: true,
+            maxConvergenceIterations: 1,
+          },
+          qualityPolicy: 'strict',
         },
-        qualityPolicy: 'strict',
       },
     });
 
@@ -1347,13 +1395,15 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         outputPath: '/tmp/target',
         buildCommand: 'cargo check',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: {
-          levelsPerSync: 1,
-          testEveryNEpochs: 1,
-          preferCompilationUnitClosure: false,
-          maxConvergenceIterations: 1,
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: {
+            levelsPerSync: 1,
+            testEveryNEpochs: 1,
+            preferCompilationUnitClosure: false,
+            maxConvergenceIterations: 1,
+          },
         },
       },
     });
@@ -1389,14 +1439,16 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         outputPath: '/tmp/target',
         buildCommand: 'false',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        onTaskExhaustion: 'quarantine',
-        epochControl: {
-          levelsPerSync: 1,
-          testEveryNEpochs: 1,
-          preferCompilationUnitClosure: false,
-          maxConvergenceIterations: 1,
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          onTaskExhaustion: 'quarantine',
+          epochs: {
+            levelsPerSync: 1,
+            testEveryNEpochs: 1,
+            preferCompilationUnitClosure: false,
+            maxConvergenceIterations: 1,
+          },
         },
       },
     });
@@ -1452,12 +1504,16 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       }),
       twTasks,
       {
-        options: {
-          executionMode: 'sync-epoch',
-          onTaskExhaustion: 'quarantine',
-          maxRetriesPerTask: 1,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'quarantine',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
         },
       },
     );
@@ -1505,13 +1561,17 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       }),
       repassTasks,
       {
-        options: {
-          executionMode: 'sync-epoch',
-          onTaskExhaustion: 'quarantine',
-          minorRepass: true,
-          maxRetriesPerTask: 1,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'quarantine',
+            minorRepass: true,
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
         },
       },
     );
@@ -1539,12 +1599,16 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         unitBuildCommand: 'cargo build --manifest-path {unitPath}/Cargo.toml',
         unitTestCommand: 'cargo test --manifest-path {unitPath}/Cargo.toml',
       },
-      options: {
-        executionMode: 'sync-epoch',
-        onTaskExhaustion: 'quarantine',
-        maxRetriesPerTask: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+      },
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          onTaskExhaustion: 'quarantine',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
       },
     });
     const spawnMod = await import('../../../src/util/process.js');
@@ -1576,13 +1640,17 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       oracle: {
         unitVerifyCommands: { core: 'echo "oracle fail" >&2; exit 1' },
       },
-      options: {
-        executionMode: 'sync-epoch',
-        onTaskExhaustion: 'quarantine',
-        maxRetriesPerTask: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-        epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: true, maxConvergenceIterations: 1 },
-        qualityPolicy: 'advisory',
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+      },
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          onTaskExhaustion: 'quarantine',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: true, maxConvergenceIterations: 1 },
+          qualityPolicy: 'advisory',
+        },
       },
     });
     expect((await runPhase4(env)).status).toBe('completed');
@@ -1606,12 +1674,16 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       }),
       tasks,
       {
-        options: {
-          executionMode: 'sync-epoch',
-          onTaskExhaustion: 'quarantine',
-          maxRetriesPerTask: 1,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-          epochControl: { levelsPerSync: 3, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'quarantine',
+            epochs: { levelsPerSync: 3, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
         },
       },
     );
@@ -1660,9 +1732,11 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           buildCommand: undefined,
           testCommand: undefined,
         },
-        options: {
-          executionMode: 'sync-epoch',
-          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
         },
       },
     );
@@ -1789,11 +1863,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       [task],
       {
         target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        options: {
-          executionMode: 'sync-epoch',
-          maxRetriesPerTask: 3,
-          minorRepass: true,
-          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        execution: { maxRetriesPerTask: 3 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            minorRepass: true,
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
         },
       },
     );
@@ -1857,11 +1933,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       tasks,
       {
         target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        options: {
-          executionMode: 'sync-epoch',
-          maxParallelAgents: 4,
-          maxRetriesPerTask: 2,
-          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        execution: { maxParallelAgents: 4, maxRetriesPerTask: 2 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
         },
       },
     );
@@ -1887,9 +1964,11 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       { ...makeTask('t3', ['t2']), targetFiles: ['src/t3.ts'] },
     ];
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
       },
     });
 
@@ -1903,8 +1982,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(firstFlow.nodes.some(n => n.id === 'epoch-2-commit')).toBe(true);
 
     // Mutate config levelsPerSync=3 before resume — frozenEpochPlan must preserve 3 epochs
-    env.ctx.config.options.epochControl = {
-      ...env.ctx.config.options.epochControl,
+    env.ctx.config.pipeline.migration.epochs = {
+      ...env.ctx.config.pipeline.migration.epochs,
       levelsPerSync: 3,
       testEveryNEpochs: 1,
       preferCompilationUnitClosure: false,
@@ -1943,12 +2022,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       tasks,
       {
-        options: {
-          executionMode: 'sync-epoch',
-          maxRetriesPerTask: 1,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-          epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
+        target: {
           git: {
             enabled: true,
             autoInit: true,
@@ -1956,6 +2030,17 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
             allowEmptyTaskCommits: false,
             authorName: 'AAMF Test',
             authorEmail: 'test@local.invalid',
+          },
+        },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+            qualityPolicy: 'advisory',
           },
         },
       },
@@ -2041,12 +2126,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       tasks,
       {
-        options: {
-          executionMode: 'sync-epoch',
-          maxRetriesPerTask: 1,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-          epochControl: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
+        target: {
           git: {
             enabled: true,
             autoInit: true,
@@ -2054,6 +2134,17 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
             allowEmptyTaskCommits: false,
             authorName: 'AAMF Test',
             authorEmail: 'test@local.invalid',
+          },
+        },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+            qualityPolicy: 'advisory',
           },
         },
       },
@@ -2121,11 +2212,15 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       [task],
       {
         target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        options: {
-          executionMode: 'sync-epoch',
-          maxRetriesPerTask: 3,
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 3 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
         },
       },
     );
@@ -2162,9 +2257,11 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           testCommand: 'cargo test',
           unitTestCommand: 'cargo test -p {unit}',
         },
-        options: {
-          executionMode: 'sync-epoch',
-          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
         },
       },
     );
@@ -2191,9 +2288,11 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       [task],
       {
         target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        options: {
-          executionMode: 'sync-epoch',
-          epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
         },
       },
     );
@@ -2257,9 +2356,11 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     const seenUnitContext = new Map<string, unknown>();
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
       target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-      options: {
-        executionMode: 'sync-epoch',
-        epochControl: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+        },
       },
     });
     await writeFile(

@@ -42,8 +42,11 @@ async function createOracleEnv(
     launcherFn ?? (async inv => makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId })),
     {
       oracle,
-      ...(targetOverrides ? { target: targetOverrides } : {}),
-      options: { maxRetriesPerTask, git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' } },
+      target: {
+        ...(targetOverrides ?? {}),
+        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+      },
+      execution: { maxRetriesPerTask },
     },
   );
   env = created;
@@ -735,7 +738,7 @@ describe('runUnitOracleVerify and runUnitOracleVerifyWithRecovery', () => {
       async (inv) => makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId }),
       2,
     );
-    budgetEnv.ctx.config.options.tokenBudget = 100;
+    budgetEnv.ctx.config.execution.tokenBudget = 100;
     budgetEnv.ctx.tokenTracker.record('code-migrator', 4, 200);
     await expect(runOracleVerifyWithRecovery(budgetEnv.ctx, budgetEnv.ctx.signal)).rejects.toThrow(
       /Token budget exceeded/,
@@ -893,7 +896,7 @@ describe('zstd executable policy harness (verify-zstd-rust.mjs)', () => {
 
   it('loads migration.live.config.json cleanly with oracle policyCommand and differentialCommand', async () => {
     const loaded = await loadConfig(join(fixtureDir, 'migration.live.config.json'));
-    expect(loaded.options.dryRun).toBe(false);
+    expect(loaded.projectName).toBe('zstd-to-rust');
     expect(loaded.oracle?.policyCommand).toContain('verify-zstd-rust.mjs --policy');
     expect(loaded.oracle?.differentialCommand).toContain('verify-zstd-rust.mjs --differential');
   });

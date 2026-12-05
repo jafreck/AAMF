@@ -275,23 +275,18 @@ export function createScenarioContextHelpers(
   };
 
   const buildExecutionStrategy = (): ExecutionStrategy => {
-    const opts = config.options;
-    const epochControl = opts.epochControl ?? {
-      levelsPerSync: 2,
-      testEveryNEpochs: 2,
-      preferCompilationUnitClosure: true,
-      maxConvergenceIterations: 3,
-    };
+    const mig = config.pipeline.migration;
+    const epochControl = mig.epochs;
     return {
-      executionMode: opts.executionMode ?? 'sync-epoch',
-      maxParallelAgents: opts.maxParallelAgents,
+      executionMode: mig.mode,
+      maxParallelAgents: config.execution.maxParallelAgents,
       epochControl: {
         levelsPerSync: epochControl.levelsPerSync,
         testEveryNEpochs: epochControl.testEveryNEpochs,
         preferCompilationUnitClosure: epochControl.preferCompilationUnitClosure,
         maxConvergenceIterations: epochControl.maxConvergenceIterations,
       },
-      maxRetriesPerTask: opts.maxRetriesPerTask,
+      maxRetriesPerTask: config.execution.maxRetriesPerTask,
       buildCommand: config.target.buildCommand,
       testCommand: config.target.testCommand,
       formatCommand: config.target.formatCommand,

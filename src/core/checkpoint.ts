@@ -94,7 +94,7 @@ export interface CheckpointState {
   completedTasks: string[];
   failedTasks: CheckpointFailedTask[];
   blockedTasks: string[];
-  /** Tasks quarantined under `options.onTaskExhaustion = 'quarantine'`. */
+  /** Tasks quarantined under `pipeline.migration.onTaskExhaustion = 'quarantine'`. */
   quarantinedTasks?: QuarantinedTaskRecord[];
   phaseOutputs: Record<number, string>;
   tokenUsage: {

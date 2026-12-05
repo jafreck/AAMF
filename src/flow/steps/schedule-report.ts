@@ -448,15 +448,15 @@ export async function runPhase3ScheduleReport(
     }
   }
   const compilationUnits = await loadCompilationUnits(ctx);
-  const epochCfg = ctx.config.options.epochControl;
+  const epochCfg = ctx.config.pipeline.migration.epochs;
 
   const report = buildPhase4ScheduleReport({
     tasks,
     sccs,
     compilationUnits,
     targetOutputPath: ctx.config.target.outputPath,
-    executionMode: ctx.config.options.executionMode ?? 'sync-epoch',
-    maxParallelAgents: ctx.config.options.maxParallelAgents,
+    executionMode: ctx.config.pipeline.migration.mode ?? 'sync-epoch',
+    maxParallelAgents: ctx.config.execution.maxParallelAgents,
     epochControl: {
       levelsPerSync: epochCfg?.levelsPerSync ?? 2,
       testEveryNEpochs: epochCfg?.testEveryNEpochs ?? 2,

@@ -412,7 +412,7 @@ export function computePhase2KbRunnerOptions(
       KB_CONSTRUCTION_FLOW_ID,
       PHASE.KB_CONSTRUCTION,
     ),
-    concurrency: ctx.config.options.maxParallelAgents ?? 3,
+    concurrency: ctx.config.execution.maxParallelAgents ?? 3,
     concurrentNodes: true,
   };
 }
@@ -434,7 +434,7 @@ export async function buildKbConstructionSubflow(
   await ensureDir(modulesDir);
 
   const summary = await loadDependencySummary(ctx);
-  const mode = ctx.config.options.kbConstructionMode ?? 'architecture-only';
+  const mode = ctx.config.kb.constructionMode ?? 'architecture-only';
 
   if (mode === 'deterministic') {
     return defineFlow<MigrationFlowContext>(KB_CONSTRUCTION_FLOW_ID, [
@@ -577,7 +577,7 @@ export async function buildKbConstructionSubflow(
     ]);
   }
 
-  const concurrency = ctx.config.options.maxParallelAgents ?? 3;
+  const concurrency = ctx.config.execution.maxParallelAgents ?? 3;
   ctx.logger.info(
     `Phase 2 chunked KB construction: ${chunks.length} chunk(s) across ${summary!.fileCount} files with concurrency ${concurrency}`,
   );

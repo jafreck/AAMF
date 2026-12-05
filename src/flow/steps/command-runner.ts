@@ -58,7 +58,7 @@ export async function runCommand(
     if (label === 'lint') ctx.phase4Snapshot.lintCommandRuns++;
   }
   return ctx.buildLimiter(async () => {
-    const commandTimeout = ctx.config.options.commandTimeout;
+    const commandTimeout = ctx.config.execution.commandTimeout;
     const timeout = commandTimeout > 0 ? commandTimeout : getRuntimeTimeout(ctx);
     ctx.logger.info(`Running ${label} command for task ${taskId}: ${command}`);
     try {
@@ -122,8 +122,8 @@ export async function runCommandWithRecovery(
   },
 ): Promise<boolean> {
   const phase = options?.phase ?? PHASE.MIGRATION;
-  const maxAttempts = options?.maxAttempts ?? ctx.config.options.maxRetriesPerTask;
-  const maxInfraRetries = ctx.config.options.maxInfraRetries ?? 3;
+  const maxAttempts = options?.maxAttempts ?? ctx.config.execution.maxRetriesPerTask;
+  const maxInfraRetries = ctx.config.execution.commandInfraRetries ?? 3;
   const retryScope = options?.retryScope ?? 'command';
   const artifactPaths = options?.artifactPaths ?? [...task.sourceFiles, ...task.targetFiles];
   const expectedSuccessCondition = options?.expectedSuccessCondition ?? `${label} command succeeds for ${task.id}`;

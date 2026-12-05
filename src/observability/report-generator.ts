@@ -90,7 +90,7 @@ export class ReportGenerator {
 
     const lines: string[] = [
       '## Quarantined Tasks / Human Handoff\n',
-      '> **Status: PARTIAL** — One or more Phase 4 tasks were quarantined under `options.onTaskExhaustion = "quarantine"`. ' +
+      '> **Status: PARTIAL** — One or more Phase 4 tasks were quarantined under `pipeline.migration.onTaskExhaustion = "quarantine"`. ' +
         'The migration did **not** complete cleanly and requires manual follow-up for the tasks below.\n',
       `**Total quarantined tasks:** ${quarantinedTasks.length} (${rootCauses.length} root-cause, ${upstreamSkipped.length} transitively skipped dependent(s))\n`,
     ];

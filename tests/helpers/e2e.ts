@@ -50,7 +50,7 @@ export async function validateE2ePreflight(options: {
           ...(config.environment.extraPath ?? []).map(entry => entry.replace(/^~(?=\/|$)/, homedir())),
           process.env.PATH ?? '',
         ].filter(Boolean).join(delimiter);
-    await assertExecutableOnPath(config.agentBackend.cliCommand, path);
+    await assertExecutableOnPath(config.agent.cliCommand, path);
   }
   return config;
 }

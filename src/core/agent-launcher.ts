@@ -66,27 +66,27 @@ export function registerAamfAgentBackends(catalog: ScenarioPromptCatalog): void 
 
 /** Build a BackendRuntimeConfig from AAMF's MigrationConfig. */
 export function buildBackendRuntimeConfig(config: MigrationConfig): BackendRuntimeConfig {
-  const backendName = config.agentBackend.runtime === 'claude-code' ? 'claude' : 'copilot';
+  const backendName = config.agent.runtime === 'claude-code' ? 'claude' : 'copilot';
   return {
     agent: {
       backend: backendName,
-      model: config.models.default,
-      timeout: config.agentBackend.timeout,
+      model: config.agent.model,
+      timeout: config.agent.timeout,
       copilot: {
-        cliCommand: backendName === 'copilot' ? config.agentBackend.cliCommand : undefined,
+        cliCommand: backendName === 'copilot' ? config.agent.cliCommand : undefined,
         allowAllPaths: true,
         allowAllTools: true,
         noCustomInstructions: true,
         disableBuiltinMcps: true,
         excludedToolsFormat: 'csv',
         structuredUsageOnly: true,
-        effort: config.agentBackend.effort as NonNullable<BackendRuntimeConfig['agent']['copilot']>['effort'],
-        context: config.agentBackend.longContextLineThreshold !== undefined
+        effort: config.agent.effort as NonNullable<BackendRuntimeConfig['agent']['copilot']>['effort'],
+        context: config.agent.longContextLineThreshold !== undefined
           ? undefined
-          : config.agentBackend.context,
+          : config.agent.context,
       },
       claude: {
-        cliCommand: backendName === 'claude' ? config.agentBackend.cliCommand : undefined,
+        cliCommand: backendName === 'claude' ? config.agent.cliCommand : undefined,
         mcpConfigFormat: 'wrapped',
         structuredUsageOnly: true,
       },
@@ -228,7 +228,7 @@ export class AgentLauncher {
     const adaptedLogger = adaptLogger(logger);
     const now = options?.now ?? (() => Date.now());
     const sleep = options?.sleep ?? launcherSleep;
-    const backoff = config.options.rateLimitBackoff;
+    const backoff = config.agent.rateLimitBackoff;
 
     this.now = now;
     this.rateLimitGate = new RateLimitGate({
@@ -250,7 +250,7 @@ export class AgentLauncher {
     this.frameworkLauncher = new FrameworkAgentLauncher(runtimeConfig, adaptedLogger, {
       backend,
       rateLimitGate: this.rateLimitGate,
-      invocationDelayMs: config.options.invocationDelayMs,
+      invocationDelayMs: config.agent.invocationDelayMs,
       now,
       sleep,
     });
@@ -313,14 +313,14 @@ export class AgentLauncher {
 
     // Map back to AAMF result
     const scenarioPrompt = this.promptCatalog.get(invocation.agent);
-    const promptDeliveryMode: PromptDeliveryMode = this.config.agentBackend.runtime === 'claude-code'
+    const promptDeliveryMode: PromptDeliveryMode = this.config.agent.runtime === 'claude-code'
       ? 'claude-appended-system'
       : 'copilot-user-prompt';
     const agentResult = toAamfResult(fwResult, invocation, scenarioPrompt, promptDeliveryMode);
 
     // ── AAMF post-processing ──────────────────────────────────────
     const rawStdout = fwResult.rawStdout ?? fwResult.stdout;
-    const isCopilot = this.config.agentBackend.runtime === 'copilot';
+    const isCopilot = this.config.agent.runtime === 'copilot';
     const parsedCopilot = isCopilot ? parseCopilotJsonl(rawStdout) : undefined;
     const parsedClaude = isCopilot ? undefined : parseClaudeJsonEnvelope(rawStdout);
     const stdoutForParsing = fwResult.rawStdout !== undefined
@@ -406,7 +406,7 @@ export class AgentLauncher {
     }
 
     // Enrich rate-limit / transport diagnostics when not already normalized by Cadre
-    const maxDelayMs = this.config.options.rateLimitBackoff.maxDelayMs;
+    const maxDelayMs = this.config.agent.rateLimitBackoff.maxDelayMs;
     const preFailureKind = agentResult.extensions.failureKind
       ?? parsedCopilot?.failureKind
       ?? (
@@ -454,7 +454,7 @@ export class AgentLauncher {
       agentResult,
       stdoutForParsing,
       fwResult.stderr,
-      this.config.agentBackend.runtime,
+      this.config.agent.runtime,
       invLogger,
       rawStdout,
       maxDelayMs,

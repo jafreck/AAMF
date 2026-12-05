@@ -255,7 +255,8 @@ describe('runCommandWithRecovery', () => {
   it('should retry on infrastructure errors with backoff', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { maxRetriesPerTask: 2, maxInfraRetries: 2, invocationDelayMs: 0 },
+      agent: { invocationDelayMs: 0 },
+      execution: { maxRetriesPerTask: 2, commandInfraRetries: 2 },
     });
 
     let callCount = 0;
@@ -282,7 +283,7 @@ describe('runCommandWithRecovery', () => {
   it('should invoke parity-failure-resolver for code-quality recovery', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { maxRetriesPerTask: 2, maxInfraRetries: 0 },
+      execution: { maxRetriesPerTask: 2, commandInfraRetries: 0 },
     });
 
     let buildCallCount = 0;
@@ -312,7 +313,7 @@ describe('runCommandWithRecovery', () => {
   it('should throw TerminalExhaustionError when recovery exhausted without suppression', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { maxRetriesPerTask: 1, maxInfraRetries: 0 },
+      execution: { maxRetriesPerTask: 1, commandInfraRetries: 0 },
     });
 
     const spawnMod = await import('../../../src/util/process.js');
@@ -334,7 +335,7 @@ describe('runCommandWithRecovery', () => {
   it('should return false when suppressTerminalOnExhaustion is true', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { maxRetriesPerTask: 1, maxInfraRetries: 0 },
+      execution: { maxRetriesPerTask: 1, commandInfraRetries: 0 },
     });
 
     const spawnMod = await import('../../../src/util/process.js');
@@ -357,7 +358,7 @@ describe('runCommandWithRecovery', () => {
   it('should skip code-migrator when parity-failure-resolver already fixes the command', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { maxRetriesPerTask: 2, maxInfraRetries: 0 },
+      execution: { maxRetriesPerTask: 2, commandInfraRetries: 0 },
     });
 
     let callCount = 0;
@@ -399,7 +400,7 @@ describe('runCommandWithRecovery', () => {
       return {};
     });
     env = await setupFlowTest(launcherFn, {
-      options: { maxRetriesPerTask: 1, maxInfraRetries: 0 },
+      execution: { maxRetriesPerTask: 1, commandInfraRetries: 0 },
     });
 
     let callCount = 0;
@@ -727,7 +728,7 @@ describe('Git automation helpers', () => {
   it('runGit should propagate config.environment extraPath to git subprocesses', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { git: { enabled: true, autoInit: true } },
+      target: { git: { enabled: true, autoInit: true } },
       environment: {
         inheritShellPath: false,
         extraPath: ['~/aamf-git-bin'],
@@ -752,14 +753,14 @@ describe('Git automation helpers', () => {
   it('ensureGitRepositoryReady enforces autoInit=false and requireCleanExisting=true and handles real git publication error & idempotency paths', async () => {
     // 1. Non-git target directory with autoInit=false throws clearly
     env = await setupFlowTest(createMockLauncher(), {
-      options: { git: { enabled: true, autoInit: false } },
+      target: { git: { enabled: true, autoInit: false } },
     });
     await expect(ensureGitRepositoryReady(env.ctx)).rejects.toThrow(/autoInit is false/);
 
     // 2. autoInit=true initializes real git repo with .gitignore + initial commit
     await env.cleanup();
     env = await setupFlowTest(createMockLauncher(), {
-      options: { git: { enabled: true, autoInit: true } },
+      target: { git: { enabled: true, autoInit: true } },
     });
     await ensureGitRepositoryReady(env.ctx);
     // Clean existing repo passes requireCleanExisting=true
@@ -838,7 +839,7 @@ describe('Git automation helpers', () => {
     // Helper to run ensureGitRepositoryReady when a specific git subcommand fails
     for (const failCmd of ['init', 'user.name', 'user.email', 'status'] as const) {
       env = await setupFlowTest(createMockLauncher(), {
-        options: { git: { enabled: true, autoInit: true } },
+        target: { git: { enabled: true, autoInit: true } },
       });
       const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
         const argStr = (args ?? []).join(' ');
@@ -864,7 +865,7 @@ describe('Git automation helpers', () => {
 
     // publishAcceptedTransaction failure paths: ensureGitRepositoryReady error, git add, git diff --cached, git commit
     env = await setupFlowTest(createMockLauncher(), {
-      options: { git: { enabled: true, autoInit: true } },
+      target: { git: { enabled: true, autoInit: true } },
     });
     await ensureGitRepositoryReady(env.ctx);
     await env.ctx.targetChanges.begin('fail-pub');
@@ -898,7 +899,7 @@ describe('Git automation helpers', () => {
     }
 
     // ensureGitRepositoryReady error inside publishAcceptedTransaction is wrapped in GitPublicationError
-    env.ctx.config.options.git = { enabled: true, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false, authorName: 'AAMF', authorEmail: 'aamf@local' };
+    env.ctx.config.target.git = { enabled: true, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false, authorName: 'AAMF', authorEmail: 'aamf@local' };
     const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
       exitCode: 128, stdout: '', stderr: 'not a git repo', killed: false, duration: 0,
     });
@@ -913,7 +914,7 @@ describe('Git automation helpers', () => {
     const { execFileSync } = await import('node:child_process');
     const { chmod } = await import('node:fs/promises');
     env = await setupFlowTest(createMockLauncher(), {
-      options: { git: { enabled: true, autoInit: true } },
+      target: { git: { enabled: true, autoInit: true } },
     });
     await ensureGitRepositoryReady(env.ctx);
 
@@ -969,7 +970,7 @@ describe('checkBudget (warning threshold)', () => {
   it('should emit budget-warning event near threshold', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { tokenBudget: 1000 },
+      execution: { tokenBudget: 1000 },
     });
 
     // Record tokens to push past 80% of budget

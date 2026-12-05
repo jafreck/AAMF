@@ -11,29 +11,29 @@
     "framework": "none",
     "outputPath": "./tmp/e2e-output"
   },
-  "options": {
-    "qualityPolicy": "strict",
-    "maxParallelAgents": 1,
-    "maxRetriesPerTask": 1,
-    "maxLinesPerTask": 500,
-    "tokenBudget": 2000000,
-    "dryRun": false,
-    "resume": false,
-    "kbIndex": {
-      "embeddings": {
-        "enabled": true
-      },
-      "execution": {
-        "allowSubprocessExecution": true
-      }
-    }
-  },
-  "models": {
-    "default": "claude-haiku-5.5"
-  },
-  "agentBackend": {
+  "agent": {
     "runtime": "copilot",
     "cliCommand": "copilot",
+    "model": "claude-haiku-5.5",
     "timeout": 300000
+  },
+  "kb": {
+    "embeddings": {
+      "enabled": true
+    },
+    "execution": {
+      "allowSubprocessExecution": true
+    }
+  },
+  "execution": {
+    "maxParallelAgents": 1,
+    "maxRetriesPerTask": 1,
+    "tokenBudget": 2000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 500,
+    "migration": {
+      "qualityPolicy": "strict"
+    }
   }
 }

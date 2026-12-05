@@ -288,7 +288,7 @@ export function createMigrationFlow(
     conditional<MigrationFlowContext>({
       id: 'idiomatic-refactor-gate',
       dependsOn: ['documentation-writer'],
-      when: (ctx) => ctx.context.config.options.idiomaticRefactor?.enabled === true,
+      when: (ctx) => ctx.context.config.pipeline.idiomaticRefactor?.enabled === true,
       then: [
         loop<MigrationFlowContext>({
           id: 'idiomatic-refactor-loop',

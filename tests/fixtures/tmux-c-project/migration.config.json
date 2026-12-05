@@ -49,39 +49,41 @@
     "buildCommand": "cargo build",
     "testCommand": "cargo test"
   },
-  "options": {
-    "qualityPolicy": "strict",
+  "agent": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "max",
+    "timeout": 3600000,
+    "failureRecovery": {
+      "model": "gpt-6.2-astra"
+    }
+  },
+  "kb": {
+    "embeddings": {
+      "enabled": false
+    }
+  },
+  "execution": {
     "maxParallelAgents": 12,
     "maxRetriesPerTask": 5,
+    "tokenBudget": 5000000000
+  },
+  "pipeline": {
     "maxLinesPerTask": 2000,
-    "executionMode": "sync-epoch",
-    "epochControl": {
-      "levelsPerSync": 1,
-      "testEveryNEpochs": 1,
-      "preferCompilationUnitClosure": false,
-      "maxConvergenceIterations": 0
+    "migration": {
+      "mode": "sync-epoch",
+      "qualityPolicy": "strict",
+      "epochs": {
+        "levelsPerSync": 1,
+        "testEveryNEpochs": 1,
+        "preferCompilationUnitClosure": false,
+        "maxConvergenceIterations": 0
+      }
     },
-    "tokenBudget": 5000000000,
-    "dryRun": false,
-    "resume": true,
     "idiomaticRefactor": {
       "enabled": true,
       "maxIterations": 0
-    },
-    "kbIndex": {
-      "embeddings": {
-        "enabled": false
-      }
     }
-  },
-  "models": {
-    "default": "gpt-6.2-astra",
-    "failureRecovery": "gpt-6.2-astra"
-  },
-  "agentBackend": {
-    "runtime": "copilot",
-    "cliCommand": "copilot",
-    "effort": "max",
-    "timeout": 3600000
   }
 }

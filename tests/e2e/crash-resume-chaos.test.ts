@@ -718,10 +718,8 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
           projectName: fixture.projectName,
           source: { path: fixture.sourceDir, language: 'python' },
           target: { language: 'typescript', outputPath: fixture.targetDir },
-          options: {
-            maxParallelAgents: 2,
-            kbIndex: { logLevel: 'error' },
-          },
+          kb: { logLevel: 'error' },
+          execution: { maxParallelAgents: 2 },
         },
         projectRoot: fixture.root,
         paths,

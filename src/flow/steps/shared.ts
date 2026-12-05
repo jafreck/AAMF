@@ -251,7 +251,7 @@ export async function rebuildTargetIndexWithScip(
   logContext: string,
 ): Promise<void> {
   if (!ctx.targetIndexer) return;
-  if (ctx.config.options.kbIndex?.execution?.allowSubprocessExecution !== true) return;
+  if (ctx.config.kb.execution.allowSubprocessExecution !== true) return;
   await ctx.gitLimiter(async () => {
     try {
       await ctx.targetIndexer!.rebuildWithScip();
@@ -277,7 +277,7 @@ export async function runParallelInvocations(
     launcher?: (invocation: AgentInvocation) => Promise<AgentResult>;
   },
 ): Promise<AgentResult[]> {
-  const concurrency = options.concurrency ?? ctx.config.options.maxParallelAgents ?? 3;
+  const concurrency = options.concurrency ?? ctx.config.execution.maxParallelAgents ?? 3;
   const launcher = options.launcher ?? (inv => launchAgentWithEvents(ctx, inv, options.signal));
   const executor = new ParallelExecutor(concurrency, launcher, ctx.logger);
   const results = await executor.executeAll(invocations);
@@ -288,7 +288,7 @@ export async function runParallelInvocations(
 // ─── Quality Gate & Budget Helpers ─────────────────────────────────────
 
 export function getQualityGateMode(ctx: MigrationFlowContext): QualityGateMode {
-  return ctx.config.options.qualityPolicy === 'advisory' ? 'advisory' : 'enforce';
+  return ctx.config.pipeline.migration.qualityPolicy === 'advisory' ? 'advisory' : 'enforce';
 }
 
 // ─── Transient In-Memory Phase 4 Task Timing ───────────────────────────

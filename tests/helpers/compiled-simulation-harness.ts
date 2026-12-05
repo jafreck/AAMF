@@ -535,6 +535,12 @@ export async function createCompiledSimulationFixture(
       buildCommand,
       testCommand,
       ...(options.withLint !== false ? { lintCommand } : {}),
+      git: {
+        enabled: options.git ?? false,
+        autoInit: true,
+        commitPerTask: true,
+        allowEmptyTaskCommits: false,
+      },
     },
     ...(includeOracle
       ? {
@@ -551,43 +557,40 @@ export async function createCompiledSimulationFixture(
           },
         }
       : {}),
-    models: { default: 'claude-sonnet-4' },
-    options: {
-      qualityPolicy: 'strict',
+    agent: {
+      runtime: 'copilot',
+      // Real executable on PATH so runtime.preflight() reports ready: true;
+      // never actually spawned because createAgentLauncher injects our deterministic launcher.
+      cliCommand: process.execPath,
+      model: 'claude-sonnet-4',
+      timeout: 30_000,
+      invocationDelayMs: 0,
+      rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0 },
+    },
+    kb: {
+      reuse: false,
+      logLevel: 'error',
+      embeddings: { enabled: false },
+      execution: { allowSubprocessExecution: true },
+    },
+    execution: {
       maxParallelAgents: options.maxParallelAgents ?? 2,
       maxRetriesPerTask: options.maxRetriesPerTask ?? 1,
-      rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0 },
-      maxLinesPerTask: 500,
-      invocationDelayMs: 0,
       buildConcurrency: 1,
-      executionMode: options.executionMode ?? 'per-task',
-      ...(options.epochControl ? { epochControl: options.epochControl } : {}),
-      ...(options.onTaskExhaustion ? { onTaskExhaustion: options.onTaskExhaustion } : {}),
+    },
+    pipeline: {
+      maxLinesPerTask: 500,
       ...(options.interfaceContracts ? { interfaceContracts: { enabled: true } } : {}),
-      reuseKb: false,
-      git: {
-        enabled: options.git ?? false,
-        autoInit: true,
-        commitPerTask: true,
-        allowEmptyTaskCommits: false,
+      migration: {
+        mode: options.executionMode ?? 'per-task',
+        qualityPolicy: 'strict',
+        ...(options.epochControl ? { epochs: options.epochControl } : {}),
+        ...(options.onTaskExhaustion ? { onTaskExhaustion: options.onTaskExhaustion } : {}),
       },
       idiomaticRefactor: {
         enabled: options.idiomaticRefactor ?? true,
         maxIterations: 1,
       },
-      kbIndex: {
-        logLevel: 'error',
-        embeddings: { enabled: false },
-        lsp: { enabled: false },
-        execution: { allowSubprocessExecution: true },
-      },
-    },
-    agentBackend: {
-      runtime: 'copilot',
-      // Real executable on PATH so runtime.preflight() reports ready: true;
-      // never actually spawned because createAgentLauncher injects our deterministic launcher.
-      cliCommand: process.execPath,
-      timeout: 30_000,
     },
     environment: { inheritShellPath: false, extraPath: [] },
   };

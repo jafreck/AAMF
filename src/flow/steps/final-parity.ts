@@ -368,7 +368,7 @@ async function ensureTargetIndexReadyForPhase5(
   logContext: string,
 ): Promise<void> {
   if (!ctx.targetIndexer || ctx.targetIndexer.isScipFresh) return;
-  if (ctx.config.options.kbIndex?.execution?.allowSubprocessExecution === true) {
+  if (ctx.config.kb?.execution?.allowSubprocessExecution === true) {
     await rebuildTargetIndexWithScip(ctx, logContext);
     return;
   }
@@ -421,7 +421,7 @@ async function launchFinalParityFixWithRetry(
   resolvedTargetFiles: string[],
   signal: AbortSignal,
 ): Promise<AgentResult> {
-  const backoff = ctx.config.options.rateLimitBackoff;
+  const backoff = ctx.config.agent.rateLimitBackoff;
   const fallbackModel = getFailureRecoveryModel(ctx);
   const priorAttempts: PriorRecoveryAttempt[] = [];
 
@@ -468,7 +468,7 @@ async function launchFinalParityFixWithRetry(
   invocation.extensions = {
     ...invocation.extensions,
     attemptNumber: 1,
-    maxAttempts: ctx.config.options.maxRetriesPerTask,
+    maxAttempts: ctx.config.execution.maxRetriesPerTask,
     invocationReason: 'parity-recovery',
   };
 
@@ -485,8 +485,8 @@ async function launchFinalParityFixWithRetry(
     { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
   );
   return retryExec.executeWithRetry(invocation, {
-    maxAttempts: ctx.config.options.maxRetriesPerTask,
-    maxInfraRetries: backoff.maxInfraRetries,
+    maxAttempts: ctx.config.execution.maxRetriesPerTask,
+    maxInfraRetries: backoff.maxRetries,
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,
@@ -511,7 +511,7 @@ async function launchFinalParityFixWithRetry(
       await recordRetryTarget(ctx, {
         scope: 'parity',
         attempt,
-        maxAttempts: ctx.config.options.maxRetriesPerTask,
+        maxAttempts: ctx.config.execution.maxRetriesPerTask,
         taskId: fixTaskId,
         check: 'final-parity-fix',
         summary: error,
@@ -667,7 +667,7 @@ export function computePhase5CheckRunnerOptions(
   const scopeKey = `phase-5-check:${flowCtx.executionPath.join('/')}`;
   return {
     checkpoint: new SubflowCheckpointAdapter(flowCtx.context.checkpoint, scopeKey, PHASE.FINAL_PARITY),
-    concurrency: flowCtx.context.config.options.maxParallelAgents ?? 3,
+    concurrency: flowCtx.context.config.execution.maxParallelAgents ?? 3,
     concurrentNodes: true,
   };
 }
@@ -755,7 +755,7 @@ export async function buildFinalParityCheckSubflow(
     ]);
   }
 
-  const concurrency = ctx.config.options.maxParallelAgents ?? 3;
+  const concurrency = ctx.config.execution.maxParallelAgents ?? 3;
   const iterationTag = extractIterationTag(parentCtx.executionPath);
   ctx.logger.info(
     `Phase 5 chunked parity check: ${units.length} compilation unit(s) with concurrency ${concurrency}`,
@@ -907,7 +907,7 @@ export function hasFinalParityFixes(
   const out = readFinalParityCheckOutput(flowCtx);
   if ((out?.fixCount ?? 0) <= 0) return false;
   const maxFixRounds = resolveLoopMaxIterations(
-    flowCtx.context.config.options.finalParityMaxIterations,
+    flowCtx.context.config.pipeline.finalParity.maxIterations,
     DEFAULT_FINAL_PARITY_MAX_ITERATIONS,
   );
   if (!Number.isFinite(maxFixRounds)) return true;

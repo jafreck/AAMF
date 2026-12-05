@@ -237,16 +237,18 @@ describe('Phase 3.5 -> Schedule Report -> Phase 4 symbol-scope ownership flow', 
       return createMockLauncher()(inv);
     }, {
       target: { language: 'rust', buildCommand: undefined, testCommand: undefined },
-      options: {
-        executionMode: 'sync-epoch',
-        maxParallelAgents: 4,
+      execution: { maxParallelAgents: 4 },
+      pipeline: {
         interfaceContracts: { enabled: true },
-        epochControl: {
-          levelsPerSync: 2,
-          testEveryNEpochs: 1,
-          preferCompilationUnitClosure: false,
-          respectCompilationUnitOrder: true,
-          maxConvergenceIterations: 1,
+        migration: {
+          mode: 'sync-epoch',
+          epochs: {
+            levelsPerSync: 2,
+            testEveryNEpochs: 1,
+            preferCompilationUnitClosure: false,
+            respectCompilationUnitOrder: true,
+            maxConvergenceIterations: 1,
+          },
         },
       },
     });

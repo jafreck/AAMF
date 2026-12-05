@@ -149,7 +149,7 @@ describe('MigrationRuntime', () => {
         projectName: 'state-only',
         source: { path: './missing-source', language: 'python' },
         target: { language: 'typescript', outputPath: './target' },
-        agentBackend: { runtime: 'copilot', cliCommand: 'missing-agent-cli' },
+        agent: { runtime: 'copilot', cliCommand: 'missing-agent-cli' },
       }));
       const runtime = new MigrationRuntime() as any;
 
@@ -173,7 +173,7 @@ describe('MigrationRuntime', () => {
         projectName: 'injected-launcher',
         source: { path: './source', language: 'python', entryPoints: ['main.py'] },
         target: { language: 'typescript', outputPath: './target' },
-        agentBackend: { runtime: 'copilot', cliCommand: 'missing-agent-cli' },
+        agent: { runtime: 'copilot', cliCommand: 'missing-agent-cli' },
       }));
 
       const injectedLauncher = {
@@ -207,8 +207,7 @@ describe('MigrationRuntime', () => {
       // Inject a minimal config so formatDuration and CostEstimator work
       (runtime as any).config = {
         projectName: 'test-project',
-        models: { default: 'claude-sonnet-5.5' },
-        agentBackend: { runtime: 'copilot' },
+        agent: { runtime: 'copilot', model: 'claude-sonnet-5.5' },
       };
       consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     });
@@ -273,9 +272,9 @@ describe('MigrationRuntime', () => {
     it('should use claudeCode model when runtime is claude-code', () => {
       (runtime as any).config = {
         projectName: 'test-project',
-        models: { default: 'claude-test-model' },
-        agentBackend: {
+        agent: {
           runtime: 'claude-code',
+          model: 'claude-test-model',
         },
       };
 
@@ -289,10 +288,12 @@ describe('MigrationRuntime', () => {
   describe('run', () => {
     it('returns dry-run result and initializes progress on fresh run', async () => {
       const runtime = new MigrationRuntime() as any;
+      runtime.dryRun = true;
+      runtime.resume = false;
       runtime.config = {
         projectName: 'test-project',
-        models: { default: 'claude-sonnet-5.5' },
-        options: { resume: false, dryRun: true },
+        agent: { model: 'claude-sonnet-5.5' },
+        kb: { reuse: false },
       };
       runtime.paths = {
         runLockFile: makeRunLockPath('dry-run-fresh'),
@@ -311,7 +312,7 @@ describe('MigrationRuntime', () => {
 
       expect(result.success).toBe(true);
       expect(result.totalDuration).toBe(0);
-      expect(runtime.checkpoint.load).toHaveBeenCalledWith('test-project', { fresh: true });
+      expect(runtime.checkpoint.load).toHaveBeenCalledWith('test-project', { fresh: true, reuseKb: false });
       expect(runtime.progress.initialize).toHaveBeenCalledTimes(1);
       expect(runtime.progress.reconstructFromCheckpoint).not.toHaveBeenCalled();
       expect(runtime.progress.appendEvent).toHaveBeenCalledWith('Dry run — validation only');
@@ -331,9 +332,11 @@ describe('MigrationRuntime', () => {
         lastCheckpoint: '2025-01-01',
         resumeCount: 1,
       };
+      runtime.dryRun = true;
+      runtime.resume = true;
       runtime.config = {
         projectName: 'test-project',
-        options: { resume: true, dryRun: true },
+        kb: { reuse: false },
       };
       runtime.paths = {
         runLockFile: makeRunLockPath('dry-run-resume'),
@@ -351,7 +354,7 @@ describe('MigrationRuntime', () => {
 
       await runtime.run();
 
-      expect(runtime.checkpoint.load).toHaveBeenCalledWith('test-project', { fresh: false });
+      expect(runtime.checkpoint.load).toHaveBeenCalledWith('test-project', { fresh: false, reuseKb: false });
       expect(runtime.progress.initialize).not.toHaveBeenCalled();
       expect(runtime.progress.reconstructFromCheckpoint).toHaveBeenCalledWith(state);
     });
@@ -374,9 +377,11 @@ describe('MigrationRuntime', () => {
       );
 
       const runtime = new MigrationRuntime() as any;
+      runtime.dryRun = true;
+      runtime.resume = false;
       runtime.config = {
         projectName: 'test-project',
-        options: { resume: false, dryRun: true },
+        kb: { reuse: false },
       };
       runtime.runId = 'test-run-id';
       runtime.paths = { runLockFile: lockPath };
@@ -413,9 +418,11 @@ describe('MigrationRuntime', () => {
       );
 
       const runtime = new MigrationRuntime() as any;
+      runtime.dryRun = true;
+      runtime.resume = false;
       runtime.config = {
         projectName: 'test-project',
-        options: { resume: false, dryRun: true },
+        kb: { reuse: false },
       };
       runtime.runId = 'test-run-id';
       runtime.paths = { runLockFile: lockPath };
@@ -460,25 +467,16 @@ describe('MigrationRuntime', () => {
         phaseOutputs: {},
       };
 
+      runtime.dryRun = false;
+      runtime.resume = false;
       runtime.config = {
         projectName: 'test-project',
-        options: {
-          resume: false,
-          dryRun: false,
-          maxParallelAgents: 1,
-          maxRetriesPerTask: 1,
-          maxLinesPerTask: 200,
-          invocationDelayMs: 0,
-          buildConcurrency: 1,
-          maxInfraRetries: 1,
-          git: { enabled: false },
-        },
-        agentBackend: {
-          runtime: 'copilot',
-          timeout: 300_000,
-        },
+        agent: { runtime: 'copilot', timeout: 300_000, invocationDelayMs: 0 },
+        kb: { reuse: false, execution: {} },
+        execution: { maxParallelAgents: 1, maxRetriesPerTask: 1, buildConcurrency: 1, commandInfraRetries: 1 },
+        pipeline: { maxLinesPerTask: 200, migration: { mode: 'sync-epoch' }, finalParity: { maxIterations: 3 } },
         source: { path: '/tmp/source', language: 'python' },
-        target: { language: 'typescript', outputPath: '/tmp/target' },
+        target: { language: 'typescript', outputPath: '/tmp/target', git: { enabled: false } },
         environment: {},
       };
       runtime.checkpoint = {
@@ -579,17 +577,16 @@ describe('MigrationRuntime', () => {
         phaseOutputs: {},
       };
 
+      runtime.dryRun = false;
+      runtime.resume = false;
       runtime.config = {
         projectName: 'test-project',
-        models: { default: 'claude-sonnet-5.5' },
-        options: {
-          resume: false, dryRun: false,
-          maxParallelAgents: 1, buildConcurrency: 1,
-          git: { enabled: false },
-        },
-        agentBackend: { runtime: 'copilot', timeout: 300_000 },
+        agent: { runtime: 'copilot', model: 'claude-sonnet-5.5', timeout: 300_000 },
+        kb: { reuse: false, execution: {} },
+        execution: { maxParallelAgents: 1, buildConcurrency: 1 },
+        pipeline: { migration: { mode: 'sync-epoch' }, finalParity: { maxIterations: 3 } },
         source: { path: '/tmp/source', language: 'python' },
-        target: { language: 'typescript', outputPath: '/tmp/target' },
+        target: { language: 'typescript', outputPath: '/tmp/target', git: { enabled: false } },
         environment: {},
       };
       runtime.checkpoint = {
@@ -659,17 +656,16 @@ describe('MigrationRuntime', () => {
         phaseOutputs: {},
       };
 
+      runtime.dryRun = false;
+      runtime.resume = false;
       runtime.config = {
         projectName: 'test-project',
-        models: { default: 'claude-sonnet-5.5' },
-        options: {
-          resume: false, dryRun: false,
-          maxParallelAgents: 1, buildConcurrency: 1,
-          git: { enabled: false },
-        },
-        agentBackend: { runtime: 'copilot', timeout: 300_000 },
+        agent: { runtime: 'copilot', model: 'claude-sonnet-5.5', timeout: 300_000 },
+        kb: { reuse: false, execution: {} },
+        execution: { maxParallelAgents: 1, buildConcurrency: 1 },
+        pipeline: { migration: { mode: 'sync-epoch' }, finalParity: { maxIterations: 3 } },
         source: { path: '/tmp/source', language: 'python' },
-        target: { language: 'typescript', outputPath: '/tmp/target' },
+        target: { language: 'typescript', outputPath: '/tmp/target', git: { enabled: false } },
         environment: {},
       };
       runtime.checkpoint = {
@@ -893,7 +889,7 @@ describe('MigrationRuntime', () => {
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       try {
         const runtime = new MigrationRuntime() as any;
-        runtime.config = { projectName: 'demo', models: { default: 'claude-sonnet-5.5' } };
+        runtime.config = { projectName: 'demo', agent: { model: 'claude-sonnet-5.5' } };
         runtime.runId = 'run-2';
 
         const baseResult = {
@@ -1115,11 +1111,8 @@ describe('MigrationRuntime', () => {
       await writeFile(configPath, JSON.stringify({
         projectName: 'bad-git-cfg',
         source: { path: './source', language: 'python', entryPoints: ['main.py'] },
-        target: { language: 'typescript', outputPath: './target' },
-        options: {
-          executionMode: 'per-task',
-          git: { enabled: true, commitPerTask: false },
-        },
+        target: { language: 'typescript', outputPath: './target', git: { enabled: true, commitPerTask: false } },
+        pipeline: { migration: { mode: 'per-task' } },
       }));
 
       const runtime = new MigrationRuntime();
@@ -1145,14 +1138,12 @@ describe('MigrationRuntime', () => {
       await writeFile(configPathA, JSON.stringify({
         projectName: 'id-check',
         source: { path: './source', language: 'python', entryPoints: ['main.py'] },
-        target: { language: 'typescript', outputPath: './target-a' },
-        options: { git: { enabled: false } },
+        target: { language: 'typescript', outputPath: './target-a', git: { enabled: false } },
       }));
       await writeFile(configPathB, JSON.stringify({
         projectName: 'id-check',
         source: { path: './source', language: 'python', entryPoints: ['main.py'] },
-        target: { language: 'typescript', outputPath: './target-b' },
-        options: { git: { enabled: false } },
+        target: { language: 'typescript', outputPath: './target-b', git: { enabled: false } },
       }));
 
       const noopLauncher = () => ({
@@ -1203,11 +1194,12 @@ describe('MigrationRuntime', () => {
         await writeFile(configPath, JSON.stringify({
           projectName: 'reconcile-test',
           source: { path: './source', language: 'python', entryPoints: ['main.py'] },
-          target: { language: 'typescript', outputPath: './target' },
-          options: {
-            executionMode: 'sync-epoch',
+          target: {
+            language: 'typescript',
+            outputPath: './target',
             git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false },
           },
+          pipeline: { migration: { mode: 'sync-epoch' } },
         }));
 
         const paths = buildRuntimePaths(root, 'reconcile-test');
@@ -1312,12 +1304,9 @@ describe('MigrationRuntime', () => {
       await writeFile(configPath, JSON.stringify({
         projectName: 'quarantine-invariant',
         source: { path: sourceDir, language: 'python' },
-        target: { language: 'typescript', outputPath: targetDir },
-        options: {
-          onTaskExhaustion: 'quarantine',
-          git: { enabled: false },
-        },
-        agentBackend: { runtime: 'copilot', cliCommand: 'copilot' },
+        target: { language: 'typescript', outputPath: targetDir, git: { enabled: false } },
+        agent: { runtime: 'copilot', cliCommand: 'copilot' },
+        pipeline: { migration: { onTaskExhaustion: 'quarantine' } },
         environment: { inheritShellPath: false },
       }));
 

@@ -351,10 +351,12 @@ describe('post-refactor oracle verification gate in Phase 7', () => {
         oracle: {
           policyCommand: 'test -f post-refactor.ok || (echo "refactor broke policy" >&2; exit 1)',
         },
-        options: {
-          maxRetriesPerTask: 2,
-          idiomaticRefactor: { enabled: true, maxIterations: 1 },
+        target: {
           git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        },
+        execution: { maxRetriesPerTask: 2 },
+        pipeline: {
+          idiomaticRefactor: { enabled: true, maxIterations: 1 },
         },
       },
     );
@@ -426,9 +428,11 @@ describe('final-parity-loop convergence semantics', () => {
         return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
       },
       {
-        options: {
-          finalParityMaxIterations: 1,
+        target: {
           git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        },
+        pipeline: {
+          finalParity: { maxIterations: 1 },
         },
       },
     );
@@ -471,9 +475,11 @@ describe('final-parity-loop convergence semantics', () => {
         return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
       },
       {
-        options: {
-          finalParityMaxIterations: 1,
+        target: {
           git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        },
+        pipeline: {
+          finalParity: { maxIterations: 1 },
         },
       },
     );

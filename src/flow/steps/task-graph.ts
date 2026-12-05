@@ -95,7 +95,7 @@ export async function buildTaskGraphStep(
   if (!(await fileExists(depSummaryFile))) {
     ctx.logger.info('Computing dependency summary from Lore KB…');
     try {
-      const depSummary = await buildDependencySummary(ctx.paths.kbDbFile, ctx.config.options.maxLinesPerTask);
+      const depSummary = await buildDependencySummary(ctx.paths.kbDbFile, ctx.config.pipeline.maxLinesPerTask);
       await atomicWrite(depSummaryFile, JSON.stringify(depSummary, null, 2));
       ctx.logger.info(
         `Dependency summary: ${depSummary.fileCount} files, ${depSummary.totalLines} lines, ` +
@@ -113,7 +113,7 @@ export async function buildTaskGraphStep(
     const graphResult = await buildTaskGraph({
       kbDbPath: ctx.paths.kbDbFile,
       sourceRoot: canonicalSourceRoot,
-      maxLinesPerTask: ctx.config.options.maxLinesPerTask,
+      maxLinesPerTask: ctx.config.pipeline.maxLinesPerTask,
       targetLanguage: ctx.config.target.language,
       outputPath: ctx.config.target.outputPath,
     });

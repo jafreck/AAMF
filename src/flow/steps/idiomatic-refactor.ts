@@ -137,7 +137,7 @@ export function computePhase7ReviewRunnerOptions(
   const scopeKey = `phase-7-review:${flowCtx.executionPath.join('/')}`;
   return {
     checkpoint: new SubflowCheckpointAdapter(flowCtx.context.checkpoint, scopeKey, PHASE.IDIOMATIC),
-    concurrency: flowCtx.context.config.options.maxParallelAgents ?? 3,
+    concurrency: flowCtx.context.config.execution.maxParallelAgents ?? 3,
     concurrentNodes: true,
   };
 }
@@ -146,7 +146,7 @@ export async function buildIdiomaticReviewSubflow(
   parentCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<FlowDefinition<MigrationFlowContext>> {
   const ctx = parentCtx.context;
-  const concurrency = ctx.config.options.maxParallelAgents ?? 3;
+  const concurrency = ctx.config.execution.maxParallelAgents ?? 3;
   const iterationTag = extractIterationTag(parentCtx.executionPath);
   const units = await loadCompilationUnits(ctx);
   const chunks = buildReviewChunks(units);
@@ -368,7 +368,7 @@ export async function buildIdiomaticBatchesSubflow(
   }
 
   const subflowKey = `phase-7-refactor:${parentCtx.executionPath.join('/')}`;
-  const concurrency = ctx.config.options.maxParallelAgents ?? 3;
+  const concurrency = ctx.config.execution.maxParallelAgents ?? 3;
   const layers = computeTopologicalLayers(tasks, { missingDependencyPolicy: 'ignore' });
 
   const nodes: FlowNode<MigrationFlowContext>[] = [];
@@ -521,7 +521,7 @@ export async function runIdiomaticRefactorPipeline(
   const { FlowRunner } = await import('@cadre-dev/framework/flow');
   const ctx = flowCtx.context;
   const maxIterations = resolveLoopMaxIterations(
-    ctx.config.options.idiomaticRefactor?.maxIterations,
+    ctx.config.pipeline.idiomaticRefactor?.maxIterations,
     1,
   );
   let cumulativeCompleted = 0;

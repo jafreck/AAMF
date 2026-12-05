@@ -21,26 +21,26 @@
     "buildCommand": "cargo build",
     "testCommand": "cargo test"
   },
-  "options": {
-    "qualityPolicy": "strict",
-    "maxParallelAgents": 3,
-    "maxRetriesPerTask": 2,
-    "maxLinesPerTask": 500,
-    "tokenBudget": 500000,
-    "dryRun": false,
-    "resume": false,
-    "kbIndex": {
-      "embeddings": {
-        "enabled": true
-      }
-    }
-  },
-  "models": {
-    "default": "claude-sonnet-5.5"
-  },
-  "agentBackend": {
+  "agent": {
     "runtime": "copilot",
     "cliCommand": "copilot",
+    "model": "claude-sonnet-5.5",
     "timeout": 300000
+  },
+  "kb": {
+    "embeddings": {
+      "enabled": true
+    }
+  },
+  "execution": {
+    "maxParallelAgents": 3,
+    "maxRetriesPerTask": 2,
+    "tokenBudget": 500000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 500,
+    "migration": {
+      "qualityPolicy": "strict"
+    }
   }
 }

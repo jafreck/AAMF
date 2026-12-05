@@ -134,7 +134,7 @@ describe('launchE2eSuiteWriters — budget and retry', () => {
   it('should fail required suites when token budget is exceeded', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      options: { tokenBudget: 100 },
+      execution: { tokenBudget: 100 },
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 
@@ -583,7 +583,7 @@ describe('runIdiomaticRefactorPipeline — failure paths', () => {
       }
       return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
     };
-    env = await setupFlowTest(launcherFn, { options: { maxParallelAgents: 2 } });
+    env = await setupFlowTest(launcherFn, { execution: { maxParallelAgents: 2 } });
 
     await runIdiomaticRefactorPipeline(env.flowCtx);
 

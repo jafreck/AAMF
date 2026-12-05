@@ -422,7 +422,7 @@ export function buildSyncEpochFlow(
   epochs: Epoch[],
 ): FlowDefinition<MigrationFlowContext> {
   const nodes: FlowNode<MigrationFlowContext>[] = [];
-  const epochConfig = ctx.config.options.epochControl;
+  const epochConfig = ctx.config.pipeline.migration.epochs;
   const configuredMaxConvergence = epochConfig?.maxConvergenceIterations;
   const maxConvergence = resolveLoopMaxIterations(configuredMaxConvergence, 3);
   const maxConvergenceLabel = (configuredMaxConvergence ?? 3) === 0
@@ -1085,7 +1085,7 @@ export function buildSyncEpochFlow(
         if (result && !result.success) {
           const failureSummary = `${label} failed to converge after ${maxConvergenceLabel} iteration(s)`;
           if (
-            c.context.config.options.onTaskExhaustion === 'quarantine' &&
+            c.context.config.pipeline.migration.onTaskExhaustion === 'quarantine' &&
             !c.signal.aborted &&
             !c.context.signal.aborted &&
             checkBudget(c.context)
@@ -1118,7 +1118,7 @@ export function buildSyncEpochFlow(
     // steps (per-task or per-epoch-unit) so a crash/failure on step K never
     // re-runs steps 1..K-1 on resume.
     let testWriterPrevId = checkId;
-    if (ctx.config.options.testWriterScope === 'per-epoch-unit') {
+    if (ctx.config.pipeline.migration.testWriterScope === 'per-epoch-unit') {
       const nonStubTasks = epochTasks.filter(t => !isStubsTask(t));
       const byUnit = new Map<string, MigrationTask[]>();
       for (const task of nonStubTasks) {
@@ -1296,7 +1296,7 @@ export function buildSyncEpochFlow(
           if (result && !result.success) {
             const failureSummary = `${label} failed to converge after ${maxConvergenceLabel} iteration(s)`;
             if (
-              c.context.config.options.onTaskExhaustion === 'quarantine' &&
+              c.context.config.pipeline.migration.onTaskExhaustion === 'quarantine' &&
               !c.signal.aborted &&
               !c.context.signal.aborted &&
               checkBudget(c.context)

@@ -105,7 +105,7 @@ describe('launchKnowledgeBuilder', () => {
 
   it('should take single-agent fast path for small or single-component dependency summaries', async () => {
     const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
+    env = await setupFlowTest(launcherFn, { kb: { constructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     // Small multi-component codebase (<= 12 files and <= 2000 lines)
@@ -178,7 +178,7 @@ describe('launchKnowledgeBuilder', () => {
       }
       return baseLauncher(inv);
     };
-    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
+    env = await setupFlowTest(launcherFn, { kb: { constructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
@@ -235,7 +235,7 @@ describe('launchKnowledgeBuilder', () => {
       }
       return { tokenUsage: { input: 100, output: 50 } };
     });
-    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
+    env = await setupFlowTest(launcherFn, { kb: { constructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
@@ -263,7 +263,7 @@ describe('launchKnowledgeBuilder', () => {
 
   it('should fail cleanly when synthesis succeeds but index.md is missing', async () => {
     const launcherFn = createMockLauncher();
-    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
+    env = await setupFlowTest(launcherFn, { kb: { constructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
@@ -292,7 +292,7 @@ describe('launchKnowledgeBuilder', () => {
       }
       return {};
     });
-    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
+    env = await setupFlowTest(launcherFn, { kb: { constructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
@@ -476,7 +476,7 @@ describe('launchKnowledgeBuilder', () => {
       }
       return baseLauncher(inv);
     };
-    env = await setupFlowTest(launcherFn, { options: { kbConstructionMode: 'full' } });
+    env = await setupFlowTest(launcherFn, { kb: { constructionMode: 'full' } });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
 
     const summary: DependencySummary = {
@@ -691,7 +691,7 @@ describe('launchMigrationPlanner', () => {
     env = await setupFlowTest(launcherFn, {
       source: { path: '/repo', language: 'c' },
       target: { language: 'rust' },
-      options: { executionMode: 'per-task' },
+      pipeline: { migration: { mode: 'per-task' } },
     });
 
     // Populate a real Lore SQLite KB with cross-unit dependency app -> core
@@ -771,20 +771,20 @@ describe('runPhase3Contracts', () => {
     await env.cleanup();
 
     env = await setupFlowTest(createMockLauncher(), {
-      options: { interfaceContracts: { enabled: false } },
+      pipeline: { interfaceContracts: { enabled: false } },
     });
     expect(shouldRunPhase3Contracts(env.flowCtx)).toBe(false);
     await env.cleanup();
 
     env = await setupFlowTest(createMockLauncher(), {
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
     expect(shouldRunPhase3Contracts(env.flowCtx)).toBe(true);
   });
 
   it('skips cleanly when compilation-units.json is absent or empty', async () => {
     env = await setupFlowTest(createMockLauncher(), {
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
 
     const absent = await runPhase3Contracts(env.flowCtx);
@@ -849,7 +849,7 @@ describe('runPhase3Contracts', () => {
         language: 'rust',
         buildCommand: 'true',
       },
-      options: {
+      pipeline: {
         interfaceContracts: { enabled: true },
       },
     });
@@ -925,7 +925,7 @@ describe('runPhase3Contracts', () => {
       }))(inv);
     }, {
       target: { language: 'rust', buildCommand: 'false' },
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
 
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
@@ -944,7 +944,7 @@ describe('runPhase3Contracts', () => {
         structuredOutput: { status: 'completed', contracts: [{ name: '' }] },
       },
     })), {
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
@@ -960,7 +960,7 @@ describe('runPhase3Contracts', () => {
         structuredOutput: { status: 'needs-review', outputFiles: [], contracts: [], errorTypes: [] },
       },
     })), {
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
@@ -971,7 +971,7 @@ describe('runPhase3Contracts', () => {
 
     // Case 4: agent process failure rolls back cleanly
     env = await setupFlowTest(createFailingLauncher(['interface-contract-designer'], 'agent boom'), {
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
@@ -982,7 +982,7 @@ describe('runPhase3Contracts', () => {
 
     // Case 5: cyclic compilation units roll back cleanly with MigrationError
     env = await setupFlowTest(createMockLauncher(), {
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
@@ -1037,10 +1037,14 @@ describe('runPhase3Contracts', () => {
       }))(inv);
     }, {
       target: { language: 'rust', buildCommand: 'test -f crates/core/src/ok.marker' },
-      options: {
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 1 },
+      },
+      execution: {
         maxRetriesPerTask: 2,
+      },
+      pipeline: {
         interfaceContracts: { enabled: true },
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 1 },
       },
     });
 
@@ -1081,11 +1085,11 @@ describe('runPhase3Contracts', () => {
       }
       return createMockLauncher()(inv);
     }, {
-      options: {
-        kbConstructionMode: 'full',
-        maxParallelAgents: 2,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 2 },
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 2 },
       },
+      kb: { constructionMode: 'full' },
+      execution: { maxParallelAgents: 2 },
     });
 
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
@@ -1165,7 +1169,7 @@ describe('runPhase3Contracts', () => {
       return createMockLauncher()(inv);
     }, {
       target: { language: 'rust', buildCommand: undefined },
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
 
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
@@ -1243,11 +1247,11 @@ describe('runPhase3Contracts', () => {
       await writeFile(join(env.ctx.paths.knowledgeBaseDir, 'modules', `${chunkId}.md`), `# ${chunkId}\n`);
       return createMockLauncher()(inv);
     }, {
-      options: {
-        kbConstructionMode: 'full',
-        maxParallelAgents: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
       },
+      kb: { constructionMode: 'full' },
+      execution: { maxParallelAgents: 1 },
     });
 
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
@@ -1318,12 +1322,16 @@ describe('runPhase3Contracts', () => {
         outputPath: '/tmp/target',
         buildCommand: 'cargo check --workspace',
         unitBuildCommand: 'cargo check -p {unit} --manifest-path {unitPath}/Cargo.toml',
-      },
-      options: {
-        maxRetriesPerTask: 1,
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxInfraRetries: 0 },
-        interfaceContracts: { enabled: true },
         git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+      },
+      agent: {
+        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+      },
+      execution: {
+        maxRetriesPerTask: 1,
+      },
+      pipeline: {
+        interfaceContracts: { enabled: true },
       },
     });
 
@@ -1395,7 +1403,7 @@ describe('runPhase3Contracts', () => {
       return createMockLauncher()(inv);
     }, {
       target: { language: 'typescript', buildCommand: undefined },
-      options: { interfaceContracts: { enabled: true } },
+      pipeline: { interfaceContracts: { enabled: true } },
     });
 
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
