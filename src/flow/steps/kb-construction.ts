@@ -413,6 +413,7 @@ export function computePhase2KbRunnerOptions(
       PHASE.KB_CONSTRUCTION,
     ),
     concurrency: ctx.config.execution.maxParallelAgents ?? 3,
+    concurrentNodes: true,
   };
 }
 

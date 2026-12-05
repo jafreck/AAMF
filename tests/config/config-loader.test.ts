@@ -200,6 +200,10 @@ describe('Config Loader', () => {
     expect(config.pipeline.interfaceContracts?.enabled).toBe(true);
     expect(config.kb.indexTimeout).toBe(14_400_000);
     expect(config.agent.byAgent?.['parity-verifier']).toEqual({ effort: 'max' });
+    const joinedGuidance = (config.guidance ?? []).join('\n');
+    expect(joinedGuidance).toContain('safe migration parallelism');
+    expect(joinedGuidance).toContain('distinct target-file ownership');
+    expect(joinedGuidance).toContain('serialization bottlenecks');
   });
 
   it('loads and validates all checked-in fixture configs', async () => {
@@ -207,8 +211,8 @@ describe('Config Loader', () => {
     const configs = [
       'coreclr-cpp-project/migration.config.json',
       'jq-c-project/migration.config.json',
-      'lz4-c-project/migration.config.json',
       'lz4-c-project/migration-kb.config.json',
+      'lz4-c-project/migration.config.json',
       'protobuf-upb-project/migration.config.json',
       'sqlite-c-project/migration.config.json',
       'tiny-python-project/migration.config.json',

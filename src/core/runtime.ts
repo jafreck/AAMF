@@ -1129,9 +1129,23 @@ export class MigrationRuntime {
       );
       return;
     }
+    if (scopeId === 'phase-5-oracle-recovery') {
+      await this.checkpoint.invalidateExecutionScope(
+        { ownerPhase: 5, topLevelNodeId: 'oracle-verify' },
+        nodeIdToPhase,
+      );
+      return;
+    }
     if (scopeId === 'phase-6-docs') {
       await this.checkpoint.invalidateExecutionScope(
         { ownerPhase: 6, topLevelNodeId: 'documentation-writer' },
+        nodeIdToPhase,
+      );
+      return;
+    }
+    if (scopeId === 'phase-7-oracle-recovery') {
+      await this.checkpoint.invalidateExecutionScope(
+        { ownerPhase: 7, topLevelNodeId: 'post-refactor-oracle-verify' },
         nodeIdToPhase,
       );
       return;

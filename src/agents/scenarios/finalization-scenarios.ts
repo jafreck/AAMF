@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { AamfOutputBase } from '../agent-output-schemas.js';
 import {
+  LooseObjectSchema,
   PathArraySchema,
   capabilities,
   defineScenario,
@@ -16,10 +17,12 @@ import {
 
 export const FinalParityCheckerSchema = AamfOutputBase.extend({
   fixes: z.array(z.object({
+    severity: z.enum(['critical', 'major', 'minor']).default('major'),
     description: z.string().min(1),
     details: z.string(),
     sourceFile: z.string().min(1),
     targetFile: z.string().min(1),
+    targetFiles: z.array(z.string().min(1)).optional(),
     sourceLocation: z.string(),
     targetLocation: z.string().optional(),
   })).default([]),
@@ -53,16 +56,16 @@ export const finalParityCheckerScenario = defineScenario({
       targetPath: z.string().min(1).optional(),
       sourceFiles: PathArraySchema.optional(),
     }).passthrough().optional(),
+    priorResolutions: z.array(LooseObjectSchema).optional(),
   }).passthrough(),
   outputSchema: FinalParityCheckerSchema,
   artifactPolicy: 'structured-only',
   readOnly: true,
   phases: [5],
-  capabilities: capabilities('read', 'search', 'execute', 'source-kb', 'target-kb'),
+  capabilities: capabilities('read', 'search', 'source-kb', 'target-kb'),
   buildContext: ({ payload, helpers }) => {
     const src = helpers.config.source.path;
     const out = helpers.config.target.outputPath;
-    const migrationPlan = helpers.paths.migrationPlanFile;
     const scope = helpers.isRecord(payload?.scope) ? payload.scope : undefined;
     if (scope) {
       const scopedSourceFiles = helpers.getStringArray(scope.sourceFiles)
@@ -71,17 +74,20 @@ export const finalParityCheckerScenario = defineScenario({
       const targetPath = typeof scope.targetPath === 'string' && scope.targetPath.length > 0
         ? helpers.resolveTargetPath(scope.targetPath)
         : out;
+      const unitId = typeof scope.unitId === 'string' && scope.unitId.length > 0
+        ? scope.unitId
+        : undefined;
       return {
         inputFiles: [
           ...(scopedSourceFiles.length > 0 ? scopedSourceFiles : [src]),
           targetPath,
-          migrationPlan,
+          ...helpers.getPlanningContextFiles(unitId),
         ],
         outputPath: out,
       };
     }
     return {
-      inputFiles: [src, out, migrationPlan],
+      inputFiles: [src, out, ...helpers.getPlanningContextFiles()],
       outputPath: out,
     };
   },
@@ -90,7 +96,10 @@ export const finalParityCheckerScenario = defineScenario({
 export const e2eTestCrafterScenario = defineScenario({
   name: 'e2e-test-crafter',
   description: 'Produces a validated end-to-end suite plan for the fully migrated codebase.',
-  payloadSchema: z.object({ planOnly: z.boolean().optional() }).passthrough(),
+  payloadSchema: z.object({
+    planOnly: z.boolean().optional(),
+    testCommand: z.string().optional(),
+  }).passthrough(),
   outputSchema: E2eTestCrafterSchema,
   artifactPolicy: 'structured-only',
   readOnly: true,
@@ -98,6 +107,7 @@ export const e2eTestCrafterScenario = defineScenario({
   capabilities: capabilities('read', 'search', 'source-kb', 'target-kb'),
   buildContext: ({ helpers }) => {
     const kbDir = helpers.paths.knowledgeBaseDir;
+    const testCommand = helpers.config.target.testCommand;
     return {
       inputFiles: [
         join(kbDir, 'architecture.md'),
@@ -105,6 +115,7 @@ export const e2eTestCrafterScenario = defineScenario({
         join(kbDir, 'index.md'),
       ],
       outputPath: join(helpers.config.target.outputPath, 'e2e'),
+      ...(testCommand ? { agentPayload: { testCommand } } : {}),
     };
   },
 });
@@ -118,7 +129,7 @@ export const documentationWriterScenario = defineScenario({
   phases: [6],
   capabilities: capabilities('read', 'search', 'write', 'source-kb', 'target-kb'),
   buildContext: ({ helpers }) => ({
-    inputFiles: [helpers.paths.knowledgeBaseDir, helpers.paths.migrationPlanFile],
+    inputFiles: [helpers.paths.knowledgeBaseDir, ...helpers.getPlanningContextFiles()],
     outputPath: join(helpers.config.target.outputPath, 'docs'),
   }),
 });

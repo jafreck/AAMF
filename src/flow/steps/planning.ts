@@ -25,6 +25,7 @@ import {
   AdjudicatorSchema,
   InterfaceContractDesignerSchema,
   type UnitInterfaceContract,
+  type UnitTaskOwnershipSummary,
 } from '../../agents/registry.js';
 import { resolveUnitContractSlicePath } from '../../agents/scenarios/common.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
@@ -38,8 +39,8 @@ import { atomicWrite, ensureDir, fileExists, readJson, writeJson } from '../../u
 import { generateScaffold } from '../../core/scaffold.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
-import { remapTasksFromInterfaceContracts } from '../../core/task-projector.js';
-import { topologicalSort } from '../../execution/task-graph.js';
+import { normalizeSourcePath, remapTasksFromInterfaceContracts } from '../../core/task-projector.js';
+import { computeTopologicalLayers, topologicalSort } from '../../execution/task-graph.js';
 import { persistTaskGraphArtifacts, type TaskGraphArtifactRef } from './task-graph.js';
 import { PHASE } from '../phases.js';
 
@@ -384,6 +385,20 @@ export function renderInterfaceContractsMarkdown(
       lines.push('');
     }
 
+    const symbolMappings = unit.symbolTargetMappings ?? [];
+    if (symbolMappings.length > 0) {
+      lines.push('### Symbol-Scope Target Module Mappings');
+      lines.push('');
+      for (const mapping of symbolMappings) {
+        const selector = mapping.taskId
+          ? `task \`${mapping.taskId}\``
+          : `symbols [${(mapping.symbols ?? []).slice(0, 6).join(', ')}]`;
+        const facadeNote = mapping.facadeFile ? ` (read-only facade: \`${mapping.facadeFile}\`)` : '';
+        lines.push(`- ${selector} from \`${mapping.sourceFile}\` → \`${mapping.targetFile}\`${facadeNote}`);
+      }
+      lines.push('');
+    }
+
     const decisions = unit.designDecisions ?? [];
     if (decisions.length > 0) {
       lines.push('### Design Decisions & Replaced Source APIs');
@@ -418,6 +433,81 @@ async function loadPersistedInterfaceContracts(
   if (!(await fileExists(contractsJsonPath))) return [];
   const loaded = await readJson<UnitInterfaceContract[]>(contractsJsonPath);
   return Array.isArray(loaded) ? loaded : [];
+}
+
+/**
+ * Build a compact inventory of Phase 4 tasks belonging to `unitId` that share
+ * a monolithic source file with at least one other task in the same unit,
+ * including `sameLevelPeers` that could run concurrently if assigned disjoint
+ * target submodules via `symbolTargetMappings`.
+ */
+export function buildUnitTaskOwnershipSummaries(
+  tasks: readonly MigrationTask[],
+  unitId: string,
+  sourceRoot: string,
+): UnitTaskOwnershipSummary[] {
+  const unitTasks = tasks.filter(t => t.compilationUnit === unitId);
+  if (unitTasks.length <= 1) return [];
+
+  const normSource = (sf: string): string => normalizeSourcePath(sf, sourceRoot) || sf;
+  const tasksBySourceFile = new Map<string, string[]>();
+  for (const task of unitTasks) {
+    for (const sf of new Set(task.sourceFiles.map(normSource))) {
+      const list = tasksBySourceFile.get(sf) ?? [];
+      list.push(task.id);
+      tasksBySourceFile.set(sf, list);
+    }
+  }
+
+  const sharedSourceFiles = new Set(
+    [...tasksBySourceFile.entries()]
+      .filter(([, ids]) => ids.length > 1)
+      .map(([sf]) => sf),
+  );
+  if (sharedSourceFiles.size === 0) return [];
+
+  const layers = computeTopologicalLayers(unitTasks, { missingDependencyPolicy: 'ignore' });
+  const sameLevelPeersByTask = new Map<string, Set<string>>();
+  for (const layer of layers) {
+    if (layer.length <= 1) continue;
+    const byFile = new Map<string, string[]>();
+    for (const task of layer) {
+      for (const sf of new Set(task.sourceFiles.map(normSource))) {
+        if (!sharedSourceFiles.has(sf)) continue;
+        const list = byFile.get(sf) ?? [];
+        list.push(task.id);
+        byFile.set(sf, list);
+      }
+    }
+    for (const ids of byFile.values()) {
+      if (ids.length <= 1) continue;
+      for (const id of ids) {
+        let peers = sameLevelPeersByTask.get(id);
+        if (!peers) {
+          peers = new Set();
+          sameLevelPeersByTask.set(id, peers);
+        }
+        for (const otherId of ids) {
+          if (otherId !== id) peers.add(otherId);
+        }
+      }
+    }
+  }
+
+  const summaries: UnitTaskOwnershipSummary[] = [];
+  for (const task of unitTasks) {
+    const normalizedSources = [...new Set(task.sourceFiles.map(normSource))];
+    if (!normalizedSources.some(sf => sharedSourceFiles.has(sf))) continue;
+    const peers = [...(sameLevelPeersByTask.get(task.id) ?? [])].sort();
+    summaries.push({
+      taskId: task.id,
+      sourceFiles: normalizedSources,
+      symbolNames: (task.symbols ?? []).map(s => s.name).slice(0, 20),
+      ...(task.totalLines !== undefined ? { totalLines: task.totalLines } : {}),
+      sameLevelPeers: peers,
+    });
+  }
+  return summaries;
 }
 
 /** Runner options for the Phase 3.5 per-unit interface-contracts dynamic subflow. */
@@ -522,6 +612,14 @@ export async function buildPhase3ContractsSubflow(
             }
           }
 
+          let unitTasks: UnitTaskOwnershipSummary[] = [];
+          const mergedTasksPath = join(planningDir, 'tasks-merged.json');
+          if (await fileExists(mergedTasksPath)) {
+            const canonicalSourceRoot = await realpath(innerCtx.config.source.path).catch(() => innerCtx.config.source.path);
+            const allTasks = await readJson<MigrationTask[]>(mergedTasksPath);
+            unitTasks = buildUnitTaskOwnershipSummaries(allTasks, unit.id, canonicalSourceRoot);
+          }
+
           const taskId = `contract-${unit.id}`;
           innerCtx.logger.info(
             `Designing target interface contracts for compilation unit "${unit.id}" ` +
@@ -557,6 +655,7 @@ export async function buildPhase3ContractsSubflow(
                 unit,
                 upstreamContracts: compactUpstreamContracts,
                 ...(upstreamContractFiles.length > 0 ? { upstreamContractFiles } : {}),
+                ...(unitTasks.length > 0 ? { unitTasks } : {}),
                 ...(buildFailure ? { buildFailure } : {}),
               },
             );
@@ -667,6 +766,9 @@ export async function buildPhase3ContractsSubflow(
             contracts: parsedData!.contracts,
             errorTypes: parsedData!.errorTypes,
             sourceFileMappings: parsedData!.sourceFileMappings ?? {},
+            ...(parsedData!.symbolTargetMappings && parsedData!.symbolTargetMappings.length > 0
+              ? { symbolTargetMappings: parsedData!.symbolTargetMappings }
+              : {}),
             ...(parsedData!.designDecisions && parsedData!.designDecisions.length > 0
               ? { designDecisions: parsedData!.designDecisions }
               : {}),
@@ -759,9 +861,12 @@ export async function buildPhase3ContractsSubflow(
         });
         if (remapped.remappedTaskCount > 0) {
           await writeJson(mergedTasksPath, remapped.tasks);
+          const symbolSuffix = remapped.symbolTargetMappingCount > 0
+            ? ` and ${remapped.symbolTargetMappingCount} symbol-scope mapping(s) (${remapped.symbolMappedTaskCount} task(s))`
+            : '';
           innerCtx.logger.info(
             `Remapped targetFiles for ${remapped.remappedTaskCount} task(s) from ` +
-            `${remapped.mappedSourceFileCount} interface-contract source file mapping(s)`,
+            `${remapped.mappedSourceFileCount} interface-contract source file mapping(s)${symbolSuffix}`,
           );
         }
       }

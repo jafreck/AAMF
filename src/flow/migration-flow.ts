@@ -48,6 +48,7 @@ import {
   buildPhase3ContractsSubflow,
   computePhase3ContractsRunnerOptions,
 } from './steps/planning.js';
+import { runPhase3ScheduleReport } from './steps/schedule-report.js';
 import { buildPhase4Subflow, computePhase4RunnerOptions } from './steps/migration.js';
 import {
   buildFinalParityCheckSubflow,
@@ -57,6 +58,7 @@ import {
   computePhase5FixRunnerOptions,
   noFixesNeeded,
   finalParityConverged,
+  resolveFinalParityLoopMaxIterations,
 } from './steps/final-parity.js';
 import {
   launchE2eTestCrafter,
@@ -100,7 +102,7 @@ export interface CreateMigrationFlowOptions {
 export function createMigrationFlow(
   options: CreateMigrationFlowOptions = {},
 ): FlowDefinition<MigrationFlowContext> {
-  const finalParityMaxIterations = resolveLoopMaxIterations(options.finalParityMaxIterations, 3);
+  const finalParityMaxIterations = resolveFinalParityLoopMaxIterations(options.finalParityMaxIterations);
   const idiomaticMaxIterations = resolveLoopMaxIterations(options.idiomaticMaxIterations, 2);
 
   return defineFlow<MigrationFlowContext>(
@@ -184,9 +186,14 @@ export function createMigrationFlow(
         }),
       ],
     }),
+    step<MigrationFlowContext>({
+      id: 'phase-3-schedule-report',
+      dependsOn: ['phase-3-contracts'],
+      run: runPhase3ScheduleReport,
+    }),
     gate<MigrationFlowContext>({
       id: 'budget-check-3',
-      dependsOn: ['phase-3-contracts'],
+      dependsOn: ['phase-3-schedule-report'],
       evaluate: budgetOk,
     }),
 

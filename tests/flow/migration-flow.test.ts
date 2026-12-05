@@ -30,6 +30,7 @@ describe('migrationFlow', () => {
     expect(ids).toContain('phase-3-reproject');
     expect(ids).toContain('phase-3-scaffold');
     expect(ids).toContain('phase-3-contracts');
+    expect(ids).toContain('phase-3-schedule-report');
     expect(ids).toContain('iterative-migration');
     expect(ids).toContain('final-parity-loop');
     expect(ids).toContain('e2e-suite-batches');
@@ -57,7 +58,8 @@ describe('migrationFlow', () => {
     expect(ids.indexOf('kb-construction')).toBeLessThan(ids.indexOf('phase-3-strategy'));
     expect(ids.indexOf('phase-3-strategy')).toBeLessThan(ids.indexOf('phase-3-scaffold'));
     expect(ids.indexOf('phase-3-scaffold')).toBeLessThan(ids.indexOf('phase-3-contracts'));
-    expect(ids.indexOf('phase-3-contracts')).toBeLessThan(ids.indexOf('budget-check-3'));
+    expect(ids.indexOf('phase-3-contracts')).toBeLessThan(ids.indexOf('phase-3-schedule-report'));
+    expect(ids.indexOf('phase-3-schedule-report')).toBeLessThan(ids.indexOf('budget-check-3'));
     expect(ids.indexOf('phase-3-contracts')).toBeLessThan(ids.indexOf('iterative-migration'));
     expect(ids.indexOf('iterative-migration')).toBeLessThan(ids.indexOf('final-parity-loop'));
     expect(ids.indexOf('final-parity-loop')).toBeLessThan(ids.indexOf('e2e-suite-batches'));
@@ -75,19 +77,21 @@ describe('migrationFlow', () => {
     const nodeMap = new Map(migrationFlow.nodes.map(n => [n.id, n]));
     expect(nodeMap.get('budget-check-2')!.dependsOn).toContain('kb-construction');
     expect(nodeMap.get('phase-3-contracts')!.dependsOn).toContain('phase-3-scaffold');
-    expect(nodeMap.get('budget-check-3')!.dependsOn).toContain('phase-3-contracts');
+    expect(nodeMap.get('phase-3-schedule-report')!.dependsOn).toContain('phase-3-contracts');
+    expect(nodeMap.get('budget-check-3')!.dependsOn).toContain('phase-3-schedule-report');
     expect(nodeMap.get('budget-check-4')!.dependsOn).toContain('iterative-migration');
   });
 
-  it('should configure final-parity-loop maxIterations from options (default 3, custom, and 0 = unlimited)', () => {
+  it('should configure final-parity-loop maxIterations as N + 1 fix rounds plus final verification pass (default 3 -> 4, custom, and 0 = unlimited)', () => {
     const getFinalParityMax = (opts?: { finalParityMaxIterations?: number }) => {
       const flow = createMigrationFlow(opts);
       const loopNode = flow.nodes.find(n => n.id === 'final-parity-loop') as { maxIterations?: number } | undefined;
       return loopNode?.maxIterations;
     };
 
-    expect(getFinalParityMax()).toBe(3);
-    expect(getFinalParityMax({ finalParityMaxIterations: 7 })).toBe(7);
+    expect(getFinalParityMax()).toBe(4);
+    expect(getFinalParityMax({ finalParityMaxIterations: 1 })).toBe(2);
+    expect(getFinalParityMax({ finalParityMaxIterations: 7 })).toBe(8);
     expect(getFinalParityMax({ finalParityMaxIterations: 0 })).toBe(Infinity);
   });
 });
@@ -118,6 +122,7 @@ describe('nodeIdToPhase', () => {
     expect(nodeIdToPhase('phase-3-scaffold')).toBe(3);
     expect(nodeIdToPhase('phase-3-contracts')).toBe(3);
     expect(nodeIdToPhase('phase-3-contracts-run')).toBe(3);
+    expect(nodeIdToPhase('phase-3-schedule-report')).toBe(3);
     expect(nodeIdToPhase('budget-check-3')).toBe(3);
   });
 
@@ -369,5 +374,124 @@ describe('post-refactor oracle verification gate in Phase 7', () => {
     const resolverInv = flowEnv.mockLauncher.invocations.find(i => i.agent === 'parity-failure-resolver');
     expect(resolverInv?.phase).toBe(7);
     expect(resolverInv?.workItemId).toBe('post-refactor-oracle-verify');
+  });
+});
+
+// ─── Phase 5 final-parity-loop Convergence ──────────────────────────────────
+
+describe('final-parity-loop convergence semantics', () => {
+  let flowEnv: FlowTestEnv | undefined;
+
+  afterEach(async () => {
+    if (flowEnv) {
+      await flowEnv.cleanup();
+      flowEnv = undefined;
+    }
+  });
+
+  function extractPhase5LoopFlow(finalParityMaxIterations: number) {
+    const full = createMigrationFlow({ finalParityMaxIterations });
+    const loopNode = full.nodes.find(n => n.id === 'final-parity-loop')!;
+    const convergenceGate = full.nodes.find(n => n.id === 'final-parity-convergence-gate')!;
+    return defineFlow<MigrationFlowContext>('phase-5-only', [
+      { ...loopNode, dependsOn: undefined } as FlowNode<MigrationFlowContext>,
+      convergenceGate,
+    ]);
+  }
+
+  it('converges cleanly with finalParityMaxIterations=1 when iteration 1 fixes and iteration 2 verifies 0 fixes', async () => {
+    let checkerCalls = 0;
+    flowEnv = await setupFlowTest(
+      async (inv) => {
+        if (inv.agent === 'final-parity-checker') {
+          checkerCalls++;
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                status: 'completed',
+                fixes: checkerCalls === 1
+                  ? [{
+                    severity: 'major',
+                    description: 'Fix missing bounds check',
+                    sourceFile: 'src/a.py',
+                    targetFile: 'src/a.ts',
+                    sourceLocation: 'src/a.py:10',
+                  }]
+                  : [],
+              },
+            },
+          });
+        }
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      {
+        target: {
+          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        },
+        pipeline: {
+          finalParity: { maxIterations: 1 },
+        },
+      },
+    );
+
+    const runner = new FlowRunner<MigrationFlowContext>();
+    const result = await runner.run(extractPhase5LoopFlow(1), flowEnv.ctx);
+
+    expect(result.status).toBe('completed');
+    expect(checkerCalls).toBe(2);
+    const fixInvocations = flowEnv.mockLauncher.invocations.filter(
+      i => i.agent === 'parity-failure-resolver' && i.phase === 5,
+    );
+    expect(fixInvocations).toHaveLength(1);
+  });
+
+  it('skips fix batches on the final verification-only pass and fails convergence when iteration 2 still finds a blocking fix', async () => {
+    let checkerCalls = 0;
+    flowEnv = await setupFlowTest(
+      async (inv) => {
+        if (inv.agent === 'final-parity-checker') {
+          checkerCalls++;
+          return makeAgentResult({
+            agent: inv.agent,
+            workItemId: inv.workItemId,
+            extensions: {
+              outputParsed: true,
+              structuredOutput: {
+                status: 'completed',
+                fixes: [{
+                  severity: 'major',
+                  description: `Remaining blocking issue #${checkerCalls}`,
+                  sourceFile: 'src/a.py',
+                  targetFile: 'src/a.ts',
+                  sourceLocation: 'src/a.py:10',
+                }],
+              },
+            },
+          });
+        }
+        return makeAgentResult({ agent: inv.agent, workItemId: inv.workItemId });
+      },
+      {
+        target: {
+          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        },
+        pipeline: {
+          finalParity: { maxIterations: 1 },
+        },
+      },
+    );
+
+    const runner = new FlowRunner<MigrationFlowContext>();
+    await expect(runner.run(extractPhase5LoopFlow(1), flowEnv.ctx)).rejects.toThrow(/final-parity-loop/);
+
+    expect(checkerCalls).toBe(2);
+    // Fix agent MUST only be invoked in Iteration 1, never in verification-only Iteration 2
+    const fixInvocations = flowEnv.mockLauncher.invocations.filter(
+      i => i.agent === 'parity-failure-resolver' && i.phase === 5,
+    );
+    expect(fixInvocations).toHaveLength(1);
   });
 });

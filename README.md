@@ -14,9 +14,10 @@ AAMF is a TypeScript runtime that orchestrates purpose-built AI agents to migrat
 
 ## Projects Ported Using AAMF
 
-| Project | Source | Target | Model | Repository |
-|---------|--------|--------|-------|------------|
-| lz4 compression library | C | Rust | claude-sonnet-4.6 | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+| Project | Source | Target | Model | Highlights | Repository |
+|---------|--------|--------|-------|------------|------------|
+| [zstd](https://github.com/facebook/zstd) 1.5.7 compression library & CLI | C (114 files) | Pure safe Rust (5 crates, 91 `.rs` files, 75.5k LOC) | `gpt-6.2-sol` / `gpt-6.2-astra` | **Zero `unsafe` code**, bit-for-bit identical compressed output (`-1`..`-19`, `-T4`, `--long`, `--train`/`-D`), 734 tests, 586.4M tokens across 11 agent roles (947 invocations) · [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
+| lz4 compression library | C | Rust | `claude-sonnet-4.6` | Bit-for-bit identical compressed output across block, HC, and frame modes | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
 
 ---
 

@@ -395,13 +395,13 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
         return defaultOutput;
       },
       beforeComplete: async (invocation) => {
-        if (invocation.agent === 'code-migrator' && invocation.phase === 5) {
+        if (invocation.agent === 'parity-failure-resolver' && invocation.phase === 5) {
           // Mutate target before failing to verify git-tree rollback restores pre-Phase-5 content.
           await writeFile(boundsPath, 'export const corruptedByFailedFix = 999;\n', 'utf-8');
         }
       },
       fail: (invocation) =>
-        invocation.agent === 'code-migrator' && invocation.phase === 5
+        invocation.agent === 'parity-failure-resolver' && invocation.phase === 5
           ? 'injected mid-Phase-5 fix application crash'
           : undefined,
     });

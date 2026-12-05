@@ -445,6 +445,13 @@ export interface MigrationTask {
   /** Target files that this task will produce or modify. */
   targetFiles: string[];
 
+  /**
+   * Optional read-only shared module facade files (e.g. `src/gc/mod.rs`) wired
+   * in Phase 3.5 for symbol-scope split-file ownership. Included in Phase 4
+   * `inputFiles` as read-only reference context, never in `targetFiles`.
+   */
+  facadeFiles?: string[];
+
   /** Reference key into the knowledge base used by this task. */
   knowledgeBaseRef: string;
 

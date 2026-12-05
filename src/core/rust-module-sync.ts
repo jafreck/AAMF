@@ -11,7 +11,7 @@
  */
 
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isExcludedManagedDir } from './target-change-set.js';
 import type { Logger } from '../logging/logger.js';
 
@@ -34,6 +34,15 @@ export interface RustModuleSyncResult {
   cratesScanned: number;
   filesUpdated: string[];
   declarationsAdded: number;
+}
+
+export interface SyncModuleTreeOptions {
+  /**
+   * When provided, only declare modules for files whose resolved path is in
+   * this set. Pre-existing undeclared files (such as profile-excluded modules
+   * whose declarations were intentionally removed) are left untouched.
+   */
+  onlyFiles?: readonly string[] | ReadonlySet<string>;
 }
 
 async function pathExistsAsFile(filePath: string): Promise<boolean> {
@@ -202,6 +211,31 @@ async function ensureModuleDeclaration(
   return true;
 }
 
+function hasPreExistingRsInModuleSubtree(
+  ancestorDir: string,
+  resolvedRsFiles: readonly string[],
+  onlyFilesSet: ReadonlySet<string>,
+  libRs: string,
+  mainRs: string,
+): boolean {
+  const resolvedAncestorDir = resolve(ancestorDir);
+  const rust2018Sibling = resolve(dirname(resolvedAncestorDir), `${basename(resolvedAncestorDir)}.rs`);
+  const isCrateRootCollision =
+    rust2018Sibling === resolve(libRs) || rust2018Sibling === resolve(mainRs);
+
+  for (const candidate of resolvedRsFiles) {
+    if (onlyFilesSet.has(candidate)) continue;
+    if (!isCrateRootCollision && candidate === rust2018Sibling) {
+      return true;
+    }
+    const rel = relative(resolvedAncestorDir, candidate);
+    if (rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Synchronize Rust `pub mod` declarations for every Cargo crate under
  * `targetRoot`. Idempotent and non-destructive: existing module declarations
@@ -210,7 +244,15 @@ async function ensureModuleDeclaration(
 export async function syncRustModuleTree(
   targetRoot: string,
   logger?: Logger,
+  options?: SyncModuleTreeOptions,
 ): Promise<RustModuleSyncResult> {
+  const onlyFilesSet = options?.onlyFiles !== undefined
+    ? new Set([...options.onlyFiles].map(file => resolve(file)))
+    : undefined;
+  if (onlyFilesSet && onlyFilesSet.size === 0) {
+    return { cratesScanned: 0, filesUpdated: [], declarationsAdded: 0 };
+  }
+
   const srcDirs = await discoverRustCrateSrcDirs(targetRoot);
   const updatedFiles = new Set<string>();
   let declarationsAdded = 0;
@@ -226,7 +268,9 @@ export async function syncRustModuleTree(
     if (!crateRootFile) continue;
 
     const rsFiles = await collectRsFiles(srcDir, srcDir);
+    const resolvedRsFiles = onlyFilesSet ? rsFiles.map(file => resolve(file)) : [];
     for (const filePath of rsFiles) {
+      if (onlyFilesSet && !onlyFilesSet.has(resolve(filePath))) continue;
       const rel = relative(srcDir, filePath).replaceAll('\\', '/');
       if (rel === 'lib.rs' || rel === 'main.rs' || rel === 'mod.rs') continue;
 
@@ -272,6 +316,20 @@ export async function syncRustModuleTree(
             ? rust2018Sibling
             : join(parentDir, 'mod.rs');
         }
+        if (onlyFilesSet && depth < moduleSegments.length - 1) {
+          const parentExists = await pathExistsAsFile(parentFile);
+          const parentAlreadyDeclares =
+            parentExists && hasModuleDeclaration(await readFile(parentFile, 'utf-8'), childIdent);
+          if (!parentAlreadyDeclares) {
+            const ancestorDir = join(srcDir, ...moduleSegments.slice(0, depth + 1));
+            if (hasPreExistingRsInModuleSubtree(ancestorDir, resolvedRsFiles, onlyFilesSet, libRs, mainRs)) {
+              logger?.warn(
+                `Skipping Rust module declaration for "${rel}": ancestor module "${moduleSegments.slice(0, depth + 1).join('::')}" is undeclared in ${basename(parentFile)} and contains pre-existing files outside the active transaction`,
+              );
+              break;
+            }
+          }
+        }
         if (await ensureModuleDeclaration(parentFile, childIdent, updatedFiles, explicitPathAttr)) {
           declarationsAdded++;
         }
@@ -302,13 +360,44 @@ export async function syncTargetModuleTree(
   targetLanguage: string,
   targetRoot: string,
   logger?: Logger,
+  options?: SyncModuleTreeOptions,
 ): Promise<RustModuleSyncResult> {
   if (targetLanguage.toLowerCase() === 'rust') {
-    return syncRustModuleTree(targetRoot, logger);
+    return syncRustModuleTree(targetRoot, logger, options);
   }
   return {
     cratesScanned: 0,
     filesUpdated: [],
     declarationsAdded: 0,
   };
+}
+
+/**
+ * Synchronize module declarations ONLY for files newly added in the currently
+ * active target transaction. Prevents serial recovery/fix phases from
+ * re-declaring pre-existing files whose module declarations an agent
+ * intentionally removed (e.g., profile-excluded legacy/platform modules).
+ */
+export async function syncTransactionAddedTargetModules(
+  targetLanguage: string,
+  targetRoot: string,
+  targetChanges?: { listAddedFilesInActiveTransaction(): Promise<string[] | undefined> },
+  logger?: Logger,
+): Promise<RustModuleSyncResult> {
+  if (targetLanguage.toLowerCase() !== 'rust') {
+    return { cratesScanned: 0, filesUpdated: [], declarationsAdded: 0 };
+  }
+  const addedFiles = await targetChanges?.listAddedFilesInActiveTransaction();
+  if (addedFiles === undefined) {
+    logger?.warn(
+      'Skipping transaction-scoped Rust module sync: no active target transaction found (failing closed to preserve excluded modules)',
+    );
+    return { cratesScanned: 0, filesUpdated: [], declarationsAdded: 0 };
+  }
+  return syncTargetModuleTree(
+    targetLanguage,
+    targetRoot,
+    logger,
+    { onlyFiles: addedFiles },
+  );
 }

@@ -180,6 +180,9 @@
         "respectCompilationUnitOrder": true,
         "maxConvergenceIterations": 3
       }
+    },
+    "finalParity": {
+      "maxIterations": 5
     }
   }
 }

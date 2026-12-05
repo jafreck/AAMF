@@ -129,10 +129,11 @@ export interface ScenarioContextHelpers {
   resolveInsideTarget(path: string): string;
   getRemediationContext(payload?: Record<string, unknown>): Record<string, unknown> | undefined;
   getTaskScope(payload?: Record<string, unknown>): Record<string, unknown> | undefined;
+  getPlanningContextFiles(compilationUnit?: string): string[];
   extractPhase4TaskInputs(
     payload: Record<string, unknown> | undefined,
     includeTaskPlanSlice: boolean,
-  ): { sourceFiles: string[]; targetFiles: string[]; inputFiles: string[] };
+  ): { sourceFiles: string[]; targetFiles: string[]; readOnlyContextFiles: string[]; inputFiles: string[] };
   buildExecutionStrategy(): ExecutionStrategy;
 }
 
@@ -211,9 +212,7 @@ export function createScenarioContextHelpers(
   const getTaskScope = (payload?: Record<string, unknown>): Record<string, unknown> | undefined =>
     isRecord(payload?.taskScope) ? (payload!.taskScope as Record<string, unknown>) : undefined;
 
-  const getPhase4ContextFiles = (taskPlanSlice?: string, compilationUnit?: string): string[] => {
-    const files: string[] = [];
-    if (taskPlanSlice) files.push(taskPlanSlice);
+  const getPlanningContextFiles = (compilationUnit?: string): string[] => {
     const unitContractSlice = compilationUnit
       ? resolveUnitContractSlicePath(paths.artifactsPlanningDir, compilationUnit)
       : undefined;
@@ -224,10 +223,22 @@ export function createScenarioContextHelpers(
       paths.strategyFile,
       paths.adjudicationResultFile,
       contractFile,
+    ];
+    const files: string[] = [];
+    for (const candidate of candidates) {
+      if (existsSync(candidate) && !files.includes(candidate)) files.push(candidate);
+    }
+    return files;
+  };
+
+  const getPhase4ContextFiles = (taskPlanSlice?: string, compilationUnit?: string): string[] => {
+    const files: string[] = [];
+    if (taskPlanSlice) files.push(taskPlanSlice);
+    files.push(...getPlanningContextFiles(compilationUnit));
+    for (const candidate of [
       join(paths.knowledgeBaseDir, 'index.md'),
       join(paths.knowledgeBaseDir, 'patterns.md'),
-    ];
-    for (const candidate of candidates) {
+    ]) {
       if (existsSync(candidate)) files.push(candidate);
     }
     return files;
@@ -239,6 +250,8 @@ export function createScenarioContextHelpers(
   ) => {
     const sourceFiles = getStringArray(payload?.sourceFiles);
     const targetFiles = getStringArray(payload?.targetFiles);
+    const readOnlyContextFiles = getStringArray(payload?.readOnlyContextFiles)
+      .filter(file => !targetFiles.includes(file));
     const taskPlanSlice =
       includeTaskPlanSlice && typeof payload?.taskPlanSlice === 'string' && payload.taskPlanSlice.length > 0
         ? payload.taskPlanSlice
@@ -247,10 +260,17 @@ export function createScenarioContextHelpers(
     const compilationUnit = typeof taskScope?.compilationUnit === 'string' && taskScope.compilationUnit.length > 0
       ? taskScope.compilationUnit
       : undefined;
+    const inputFiles = Array.from(new Set([
+      ...sourceFiles,
+      ...targetFiles,
+      ...readOnlyContextFiles,
+      ...getPhase4ContextFiles(taskPlanSlice, compilationUnit),
+    ]));
     return {
       sourceFiles,
       targetFiles,
-      inputFiles: [...sourceFiles, ...targetFiles, ...getPhase4ContextFiles(taskPlanSlice, compilationUnit)],
+      readOnlyContextFiles,
+      inputFiles,
     };
   };
 
@@ -286,6 +306,7 @@ export function createScenarioContextHelpers(
     resolveInsideTarget,
     getRemediationContext,
     getTaskScope,
+    getPlanningContextFiles,
     extractPhase4TaskInputs,
     buildExecutionStrategy,
   };
