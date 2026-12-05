@@ -15,7 +15,7 @@ import {
   type FlowNode,
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext, EpochValidationResult } from '../context.js';
-import type { CompilationUnit, MigrationTask } from '../../agents/types.js';
+import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
@@ -26,8 +26,10 @@ import {
   assertBudgetAvailable,
   assertPhaseSuccess,
   checkBudget,
+  checkParityResult,
   finalizeEpochTransaction,
   findCompletedCompilationUnits,
+  getQualityGateMode,
   loadCompilationUnits,
   raiseTerminalExhaustion,
   rebuildTargetIndexWithScip,
@@ -39,6 +41,7 @@ import {
   buildEpochMigrateBranch,
   buildEpochParityVerifyBranch,
   completePhase4Tasks,
+  enforceParityGateOutcome,
   extractPhase4FailureSummary,
   isQuarantinablePhase4Error,
   isStubsTask,
@@ -48,10 +51,15 @@ import {
   runMigrateSubstep,
   runMinorRepassSubstep,
   runParityGateSubstep,
+  runParityRecheckAttempt,
+  runParityResolveAttempt,
   runParitySubstep,
   runTestWriterSubstep,
   runTrackedPhase4TaskSubstep,
   splitTasksIntoSafeParallelBatches,
+  type EpochTaskBranchOptions,
+  type ParityRecheckRoundOutput,
+  type ParityResolveRoundOutput,
 } from './phase4-substeps.js';
 
 export const SYNC_EPOCH_FLOW_ID = 'phase-4-sync-epoch';
@@ -407,6 +415,360 @@ async function rollbackMultiBatchEpochToBaseline(
   }
 }
 
+const COMPLEXITY_RANK: Record<MigrationTask['complexity'], number> = {
+  simple: 0,
+  moderate: 1,
+  complex: 2,
+};
+
+function buildConsolidatedUnitTestTask(
+  activeUnitTasks: readonly MigrationTask[],
+  options: {
+    id: string;
+    unitLabel: string;
+    scopeDescription: string;
+  },
+): MigrationTask {
+  const representative = activeUnitTasks[0]!;
+  if (activeUnitTasks.length === 1) {
+    return representative;
+  }
+  const consolidatedTotalLines = activeUnitTasks.reduce(
+    (sum, t) => sum + (t.totalLines ?? (t.lineRange ? Math.max(0, t.lineRange.end - t.lineRange.start + 1) : 0)),
+    0,
+  );
+  return {
+    id: options.id,
+    name: `Unit tests for ${options.unitLabel} (${activeUnitTasks.map(t => t.id).join(', ')})`,
+    sourceFiles: [...new Set(activeUnitTasks.flatMap(t => t.sourceFiles))],
+    targetFiles: [...new Set(activeUnitTasks.flatMap(t => t.targetFiles))],
+    knowledgeBaseRef: [...new Set(activeUnitTasks.map(t => t.knowledgeBaseRef).filter(Boolean))].join(', '),
+    dependencies: [],
+    complexity: activeUnitTasks.reduce<MigrationTask['complexity']>(
+      (best, t) => COMPLEXITY_RANK[t.complexity] > COMPLEXITY_RANK[best] ? t.complexity : best,
+      'simple',
+    ),
+    ...(consolidatedTotalLines > 0 ? { totalLines: consolidatedTotalLines } : {}),
+    description: `Write unit tests for compilation unit "${options.unitLabel}" covering ${options.scopeDescription}: ${activeUnitTasks.map(t => t.id).join(', ')}`,
+    acceptanceCriteria: [...new Set(activeUnitTasks.flatMap(t => t.acceptanceCriteria))],
+    parityChecks: [...new Set(activeUnitTasks.flatMap(t => t.parityChecks))],
+    ...(representative.compilationUnit ? { compilationUnit: representative.compilationUnit } : {}),
+  };
+}
+
+/**
+ * Append crash-safe batch-level parity recovery round nodes for a sync-epoch stage:
+ *   For each round r = 1..maxRetries:
+ *     1. Strictly serial `parity-failure-resolver` steps across tasks still failing parity
+ *     2. Quiescent `syncTargetModuleTree` when any resolver edited files
+ *     3. Parallel read-only `parity-recheck` across repaired tasks (respecting maxParallelAgents)
+ *   Followed by per-task terminal parity-gate enforcement steps (`${stagePrefix}-parity-gate-${task.id}`).
+ */
+function appendParityRecoveryRoundNodes(
+  nodes: FlowNode<MigrationFlowContext>[],
+  options: {
+    stagePrefix: string;
+    initialDependsOn: string;
+    parityTasks: readonly MigrationTask[];
+    maxRetries: number;
+    maxParallelAgents: number;
+    isEpochSkipped: (flowContext: MigrationFlowContext) => boolean;
+    branchOptions: EpochTaskBranchOptions;
+  },
+): string {
+  const {
+    stagePrefix,
+    initialDependsOn,
+    parityTasks,
+    maxRetries,
+    maxParallelAgents,
+    isEpochSkipped,
+    branchOptions,
+  } = options;
+
+  const resolveStepId = (round: number, taskId: string) =>
+    `${stagePrefix}-parity-resolve-r${round}-${taskId}`;
+  const syncStepId = (round: number) =>
+    `${stagePrefix}-parity-sync-r${round}`;
+  const recheckParallelId = (round: number) =>
+    `${stagePrefix}-parity-recheck-r${round}`;
+  const recheckStepId = (round: number, taskId: string) =>
+    `${stagePrefix}-parity-recheck-r${round}-${taskId}`;
+  const roundNodeId = (round: number) =>
+    `${stagePrefix}-parity-round-${round}`;
+
+  const getPriorTaskRoundState = (
+    c: FlowExecutionContext<MigrationFlowContext>,
+    round: number,
+    taskId: string,
+  ): {
+    continueRecovery: boolean;
+    terminalStatus?: ParityResolveRoundOutput['status'];
+    priorAttempts?: PriorRecoveryAttempt[];
+    priorBlockingFingerprints?: string[];
+  } => {
+    const prevResolve = c.getStepOutput<ParityResolveRoundOutput>(resolveStepId(round - 1, taskId));
+    const prevRecheck = c.getStepOutput<ParityRecheckRoundOutput>(recheckStepId(round - 1, taskId));
+    if (!prevResolve) {
+      return { continueRecovery: false, terminalStatus: 'skipped' };
+    }
+    if (
+      prevResolve.status === 'passed' ||
+      prevResolve.status === 'scope-reduced' ||
+      prevResolve.status === 'halted' ||
+      prevResolve.status === 'skipped'
+    ) {
+      return { continueRecovery: false, terminalStatus: prevResolve.status };
+    }
+    if (prevResolve.status === 'retry-next') {
+      return {
+        continueRecovery: true,
+        priorAttempts: prevResolve.priorAttempts,
+        priorBlockingFingerprints: prevResolve.priorBlockingFingerprints,
+      };
+    }
+    // prevResolve.status === 'needs-recheck'
+    if (prevRecheck?.status === 'passed') {
+      return { continueRecovery: false, terminalStatus: 'passed' };
+    }
+    if (prevRecheck?.status === 'halted') {
+      return { continueRecovery: false, terminalStatus: 'halted' };
+    }
+    if (prevRecheck?.status === 'failed') {
+      return {
+        continueRecovery: true,
+        priorAttempts: prevRecheck.priorAttempts,
+        priorBlockingFingerprints: prevRecheck.blockingFingerprints,
+      };
+    }
+    return { continueRecovery: false, terminalStatus: 'skipped' };
+  };
+
+  const isTaskParityResolvedAcrossRounds = (
+    c: FlowExecutionContext<MigrationFlowContext>,
+    taskId: string,
+  ): boolean => {
+    for (let r = 1; r <= maxRetries; r++) {
+      const res = c.getStepOutput<ParityResolveRoundOutput>(resolveStepId(r, taskId));
+      if (res?.status === 'passed' || res?.status === 'scope-reduced') return true;
+      const rec = c.getStepOutput<ParityRecheckRoundOutput>(recheckStepId(r, taskId));
+      if (rec?.status === 'passed') return true;
+    }
+    return checkParityResult(c.context, taskId);
+  };
+
+  let prevId = initialDependsOn;
+  for (let round = 1; round <= maxRetries; round++) {
+    const roundNodes: FlowNode<MigrationFlowContext>[] = [];
+    let prevInRound: string | undefined;
+
+    // 1. Write phase (strictly serial / exclusive across failing tasks in this round).
+    for (const task of parityTasks) {
+      const stepId = resolveStepId(round, task.id);
+      roundNodes.push(step<MigrationFlowContext>({
+        id: stepId,
+        dependsOn: prevInRound ? [prevInRound] : undefined,
+        run: async (c): Promise<ParityResolveRoundOutput> => {
+          if (
+            isEpochSkipped(c.context) ||
+            (branchOptions.shouldSkipTask?.(task.id) ?? false) ||
+            c.context.checkpoint.isTaskQuarantined(task.id)
+          ) {
+            return { status: 'skipped' };
+          }
+          if (getQualityGateMode(c.context) !== 'enforce') {
+            return { status: 'skipped' };
+          }
+
+          let priorAttempts: PriorRecoveryAttempt[] | undefined;
+          let priorBlockingFingerprints: string[] | undefined;
+          if (round === 1) {
+            if (checkParityResult(c.context, task.id)) {
+              return { status: 'passed' };
+            }
+          } else {
+            const prev = getPriorTaskRoundState(c, round, task.id);
+            if (!prev.continueRecovery) {
+              return { status: prev.terminalStatus ?? 'skipped' };
+            }
+            if (checkParityResult(c.context, task.id)) {
+              return { status: 'passed' };
+            }
+            priorAttempts = prev.priorAttempts;
+            priorBlockingFingerprints = prev.priorBlockingFingerprints;
+          }
+
+          const outcome = await runTrackedPhase4TaskSubstep<ParityResolveRoundOutput>(
+            c,
+            task,
+            'parity-gate',
+            async () => {
+              const res = await runParityResolveAttempt(c.context, task, c.signal, {
+                attempt: round,
+                maxAttempts: maxRetries,
+                priorAttempts,
+                priorBlockingFingerprints,
+              });
+              if (res.status === 'halted') {
+                await enforceParityGateOutcome(c.context, task, maxRetries, false);
+                return { ...res, status: 'passed' };
+              }
+              return res;
+            },
+            {
+              shouldSkip: () => branchOptions.shouldSkipTask?.(task.id) ?? false,
+              onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+            },
+          );
+          return outcome ?? { status: 'halted' };
+        },
+      }));
+      prevInRound = stepId;
+    }
+
+    // 2. Quiescent module sync after all resolvers in round `round` complete.
+    const rSyncId = syncStepId(round);
+    roundNodes.push(step<MigrationFlowContext>({
+      id: rSyncId,
+      dependsOn: prevInRound ? [prevInRound] : undefined,
+      run: async (c) => {
+        if (isEpochSkipped(c.context)) return;
+        const anyModified = parityTasks.some((task) => {
+          if (
+            (branchOptions.shouldSkipTask?.(task.id) ?? false) ||
+            c.context.checkpoint.isTaskQuarantined(task.id)
+          ) {
+            return false;
+          }
+          const out = c.getStepOutput<ParityResolveRoundOutput>(resolveStepId(round, task.id));
+          return out?.resolverModifiedFiles === true
+            && (out.status === 'needs-recheck' || out.status === 'retry-next');
+        });
+        if (anyModified) {
+          await syncTargetModuleTree(
+            c.context.config.target.language,
+            c.context.config.target.outputPath,
+            c.context.logger,
+          );
+        }
+      },
+    }));
+
+    // 3. Verify phase (parallel, read-only `parity-recheck` across repaired tasks).
+    const rRecheckId = recheckParallelId(round);
+    roundNodes.push(parallel<MigrationFlowContext>({
+      id: rRecheckId,
+      dependsOn: [rSyncId],
+      concurrency: maxParallelAgents,
+      branches: Object.fromEntries(parityTasks.map(task => [
+        task.id,
+        [step<MigrationFlowContext>({
+          id: recheckStepId(round, task.id),
+          run: async (c): Promise<ParityRecheckRoundOutput> => {
+            if (
+              isEpochSkipped(c.context) ||
+              (branchOptions.shouldSkipTask?.(task.id) ?? false) ||
+              c.context.checkpoint.isTaskQuarantined(task.id)
+            ) {
+              return { status: 'skipped' };
+            }
+            const resolveOut = c.getStepOutput<ParityResolveRoundOutput>(resolveStepId(round, task.id));
+            if (!resolveOut || resolveOut.status !== 'needs-recheck') {
+              return { status: 'skipped' };
+            }
+            const outcome = await runTrackedPhase4TaskSubstep<ParityRecheckRoundOutput>(
+              c,
+              task,
+              'parity-gate',
+              async () => {
+                const res = await runParityRecheckAttempt(c.context, task, c.signal, {
+                  attempt: round,
+                  maxAttempts: maxRetries,
+                  resolveOutput: resolveOut,
+                });
+                if (res.status === 'halted') {
+                  await enforceParityGateOutcome(c.context, task, maxRetries, false);
+                  return { ...res, status: 'passed' };
+                }
+                return res;
+              },
+              {
+                shouldSkip: () => branchOptions.shouldSkipTask?.(task.id) ?? false,
+                onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+              },
+            );
+            return outcome ?? { status: 'halted' };
+          },
+        })],
+      ])),
+    }));
+
+    const rNodeId = roundNodeId(round);
+    nodes.push(conditional<MigrationFlowContext>({
+      id: rNodeId,
+      dependsOn: [prevId],
+      when: (c) => {
+        if (isEpochSkipped(c.context) || getQualityGateMode(c.context) !== 'enforce') {
+          return false;
+        }
+        if (round === 1) {
+          return parityTasks.some(
+            task => !(branchOptions.shouldSkipTask?.(task.id) ?? false)
+              && !c.context.checkpoint.isTaskQuarantined(task.id)
+              && !checkParityResult(c.context, task.id),
+          );
+        }
+        return parityTasks.some(
+          task => !(branchOptions.shouldSkipTask?.(task.id) ?? false)
+            && !c.context.checkpoint.isTaskQuarantined(task.id)
+            && getPriorTaskRoundState(c, round, task.id).continueRecovery,
+        );
+      },
+      then: roundNodes,
+    }));
+    prevId = rNodeId;
+  }
+
+  // Finalize parity gate per task (enforces exhaustion after all rounds or logs advisory warning).
+  for (const task of parityTasks) {
+    const parityGateStepId = `${stagePrefix}-parity-gate-${task.id}`;
+    nodes.push(step<MigrationFlowContext>({
+      id: parityGateStepId,
+      dependsOn: [prevId],
+      run: async (c) => {
+        if (
+          isEpochSkipped(c.context) ||
+          (branchOptions.shouldSkipTask?.(task.id) ?? false) ||
+          c.context.checkpoint.isTaskQuarantined(task.id)
+        ) {
+          return;
+        }
+        const parityPassed = isTaskParityResolvedAcrossRounds(c, task.id);
+        if (parityPassed) return;
+        if (getQualityGateMode(c.context) !== 'enforce') {
+          c.context.logger.warn(
+            `Parity check failed for ${task.id}, deferring enforcement (qualityPolicy=${c.context.config.pipeline.migration.qualityPolicy})`,
+          );
+          return;
+        }
+        await runTrackedPhase4TaskSubstep(
+          c,
+          task,
+          'parity-gate',
+          () => enforceParityGateOutcome(c.context, task, maxRetries, false),
+          {
+            shouldSkip: () => branchOptions.shouldSkipTask?.(task.id) ?? false,
+            onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+          },
+        );
+      },
+    }));
+    prevId = parityGateStepId;
+  }
+
+  return prevId;
+}
+
 /**
  * Build a sync-epoch nested flow from pre-computed epochs.
  *
@@ -434,6 +796,32 @@ export function buildSyncEpochFlow(
   const totalCompilationUnits = new Set(
     allEpochTasks.map(t => t.compilationUnit).filter((u): u is string => Boolean(u)),
   ).size;
+  const maxParityRetries = ctx.config.execution.maxRetriesPerTask;
+  const maxParallelAgents = ctx.config.execution.maxParallelAgents;
+  // Precompute compilation-unit completion boundaries across the full epoch plan
+  // for `testWriterScope === 'per-unit'`. Each named compilation unit runs
+  // `test-writer` once at the last epoch containing tasks for that unit; tasks
+  // without a `compilationUnit` fall back to the final epoch.
+  const perUnitNonStubTasks = new Map<string, MigrationTask[]>();
+  const perUnitFinalEpoch = new Map<string, number>();
+  for (let epochIdx = 0; epochIdx < epochs.length; epochIdx++) {
+    for (const task of epochs[epochIdx]!.tasks) {
+      const mapKey = task.compilationUnit !== undefined
+        ? `unit:${task.compilationUnit}`
+        : '__unassigned__';
+      if (task.compilationUnit !== undefined) {
+        perUnitFinalEpoch.set(mapKey, epochIdx);
+      }
+      if (!isStubsTask(task)) {
+        const list = perUnitNonStubTasks.get(mapKey) ?? [];
+        list.push(task);
+        perUnitNonStubTasks.set(mapKey, list);
+      }
+    }
+  }
+  if (perUnitNonStubTasks.has('__unassigned__') && epochs.length > 0) {
+    perUnitFinalEpoch.set('__unassigned__', epochs.length - 1);
+  }
   const skippedEpochs = new Set<number>();
 
   for (let e = 0; e < epochs.length; e++) {
@@ -585,31 +973,17 @@ export function buildSyncEpochFlow(
             buildEpochParityVerifyBranch(task, branchOptions),
           ])),
         }));
-        // Exclusive parity-gate runs serially as individual chained Cadre steps after
-        // read-only verification so parity-failure-resolver edits never race with sibling
-        // verifiers/resolvers and a crash/failure on task K never re-runs tasks 1..K-1.
-        let parityGatePrevId = parityVerifyId;
-        for (const task of parityTasks) {
-          const parityGateStepId = `${idPrefix}-parity-gate-${task.id}`;
-          nodes.push(step<MigrationFlowContext>({
-            id: parityGateStepId,
-            dependsOn: [parityGatePrevId],
-            run: async (c) => {
-              if (isEpochSkipped(c.context)) return;
-              await runTrackedPhase4TaskSubstep(
-                c,
-                task,
-                'parity-gate',
-                () => runParityGateSubstep(c.context, task, c.signal),
-                {
-                  shouldSkip: () => branchOptions.shouldSkipTask(task.id),
-                  onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
-                },
-              );
-            },
-          }));
-          parityGatePrevId = parityGateStepId;
-        }
+        // Batch-level parity recovery rounds: serial resolvers -> quiescent module sync
+        // -> parallel read-only parity-recheck -> terminal per-task gate enforcement.
+        const parityGatePrevId = appendParityRecoveryRoundNodes(nodes, {
+          stagePrefix: idPrefix,
+          initialDependsOn: parityVerifyId,
+          parityTasks,
+          maxRetries: maxParityRetries,
+          maxParallelAgents,
+          isEpochSkipped,
+          branchOptions,
+        });
         nodes.push(step<MigrationFlowContext>({
           id: tasksId,
           dependsOn: [parityGatePrevId],
@@ -700,29 +1074,15 @@ export function buildSyncEpochFlow(
             ])),
           }));
 
-          let parityGatePrevId = batchParityVerifyId;
-          for (const task of parityTasks) {
-            const parityGateStepId = `${idPrefix}-tasks-batch-${batchIndex}-parity-gate-${task.id}`;
-            nodes.push(step<MigrationFlowContext>({
-              id: parityGateStepId,
-              dependsOn: [parityGatePrevId],
-              run: async (c) => {
-                if (isEpochSkipped(c.context)) return;
-                await runTrackedPhase4TaskSubstep(
-                  c,
-                  task,
-                  'parity-gate',
-                  () => runParityGateSubstep(c.context, task, c.signal),
-                  {
-                    shouldSkip: () => branchOptions.shouldSkipTask(task.id),
-                    onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
-                  },
-                );
-              },
-            }));
-            parityGatePrevId = parityGateStepId;
-          }
-          batchAcceptDependsOn = parityGatePrevId;
+          batchAcceptDependsOn = appendParityRecoveryRoundNodes(nodes, {
+            stagePrefix: `${idPrefix}-tasks-batch-${batchIndex}`,
+            initialDependsOn: batchParityVerifyId,
+            parityTasks,
+            maxRetries: maxParityRetries,
+            maxParallelAgents,
+            isEpochSkipped,
+            branchOptions,
+          });
         }
 
         nodes.push(step<MigrationFlowContext>({
@@ -1115,10 +1475,45 @@ export function buildSyncEpochFlow(
     }));
 
     // Exclusive post-compilation test-writer stage: individual chained Cadre
-    // steps (per-task or per-epoch-unit) so a crash/failure on step K never
-    // re-runs steps 1..K-1 on resume.
+    // steps (per-task, per-epoch-unit, or per-unit) so a crash/failure on step K
+    // never re-runs steps 1..K-1 on resume.
     let testWriterPrevId = checkId;
-    if (ctx.config.pipeline.migration.testWriterScope === 'per-epoch-unit') {
+    const testWriterScope = ctx.config.pipeline.migration.testWriterScope;
+    if (testWriterScope === 'per-unit') {
+      for (const [mapKey, unitTasks] of perUnitNonStubTasks.entries()) {
+        if (perUnitFinalEpoch.get(mapKey) !== e) continue;
+        const unitLabel = unitTasks[0]!.compilationUnit ?? 'default';
+        const safeUnitSlug = unitLabel.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const stepId = `${idPrefix}-test-writer-unit-${mapKey === '__unassigned__' ? 'unassigned' : safeUnitSlug}`;
+        nodes.push(step<MigrationFlowContext>({
+          id: stepId,
+          dependsOn: [testWriterPrevId],
+          run: async (c) => {
+            if (isEpochSkipped(c.context)) return;
+            // Include all non-stub, non-quarantined tasks for this unit across its
+            // epochs (earlier epochs' tasks are already in completedTasks).
+            const activeUnitTasks = unitTasks.filter(
+              t => !c.context.checkpoint.isTaskQuarantined(t.id),
+            );
+            if (activeUnitTasks.length === 0) return;
+
+            const activeEpochTasks = getActiveEpochTasks(c.context, epochTasks);
+            const activeEpochTaskIds = new Set(activeEpochTasks.map(t => t.id));
+            const representative = activeUnitTasks.find(t => activeEpochTaskIds.has(t.id))
+              ?? activeEpochTasks[0]
+              ?? activeUnitTasks[0]!;
+            const consolidatedTask = buildConsolidatedUnitTestTask(activeUnitTasks, {
+              id: `${idPrefix}-unit-${safeUnitSlug}`,
+              unitLabel,
+              scopeDescription: 'unit tasks',
+            });
+            await runEpochExclusiveStep(c, representative, 'test-writer', () =>
+              runTestWriterSubstep(c.context, consolidatedTask, c.signal));
+          },
+        }));
+        testWriterPrevId = stepId;
+      }
+    } else if (testWriterScope === 'per-epoch-unit') {
       const nonStubTasks = epochTasks.filter(t => !isStubsTask(t));
       const byUnit = new Map<string, MigrationTask[]>();
       for (const task of nonStubTasks) {
@@ -1129,11 +1524,6 @@ export function buildSyncEpochFlow(
         list.push(task);
         byUnit.set(mapKey, list);
       }
-      const complexityRank: Record<MigrationTask['complexity'], number> = {
-        simple: 0,
-        moderate: 1,
-        complex: 2,
-      };
       for (const [mapKey, unitTasks] of byUnit.entries()) {
         const unitLabel = unitTasks[0]!.compilationUnit ?? 'default';
         const safeUnitSlug = unitLabel.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -1150,29 +1540,11 @@ export function buildSyncEpochFlow(
             if (activeUnitTasks.length === 0) return;
 
             const representative = activeUnitTasks[0]!;
-            const consolidatedTotalLines = activeUnitTasks.reduce(
-              (sum, t) => sum + (t.totalLines ?? (t.lineRange ? Math.max(0, t.lineRange.end - t.lineRange.start + 1) : 0)),
-              0,
-            );
-            const consolidatedTask: MigrationTask = activeUnitTasks.length === 1
-              ? representative
-              : {
-                  id: `${idPrefix}-unit-${safeUnitSlug}`,
-                  name: `Unit tests for ${unitLabel} (${activeUnitTasks.map(t => t.id).join(', ')})`,
-                  sourceFiles: [...new Set(activeUnitTasks.flatMap(t => t.sourceFiles))],
-                  targetFiles: [...new Set(activeUnitTasks.flatMap(t => t.targetFiles))],
-                  knowledgeBaseRef: [...new Set(activeUnitTasks.map(t => t.knowledgeBaseRef).filter(Boolean))].join(', '),
-                  dependencies: [],
-                  complexity: activeUnitTasks.reduce<MigrationTask['complexity']>(
-                    (best, t) => complexityRank[t.complexity] > complexityRank[best] ? t.complexity : best,
-                    'simple',
-                  ),
-                  ...(consolidatedTotalLines > 0 ? { totalLines: consolidatedTotalLines } : {}),
-                  description: `Write unit tests for compilation unit "${unitLabel}" covering epoch ${e} tasks: ${activeUnitTasks.map(t => t.id).join(', ')}`,
-                  acceptanceCriteria: [...new Set(activeUnitTasks.flatMap(t => t.acceptanceCriteria))],
-                  parityChecks: [...new Set(activeUnitTasks.flatMap(t => t.parityChecks))],
-                  ...(representative.compilationUnit ? { compilationUnit: representative.compilationUnit } : {}),
-                };
+            const consolidatedTask = buildConsolidatedUnitTestTask(activeUnitTasks, {
+              id: `${idPrefix}-unit-${safeUnitSlug}`,
+              unitLabel,
+              scopeDescription: `epoch ${e} tasks`,
+            });
             await runEpochExclusiveStep(c, representative, 'test-writer', () =>
               runTestWriterSubstep(c.context, consolidatedTask, c.signal));
           },

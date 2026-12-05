@@ -2397,4 +2397,743 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       ],
     });
   });
+
+  // ─── Issue #342: Parallel parity-recheck & per-unit test-writer ───────
+
+  it('runs parity-failure-resolver strictly serially, syncs modules once, then runs parity-recheck in parallel with forwarded metadata', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['crates/core/src/a.rs'] },
+      { ...makeTask('task-b'), targetFiles: ['crates/core/src/b.rs'] },
+      { ...makeTask('task-c'), targetFiles: ['crates/core/src/c.rs'] },
+    ];
+    const events: string[] = [];
+    const seenInitialParity = new Set<string>();
+    const recheckContexts = new Map<string, Record<string, unknown>>();
+    const recheckExtensions = new Map<string, Record<string, unknown>>();
+    const libRsAtRecheck = new Map<string, string>();
+    let activeResolvers = 0;
+    let maxConcurrentResolvers = 0;
+    let activeRechecks = 0;
+    let maxConcurrentRechecks = 0;
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'parity-verifier') {
+          if (!seenInitialParity.has(inv.workItemId)) {
+            seenInitialParity.add(inv.workItemId);
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                structuredOutput: {
+                  status: 'completed',
+                  taskId: inv.workItemId,
+                  outputFiles: [],
+                  parity: 'partial',
+                  issues: [{ severity: 'major', description: `missing edge case in ${inv.workItemId}`, details: 'd', sourceLocation: `${inv.workItemId}:10` }],
+                },
+              },
+            };
+          }
+          // parity-recheck round
+          activeRechecks++;
+          maxConcurrentRechecks = Math.max(maxConcurrentRechecks, activeRechecks);
+          events.push(`recheck-start:${inv.workItemId}`);
+          libRsAtRecheck.set(
+            inv.workItemId,
+            await readFile(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'lib.rs'), 'utf-8'),
+          );
+          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+            payload?: Record<string, unknown>;
+          };
+          recheckContexts.set(inv.workItemId, ctxJson.payload ?? {});
+          recheckExtensions.set(inv.workItemId, { ...(inv.extensions ?? {}) });
+          await new Promise(r => setTimeout(r, 35));
+          events.push(`recheck-end:${inv.workItemId}`);
+          activeRechecks--;
+          return base;
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          activeResolvers++;
+          maxConcurrentResolvers = Math.max(maxConcurrentResolvers, activeResolvers);
+          events.push(`resolver-start:${inv.workItemId}`);
+          const targetRel = tasks.find(t => t.id === inv.workItemId)!.targetFiles[0]!;
+          await writeFile(join(env.ctx.config.target.outputPath, targetRel), `pub fn ${inv.workItemId.replace('-', '_')}() {}\n`);
+          await new Promise(r => setTimeout(r, 10));
+          events.push(`resolver-end:${inv.workItemId}`);
+          activeResolvers--;
+          return {
+            ...base,
+            extensions: {
+              outputParsed: true,
+              structuredStatus: 'completed',
+              outputFiles: [targetRel],
+              structuredOutput: {
+                status: 'completed',
+                outputFiles: [targetRel],
+                taskId: inv.workItemId,
+                failureType: 'parity',
+                strategyApplied: `fixed ${inv.workItemId}`,
+                attempts: 1,
+                scopeReduced: false,
+                notes: `patched ${targetRel}`,
+              },
+            },
+          };
+        }
+        return base;
+      },
+      tasks,
+      {
+        target: { language: 'rust', buildCommand: undefined, testCommand: undefined },
+        execution: { maxParallelAgents: 4, maxRetriesPerTask: 3 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
+        },
+      },
+    );
+
+    await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src'), { recursive: true });
+    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'core', 'Cargo.toml'), '[package]\nname = "core"\nversion = "0.1.0"\n');
+    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'lib.rs'), '');
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    // Resolvers MUST remain strictly serial/exclusive
+    expect(maxConcurrentResolvers).toBe(1);
+    // Read-only parity-recheck MUST run in parallel across tasks in the round
+    expect(maxConcurrentRechecks).toBeGreaterThan(1);
+
+    // Every resolver finishes before ANY recheck starts
+    const lastResolverEnd = Math.max(
+      events.indexOf('resolver-end:task-a'),
+      events.indexOf('resolver-end:task-b'),
+      events.indexOf('resolver-end:task-c'),
+    );
+    const firstRecheckStart = events.findIndex(e => e.startsWith('recheck-start:'));
+    expect(firstRecheckStart).toBeGreaterThan(lastResolverEnd);
+
+    // Rust module tree was synced AFTER resolvers and BEFORE parallel rechecks began
+    for (const task of tasks) {
+      const libRs = libRsAtRecheck.get(task.id) ?? '';
+      expect(libRs).toContain('pub mod a;');
+      expect(libRs).toContain('pub mod b;');
+      expect(libRs).toContain('pub mod c;');
+    }
+
+    // Exact metadata forwarding on parity-recheck
+    for (const task of tasks) {
+      expect(recheckExtensions.get(task.id)).toMatchObject({
+        attemptNumber: 2,
+        maxAttempts: 4,
+        invocationReason: 'parity-recheck',
+      });
+      expect(recheckContexts.get(task.id)).toMatchObject({
+        lastResolution: { strategyApplied: `fixed ${task.id}`, notes: `patched ${task.targetFiles[0]}` },
+        modifiedFiles: [task.targetFiles[0]],
+        priorIssues: [expect.objectContaining({ severity: 'major', description: `missing edge case in ${task.id}` })],
+      });
+    }
+  });
+
+  it('converges across multiple parity recovery rounds in multi-batch epochs, skipping resolved tasks and forwarding priorAttempts', async () => {
+    // Batch 0 (level 0): task-a, task-b; Batch 1 (level 1): task-c depends on task-a
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
+      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
+      { ...makeTask('task-c', ['task-a']), targetFiles: ['src/c.ts'] },
+    ];
+    const resolverCounts: Record<string, number> = {};
+    const parityCounts: Record<string, number> = {};
+    let taskBRound2ResolverCtx: Record<string, unknown> | undefined;
+    let taskBRound2RecheckCtx: Record<string, unknown> | undefined;
+    let taskBRound2RecheckExt: Record<string, unknown> | undefined;
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'parity-verifier') {
+          parityCounts[inv.workItemId] = (parityCounts[inv.workItemId] ?? 0) + 1;
+          const callNo = parityCounts[inv.workItemId]!;
+          if (inv.workItemId === 'task-a' && callNo === 1) {
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                structuredOutput: {
+                  status: 'completed',
+                  taskId: 'task-a',
+                  outputFiles: [],
+                  parity: 'partial',
+                  issues: [{ severity: 'major', description: 'issue-a-1', details: 'd', sourceLocation: 'a:1' }],
+                },
+              },
+            };
+          }
+          if (inv.workItemId === 'task-b' && callNo <= 2) {
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                structuredOutput: {
+                  status: 'completed',
+                  taskId: 'task-b',
+                  outputFiles: [],
+                  parity: 'partial',
+                  issues: [{ severity: 'major', description: `issue-b-${callNo}`, details: 'd', sourceLocation: `b:${callNo}` }],
+                },
+              },
+            };
+          }
+          if (inv.workItemId === 'task-b' && callNo === 3) {
+            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+              payload?: Record<string, unknown>;
+            };
+            taskBRound2RecheckCtx = ctxJson.payload;
+            taskBRound2RecheckExt = { ...(inv.extensions ?? {}) };
+          }
+          return base;
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          resolverCounts[inv.workItemId] = (resolverCounts[inv.workItemId] ?? 0) + 1;
+          const attempt = resolverCounts[inv.workItemId]!;
+          if (inv.workItemId === 'task-b' && attempt === 2) {
+            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+              payload?: Record<string, unknown>;
+            };
+            taskBRound2ResolverCtx = ctxJson.payload;
+          }
+          return {
+            ...base,
+            extensions: {
+              outputParsed: true,
+              structuredStatus: 'completed',
+              outputFiles: [`src/${inv.workItemId === 'task-a' ? 'a' : 'b'}.ts`],
+              structuredOutput: {
+                status: 'completed',
+                outputFiles: [`src/${inv.workItemId === 'task-a' ? 'a' : 'b'}.ts`],
+                taskId: inv.workItemId,
+                failureType: 'parity',
+                strategyApplied: `strategy-${inv.workItemId}-r${attempt}`,
+                attempts: attempt,
+                scopeReduced: false,
+                notes: `notes-${inv.workItemId}-r${attempt}`,
+              },
+            },
+          };
+        }
+        return base;
+      },
+      tasks,
+      {
+        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+        execution: { maxParallelAgents: 4, maxRetriesPerTask: 3 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
+        },
+      },
+    );
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    // task-a converged in round 1 (1 resolver, 2 parity calls: initial + round 1 recheck)
+    expect(resolverCounts['task-a']).toBe(1);
+    expect(parityCounts['task-a']).toBe(2);
+    // task-b converged in round 2 (2 resolvers, 3 parity calls: initial + r1 recheck + r2 recheck)
+    expect(resolverCounts['task-b']).toBe(2);
+    expect(parityCounts['task-b']).toBe(3);
+    // task-c passed initial parity with 0 resolvers
+    expect(resolverCounts['task-c']).toBeUndefined();
+    expect(parityCounts['task-c']).toBe(1);
+
+    // Round 2 resolver and recheck for task-b received accumulated priorAttempts from Round 1
+    const remCtx = taskBRound2ResolverCtx?.remediationContext as { priorAttempts?: Array<Record<string, unknown>> } | undefined;
+    expect(remCtx?.priorAttempts).toHaveLength(1);
+    expect(remCtx?.priorAttempts?.[0]).toMatchObject({
+      attempt: 1,
+      strategyApplied: 'strategy-task-b-r1',
+      resolverNotes: 'notes-task-b-r1',
+      unresolvedIssues: ['issue-b-2'],
+    });
+    expect(taskBRound2RecheckExt).toMatchObject({
+      attemptNumber: 3,
+      maxAttempts: 4,
+      invocationReason: 'parity-recheck',
+    });
+    expect(taskBRound2RecheckCtx).toMatchObject({
+      lastResolution: { strategyApplied: 'strategy-task-b-r2', notes: 'notes-task-b-r2' },
+      modifiedFiles: ['src/b.ts'],
+      priorAttempts: [expect.objectContaining({ attempt: 1, strategyApplied: 'strategy-task-b-r1' })],
+    });
+  });
+
+  it('enforces scopeReduced short-circuit, zero-edit quarantine replay, and stagnation circuit breaker across parity rounds', async () => {
+    // Part A: task-scope gets scopeReduced: true (skips recheck); task-zero makes zero edits under quarantine -> quarantined while task-scope replays cleanly
+    const tasksA: MigrationTask[] = [
+      { ...makeTask('task-scope'), targetFiles: ['src/scope.ts'] },
+      { ...makeTask('task-zero'), targetFiles: ['src/zero.ts'] },
+    ];
+    const parityCallsA: Record<string, number> = {};
+    const resolverCallsA: Record<string, number> = {};
+    const failingParityIssue = (taskId: string) => ({
+      outputParsed: true,
+      structuredStatus: 'completed' as const,
+      structuredOutput: {
+        status: 'completed',
+        taskId,
+        outputFiles: [],
+        parity: 'partial',
+        issues: [{ severity: 'major', description: `blocking-${taskId}`, details: 'd', sourceLocation: `${taskId}:1` }],
+      },
+    });
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'parity-verifier') {
+          parityCallsA[inv.workItemId] = (parityCallsA[inv.workItemId] ?? 0) + 1;
+          return { ...base, extensions: failingParityIssue(inv.workItemId) };
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          resolverCallsA[inv.workItemId] = (resolverCallsA[inv.workItemId] ?? 0) + 1;
+          if (inv.workItemId === 'task-scope') {
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                outputFiles: [],
+                structuredOutput: {
+                  status: 'completed',
+                  outputFiles: [],
+                  taskId: 'task-scope',
+                  failureType: 'parity',
+                  strategyApplied: 'out-of-scope',
+                  attempts: 1,
+                  scopeReduced: true,
+                },
+              },
+            };
+          }
+          // task-zero makes zero edits and fails -> halts immediately without round 2/3
+          return {
+            ...base,
+            success: false,
+            exitCode: 1,
+            error: 'could not resolve',
+            extensions: { outputParsed: false, outputFiles: [] },
+          };
+        }
+        return base;
+      },
+      tasksA,
+      {
+        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+        execution: { maxParallelAgents: 4, maxRetriesPerTask: 3 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'quarantine',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
+        },
+      },
+    );
+
+    const resA = await runPhase4(env);
+    expect(resA.status).toBe('completed');
+    // task-zero halted after 1 resolver attempt (never ran rounds 2-3 or recheck) and was quarantined
+    expect(resolverCallsA['task-zero']).toBe(1);
+    expect(parityCallsA['task-zero']).toBe(1);
+    expect(env.checkpoint.isTaskQuarantined('task-zero')).toBe(true);
+    // task-scope short-circuited via scopeReduced (no parity-recheck in either initial pass or clean replay)
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-scope']);
+    expect(parityCallsA['task-scope']).toBe(2); // 1 initial + 1 replay initial, 0 rechecks
+    await env.cleanup();
+
+    // Part B: Stagnation on round 2 halts immediately without running rounds 3-4
+    const tasksB: MigrationTask[] = [{ ...makeTask('task-stag'), targetFiles: ['src/stag.ts'] }];
+    let stagResolvers = 0;
+    let stagParities = 0;
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'parity-verifier') {
+          stagParities++;
+          return {
+            ...base,
+            extensions: {
+              outputParsed: true,
+              structuredStatus: 'completed',
+              structuredOutput: {
+                status: 'completed',
+                taskId: 'task-stag',
+                outputFiles: [],
+                parity: 'partial',
+                issues: [{ severity: 'major', description: 'identical unchanging bug', details: 'd', sourceLocation: 'stag.c:42' }],
+              },
+            },
+          };
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          stagResolvers++;
+          return {
+            ...base,
+            extensions: {
+              outputParsed: true,
+              structuredStatus: 'completed',
+              outputFiles: ['src/stag.ts'],
+              structuredOutput: {
+                status: 'completed',
+                outputFiles: ['src/stag.ts'],
+                taskId: 'task-stag',
+                failureType: 'parity',
+                strategyApplied: `attempt-${stagResolvers}`,
+                attempts: stagResolvers,
+                scopeReduced: false,
+              },
+            },
+          };
+        }
+        return base;
+      },
+      tasksB,
+      {
+        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+        execution: { maxParallelAgents: 2, maxRetriesPerTask: 4 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'halt',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
+        },
+      },
+    );
+
+    await expect(runPhase4(env)).rejects.toThrow(/parity-non-minor-exhausted/);
+    // Stopped at round 2 stagnation instead of running rounds 3 and 4
+    expect(stagResolvers).toBe(2);
+    expect(stagParities).toBe(3); // 1 initial + round 1 recheck + round 2 recheck
+  });
+
+  it('resumes cleanly mid-round without re-running already-completed resolvers or sibling parity-rechecks', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
+      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
+    ];
+    const resolverCalls: Record<string, number> = {};
+    const recheckCalls: Record<string, number> = {};
+    const seenInitial = new Set<string>();
+    let failTaskBRecheckOnce = true;
+    let resumedTaskBRecheckCtx: Record<string, unknown> | undefined;
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'parity-verifier') {
+          if (!seenInitial.has(inv.workItemId)) {
+            seenInitial.add(inv.workItemId);
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                structuredOutput: {
+                  status: 'completed',
+                  taskId: inv.workItemId,
+                  outputFiles: [],
+                  parity: 'partial',
+                  issues: [{ severity: 'major', description: `bug-${inv.workItemId}`, details: 'd', sourceLocation: `${inv.workItemId}:1` }],
+                },
+              },
+            };
+          }
+          recheckCalls[inv.workItemId] = (recheckCalls[inv.workItemId] ?? 0) + 1;
+          if (inv.workItemId === 'task-b' && failTaskBRecheckOnce) {
+            // Let task-a finish its parallel recheck first before simulating crash on task-b
+            await new Promise(r => setTimeout(r, 25));
+            failTaskBRecheckOnce = false;
+            return {
+              ...base,
+              success: false,
+              exitCode: 1,
+              error: 'simulated crash during task-b recheck',
+              extensions: { outputParsed: false },
+            };
+          }
+          if (inv.workItemId === 'task-b') {
+            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+              payload?: Record<string, unknown>;
+            };
+            resumedTaskBRecheckCtx = ctxJson.payload;
+          }
+          return base;
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          resolverCalls[inv.workItemId] = (resolverCalls[inv.workItemId] ?? 0) + 1;
+          return {
+            ...base,
+            extensions: {
+              outputParsed: true,
+              structuredStatus: 'completed',
+              outputFiles: [`src/${inv.workItemId === 'task-a' ? 'a' : 'b'}.ts`],
+              structuredOutput: {
+                status: 'completed',
+                outputFiles: [`src/${inv.workItemId === 'task-a' ? 'a' : 'b'}.ts`],
+                taskId: inv.workItemId,
+                failureType: 'parity',
+                strategyApplied: `resolved-${inv.workItemId}`,
+                attempts: 1,
+                scopeReduced: false,
+                notes: `persisted-note-${inv.workItemId}`,
+              },
+            },
+          };
+        }
+        return base;
+      },
+      tasks,
+      {
+        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxParallelAgents: 4, maxRetriesPerTask: 2 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'halt',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
+        },
+      },
+    );
+
+    // Run 1 crashes during task-b's round-1 parity-recheck after both resolvers and task-a's recheck finished
+    await expect(runPhase4(env)).rejects.toThrow(/simulated crash during task-b recheck/);
+    expect(resolverCalls).toEqual({ 'task-a': 1, 'task-b': 1 });
+    expect(recheckCalls['task-a']).toBe(1);
+    expect(recheckCalls['task-b']).toBe(1);
+
+    // Simulate process restart: reload checkpoint and clear in-memory parityResults
+    await env.checkpoint.load(env.ctx.config.projectName);
+    env.ctx.parityResults.clear();
+
+    // Run 2 resumes: skips both completed resolvers and task-a's completed recheck, runs ONLY task-b's recheck!
+    const run2 = await runPhase4(env);
+    expect(run2.status).toBe('completed');
+    expect(resolverCalls).toEqual({ 'task-a': 1, 'task-b': 1 });
+    expect(recheckCalls['task-a']).toBe(1);
+    expect(recheckCalls['task-b']).toBe(2);
+    // Persisted resolver metadata from Run 1 was preserved across resume into Run 2's recheck
+    expect(resumedTaskBRecheckCtx).toMatchObject({
+      lastResolution: { strategyApplied: 'resolved-task-b', notes: 'persisted-note-task-b' },
+      modifiedFiles: ['src/b.ts'],
+    });
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-a', 'task-b']);
+  });
+
+  it('runs test-writer once per completed compilation unit at its final epoch boundary when testWriterScope is per-unit', async () => {
+    // Unit DAG: core (spans epochs 0 & 1) and util (epoch 0 only) -> api (epoch 2)
+    const tasks: MigrationTask[] = [
+      {
+        ...makeTask('core-stubs'),
+        name: '[stubs] core types',
+        sourceFiles: ['src/core_types.h'],
+        targetFiles: ['crates/core/src/types.rs'],
+        compilationUnit: 'core',
+      },
+      {
+        ...makeTask('core-1'),
+        sourceFiles: ['src/core1.c'],
+        targetFiles: ['crates/core/src/core1.rs'],
+        compilationUnit: 'core',
+      },
+      {
+        ...makeTask('util-1'),
+        sourceFiles: ['src/util1.c'],
+        targetFiles: ['crates/util/src/util1.rs'],
+        compilationUnit: 'util',
+      },
+      {
+        ...makeTask('core-2', ['core-1']),
+        sourceFiles: ['src/core2.c'],
+        targetFiles: ['crates/core/src/core2.rs'],
+        compilationUnit: 'core',
+      },
+      {
+        ...makeTask('api-1', ['core-2', 'util-1']),
+        sourceFiles: ['src/api1.c'],
+        targetFiles: ['crates/api/src/api1.rs'],
+        compilationUnit: 'api',
+      },
+    ];
+    const units = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core_types.h', 'src/core1.c', 'src/core2.c'], dependsOn: [] },
+      { id: 'util', name: 'Util', targetPath: 'crates/util', sourceFiles: ['src/util1.c'], dependsOn: [] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['src/api1.c'], dependsOn: ['core', 'util'] },
+    ];
+
+    const timeline: string[] = [];
+    const testWriterPayloads: Array<{ workItemId: string; payload: Record<string, unknown> }> = [];
+    const executedCommands: string[] = [];
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        if (inv.agent === 'code-migrator') {
+          timeline.push(`migrate:${inv.workItemId}`);
+        }
+        if (inv.agent === 'test-writer') {
+          timeline.push(`test-writer:${inv.workItemId}`);
+          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+            payload?: Record<string, unknown>;
+          };
+          testWriterPayloads.push({ workItemId: inv.workItemId, payload: ctxJson.payload ?? {} });
+        }
+        return createMockLauncher()(inv);
+      },
+      tasks,
+      {
+        target: {
+          language: 'rust',
+          buildCommand: 'cargo build',
+          testCommand: 'cargo test',
+          unitBuildCommand: 'cargo check -p {unit}',
+          unitTestCommand: 'cargo test -p {unit}',
+        },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            testWriterScope: 'per-unit',
+            epochs: {
+              levelsPerSync: 1,
+              testEveryNEpochs: 1,
+              preferCompilationUnitClosure: false,
+              respectCompilationUnitOrder: true,
+              maxConvergenceIterations: 1,
+            },
+          },
+        },
+      },
+    );
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify(units, null, 2),
+    );
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args) => {
+      executedCommands.push(`${cmd} ${(args ?? []).join(' ')}`.trim());
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+
+      // Exactly 3 test-writer invocations: 1 for util (epoch 0), 1 for core (epoch 1), 1 for api (epoch 2)
+      expect(testWriterPayloads).toHaveLength(3);
+
+      // Epoch 0 ran test-writer for util only (core deferred until epoch 1)
+      expect(testWriterPayloads[0]!.workItemId).toBe('util-1');
+      expect(testWriterPayloads[0]!.payload).toMatchObject({
+        sourceFiles: ['src/util1.c'],
+        targetFiles: ['crates/util/src/util1.rs'],
+        testCommand: 'cargo test -p util',
+      });
+
+      // Epoch 1 ran test-writer once for core covering both core-1 and core-2 (excluding core-stubs)
+      expect(testWriterPayloads[1]!.workItemId).toBe('epoch-1-unit-core');
+      expect(testWriterPayloads[1]!.payload).toMatchObject({
+        sourceFiles: ['src/core1.c', 'src/core2.c'],
+        targetFiles: ['crates/core/src/core1.rs', 'crates/core/src/core2.rs'],
+        testCommand: 'cargo test -p core',
+      });
+
+      // Core test-writer ran BEFORE downstream api migration started
+      const coreTestWriterIdx = timeline.indexOf('test-writer:epoch-1-unit-core');
+      const apiMigrateIdx = timeline.indexOf('migrate:api-1');
+      expect(coreTestWriterIdx).toBeGreaterThan(-1);
+      expect(apiMigrateIdx).toBeGreaterThan(coreTestWriterIdx);
+
+      // Epoch 2 ran test-writer once for api
+      expect(testWriterPayloads[2]!.workItemId).toBe('api-1');
+      expect(testWriterPayloads[2]!.payload).toMatchObject({
+        sourceFiles: ['src/api1.c'],
+        targetFiles: ['crates/api/src/api1.rs'],
+        testCommand: 'cargo test -p api',
+      });
+
+      // Build/test validation commands still ran across all 3 epoch boundaries
+      expect(executedCommands.some(c => c.includes('cargo check -p core'))).toBe(true);
+      expect(executedCommands.some(c => c.includes('cargo test -p core'))).toBe(true);
+      expect(executedCommands.some(c => c.includes('cargo build'))).toBe(true);
+      expect(executedCommands.some(c => c.includes('cargo test'))).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('falls back to final epoch for unassigned tasks and excludes quarantined tasks in testWriterScope per-unit', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('u-1'), sourceFiles: ['src/u1.c'], targetFiles: ['src/u1.ts'] },
+      { ...makeTask('u-bad'), sourceFiles: ['src/bad.c'], targetFiles: ['src/bad.ts'] },
+      { ...makeTask('u-2', ['u-1']), sourceFiles: ['src/u2.c'], targetFiles: ['src/u2.ts'] },
+    ];
+    const testWriterPayloads: Array<{ workItemId: string; payload: Record<string, unknown> }> = [];
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        if (inv.workItemId === 'u-bad' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
+          const base = await createMockLauncher()(inv);
+          return { ...base, success: false, exitCode: 1, error: 'u-bad failed' };
+        }
+        if (inv.agent === 'test-writer') {
+          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+            payload?: Record<string, unknown>;
+          };
+          testWriterPayloads.push({ workItemId: inv.workItemId, payload: ctxJson.payload ?? {} });
+        }
+        return createMockLauncher()(inv);
+      },
+      tasks,
+      {
+        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxRetriesPerTask: 1 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'quarantine',
+            testWriterScope: 'per-unit',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
+        },
+      },
+    );
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(env.checkpoint.isTaskQuarantined('u-bad')).toBe(true);
+    // Ran once at final epoch (epoch 1) covering u-1 + u-2, excluding quarantined u-bad
+    expect(testWriterPayloads).toHaveLength(1);
+    expect(testWriterPayloads[0]!.workItemId).toBe('epoch-1-unit-default');
+    expect(testWriterPayloads[0]!.payload).toMatchObject({
+      sourceFiles: ['src/u1.c', 'src/u2.c'],
+      targetFiles: ['src/u1.ts', 'src/u2.ts'],
+    });
+  });
 });
