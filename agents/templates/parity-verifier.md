@@ -15,10 +15,12 @@ When `taskScope` is absent, apply full source-to-target parity analysis as descr
 
 ## Input Contract
 
+**When an inlined task assignment and/or hoisted `Shared Reference Context` is included in this invocation**, use it directly — do **not** call `view` on `context.json` or re-read hoisted reference files from disk unless spillover to `contextPath` or size omission is explicitly noted; otherwise read `contextPath` from disk before acting.
+
 - `payload.sourceFiles`: every source file in the migration task.
 - `payload.targetFiles`: every corresponding target file in the migration task.
 - `payload.readOnlyContextFiles` (optional): shared Phase 3.5 module facade/type-definition files wired for split-file symbol-scope ownership; read them to verify shared types, fields, and re-exports alongside `payload.targetFiles`.
-- `inputFiles`: both complete arrays plus the migration strategy (`strategy.md`, and `adjudication-result.md` when present), the authoritative cross-unit target API contract (`interface-contracts.md` or per-unit contract slice, when present), and knowledge base docs (`knowledge-base/index.md`, and `knowledge-base/patterns.md` when present).
+- `inputFiles` / hoisted `Shared Reference Context`: the task files plus the authoritative cross-unit target API contract (`interface-contracts.md` or per-unit contract slice, when present), and—on initial verification—the migration strategy (`strategy.md`, `adjudication-result.md` when present) and `knowledge-base/patterns.md` (when present). (`knowledge-base/index.md` is intentionally omitted for this role; on re-verification rounds, `strategy.md` and `knowledge-base/patterns.md` are also omitted while preserving the per-unit contract slice and `payload.readOnlyContextFiles`.)
 - `payload.priorIssues` (optional, re-verification only): prior parity issues from the previous attempt that a resolver attempted to fix.
 - `payload.priorAttempts` (optional, re-verification only): chronological history of earlier recovery attempts (`attempt`, `strategyApplied`, `resolverNotes`, `unresolvedIssues`, `fullIssues`) so you can see which designs were already attempted and rejected.
 - `payload.lastResolution` (optional, re-verification only): the `strategyApplied` and `notes` from the resolver run that produced the current changes.
@@ -134,6 +136,7 @@ For each issue in the `issues` array:
 
 ## Context Window Management
 
+- **Start directly from the inlined task assignment and hoisted `Shared Reference Context`** — do not call `view` on `context.json` or re-read hoisted docs unless spillover or size omission is explicitly noted.
 - Read the source file(s) and target file(s) specified in the task — nothing more.
 - When `taskScope.lineRange` is present, focus your comparison on the source lines in that range and the corresponding target code. Use targeted reads to resolve any types, constants, or helpers referenced by those lines — but do not load the entire file.
 - For large files without a line range, use the knowledge base decomposition to focus on only the relevant chunk.

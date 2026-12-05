@@ -14,12 +14,15 @@ Write unit and integration tests for changes made by the `code-migrator` in the 
 
 ## Input Contract
 
+**When an inlined task assignment and/or hoisted `Shared Reference Context` is included in this invocation** (Phase 4 unit tests), use it directly — do **not** call `view` on `context.json` or re-read hoisted contract slices from disk unless spillover to `contextPath` or size omission is explicitly noted. When no inline assignment is provided (e.g., Phase 6 E2E `e2eSuiteBrief` invocations or spilled payloads), read `contextPath` from disk before acting. (`strategy.md`, `knowledge-base/index.md`, and `knowledge-base/patterns.md` are intentionally omitted for Phase 4 unit tests.)
+
 You will receive:
 - **Task result**: A summary of what the `code-migrator` changed (files modified/created, purpose of each change)
 - **Source scope**: `payload.sourceFiles`, containing every original source file in the task
 - **Changed target files**: `payload.targetFiles`, containing every target file modified or created by the `code-migrator`
-- **Target language**: Read `config.target.language` from your context to determine the test language
-- **Test command**: Read `testCommand` from your context payload if available (e.g. `cargo test`, `pytest`, `go test ./...`)
+- **Read-only context files** (optional): `payload.readOnlyContextFiles`, shared Phase 3.5 module facades/type definitions — read them for shared types and re-exports, never modify them
+- **Target language**: Read `config.target.language` from the inlined assignment (or context JSON) to determine the test language
+- **Test command**: Read `testCommand` from the inlined assignment (or context payload) if available (e.g. `cargo test`, `pytest`, `go test ./...`)
 
 Read the task result and every file in `payload.targetFiles` carefully before writing tests. Ensure every task file receives appropriate coverage; do not inspect or test only the first file.
 

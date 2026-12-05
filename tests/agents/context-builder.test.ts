@@ -339,41 +339,122 @@ describe('ContextBuilder', () => {
     it('should thread strategy.md, adjudication-result.md, and KB docs into Phase 4 contexts when present on disk', async () => {
       const kbIndex = join(paths.knowledgeBaseDir, 'index.md');
       const kbPatterns = join(paths.knowledgeBaseDir, 'patterns.md');
+      const unitContractsDir = join(paths.artifactsPlanningDir, 'contracts');
+      const unitContractSlice = join(unitContractsDir, 'core.md');
       const interfaceContractsMd = join(paths.artifactsPlanningDir, 'interface-contracts.md');
       await ensureDir(paths.artifactsPlanningDir);
+      await ensureDir(unitContractsDir);
       await ensureDir(paths.artifactsAdjudicationDir);
       await ensureDir(paths.knowledgeBaseDir);
       await writeFile(paths.strategyFile, '# Strategy\n');
       await writeFile(paths.adjudicationResultFile, '# Adjudication\n');
       await writeFile(interfaceContractsMd, '# Target Interface Contracts\n');
+      await writeFile(unitContractSlice, '# Core Unit Contracts\n');
       await writeFile(kbIndex, '# KB Index\n');
       await writeFile(kbPatterns, '# KB Patterns\n');
 
-      for (const agent of ['code-migrator', 'parity-verifier', 'test-writer', 'parity-failure-resolver'] as const) {
-        const { contextPath } = await builder.buildContext(agent, 4, 'task-001', {
+      // code-migrator receives full planning + KB context + per-unit contract slice + readOnlyContextFiles
+      const migratorCtx = await readJson<AgentContext>((await builder.buildContext('code-migrator', 4, 'task-001', {
+        sourceFiles: ['src/auth.py'],
+        targetFiles: ['src/auth.ts'],
+        readOnlyContextFiles: ['src/facade.ts'],
+        taskScope: { description: 'Migrate auth', compilationUnit: 'core' },
+      })).contextPath);
+      expect(migratorCtx.inputFiles).toEqual(expect.arrayContaining([
+        'src/auth.py',
+        'src/auth.ts',
+        'src/facade.ts',
+        paths.strategyFile,
+        paths.adjudicationResultFile,
+        unitContractSlice,
+        kbIndex,
+        kbPatterns,
+      ]));
+      expect(migratorCtx.inputFiles).not.toContain(paths.migrationPlanFile);
+      expect((migratorCtx.payload?.taskScope as Record<string, unknown> | undefined)?.compilationUnit).toBe('core');
+
+      // parity-verifier (initial): prunes index.md, keeps strategy/adjudication/patterns/unit contract/readOnlyContextFiles
+      const parityInitialCtx = await readJson<AgentContext>((await builder.buildContext('parity-verifier', 4, 'task-001', {
+        sourceFiles: ['src/auth.py'],
+        targetFiles: ['src/auth.ts'],
+        readOnlyContextFiles: ['src/facade.ts'],
+        taskScope: { description: 'Migrate auth', compilationUnit: 'core' },
+      })).contextPath);
+      expect(parityInitialCtx.inputFiles).toEqual(expect.arrayContaining([
+        'src/auth.py',
+        'src/auth.ts',
+        'src/facade.ts',
+        paths.strategyFile,
+        paths.adjudicationResultFile,
+        unitContractSlice,
+        kbPatterns,
+      ]));
+      expect(parityInitialCtx.inputFiles).not.toContain(kbIndex);
+
+      // parity-verifier (re-check with priorIssues/lastResolution/priorAttempts): prunes strategy.md, patterns.md, index.md; preserves per-unit contract & readOnlyContextFiles
+      for (const recheckFields of [
+        { priorIssues: [{ severity: 'major', description: 'missing branch' }] },
+        { lastResolution: { strategyApplied: 'fix branch', notes: 'added else arm' } },
+        { priorAttempts: [{ attempt: 1, unresolvedIssues: ['missing branch'] }] },
+      ]) {
+        const recheckCtx = await readJson<AgentContext>((await builder.buildContext('parity-verifier', 4, 'task-001', {
           sourceFiles: ['src/auth.py'],
           targetFiles: ['src/auth.ts'],
-          ...(agent === 'test-writer' ? { testType: 'unit' as const } : {}),
-          ...(agent === 'parity-failure-resolver' ? { attemptNumber: 1 } : {}),
-          taskScope: {
-            description: 'Migrate auth',
-            compilationUnit: 'core',
-          },
-        });
-        const context = await readJson<AgentContext>(contextPath);
-
-        expect(context.inputFiles).toEqual(expect.arrayContaining([
+          readOnlyContextFiles: ['src/facade.ts'],
+          taskScope: { description: 'Migrate auth', compilationUnit: 'core' },
+          ...recheckFields,
+        })).contextPath);
+        expect(recheckCtx.inputFiles).toEqual(expect.arrayContaining([
           'src/auth.py',
           'src/auth.ts',
-          paths.strategyFile,
-          paths.adjudicationResultFile,
-          interfaceContractsMd,
-          kbIndex,
-          kbPatterns,
+          'src/facade.ts',
+          unitContractSlice,
         ]));
-        expect(context.inputFiles).not.toContain(paths.migrationPlanFile);
-        expect((context.payload?.taskScope as Record<string, unknown> | undefined)?.compilationUnit).toBe('core');
+        expect(recheckCtx.inputFiles).not.toContain(paths.strategyFile);
+        expect(recheckCtx.inputFiles).not.toContain(paths.adjudicationResultFile);
+        expect(recheckCtx.inputFiles).not.toContain(kbIndex);
+        expect(recheckCtx.inputFiles).not.toContain(kbPatterns);
       }
+
+      // parity-failure-resolver: prunes index.md, preserves strategy, patterns, unit contract & readOnlyContextFiles
+      const resolverCtx = await readJson<AgentContext>((await builder.buildContext('parity-failure-resolver', 4, 'task-001', {
+        sourceFiles: ['src/auth.py'],
+        targetFiles: ['src/auth.ts'],
+        readOnlyContextFiles: ['src/facade.ts'],
+        attemptNumber: 1,
+        taskScope: { description: 'Migrate auth', compilationUnit: 'core' },
+      })).contextPath);
+      expect(resolverCtx.inputFiles).toEqual(expect.arrayContaining([
+        'src/auth.py',
+        'src/auth.ts',
+        'src/facade.ts',
+        paths.strategyFile,
+        paths.adjudicationResultFile,
+        unitContractSlice,
+        kbPatterns,
+      ]));
+      expect(resolverCtx.inputFiles).not.toContain(kbIndex);
+      expect(resolverCtx.payload?.readOnlyContextFiles).toEqual(['src/facade.ts']);
+
+      // test-writer: prunes strategy.md, patterns.md, index.md; preserves per-unit contract & readOnlyContextFiles
+      const testWriterCtx = await readJson<AgentContext>((await builder.buildContext('test-writer', 4, 'task-001', {
+        sourceFiles: ['src/auth.py'],
+        targetFiles: ['src/auth.ts'],
+        readOnlyContextFiles: ['src/facade.ts'],
+        testType: 'unit' as const,
+        taskScope: { description: 'Migrate auth', compilationUnit: 'core' },
+      })).contextPath);
+      expect(testWriterCtx.inputFiles).toEqual(expect.arrayContaining([
+        'src/auth.py',
+        'src/auth.ts',
+        'src/facade.ts',
+        unitContractSlice,
+      ]));
+      expect(testWriterCtx.inputFiles).not.toContain(paths.strategyFile);
+      expect(testWriterCtx.inputFiles).not.toContain(paths.adjudicationResultFile);
+      expect(testWriterCtx.inputFiles).not.toContain(kbIndex);
+      expect(testWriterCtx.inputFiles).not.toContain(kbPatterns);
+      expect(testWriterCtx.payload?.readOnlyContextFiles).toEqual(['src/facade.ts']);
     });
 
     it('should omit optional adjudication-result.md and patterns.md when absent on disk', async () => {
@@ -396,8 +477,8 @@ describe('ContextBuilder', () => {
         'src/auth.ts',
         '/tmp/slice.md',
         paths.strategyFile,
-        kbIndex,
       ]));
+      expect(context.inputFiles).not.toContain(kbIndex);
       expect(context.inputFiles).not.toContain(paths.adjudicationResultFile);
       expect(context.inputFiles).not.toContain(kbPatterns);
       expect(context.inputFiles).not.toContain(paths.migrationPlanFile);

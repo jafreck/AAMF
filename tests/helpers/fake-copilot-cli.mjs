@@ -34,7 +34,7 @@ export function runFakeCopilotCli(scenarioConfigPath) {
     process.exit(2);
   }
 
-  const contextMatch = /Read the authoritative invocation context before acting:\r?\n([^\r\n]+)/.exec(prompt);
+  const contextMatch = /(?:Read the authoritative invocation context before acting:|Authoritative context file \([^)]*\):)\r?\n([^\r\n]+)/.exec(prompt);
   if (!contextMatch) {
     process.stderr.write('Fake Copilot CLI error: could not locate contextPath in prompt\n');
     process.exit(2);

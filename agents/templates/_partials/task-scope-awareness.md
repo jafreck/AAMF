@@ -1,10 +1,10 @@
 ## Task Scope Awareness
 
-Your context JSON may include a `payload.taskScope` object with:
+Your inlined task assignment (or `context.json` on disk if spilled) may include a `payload.taskScope` object with:
 - `description` — what this specific task is intended to accomplish
-- `acceptanceCriteria` — the conditions that define success for THIS task
-- `parityChecks` — the specific parity assertions that apply to THIS task
-- `symbols` — the specific symbols (functions, types, constants) assigned to this task, each with `name`, `kind`, `file`, `startLine`, `endLine`
+- `acceptanceCriteria` — any task-specific conditions that define success for THIS task beyond standard template rules
+- `parityChecks` — any task-specific parity assertions that apply to THIS task beyond standard template rules
+- `symbols` — the specific symbols (functions, types, constants) assigned to this task, rendered compactly inline as `name (kind, Lstart-Lend)` (with full JSON objects in `context.json` if spilled)
 - `lineRange` — the source line range this task covers
 - `unitContext` — (when present) compact compilation-unit and split-file context:
   - `unitId` / `targetPath` — the owning compilation unit for this task

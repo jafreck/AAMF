@@ -1,4 +1,3 @@
-import { resolve } from 'node:path';
 import {
   CopilotBackend as FrameworkCopilotBackend,
   parseCopilotJsonl as frameworkParseCopilotJsonl,
@@ -17,6 +16,23 @@ import {
   classifyTransientFailure,
   parseRetryAfterMs,
 } from './output-artifact-tracker.js';
+import {
+  MAX_INLINE_TASK_PAYLOAD_BYTES,
+  MAX_INLINE_TASK_SYMBOLS,
+  MAX_SHARED_CONTEXT_BYTES,
+  PHASE4_INLINE_SCENARIOS,
+  assembleScenarioInvocation,
+  buildScenarioInvocationRequest,
+} from './prompt-assembly.js';
+
+export {
+  MAX_INLINE_TASK_PAYLOAD_BYTES,
+  MAX_INLINE_TASK_SYMBOLS,
+  MAX_SHARED_CONTEXT_BYTES,
+  PHASE4_INLINE_SCENARIOS,
+  assembleScenarioInvocation,
+  buildScenarioInvocationRequest,
+};
 
 // ─── Copilot JSONL event parsing ──────────────────────────────────────────────
 
@@ -264,38 +280,6 @@ export function requireAgentName(value: string): AgentName {
   return value as AgentName;
 }
 
-/** Build the invocation-specific request appended after stable scenario instructions. */
-export function buildScenarioInvocationRequest(
-  invocation: FrameworkInvocation,
-  projectRoot: string,
-): string {
-  const contextPath = resolve(projectRoot, invocation.contextPath);
-  const { artifactPolicy, capabilities } = AGENT_REGISTRY[requireAgentName(invocation.agent)];
-  const outputInstructions = artifactPolicy === 'required'
-    ? [`Expected output: ${resolve(projectRoot, invocation.outputPath)}`]
-    : capabilities.includes('write')
-      ? [
-        'Expected output: the final aamf-json response (no filesystem artifact is required).',
-        `Available output path: ${resolve(projectRoot, invocation.outputPath)}`,
-        'Filesystem artifacts are optional. Set outputFiles to [] when no file was changed.',
-      ]
-      : [
-        'Expected output: the final aamf-json response only (no filesystem artifact).',
-        'Do not create or modify files. Set outputFiles to []. AAMF owns report persistence.',
-      ];
-  return [
-    `Execute the AAMF scenario "${invocation.agent}" for this invocation.`,
-    '',
-    'Read the authoritative invocation context before acting:',
-    contextPath,
-    '',
-    `Project root: ${resolve(projectRoot)}`,
-    `Phase: ${invocation.phase}`,
-    `Work item: ${invocation.workItemId || 'main'}`,
-    ...outputInstructions,
-  ].join('\n');
-}
-
 /**
  * High-signal Lore MCP tools exposed to Phase 4 iterative migration scenarios.
  * Keeping Phase 4 on this slim allowlist avoids loading ~9 unused Lore tool
@@ -524,10 +508,11 @@ export class AamfCopilotBackend implements AgentBackend {
       invocation.mcpServers,
       slimLore ? { allowedLoreTools: PHASE4_SLIM_LORE_TOOLS } : undefined,
     );
+    const { systemPrompt, prompt } = assembleScenarioInvocation(scenario, invocation, worktreePath);
     const enrichedInvocation: FrameworkInvocation = {
       ...invocation,
-      systemPrompt: scenario.instructions,
-      prompt: buildScenarioInvocationRequest(invocation, worktreePath),
+      systemPrompt,
+      prompt,
       promptSeparator: '\n\n---\n\n',
       excludedTools: getCopilotExcludedTools(scenario.capabilities, { model }),
       ...(denyTools.length > 0 ? { denyTools } : {}),

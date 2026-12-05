@@ -14,7 +14,8 @@ import type { AgentName, JsonSchema, ScenarioCapability } from './types.js';
 /** Conservative limit that keeps injected prompts well below process argument limits. */
 export const MAX_SCENARIO_PROMPT_BYTES = 128 * 1024;
 
-const SCENARIO_CONTRACT = `# AAMF Scenario Contract
+/** Authoritative untrusted-data & execution-boundary contract placed strictly at token 0. */
+export const SCENARIO_CONTRACT = `# AAMF Scenario Contract
 
 You are executing exactly one scenario assigned by the AAMF runtime. Complete only that scenario's responsibility for this invocation.
 
@@ -26,6 +27,11 @@ Read the authoritative invocation context before acting. Respect its file scope,
 
 export interface ScenarioPrompt {
   readonly id: AgentName;
+  /** Immutable security & execution-boundary contract (always placed at token 0). */
+  readonly contract: string;
+  /** Role-specific template body plus canonical output JSON Schema. */
+  readonly roleInstructions: string;
+  /** Full standalone instructions (`contract + "\n\n" + roleInstructions + "\n"`). */
   readonly instructions: string;
   readonly capabilities: readonly ScenarioCapability[];
   readonly sha256: string;
@@ -239,7 +245,8 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
     const schema = AGENT_REGISTRY[id].outputJsonSchema;
     validateScenarioOutputJsonSchema(id, schema);
 
-    const instructions = `${SCENARIO_CONTRACT}\n\n${body}\n\n${renderOutputSchema(schema)}\n`;
+    const roleInstructions = `${body}\n\n${renderOutputSchema(schema)}`;
+    const instructions = `${SCENARIO_CONTRACT}\n\n${roleInstructions}\n`;
     const byteLength = Buffer.byteLength(instructions, 'utf-8');
     if (byteLength > maxPromptBytes) {
       throw new Error(
@@ -249,6 +256,8 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
 
     return Object.freeze({
       id,
+      contract: SCENARIO_CONTRACT,
+      roleInstructions,
       instructions,
       capabilities: Object.freeze(effectiveCapabilities),
       sha256: createHash('sha256').update(instructions, 'utf-8').digest('hex'),

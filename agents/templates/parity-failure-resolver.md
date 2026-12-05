@@ -21,9 +21,12 @@ Resolve the failing task quickly and safely by:
 
 ## Input File Contract
 
+**When an inlined task assignment and/or hoisted `Shared Reference Context` is included in this invocation** (Phase 4), use it directly — do **not** call `view` on `context.json` or re-read hoisted reference docs (`strategy.md`, per-unit `interface-contracts` slice, `knowledge-base/patterns.md`) from disk unless spillover to `contextPath` or size omission is explicitly noted. When no inline assignment is provided (e.g., Phase 5, 6, or 7 recovery invocations or spilled payloads), read `contextPath` from disk before acting. (`knowledge-base/index.md` is intentionally omitted for Phase 4 recovery.)
+
 - `payload.sourceFiles`: every source file in the failed task or epoch.
 - `payload.targetFiles`: every target file in the failed task or epoch.
-- `inputFiles`: the union of both complete arrays.
+- `payload.readOnlyContextFiles` (optional): shared Phase 3.5 module facade/type-definition files wired for split-file symbol-scope ownership; read them for shared types, fields, and re-exports without treating them as arbitrary rewrite targets.
+- `inputFiles`: the union of the task files plus applicable role-scoped reference docs.
 
 Diagnose and repair the full file scope. Never assume index zero represents a
 multi-file task, and do not declare recovery complete while another task file
