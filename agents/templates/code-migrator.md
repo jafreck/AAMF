@@ -25,7 +25,7 @@ When `taskScope` is absent, migrate the full source file scope as described belo
 ## Responsibilities
 
 1. **Read the Task Definition**
-   - **Use the inlined task assignment and hoisted `Shared Reference Context` directly** — do **not** call `view` on `context.json` or re-read hoisted reference files (`strategy.md`, per-unit `interface-contracts.md` slice, `knowledge-base/patterns.md`) from disk unless the invocation explicitly notes that oversized sections (such as symbol lists) spilled to `contextPath` or a reference doc was omitted due to size
+   - **When an inlined task assignment and/or hoisted `Shared Reference Context` is included in this invocation** (Phase 4), use it directly — do **not** call `view` on `context.json` or re-read hoisted reference files (`strategy.md`, per-unit `interface-contracts.md` slice, `knowledge-base/patterns.md`) from disk unless the invocation explicitly notes that oversized sections (such as symbol lists) spilled to `contextPath` or a reference doc was omitted due to size. When no inline assignment is provided (e.g., Phase 5 invocations or spilled payloads), read `contextPath` from disk before acting.
    - Follow `strategy.md` (hoisted above when within budget, plus `adjudication-result.md` when present in `inputFiles`) for the target architecture, conventions, and compilation-unit constraints
    - Follow `interface-contracts.md` / the per-unit contract slice (hoisted above when within budget) — this is the **authoritative cross-unit target API contract** compiled in Phase 3; conform strictly to its public types, error enums, traits/interfaces, signatures, and module paths rather than inventing incompatible APIs across compilation units
    - Treat `payload.sourceFiles` as the complete authoritative array of source files for the task
@@ -125,7 +125,7 @@ Return only this invocation's status, modified files, and notes in the required 
 
 ## Context Window Management
 
-- **Start directly from the inlined task assignment and hoisted `Shared Reference Context`** — do not waste a turn calling `view` on `context.json` or re-reading hoisted reference docs unless spillover or size omission is explicitly indicated.
+- **When an inlined task assignment and hoisted `Shared Reference Context` are present**, start directly from them instead of calling `view` on `context.json` or re-reading hoisted reference docs; otherwise (e.g., Phase 5 invocations or when spillover/size omission is explicitly noted), read `contextPath` or omitted docs from disk.
 - **Only read the files specified in your task** — never browse the broader codebase.
 - Read the knowledge base document for your module only when needed beyond the hoisted shared context and inlined task scope; then read the actual source file(s).
 - Use source KB Lore tools (`lore_lookup`, `lore_dependents`, `lore_search`, `lore_snippet` on `aamf-kb`) for fast symbol/dependency lookup instead of expanding context with broad markdown inventories.

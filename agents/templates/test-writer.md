@@ -14,7 +14,7 @@ Write unit and integration tests for changes made by the `code-migrator` in the 
 
 ## Input Contract
 
-**Use the inlined task assignment and hoisted `Shared Reference Context` directly** — do **not** call `view` on `context.json` or re-read hoisted contract slices from disk unless the invocation explicitly notes spillover to `contextPath` or size omission. (`strategy.md`, `knowledge-base/index.md`, and `knowledge-base/patterns.md` are intentionally omitted for Phase 4 unit tests.)
+**When an inlined task assignment and/or hoisted `Shared Reference Context` is included in this invocation** (Phase 4 unit tests), use it directly — do **not** call `view` on `context.json` or re-read hoisted contract slices from disk unless spillover to `contextPath` or size omission is explicitly noted. When no inline assignment is provided (e.g., Phase 6 E2E `e2eSuiteBrief` invocations or spilled payloads), read `contextPath` from disk before acting. (`strategy.md`, `knowledge-base/index.md`, and `knowledge-base/patterns.md` are intentionally omitted for Phase 4 unit tests.)
 
 You will receive:
 - **Task result**: A summary of what the `code-migrator` changed (files modified/created, purpose of each change)

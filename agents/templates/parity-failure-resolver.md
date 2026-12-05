@@ -21,7 +21,7 @@ Resolve the failing task quickly and safely by:
 
 ## Input File Contract
 
-**Use the inlined task assignment and hoisted `Shared Reference Context` directly** — do **not** call `view` on `context.json` or re-read hoisted reference docs (`strategy.md`, per-unit `interface-contracts` slice, `knowledge-base/patterns.md`) from disk unless the invocation explicitly notes spillover to `contextPath` or size omission. (`knowledge-base/index.md` is intentionally omitted for this role.)
+**When an inlined task assignment and/or hoisted `Shared Reference Context` is included in this invocation** (Phase 4), use it directly — do **not** call `view` on `context.json` or re-read hoisted reference docs (`strategy.md`, per-unit `interface-contracts` slice, `knowledge-base/patterns.md`) from disk unless spillover to `contextPath` or size omission is explicitly noted. When no inline assignment is provided (e.g., Phase 5, 6, or 7 recovery invocations or spilled payloads), read `contextPath` from disk before acting. (`knowledge-base/index.md` is intentionally omitted for Phase 4 recovery.)
 
 - `payload.sourceFiles`: every source file in the failed task or epoch.
 - `payload.targetFiles`: every target file in the failed task or epoch.

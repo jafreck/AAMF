@@ -432,4 +432,14 @@ describe('Prompt ↔ contract static consistency', () => {
       expect(body).not.toMatch(/\baamf-kb-target\b/);
     },
   );
+
+  it.each(['code-migrator', 'parity-failure-resolver', 'test-writer'] as const)(
+    'multi-phase scenario %s scopes skipping view(context.json) conditionally to inlined invocations and keeps disk fallback for non-Phase-4 runs',
+    (agent) => {
+      const body = stripOutputSchemaSection(catalog.get(agent).instructions);
+      expect(body).toMatch(/When an inlined task assignment/i);
+      expect(body).toMatch(/When no inline assignment is provided/i);
+      expect(body).toMatch(/read `contextPath` from disk/i);
+    },
+  );
 });

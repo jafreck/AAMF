@@ -15,7 +15,7 @@ When `taskScope` is absent, apply full source-to-target parity analysis as descr
 
 ## Input Contract
 
-**Use the inlined task assignment and hoisted `Shared Reference Context` directly** — do **not** call `view` on `context.json` or re-read hoisted reference files from disk unless the invocation explicitly notes that oversized sections spilled to `contextPath` or a reference doc was omitted due to size.
+**When an inlined task assignment and/or hoisted `Shared Reference Context` is included in this invocation**, use it directly — do **not** call `view` on `context.json` or re-read hoisted reference files from disk unless spillover to `contextPath` or size omission is explicitly noted; otherwise read `contextPath` from disk before acting.
 
 - `payload.sourceFiles`: every source file in the migration task.
 - `payload.targetFiles`: every corresponding target file in the migration task.
