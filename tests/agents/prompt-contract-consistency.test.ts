@@ -34,7 +34,7 @@ const RUNTIME_CONSUMED_OUTPUT_FIELDS: Partial<Record<AgentName, readonly string[
   'interface-contract-designer': ['contracts', 'errorTypes'],
   'parity-verifier': ['parity', 'issues'],
   'parity-failure-resolver': ['scopeReduced', 'strategyApplied', 'failureType', 'attempts'],
-  'final-parity-checker': ['fixes'],
+  'final-parity-checker': ['fixes', 'coverage'],
   'e2e-test-crafter': ['suites'],
   'idiomatic-reviewer': ['issues'],
   'idiomatic-planner': ['tasks'],
@@ -360,6 +360,10 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(finalParityBody).toMatch(/strategy\.md/);
     expect(finalParityBody).toMatch(/interface-contracts\.md/);
     expect(finalParityBody).toMatch(/targetFiles/);
+    expect(finalParityBody).toMatch(/coverage/i);
+    expect(finalParityBody).toMatch(/payload\.scope\.scopeId/);
+    expect(finalParityBody).toMatch(/payload\.scope\.kind/);
+    expect(finalParityBody).toMatch(/empty `fixes: \[\]` array alone does \*\*NOT\*\* pass/i);
     expect(finalParityBody).toMatch(/Preserve blocking \(`"critical"`\/`"major"`\) severity whenever `interface-contracts\.md`, an explicit resource-limit\/capacity contract, or an explicit error specification promises recoverable allocation or resource-exhaustion errors/i);
     expect(finalParityBody).toMatch(/Only demote uncontracted internal allocator-pressure/i);
     expect(finalParityBody).toMatch(/without ignoring genuine newly exposed functional regressions/i);

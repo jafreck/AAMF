@@ -22,6 +22,7 @@ export const NODE_PHASES: Readonly<Record<string, number>> = {
   'budget-check-3': 3,
   'iterative-migration': 4,
   'budget-check-4': 4,
+  'final-parity-entry-gate': 5,
   'final-parity-loop': 5,
   'final-parity-check': 5,
   'final-parity-fix-gate': 5,

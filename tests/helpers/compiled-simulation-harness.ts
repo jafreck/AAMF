@@ -1044,7 +1044,18 @@ export class CompiledScriptedLauncher implements RuntimeAgentLauncher {
             .replace(/^\//, '');
           const source = TS_SOURCES[relPosix];
           if (source) {
-            await write(absPath, source);
+            let nextContent = source;
+            if (context.phase === 5) {
+              try {
+                const current = await readFile(absPath, 'utf-8');
+                if (current === source) {
+                  nextContent = `${source}// phase-5 parity fix (${this.invocations.length})\n`;
+                }
+              } catch {
+                // File did not exist yet; writing `source` is already a diff
+              }
+            }
+            await write(absPath, nextContent);
           }
         }
         break;
@@ -1134,8 +1145,23 @@ export class CompiledScriptedLauncher implements RuntimeAgentLauncher {
           strategyApplied: 'Re-emitted compliant TypeScript implementation',
           attempts: 1,
         };
-      case 'final-parity-checker':
-        return { ...base, fixes: [] };
+      case 'final-parity-checker': {
+        const scope = this.record(context.payload?.scope);
+        const scopeId = typeof scope?.scopeId === 'string' && scope.scopeId.length > 0
+          ? scope.scopeId
+          : (invocation.workItemId || 'whole-repo');
+        return {
+          ...base,
+          fixes: [],
+          coverage: [
+            {
+              scopeId,
+              status: 'passed',
+              evidence: `Verified assigned scope ${scopeId}`,
+            },
+          ],
+        };
+      }
       case 'e2e-test-crafter':
         return {
           ...base,
