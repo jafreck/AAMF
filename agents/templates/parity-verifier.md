@@ -33,6 +33,7 @@ source/target pair has been compared.
 
 When `payload.priorIssues` is present, this is a **re-verification** after a targeted fix:
 - Focus your verification on confirming that each issue listed in `payload.priorIssues` has been resolved and checking `payload.modifiedFiles` (when provided) for regressions.
+- **Start from bundled diff & excerpts, then expand when needed (anti-tunnel-vision):** When a pre-resolver vs. post-resolver unified diff and/or cited source excerpts are pre-bundled in the prompt, use them as your starting point instead of re-reading unchanged files end-to-end. However, do **not** rely on the diff hunks alone — explicitly inspect surrounding callers, state, and invariants via `view`/`rg` whenever the diff modifies signatures, control flow, error handling, or shared data structures (or when the diff is truncated).
 - Do **not** re-audit unrelated, already-verified parts of the file from scratch unless the fix touched them.
 - **Do not oscillate across recovery rounds:** When `payload.priorAttempts` or `payload.lastResolution` is present, review the prior attempts and the resolver's rationale before flagging any new `major` issue on the fix. Do **not** reject a valid target-language strategy by recommending an alternative that an earlier round already tried and rejected, and do **not** ping-pong between mutually exclusive safe-language memory-management or synchronization trade-offs when observable domain behavior is correct.
 

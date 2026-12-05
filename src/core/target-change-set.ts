@@ -12,7 +12,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { isPathInsideRoot, writeJson } from '../util/fs.js';
 
 /** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
@@ -148,6 +148,20 @@ export interface TreeDiffResult {
   allChanged: string[];
 }
 
+export interface UnifiedTreeDiffOptions {
+  /** Optional target paths (relative to targetRoot or absolute inside targetRoot) to scope the diff. */
+  paths?: readonly string[];
+  /** Maximum UTF-8 byte length of the returned diff string (including any truncation notice). */
+  maxBytes?: number;
+  /** Number of unified diff context lines (`-U<n>`, default 3). */
+  contextLines?: number;
+}
+
+export interface UnifiedTreeDiffResult {
+  diff: string;
+  truncated: boolean;
+}
+
 export type TargetChangeRecovery =
   | {
       outcome: 'rolled-back';
@@ -190,6 +204,44 @@ interface TreeEntry {
 
 function sha256Buffer(buf: Buffer | string): string {
   return createHash('sha256').update(buf).digest('hex');
+}
+
+function sliceUtf8Safe(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  const buf = Buffer.from(text, 'utf-8');
+  if (buf.length <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end).toString('utf-8');
+}
+
+function truncateUnifiedDiff(rawDiff: string, maxBytes: number): UnifiedTreeDiffResult {
+  const limit = Math.max(0, Math.floor(maxBytes));
+  const totalBytes = Buffer.byteLength(rawDiff, 'utf-8');
+  if (totalBytes <= limit) {
+    return { diff: rawDiff, truncated: false };
+  }
+  if (limit === 0) {
+    return { diff: '', truncated: true };
+  }
+
+  const notice = `\n... [diff truncated at ${limit} bytes (${totalBytes} bytes total); inspect remaining changes with view/rg]\n`;
+  const noticeBytes = Buffer.byteLength(notice, 'utf-8');
+  if (noticeBytes >= limit) {
+    return { diff: sliceUtf8Safe(notice.trimStart(), limit), truncated: true };
+  }
+
+  let prefix = sliceUtf8Safe(rawDiff, limit - noticeBytes);
+  const lastNewline = prefix.lastIndexOf('\n');
+  if (lastNewline > 0) {
+    prefix = prefix.slice(0, lastNewline);
+  }
+  return {
+    diff: `${prefix}${notice}`,
+    truncated: true,
+  };
 }
 
 function runGitProcess(
@@ -644,6 +696,89 @@ export class TargetChangeSetManager {
     }
     const allChanged = [...new Set([...added, ...modified, ...deleted])].sort();
     return { added: added.sort(), modified: modified.sort(), deleted: deleted.sort(), allChanged };
+  }
+
+  /**
+   * Compute a deterministic unified diff (`git diff-tree -p --no-commit-id -U<n>`)
+   * between two shadow-Git tree OIDs, optionally scoped to paths inside
+   * `targetRoot` and capped to `maxBytes` with an explicit truncation notice.
+   */
+  async diffTreesUnified(
+    fromTree: string,
+    toTree: string,
+    options?: UnifiedTreeDiffOptions,
+  ): Promise<UnifiedTreeDiffResult> {
+    const from = fromTree.trim();
+    const to = toTree.trim();
+    if (!from || !to || from === to) {
+      return { diff: '', truncated: false };
+    }
+
+    let scopedPaths: string[] | undefined;
+    if (options?.paths && options.paths.length > 0) {
+      const targetRootAbs = resolve(this.targetRoot);
+      const realTargetRoot = await realpath(targetRootAbs).catch(() => targetRootAbs);
+      const normalized = new Set<string>();
+      for (const rawPath of options.paths) {
+        const trimmed = rawPath.trim();
+        if (!trimmed || trimmed.includes('\0')) continue;
+        if (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(trimmed)) continue;
+        const posixInput = trimmed.replaceAll('\\', '/');
+        let rel: string | undefined;
+        if (isAbsolute(posixInput)) {
+          const candidateAbs = resolve(posixInput);
+          if (isPathInsideRoot(targetRootAbs, candidateAbs)) {
+            rel = relative(targetRootAbs, candidateAbs);
+          } else if (isPathInsideRoot(realTargetRoot, candidateAbs)) {
+            rel = relative(realTargetRoot, candidateAbs);
+          } else {
+            const realCandidate = await realpath(candidateAbs).catch(() => undefined);
+            if (realCandidate && isPathInsideRoot(realTargetRoot, realCandidate)) {
+              rel = relative(realTargetRoot, realCandidate);
+            }
+          }
+        } else {
+          const candidateAbs = resolve(targetRootAbs, posixInput);
+          if (isPathInsideRoot(targetRootAbs, candidateAbs)) {
+            rel = relative(targetRootAbs, candidateAbs);
+          }
+        }
+        if (!rel) continue;
+        const normalizedRel = rel.replaceAll('\\', '/').replace(/^\.\//, '');
+        if (normalizedRel.length === 0 || normalizedRel === '.') continue;
+        normalized.add(normalizedRel);
+      }
+      scopedPaths = [...normalized].sort();
+      if (scopedPaths.length === 0) {
+        return { diff: '', truncated: false };
+      }
+    }
+
+    const contextLines = Math.max(0, Math.floor(options?.contextLines ?? 3));
+    await this.ensureShadowStore();
+    const args = [
+      '--literal-pathspecs',
+      'diff-tree',
+      '-r',
+      '-p',
+      '--no-commit-id',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+      `-U${contextLines}`,
+      from,
+      to,
+      ...(scopedPaths && scopedPaths.length > 0 ? ['--', ...scopedPaths] : []),
+    ];
+    const out = await this.runShadowGit(args);
+    const rawDiff = out.toString('utf-8');
+    if (rawDiff.length === 0) {
+      return { diff: '', truncated: false };
+    }
+    if (options?.maxBytes !== undefined) {
+      return truncateUnifiedDiff(rawDiff, options.maxBytes);
+    }
+    return { diff: rawDiff, truncated: false };
   }
 
   /**

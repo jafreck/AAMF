@@ -39,7 +39,7 @@ When fixing parity issues, produce idiomatic target-language code — do NOT rev
 ## Required Process
 
 1. **Diagnose**
-   - Read the parity issues provided in `payload.remediationContext.parityIssues` — a JSON array of `{ severity, description, details, sourceLocation, targetLocation?, suggestedFix? }` objects. Use your file-read tools to inspect the cited source and target locations.
+   - Read the parity issues provided in `payload.remediationContext.parityIssues` — a JSON array of `{ severity, description, details, sourceLocation, targetLocation?, suggestedFix? }` objects. When cited source/target excerpts are pre-bundled in the prompt, start diagnosing from them immediately and only use `view` to inspect broader surrounding context (or unbundled files) as needed.
    - When `suggestedFix` is present on an issue, treat it as an informed hint from the parity-verifier (which has already read both source and target). Prefer applying suggested fixes directly unless you identify a concrete reason they are wrong.
    - **Check `payload.remediationContext.priorAttempts`** — if present, this is an array of prior recovery rounds with `{ attempt, issueCount, unresolvedIssues, fullIssues? }`. Study the `fullIssues` from each prior attempt to understand which issues were already fixed and which are new. Avoid re-introducing issues that were resolved in earlier rounds — this is the most common cause of fix oscillation.
    - Read the referenced source/target files and relevant context artifacts.

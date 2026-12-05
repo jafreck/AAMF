@@ -3494,4 +3494,351 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       spawnSpy.mockRestore();
     }
   });
+
+  it('bundles cited source/target excerpts for resolver and unified shadow-Git diff + source excerpts for parity-recheck across sync-epoch resume and per-task modes while preserving readOnlyContextFiles and unit contracts', async () => {
+    const createBundledTask = (): MigrationTask => ({
+      ...makeTask('task-hash'),
+      sourceFiles: ['lib/hash.c'],
+      targetFiles: ['crates/core/src/hash.rs'],
+      facadeFiles: ['crates/core/src/mod.rs'],
+      compilationUnit: 'core',
+    });
+    const createSiblingTask = (): MigrationTask => ({
+      ...makeTask('task-other'),
+      sourceFiles: ['lib/other.c'],
+      targetFiles: ['crates/core/src/other.rs'],
+      facadeFiles: ['crates/core/src/mod.rs'],
+      compilationUnit: 'core',
+    });
+
+    const writeFixtureFiles = async (e: FlowTestEnv) => {
+      await mkdir(join(e.ctx.config.source.path, 'lib'), { recursive: true });
+      await writeFile(
+        join(e.ctx.config.source.path, 'lib', 'hash.c'),
+        'int hash_init(int seed) {\n  return seed * 31 + 7;\n}\n',
+        'utf-8',
+      );
+      await writeFile(
+        join(e.ctx.config.source.path, 'lib', 'other.c'),
+        'int other_fn(void) {\n  return 99;\n}\n',
+        'utf-8',
+      );
+      await mkdir(join(e.ctx.config.target.outputPath, 'crates', 'core', 'src'), { recursive: true });
+      await writeFile(
+        join(e.ctx.config.target.outputPath, 'crates', 'core', 'src', 'mod.rs'),
+        'pub mod hash;\npub mod other;\n',
+        'utf-8',
+      );
+      await mkdir(join(e.ctx.paths.artifactsPlanningDir, 'contracts'), { recursive: true });
+      await writeFile(
+        join(e.ctx.paths.artifactsPlanningDir, 'contracts', 'core.md'),
+        '# Core Unit Contract\n`pub fn hash_init(seed: i32) -> i32`\n',
+        'utf-8',
+      );
+      await writeFile(
+        join(e.ctx.paths.artifactsPlanningDir, 'strategy.md'),
+        '# Strategy\nPreserve exact arithmetic.\n',
+        'utf-8',
+      );
+    };
+
+    // Part A: sync-epoch round-based recovery including crash-resume mid-round & sibling diff isolation
+    let resolverContextJson: { inputFiles?: string[]; payload?: Record<string, unknown> } | undefined;
+    let resumedRecheckContextJson: { inputFiles?: string[]; payload?: Record<string, unknown> } | undefined;
+    const seenInitialParity = new Set<string>();
+    let failHashRecheckOnce = true;
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'code-migrator') {
+          if (inv.workItemId === 'task-hash') {
+            await writeFile(
+              join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'hash.rs'),
+              'pub fn hash_init(seed: i32) -> i32 {\n    seed * 31\n}\n',
+              'utf-8',
+            );
+          } else {
+            await writeFile(
+              join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'other.rs'),
+              'pub fn other_fn() -> i32 {\n    0\n}\n',
+              'utf-8',
+            );
+          }
+          return base;
+        }
+        if (inv.agent === 'parity-verifier') {
+          if (!seenInitialParity.has(inv.workItemId)) {
+            seenInitialParity.add(inv.workItemId);
+            const isHash = inv.workItemId === 'task-hash';
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                structuredOutput: {
+                  status: 'completed',
+                  taskId: inv.workItemId,
+                  outputFiles: [],
+                  parity: 'partial',
+                  issues: [{
+                    severity: 'major',
+                    description: isHash ? 'Missing +7 offset in hash_init' : 'other_fn returns 0 instead of 99',
+                    details: isHash ? 'Source adds 7 after multiplying by 31.' : 'Source returns 99.',
+                    sourceLocation: isHash ? 'lib/hash.c:1-3' : 'lib/other.c:1-3',
+                    targetLocation: isHash ? 'crates/core/src/hash.rs:1-3' : 'crates/core/src/other.rs:1-3',
+                  }],
+                },
+              },
+            };
+          }
+          if (inv.workItemId === 'task-hash' && failHashRecheckOnce) {
+            await new Promise(r => setTimeout(r, 20));
+            failHashRecheckOnce = false;
+            return {
+              ...base,
+              success: false,
+              exitCode: 1,
+              error: 'simulated crash during recheck',
+              extensions: { outputParsed: false },
+            };
+          }
+          if (inv.workItemId === 'task-hash') {
+            resumedRecheckContextJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+              inputFiles?: string[];
+              payload?: Record<string, unknown>;
+            };
+          }
+          return base;
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          if (inv.workItemId === 'task-hash') {
+            resolverContextJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+              inputFiles?: string[];
+              payload?: Record<string, unknown>;
+            };
+            await writeFile(
+              join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'hash.rs'),
+              'pub fn hash_init(seed: i32) -> i32 {\n    seed * 31 + 7\n}\n',
+              'utf-8',
+            );
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                outputFiles: ['crates/core/src/hash.rs'],
+                structuredOutput: {
+                  status: 'completed',
+                  outputFiles: ['crates/core/src/hash.rs'],
+                  taskId: 'task-hash',
+                  failureType: 'parity',
+                  strategyApplied: 'Add +7 offset to hash_init',
+                  attempts: 1,
+                  scopeReduced: false,
+                  notes: 'Matched source formula.',
+                },
+              },
+            };
+          }
+          await writeFile(
+            join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'other.rs'),
+            'pub fn other_fn() -> i32 {\n    99\n}\n',
+            'utf-8',
+          );
+          return {
+            ...base,
+            extensions: {
+              outputParsed: true,
+              structuredStatus: 'completed',
+              outputFiles: ['crates/core/src/other.rs'],
+              structuredOutput: {
+                status: 'completed',
+                outputFiles: ['crates/core/src/other.rs'],
+                taskId: 'task-other',
+                failureType: 'parity',
+                strategyApplied: 'Return 99',
+                attempts: 1,
+                scopeReduced: false,
+                notes: 'Fixed other_fn.',
+              },
+            },
+          };
+        }
+        return base;
+      },
+      [createBundledTask(), createSiblingTask()],
+      {
+        target: { language: 'rust', buildCommand: undefined, testCommand: undefined },
+        agent: {
+          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
+        },
+        execution: { maxParallelAgents: 2, maxRetriesPerTask: 2 },
+        pipeline: {
+          migration: {
+            mode: 'sync-epoch',
+            onTaskExhaustion: 'halt',
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          },
+        },
+      },
+    );
+    await writeFixtureFiles(env);
+
+    // Run 1 crashes during task-hash recheck after both resolvers completed and persisted preResolveTree/postResolveTree
+    await expect(runPhase4(env)).rejects.toThrow(/simulated crash during recheck/);
+
+    // Resolver received bundled cited source & target excerpts
+    const resolverSections = resolverContextJson?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
+    expect(resolverSections?.map(s => s.title)).toEqual([
+      'Cited Source Excerpts (Blocking Parity Issues)',
+      'Cited Target Excerpts (Blocking Parity Issues)',
+    ]);
+    expect(resolverSections?.[0]?.content).toContain('return seed * 31 + 7;');
+    expect(resolverSections?.[1]?.content).toContain('seed * 31');
+
+    // Simulate process restart and resume (without re-running resolvers)
+    await env.checkpoint.load(env.ctx.config.projectName);
+    env.ctx.parityResults.clear();
+    const resumed = await runPhase4(env);
+    expect(resumed.status).toBe('completed');
+
+    // Resumed parity-recheck still produced the exact unified diff (isolated from task-other) + cited source excerpts
+    const recheckSections = resumedRecheckContextJson?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
+    expect(recheckSections?.map(s => s.title)).toEqual([
+      'Pre-to-Post Resolver Unified Diff',
+      'Cited Source Excerpts (Prior Parity Issues)',
+    ]);
+    expect(recheckSections?.[0]?.content).toContain('-    seed * 31');
+    expect(recheckSections?.[0]?.content).toContain('+    seed * 31 + 7');
+    expect(recheckSections?.[0]?.content).not.toContain('other_fn');
+    expect(recheckSections?.[1]?.content).toContain('return seed * 31 + 7;');
+
+    // Preserved #338 readOnlyContextFiles, #344 per-unit contract slice (and pruned strategy.md), sourceFiles, targetFiles, modifiedFiles
+    expect(resumedRecheckContextJson?.payload).toMatchObject({
+      sourceFiles: ['lib/hash.c'],
+      targetFiles: ['crates/core/src/hash.rs'],
+      readOnlyContextFiles: ['crates/core/src/mod.rs'],
+      modifiedFiles: ['crates/core/src/hash.rs'],
+    });
+    const coreContractPath = join(env.ctx.paths.artifactsPlanningDir, 'contracts', 'core.md');
+    const strategyPath = join(env.ctx.paths.artifactsPlanningDir, 'strategy.md');
+    expect(resumedRecheckContextJson?.inputFiles).toContain(coreContractPath);
+    expect(resumedRecheckContextJson?.inputFiles).not.toContain(strategyPath);
+
+    await env.cleanup();
+
+    // Part B: per-task mode (runParityGateSubstep) receives identical resolver & recheck bundling
+    let perTaskResolverCtx: { payload?: Record<string, unknown> } | undefined;
+    let perTaskRecheckCtx: { inputFiles?: string[]; payload?: Record<string, unknown> } | undefined;
+    let perTaskParityCalls = 0;
+
+    env = await setupFlowTestWithTasks(
+      async (inv) => {
+        const base = await createMockLauncher()(inv);
+        if (inv.agent === 'code-migrator') {
+          await writeFile(
+            join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'hash.rs'),
+            'pub fn hash_init(seed: i32) -> i32 {\n    seed * 31\n}\n',
+            'utf-8',
+          );
+          return base;
+        }
+        if (inv.agent === 'parity-verifier') {
+          perTaskParityCalls++;
+          if (perTaskParityCalls === 1) {
+            return {
+              ...base,
+              extensions: {
+                outputParsed: true,
+                structuredStatus: 'completed',
+                structuredOutput: {
+                  status: 'completed',
+                  taskId: 'task-hash',
+                  outputFiles: [],
+                  parity: 'partial',
+                  issues: [{
+                    severity: 'critical',
+                    description: 'Missing +7 offset',
+                    details: 'Source adds 7.',
+                    sourceLocation: 'lib/hash.c:L1-L3',
+                    targetLocation: 'crates/core/src/hash.rs:2',
+                  }],
+                },
+              },
+            };
+          }
+          perTaskRecheckCtx = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+            inputFiles?: string[];
+            payload?: Record<string, unknown>;
+          };
+          return base;
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          perTaskResolverCtx = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+            payload?: Record<string, unknown>;
+          };
+          await writeFile(
+            join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'hash.rs'),
+            'pub fn hash_init(seed: i32) -> i32 {\n    seed * 31 + 7\n}\n',
+            'utf-8',
+          );
+          return {
+            ...base,
+            extensions: {
+              outputParsed: true,
+              structuredStatus: 'completed',
+              outputFiles: ['crates/core/src/hash.rs'],
+              structuredOutput: {
+                status: 'completed',
+                outputFiles: ['crates/core/src/hash.rs'],
+                taskId: 'task-hash',
+                failureType: 'parity',
+                strategyApplied: 'Add +7 offset',
+                attempts: 1,
+                scopeReduced: false,
+                notes: 'Fixed formula.',
+              },
+            },
+          };
+        }
+        return base;
+      },
+      [createBundledTask()],
+      {
+        target: { language: 'rust', buildCommand: undefined, testCommand: undefined },
+        execution: { maxRetriesPerTask: 2 },
+        pipeline: {
+          migration: {
+            mode: 'per-task',
+            onTaskExhaustion: 'halt',
+          },
+        },
+      },
+    );
+    await writeFixtureFiles(env);
+
+    const perTaskResult = await runPhase4(env);
+    expect(perTaskResult.status).toBe('completed');
+    const ptResolverSections = perTaskResolverCtx?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
+    expect(ptResolverSections?.map(s => s.title)).toEqual([
+      'Cited Source Excerpts (Blocking Parity Issues)',
+      'Cited Target Excerpts (Blocking Parity Issues)',
+    ]);
+    const ptRecheckSections = perTaskRecheckCtx?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
+    expect(ptRecheckSections?.map(s => s.title)).toEqual([
+      'Pre-to-Post Resolver Unified Diff',
+      'Cited Source Excerpts (Prior Parity Issues)',
+    ]);
+    expect(ptRecheckSections?.[0]?.content).toContain('+    seed * 31 + 7');
+    expect(ptRecheckSections?.[1]?.content).toContain('return seed * 31 + 7;');
+    expect(perTaskRecheckCtx?.payload).toMatchObject({
+      sourceFiles: ['lib/hash.c'],
+      targetFiles: ['crates/core/src/hash.rs'],
+      readOnlyContextFiles: ['crates/core/src/mod.rs'],
+      modifiedFiles: ['crates/core/src/hash.rs'],
+    });
+    expect(perTaskRecheckCtx?.inputFiles).toContain(join(env.ctx.paths.artifactsPlanningDir, 'contracts', 'core.md'));
+    expect(perTaskRecheckCtx?.inputFiles).not.toContain(join(env.ctx.paths.artifactsPlanningDir, 'strategy.md'));
+  });
 });
