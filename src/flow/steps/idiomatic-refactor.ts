@@ -138,6 +138,7 @@ export function computePhase7ReviewRunnerOptions(
   return {
     checkpoint: new SubflowCheckpointAdapter(flowCtx.context.checkpoint, scopeKey, PHASE.IDIOMATIC),
     concurrency: flowCtx.context.config.options.maxParallelAgents ?? 3,
+    concurrentNodes: true,
   };
 }
 

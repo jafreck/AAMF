@@ -15,13 +15,14 @@
  */
 
 import { join } from 'node:path';
-import type { MigrationTask, PhaseResult, PriorRecoveryAttempt } from '../agents/types.js';
+import type { AgentResult, MigrationTask, PhaseResult, PriorRecoveryAttempt } from '../agents/types.js';
 import { toAgentRemediationContext } from '../agents/types.js';
 import type { MigrationConfig } from '../config/schema.js';
 import type { MigrationFlowContext } from '../flow/context.js';
 import { PHASE, type PhaseId } from '../flow/phases.js';
 import {
   MigrationError,
+  assertBudgetAvailable,
   assertPhaseSuccess,
   buildInvocation,
   buildRemediationContext,
@@ -34,6 +35,7 @@ import {
   runPhaseVerificationGates,
   updateTargetIndex,
 } from '../flow/steps/shared.js';
+import { syncTransactionAddedTargetModules } from './rust-module-sync.js';
 import { atomicWrite, ensureDir } from '../util/fs.js';
 import { resolveCommandPath, spawnWithTimeout } from '../util/process.js';
 import type { TransactionCompletionRef } from './target-change-set.js';
@@ -113,6 +115,22 @@ function buildOracleEnv(
     AAMF_TARGET_PATH: ctx.config.target.outputPath,
     AAMF_ORACLE_DIR: oracleDir,
     ...extraEnv,
+  };
+}
+
+function extractResolverMetadata(
+  result: AgentResult,
+): { strategyApplied?: string; resolverNotes?: string } {
+  const structured = result.extensions.structuredOutput as Record<string, unknown> | undefined;
+  const strategyApplied = typeof structured?.['strategyApplied'] === 'string' && structured['strategyApplied'].trim().length > 0
+    ? structured['strategyApplied'].trim()
+    : undefined;
+  const resolverNotes = typeof structured?.['notes'] === 'string' && structured['notes'].trim().length > 0
+    ? structured['notes'].trim()
+    : undefined;
+  return {
+    ...(strategyApplied ? { strategyApplied } : {}),
+    ...(resolverNotes ? { resolverNotes } : {}),
   };
 }
 
@@ -314,6 +332,12 @@ export async function runOracleVerify(
 
   const outcomes: OracleCommandOutcome[] = [];
   for (const spec of specs) {
+    if (signal.aborted) {
+      return {
+        passed: false,
+        error: `oracle ${spec.label} cancelled before execution`,
+      };
+    }
     ctx.logger.info(`Running oracle ${spec.label} command in ${spec.cwd}: ${spec.command}`);
     const outcome = await executeOracleCommand(spec, env, timeout, signal);
     outcomes.push(outcome);
@@ -394,6 +418,12 @@ export async function runUnitOracleVerify(
 
   const outcomes: OracleCommandOutcome[] = [];
   for (const spec of specs) {
+    if (signal.aborted) {
+      return {
+        passed: false,
+        error: `oracle ${spec.label} cancelled before execution (unit: ${unitId})`,
+      };
+    }
     ctx.logger.info(
       `Running oracle ${spec.label} command for unit "${unitId}" in ${spec.cwd}: ${spec.command}`,
     );
@@ -465,6 +495,12 @@ export async function runUnitOracleVerifyWithRecovery(
   let failureSummary = verifyResult.diffSummary ?? verifyResult.error ?? `Unit oracle verification failed for ${unitId}`;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    assertBudgetAvailable(
+      ctx,
+      PHASE.MIGRATION,
+      'Iterative Migration',
+      `unit oracle recovery for ${unitId} (attempt ${attempt}/${maxAttempts})`,
+    );
     ctx.logger.warn(
       `Unit oracle verification failed for "${unitId}"; invoking parity-failure-resolver ` +
       `(attempt ${attempt}/${maxAttempts})`,
@@ -523,21 +559,37 @@ export async function runUnitOracleVerifyWithRecovery(
       maxAttempts,
       invocationReason: 'parity-recovery',
     };
+    const preAttemptTree = ctx.targetChanges
+      ? await ctx.targetChanges.captureSnapshotTree()
+      : undefined;
     const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
+    const { strategyApplied, resolverNotes } = extractResolverMetadata(recoveryResult);
 
     priorAttempts.push({
       attempt,
       issueCount: 1,
       unresolvedIssues: [failureSummary.slice(0, 240)],
+      ...(strategyApplied ? { strategyApplied } : {}),
+      ...(resolverNotes ? { resolverNotes } : {}),
     });
 
     if (!recoveryResult.success) {
+      if (preAttemptTree && ctx.targetChanges) {
+        await ctx.targetChanges.restoreSnapshotTree(preAttemptTree);
+      }
       ctx.logger.warn(
         `parity-failure-resolver failed during unit oracle recovery for "${unitId}" ` +
         `attempt ${attempt}/${maxAttempts}: ${recoveryResult.error ?? 'unknown error'}`,
       );
       continue;
     }
+
+    await syncTransactionAddedTargetModules(
+      ctx.config.target.language,
+      ctx.config.target.outputPath,
+      ctx.targetChanges,
+      ctx.logger,
+    );
 
     // Re-build / lint / test the target BEFORE re-running the unit oracle so compiled
     // languages (Rust, TypeScript, C#, Go, C++) execute freshly built artifacts and
@@ -614,6 +666,9 @@ export async function runOracleVerifyWithRecovery(
     ?? (phase === PHASE.IDIOMATIC ? 'Idiomatic Refactor' : 'Final Parity Verification');
   const oracleScope = options?.scopeId
     ?? (phase === PHASE.IDIOMATIC ? 'phase-7-oracle-recovery' : 'phase-5-oracle-recovery');
+  const oracleTopLevelNodeId = phase === PHASE.IDIOMATIC
+    ? 'post-refactor-oracle-verify'
+    : 'oracle-verify';
   const taskId = options?.taskId
     ?? (phase === PHASE.IDIOMATIC ? 'post-refactor-oracle-verify' : 'oracle-verify');
 
@@ -631,6 +686,12 @@ export async function runOracleVerifyWithRecovery(
 
   try {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      assertBudgetAvailable(
+        ctx,
+        phase,
+        phaseName,
+        `${taskId} recovery (attempt ${attempt}/${maxAttempts})`,
+      );
       ctx.logger.warn(
         `Oracle verification failed; invoking parity-failure-resolver ` +
         `(attempt ${attempt}/${maxAttempts})`,
@@ -688,21 +749,33 @@ export async function runOracleVerifyWithRecovery(
         maxAttempts,
         invocationReason: 'parity-recovery',
       };
+      const preAttemptTree = await ctx.targetChanges.captureSnapshotTree();
       const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
+      const { strategyApplied, resolverNotes } = extractResolverMetadata(recoveryResult);
 
       priorAttempts.push({
         attempt,
         issueCount: 1,
         unresolvedIssues: [failureSummary.slice(0, 240)],
+        ...(strategyApplied ? { strategyApplied } : {}),
+        ...(resolverNotes ? { resolverNotes } : {}),
       });
 
       if (!recoveryResult.success) {
+        await ctx.targetChanges.restoreSnapshotTree(preAttemptTree);
         ctx.logger.warn(
           `parity-failure-resolver failed during oracle recovery attempt ${attempt}/${maxAttempts}: ` +
           `${recoveryResult.error ?? 'unknown error'}`,
         );
         continue;
       }
+
+      await syncTransactionAddedTargetModules(
+        ctx.config.target.language,
+        ctx.config.target.outputPath,
+        ctx.targetChanges,
+        ctx.logger,
+      );
 
       // Run build/lint/test gates BEFORE re-running the oracle so compiled targets
       // rebuild freshly edited sources and broken resolver patches fail fast.
@@ -763,7 +836,10 @@ export async function runOracleVerifyWithRecovery(
       return verifyResult;
     }
 
-    await rollbackPhaseCandidate(ctx, oracleScope, phase, { onlyIfPending: true });
+    await rollbackPhaseCandidate(ctx, oracleScope, phase, {
+      onlyIfPending: true,
+      topLevelNodeId: oracleTopLevelNodeId,
+    });
     const failResult: PhaseResult = {
       phase,
       name: phaseName,
@@ -775,7 +851,10 @@ export async function runOracleVerifyWithRecovery(
     };
     assertPhaseSuccess(failResult);
   } catch (error) {
-    await rollbackPhaseCandidate(ctx, oracleScope, phase, { onlyIfPending: true });
+    await rollbackPhaseCandidate(ctx, oracleScope, phase, {
+      onlyIfPending: true,
+      topLevelNodeId: oracleTopLevelNodeId,
+    });
     throw error;
   }
   return verifyResult; // unreachable

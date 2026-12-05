@@ -349,11 +349,25 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(parityBody).toMatch(/private or encapsulated internal state on opaque upstream types/i);
     expect(parityBody).toMatch(/Established prior-task representations & target memory management/i);
     expect(parityBody).toMatch(/Target-language memory-safety & concurrency-model trade-offs/i);
+    expect(parityBody).toMatch(/Constraint-impossible OS\/platform capabilities/i);
     expect(parityBody).toMatch(/Do not oscillate across recovery rounds/i);
     expect(parityBody).toMatch(/payload\.priorAttempts/);
     expect(parityBody).toMatch(/payload\.lastResolution/);
     expect(parityBody).toMatch(/unitContext/);
     expect(parityBody).toMatch(/sameFileTasks/);
+
+    const finalParityBody = stripOutputSchemaSection(catalog.get('final-parity-checker').instructions);
+    expect(finalParityBody).toMatch(/strategy\.md/);
+    expect(finalParityBody).toMatch(/interface-contracts\.md/);
+    expect(finalParityBody).toMatch(/targetFiles/);
+    expect(finalParityBody).toMatch(/Preserve blocking \(`"critical"`\/`"major"`\) severity whenever `interface-contracts\.md`, an explicit resource-limit\/capacity contract, or an explicit error specification promises recoverable allocation or resource-exhaustion errors/i);
+    expect(finalParityBody).toMatch(/Only demote uncontracted internal allocator-pressure/i);
+    expect(finalParityBody).toMatch(/without ignoring genuine newly exposed functional regressions/i);
+    expect(finalParityBody).toMatch(/unless new concrete evidence demonstrates an implementable functional regression/i);
+
+    const migratorBody = stripOutputSchemaSection(catalog.get('code-migrator').instructions);
+    expect(migratorBody).toMatch(/Target-Platform & Constraint-Impossible Capabilities/i);
+    expect(migratorBody).toMatch(/closest idiomatic safe target equivalent/i);
 
     const resolverBody = stripOutputSchemaSection(catalog.get('parity-failure-resolver').instructions);
     expect(resolverBody).toMatch(/Out-of-scope contract boundaries & unmigrated tasks/i);
@@ -361,6 +375,7 @@ describe('Prompt ↔ contract static consistency', () => {
     expect(resolverBody).toMatch(/private\/encapsulated internals of an already-completed upstream compilation unit/i);
     expect(resolverBody).toMatch(/refactoring shared data structures already established by prior completed tasks/i);
     expect(resolverBody).toMatch(/oscillating verifier demands across `payload\.remediationContext\.priorAttempts`/i);
+    expect(resolverBody).toMatch(/strictly unavailable under the migration's declared safety, no-FFI, sandbox, or dependency constraints/i);
     expect(resolverBody).toMatch(/scopeReduced.*true/i);
     expect(resolverBody).toMatch(/already-migrated helper function inside `payload\.targetFiles` or in an already-migrated sibling file within the \*\*same compilation unit\*\*/i);
 

@@ -1,8 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, rm, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { syncRustModuleTree } from '../../src/core/rust-module-sync.js';
+import { syncRustModuleTree, syncTransactionAddedTargetModules } from '../../src/core/rust-module-sync.js';
 import { fileExists } from '../../src/util/fs.js';
 
 describe('syncRustModuleTree', () => {
@@ -79,5 +79,99 @@ describe('syncRustModuleTree', () => {
     expect(result.cratesScanned).toBe(1);
     expect(result.declarationsAdded).toBe(1);
     expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toBe('pub mod r#type;\n');
+  });
+
+  it('respects onlyFiles so intentionally removed declarations for pre-existing modules are never re-added', async () => {
+    await mkdir(join(tempDir, 'src'), { recursive: true });
+    await writeFile(join(tempDir, 'Cargo.toml'), '[package]\nname = "legacy"\nversion = "0.1.0"\nedition = "2021"\n');
+    await writeFile(join(tempDir, 'src', 'lib.rs'), 'pub mod v05;\n');
+    await writeFile(join(tempDir, 'src', 'v01.rs'), 'pub fn decode_v01() {}\n');
+    await writeFile(join(tempDir, 'src', 'v05.rs'), 'pub fn decode_v05() {}\n');
+    await writeFile(join(tempDir, 'src', 'v06.rs'), 'pub fn decode_v06() {}\n');
+
+    // Empty onlyFiles -> no-op, v01.rs stays excluded
+    const emptyRes = await syncRustModuleTree(tempDir, undefined, { onlyFiles: [] });
+    expect(emptyRes.declarationsAdded).toBe(0);
+    expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toBe('pub mod v05;\n');
+
+    // Only newly added v06.rs is declared; pre-existing undeclared v01.rs stays excluded
+    const filteredRes = await syncRustModuleTree(tempDir, undefined, {
+      onlyFiles: [join(tempDir, 'src', 'v06.rs')],
+    });
+    expect(filteredRes.declarationsAdded).toBe(1);
+    expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toBe('pub mod v05;\npub mod v06;\n');
+  });
+
+  it('does not re-declare a pre-existing undeclared ancestor directory when a new file is added inside it, while still declaring brand-new nested directories', async () => {
+    await mkdir(join(tempDir, 'src', 'excluded_legacy'), { recursive: true });
+    await mkdir(join(tempDir, 'src', 'excluded_2018'), { recursive: true });
+    await mkdir(join(tempDir, 'src', 'brand_new', 'inner'), { recursive: true });
+    await writeFile(join(tempDir, 'Cargo.toml'), '[package]\nname = "nested"\nversion = "0.1.0"\nedition = "2021"\n');
+    // Neither excluded_legacy nor excluded_2018 is declared in lib.rs
+    await writeFile(join(tempDir, 'src', 'lib.rs'), 'pub mod active;\n');
+    await writeFile(join(tempDir, 'src', 'active.rs'), 'pub fn active() {}\n');
+    // Pre-existing undeclared files in excluded subtrees
+    await writeFile(join(tempDir, 'src', 'excluded_legacy', 'v01.rs'), 'pub fn old() {}\n');
+    await writeFile(join(tempDir, 'src', 'excluded_2018.rs'), 'pub fn old_2018() {}\n');
+    // Newly added files in the active transaction
+    const addedInExcludedDir = join(tempDir, 'src', 'excluded_legacy', 'helper.rs');
+    const addedInExcluded2018 = join(tempDir, 'src', 'excluded_2018', 'helper.rs');
+    const addedInBrandNew = join(tempDir, 'src', 'brand_new', 'inner', 'fresh.rs');
+    await writeFile(addedInExcludedDir, 'pub fn h() {}\n');
+    await writeFile(addedInExcluded2018, 'pub fn h2() {}\n');
+    await writeFile(addedInBrandNew, 'pub fn fresh() {}\n');
+
+    const warn = vi.fn();
+    const res = await syncRustModuleTree(
+      tempDir,
+      { warn, info: vi.fn(), debug: vi.fn(), error: vi.fn() } as any,
+      { onlyFiles: [addedInExcludedDir, addedInExcluded2018, addedInBrandNew] },
+    );
+
+    expect(res.declarationsAdded).toBe(3); // brand_new, inner, fresh
+    const libRs = await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8');
+    expect(libRs).toBe('pub mod active;\npub mod brand_new;\n');
+    expect(libRs).not.toContain('excluded_legacy');
+    expect(libRs).not.toContain('excluded_2018');
+    expect(await fileExists(join(tempDir, 'src', 'excluded_legacy', 'mod.rs'))).toBe(false);
+    expect(await readFile(join(tempDir, 'src', 'excluded_2018.rs'), 'utf-8')).toBe('pub fn old_2018() {}\n');
+    expect(await readFile(join(tempDir, 'src', 'brand_new', 'mod.rs'), 'utf-8')).toBe('pub mod inner;\n');
+    expect(await readFile(join(tempDir, 'src', 'brand_new', 'inner', 'mod.rs'), 'utf-8')).toBe('pub mod fresh;\n');
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('syncTransactionAddedTargetModules', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'aamf-rust-tx-sync-'));
+    await mkdir(join(tempDir, 'src'), { recursive: true });
+    await writeFile(join(tempDir, 'Cargo.toml'), '[package]\nname = "tx"\nversion = "0.1.0"\nedition = "2021"\n');
+    await writeFile(join(tempDir, 'src', 'lib.rs'), 'pub mod kept;\n');
+    await writeFile(join(tempDir, 'src', 'kept.rs'), 'pub fn kept() {}\n');
+    await writeFile(join(tempDir, 'src', 'excluded.rs'), 'pub fn excluded() {}\n');
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('fails closed (no-op with warning) when targetChanges is absent or has no active transaction', async () => {
+    const warn = vi.fn();
+    const logger = { warn, info: vi.fn(), debug: vi.fn(), error: vi.fn() } as any;
+
+    const noManager = await syncTransactionAddedTargetModules('rust', tempDir, undefined, logger);
+    expect(noManager).toEqual({ cratesScanned: 0, filesUpdated: [], declarationsAdded: 0 });
+
+    const noActiveTx = await syncTransactionAddedTargetModules(
+      'rust',
+      tempDir,
+      { listAddedFilesInActiveTransaction: async () => undefined },
+      logger,
+    );
+    expect(noActiveTx).toEqual({ cratesScanned: 0, filesUpdated: [], declarationsAdded: 0 });
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toBe('pub mod kept;\n');
   });
 });

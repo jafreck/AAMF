@@ -509,4 +509,57 @@ describe('CheckpointManager (native-flow execution authority)', () => {
     expect(afterReset0.cumulativeDurationMs).toBe(0);
     expect(afterReset0.metricsCount).toBe(0);
   });
+
+  it('preserves idiomatic-refactor-loop when invalidating post-refactor-oracle-verify inside container node idiomatic-refactor-gate', async () => {
+    await manager.load('test-proj');
+    const state = manager.getState();
+    state.__flowCheckpoint = {
+      flowId: MIGRATION_FLOW_ID,
+      status: 'completed',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: [
+        `${MIGRATION_FLOW_ID}/final-parity-loop`,
+        `${MIGRATION_FLOW_ID}/oracle-verify`,
+        `${MIGRATION_FLOW_ID}/documentation-writer`,
+        `${MIGRATION_FLOW_ID}/idiomatic-refactor-gate/then/idiomatic-refactor-loop`,
+        `${MIGRATION_FLOW_ID}/idiomatic-refactor-gate/then/post-refactor-oracle-verify/then/post-refactor-oracle-verify-run`,
+        `${MIGRATION_FLOW_ID}/idiomatic-refactor-gate/then/post-refactor-oracle-verify`,
+        `${MIGRATION_FLOW_ID}/idiomatic-refactor-gate`,
+        `${MIGRATION_FLOW_ID}/completion`,
+      ],
+      outputs: {
+        'idiomatic-refactor-loop': { done: true },
+        'post-refactor-oracle-verify': { passed: true },
+        'idiomatic-refactor-gate': { done: true },
+        completion: { success: true },
+      },
+      executionOutputs: {
+        [`${MIGRATION_FLOW_ID}/idiomatic-refactor-gate/then/idiomatic-refactor-loop`]: { done: true },
+        [`${MIGRATION_FLOW_ID}/idiomatic-refactor-gate`]: { done: true },
+      },
+    };
+    await manager.save(state);
+
+    await manager.invalidateExecutionScope(
+      { ownerPhase: 7, topLevelNodeId: 'post-refactor-oracle-verify' },
+      nodeIdToPhase,
+    );
+
+    const updated = manager.getState().__flowCheckpoint!;
+    expect(updated.completedExecutionIds).toContain(
+      `${MIGRATION_FLOW_ID}/idiomatic-refactor-gate/then/idiomatic-refactor-loop`,
+    );
+    expect(updated.completedExecutionIds).toContain(`${MIGRATION_FLOW_ID}/documentation-writer`);
+    expect(updated.completedExecutionIds).not.toContain(
+      `${MIGRATION_FLOW_ID}/idiomatic-refactor-gate/then/post-refactor-oracle-verify`,
+    );
+    expect(updated.completedExecutionIds).not.toContain(
+      `${MIGRATION_FLOW_ID}/idiomatic-refactor-gate/then/post-refactor-oracle-verify/then/post-refactor-oracle-verify-run`,
+    );
+    expect(updated.completedExecutionIds).not.toContain(`${MIGRATION_FLOW_ID}/idiomatic-refactor-gate`);
+    expect(updated.completedExecutionIds).not.toContain(`${MIGRATION_FLOW_ID}/completion`);
+    expect(updated.outputs).not.toHaveProperty('idiomatic-refactor-gate');
+    expect(updated.outputs).toHaveProperty('idiomatic-refactor-loop');
+  });
 });

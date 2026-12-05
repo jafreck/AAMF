@@ -26,8 +26,8 @@ The Cadre flow assigns each planned suite to a separate `test-writer` node after
   - `purpose`: what the suite validates
   - `targetFiles`: paths to migrated target files under test (entry points, routes, controllers)
   - `kbReferences`: paths to relevant knowledge base documents
-  - `framework`: testing framework to use (e.g., Vitest, Jest, Playwright, pytest, cargo test)
-  - `outputLocation`: where test files should be written
+  - `framework`: testing framework to use (e.g., Vitest, Jest, Playwright, pytest, cargo test, go test, dotnet test)
+  - `outputLocation`: where test files should be written, chosen inside a test directory that the target project's build/workspace configuration and configured `payload.testCommand` automatically discover and execute (e.g., an existing package/workspace member's `tests/` directory or the project's configured test root — do NOT invent an unreferenced top-level directory that the project's test runner ignores)
   - `scenarios`: concise scenario descriptions covering both happy paths and critical failure paths
 - Do **not** write files to disk; AAMF persists the validated structured suite plan directly.
 

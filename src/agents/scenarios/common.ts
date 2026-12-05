@@ -129,6 +129,7 @@ export interface ScenarioContextHelpers {
   resolveInsideTarget(path: string): string;
   getRemediationContext(payload?: Record<string, unknown>): Record<string, unknown> | undefined;
   getTaskScope(payload?: Record<string, unknown>): Record<string, unknown> | undefined;
+  getPlanningContextFiles(compilationUnit?: string): string[];
   extractPhase4TaskInputs(
     payload: Record<string, unknown> | undefined,
     includeTaskPlanSlice: boolean,
@@ -211,9 +212,7 @@ export function createScenarioContextHelpers(
   const getTaskScope = (payload?: Record<string, unknown>): Record<string, unknown> | undefined =>
     isRecord(payload?.taskScope) ? (payload!.taskScope as Record<string, unknown>) : undefined;
 
-  const getPhase4ContextFiles = (taskPlanSlice?: string, compilationUnit?: string): string[] => {
-    const files: string[] = [];
-    if (taskPlanSlice) files.push(taskPlanSlice);
+  const getPlanningContextFiles = (compilationUnit?: string): string[] => {
     const unitContractSlice = compilationUnit
       ? resolveUnitContractSlicePath(paths.artifactsPlanningDir, compilationUnit)
       : undefined;
@@ -224,10 +223,22 @@ export function createScenarioContextHelpers(
       paths.strategyFile,
       paths.adjudicationResultFile,
       contractFile,
+    ];
+    const files: string[] = [];
+    for (const candidate of candidates) {
+      if (existsSync(candidate) && !files.includes(candidate)) files.push(candidate);
+    }
+    return files;
+  };
+
+  const getPhase4ContextFiles = (taskPlanSlice?: string, compilationUnit?: string): string[] => {
+    const files: string[] = [];
+    if (taskPlanSlice) files.push(taskPlanSlice);
+    files.push(...getPlanningContextFiles(compilationUnit));
+    for (const candidate of [
       join(paths.knowledgeBaseDir, 'index.md'),
       join(paths.knowledgeBaseDir, 'patterns.md'),
-    ];
-    for (const candidate of candidates) {
+    ]) {
       if (existsSync(candidate)) files.push(candidate);
     }
     return files;
@@ -300,6 +311,7 @@ export function createScenarioContextHelpers(
     resolveInsideTarget,
     getRemediationContext,
     getTaskScope,
+    getPlanningContextFiles,
     extractPhase4TaskInputs,
     buildExecutionStrategy,
   };

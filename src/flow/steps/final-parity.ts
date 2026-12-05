@@ -17,33 +17,70 @@ import {
   type FlowRunnerOptions,
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../context.js';
-import type { AgentInvocation, AgentResult, MigrationTask, PhaseResult } from '../../agents/types.js';
+import type {
+  AgentInvocation,
+  AgentResult,
+  CompilationUnit,
+  MigrationTask,
+  PhaseResult,
+  PriorRecoveryAttempt,
+} from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import { FinalParityCheckerSchema } from '../../agents/registry.js';
-import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
+import { topologicalSort } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
+import { syncTransactionAddedTargetModules } from '../../core/rust-module-sync.js';
 import { ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import {
+  assertBudgetAvailable,
   buildInvocation, launchAgentWithEvents, launchAgentWithInfraRetry, loadCompilationUnits,
   finalizePhaseTransaction, buildRemediationContext, rollbackPhaseCandidate,
   runCommand, runCommandWithRecovery, runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex,
   resolveIndexedTargetFiles, rebuildTargetIndexWithScip, getFailureRecoveryModel,
-  isTransientModelFailure, recordRetryTarget,
+  isTransientModelFailure, recordRetryTarget, resolverReducedScope,
 } from './shared.js';
+import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
 
 export const FINAL_PARITY_CHECK_FLOW_ID = 'phase-5-check';
 export const FINAL_PARITY_FIXES_FLOW_ID = 'phase-5-fix-batches';
+export const DEFAULT_FINAL_PARITY_MAX_ITERATIONS = 3;
+
+const MAX_FIXES_PER_UNIT_BATCH = 4;
+const ITERATION_SEGMENT_RE = /^(?:iteration|iter)-(\d+)$/;
+
+/**
+ * Interpret `finalParityMaxIterations` (default 3, 0 = unlimited) as up to `N`
+ * fix rounds, giving `final-parity-loop` `N + 1` iterations so the Nth fix
+ * round is always followed by a verification-only convergence check pass.
+ */
+export function resolveFinalParityLoopMaxIterations(configured?: number): number {
+  const maxFixRounds = resolveLoopMaxIterations(configured, DEFAULT_FINAL_PARITY_MAX_ITERATIONS);
+  return Number.isFinite(maxFixRounds) ? maxFixRounds + 1 : Number.POSITIVE_INFINITY;
+}
 
 export interface FinalParityFix {
+  severity?: 'critical' | 'major' | 'minor';
   description: string;
   details?: string;
   sourceFile: string;
   targetFile: string;
+  targetFiles?: string[];
   sourceLocation?: string;
   targetLocation?: string;
+}
+
+export interface FinalParityResolutionRecord {
+  description: string;
+  sourceFile: string;
+  targetFile: string;
+  sourceLocation?: string;
+  targetLocation?: string;
+  scopeReduced: boolean;
+  strategyApplied?: string;
+  notes?: string;
 }
 
 export interface FinalParityCheckResult {
@@ -62,10 +99,79 @@ export function finalParityFixesArtifactPath(ctx: MigrationFlowContext): string 
   return join(ctx.paths.artifactsPlanningDir, 'final-parity-fixes.json');
 }
 
+export function finalParityAdvisoriesArtifactPath(ctx: MigrationFlowContext): string {
+  return join(ctx.paths.artifactsPlanningDir, 'final-parity-advisories.json');
+}
+
+export function finalParityHistoryArtifactPath(ctx: MigrationFlowContext): string {
+  return join(ctx.paths.artifactsPlanningDir, 'final-parity-history.json');
+}
+
+async function loadFinalParityHistory(ctx: MigrationFlowContext): Promise<FinalParityResolutionRecord[]> {
+  const historyPath = finalParityHistoryArtifactPath(ctx);
+  if (!(await fileExists(historyPath))) return [];
+  try {
+    const parsed = await readJson<unknown>(historyPath);
+    return Array.isArray(parsed) ? (parsed as FinalParityResolutionRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function appendFinalParityHistory(
+  ctx: MigrationFlowContext,
+  records: readonly FinalParityResolutionRecord[],
+): Promise<void> {
+  if (records.length === 0) return;
+  const existing = await loadFinalParityHistory(ctx);
+  const byKey = new Map<string, FinalParityResolutionRecord>();
+  const recordKey = (r: FinalParityResolutionRecord) =>
+    `${r.targetFile}:${r.targetLocation ?? ''}:${r.description.trim().toLowerCase()}`;
+  for (const item of existing) {
+    byKey.set(recordKey(item), item);
+  }
+  for (const item of records) {
+    byKey.set(recordKey(item), item);
+  }
+  await ensureDir(ctx.paths.artifactsPlanningDir);
+  await writeJson(finalParityHistoryArtifactPath(ctx), [...byKey.values()]);
+}
+
+function severityRank(severity: FinalParityFix['severity']): number {
+  if (severity === 'critical') return 3;
+  if (severity === 'minor') return 1;
+  return 2;
+}
+
+function isBlockingFinalParityFix(fix: FinalParityFix): boolean {
+  return (fix.severity ?? 'major') !== 'minor';
+}
+
 function extractIterationTag(executionPath: readonly string[]): string | undefined {
   for (let i = executionPath.length - 1; i >= 0; i--) {
     const seg = executionPath[i]!;
-    if (/^(?:iteration-\d+|iter-\d+)$/.test(seg)) return seg;
+    if (ITERATION_SEGMENT_RE.test(seg)) return seg;
+  }
+  return undefined;
+}
+
+function extractIterationPrefix(executionPath: readonly string[]): string | undefined {
+  for (let i = executionPath.length - 1; i >= 0; i--) {
+    if (ITERATION_SEGMENT_RE.test(executionPath[i]!)) {
+      return executionPath.slice(0, i + 1).join('/');
+    }
+  }
+  return undefined;
+}
+
+/** Extract the 1-based loop iteration number from a FlowRunner executionPath, if present. */
+export function extractIterationNumber(executionPath: readonly string[]): number | undefined {
+  for (let i = executionPath.length - 1; i >= 0; i--) {
+    const match = ITERATION_SEGMENT_RE.exec(executionPath[i]!);
+    if (match) {
+      const num = Number(match[1]);
+      if (Number.isInteger(num) && num >= 1) return num;
+    }
   }
   return undefined;
 }
@@ -79,14 +185,111 @@ export function finalParityUnitArtifactPath(
   return join(ctx.paths.artifactsPlanningDir, `final-parity-unit-${suffix}.json`);
 }
 
-function deduplicateFixes(fixes: FinalParityFix[]): FinalParityFix[] {
-  const seen = new Set<string>();
+function parseTargetLineRange(rawLoc?: string): { start: number; end: number } | undefined {
+  if (!rawLoc) return undefined;
+  const trimmed = rawLoc.trim();
+  const colonIdx = trimmed.lastIndexOf(':');
+  const rangePart = colonIdx >= 0 ? trimmed.slice(colonIdx + 1).trim() : trimmed;
+  const match = /^L?(\d+)(?:\s*[-–]\s*L?(\d+))?$/i.exec(rangePart);
+  if (!match) return undefined;
+  const start = Number(match[1]);
+  const end = match[2] !== undefined ? Number(match[2]) : start;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end < start) {
+    return undefined;
+  }
+  return { start, end };
+}
+
+function rangesOverlap(a: { start: number; end: number }, b: { start: number; end: number }): boolean {
+  return a.start <= b.end && b.start <= a.end;
+}
+
+function mergeFixInto(existing: FinalParityFix, incoming: FinalParityFix): void {
+  if (severityRank(incoming.severity) > severityRank(existing.severity)) {
+    existing.severity = incoming.severity;
+  }
+  const extraDetail = incoming.details?.trim();
+  if (extraDetail && !(existing.details ?? '').includes(extraDetail)) {
+    const prefix = incoming.sourceFile ? `[Also reported from ${incoming.sourceFile}] ` : '';
+    existing.details = existing.details
+      ? `${existing.details} ${prefix}${extraDetail}`
+      : `${prefix}${extraDetail}`;
+  }
+  const mergedTargets = new Set<string>();
+  if (existing.targetFile) mergedTargets.add(existing.targetFile);
+  for (const f of existing.targetFiles ?? []) if (f) mergedTargets.add(f);
+  if (incoming.targetFile) mergedTargets.add(incoming.targetFile);
+  for (const f of incoming.targetFiles ?? []) if (f) mergedTargets.add(f);
+  const extras = [...mergedTargets].filter(f => f !== existing.targetFile);
+  if (extras.length > 0) {
+    existing.targetFiles = extras;
+  }
+}
+
+function normalizeTargetLocationKey(ctx: MigrationFlowContext, fix: FinalParityFix): string | undefined {
+  const rawLoc = fix.targetLocation?.trim();
+  if (!rawLoc) return undefined;
+  const resolvedTarget = fix.targetFile ? resolveFixTargetFile(ctx, fix.targetFile) : '';
+  const colonIdx = rawLoc.lastIndexOf(':');
+  const rangePart = colonIdx >= 0 ? rawLoc.slice(colonIdx + 1).trim() : '';
+  if (resolvedTarget && rangePart) {
+    return `${resolvedTarget}:${rangePart}`;
+  }
+  return resolvedTarget ? `${resolvedTarget}:${rawLoc}` : rawLoc;
+}
+
+function deduplicateFixes(fixes: FinalParityFix[], ctx?: MigrationFlowContext): FinalParityFix[] {
+  const seenExact = new Set<string>();
+  const byTargetLocation = new Map<string, FinalParityFix>();
+  const byTargetFileRanges = new Map<string, Array<{
+    fix: FinalParityFix;
+    normSource: string;
+    range: { start: number; end: number };
+  }>>();
   const unique: FinalParityFix[] = [];
+
   for (const fix of fixes) {
-    const key = `${fix.sourceFile}:${fix.targetFile}:${fix.sourceLocation ?? ''}:${fix.description}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(fix);
+    const normSource = ctx && fix.sourceFile ? resolveFixSourceFile(ctx, fix.sourceFile) : fix.sourceFile;
+    const normTarget = ctx && fix.targetFile ? resolveFixTargetFile(ctx, fix.targetFile) : fix.targetFile;
+    const normDesc = fix.description.trim().replace(/\s+/g, ' ').toLowerCase();
+    const exactKey = `${normSource}:${normTarget}:${(fix.sourceLocation ?? '').trim()}:${normDesc}`;
+    if (seenExact.has(exactKey)) continue;
+    seenExact.add(exactKey);
+
+    const targetLocKey = ctx ? normalizeTargetLocationKey(ctx, fix) : undefined;
+    if (targetLocKey) {
+      const existing = byTargetLocation.get(targetLocKey);
+      if (existing) {
+        mergeFixInto(existing, fix);
+        continue;
+      }
+    }
+
+    const lineRange = normTarget ? parseTargetLineRange(fix.targetLocation) : undefined;
+    if (ctx && normTarget && lineRange) {
+      const fileEntries = byTargetFileRanges.get(normTarget) ?? [];
+      const crossUnitOverlap = fileEntries.find(
+        entry => entry.normSource !== normSource && rangesOverlap(entry.range, lineRange),
+      );
+      if (crossUnitOverlap) {
+        mergeFixInto(crossUnitOverlap.fix, fix);
+        crossUnitOverlap.range = {
+          start: Math.min(crossUnitOverlap.range.start, lineRange.start),
+          end: Math.max(crossUnitOverlap.range.end, lineRange.end),
+        };
+        continue;
+      }
+      const copy: FinalParityFix = { ...fix, ...(fix.targetFiles ? { targetFiles: [...fix.targetFiles] } : {}) };
+      if (targetLocKey) byTargetLocation.set(targetLocKey, copy);
+      fileEntries.push({ fix: copy, normSource, range: lineRange });
+      byTargetFileRanges.set(normTarget, fileEntries);
+      unique.push(copy);
+      continue;
+    }
+
+    const copy: FinalParityFix = { ...fix, ...(fix.targetFiles ? { targetFiles: [...fix.targetFiles] } : {}) };
+    if (targetLocKey) byTargetLocation.set(targetLocKey, copy);
+    unique.push(copy);
   }
   return unique;
 }
@@ -121,16 +324,163 @@ function resolveFixTargetFile(ctx: MigrationFlowContext, targetFile: string): st
   return resolve(targetRoot, targetFile);
 }
 
-async function launchFinalParityFixWithRetry(
+function resolveFixTargetFiles(ctx: MigrationFlowContext, fix: FinalParityFix): string[] {
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const raw of [fix.targetFile, ...(fix.targetFiles ?? [])]) {
+    if (!raw || raw.trim().length === 0) continue;
+    const abs = resolveFixTargetFile(ctx, raw.trim());
+    if (abs && !seen.has(abs)) {
+      seen.add(abs);
+      resolved.push(abs);
+    }
+  }
+  return resolved;
+}
+
+function resolveFixSourceFile(ctx: MigrationFlowContext, sourceFile: string): string {
+  if (!sourceFile) return sourceFile;
+  if (isAbsolute(sourceFile)) return resolve(sourceFile);
+  const sourceRoot = resolve(ctx.config.source.path);
+  const fromProject = resolve(ctx.projectRoot, sourceFile);
+  if (isPathInsideRoot(sourceRoot, fromProject)) {
+    return fromProject;
+  }
+  return resolve(sourceRoot, sourceFile);
+}
+
+function formatFixTaskDescription(fix: FinalParityFix): string {
+  const parts = [`Fix parity issue: ${fix.description}`];
+  if (fix.details && fix.details.trim().length > 0) {
+    parts.push(`Details: ${fix.details.trim()}`);
+  }
+  if (fix.sourceLocation && fix.sourceLocation.trim().length > 0) {
+    parts.push(`Source location: ${fix.sourceLocation.trim()}`);
+  }
+  if (fix.targetLocation && fix.targetLocation.trim().length > 0) {
+    parts.push(`Target location: ${fix.targetLocation.trim()}`);
+  }
+  return parts.join('\n');
+}
+
+async function ensureTargetIndexReadyForPhase5(
+  ctx: MigrationFlowContext,
+  logContext: string,
+): Promise<void> {
+  if (!ctx.targetIndexer || ctx.targetIndexer.isScipFresh) return;
+  if (ctx.config.options.kbIndex?.execution?.allowSubprocessExecution === true) {
+    await rebuildTargetIndexWithScip(ctx, logContext);
+    return;
+  }
+  if (!ctx.targetIndexer.isBuilt) {
+    await ctx.gitLimiter(async () => {
+      try {
+        await ctx.targetIndexer!.build();
+      } catch (err) {
+        ctx.logger.warn(
+          `${logContext} fallback build failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    });
+  }
+}
+
+async function invokeFinalParityChecker(
   ctx: MigrationFlowContext,
   invocation: AgentInvocation,
+  scopeLabel: string,
+  signal: AbortSignal,
+): Promise<AgentResult> {
+  let result = await launchAgentWithInfraRetry(ctx, invocation, signal);
+  if (
+    !isUsableFinalParityResult(result) &&
+    result.extensions.outputParsed === false &&
+    result.extensions.failureKind === 'structured-output' &&
+    !signal.aborted
+  ) {
+    assertBudgetAvailable(
+      ctx,
+      PHASE.FINAL_PARITY,
+      'Final Parity Verification',
+      `final-parity-checker structured-output retry (${scopeLabel})`,
+    );
+    ctx.logger.warn(
+      `Final-parity-checker structured output parse failed for ${scopeLabel} ` +
+      `(${result.error ?? result.extensions.parseError ?? 'unknown'}); retrying once`,
+    );
+    result = await launchAgentWithInfraRetry(ctx, invocation, signal);
+  }
+  return result;
+}
+
+async function launchFinalParityFixWithRetry(
+  ctx: MigrationFlowContext,
+  fix: FinalParityFix,
   fixTaskId: string,
+  resolvedSourceFile: string,
+  resolvedTargetFiles: string[],
   signal: AbortSignal,
 ): Promise<AgentResult> {
   const backoff = ctx.config.options.rateLimitBackoff;
   const fallbackModel = getFailureRecoveryModel(ctx);
+  const priorAttempts: PriorRecoveryAttempt[] = [];
+
+  const buildFixContext = async (attemptNumber: number) => {
+    const fixRemediation = buildRemediationContext({
+      failureKind: 'parity',
+      failureSummary: fix.description,
+      taskId: fixTaskId,
+      check: 'final-parity-checker',
+      artifactPaths: [
+        ...(resolvedSourceFile ? [resolvedSourceFile] : []),
+        ...resolvedTargetFiles,
+      ],
+      expectedSuccessCondition: `Parity issue resolved: ${fix.description}`,
+    });
+    fixRemediation.parityIssues = [{
+      severity: fix.severity ?? 'major',
+      description: fix.description,
+      details: fix.details ?? fix.description,
+      sourceLocation: fix.sourceLocation ?? resolvedSourceFile,
+      ...(fix.targetLocation ? { targetLocation: fix.targetLocation } : {}),
+    }];
+    if (priorAttempts.length > 0) {
+      fixRemediation.priorAttempts = [...priorAttempts];
+    }
+
+    return ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.FINAL_PARITY, fixTaskId, {
+      failureReport: formatFixTaskDescription(fix),
+      failureType: 'parity',
+      sourceFiles: resolvedSourceFile ? [resolvedSourceFile] : [],
+      targetFiles: resolvedTargetFiles,
+      attemptNumber,
+      taskScope: {
+        description: formatFixTaskDescription(fix),
+        acceptanceCriteria: [fix.description],
+        parityChecks: [fix.description],
+      },
+      remediationContext: toAgentRemediationContext(fixRemediation),
+    });
+  };
+
+  const initialCtx = await buildFixContext(1);
+  const invocation = buildInvocation(ctx, 'parity-failure-resolver', initialCtx, PHASE.FINAL_PARITY, fixTaskId);
+  invocation.extensions = {
+    ...invocation.extensions,
+    attemptNumber: 1,
+    maxAttempts: ctx.config.options.maxRetriesPerTask,
+    invocationReason: 'parity-recovery',
+  };
+
   const retryExec = new RetryExecutor(
-    inv => launchAgentWithEvents(ctx, inv, signal),
+    async (inv) => {
+      const preAttemptTree = await ctx.targetChanges.captureSnapshotTree();
+      const result = await launchAgentWithEvents(ctx, inv, signal);
+      if (!result.success) {
+        await ctx.targetChanges.restoreSnapshotTree(preAttemptTree);
+      }
+      return result;
+    },
     ctx.logger,
     { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
   );
@@ -143,10 +493,21 @@ async function launchFinalParityFixWithRetry(
     onInfraRetry: async (_infraAttempt, error, failedResult) => {
       if (fallbackModel && isTransientModelFailure(error, failedResult) && invocation.modelOverride !== fallbackModel) {
         invocation.modelOverride = fallbackModel;
-        ctx.logger.warn(`Switching Phase 5 ${fixTaskId} code-migrator to fallback model: ${fallbackModel}`);
+        ctx.logger.warn(`Switching Phase 5 ${fixTaskId} parity-failure-resolver to fallback model: ${fallbackModel}`);
       }
     },
     onRetry: async (attempt, error) => {
+      assertBudgetAvailable(
+        ctx,
+        PHASE.FINAL_PARITY,
+        'Final Parity Verification',
+        `${fixTaskId} retry ${attempt}`,
+      );
+      priorAttempts.push({
+        attempt,
+        issueCount: 1,
+        unresolvedIssues: [error.slice(0, 240)],
+      });
       await recordRetryTarget(ctx, {
         scope: 'parity',
         attempt,
@@ -155,22 +516,32 @@ async function launchFinalParityFixWithRetry(
         check: 'final-parity-fix',
         summary: error,
       });
+      const nextCtx = await buildFixContext(attempt + 1);
+      invocation.contextPath = nextCtx.contextPath;
+      invocation.outputPath = nextCtx.outputPath;
+      invocation.extensions = {
+        ...invocation.extensions,
+        attemptNumber: attempt + 1,
+      };
       if (fallbackModel && isTransientModelFailure(error) && invocation.modelOverride !== fallbackModel) {
         invocation.modelOverride = fallbackModel;
-        ctx.logger.warn(`Switching Phase 5 ${fixTaskId} code-migrator to fallback model: ${fallbackModel}`);
+        ctx.logger.warn(`Switching Phase 5 ${fixTaskId} parity-failure-resolver to fallback model: ${fallbackModel}`);
       }
     },
   });
 }
 
 function buildFinalParityBatchRecoveryTask(
+  ctx: MigrationFlowContext,
   batchScope: string,
-  batch: ReadonlyArray<{ index: number; fix: FinalParityFix; resolvedTargetFile: string }>,
+  batch: ReadonlyArray<IndexedFix>,
   modifiedFiles: ReadonlySet<string>,
 ): MigrationTask {
-  const sourceFiles = Array.from(new Set(batch.map(item => item.fix.sourceFile).filter(Boolean)));
+  const sourceFiles = Array.from(new Set(
+    batch.map(item => resolveFixSourceFile(ctx, item.fix.sourceFile)).filter(Boolean),
+  ));
   const targetFiles = Array.from(new Set([
-    ...batch.map(item => item.resolvedTargetFile).filter(Boolean),
+    ...batch.flatMap(item => item.resolvedTargetFiles).filter(Boolean),
     ...modifiedFiles,
   ]));
   const descriptions = batch.map(item => item.fix.description).filter(Boolean);
@@ -191,7 +562,7 @@ function buildFinalParityBatchRecoveryTask(
 async function runFinalParityBatchVerificationGates(
   ctx: MigrationFlowContext,
   batchScope: string,
-  batch: ReadonlyArray<{ index: number; fix: FinalParityFix; resolvedTargetFile: string }>,
+  batch: ReadonlyArray<IndexedFix>,
   modifiedFiles: ReadonlySet<string>,
   signal: AbortSignal,
 ): Promise<void> {
@@ -208,16 +579,15 @@ async function runFinalParityBatchVerificationGates(
     { label: 'test', command: ctx.config.target.testCommand },
   ];
   const configuredChecks = checks.filter((c): c is { label: 'build' | 'lint' | 'test'; command: string } => Boolean(c.command));
-  const recoveryTask = buildFinalParityBatchRecoveryTask(batchScope, batch, modifiedFiles);
+  const recoveryTask = buildFinalParityBatchRecoveryTask(ctx, batchScope, batch, modifiedFiles);
   const artifactPaths = Array.from(new Set([...recoveryTask.sourceFiles, ...recoveryTask.targetFiles]));
 
-  let anyRecovered = false;
-  let passedBeforeRecovery = 0;
+  let needsRegressionRecheck = false;
 
-  for (const check of configuredChecks) {
+  for (let idx = 0; idx < configuredChecks.length; idx++) {
+    const check = configuredChecks[idx]!;
     const result = await runCommand(ctx, check.label, check.command, batchScope, signal);
     if (result.success) {
-      if (!anyRecovered) passedBeforeRecovery++;
       continue;
     }
 
@@ -240,26 +610,27 @@ async function runFinalParityBatchVerificationGates(
         error: `Phase 5 ${check.label} gate failed: ${result.error ?? 'unknown'}`,
       });
     }
-    anyRecovered = true;
+    if (idx > 0) {
+      needsRegressionRecheck = true;
+    }
   }
 
-  // If recovery edited code after an earlier gate had already passed (e.g. test recovery after build),
-  // re-run the deterministic gates once to ensure no regression was introduced.
-  if (anyRecovered && passedBeforeRecovery > 0) {
+  // If recovery edited code after an earlier gate had already been validated (including
+  // when an earlier gate also recovered), re-run the deterministic gates once to ensure
+  // no regression was introduced.
+  if (needsRegressionRecheck) {
     await runPhaseVerificationGates(
       ctx,
       PHASE.FINAL_PARITY,
       'Final Parity Verification',
       batchScope,
       signal,
+      { includeFormat: true },
     );
   }
 }
 
-function readFinalParityCheckOutput(
-  flowCtx: FlowExecutionContext<MigrationFlowContext>,
-): FinalParityCheckResult | undefined {
-  const raw = flowCtx.getStepOutput<unknown>('final-parity-check');
+function parseFinalParityCheckOutput(raw: unknown): FinalParityCheckResult | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
   if (typeof obj['fixCount'] === 'number' && typeof obj['fixesPath'] === 'string') {
@@ -278,6 +649,17 @@ function readFinalParityCheckOutput(
   return undefined;
 }
 
+export function readFinalParityCheckOutput(
+  flowCtx: FlowExecutionContext<MigrationFlowContext>,
+): FinalParityCheckResult | undefined {
+  const iterationPrefix = extractIterationPrefix(flowCtx.executionPath);
+  if (iterationPrefix) {
+    const scopedRaw = flowCtx.getExecutionOutput?.<unknown>(`${iterationPrefix}/final-parity-check`);
+    return parseFinalParityCheckOutput(scopedRaw);
+  }
+  return parseFinalParityCheckOutput(flowCtx.getStepOutput<unknown>('final-parity-check'));
+}
+
 /** Compute runner options for the dynamic Phase 5 per-unit parity check subflow. */
 export function computePhase5CheckRunnerOptions(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
@@ -286,6 +668,7 @@ export function computePhase5CheckRunnerOptions(
   return {
     checkpoint: new SubflowCheckpointAdapter(flowCtx.context.checkpoint, scopeKey, PHASE.FINAL_PARITY),
     concurrency: flowCtx.context.config.options.maxParallelAgents ?? 3,
+    concurrentNodes: true,
   };
 }
 
@@ -306,12 +689,22 @@ export async function buildFinalParityCheckSubflow(
         id: 'final-parity-single',
         run: async (c) => {
           const innerCtx = c.context;
-          if (innerCtx.targetIndexer && !innerCtx.targetIndexer.isScipFresh) {
-            await rebuildTargetIndexWithScip(innerCtx, 'Phase 5 target index SCIP rebuild');
-          }
-          const ctxFile = await innerCtx.contextBuilder.buildContext('final-parity-checker', PHASE.FINAL_PARITY);
+          assertBudgetAvailable(
+            innerCtx,
+            PHASE.FINAL_PARITY,
+            'Final Parity Verification',
+            'final-parity-check',
+          );
+          await ensureTargetIndexReadyForPhase5(innerCtx, 'Phase 5 target index SCIP rebuild');
+          const priorResolutions = await loadFinalParityHistory(innerCtx);
+          const ctxFile = await innerCtx.contextBuilder.buildContext(
+            'final-parity-checker',
+            PHASE.FINAL_PARITY,
+            undefined,
+            priorResolutions.length > 0 ? { priorResolutions } : undefined,
+          );
           const inv = buildInvocation(innerCtx, 'final-parity-checker', ctxFile, PHASE.FINAL_PARITY);
-          const result = await launchAgentWithInfraRetry(innerCtx, inv, c.signal);
+          const result = await invokeFinalParityChecker(innerCtx, inv, 'whole-repo', c.signal);
 
           if (!result.success && !isUsableFinalParityResult(result)) {
             const failResult: PhaseResult = {
@@ -326,9 +719,9 @@ export async function buildFinalParityCheckSubflow(
             assertPhaseSuccess(failResult);
           }
 
-          let fixes: FinalParityFix[] = [];
+          let rawFixes: FinalParityFix[] = [];
           if (result.extensions.outputParsed && Array.isArray(result.extensions.structuredOutput?.['fixes'])) {
-            fixes = deduplicateFixes(result.extensions.structuredOutput['fixes'] as FinalParityFix[]);
+            rawFixes = deduplicateFixes(result.extensions.structuredOutput['fixes'] as FinalParityFix[], innerCtx);
           } else {
             innerCtx.logger.warn('Final-parity-checker structured output unavailable');
             assertPhaseSuccess({
@@ -340,15 +733,23 @@ export async function buildFinalParityCheckSubflow(
             });
           }
 
+          const blockingFixes = rawFixes.filter(isBlockingFinalParityFix);
+          const advisoryFixes = rawFixes.filter(f => !isBlockingFinalParityFix(f));
           const fixesPath = finalParityFixesArtifactPath(innerCtx);
           await ensureDir(innerCtx.paths.artifactsPlanningDir);
-          await writeJson(fixesPath, fixes);
-          if (fixes.length === 0) {
-            innerCtx.logger.info('Final parity check passed — no fixes needed');
-          } else {
-            innerCtx.logger.info(`Final parity found ${fixes.length} issue(s) requiring fix batches`);
+          await writeJson(fixesPath, blockingFixes);
+          if (advisoryFixes.length > 0) {
+            await writeJson(finalParityAdvisoriesArtifactPath(innerCtx), advisoryFixes);
+            innerCtx.logger.info(
+              `Final parity recorded ${advisoryFixes.length} non-blocking minor advisory finding(s)`,
+            );
           }
-          return { fixCount: fixes.length, fixesPath } satisfies FinalParityCheckResult;
+          if (blockingFixes.length === 0) {
+            innerCtx.logger.info('Final parity check passed — no blocking fixes needed');
+          } else {
+            innerCtx.logger.info(`Final parity found ${blockingFixes.length} blocking issue(s) requiring fix batches`);
+          }
+          return { fixCount: blockingFixes.length, fixesPath } satisfies FinalParityCheckResult;
         },
       }),
     ]);
@@ -364,9 +765,7 @@ export async function buildFinalParityCheckSubflow(
     step<MigrationFlowContext>({
       id: 'final-parity-scip-prep',
       run: async (c) => {
-        if (c.context.targetIndexer && !c.context.targetIndexer.isScipFresh) {
-          await rebuildTargetIndexWithScip(c.context, 'Phase 5 target index SCIP rebuild');
-        }
+        await ensureTargetIndexReadyForPhase5(c.context, 'Phase 5 target index SCIP rebuild');
       },
     }),
   ];
@@ -381,9 +780,16 @@ export async function buildFinalParityCheckSubflow(
       dependsOn: ['final-parity-scip-prep'],
       run: async (c) => {
         const innerCtx = c.context;
+        assertBudgetAvailable(
+          innerCtx,
+          PHASE.FINAL_PARITY,
+          'Final Parity Verification',
+          `final-parity-check unit ${unit.id}`,
+        );
         activeUnits++;
         innerCtx.peakConcurrency = Math.max(innerCtx.peakConcurrency, activeUnits);
         try {
+          const priorResolutions = await loadFinalParityHistory(innerCtx);
           const unitCtx = await innerCtx.contextBuilder.buildContext(
             'final-parity-checker',
             PHASE.FINAL_PARITY,
@@ -395,10 +801,11 @@ export async function buildFinalParityCheckSubflow(
                 targetPath: unit.targetPath,
                 sourceFiles: unit.sourceFiles,
               },
+              ...(priorResolutions.length > 0 ? { priorResolutions } : {}),
             },
           );
           const inv = buildInvocation(innerCtx, 'final-parity-checker', unitCtx, PHASE.FINAL_PARITY, unit.id);
-          const result = await launchAgentWithInfraRetry(innerCtx, inv, c.signal);
+          const result = await invokeFinalParityChecker(innerCtx, inv, `unit ${unit.id}`, c.signal);
 
           if (!result.success && !isUsableFinalParityResult(result)) {
             assertPhaseSuccess({
@@ -450,16 +857,24 @@ export async function buildFinalParityCheckSubflow(
           }
         }
       }
-      const fixes = deduplicateFixes(allFixes);
+      const deduplicated = deduplicateFixes(allFixes, innerCtx);
+      const blockingFixes = deduplicated.filter(isBlockingFinalParityFix);
+      const advisoryFixes = deduplicated.filter(f => !isBlockingFinalParityFix(f));
       const fixesPath = finalParityFixesArtifactPath(innerCtx);
       await ensureDir(innerCtx.paths.artifactsPlanningDir);
-      await writeJson(fixesPath, fixes);
-      if (fixes.length === 0) {
-        innerCtx.logger.info('Final parity check passed — no fixes needed');
-      } else {
-        innerCtx.logger.info(`Final parity found ${fixes.length} issue(s) requiring fix batches`);
+      await writeJson(fixesPath, blockingFixes);
+      if (advisoryFixes.length > 0) {
+        await writeJson(finalParityAdvisoriesArtifactPath(innerCtx), advisoryFixes);
+        innerCtx.logger.info(
+          `Final parity recorded ${advisoryFixes.length} non-blocking minor advisory finding(s)`,
+        );
       }
-      return { fixCount: fixes.length, fixesPath } satisfies FinalParityCheckResult;
+      if (blockingFixes.length === 0) {
+        innerCtx.logger.info('Final parity check passed — no blocking fixes needed');
+      } else {
+        innerCtx.logger.info(`Final parity found ${blockingFixes.length} blocking issue(s) requiring fix batches`);
+      }
+      return { fixCount: blockingFixes.length, fixesPath } satisfies FinalParityCheckResult;
     },
   }));
 
@@ -490,7 +905,20 @@ export function hasFinalParityFixes(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): boolean {
   const out = readFinalParityCheckOutput(flowCtx);
-  return (out?.fixCount ?? 0) > 0;
+  if ((out?.fixCount ?? 0) <= 0) return false;
+  const maxFixRounds = resolveLoopMaxIterations(
+    flowCtx.context.config.options.finalParityMaxIterations,
+    DEFAULT_FINAL_PARITY_MAX_ITERATIONS,
+  );
+  if (!Number.isFinite(maxFixRounds)) return true;
+  const iteration = extractIterationNumber(flowCtx.executionPath);
+  if (iteration !== undefined && iteration > maxFixRounds) {
+    flowCtx.context.logger.warn(
+      `Phase 5 iteration ${iteration} is the final verification-only pass (maxFixRounds=${maxFixRounds}); skipping fix batches with ${out!.fixCount} remaining blocking issue(s)`,
+    );
+    return false;
+  }
+  return true;
 }
 
 /** Compute runner options for the dynamic Phase 5 fix-batches subflow (serial bounded batches). */
@@ -504,19 +932,130 @@ export function computePhase5FixRunnerOptions(
   };
 }
 
+type IndexedFix = {
+  index: number;
+  fix: FinalParityFix;
+  resolvedTargetFile: string;
+  resolvedTargetFiles: string[];
+};
+
+function resolveOwningUnitId(
+  targetRoot: string,
+  resolvedTargetFile: string,
+  units: readonly CompilationUnit[],
+): string | undefined {
+  if (!resolvedTargetFile || units.length === 0) return undefined;
+  let bestUnitId: string | undefined;
+  let bestLen = -1;
+  for (const unit of units) {
+    const unitRoot = resolve(targetRoot, unit.targetPath);
+    if (isPathInsideRoot(unitRoot, resolvedTargetFile) && unitRoot.length > bestLen) {
+      bestLen = unitRoot.length;
+      bestUnitId = unit.id;
+    }
+  }
+  return bestUnitId;
+}
+
+/**
+ * Group serial Phase 5 fix transactions by target file (and compilation unit when
+ * available, in topological unit order) so coupled edits to the same file/unit
+ * validate together while unrelated units stay isolated from rollback blast radius.
+ */
 function partitionFixesIntoSafeBatches(
   ctx: MigrationFlowContext,
   fixes: FinalParityFix[],
-): Array<Array<{ index: number; fix: FinalParityFix; resolvedTargetFile: string }>> {
-  const indexed = fixes.map((fix, index) => ({
-    index,
-    fix,
-    resolvedTargetFile: fix.targetFile ? resolveFixTargetFile(ctx, fix.targetFile) : '',
-  }));
-  const known = indexed.filter(item => item.resolvedTargetFile.length > 0);
-  const unknown = indexed.filter(item => item.resolvedTargetFile.length === 0);
-  const batches = splitIntoNonOverlappingBatches(known, item => [item.resolvedTargetFile]);
-  for (const exclusive of unknown) {
+  units: readonly CompilationUnit[] = [],
+): IndexedFix[][] {
+  const indexed: IndexedFix[] = fixes.map((fix, index) => {
+    const resolvedTargetFiles = resolveFixTargetFiles(ctx, fix);
+    return {
+      index,
+      fix,
+      resolvedTargetFile: resolvedTargetFiles[0] ?? '',
+      resolvedTargetFiles,
+    };
+  });
+
+  // Group fixes sharing the exact same resolvedTargetFile together so coupled
+  // same-file edits always run inside a single transaction.
+  const fileGroupOrder: string[] = [];
+  const fileGroups = new Map<string, IndexedFix[]>();
+  const ungrouped: IndexedFix[] = [];
+  for (const item of indexed) {
+    if (!item.resolvedTargetFile) {
+      ungrouped.push(item);
+      continue;
+    }
+    const group = fileGroups.get(item.resolvedTargetFile);
+    if (group) {
+      group.push(item);
+    } else {
+      fileGroupOrder.push(item.resolvedTargetFile);
+      fileGroups.set(item.resolvedTargetFile, [item]);
+    }
+  }
+
+  const batches: IndexedFix[][] = [];
+
+  if (units.length > 1) {
+    const targetRoot = resolve(ctx.config.target.outputPath);
+    let orderedUnitIds: string[];
+    try {
+      orderedUnitIds = topologicalSort(
+        units.map(u => ({ id: u.id, dependencies: u.dependsOn })),
+        { missingDependencyPolicy: 'ignore' },
+      ).map(u => u.id);
+    } catch {
+      orderedUnitIds = units.map(u => u.id);
+    }
+
+    const groupsByUnit = new Map<string, IndexedFix[][]>();
+    const unownedGroups: IndexedFix[][] = [];
+    for (const filePath of fileGroupOrder) {
+      const group = fileGroups.get(filePath)!;
+      const unitId = resolveOwningUnitId(targetRoot, filePath, units);
+      if (unitId) {
+        const list = groupsByUnit.get(unitId) ?? [];
+        list.push(group);
+        groupsByUnit.set(unitId, list);
+      } else {
+        unownedGroups.push(group);
+      }
+    }
+
+    const packGroups = (groups: IndexedFix[][]) => {
+      let current: IndexedFix[] = [];
+      for (const group of groups) {
+        if (current.length > 0 && current.length + group.length > MAX_FIXES_PER_UNIT_BATCH) {
+          batches.push(current);
+          current = [];
+        }
+        current.push(...group);
+        if (current.length >= MAX_FIXES_PER_UNIT_BATCH) {
+          batches.push(current);
+          current = [];
+        }
+      }
+      if (current.length > 0) batches.push(current);
+    };
+
+    for (const unitId of orderedUnitIds) {
+      const unitGroups = groupsByUnit.get(unitId);
+      if (unitGroups && unitGroups.length > 0) {
+        packGroups(unitGroups);
+      }
+    }
+    for (const group of unownedGroups) {
+      batches.push(group);
+    }
+  } else {
+    for (const filePath of fileGroupOrder) {
+      batches.push(fileGroups.get(filePath)!);
+    }
+  }
+
+  for (const exclusive of ungrouped) {
     batches.push([exclusive]);
   }
   return batches;
@@ -535,13 +1074,15 @@ export async function buildFinalParityFixSubflow(
   if (!(await fileExists(fixesPath))) {
     return defineFlow(FINAL_PARITY_FIXES_FLOW_ID, []);
   }
-  const fixes = await readJson<FinalParityFix[]>(fixesPath);
+  const rawFixes = await readJson<FinalParityFix[]>(fixesPath);
+  const fixes = deduplicateFixes(rawFixes, ctx).filter(isBlockingFinalParityFix);
   if (fixes.length === 0) {
     return defineFlow(FINAL_PARITY_FIXES_FLOW_ID, []);
   }
 
+  const units = await loadCompilationUnits(ctx);
   const subflowKey = `phase-5-fixes:${parentCtx.executionPath.join('/')}`;
-  const batches = partitionFixesIntoSafeBatches(ctx, fixes);
+  const batches = partitionFixesIntoSafeBatches(ctx, fixes, units);
   const nodes: FlowNode<MigrationFlowContext>[] = [];
   let prevId: string | undefined;
 
@@ -555,6 +1096,12 @@ export async function buildFinalParityFixSubflow(
       dependsOn: prevId ? [prevId] : undefined,
       run: async (c) => {
         const innerCtx = c.context;
+        assertBudgetAvailable(
+          innerCtx,
+          PHASE.FINAL_PARITY,
+          'Final Parity Verification',
+          batchScope,
+        );
         const batchCompletionRef = {
           executionId: c.executionId,
           flowId: resolveCheckpointFlowId(c),
@@ -566,31 +1113,25 @@ export async function buildFinalParityFixSubflow(
           completionRef: batchCompletionRef,
         });
         const modifiedFiles = new Set<string>();
+        const batchResolutions: FinalParityResolutionRecord[] = [];
         try {
-          for (const { index, fix, resolvedTargetFile } of batch) {
+          for (const { index, fix, resolvedTargetFiles } of batch) {
             const fixTaskId = `fix-${index}`;
-            const fixRemediation = buildRemediationContext({
-              failureKind: 'parity', failureSummary: fix.description, taskId: fixTaskId,
-              check: 'final-parity-checker',
-              artifactPaths: [
-                ...(fix.sourceFile ? [fix.sourceFile] : []),
-                ...(resolvedTargetFile ? [resolvedTargetFile] : []),
-              ],
-              expectedSuccessCondition: `Parity issue resolved: ${fix.description}`,
-            });
-
-            const fixCtx = await innerCtx.contextBuilder.buildContext('code-migrator', PHASE.FINAL_PARITY, fixTaskId, {
-              sourceFiles: fix.sourceFile ? [fix.sourceFile] : [],
-              targetFiles: resolvedTargetFile ? [resolvedTargetFile] : [],
-              taskScope: {
-                description: `Fix parity issue: ${fix.description}`,
-                acceptanceCriteria: [fix.description],
-                parityChecks: [fix.description],
-              },
-              remediationContext: toAgentRemediationContext(fixRemediation),
-            });
-            const fixInv = buildInvocation(innerCtx, 'code-migrator', fixCtx, PHASE.FINAL_PARITY, fixTaskId);
-            const fixResult = await launchFinalParityFixWithRetry(innerCtx, fixInv, fixTaskId, c.signal);
+            assertBudgetAvailable(
+              innerCtx,
+              PHASE.FINAL_PARITY,
+              'Final Parity Verification',
+              fixTaskId,
+            );
+            const resolvedSourceFile = resolveFixSourceFile(innerCtx, fix.sourceFile);
+            const fixResult = await launchFinalParityFixWithRetry(
+              innerCtx,
+              fix,
+              fixTaskId,
+              resolvedSourceFile,
+              resolvedTargetFiles,
+              c.signal,
+            );
 
             if (!fixResult.success) {
               assertPhaseSuccess({
@@ -601,11 +1142,46 @@ export async function buildFinalParityFixSubflow(
               });
             }
 
+            const scopeReduced = resolverReducedScope(fixResult);
+            const structured = fixResult.extensions.structuredOutput as Record<string, unknown> | undefined;
+            const strategyApplied = typeof structured?.['strategyApplied'] === 'string' && structured['strategyApplied'].trim().length > 0
+              ? structured['strategyApplied'].trim()
+              : undefined;
+            const notes = typeof structured?.['notes'] === 'string' && structured['notes'].trim().length > 0
+              ? structured['notes'].trim()
+              : undefined;
+            if (scopeReduced) {
+              innerCtx.logger.info(
+                `Phase 5 ${fixTaskId} adjudicated as out-of-scope / constraint-impossible (scopeReduced=true): ${fix.description}`,
+              );
+            }
+            batchResolutions.push({
+              description: fix.description,
+              sourceFile: fix.sourceFile,
+              targetFile: fix.targetFile,
+              ...(fix.sourceLocation ? { sourceLocation: fix.sourceLocation } : {}),
+              ...(fix.targetLocation ? { targetLocation: fix.targetLocation } : {}),
+              scopeReduced,
+              ...(strategyApplied ? { strategyApplied } : {}),
+              ...(notes ? { notes } : {}),
+            });
+
             for (const file of fixResult.extensions.outputFiles ?? []) {
               if (file) modifiedFiles.add(file);
             }
-            if (resolvedTargetFile) modifiedFiles.add(resolvedTargetFile);
+            if (!scopeReduced) {
+              for (const targetPath of resolvedTargetFiles) {
+                if (targetPath) modifiedFiles.add(targetPath);
+              }
+            }
           }
+
+          await syncTransactionAddedTargetModules(
+            innerCtx.config.target.language,
+            innerCtx.config.target.outputPath,
+            innerCtx.targetChanges,
+            innerCtx.logger,
+          );
 
           await runFinalParityBatchVerificationGates(
             innerCtx,
@@ -630,6 +1206,7 @@ export async function buildFinalParityFixSubflow(
                 indexedFiles,
                 `Phase 5 target index update (${batchScope})`,
               );
+              await appendFinalParityHistory(innerCtx, batchResolutions);
             },
             batchCompletionRef,
           );

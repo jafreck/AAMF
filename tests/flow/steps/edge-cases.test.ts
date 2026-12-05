@@ -114,7 +114,7 @@ describe('runFinalParityIteration — failure paths', () => {
           } },
         };
       }
-      if (inv.agent === 'code-migrator') {
+      if (inv.agent === 'parity-failure-resolver') {
         return { exitCode: 1, success: false, error: 'fix failed' };
       }
       return {};
