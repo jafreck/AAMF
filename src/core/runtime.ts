@@ -314,16 +314,22 @@ export class MigrationRuntime {
         this.paths.stateDir ?? join(this.paths.root, 'state'),
         this.logger,
       );
-      recoveredBeforeLoad = await startupTargetChanges.recoverPending();
-      if (recoveredBeforeLoad?.outcome === 'rolled-back') {
-        await new TargetIndexer(
-          this.paths.kbTargetDbFile,
-          this.config.target.outputPath,
-          this.logger,
-        ).invalidate();
-        this.logger.warn(
-          `Rolled back unaccepted target transaction ${recoveredBeforeLoad.scopeId} before startup`,
-        );
+      const pending = await startupTargetChanges.inspectPending();
+      if ((!this.resume || impliedResume) && (await this.checkpoint.peek())?.openEpochRecovery?.rewindPending) {
+        throw new RecoveryAnchorIntegrityError('Pending epoch rewind; finish with --resume before starting fresh or resetting.');
+      }
+      if (pending && (!this.resume || impliedResume)) {
+        throw new RecoveryAnchorIntegrityError(`Pending transaction ${pending.scopeId}; use --resume without --from-phase before starting fresh or resetting.`);
+      }
+      if (pending) {
+        const prior = await this.checkpoint.peek();
+        if (!prior || prior.projectName !== this.config.projectName ||
+            (!pending.targetPath && !prior.migrationIdentity)) {
+          throw new RecoveryAnchorIntegrityError('Cannot prove the identity of the pending journal. Restore the matching checkpoint and configuration.');
+        }
+        if (pending.publication?.required && pending.status !== 'published' && !this.config.target.git.enabled) {
+          throw new RecoveryAnchorIntegrityError(`Pending transaction ${pending.scopeId} requires Git publication. Re-enable target.git.enabled and resume.`);
+        }
       }
     }
     if (!this.dryRun && !this.resume && !impliedResume) {
@@ -345,11 +351,14 @@ export class MigrationRuntime {
       reuseKb: this.config.kb.reuse,
       ...(expectedIdentity ? { expectedIdentity } : {}),
     });
+    if (startupTargetChanges) recoveredBeforeLoad = await startupTargetChanges.recoverPending();
     if (
       recoveredBeforeLoad?.outcome === 'rolled-back' &&
       (this.resume || impliedResume)
     ) {
       await this.invalidateRecoveredChangeSet(recoveredBeforeLoad, startupTargetChanges);
+      await new TargetIndexer(this.paths.kbTargetDbFile, this.config.target.outputPath, this.logger).invalidate();
+      await startupTargetChanges!.release(recoveredBeforeLoad.scopeId);
     }
 
     // Apply --from-phase reset before anything else
@@ -510,6 +519,9 @@ export class MigrationRuntime {
         await publishAcceptedTransaction(flowContext, recoveredBeforeLoad.scopeId);
       }
       const latestJournal = await targetChanges.getJournalEntry(recoveredBeforeLoad.scopeId);
+      if (recoveredBeforeLoad.entry.publication?.required && latestJournal?.status !== 'published') {
+        throw new RecoveryAnchorIntegrityError(`Publication of ${recoveredBeforeLoad.scopeId} was not acknowledged; retaining the journal.`);
+      }
       const resuming = Boolean(this.resume || impliedResume);
       if (resuming) {
         if (isMidEpochTask) {
@@ -968,7 +980,12 @@ export class MigrationRuntime {
   }
 
   async reset(fromPhase?: number): Promise<void> {
-    if (!await this.checkpoint.peek()) {
+    if (this.paths && await new TargetChangeSetManager(this.config.target.outputPath, this.paths.stateDir, this.logger).inspectPending()) {
+      throw new RecoveryAnchorIntegrityError('Cannot reset with a pending target journal; recover it with --resume first.');
+    }
+    const prior = await this.checkpoint.peek();
+    if (prior?.openEpochRecovery?.rewindPending) throw new RecoveryAnchorIntegrityError('Pending epoch rewind; finish with --resume before resetting.');
+    if (!prior) {
       this.logger.info(`No migration checkpoint exists for project ${this.config.projectName}; nothing to reset`);
       return;
     }
@@ -1202,8 +1219,11 @@ export class MigrationRuntime {
 
     const recoveredChangeSet = await context.targetChanges?.recoverPending().catch(() => undefined);
     if (recoveredChangeSet?.outcome === 'rolled-back') {
-      if (context.targetIndexer) await settle(() => context.targetIndexer!.invalidate());
-      await settle(() => this.invalidateRecoveredChangeSet(recoveredChangeSet, context.targetChanges));
+      await settle(async () => {
+        await this.invalidateRecoveredChangeSet(recoveredChangeSet, context.targetChanges);
+        await context.targetIndexer?.invalidate();
+        await context.targetChanges.release(recoveredChangeSet.scopeId);
+      });
     }
   }
 
@@ -1226,7 +1246,7 @@ export class MigrationRuntime {
       Array.isArray(recovery.executionScopePrefixes) &&
       recovery.executionScopePrefixes.length > 0;
 
-    if (isFullPhase4Epoch && hasScopedPostBatchPrefixes && this.resumeMode === 'integrated') {
+    if (isFullPhase4Epoch && hasScopedPostBatchPrefixes) {
       // Post-batch validation/repair/test-writer transaction rolled back to the
       // last integrated batch tree. Retain proven integrated receipts under
       // --resume=integrated and invalidate only the post-batch execution nodes.
@@ -1239,12 +1259,21 @@ export class MigrationRuntime {
       return;
     }
 
-    if (isFullPhase4Epoch && targetChanges && this.resumeMode !== 'epoch') {
+    if (isFullPhase4Epoch && targetChanges && recovery.outcome === 'rolled-back') {
       const cpState = this.checkpoint.getState();
-      const baseline = cpState.openEpochRecovery?.epochBaselineTreeOid ?? cpState.epochBaselineTreeOid;
-      if (baseline && !cpState.openEpochRecovery?.receipts.length) {
-        await targetChanges.restoreSnapshotTree(baseline);
-        await this.checkpoint.clearOpenEpochRecovery();
+      if (cpState.acceptedWorkingTreeOid) {
+        const epoch = Number(scopeId.slice('phase-4-epoch-'.length));
+        const snapshot = cpState.subflowCheckpoints?.['phase-4']?.snapshot;
+        const prefix = `${snapshot?.flowId}/epoch-${epoch}-`;
+        if (recovery.entry.baselineTree !== cpState.acceptedWorkingTreeOid ||
+            !cpState.epochBaselineTreeOid || !await targetChanges.hasTreeObject(cpState.epochBaselineTreeOid) ||
+            !cpState.frozenEpochPlan?.some(e => e.index === epoch) ||
+            !snapshot?.completedExecutionIds.some(id => id.startsWith(prefix) && /^tasks-batch-\d+-accept$/.test(id.slice(prefix.length)))) {
+          throw new RecoveryAnchorIntegrityError(`Cannot prove accepted legacy batches for ${scopeId}; restore a matching checkpoint and journal.`);
+        }
+        await this.checkpoint.invalidatePhase4Tasks([], nodeIdToPhase, undefined,
+          ['tasks', 'quarantine-reconcile', 'minor-repass', 'minor-repass-', 'sync-enter', 'convergence', 'check', 'test-', 'commit'].map(id => prefix + id));
+        return;
       }
     }
     if (scopeId.startsWith('phase-4-') || recovery.taskIds.length > 0) {
@@ -1386,21 +1415,24 @@ export class MigrationRuntime {
           openEpoch.gitFingerprint,
         );
       }
-      const currentTreeOid = await ctx.targetChanges.captureSnapshotTree();
-      if (currentTreeOid !== openEpoch.integratedTreeOid) {
+      if (!openEpoch.rewindPending && !await ctx.targetChanges.matchesSnapshotTree(openEpoch.integratedTreeOid)) {
         throw new RecoveryAnchorIntegrityError(
-          `Target working tree (${currentTreeOid.slice(0, 12)}) does not match recorded integrated tree ` +
+          `Target working tree does not match recorded integrated tree ` +
           `(${openEpoch.integratedTreeOid.slice(0, 12)}) for open epoch ${openEpoch.epochIndex}. ` +
           'Refusing to overwrite unexpected user edits or drifted target state.',
         );
       }
 
-      if (resumeMode === 'epoch') {
+      if (resumeMode === 'epoch' || openEpoch.rewindPending) {
         const baselineOid = verifiedAnchor?.treeOid ?? openEpoch.epochBaselineTreeOid;
         const planEpochTasks = frozenPlan?.find(e => e.index === openEpoch.epochIndex)?.taskIds ?? [];
         const openEpochTaskIds = [...new Set([...planEpochTasks, ...openEpoch.integratedTaskIds])];
         const extraPrefixes = openEpoch.receipts.flatMap(r => r.executionRefs.map(ref => ref.executionId));
+        openEpoch.rewindPending = true;
+        await this.checkpoint.save(state);
+        await ctx.targetChanges.assertTreeTransition(openEpoch.integratedTreeOid, baselineOid);
         await ctx.targetChanges.restoreSnapshotTree(baselineOid);
+        await ctx.targetIndexer?.invalidate();
         await this.checkpoint.invalidateOpenEpochScope(
           {
             epochIndex: openEpoch.epochIndex,
@@ -1410,7 +1442,6 @@ export class MigrationRuntime {
           },
           nodeIdToPhase,
         );
-        await ctx.targetIndexer?.invalidate();
         this.progress.reconstructFromCheckpoint(this.checkpoint.getState());
         this.logger.warn(
           `--resume=epoch: abandoned open epoch ${openEpoch.epochIndex} ` +
@@ -1495,21 +1526,14 @@ export class MigrationRuntime {
           );
         }
         const targetEpochIndex = legacyOpenEpochIndex ?? ((verifiedAnchor?.epochIndex ?? -1) + 1);
-        const taskIds = frozenPlan?.find(e => e.index === targetEpochIndex)?.taskIds ?? [];
-        await ctx.targetChanges.restoreSnapshotTree(baselineOid);
-        await this.checkpoint.invalidateOpenEpochScope(
-          {
-            epochIndex: targetEpochIndex,
-            flowId: SYNC_EPOCH_FLOW_ID,
-            taskIds,
-          },
-          nodeIdToPhase,
-        );
-        await ctx.targetIndexer?.invalidate();
-        this.progress.reconstructFromCheckpoint(this.checkpoint.getState());
-        this.logger.warn(
-          `--resume=epoch: abandoned open epoch ${targetEpochIndex} and restored baseline ${baselineOid.slice(0, 12)}`,
-        );
+        state.openEpochRecovery = {
+          epochIndex: targetEpochIndex, planFingerprint: currentPlanFingerprint ?? verifiedAnchor?.planFingerprint ?? '',
+          epochBaselineTreeOid: baselineOid, integratedTreeOid: expectedTree,
+          gitFingerprint: verifiedAnchor?.gitFingerprint ?? await ctx.targetChanges.captureGitMetadataFingerprint(),
+          receipts: [], integratedTaskIds: [], updatedAt: new Date().toISOString(), rewindPending: true,
+        };
+        await this.checkpoint.save(state);
+        await this.reconcilePhase4ResumeAnchors(ctx, 'epoch');
       } else {
         this.logger.info('--resume=epoch: no open epoch in progress; resuming from last verified epoch boundary');
       }

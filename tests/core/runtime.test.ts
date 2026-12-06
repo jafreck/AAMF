@@ -480,6 +480,7 @@ describe('MigrationRuntime', () => {
         environment: {},
       };
       runtime.checkpoint = {
+        peek: vi.fn().mockResolvedValue(undefined),
         load: vi.fn().mockResolvedValue(undefined),
         getState: vi.fn().mockReturnValue({ ...checkpointState }),
         getResumePoint: vi.fn().mockReturnValue({ phase: 0 }),
@@ -590,6 +591,7 @@ describe('MigrationRuntime', () => {
         environment: {},
       };
       runtime.checkpoint = {
+        peek: vi.fn().mockResolvedValue(undefined),
         load: vi.fn().mockResolvedValue(undefined),
         getState: vi.fn().mockReturnValue({ ...checkpointState }),
         getResumePoint: vi.fn().mockReturnValue({ phase: 0 }),
@@ -669,6 +671,7 @@ describe('MigrationRuntime', () => {
         environment: {},
       };
       runtime.checkpoint = {
+        peek: vi.fn().mockResolvedValue(undefined),
         load: vi.fn().mockResolvedValue(undefined),
         getState: vi.fn().mockReturnValue(checkpointState),
         getResumePoint: vi.fn().mockReturnValue({ phase: 0 }),

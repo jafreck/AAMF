@@ -129,6 +129,12 @@ export interface VerifiedEpochAnchor {
 
 /** Durable integrated state for the currently open (unverified, unpublished) Phase 4 epoch. */
 export interface OpenEpochRecoveryState {
+  rewindPending?: boolean;
+  eligibilityAtStart?: {
+    quarantined: QuarantinedTaskRecord[];
+    blocked: string[];
+    failed: CheckpointFailedTask[];
+  };
   /** Currently open epoch index. */
   epochIndex: number;
   /** Plan fingerprint tying this open epoch state to the frozen epoch plan. */
@@ -1072,6 +1078,11 @@ export class CheckpointManager {
       planFingerprint: params.planFingerprint,
       epochBaselineTreeOid: params.epochBaselineTreeOid,
       integratedTreeOid: params.epochBaselineTreeOid,
+      eligibilityAtStart: {
+        quarantined: structuredClone(state.quarantinedTasks ?? []),
+        blocked: [...state.blockedTasks],
+        failed: structuredClone(state.failedTasks),
+      },
       ...(params.gitFingerprint ? { gitFingerprint: { ...params.gitFingerprint } } : {}),
       receipts: [],
       integratedTaskIds: [],
@@ -1221,6 +1232,19 @@ export class CheckpointManager {
       nodeIdToPhase,
     );
     const state = this.getState();
+    const eligibility = state.openEpochRecovery?.eligibilityAtStart;
+    if (eligibility) {
+      state.quarantinedTasks = eligibility.quarantined;
+      state.failedTasks = eligibility.failed;
+      state.blockedTasks = eligibility.blocked;
+    } else {
+      const roots = new Set(options.taskIds);
+      const affected = new Set(state.quarantinedTasks?.filter(q => roots.has(q.rootCauseTaskId)).map(q => q.taskId));
+      state.quarantinedTasks = state.quarantinedTasks?.filter(q => !affected.has(q.taskId));
+      state.failedTasks = state.failedTasks.filter(f => !affected.has(f.taskId));
+      state.blockedTasks = [...new Set([...state.blockedTasks.filter(id => !affected.has(id)),
+        ...(state.quarantinedTasks ?? []).map(q => q.taskId)])];
+    }
     state.openEpochRecovery = undefined;
     state.acceptedWorkingTreeOid = undefined;
     state.epochBaselineTreeOid = undefined;
