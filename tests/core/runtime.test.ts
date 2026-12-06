@@ -286,7 +286,7 @@ describe('MigrationRuntime', () => {
   });
 
   describe('run', () => {
-    it('returns dry-run result and initializes progress on fresh run', async () => {
+    it('returns dry-run results without initializing progress or a fresh checkpoint', async () => {
       const runtime = new MigrationRuntime() as any;
       runtime.dryRun = true;
       runtime.resume = false;
@@ -312,13 +312,13 @@ describe('MigrationRuntime', () => {
 
       expect(result.success).toBe(true);
       expect(result.totalDuration).toBe(0);
-      expect(runtime.checkpoint.load).toHaveBeenCalledWith('test-project', { fresh: true, reuseKb: false });
-      expect(runtime.progress.initialize).toHaveBeenCalledTimes(1);
+      expect(runtime.checkpoint.load).toHaveBeenCalledWith('test-project', { readOnly: true });
+      expect(runtime.progress.initialize).not.toHaveBeenCalled();
       expect(runtime.progress.reconstructFromCheckpoint).not.toHaveBeenCalled();
-      expect(runtime.progress.appendEvent).toHaveBeenCalledWith('Dry run — validation only');
+      expect(runtime.progress.appendEvent).not.toHaveBeenCalled();
     });
 
-    it('reconstructs progress from checkpoint on resume dry-run', async () => {
+    it('only inspects the checkpoint on resume dry-run', async () => {
       const runtime = new MigrationRuntime() as any;
       const state = {
         projectName: 'test-project',
@@ -354,9 +354,9 @@ describe('MigrationRuntime', () => {
 
       await runtime.run();
 
-      expect(runtime.checkpoint.load).toHaveBeenCalledWith('test-project', { fresh: false, reuseKb: false });
+      expect(runtime.checkpoint.load).toHaveBeenCalledWith('test-project', { readOnly: true });
       expect(runtime.progress.initialize).not.toHaveBeenCalled();
-      expect(runtime.progress.reconstructFromCheckpoint).toHaveBeenCalledWith(state);
+      expect(runtime.progress.reconstructFromCheckpoint).not.toHaveBeenCalled();
     });
 
     it('rejects when another runtime already holds the run lock', async () => {
@@ -1155,10 +1155,11 @@ describe('MigrationRuntime', () => {
         getResolvedPath: vi.fn().mockReturnValue(undefined),
       });
 
-      // Seed checkpoint with config A via dry-run
-      const first = new MigrationRuntime({ createAgentLauncher: noopLauncher });
-      await first.initialize({ configPath: configPathA, dryRun: true, logLevel: 'error', silentConsole: true });
-      await first.run();
+      const seedPaths = buildRuntimePaths(root, 'id-check');
+      const seed = new CheckpointManager(seedPaths.root, new Logger({ logDir: seedPaths.logsRuntimeDir, level: 'error', console: false }));
+      await seed.load('id-check', { fresh: true, expectedIdentity: {
+        sourcePath: sourceDir, targetOutputPath: targetA, targetLanguage: 'typescript', executionMode: 'sync-epoch',
+      } });
 
       // Resume with config B (different targetOutputPath) must fail fast with MigrationIdentityMismatchError
       const second = new MigrationRuntime({ createAgentLauncher: noopLauncher });

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { FlowRunner, type FlowRunResult } from '@cadre-dev/framework/flow';
 import { MigrationRuntime, parseResumeOption } from '../../src/core/runtime.js';
 import { TargetIndexer } from '../../src/core/target-indexer.js';
+import fs from 'node:fs/promises';
 import {
   CheckpointManager,
   computeEpochPlanFingerprint,
@@ -482,7 +483,7 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     expect(execIds).not.toContain(`${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks`);
   });
 
-  it('finishes accepted-pending-publish and published-pending-release final epoch transactions idempotently BEFORE --resume=epoch rollback choice (no double commits)', async () => {
+  it.each(['committed', 'partially-staged'])('finishes publication containing a deletion after a %s interruption before markPublished', async (point) => {
     const fx = await setupRuntimeFixture({ gitEnabled: true });
     const plan: FrozenEpochPlanEntry[] = [
       { index: 0, levels: [0], taskIds: ['t1'] },
@@ -509,7 +510,7 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
       gitFingerprint: entryGitFp,
     });
 
-    // Begin and durably accept epoch 0, then simulate crash AFTER git commit succeeded before markPublished/release
+    // A deletion already staged or committed is no longer a valid add pathspec.
     await fx.targetChanges.begin('phase-4-epoch-0', {
       taskIds: ['t1'],
       executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-0-`,
@@ -521,12 +522,13 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
       },
     });
     await writeFile(join(fx.targetDir, 't1.rs'), 'pub fn t1() {}\n', 'utf8');
+    await rm(join(fx.targetDir, 'lib.rs'));
     await fx.targetChanges.accept('phase-4-epoch-0', {
       publish: { commitMessage: 'aamf: epoch 0 — 1 task(s) [t1]', allowEmpty: false },
     });
     // Simulate crash right after git commit succeeded (before markPublished / release)
-    commitAll(fx.targetDir, 'aamf: epoch 0 — 1 task(s) [t1]');
-    expect(gitCommitCount(fx.targetDir)).toBe(2);
+    if (point === 'committed') commitAll(fx.targetDir, 'aamf: epoch 0 — 1 task(s) [t1]');
+    else execFileSync('git', ['add', '-u', '--', 'lib.rs'], { cwd: fx.targetDir });
 
     vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
     const rt = createStubRuntime();
@@ -535,6 +537,7 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
 
     // Must NOT duplicate commit and must NOT roll back the just-published epoch 0!
     expect(gitCommitCount(fx.targetDir)).toBe(2);
+    expect(execFileSync('git', ['ls-tree', '--name-only', 'HEAD'], { cwd: fx.targetDir, encoding: 'utf8' }).trim()).toBe('t1.rs');
     expect(await fileExists(join(fx.targetDir, 't1.rs'))).toBe(true);
     const afterState = (await fx.checkpoint.peek())!;
     expect(afterState.completedTasks).toEqual(['t1']);
@@ -682,6 +685,54 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     await expect(runtime.run()).rejects.toThrow(/requires Git publication/);
     expect((await fx.targetChanges.inspectPending())?.status).toBe('accepted');
     expect((await fx.checkpoint.peek())?.completedTasks).toEqual([]);
+  });
+
+  it.each(['active', 'rewinding'])('fresh dry-run never mutates primary, backup, or a pending %s recovery', async (pending) => {
+    const fx = await setupRuntimeFixture({ gitEnabled: false });
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    const oid = await fx.targetChanges.captureSnapshotTree();
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: 'fixture', epochBaselineTreeOid: oid });
+    if (pending === 'active') await fx.targetChanges.begin('phase-4-epoch-0');
+    else {
+      const st = fx.checkpoint.getState();
+      st.openEpochRecovery!.rewindPending = true;
+      await fx.checkpoint.save(st);
+    }
+    const images = () => Promise.all([readFile(fx.paths.checkpointFile), readFile(fx.paths.checkpointBackupFile), fx.targetChanges.inspectPending()]);
+    const before = await images();
+    const runtime = createStubRuntime();
+    await runtime.initialize({ configPath: fx.configPath, dryRun: true, silentConsole: true });
+    expect((await runtime.run()).success).toBe(true);
+    expect(await images()).toEqual(before);
+  });
+
+  it.each(['integrated', 'epoch'] as const)('finishes a real interrupted replacement using its displaced preimage under --resume=%s', async mode => {
+    const fx = await setupRuntimeFixture({ gitEnabled: false });
+    const file = join(fx.targetDir, 'lib.rs');
+    const baseline = await fx.targetChanges.captureSnapshotTree();
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: 'fixture', epochBaselineTreeOid: baseline });
+    await writeFile(file, 'integrated replacement');
+    await fx.checkpoint.recordIntegratedReceipt({ epochIndex: 0, kind: 'task', planFingerprint: 'fixture',
+      baseTreeOid: baseline, integratedTreeOid: await fx.targetChanges.captureSnapshotTree(), taskIds: ['t'], executionRefs: [],
+      changedPaths: ['lib.rs'], receiptId: 't', recordedAt: new Date().toISOString() });
+    const rename = fs.rename.bind(fs);
+    const interrupt = vi.spyOn(fs, 'rename').mockImplementation(async (source, dest) => {
+      await rename(source, dest);
+      if (source === file) throw new Error('hard stop after displacement');
+    });
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+    const run = async (resume: 'integrated' | 'epoch') => {
+      const rt = createStubRuntime();
+      await rt.initialize({ configPath: fx.configPath, resume, silentConsole: true });
+      return rt.run();
+    };
+    await expect(run('epoch')).rejects.toThrow('hard stop after displacement');
+    interrupt.mockRestore();
+    expect(await fileExists(file)).toBe(false);
+    await run(mode);
+    expect(await fx.targetChanges.matchesSnapshotTree(baseline)).toBe(true);
+    expect((await fx.checkpoint.peek())?.openEpochRecovery).toBeUndefined();
   });
 
   it.each(['staged', 'branch', 'identity'])('checks %s before accepting an otherwise matching pending working tree', async (drift) => {
