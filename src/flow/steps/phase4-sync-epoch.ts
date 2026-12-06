@@ -18,7 +18,8 @@ import type { MigrationFlowContext, EpochValidationResult } from '../context.js'
 import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core/checkpoint.js';
-import { IsolatedWorkspaceManager } from '../../core/isolated-workspace.js';
+import { IsolatedWorkspaceManager, type IsolatedTaskWorkspace } from '../../core/isolated-workspace.js';
+import { resolveCommandPath, spawnWithTimeout } from '../../util/process.js';
 import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
@@ -791,7 +792,7 @@ async function hasDurableIntegratedReceipt(
     return false;
   }
   const matching = open.receipts.find(
-    r => r.planFingerprint === planFingerprint && r.taskIds.includes(taskId),
+    r => !r.stale && r.planFingerprint === planFingerprint && r.taskIds.includes(taskId),
   );
   if (!matching) return false;
   return ctx.targetChanges.hasTreeObject(matching.integratedTreeOid);
@@ -1114,15 +1115,16 @@ export function buildSyncEpochFlow(
                 ?? await c.context.targetChanges.captureSnapshotTree();
 
               const ws = await workspaceManager!.createWorkspace(task.id, baseTreeOid);
+              const isolatedOpts = {
+                workspace: ws,
+                enforcementMode: 'tool-restricted-no-shell' as const,
+              };
               try {
                 await runTrackedPhase4TaskSubstep(
                   c,
                   task,
                   'migrate',
-                  () => runMigrateSubstep(c.context, task, c.signal, undefined, {
-                    workspace: ws,
-                    enforcementMode: 'tool-restricted-no-shell',
-                  }),
+                  () => runMigrateSubstep(c.context, task, c.signal, undefined, isolatedOpts),
                   {
                     shouldSkip: () => branchOptions.shouldSkipTask(task.id),
                     onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
@@ -1130,6 +1132,11 @@ export function buildSyncEpochFlow(
                 );
                 if (failedInEpoch.has(task.id)) return;
 
+                // Capture pure worker writes BEFORE runtime module wiring so declared
+                // worker ownership is validated strictly without mixing in runtime barrel edits.
+                let workerOnlyCandidateTreeOid = await ws.captureTree();
+
+                // Run deterministic module wiring inside the private workspace ONLY for parity verification.
                 await syncTargetModuleTree(
                   c.context.config.target.language,
                   ws.targetDir,
@@ -1141,33 +1148,216 @@ export function buildSyncEpochFlow(
                     c,
                     task,
                     'parity',
-                    () => runParitySubstep(c.context, task, c.signal, {
-                      workspace: ws,
-                      enforcementMode: 'tool-restricted-no-shell',
-                    }),
+                    () => runParitySubstep(c.context, task, c.signal, isolatedOpts),
                     {
                       shouldSkip: () => branchOptions.shouldSkipTask(task.id),
                       onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
                     },
                   );
                   if (failedInEpoch.has(task.id)) return;
+
+                  // Under strict policy, enforce parity BEFORE granting an IntegratedReceipt
+                  // or releasing dependent child tasks!
+                  if (getQualityGateMode(c.context) === 'enforce' && !checkParityResult(c.context, task.id)) {
+                    let priorAttempts: PriorRecoveryAttempt[] | undefined;
+                    let priorBlockingFingerprints: string[] | undefined;
+                    let parityResolved = false;
+
+                    for (let round = 1; round <= maxParityRetries; round++) {
+                      const resolveOut = await runTrackedPhase4TaskSubstep<ParityResolveRoundOutput>(
+                        c,
+                        task,
+                        'parity-gate',
+                        async () => {
+                          // Restore pure worker tree before resolver edits so barrel edits stay separate
+                          await c.context.targetChanges.materializeTreeToDirectory(workerOnlyCandidateTreeOid, ws.targetDir);
+                          const res = await runParityResolveAttempt(c.context, task, c.signal, {
+                            attempt: round,
+                            maxAttempts: maxParityRetries,
+                            priorAttempts,
+                            priorBlockingFingerprints,
+                            isolated: isolatedOpts,
+                          });
+                          return res;
+                        },
+                        {
+                          shouldSkip: () => branchOptions.shouldSkipTask(task.id),
+                          onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+                        },
+                      );
+                      if (failedInEpoch.has(task.id)) return;
+                      if (!resolveOut || resolveOut.status === 'halted') break;
+                      if (resolveOut.status === 'passed' || resolveOut.status === 'scope-reduced') {
+                        workerOnlyCandidateTreeOid = await ws.captureTree();
+                        parityResolved = true;
+                        break;
+                      }
+                      if (resolveOut.status === 'retry-next') {
+                        priorAttempts = resolveOut.priorAttempts;
+                        priorBlockingFingerprints = resolveOut.priorBlockingFingerprints;
+                        continue;
+                      }
+                      // status === 'needs-recheck': capture pure worker writes, sync module tree, recheck
+                      workerOnlyCandidateTreeOid = await ws.captureTree();
+                      await syncTargetModuleTree(
+                        c.context.config.target.language,
+                        ws.targetDir,
+                        c.context.logger,
+                      );
+                      const recheckOut = await runTrackedPhase4TaskSubstep<ParityRecheckRoundOutput>(
+                        c,
+                        task,
+                        'parity-gate',
+                        () => runParityRecheckAttempt(c.context, task, c.signal, {
+                          attempt: round,
+                          maxAttempts: maxParityRetries,
+                          resolveOutput: resolveOut,
+                          isolated: isolatedOpts,
+                        }),
+                        {
+                          shouldSkip: () => branchOptions.shouldSkipTask(task.id),
+                          onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+                        },
+                      );
+                      if (failedInEpoch.has(task.id)) return;
+                      if (recheckOut?.status === 'passed') {
+                        parityResolved = true;
+                        break;
+                      }
+                      if (!recheckOut || recheckOut.status === 'halted') break;
+                      priorAttempts = recheckOut.priorAttempts;
+                      priorBlockingFingerprints = recheckOut.blockingFingerprints;
+                    }
+
+                    if (!parityResolved && !checkParityResult(c.context, task.id)) {
+                      await runTrackedPhase4TaskSubstep(
+                        c,
+                        task,
+                        'parity-gate',
+                        () => enforceParityGateOutcome(c.context, task, maxParityRetries, false),
+                        {
+                          shouldSkip: () => branchOptions.shouldSkipTask(task.id),
+                          onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+                        },
+                      );
+                      // Never integrate or unblock dependents if parity gate failed/quarantined!
+                      return;
+                    }
+                  }
                 }
 
-                const candidateTreeOid = await ws.captureTree();
                 const outcome = await singleWriter!.integrate({
                   taskId: task.id,
                   epochIndex: e,
                   planFingerprint,
                   baseTreeOid,
-                  candidateTreeOid,
-                  verifiedReadPaths: task.targetFiles.length > 0 ? task.targetFiles : undefined,
+                  candidateTreeOid: workerOnlyCandidateTreeOid,
+                  // Never pass a pretend read set: any concurrent sibling drift from baseTreeOid
+                  // MUST trigger real combined-tree revalidation below.
                   ownership: {
                     taskId: task.id,
                     declaredTargetFiles: task.targetFiles,
                     unknownWritePolicy: task.targetFiles.length === 0 ? 'exclusive-revalidate' : 'reject',
                   },
                   executionRefs: [integrateCompletionRef],
-                  revalidateCombinedTree: async () => ({ ok: true }),
+                  revalidateCombinedTree: async (combinedTreeOid, checkDir) => {
+                    // 1. Run deterministic runtime module wiring on the combined check tree
+                    await syncTargetModuleTree(
+                      c.context.config.target.language,
+                      checkDir,
+                      c.context.logger,
+                    );
+
+                    // 2. If a build command is configured, run real build verification in checkDir
+                    const buildCmd = c.context.config.target.buildCommand;
+                    if (buildCmd) {
+                      const resolvedPath = c.context.launcher.getResolvedPath()
+                        ?? await resolveCommandPath(c.context.config.environment);
+                      const buildRes = await c.context.buildLimiter(() =>
+                        spawnWithTimeout('sh', ['-c', buildCmd], {
+                          cwd: checkDir,
+                          timeout: c.context.config.execution.commandTimeout,
+                          signal: c.signal,
+                          env: {
+                            ...process.env,
+                            ...(resolvedPath ? { PATH: resolvedPath } : {}),
+                          },
+                        }),
+                      );
+                      if (buildRes.exitCode !== 0 || buildRes.killed) {
+                        return {
+                          ok: false,
+                          error: `Combined-tree build revalidation failed (exit=${buildRes.exitCode}): ${(buildRes.stderr || buildRes.stdout).slice(0, 400)}`,
+                        };
+                      }
+                    }
+
+                    // 3. For non-stub tasks, re-verify parity against the ACTUAL combined tree
+                    if (!isStubsTask(task)) {
+                      const checkWs: IsolatedTaskWorkspace = {
+                        ...ws,
+                        baseTreeOid: combinedTreeOid,
+                        rootDir: checkDir,
+                        targetDir: checkDir,
+                        artifactsDir: ws.artifactsDir,
+                        captureTree: () => c.context.targetChanges.captureSnapshotTreeFrom(checkDir),
+                        rebaseContextFile: (srcCtx, srcOut) =>
+                          ws.rebaseContextFile(srcCtx, srcOut).then(async (rebased) => {
+                            // Rewrite workspace targetDir -> checkDir in rebased context
+                            const { readFile, writeFile } = await import('node:fs/promises');
+                            const raw = await readFile(rebased.contextPath, 'utf-8');
+                            await writeFile(
+                              rebased.contextPath,
+                              raw.replaceAll(ws.targetDir, checkDir),
+                              'utf-8',
+                            );
+                            return {
+                              contextPath: rebased.contextPath,
+                              outputPath: rebased.outputPath.replaceAll(ws.targetDir, checkDir),
+                            };
+                          }),
+                        createIsolationPolicy: (opts) => ({
+                          enforced: true,
+                          workspaceRoot: checkDir,
+                          workspaceTargetDir: checkDir,
+                          workspaceArtifactsDir: ws.artifactsDir,
+                          canonicalTargetRoot: ws.canonicalTargetRoot,
+                          readOnlySourceRoot: ws.readOnlySourceRoot,
+                          disableSharedTargetKb: true,
+                          requiresShellExecution: opts.requiresShellExecution,
+                          ...(opts.enforcementMode ? { enforcementMode: opts.enforcementMode } : {}),
+                        }),
+                        cleanup: async () => undefined,
+                      };
+                      try {
+                        await runParitySubstep(c.context, task, c.signal, {
+                          workspace: checkWs,
+                          enforcementMode: 'tool-restricted-no-shell',
+                        });
+                      } catch (err) {
+                        return {
+                          ok: false,
+                          error: `Combined-tree parity revalidation error: ${err instanceof Error ? err.message : String(err)}`,
+                        };
+                      }
+                      if (getQualityGateMode(c.context) === 'enforce' && !checkParityResult(c.context, task.id)) {
+                        return {
+                          ok: false,
+                          error: `Combined-tree parity revalidation failed for ${task.id}`,
+                        };
+                      }
+                      return { ok: true };
+                    }
+
+                    // 4. Stubs task with no build command and drifted base: reject stale base to retry fresh
+                    if (!buildCmd) {
+                      return {
+                        ok: false,
+                        error: `Stale base tree for stubs task ${task.id} with no build command; retry on fresh snapshot`,
+                      };
+                    }
+                    return { ok: true };
+                  },
                   syncModuleWiring: async (dir) => {
                     await syncTargetModuleTree(
                       c.context.config.target.language,
@@ -1178,7 +1368,6 @@ export function buildSyncEpochFlow(
                 });
 
                 if (outcome.status === 'integrated') {
-                  await c.context.checkpoint.recordCompletedExecution(integrateCompletionRef);
                   integrated = true;
                   break;
                 }

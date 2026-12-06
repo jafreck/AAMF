@@ -172,34 +172,43 @@ export class SingleWriterIntegrator {
   }): Promise<ExclusiveRepairResult> {
     return this.writeMutex(async () => {
       await this.assertCanonicalTargetSafe(`exclusive-repair-${options.repairId}`);
-      const previousTreeOid = await this.targetChanges.captureSnapshotTree();
+      const repairScopeId = `phase-4-epoch-${options.epochIndex}-repair-${options.repairId}`;
       const baselineGitFp = await this.targetChanges.captureGitMetadataFingerprint();
+      const walEntry = await this.targetChanges.begin(repairScopeId, {
+        taskIds: [...new Set(options.taskIds)],
+        completionRef: options.executionRefs[0],
+      });
+      const previousTreeOid = walEntry.baselineTree;
 
+      let accepted;
       try {
         await options.mutate(this.targetRoot);
         if (options.syncModuleWiring) {
           await options.syncModuleWiring(this.targetRoot);
         }
-        await this.targetChanges.assertGitMetadataUnchanged(
-          `exclusive-repair-${options.repairId}`,
-          baselineGitFp,
-        );
+        await this.targetChanges.assertGitMetadataUnchanged(repairScopeId, baselineGitFp);
+        accepted = await this.targetChanges.accept(repairScopeId, {
+          completionRef: options.executionRefs[0],
+        });
       } catch (err) {
-        await this.targetChanges.restoreSnapshotTree(previousTreeOid);
+        const entry = await this.targetChanges.getJournalEntry(repairScopeId);
+        if (entry?.status === 'active') {
+          await this.targetChanges.rollback(repairScopeId);
+        }
         throw err;
       }
 
-      const newTreeOid = await this.targetChanges.captureSnapshotTree();
-      const diff = await this.targetChanges.diffTrees(previousTreeOid, newTreeOid);
-      const changedSet = new Set(diff.allChanged);
+      const newTreeOid = accepted.candidateTree;
+      const changedSet = new Set(accepted.changedPaths);
       const repairTaskSet = new Set(options.taskIds);
 
-      // Identify existing open-epoch receipts impacted by this broad repair
+      // Identify existing open-epoch receipts impacted by this broad repair and mark them stale
       const open = this.checkpoint.getState().openEpochRecovery;
       const impactedReceiptIds: string[] = [];
       const impactedTaskIds = new Set<string>();
       if (open && open.epochIndex === options.epochIndex) {
         for (const existing of open.receipts) {
+          if (existing.stale) continue;
           const overlapsPath = existing.changedPaths.some(p => changedSet.has(p));
           const overlapsTask = existing.taskIds.some(id => repairTaskSet.has(id));
           if (overlapsPath || overlapsTask) {
@@ -209,24 +218,32 @@ export class SingleWriterIntegrator {
         }
       }
 
+      if (impactedReceiptIds.length > 0) {
+        await this.checkpoint.invalidateIntegratedReceipts(impactedReceiptIds, options.repairId);
+      }
+
       const receipt: IntegratedReceipt = {
-        receiptId: `phase-4-epoch-${options.epochIndex}-repair-${options.repairId}`,
+        receiptId: repairScopeId,
         kind: 'task',
         epochIndex: options.epochIndex,
         planFingerprint: options.planFingerprint,
         baseTreeOid: previousTreeOid,
         integratedTreeOid: newTreeOid,
-        changedPaths: diff.allChanged,
+        changedPaths: accepted.changedPaths,
         taskIds: [...new Set(options.taskIds)],
         executionRefs: options.executionRefs,
         recordedAt: new Date().toISOString(),
       };
       await this.checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: baselineGitFp });
+      for (const ref of options.executionRefs) {
+        await this.checkpoint.recordCompletedExecution(ref);
+      }
+      await this.targetChanges.release(repairScopeId);
 
       return {
         previousIntegratedTreeOid: previousTreeOid,
         newIntegratedTreeOid: newTreeOid,
-        changedPaths: diff.allChanged,
+        changedPaths: accepted.changedPaths,
         impactedReceiptIds,
         impactedTaskIds: [...impactedTaskIds].sort(),
         receipt,
@@ -371,37 +388,54 @@ export class SingleWriterIntegrator {
       }
     }
 
-    // 6. Apply combined tree to canonical target, run deterministic runtime module wiring,
-    //    verify Git metadata is untouched, and durably journal IntegratedReceipt BEFORE returning.
+    // 6. Write-ahead journal (WAL) around canonical target promotion:
+    //    begin('active') -> restore combined tree + deterministic runtime module wiring ->
+    //    accept('accepted') -> recordIntegratedReceipt + recordCompletedExecution -> release().
+    //    A crash mid-restore rolls back to baselineTree; a crash after accept() before receipt
+    //    recording recovers idempotently and exactly once on startup.
+    const integrationScopeId = `phase-4-epoch-${candidate.epochIndex}-task-${candidate.taskId}`;
+    const primaryRef = candidate.executionRefs[0];
+    await this.targetChanges.begin(integrationScopeId, {
+      taskIds: [candidate.taskId],
+      ...(primaryRef ? { executionScopePrefix: primaryRef.executionId, completionRef: primaryRef } : {}),
+    });
+
+    let accepted;
     try {
       await this.targetChanges.restoreSnapshotTree(combinedTreeOid);
       if (candidate.syncModuleWiring) {
         await candidate.syncModuleWiring(this.targetRoot);
       }
       await this.targetChanges.assertGitMetadataUnchanged(scopeLabel, baselineGitFp);
+      accepted = await this.targetChanges.accept(integrationScopeId, {
+        ...(primaryRef ? { completionRef: primaryRef } : {}),
+      });
     } catch (err) {
-      await this.targetChanges.restoreSnapshotTree(currentIntegratedTreeOid);
+      const entry = await this.targetChanges.getJournalEntry(integrationScopeId);
+      if (entry?.status === 'active') {
+        await this.targetChanges.rollback(integrationScopeId);
+      }
       throw err;
     }
 
-    const finalIntegratedTreeOid = candidate.syncModuleWiring
-      ? await this.targetChanges.captureSnapshotTree()
-      : combinedTreeOid;
-    const finalDiff = await this.targetChanges.diffTrees(currentIntegratedTreeOid, finalIntegratedTreeOid);
-
+    const finalIntegratedTreeOid = accepted.candidateTree;
     const receipt: IntegratedReceipt = {
-      receiptId: `phase-4-epoch-${candidate.epochIndex}-task-${candidate.taskId}`,
+      receiptId: integrationScopeId,
       kind: 'task',
       epochIndex: candidate.epochIndex,
       planFingerprint: candidate.planFingerprint,
-      baseTreeOid: currentIntegratedTreeOid,
+      baseTreeOid: accepted.baselineTree,
       integratedTreeOid: finalIntegratedTreeOid,
-      changedPaths: finalDiff.allChanged,
+      changedPaths: accepted.changedPaths,
       taskIds: [candidate.taskId],
       executionRefs: candidate.executionRefs,
       recordedAt: new Date().toISOString(),
     };
     await this.checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: baselineGitFp });
+    for (const ref of candidate.executionRefs) {
+      await this.checkpoint.recordCompletedExecution(ref);
+    }
+    await this.targetChanges.release(integrationScopeId);
 
     return {
       status: 'integrated',
@@ -409,7 +443,7 @@ export class SingleWriterIntegrator {
       baseTreeOid: candidate.baseTreeOid,
       previousIntegratedTreeOid: currentIntegratedTreeOid,
       newIntegratedTreeOid: finalIntegratedTreeOid,
-      changedPaths: finalDiff.allChanged,
+      changedPaths: accepted.changedPaths,
       revalidated,
     };
   }

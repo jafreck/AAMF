@@ -504,8 +504,10 @@ export class MigrationRuntime {
         recoveredBeforeLoad.outcome === 'published-pending-release')
     ) {
       const midEpochBatchMatch = /^phase-4-epoch-(\d+)-batch-(\d+)$/.exec(recoveredBeforeLoad.scopeId);
+      const midEpochTaskMatch = /^phase-4-epoch-(\d+)-task-(.+)$/.exec(recoveredBeforeLoad.scopeId);
       const fullPhase4EpochMatch = /^phase-4-epoch-(\d+)$/.exec(recoveredBeforeLoad.scopeId);
       const isMidEpochBatch = Boolean(midEpochBatchMatch);
+      const isMidEpochTask = Boolean(midEpochTaskMatch);
       const isFullPhase4Epoch = Boolean(fullPhase4EpochMatch);
       if (
         recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&
@@ -516,7 +518,37 @@ export class MigrationRuntime {
       const latestJournal = await targetChanges.getJournalEntry(recoveredBeforeLoad.scopeId);
       const resuming = Boolean(this.resume || impliedResume);
       if (resuming) {
-        if (isMidEpochBatch) {
+        if (isMidEpochTask) {
+          if (this.fromPhase === undefined || this.fromPhase > 4) {
+            const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
+            if (recoveredBeforeLoad.entry.candidateTree) {
+              const cpState = this.checkpoint.getState();
+              const planFingerprint = cpState.frozenEpochPlan && cpState.frozenEpochPlan.length > 0
+                ? computeEpochPlanFingerprint(cpState.frozenEpochPlan)
+                : cpState.openEpochRecovery?.planFingerprint ?? cpState.verifiedEpochAnchor?.planFingerprint;
+              if (planFingerprint) {
+                await this.checkpoint.recordIntegratedReceipt({
+                  receiptId: recoveredBeforeLoad.scopeId,
+                  kind: 'task',
+                  epochIndex: Number(midEpochTaskMatch![1]),
+                  planFingerprint,
+                  baseTreeOid: recoveredBeforeLoad.entry.baselineTree,
+                  integratedTreeOid: recoveredBeforeLoad.entry.candidateTree,
+                  changedPaths: recoveredBeforeLoad.entry.changedPaths ?? [],
+                  taskIds: recoveredBeforeLoad.taskIds,
+                  executionRefs: completionRef ? [completionRef] : [],
+                  recordedAt: new Date().toISOString(),
+                });
+              } else {
+                cpState.acceptedWorkingTreeOid = recoveredBeforeLoad.entry.candidateTree;
+                await this.checkpoint.save(cpState);
+              }
+            }
+            if (completionRef) {
+              await this.checkpoint.recordCompletedExecution(completionRef);
+            }
+          }
+        } else if (isMidEpochBatch) {
           if (this.fromPhase === undefined || this.fromPhase > 4) {
             const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
             if (recoveredBeforeLoad.entry.candidateTree) {
