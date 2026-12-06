@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FlowRunner, type FlowRunResult } from '@cadre-dev/framework/flow';
 import { MigrationRuntime, parseResumeOption } from '../../src/core/runtime.js';
+import { TargetIndexer } from '../../src/core/target-indexer.js';
 import {
   CheckpointManager,
   computeEpochPlanFingerprint,
@@ -153,7 +154,7 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     });
   });
 
-  it('retains proven non-prefix integrated receipts on --resume=integrated and abandons ONLY the open epoch on --resume=epoch (git enabled)', async () => {
+  it.each(['integrated', 'epoch'] as const)('retains proven non-prefix work, finishes interrupted rewind under --resume=%s', async (nextMode) => {
     const fx = await setupRuntimeFixture({ gitEnabled: true });
     const plan: FrozenEpochPlanEntry[] = [
       { index: 0, levels: [0], taskIds: ['task-001'] },
@@ -227,6 +228,11 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
       publishedCommitSha: fx.initialCommit,
       recordedAt: '2026-01-01T00:00:30.000Z',
     });
+    const record = (taskId: string, rootCauseTaskId: string) => ({
+      taskId, rootCauseTaskId, reason: taskId === rootCauseTaskId ? 'exhausted' as const : 'upstream-quarantined' as const,
+      summary: 'offline fixture', quarantinedAt: new Date().toISOString(),
+    });
+    await fx.checkpoint.quarantineTasks([record('historical', 'historical')]);
     await fx.checkpoint.initializeOpenEpoch({
       epochIndex: 1,
       planFingerprint: planFp,
@@ -263,6 +269,7 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
       recordedAt: '2026-01-01T00:00:50.000Z',
     });
 
+    await fx.checkpoint.quarantineTasks([record('task-108', 'task-108'), record('future-child', 'task-108'), record('future-grandchild', 'task-108')]);
     // Verify integrating did NOT mark tasks completed
     expect(fx.checkpoint.getState().completedTasks).toEqual(['task-001']);
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-219', 'task-223']);
@@ -284,7 +291,12 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     // 2. Now resume with --resume=epoch: abandons ONLY open epoch 1, restores verified epoch 0 baseline
     const rtEpoch = createStubRuntime();
     await rtEpoch.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
-    await rtEpoch.run();
+    vi.spyOn(TargetIndexer.prototype, 'invalidate').mockRejectedValueOnce(new Error('power loss'));
+    await expect(rtEpoch.run()).rejects.toThrow('power loss');
+    expect((await fx.checkpoint.peek())?.openEpochRecovery?.rewindPending).toBe(true);
+    const restarted = createStubRuntime();
+    await restarted.initialize({ configPath: fx.configPath, resume: nextMode, silentConsole: true });
+    await restarted.run();
 
     // Open epoch 1 files removed; epoch 0 file preserved; git history untouched
     expect(await fileExists(join(fx.targetDir, 'lib.rs'))).toBe(true);
@@ -296,6 +308,8 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     // Checkpoint preserved epoch 0, phases 0..3, and accounting, while stripping epoch 1 & parity results
     const stateAfterEpoch = (await fx.checkpoint.peek())!;
     expect(stateAfterEpoch.completedTasks).toEqual(['task-001']);
+    expect(stateAfterEpoch.blockedTasks).toEqual(['historical']);
+    expect(stateAfterEpoch.quarantinedTasks?.map(q => q.taskId)).toEqual(['historical']);
     expect(stateAfterEpoch.openEpochRecovery).toBeUndefined();
     expect(stateAfterEpoch.verifiedEpochAnchor?.epochIndex).toBe(0);
     expect(stateAfterEpoch.parityResults).toBeUndefined();
@@ -357,7 +371,7 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     expect((await fx.checkpoint.peek())?.verifiedEpochAnchor?.epochIndex).toBe(-1);
   });
 
-  it('retains integrated batches when an active post-batch transaction crashes under --resume=integrated, and abandons open epoch under --resume=epoch', async () => {
+  it.each([false, true])('recovers a post-batch WAL without discarding accepted batches (legacy=%s)', async (legacy) => {
     const fx = await setupRuntimeFixture({ gitEnabled: true });
     const plan: FrozenEpochPlanEntry[] = [
       { index: 0, levels: [0, 1], taskIds: ['t1', 't2'] },
@@ -428,22 +442,41 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     await fx.targetChanges.begin('phase-4-epoch-0', {
       taskIds: ['t1', 't2'],
       executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-0-`,
-      executionScopePrefixes: [
+      executionScopePrefixes: legacy ? undefined : [
         `${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks`,
         `${SYNC_EPOCH_FLOW_ID}/epoch-0-convergence`,
       ],
     });
     await writeFile(join(fx.targetDir, 'broken_repair.rs'), 'broken\n', 'utf8');
+    if (legacy) {
+      const saved = fx.checkpoint.getState();
+      delete saved.openEpochRecovery;
+      delete saved.verifiedEpochAnchor;
+      saved.migrationIdentity = { sourcePath: fx.sourceDir, targetOutputPath: fx.targetDir, targetLanguage: 'rust', executionMode: 'sync-epoch' };
+      await fx.checkpoint.save(saved);
+      const dir = join(fx.paths.stateDir, 'transaction-journal');
+      const file = join(dir, (await readdir(dir))[0]!);
+      const oldWal = (await fx.targetChanges.inspectPending())!;
+      delete oldWal.targetPath;
+      await writeFile(file, JSON.stringify(oldWal));
+    }
 
     vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
     const rt = createStubRuntime();
     await rt.initialize({ configPath: fx.configPath, resume: 'integrated', silentConsole: true });
-    await rt.run();
+    await expect(rt.run()).rejects.toThrow(/Nothing was overwritten/);
+    expect(await readFile(join(fx.targetDir, 'broken_repair.rs'), 'utf8')).toBe('broken\n');
+    // An operator identified this as abandoned agent output, not an external edit.
+    await rm(join(fx.targetDir, 'broken_repair.rs'));
+    const retried = createStubRuntime();
+    await retried.initialize({ configPath: fx.configPath, resume: true, silentConsole: true });
+    await retried.run();
 
     // Post-batch dirty file rolled back, batch 0 integrated file retained!
     expect(await fileExists(join(fx.targetDir, 'broken_repair.rs'))).toBe(false);
     expect(await fileExists(join(fx.targetDir, 't1.rs'))).toBe(true);
     const afterState = (await fx.checkpoint.peek())!;
+    expect(afterState.acceptedWorkingTreeOid).toBe(batch0Tree);
     const execIds = afterState.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds ?? [];
     expect(execIds).toContain(`${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks-batch-0-accept`);
     expect(execIds).not.toContain(`${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks`);
@@ -620,6 +653,35 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     await expect(rt2.run()).rejects.toThrow(RecoveryAnchorIntegrityError);
     // And never clobbered the file
     expect(await fileExists(join(fx.targetDir, 't1.rs'))).toBe(true);
+  });
+
+  it.each(['active', 'accepted', 'published'] as const)('protects managed operator edits and the %s WAL across resume, fresh and reset', async (status) => {
+    const fx = await setupRuntimeFixture({ gitEnabled: false });
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    await fx.targetChanges.begin('phase-4-epoch-0', { taskIds: ['A'] });
+    if (status !== 'active') await fx.targetChanges.accept('phase-4-epoch-0');
+    if (status === 'published') await fx.targetChanges.markPublished('phase-4-epoch-0');
+    await writeFile(join(fx.targetDir, 'lib.rs'), 'operator edit');
+    for (const resume of [true, false]) {
+      const runtime = createStubRuntime();
+      await runtime.initialize({ configPath: fx.configPath, resume, silentConsole: true });
+      await expect(runtime.run()).rejects.toThrow(/pending/i);
+      await expect(runtime.reset()).rejects.toThrow(/pending/i);
+    }
+    expect(await readFile(join(fx.targetDir, 'lib.rs'), 'utf8')).toBe('operator edit');
+    expect((await fx.targetChanges.inspectPending())?.status).toBe(status);
+  });
+
+  it('does not certify an accepted epoch when journaled publication is disabled on resume', async () => {
+    const fx = await setupRuntimeFixture({ gitEnabled: false, initTargetGit: true });
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    await fx.targetChanges.begin('phase-4-epoch-0', { taskIds: ['A'] });
+    await fx.targetChanges.accept('phase-4-epoch-0', { publish: { commitMessage: 'A' } });
+    const runtime = createStubRuntime();
+    await runtime.initialize({ configPath: fx.configPath, resume: true, silentConsole: true });
+    await expect(runtime.run()).rejects.toThrow(/requires Git publication/);
+    expect((await fx.targetChanges.inspectPending())?.status).toBe('accepted');
+    expect((await fx.checkpoint.peek())?.completedTasks).toEqual([]);
   });
 
   it('detects unexpected user Git HEAD mutation during open epoch without rewriting Git history', async () => {

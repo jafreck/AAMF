@@ -8,6 +8,7 @@ import {
   isPathInsideRoot,
   type TargetChangeSetManager,
   type TransactionCompletionRef,
+  type TransactionJournalEntry,
   type TreeEntry,
 } from './target-change-set.js';
 
@@ -86,6 +87,31 @@ export interface ExclusiveRepairResult {
   impactedReceiptIds: string[];
   impactedTaskIds: string[];
   receipt: IntegratedReceipt;
+}
+
+/** Replays the exact provisional transition written before promotion; never completes epoch tasks. */
+export async function checkpointProvisionalAcceptance(checkpoint: CheckpointManager, entry: TransactionJournalEntry): Promise<IntegratedReceipt> {
+  const intent = entry.provisional;
+  const open = checkpoint.getState().openEpochRecovery;
+  if (!intent || entry.status !== 'accepted' || entry.candidateTree !== intent.intendedTree ||
+      !open || open.rewindPending || open.epochIndex !== intent.epochIndex || open.planFingerprint !== intent.planFingerprint ||
+      (open.integratedTreeOid !== entry.baselineTree && !(open.integratedTreeOid === entry.candidateTree &&
+        open.receipts.some(r => r.receiptId === entry.scopeId && r.integratedTreeOid === entry.candidateTree)))) {
+    throw new RecoveryAnchorIntegrityError(`Provisional transaction ${entry.scopeId} has no matching open epoch; retain its journal.`);
+  }
+  if (intent.kind === 'repair') {
+    // Read sets are unproven for a broad repair, including transitive consumers.
+    await checkpoint.invalidateIntegratedReceipts(open.receipts.filter(r => r.kind !== 'repair').map(r => r.receiptId), intent.repairId!);
+  }
+  const receipt: IntegratedReceipt = {
+    receiptId: entry.scopeId, kind: intent.kind, epochIndex: intent.epochIndex, planFingerprint: intent.planFingerprint,
+    baseTreeOid: entry.baselineTree, integratedTreeOid: intent.intendedTree, changedPaths: entry.changedPaths ?? [],
+    taskIds: intent.kind === 'task' ? entry.taskIds : [], executionRefs: intent.kind === 'task' ? intent.executionRefs : [],
+    recordedAt: entry.createdAt,
+  };
+  await checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: entry.gitFingerprint });
+  for (const ref of receipt.executionRefs) await checkpoint.recordCompletedExecution(ref);
+  return receipt;
 }
 
 function entriesEqual(a: TreeEntry | undefined, b: TreeEntry | undefined): boolean {
@@ -173,79 +199,25 @@ export class SingleWriterIntegrator {
     return this.writeMutex(async () => {
       await this.assertCanonicalTargetSafe(`exclusive-repair-${options.repairId}`);
       const repairScopeId = `phase-4-epoch-${options.epochIndex}-repair-${options.repairId}`;
-      const baselineGitFp = await this.targetChanges.captureGitMetadataFingerprint();
-      const walEntry = await this.targetChanges.begin(repairScopeId, {
-        taskIds: [...new Set(options.taskIds)],
-        completionRef: options.executionRefs[0],
+      const open = this.requireOpenEpoch(options);
+      const previousTreeOid = open.integratedTreeOid;
+      const impacted = open.receipts.filter(r => !r.stale && r.kind !== 'repair');
+      const newTreeOid = await this.editPrivateTree(previousTreeOid, async dir => {
+        await options.mutate(dir);
+        await this.targetChanges.captureSnapshotTreeFrom(dir);
+        await options.syncModuleWiring?.(dir);
       });
-      const previousTreeOid = walEntry.baselineTree;
-
-      let accepted;
-      try {
-        await options.mutate(this.targetRoot);
-        if (options.syncModuleWiring) {
-          await options.syncModuleWiring(this.targetRoot);
-        }
-        await this.targetChanges.assertGitMetadataUnchanged(repairScopeId, baselineGitFp);
-        accepted = await this.targetChanges.accept(repairScopeId, {
-          completionRef: options.executionRefs[0],
-        });
-      } catch (err) {
-        const entry = await this.targetChanges.getJournalEntry(repairScopeId);
-        if (entry?.status === 'active') {
-          await this.targetChanges.rollback(repairScopeId);
-        }
-        throw err;
-      }
-
-      const newTreeOid = accepted.candidateTree;
-      const changedSet = new Set(accepted.changedPaths);
-      const repairTaskSet = new Set(options.taskIds);
-
-      // Identify existing open-epoch receipts impacted by this broad repair and mark them stale
-      const open = this.checkpoint.getState().openEpochRecovery;
-      const impactedReceiptIds: string[] = [];
-      const impactedTaskIds = new Set<string>();
-      if (open && open.epochIndex === options.epochIndex) {
-        for (const existing of open.receipts) {
-          if (existing.stale) continue;
-          const overlapsPath = existing.changedPaths.some(p => changedSet.has(p));
-          const overlapsTask = existing.taskIds.some(id => repairTaskSet.has(id));
-          if (overlapsPath || overlapsTask) {
-            impactedReceiptIds.push(existing.receiptId);
-            for (const id of existing.taskIds) impactedTaskIds.add(id);
-          }
-        }
-      }
-
-      if (impactedReceiptIds.length > 0) {
-        await this.checkpoint.invalidateIntegratedReceipts(impactedReceiptIds, options.repairId);
-      }
-
-      const receipt: IntegratedReceipt = {
-        receiptId: repairScopeId,
-        kind: 'task',
-        epochIndex: options.epochIndex,
-        planFingerprint: options.planFingerprint,
-        baseTreeOid: previousTreeOid,
-        integratedTreeOid: newTreeOid,
-        changedPaths: accepted.changedPaths,
-        taskIds: [...new Set(options.taskIds)],
-        executionRefs: options.executionRefs,
-        recordedAt: new Date().toISOString(),
-      };
-      await this.checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: baselineGitFp });
-      for (const ref of options.executionRefs) {
-        await this.checkpoint.recordCompletedExecution(ref);
-      }
-      await this.targetChanges.release(repairScopeId);
+      const receipt = await this.promote(repairScopeId, previousTreeOid, [...options.taskIds], {
+        kind: 'repair', intendedTree: newTreeOid, repairId: options.repairId, epochIndex: options.epochIndex,
+        planFingerprint: options.planFingerprint, executionRefs: [],
+      });
 
       return {
         previousIntegratedTreeOid: previousTreeOid,
         newIntegratedTreeOid: newTreeOid,
-        changedPaths: accepted.changedPaths,
-        impactedReceiptIds,
-        impactedTaskIds: [...impactedTaskIds].sort(),
+        changedPaths: receipt.changedPaths,
+        impactedReceiptIds: impacted.map(r => r.receiptId),
+        impactedTaskIds: [...new Set(impacted.flatMap(r => r.taskIds))].sort(),
         receipt,
       };
     });
@@ -255,8 +227,8 @@ export class SingleWriterIntegrator {
     const scopeLabel = `integrate-epoch-${candidate.epochIndex}-${candidate.taskId}`;
     await this.assertCanonicalTargetSafe(scopeLabel);
 
-    const baselineGitFp = await this.targetChanges.captureGitMetadataFingerprint();
-    const currentIntegratedTreeOid = await this.targetChanges.captureSnapshotTree();
+    const open = this.requireOpenEpoch(candidate);
+    const currentIntegratedTreeOid = open.integratedTreeOid;
 
     const [baseEntries, candidateEntries, currentEntries] = await Promise.all([
       this.targetChanges.getTreeEntries(candidate.baseTreeOid),
@@ -315,14 +287,15 @@ export class SingleWriterIntegrator {
     // 3. Detect concurrent-sibling conflicts on any changed path (NO last-writer-wins / auto-merge)
     const conflictingPaths: string[] = [];
     for (const relPath of workerChangedPaths) {
-      if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath))) {
+      if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath)) ||
+          open.receipts.some(r => !r.stale && r.kind !== 'repair' && !r.taskIds.includes(candidate.taskId) && r.changedPaths.includes(relPath))) {
         conflictingPaths.push(relPath);
       }
     }
     if (conflictingPaths.length > 0) {
       return {
         status: 'conflict',
-        reason: `Concurrent sibling already modified path(s) [${conflictingPaths.join(', ')}] since base tree ${candidate.baseTreeOid.slice(0, 12)}.`,
+        reason: `Another verified task owns changes to [${conflictingPaths.join(', ')}]. Preserve its implementation; if both tasks must rewrite the same file, use staged scheduling or split ownership.`,
         conflictingPaths,
         currentIntegratedTreeOid,
       };
@@ -394,48 +367,12 @@ export class SingleWriterIntegrator {
     //    A crash mid-restore rolls back to baselineTree; a crash after accept() before receipt
     //    recording recovers idempotently and exactly once on startup.
     const integrationScopeId = `phase-4-epoch-${candidate.epochIndex}-task-${candidate.taskId}`;
-    const primaryRef = candidate.executionRefs[0];
-    await this.targetChanges.begin(integrationScopeId, {
-      taskIds: [candidate.taskId],
-      ...(primaryRef ? { executionScopePrefix: primaryRef.executionId, completionRef: primaryRef } : {}),
+    const finalIntegratedTreeOid = candidate.syncModuleWiring
+      ? await this.editPrivateTree(combinedTreeOid, candidate.syncModuleWiring) : combinedTreeOid;
+    const receipt = await this.promote(integrationScopeId, currentIntegratedTreeOid, [candidate.taskId], {
+      kind: 'task', intendedTree: finalIntegratedTreeOid, epochIndex: candidate.epochIndex,
+      planFingerprint: candidate.planFingerprint, executionRefs: candidate.executionRefs,
     });
-
-    let accepted;
-    try {
-      await this.targetChanges.restoreSnapshotTree(combinedTreeOid);
-      if (candidate.syncModuleWiring) {
-        await candidate.syncModuleWiring(this.targetRoot);
-      }
-      await this.targetChanges.assertGitMetadataUnchanged(scopeLabel, baselineGitFp);
-      accepted = await this.targetChanges.accept(integrationScopeId, {
-        ...(primaryRef ? { completionRef: primaryRef } : {}),
-      });
-    } catch (err) {
-      const entry = await this.targetChanges.getJournalEntry(integrationScopeId);
-      if (entry?.status === 'active') {
-        await this.targetChanges.rollback(integrationScopeId);
-      }
-      throw err;
-    }
-
-    const finalIntegratedTreeOid = accepted.candidateTree;
-    const receipt: IntegratedReceipt = {
-      receiptId: integrationScopeId,
-      kind: 'task',
-      epochIndex: candidate.epochIndex,
-      planFingerprint: candidate.planFingerprint,
-      baseTreeOid: accepted.baselineTree,
-      integratedTreeOid: finalIntegratedTreeOid,
-      changedPaths: accepted.changedPaths,
-      taskIds: [candidate.taskId],
-      executionRefs: candidate.executionRefs,
-      recordedAt: new Date().toISOString(),
-    };
-    await this.checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: baselineGitFp });
-    for (const ref of candidate.executionRefs) {
-      await this.checkpoint.recordCompletedExecution(ref);
-    }
-    await this.targetChanges.release(integrationScopeId);
 
     return {
       status: 'integrated',
@@ -443,7 +380,7 @@ export class SingleWriterIntegrator {
       baseTreeOid: candidate.baseTreeOid,
       previousIntegratedTreeOid: currentIntegratedTreeOid,
       newIntegratedTreeOid: finalIntegratedTreeOid,
-      changedPaths: accepted.changedPaths,
+      changedPaths: receipt.changedPaths,
       revalidated,
     };
   }
@@ -458,8 +395,44 @@ export class SingleWriterIntegrator {
       if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath))) {
         drifted.push(relPath);
       }
+
     }
     return drifted.sort();
+  }
+
+  private requireOpenEpoch(identity: { epochIndex: number; planFingerprint: string }) {
+    const open = this.checkpoint.getState().openEpochRecovery;
+    if (!open || open.rewindPending || open.epochIndex !== identity.epochIndex || open.planFingerprint !== identity.planFingerprint) {
+      throw new RecoveryAnchorIntegrityError('Worker epoch or plan identity differs from the durable open epoch.');
+    }
+    return open;
+  }
+
+  private async editPrivateTree(tree: string, edit: (dir: string) => Promise<void>): Promise<string> {
+    const dir = join(this.verifyTmpRoot, `edit-${randomUUID()}`);
+    try {
+      await this.targetChanges.materializeTreeToDirectory(tree, dir);
+      await edit(dir);
+      return await this.targetChanges.captureSnapshotTreeFrom(dir);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }
+
+  private async promote(scopeId: string, base: string, taskIds: string[], intent: NonNullable<TransactionJournalEntry['provisional']>): Promise<IntegratedReceipt> {
+    await this.assertCanonicalTargetSafe(scopeId);
+    if (this.requireOpenEpoch(intent).integratedTreeOid !== base) throw new RecoveryAnchorIntegrityError('Durable integration base changed.');
+    const ref = intent.executionRefs[0];
+    const wal = await this.targetChanges.begin(scopeId, {
+      expectedBaseline: base, provisional: intent, taskIds, executionScopePrefix: ref?.executionId, completionRef: ref,
+    });
+    if (wal.baselineTree !== base || wal.provisional?.intendedTree !== intent.intendedTree) {
+      throw new RecoveryAnchorIntegrityError(`Unexpected promotion baseline for ${scopeId}; retain its journal.`);
+    }
+    await this.assertCanonicalTargetSafe(scopeId);
+    await this.targetChanges.applyTreeDelta(base, intent.intendedTree);
+    await this.targetChanges.accept(scopeId);
+    const receipt = await checkpointProvisionalAcceptance(this.checkpoint, (await this.targetChanges.getJournalEntry(scopeId))!);
+    await this.targetChanges.release(scopeId);
+    return receipt;
   }
 
   private async assertCanonicalTargetSafe(scopeLabel: string): Promise<void> {
@@ -469,6 +442,9 @@ export class SingleWriterIntegrator {
       );
     }
     const open = this.checkpoint.getState().openEpochRecovery;
+    if (open && !await this.targetChanges.matchesSnapshotTree(open.integratedTreeOid)) {
+      throw new RecoveryAnchorIntegrityError(`Canonical target drift before ${scopeLabel}; preserve operator edits and restore the durable integrated tree.`);
+    }
     if (open?.gitFingerprint) {
       await this.targetChanges.assertGitMetadataUnchanged(scopeLabel, open.gitFingerprint);
     }
