@@ -87,7 +87,7 @@ export interface IntegratedReceipt {
   /** Unique receipt ID (e.g. batch scopeId or task integration ID). */
   receiptId: string;
   /** Kind of integrated unit ('batch' in staged mode; 'task' in isolated/ready-dag mode). */
-  kind: 'batch' | 'task';
+  kind: 'batch' | 'task' | 'repair';
   /** Epoch index this receipt belongs to. */
   epochIndex: number;
   /** Plan fingerprint tying this receipt to the frozen epoch plan. */
@@ -1161,20 +1161,18 @@ export class CheckpointManager {
     receiptIds: readonly string[],
     repairId: string,
   ): Promise<void> {
-    if (receiptIds.length === 0) return;
     const state = this.getState();
     const open = state.openEpochRecovery;
     if (!open) return;
     const targetIds = new Set(receiptIds);
-    let mutated = false;
+    const prefixes = new Set<string>();
     for (const receipt of open.receipts) {
       if (targetIds.has(receipt.receiptId) && !receipt.stale) {
         receipt.stale = true;
         receipt.invalidatedByRepairId = repairId;
-        mutated = true;
       }
+      if (targetIds.has(receipt.receiptId)) for (const ref of receipt.executionRefs) prefixes.add(ref.executionId);
     }
-    if (!mutated) return;
     const validTasks = new Set<string>();
     for (const receipt of open.receipts) {
       if (receipt.stale) continue;
@@ -1184,7 +1182,16 @@ export class CheckpointManager {
     }
     open.integratedTaskIds = [...validTasks].sort();
     open.updatedAt = new Date().toISOString();
-    await this.save(state);
+    const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
+    if (snapshot) {
+      const epochPrefix = `${snapshot.flowId}/epoch-${open.epochIndex}-`;
+      for (const id of [...snapshot.completedExecutionIds, ...Object.keys(snapshot.executionOutputs ?? {})]) {
+        if (id.startsWith(epochPrefix) && id !== epochPrefix + 'start') prefixes.add(id);
+      }
+    }
+    if (prefixes.size) {
+      await this.invalidateExecutionScope({ ownerPhase: 4, subflowKey: 'phase-4', executionPrefixes: [...prefixes] });
+    } else await this.save(state);
   }
 
   /** Clear open-epoch recovery state without modifying verifiedEpochAnchor or completedTasks. */

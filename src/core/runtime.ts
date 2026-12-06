@@ -27,6 +27,7 @@ import { ContextBuilder } from '../agents/context-builder.js';
 import { MetricsCollector } from '../observability/metrics-collector.js';
 import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
+import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
 import { FlowRunner, type FlowLifecycleEvent, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
 import {
   createMigrationFlow,
@@ -351,7 +352,19 @@ export class MigrationRuntime {
       reuseKb: this.config.kb.reuse,
       ...(expectedIdentity ? { expectedIdentity } : {}),
     });
-    if (startupTargetChanges) recoveredBeforeLoad = await startupTargetChanges.recoverPending();
+    if (startupTargetChanges) {
+      const wal = await startupTargetChanges.inspectPending();
+      if (wal?.provisional) {
+        const state = this.checkpoint.getState();
+        const open = state.openEpochRecovery;
+        if (!open || open.epochIndex !== wal.provisional.epochIndex || open.planFingerprint !== wal.provisional.planFingerprint ||
+            (state.frozenEpochPlan && computeEpochPlanFingerprint(state.frozenEpochPlan) !== open.planFingerprint) ||
+            (wal.status === 'active' && wal.baselineTree !== open.integratedTreeOid)) {
+          throw new RecoveryAnchorIntegrityError(`Pending ${wal.scopeId} no longer matches its durable epoch. Restore the matching checkpoint before resuming.`);
+        }
+      }
+      recoveredBeforeLoad = await startupTargetChanges.recoverPending();
+    }
     if (
       recoveredBeforeLoad?.outcome === 'rolled-back' &&
       (this.resume || impliedResume)
@@ -524,7 +537,11 @@ export class MigrationRuntime {
       }
       const resuming = Boolean(this.resume || impliedResume);
       if (resuming) {
-        if (isMidEpochTask) {
+        if (recoveredBeforeLoad.entry.provisional) {
+          await checkpointProvisionalAcceptance(this.checkpoint, recoveredBeforeLoad.entry);
+        } else if (/^phase-4-epoch-\d+-repair-/.test(recoveredBeforeLoad.scopeId)) {
+          throw new RecoveryAnchorIntegrityError(`Cannot certify legacy repair ${recoveredBeforeLoad.scopeId} without durable repair intent. Restore the matching pre-repair backup.`);
+        } else if (isMidEpochTask) {
           if (this.fromPhase === undefined || this.fromPhase > 4) {
             const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
             if (recoveredBeforeLoad.entry.candidateTree) {
@@ -1240,6 +1257,7 @@ export class MigrationRuntime {
     targetChanges?: TargetChangeSetManager,
   ): Promise<void> {
     const { scopeId } = recovery;
+    if (recovery.outcome === 'rolled-back' && recovery.entry.provisional?.kind === 'repair') return;
     const isFullPhase4Epoch = /^phase-4-epoch-\d+$/.test(scopeId);
     const hasScopedPostBatchPrefixes =
       recovery.outcome === 'rolled-back' &&

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   CheckpointManager,
@@ -400,6 +400,15 @@ describe('Isolated task workspaces & single-writer integration', () => {
     });
     expect(r2.status).toBe('conflict');
     expect(r2.status === 'conflict' && r2.conflictingPaths).toEqual(['src/shared.rs']);
+    const fresh = fx.checkpoint.getState().openEpochRecovery!.integratedTreeOid;
+    const freshWorker = await fx.workspaces.createWorkspace('task-b', fresh);
+    await writeFile(join(freshWorker.targetDir, 'src/shared.rs'), 'replacement\n');
+    const retried = await fx.integrator.integrate({
+      taskId: 'task-b', epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fresh,
+      candidateTreeOid: await freshWorker.captureTree(), ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] }, executionRefs: [],
+    });
+    expect(retried.status).toBe('conflict');
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
     // Worker 1's bytes are preserved untouched!
     expect(await readFile(join(fx.targetDir, 'src', 'shared.rs'), 'utf8')).toBe('pub const V: i32 = 1;\n');
 
@@ -424,6 +433,63 @@ describe('Isolated task workspaces & single-writer integration', () => {
     await ws1.cleanup();
     await ws2.cleanup();
     await ws3.cleanup();
+  });
+
+  it('preserves an operator edit and new file during combined revalidation, without accepting either as worker output', async () => {
+    const fx = await setupFixture();
+    const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    await writeFile(join(ws.targetDir, 'owned'), 'worker');
+    await expect(fx.integrator.integrate({
+      taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: await ws.captureTree(), ownership: { taskId: 'task-a', declaredTargetFiles: [], unknownWritePolicy: 'exclusive-revalidate' },
+      executionRefs: [], revalidateCombinedTree: async () => {
+        await writeFile(join(fx.targetDir, 'src/lib.rs'), 'operator');
+        await writeFile(join(fx.targetDir, 'notes'), 'keep me');
+        return { ok: true };
+      },
+    })).rejects.toThrow(/drift/);
+    expect(await readFile(join(fx.targetDir, 'src/lib.rs'), 'utf8')).toBe('operator');
+    expect(await readFile(join(fx.targetDir, 'notes'), 'utf8')).toBe('keep me');
+    expect(await fileExists(join(fx.targetDir, 'owned'))).toBe(false);
+    expect(await fx.targetChanges.inspectPending()).toBeUndefined();
+  });
+
+  it('refuses an external crate-root symlink in private materialization but restores the exact canonical link', async () => {
+    const fx = await setupFixture();
+    const sentinel = join(fx.root, 'sentinel');
+    const crate = join(fx.targetDir, 'src/lib.rs');
+    await writeFile(sentinel, 'untouched');
+    await rm(crate);
+    await symlink(sentinel, crate);
+    await writeFile(join(fx.targetDir, 'Cargo.toml'), '[package]\nname="safe"\nversion="0.1.0"\n');
+    const tree = await fx.targetChanges.captureSnapshotTree();
+    await expect(fx.workspaces.createWorkspace('fixture', tree)).rejects.toThrow(/private file referent/);
+    await rm(crate);
+    await fx.targetChanges.restoreSnapshotTree(tree);
+    expect(await readlink(crate)).toBe(sentinel);
+    expect(await readFile(sentinel, 'utf8')).toBe('untouched');
+  });
+
+  it('retains the active WAL and unexpected file on rollback; recovers only the journaled worker delta', async () => {
+    const fx = await setupFixture();
+    const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    await writeFile(join(ws.targetDir, 'owned'), 'worker');
+    const accept = fx.targetChanges.accept.bind(fx.targetChanges);
+    vi.spyOn(fx.targetChanges, 'accept').mockImplementationOnce(async (...args) => {
+      await writeFile(join(fx.targetDir, 'operator'), 'preserve');
+      return accept(...args);
+    });
+    await expect(fx.integrator.integrate({
+      taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: await ws.captureTree(), ownership: { taskId: 'task-a', declaredTargetFiles: ['owned'] }, executionRefs: [],
+    })).rejects.toThrow(/drift/);
+    await expect(fx.targetChanges.rollback('phase-4-epoch-0-task-task-a')).rejects.toThrow(/Unexpected user edits/);
+    expect(await readFile(join(fx.targetDir, 'operator'), 'utf8')).toBe('preserve');
+    expect((await fx.targetChanges.inspectPending())?.status).toBe('active');
+    await rm(join(fx.targetDir, 'operator'));
+    expect((await fx.targetChanges.recoverPending())?.outcome).toBe('rolled-back');
+    expect(await fileExists(join(fx.targetDir, 'owned'))).toBe(false);
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual([]);
   });
 
   it('supports exclusive broad repair touching shared barrels/siblings and flags impacted receipts for recheck', async () => {
@@ -461,6 +527,8 @@ describe('Isolated task workspaces & single-writer integration', () => {
     );
     expect(priorReceipt?.stale).toBe(true);
     expect(priorReceipt?.invalidatedByRepairId).toBe('r1');
+    expect(repair.receipt).toMatchObject({ kind: 'repair', taskIds: [], executionRefs: [] });
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual([]);
     expect(getGitHeadAndIndex(fx.targetDir).head).toBe(fx.initialHead);
 
     await wsA.cleanup();
@@ -686,6 +754,23 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(await readFile(join(targetDir, 'src', 'a.rs'), 'utf8')).toContain('pub fn a()');
     expect(getGitHeadAndIndex(targetDir).head).toBe(initialHead);
 
+    await checkpoint.load('wal-crash-test', { readOnly: true });
+    vi.spyOn(checkpoint, 'invalidateIntegratedReceipts').mockRejectedValueOnce(new Error('power loss after repair acceptance'));
+    await expect(integrator.runExclusiveRepair({
+      epochIndex: 0, planFingerprint: planFp, repairId: 'barrel', taskIds: ['task-a'], executionRefs: [execRef],
+      mutate: dir => writeFile(join(dir, 'src/a.rs'), 'repair, not a validation'),
+    })).rejects.toThrow(/power loss/);
+    expect((await targetChanges.inspectPending())?.provisional?.kind).toBe('repair');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await rt.initialize({ configPath, resume: 'integrated', silentConsole: true });
+      await rt.run();
+      const saved = (await checkpoint.peek())!;
+      expect(saved.openEpochRecovery?.receipts.filter(r => r.kind === 'repair')).toHaveLength(1);
+      expect(saved.openEpochRecovery?.integratedTaskIds).toEqual([]);
+      expect(saved.completedTasks).toEqual([]);
+      expect(saved.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds).not.toContain(execRef.executionId);
+      expect(await targetChanges.inspectPending()).toBeUndefined();
+    }
     await wsA.cleanup();
   });
 });
