@@ -1,0 +1,497 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import pLimit from 'p-limit';
+import { FlowRunner } from '@cadre-dev/framework/flow';
+import { MigrationConfigSchema } from '../../../src/config/schema.js';
+import { CheckpointManager } from '../../../src/core/checkpoint.js';
+import { TargetChangeSetManager } from '../../../src/core/target-change-set.js';
+import { buildRuntimePaths } from '../../../src/core/runtime-paths.js';
+import { ProgressWriter } from '../../../src/core/progress.js';
+import { Logger } from '../../../src/logging/logger.js';
+import { ContextBuilder } from '../../../src/agents/context-builder.js';
+import { TokenTracker } from '../../../src/budget/token-tracker.js';
+import { CostEstimator } from '../../../src/budget/cost-estimator.js';
+import { MetricsCollector } from '../../../src/observability/metrics-collector.js';
+import { ReportGenerator } from '../../../src/observability/report-generator.js';
+import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
+import { computePhase4RunnerOptions } from '../../../src/flow/steps/migration.js';
+import { buildSyncEpochFlow, type Epoch } from '../../../src/flow/steps/phase4-sync-epoch.js';
+import { RoutingBudgetTracker } from '../../../src/flow/steps/shared.js';
+import type { MigrationFlowContext } from '../../../src/flow/context.js';
+import type { AgentInvocation, AgentResult, MigrationTask } from '../../../src/agents/types.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempFixture(label: string): Promise<string> {
+  const base = join(process.cwd(), '.vitest-fixtures');
+  await mkdir(base, { recursive: true });
+  const dir = await mkdtemp(join(base, `${label}-`));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function initGitRepo(dir: string): void {
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'AAMF Test'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'test@aamf.local'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['commit', '--no-verify', '-m', 'initial'], { cwd: dir, stdio: 'pipe' });
+}
+
+function gitCommitCount(dir: string): number {
+  return Number(execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim());
+}
+
+function makeTask(id: string, targetFile: string, dependencies: string[] = []): MigrationTask {
+  return {
+    id,
+    name: `Migrate ${id}`,
+    sourceFiles: [`src/${id}.c`],
+    targetFiles: [targetFile],
+    knowledgeBaseRef: 'kb/ref.md',
+    dependencies,
+    complexity: 'simple',
+    description: `Migrate ${id}`,
+    acceptanceCriteria: [`${id} works`],
+    parityChecks: [`${id} parity`],
+  };
+}
+
+function makeSuccessAgentResult(inv: AgentInvocation, parsedOutput: Record<string, unknown>): AgentResult {
+  const stdout = `\`\`\`aamf-json\n${JSON.stringify(parsedOutput)}\n\`\`\`\n`;
+  return {
+    agent: inv.agent,
+    workItemId: inv.workItemId,
+    invocationId: inv.invocationId,
+    exitCode: 0,
+    success: true,
+    timedOut: false,
+    duration: 5,
+    stdout,
+    stderr: '',
+    tokenUsage: { input: 10, output: 10 },
+    outputPath: inv.outputPath,
+    outputExists: true,
+    extensions: {
+      outputParsed: true,
+      structuredOutput: parsedOutput,
+    },
+  };
+}
+
+async function createFlowContext(options: {
+  scheduler: 'staged' | 'ready-dag';
+  maxParallelAgents?: number;
+  gitEnabled?: boolean;
+  onLaunch: (inv: AgentInvocation, signal?: AbortSignal) => Promise<AgentResult>;
+}) {
+  const root = await makeTempFixture(`ready-dag-${options.scheduler}`);
+  const sourceDir = join(root, 'source');
+  const targetDir = join(root, 'target');
+  await mkdir(join(sourceDir, 'src'), { recursive: true });
+  await mkdir(join(targetDir, 'src'), { recursive: true });
+  await writeFile(join(sourceDir, 'src', 'main.c'), 'int main(void) { return 0; }\n', 'utf8');
+  await writeFile(join(targetDir, 'src', 'lib.rs'), '// root\n', 'utf8');
+  if (options.gitEnabled ?? true) {
+    initGitRepo(targetDir);
+  }
+
+  const config = MigrationConfigSchema.parse({
+    projectName: 'sqlite-ready-dag-test',
+    source: {
+      path: sourceDir,
+      language: 'c',
+      entryPoints: ['src/main.c'],
+    },
+    target: {
+      language: 'rust',
+      outputPath: targetDir,
+      git: {
+        enabled: options.gitEnabled ?? true,
+        autoInit: true,
+        authorName: 'AAMF Test',
+        authorEmail: 'test@aamf.local',
+      },
+    },
+    execution: {
+      maxParallelAgents: options.maxParallelAgents ?? 4,
+      maxRetriesPerTask: 1,
+    },
+    pipeline: {
+      migration: {
+        mode: 'sync-epoch',
+        epochs: {
+          scheduler: options.scheduler,
+          levelsPerSync: 3,
+          testEveryNEpochs: 1,
+        },
+      },
+    },
+  });
+
+  const paths = buildRuntimePaths(root, config.projectName);
+  await mkdir(paths.stateDir, { recursive: true });
+  await mkdir(paths.logsRuntimeDir, { recursive: true });
+  const logger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
+  const checkpoint = new CheckpointManager(paths.root, logger);
+  await checkpoint.load(config.projectName, { fresh: true });
+  const targetChanges = new TargetChangeSetManager(targetDir, paths.stateDir, logger);
+  const progress = new ProgressWriter(paths.progressReportFile, config.projectName);
+  await progress.initialize(config);
+
+  const ctx: MigrationFlowContext = {
+    config,
+    projectRoot: root,
+    runId: 'test-run',
+    paths,
+    signal: new AbortController().signal,
+    checkpoint,
+    launcher: {
+      launchAgent: options.onLaunch,
+      getResolvedPath: () => process.env.PATH,
+    },
+    progress,
+    logger,
+    tokenTracker: new TokenTracker(),
+    costEstimator: new CostEstimator(),
+    metricsCollector: new MetricsCollector(),
+    reportGenerator: new ReportGenerator(),
+    contextBuilder: new ContextBuilder(config, paths.root, paths),
+    buildLimiter: pLimit(1),
+    gitLimiter: pLimit(1),
+    targetChanges,
+    terminateActiveProcesses: async () => undefined,
+    peakConcurrency: 0,
+    parityResults: new Map(),
+    routingBudget: new RoutingBudgetTracker(),
+  };
+
+  return { root, targetDir, config, ctx, checkpoint, targetChanges };
+}
+
+function makeSqliteShapedTasks(): MigrationTask[] {
+  // Initially 108 & 223 ready; 87 and 219 depend on 223 ONLY; all disjoint.
+  return [
+    makeTask('task-108', 'src/t108.rs', []),
+    makeTask('task-223', 'src/t223.rs', []),
+    makeTask('task-87', 'src/t87.rs', ['task-223']),
+    makeTask('task-219', 'src/t219.rs', ['task-223']),
+  ];
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe('Phase 4 opt-in ready-dag scheduler', () => {
+  it('keeps staged as default and enables Cadre concurrentNodes only for ready-dag', async () => {
+    const staged = await createFlowContext({
+      scheduler: 'staged',
+      onLaunch: async (inv) => makeSuccessAgentResult(inv, { status: 'completed', filesModified: [] }),
+    });
+    expect(staged.config.pipeline.migration.epochs.scheduler).toBe('staged');
+    expect(computePhase4RunnerOptions(staged.ctx).concurrentNodes).toBeUndefined();
+
+    const readyDag = await createFlowContext({
+      scheduler: 'ready-dag',
+      onLaunch: async (inv) => makeSuccessAgentResult(inv, { status: 'completed', filesModified: [] }),
+    });
+    expect(readyDag.config.pipeline.migration.epochs.scheduler).toBe('ready-dag');
+    expect(computePhase4RunnerOptions(readyDag.ctx).concurrentNodes).toBe(true);
+  });
+
+  it('runs SQLite-shaped DAG (108, 223 -> 87, 219): holds 108 open and proves BOTH 87 and 219 start before 108 finishes', async () => {
+    const tasks = makeSqliteShapedTasks();
+    const started: string[] = [];
+    let release108!: () => void;
+    const hold108 = new Promise<void>(resolve => { release108 = resolve; });
+    const started87And219 = new Set<string>();
+    let resolveBothStarted!: () => void;
+    const bothDependentsStarted = new Promise<void>(resolve => { resolveBothStarted = resolve; });
+    let t108Finished = false;
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 4,
+      onLaunch: async (inv) => {
+        if (inv.agent === 'code-migrator') {
+          started.push(inv.workItemId);
+          if (inv.workItemId === 'task-87' || inv.workItemId === 'task-219') {
+            expect(t108Finished).toBe(false);
+            started87And219.add(inv.workItemId);
+            if (started87And219.has('task-87') && started87And219.has('task-219')) {
+              resolveBothStarted();
+            }
+          }
+          if (inv.workItemId === 'task-108') {
+            await bothDependentsStarted;
+            await hold108;
+            t108Finished = true;
+          }
+          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          const fileName = `t${inv.workItemId.replace('task-', '')}.rs`;
+          await writeFile(join(workDir, 'src', fileName), `pub fn f_${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
+          return makeSuccessAgentResult(inv, {
+            status: 'completed',
+            filesModified: [`src/${fileName}`],
+            summary: `Migrated ${inv.workItemId}`,
+          });
+        }
+        if (inv.agent === 'parity-verifier') {
+          return makeSuccessAgentResult(inv, {
+            status: 'completed',
+            parity: 'pass',
+            issues: [],
+            summary: 'ok',
+          });
+        }
+        return makeSuccessAgentResult(inv, {
+          status: 'completed',
+          testsWritten: [],
+          summary: 'ok',
+        });
+      },
+    });
+
+    const epoch: Epoch = { index: 0, tasks, levels: [0, 1] };
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
+    await fx.checkpoint.save(st);
+
+    const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
+    const runner = new FlowRunner<MigrationFlowContext>();
+    const runPromise = runner.run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
+
+    // Wait until BOTH 87 and 219 have started while 108 is STILL held open!
+    await bothDependentsStarted;
+    expect(t108Finished).toBe(false);
+    expect(started).toContain('task-108');
+    expect(started).toContain('task-223');
+    expect(started).toContain('task-87');
+    expect(started).toContain('task-219');
+
+    // Provisional integrations must NOT mark tasks completed or publish a Git commit!
+    expect(fx.checkpoint.getState().completedTasks).toEqual([]);
+    expect(gitCommitCount(fx.targetDir)).toBe(1);
+
+    // Release 108 and finish the epoch
+    release108();
+    const result = await runPromise;
+    expect(result.status).toBe('completed');
+    expect(fx.checkpoint.getState().completedTasks.sort()).toEqual([
+      'task-108', 'task-219', 'task-223', 'task-87',
+    ]);
+    expect(gitCommitCount(fx.targetDir)).toBe(2);
+    expect(fx.checkpoint.getState().verifiedEpochAnchor?.epochIndex).toBe(0);
+  });
+
+  it('resumes from a non-prefix integrated set without replaying integrated tasks, matches serial reference tree byte-for-byte, and avoids double commits', async () => {
+    const tasks = makeSqliteShapedTasks();
+    const epoch: Epoch = { index: 0, tasks, levels: [0, 1] };
+
+    // 1. Deterministic serial reference run (staged, concurrency 1)
+    const refFx = await createFlowContext({
+      scheduler: 'staged',
+      maxParallelAgents: 1,
+      onLaunch: async (inv) => {
+        if (inv.agent === 'code-migrator') {
+          const fileName = `t${inv.workItemId.replace('task-', '')}.rs`;
+          await writeFile(join(refFx.targetDir, 'src', fileName), `pub fn f_${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
+          return makeSuccessAgentResult(inv, {
+            status: 'completed',
+            filesModified: [`src/${fileName}`],
+            summary: 'ok',
+          });
+        }
+        if (inv.agent === 'parity-verifier') {
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+      },
+    });
+    const refSt = refFx.checkpoint.getState();
+    refSt.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
+    await refFx.checkpoint.save(refSt);
+    const refFlow = buildSyncEpochFlow(refFx.ctx, [epoch]);
+    const refResult = await new FlowRunner<MigrationFlowContext>().run(refFlow, refFx.ctx, computePhase4RunnerOptions(refFx.ctx));
+    expect(refResult.status).toBe('completed');
+    const referenceTreeOid = await refFx.targetChanges.captureSnapshotTree();
+
+    // 2. Ready-DAG run interrupted after non-prefix set {task-223, task-219} integrated (task-108 & task-87 fail/interrupt)
+    const run1Migrated: string[] = [];
+    const run2Migrated: string[] = [];
+    let interruptRun = true;
+    let resolve219ParityDone!: () => void;
+    const done219 = new Promise<void>(r => { resolve219ParityDone = r; });
+
+    const dagFx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 4,
+      onLaunch: async (inv) => {
+        if (inv.agent === 'code-migrator') {
+          if (interruptRun) {
+            run1Migrated.push(inv.workItemId);
+            if (inv.workItemId === 'task-108' || inv.workItemId === 'task-87') {
+              await done219;
+              // Allow 219's single-writer integration & receipt persistence to complete
+              await new Promise(r => setTimeout(r, 40));
+              return {
+                ...makeSuccessAgentResult(inv, { status: 'failed', summary: 'interrupted' }),
+                success: false,
+                exitCode: 1,
+                error: `Simulated interrupt on ${inv.workItemId}`,
+              };
+            }
+          } else {
+            run2Migrated.push(inv.workItemId);
+          }
+          const workDir = inv.extensions?.workingDirectory ?? dagFx.targetDir;
+          const fileName = `t${inv.workItemId.replace('task-', '')}.rs`;
+          await writeFile(join(workDir, 'src', fileName), `pub fn f_${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
+          return makeSuccessAgentResult(inv, {
+            status: 'completed',
+            filesModified: [`src/${fileName}`],
+            summary: 'ok',
+          });
+        }
+        if (inv.agent === 'parity-verifier') {
+          if (interruptRun && inv.workItemId === 'task-219') {
+            resolve219ParityDone();
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+      },
+    });
+    const dagSt = dagFx.checkpoint.getState();
+    dagSt.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
+    await dagFx.checkpoint.save(dagSt);
+
+    const flow1 = buildSyncEpochFlow(dagFx.ctx, [epoch]);
+    await expect(
+      new FlowRunner<MigrationFlowContext>().run(flow1, dagFx.ctx, computePhase4RunnerOptions(dagFx.ctx)),
+    ).rejects.toThrow();
+
+    // Non-prefix integrated set persisted: task-223 (and task-219) integrated, task-108 & task-87 NOT integrated
+    const midState = dagFx.checkpoint.getState();
+    expect(midState.completedTasks).toEqual([]);
+    expect(midState.openEpochRecovery?.integratedTaskIds).toContain('task-223');
+    expect(midState.openEpochRecovery?.integratedTaskIds).not.toContain('task-108');
+    expect(midState.openEpochRecovery?.integratedTaskIds).not.toContain('task-87');
+    expect(gitCommitCount(dagFx.targetDir)).toBe(1);
+
+    // Resume (simulating --resume=integrated): integrated tasks MUST NOT replay!
+    interruptRun = false;
+    const integratedBeforeResume = new Set(midState.openEpochRecovery?.integratedTaskIds ?? []);
+    // Reset failed subflow status to running (as CheckpointManager.load does on resume)
+    if (midState.subflowCheckpoints?.['phase-4']) {
+      midState.subflowCheckpoints['phase-4'].snapshot.status = 'running';
+      midState.subflowCheckpoints['phase-4'].snapshot.error = undefined;
+      await dagFx.checkpoint.save(midState);
+    }
+
+    const flow2 = buildSyncEpochFlow(dagFx.ctx, [epoch]);
+    const res2 = await new FlowRunner<MigrationFlowContext>().run(flow2, dagFx.ctx, {
+      checkpoint: new Phase4CheckpointAdapter(dagFx.checkpoint),
+      concurrency: 4,
+      concurrentNodes: true,
+    });
+    expect(res2.status).toBe('completed');
+
+    // Already-integrated tasks were NOT replayed!
+    for (const id of integratedBeforeResume) {
+      expect(run2Migrated).not.toContain(id);
+    }
+    expect(run2Migrated).toContain('task-108');
+    expect(run2Migrated).toContain('task-87');
+
+    // Exact same final managed tree OID as serial reference and NO double commits!
+    const finalDagTreeOid = await dagFx.targetChanges.captureSnapshotTree();
+    expect(finalDagTreeOid).toBe(referenceTreeOid);
+    expect(gitCommitCount(dagFx.targetDir)).toBe(2);
+    expect(await readFile(join(dagFx.targetDir, 'src', 't108.rs'), 'utf8')).toContain('f_task_108');
+  });
+
+  it('does not unblock dependents when integration/ownership validation fails and preserves epoch boundaries', async () => {
+    const tasks = makeSqliteShapedTasks();
+    const started: string[] = [];
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 4,
+      onLaunch: async (inv) => {
+        if (inv.agent === 'code-migrator') {
+          started.push(inv.workItemId);
+          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          if (inv.workItemId === 'task-223') {
+            // Write out-of-scope file -> integration MUST fail and NEVER unblock 87 or 219
+            await writeFile(join(workDir, 'src', 'rogue.rs'), 'pub fn rogue() {}\n', 'utf8');
+          } else {
+            const fileName = `t${inv.workItemId.replace('task-', '')}.rs`;
+            await writeFile(join(workDir, 'src', fileName), 'pub fn ok() {}\n', 'utf8');
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: [], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+      },
+    });
+
+    const epoch: Epoch = { index: 0, tasks, levels: [0, 1] };
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
+    await fx.checkpoint.save(st);
+
+    const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
+    await expect(
+      new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx)),
+    ).rejects.toThrow();
+    expect(started).not.toContain('task-87');
+    expect(started).not.toContain('task-219');
+  });
+
+  it('never crosses epoch boundaries on the fly: Epoch 1 waits for Epoch 0 commit', async () => {
+    const events: string[] = [];
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 4,
+      onLaunch: async (inv) => {
+        if (inv.agent === 'code-migrator') {
+          events.push(`migrate:${inv.workItemId}`);
+          if (inv.workItemId === 'task-e1') {
+            // Epoch 0 MUST already be committed (task-e0 in completedTasks)!
+            expect(fx.checkpoint.getState().completedTasks).toContain('task-e0');
+          }
+          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          await writeFile(join(workDir, 'src', `${inv.workItemId}.rs`), `pub fn ${inv.workItemId.replace('-', '_')}() {}
+`, 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: [`src/${inv.workItemId}.rs`], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+      },
+    });
+
+    const t0 = makeTask('task-e0', 'src/task-e0.rs', []);
+    const t1 = makeTask('task-e1', 'src/task-e1.rs', []);
+    const epochs: Epoch[] = [
+      { index: 0, tasks: [t0], levels: [0] },
+      { index: 1, tasks: [t1], levels: [1] },
+    ];
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = epochs.map(ep => ({ index: ep.index, levels: ep.levels, taskIds: ep.tasks.map(t => t.id) }));
+    await fx.checkpoint.save(st);
+
+    const flow = buildSyncEpochFlow(fx.ctx, epochs);
+    const res = await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
+    expect(res.status).toBe('completed');
+    expect(events).toEqual(['migrate:task-e0', 'migrate:task-e1']);
+    expect(gitCommitCount(fx.targetDir)).toBe(3); // initial + epoch 0 + epoch 1
+  });
+});

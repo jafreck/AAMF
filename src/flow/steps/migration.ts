@@ -125,9 +125,13 @@ export function computePhase4Concurrency(ctx: MigrationFlowContext): number {
  * Used to dynamically populate the subflow's runnerOptions ref before execution.
  */
 export function computePhase4RunnerOptions(ctx: MigrationFlowContext): FlowRunnerOptions<MigrationFlowContext> {
+  const useReadyDag =
+    ctx.config.pipeline.migration.mode === 'sync-epoch' &&
+    ctx.config.pipeline.migration.epochs.scheduler === 'ready-dag';
   return {
     checkpoint: new Phase4CheckpointAdapter(ctx.checkpoint),
     concurrency: computePhase4Concurrency(ctx),
+    ...(useReadyDag ? { concurrentNodes: true } : {}),
   };
 }
 
@@ -326,7 +330,8 @@ export async function buildPhase4Subflow(
     const testEveryN = ctx.config.pipeline.migration.epochs.testEveryNEpochs;
     ctx.logger.info(
       `Phase 4 epoch plan: ${plannedEpochs.length} epoch(s) for ${sortedTasks.length} task(s) ` +
-      `(levelsPerSync=${ctx.config.pipeline.migration.epochs.levelsPerSync}, ` +
+      `(scheduler=${ctx.config.pipeline.migration.epochs.scheduler}, ` +
+      `levelsPerSync=${ctx.config.pipeline.migration.epochs.levelsPerSync}, ` +
       `testEvery=${testEveryN}, ` +
       `compilationUnitClosure=${ctx.config.pipeline.migration.epochs.preferCompilationUnitClosure})`,
     );

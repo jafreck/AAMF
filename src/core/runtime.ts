@@ -884,6 +884,9 @@ export class MigrationRuntime {
 
     let status = `\nProject: ${state.projectName}\n`;
     status += `Phase: ${currentPhase}/${MAX_PHASE}\n`;
+    if (this.config.pipeline.migration.mode === 'sync-epoch') {
+      status += `Phase 4 Scheduler: ${this.config.pipeline.migration.epochs.scheduler}\n`;
+    }
     status += `Completed Phases: ${completedPhases.join(', ') || 'none'}\n`;
     status += `Completed Tasks: ${state.completedTasks.length}\n`;
     status += `Failed Tasks: ${state.failedTasks.length}\n`;

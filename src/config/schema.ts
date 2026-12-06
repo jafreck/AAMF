@@ -275,6 +275,14 @@ const ExecutionConfigSchema = z.object({
 }).strict();
 
 const EpochControlSchema = z.object({
+  /**
+   * Intra-epoch task scheduler for `sync-epoch` mode:
+   * - `'staged'` (default): executes topological sub-levels as non-overlapping parallel batches.
+   * - `'ready-dag'`: executes tasks inside each epoch via Cadre's `concurrentNodes: true`
+   *   with explicit DAG edges on integrated predecessors, isolated workspaces, and
+   *   deterministic single-writer integration.
+   */
+  scheduler: z.enum(['staged', 'ready-dag']).default('staged'),
   /** Number of consecutive topological levels to merge into one epoch. Default: 2. */
   levelsPerSync: z.number().int().min(1).max(10).default(2),
   /** Run the full test suite every N epochs. Build runs every epoch. Default: 2. */

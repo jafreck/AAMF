@@ -18,6 +18,8 @@ import type { MigrationFlowContext, EpochValidationResult } from '../context.js'
 import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core/checkpoint.js';
+import { IsolatedWorkspaceManager } from '../../core/isolated-workspace.js';
+import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
@@ -778,12 +780,47 @@ function appendParityRecoveryRoundNodes(
  *   chained per-task test-writer -> optional test convergence -> durable accept ->
  *   optional Git publication -> target index & completion checkpoint -> release.
  */
+async function hasDurableIntegratedReceipt(
+  ctx: MigrationFlowContext,
+  epochIndex: number,
+  planFingerprint: string,
+  taskId: string,
+): Promise<boolean> {
+  const open = ctx.checkpoint.getState().openEpochRecovery;
+  if (!open || open.epochIndex !== epochIndex || open.planFingerprint !== planFingerprint) {
+    return false;
+  }
+  const matching = open.receipts.find(
+    r => r.planFingerprint === planFingerprint && r.taskIds.includes(taskId),
+  );
+  if (!matching) return false;
+  return ctx.targetChanges.hasTreeObject(matching.integratedTreeOid);
+}
+
 export function buildSyncEpochFlow(
   ctx: MigrationFlowContext,
   epochs: Epoch[],
 ): FlowDefinition<MigrationFlowContext> {
   const nodes: FlowNode<MigrationFlowContext>[] = [];
   const epochConfig = ctx.config.pipeline.migration.epochs;
+  const scheduler = epochConfig?.scheduler ?? 'staged';
+  const isReadyDag = scheduler === 'ready-dag';
+  const workspaceManager = isReadyDag
+    ? new IsolatedWorkspaceManager(
+        ctx.targetChanges,
+        ctx.paths.stateDir,
+        ctx.config.target.outputPath,
+        ctx.config.source.path,
+      )
+    : undefined;
+  const singleWriter = isReadyDag
+    ? new SingleWriterIntegrator(
+        ctx.config.target.outputPath,
+        ctx.paths.stateDir,
+        ctx.targetChanges,
+        ctx.checkpoint,
+      )
+    : undefined;
   const configuredMaxConvergence = epochConfig?.maxConvergenceIterations;
   const maxConvergence = resolveLoopMaxIterations(configuredMaxConvergence, 3);
   const maxConvergenceLabel = (configuredMaxConvergence ?? 3) === 0
@@ -1005,7 +1042,7 @@ export function buildSyncEpochFlow(
           epochBaselineTreeOid: baselineTree,
           gitFingerprint: baselineGitFp,
         });
-        if (!isMultiBatch) {
+        if (!isMultiBatch && !isReadyDag) {
           await c.context.targetChanges.begin(targetChangeScope, {
             taskIds: activeTaskIds,
             executionScopePrefix: executionPrefix,
@@ -1016,7 +1053,7 @@ export function buildSyncEpochFlow(
         c.context.logger.info(
           `Epoch ${e}: migrating ${activeTasks.length} task(s) spanning level(s) [${epoch.levels.join(', ')}]`,
         );
-        if (isMultiBatch) {
+        if (isMultiBatch || isReadyDag) {
           c.context.logger.info(
             `Epoch ${e}: split into ${epochStages.length} sequential stage(s) across ${subLevels.length} dependency level(s)`,
           );
@@ -1026,7 +1063,218 @@ export function buildSyncEpochFlow(
       },
     }));
 
-    if (!isMultiBatch) {
+    let postTasksGateId = tasksId;
+    if (isReadyDag) {
+      const integrateNodeIds: string[] = [];
+      const maxIntegrationAttempts = Math.max(1, ctx.config.execution.maxRetriesPerTask);
+
+      for (const task of epochTasks) {
+        const integrateId = `${idPrefix}-task-${task.id}-integrate`;
+        integrateNodeIds.push(integrateId);
+        const inEpochDeps = task.dependencies.filter(dep => epochTaskIdSet.has(dep) && dep !== task.id);
+        const dependsOn = inEpochDeps.length > 0
+          ? inEpochDeps.map(dep => `${idPrefix}-task-${dep}-integrate`)
+          : [startId];
+
+        nodes.push(step<MigrationFlowContext>({
+          id: integrateId,
+          dependsOn,
+          run: async (c) => {
+            if (
+              isEpochSkipped(c.context) ||
+              branchOptions.shouldSkipTask(task.id) ||
+              c.context.checkpoint.isTaskQuarantined(task.id)
+            ) {
+              return;
+            }
+            const planFingerprint = resolvePlanFingerprint(c.context);
+            if (await hasDurableIntegratedReceipt(c.context, e, planFingerprint, task.id)) {
+              c.context.logger.info(
+                `${label}: skipping ${task.id} (durable matching integrated receipt present)`,
+              );
+              return;
+            }
+
+            const checkpointFlowId = resolveCheckpointFlowId(c);
+            const integrateCompletionRef = {
+              executionId: `${checkpointFlowId}/${integrateId}`,
+              flowId: checkpointFlowId,
+              ownerPhase: 4,
+              subflowKey: 'phase-4',
+            };
+
+            let integrated = false;
+            let lastFailureReason = '';
+
+            for (let attempt = 1; attempt <= maxIntegrationAttempts; attempt++) {
+              assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `${task.id}`);
+              const cpState = c.context.checkpoint.getState();
+              const baseTreeOid = cpState.openEpochRecovery?.integratedTreeOid
+                ?? cpState.verifiedEpochAnchor?.treeOid
+                ?? await c.context.targetChanges.captureSnapshotTree();
+
+              const ws = await workspaceManager!.createWorkspace(task.id, baseTreeOid);
+              try {
+                await runTrackedPhase4TaskSubstep(
+                  c,
+                  task,
+                  'migrate',
+                  () => runMigrateSubstep(c.context, task, c.signal, undefined, {
+                    workspace: ws,
+                    enforcementMode: 'tool-restricted-no-shell',
+                  }),
+                  {
+                    shouldSkip: () => branchOptions.shouldSkipTask(task.id),
+                    onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+                  },
+                );
+                if (failedInEpoch.has(task.id)) return;
+
+                await syncTargetModuleTree(
+                  c.context.config.target.language,
+                  ws.targetDir,
+                  c.context.logger,
+                );
+
+                if (!isStubsTask(task)) {
+                  await runTrackedPhase4TaskSubstep(
+                    c,
+                    task,
+                    'parity',
+                    () => runParitySubstep(c.context, task, c.signal, {
+                      workspace: ws,
+                      enforcementMode: 'tool-restricted-no-shell',
+                    }),
+                    {
+                      shouldSkip: () => branchOptions.shouldSkipTask(task.id),
+                      onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+                    },
+                  );
+                  if (failedInEpoch.has(task.id)) return;
+                }
+
+                const candidateTreeOid = await ws.captureTree();
+                const outcome = await singleWriter!.integrate({
+                  taskId: task.id,
+                  epochIndex: e,
+                  planFingerprint,
+                  baseTreeOid,
+                  candidateTreeOid,
+                  verifiedReadPaths: task.targetFiles.length > 0 ? task.targetFiles : undefined,
+                  ownership: {
+                    taskId: task.id,
+                    declaredTargetFiles: task.targetFiles,
+                    unknownWritePolicy: task.targetFiles.length === 0 ? 'exclusive-revalidate' : 'reject',
+                  },
+                  executionRefs: [integrateCompletionRef],
+                  revalidateCombinedTree: async () => ({ ok: true }),
+                  syncModuleWiring: async (dir) => {
+                    await syncTargetModuleTree(
+                      c.context.config.target.language,
+                      dir,
+                      c.context.logger,
+                    );
+                  },
+                });
+
+                if (outcome.status === 'integrated') {
+                  await c.context.checkpoint.recordCompletedExecution(integrateCompletionRef);
+                  integrated = true;
+                  break;
+                }
+
+                lastFailureReason = outcome.reason;
+                if (
+                  (outcome.status === 'conflict' || outcome.status === 'stale-revalidation-failed') &&
+                  attempt < maxIntegrationAttempts
+                ) {
+                  c.context.logger.warn(
+                    `${label} ${task.id}: integration attempt ${attempt}/${maxIntegrationAttempts} rejected (${outcome.status}: ${outcome.reason}); retrying on fresh integrated tree`,
+                  );
+                  continue;
+                }
+                break;
+              } finally {
+                await ws.cleanup();
+              }
+            }
+
+            if (!integrated) {
+              const summary = `Integration failed for ${task.id}: ${lastFailureReason || 'unknown error'}`;
+              if (
+                c.context.config.pipeline.migration.onTaskExhaustion === 'quarantine' &&
+                !c.signal.aborted &&
+                !c.context.signal.aborted &&
+                checkBudget(c.context)
+              ) {
+                branchOptions.onTaskQuarantineFailure(task.id, summary);
+                return;
+              }
+              assertPhaseSuccess({
+                phase: PHASE.MIGRATION,
+                name: 'Iterative Migration',
+                success: false,
+                duration: 0,
+                error: summary,
+              });
+            }
+          },
+        }));
+      }
+
+      nodes.push(step<MigrationFlowContext>({
+        id: tasksId,
+        dependsOn: integrateNodeIds.length > 0 ? integrateNodeIds : [startId],
+        run: async (c) => {
+          if (isEpochSkipped(c.context)) {
+            if (getActiveEpochTasks(c.context, epochTasks).length === 0) {
+              await rollbackMultiBatchEpochToBaseline(c.context);
+            }
+            return;
+          }
+          const activeTasks = getActiveEpochTasks(c.context, epochTasks);
+          if (activeTasks.length === 0) {
+            skippedEpochs.add(e);
+            await rollbackMultiBatchEpochToBaseline(c.context);
+            return;
+          }
+          const epochCompletionRef = makeEpochCompletionRef(c);
+          for (const task of activeTasks) {
+            c.context.targetChanges.bindTask(task.id, targetChangeScope, executionPrefix, epochCompletionRef);
+          }
+          await c.context.targetChanges.begin(targetChangeScope, {
+            taskIds: activeTasks.map(t => t.id),
+            executionScopePrefix: executionPrefix,
+            executionScopePrefixes: [
+              `${SYNC_EPOCH_FLOW_ID}/${tasksId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-parity-`,
+              `${SYNC_EPOCH_FLOW_ID}/${quarantineReconcileId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${minorRepassId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-minor-repass-`,
+              `${SYNC_EPOCH_FLOW_ID}/${syncEnterId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${convergenceId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${checkId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-test-`,
+              `${SYNC_EPOCH_FLOW_ID}/${commitId}`,
+            ],
+            completionRef: epochCompletionRef,
+          });
+        },
+      }));
+
+      const readyDagParityTasks = epochTasks.filter(task => !isStubsTask(task));
+      if (readyDagParityTasks.length > 0) {
+        postTasksGateId = appendParityRecoveryRoundNodes(nodes, {
+          stagePrefix: idPrefix,
+          initialDependsOn: tasksId,
+          parityTasks: readyDagParityTasks,
+          maxRetries: maxParityRetries,
+          maxParallelAgents,
+          isEpochSkipped,
+          branchOptions,
+        });
+      }
+    } else if (!isMultiBatch) {
       const stageTasks = epochStages[0]!;
       const migrateId = `${idPrefix}-migrate`;
       const moduleSyncId = `${idPrefix}-module-sync`;
@@ -1308,7 +1556,7 @@ export function buildSyncEpochFlow(
     // failures (single-batch mode) before running chained per-task minor repasses.
     nodes.push(step<MigrationFlowContext>({
       id: quarantineReconcileId,
-      dependsOn: [tasksId],
+      dependsOn: [postTasksGateId],
       run: async (c) => {
         if (isEpochSkipped(c.context)) return;
 

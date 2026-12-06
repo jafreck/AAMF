@@ -25,6 +25,8 @@ import { ParityVerifierSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import type { IsolatedTaskWorkspace } from '../../core/isolated-workspace.js';
+import type { IsolationEnforcementMode } from '../../core/workspace-isolation.js';
 import {
   buildRecheckInlineContextSections,
   buildResolverInlineContextSections,
@@ -492,26 +494,50 @@ export function buildEpochTaskBranch(
 
 // ─── Substep Functions ───────────────────────────────────────────────
 
+export interface IsolatedWorkerSubstepOptions {
+  workspace: IsolatedTaskWorkspace;
+  enforcementMode?: IsolationEnforcementMode;
+}
+
 export async function runMigrateSubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,
   signal: AbortSignal,
   remediationContext?: RemediationContext,
+  isolated?: IsolatedWorkerSubstepOptions,
 ): Promise<{ durationMs: number }> {
-  const changeScope = ctx.targetChanges.scopeForTask(task.id);
-  if (!ctx.targetChanges.isSharedTaskScope(task.id)) {
-    await ctx.targetChanges.begin(changeScope, { taskIds: [task.id] });
+  if (!isolated) {
+    const changeScope = ctx.targetChanges.scopeForTask(task.id);
+    if (!ctx.targetChanges.isSharedTaskScope(task.id)) {
+      await ctx.targetChanges.begin(changeScope, { taskIds: [task.id] });
+    }
   }
   const readOnlyFacades = task.facadeFiles && task.facadeFiles.length > 0
     ? { readOnlyContextFiles: task.facadeFiles }
     : {};
-  const migratorCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
+  let migratorCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
     ...readOnlyFacades,
     ...taskScopePayload(task, ctx.config.source.path, ctx),
     ...(remediationContext ? { remediationContext: toAgentRemediationContext(remediationContext) } : {}),
   });
+  if (isolated) {
+    migratorCtx = await isolated.workspace.rebaseContextFile(migratorCtx.contextPath, migratorCtx.outputPath);
+  }
   const migratorInv = buildInvocation(ctx, 'code-migrator', migratorCtx, PHASE.MIGRATION, task.id, task);
+  if (isolated) {
+    const policy = isolated.workspace.createIsolationPolicy({
+      requiresShellExecution: isolated.enforcementMode !== 'tool-restricted-no-shell',
+      enforcementMode: isolated.enforcementMode,
+    });
+    migratorInv.extensions = {
+      ...migratorInv.extensions,
+      targetMcpConfig: undefined,
+      targetKbDbPath: undefined,
+      workingDirectory: isolated.workspace.targetDir,
+      isolation: policy,
+    };
+  }
   const fallbackModel = getFailureRecoveryModel(ctx);
   const routing = ctx.config.agent.routing;
   const initialRoutingDecision = routing?.enabled
@@ -572,13 +598,16 @@ export async function runMigrateSubstep(
         retryRemediation.parityIssues = remediationContext.parityIssues;
       }
       retryRemediation.priorAttempts = [...retryPriorAttempts];
-      const retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
+      let retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles,
         targetFiles: task.targetFiles,
         ...readOnlyFacades,
         ...taskScopePayload(task, ctx.config.source.path, ctx),
         remediationContext: toAgentRemediationContext(retryRemediation),
       });
+      if (isolated) {
+        retryContext = await isolated.workspace.rebaseContextFile(retryContext.contextPath, retryContext.outputPath);
+      }
       migratorInv.contextPath = retryContext.contextPath;
       migratorInv.outputPath = retryContext.outputPath;
       if (fallbackModel && isTransientModelFailure(error) && migratorInv.modelOverride !== fallbackModel) {
@@ -717,6 +746,7 @@ async function invokeParityVerifier(
     attemptNumber?: number;
     maxAttempts?: number;
     invocationReason?: InvocationReason;
+    isolated?: IsolatedWorkerSubstepOptions;
   },
 ): Promise<AgentResult> {
   const parityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
@@ -734,7 +764,23 @@ async function invokeParityVerifier(
       ? { inlineContextSections: options.inlineContextSections }
       : {}),
   });
-  const parityInv = buildInvocation(ctx, 'parity-verifier', parityCtx, PHASE.MIGRATION, task.id, task);
+  const effectiveParityCtx = options?.isolated
+    ? await options.isolated.workspace.rebaseContextFile(parityCtx.contextPath, parityCtx.outputPath)
+    : parityCtx;
+  const parityInv = buildInvocation(ctx, 'parity-verifier', effectiveParityCtx, PHASE.MIGRATION, task.id, task);
+  if (options?.isolated) {
+    const policy = options.isolated.workspace.createIsolationPolicy({
+      requiresShellExecution: false,
+      enforcementMode: options.isolated.enforcementMode ?? 'tool-restricted-no-shell',
+    });
+    parityInv.extensions = {
+      ...parityInv.extensions,
+      targetMcpConfig: undefined,
+      targetKbDbPath: undefined,
+      workingDirectory: options.isolated.workspace.targetDir,
+      isolation: policy,
+    };
+  }
   if (options && (
     options.attemptNumber !== undefined
     || options.maxAttempts !== undefined
@@ -775,8 +821,9 @@ export async function runParitySubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,
   signal: AbortSignal,
+  isolated?: IsolatedWorkerSubstepOptions,
 ): Promise<void> {
-  const parityResult = await invokeParityVerifier(ctx, task, signal);
+  const parityResult = await invokeParityVerifier(ctx, task, signal, isolated ? { isolated } : undefined);
   await storeParityResult(ctx, parityResult, task.id);
   if (!isUsableParityResult(parityResult)) {
     assertPhaseSuccess({
