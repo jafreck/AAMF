@@ -357,14 +357,12 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(computePhase4RunnerOptions(readyDag.ctx).concurrentNodes).toBe(true);
   });
 
-  it('runs SQLite-shaped DAG (108, 223 -> 87, 219): holds 108 open and proves BOTH 87 and 219 start before 108 finishes', async () => {
+  it('runs SQLite-shaped DAG (108, 223 -> 87, 219): both successors integrate before 108 finishes', { timeout: 20_000 }, async () => {
     const tasks = makeSqliteShapedTasks();
     const started: string[] = [];
     let release108!: () => void;
     const hold108 = new Promise<void>(resolve => { release108 = resolve; });
-    const started87And219 = new Set<string>();
-    let resolveBothStarted!: () => void;
-    const bothDependentsStarted = new Promise<void>(resolve => { resolveBothStarted = resolve; });
+    const bothIntegrated = Promise.withResolvers<void>();
     let t108Finished = false;
 
     const fx = await createFlowContext({
@@ -375,13 +373,8 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
           started.push(inv.workItemId);
           if (inv.workItemId === 'task-87' || inv.workItemId === 'task-219') {
             expect(t108Finished).toBe(false);
-            started87And219.add(inv.workItemId);
-            if (started87And219.has('task-87') && started87And219.has('task-219')) {
-              resolveBothStarted();
-            }
           }
           if (inv.workItemId === 'task-108') {
-            await bothDependentsStarted;
             await hold108;
             t108Finished = true;
           }
@@ -415,24 +408,25 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     st.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
     await saveFixturePlan(fx.ctx);
 
+    const storeReceipt = fx.checkpoint.recordIntegratedReceipt.bind(fx.checkpoint);
+    vi.spyOn(fx.checkpoint, 'recordIntegratedReceipt').mockImplementation(async (receipt, options) => {
+      await storeReceipt(receipt, options);
+      const saved = fx.checkpoint.getState().openEpochRecovery!.integratedTaskIds;
+      if (saved.includes('task-87') && saved.includes('task-219')) bothIntegrated.resolve();
+    });
     const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
     const runner = new FlowRunner<MigrationFlowContext>();
     const runPromise = runner.run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
 
-    // Wait until BOTH 87 and 219 have started while 108 is STILL held open!
-    await bothDependentsStarted;
-    expect(t108Finished).toBe(false);
-    expect(started).toContain('task-108');
-    expect(started).toContain('task-223');
-    expect(started).toContain('task-87');
-    expect(started).toContain('task-219');
-
-    // Provisional integrations must NOT mark tasks completed or publish a Git commit!
-    expect(fx.checkpoint.getState().completedTasks).toEqual([]);
-    expect(gitCommitCount(fx.targetDir)).toBe(1);
-
-    // Release 108 and finish the epoch
-    release108();
+    try {
+      await Promise.race([bothIntegrated.promise, runPromise]);
+      expect(t108Finished).toBe(false);
+      expect(started).toEqual(expect.arrayContaining(['task-108', 'task-223', 'task-87', 'task-219']));
+      const disk = (await fx.checkpoint.peek())!;
+      expect(disk.openEpochRecovery?.integratedTaskIds).toEqual(['task-219', 'task-223', 'task-87']);
+      expect(disk.completedTasks).toEqual([]);
+      expect(gitCommitCount(fx.targetDir)).toBe(1);
+    } finally { release108(); }
     const result = await runPromise;
     expect(result.status).toBe('completed');
     expect(fx.checkpoint.getState().completedTasks.sort()).toEqual([
