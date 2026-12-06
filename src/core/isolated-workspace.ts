@@ -78,7 +78,12 @@ export class IsolatedWorkspaceManager {
 
     await mkdir(targetDir, { recursive: true });
     await mkdir(artifactsDir, { recursive: true });
-    await this.targetChanges.materializeTreeToDirectory(baseTreeOid, targetDir);
+    try {
+      await this.targetChanges.materializeTreeToDirectory(baseTreeOid, targetDir);
+    } catch (error) {
+      await rm(rootDir, { recursive: true, force: true });
+      throw error;
+    }
 
     const canonicalAbs = resolve(this.canonicalTargetRoot);
     const sourceAbs = resolve(this.readOnlySourceRoot);

@@ -12,6 +12,7 @@ import type {
   WaveValidationResult,
 } from '../context.js';
 import type {
+  AgentInvocation,
   AgentResult,
   InvocationReason,
   MigrationTask,
@@ -262,7 +263,7 @@ export async function rollbackScopeCandidate(
   scopeId: string,
   taskIds: readonly string[] = [],
   executionPrefix?: string,
-  options?: { preserveFlowCheckpoint?: boolean; executionPrefixes?: readonly string[] },
+  options?: { preserveFlowCheckpoint?: boolean; executionPrefixes?: readonly string[]; preserveTaskAccounting?: boolean },
 ): Promise<void> {
   const entry = await ctx.targetChanges.getJournalEntry(scopeId);
   if (!entry || entry.status !== 'active') return;
@@ -270,7 +271,7 @@ export async function rollbackScopeCandidate(
   await invalidateRolledBackTarget(ctx);
   if (!options?.preserveFlowCheckpoint) {
     await ctx.checkpoint.invalidatePhase4Tasks(
-      taskIds.length > 0 ? taskIds : entry.taskIds,
+      options?.preserveTaskAccounting ? [] : taskIds.length > 0 ? taskIds : entry.taskIds,
       nodeIdToPhase,
       options?.executionPrefixes ? undefined : (executionPrefix ?? entry.executionScopePrefix),
       options?.executionPrefixes,
@@ -324,7 +325,7 @@ export interface TrackedPhase4SubstepOptions {
   /** Optional predicate to skip execution (e.g. task already failed/quarantined in current epoch). */
   shouldSkip?: () => boolean;
   /** Callback invoked when a shared-scope (epoch) task hits a quarantinable error. */
-  onQuarantinedFailure?: (taskId: string, summary: string) => void;
+  onQuarantinedFailure?: (taskId: string, summary: string) => void | Promise<void>;
   /** True when the caller (sync-epoch stage) owns transaction begin/rollback/quarantine. */
   managedByEpoch?: boolean;
 }
@@ -354,7 +355,7 @@ export async function runTrackedPhase4TaskSubstep<T>(
     if (isQuarantinablePhase4Error(flowCtx.context, error, flowCtx.signal)) {
       const summary = extractPhase4FailureSummary(error);
       if (options?.onQuarantinedFailure) {
-        options.onQuarantinedFailure(task.id, summary);
+        await options.onQuarantinedFailure(task.id, summary);
         return undefined as T;
       }
       if (!flowCtx.context.targetChanges.isSharedTaskScope(task.id)) {
@@ -499,6 +500,20 @@ export interface IsolatedWorkerSubstepOptions {
   enforcementMode?: IsolationEnforcementMode;
 }
 
+async function scopeWorkerInvocation(inv: AgentInvocation, isolated?: IsolatedWorkerSubstepOptions): Promise<AgentInvocation> {
+  if (!isolated) return inv;
+  const ws = isolated.workspace;
+  const paths = await ws.rebaseContextFile(inv.contextPath, inv.outputPath);
+  return {
+    ...inv, ...paths, extensions: {
+      ...inv.extensions, workingDirectory: ws.targetDir, targetMcpConfig: undefined, targetKbDbPath: undefined,
+      isolation: ws.createIsolationPolicy({
+        requiresShellExecution: isolated.enforcementMode !== 'tool-restricted-no-shell', enforcementMode: isolated.enforcementMode,
+      }),
+    },
+  };
+}
+
 export async function runMigrateSubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,
@@ -515,29 +530,13 @@ export async function runMigrateSubstep(
   const readOnlyFacades = task.facadeFiles && task.facadeFiles.length > 0
     ? { readOnlyContextFiles: task.facadeFiles }
     : {};
-  let migratorCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
+  const migratorCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
     ...readOnlyFacades,
     ...taskScopePayload(task, ctx.config.source.path, ctx),
     ...(remediationContext ? { remediationContext: toAgentRemediationContext(remediationContext) } : {}),
   });
-  if (isolated) {
-    migratorCtx = await isolated.workspace.rebaseContextFile(migratorCtx.contextPath, migratorCtx.outputPath);
-  }
   const migratorInv = buildInvocation(ctx, 'code-migrator', migratorCtx, PHASE.MIGRATION, task.id, task);
-  if (isolated) {
-    const policy = isolated.workspace.createIsolationPolicy({
-      requiresShellExecution: isolated.enforcementMode !== 'tool-restricted-no-shell',
-      enforcementMode: isolated.enforcementMode,
-    });
-    migratorInv.extensions = {
-      ...migratorInv.extensions,
-      targetMcpConfig: undefined,
-      targetKbDbPath: undefined,
-      workingDirectory: isolated.workspace.targetDir,
-      isolation: policy,
-    };
-  }
   const fallbackModel = getFailureRecoveryModel(ctx);
   const routing = ctx.config.agent.routing;
   const initialRoutingDecision = routing?.enabled
@@ -545,7 +544,7 @@ export async function runMigrateSubstep(
 
   const backoff = ctx.config.agent.rateLimitBackoff;
   const retryExec = new RetryExecutor(
-    invocation => launchAgentWithEvents(ctx, invocation, signal),
+    async invocation => launchAgentWithEvents(ctx, await scopeWorkerInvocation(invocation, isolated), signal),
     ctx.logger,
     { rateLimitGate: ctx.launcher.getRateLimitGate?.() },
   );
@@ -598,16 +597,13 @@ export async function runMigrateSubstep(
         retryRemediation.parityIssues = remediationContext.parityIssues;
       }
       retryRemediation.priorAttempts = [...retryPriorAttempts];
-      let retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
+      const retryContext = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
         sourceFiles: task.sourceFiles,
         targetFiles: task.targetFiles,
         ...readOnlyFacades,
         ...taskScopePayload(task, ctx.config.source.path, ctx),
         remediationContext: toAgentRemediationContext(retryRemediation),
       });
-      if (isolated) {
-        retryContext = await isolated.workspace.rebaseContextFile(retryContext.contextPath, retryContext.outputPath);
-      }
       migratorInv.contextPath = retryContext.contextPath;
       migratorInv.outputPath = retryContext.outputPath;
       if (fallbackModel && isTransientModelFailure(error) && migratorInv.modelOverride !== fallbackModel) {
@@ -960,13 +956,13 @@ export async function runParityResolveAttempt(
   const resolverInlineSections = await buildResolverInlineContextSections({
     parityIssues,
     sourceRoot: ctx.config.source.path,
-    targetRoot: ctx.config.target.outputPath,
+    targetRoot: options.isolated?.workspace.targetDir ?? ctx.config.target.outputPath,
     projectRoot: ctx.projectRoot,
   });
 
   let preResolveTree: string | undefined;
   try {
-    preResolveTree = await ctx.targetChanges.captureSnapshotTree();
+    preResolveTree = await (options.isolated?.workspace.captureTree() ?? ctx.targetChanges.captureSnapshotTree());
   } catch (err) {
     ctx.logger.warn(
       `Failed to capture pre-resolver target snapshot for ${task.id}: ` +
@@ -1047,7 +1043,7 @@ export async function runParityResolveAttempt(
   let postResolveTree: string | undefined;
   if (preResolveTree) {
     try {
-      postResolveTree = await ctx.targetChanges.captureSnapshotTree();
+      postResolveTree = await (options.isolated?.workspace.captureTree() ?? ctx.targetChanges.captureSnapshotTree());
     } catch (err) {
       ctx.logger.warn(
         `Failed to capture post-resolver target snapshot for ${task.id}: ` +
@@ -1107,7 +1103,7 @@ export async function runParityRecheckAttempt(
       targetLocation?: string;
     }>,
     sourceRoot: ctx.config.source.path,
-    targetRoot: ctx.config.target.outputPath,
+    targetRoot: options.isolated?.workspace.targetDir ?? ctx.config.target.outputPath,
     projectRoot: ctx.projectRoot,
     targetChanges: ctx.targetChanges,
     preResolveTree: resolveOutput.preResolveTree,
