@@ -225,6 +225,24 @@ export async function buildPhase4Subflow(
         levels: [...entry.levels],
         tasks: entry.taskIds.map(id => taskById.get(id)!),
       }));
+      const existingMeta = ctx.checkpoint.getState().frozenEpochPlanMetadata;
+      const cfgEpochs = ctx.config.pipeline.migration.epochs;
+      if (existingMeta) {
+        const s = existingMeta.semanticSettings;
+        const drifted =
+          s.scheduler !== cfgEpochs.scheduler ||
+          s.levelsPerSync !== cfgEpochs.levelsPerSync ||
+          s.testEveryNEpochs !== cfgEpochs.testEveryNEpochs ||
+          s.preferCompilationUnitClosure !== cfgEpochs.preferCompilationUnitClosure ||
+          s.respectCompilationUnitOrder !== cfgEpochs.respectCompilationUnitOrder;
+        if (drifted) {
+          ctx.logger.warn(
+            `Phase 4: config epoch settings differ from frozen plan v${existingMeta.version}; ` +
+            'ordinary --resume preserves the frozen epoch plan verbatim. ' +
+            'Run "aamf cutover-epochs -c <config> [--apply]" at a clean verified epoch boundary to replan the untouched suffix.',
+          );
+        }
+      }
       ctx.logger.info(
         `Phase 4: reusing frozen epoch plan (${plannedEpochs.length} epoch(s)) from checkpoint`,
       );
@@ -248,6 +266,19 @@ export async function buildPhase4Subflow(
         levels: [...ep.levels],
         taskIds: ep.tasks.map(t => t.id),
       }));
+      const cfgEpochs = ctx.config.pipeline.migration.epochs;
+      state.frozenEpochPlanMetadata = {
+        version: 1,
+        planFingerprint: computeEpochPlanFingerprint(state.frozenEpochPlan),
+        semanticSettings: {
+          scheduler: cfgEpochs.scheduler,
+          levelsPerSync: cfgEpochs.levelsPerSync,
+          testEveryNEpochs: cfgEpochs.testEveryNEpochs,
+          preferCompilationUnitClosure: cfgEpochs.preferCompilationUnitClosure,
+          respectCompilationUnitOrder: cfgEpochs.respectCompilationUnitOrder,
+        },
+        updatedAt: new Date().toISOString(),
+      };
       await ctx.checkpoint.save(state);
     }
 

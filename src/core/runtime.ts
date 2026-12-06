@@ -50,6 +50,12 @@ import {
   type TransactionJournalEntry,
 } from './target-change-set.js';
 import { runPreflight, validateSourceAvailability, type PreflightReport } from './preflight.js';
+import {
+  applyEpochCutover,
+  previewEpochCutover,
+  type EpochCutoverAppliedResult,
+  type EpochCutoverPreview,
+} from './epoch-cutover.js';
 import { resolveLoreExecutionOptions } from '../flow/steps/kb-fingerprint.js';
 
 export { validateSourceAvailability };
@@ -936,6 +942,46 @@ export class MigrationRuntime {
     status += `Last Checkpoint: ${state.lastCheckpoint}\n`;
     status += `Resume Count: ${state.resumeCount}\n`;
     return status;
+  }
+
+  /** Read-only preview of a safe Phase 4 suffix cutover/replan. Never mutates state. */
+  async previewEpochCutover(): Promise<EpochCutoverPreview> {
+    const targetChanges = (this.dependencies.createTargetChanges
+      ?? ((...args: ConstructorParameters<typeof TargetChangeSetManager>) => new TargetChangeSetManager(...args)))(
+      this.config.target.outputPath,
+      this.paths.stateDir ?? join(this.paths.root, 'state'),
+      this.logger,
+    );
+    return previewEpochCutover({
+      config: this.config,
+      paths: this.paths,
+      checkpoint: this.checkpoint,
+      targetChanges,
+    });
+  }
+
+  /**
+   * Explicitly apply a validated Phase 4 suffix cutover/replan under run + target locks.
+   * Refuses unsafe mid-epoch or pending-journal states.
+   */
+  async applyEpochCutover(): Promise<EpochCutoverAppliedResult> {
+    await this.acquireRunLock();
+    try {
+      const targetChanges = (this.dependencies.createTargetChanges
+        ?? ((...args: ConstructorParameters<typeof TargetChangeSetManager>) => new TargetChangeSetManager(...args)))(
+        this.config.target.outputPath,
+        this.paths.stateDir ?? join(this.paths.root, 'state'),
+        this.logger,
+      );
+      return await applyEpochCutover({
+        config: this.config,
+        paths: this.paths,
+        checkpoint: this.checkpoint,
+        targetChanges,
+      });
+    } finally {
+      await this.releaseRunLock();
+    }
   }
 
   async reset(fromPhase?: number): Promise<void> {

@@ -74,6 +74,24 @@ export interface CheckpointFailedTask {
 }
 
 /** Persisted frozen epoch plan so Phase 4 resumes never renumber epoch IDs. */
+/** Semantic Phase 4 epoch settings bound to a versioned frozen epoch plan. */
+export interface EpochPlanSemanticSettings {
+  scheduler: 'staged' | 'ready-dag';
+  levelsPerSync: number;
+  testEveryNEpochs: number;
+  preferCompilationUnitClosure: boolean;
+  respectCompilationUnitOrder: boolean;
+}
+
+/** Versioned metadata for `frozenEpochPlan` (tracks semantic settings and suffix cutovers). */
+export interface FrozenEpochPlanMetadata {
+  version: number;
+  planFingerprint: string;
+  semanticSettings: EpochPlanSemanticSettings;
+  cutoverFromEpoch?: number;
+  updatedAt: string;
+}
+
 export interface FrozenEpochPlanEntry {
   index: number;
   levels: number[];
@@ -195,6 +213,8 @@ export interface CheckpointState {
   invalidatedSubflowPrefixes?: Record<string, string[]>;
   /** Frozen Phase 4 sync-epoch plan persisted on first build so resume preserves epoch numbering. */
   frozenEpochPlan?: FrozenEpochPlanEntry[];
+  /** Versioned metadata and semantic settings for `frozenEpochPlan`. */
+  frozenEpochPlanMetadata?: FrozenEpochPlanMetadata;
   /** Shadow-Git working tree OID of the last accepted mid-epoch batch (for clean-tree resume checks). */
   acceptedWorkingTreeOid?: string;
   /** Shadow-Git working tree OID captured at the start of a multi-batch epoch (for full epoch Git diff at commit). */
@@ -405,6 +425,9 @@ function toPersistedState(state: CheckpointState): CheckpointState {
   }
   if (state.frozenEpochPlan && state.frozenEpochPlan.length > 0) {
     persisted.frozenEpochPlan = state.frozenEpochPlan;
+  }
+  if (state.frozenEpochPlanMetadata !== undefined) {
+    persisted.frozenEpochPlanMetadata = state.frozenEpochPlanMetadata;
   }
   if (state.acceptedWorkingTreeOid !== undefined) {
     persisted.acceptedWorkingTreeOid = state.acceptedWorkingTreeOid;
@@ -1236,6 +1259,7 @@ export class CheckpointManager {
       state.completedTaskDurationsMs = [];
       state.parityResults = undefined;
       state.frozenEpochPlan = undefined;
+      state.frozenEpochPlanMetadata = undefined;
       state.acceptedWorkingTreeOid = undefined;
       state.epochBaselineTreeOid = undefined;
       state.verifiedEpochAnchor = undefined;

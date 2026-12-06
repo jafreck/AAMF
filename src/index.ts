@@ -2,6 +2,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import { MigrationRuntime } from './core/runtime.js';
 import { formatPreflightReport } from './core/preflight.js';
+import { formatEpochCutoverReport } from './core/epoch-cutover.js';
 
 async function runCliAction(
   action: () => Promise<void>,
@@ -93,6 +94,32 @@ program
     await runtime.initialize({ configPath: opts.config, stateOnly: true });
     await runtime.reset(opts.phase);
     console.log(chalk.green('Migration state reset successfully.'));
+  }));
+
+
+program
+  .command('cutover-epochs')
+  .description('Preview or explicitly apply a safe Phase 4 suffix epoch cutover/replan at a verified boundary')
+  .requiredOption('-c, --config <path>', 'Path to migration.config.json')
+  .option('--apply', 'Apply the validated suffix cutover atomically under run+target locks (default: read-only preview)')
+  .option('--json', 'Output structured JSON report')
+  .action((opts) => runCliAction(async () => {
+    const runtime = new MigrationRuntime();
+    await runtime.initialize({
+      configPath: opts.config,
+      stateOnly: true,
+      logLevel: opts.json ? 'error' : 'warn',
+      silentConsole: Boolean(opts.json),
+    });
+    const result = opts.apply
+      ? await runtime.applyEpochCutover()
+      : await runtime.previewEpochCutover();
+    if (opts.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(formatEpochCutoverReport(result));
+    }
+    process.exit(result.safe ? 0 : 1);
   }));
 
 program.parse();

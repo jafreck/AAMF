@@ -331,6 +331,9 @@ npx aamf migrate -c migration.config.json \
 # Show current migration status
 npx aamf status -c migration.config.json
 
+# Preview or explicitly apply a safe Phase 4 suffix epoch cutover (verified boundary only)
+npx aamf cutover-epochs -c migration.config.json [--apply] [--json]
+
 # Reset checkpoint execution state (never deletes source, target, or artifact files)
 npx aamf reset -c migration.config.json [--phase <0-8>]
 ```
