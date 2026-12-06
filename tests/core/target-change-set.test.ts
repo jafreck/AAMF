@@ -205,8 +205,12 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       // 1. Unaccepted crash ('active') -> rollback to baseline
       await env.ctx.targetChanges.begin('tx-active', { taskIds: ['task-1'] });
       await writeFile(join(targetDir, 'unaccepted.txt'), 'draft\n');
+      await expect(env.ctx.targetChanges.recoverPending()).rejects.toThrow(/Nothing was overwritten/);
+      expect(await readFile(join(targetDir, 'unaccepted.txt'), 'utf8')).toBe('draft\n');
+      await rm(join(targetDir, 'unaccepted.txt'));
       const activeRecovery = await env.ctx.targetChanges.recoverPending();
       expect(activeRecovery).toMatchObject({ outcome: 'rolled-back', scopeId: 'tx-active', taskIds: ['task-1'] });
+      await env.ctx.targetChanges.release('tx-active');
       expect(await fileExists(join(targetDir, 'unaccepted.txt'))).toBe(false);
       expect(git(targetDir, 'rev-parse', 'HEAD')).toBe(initialHead);
 
