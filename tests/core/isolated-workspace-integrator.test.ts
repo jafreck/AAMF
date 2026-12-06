@@ -1,6 +1,6 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   CheckpointManager,
@@ -16,7 +16,13 @@ import {
   buildMacOsSandboxProfile,
   isMacOsSandboxAvailable,
 } from '../../src/core/workspace-isolation.js';
-import { toFrameworkInvocation } from '../../src/core/agent-launcher.js';
+import { FlowRunner } from '@cadre-dev/framework/flow';
+import { MigrationConfigSchema } from '../../src/config/schema.js';
+import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
+import { AgentLauncher, toFrameworkInvocation } from '../../src/core/agent-launcher.js';
+import { MigrationRuntime } from '../../src/core/runtime.js';
+import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
+import { SYNC_EPOCH_FLOW_ID } from '../../src/flow/steps/phase4-sync-epoch.js';
 import { Logger } from '../../src/logging/logger.js';
 import { fileExists } from '../../src/util/fs.js';
 
@@ -209,6 +215,23 @@ describe('Isolated task workspaces & single-writer integration', () => {
         policy: ws.createIsolationPolicy({ requiresShellExecution: false, enforcementMode: 'tool-restricted-no-shell' }),
         allowAllPathsEnabled: true,
         shellToolsEnabled: false,
+      }),
+    ).toThrow(WorkspaceIsolationError);
+
+    // Never trust enforcementMode='os-sandbox' as a label alone without actual sandboxWrapped=true!
+    expect(() =>
+      assertBackendIsolationEnforceable({
+        backendName: 'copilot',
+        policy: ws.createIsolationPolicy({ requiresShellExecution: true, enforcementMode: 'os-sandbox' }),
+        allowAllPathsEnabled: false,
+        shellToolsEnabled: true,
+      }),
+    ).toThrow(WorkspaceIsolationError);
+    expect(() =>
+      assertBackendIsolationEnforceable({
+        backendName: 'claude',
+        policy: ws.createIsolationPolicy({ requiresShellExecution: true, enforcementMode: 'os-sandbox' }),
+        shellToolsEnabled: true,
       }),
     ).toThrow(WorkspaceIsolationError);
 
@@ -433,7 +456,235 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(repair.changedPaths).toEqual(['src/a.rs', 'src/lib.rs']);
     expect(repair.impactedReceiptIds).toContain('phase-4-epoch-0-task-task-a');
     expect(repair.impactedTaskIds).toEqual(['task-a']);
+    const priorReceipt = fx.checkpoint.getState().openEpochRecovery?.receipts.find(
+      r => r.receiptId === 'phase-4-epoch-0-task-task-a',
+    );
+    expect(priorReceipt?.stale).toBe(true);
+    expect(priorReceipt?.invalidatedByRepairId).toBe('r1');
     expect(getGitHeadAndIndex(fx.targetDir).head).toBe(fx.initialHead);
+
+    await wsA.cleanup();
+  });
+
+  it('verifies production AgentLauncher + AamfCopilotBackend tool-restricted-no-shell flags and cwd against a local CLI harness', async () => {
+    const fx = await setupFixture();
+    const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    const captureFile = join(fx.root, 'harness-capture.json');
+    const harnessScript = join(fx.root, 'fake-copilot.mjs');
+    const scriptBody = [
+      '#!/usr/bin/env node',
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2) }), 'utf8');`,
+      "writeFileSync('src/a.rs', 'pub fn from_harness() {}', 'utf8');",
+      "const payload = JSON.stringify({ status: 'completed', filesModified: ['src/a.rs'], summary: 'ok' });",
+      "const fenced = '```aamf-json\\n' + payload + '\\n```';",
+      "console.log(JSON.stringify({ type: 'assistant.message', data: { content: fenced } }));",
+      "console.log(JSON.stringify({ type: 'result', data: { exitCode: 0, tokenUsage: { input: 5, output: 5 } } }));",
+    ].join('\n') + '\n';
+    await writeFile(harnessScript, scriptBody, 'utf8');
+    await chmod(harnessScript, 0o755);
+
+    const config = MigrationConfigSchema.parse({
+      projectName: 'harness-test',
+      source: { path: fx.sourceDir, language: 'c', entryPoints: ['orig.c'] },
+      target: { language: 'rust', outputPath: fx.targetDir },
+      agent: { runtime: 'copilot', cliCommand: harnessScript },
+    });
+    const catalog = await ScenarioPromptCatalog.load({ vars: { loreEnabled: 'true', parityExecuteEnabled: '' } });
+    const logger = new Logger({ logDir: join(fx.root, 'harness-logs'), level: 'error', console: false });
+    const launcher = new AgentLauncher(config, fx.root, logger, catalog);
+    await launcher.init();
+
+    const ctxPath = join(ws.artifactsDir, 'ctx.json');
+    await writeFile(ctxPath, JSON.stringify({
+      agent: 'code-migrator',
+      taskId: 'task-a',
+      config: { target: { outputPath: ws.targetDir } },
+      payload: { targetFiles: ['src/a.rs'] },
+    }), 'utf8');
+
+    const res = await launcher.launchAgent({
+      agent: 'code-migrator',
+      contextPath: ctxPath,
+      outputPath: join(ws.targetDir, 'src', 'a.rs'),
+      phase: 4,
+      workItemId: 'task-a',
+      extensions: {
+        mcpConfig: { url: 'http://127.0.0.1:4101/mcp' },
+        targetMcpConfig: { url: 'http://127.0.0.1:4102/mcp' },
+        workingDirectory: ws.targetDir,
+        isolation: ws.createIsolationPolicy({
+          requiresShellExecution: false,
+          enforcementMode: 'tool-restricted-no-shell',
+        }),
+      },
+    });
+    expect(res.success).toBe(true);
+
+    const captured = JSON.parse(await readFile(captureFile, 'utf8')) as { cwd: string; argv: string[] };
+    expect(captured.cwd).toBe(ws.targetDir);
+    expect(captured.argv).not.toContain('--allow-all-paths');
+    expect(captured.argv.some(a => a.startsWith('--excluded-tools=') && a.includes('bash'))).toBe(true);
+    expect(captured.argv).toContain('--deny-tool=shell');
+    const mcpArgs = captured.argv.filter((_, idx) => captured.argv[idx - 1] === '--additional-mcp-config');
+    expect(mcpArgs.some(a => a.includes('aamf-kb'))).toBe(true);
+    expect(mcpArgs.some(a => a.includes('aamf-kb-target'))).toBe(false);
+
+    // Requesting enforcementMode='os-sandbox' through production launcher MUST fail closed!
+    await expect(
+      launcher.launchAgent({
+        agent: 'code-migrator',
+        contextPath: ctxPath,
+        outputPath: join(ws.targetDir, 'src', 'a.rs'),
+        phase: 4,
+        workItemId: 'task-a',
+        extensions: {
+          workingDirectory: ws.targetDir,
+          isolation: ws.createIsolationPolicy({
+            requiresShellExecution: true,
+            enforcementMode: 'os-sandbox',
+          }),
+        },
+      }),
+    ).rejects.toThrow(WorkspaceIsolationError);
+
+    await ws.cleanup();
+  });
+
+  it('recovers WAL mid-restore failure and post-accept crash through MigrationRuntime startup recovery exactly once', async () => {
+    const root = await makeTempFixture('wal-crash');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    await mkdir(sourceDir, { recursive: true });
+    await mkdir(join(targetDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'orig.c'), 'int orig(void) { return 42; }\n', 'utf8');
+    await writeFile(join(targetDir, 'src', 'lib.rs'), '// base lib\n', 'utf8');
+    const initialHead = initGitRepo(targetDir);
+
+    const configPath = join(root, 'migration.config.json');
+    await writeFile(configPath, JSON.stringify({
+      projectName: 'wal-crash-test',
+      source: { path: sourceDir, language: 'c', entryPoints: ['orig.c'] },
+      target: {
+        language: 'rust',
+        outputPath: targetDir,
+        git: { enabled: true, autoInit: true, authorName: 'AAMF Test', authorEmail: 'test@aamf.local' },
+      },
+      pipeline: { migration: { mode: 'sync-epoch' } },
+    }), 'utf8');
+
+    const paths = buildRuntimePaths(root, 'wal-crash-test');
+    await mkdir(paths.stateDir, { recursive: true });
+    await mkdir(paths.logsRuntimeDir, { recursive: true });
+    const logger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
+    const checkpoint = new CheckpointManager(paths.root, logger);
+    await checkpoint.load('wal-crash-test', { fresh: true });
+    const plan: FrozenEpochPlanEntry[] = [{ index: 0, levels: [0], taskIds: ['task-a'] }];
+    const planFp = computeEpochPlanFingerprint(plan);
+    const st = checkpoint.getState();
+    st.frozenEpochPlan = plan;
+    await checkpoint.save(st);
+
+    const targetChanges = new TargetChangeSetManager(targetDir, paths.stateDir, logger);
+    const baseTreeOid = await targetChanges.captureSnapshotTree();
+    const baseGitFp = await targetChanges.captureGitMetadataFingerprint();
+    await checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: -1,
+      treeOid: baseTreeOid,
+      gitFingerprint: baseGitFp,
+      planFingerprint: planFp,
+      recordedAt: new Date().toISOString(),
+    });
+    await checkpoint.initializeOpenEpoch({
+      epochIndex: 0,
+      planFingerprint: planFp,
+      epochBaselineTreeOid: baseTreeOid,
+      gitFingerprint: baseGitFp,
+    });
+
+    const workspaces = new IsolatedWorkspaceManager(targetChanges, paths.stateDir, targetDir, sourceDir);
+    const integrator = new SingleWriterIntegrator(targetDir, paths.stateDir, targetChanges, checkpoint);
+    const wsA = await workspaces.createWorkspace('task-a', baseTreeOid);
+    await writeFile(join(wsA.targetDir, 'src', 'a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
+    const candA = await wsA.captureTree();
+
+    // 1. Mid-restore failure during syncModuleWiring (before WAL accept): rolls back cleanly!
+    await expect(
+      integrator.integrate({
+        taskId: 'task-a',
+        epochIndex: 0,
+        planFingerprint: planFp,
+        baseTreeOid,
+        candidateTreeOid: candA,
+        ownership: { taskId: 'task-a', declaredTargetFiles: ['src/a.rs'] },
+        executionRefs: [],
+        syncModuleWiring: async () => {
+          throw new Error('Simulated crash mid-restore');
+        },
+      }),
+    ).rejects.toThrow('Simulated crash mid-restore');
+    expect(await fileExists(join(targetDir, 'src', 'a.rs'))).toBe(false);
+    expect(await targetChanges.getJournalEntry('phase-4-epoch-0-task-task-a')).toBeUndefined();
+
+    // 2. Crash AFTER WAL accept() and BEFORE recordIntegratedReceipt() / release()
+    const execRef = {
+      executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-0-task-task-a-integrate`,
+      flowId: SYNC_EPOCH_FLOW_ID,
+      ownerPhase: 4,
+      subflowKey: 'phase-4',
+    };
+    const spy = vi.spyOn(checkpoint, 'recordIntegratedReceipt').mockRejectedValueOnce(
+      new Error('Simulated crash before receipt persisted'),
+    );
+    await expect(
+      integrator.integrate({
+        taskId: 'task-a',
+        epochIndex: 0,
+        planFingerprint: planFp,
+        baseTreeOid,
+        candidateTreeOid: candA,
+        ownership: { taskId: 'task-a', declaredTargetFiles: ['src/a.rs'] },
+        executionRefs: [execRef],
+      }),
+    ).rejects.toThrow('Simulated crash before receipt persisted');
+    spy.mockRestore();
+
+    // WAL journal MUST still be 'accepted' on disk while receipt is not yet in checkpoint!
+    expect((await targetChanges.getJournalEntry('phase-4-epoch-0-task-task-a'))?.status).toBe('accepted');
+    expect(checkpoint.getState().openEpochRecovery?.receipts).toHaveLength(0);
+
+    // 3. Run ACTUAL MigrationRuntime startup recovery with --resume=integrated -> recovers EXACTLY ONCE!
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue({
+      flowId: 'aamf-migration',
+      status: 'completed',
+      outputs: {},
+      executionOutputs: {},
+      context: {},
+      startedAt: '2026-01-01T00:00:00.000Z',
+      finishedAt: '2026-01-01T00:00:01.000Z',
+      completedExecutionIds: [],
+    });
+    const rt = new MigrationRuntime({
+      createAgentLauncher: () => ({
+        init: async () => undefined,
+        launchAgent: async () => {
+          throw new Error('Unexpected agent launch');
+        },
+        getResolvedPath: () => process.env.PATH,
+      }),
+    });
+    await rt.initialize({ configPath, resume: 'integrated', silentConsole: true });
+    await rt.run();
+
+    const recoveredState = (await checkpoint.peek())!;
+    expect(recoveredState.openEpochRecovery?.receipts).toHaveLength(1);
+    expect(recoveredState.openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
+    expect(recoveredState.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds).toContain(
+      execRef.executionId,
+    );
+    expect(await targetChanges.getJournalEntry('phase-4-epoch-0-task-task-a')).toBeUndefined();
+    expect(await readFile(join(targetDir, 'src', 'a.rs'), 'utf8')).toContain('pub fn a()');
+    expect(getGitHeadAndIndex(targetDir).head).toBe(initialHead);
 
     await wsA.cleanup();
   });

@@ -100,8 +100,21 @@ export function assertBackendIsolationEnforceable(options: {
   allowAllPathsEnabled?: boolean;
   shellToolsEnabled: boolean;
   supportsEnforcedIsolation?: boolean;
+  /**
+   * Must be set ONLY by a backend that actually wraps the spawned child process
+   * inside an OS kernel write-sandbox (e.g. sandbox-exec / bwrap). Never trust
+   * `policy.enforcementMode === 'os-sandbox'` as a label alone.
+   */
+  sandboxWrapped?: boolean;
 }): void {
-  const { backendName, policy, allowAllPathsEnabled, shellToolsEnabled, supportsEnforcedIsolation } = options;
+  const {
+    backendName,
+    policy,
+    allowAllPathsEnabled,
+    shellToolsEnabled,
+    supportsEnforcedIsolation,
+    sandboxWrapped,
+  } = options;
 
   const canonicalAbs = resolve(policy.canonicalTargetRoot);
   const workspaceAbs = resolve(policy.workspaceRoot);
@@ -122,8 +135,16 @@ export function assertBackendIsolationEnforceable(options: {
     return;
   }
 
-  // OS-level write sandbox (e.g. macOS Seatbelt / Linux bwrap) enforces kernel-level write denial
+  // Never trust `enforcementMode === 'os-sandbox'` as a policy label alone:
+  // require actual verifiable OS sandbox wrapping (`sandboxWrapped === true`).
   if (policy.enforcementMode === 'os-sandbox') {
+    if (!sandboxWrapped) {
+      throw new WorkspaceIsolationError(
+        `Backend "${backendName}" requested enforcementMode="os-sandbox", but the active launcher/backend ` +
+        'does not wrap spawned CLI subprocesses in an OS write-sandbox. Refusing to trust an unenforced policy label; ' +
+        'use enforcementMode="tool-restricted-no-shell" on Copilot or switch to pipeline.migration.epochs.scheduler="staged".',
+      );
+    }
     if (allowAllPathsEnabled) {
       throw new WorkspaceIsolationError(
         `Backend "${backendName}" cannot enable --allow-all-paths in isolated worker mode even with OS sandboxing.`,
