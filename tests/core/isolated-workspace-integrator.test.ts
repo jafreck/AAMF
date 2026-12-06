@@ -492,6 +492,17 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual([]);
   });
 
+  it('does not traverse a substituted private root before runtime wiring or materialization', async () => {
+    const fx = await setupFixture();
+    const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    await rm(ws.targetDir, { recursive: true });
+    await symlink(fx.sourceDir, ws.targetDir);
+    await expect(ws.captureTree()).rejects.toThrow(/Unsafe private workspace/);
+    await expect(fx.targetChanges.materializeTreeToDirectory(fx.baseTreeOid, ws.targetDir)).rejects.toThrow(/Unsafe private workspace/);
+    expect(await readFile(join(fx.sourceDir, 'orig.c'), 'utf8')).toContain('return 42');
+    expect(await fileExists(join(fx.sourceDir, 'src/lib.rs'))).toBe(false);
+  });
+
   it('supports exclusive broad repair touching shared barrels/siblings and flags impacted receipts for recheck', async () => {
     const fx = await setupFixture();
     const wsA = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
@@ -512,7 +523,6 @@ describe('Isolated task workspaces & single-writer integration', () => {
       planFingerprint: fx.planFp,
       repairId: 'r1',
       taskIds: ['task-a'],
-      executionRefs: [],
       mutate: async (dir) => {
         await writeFile(join(dir, 'src', 'a.rs'), 'pub fn a() -> i32 { 10 }\n', 'utf8');
         await writeFile(join(dir, 'src', 'lib.rs'), '// repaired barrel\npub mod a;\n', 'utf8');
@@ -757,7 +767,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
     await checkpoint.load('wal-crash-test', { readOnly: true });
     vi.spyOn(checkpoint, 'invalidateIntegratedReceipts').mockRejectedValueOnce(new Error('power loss after repair acceptance'));
     await expect(integrator.runExclusiveRepair({
-      epochIndex: 0, planFingerprint: planFp, repairId: 'barrel', taskIds: ['task-a'], executionRefs: [execRef],
+      epochIndex: 0, planFingerprint: planFp, repairId: 'barrel', taskIds: ['task-a'],
       mutate: dir => writeFile(join(dir, 'src/a.rs'), 'repair, not a validation'),
     })).rejects.toThrow(/power loss/);
     expect((await targetChanges.inspectPending())?.provisional?.kind).toBe('repair');

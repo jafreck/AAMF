@@ -921,6 +921,7 @@ export class TargetChangeSetManager {
 
   /** Capture any managed working tree directory into the private shadow-Git object store. */
   async captureSnapshotTreeFrom(rootDir: string): Promise<string> {
+    if (resolve(rootDir) !== resolve(this.targetRoot)) await this.checkPrivateDirectory(rootDir, false);
     await this.ensureShadowStore();
     const entries = await walkManagedTree(rootDir);
     if (entries.length === 0) {
@@ -1092,14 +1093,8 @@ export class TargetChangeSetManager {
     for (const [path, entry] of targetEntries) {
       if (entry.mode === '120000') this.assertPrivateLink(path, (await this.runShadowGit(['cat-file', 'blob', entry.sha])).toString('utf8'), files);
     }
-    await mkdir(destRoot, { recursive: true });
     const destAbs = resolve(destRoot);
-    const stateRoot = dirname(this.shadowGitDir);
-    const privateRoots = ['workspaces', 'integrator-verify'].map(dir => join(stateRoot, dir));
-    if (!privateRoots.some(root => destAbs !== root && isPathInsideRoot(root, destAbs)) ||
-        await realpath(destAbs) !== resolve(await realpath(stateRoot), relative(stateRoot, destAbs))) {
-      throw new RecoveryAnchorIntegrityError(`Not a private materialization directory: ${destAbs}`);
-    }
+    await this.checkPrivateDirectory(destAbs, true);
     for (const name of await readdir(destAbs)) await rm(join(destAbs, name), { recursive: true, force: true });
 
     for (const [relPath, desired] of targetEntries) {
@@ -1121,7 +1116,23 @@ export class TargetChangeSetManager {
     }
   }
 
-  /** Capture a fingerprint of the target repo's Git metadata (without mutating it). */
+  private async checkPrivateDirectory(dir: string, create: boolean): Promise<void> {
+    const stateRoot = dirname(this.shadowGitDir);
+    const dest = resolve(dir);
+    if (!['workspaces', 'integrator-verify'].some(name => {
+      const root = join(stateRoot, name);
+      return dest !== root && isPathInsideRoot(root, dest);
+    })) throw new RecoveryAnchorIntegrityError(`Not a private materialization directory: ${dest}`);
+    let path = stateRoot;
+    for (const part of relative(stateRoot, dest).split(/[\\/]/)) {
+      path = join(path, part);
+      if (create) {
+        await mkdir(path).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'EEXIST') throw error; });
+      }
+      if (!(await lstat(path)).isDirectory()) throw new RecoveryAnchorIntegrityError(`Unsafe private workspace directory: ${path}`);
+    }
+  }
+
   private assertPrivateLink(path: string, link: string, files: ReadonlySet<string>): void {
     const referent = join(dirname(path), link);
     if (isAbsolute(link) || /[\\:]/.test(link) || link.split('/').includes('..') || !files.has(referent)) {
@@ -1164,6 +1175,7 @@ export class TargetChangeSetManager {
     if (!await this.matchesSnapshotTree(to)) throw new RecoveryAnchorIntegrityError('Unexpected managed edits during promotion; retaining WAL.');
   }
 
+  /** Capture a fingerprint of the target repo's Git metadata (without mutating it). */
   async captureGitMetadataFingerprint(): Promise<TargetGitFingerprint> {
     const gitEntryPath = join(this.targetRoot, '.git');
     let gitDir: string;

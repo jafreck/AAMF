@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import pLimit from 'p-limit';
 import type { CheckpointManager, IntegratedReceipt } from './checkpoint.js';
@@ -182,19 +182,16 @@ export class SingleWriterIntegrator {
   }
 
   /**
-   * Execute an exclusive serial broad repair/resolver mutation directly on the
-   * canonical target (allowed to touch shared barrels / same-unit siblings),
-   * compute impacted prior receipts in the open epoch so they are rechecked,
-   * and journal the updated integrated tree without advancing user Git HEAD.
+   * Build an exclusive broad repair privately. Promote the checked delta and
+   * invalidate open-epoch validation evidence, without advancing Git HEAD.
    */
   async runExclusiveRepair(options: {
     epochIndex: number;
     planFingerprint: string;
     repairId: string;
     taskIds: readonly string[];
-    executionRefs: TransactionCompletionRef[];
-    mutate: (canonicalTargetDir: string) => Promise<void>;
-    syncModuleWiring?: (canonicalTargetDir: string) => Promise<void>;
+    mutate: (privateTargetDir: string) => Promise<void>;
+    syncModuleWiring?: (privateTargetDir: string) => Promise<void>;
   }): Promise<ExclusiveRepairResult> {
     return this.writeMutex(async () => {
       await this.assertCanonicalTargetSafe(`exclusive-repair-${options.repairId}`);
@@ -343,9 +340,8 @@ export class SingleWriterIntegrator {
       }
 
       const checkDir = join(this.verifyTmpRoot, `check-${randomUUID().slice(0, 8)}`);
-      await mkdir(checkDir, { recursive: true });
+      await this.targetChanges.materializeTreeToDirectory(combinedTreeOid, checkDir);
       try {
-        await this.targetChanges.materializeTreeToDirectory(combinedTreeOid, checkDir);
         const check = await candidate.revalidateCombinedTree(combinedTreeOid, checkDir);
         if (!check.ok) {
           return {
@@ -410,8 +406,8 @@ export class SingleWriterIntegrator {
 
   private async editPrivateTree(tree: string, edit: (dir: string) => Promise<void>): Promise<string> {
     const dir = join(this.verifyTmpRoot, `edit-${randomUUID()}`);
+    await this.targetChanges.materializeTreeToDirectory(tree, dir);
     try {
-      await this.targetChanges.materializeTreeToDirectory(tree, dir);
       await edit(dir);
       return await this.targetChanges.captureSnapshotTreeFrom(dir);
     } finally { await rm(dir, { recursive: true, force: true }); }
