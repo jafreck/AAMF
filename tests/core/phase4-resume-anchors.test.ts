@@ -684,6 +684,29 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     expect((await fx.checkpoint.peek())?.completedTasks).toEqual([]);
   });
 
+  it.each(['staged', 'branch', 'identity'])('checks %s before accepting an otherwise matching pending working tree', async (drift) => {
+    const fx = await setupRuntimeFixture({ gitEnabled: true });
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true, expectedIdentity: {
+      sourcePath: drift === 'identity' ? fx.root : fx.sourceDir,
+      targetOutputPath: fx.targetDir, targetLanguage: 'rust', executionMode: 'sync-epoch',
+    } });
+    await fx.targetChanges.begin('phase-4-epoch-0');
+    await fx.targetChanges.accept('phase-4-epoch-0', { publish: { commitMessage: 'accepted' } });
+    if (drift === 'staged') {
+      await writeFile(join(fx.targetDir, 'index-only'), 'operator');
+      execFileSync('git', ['add', 'index-only'], { cwd: fx.targetDir });
+      await rm(join(fx.targetDir, 'index-only'));
+    } else if (drift === 'branch') {
+      execFileSync('git', ['switch', '-q', '-c', 'operator'], { cwd: fx.targetDir });
+    }
+    const before = await fx.targetChanges.captureGitMetadataFingerprint();
+    const rt = createStubRuntime();
+    await rt.initialize({ configPath: fx.configPath, resume: true, silentConsole: true });
+    await expect(rt.run()).rejects.toThrow(/HEAD|staged|identity/i);
+    expect((await fx.targetChanges.inspectPending())?.status).toBe('accepted');
+    expect(await fx.targetChanges.captureGitMetadataFingerprint()).toEqual(before);
+  });
+
   it('detects unexpected user Git HEAD mutation during open epoch without rewriting Git history', async () => {
     const fx = await setupRuntimeFixture({ gitEnabled: true });
     const plan: FrozenEpochPlanEntry[] = [
