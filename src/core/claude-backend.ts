@@ -10,7 +10,9 @@ import {
 } from '@cadre-dev/framework/runtime';
 import type { AgentResult, ScenarioCapability } from '../agents/types.js';
 import type { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
+import { assertBackendIsolationEnforceable } from './workspace-isolation.js';
 import {
+  type AamfFrameworkInvocation,
   PHASE4_EXCLUDED_LORE_TOOLS,
   assembleScenarioInvocation,
   getAuthorizedMcpServers,
@@ -103,6 +105,14 @@ export class AamfClaudeBackend implements AgentBackend {
   ): Promise<FrameworkResult> {
     const agentName = requireAgentName(invocation.agent);
     const scenario = this.catalog.get(agentName);
+    const isolation = (invocation as AamfFrameworkInvocation).isolation;
+    if (isolation?.enforced) {
+      assertBackendIsolationEnforceable({
+        backendName: 'claude',
+        policy: isolation,
+        shellToolsEnabled: scenario.capabilities.includes('execute'),
+      });
+    }
     const builtInTools = getClaudeBuiltInTools(scenario.capabilities);
     const mcpServers = getAuthorizedMcpServers(scenario.capabilities, invocation.mcpServers);
     const slimLore = isPhase4SlimLoreInvocation(agentName, invocation.phase);

@@ -206,7 +206,7 @@ interface ManagedEntry {
   mode: '100644' | '100755' | '120000';
 }
 
-interface TreeEntry {
+export interface TreeEntry {
   mode: '100644' | '100755' | '120000';
   sha: string;
 }
@@ -810,8 +810,13 @@ export class TargetChangeSetManager {
 
   /** Capture the current managed target working tree into the shadow-Git store. */
   async captureSnapshotTree(): Promise<string> {
+    return this.captureSnapshotTreeFrom(this.targetRoot);
+  }
+
+  /** Capture any managed working tree directory into the private shadow-Git object store. */
+  async captureSnapshotTreeFrom(rootDir: string): Promise<string> {
     await this.ensureShadowStore();
-    const entries = await walkManagedTree(this.targetRoot);
+    const entries = await walkManagedTree(rootDir);
     if (entries.length === 0) {
       return EMPTY_TREE_OID;
     }
@@ -930,6 +935,69 @@ export class TargetChangeSetManager {
     }
 
     await this.pruneUnmanagedEmptyDirs(targetRootAbs, '', requiredDirs);
+  }
+
+  /** Read all managed blob/symlink entries of a shadow-Git tree OID. */
+  async getTreeEntries(treeHash: string): Promise<Map<string, TreeEntry>> {
+    await this.ensureShadowStore();
+    return this.readTreeEntries(treeHash);
+  }
+
+  /** Deterministically compose and write a new shadow-Git tree OID from a map of entries. */
+  async writeTreeFromEntries(entries: ReadonlyMap<string, TreeEntry>): Promise<string> {
+    await this.ensureShadowStore();
+    if (entries.size === 0) {
+      return EMPTY_TREE_OID;
+    }
+    const sortedPaths = [...entries.keys()].sort();
+    await mkdir(this.tempDir, { recursive: true });
+    const tempIndex = join(this.tempDir, `index-${randomUUID()}`);
+    try {
+      const indexChunks: Buffer[] = [];
+      for (const relPath of sortedPaths) {
+        const info = entries.get(relPath)!;
+        indexChunks.push(Buffer.from(`${info.mode} ${info.sha}\t${relPath}\0`, 'utf-8'));
+      }
+      await this.runShadowGit(['update-index', '-z', '--index-info'], {
+        env: { GIT_INDEX_FILE: tempIndex },
+        stdin: Buffer.concat(indexChunks),
+      });
+      const treeOut = await this.runShadowGit(['write-tree'], {
+        env: { GIT_INDEX_FILE: tempIndex },
+      });
+      return treeOut.toString('utf-8').trim();
+    } finally {
+      await rm(tempIndex, { force: true });
+    }
+  }
+
+  /**
+   * Materialize a pinned shadow-Git tree OID into a private managed workspace
+   * directory (never creating a Git worktree or touching the user's .git).
+   */
+  async materializeTreeToDirectory(treeHash: string, destRoot: string): Promise<void> {
+    await this.ensureShadowStore();
+    const targetEntries = await this.readTreeEntries(treeHash);
+    await mkdir(destRoot, { recursive: true });
+    const destAbs = resolve(destRoot);
+
+    for (const [relPath, desired] of targetEntries) {
+      const absPath = join(destAbs, relPath);
+      const parts = relPath.split('/');
+      if (parts.length > 1) {
+        await mkdir(join(destAbs, ...parts.slice(0, -1)), { recursive: true });
+      }
+      const blob = await this.runShadowGit(['cat-file', 'blob', desired.sha]);
+      if (desired.mode === '120000') {
+        await rm(absPath, { force: true });
+        await symlink(blob.toString('utf-8'), absPath);
+      } else {
+        await writeFile(absPath, blob);
+        if (process.platform !== 'win32') {
+          await chmod(absPath, desired.mode === '100755' ? 0o755 : 0o644);
+        }
+      }
+    }
   }
 
   /** Capture a fingerprint of the target repo's Git metadata (without mutating it). */
