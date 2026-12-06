@@ -8,6 +8,7 @@ import {
   readdir,
   readlink,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -172,6 +173,11 @@ export interface EpochSeal {
   /** The validated task set, never all planner bindings or quarantined tasks. */
   receipts: Array<{ taskId: string; receiptId: string }>;
   reverifiedTaskIds: string[];
+}
+
+interface JournalInspection {
+  entry?: TransactionJournalEntry;
+  legacyStage?: { path: string; operationId: string; image: TransactionJournalEntry };
 }
 
 export interface TreeDiffResult {
@@ -379,6 +385,7 @@ async function walkManagedTree(
 export class TargetChangeSetManager {
   private readonly shadowGitDir: string;
   private readonly journalDir: string;
+  private readonly journalStagingDir: string;
   private readonly tempDir: string;
   private readonly taskScopes = new Map<string, string>();
   private readonly scopePrefixes = new Map<string, string>();
@@ -392,6 +399,7 @@ export class TargetChangeSetManager {
   ) {
     this.shadowGitDir = join(stateDir, 'shadow-git');
     this.journalDir = join(stateDir, 'transaction-journal');
+    this.journalStagingDir = join(stateDir, 'transaction-journal-staging');
     this.tempDir = join(stateDir, 'shadow-tmp');
   }
 
@@ -493,7 +501,7 @@ export class TargetChangeSetManager {
       gitFingerprint,
     };
 
-    await writeJson(this.journalPath(scopeId), entry);
+    await this.writeJournal(entry);
     this.logger.info(`Captured target transaction baseline ${scopeId} (tree=${baselineTree.slice(0, 12)})`);
     return entry;
   }
@@ -555,7 +563,7 @@ export class TargetChangeSetManager {
               allowEmpty: false,
             },
       };
-      await writeJson(this.journalPath(scopeId), updated);
+      await this.writeJournal(updated);
       this.logger.info(
         `Durably accepted target transaction ${scopeId} (${diff.allChanged.length} changed path(s), tree=${candidateTree.slice(0, 12)})`,
       );
@@ -573,7 +581,7 @@ export class TargetChangeSetManager {
     }
 
     if (completionRef && !entry.completionRef) {
-      await writeJson(this.journalPath(scopeId), { ...entry, completionRef });
+      await this.writeJournal({ ...entry, completionRef });
     }
 
     const candidateTree = entry.candidateTree ?? entry.baselineTree;
@@ -604,7 +612,7 @@ export class TargetChangeSetManager {
         ...(publishedCommitSha ? { publishedCommitSha } : {}),
       },
     };
-    await writeJson(this.journalPath(scopeId), updated);
+    await this.writeJournal(updated);
   }
 
   /**
@@ -612,6 +620,11 @@ export class TargetChangeSetManager {
    * required Git publication are acknowledged.
    */
   async release(scopeId: string): Promise<void> {
+    const { entry, legacyStage } = await this.inspectJournal();
+    if (entry?.scopeId === scopeId && legacyStage) {
+      await this.ensureJournalStaging();
+      await rename(legacyStage.path, join(this.journalStagingDir, `${randomUUID()}.abandoned`));
+    }
     await rm(this.journalPath(scopeId), { force: true });
     this.deleteBindings(scopeId);
   }
@@ -636,8 +649,7 @@ export class TargetChangeSetManager {
       await this.validatePendingGit(entry);
       await this.reversePromotion(entry);
     } else await this.restoreSnapshotTree(entry.baselineTree);
-    await rm(this.journalPath(scopeId), { force: true });
-    this.deleteBindings(scopeId);
+    await this.release(scopeId);
     this.logger.warn(`Rolled back target transaction ${scopeId} to baseline tree ${entry.baselineTree.slice(0, 12)}`);
   }
 
@@ -651,22 +663,25 @@ export class TargetChangeSetManager {
 
   /** Inspect the WAL without modifying the target, the journal or the shadow store. */
   async inspectPending(): Promise<TransactionJournalEntry | undefined> {
-    let files: string[];
+    return (await this.inspectJournal()).entry;
+  }
+
+  private async inspectJournal(): Promise<JournalInspection> {
     try {
       if (!(await lstat(this.journalDir)).isDirectory()) {
         throw new RecoveryAnchorIntegrityError(`Invalid transaction journal directory ${this.journalDir}.`);
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
       throw error;
     }
     const entriesOnDisk = await readdir(this.journalDir, { withFileTypes: true });
-    if (entriesOnDisk.some(entry => !entry.isFile() || !entry.name.endsWith('.json'))) {
+    const legacyName = /^\.tmp-([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/;
+    if (entriesOnDisk.some(entry => !entry.isFile() || (!entry.name.endsWith('.json') && !legacyName.test(entry.name)))) {
       throw new RecoveryAnchorIntegrityError(`Unexpected entry in transaction journal directory ${this.journalDir}; cannot prove absence of a pending transaction.`);
     }
-    files = entriesOnDisk.map(entry => entry.name);
-
-    if (files.length === 0) return undefined;
+    if (!entriesOnDisk.length) return {};
+    const files = entriesOnDisk.filter(file => file.name.endsWith('.json')).map(file => file.name);
 
     const entries: TransactionJournalEntry[] = [];
     for (const file of files) {
@@ -691,20 +706,43 @@ export class TargetChangeSetManager {
       }
     }
 
-    if (entries.length !== 1) throw new RecoveryAnchorIntegrityError('Multiple pending target transactions; inspect the journals before resuming.');
-    return entries[0];
+    if (!entries.length) throw new RecoveryAnchorIntegrityError('Unpaired legacy staging file; back it up and inspect the missing authoritative journal before resuming.');
+    if (entries.length > 1) throw new RecoveryAnchorIntegrityError('Multiple pending target transactions; inspect the journals before resuming.');
+    const entry = entries[0]!;
+    const scratch = entriesOnDisk.filter(file => legacyName.test(file.name));
+    if (!scratch.length) return { entry };
+    if (scratch.length !== 1) throw new RecoveryAnchorIntegrityError('Ambiguous legacy journal staging files; inspect before resuming.');
+    const name = scratch[0]!.name;
+    const path = join(this.journalDir, name);
+    const image = JSON.parse(await readFile(path, 'utf8')) as TransactionJournalEntry;
+    if (image.version !== entry.version || image.scopeId !== entry.scopeId || image.createdAt !== entry.createdAt ||
+        image.baselineTree !== entry.baselineTree || image.targetPath !== entry.targetPath ||
+        JSON.stringify(image.gitFingerprint) !== JSON.stringify(entry.gitFingerprint) ||
+        JSON.stringify(image.taskIds) !== JSON.stringify(entry.taskIds) ||
+        !(image.status === entry.status || (entry.status === 'active' && image.status === 'accepted') ||
+          (entry.status === 'accepted' && image.status === 'published')) ||
+        (image.status !== 'active' && !/^[a-f0-9]{40}$/.test(image.candidateTree ?? '')) ||
+        (entry.candidateTree && entry.candidateTree !== image.candidateTree)) {
+      throw new RecoveryAnchorIntegrityError(`Unrecognized legacy journal staging image ${path}; retain it for inspection.`);
+    }
+    return { entry, legacyStage: { path, operationId: name.slice(5), image } };
   }
 
   async recoverPending(): Promise<TargetChangeRecovery | undefined> {
-    const entry = await this.inspectPending();
+    const { entry, legacyStage } = await this.inspectJournal();
     if (!entry) return undefined;
     if (entry.targetPath && entry.targetPath !== await realpath(this.targetRoot)) {
       throw new RecoveryAnchorIntegrityError(`Target identity changed for pending transaction ${entry.scopeId}.`);
     }
     const expected = entry.status === 'active' ? entry.baselineTree : entry.candidateTree!;
     await this.validatePendingGit(entry);
+    const staged = legacyStage?.image ?? (entry.status === 'active' ? await this.preparedAcceptance(entry) : undefined);
     if (entry.status === 'active' && entry.provisional) {
       await this.reversePromotion(entry);
+    } else if (entry.status === 'active' && staged?.status === 'accepted') {
+      // A prepared accept is NOT acceptance. Its known bytes only explain how
+      // to return to the authoritative active WAL's baseline without guessing.
+      await this.transitionSnapshotTree(staged.candidateTree!, expected, legacyStage?.operationId ?? this.stageKey(entry));
     } else if (!await this.matchesSnapshotTree(expected)) {
       throw new RecoveryAnchorIntegrityError(
         `Unexpected managed edits during pending ${entry.status} transaction ${entry.scopeId}. ` +
@@ -1427,6 +1465,41 @@ export class TargetChangeSetManager {
   private journalPath(scopeId: string): string {
     const key = createHash('sha256').update(scopeId).digest('hex').slice(0, 24);
     return join(this.journalDir, `${key}.json`);
+  }
+
+  private async ensureJournalStaging(): Promise<void> {
+    await mkdir(this.journalStagingDir, { recursive: true, mode: 0o700 });
+    if (!(await lstat(this.journalStagingDir)).isDirectory()) throw new RecoveryAnchorIntegrityError('Unsafe transaction journal staging directory.');
+  }
+
+  private async writeJournal(entry: TransactionJournalEntry): Promise<void> {
+    await this.ensureJournalStaging();
+    const stage = join(this.journalStagingDir, `${this.stageKey(entry)}-${entry.status}.prepared`);
+    try {
+      await writeJson(stage, entry);
+      await rename(stage, this.journalPath(entry.scopeId));
+    } finally { await rm(stage, { force: true }); }
+  }
+
+  private stageKey(entry: TransactionJournalEntry): string {
+    return createHash('sha256').update(JSON.stringify([entry.scopeId, entry.createdAt, entry.baselineTree])).digest('hex');
+  }
+
+  private async preparedAcceptance(entry: TransactionJournalEntry): Promise<TransactionJournalEntry | undefined> {
+    const path = join(this.journalStagingDir, `${this.stageKey(entry)}-accepted.prepared`);
+    try {
+      if (!(await lstat(path)).isFile()) throw new Error(`Unsafe prepared journal ${path}`);
+      const prepared = JSON.parse(await readFile(path, 'utf8')) as TransactionJournalEntry;
+      if (prepared.version !== 2 || prepared.status !== 'accepted' || this.stageKey(prepared) !== this.stageKey(entry) ||
+          prepared.targetPath !== entry.targetPath || JSON.stringify(prepared.gitFingerprint) !== JSON.stringify(entry.gitFingerprint) ||
+          !prepared.candidateTree || !await this.hasTreeObject(prepared.candidateTree)) {
+        throw new RecoveryAnchorIntegrityError(`Unverifiable prepared journal ${path}; inspect before recovery.`);
+      }
+      return prepared;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
   }
 
   private async readJournal(scopeId: string): Promise<TransactionJournalEntry | undefined> {

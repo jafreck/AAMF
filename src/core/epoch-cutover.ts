@@ -142,8 +142,6 @@ function classifyFrozenPlanBoundary(
   openEpochIndex?: number;
 } {
   const completedTasks = new Set(state.completedTasks);
-  const quarantinedTasks = new Set((state.quarantinedTasks ?? []).map(q => q.taskId));
-  const blockedTasks = new Set(state.blockedTasks);
   const failedTasks = new Set(state.failedTasks.map(f => f.taskId));
   const phase4Snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
   const completedExecIds = phase4Snapshot?.completedExecutionIds ?? [];
@@ -158,16 +156,12 @@ function classifyFrozenPlanBoundary(
     const epochPrefix = `${flowId}/epoch-${entry.index}-`;
     const isCommittedInFlow = completedExecSet.has(commitExecId);
     const hasAnyExecInFlow = completedExecIds.some(id => id.startsWith(epochPrefix));
-    const hasTouchedTask = entry.taskIds.some(
-      id => completedTasks.has(id) || quarantinedTasks.has(id) || blockedTasks.has(id) || failedTasks.has(id),
-    );
-    const allTasksFinalized =
-      entry.taskIds.length > 0 &&
-      entry.taskIds.every(id => completedTasks.has(id) || quarantinedTasks.has(id));
-
-    if (isCommittedInFlow || allTasksFinalized) {
+    // Quarantine/blocked rows describe eligibility; they can propagate across
+    // any number of untouched future epochs before their start nodes run.
+    const hasTaskExecution = entry.taskIds.some(id => completedTasks.has(id) || failedTasks.has(id));
+    if (isCommittedInFlow) {
       preservedPrefixEnd = Math.max(preservedPrefixEnd, entry.index);
-    } else if (hasAnyExecInFlow || hasTouchedTask) {
+    } else if (hasAnyExecInFlow || hasTaskExecution) {
       openEpochIndex ??= entry.index;
     }
   }

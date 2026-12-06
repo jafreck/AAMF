@@ -234,6 +234,50 @@ async function resumeThroughStartup(fx: Fixture, resume: 'integrated' | 'epoch')
 }
 
 describe('Phase 4 opt-in ready-dag scheduler', () => {
+  it('cutover preserves inherited quarantine in untouched epochs after a real verified epoch is recovered and released', { timeout: 25_000 }, async () => {
+    const tasks = [makeTask('bad', 'src/bad.rs'), makeTask('good', 'src/good.rs'),
+      makeTask('child', 'src/child.rs', ['bad']), makeTask('sibling', 'src/sibling.rs', ['good']), makeTask('tail', 'src/tail.rs', ['child'])];
+    const fx = await createFlowContext({ scheduler: 'ready-dag', onTaskExhaustion: 'quarantine', onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') await writeFile(join(privateDir(inv, fx.targetDir), inv.workItemId === 'bad' ? 'unowned' : `src/${inv.workItemId}.rs`), 'worker');
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    fx.config.pipeline.migration.epochs.levelsPerSync = 1;
+    fx.config.pipeline.migration.epochs.preferCompilationUnitClosure = false;
+    await fx.checkpoint.load(fx.config.projectName, { fresh: true, expectedIdentity: {
+      sourcePath: fx.config.source.path, targetOutputPath: fx.targetDir, executionMode: 'sync-epoch', targetLanguage: 'rust',
+    } });
+    const flow = await planWithParent(fx, tasks);
+    expect(fx.checkpoint.getState().frozenEpochPlan).toHaveLength(3);
+    const accept = fx.targetChanges.accept.bind(fx.targetChanges);
+    const crash = vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (...args) => {
+      const result = await accept(...args);
+      if (args[0] === 'phase-4-epoch-0') throw new Error('stop before suffix');
+      return result;
+    });
+    await expect(new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx))).rejects.toThrow('stop before suffix');
+    crash.mockRestore();
+    const original = join(fx.root, 'original.json');
+    await writeFile(original, JSON.stringify(fx.config));
+    const rt = new MigrationRuntime();
+    await rt.initialize({ configPath: original, resume: 'epoch', stopAtEpochBoundary: true, silentConsole: true });
+    expect((await rt.run()).status).toBe('paused-at-boundary');
+    const before = (await fx.checkpoint.peek())!;
+    expect(before.verifiedEpochAnchor?.epochIndex).toBe(0);
+    expect(before.completedTasks).toEqual(['good']);
+    expect(before.blockedTasks.sort()).toEqual(['bad', 'child', 'tail']);
+    expect(before.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds.some(id => /\/epoch-[12]-/.test(id))).toBe(false);
+    fx.config.pipeline.migration.epochs.levelsPerSync = 3;
+    const next = join(fx.root, 'next.json');
+    await writeFile(next, JSON.stringify(fx.config));
+    await rt.initialize({ configPath: next, stateOnly: true, silentConsole: true });
+    const preview = await rt.previewEpochCutover();
+    expect(preview).toMatchObject({ safe: true, cutoverFromEpoch: 1 });
+    expect(preview.replannedSuffix.flatMap(e => e.taskIds).sort()).toEqual(['child', 'sibling', 'tail']);
+    expect((await rt.applyEpochCutover()).applied).toBe(true);
+    expect((await fx.checkpoint.peek())?.quarantinedTasks).toEqual(before.quarantinedTasks);
+    expect(gitCommitCount(fx.targetDir)).toBe(2);
+  });
+
   it('recovers only the validated closure set after planner binding, quarantine and a crash following final WAL acceptance', { timeout: 20_000 }, async () => {
     const tasks = [makeTask('good', 'src/good.rs'), makeTask('bad', 'src/bad.rs')];
     const fx = await createFlowContext({ scheduler: 'ready-dag', onTaskExhaustion: 'quarantine', onLaunch: async inv => {

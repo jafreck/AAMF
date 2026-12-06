@@ -360,6 +360,10 @@ npx aamf migrate -c new.config.json --resume
 
 If already at a verified, released boundary, skip the first command. Rewind-only recovery finishes an accepted transaction before considering rollback; if it requires Git publication, use the original authorized Git settings. Unexplained files, staged changes, a different Git branch/HEAD, unreadable journals, inconsistent checkpoint proofs or an unknown target identity block cutover. Back up edits and restore the matching state rather than deleting journals.
 
+An upstream quarantine remains an eligibility constraint when replanning: a dependent task may be blocked before its epoch ever starts. Only recorded execution/completion evidence or the open-epoch state marks that epoch as touched. Journal updates are prepared separately; only the installed `.json` is authoritative. A complete legacy `.tmp-<uuid>` matching that journal can explain rollback, never acceptance. Unrecognized or ambiguous files still require inspection; preview does not remove them.
+
+Ready-DAG promotion and checked rewinds require state and target on the same filesystem. Displaced inodes are retained in state for inspection rather than discarded while an editor could still hold a file descriptor. When validation reads cannot be bounded, later changes require private revalidation; this can increase agent cost relative to staged scheduling.
+
 Legacy plans missing execution settings require explicit attestation: add `--confirm-legacy-settings` **only with the original config** to `migrate --resume`. With an existing verified anchor, combine it with `--resume=epoch --stop-at-boundary` to attest and stop. A legacy task list without a verified target tree/Git anchor cannot authorize a cutover. Resume that run with its original settings to establish a real verified checkpoint. Prior cutover metadata missing the prefix history must be recovered from the pre-cutover backup; AAMF does not invent historical settings.
 
 ---

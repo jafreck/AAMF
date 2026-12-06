@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -205,6 +205,55 @@ afterEach(async () => {
 });
 
 describe('Phase 4 explicit safe suffix epoch cutover', () => {
+  it.each(['legacy', 'separate'])('recovers the authoritative WAL after an actual %s journal writer exits before rename; preview writes nothing', { timeout: 20_000 }, async writer => {
+    const fx = await setupCutoverFixture({});
+    await fx.targetChanges.begin('phase-6-docs');
+    const dir = join(fx.paths.stateDir, 'transaction-journal');
+    const primary = join(dir, (await readdir(dir))[0]!);
+    await writeFile(join(fx.targetDir, 'prepared.rs'), 'not accepted');
+    const tree = await fx.targetChanges.captureSnapshotTree();
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import fs from 'node:fs/promises';
+      import { syncBuiltinESMExports } from 'node:module';
+      const [writer, path, tree, target, state] = process.argv.slice(1);
+      const rename = fs.rename.bind(fs);
+      fs.rename = async (a, b) => { if (b === path) process.exit(79); return rename(a, b); };
+      syncBuiltinESMExports();
+      if (writer === 'legacy') {
+        const { writeJson } = await import('./src/util/fs.ts');
+        const active = JSON.parse(await fs.readFile(path, 'utf8'));
+        await writeJson(path, { ...active, status: 'accepted', candidateTree: tree, changedPaths: ['prepared.rs'],
+          publication: { required: false, commitMessage: '', allowEmpty: false } });
+      } else {
+        const { TargetChangeSetManager } = await import('./src/core/target-change-set.ts');
+        await new TargetChangeSetManager(target, state, console).accept('phase-6-docs');
+      }
+    `, writer, primary, tree, fx.targetDir, fx.paths.stateDir], { encoding: 'utf8' });
+    expect(child.status, child.stderr).toBe(79);
+    expect((await readdir(dir)).filter(name => name.startsWith('.tmp-'))).toHaveLength(writer === 'legacy' ? 1 : 0);
+    const before = await image(fx.paths.stateDir);
+    const rt = new MigrationRuntime();
+    await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
+    expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('phase-6-docs (active)');
+    expect(await image(fx.paths.stateDir)).toEqual(before);
+    if (writer === 'legacy') {
+      const staged = join(dir, (await readdir(dir)).find(name => name.startsWith('.tmp-'))!);
+      const original = await readFile(staged, 'utf8');
+      await writeFile(staged, JSON.stringify({ ...JSON.parse(original), scopeId: 'foreign-scope' }));
+      const foreign = await image(fx.paths.stateDir);
+      expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('Unrecognized legacy journal staging image');
+      await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
+      expect(await image(fx.paths.stateDir)).toEqual(foreign);
+      await writeFile(staged, original);
+    }
+    await rt.initialize({ configPath: fx.configPath, resume: 'epoch', stopAtEpochBoundary: true, silentConsole: true });
+    expect((await rt.run()).status).toBe('paused-at-boundary');
+    expect(await fx.targetChanges.inspectPending()).toBeUndefined();
+    expect(await fx.targetChanges.matchesSnapshotTree(fx.verifiedTreeOid)).toBe(true);
+    expect((await rt.previewEpochCutover()).safe).toBe(true);
+    expect((await rt.applyEpochCutover()).applied).toBe(true);
+  });
+
   it('preview is strictly read-only, compares same suffix data, and explicit apply atomically replaces ONLY untouched suffix', async () => {
     const fx = await setupCutoverFixture({ newScheduler: 'ready-dag', newLevelsPerSync: 3 });
     const rawCheckpointBefore = await readFile(join(fx.paths.stateDir, 'checkpoint.json'), 'utf8');
