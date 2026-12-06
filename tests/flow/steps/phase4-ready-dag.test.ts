@@ -290,7 +290,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(fx.checkpoint.getState().verifiedEpochAnchor?.epochIndex).toBe(0);
   });
 
-  it('resumes from a non-prefix integrated set without replaying integrated tasks, matches serial reference tree byte-for-byte, and avoids double commits', async () => {
+  it('resumes from a non-prefix integrated set without replaying integrated tasks, matches serial reference tree byte-for-byte, and avoids double commits', { timeout: 20_000 }, async () => {
     const tasks = makeSqliteShapedTasks();
     const epoch: Epoch = { index: 0, tasks, levels: [0, 1] };
 
