@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { fileExists } from '../../../src/util/fs.js';
 import { join } from 'node:path';
 import pLimit from 'p-limit';
 import { FlowRunner } from '@cadre-dev/framework/flow';
@@ -85,6 +86,7 @@ async function createFlowContext(options: {
   scheduler: 'staged' | 'ready-dag';
   maxParallelAgents?: number;
   gitEnabled?: boolean;
+  onTaskExhaustion?: 'halt' | 'quarantine';
   onLaunch: (inv: AgentInvocation, signal?: AbortSignal) => Promise<AgentResult>;
 }) {
   const root = await makeTempFixture(`ready-dag-${options.scheduler}`);
@@ -122,6 +124,7 @@ async function createFlowContext(options: {
     pipeline: {
       migration: {
         mode: 'sync-epoch',
+        onTaskExhaustion: options.onTaskExhaustion ?? 'halt',
         epochs: {
           scheduler: options.scheduler,
           levelsPerSync: 3,
@@ -493,5 +496,173 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(res.status).toBe('completed');
     expect(events).toEqual(['migrate:task-e0', 'migrate:task-e1']);
     expect(gitCommitCount(fx.targetDir)).toBe(3); // initial + epoch 0 + epoch 1
+  });
+
+  it('strict parity failure on predecessor prevents receipt creation and never launches dependents (halt and quarantine)', async () => {
+    for (const exhaustionPolicy of ['halt', 'quarantine'] as const) {
+      const tasks = makeSqliteShapedTasks();
+      const migrated: string[] = [];
+
+      const fx = await createFlowContext({
+        scheduler: 'ready-dag',
+        maxParallelAgents: 4,
+        onTaskExhaustion: exhaustionPolicy,
+        onLaunch: async (inv) => {
+          if (inv.agent === 'code-migrator') {
+            migrated.push(inv.workItemId);
+            const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+            const fileName = `t${inv.workItemId.replace('task-', '')}.rs`;
+            await writeFile(join(workDir, 'src', fileName), `pub fn f_${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
+            return makeSuccessAgentResult(inv, { status: 'completed', filesModified: [`src/${fileName}`], summary: 'ok' });
+          }
+          if (inv.agent === 'parity-verifier') {
+            if (inv.workItemId === 'task-223') {
+              return makeSuccessAgentResult(inv, {
+                status: 'completed',
+                parity: 'fail',
+                issues: [{
+                  severity: 'critical',
+                  description: 'Missing core behavior in 223',
+                  details: 'Return value diverges from C source',
+                  sourceLocation: 'src/task-223.c:1',
+                }],
+                summary: 'parity failed',
+              });
+            }
+            return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+          }
+          if (inv.agent === 'parity-failure-resolver') {
+            return makeSuccessAgentResult(inv, { status: 'failed', summary: 'unresolvable parity failure' });
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+        },
+      });
+
+      const epoch: Epoch = { index: 0, tasks, levels: [0, 1] };
+      const st = fx.checkpoint.getState();
+      st.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
+      await fx.checkpoint.save(st);
+
+      const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
+      if (exhaustionPolicy === 'halt') {
+        await expect(
+          new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx)),
+        ).rejects.toThrow();
+        expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds ?? []).not.toContain('task-223');
+      } else {
+        const res = await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
+        expect(res.status).toBe('completed');
+        expect(fx.checkpoint.isTaskQuarantined('task-223')).toBe(true);
+        expect(fx.checkpoint.isTaskQuarantined('task-87')).toBe(true);
+        expect(fx.checkpoint.isTaskQuarantined('task-219')).toBe(true);
+      }
+
+      // Under BOTH halt and quarantine, failing predecessor 223 MUST NOT promote or release 87 / 219!
+      expect(migrated).not.toContain('task-87');
+      expect(migrated).not.toContain('task-219');
+      expect(await fileExists(join(fx.targetDir, 'src', 't223.rs'))).toBe(false);
+    }
+  });
+
+  it('same-unit sibling drift forces real combined-tree parity revalidation and failed revalidation never promotes', async () => {
+    // 2 independent tasks in the same compilation unit starting from the same base T0
+    const taskA: MigrationTask = { ...makeTask('task-a', 'src/ta.rs', []), compilationUnit: 'core' };
+    const taskB: MigrationTask = { ...makeTask('task-b', 'src/tb.rs', []), compilationUnit: 'core' };
+    const tasks = [taskA, taskB];
+
+    let releaseTaskBParity!: () => void;
+    const waitForTaskAIntegrated = new Promise<void>(r => { releaseTaskBParity = r; });
+    let taskBParityCalls = 0;
+    let sawCombinedSiblingInRevalidation = false;
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 2,
+      onLaunch: async (inv) => {
+        if (inv.agent === 'code-migrator') {
+          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          const fileName = inv.workItemId === 'task-a' ? 'ta.rs' : 'tb.rs';
+          await writeFile(join(workDir, 'src', fileName), `pub fn ${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: [`src/${fileName}`], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          if (inv.workItemId === 'task-b') {
+            taskBParityCalls++;
+            if (taskBParityCalls === 1) {
+              // Wait until task-a has integrated so task-b's base T0 is now stale!
+              await waitForTaskAIntegrated;
+              return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'initial pass' });
+            }
+            // Second parity-verifier call MUST be combined-tree revalidation containing BOTH ta.rs & tb.rs!
+            const hasTa = await fileExists(join(workDir, 'src', 'ta.rs'));
+            const hasTb = await fileExists(join(workDir, 'src', 'tb.rs'));
+            sawCombinedSiblingInRevalidation = hasTa && hasTb;
+            // Fail revalidation -> MUST NOT promote task-b!
+            return makeSuccessAgentResult(inv, {
+              status: 'completed',
+              parity: 'fail',
+              issues: [{
+                severity: 'major',
+                description: 'Combined tree symbol clash with sibling task-a',
+                details: 'Duplicate symbol in unit core',
+                sourceLocation: 'src/task-b.c:1',
+              }],
+              summary: 'combined revalidation failed',
+            });
+          }
+          // task-a parity passes immediately; release task-b shortly after task-a integrates
+          setTimeout(() => releaseTaskBParity(), 80);
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+      },
+    });
+
+    const epoch: Epoch = { index: 0, tasks, levels: [0] };
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = [{ index: 0, levels: [0], taskIds: tasks.map(t => t.id) }];
+    await fx.checkpoint.save(st);
+
+    const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
+    await expect(
+      new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx)),
+    ).rejects.toThrow(/Integration failed for task-b/);
+
+    expect(taskBParityCalls).toBe(2);
+    expect(sawCombinedSiblingInRevalidation).toBe(true);
+    // task-a promoted cleanly; task-b NEVER promoted!
+    expect(await fileExists(join(fx.targetDir, 'src', 'ta.rs'))).toBe(true);
+    expect(await fileExists(join(fx.targetDir, 'src', 'tb.rs'))).toBe(false);
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
+  });
+
+  it('separates declared worker writes from deterministic runtime barrel wiring (rejects unauthorized worker lib.rs edits)', async () => {
+    const task = makeTask('task-barrel', 'src/tbarrel.rs', []);
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 2,
+      onLaunch: async (inv) => {
+        if (inv.agent === 'code-migrator') {
+          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          await writeFile(join(workDir, 'src', 'tbarrel.rs'), 'pub fn ok() {}\n', 'utf8');
+          // Worker illicitly mutates shared barrel src/lib.rs outside declared targetFiles!
+          await writeFile(join(workDir, 'src', 'lib.rs'), '// unauthorized worker barrel edit\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['src/tbarrel.rs'], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+      },
+    });
+
+    const epoch: Epoch = { index: 0, tasks: [task], levels: [0] };
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = [{ index: 0, levels: [0], taskIds: [task.id] }];
+    await fx.checkpoint.save(st);
+
+    const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
+    await expect(
+      new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx)),
+    ).rejects.toThrow(/outside declared ownership.*src\/lib\.rs/);
+    expect(await readFile(join(fx.targetDir, 'src', 'lib.rs'), 'utf8')).toBe('// root\n');
   });
 });

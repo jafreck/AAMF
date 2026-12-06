@@ -924,6 +924,7 @@ export async function runParityResolveAttempt(
     maxAttempts: number;
     priorAttempts?: PriorRecoveryAttempt[];
     priorBlockingFingerprints?: string[];
+    isolated?: IsolatedWorkerSubstepOptions;
   },
 ): Promise<ParityResolveRoundOutput> {
   const { attempt, maxAttempts } = options;
@@ -983,12 +984,26 @@ export async function runParityResolveAttempt(
     remediationContext: toAgentRemediationContext(parityRemediation),
     ...(resolverInlineSections.length > 0 ? { inlineContextSections: resolverInlineSections } : {}),
   });
-  const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
+  const effectiveRecoveryCtx = options.isolated
+    ? await options.isolated.workspace.rebaseContextFile(recoveryCtx.contextPath, recoveryCtx.outputPath)
+    : recoveryCtx;
+  const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', effectiveRecoveryCtx, PHASE.MIGRATION, task.id, task);
   recoveryInv.extensions = {
     ...recoveryInv.extensions,
     attemptNumber: attempt,
     maxAttempts,
     invocationReason: 'parity-recovery',
+    ...(options.isolated
+      ? {
+          targetMcpConfig: undefined,
+          targetKbDbPath: undefined,
+          workingDirectory: options.isolated.workspace.targetDir,
+          isolation: options.isolated.workspace.createIsolationPolicy({
+            requiresShellExecution: options.isolated.enforcementMode !== 'tool-restricted-no-shell',
+            enforcementMode: options.isolated.enforcementMode,
+          }),
+        }
+      : {}),
   };
   const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
   const isNeedsReview = recoveryResult.extensions.structuredStatus === 'needs-review';
@@ -1080,6 +1095,7 @@ export async function runParityRecheckAttempt(
     attempt: number;
     maxAttempts: number;
     resolveOutput: ParityResolveRoundOutput;
+    isolated?: IsolatedWorkerSubstepOptions;
   },
 ): Promise<ParityRecheckRoundOutput> {
   const { attempt, maxAttempts, resolveOutput } = options;
@@ -1111,6 +1127,7 @@ export async function runParityRecheckAttempt(
     attemptNumber: attempt + 1,
     maxAttempts: maxAttempts + 1,
     invocationReason: 'parity-recheck',
+    ...(options.isolated ? { isolated: options.isolated } : {}),
   });
   if (!isUsableParityResult(reParityResult)) {
     assertPhaseSuccess({
