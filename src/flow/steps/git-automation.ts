@@ -19,6 +19,7 @@ import { computeEpochPlanFingerprint } from '../../core/checkpoint.js';
 import {
   resolveCanonicalPath,
   type TransactionAcceptResult,
+  type EpochSeal,
   type TransactionCompletionRef,
 } from '../../core/target-change-set.js';
 import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
@@ -326,6 +327,8 @@ export async function finalizeAcceptedTransaction(
     completionRef?: TransactionCompletionRef;
     isAlreadyCompleted?: () => boolean;
     diffBaselineTree?: string;
+    validatedTaskIds?: string[];
+    epochSeal?: EpochSeal;
   },
 ): Promise<TransactionAcceptResult | undefined> {
   const existingEntry = await ctx.targetChanges.getJournalEntry(scopeId);
@@ -353,6 +356,8 @@ export async function finalizeAcceptedTransaction(
         : {}),
       ...(resolvedCompletionRef ? { completionRef: resolvedCompletionRef } : {}),
       ...(options.diffBaselineTree ? { diffBaselineTree: options.diffBaselineTree } : {}),
+      validatedTaskIds: options.validatedTaskIds,
+      epochSeal: options.epochSeal,
     },
   );
   if (shouldPublish) {
@@ -414,7 +419,7 @@ export async function finalizeEpochTransaction(
   taskIds: string[],
   onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
   completionRef?: TransactionCompletionRef,
-  options?: { diffBaselineTree?: string },
+  options?: { diffBaselineTree?: string; epochSeal?: EpochSeal },
 ): Promise<TransactionAcceptResult | undefined> {
   const taskList = taskIds.join(', ');
   return finalizeAcceptedTransaction(ctx, scopeId, {
@@ -423,6 +428,8 @@ export async function finalizeEpochTransaction(
     onBeforeRelease,
     completionRef,
     diffBaselineTree: options?.diffBaselineTree,
+    validatedTaskIds: taskIds,
+    epochSeal: options?.epochSeal,
     isAlreadyCompleted: () => {
       if (taskIds.length === 0) return false;
       const completed = new Set(ctx.checkpoint.getState().completedTasks);

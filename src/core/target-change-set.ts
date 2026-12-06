@@ -128,6 +128,7 @@ export interface TransactionCompletionRef {
 }
 
 export interface TransactionJournalEntry {
+  epochSeal?: EpochSeal;
   provisional?: {
     operationId?: string;
     validationPaths?: string[];
@@ -161,6 +162,16 @@ export interface TransactionAcceptResult {
   baselineTree: string;
   candidateTree: string;
   changedPaths: string[];
+}
+
+export interface EpochSeal {
+  epochIndex: number;
+  planFingerprint: string;
+  integratedTreeOid: string;
+  candidateTreeOid: string;
+  /** The validated task set, never all planner bindings or quarantined tasks. */
+  receipts: Array<{ taskId: string; receiptId: string }>;
+  reverifiedTaskIds: string[];
 }
 
 export interface TreeDiffResult {
@@ -463,7 +474,7 @@ export class TargetChangeSetManager {
     const boundTaskIds = [...this.taskScopes.entries()]
       .filter(([, boundScope]) => boundScope === scopeId)
       .map(([taskId]) => taskId);
-    const taskIds = [...new Set([...(options.taskIds ?? []), ...boundTaskIds])].sort();
+    const taskIds = [...new Set(options.taskIds ?? boundTaskIds)].sort();
     const executionScopePrefix = options.executionScopePrefix ?? this.scopePrefixes.get(scopeId);
     const completionRef = options.completionRef ?? this.scopeCompletionRefs.get(scopeId);
 
@@ -501,6 +512,8 @@ export class TargetChangeSetManager {
       releaseImmediately?: boolean;
       /** Optional earlier shadow-Git tree OID to diff against (e.g. start of a multi-batch epoch). */
       diffBaselineTree?: string;
+      validatedTaskIds?: string[];
+      epochSeal?: EpochSeal;
     } = {},
   ): Promise<TransactionAcceptResult> {
     const entry = await this.readJournal(scopeId);
@@ -513,6 +526,9 @@ export class TargetChangeSetManager {
     if (entry.status === 'active') {
       await this.assertGitMetadataUnchanged(scopeId, entry.gitFingerprint);
       const candidateTree = await this.captureSnapshotTree();
+      if (options.epochSeal && candidateTree !== options.epochSeal.candidateTreeOid) {
+        throw new RecoveryAnchorIntegrityError(`Target changed after final parity validation for ${scopeId}; retaining unaccepted journal.`);
+      }
       if (entry.provisional && candidateTree !== entry.provisional.intendedTree) {
         throw new RecoveryAnchorIntegrityError(`Canonical target drift during ${scopeId}; candidate not accepted.`);
       }
@@ -523,6 +539,8 @@ export class TargetChangeSetManager {
         ...entry,
         status: 'accepted',
         candidateTree,
+        ...(options.validatedTaskIds ? { taskIds: [...options.validatedTaskIds] } : {}),
+        ...(options.epochSeal ? { epochSeal: options.epochSeal } : {}),
         changedPaths: diff.allChanged,
         ...(completionRef ? { completionRef } : {}),
         publication: options.publish

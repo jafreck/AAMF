@@ -15,6 +15,7 @@ import {
   type SerialisableFlowSnapshot,
 } from '../core/checkpoint.js';
 import type { MigrationFlowContext } from './context.js';
+import { requireCleanReceiptLineage } from '../core/epoch-seal.js';
 import { nodeIdToPhase } from './phase-registry.js';
 
 function invalidateSnapshotFromPhase<TContext>(
@@ -148,7 +149,7 @@ export class Phase4CheckpointAdapter extends SubflowCheckpointAdapter {
     const state = this.store.getState();
     const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
     const open = state.openEpochRecovery;
-    if (open && snapshot?.flowId === flowId) {
+    if (open) {
       const prefix = `${flowId}/epoch-${open.epochIndex}-`;
       const valid = new Set<string>();
       for (const r of open.receipts) {
@@ -173,13 +174,14 @@ export class Phase4CheckpointAdapter extends SubflowCheckpointAdapter {
           }
         }
       } while (removed);
+      requireCleanReceiptLineage(open, new Set([...orphans, ...(state.quarantinedTasks ?? []).map(q => q.taskId)]));
       if (orphans.size) {
         await this.store.invalidateIntegratedReceipts(
           open.receipts.filter(r => r.taskIds.some(id => orphans.has(id))).map(r => r.receiptId),
           'missing-predecessor-proof',
         );
       }
-      const ids = snapshot.completedExecutionIds.filter(id => id.startsWith(prefix));
+      const ids = snapshot?.flowId === flowId ? snapshot.completedExecutionIds.filter(id => id.startsWith(prefix)) : [];
       const invalid = new Set<string>();
       for (const id of ids) {
         const taskId = /^task-(.+)-integrate$/.exec(id.slice(prefix.length))?.[1];

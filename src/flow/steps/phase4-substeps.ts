@@ -22,6 +22,7 @@ import type {
 } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
 import type { InlineContextSection } from '../../agents/scenarios/common.js';
+import { passesTaskParity } from './parity-helpers.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
@@ -811,6 +812,14 @@ async function invokeParityVerifier(
     );
   }
   return parityResult;
+}
+
+/** Speculative verification must not replace the canonical task's checkpointed parity result. */
+export async function verifyPrivateParity(ctx: MigrationFlowContext, task: MigrationTask, signal: AbortSignal, workspace: IsolatedTaskWorkspace): Promise<boolean> {
+  const result = await invokeParityVerifier(ctx, task, signal, { isolated: { workspace, enforcementMode: 'tool-restricted-no-shell' } });
+  if (!isUsableParityResult(result)) return false;
+  const output = ParityVerifierSchema.parse(result.extensions.structuredOutput);
+  return getQualityGateMode(ctx) !== 'enforce' || passesTaskParity(output);
 }
 
 export async function runParitySubstep(
