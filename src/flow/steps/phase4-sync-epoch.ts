@@ -792,7 +792,7 @@ async function hasDurableIntegratedReceipt(
     return false;
   }
   const matching = open.receipts.find(
-    r => !r.stale && r.planFingerprint === planFingerprint && r.taskIds.includes(taskId),
+    r => !r.stale && r.kind === 'task' && r.epochIndex === epochIndex && r.planFingerprint === planFingerprint && r.taskIds.includes(taskId),
   );
   if (!matching) return false;
   return ctx.targetChanges.hasTreeObject(matching.integratedTreeOid);
@@ -988,7 +988,8 @@ export function buildSyncEpochFlow(
         ctx.checkpoint.getState().completedTasks.includes(taskId) ||
         failedInEpoch.has(taskId) ||
         hasFailedDependencyInSet(taskId, new Set(failedInEpoch.keys()), taskById),
-      onTaskQuarantineFailure: (taskId: string, summary: string) => {
+      onTaskQuarantineFailure: async (taskId: string, summary: string) => {
+        if (isReadyDag) await quarantinePhase4Tasks(ctx, allEpochTasks, [{ taskId, summary }]);
         if (!failedInEpoch.has(taskId)) {
           failedInEpoch.set(taskId, summary);
         }
@@ -1020,6 +1021,13 @@ export function buildSyncEpochFlow(
         assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `epoch ${e}`);
         const planFingerprint = resolvePlanFingerprint(c.context);
         const stateBeforeEpoch = c.context.checkpoint.getState();
+        const alreadyOpen = stateBeforeEpoch.openEpochRecovery;
+        if (isReadyDag && alreadyOpen?.epochIndex === e) {
+          if (alreadyOpen.planFingerprint !== planFingerprint || !await c.context.targetChanges.matchesSnapshotTree(alreadyOpen.integratedTreeOid)) {
+            throw new Error(`Cannot reopen ${label}: durable integration baseline does not match the target`);
+          }
+          return;
+        }
         const baselineTree = await c.context.targetChanges.captureSnapshotTree();
         const baselineGitFp = await c.context.targetChanges.captureGitMetadataFingerprint();
         if (
@@ -1089,6 +1097,11 @@ export function buildSyncEpochFlow(
               return;
             }
             const planFingerprint = resolvePlanFingerprint(c.context);
+            for (const dep of task.dependencies.filter(id => id !== task.id)) {
+              const proved = epochTaskIdSet.has(dep) ? await hasDurableIntegratedReceipt(c.context, e, planFingerprint, dep)
+                : c.context.checkpoint.getState().completedTasks.includes(dep);
+              if (!proved || c.context.checkpoint.isTaskQuarantined(dep)) throw new Error(`Cannot dispatch ${task.id}: no durable predecessor result for ${dep}`);
+            }
             if (await hasDurableIntegratedReceipt(c.context, e, planFingerprint, task.id)) {
               c.context.logger.info(
                 `${label}: skipping ${task.id} (durable matching integrated receipt present)`,
@@ -1396,7 +1409,7 @@ export function buildSyncEpochFlow(
                 !c.context.signal.aborted &&
                 checkBudget(c.context)
               ) {
-                branchOptions.onTaskQuarantineFailure(task.id, summary);
+                await branchOptions.onTaskQuarantineFailure(task.id, summary);
                 return;
               }
               assertPhaseSuccess({
@@ -1429,6 +1442,11 @@ export function buildSyncEpochFlow(
           }
           const epochCompletionRef = makeEpochCompletionRef(c);
           for (const task of activeTasks) {
+            if (!await hasDurableIntegratedReceipt(c.context, e, resolvePlanFingerprint(c.context), task.id)) {
+              throw new Error(`Cannot close ${label}: no validated receipt for ${task.id}`);
+            }
+          }
+          for (const task of activeTasks) {
             c.context.targetChanges.bindTask(task.id, targetChangeScope, executionPrefix, epochCompletionRef);
           }
           await c.context.targetChanges.begin(targetChangeScope, {
@@ -1451,18 +1469,6 @@ export function buildSyncEpochFlow(
         },
       }));
 
-      const readyDagParityTasks = epochTasks.filter(task => !isStubsTask(task));
-      if (readyDagParityTasks.length > 0) {
-        postTasksGateId = appendParityRecoveryRoundNodes(nodes, {
-          stagePrefix: idPrefix,
-          initialDependsOn: tasksId,
-          parityTasks: readyDagParityTasks,
-          maxRetries: maxParityRetries,
-          maxParallelAgents,
-          isEpochSkipped,
-          branchOptions,
-        });
-      }
     } else if (!isMultiBatch) {
       const stageTasks = epochStages[0]!;
       const migrateId = `${idPrefix}-migrate`;
@@ -1747,7 +1753,7 @@ export function buildSyncEpochFlow(
       id: quarantineReconcileId,
       dependsOn: [postTasksGateId],
       run: async (c) => {
-        if (isEpochSkipped(c.context)) return;
+        if (isReadyDag || isEpochSkipped(c.context)) return;
 
         while (failedInEpoch.size > 0) {
           const failures = [...failedInEpoch.entries()].map(([taskId, summary]) => ({ taskId, summary }));
@@ -1851,12 +1857,12 @@ export function buildSyncEpochFlow(
           }
           return;
         }
-        if (isMultiBatch) {
+        if (isMultiBatch || isReadyDag) {
           // Preserve already-accepted batch-0..K migrations on disk and in the
           // checkpoint; roll back only the post-batch transaction so resume
           // retries post-batch steps without duplicating completed batches.
           await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, undefined, {
-            executionPrefixes: postBatchExecutionPrefixes,
+            executionPrefixes: postBatchExecutionPrefixes, preserveTaskAccounting: isReadyDag,
           });
         } else {
           await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
@@ -1946,6 +1952,7 @@ export function buildSyncEpochFlow(
         }),
         conditional<MigrationFlowContext>({
           id: recoveryId,
+          dependsOn: [validateId],
           when: (c) => {
             if (isEpochSkipped(c.context)) return false;
             const result = c.getStepOutput<EpochValidationResult>(validateId);
@@ -2176,6 +2183,7 @@ export function buildSyncEpochFlow(
           }),
           conditional<MigrationFlowContext>({
             id: testRecoveryId,
+            dependsOn: [testValidateId],
             when: (c) => {
               if (isEpochSkipped(c.context) && !isPerUnitOnlyEpoch(c)) return false;
               const result = c.getStepOutput<EpochValidationResult>(testValidateId);
@@ -2275,6 +2283,13 @@ export function buildSyncEpochFlow(
         const activeTaskIds = activeTasks.map(t => t.id);
 
         const existingCompleted = new Set(c.context.checkpoint.getState().completedTasks);
+        if (isReadyDag && !perUnitOnly) {
+          for (const task of activeTasks) {
+            if (!await hasDurableIntegratedReceipt(c.context, e, resolvePlanFingerprint(c.context), task.id)) {
+              throw new Error(`Cannot publish ${label}: no validated receipt for ${task.id}`);
+            }
+          }
+        }
         const alreadyFinalized = activeTaskIds.length > 0
           ? (activeTaskIds.every(id => existingCompleted.has(id))
             && !(await c.context.targetChanges.getJournalEntry(targetChangeScope)))

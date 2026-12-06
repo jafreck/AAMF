@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileExists } from '../../../src/util/fs.js';
@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import pLimit from 'p-limit';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { MigrationConfigSchema } from '../../../src/config/schema.js';
-import { CheckpointManager } from '../../../src/core/checkpoint.js';
+import { CheckpointManager, computeEpochPlanFingerprint } from '../../../src/core/checkpoint.js';
 import { TargetChangeSetManager } from '../../../src/core/target-change-set.js';
 import { buildRuntimePaths } from '../../../src/core/runtime-paths.js';
 import { ProgressWriter } from '../../../src/core/progress.js';
@@ -18,7 +18,7 @@ import { MetricsCollector } from '../../../src/observability/metrics-collector.j
 import { ReportGenerator } from '../../../src/observability/report-generator.js';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
 import { computePhase4RunnerOptions } from '../../../src/flow/steps/migration.js';
-import { buildSyncEpochFlow, type Epoch } from '../../../src/flow/steps/phase4-sync-epoch.js';
+import { buildSyncEpochFlow, SYNC_EPOCH_FLOW_ID, type Epoch } from '../../../src/flow/steps/phase4-sync-epoch.js';
 import { RoutingBudgetTracker } from '../../../src/flow/steps/shared.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
 import type { AgentInvocation, AgentResult, MigrationTask } from '../../../src/agents/types.js';
@@ -43,6 +43,15 @@ function initGitRepo(dir: string): void {
 
 function gitCommitCount(dir: string): number {
   return Number(execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim());
+}
+
+function privateDir(inv: AgentInvocation, canonical: string): string {
+  const dir = inv.extensions?.workingDirectory;
+  if (!dir || dir === canonical) throw new Error(`Unexpected canonical ${inv.agent} invocation`);
+  expect(inv.extensions?.isolation).toMatchObject({ enforced: true, workspaceTargetDir: dir, disableSharedTargetKb: true });
+  expect(inv.extensions?.targetKbDbPath).toBeUndefined();
+  expect(inv.extensions?.targetMcpConfig).toBeUndefined();
+  return dir;
 }
 
 function makeTask(id: string, targetFile: string, dependencies: string[] = []): MigrationTask {
@@ -192,6 +201,129 @@ afterEach(async () => {
 });
 
 describe('Phase 4 opt-in ready-dag scheduler', () => {
+  async function runEpoch(fx: Awaited<ReturnType<typeof createFlowContext>>, tasks: MigrationTask[]) {
+    const epochs = [{ index: 0, levels: [0], tasks }];
+    const state = fx.checkpoint.getState();
+    state.frozenEpochPlan ??= [{ index: 0, levels: [0], taskIds: tasks.map(t => t.id) }];
+    await fx.checkpoint.save(state);
+    return new FlowRunner<MigrationFlowContext>().run(buildSyncEpochFlow(fx.ctx, epochs), fx.ctx, computePhase4RunnerOptions(fx.ctx));
+  }
+
+  it('keeps retries, exhaustion resolver and post-resolver retry private; restores exact worker-only Cargo tree for parity repair', async () => {
+    let migrations = 0;
+    let checks = 0;
+    const roles: string[] = [];
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag', gitEnabled: false,
+      onLaunch: async inv => {
+        if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [] });
+        const dir = privateDir(inv, fx.targetDir);
+        expect(inv.contextPath).toContain('/artifacts/');
+        const raw = await readFile(inv.contextPath, 'utf8');
+        expect(raw).not.toContain(fx.targetDir);
+        roles.push(inv.agent);
+        if (inv.agent === 'code-migrator') {
+          if (++migrations <= 2) return { ...makeSuccessAgentResult(inv, {}), success: false, exitCode: 1, error: 'logical retry' };
+          await mkdir(join(dir, 'src/inner'), { recursive: true });
+          await writeFile(join(dir, 'src/inner/task.rs'), 'pub fn f() {}');
+        } else if (inv.agent === 'parity-verifier') {
+          expect(await fileExists(join(dir, 'src/inner/mod.rs'))).toBe(true);
+          if (++checks === 1) return makeSuccessAgentResult(inv, {
+            status: 'completed', parity: 'fail', summary: 'needs correction',
+            issues: [{ severity: 'critical', description: 'behavior', details: 'return value', sourceLocation: 'src/A.c:1' }],
+          });
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        } else if (inv.agent === 'parity-failure-resolver' && checks > 0) {
+          expect(await fileExists(join(dir, 'src/inner/mod.rs'))).toBe(false);
+          await writeFile(join(dir, 'src/inner/task.rs'), 'pub fn f() -> i32 { 42 }');
+          return makeSuccessAgentResult(inv, { status: 'completed', outputFiles: ['src/inner/task.rs'] });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
+    fx.config.execution.maxRetriesPerTask = 2;
+    fx.config.agent.rateLimitBackoff.initialDelayMs = 0;
+    await writeFile(join(fx.targetDir, 'Cargo.toml'), '[package]\nname="fixture"\nversion="0.1.0"\n');
+    expect((await runEpoch(fx, [makeTask('A', 'src/inner/task.rs')])).status).toBe('completed');
+    expect(roles).toEqual(['code-migrator', 'code-migrator', 'parity-failure-resolver', 'code-migrator', 'parity-verifier', 'parity-failure-resolver', 'parity-verifier']);
+    expect(await readFile(join(fx.targetDir, 'src/inner/task.rs'), 'utf8')).toContain('42');
+    expect(await readFile(join(fx.targetDir, 'src/inner/mod.rs'), 'utf8')).toContain('mod task');
+  });
+
+  it('discards an unproven native completion and cannot release children across a quarantine persistence failure', async () => {
+    const tasks = [makeTask('A', 'src/a.rs'), makeTask('B', 'src/b.rs', ['A'])];
+    const migrated: string[] = [];
+    const fx = await createFlowContext({ scheduler: 'ready-dag', onTaskExhaustion: 'quarantine', onLaunch: async inv => {
+      const dir = privateDir(inv, fx.targetDir);
+      if (inv.agent === 'code-migrator') {
+        migrated.push(inv.workItemId);
+        await writeFile(join(dir, 'unowned'), 'refuse integration');
+      }
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    const state = fx.checkpoint.getState();
+    state.frozenEpochPlan = [{ index: 0, levels: [0], taskIds: ['A', 'B'] }];
+    await fx.checkpoint.initializeOpenEpoch({
+      epochIndex: 0, planFingerprint: computeEpochPlanFingerprint(state.frozenEpochPlan),
+      epochBaselineTreeOid: await fx.targetChanges.captureSnapshotTree(),
+    });
+    for (const node of ['start', 'task-A-integrate']) await fx.checkpoint.recordCompletedExecution({
+      flowId: SYNC_EPOCH_FLOW_ID, executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-0-${node}`, ownerPhase: 4, subflowKey: 'phase-4',
+    });
+    vi.spyOn(fx.checkpoint, 'quarantineTasks').mockRejectedValueOnce(new Error('crash before quarantine save'));
+    await expect(runEpoch(fx, tasks)).rejects.toThrow('crash before quarantine save');
+    expect((await fx.checkpoint.peek())?.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds)
+      .not.toContain(`${SYNC_EPOCH_FLOW_ID}/epoch-0-task-A-integrate`);
+    await fx.checkpoint.load(fx.config.projectName);
+    expect((await runEpoch(fx, tasks)).status).toBe('completed');
+    expect(migrated).toEqual(['A', 'A']);
+    expect(fx.checkpoint.getState().blockedTasks.sort()).toEqual(['A', 'B']);
+  });
+
+  it('orders both convergence recoveries after their current validation with two Cadre slots', async () => {
+    const repairs: string[] = [];
+    const fx = await createFlowContext({ scheduler: 'ready-dag', maxParallelAgents: 2, gitEnabled: false, onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') {
+        await writeFile(join(privateDir(inv, fx.targetDir), 'src/a.rs'), 'worker');
+      } else if (inv.agent === 'parity-failure-resolver') {
+        const marker = repairs.length ? 'test-ok' : 'build-ok';
+        await writeFile(join(fx.targetDir, marker), 'repaired in exclusive epoch transaction');
+        repairs.push(marker);
+      }
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    fx.config.target.buildCommand = 'test -f build-ok';
+    fx.config.target.testCommand = 'test -f test-ok';
+    expect((await runEpoch(fx, [makeTask('A', 'src/a.rs')])).status).toBe('completed');
+    expect(repairs).toEqual(['build-ok', 'test-ok']);
+  });
+
+  it('retries only post-task work in a single-batch ready DAG and publishes the original epoch diff once', async () => {
+    let migrations = 0;
+    let writers = 0;
+    const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') {
+        migrations++;
+        await writeFile(join(privateDir(inv, fx.targetDir), 'src/a.rs'), 'first migration');
+      } else if (inv.agent === 'test-writer') {
+        await writeFile(join(fx.targetDir, 'test.rs'), 'final tests');
+        if (++writers === 1) return { ...makeSuccessAgentResult(inv, {}), success: false, exitCode: 1, error: 'test writer interrupted' };
+      }
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    const tasks = [makeTask('A', 'src/a.rs')];
+    const baseline = await fx.targetChanges.captureSnapshotTree();
+    await expect(runEpoch(fx, tasks)).rejects.toThrow(/test.writer/i);
+    expect(fx.checkpoint.getState().openEpochRecovery).toMatchObject({ epochBaselineTreeOid: baseline, integratedTaskIds: ['A'] });
+    expect(await fileExists(join(fx.targetDir, 'test.rs'))).toBe(false);
+    await fx.checkpoint.load(fx.config.projectName);
+    expect((await runEpoch(fx, tasks)).status).toBe('completed');
+    expect(migrations).toBe(1);
+    expect(gitCommitCount(fx.targetDir)).toBe(2);
+    expect(execFileSync('git', ['show', '--format=', '--name-only', 'HEAD'], { cwd: fx.targetDir, encoding: 'utf8' }).trim().split('\n').sort())
+      .toEqual(['src/a.rs', 'test.rs']);
+  });
+
   it('keeps staged as default and enables Cadre concurrentNodes only for ready-dag', async () => {
     const staged = await createFlowContext({
       scheduler: 'staged',
@@ -236,7 +368,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
             await hold108;
             t108Finished = true;
           }
-          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          const workDir = privateDir(inv, fx.targetDir);
           const fileName = `t${inv.workItemId.replace('task-', '')}.rs`;
           await writeFile(join(workDir, 'src', fileName), `pub fn f_${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
           return makeSuccessAgentResult(inv, {
@@ -329,8 +461,8 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     const run1Migrated: string[] = [];
     const run2Migrated: string[] = [];
     let interruptRun = true;
-    let resolve219ParityDone!: () => void;
-    const done219 = new Promise<void>(r => { resolve219ParityDone = r; });
+    let release219!: () => void;
+    const done219 = new Promise<void>(r => { release219 = r; });
 
     const dagFx = await createFlowContext({
       scheduler: 'ready-dag',
@@ -341,8 +473,6 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
             run1Migrated.push(inv.workItemId);
             if (inv.workItemId === 'task-108' || inv.workItemId === 'task-87') {
               await done219;
-              // Allow 219's single-writer integration & receipt persistence to complete
-              await new Promise(r => setTimeout(r, 40));
               return {
                 ...makeSuccessAgentResult(inv, { status: 'failed', summary: 'interrupted' }),
                 success: false,
@@ -353,7 +483,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
           } else {
             run2Migrated.push(inv.workItemId);
           }
-          const workDir = inv.extensions?.workingDirectory ?? dagFx.targetDir;
+          const workDir = privateDir(inv, dagFx.targetDir);
           const fileName = `t${inv.workItemId.replace('task-', '')}.rs`;
           await writeFile(join(workDir, 'src', fileName), `pub fn f_${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
           return makeSuccessAgentResult(inv, {
@@ -363,13 +493,15 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
           });
         }
         if (inv.agent === 'parity-verifier') {
-          if (interruptRun && inv.workItemId === 'task-219') {
-            resolve219ParityDone();
-          }
           return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
         }
         return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
       },
+    });
+    const storeReceipt = dagFx.checkpoint.recordIntegratedReceipt.bind(dagFx.checkpoint);
+    vi.spyOn(dagFx.checkpoint, 'recordIntegratedReceipt').mockImplementation(async (receipt, options) => {
+      await storeReceipt(receipt, options);
+      if (receipt.taskIds.includes('task-219')) release219();
     });
     const dagSt = dagFx.checkpoint.getState();
     dagSt.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
@@ -430,7 +562,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       onLaunch: async (inv) => {
         if (inv.agent === 'code-migrator') {
           started.push(inv.workItemId);
-          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          const workDir = privateDir(inv, fx.targetDir);
           if (inv.workItemId === 'task-223') {
             // Write out-of-scope file -> integration MUST fail and NEVER unblock 87 or 219
             await writeFile(join(workDir, 'src', 'rogue.rs'), 'pub fn rogue() {}\n', 'utf8');
@@ -469,7 +601,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
             // Epoch 0 MUST already be committed (task-e0 in completedTasks)!
             expect(fx.checkpoint.getState().completedTasks).toContain('task-e0');
           }
-          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          const workDir = privateDir(inv, fx.targetDir);
           await writeFile(join(workDir, 'src', `${inv.workItemId}.rs`), `pub fn ${inv.workItemId.replace('-', '_')}() {}
 `, 'utf8');
           return makeSuccessAgentResult(inv, { status: 'completed', filesModified: [`src/${inv.workItemId}.rs`], summary: 'ok' });
@@ -501,6 +633,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
   it('strict parity failure on predecessor prevents receipt creation and never launches dependents (halt and quarantine)', async () => {
     for (const exhaustionPolicy of ['halt', 'quarantine'] as const) {
       const tasks = makeSqliteShapedTasks();
+      tasks[0]!.name = '[stubs] independent 108';
       const migrated: string[] = [];
 
       const fx = await createFlowContext({
@@ -508,9 +641,9 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
         maxParallelAgents: 4,
         onTaskExhaustion: exhaustionPolicy,
         onLaunch: async (inv) => {
+          const workDir = privateDir(inv, fx.targetDir);
           if (inv.agent === 'code-migrator') {
             migrated.push(inv.workItemId);
-            const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
             const fileName = `t${inv.workItemId.replace('task-', '')}.rs`;
             await writeFile(join(workDir, 'src', fileName), `pub fn f_${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
             return makeSuccessAgentResult(inv, { status: 'completed', filesModified: [`src/${fileName}`], summary: 'ok' });
@@ -555,6 +688,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
         expect(fx.checkpoint.isTaskQuarantined('task-223')).toBe(true);
         expect(fx.checkpoint.isTaskQuarantined('task-87')).toBe(true);
         expect(fx.checkpoint.isTaskQuarantined('task-219')).toBe(true);
+        expect(migrated.filter(id => id === 'task-108')).toHaveLength(1);
       }
 
       // Under BOTH halt and quarantine, failing predecessor 223 MUST NOT promote or release 87 / 219!
@@ -580,13 +714,13 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       maxParallelAgents: 2,
       onLaunch: async (inv) => {
         if (inv.agent === 'code-migrator') {
-          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          const workDir = privateDir(inv, fx.targetDir);
           const fileName = inv.workItemId === 'task-a' ? 'ta.rs' : 'tb.rs';
           await writeFile(join(workDir, 'src', fileName), `pub fn ${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
           return makeSuccessAgentResult(inv, { status: 'completed', filesModified: [`src/${fileName}`], summary: 'ok' });
         }
         if (inv.agent === 'parity-verifier') {
-          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          const workDir = privateDir(inv, fx.targetDir);
           if (inv.workItemId === 'task-b') {
             taskBParityCalls++;
             if (taskBParityCalls === 1) {
@@ -611,14 +745,17 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
               summary: 'combined revalidation failed',
             });
           }
-          // task-a parity passes immediately; release task-b shortly after task-a integrates
-          setTimeout(() => releaseTaskBParity(), 80);
           return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
         }
         return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
       },
     });
 
+    const storeReceipt = fx.checkpoint.recordIntegratedReceipt.bind(fx.checkpoint);
+    vi.spyOn(fx.checkpoint, 'recordIntegratedReceipt').mockImplementation(async (receipt, options) => {
+      await storeReceipt(receipt, options);
+      if (receipt.taskIds.includes('task-a')) releaseTaskBParity();
+    });
     const epoch: Epoch = { index: 0, tasks, levels: [0] };
     const st = fx.checkpoint.getState();
     st.frozenEpochPlan = [{ index: 0, levels: [0], taskIds: tasks.map(t => t.id) }];
@@ -644,7 +781,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       maxParallelAgents: 2,
       onLaunch: async (inv) => {
         if (inv.agent === 'code-migrator') {
-          const workDir = inv.extensions?.workingDirectory ?? fx.targetDir;
+          const workDir = privateDir(inv, fx.targetDir);
           await writeFile(join(workDir, 'src', 'tbarrel.rs'), 'pub fn ok() {}\n', 'utf8');
           // Worker illicitly mutates shared barrel src/lib.rs outside declared targetFiles!
           await writeFile(join(workDir, 'src', 'lib.rs'), '// unauthorized worker barrel edit\n', 'utf8');

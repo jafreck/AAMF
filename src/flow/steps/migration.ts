@@ -129,7 +129,7 @@ export function computePhase4RunnerOptions(ctx: MigrationFlowContext): FlowRunne
     ctx.config.pipeline.migration.mode === 'sync-epoch' &&
     ctx.config.pipeline.migration.epochs.scheduler === 'ready-dag';
   return {
-    checkpoint: new Phase4CheckpointAdapter(ctx.checkpoint),
+    checkpoint: new Phase4CheckpointAdapter(ctx.checkpoint, ctx),
     concurrency: computePhase4Concurrency(ctx),
     ...(useReadyDag ? { concurrentNodes: true } : {}),
   };

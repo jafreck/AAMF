@@ -140,7 +140,39 @@ export class SubflowCheckpointAdapter implements FlowCheckpointAdapter<Migration
 
 /** Phase 4 nested subflow checkpoint adapter (backed by `SubflowCheckpointAdapter`). */
 export class Phase4CheckpointAdapter extends SubflowCheckpointAdapter {
-  constructor(checkpoint: CheckpointManager) {
-    super(checkpoint, 'phase-4', 4);
+  constructor(private readonly store: CheckpointManager, private readonly context?: MigrationFlowContext) {
+    super(store, 'phase-4', 4);
+  }
+
+  override async load(flowId: string): Promise<FlowCheckpointSnapshot<MigrationFlowContext> | null> {
+    const state = this.store.getState();
+    const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
+    const open = state.openEpochRecovery;
+    if (open && snapshot?.flowId === flowId) {
+      const prefix = `${flowId}/epoch-${open.epochIndex}-`;
+      const valid = new Set<string>();
+      for (const r of open.receipts) {
+        if (r.kind === 'task' && !r.stale && r.epochIndex === open.epochIndex && r.planFingerprint === open.planFingerprint &&
+            (!this.context || await this.context.targetChanges.hasTreeObject(r.integratedTreeOid))) {
+          for (const taskId of r.taskIds) valid.add(taskId);
+        }
+      }
+      const ids = snapshot.completedExecutionIds.filter(id => id.startsWith(prefix));
+      const invalid = new Set<string>();
+      for (const id of ids) {
+        const taskId = /^task-(.+)-integrate$/.exec(id.slice(prefix.length))?.[1];
+        if (taskId && !valid.has(taskId) && !this.store.isTaskQuarantined(taskId)) invalid.add(id);
+      }
+      if (invalid.size) {
+        // Keep start and independently proven integrations. An old post-task gate
+        // cannot certify an epoch that contained an unproven worker completion.
+        for (const id of ids) {
+          const local = id.slice(prefix.length);
+          if (local !== 'start' && !/^task-.+-integrate$/.test(local)) invalid.add(id);
+        }
+        await this.store.invalidateExecutionScope({ ownerPhase: 4, subflowKey: 'phase-4', executionPrefixes: [...invalid] });
+      }
+    }
+    return super.load(flowId);
   }
 }
