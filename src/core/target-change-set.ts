@@ -640,7 +640,10 @@ export class TargetChangeSetManager {
   async inspectPending(): Promise<TransactionJournalEntry | undefined> {
     let files: string[];
     try {
-      files = (await readdir(this.journalDir)).filter(name => name.endsWith('.json'));
+      files = await readdir(this.journalDir);
+      if (files.some(name => !name.endsWith('.json'))) {
+        throw new RecoveryAnchorIntegrityError(`Unexpected entry in transaction journal directory ${this.journalDir}; cannot prove absence of a pending transaction.`);
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;

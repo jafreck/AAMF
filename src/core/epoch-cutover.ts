@@ -1,4 +1,4 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 import type { MigrationConfig } from '../config/schema.js';
@@ -15,11 +15,11 @@ import {
   stripSubflowSnapshotPrefixes,
   type CheckpointManager,
   type CheckpointState,
-  type EpochPlanSemanticSettings,
   type FrozenEpochPlanEntry,
 } from './checkpoint.js';
 import type { RuntimePaths } from './runtime-paths.js';
-import type { TargetChangeSetManager, TransactionJournalEntry } from './target-change-set.js';
+import type { TargetChangeSetManager } from './target-change-set.js';
+import { epochPlanSettings, validateEpochMetadata } from './epoch-plan-settings.js';
 
 export class UnsafeEpochCutoverError extends Error {
   constructor(
@@ -74,17 +74,6 @@ export interface EpochCutoverAppliedResult extends EpochCutoverPreview {
   reconciledStrippedExecutionIds: number;
 }
 
-function extractSemanticSettings(config: MigrationConfig): EpochPlanSemanticSettings {
-  const e = config.pipeline.migration.epochs;
-  return {
-    scheduler: e.scheduler,
-    levelsPerSync: e.levelsPerSync,
-    testEveryNEpochs: e.testEveryNEpochs,
-    preferCompilationUnitClosure: e.preferCompilationUnitClosure,
-    respectCompilationUnitOrder: e.respectCompilationUnitOrder,
-  };
-}
-
 function estimateSuffixStages(
   entries: readonly FrozenEpochPlanEntry[],
   taskById: ReadonlyMap<string, MigrationTask>,
@@ -107,30 +96,6 @@ function estimateSuffixStages(
     }
   }
   return stages;
-}
-
-async function listPendingJournals(stateDir: string): Promise<Array<{ file: string; scopeId: string; status: string }>> {
-  const journalDir = join(stateDir, 'transaction-journal');
-  let files: string[];
-  try {
-    files = (await readdir(journalDir)).filter(f => f.endsWith('.json'));
-  } catch {
-    return [];
-  }
-  const out: Array<{ file: string; scopeId: string; status: string }> = [];
-  for (const file of files) {
-    try {
-      const parsed = JSON.parse(await readFile(join(journalDir, file), 'utf-8')) as Partial<TransactionJournalEntry>;
-      out.push({
-        file,
-        scopeId: parsed.scopeId ?? file,
-        status: parsed.status ?? 'unknown',
-      });
-    } catch {
-      out.push({ file, scopeId: file, status: 'corrupt' });
-    }
-  }
-  return out;
 }
 
 async function loadPhase4PlanningInputs(paths: RuntimePaths): Promise<{
@@ -286,14 +251,19 @@ function validateJoinedEpochPlan(options: {
  * Strictly read-only preview of a safe suffix cutover/replan for Phase 4.
  * Never mutates checkpoint state, target files, or shadow-Git store.
  */
-export async function previewEpochCutover(options: {
+interface CutoverInputs {
   config: MigrationConfig;
   paths: RuntimePaths;
   checkpoint: CheckpointManager;
   targetChanges: TargetChangeSetManager;
-}): Promise<EpochCutoverPreview> {
-  const { config, paths, checkpoint, targetChanges } = options;
-  const state = await checkpoint.peek();
+}
+
+export async function previewEpochCutover(options: CutoverInputs): Promise<EpochCutoverPreview> {
+  return evaluateCutover(options, await options.checkpoint.inspectPrimary());
+}
+
+async function evaluateCutover(options: CutoverInputs, state: CheckpointState | undefined): Promise<EpochCutoverPreview> {
+  const { config, paths, targetChanges } = options;
   if (!state) {
     throw new Error(`No checkpoint found for project "${config.projectName}"; nothing to cut over.`);
   }
@@ -316,15 +286,32 @@ export async function previewEpochCutover(options: {
 
   const blockingReasons: string[] = [];
   const remediationSteps: string[] = [];
+  const frozenIds = frozenPlan.flatMap(e => e.taskIds);
+  if (frozenPlan.some((e, i) => e.index !== i || !e.taskIds.length) || frozenIds.length !== taskById.size ||
+      new Set(frozenIds).size !== frozenIds.length || frozenIds.some(id => !taskById.has(id))) {
+    blockingReasons.push('Original frozen epoch plan does not match the current task graph.');
+  }
 
   // 1. No active or pending transaction journals
-  const journals = await listPendingJournals(paths.stateDir);
-  if (journals.length > 0) {
-    const list = journals.map(j => `${j.scopeId} (${j.status})`).join(', ');
-    blockingReasons.push(`Pending target transaction journal(s) present: ${list}.`);
-    remediationSteps.push(
-      'Finish or roll back pending transactions first via "aamf migrate -c <config> --resume" (or --resume=epoch).',
-    );
+  try {
+    const pending = await targetChanges.inspectPending();
+    if (pending) {
+      blockingReasons.push(`Pending target transaction journal present: ${pending.scopeId} (${pending.status}).`);
+      remediationSteps.push('Run "aamf migrate -c <original-config> --resume=epoch --stop-at-boundary" to recover the WAL without dispatching the suffix.');
+    }
+  } catch (err) {
+    blockingReasons.push(`Cannot inspect transaction journal: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
+    validateEpochMetadata(state);
+    const id = state.migrationIdentity;
+    if (state.projectName !== config.projectName || !id || id.sourcePath !== await realpath(config.source.path) ||
+        id.targetOutputPath !== await realpath(config.target.outputPath) || id.targetLanguage !== config.target.language ||
+        id.executionMode !== config.pipeline.migration.mode) {
+      blockingReasons.push('Migration identity does not prove the configured source and target.');
+    }
+  } catch (err) {
+    blockingReasons.push(err instanceof Error ? err.message : String(err));
   }
 
   // 2. Must be at a clean verified/released boundary (no open epoch)
@@ -333,10 +320,7 @@ export async function previewEpochCutover(options: {
     const openLabel = openEpochIndex !== undefined ? `epoch ${openEpochIndex}` : 'an open epoch';
     blockingReasons.push(`Mid-epoch state detected (${openLabel} is open/unverified); cutover is only allowed at a verified/released epoch boundary.`);
     remediationSteps.push(
-      'Option A: finish the open epoch cleanly via "aamf migrate -c <config> --resume=integrated".',
-    );
-    remediationSteps.push(
-      'Option B: abandon ONLY the open epoch back to the last verified boundary via "aamf migrate -c <config> --resume=epoch", then re-run "aamf cutover-epochs --apply".',
+      'Abandon only the open epoch with "aamf migrate -c <original-config> --resume=epoch --stop-at-boundary", then preview the new config.',
     );
   }
 
@@ -347,18 +331,31 @@ export async function previewEpochCutover(options: {
   }
   if (state.verifiedEpochAnchor) {
     const anchor = state.verifiedEpochAnchor;
-    if (!(await targetChanges.hasTreeObject(anchor.treeOid))) {
-      blockingReasons.push(`Verified epoch anchor shadow-Git tree ${anchor.treeOid} is missing or corrupt.`);
-    } else {
-      const currentTree = await targetChanges.captureSnapshotTree();
-      if (currentTree !== anchor.treeOid) {
-        blockingReasons.push(
-          `Target working tree (${currentTree.slice(0, 12)}) does not match verified epoch anchor (${anchor.treeOid.slice(0, 12)}).`,
-        );
-        remediationSteps.push('Restore or reconcile unexpected working-tree edits before applying cutover.');
+    if (anchor.planFingerprint !== computeEpochPlanFingerprint(frozenPlan) ||
+        !Number.isInteger(anchor.epochIndex) || anchor.epochIndex < -1 || anchor.epochIndex >= frozenPlan.length ||
+        preservedPrefixEnd !== anchor.epochIndex) {
+      blockingReasons.push('Verified boundary or anchor fingerprint disagrees with frozen plan and checkpoint history.');
+    }
+    const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
+    for (const epoch of frozenPlan.filter(e => e.index <= anchor.epochIndex)) {
+      const finalized = epoch.taskIds.every(id => state.completedTasks.includes(id) || state.quarantinedTasks?.some(q => q.taskId === id));
+      if (!finalized || !snapshot?.completedExecutionIds.includes(`${snapshot.flowId}/epoch-${epoch.index}-commit`)) {
+        blockingReasons.push(`Epoch ${epoch.index} lacks matching durable completion evidence at the verified boundary.`);
       }
     }
-  }
+    if (!anchor.gitFingerprint || (anchor.publishedCommitSha && anchor.gitFingerprint.headSha !== anchor.publishedCommitSha)) {
+      blockingReasons.push('Verified anchor has no matching target Git identity.');
+    } else {
+      try { await targetChanges.assertGitMetadataUnchanged('cutover boundary', anchor.gitFingerprint); }
+      catch (err) { blockingReasons.push(err instanceof Error ? err.message : String(err)); }
+    }
+    if (!(await targetChanges.hasTreeObject(anchor.treeOid))) {
+      blockingReasons.push(`Verified epoch anchor shadow-Git tree ${anchor.treeOid} is missing or corrupt.`);
+    } else if (!await targetChanges.matchesSnapshotTree(anchor.treeOid)) {
+      blockingReasons.push(`Target working tree does not match verified epoch anchor (${anchor.treeOid.slice(0, 12)}).`);
+      remediationSteps.push('Restore or reconcile unexpected working-tree edits before applying cutover.');
+    }
+  } else blockingReasons.push('No verified target tree/Git boundary proof; a legacy task list is not a recovery anchor.');
 
   const cutoverFromEpoch = preservedPrefixEnd + 1;
   const preservedPrefix = frozenPlan
@@ -371,14 +368,8 @@ export async function previewEpochCutover(options: {
   const suffixTaskIdSet = new Set(previousSuffix.flatMap(e => e.taskIds));
   const suffixTasks = sortedTasks.filter(t => suffixTaskIdSet.has(t.id));
 
-  const targetSettings = extractSemanticSettings(config);
-  const previousSettings: EpochPlanSemanticSettings = state.frozenEpochPlanMetadata?.semanticSettings ?? {
-    scheduler: 'staged',
-    levelsPerSync: config.pipeline.migration.epochs.levelsPerSync,
-    testEveryNEpochs: config.pipeline.migration.epochs.testEveryNEpochs,
-    preferCompilationUnitClosure: config.pipeline.migration.epochs.preferCompilationUnitClosure,
-    respectCompilationUnitOrder: config.pipeline.migration.epochs.respectCompilationUnitOrder,
-  };
+  const targetSettings = epochPlanSettings(config);
+  const previousSettings = state.frozenEpochPlanMetadata?.semanticSettings ?? { ...targetSettings, scheduler: 'staged' as const };
 
   const prefixMaxLevel = preservedPrefix.reduce(
     (max, e) => Math.max(max, ...e.levels),
@@ -460,21 +451,15 @@ export async function previewEpochCutover(options: {
  * Explicitly apply a validated suffix cutover/replan atomically to `checkpoint.json`.
  * Caller MUST hold both run and target locks before calling.
  */
-export async function applyEpochCutover(options: {
-  config: MigrationConfig;
-  paths: RuntimePaths;
-  checkpoint: CheckpointManager;
-  targetChanges: TargetChangeSetManager;
-}): Promise<EpochCutoverAppliedResult> {
-  const preview = await previewEpochCutover(options);
-  if (!preview.safe) {
+export async function applyEpochCutover(options: CutoverInputs): Promise<EpochCutoverAppliedResult> {
+  const state = await options.checkpoint.inspectPrimary();
+  const preview = await evaluateCutover(options, state);
+  if (!preview.safe || !state) {
     throw new UnsafeEpochCutoverError(preview.blockingReasons, preview.remediationSteps);
   }
 
-  await options.checkpoint.load(options.config.projectName, { readOnly: true });
-  const state = options.checkpoint.getState();
-
-  const targetSettings = extractSemanticSettings(options.config);
+  const oldMetadata = validateEpochMetadata(state);
+  const targetSettings = epochPlanSettings(options.config);
   const now = new Date().toISOString();
 
   // Reconcile native Cadre Phase 4 subflow snapshot: strip any node IDs for epochs >= cutoverFromEpoch
@@ -498,6 +483,7 @@ export async function applyEpochCutover(options: {
     version: preview.nextVersion,
     planFingerprint: preview.after.planFingerprint,
     semanticSettings: targetSettings,
+    prefixSettings: preview.preservedPrefix.map(e => oldMetadata.prefixSettings?.[e.index] ?? oldMetadata.semanticSettings),
     cutoverFromEpoch: preview.cutoverFromEpoch,
     updatedAt: now,
   };

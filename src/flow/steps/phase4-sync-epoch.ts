@@ -804,9 +804,9 @@ export function buildSyncEpochFlow(
 ): FlowDefinition<MigrationFlowContext> {
   const nodes: FlowNode<MigrationFlowContext>[] = [];
   const epochConfig = ctx.config.pipeline.migration.epochs;
-  const scheduler = epochConfig?.scheduler ?? 'staged';
-  const isReadyDag = scheduler === 'ready-dag';
-  const workspaceManager = isReadyDag
+  const metadata = ctx.checkpoint.getState().frozenEpochPlanMetadata;
+  const needsWorkers = epochConfig?.scheduler === 'ready-dag' || metadata?.prefixSettings?.some(s => s.scheduler === 'ready-dag');
+  const workspaceManager = needsWorkers
     ? new IsolatedWorkspaceManager(
         ctx.targetChanges,
         ctx.paths.stateDir,
@@ -814,7 +814,7 @@ export function buildSyncEpochFlow(
         ctx.config.source.path,
       )
     : undefined;
-  const singleWriter = isReadyDag
+  const singleWriter = needsWorkers
     ? new SingleWriterIntegrator(
         ctx.config.target.outputPath,
         ctx.paths.stateDir,
@@ -822,19 +822,11 @@ export function buildSyncEpochFlow(
         ctx.checkpoint,
       )
     : undefined;
-  const configuredMaxConvergence = epochConfig?.maxConvergenceIterations;
-  const maxConvergence = resolveLoopMaxIterations(configuredMaxConvergence, 3);
-  const maxConvergenceLabel = (configuredMaxConvergence ?? 3) === 0
-    ? 'unlimited'
-    : String(configuredMaxConvergence ?? 3);
-  const testEveryN = epochConfig?.testEveryNEpochs ?? 2;
   const allEpochTasks = epochs.flatMap(ep => ep.tasks);
   const taskById = new Map(allEpochTasks.map(t => [t.id, t]));
   const totalCompilationUnits = new Set(
     allEpochTasks.map(t => t.compilationUnit).filter((u): u is string => Boolean(u)),
   ).size;
-  const maxParityRetries = ctx.config.execution.maxRetriesPerTask;
-  const maxParallelAgents = ctx.config.execution.maxParallelAgents;
   // Precompute compilation-unit completion boundaries across the full epoch plan
   // for `testWriterScope === 'per-unit'`. Each named compilation unit runs
   // `test-writer` once at the last epoch containing tasks for that unit; tasks
@@ -876,6 +868,14 @@ export function buildSyncEpochFlow(
 
   for (let e = 0; e < epochs.length; e++) {
     const epoch = epochs[e]!;
+    const settings = metadata?.prefixSettings?.[e] ?? metadata?.semanticSettings;
+    const isReadyDag = (settings?.scheduler ?? epochConfig?.scheduler) === 'ready-dag';
+    const configuredMaxConvergence = settings?.maxConvergenceIterations ?? epochConfig?.maxConvergenceIterations ?? 3;
+    const maxConvergence = resolveLoopMaxIterations(configuredMaxConvergence, 3);
+    const maxConvergenceLabel = configuredMaxConvergence === 0 ? 'unlimited' : String(configuredMaxConvergence);
+    const testEveryN = settings?.testEveryNEpochs ?? epochConfig?.testEveryNEpochs ?? 2;
+    const maxParityRetries = settings?.maxRetriesPerTask ?? ctx.config.execution.maxRetriesPerTask;
+    const maxParallelAgents = settings?.maxParallelAgents ?? ctx.config.execution.maxParallelAgents;
     const epochTasks = epoch.tasks;
     const epochTaskIds = epochTasks.map(t => t.id);
     const epochTaskIdSet = new Set(epochTaskIds);
@@ -883,7 +883,7 @@ export function buildSyncEpochFlow(
     const epochStages = subLevels.flatMap(level => splitTasksIntoSafeParallelBatches(level));
     const isMultiBatch = epochStages.length > 1;
     const isLastEpoch = e === epochs.length - 1;
-    const testWriterScope = ctx.config.pipeline.migration.testWriterScope;
+    const testWriterScope = settings?.testWriterScope ?? ctx.config.pipeline.migration.testWriterScope;
     const completingPerUnitEntries: Array<{ mapKey: string; unitTasks: MigrationTask[] }> =
       testWriterScope === 'per-unit'
         ? [...perUnitNonStubTasks.entries()]

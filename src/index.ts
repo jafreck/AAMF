@@ -30,6 +30,8 @@ program
   .description('Run a full migration')
   .requiredOption('-c, --config <path>', 'Path to migration.config.json')
   .option('--resume [mode]', 'Resume from last checkpoint (integrated|epoch; default: integrated)')
+  .option('--stop-at-boundary', 'With --resume=epoch, finish journal recovery, rewind the open epoch and stop without executing the suffix')
+  .option('--confirm-legacy-settings', 'Attest that this is the original execution configuration of a frozen plan without recorded settings')
   .option('--dry-run', 'Validate config and produce plan only')
   .option('--phase <number>', 'Run up to and including this phase (0-8)', parseInt)
   .option('--from-phase <number>', 'Restart from this phase (0-8), preserving earlier phases', parseInt)
@@ -39,13 +41,15 @@ program
     await runtime.initialize({
       configPath: opts.config,
       resume: opts.resume,
+      stopAtEpochBoundary: opts.stopAtBoundary,
+      confirmLegacySettings: opts.confirmLegacySettings,
       dryRun: opts.dryRun,
       phase: opts.phase,
       fromPhase: opts.fromPhase,
       logLevel: opts.logLevel,
     });
     const result = await runtime.run();
-    process.exit(result.success ? 0 : 1);
+    process.exit(result.success || result.status === 'paused-at-boundary' ? 0 : 1);
   }, { leadingNewline: true, includeStack: true }));
 
 program

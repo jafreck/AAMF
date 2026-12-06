@@ -342,6 +342,26 @@ npx aamf reset -c migration.config.json [--phase <0-8>]
 - `--from-phase N` loads the existing checkpoint, invalidates phases `N..8`, and restarts from phase `N` while preserving earlier phases. Must be `<= --phase` when both are specified.
 - `preflight` exits `0` when ready and `1` otherwise, and writes `artifacts/preflight-report.json`. Pass `--skip-index` to check source/CLI/toolchain readiness without running Lore indexing.
 
+### Change scheduling for an existing Phase 4 run
+
+Ordinary resume checks the frozen execution settings, including scheduler, parallelism, retry and convergence limits, test cadence, test-writer scope, quality policy and validation commands. It refuses divergent settings rather than running a different graph. Use the following sequence **only on your intended run/target**:
+
+```bash
+# Stop the existing process, then use the original config. This discards the
+# unverified open epoch, never verified epochs, and dispatches no new work.
+npx aamf migrate -c original.config.json --resume=epoch --stop-at-boundary
+
+# Keep project/source/target identity unchanged; edit a second config in the
+# same directory. Preview is read-only. Apply holds both run and target locks.
+npx aamf cutover-epochs -c new.config.json --json
+npx aamf cutover-epochs -c new.config.json --apply
+npx aamf migrate -c new.config.json --resume
+```
+
+If already at a verified, released boundary, skip the first command. Rewind-only recovery finishes an accepted transaction before considering rollback; if it requires Git publication, use the original authorized Git settings. Unexplained files, staged changes, a different Git branch/HEAD, unreadable journals, inconsistent checkpoint proofs or an unknown target identity block cutover. Back up edits and restore the matching state rather than deleting journals.
+
+Legacy plans missing execution settings require explicit attestation: add `--confirm-legacy-settings` **only with the original config** to `migrate --resume`. With an existing verified anchor, combine it with `--resume=epoch --stop-at-boundary` to attest and stop. A legacy task list without a verified target tree/Git anchor cannot authorize a cutover. Resume that run with its original settings to establish a real verified checkpoint. Prior cutover metadata missing the prefix history must be recovered from the pre-cutover backup; AAMF does not invent historical settings.
+
 ---
 
 ## Troubleshooting

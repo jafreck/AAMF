@@ -1,8 +1,11 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { MigrationRuntime } from '../../src/core/runtime.js';
+import { loadConfig } from '../../src/config/loader.js';
+import { epochPlanSettings } from '../../src/core/epoch-plan-settings.js';
 import {
   CheckpointManager,
   computeEpochPlanFingerprint,
@@ -16,9 +19,22 @@ import {
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
 import { Logger } from '../../src/logging/logger.js';
 import { SYNC_EPOCH_FLOW_ID } from '../../src/flow/steps/phase4-sync-epoch.js';
+import { buildPhase4Subflow, computePhase4RunnerOptions } from '../../src/flow/steps/migration.js';
+import { createMockLauncher, setupFlowTest } from '../helpers/flow-mocks.js';
 import type { MigrationTask } from '../../src/agents/types.js';
 
 const tempDirs: string[] = [];
+
+async function image(root: string): Promise<Record<string, string>> {
+  const entries: Record<string, string> = {};
+  for (const rel of await readdir(root, { recursive: true })) {
+    const path = join(root, rel);
+    const stat = await lstat(path);
+    entries[rel] = stat.isDirectory() ? `dir:${stat.mode}` :
+      `${stat.mode}:${createHash('sha256').update(await readFile(path)).digest('hex')}`;
+  }
+  return entries;
+}
 
 async function makeTempFixture(label: string): Promise<string> {
   const base = join(process.cwd(), '.vitest-fixtures');
@@ -129,7 +145,9 @@ async function setupCutoverFixture(options: {
   ];
   const initialFp = computeEpochPlanFingerprint(initialPlan);
 
-  await checkpoint.load('cutover-test', { fresh: true });
+  await checkpoint.load('cutover-test', { fresh: true, expectedIdentity: {
+    sourcePath: sourceDir, targetOutputPath: targetDir, targetLanguage: 'rust', executionMode: 'sync-epoch',
+  } });
   const st = checkpoint.getState();
   st.frozenEpochPlan = initialPlan;
   st.completedTasks = ['t0'];
@@ -155,6 +173,7 @@ async function setupCutoverFixture(options: {
       version: 1,
       planFingerprint: initialFp,
       semanticSettings: {
+        ...epochPlanSettings(await loadConfig(configPath)),
         scheduler: 'staged',
         levelsPerSync: 1,
         testEveryNEpochs: 1,
@@ -229,6 +248,117 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
     expect(updated.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds).toContain(
       `${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`,
     );
+    const env = await setupFlowTest(createMockLauncher());
+    try {
+      await fx.checkpoint.load('cutover-test', { readOnly: true });
+      const context = { ...env.ctx, projectRoot: fx.root, paths: fx.paths, checkpoint: fx.checkpoint,
+        targetChanges: fx.targetChanges, config: await loadConfig(fx.configPath) };
+      const flow = await buildPhase4Subflow({ ...env.flowCtx, context });
+      const ids = flow.nodes.map(n => n.id);
+      expect(ids).toContain('epoch-0-test-convergence'); // old test cadence 1, new cadence 2
+      expect(ids).not.toContain('epoch-0-task-t0-integrate'); // prior scheduler was staged
+      expect(ids).toContain('epoch-1-task-t1-integrate');
+      expect(computePhase4RunnerOptions(context).concurrentNodes).toBe(true);
+    } finally { await env.cleanup(); }
+  });
+
+  it('does not write files, index or shadow objects on a blocked preview, or initialize a missing shadow store', async () => {
+    const fx = await setupCutoverFixture({});
+    await writeFile(join(fx.targetDir, 'operator-only'), 'not previously hashed');
+    const rt = new MigrationRuntime();
+    const before = await image(fx.paths.root);
+    const targetBefore = await image(fx.targetDir);
+    await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
+    expect((await rt.previewEpochCutover()).safe).toBe(false);
+    expect(await image(fx.paths.root)).toEqual(before);
+    expect(await image(fx.targetDir)).toEqual(targetBefore);
+    await rm(join(fx.paths.stateDir, 'shadow-git'), { recursive: true });
+    const missing = await image(fx.paths.root);
+    expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('missing or corrupt');
+    expect(await image(fx.paths.root)).toEqual(missing);
+  });
+
+  it.each(['anchor fingerprint', 'metadata fingerprint', 'target identity', 'branch', 'HEAD', 'missing commit proof'])(
+    'cannot rebind an invalid %s even when target bytes have not changed', async kind => {
+      const fx = await setupCutoverFixture({});
+      const s = fx.checkpoint.getState();
+      if (kind === 'anchor fingerprint') s.verifiedEpochAnchor!.planFingerprint = '0'.repeat(64);
+      if (kind === 'metadata fingerprint') s.frozenEpochPlanMetadata!.planFingerprint = '1'.repeat(64);
+      if (kind === 'target identity') s.migrationIdentity!.targetOutputPath = fx.root;
+      if (kind === 'branch') execFileSync('git', ['switch', '-q', '-c', 'operator'], { cwd: fx.targetDir });
+      if (kind === 'HEAD') execFileSync('git', ['commit', '--quiet', '--allow-empty', '-m', 'operator'], { cwd: fx.targetDir });
+      if (kind === 'missing commit proof') s.subflowCheckpoints!['phase-4']!.snapshot.completedExecutionIds.pop();
+      await fx.checkpoint.save(s);
+      const before = await image(fx.paths.stateDir);
+      const rt = new MigrationRuntime();
+      await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
+      expect((await rt.previewEpochCutover()).safe).toBe(false);
+      await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
+      expect(await image(fx.paths.stateDir)).toEqual(before);
+    });
+
+  it('blocks unknown journal state and refuses programmatic dry-run apply before lock or checkpoint writes', async () => {
+    const fx = await setupCutoverFixture({});
+    const rt = new MigrationRuntime();
+    await rt.initialize({ configPath: fx.configPath, dryRun: true, stateOnly: true, silentConsole: true });
+    const before = await image(fx.paths.stateDir);
+    await expect(rt.applyEpochCutover()).rejects.toThrow(/dry-run/);
+    expect(await image(fx.paths.stateDir)).toEqual(before);
+    const dir = join(fx.paths.stateDir, 'transaction-journal');
+    await writeFile(dir, 'not a directory');
+    expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('Cannot inspect transaction journal');
+    await rm(dir);
+    await mkdir(dir);
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      await chmod(dir, 0);
+      try { expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('Cannot inspect transaction journal'); }
+      finally { await chmod(dir, 0o700); }
+    }
+    await writeFile(join(dir, 'bad.json'), '{');
+    const malformed = await image(fx.paths.stateDir);
+    expect((await rt.previewEpochCutover()).safe).toBe(false);
+    expect(await image(fx.paths.stateDir)).toEqual(malformed);
+  });
+
+  it('CLI recovers an active post-task WAL, rewinds and releases both locks without consuming the suffix', { timeout: 30_000 }, async () => {
+    const fx = await setupCutoverFixture({});
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 1, planFingerprint: fx.initialFp,
+      epochBaselineTreeOid: fx.verifiedTreeOid, gitFingerprint: fx.verifiedGitFp });
+    await writeFile(join(fx.targetDir, 'src/t1.rs'), 'provisional');
+    await fx.checkpoint.recordIntegratedReceipt({
+      receiptId: 'phase-4-epoch-1-batch-0', epochIndex: 1, kind: 'batch', planFingerprint: fx.initialFp,
+      baseTreeOid: fx.verifiedTreeOid, integratedTreeOid: await fx.targetChanges.captureSnapshotTree(), changedPaths: ['src/t1.rs'],
+      taskIds: ['t1'], executionRefs: [], recordedAt: new Date().toISOString(),
+    });
+    await fx.targetChanges.begin('phase-4-epoch-1', { taskIds: ['t1'], executionScopePrefixes: [`${SYNC_EPOCH_FLOW_ID}/epoch-1-tasks`] });
+    const cli = (...args: string[]) => execFileSync(process.execPath, ['--import', 'tsx', 'src/index.ts', ...args, '-c', fx.configPath],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    cli('migrate', '--resume=epoch', '--stop-at-boundary');
+    expect(await fx.targetChanges.matchesSnapshotTree(fx.verifiedTreeOid)).toBe(true);
+    expect(await fx.targetChanges.inspectPending()).toBeUndefined();
+    expect((await fx.checkpoint.peek())?.completedTasks).toEqual(['t0']);
+    const report = JSON.parse(cli('cutover-epochs', '--json')) as { safe: boolean; cutoverFromEpoch: number };
+    expect(report).toMatchObject({ safe: true, cutoverFromEpoch: 1 });
+    expect(JSON.parse(cli('cutover-epochs', '--json', '--apply'))).toMatchObject({ applied: true });
+  });
+
+  it('requires explicit confirmation of missing legacy settings using the original configuration', async () => {
+    const fx = await setupCutoverFixture({});
+    const s = fx.checkpoint.getState();
+    delete s.frozenEpochPlanMetadata;
+    await fx.checkpoint.save(s);
+    const rt = new MigrationRuntime();
+    await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
+    expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('--confirm-legacy-settings');
+    const original = JSON.parse(await readFile(fx.configPath, 'utf8')) as { pipeline: { migration: { epochs: Record<string, unknown> } } };
+    Object.assign(original.pipeline.migration.epochs, { scheduler: 'staged', levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false });
+    const oldConfig = join(fx.root, 'original.json');
+    await writeFile(oldConfig, JSON.stringify(original));
+    const adoption = new MigrationRuntime();
+    await adoption.initialize({ configPath: oldConfig, resume: 'epoch', stopAtEpochBoundary: true, confirmLegacySettings: true, silentConsole: true });
+    expect((await adoption.run()).status).toBe('paused-at-boundary');
+    expect((await fx.checkpoint.peek())?.frozenEpochPlanMetadata?.semanticSettings).toMatchObject({ scheduler: 'staged', testEveryNEpochs: 1 });
+    expect((await rt.previewEpochCutover()).safe).toBe(true);
   });
 
   it('refuses unsafe cutover mid-epoch, with pending journals, or with staged user edits and provides actionable remediation', async () => {
@@ -267,7 +397,7 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
     await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
   });
 
-  it('handles legacy frozen checkpoints by preserving verified history and never inferring completion from files on disk', async () => {
+  it('preserves legacy history and refuses to synthesize a verified target boundary from files or Cadre IDs', async () => {
     const fx = await setupCutoverFixture({ newScheduler: 'ready-dag', newLevelsPerSync: 3, legacy: true });
     // Put an untracked file on disk matching t1.rs — cutover MUST NOT infer t1 is completed!
     await writeFile(join(fx.targetDir, 'src', 't1.rs'), '// untracked file on disk\n', 'utf8');
@@ -276,13 +406,12 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
     await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
     const preview = await rt.previewEpochCutover();
     expect(preview.legacyCheckpoint).toBe(true);
-    expect(preview.safe).toBe(true);
+    expect(preview.safe).toBe(false);
     expect(preview.cutoverFromEpoch).toBe(1);
     expect(preview.preservedPrefix).toEqual([{ index: 0, levels: [0], taskIds: ['t0'] }]);
     expect(preview.after.suffixTasks).toBe(4); // t1 is STILL in suffix, NOT inferred completed!
 
-    const applied = await rt.applyEpochCutover();
-    expect(applied.applied).toBe(true);
+    await expect(rt.applyEpochCutover()).rejects.toThrow(/No verified target/);
     const updated = (await fx.checkpoint.peek())!;
     expect(updated.completedTasks).toEqual(['t0']);
     expect(updated.frozenEpochPlan![1]!.taskIds).toContain('t1');

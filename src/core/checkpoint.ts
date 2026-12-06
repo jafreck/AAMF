@@ -11,6 +11,8 @@ import {
   nodeIdToPhase as defaultNodeIdToPhase,
 } from '../flow/phase-registry.js';
 import type { TargetGitFingerprint, TransactionCompletionRef } from './target-change-set.js';
+import type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
+export type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
 
 export interface MigrationIdentity {
   sourcePath: string;
@@ -73,21 +75,12 @@ export interface CheckpointFailedTask {
   recoveryAttempted: boolean;
 }
 
-/** Persisted frozen epoch plan so Phase 4 resumes never renumber epoch IDs. */
-/** Semantic Phase 4 epoch settings bound to a versioned frozen epoch plan. */
-export interface EpochPlanSemanticSettings {
-  scheduler: 'staged' | 'ready-dag';
-  levelsPerSync: number;
-  testEveryNEpochs: number;
-  preferCompilationUnitClosure: boolean;
-  respectCompilationUnitOrder: boolean;
-}
-
 /** Versioned metadata for `frozenEpochPlan` (tracks semantic settings and suffix cutovers). */
 export interface FrozenEpochPlanMetadata {
   version: number;
   planFingerprint: string;
   semanticSettings: EpochPlanSemanticSettings;
+  prefixSettings?: EpochPlanSemanticSettings[];
   cutoverFromEpoch?: number;
   updatedAt: string;
 }
@@ -555,6 +548,15 @@ export class CheckpointManager {
   /** Inspect persisted checkpoint without mutating state or disk. */
   async peek(): Promise<CheckpointState | undefined> {
     return this.readStoredState();
+  }
+
+  /** Cutover must not silently authorize against an older backup or log to disk on inspection failure. */
+  async inspectPrimary(): Promise<CheckpointState | undefined> {
+    try { return this.hydrateLoadedState(await readJson<CheckpointState>(this.checkpointPath)); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw err;
+    }
   }
 
   getState(): CheckpointState {
