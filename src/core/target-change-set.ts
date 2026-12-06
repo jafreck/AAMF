@@ -607,15 +607,7 @@ export class TargetChangeSetManager {
     return true;
   }
 
-  /**
-   * Recover any pending transaction left by a crash:
-   * - `'active'` (unaccepted candidate): restores baseline and deletes journal.
-   * - `'accepted'` (durably accepted, publication/checkpoint pending): retains
-   *   accepted candidate tree and returns it so the runtime can finish
-   *   publication and completion idempotently.
-   * - `'published'` (accepted and published, checkpoint/release pending):
-   *   retains accepted work and commit without duplicating commits.
-   */
+  /** Inspect the WAL without modifying the target, the journal or the shadow store. */
   async inspectPending(): Promise<TransactionJournalEntry | undefined> {
     let files: string[];
     try {
@@ -645,7 +637,7 @@ export class TargetChangeSetManager {
         throw new Error(
           `Target transaction recovery failed: corrupt journal file ${join(this.journalDir, file)} ` +
           `(${err instanceof Error ? err.message : String(err)}). ` +
-          'Inspect the target and remove the corrupt state directory before resuming.',
+          'Back up the target and restore the matching journal/checkpoint before resuming.',
         );
       }
     }
@@ -706,73 +698,75 @@ export class TargetChangeSetManager {
   }
 
   private async validatePendingGit(entry: TransactionJournalEntry): Promise<void> {
-      const baseline = entry.publishedGitFingerprint ?? entry.gitFingerprint;
-      if (!baseline) throw new RecoveryAnchorIntegrityError(`Missing Git identity for ${entry.scopeId}.`);
-      const staged = await this.hasStagedGitChanges();
-      if (!staged) {
-        try {
-          await this.assertGitMetadataUnchanged(entry.scopeId, baseline);
-          return;
-        } catch (error) {
-          if (!entry.publication?.required || entry.status === 'active' || entry.publishedGitFingerprint) throw error;
-        }
+    const baseline = entry.publishedGitFingerprint ?? entry.gitFingerprint;
+    if (!baseline) throw new RecoveryAnchorIntegrityError(`Missing Git identity for ${entry.scopeId}.`);
+    const staged = await this.hasStagedGitChanges();
+    if (!staged) {
+      try {
+        await this.assertGitMetadataUnchanged(entry.scopeId, baseline);
+        return;
+      } catch (error) {
+        if (!entry.publication?.required || entry.status === 'active' || entry.publishedGitFingerprint) throw error;
       }
-      const fail = (): never => { throw new RecoveryAnchorIntegrityError(
+    }
+    const fail = (): never => {
+      throw new RecoveryAnchorIntegrityError(
         `Unexpected HEAD, refs or staged changes for ${entry.scopeId}; preserve your edits and restore the journaled Git state before resuming.`,
-      ); };
-      if (!entry.publication?.required || entry.status === 'active' || !baseline.isGitRepo) fail();
-      const current = await this.captureGitMetadataFingerprint();
-      if (current.headFile !== baseline.headFile) fail();
-      const git = async (...args: string[]): Promise<string> => {
-        const result = await runGitProcess(args, { cwd: this.targetRoot });
-        return result.exitCode === 0 ? result.stdout.toString('utf8') : fail();
-      };
-      const changed = new Set(entry.changedPaths);
-      if (current.headSha === baseline.headSha) {
-        if (!staged || entry.status === 'published' || baseline.refsSha256 !== current.refsSha256) fail();
-        const paths = (await git('diff', '--cached', '--no-renames', '--name-only', '-z')).split('\0').filter(Boolean);
-        if (paths.some(path => !changed.has(path)) || (await git('diff', '--name-only', '-z', '--', ...paths))) fail();
-      } else {
-        const [parent, subject] = (await git('log', '-1', '--format=%P%n%s')).trimEnd().split('\n');
-        if (staged || parent !== (baseline.headSha ?? '') || subject !== entry.publication?.commitMessage ||
-            (entry.publication?.publishedCommitSha && entry.publication.publishedCommitSha !== current.headSha)) fail();
-        const paths = (await git('diff-tree', '--root', '--no-commit-id', '--no-renames', '-r', '--name-only', '-z', 'HEAD')).split('\0').filter(Boolean);
-        if (paths.some(path => !changed.has(path)) || (await git('diff', 'HEAD', '--name-only', '-z'))) fail();
-        // Only the checked-out ref may have advanced to the authorized commit.
-        const refs = (await git('show-ref')).split('\n').filter(Boolean);
-        const ref = current.headFile?.replace(/^ref: /, '');
-        const prior = refs.flatMap(line => line === `${current.headSha} ${ref}`
-          ? baseline.headSha ? [`${baseline.headSha} ${ref}`] : [] : [line]);
-        if ((prior.length ? sha256Buffer(prior.join('\n') + '\n') : null) !== baseline.refsSha256) fail();
-      }
+      );
+    };
+    if (!entry.publication?.required || entry.status === 'active' || !baseline.isGitRepo) fail();
+    const current = await this.captureGitMetadataFingerprint();
+    if (current.headFile !== baseline.headFile) fail();
+    const git = async (...args: string[]): Promise<string> => {
+      const result = await runGitProcess(args, { cwd: this.targetRoot });
+      return result.exitCode === 0 ? result.stdout.toString('utf8') : fail();
+    };
+    const changed = new Set(entry.changedPaths);
+    if (current.headSha === baseline.headSha) {
+      if (!staged || entry.status === 'published' || baseline.refsSha256 !== current.refsSha256) fail();
+      const paths = (await git('diff', '--cached', '--no-renames', '--name-only', '-z')).split('\0').filter(Boolean);
+      if (paths.some(path => !changed.has(path)) || (await git('diff', '--name-only', '-z', '--', ...paths))) fail();
+    } else {
+      const [parent, subject] = (await git('log', '-1', '--format=%P%n%s')).trimEnd().split('\n');
+      if (staged || parent !== (baseline.headSha ?? '') || subject !== entry.publication?.commitMessage ||
+          (entry.publication?.publishedCommitSha && entry.publication.publishedCommitSha !== current.headSha)) fail();
+      const paths = (await git('diff-tree', '--root', '--no-commit-id', '--no-renames', '-r', '--name-only', '-z', 'HEAD')).split('\0').filter(Boolean);
+      if (paths.some(path => !changed.has(path)) || (await git('diff', 'HEAD', '--name-only', '-z'))) fail();
+      // Only the checked-out ref may have advanced to the authorized commit.
+      const refs = (await git('show-ref')).split('\n').filter(Boolean);
+      const ref = current.headFile?.replace(/^ref: /, '');
+      const prior = refs.flatMap(line => line === `${current.headSha} ${ref}`
+        ? baseline.headSha ? [`${baseline.headSha} ${ref}`] : [] : [line]);
+      if ((prior.length ? sha256Buffer(prior.join('\n') + '\n') : null) !== baseline.refsSha256) fail();
     }
+  }
 
-    /** Compare bytes, modes and symlinks without writing objects or initializing a store. */
-    async matchesSnapshotTree(tree: string): Promise<boolean> {
-      if (!await this.hasTreeObject(tree)) return false;
-      const expected = await this.readTreeEntries(tree);
-      const actual = await walkManagedTree(this.targetRoot);
-      if (expected.size !== actual.length) return false;
-      for (const entry of actual) {
-        const image = expected.get(entry.relPath);
-        if (image?.mode !== entry.mode || image.sha !== await this.hashExistingEntry(entry)) return false;
-      }
-      return true;
+  /** Compare bytes, modes and symlinks without writing objects or initializing a store. */
+  async matchesSnapshotTree(tree: string): Promise<boolean> {
+    if (!await this.hasTreeObject(tree)) return false;
+    const expected = await this.readTreeEntries(tree);
+    const actual = await walkManagedTree(this.targetRoot);
+    if (expected.size !== actual.length) return false;
+    for (const entry of actual) {
+      const image = expected.get(entry.relPath);
+      if (image?.mode !== entry.mode || image.sha !== await this.hashExistingEntry(entry)) return false;
     }
+    return true;
+  }
 
-    /** A persisted rewind can be interrupted between files. Only its two journaled images are admissible. */
-    async assertTreeTransition(from: string, to: string): Promise<void> {
-      const before = await this.readTreeEntries(from);
-      const after = await this.readTreeEntries(to);
-      const live = new Map((await walkManagedTree(this.targetRoot)).map(e => [e.relPath, e]));
-      for (const path of new Set([...before.keys(), ...after.keys(), ...live.keys()])) {
-        const entry = live.get(path);
-        const sha = entry && await this.hashExistingEntry(entry);
-        if (![before.get(path), after.get(path)].some(image => image?.sha === sha && image?.mode === entry?.mode)) {
-          throw new RecoveryAnchorIntegrityError(`Unexpected user edits to ${path} during target transition. Preserve them and restore the journaled image before resuming.`);
-        }
+  /** A persisted rewind can be interrupted between files. Only its two journaled images are admissible. */
+  async assertTreeTransition(from: string, to: string): Promise<void> {
+    const before = await this.readTreeEntries(from);
+    const after = await this.readTreeEntries(to);
+    const live = new Map((await walkManagedTree(this.targetRoot)).map(e => [e.relPath, e]));
+    for (const path of new Set([...before.keys(), ...after.keys(), ...live.keys()])) {
+      const entry = live.get(path);
+      const sha = entry && await this.hashExistingEntry(entry);
+      if (![before.get(path), after.get(path)].some(image => image?.sha === sha && image?.mode === entry?.mode)) {
+        throw new RecoveryAnchorIntegrityError(`Unexpected user edits to ${path} during target transition. Preserve them and restore the journaled image before resuming.`);
       }
     }
+  }
 
   /** Compute exact managed-file diff between two shadow-Git tree OIDs. */
   async diffTrees(fromTree: string, toTree: string): Promise<TreeDiffResult> {

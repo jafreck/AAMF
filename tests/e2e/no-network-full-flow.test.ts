@@ -344,7 +344,7 @@ describe('deterministic no-network full flow', () => {
     expect(invocations.map(invocation => invocation.agent)).toEqual(['knowledge-builder']);
   }, 60_000);
 
-  it('restores a pending target transaction before fresh-run cleanup', async () => {
+  it('will not discard a pending target transaction or an unattributed edit to start fresh', async () => {
     const fixture = await createFixture();
     await mkdir(fixture.targetDir, { recursive: true });
     await writeFile(join(fixture.targetDir, 'baseline.ts'), 'baseline\n');
@@ -359,9 +359,15 @@ describe('deterministic no-network full flow', () => {
     const launcher = new ScriptedAgentLauncher();
     const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
     await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error' });
-    const result = await runtime.run();
-
-    expect(result.success).toBe(true);
+    await expect(runtime.run()).rejects.toThrow(/Pending transaction/);
+    expect(await readFile(join(fixture.targetDir, 'crash-only.ts'), 'utf8')).toBe('unvalidated\n');
+    expect((await changes.inspectPending())?.scopeId).toBe('phase-6-finalization');
+    // The owner moves the unrecognized edit to safety and explicitly closes the abandoned transaction.
+    const backup = join(fixture.root, 'saved-edit.ts');
+    await writeFile(backup, await readFile(join(fixture.targetDir, 'crash-only.ts')));
+    await changes.rollback('phase-6-finalization');
+    expect((await runtime.run()).success).toBe(true);
+    expect(await readFile(backup, 'utf8')).toBe('unvalidated\n');
     expect(await fileExists(join(fixture.targetDir, 'crash-only.ts'))).toBe(false);
   }, 60_000);
 });
