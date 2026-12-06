@@ -1,5 +1,5 @@
 import { chmod, mkdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1479,9 +1479,16 @@ describe('hoisted node_modules/.bin discovery', () => {
       startDirs: [nestedPkg, symlinkWorkspace, extraRoot],
     });
 
+    // A project-local TMPDIR also has real hoisted bins above the fixture.
+    const inherited: string[] = [];
+    for (let parent = env.tempDir; dirname(parent) !== parent; parent = dirname(parent)) {
+      const bin = join(parent, 'node_modules', '.bin');
+      if (existsSync(bin)) inherited.push(realpathSync(bin));
+    }
     expect(discovered.map(dir => realpathSync(dir))).toEqual([
       realpathSync(nestedBin),
       realpathSync(hoistedBin),
+      ...new Set(inherited),
       realpathSync(extraBin),
     ]);
   });

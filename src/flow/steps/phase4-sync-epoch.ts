@@ -1073,6 +1073,20 @@ export function buildSyncEpochFlow(
     }));
 
     let postTasksGateId = tasksId;
+    const requireDependencyProofs = async (flow: MigrationFlowContext, task: MigrationTask, fingerprint: string) => {
+      for (const dep of task.dependencies.filter(id => id !== task.id)) {
+        const proved = epochTaskIdSet.has(dep) ? await hasDurableIntegratedReceipt(flow, e, fingerprint, dep)
+          : flow.checkpoint.getState().completedTasks.includes(dep);
+        if (!proved || flow.checkpoint.isTaskQuarantined(dep)) throw new Error(`No durable predecessor result for ${task.id} dependency ${dep}`);
+      }
+    };
+    const requireEpochProofs = async (flow: MigrationFlowContext, active: readonly MigrationTask[]) => {
+      const fingerprint = resolvePlanFingerprint(flow);
+      for (const task of active) {
+        await requireDependencyProofs(flow, task, fingerprint);
+        if (!await hasDurableIntegratedReceipt(flow, e, fingerprint, task.id)) throw new Error(`Cannot close ${label}: no validated receipt for ${task.id}`);
+      }
+    };
     if (isReadyDag) {
       const integrateNodeIds: string[] = [];
       const maxIntegrationAttempts = Math.max(1, ctx.config.execution.maxRetriesPerTask);
@@ -1097,11 +1111,7 @@ export function buildSyncEpochFlow(
               return;
             }
             const planFingerprint = resolvePlanFingerprint(c.context);
-            for (const dep of task.dependencies.filter(id => id !== task.id)) {
-              const proved = epochTaskIdSet.has(dep) ? await hasDurableIntegratedReceipt(c.context, e, planFingerprint, dep)
-                : c.context.checkpoint.getState().completedTasks.includes(dep);
-              if (!proved || c.context.checkpoint.isTaskQuarantined(dep)) throw new Error(`Cannot dispatch ${task.id}: no durable predecessor result for ${dep}`);
-            }
+            await requireDependencyProofs(c.context, task, planFingerprint);
             if (await hasDurableIntegratedReceipt(c.context, e, planFingerprint, task.id)) {
               c.context.logger.info(
                 `${label}: skipping ${task.id} (durable matching integrated receipt present)`,
@@ -1441,11 +1451,7 @@ export function buildSyncEpochFlow(
             return;
           }
           const epochCompletionRef = makeEpochCompletionRef(c);
-          for (const task of activeTasks) {
-            if (!await hasDurableIntegratedReceipt(c.context, e, resolvePlanFingerprint(c.context), task.id)) {
-              throw new Error(`Cannot close ${label}: no validated receipt for ${task.id}`);
-            }
-          }
+          await requireEpochProofs(c.context, activeTasks);
           for (const task of activeTasks) {
             c.context.targetChanges.bindTask(task.id, targetChangeScope, executionPrefix, epochCompletionRef);
           }
@@ -2283,13 +2289,7 @@ export function buildSyncEpochFlow(
         const activeTaskIds = activeTasks.map(t => t.id);
 
         const existingCompleted = new Set(c.context.checkpoint.getState().completedTasks);
-        if (isReadyDag && !perUnitOnly) {
-          for (const task of activeTasks) {
-            if (!await hasDurableIntegratedReceipt(c.context, e, resolvePlanFingerprint(c.context), task.id)) {
-              throw new Error(`Cannot publish ${label}: no validated receipt for ${task.id}`);
-            }
-          }
-        }
+        if (isReadyDag && !perUnitOnly) await requireEpochProofs(c.context, activeTasks);
         const alreadyFinalized = activeTaskIds.length > 0
           ? (activeTaskIds.every(id => existingCompleted.has(id))
             && !(await c.context.targetChanges.getJournalEntry(targetChangeScope)))

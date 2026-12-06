@@ -273,15 +273,22 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     } });
     const state = fx.checkpoint.getState();
     state.frozenEpochPlan = [{ index: 0, levels: [0], taskIds: ['A', 'B'] }];
+    fx.ctx.phase4TaskGraph = { tasks, compilationUnits: [] };
+    const tree = await fx.targetChanges.captureSnapshotTree();
     await fx.checkpoint.initializeOpenEpoch({
       epochIndex: 0, planFingerprint: computeEpochPlanFingerprint(state.frozenEpochPlan),
-      epochBaselineTreeOid: await fx.targetChanges.captureSnapshotTree(),
+      epochBaselineTreeOid: tree,
     });
-    for (const node of ['start', 'task-A-integrate']) await fx.checkpoint.recordCompletedExecution({
+    await fx.checkpoint.recordIntegratedReceipt({
+      receiptId: 'child-B', kind: 'task', epochIndex: 0, planFingerprint: computeEpochPlanFingerprint(state.frozenEpochPlan),
+      baseTreeOid: tree, integratedTreeOid: tree, changedPaths: [], taskIds: ['B'], executionRefs: [], recordedAt: new Date().toISOString(),
+    });
+    for (const node of ['start', 'task-A-integrate', 'task-B-integrate']) await fx.checkpoint.recordCompletedExecution({
       flowId: SYNC_EPOCH_FLOW_ID, executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-0-${node}`, ownerPhase: 4, subflowKey: 'phase-4',
     });
     vi.spyOn(fx.checkpoint, 'quarantineTasks').mockRejectedValueOnce(new Error('crash before quarantine save'));
     await expect(runEpoch(fx, tasks)).rejects.toThrow('crash before quarantine save');
+    expect((await fx.checkpoint.peek())?.openEpochRecovery?.receipts.find(r => r.receiptId === 'child-B')?.stale).toBe(true);
     expect((await fx.checkpoint.peek())?.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds)
       .not.toContain(`${SYNC_EPOCH_FLOW_ID}/epoch-0-task-A-integrate`);
     await fx.checkpoint.load(fx.config.projectName);

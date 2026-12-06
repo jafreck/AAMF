@@ -353,6 +353,12 @@ export class MigrationRuntime {
             (!pending.targetPath && !prior.migrationIdentity)) {
           throw new RecoveryAnchorIntegrityError('Cannot prove the identity of the pending journal. Restore the matching checkpoint and configuration.');
         }
+        if (prior.frozenEpochPlan?.length) {
+          const fp = computeEpochPlanFingerprint(prior.frozenEpochPlan);
+          if ([prior.openEpochRecovery, prior.verifiedEpochAnchor].some(anchor => anchor && anchor.planFingerprint !== fp)) {
+            throw new RecoveryAnchorIntegrityError('Pending transaction does not match checkpoint plan identity; retaining the journal.');
+          }
+        }
         if (pending.publication?.required && pending.status !== 'published' && !this.config.target.git.enabled) {
           throw new RecoveryAnchorIntegrityError(`Pending transaction ${pending.scopeId} requires Git publication. Re-enable target.git.enabled and resume.`);
         }
@@ -1356,6 +1362,10 @@ export class MigrationRuntime {
       recovery.executionScopePrefixes.length > 0;
 
     if (isFullPhase4Epoch && hasScopedPostBatchPrefixes) {
+      const integrated = this.checkpoint.getState().acceptedWorkingTreeOid;
+      if (integrated && recovery.entry.baselineTree !== integrated) {
+        throw new RecoveryAnchorIntegrityError(`Pending post-task baseline for ${scopeId} does not match the durable integrated tree; retaining the journal.`);
+      }
       // Post-batch validation/repair/test-writer transaction rolled back to the
       // last integrated batch tree. Retain proven integrated receipts under
       // --resume=integrated and invalidate only the post-batch execution nodes.
