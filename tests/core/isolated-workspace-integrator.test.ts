@@ -10,6 +10,7 @@ import {
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
 import { IsolatedWorkspaceManager } from '../../src/core/isolated-workspace.js';
 import { SingleWriterIntegrator } from '../../src/core/single-writer-integrator.js';
+import fs from 'node:fs/promises';
 import {
   WorkspaceIsolationError,
   assertBackendIsolationEnforceable,
@@ -310,6 +311,9 @@ describe('Isolated task workspaces & single-writer integration', () => {
       candidateTreeOid: candB,
       verifiedReadPaths: ['src/lib.rs'],
       ownership: { taskId: 'task-b', declaredTargetFiles: ['src/b.rs'] },
+      revalidatePriorTask: async (r, _tree, dir) => r.taskIds.includes('task-a') &&
+        (await readFile(join(dir, 'src/lib.rs'), 'utf8')).includes('pub mod a;') &&
+        (await readFile(join(dir, 'src/a.rs'), 'utf8')).includes('pub fn a()'),
       executionRefs: [],
       revalidateCombinedTree: async (_oid, checkDir) => {
         revalidatedCombined = true;
@@ -492,6 +496,74 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual([]);
   });
 
+    it.each(['save-before-displace', 'save-before-install', 'crash-before-displace'] as const)('never overwrites an editor save or misattributes private staging: %s', async fault => {
+      const fx = await setupFixture();
+      const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+      const path = join(fx.targetDir, 'src/lib.rs');
+      await writeFile(join(ws.targetDir, 'src/lib.rs'), 'worker');
+      await chmod(join(ws.targetDir, 'src/lib.rs'), 0o755);
+      const candidate = await ws.captureTree();
+      const rename = fs.rename.bind(fs), link = fs.link.bind(fs);
+      const renamer = vi.spyOn(fs, 'rename').mockImplementation(async (src, dst) => {
+        if (src === path && fault === 'crash-before-displace') throw new Error('hard stop before displacement');
+        if (src === path && fault === 'save-before-displace') await writeFile(path, 'operator');
+        return rename(src, dst);
+      });
+      const installer = vi.spyOn(fs, 'link').mockImplementation(async (src, dst) => {
+        if (dst === path && fault === 'save-before-install') await writeFile(path, 'operator');
+        return link(src, dst);
+      });
+      try {
+        await expect(fx.integrator.integrate({ taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, executionRefs: [],
+          ownership: { taskId: 'task-a', declaredTargetFiles: ['src/lib.rs'] }, baseTreeOid: fx.baseTreeOid, candidateTreeOid: candidate,
+        })).rejects.toThrow(/hard stop|Unexpected user edits/);
+      } finally { renamer.mockRestore(); installer.mockRestore(); }
+      const wal = (await fx.targetChanges.inspectPending())!;
+      const handoff = join(fx.stateDir, 'target-handoffs', wal.provisional!.operationId!);
+      expect(await readFile(join(handoff, 'prepared'), 'utf8')).toBe('worker');
+      expect(await fs.readdir(join(fx.targetDir, 'src'))).toEqual(['lib.rs']);
+      if (fault !== 'crash-before-displace') {
+        expect(await readFile(path, 'utf8')).toBe('operator');
+        await expect(fx.targetChanges.recoverPending()).rejects.toThrow(/Unexpected user edits/);
+        // Follow the operator recovery path while retaining both displaced versions.
+        await fs.rename(path, join(fx.root, 'operator-backup'));
+        for (const name of await fs.readdir(handoff)) {
+          if (name !== 'prepared') await fs.rename(join(handoff, name), join(fx.root, `backup-${name}`));
+        }
+        await writeFile(path, '// base lib\n');
+        expect(await readFile(join(fx.root, 'operator-backup'), 'utf8')).toBe('operator');
+      }
+      expect((await fx.targetChanges.recoverPending())?.outcome).toBe('rolled-back');
+      expect((await fx.targetChanges.recoverPending())?.outcome).toBe('rolled-back');
+      expect(await fx.targetChanges.matchesSnapshotTree(fx.baseTreeOid)).toBe(true);
+    });
+
+    it('revalidates verified-but-unchanged inputs, not disjoint reads, on a fresh writer base', async () => {
+      const fx = await setupFixture();
+      const first = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+      await writeFile(join(first.targetDir, 'src/a.rs'), 'A');
+      expect((await fx.integrator.integrate({ taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, executionRefs: [],
+        ownership: { taskId: 'task-a', declaredTargetFiles: ['src/a.rs'] }, verifiedReadPaths: ['src/lib.rs'],
+        baseTreeOid: fx.baseTreeOid, candidateTreeOid: await first.captureTree(),
+      })).status).toBe('integrated');
+      let rechecks = 0;
+      for (const [id, file] of [['task-b', 'src/b.rs'], ['task-c', 'src/lib.rs']] as const) {
+        const base = fx.checkpoint.getState().openEpochRecovery!.integratedTreeOid;
+        const ws = await fx.workspaces.createWorkspace(id, base);
+        await writeFile(join(ws.targetDir, file), id);
+        const result = await fx.integrator.integrate({ taskId: id, epochIndex: 0, planFingerprint: fx.planFp, executionRefs: [],
+          ownership: { taskId: id, declaredTargetFiles: [file] }, verifiedReadPaths: [file], baseTreeOid: base, candidateTreeOid: await ws.captureTree(),
+          revalidatePriorTask: async (receipt, _oid, dir) => {
+            rechecks++;
+            expect(receipt.taskIds).toEqual(['task-a']);
+            return await readFile(join(dir, 'src/lib.rs'), 'utf8') === '// base lib\n';
+          },
+        });
+        expect(result.status).toBe(id === 'task-b' ? 'integrated' : 'stale-revalidation-failed');
+        expect(rechecks).toBe(id === 'task-b' ? 0 : 1);
+      }
+      expect(await readFile(join(fx.targetDir, 'src/lib.rs'), 'utf8')).toBe('// base lib\n');
+    });
   it('does not traverse a substituted private root before runtime wiring or materialization', async () => {
     const fx = await setupFixture();
     const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
@@ -501,6 +573,31 @@ describe('Isolated task workspaces & single-writer integration', () => {
     await expect(fx.targetChanges.materializeTreeToDirectory(fx.baseTreeOid, ws.targetDir)).rejects.toThrow(/Unsafe private workspace/);
     expect(await readFile(join(fx.sourceDir, 'orig.c'), 'utf8')).toContain('return 42');
     expect(await fileExists(join(fx.sourceDir, 'src/lib.rs'))).toBe(false);
+  });
+
+  it('recovers an interrupted deletion of a symlink without touching its referent or a lookalike staging file', async () => {
+    const fx = await setupFixture();
+    const linkPath = join(fx.targetDir, 'src/alias.rs');
+    await symlink('lib.rs', linkPath);
+    await writeFile(join(fx.targetDir, '.aamf-write-operator'), 'not runtime staging');
+    const base = await fx.targetChanges.captureSnapshotTree();
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: fx.planFp, epochBaselineTreeOid: base });
+    const ws = await fx.workspaces.createWorkspace('task-a', base);
+    await rm(join(ws.targetDir, 'src/alias.rs'));
+    const rename = fs.rename.bind(fs);
+    const interrupt = vi.spyOn(fs, 'rename').mockImplementation(async (src, dst) => {
+      await rename(src, dst);
+      if (src === linkPath) throw new Error('after removal');
+    });
+    try {
+      await expect(fx.integrator.integrate({ taskId: 'task-a', epochIndex: 0, baseTreeOid: base, candidateTreeOid: await ws.captureTree(),
+        ownership: { taskId: 'task-a', declaredTargetFiles: ['src/alias.rs'] }, planFingerprint: fx.planFp, executionRefs: [],
+      })).rejects.toThrow('after removal');
+    } finally { interrupt.mockRestore(); }
+    await fx.targetChanges.recoverPending();
+    expect(await readlink(linkPath)).toBe('lib.rs');
+    expect(await readFile(join(fx.targetDir, '.aamf-write-operator'), 'utf8')).toBe('not runtime staging');
+    expect(await fx.targetChanges.matchesSnapshotTree(base)).toBe(true);
   });
 
   it('supports exclusive broad repair touching shared barrels/siblings and flags impacted receipts for recheck', async () => {

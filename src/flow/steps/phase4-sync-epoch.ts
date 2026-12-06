@@ -21,6 +21,9 @@ import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core
 import { IsolatedWorkspaceManager, type IsolatedTaskWorkspace } from '../../core/isolated-workspace.js';
 import { resolveCommandPath, spawnWithTimeout } from '../../util/process.js';
 import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
+import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
+import type { EpochSeal } from '../../core/target-change-set.js';
+import { resolve } from 'node:path';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
@@ -57,6 +60,7 @@ import {
   runParityRecheckAttempt,
   runParityResolveAttempt,
   runParitySubstep,
+  verifyPrivateParity,
   runTestWriterSubstep,
   runTrackedPhase4TaskSubstep,
   splitTasksIntoSafeParallelBatches,
@@ -824,6 +828,18 @@ export function buildSyncEpochFlow(
     : undefined;
   const allEpochTasks = epochs.flatMap(ep => ep.tasks);
   const taskById = new Map(allEpochTasks.map(t => [t.id, t]));
+  const verifyTaskOnTree = async (flow: MigrationFlowContext, task: MigrationTask, tree: string, priorTree: string, signal: AbortSignal) => {
+    if (isStubsTask(task)) {
+      // Stubs have no parity contract: retain byte/mode equality for their implementation.
+      const owned = new Set(task.targetFiles.map(path => resolve(flow.config.target.outputPath, path)));
+      const touched = (await flow.targetChanges.diffTrees(priorTree, tree)).allChanged;
+      return !touched.length || (owned.size > 0 && touched.every(path => !owned.has(resolve(flow.config.target.outputPath, path))));
+    }
+    const workspace = await workspaceManager!.createWorkspace(task.id, tree);
+    try {
+      return await verifyPrivateParity(flow, task, signal, workspace) && await workspace.captureTree() === tree;
+    } finally { await workspace.cleanup(); }
+  };
   const totalCompilationUnits = new Set(
     allEpochTasks.map(t => t.compilationUnit).filter((u): u is string => Boolean(u)),
   ).size;
@@ -1283,6 +1299,13 @@ export function buildSyncEpochFlow(
                     unknownWritePolicy: task.targetFiles.length === 0 ? 'exclusive-revalidate' : 'reject',
                   },
                   executionRefs: [integrateCompletionRef],
+                  revalidatePriorTask: async (receipt, tree) => {
+                    for (const id of receipt.taskIds) {
+                      const previous = taskById.get(id);
+                      if (!previous || !await verifyTaskOnTree(c.context, previous, tree, receipt.validatedTreeOid ?? receipt.integratedTreeOid, c.signal)) return false;
+                    }
+                    return true;
+                  },
                   revalidateCombinedTree: async (combinedTreeOid, checkDir) => {
                     // 1. Run deterministic runtime module wiring on the combined check tree
                     await syncTargetModuleTree(
@@ -2367,6 +2390,34 @@ export function buildSyncEpochFlow(
           ),
         ];
         const cpBeforeCommit = c.context.checkpoint.getState();
+        let epochSeal: EpochSeal | undefined;
+        if (isReadyDag && !alreadyFinalized) {
+          const open = cpBeforeCommit.openEpochRecovery;
+          if (open) requireCleanReceiptLineage(open, new Set(cpBeforeCommit.quarantinedTasks?.map(q => q.taskId)));
+          const integratedTreeOid = open?.integratedTreeOid ?? cpBeforeCommit.verifiedEpochAnchor?.treeOid;
+          if (!integratedTreeOid) throw new Error(`Cannot certify ${label} without a durable integration base.`);
+          const candidateTreeOid = await c.context.targetChanges.captureSnapshotTree();
+          const reverifiedTaskIds: string[] = [];
+          if (candidateTreeOid !== integratedTreeOid) {
+            // Test writers, convergence and milestone oracles all run inside the
+            // post-task WAL. Their changes may affect unbounded cross-epoch reads.
+            const ids = new Set([...activeTaskIds, ...cpBeforeCommit.completedTasks]);
+            for (const id of ids) {
+              const verifiedTask = taskById.get(id);
+              if (!verifiedTask || !await verifyTaskOnTree(c.context, verifiedTask, candidateTreeOid, integratedTreeOid, c.signal)) {
+                throw new Error(`Cannot certify ${label}: final candidate failed parity for ${id}. No publication was accepted. ` +
+                  `Back up post-task edits, restore integrated tree ${integratedTreeOid} from the shadow store, then --resume.`);
+              }
+              reverifiedTaskIds.push(id);
+            }
+          }
+          epochSeal = { epochIndex: e, planFingerprint: resolvePlanFingerprint(c.context), integratedTreeOid, candidateTreeOid,
+            receipts: activeTaskIds.map(taskId => {
+              const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
+              if (!receipt) throw new Error(`Missing validated receipt for ${taskId} during ${label} seal.`);
+              return { taskId, receiptId: receipt.receiptId };
+            }), reverifiedTaskIds };
+        }
         const epochBaselineTreeOid = !perUnitOnly
           ? (cpBeforeCommit.openEpochRecovery?.epochBaselineTreeOid ?? (isMultiBatch ? cpBeforeCommit.epochBaselineTreeOid : undefined))
           : undefined;
@@ -2415,7 +2466,7 @@ export function buildSyncEpochFlow(
             ownerPhase: 4,
             subflowKey: 'phase-4',
           },
-          epochBaselineTreeOid ? { diffBaselineTree: epochBaselineTreeOid } : undefined,
+          { diffBaselineTree: epochBaselineTreeOid, epochSeal },
         );
         c.context.logger.event({ type: 'epoch-sync-released', epoch: e, duration: 0 });
         await c.context.progress.appendEpochLifecycle({ epoch: e, milestone: 'sync-released' });

@@ -19,6 +19,7 @@ import { computeEpochPlanFingerprint } from '../../core/checkpoint.js';
 import {
   resolveCanonicalPath,
   type TransactionAcceptResult,
+  type EpochSeal,
   type TransactionCompletionRef,
 } from '../../core/target-change-set.js';
 import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
@@ -252,6 +253,11 @@ export async function publishAcceptedTransaction(
     }
     const allowEmpty = options?.allowEmpty ?? entry.publication?.allowEmpty ?? false;
     const changedPaths = entry.changedPaths ?? [];
+    const alreadyCommitted = await ctx.targetChanges.provenPublicationCommit(entry);
+    if (alreadyCommitted) {
+      await ctx.targetChanges.markPublished(scopeId, alreadyCommitted);
+      return alreadyCommitted;
+    }
 
     try {
       await ensureGitRepositoryReady(ctx);
@@ -260,7 +266,10 @@ export async function publishAcceptedTransaction(
     }
 
     // Stage ONLY the exact paths in the accepted transaction diff (excluding .gitignore'd paths).
-    const stageablePaths = await filterIgnoredPaths(ctx, changedPaths);
+    const removed = await runGit(ctx, ['diff', '--cached', '--no-renames', '--diff-filter=D', '--name-only', '-z']);
+    if (!removed.success) throw new GitPublicationError(scopeId, 'unable to inspect staged deletions');
+    const deletions = new Set(removed.stdout.split('\0').filter(Boolean));
+    const stageablePaths = await filterIgnoredPaths(ctx, changedPaths.filter(path => !deletions.has(path)));
     const chunkSize = 200;
     for (let i = 0; i < stageablePaths.length; i += chunkSize) {
       const chunk = stageablePaths.slice(i, i + chunkSize);
@@ -276,20 +285,9 @@ export async function publishAcceptedTransaction(
     }
     const stagedCount = staged.stdout.split('\n').filter(Boolean).length;
 
-    // Crash-recovery idempotency: if a crash occurred immediately after `git commit`
-    // succeeded but before `markPublished` wrote to the journal, avoid duplicating the commit.
-    if (stagedCount === 0) {
-      const headSubject = await runGit(ctx, ['log', '-1', '--pretty=%s']);
-      if (headSubject.success && headSubject.stdout.trim() === commitMessage) {
-        const headSha = await runGit(ctx, ['rev-parse', 'HEAD']);
-        const sha = headSha.success ? headSha.stdout.trim() : undefined;
-        await ctx.targetChanges.markPublished(scopeId, sha);
-        return sha;
-      }
-      if (!allowEmpty) {
-        await ctx.targetChanges.markPublished(scopeId, undefined);
-        return undefined;
-      }
+    if (stagedCount === 0 && !allowEmpty) {
+      await ctx.targetChanges.markPublished(scopeId, undefined);
+      return undefined;
     }
 
     const commitArgs = allowEmpty && stagedCount === 0
@@ -329,6 +327,8 @@ export async function finalizeAcceptedTransaction(
     completionRef?: TransactionCompletionRef;
     isAlreadyCompleted?: () => boolean;
     diffBaselineTree?: string;
+    validatedTaskIds?: string[];
+    epochSeal?: EpochSeal;
   },
 ): Promise<TransactionAcceptResult | undefined> {
   const existingEntry = await ctx.targetChanges.getJournalEntry(scopeId);
@@ -356,6 +356,8 @@ export async function finalizeAcceptedTransaction(
         : {}),
       ...(resolvedCompletionRef ? { completionRef: resolvedCompletionRef } : {}),
       ...(options.diffBaselineTree ? { diffBaselineTree: options.diffBaselineTree } : {}),
+      validatedTaskIds: options.validatedTaskIds,
+      epochSeal: options.epochSeal,
     },
   );
   if (shouldPublish) {
@@ -417,7 +419,7 @@ export async function finalizeEpochTransaction(
   taskIds: string[],
   onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
   completionRef?: TransactionCompletionRef,
-  options?: { diffBaselineTree?: string },
+  options?: { diffBaselineTree?: string; epochSeal?: EpochSeal },
 ): Promise<TransactionAcceptResult | undefined> {
   const taskList = taskIds.join(', ');
   return finalizeAcceptedTransaction(ctx, scopeId, {
@@ -426,6 +428,8 @@ export async function finalizeEpochTransaction(
     onBeforeRelease,
     completionRef,
     diffBaselineTree: options?.diffBaselineTree,
+    validatedTaskIds: taskIds,
+    epochSeal: options?.epochSeal,
     isAlreadyCompleted: () => {
       if (taskIds.length === 0) return false;
       const completed = new Set(ctx.checkpoint.getState().completedTasks);
