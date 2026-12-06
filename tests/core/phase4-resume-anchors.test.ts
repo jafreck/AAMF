@@ -709,10 +709,13 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
   it.each(['integrated', 'epoch'] as const)('finishes a real interrupted replacement using its displaced preimage under --resume=%s', async mode => {
     const fx = await setupRuntimeFixture({ gitEnabled: false });
     const file = join(fx.targetDir, 'lib.rs');
+    const alias = join(fx.targetDir, 'alias.rs');
+    await fs.symlink('lib.rs', alias);
     const baseline = await fx.targetChanges.captureSnapshotTree();
     await fx.checkpoint.load('dual-recovery-test', { fresh: true });
     await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: 'fixture', epochBaselineTreeOid: baseline });
     await writeFile(file, 'integrated replacement');
+    await rm(alias);
     await fx.checkpoint.recordIntegratedReceipt({ epochIndex: 0, kind: 'task', planFingerprint: 'fixture',
       baseTreeOid: baseline, integratedTreeOid: await fx.targetChanges.captureSnapshotTree(), taskIds: ['t'], executionRefs: [],
       changedPaths: ['lib.rs'], receiptId: 't', recordedAt: new Date().toISOString() });
@@ -731,6 +734,7 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     interrupt.mockRestore();
     expect(await fileExists(file)).toBe(false);
     await run(mode);
+    expect(await fs.readlink(alias)).toBe('lib.rs');
     expect(await fx.targetChanges.matchesSnapshotTree(baseline)).toBe(true);
     expect((await fx.checkpoint.peek())?.openEpochRecovery).toBeUndefined();
   });

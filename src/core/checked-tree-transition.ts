@@ -26,6 +26,13 @@ async function ensureDirs(root: string, directory: string): Promise<void> {
     await fs.mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'EEXIST') throw error; });
     if (!(await fs.lstat(path)).isDirectory()) throw new Error(`Unsafe transition directory: ${path}`);
   }
+
+}
+
+async function installWithoutReplacement(source: string, dest: string): Promise<void> {
+  // macOS link(2) follows source symlinks; symlink(2) installs the bytes without replacement.
+  if ((await fs.lstat(source)).isSymbolicLink()) await fs.symlink(await fs.readlink(source, { encoding: 'buffer' }), dest);
+  else await fs.link(source, dest);
 }
 
 /**
@@ -93,14 +100,14 @@ export async function transitionFiles(options: {
       await fs.rename(dest, held);
       if (!same(await imageOf(held), a)) {
         // Put the operator's file back only if nobody filled the name meanwhile.
-        await fs.link(held, dest).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'EEXIST') throw error; });
+        await installWithoutReplacement(held, dest).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'EEXIST') throw error; });
         fail(path);
       }
     }
     if (b) {
       const st = await fs.lstat(dest).catch(error => { if (!missing(error)) throw error; });
       if (st?.isDirectory()) await fs.rmdir(dest); // never recursively delete operator files
-      await fs.link(prepared, dest).catch((error: NodeJS.ErrnoException) => {
+      await installWithoutReplacement(prepared, dest).catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'EEXIST') fail(path);
         throw error;
       });
