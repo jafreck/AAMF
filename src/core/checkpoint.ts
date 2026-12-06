@@ -98,6 +98,10 @@ export interface IntegratedReceipt {
   integratedTreeOid: string;
   /** Managed paths changed by this receipt (relative to targetRoot). */
   changedPaths: string[];
+  /** Undefined means the verifier's target reads were unbounded, not an empty read set. */
+  validationPaths?: string[];
+  /** Most recent exact tree on which this task was reverified. */
+  validatedTreeOid?: string;
   /** Task IDs provably integrated by this receipt (NOT yet completedTasks). */
   taskIds: string[];
   /** Native Cadre execution refs provably satisfied by this receipt. */
@@ -130,6 +134,7 @@ export interface VerifiedEpochAnchor {
 /** Durable integrated state for the currently open (unverified, unpublished) Phase 4 epoch. */
 export interface OpenEpochRecoveryState {
   rewindPending?: boolean;
+  rewindOperationId?: string;
   eligibilityAtStart?: {
     quarantined: QuarantinedTaskRecord[];
     blocked: string[];
@@ -456,6 +461,7 @@ export class CheckpointManager {
   ): Promise<CheckpointState> {
     if (options.readOnly) {
       const stored = await this.readStoredState();
+      if (stored && options.expectedIdentity) this.validateMigrationIdentity(stored, options.expectedIdentity);
       this.state = stored ?? this.buildInitialState(projectName, options.expectedIdentity);
       return this.state;
     }

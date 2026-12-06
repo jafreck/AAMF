@@ -47,6 +47,7 @@ export interface IntegrationCandidate {
     combinedTreeOid: string,
     materializedCheckDir: string,
   ) => Promise<{ ok: boolean; error?: string }>;
+  revalidatePriorTask?: (receipt: IntegratedReceipt, treeOid: string, privateDir: string) => Promise<boolean>;
   /** Optional deterministic runtime module-wiring callback (e.g. syncTargetModuleTree) run by the single writer. */
   syncModuleWiring?: (canonicalTargetDir: string) => Promise<void>;
 }
@@ -89,6 +90,11 @@ export interface ExclusiveRepairResult {
   receipt: IntegratedReceipt;
 }
 
+/** Unknown reads include negative lookups; only an explicitly complete footprint proves disjointness. */
+export function receiptNeedsValidation(receipt: IntegratedReceipt, changes: readonly string[]): boolean {
+  return changes.length > 0 && (!receipt.validationPaths || changes.some(path => receipt.validationPaths!.includes(path)));
+}
+
 /** Replays the exact provisional transition written before promotion; never completes epoch tasks. */
 export async function checkpointProvisionalAcceptance(checkpoint: CheckpointManager, entry: TransactionJournalEntry): Promise<IntegratedReceipt> {
   const intent = entry.provisional;
@@ -103,11 +109,17 @@ export async function checkpointProvisionalAcceptance(checkpoint: CheckpointMana
     // Read sets are unproven for a broad repair, including transitive consumers.
     await checkpoint.invalidateIntegratedReceipts(open.receipts.filter(r => r.kind !== 'repair').map(r => r.receiptId), intent.repairId!);
   }
+  for (const id of intent.revalidatedReceiptIds ?? []) {
+    const previous = open.receipts.find(r => r.receiptId === id && !r.stale && r.kind === 'task');
+    if (!previous) throw new RecoveryAnchorIntegrityError(`Missing revalidated prior receipt ${id}; retain the WAL.`);
+    previous.validatedTreeOid = intent.intendedTree;
+  }
   const receipt: IntegratedReceipt = {
     receiptId: entry.scopeId, kind: intent.kind, epochIndex: intent.epochIndex, planFingerprint: intent.planFingerprint,
     baseTreeOid: entry.baselineTree, integratedTreeOid: intent.intendedTree, changedPaths: entry.changedPaths ?? [],
     taskIds: intent.kind === 'task' ? entry.taskIds : [], executionRefs: intent.kind === 'task' ? intent.executionRefs : [],
     recordedAt: entry.createdAt,
+    ...(intent.kind === 'task' ? { validationPaths: intent.validationPaths, validatedTreeOid: intent.intendedTree } : {}),
   };
   await checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: entry.gitFingerprint });
   for (const ref of receipt.executionRefs) await checkpoint.recordCompletedExecution(ref);
@@ -365,9 +377,29 @@ export class SingleWriterIntegrator {
     const integrationScopeId = `phase-4-epoch-${candidate.epochIndex}-task-${candidate.taskId}`;
     const finalIntegratedTreeOid = candidate.syncModuleWiring
       ? await this.editPrivateTree(combinedTreeOid, candidate.syncModuleWiring) : combinedTreeOid;
+    const delta = (await this.targetChanges.diffTrees(currentIntegratedTreeOid, finalIntegratedTreeOid)).allChanged;
+    const prior = open.receipts.filter(r => r.kind === 'task' && !r.stale && !r.taskIds.includes(candidate.taskId) && receiptNeedsValidation(r, delta));
+    if (prior.length) {
+      const check = candidate.revalidatePriorTask;
+      const fail = (r: IntegratedReceipt): IntegrationOutcome => ({
+        status: 'stale-revalidation-failed', currentIntegratedTreeOid, driftedPaths: delta,
+        reason: `Cannot preserve validation for ${r.taskIds.join(', ')} on the proposed tree. Revalidate affected tasks or use staged scheduling.`,
+      });
+      if (!check) return fail(prior[0]!);
+      const dir = join(this.verifyTmpRoot, `prior-${randomUUID()}`);
+      await this.targetChanges.materializeTreeToDirectory(finalIntegratedTreeOid, dir);
+      try {
+        for (const r of prior) {
+          if (!await check(r, finalIntegratedTreeOid, dir) || await this.targetChanges.captureSnapshotTreeFrom(dir) !== finalIntegratedTreeOid) return fail(r);
+        }
+      } finally { await rm(dir, { recursive: true, force: true }); }
+    }
+    const validationPaths = candidate.verifiedReadPaths === undefined ? undefined :
+      [...new Set([...declaredOwned, ...allowedShared, ...workerChangedPaths, ...normalizeDeclaredPaths(this.targetRoot, candidate.verifiedReadPaths)])].sort();
     const receipt = await this.promote(integrationScopeId, currentIntegratedTreeOid, [candidate.taskId], {
       kind: 'task', intendedTree: finalIntegratedTreeOid, epochIndex: candidate.epochIndex,
-      planFingerprint: candidate.planFingerprint, executionRefs: candidate.executionRefs,
+      planFingerprint: candidate.planFingerprint, executionRefs: candidate.executionRefs, validationPaths,
+      revalidatedReceiptIds: prior.map(r => r.receiptId),
     });
 
     return {
@@ -418,13 +450,13 @@ export class SingleWriterIntegrator {
     if (this.requireOpenEpoch(intent).integratedTreeOid !== base) throw new RecoveryAnchorIntegrityError('Durable integration base changed.');
     const ref = intent.executionRefs[0];
     const wal = await this.targetChanges.begin(scopeId, {
-      expectedBaseline: base, provisional: intent, taskIds, executionScopePrefix: ref?.executionId, completionRef: ref,
+      expectedBaseline: base, provisional: { ...intent, operationId: randomUUID() }, taskIds, executionScopePrefix: ref?.executionId, completionRef: ref,
     });
     if (wal.baselineTree !== base || wal.provisional?.intendedTree !== intent.intendedTree) {
       throw new RecoveryAnchorIntegrityError(`Unexpected promotion baseline for ${scopeId}; retain its journal.`);
     }
     await this.assertCanonicalTargetSafe(scopeId);
-    await this.targetChanges.applyTreeDelta(base, intent.intendedTree);
+    await this.targetChanges.transitionSnapshotTree(base, intent.intendedTree, wal.provisional.operationId!);
     await this.targetChanges.accept(scopeId);
     const receipt = await checkpointProvisionalAcceptance(this.checkpoint, (await this.targetChanges.getJournalEntry(scopeId))!);
     await this.targetChanges.release(scopeId);

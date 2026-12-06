@@ -354,8 +354,7 @@ export class MigrationRuntime {
           }
         : undefined;
     await this.checkpoint.load(this.config.projectName, {
-      fresh: !this.resume && !impliedResume,
-      reuseKb: this.config.kb.reuse,
+      ...(this.dryRun ? { readOnly: true } : { fresh: !this.resume && !impliedResume, reuseKb: this.config.kb.reuse }),
       ...(expectedIdentity ? { expectedIdentity } : {}),
     });
     if (startupTargetChanges) {
@@ -381,14 +380,14 @@ export class MigrationRuntime {
     }
 
     // Apply --from-phase reset before anything else
-    if (this.fromPhase !== undefined) {
+    if (!this.dryRun && this.fromPhase !== undefined) {
       await this.checkpoint.resetFromPhase(this.fromPhase, nodeIdToPhase);
     }
 
     // Initialize progress
-    if (!this.resume && !impliedResume) {
+    if (!this.dryRun && !this.resume && !impliedResume) {
       await this.progress.initialize(this.config);
-    } else {
+    } else if (!this.dryRun) {
       // Reconstruct progress state from checkpoint on resume
       const state = this.checkpoint.getState();
       this.progress.reconstructFromCheckpoint(state);
@@ -410,7 +409,6 @@ export class MigrationRuntime {
           this.logger.warn(`Dry-run preflight issue: ${err}`);
         }
       }
-      await this.progress.appendEvent('Dry run — validation only');
       return {
         success: true,
         status: 'completed',
@@ -1460,9 +1458,9 @@ export class MigrationRuntime {
         const openEpochTaskIds = [...new Set([...planEpochTasks, ...openEpoch.integratedTaskIds])];
         const extraPrefixes = openEpoch.receipts.flatMap(r => r.executionRefs.map(ref => ref.executionId));
         openEpoch.rewindPending = true;
+        openEpoch.rewindOperationId ??= randomUUID();
         await this.checkpoint.save(state);
-        await ctx.targetChanges.assertTreeTransition(openEpoch.integratedTreeOid, baselineOid);
-        await ctx.targetChanges.restoreSnapshotTree(baselineOid);
+        await ctx.targetChanges.transitionSnapshotTree(openEpoch.integratedTreeOid, baselineOid, openEpoch.rewindOperationId);
         await ctx.targetIndexer?.invalidate();
         await this.checkpoint.invalidateOpenEpochScope(
           {
