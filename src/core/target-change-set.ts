@@ -8,7 +8,6 @@ import {
   readdir,
   readlink,
   realpath,
-  rename,
   rm,
   symlink,
   writeFile,
@@ -130,6 +129,9 @@ export interface TransactionCompletionRef {
 
 export interface TransactionJournalEntry {
   provisional?: {
+    operationId?: string;
+    validationPaths?: string[];
+    revalidatedReceiptIds?: string[];
     kind: 'task' | 'repair';
     epochIndex: number;
     planFingerprint: string;
@@ -614,7 +616,7 @@ export class TargetChangeSetManager {
     await mkdir(this.targetRoot, { recursive: true });
     if (entry.provisional) {
       await this.validatePendingGit(entry);
-      await this.applyTreeDelta(entry.provisional.intendedTree, entry.baselineTree);
+      await this.reversePromotion(entry);
     } else await this.restoreSnapshotTree(entry.baselineTree);
     await rm(this.journalPath(scopeId), { force: true });
     this.deleteBindings(scopeId);
@@ -677,7 +679,7 @@ export class TargetChangeSetManager {
     const expected = entry.status === 'active' ? entry.baselineTree : entry.candidateTree!;
     await this.validatePendingGit(entry);
     if (entry.status === 'active' && entry.provisional) {
-      await this.applyTreeDelta(entry.provisional.intendedTree, expected);
+      await this.reversePromotion(entry);
     } else if (!await this.matchesSnapshotTree(expected)) {
       throw new RecoveryAnchorIntegrityError(
         `Unexpected managed edits during pending ${entry.status} transaction ${entry.scopeId}. ` +
@@ -789,18 +791,10 @@ export class TargetChangeSetManager {
     return true;
   }
 
-  /** A persisted rewind can be interrupted between files. Only its two journaled images are admissible. */
-  async assertTreeTransition(from: string, to: string): Promise<void> {
-    const before = await this.readTreeEntries(from);
-    const after = await this.readTreeEntries(to);
-    const live = new Map((await walkManagedTree(this.targetRoot)).map(e => [e.relPath, e]));
-    for (const path of new Set([...before.keys(), ...after.keys(), ...live.keys()])) {
-      const entry = live.get(path);
-      const sha = entry && await this.hashExistingEntry(entry);
-      if (![before.get(path), after.get(path)].some(image => image?.sha === sha && image?.mode === entry?.mode)) {
-        throw new RecoveryAnchorIntegrityError(`Unexpected user edits to ${path} during target transition. Preserve them and restore the journaled image before resuming.`);
-      }
-    }
+  private async reversePromotion(entry: TransactionJournalEntry): Promise<void> {
+    const intent = entry.provisional!;
+    const operation = intent.operationId ?? createHash('sha256').update(JSON.stringify([entry.scopeId, entry.createdAt, entry.baselineTree])).digest('hex');
+    await this.transitionSnapshotTree(intent.intendedTree, entry.baselineTree, operation);
   }
 
   /** Compute exact managed-file diff between two shadow-Git tree OIDs. */
@@ -1160,41 +1154,6 @@ export class TargetChangeSetManager {
     if (isAbsolute(link) || /[\\:]/.test(link) || link.split('/').includes('..') || !files.has(referent)) {
       throw new UnsupportedTargetEntryError(path, 'symlink has no proven private file referent; use staged scheduling or replace the link');
     }
-  }
-
-  /** Only change journaled paths; never delete an unrelated file or directory to make room. */
-  async applyTreeDelta(from: string, to: string): Promise<void> {
-    await this.assertTreeTransition(from, to);
-    const before = await this.readTreeEntries(from);
-    const after = await this.readTreeEntries(to);
-    const paths = (await this.diffTrees(from, to)).allChanged.sort((a, b) => Number(after.has(a)) - Number(after.has(b)));
-    for (const path of paths) {
-      const abs = join(this.targetRoot, path);
-      let parent = this.targetRoot;
-      for (const component of path.split('/').slice(0, -1)) {
-        parent = join(parent, component);
-        const dir = await lstat(parent).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'ENOENT') throw e; });
-        if (dir && !dir.isDirectory()) throw new RecoveryAnchorIntegrityError(`Unsafe parent directory for ${path}`);
-        if (!dir && after.has(path)) await mkdir(parent);
-      }
-      const st = await lstat(abs).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'ENOENT') throw e; });
-      if (st && !st.isFile() && !st.isSymbolicLink()) throw new RecoveryAnchorIntegrityError(`Cannot replace directory or special entry ${path}`);
-      const mode = st && (st.isSymbolicLink() ? '120000' : (st.mode & 0o111) !== 0 ? '100755' : '100644');
-      const sha = mode && await this.hashExistingEntry({ absPath: abs, relPath: path, mode, kind: mode === '120000' ? 'symlink' : 'file' });
-      const next = after.get(path);
-      if (next?.mode === mode && next?.sha === sha) continue;
-      const prior = before.get(path);
-      if (prior?.mode !== mode || prior?.sha !== sha) throw new RecoveryAnchorIntegrityError(`Unexpected preimage for ${path}; refusing promotion`);
-      if (!next) { await rm(abs); continue; }
-      const bytes = await this.runShadowGit(['cat-file', 'blob', next.sha]);
-      const staging = join(dirname(abs), `.aamf-write-${randomUUID()}`);
-      try {
-        if (next.mode === '120000') await symlink(bytes, staging);
-        else await writeFile(staging, bytes, { flag: 'wx', mode: next.mode === '100755' ? 0o755 : 0o644 });
-        await rename(staging, abs);
-      } finally { await rm(staging, { force: true }); }
-    }
-    if (!await this.matchesSnapshotTree(to)) throw new RecoveryAnchorIntegrityError('Unexpected managed edits during promotion; retaining WAL.');
   }
 
   /** Capture a fingerprint of the target repo's Git metadata (without mutating it). */

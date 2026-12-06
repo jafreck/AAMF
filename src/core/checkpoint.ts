@@ -98,6 +98,10 @@ export interface IntegratedReceipt {
   integratedTreeOid: string;
   /** Managed paths changed by this receipt (relative to targetRoot). */
   changedPaths: string[];
+  /** Undefined means the verifier's target reads were unbounded, not an empty read set. */
+  validationPaths?: string[];
+  /** Most recent exact tree on which this task was reverified. */
+  validatedTreeOid?: string;
   /** Task IDs provably integrated by this receipt (NOT yet completedTasks). */
   taskIds: string[];
   /** Native Cadre execution refs provably satisfied by this receipt. */
