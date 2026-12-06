@@ -230,7 +230,7 @@ Both servers shut down cleanly in a `finally` block when the run finishes or abo
 ### Checkpointing, Crash Recovery & Locking
 
 - **Native Cadre snapshots:** Execution state is persisted to `state/checkpoint.json` (with `state/checkpoint.backup.json` fallback) after phase, epoch, and task boundaries. Resume with `npx aamf migrate -c migration.config.json --resume` or restart selectively with `--from-phase N`.
-- **Shadow-Git crash recovery:** On startup, any uncommitted/unaccepted shadow-Git transaction left by an abrupt crash is automatically rolled back and its target KB invalidated before resuming.
+- **Shadow-Git dual recovery:** Phase 4 pins a verified epoch baseline (at Phase 4 entry and after each finalized epoch) alongside durable integrated receipts inside an open epoch. On resume, `--resume` / `--resume=integrated` (default) retains proven integrated work without prematurely marking tasks complete or publishing Git commits, while `--resume=epoch` abandons only the open epoch and restores the last verified epoch baseline without rewriting user Git history. Accepted/published final epoch transactions always finish publication and checkpointing idempotently before any rollback choice.
 - **Run & target locks:** AAMF acquires both a project lock (`state/run.lock.json`) and a canonical target-directory lock to prevent concurrent runs from corrupting the same workspace.
 - **Graceful shutdown:** On `SIGINT`/`SIGTERM`, active child processes are terminated, the checkpoint is saved, and MCP servers and locks are released cleanly.
 
@@ -322,8 +322,12 @@ npx aamf migrate -c migration.config.json
 # Validate config & toolchain without running agents
 npx aamf migrate -c migration.config.json --dry-run
 
-# Resume from the last checkpoint
+# Resume from the last checkpoint (default: retain proven integrated work)
 npx aamf migrate -c migration.config.json --resume
+npx aamf migrate -c migration.config.json --resume=integrated
+
+# Resume by abandoning ONLY the open Phase 4 epoch back to the last verified epoch baseline
+npx aamf migrate -c migration.config.json --resume=epoch
 
 # Run up to and including a specific phase (0-8)
 npx aamf migrate -c migration.config.json --phase 4

@@ -1,0 +1,668 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { FlowRunner, type FlowRunResult } from '@cadre-dev/framework/flow';
+import { MigrationRuntime, parseResumeOption } from '../../src/core/runtime.js';
+import {
+  CheckpointManager,
+  computeEpochPlanFingerprint,
+  type FrozenEpochPlanEntry,
+} from '../../src/core/checkpoint.js';
+import {
+  RecoveryAnchorIntegrityError,
+  TargetChangeSetManager,
+  UnexpectedGitMutationError,
+} from '../../src/core/target-change-set.js';
+import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
+import { Logger } from '../../src/logging/logger.js';
+import { SYNC_EPOCH_FLOW_ID } from '../../src/flow/steps/phase4-sync-epoch.js';
+import { fileExists } from '../../src/util/fs.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempFixture(label: string): Promise<string> {
+  const base = join(process.cwd(), '.vitest-fixtures');
+  await mkdir(base, { recursive: true });
+  const dir = await mkdtemp(join(base, `${label}-`));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function initGitRepo(dir: string): void {
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'AAMF Test'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'test@aamf.local'], { cwd: dir, stdio: 'pipe' });
+}
+
+function commitAll(dir: string, message: string): string {
+  execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['commit', '--no-verify', '-m', message], { cwd: dir, stdio: 'pipe' });
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+}
+
+function gitCommitCount(dir: string): number {
+  return Number(execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim());
+}
+
+function makeCompletedFlowResult(): FlowRunResult {
+  return {
+    flowId: 'aamf-migration',
+    status: 'completed',
+    outputs: {},
+    executionOutputs: {},
+    context: {},
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: '2026-01-01T00:00:01.000Z',
+    completedExecutionIds: [],
+  };
+}
+
+async function setupRuntimeFixture(options: {
+  gitEnabled: boolean;
+  initTargetGit?: boolean;
+}) {
+  const root = await makeTempFixture('resume-anchors');
+  const sourceDir = join(root, 'src');
+  const targetDir = join(root, 'target');
+  await mkdir(sourceDir, { recursive: true });
+  await mkdir(targetDir, { recursive: true });
+  await writeFile(join(sourceDir, 'main.c'), 'int main(void) { return 0; }\n', 'utf8');
+  await writeFile(join(targetDir, 'lib.rs'), '// verified epoch 0\n', 'utf8');
+
+  let initialCommit: string | undefined;
+  if (options.initTargetGit ?? options.gitEnabled) {
+    initGitRepo(targetDir);
+    initialCommit = commitAll(targetDir, 'initial verified commit');
+  }
+
+  const configPath = join(root, 'migration.config.json');
+  const config = {
+    projectName: 'dual-recovery-test',
+    source: {
+      path: sourceDir,
+      language: 'c',
+      entryPoints: ['main.c'],
+    },
+    target: {
+      language: 'rust',
+      outputPath: targetDir,
+      git: {
+        enabled: options.gitEnabled,
+        autoInit: true,
+        authorName: 'AAMF Test',
+        authorEmail: 'test@aamf.local',
+      },
+    },
+    pipeline: {
+      migration: {
+        mode: 'sync-epoch',
+      },
+    },
+  };
+  await writeFile(configPath, JSON.stringify(config, null, 2), 'utf8');
+
+  const paths = buildRuntimePaths(root, 'dual-recovery-test');
+  const logger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
+  const checkpoint = new CheckpointManager(paths.root, logger);
+  const targetChanges = new TargetChangeSetManager(targetDir, paths.stateDir, logger);
+
+  return { root, sourceDir, targetDir, configPath, paths, logger, checkpoint, targetChanges, initialCommit };
+}
+
+function createStubRuntime(): MigrationRuntime {
+  return new MigrationRuntime({
+    createAgentLauncher: () => ({
+      init: async () => undefined,
+      launchAgent: async () => {
+        throw new Error('Unexpected agent launch in recovery test');
+      },
+      getResolvedPath: () => process.env.PATH,
+    }),
+  });
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
+  describe('parseResumeOption', () => {
+    it('defaults to fresh run when omitted or false', () => {
+      expect(parseResumeOption(undefined)).toEqual({ resume: false, resumeMode: 'integrated' });
+      expect(parseResumeOption(false)).toEqual({ resume: false, resumeMode: 'integrated' });
+    });
+
+    it('defaults bare --resume to integrated mode', () => {
+      expect(parseResumeOption(true)).toEqual({ resume: true, resumeMode: 'integrated' });
+      expect(parseResumeOption('integrated')).toEqual({ resume: true, resumeMode: 'integrated' });
+    });
+
+    it('parses --resume=epoch explicitly', () => {
+      expect(parseResumeOption('epoch')).toEqual({ resume: true, resumeMode: 'epoch' });
+      expect(parseResumeOption(true, 'epoch')).toEqual({ resume: true, resumeMode: 'epoch' });
+    });
+
+    it('rejects invalid or conflicting resume modes', () => {
+      expect(() => parseResumeOption('bogus')).toThrow(/Invalid --resume mode/);
+      expect(() => parseResumeOption('integrated', 'epoch')).toThrow(/Conflicting resume modes/);
+    });
+  });
+
+  it('retains proven non-prefix integrated receipts on --resume=integrated and abandons ONLY the open epoch on --resume=epoch (git enabled)', async () => {
+    const fx = await setupRuntimeFixture({ gitEnabled: true });
+    const plan: FrozenEpochPlanEntry[] = [
+      { index: 0, levels: [0], taskIds: ['task-001'] },
+      { index: 1, levels: [1, 2], taskIds: ['task-108', 'task-223', 'task-087', 'task-219'] },
+    ];
+    const planFp = computeEpochPlanFingerprint(plan);
+
+    // Capture verified anchor at end of epoch 0
+    const verifiedTreeOid = await fx.targetChanges.captureSnapshotTree();
+    const verifiedGitFp = await fx.targetChanges.captureGitMetadataFingerprint();
+
+    // Simulate non-prefix integrated task work inside open epoch 1 (task-223 & task-219 integrated, task-108 not)
+    await writeFile(join(fx.targetDir, 'mod_223.rs'), 'pub fn f223() {}\n', 'utf8');
+    const integratedTree1 = await fx.targetChanges.captureSnapshotTree();
+    await writeFile(join(fx.targetDir, 'mod_219.rs'), 'pub fn f219() {}\n', 'utf8');
+    const integratedTree2 = await fx.targetChanges.captureSnapshotTree();
+    await writeFile(fx.paths.kbTargetDbFile, 'dummy-target-db', 'utf8');
+
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    const state = fx.checkpoint.getState();
+    state.frozenEpochPlan = plan;
+    state.completedTasks = ['task-001'];
+    state.tokenUsage = { total: 4200, byPhase: { 0: 500, 1: 700, 4: 3000 }, byAgent: { 'code-migrator': 3000 } };
+    state.cumulativeDurationMs = 99_000;
+    state.parityResults = {
+      'task-223': { parity: 'pass', issues: [] },
+      'task-219': { parity: 'partial', issues: [] },
+    };
+    state.__flowCheckpoint = {
+      flowId: 'aamf-migration',
+      status: 'running',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:01:00.000Z',
+      completedExecutionIds: [
+        'aamf-migration/phase-0-kb-indexing',
+        'aamf-migration/phase-1-task-graph',
+        'aamf-migration/phase-2-kb-construction',
+        'aamf-migration/phase-3-strategy',
+      ],
+      outputs: {},
+      executionOutputs: {},
+    };
+    state.subflowCheckpoints = {
+      'phase-4': {
+        ownerPhase: 4,
+        snapshot: {
+          flowId: SYNC_EPOCH_FLOW_ID,
+          status: 'running',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:01:00.000Z',
+          completedExecutionIds: [
+            `${SYNC_EPOCH_FLOW_ID}/epoch-0-start`,
+            `${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`,
+            `${SYNC_EPOCH_FLOW_ID}/epoch-1-start`,
+            `${SYNC_EPOCH_FLOW_ID}/epoch-1-tasks-batch-0-accept`,
+          ],
+          outputs: { 'epoch-0-commit': 'ok', 'epoch-1-tasks-batch-0-accept': 'ok' },
+          executionOutputs: {
+            [`${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`]: 'ok',
+            [`${SYNC_EPOCH_FLOW_ID}/epoch-1-tasks-batch-0-accept`]: 'ok',
+          },
+        },
+      },
+    };
+    await fx.checkpoint.save(state);
+    await fx.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: 0,
+      treeOid: verifiedTreeOid,
+      gitFingerprint: verifiedGitFp,
+      planFingerprint: planFp,
+      publishedCommitSha: fx.initialCommit,
+      recordedAt: '2026-01-01T00:00:30.000Z',
+    });
+    await fx.checkpoint.initializeOpenEpoch({
+      epochIndex: 1,
+      planFingerprint: planFp,
+      epochBaselineTreeOid: verifiedTreeOid,
+      gitFingerprint: verifiedGitFp,
+    });
+    await fx.checkpoint.recordIntegratedReceipt({
+      receiptId: 'phase-4-epoch-1-task-223',
+      kind: 'task',
+      epochIndex: 1,
+      planFingerprint: planFp,
+      baseTreeOid: verifiedTreeOid,
+      integratedTreeOid: integratedTree1,
+      changedPaths: ['mod_223.rs'],
+      taskIds: ['task-223'],
+      executionRefs: [{
+        executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-1-tasks-batch-0-accept`,
+        flowId: SYNC_EPOCH_FLOW_ID,
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+      }],
+      recordedAt: '2026-01-01T00:00:40.000Z',
+    });
+    await fx.checkpoint.recordIntegratedReceipt({
+      receiptId: 'phase-4-epoch-1-task-219',
+      kind: 'task',
+      epochIndex: 1,
+      planFingerprint: planFp,
+      baseTreeOid: integratedTree1,
+      integratedTreeOid: integratedTree2,
+      changedPaths: ['mod_219.rs'],
+      taskIds: ['task-219'],
+      executionRefs: [],
+      recordedAt: '2026-01-01T00:00:50.000Z',
+    });
+
+    // Verify integrating did NOT mark tasks completed
+    expect(fx.checkpoint.getState().completedTasks).toEqual(['task-001']);
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-219', 'task-223']);
+
+    // 1. Resume with default (--resume / integrated): retains integrated files and receipts
+    const runSpy = vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+    const rtIntegrated = createStubRuntime();
+    await rtIntegrated.initialize({ configPath: fx.configPath, resume: true, silentConsole: true });
+    await rtIntegrated.run();
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(await fileExists(join(fx.targetDir, 'mod_223.rs'))).toBe(true);
+    expect(await fileExists(join(fx.targetDir, 'mod_219.rs'))).toBe(true);
+    expect(gitCommitCount(fx.targetDir)).toBe(1);
+
+    const stateAfterIntegrated = (await fx.checkpoint.peek())!;
+    expect(stateAfterIntegrated.openEpochRecovery?.receipts).toHaveLength(2);
+    expect(stateAfterIntegrated.completedTasks).toEqual(['task-001']);
+
+    // 2. Now resume with --resume=epoch: abandons ONLY open epoch 1, restores verified epoch 0 baseline
+    const rtEpoch = createStubRuntime();
+    await rtEpoch.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
+    await rtEpoch.run();
+
+    // Open epoch 1 files removed; epoch 0 file preserved; git history untouched
+    expect(await fileExists(join(fx.targetDir, 'lib.rs'))).toBe(true);
+    expect(await fileExists(join(fx.targetDir, 'mod_223.rs'))).toBe(false);
+    expect(await fileExists(join(fx.targetDir, 'mod_219.rs'))).toBe(false);
+    expect(gitCommitCount(fx.targetDir)).toBe(1);
+    expect(await fileExists(fx.paths.kbTargetDbFile)).toBe(false);
+
+    // Checkpoint preserved epoch 0, phases 0..3, and accounting, while stripping epoch 1 & parity results
+    const stateAfterEpoch = (await fx.checkpoint.peek())!;
+    expect(stateAfterEpoch.completedTasks).toEqual(['task-001']);
+    expect(stateAfterEpoch.openEpochRecovery).toBeUndefined();
+    expect(stateAfterEpoch.verifiedEpochAnchor?.epochIndex).toBe(0);
+    expect(stateAfterEpoch.parityResults).toBeUndefined();
+    expect(stateAfterEpoch.tokenUsage.total).toBe(4200);
+    expect(stateAfterEpoch.cumulativeDurationMs).toBeGreaterThanOrEqual(99_000);
+    const p4ExecIds = stateAfterEpoch.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds ?? [];
+    expect(p4ExecIds).toContain(`${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`);
+    expect(p4ExecIds.some(id => id.includes('epoch-1-'))).toBe(false);
+    expect(stateAfterEpoch.__flowCheckpoint?.completedExecutionIds).toContain('aamf-migration/phase-3-strategy');
+  });
+
+  it('works identically with target.git.enabled=false (non-publication)', async () => {
+    const fx = await setupRuntimeFixture({ gitEnabled: false, initTargetGit: false });
+    const plan: FrozenEpochPlanEntry[] = [
+      { index: 0, levels: [0, 1], taskIds: ['t1', 't2'] },
+    ];
+    const planFp = computeEpochPlanFingerprint(plan);
+    const entryTreeOid = await fx.targetChanges.captureSnapshotTree();
+
+    await writeFile(join(fx.targetDir, 't1.rs'), 'pub fn t1() {}\n', 'utf8');
+    const integratedOid = await fx.targetChanges.captureSnapshotTree();
+
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = plan;
+    await fx.checkpoint.save(st);
+    await fx.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: -1,
+      treeOid: entryTreeOid,
+      planFingerprint: planFp,
+      recordedAt: new Date().toISOString(),
+    });
+    await fx.checkpoint.initializeOpenEpoch({
+      epochIndex: 0,
+      planFingerprint: planFp,
+      epochBaselineTreeOid: entryTreeOid,
+    });
+    await fx.checkpoint.recordIntegratedReceipt({
+      receiptId: 'phase-4-epoch-0-batch-0',
+      kind: 'batch',
+      epochIndex: 0,
+      batchIndex: 0,
+      planFingerprint: planFp,
+      baseTreeOid: entryTreeOid,
+      integratedTreeOid: integratedOid,
+      changedPaths: ['t1.rs'],
+      taskIds: ['t1'],
+      executionRefs: [],
+      recordedAt: new Date().toISOString(),
+    });
+
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+    const rt = createStubRuntime();
+    await rt.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
+    await rt.run();
+
+    expect(await fileExists(join(fx.targetDir, 'lib.rs'))).toBe(true);
+    expect(await fileExists(join(fx.targetDir, 't1.rs'))).toBe(false);
+    expect((await fx.checkpoint.peek())?.verifiedEpochAnchor?.epochIndex).toBe(-1);
+  });
+
+  it('retains integrated batches when an active post-batch transaction crashes under --resume=integrated, and abandons open epoch under --resume=epoch', async () => {
+    const fx = await setupRuntimeFixture({ gitEnabled: true });
+    const plan: FrozenEpochPlanEntry[] = [
+      { index: 0, levels: [0, 1], taskIds: ['t1', 't2'] },
+    ];
+    const planFp = computeEpochPlanFingerprint(plan);
+    const entryTreeOid = await fx.targetChanges.captureSnapshotTree();
+    const entryGitFp = await fx.targetChanges.captureGitMetadataFingerprint();
+
+    // Batch 0 integrated
+    await writeFile(join(fx.targetDir, 't1.rs'), 'pub fn t1() {}\n', 'utf8');
+    const batch0Tree = await fx.targetChanges.captureSnapshotTree();
+
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = plan;
+    st.subflowCheckpoints = {
+      'phase-4': {
+        ownerPhase: 4,
+        snapshot: {
+          flowId: SYNC_EPOCH_FLOW_ID,
+          status: 'running',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          completedExecutionIds: [
+            `${SYNC_EPOCH_FLOW_ID}/epoch-0-start`,
+            `${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks-batch-0-accept`,
+            `${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks`,
+          ],
+          outputs: {},
+          executionOutputs: {},
+        },
+      },
+    };
+    await fx.checkpoint.save(st);
+    await fx.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: -1,
+      treeOid: entryTreeOid,
+      gitFingerprint: entryGitFp,
+      planFingerprint: planFp,
+      recordedAt: new Date().toISOString(),
+    });
+    await fx.checkpoint.initializeOpenEpoch({
+      epochIndex: 0,
+      planFingerprint: planFp,
+      epochBaselineTreeOid: entryTreeOid,
+      gitFingerprint: entryGitFp,
+    });
+    await fx.checkpoint.recordIntegratedReceipt({
+      receiptId: 'phase-4-epoch-0-batch-0',
+      kind: 'batch',
+      epochIndex: 0,
+      batchIndex: 0,
+      planFingerprint: planFp,
+      baseTreeOid: entryTreeOid,
+      integratedTreeOid: batch0Tree,
+      changedPaths: ['t1.rs'],
+      taskIds: ['t1'],
+      executionRefs: [{
+        executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks-batch-0-accept`,
+        flowId: SYNC_EPOCH_FLOW_ID,
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+      }],
+      recordedAt: new Date().toISOString(),
+    });
+
+    // Simulate active post-batch transaction (e.g. during convergence/repair) that mutated a file then crashed
+    await fx.targetChanges.begin('phase-4-epoch-0', {
+      taskIds: ['t1', 't2'],
+      executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-0-`,
+      executionScopePrefixes: [
+        `${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks`,
+        `${SYNC_EPOCH_FLOW_ID}/epoch-0-convergence`,
+      ],
+    });
+    await writeFile(join(fx.targetDir, 'broken_repair.rs'), 'broken\n', 'utf8');
+
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+    const rt = createStubRuntime();
+    await rt.initialize({ configPath: fx.configPath, resume: 'integrated', silentConsole: true });
+    await rt.run();
+
+    // Post-batch dirty file rolled back, batch 0 integrated file retained!
+    expect(await fileExists(join(fx.targetDir, 'broken_repair.rs'))).toBe(false);
+    expect(await fileExists(join(fx.targetDir, 't1.rs'))).toBe(true);
+    const afterState = (await fx.checkpoint.peek())!;
+    const execIds = afterState.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds ?? [];
+    expect(execIds).toContain(`${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks-batch-0-accept`);
+    expect(execIds).not.toContain(`${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks`);
+  });
+
+  it('finishes accepted-pending-publish and published-pending-release final epoch transactions idempotently BEFORE --resume=epoch rollback choice (no double commits)', async () => {
+    const fx = await setupRuntimeFixture({ gitEnabled: true });
+    const plan: FrozenEpochPlanEntry[] = [
+      { index: 0, levels: [0], taskIds: ['t1'] },
+    ];
+    const planFp = computeEpochPlanFingerprint(plan);
+    const entryTreeOid = await fx.targetChanges.captureSnapshotTree();
+    const entryGitFp = await fx.targetChanges.captureGitMetadataFingerprint();
+
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = plan;
+    await fx.checkpoint.save(st);
+    await fx.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: -1,
+      treeOid: entryTreeOid,
+      gitFingerprint: entryGitFp,
+      planFingerprint: planFp,
+      recordedAt: new Date().toISOString(),
+    });
+    await fx.checkpoint.initializeOpenEpoch({
+      epochIndex: 0,
+      planFingerprint: planFp,
+      epochBaselineTreeOid: entryTreeOid,
+      gitFingerprint: entryGitFp,
+    });
+
+    // Begin and durably accept epoch 0, then simulate crash AFTER git commit succeeded before markPublished/release
+    await fx.targetChanges.begin('phase-4-epoch-0', {
+      taskIds: ['t1'],
+      executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-0-`,
+      completionRef: {
+        executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`,
+        flowId: SYNC_EPOCH_FLOW_ID,
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+      },
+    });
+    await writeFile(join(fx.targetDir, 't1.rs'), 'pub fn t1() {}\n', 'utf8');
+    await fx.targetChanges.accept('phase-4-epoch-0', {
+      publish: { commitMessage: 'aamf: epoch 0 — 1 task(s) [t1]', allowEmpty: false },
+    });
+    // Simulate crash right after git commit succeeded (before markPublished / release)
+    commitAll(fx.targetDir, 'aamf: epoch 0 — 1 task(s) [t1]');
+    expect(gitCommitCount(fx.targetDir)).toBe(2);
+
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+    const rt = createStubRuntime();
+    await rt.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
+    await rt.run();
+
+    // Must NOT duplicate commit and must NOT roll back the just-published epoch 0!
+    expect(gitCommitCount(fx.targetDir)).toBe(2);
+    expect(await fileExists(join(fx.targetDir, 't1.rs'))).toBe(true);
+    const afterState = (await fx.checkpoint.peek())!;
+    expect(afterState.completedTasks).toEqual(['t1']);
+    expect(afterState.verifiedEpochAnchor?.epochIndex).toBe(0);
+    expect(afterState.openEpochRecovery).toBeUndefined();
+  });
+
+  it('fails closed on staged user changes, unexpected working-tree edits, stale plan fingerprints, and missing shadow trees', async () => {
+    const fx = await setupRuntimeFixture({ gitEnabled: true });
+    const plan: FrozenEpochPlanEntry[] = [
+      { index: 0, levels: [0], taskIds: ['t1'] },
+    ];
+    const planFp = computeEpochPlanFingerprint(plan);
+    const entryTreeOid = await fx.targetChanges.captureSnapshotTree();
+    const entryGitFp = await fx.targetChanges.captureGitMetadataFingerprint();
+
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = plan;
+    await fx.checkpoint.save(st);
+    await fx.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: -1,
+      treeOid: entryTreeOid,
+      gitFingerprint: entryGitFp,
+      planFingerprint: planFp,
+      recordedAt: new Date().toISOString(),
+    });
+    await fx.checkpoint.initializeOpenEpoch({
+      epochIndex: 0,
+      planFingerprint: planFp,
+      epochBaselineTreeOid: entryTreeOid,
+      gitFingerprint: entryGitFp,
+    });
+
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+
+    // 1. Unexpected user edit in working tree -> fails closed without clobbering
+    await writeFile(join(fx.targetDir, 'user_edit.rs'), '// do not clobber\n', 'utf8');
+    const rt1 = createStubRuntime();
+    await rt1.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
+    await expect(rt1.run()).rejects.toThrow(RecoveryAnchorIntegrityError);
+    expect(await readFile(join(fx.targetDir, 'user_edit.rs'), 'utf8')).toBe('// do not clobber\n');
+
+    // 2. Staged user change -> fails closed
+    execFileSync('git', ['add', 'user_edit.rs'], { cwd: fx.targetDir, stdio: 'pipe' });
+    const rt2 = createStubRuntime();
+    await rt2.initialize({ configPath: fx.configPath, resume: 'integrated', silentConsole: true });
+    await expect(rt2.run()).rejects.toThrow(RecoveryAnchorIntegrityError);
+
+    // Clean up user_edit.rs & index
+    execFileSync('git', ['reset', '--', 'user_edit.rs'], { cwd: fx.targetDir, stdio: 'pipe' });
+    await rm(join(fx.targetDir, 'user_edit.rs'), { force: true });
+
+    // 3. Stale plan fingerprint -> fails closed
+    const s3 = (await fx.checkpoint.peek())!;
+    s3.verifiedEpochAnchor!.planFingerprint = '0'.repeat(64);
+    await fx.checkpoint.save(s3);
+    const rt3 = createStubRuntime();
+    await rt3.initialize({ configPath: fx.configPath, resume: 'integrated', silentConsole: true });
+    await expect(rt3.run()).rejects.toThrow(RecoveryAnchorIntegrityError);
+
+    // 4. Missing shadow-Git tree OID -> fails closed
+    s3.verifiedEpochAnchor!.planFingerprint = planFp;
+    s3.verifiedEpochAnchor!.treeOid = 'f'.repeat(40);
+    await fx.checkpoint.save(s3);
+    const rt4 = createStubRuntime();
+    await rt4.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
+    await expect(rt4.run()).rejects.toThrow(RecoveryAnchorIntegrityError);
+  });
+
+  it('handles legacy frozen runs without synthesizing task receipts and fails closed on --resume=epoch when baseline is unverifiable', async () => {
+    const fx = await setupRuntimeFixture({ gitEnabled: true });
+    const plan: FrozenEpochPlanEntry[] = [
+      { index: 0, levels: [0, 1], taskIds: ['t1', 't2'] },
+    ];
+    await writeFile(join(fx.targetDir, 't1.rs'), 'pub fn t1() {}\n', 'utf8');
+    const batch0Tree = await fx.targetChanges.captureSnapshotTree();
+
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = plan;
+    st.acceptedWorkingTreeOid = batch0Tree;
+    // Deliberately NO verifiedEpochAnchor, NO openEpochRecovery, NO epochBaselineTreeOid
+    st.subflowCheckpoints = {
+      'phase-4': {
+        ownerPhase: 4,
+        snapshot: {
+          flowId: SYNC_EPOCH_FLOW_ID,
+          status: 'running',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          completedExecutionIds: [
+            `${SYNC_EPOCH_FLOW_ID}/epoch-0-start`,
+            `${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks-batch-0-accept`,
+          ],
+          outputs: {},
+          executionOutputs: {},
+        },
+      },
+    };
+    await fx.checkpoint.save(st);
+
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+
+    // 1. --resume=integrated continues cleanly without synthesizing per-task receipts
+    const rt1 = createStubRuntime();
+    await rt1.initialize({ configPath: fx.configPath, resume: 'integrated', silentConsole: true });
+    await rt1.run();
+    const afterInt = (await fx.checkpoint.peek())!;
+    expect(afterInt.openEpochRecovery).toBeUndefined();
+    expect(afterInt.completedTasks).toEqual([]);
+
+    // 2. --resume=epoch fails closed because baseline is unverifiable
+    const rt2 = createStubRuntime();
+    await rt2.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
+    await expect(rt2.run()).rejects.toThrow(RecoveryAnchorIntegrityError);
+    // And never clobbered the file
+    expect(await fileExists(join(fx.targetDir, 't1.rs'))).toBe(true);
+  });
+
+  it('detects unexpected user Git HEAD mutation during open epoch without rewriting Git history', async () => {
+    const fx = await setupRuntimeFixture({ gitEnabled: true });
+    const plan: FrozenEpochPlanEntry[] = [
+      { index: 0, levels: [0], taskIds: ['t1'] },
+    ];
+    const planFp = computeEpochPlanFingerprint(plan);
+    const entryTreeOid = await fx.targetChanges.captureSnapshotTree();
+    const entryGitFp = await fx.targetChanges.captureGitMetadataFingerprint();
+
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    const st = fx.checkpoint.getState();
+    st.frozenEpochPlan = plan;
+    await fx.checkpoint.save(st);
+    await fx.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: -1,
+      treeOid: entryTreeOid,
+      gitFingerprint: entryGitFp,
+      planFingerprint: planFp,
+      recordedAt: new Date().toISOString(),
+    });
+    await fx.checkpoint.initializeOpenEpoch({
+      epochIndex: 0,
+      planFingerprint: planFp,
+      epochBaselineTreeOid: entryTreeOid,
+      gitFingerprint: entryGitFp,
+    });
+
+    // User makes a manual commit in target repo
+    execFileSync('git', ['commit', '--allow-empty', '--no-verify', '-m', 'manual user commit'], {
+      cwd: fx.targetDir,
+      stdio: 'pipe',
+    });
+    const headBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: fx.targetDir, encoding: 'utf8' }).trim();
+
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+    const rt = createStubRuntime();
+    await rt.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
+    await expect(rt.run()).rejects.toThrow(UnexpectedGitMutationError);
+
+    // Git history was NOT rewritten
+    const headAfter = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: fx.targetDir, encoding: 'utf8' }).trim();
+    expect(headAfter).toBe(headBefore);
+  });
+});

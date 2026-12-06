@@ -28,7 +28,7 @@ program
   .command('migrate')
   .description('Run a full migration')
   .requiredOption('-c, --config <path>', 'Path to migration.config.json')
-  .option('--resume', 'Resume from last checkpoint')
+  .option('--resume [mode]', 'Resume from last checkpoint (integrated|epoch; default: integrated)')
   .option('--dry-run', 'Validate config and produce plan only')
   .option('--phase <number>', 'Run up to and including this phase (0-8)', parseInt)
   .option('--from-phase <number>', 'Restart from this phase (0-8), preserving earlier phases', parseInt)

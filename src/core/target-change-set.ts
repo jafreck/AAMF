@@ -38,7 +38,7 @@ export const ALWAYS_EXCLUDED_DIRS = new Set([
 ]);
 
 const BUILD_TARGET_MARKERS = ['Cargo.toml', 'pom.xml'] as const;
-const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+export const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 const SHADOW_GIT_CONFIG_ARGS = [
@@ -91,6 +91,13 @@ export class ActiveTransactionError extends Error {
   }
 }
 
+export class RecoveryAnchorIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RecoveryAnchorIntegrityError';
+  }
+}
+
 export interface TargetGitFingerprint {
   isGitRepo: boolean;
   headFile?: string | null;
@@ -129,6 +136,7 @@ export interface TransactionJournalEntry {
   changedPaths?: string[];
   taskIds: string[];
   executionScopePrefix?: string;
+  executionScopePrefixes?: string[];
   completionRef?: TransactionCompletionRef;
   gitFingerprint?: TargetGitFingerprint;
   publication?: TransactionPublicationPlan;
@@ -168,6 +176,7 @@ export type TargetChangeRecovery =
       scopeId: string;
       taskIds: string[];
       executionScopePrefix?: string;
+      executionScopePrefixes?: string[];
       completionRef?: TransactionCompletionRef;
     }
   | {
@@ -407,6 +416,7 @@ export class TargetChangeSetManager {
     options: {
       taskIds?: string[];
       executionScopePrefix?: string;
+      executionScopePrefixes?: string[];
       completionRef?: TransactionCompletionRef;
     } = {},
   ): Promise<TransactionJournalEntry> {
@@ -445,6 +455,7 @@ export class TargetChangeSetManager {
       baselineTree,
       taskIds,
       ...(executionScopePrefix ? { executionScopePrefix } : {}),
+      ...(options.executionScopePrefixes?.length ? { executionScopePrefixes: [...options.executionScopePrefixes] } : {}),
       ...(completionRef ? { completionRef } : {}),
       gitFingerprint,
     };
@@ -640,6 +651,7 @@ export class TargetChangeSetManager {
         scopeId: entry.scopeId,
         taskIds: entry.taskIds,
         executionScopePrefix: entry.executionScopePrefix,
+        ...(entry.executionScopePrefixes?.length ? { executionScopePrefixes: entry.executionScopePrefixes } : {}),
         ...(entry.completionRef ? { completionRef: entry.completionRef } : {}),
       };
     }
@@ -958,6 +970,35 @@ export class TargetChangeSetManager {
       indexSha256,
       refsSha256,
     };
+  }
+
+  /** Verify that a shadow-Git tree OID is valid and exists as a tree object in the shadow store. */
+  async hasTreeObject(treeOid: string): Promise<boolean> {
+    if (typeof treeOid !== 'string' || !/^[0-9a-f]{40}$/i.test(treeOid)) {
+      return false;
+    }
+    if (treeOid === EMPTY_TREE_OID) {
+      return true;
+    }
+    await this.ensureShadowStore();
+    const result = await runGitProcess(
+      [...SHADOW_GIT_CONFIG_ARGS, 'cat-file', '-t', treeOid],
+      { env: this.buildShadowEnv() },
+    );
+    return result.exitCode === 0 && result.stdout.toString('utf-8').trim() === 'tree';
+  }
+
+  /** Return whether the target Git repository currently has staged changes in its index. */
+  async hasStagedGitChanges(): Promise<boolean> {
+    const fp = await this.captureGitMetadataFingerprint();
+    if (!fp.isGitRepo) return false;
+    const staged = await runGitProcess(['diff', '--cached', '--name-only'], {
+      cwd: this.targetRoot,
+    });
+    if (staged.exitCode !== 0) {
+      return true;
+    }
+    return staged.stdout.toString('utf-8').trim().length > 0;
   }
 
   /** Verify target Git metadata did not change unexpectedly during an active transaction. */

@@ -321,7 +321,7 @@ npx aamf preflight -c migration.config.json [--json] [--skip-index] [--log-level
 
 # Run a migration
 npx aamf migrate -c migration.config.json \
-  [--resume] \
+  [--resume[=integrated|epoch]] \
   [--dry-run] \
   [--phase <0-8>] \
   [--from-phase <0-8>] \

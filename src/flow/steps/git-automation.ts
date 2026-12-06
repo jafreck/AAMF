@@ -15,6 +15,7 @@ import type { MigrationTask } from '../../agents/types.js';
 import type { MigrationConfig } from '../../config/schema.js';
 import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
 import { ensureDir, atomicWrite, fileExists } from '../../util/fs.js';
+import { computeEpochPlanFingerprint } from '../../core/checkpoint.js';
 import {
   resolveCanonicalPath,
   type TransactionAcceptResult,
@@ -183,17 +184,30 @@ export async function ensureGitRepositoryReady(
       throw new Error(`Unable to inspect target Git status: ${status.stderr || status.stdout}`);
     }
     if (status.stdout.trim().length > 0) {
-      const acceptedOid = ctx.checkpoint.getState().acceptedWorkingTreeOid;
+      const cpState = ctx.checkpoint.getState();
+      const openEpoch = cpState.openEpochRecovery;
+      const acceptedOid = openEpoch?.integratedTreeOid ?? cpState.acceptedWorkingTreeOid;
       if (acceptedOid && ctx.targetChanges) {
         const staged = await runGit(ctx, ['diff', '--cached', '--name-only']);
         const hasStagedChanges = !staged.success || staged.stdout.trim().length > 0;
         if (!hasStagedChanges) {
-          const currentTreeOid = await ctx.targetChanges.captureSnapshotTree();
-          if (currentTreeOid === acceptedOid) {
-            ctx.logger.info(
-              `Target working tree matches accepted mid-epoch shadow-Git checkpoint (${acceptedOid.slice(0, 12)}); continuing resume`,
-            );
-            return;
+          const planOk = !openEpoch || !cpState.frozenEpochPlan || cpState.frozenEpochPlan.length === 0
+            || computeEpochPlanFingerprint(cpState.frozenEpochPlan) === openEpoch.planFingerprint;
+          const treeExists = planOk ? await ctx.targetChanges.hasTreeObject(acceptedOid) : false;
+          if (treeExists) {
+            if (openEpoch?.gitFingerprint) {
+              await ctx.targetChanges.assertGitMetadataUnchanged(
+                `phase-4-epoch-${openEpoch.epochIndex}`,
+                openEpoch.gitFingerprint,
+              );
+            }
+            const currentTreeOid = await ctx.targetChanges.captureSnapshotTree();
+            if (currentTreeOid === acceptedOid) {
+              ctx.logger.info(
+                `Target working tree matches accepted mid-epoch shadow-Git checkpoint (${acceptedOid.slice(0, 12)}); continuing resume`,
+              );
+              return;
+            }
           }
         }
       }

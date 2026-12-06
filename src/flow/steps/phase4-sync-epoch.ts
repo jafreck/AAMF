@@ -17,7 +17,7 @@ import {
 import type { MigrationFlowContext, EpochValidationResult } from '../context.js';
 import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
-import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
+import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
@@ -407,11 +407,10 @@ async function rollbackMultiBatchEpochToBaseline(
   ctx: MigrationFlowContext,
 ): Promise<void> {
   const state = ctx.checkpoint.getState();
-  if (state.epochBaselineTreeOid) {
-    await ctx.targetChanges.restoreSnapshotTree(state.epochBaselineTreeOid);
-    state.acceptedWorkingTreeOid = undefined;
-    state.epochBaselineTreeOid = undefined;
-    await ctx.checkpoint.save(state);
+  const baselineOid = state.openEpochRecovery?.epochBaselineTreeOid ?? state.epochBaselineTreeOid;
+  if (baselineOid) {
+    await ctx.targetChanges.restoreSnapshotTree(baselineOid);
+    await ctx.checkpoint.clearOpenEpochRecovery();
   }
 }
 
@@ -823,6 +822,19 @@ export function buildSyncEpochFlow(
     perUnitFinalEpoch.set('__unassigned__', epochs.length - 1);
   }
   const skippedEpochs = new Set<number>();
+  const resolvePlanFingerprint = (flowCtx: MigrationFlowContext): string => {
+    const frozen = flowCtx.checkpoint.getState().frozenEpochPlan;
+    if (frozen && frozen.length > 0) {
+      return computeEpochPlanFingerprint(frozen);
+    }
+    return computeEpochPlanFingerprint(
+      epochs.map(ep => ({
+        index: ep.index,
+        levels: [...ep.levels],
+        taskIds: ep.tasks.map(t => t.id),
+      })),
+    );
+  };
 
   for (let e = 0; e < epochs.length; e++) {
     const epoch = epochs[e]!;
@@ -968,12 +980,32 @@ export function buildSyncEpochFlow(
         }
         const activeTaskIds = activeTasks.map(t => t.id);
         assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `epoch ${e}`);
-        if (isMultiBatch) {
-          const baselineTree = await c.context.targetChanges.captureSnapshotTree();
-          const state = c.context.checkpoint.getState();
-          state.epochBaselineTreeOid = baselineTree;
-          await c.context.checkpoint.save(state);
-        } else {
+        const planFingerprint = resolvePlanFingerprint(c.context);
+        const stateBeforeEpoch = c.context.checkpoint.getState();
+        const baselineTree = await c.context.targetChanges.captureSnapshotTree();
+        const baselineGitFp = await c.context.targetChanges.captureGitMetadataFingerprint();
+        if (
+          !stateBeforeEpoch.verifiedEpochAnchor &&
+          e === 0 &&
+          stateBeforeEpoch.completedTasks.length === 0 &&
+          !stateBeforeEpoch.openEpochRecovery &&
+          !stateBeforeEpoch.acceptedWorkingTreeOid
+        ) {
+          await c.context.checkpoint.recordVerifiedEpochAnchor({
+            epochIndex: -1,
+            treeOid: baselineTree,
+            gitFingerprint: baselineGitFp,
+            planFingerprint,
+            recordedAt: new Date().toISOString(),
+          });
+        }
+        await c.context.checkpoint.initializeOpenEpoch({
+          epochIndex: e,
+          planFingerprint,
+          epochBaselineTreeOid: baselineTree,
+          gitFingerprint: baselineGitFp,
+        });
+        if (!isMultiBatch) {
           await c.context.targetChanges.begin(targetChangeScope, {
             taskIds: activeTaskIds,
             executionScopePrefix: executionPrefix,
@@ -1207,9 +1239,22 @@ export function buildSyncEpochFlow(
               const accepted = await c.context.targetChanges.accept(batchScope, {
                 completionRef: batchAcceptRef,
               });
-              const state = c.context.checkpoint.getState();
-              state.acceptedWorkingTreeOid = accepted.candidateTree;
-              await c.context.checkpoint.save(state);
+              const acceptedBatchTasks = batch
+                .filter(t => !c.context.checkpoint.isTaskQuarantined(t.id) && !c.context.checkpoint.getState().completedTasks.includes(t.id))
+                .map(t => t.id);
+              await c.context.checkpoint.recordIntegratedReceipt({
+                receiptId: batchScope,
+                kind: 'batch',
+                epochIndex: e,
+                batchIndex,
+                planFingerprint: resolvePlanFingerprint(c.context),
+                baseTreeOid: accepted.baselineTree,
+                integratedTreeOid: accepted.candidateTree,
+                changedPaths: accepted.changedPaths,
+                taskIds: acceptedBatchTasks,
+                executionRefs: [batchAcceptRef],
+                recordedAt: new Date().toISOString(),
+              });
               await c.context.checkpoint.recordCompletedExecution(batchAcceptRef);
               await c.context.targetChanges.release(batchScope);
             }
@@ -1242,6 +1287,17 @@ export function buildSyncEpochFlow(
           await c.context.targetChanges.begin(targetChangeScope, {
             taskIds: activeTasks.map(t => t.id),
             executionScopePrefix: executionPrefix,
+            executionScopePrefixes: [
+              `${SYNC_EPOCH_FLOW_ID}/${tasksId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${quarantineReconcileId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${minorRepassId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-minor-repass-`,
+              `${SYNC_EPOCH_FLOW_ID}/${syncEnterId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${convergenceId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${checkId}`,
+              `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-test-`,
+              `${SYNC_EPOCH_FLOW_ID}/${commitId}`,
+            ],
             completionRef: epochCompletionRef,
           });
         },
@@ -1858,8 +1914,9 @@ export function buildSyncEpochFlow(
               .flatMap(t => t.targetFiles),
           ),
         ];
-        const epochBaselineTreeOid = (isMultiBatch && !perUnitOnly)
-          ? c.context.checkpoint.getState().epochBaselineTreeOid
+        const cpBeforeCommit = c.context.checkpoint.getState();
+        const epochBaselineTreeOid = !perUnitOnly
+          ? (cpBeforeCommit.openEpochRecovery?.epochBaselineTreeOid ?? (isMultiBatch ? cpBeforeCommit.epochBaselineTreeOid : undefined))
           : undefined;
         await finalizeEpochTransaction(
           c.context,
@@ -1873,9 +1930,6 @@ export function buildSyncEpochFlow(
               plannedTargetFiles,
             );
             await updateTargetIndex(c.context, indexedFiles, `Target index update for epoch ${e}`);
-            const cpState = c.context.checkpoint.getState();
-            cpState.acceptedWorkingTreeOid = undefined;
-            cpState.epochBaselineTreeOid = undefined;
             if (activeTasks.length > 0) {
               await completePhase4Tasks(c.context, activeTasks);
               const completedUnits = findCompletedCompilationUnits(
@@ -1890,6 +1944,18 @@ export function buildSyncEpochFlow(
                 );
               }
             }
+            const journalAfterPublish = await c.context.targetChanges.getJournalEntry(targetChangeScope);
+            const verifiedGitFp = await c.context.targetChanges.captureGitMetadataFingerprint();
+            await c.context.checkpoint.recordVerifiedEpochAnchor({
+              epochIndex: e,
+              treeOid: accepted.candidateTree,
+              gitFingerprint: verifiedGitFp,
+              planFingerprint: resolvePlanFingerprint(c.context),
+              ...(journalAfterPublish?.publication?.publishedCommitSha
+                ? { publishedCommitSha: journalAfterPublish.publication.publishedCommitSha }
+                : {}),
+              recordedAt: new Date().toISOString(),
+            });
           },
           {
             executionId: c.executionId,
