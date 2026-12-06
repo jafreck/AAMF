@@ -126,6 +126,7 @@ export interface VerifiedEpochAnchor {
 /** Durable integrated state for the currently open (unverified, unpublished) Phase 4 epoch. */
 export interface OpenEpochRecoveryState {
   rewindPending?: boolean;
+  rewindOperationId?: string;
   eligibilityAtStart?: {
     quarantined: QuarantinedTaskRecord[];
     blocked: string[];
@@ -452,6 +453,7 @@ export class CheckpointManager {
   ): Promise<CheckpointState> {
     if (options.readOnly) {
       const stored = await this.readStoredState();
+      if (stored && options.expectedIdentity) this.validateMigrationIdentity(stored, options.expectedIdentity);
       this.state = stored ?? this.buildInitialState(projectName, options.expectedIdentity);
       return this.state;
     }

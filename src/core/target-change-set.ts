@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { isPathInsideRoot, writeJson } from '../util/fs.js';
+import { transitionFiles } from './checked-tree-transition.js';
 
 /** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
 export const ALWAYS_EXCLUDED_DIRS = new Set([
@@ -697,8 +698,17 @@ export class TargetChangeSetManager {
     };
   }
 
-  private async validatePendingGit(entry: TransactionJournalEntry): Promise<void> {
-    const baseline = entry.publishedGitFingerprint ?? entry.gitFingerprint;
+  async provenPublicationCommit(entry: TransactionJournalEntry): Promise<string | undefined> {
+    if (!entry.publication?.required || !entry.gitFingerprint?.isGitRepo ||
+        (await this.captureGitMetadataFingerprint()).headSha === entry.gitFingerprint.headSha) return undefined;
+    if (!entry.candidateTree || !await this.matchesSnapshotTree(entry.candidateTree)) {
+      throw new RecoveryAnchorIntegrityError('Cannot acknowledge publication: managed target differs from the accepted candidate.');
+    }
+    return this.validatePendingGit(entry);
+  }
+
+  private async validatePendingGit(entry: TransactionJournalEntry): Promise<string | undefined> {
+    const baseline = entry.status === 'published' ? entry.publishedGitFingerprint ?? entry.gitFingerprint : entry.gitFingerprint;
     if (!baseline) throw new RecoveryAnchorIntegrityError(`Missing Git identity for ${entry.scopeId}.`);
     const staged = await this.hasStagedGitChanges();
     if (!staged) {
@@ -706,7 +716,7 @@ export class TargetChangeSetManager {
         await this.assertGitMetadataUnchanged(entry.scopeId, baseline);
         return;
       } catch (error) {
-        if (!entry.publication?.required || entry.status === 'active' || entry.publishedGitFingerprint) throw error;
+        if (!entry.publication?.required || entry.status === 'active' || (entry.status === 'published' && entry.publishedGitFingerprint)) throw error;
       }
     }
     const fail = (): never => {
@@ -732,12 +742,14 @@ export class TargetChangeSetManager {
           (entry.publication?.publishedCommitSha && entry.publication.publishedCommitSha !== current.headSha)) fail();
       const paths = (await git('diff-tree', '--root', '--no-commit-id', '--no-renames', '-r', '--name-only', '-z', 'HEAD')).split('\0').filter(Boolean);
       if (paths.some(path => !changed.has(path)) || (await git('diff', 'HEAD', '--name-only', '-z'))) fail();
+      if ((await git('ls-files', '--others', '--exclude-standard', '-z')).split('\0').some(path => changed.has(path))) fail();
       // Only the checked-out ref may have advanced to the authorized commit.
       const refs = (await git('show-ref')).split('\n').filter(Boolean);
       const ref = current.headFile?.replace(/^ref: /, '');
       const prior = refs.flatMap(line => line === `${current.headSha} ${ref}`
         ? baseline.headSha ? [`${baseline.headSha} ${ref}`] : [] : [line]);
       if ((prior.length ? sha256Buffer(prior.join('\n') + '\n') : null) !== baseline.refsSha256) fail();
+      return current.headSha ?? fail();
     }
   }
 
@@ -769,6 +781,16 @@ export class TargetChangeSetManager {
   }
 
   /** Compute exact managed-file diff between two shadow-Git tree OIDs. */
+  async transitionSnapshotTree(from: string, to: string, operationId: string): Promise<void> {
+    const live = new Map<string, TreeEntry>();
+    for (const entry of await walkManagedTree(this.targetRoot)) live.set(entry.relPath, { mode: entry.mode, sha: await this.hashExistingEntry(entry) });
+    await transitionFiles({
+      root: this.targetRoot, storage: resolve(this.shadowGitDir, '..'), operationId,
+      before: await this.readTreeEntries(from), after: await this.readTreeEntries(to), live,
+      readBlob: sha => this.runShadowGit(['cat-file', 'blob', sha]), verify: () => this.matchesSnapshotTree(to),
+    });
+  }
+
   async diffTrees(fromTree: string, toTree: string): Promise<TreeDiffResult> {
     if (fromTree === toTree) {
       return { added: [], modified: [], deleted: [], allChanged: [] };
