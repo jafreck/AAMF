@@ -157,6 +157,28 @@ export class Phase4CheckpointAdapter extends SubflowCheckpointAdapter {
           for (const taskId of r.taskIds) valid.add(taskId);
         }
       }
+      const epochTasks = new Set(state.frozenEpochPlan?.find(e => e.index === open.epochIndex)?.taskIds);
+      const orphans = new Set<string>();
+      let removed: boolean;
+      do {
+        removed = false;
+        for (const task of this.context?.phase4TaskGraph?.tasks ?? []) {
+          if (!valid.has(task.id)) continue;
+          const unproven = task.dependencies.some(dep => dep !== task.id &&
+            (this.store.isTaskQuarantined(dep) || !(epochTasks.has(dep) ? valid.has(dep) : state.completedTasks.includes(dep))));
+          if (unproven) {
+            valid.delete(task.id);
+            orphans.add(task.id);
+            removed = true;
+          }
+        }
+      } while (removed);
+      if (orphans.size) {
+        await this.store.invalidateIntegratedReceipts(
+          open.receipts.filter(r => r.taskIds.some(id => orphans.has(id))).map(r => r.receiptId),
+          'missing-predecessor-proof',
+        );
+      }
       const ids = snapshot.completedExecutionIds.filter(id => id.startsWith(prefix));
       const invalid = new Set<string>();
       for (const id of ids) {
