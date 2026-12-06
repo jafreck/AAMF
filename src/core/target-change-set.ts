@@ -632,14 +632,18 @@ export class TargetChangeSetManager {
   async inspectPending(): Promise<TransactionJournalEntry | undefined> {
     let files: string[];
     try {
-      files = await readdir(this.journalDir);
-      if (files.some(name => !name.endsWith('.json'))) {
-        throw new RecoveryAnchorIntegrityError(`Unexpected entry in transaction journal directory ${this.journalDir}; cannot prove absence of a pending transaction.`);
+      if (!(await lstat(this.journalDir)).isDirectory()) {
+        throw new RecoveryAnchorIntegrityError(`Invalid transaction journal directory ${this.journalDir}.`);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     }
+    const entriesOnDisk = await readdir(this.journalDir, { withFileTypes: true });
+    if (entriesOnDisk.some(entry => !entry.isFile() || !entry.name.endsWith('.json'))) {
+      throw new RecoveryAnchorIntegrityError(`Unexpected entry in transaction journal directory ${this.journalDir}; cannot prove absence of a pending transaction.`);
+    }
+    files = entriesOnDisk.map(entry => entry.name);
 
     if (files.length === 0) return undefined;
 

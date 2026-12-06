@@ -443,7 +443,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     joinedPlan,
     before,
     after,
-    legacyCheckpoint: !state.verifiedEpochAnchor && !state.frozenEpochPlanMetadata,
+    legacyCheckpoint: !state.verifiedEpochAnchor || !state.frozenEpochPlanMetadata,
   };
 }
 
@@ -511,7 +511,7 @@ export function formatEpochCutoverReport(result: EpochCutoverPreview): string {
   lines.push(`Mode: ${result.applied ? 'APPLIED' : 'PREVIEW (read-only)'}`);
   lines.push(`Safety: ${result.safe ? 'SAFE (verified boundary)' : 'BLOCKED (unsafe boundary)'}`);
   if (result.legacyCheckpoint) {
-    lines.push('Checkpoint Origin: Legacy frozen run (verified history preserved; no file-based inference)');
+    lines.push('Checkpoint Origin: Legacy frozen run (incomplete boundary or execution settings; no file-based inference)');
   }
   lines.push(`Plan Version: v${result.previousVersion} -> v${result.nextVersion}`);
   lines.push(`Preserved Verified Prefix: ${result.preservedPrefix.length} epoch(s) (0..${result.cutoverFromEpoch - 1})`);

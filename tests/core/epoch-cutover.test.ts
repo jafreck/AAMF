@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { MigrationRuntime } from '../../src/core/runtime.js';
@@ -307,6 +307,9 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
     const dir = join(fx.paths.stateDir, 'transaction-journal');
     await writeFile(dir, 'not a directory');
     expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('Cannot inspect transaction journal');
+    await rm(dir);
+    await symlink(join(fx.root, 'missing-journal-target'), dir);
+    expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('Invalid transaction journal directory');
     await rm(dir);
     await mkdir(dir);
     if (process.platform !== 'win32' && process.getuid?.() !== 0) {
