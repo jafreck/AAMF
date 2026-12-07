@@ -11,6 +11,7 @@ import { syncRustModuleTree } from '../core/rust-module-sync.js';
 import type { Logger } from '../logging/logger.js';
 import { resolveLanguageMetadata } from './metadata.js';
 import { BUILT_IN_SCAFFOLDERS, scaffoldGeneric } from './scaffolders.js';
+import { BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS } from './unit-manifest.js';
 import type {
   LanguageModuleSyncFn,
   LanguagePack,
@@ -42,6 +43,7 @@ export function resolveTargetLanguagePack(
     ...metadata,
     scaffold: BUILT_IN_SCAFFOLDERS[metadata.id] ?? scaffoldGeneric,
     syncModuleTree: BUILT_IN_MODULE_SYNCS[metadata.id],
+    resolveUnitPackageName: BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS[metadata.id],
   };
 }
 

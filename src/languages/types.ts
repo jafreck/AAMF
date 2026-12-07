@@ -4,8 +4,8 @@
  * A Language Pack consolidates every language-specific convention AAMF needs
  * (file extensions, directory layout, protected build manifests, shared root
  * barrels, build/cache exclusions, `.gitignore` rules, stub sizing, scaffolding,
- * post-generation module-tree synchronization, and concise prompt hints) into
- * a single extensible definition.
+ * post-generation module-tree synchronization, unit manifest package-name
+ * resolution, and concise prompt hints) into a single extensible definition.
  *
  * @module languages/types
  */
@@ -95,6 +95,27 @@ export type LanguageModuleSyncFn = (
 ) => Promise<ModuleSyncResult>;
 
 /**
+ * Sandboxed manifest reader provided by the host runtime when resolving a
+ * compilation unit's package name from its directory on disk.
+ */
+export interface UnitManifestReader {
+  /**
+   * Read a UTF-8 file relative to the compilation unit's directory.
+   * Enforces lexical and `realpath` containment within the target root,
+   * returning `undefined` when missing, unreadable, or outside the root.
+   */
+  readUnitFile(relativePath: string): Promise<string | undefined>;
+}
+
+/**
+ * Language-specific resolver that extracts a compilation unit's package name
+ * from manifest files inside the unit's directory.
+ */
+export type LanguageUnitPackageNameFn = (
+  reader: UnitManifestReader,
+) => Promise<string | undefined>;
+
+/**
  * Pure declarative metadata for a language pack (no runtime/core imports).
  */
 export interface LanguagePackMetadata {
@@ -129,12 +150,14 @@ export interface LanguagePackMetadata {
 }
 
 /**
- * Full resolved language pack including optional built-in scaffolding and
- * post-generation module-tree synchronization hooks.
+ * Full resolved language pack including optional built-in scaffolding,
+ * post-generation module-tree synchronization, and unit manifest package-name
+ * resolution hooks.
  */
 export interface LanguagePack extends LanguagePackMetadata {
   readonly scaffold?: LanguageScaffoldFn;
   readonly syncModuleTree?: LanguageModuleSyncFn;
+  readonly resolveUnitPackageName?: LanguageUnitPackageNameFn;
 }
 
 /**
