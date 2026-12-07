@@ -271,9 +271,10 @@ function lorePorts(agent: AgentRequest): number[] {
   return [...ports];
 }
 
-function macProfile(paths: SandboxPaths, ports?: number[]): string {
-  const pathRules = (type: 'subpath' | 'literal', paths: string[]) =>
-    paths.map(path => `(${type} ${JSON.stringify(path)})`).join(' ');
+/** Only provider CLIs get networking and TLS trust-root lookup; offline commands stay isolated. */
+export function nativeMacSandboxProfile(paths: SandboxPaths, agentPorts?: readonly number[]): string {
+  const pathRules = (type: 'subpath' | 'literal', entries: readonly string[]) =>
+    entries.map(path => `(${type} ${JSON.stringify(path)})`).join(' ');
   const rules = [
     '(version 1)', '(deny default)',
     '(allow process-exec process-fork sysctl-read file-read-metadata)',
@@ -286,9 +287,15 @@ function macProfile(paths: SandboxPaths, ports?: number[]): string {
     // Keep ownership directories (and all Git markers) immutable, including on rename.
     `(deny file-write* ${pathRules('literal', paths.dirs)} ${pathRules('subpath', paths.readOnlyFiles)})`,
   ];
-  if (ports) {
-    rules.push(`(allow network-outbound (remote tcp "*:443") ${ports.map(p => `(remote tcp "localhost:${p}")`).join(' ')} (literal "/private/var/run/mDNSResponder"))`,
-      '(allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.trustd.agent"))');
+  if (agentPorts) {
+    // Security.framework requires com.apple.SecurityServer to load system root CAs from
+    // /System/Library/Keychains/SystemRootCertificates.keychain. Host user and system
+    // keychains remain inaccessible because ~/Library/Keychains and /Library/Keychains
+    // are excluded from file-read* and HOME points to an empty scratch directory.
+    rules.push(
+      `(allow network-outbound (remote tcp "*:443") ${agentPorts.map(p => `(remote tcp "localhost:${p}")`).join(' ')} (literal "/private/var/run/mDNSResponder"))`,
+      '(allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.trustd.agent") (global-name "com.apple.SecurityServer"))',
+    );
   }
   return rules.join('\n');
 }
@@ -472,7 +479,7 @@ async function prepare(
     const ports = agent && lorePorts(agent);
     let prefix: string[];
     if (mac) {
-      prefix = ['-p', macProfile(paths, ports)];
+      prefix = ['-p', nativeMacSandboxProfile(paths, ports)];
     } else {
       const filter = join(invocationDir, 'sockets.bpf');
       if (agent) env.RES_OPTIONS = 'use-vc'; // glibc DNS over TCP, not unrestricted UDP

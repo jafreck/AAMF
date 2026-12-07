@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
 import type { AgentInvocation } from '../../src/agents/types.js';
 import { AgentLauncher } from '../../src/core/agent-launcher.js';
-import { nativeBubblewrapArgs, protectNativeCommand, type NativeConfinement } from '../../src/core/native-confinement.js';
+import { nativeBubblewrapArgs, nativeMacSandboxProfile, protectNativeCommand, type NativeConfinement } from '../../src/core/native-confinement.js';
 import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
 import { createMockConfig, createSilentLogger } from '../helpers/mocks.js';
@@ -323,5 +323,59 @@ fs.writeFileSync('ready',JSON.stringify({home:process.env.HOME,pid:child.pid}));
     expect(online.slice(online.indexOf('/usr/bin/setpriv'))).toEqual(['/usr/bin/setpriv', '--no-new-privs',
       '--landlock-access', 'net:bind-tcp,connect-tcp', '--landlock-rule', 'net-port:connect-tcp:53',
       '--landlock-rule', 'net-port:connect-tcp:443', '--landlock-rule', 'net-port:connect-tcp:4091', '--']);
+  });
+
+  it('grants macOS SecurityServer trust-root lookup only to online agents, never offline commands', () => {
+    const worker = '/state/workspaces/one/target', marker = resolve(worker, '.git');
+    const offline = nativeMacSandboxProfile({ read: ['/usr', '/System'], dirs: [worker, '/scratch'], files: [], readOnlyFiles: [marker] });
+    expect(offline).toContain('(deny default)');
+    expect(offline).toContain(`(deny file-write* (literal ${JSON.stringify(worker)}) (literal "/scratch") (subpath ${JSON.stringify(marker)}))`);
+    expect(offline).not.toContain('network-outbound');
+    expect(offline).not.toContain('mach-lookup');
+    expect(offline).not.toContain('com.apple.SecurityServer');
+
+    const online = nativeMacSandboxProfile({ read: ['/usr', '/System'], dirs: [worker, '/scratch'], files: [], readOnlyFiles: [marker] }, [4091]);
+    expect(online).toContain('(allow network-outbound (remote tcp "*:443") (remote tcp "localhost:4091") (literal "/private/var/run/mDNSResponder"))');
+    expect(online).toContain('(allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.trustd.agent") (global-name "com.apple.SecurityServer"))');
+    expect(online).not.toContain('/Library/Keychains');
+  });
+
+  it.runIf(process.platform === 'darwin')('loads macOS system TLS trust roots in online agents while isolating host Keychains and offline commands', async () => {
+    const fx = await fixture();
+    const realHome = homedir();
+    const loginKeychain = join(realHome, 'Library', 'Keychains', 'login.keychain-db');
+    const systemRoots = '/System/Library/Keychains/SystemRootCertificates.keychain';
+    await fake(fx, `
+const sec = (...args) => cp.spawnSync('/usr/bin/security', args, { encoding: 'utf8', timeout: 5000 });
+const roots = sec('find-certificate', '-a', ${JSON.stringify(systemRoots)});
+output.rootCertCount = (roots.stdout.match(/keychain: /g) || []).length;
+output.defaultKeychainStatus = sec('default-keychain').status;
+output.listKeychainsHasHome = sec('list-keychains').stdout.includes(${JSON.stringify(realHome)});
+output.dumpKeychainEmpty = sec('dump-keychain').stdout.trim() === '';
+output.dumpExplicitLoginEmpty = sec('dump-keychain', ${JSON.stringify(loginKeychain)}).stdout.trim() === '';
+output.findGhPasswordStatus = sec('find-generic-password', '-s', 'gh:github.com', ${JSON.stringify(loginKeychain)}).status;
+output.readLoginKeychainDenied = !succeeds(() => fs.readFileSync(${JSON.stringify(loginKeychain)}));
+fs.writeFileSync('probe.txt', 'ok');
+output.outputFiles = ['probe.txt'];
+`);
+    const result = await (await fx.launcher('copilot')).launchAgent(fx.workerInvocation);
+    expect(result.success, result.stderr || result.error).toBe(true);
+    const structured = result.extensions.structuredOutput as Record<string, unknown>;
+    expect(structured.rootCertCount).toBeGreaterThan(0);
+    expect(structured.defaultKeychainStatus).not.toBe(0);
+    expect(structured.findGhPasswordStatus).not.toBe(0);
+    expect(structured).toMatchObject({
+      listKeychainsHasHome: false,
+      dumpKeychainEmpty: true,
+      dumpExplicitLoginEmpty: true,
+      readLoginKeychainDenied: true,
+    });
+
+    // Offline target commands must NOT receive com.apple.SecurityServer access.
+    const offline = await protectNativeCommand(fx.policy, '/usr/bin/security', ['find-certificate', '-a', systemRoots], fx.worker);
+    try {
+      const { stdout } = await execute(offline.command, offline.args, { cwd: fx.worker, env: offline.env, timeout: 10_000 });
+      expect((stdout.match(/keychain: /g) || []).length).toBe(0);
+    } finally { await offline.cleanup(); }
   });
 });
