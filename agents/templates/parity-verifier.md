@@ -144,6 +144,8 @@ Do NOT flag idiomatic target-language patterns as parity issues when the same su
 
 ## Output
 
+For a blocking finding where a task-owned public entry point needs a structural change to a declared read-only facade, include an `ownershipBlocker` alongside the ordinary parity issues. Verify the actual public path, not just helper tests. Name the entry point, exact facade file, reason, and only directly affected already-migrated same-unit implementation files (`relatedFiles`), relative to the target root. Independently confirm or refute a migrator's reported blocker; do not request broader ownership for unrelated gaps. On recheck, retain the blocker if the public path still does not work.
+
 Do NOT write any markdown report file. All analysis goes into the `aamf-json` output block.
 
 Set `parity` to `"pass"`, `"partial"`, or `"fail"`.

@@ -389,6 +389,8 @@ npx aamf reset -c migration.config.json [--phase <0-8>]
 
 ### Change scheduling for an existing Phase 4 run
 
+In enforced Phase 4 parity checks, a migrator can return `needs-review` with an `ownershipBlocker` when a contracted entry point requires a change to its read-only facade. Independent verification checks the claim. In staged and per-task execution, only an exclusive repair step can grant one repair of the declared facade and named, previously migrated same-unit implementation files. AAMF checks the actual shadow-Git diff, runs the configured unit or target tests, and requires independent parity verification; a waiver, an out-of-scope write, or an unresolved ownership blocker does not pass. Parallel migrators, inline retries, and isolated ready-DAG workers do not receive this grant.
+
 Ordinary resume checks the frozen execution settings, including scheduler, parallelism, retry and convergence limits, test cadence, test-writer scope, quality policy, validation commands, migration policy, language pack overrides, and the task-ID → verifier SHA-256 registration. Changing the registration order or moving the same pinned verifier bytes is safe; removing or replacing a binding is not. An explicit cutover may change registrations **only for tasks in the untouched suffix**. Use the following sequence **only on your intended run/target**:
 
 ```bash

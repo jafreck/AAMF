@@ -467,6 +467,9 @@ export function finaliseResult(
       agentResult.extensions.failureKind = 'review-required';
       agentResult.extensions.reviewRequired = true;
       agentResult.error = 'Agent reported status "needs-review"';
+      if (agentResult.agent === 'code-migrator' && typeof parsedData.notes === 'string' && parsedData.notes.trim()) {
+        agentResult.error += `: ${parsedData.notes.trim().slice(0, 1000)}`;
+      }
     } else if (!agentResult.success) {
       if (!isTransient) {
         agentResult.extensions.failureKind = 'process';
