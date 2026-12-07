@@ -295,7 +295,7 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
     }
   });
 
-  it.each(['stage-unrelated', 'unstage-accepted'])('preserves an interleaved operator index change after pinning the immutable commit: %s', async race => {
+  it.each(['stage-unrelated', 'unstage-accepted', 'change-assume-unchanged'])('preserves an interleaved operator index change after pinning the immutable commit: %s', async race => {
       const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
       try {
         const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
@@ -313,7 +313,8 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
           if (String(to).endsWith('/index.lock')) {
             if (race === 'stage-unrelated') {
               await writeFile(op, 'operator staged\n'); git(root, 'add', 'operator.md'); await writeFile(op, 'original\n');
-            } else git(root, 'reset', '-q', 'HEAD', '--', 'a.ts');
+            } else if (race === 'change-assume-unchanged') git(root, 'update-index', '--assume-unchanged', 'operator.md');
+            else git(root, 'reset', '-q', 'HEAD', '--', 'a.ts');
             observed = await readFile(join(root, '.git/index'));
           }
           return link(from, to);
@@ -330,12 +331,28 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
         expect(git(root, 'diff', '--cached', '--name-only')).toBe(race === 'stage-unrelated' ? 'operator.md' : '');
         // The operator explicitly backs up the conflicting index and stages the intended tree.
         await writeFile(join(env.tempDir, 'operator.index.backup'), observed!);
+        if (race === 'change-assume-unchanged') git(root, 'update-index', '--no-assume-unchanged', 'operator.md');
         git(root, 'read-tree', planned.tree);
         expect(await publishAcceptedTransaction(env.ctx, 'immutable-race')).toBe(planned.commit);
         expect(git(root, 'rev-parse', 'HEAD^')).toBe(parent);
         expect(git(root, 'status', '--porcelain')).toBe('');
       } finally { await env.cleanup(); }
     });
+
+  it('logical evidence distinguishes intent-to-add from staging an empty blob with the same path, mode and OID', async () => {
+    const root = await makeTempDir('aamf-logical-index-');
+    const target = join(root, 'target');
+    await initRepo(target);
+    const changes = new TargetChangeSetManager(target, join(root, 'state'), createSilentLogger(root));
+    await writeFile(join(target, 'empty'), '');
+    git(target, 'add', '-N', 'empty');
+    const manifest = git(target, 'ls-files', '--stage'), before = await changes.logicalIndexIdentity();
+    git(target, 'update-index', '--index-version', '4');
+    expect(await changes.logicalIndexIdentity()).toBe(before);
+    git(target, 'add', 'empty');
+    expect(git(target, 'ls-files', '--stage')).toBe(manifest);
+    expect(await changes.logicalIndexIdentity()).not.toBe(before);
+  });
 
   it('does not install an index over operator changes after ref CAS and unlock, even when it exactly matches the earlier index', async () => {
     const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
@@ -357,6 +374,10 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
       expect(git(root, 'show', 'HEAD:a.ts')).toBe('approved');
       await expect(publishAcceptedTransaction(env.ctx, 'late-operator')).rejects.toThrow(/Operator Git index changed/);
       expect(await readFile(join(root, '.git/index'))).toEqual(beforeBytes);
+      git(root, 'update-index', '--index-version', '4');
+      const restored = await readFile(join(root, '.git/index'));
+      await expect(publishAcceptedTransaction(env.ctx, 'late-operator')).rejects.toThrow(/Operator Git index changed/);
+      expect(await readFile(join(root, '.git/index'))).toEqual(restored);
       expect((await changes.inspectPending())?.status).toBe('accepted');
     } finally { await env.cleanup(); }
   });
