@@ -35,6 +35,43 @@ async function installWithoutReplacement(source: string, dest: string): Promise<
   else await fs.link(source, dest);
 }
 
+/** Inspect mounted devices before the owner writes its intent. Never create custody or target directories here. */
+export async function preflightFileTransition(root: string, storage: string, paths: readonly string[]): Promise<void> {
+  if (!paths.length) return;
+  const device = (await fs.stat(root)).dev;
+  const checked = new Set<string>();
+  for (const path of [storage, join(storage, 'target-handoffs'), ...paths.map(p => join(root, p))]) {
+    for (let current = path; !checked.has(current); current = dirname(current)) {
+      checked.add(current);
+      const info = await fs.lstat(current).catch(error => {
+        if (!missing(error) && (error as NodeJS.ErrnoException).code !== 'ENOTDIR') throw error;
+      });
+      if (info && info.dev !== device) {
+        throw new Error(`Checked target transitions require state and target on the same filesystem (${current}). No transition was started; continue with --resume=integrated or use a co-located state and target.`);
+      }
+      if (current === storage || current === root) break;
+    }
+  }
+}
+
+async function removeObsoleteDirectories(root: string, file: string, before: ReadonlyMap<string, FileImage>): Promise<void> {
+  const dirs = new Set<string>();
+  for (const path of before.keys()) {
+    if (!path.startsWith(file + '/')) continue;
+    for (let dir = dirname(path); ; dir = dirname(dir)) {
+      dirs.add(dir);
+      if (dir === file) break;
+    }
+  }
+  for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+    await fs.rmdir(join(root, dir)).catch(error => {
+      if (missing(error)) return;
+      if ((error as NodeJS.ErrnoException).code === 'ENOTEMPTY') throw new Error(`Cannot replace ${file}: unrelated contents remain in ${dir}. Back them up and move them aside before resuming.`);
+      throw error;
+    });
+  }
+}
+
 /**
  * The caller owns a durable, unique operation ID and holds the target lock.
  * Moving the destination to a private slot takes custody of what was ACTUALLY
@@ -106,7 +143,7 @@ export async function transitionFiles(options: {
     }
     if (b) {
       const st = await fs.lstat(dest).catch(error => { if (!missing(error)) throw error; });
-      if (st?.isDirectory()) await fs.rmdir(dest); // never recursively delete operator files
+      if (st?.isDirectory()) await removeObsoleteDirectories(root, path, before);
       await installWithoutReplacement(prepared, dest).catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'EEXIST') fail(path);
         throw error;

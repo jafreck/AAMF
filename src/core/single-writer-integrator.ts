@@ -113,6 +113,9 @@ export async function checkpointProvisionalAcceptance(checkpoint: CheckpointMana
     const previous = open.receipts.find(r => r.receiptId === id && !r.stale && r.kind === 'task');
     if (!previous) throw new RecoveryAnchorIntegrityError(`Missing revalidated prior receipt ${id}; retain the WAL.`);
     previous.validatedTreeOid = intent.intendedTree;
+    // Validation on a new tree may follow different branches/imports. The
+    // callback attests the result, not a complete newly observed read set.
+    delete previous.validationPaths;
   }
   const receipt: IntegratedReceipt = {
     receiptId: entry.scopeId, kind: intent.kind, epochIndex: intent.epochIndex, planFingerprint: intent.planFingerprint,
@@ -394,7 +397,7 @@ export class SingleWriterIntegrator {
         }
       } finally { await rm(dir, { recursive: true, force: true }); }
     }
-    const validationPaths = candidate.verifiedReadPaths === undefined ? undefined :
+    const validationPaths = revalidated || candidate.verifiedReadPaths === undefined ? undefined :
       [...new Set([...declaredOwned, ...allowedShared, ...workerChangedPaths, ...normalizeDeclaredPaths(this.targetRoot, candidate.verifiedReadPaths)])].sort();
     const receipt = await this.promote(integrationScopeId, currentIntegratedTreeOid, [candidate.taskId], {
       kind: 'task', intendedTree: finalIntegratedTreeOid, epochIndex: candidate.epochIndex,
@@ -448,6 +451,7 @@ export class SingleWriterIntegrator {
   private async promote(scopeId: string, base: string, taskIds: string[], intent: NonNullable<TransactionJournalEntry['provisional']>): Promise<IntegratedReceipt> {
     await this.assertCanonicalTargetSafe(scopeId);
     if (this.requireOpenEpoch(intent).integratedTreeOid !== base) throw new RecoveryAnchorIntegrityError('Durable integration base changed.');
+    await this.targetChanges.preflightTransition(base, intent.intendedTree);
     const ref = intent.executionRefs[0];
     const wal = await this.targetChanges.begin(scopeId, {
       expectedBaseline: base, provisional: { ...intent, operationId: randomUUID() }, taskIds, executionScopePrefix: ref?.executionId, completionRef: ref,

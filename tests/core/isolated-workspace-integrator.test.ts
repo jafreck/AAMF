@@ -9,7 +9,7 @@ import {
 } from '../../src/core/checkpoint.js';
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
 import { IsolatedWorkspaceManager } from '../../src/core/isolated-workspace.js';
-import { SingleWriterIntegrator } from '../../src/core/single-writer-integrator.js';
+import { SingleWriterIntegrator, checkpointProvisionalAcceptance, type IntegrationCandidate } from '../../src/core/single-writer-integrator.js';
 import fs from 'node:fs/promises';
 import {
   WorkspaceIsolationError,
@@ -573,6 +573,64 @@ describe('Isolated task workspaces & single-writer integration', () => {
     await expect(fx.targetChanges.materializeTreeToDirectory(fx.baseTreeOid, ws.targetDir)).rejects.toThrow(/Unsafe private workspace/);
     expect(await readFile(join(fx.sourceDir, 'orig.c'), 'utf8')).toContain('return 42');
     expect(await fileExists(join(fx.sourceDir, 'src/lib.rs'))).toBe(false);
+  });
+
+  it.each(['ordinary', 'accepted-WAL-replay'])('forgets an obsolete selector footprint after %s revalidation, before releasing a third writer', async replay => {
+    const fx = await setupFixture();
+    for (const [name, value] of [['selector', 'left'], ['left', 'valid'], ['right', 'valid']] as const) await writeFile(join(fx.targetDir, name), value);
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: fx.planFp, epochBaselineTreeOid: await fx.targetChanges.captureSnapshotTree() });
+    const observed: string[] = [];
+    const propose = async (taskId: string, path: string, content: string, reads: string[]) => {
+      const base = fx.checkpoint.getState().openEpochRecovery!.integratedTreeOid;
+      const ws = await fx.workspaces.createWorkspace(taskId, base);
+      await writeFile(join(ws.targetDir, path), content);
+      const candidate: IntegrationCandidate = { taskId, epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: base, candidateTreeOid: await ws.captureTree(),
+        executionRefs: [], verifiedReadPaths: reads, ownership: { taskId, declaredTargetFiles: [path] },
+        revalidatePriorTask: async (previous, _oid, dir) => {
+          if (!previous.taskIds.includes('task-a')) return true;
+          const selected = await readFile(join(dir, 'selector'), 'utf8');
+          observed.push(selected);
+          return await readFile(join(dir, selected), 'utf8') === 'valid';
+        } };
+      return fx.integrator.integrate(candidate);
+    };
+    expect((await propose('task-a', 'a', 'A', ['selector', 'left'])).status).toBe('integrated');
+    if (replay === 'accepted-WAL-replay') {
+      vi.spyOn(fx.checkpoint, 'recordIntegratedReceipt').mockRejectedValueOnce(new Error('stop before checkpoint'));
+      await expect(propose('task-b', 'selector', 'right', ['selector'])).rejects.toThrow(/stop before checkpoint/);
+      await fx.checkpoint.load('iso-test', { readOnly: true });
+      expect(fx.checkpoint.getState().openEpochRecovery?.receipts[0]?.validationPaths).toContain('left');
+      const wal = (await fx.targetChanges.inspectPending())!;
+      expect(wal.status).toBe('accepted');
+      await checkpointProvisionalAcceptance(fx.checkpoint, wal);
+      await fx.targetChanges.release(wal.scopeId);
+    } else expect((await propose('task-b', 'selector', 'right', ['selector'])).status).toBe('integrated');
+    await fx.checkpoint.load('iso-test', { readOnly: true });
+    expect((await propose('task-c', 'right', 'broken', ['right'])).status).toBe('stale-revalidation-failed');
+    expect(observed).toEqual(['right', 'right']);
+    expect(await readFile(join(fx.targetDir, 'right'), 'utf8')).toBe('valid');
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a', 'task-b']);
+  });
+
+  it('preflights worker custody before opening its WAL; a rejected device leaves the original checkpoint and tree reusable', async () => {
+    const fx = await setupFixture();
+    const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    await writeFile(join(ws.targetDir, 'a'), 'new');
+    const candidate: IntegrationCandidate = { taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: await ws.captureTree(), executionRefs: [], ownership: { taskId: 'task-a', declaredTargetFiles: ['a'] } };
+    const before = await readFile(join(fx.stateDir, 'checkpoint.json'));
+    const stat = fs.stat.bind(fs);
+    const device = vi.spyOn(fs, 'stat').mockImplementation(async (...args) => {
+      const info = await stat(...args);
+      if (args[0] === fx.targetDir) Object.defineProperty(info, 'dev', { value: -1 });
+      return info;
+    });
+    try { await expect(fx.integrator.integrate(candidate)).rejects.toThrow(/same filesystem/); }
+    finally { device.mockRestore(); }
+    expect(await fx.targetChanges.inspectPending()).toBeUndefined();
+    expect(await readFile(join(fx.stateDir, 'checkpoint.json'))).toEqual(before);
+    expect(await fx.targetChanges.matchesSnapshotTree(fx.baseTreeOid)).toBe(true);
+    expect((await fx.integrator.integrate(candidate)).status).toBe('integrated');
   });
 
   it('recovers an interrupted deletion of a symlink without touching its referent or a lookalike staging file', async () => {
