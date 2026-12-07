@@ -394,14 +394,14 @@ output.outputFiles = ['probe.txt'];
       const probe = await protectNativeCommand(
         fx.policy,
         process.execPath,
-        ['-e', `const fs=require('node:fs'); try { fs.openSync(${JSON.stringify(xcodePlist)}, 'a'); process.exit(2); } catch {}`],
+        ['-e', `const fs=require('node:fs'); try { fs.openSync(${JSON.stringify(xcodePlist)}, 'a'); process.exit(2); } catch (e) { if (e.code !== 'EPERM') process.exit(3); }`],
         fx.worker,
       );
       try {
         await execute(probe.command, probe.args, { cwd: fx.worker, env: probe.env, timeout: 10_000 });
       } finally { await probe.cleanup(); }
     }
-  });
+  }, 30_000);
 
   it.runIf(runProcesses)('runs the SQLite oracle policyCommand via AAMF_SOURCE_PATH from a native worktree', async () => {
     const fx = await fixture();
