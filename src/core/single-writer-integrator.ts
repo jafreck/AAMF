@@ -181,7 +181,7 @@ function entriesEqual(a: TreeEntry | undefined, b: TreeEntry | undefined): boole
   return a.mode === b.mode && a.sha === b.sha;
 }
 
-function normalizeDeclaredPaths(
+export function normalizeDeclaredPaths(
   targetRoot: string,
   rawPaths: readonly string[],
 ): Set<string> {
@@ -209,6 +209,43 @@ function normalizeDeclaredPaths(
     out.add(cleaned);
   }
   return out;
+}
+
+function provenBaseReceiptIndex(
+  open: OpenEpochRecoveryState,
+  baseTreeOid: string,
+  baseGitCommit?: string,
+): number | undefined {
+  if (open.gitIntegratedCommit !== undefined) {
+    if (!baseGitCommit) return undefined;
+    if (baseGitCommit === open.gitIntegratedCommit) {
+      return baseTreeOid === open.integratedTreeOid ? open.receipts.length - 1 : undefined;
+    }
+    const idx = open.receipts.findIndex(
+      r => r.gitCommit === baseGitCommit && r.integratedTreeOid === baseTreeOid,
+    );
+    if (idx >= 0) return idx;
+    if (
+      baseTreeOid === open.epochBaselineTreeOid &&
+      !open.receipts.some(r => r.gitCommit === baseGitCommit) &&
+      (open.receipts.length === 0 || open.receipts[0]!.baseTreeOid === open.epochBaselineTreeOid)
+    ) {
+      return -1;
+    }
+    return undefined;
+  }
+
+  let cursor = open.epochBaselineTreeOid;
+  for (const r of open.receipts) {
+    if (r.baseTreeOid !== cursor) return undefined;
+    cursor = r.integratedTreeOid;
+  }
+  if (cursor !== open.integratedTreeOid) return undefined;
+  if (baseTreeOid === open.epochBaselineTreeOid) return -1;
+  for (let i = 0; i < open.receipts.length; i++) {
+    if (open.receipts[i]!.integratedTreeOid === baseTreeOid) return i;
+  }
+  return undefined;
 }
 
 function completeReadSet(root: string, reads: readonly string[] | undefined): string[] | undefined {
@@ -407,13 +444,28 @@ export class SingleWriterIntegrator {
 
     // 3. Detect concurrent-sibling conflicts on any changed path (NO last-writer-wins / auto-merge)
     const driftedPaths = await this.computeDriftedPaths(baseEntries, currentEntries);
+    const baseReceiptIndex = provenBaseReceiptIndex(open, candidate.baseTreeOid, candidate.baseGitCommit);
     const conflictingPaths: string[] = [];
     for (const relPath of workerChangedPaths) {
-      if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath)) ||
-          driftedPaths.some(p => p.startsWith(`${relPath}/`) || relPath.startsWith(`${p}/`)) ||
-          (!allowedShared.has(relPath) && open.receipts.some(r => !r.stale && r.kind !== 'repair' &&
-            !r.taskIds.includes(candidate.taskId) && authoredChangedPaths(r).includes(relPath)))) {
+      const concurrentDrift =
+        !entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath)) ||
+        driftedPaths.some(p => p.startsWith(`${relPath}/`) || relPath.startsWith(`${p}/`));
+      if (concurrentDrift) {
         conflictingPaths.push(relPath);
+        continue;
+      }
+      if (!allowedShared.has(relPath)) {
+        const canExtendPriorReceipt = declaredOwned.has(relPath) && Boolean(candidate.revalidatePriorTask);
+        const hasConflictingPriorReceipt = open.receipts.some((r, idx) =>
+          !r.stale &&
+          r.kind !== 'repair' &&
+          !r.taskIds.includes(candidate.taskId) &&
+          authoredChangedPaths(r).includes(relPath) &&
+          (!canExtendPriorReceipt || baseReceiptIndex === undefined || idx > baseReceiptIndex),
+        );
+        if (hasConflictingPriorReceipt) {
+          conflictingPaths.push(relPath);
+        }
       }
     }
     if (conflictingPaths.length > 0) {
@@ -539,7 +591,7 @@ export class SingleWriterIntegrator {
         r.taskIds.length === 0 ||
         r.taskIds.some(id => this.contractScope!.hasUnknownOwnership(id))
       ) {
-        return receiptNeedsValidation(r, delta);
+        return receiptNeedsValidation(r, delta) || touchesValidationInput(authoredChangedPaths(r), delta);
       }
       return (
         (r.validationPaths !== undefined && touchesValidationInput(r.validationPaths, delta)) ||

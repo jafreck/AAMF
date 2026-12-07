@@ -23,7 +23,12 @@ import { buildPhase4Subflow, computePhase4RunnerOptions } from '../../../src/flo
 import { MigrationRuntime } from '../../../src/core/runtime.js';
 import { NativeGitRun } from '../../../src/core/native-git-run.js';
 import { SingleWriterIntegrator } from '../../../src/core/single-writer-integrator.js';
-import { buildSyncEpochFlow, SYNC_EPOCH_FLOW_ID, type Epoch } from '../../../src/flow/steps/phase4-sync-epoch.js';
+import {
+  buildSyncEpochFlow,
+  computeReadyDagInEpochDependencies,
+  SYNC_EPOCH_FLOW_ID,
+  type Epoch,
+} from '../../../src/flow/steps/phase4-sync-epoch.js';
 import { RoutingBudgetTracker } from '../../../src/flow/steps/shared.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
 import type { AgentInvocation, AgentResult, MigrationTask } from '../../../src/agents/types.js';
@@ -2106,5 +2111,250 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(bMigrations).toBe(1);
     // Exactly one parity-verifier run on the rebased tree — zero-delta rebasedGeneration did not re-audit parity!
     expect(bParityCalls).toBe(1);
+  });
+
+  it('computeReadyDagInEpochDependencies serializes exact and prefix target-file overlaps acyclically without mutating tasks', () => {
+    const targetRoot = '/workspace/target-root';
+    const taskB = makeTask('task-b', './src/shared.rs', ['task-a']);
+    const taskA = makeTask('task-a', `${targetRoot}/src/shared.rs`, []);
+    const taskC = { ...makeTask('task-c', 'src/shared.rs', []), targetFiles: ['src/shared.rs', 'src/dir'] };
+    const taskD = makeTask('task-d', 'src/dir/sub.rs', []);
+    const taskE = makeTask('task-e', 'src/disjoint.rs', []);
+
+    // Intentionally pass task-b before its explicit dependency task-a
+    const deps = computeReadyDagInEpochDependencies([taskB, taskA, taskC, taskD, taskE], targetRoot);
+    expect(deps.get('task-a')).toEqual([]);
+    // Layer 0 in topological order is [task-a, task-c, task-d, task-e], Layer 1 is [task-b]
+    // task-c overlaps task-a on src/shared.rs; task-d overlaps task-c on src/dir; task-b depends on task-a explicitly and task-c on src/shared.rs
+    expect(deps.get('task-c')).toEqual(['task-a']);
+    expect(deps.get('task-d')).toEqual(['task-c']);
+    expect(deps.get('task-e')).toEqual([]);
+    expect(deps.get('task-b')).toEqual(['task-a', 'task-c']);
+
+    // Original task.dependencies arrays remain untouched
+    expect(taskA.dependencies).toEqual([]);
+    expect(taskB.dependencies).toEqual(['task-a']);
+    expect(taskC.dependencies).toEqual([]);
+    expect(taskD.dependencies).toEqual([]);
+  });
+
+  it.each([
+    'breaks-A',
+    'preserves-A',
+    ...(process.platform === 'darwin' ? ['preserves-A-native-git' as const] : []),
+  ] as const)(
+    'handles same-epoch shared-file dependent A -> B (with in-epoch dependent C of A): %s',
+    { timeout: 25_000 },
+    async variant => {
+      const taskA = makeTask('task-a', 'src/shared.rs', []);
+      const taskC = makeTask('task-c', 'src/consumer.rs', ['task-a']);
+      const taskB = makeTask('task-b', 'src/shared.rs', ['task-a', 'task-c']);
+      const tasks = [taskA, taskC, taskB];
+      const revalidatedAfterB: string[] = [];
+
+      const fx = await createFlowContext({
+        scheduler: 'ready-dag',
+        maxParallelAgents: 2,
+        onLaunch: async inv => {
+          const ok = makeSuccessAgentResult(inv, { status: 'completed', taskId: inv.workItemId, parity: 'pass', issues: [], summary: 'ok' });
+          if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [] });
+          const dir = privateDir(inv, fx.targetDir);
+          const sharedPath = join(dir, 'src/shared.rs');
+          if (inv.agent === 'code-migrator') {
+            if (inv.workItemId === 'task-a') {
+              await writeFile(sharedPath, 'pub fn a() -> i32 { 1 }\n', 'utf8');
+            } else if (inv.workItemId === 'task-c') {
+              await writeFile(join(dir, 'src/consumer.rs'), 'pub fn c() -> i32 { crate::shared::a() }\n', 'utf8');
+            } else if (inv.workItemId === 'task-b') {
+              const existing = await readFile(sharedPath, 'utf8');
+              expect(existing).toContain('pub fn a()');
+              await writeFile(
+                sharedPath,
+                variant === 'breaks-A'
+                  ? 'pub fn b() -> i32 { 2 }\n'
+                  : `${existing}pub fn b() -> i32 { 2 }\n`,
+                'utf8',
+              );
+            }
+            return ok;
+          }
+          if (inv.agent === 'parity-verifier') {
+            const sharedContent = await fileExists(sharedPath) ? await readFile(sharedPath, 'utf8') : '';
+            if (sharedContent.includes('pub fn b()') && (inv.workItemId === 'task-a' || inv.workItemId === 'task-c')) {
+              revalidatedAfterB.push(inv.workItemId);
+              if (inv.workItemId === 'task-a' && !sharedContent.includes('pub fn a()')) {
+                return makeSuccessAgentResult(inv, {
+                  status: 'completed',
+                  parity: 'fail',
+                  issues: [{ severity: 'critical', description: 'missing a()', details: 'task-b broke task-a', sourceLocation: 'src/a.c:1' }],
+                  summary: 'broken',
+                });
+              }
+            }
+            return ok;
+          }
+          return ok;
+        },
+      });
+
+      let native: NativeGitRun | undefined;
+      if (variant === 'preserves-A-native-git') {
+        native = await NativeGitRun.open({
+          targetRoot: fx.targetDir,
+          stateDir: fx.ctx.paths.stateDir,
+          projectName: fx.config.projectName,
+          ...fx.config.target.git,
+        }, false);
+        fx.config.target.outputPath = native.controlDir;
+        const changes = new TargetChangeSetManager(native.controlDir, fx.ctx.paths.stateDir, fx.ctx.logger, undefined, native);
+        const v = await native.verified();
+        await changes.materializeTreeToDirectory(v.tree, native.controlDir, v.commit);
+        fx.ctx = {
+          ...fx.ctx,
+          targetChanges: changes,
+          contextBuilder: new ContextBuilder(fx.config, fx.ctx.paths.root, fx.ctx.paths),
+        };
+        fx.targetChanges = changes;
+      }
+
+      const flow = await planWithParent(fx, tasks);
+      const runPromise = new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
+
+      if (variant === 'breaks-A') {
+        await expect(runPromise).rejects.toThrow(/Integration failed for task-b/);
+        expect(revalidatedAfterB).toContain('task-a');
+        expect(await readFile(join(fx.targetDir, 'src/shared.rs'), 'utf8')).toBe('pub fn a() -> i32 { 1 }\n');
+        expect(fx.checkpoint.getState().failedTasks.map(f => f.taskId)).toContain('task-b');
+        expect(gitCommitCount(fx.targetDir)).toBe(1);
+      } else {
+        expect((await runPromise).status).toBe('completed');
+        expect(revalidatedAfterB).toContain('task-a');
+        expect(revalidatedAfterB).toContain('task-c');
+        expect(fx.checkpoint.getState().completedTasks.sort()).toEqual(['task-a', 'task-b', 'task-c']);
+        expect(await readFile(join(fx.config.target.outputPath, 'src/shared.rs'), 'utf8')).toBe('pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n');
+        if (native) {
+          expect(execFileSync('git', ['show', `${native.verifiedRef}:src/shared.rs`], { cwd: fx.targetDir, encoding: 'utf8' })).toBe('pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n');
+        } else {
+          expect(gitCommitCount(fx.targetDir)).toBe(2);
+        }
+      }
+    },
+  );
+
+  it('serializes independent same-epoch siblings sharing a target file so B starts on A tree with zero conflict retries', { timeout: 25_000 }, async () => {
+    // No task.dependencies edge between task-a and task-b, yet both own src/shared.rs
+    const tasks = [
+      makeTask('task-a', 'src/shared.rs', []),
+      makeTask('task-b', 'src/shared.rs', []),
+    ];
+    let activeMigrators = 0;
+    let peakMigrators = 0;
+    let aMigratorRuns = 0;
+    let bMigratorRuns = 0;
+    let bSawAOnAttempt1 = false;
+    let aRevalidatedAfterB = false;
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 4,
+      onLaunch: async inv => {
+        const ok = makeSuccessAgentResult(inv, { status: 'completed', taskId: inv.workItemId, parity: 'pass', issues: [], summary: 'ok' });
+        if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [] });
+        const dir = privateDir(inv, fx.targetDir);
+        const sharedPath = join(dir, 'src/shared.rs');
+        if (inv.agent === 'code-migrator') {
+          activeMigrators++;
+          peakMigrators = Math.max(peakMigrators, activeMigrators);
+          try {
+            if (inv.workItemId === 'task-a') {
+              aMigratorRuns++;
+              await new Promise(r => setTimeout(r, 40));
+              await writeFile(sharedPath, 'pub fn a() -> i32 { 1 }\n', 'utf8');
+            } else if (inv.workItemId === 'task-b') {
+              bMigratorRuns++;
+              const existing = await fileExists(sharedPath) ? await readFile(sharedPath, 'utf8') : '';
+              if (bMigratorRuns === 1 && existing.includes('pub fn a()')) {
+                bSawAOnAttempt1 = true;
+              }
+              await writeFile(sharedPath, `${existing}pub fn b() -> i32 { 2 }\n`, 'utf8');
+            }
+          } finally {
+            activeMigrators--;
+          }
+          return ok;
+        }
+        if (inv.agent === 'parity-verifier' && inv.workItemId === 'task-a') {
+          const content = await readFile(sharedPath, 'utf8');
+          if (content.includes('pub fn b()')) aRevalidatedAfterB = true;
+        }
+        return ok;
+      },
+    });
+    fx.config.execution.maxRetriesPerTask = 3;
+
+    const flow = await planWithParent(fx, tasks);
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx))).status).toBe('completed');
+    expect(peakMigrators).toBe(1);
+    expect(aMigratorRuns).toBe(1);
+    expect(bMigratorRuns).toBe(1);
+    expect(bSawAOnAttempt1).toBe(true);
+    expect(aRevalidatedAfterB).toBe(true);
+    expect(await readFile(join(fx.targetDir, 'src/shared.rs'), 'utf8')).toBe('pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n');
+  });
+
+  it('clears transient migrator retry failures from failedTasks on success and records terminal integration failure', { timeout: 25_000 }, async () => {
+    const tasks = [
+      makeTask('task-ok-retry', 'src/ok.rs', []),
+      makeTask('task-fail-int', 'src/fail.rs', ['task-ok-retry']),
+    ];
+    let okAttempts = 0;
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        const ok = makeSuccessAgentResult(inv, { status: 'completed', taskId: inv.workItemId, parity: 'pass', issues: [], summary: 'ok' });
+        if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [] });
+        const dir = privateDir(inv, fx.targetDir);
+        if (inv.agent === 'code-migrator') {
+          if (inv.workItemId === 'task-ok-retry') {
+            okAttempts++;
+            if (okAttempts === 1) {
+              return {
+                ...ok,
+                success: false,
+                exitCode: 0,
+                error: 'needs-review transient failure',
+                extensions: {
+                  outputParsed: true,
+                  structuredStatus: 'needs-review',
+                  failureKind: 'review-required',
+                  structuredOutput: { status: 'needs-review', taskId: 'task-ok-retry' },
+                },
+              };
+            }
+            await writeFile(join(dir, 'src/ok.rs'), 'pub fn ok() -> i32 { 1 }\n', 'utf8');
+            return ok;
+          }
+          // task-fail-int writes an out-of-scope file -> terminal integration failure
+          await writeFile(join(dir, 'src/rogue.rs'), 'pub fn rogue() {}\n', 'utf8');
+          return ok;
+        }
+        return ok;
+      },
+    });
+    fx.config.execution.maxRetriesPerTask = 2;
+    fx.config.agent.rateLimitBackoff.initialDelayMs = 0;
+
+    const flow = await planWithParent(fx, tasks);
+    await expect(
+      new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx)),
+    ).rejects.toThrow(/Integration failed for task-fail-int/);
+
+    expect(okAttempts).toBe(2);
+    const failedIds = fx.checkpoint.getState().failedTasks.map(f => f.taskId);
+    expect(failedIds).not.toContain('task-ok-retry');
+    expect(failedIds).toEqual(['task-fail-int']);
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-ok-retry']);
   });
 });

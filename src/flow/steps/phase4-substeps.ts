@@ -735,6 +735,7 @@ export async function runMigrateSubstep(
       summary: migratorResult.error ?? `code-migrator failed after ${ctx.config.execution.maxRetriesPerTask} retries`,
     });
   }
+  await ctx.checkpoint.clearFailedTask(task.id);
   return { durationMs: migratorResult.duration };
 }
 
