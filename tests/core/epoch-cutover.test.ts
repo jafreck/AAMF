@@ -71,6 +71,7 @@ async function setupCutoverFixture(options: {
   newScheduler?: 'staged' | 'ready-dag';
   newLevelsPerSync?: number;
   legacy?: boolean;
+  orderedSuffix?: boolean;
 }) {
   const root = await makeTempFixture('cutover');
   const sourceDir = join(root, 'source');
@@ -120,7 +121,9 @@ async function setupCutoverFixture(options: {
   await mkdir(paths.logsRuntimeDir, { recursive: true });
 
   // Tasks: epoch 0 = [t0]; untouched suffix = t1 (dep t0), t2 (dep t1), t3 (dep t2), t4 (dep t1)
-  const tasks: MigrationTask[] = [
+  const tasks: MigrationTask[] = options.orderedSuffix ? [
+    makeTask('t0', 'src/t0.rs', []), makeTask('Z', 'src/Z.rs', ['t0']), makeTask('A', 'src/A.rs', ['Z']), makeTask('Q', 'src/Q.rs', ['Z']),
+  ] : [
     makeTask('t0', 'src/t0.rs', []),
     makeTask('t1', 'src/t1.rs', ['t0']),
     makeTask('t2', 'src/t2.rs', ['t1']),
@@ -137,7 +140,9 @@ async function setupCutoverFixture(options: {
   const verifiedGitFp = await targetChanges.captureGitMetadataFingerprint();
 
   // Original frozen plan (levelsPerSync=1, staged): 4 epochs (0: [t0], 1: [t1], 2: [t2, t4], 3: [t3])
-  const initialPlan: FrozenEpochPlanEntry[] = [
+  const initialPlan: FrozenEpochPlanEntry[] = options.orderedSuffix ? [
+    { index: 0, levels: [0], taskIds: ['t0'] }, { index: 1, levels: [1, 2], taskIds: ['Z', 'A', 'Q'] },
+  ] : [
     { index: 0, levels: [0], taskIds: ['t0'] },
     { index: 1, levels: [1], taskIds: ['t1'] },
     { index: 2, levels: [2], taskIds: ['t2', 't4'] },
@@ -205,9 +210,13 @@ afterEach(async () => {
 });
 
 describe('Phase 4 explicit safe suffix epoch cutover', () => {
-  it.each(['legacy', 'separate'])('recovers the authoritative WAL after an actual %s journal writer exits before rename; preview writes nothing', { timeout: 20_000 }, async writer => {
-    const fx = await setupCutoverFixture({});
-    await fx.targetChanges.begin('phase-6-docs');
+  it.each(['legacy', 'legacy-subset', 'old-nested', 'slot-open', 'slot-partial', 'slot-written', 'separate'])('recovers the authoritative WAL after actual %s writer interruption; preview writes nothing', { timeout: 20_000 }, async writer => {
+    const fx = await setupCutoverFixture({ orderedSuffix: true });
+    const scope = 'phase-4-epoch-1';
+    const order = fx.initialPlan[1]!.taskIds;
+    expect(order).toEqual(['Z', 'A', 'Q']);
+    const active = await fx.targetChanges.begin(scope, { taskIds: order, executionScopePrefixes: [`${SYNC_EPOCH_FLOW_ID}/epoch-1-tasks`] });
+    expect(active.taskIds).toEqual(['A', 'Q', 'Z']);
     const dir = join(fx.paths.stateDir, 'transaction-journal');
     const primary = join(dir, (await readdir(dir))[0]!);
     await writeFile(join(fx.targetDir, 'prepared.rs'), 'not accepted');
@@ -215,41 +224,73 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
     const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
       import fs from 'node:fs/promises';
       import { syncBuiltinESMExports } from 'node:module';
-      const [writer, path, tree, target, state] = process.argv.slice(1);
+      const [writer, path, tree, target, state, scope, order] = process.argv.slice(1);
+      const active = JSON.parse(await fs.readFile(path, 'utf8'));
+      const ids = JSON.parse(order).filter(id => writer !== 'legacy-subset' || id !== 'Q');
+      const { createHash } = await import('node:crypto');
+      const key = createHash('sha256').update(JSON.stringify([active.scopeId, active.createdAt, active.baselineTree])).digest('hex');
+      const oldInnerDest = state + '/transaction-journal-staging/' + key + '-accepted.prepared';
       const rename = fs.rename.bind(fs);
-      fs.rename = async (a, b) => { if (b === path) process.exit(79); return rename(a, b); };
+      fs.rename = async (a, b) => {
+        if (!writer.startsWith('slot-') && b === (writer === 'old-nested' ? oldInnerDest : path)) process.exit(79);
+        return rename(a, b);
+      };
+      const open = fs.open.bind(fs);
+      fs.open = async (p, ...args) => {
+        const fd = await open(p, ...args);
+        if (!String(p).endsWith('.prepared') || !writer.startsWith('slot-')) return fd;
+        if (writer === 'slot-open') process.exit(79);
+        const write = fd.writeFile.bind(fd);
+        fd.writeFile = async (data, ...rest) => {
+          await write(writer === 'slot-partial' ? data.slice(0, 55) : data, ...rest);
+          process.exit(79); // before fsync/close/rename of the real production file
+        };
+        return fd;
+      };
       syncBuiltinESMExports();
-      if (writer === 'legacy') {
+      if (writer.startsWith('legacy') || writer === 'old-nested') {
         const { writeJson } = await import('./src/util/fs.ts');
-        const active = JSON.parse(await fs.readFile(path, 'utf8'));
-        await writeJson(path, { ...active, status: 'accepted', candidateTree: tree, changedPaths: ['prepared.rs'],
+        await writeJson(writer === 'old-nested' ? oldInnerDest : path, { ...active, taskIds: ids, status: 'accepted', candidateTree: tree, changedPaths: ['prepared.rs'],
           publication: { required: false, commitMessage: '', allowEmpty: false } });
       } else {
         const { TargetChangeSetManager } = await import('./src/core/target-change-set.ts');
-        await new TargetChangeSetManager(target, state, console).accept('phase-6-docs');
+        await new TargetChangeSetManager(target, state, console).accept(scope, { validatedTaskIds: ids });
       }
-    `, writer, primary, tree, fx.targetDir, fx.paths.stateDir], { encoding: 'utf8' });
+    `, writer, primary, tree, fx.targetDir, fx.paths.stateDir, scope, JSON.stringify(order)], { encoding: 'utf8' });
     expect(child.status, child.stderr).toBe(79);
-    expect((await readdir(dir)).filter(name => name.startsWith('.tmp-'))).toHaveLength(writer === 'legacy' ? 1 : 0);
+    expect((await readdir(dir)).filter(name => name.startsWith('.tmp-'))).toHaveLength(writer.startsWith('legacy') ? 1 : 0);
+    const stageDir = join(fx.paths.stateDir, 'transaction-journal-staging');
+    if (writer === 'old-nested') expect(await readdir(stageDir)).toEqual([expect.stringMatching(/^\.tmp-/)]);
+    if (writer.startsWith('slot-')) {
+      const stages = await readdir(stageDir);
+      expect(stages).toEqual([expect.stringMatching(/-accepted-.*\.prepared$/)]);
+      const bytes = await readFile(join(stageDir, stages[0]!), 'utf8');
+      if (writer === 'slot-open') expect(bytes).toBe('');
+      if (writer === 'slot-partial') expect(() => JSON.parse(bytes)).toThrow();
+      if (writer === 'slot-written') expect(JSON.parse(bytes)).toMatchObject({ status: 'accepted', taskIds: order });
+    }
     const before = await image(fx.paths.stateDir);
     const rt = new MigrationRuntime();
     await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
-    expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('phase-6-docs (active)');
+    expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain(`${scope} (active)`);
     expect(await image(fx.paths.stateDir)).toEqual(before);
     if (writer === 'legacy') {
       const staged = join(dir, (await readdir(dir)).find(name => name.startsWith('.tmp-'))!);
       const original = await readFile(staged, 'utf8');
-      await writeFile(staged, JSON.stringify({ ...JSON.parse(original), scopeId: 'foreign-scope' }));
-      const foreign = await image(fx.paths.stateDir);
-      expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('Unrecognized legacy journal staging image');
-      await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
-      expect(await image(fx.paths.stateDir)).toEqual(foreign);
+      for (const mismatch of [{ scopeId: 'foreign-scope' }, { taskIds: ['Z', 'Z'] }, { taskIds: ['Z', 'foreign'] }, { gitFingerprint: { isGitRepo: false } }]) {
+        await writeFile(staged, JSON.stringify({ ...JSON.parse(original), ...mismatch }));
+        const foreign = await image(fx.paths.stateDir);
+        expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('Unrecognized legacy journal staging image');
+        await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
+        expect(await image(fx.paths.stateDir)).toEqual(foreign);
+      }
       await writeFile(staged, original);
     }
     await rt.initialize({ configPath: fx.configPath, resume: 'epoch', stopAtEpochBoundary: true, silentConsole: true });
     expect((await rt.run()).status).toBe('paused-at-boundary');
     expect(await fx.targetChanges.inspectPending()).toBeUndefined();
     expect(await fx.targetChanges.matchesSnapshotTree(fx.verifiedTreeOid)).toBe(true);
+    expect((await fx.checkpoint.peek())?.completedTasks).toEqual(['t0']);
     expect((await rt.previewEpochCutover()).safe).toBe(true);
     expect((await rt.applyEpochCutover()).applied).toBe(true);
   });
