@@ -24,6 +24,7 @@ import { toAgentRemediationContext } from '../../agents/types.js';
 import { OwnershipBlockerSchema, type OwnershipBlocker, type InlineContextSection } from '../../agents/scenarios/common.js';
 import { canonicalBlocker, checkOwnershipRepairDiff, ownershipRepairFiles } from './ownership-repair.js';
 import { passesTaskParity } from './parity-helpers.js';
+import { resolveUnitCommandTemplate } from './unit-command.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
@@ -381,19 +382,11 @@ export function isStubsTask(task: MigrationTask): boolean {
   return task.name.startsWith('[stubs]');
 }
 
-async function resolveCompilationUnitPath(
-  ctx: MigrationFlowContext,
-  unitId: string,
-): Promise<string> {
-  const units = await loadCompilationUnits(ctx);
-  const match = units.find(u => u.id === unitId);
-  return match?.targetPath ?? unitId;
-}
-
 export async function resolveTaskCommand(
   ctx: MigrationFlowContext,
   kind: 'build' | 'test',
   task: MigrationTask,
+  targetRoot = ctx.config.target.outputPath,
 ): Promise<string | undefined> {
   const unitTemplate = kind === 'build'
     ? ctx.config.target.unitBuildCommand
@@ -402,12 +395,15 @@ export async function resolveTaskCommand(
     ? ctx.config.target.buildCommand
     : ctx.config.target.testCommand;
   if (!unitTemplate || !task.compilationUnit) return fallback;
-  let command = unitTemplate.replaceAll('{unit}', task.compilationUnit);
-  if (command.includes('{unitPath}')) {
-    const unitPath = await resolveCompilationUnitPath(ctx, task.compilationUnit);
-    command = command.replaceAll('{unitPath}', unitPath);
-  }
-  return command;
+  const units = await loadCompilationUnits(ctx);
+  const unitTargetPath = units.find(u => u.id === task.compilationUnit)?.targetPath;
+  return resolveUnitCommandTemplate(unitTemplate, {
+    targetRoot,
+    unitId: task.compilationUnit,
+    unitTargetPath,
+    targetLanguage: ctx.config.target.language,
+    customPacks: ctx.config.languages,
+  });
 }
 
 /**
@@ -1115,7 +1111,7 @@ export async function runParityResolveAttempt(
         summary: `Exclusive repair failed for ${blocker.entryPoint}: ${typeof notes === 'string' ? notes : recoveryResult.error ?? blocker.reason}`,
       });
     }
-    const testCommand = await resolveTaskCommand(ctx, 'test', task);
+    const testCommand = await resolveTaskCommand(ctx, 'test', task, ws?.targetDir);
     if (ws && !testCommand) throw new Error(`No unit or target test command configured for isolated ownership repair of ${task.id}`);
     if (!ws && testCommand) {
       const tested = await runCommand(ctx, 'test', testCommand, task.id, signal);
@@ -1232,7 +1228,7 @@ export async function runParityRecheckAttempt(
   if (resolveOutput.ownershipBlocker && options.isolated) {
     const ws = options.isolated.workspace;
     const tree = await ws.captureTree();
-    const command = await resolveTaskCommand(ctx, 'test', task);
+    const command = await resolveTaskCommand(ctx, 'test', task, ws.targetDir);
     if (!command) throw new Error(`No unit or target test command configured for isolated ownership repair of ${task.id}`);
     const test = await runCommand(ctx, 'test', command, task.id, signal, ws.targetDir);
     if (!test.success || !await ws.matchesTree(tree)) {

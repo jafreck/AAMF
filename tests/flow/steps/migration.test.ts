@@ -342,6 +342,42 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         spawnSpy.mockRestore();
       }
     });
+
+    it('should resolve {unit} in resolveTaskCommand from Cargo.toml [package].name including explicit targetRoot', async () => {
+      const unitTask: MigrationTask = {
+        ...SINGLE_AUTH_TASK,
+        compilationUnit: 'sqlite-core',
+      };
+      env = await setupFlowTestWithTasks(createMockLauncher(), [unitTask], {
+        target: {
+          language: 'rust',
+          buildCommand: 'cargo build --workspace',
+          testCommand: 'cargo test --workspace',
+          unitBuildCommand: 'cargo build -p {unit}',
+          unitTestCommand: 'cargo test -p {unit}',
+        },
+        pipeline: { migration: { mode: 'per-task', qualityPolicy: 'advisory' } },
+      });
+      await writeFile(
+        join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+        JSON.stringify([
+          { id: 'sqlite-core', name: 'SQLite Core', targetPath: 'crates/core', sourceFiles: ['src/auth.py'], dependsOn: [] },
+        ]),
+      );
+
+      const mainCrateDir = join(env.ctx.config.target.outputPath, 'crates', 'core');
+      await mkdir(mainCrateDir, { recursive: true });
+      await writeFile(join(mainCrateDir, 'Cargo.toml'), '[package]\nname = "core"\nversion = "0.1.0"\n', 'utf-8');
+
+      const isolatedTargetRoot = join(env.tempDir, 'isolated-ws');
+      const isolatedCrateDir = join(isolatedTargetRoot, 'crates', 'core');
+      await mkdir(isolatedCrateDir, { recursive: true });
+      await writeFile(join(isolatedCrateDir, 'Cargo.toml'), '[package]\nname = "isolated-core"\nversion = "0.1.0"\n', 'utf-8');
+
+      expect(await resolveTaskCommand(env.ctx, 'build', unitTask)).toBe('cargo build -p core');
+      expect(await resolveTaskCommand(env.ctx, 'test', unitTask)).toBe('cargo test -p core');
+      expect(await resolveTaskCommand(env.ctx, 'test', unitTask, isolatedTargetRoot)).toBe('cargo test -p isolated-core');
+    });
   });
 
   // ─── Budget Management ──────────────────────────────────────────────

@@ -46,6 +46,7 @@ import {
   runCommand,
   updateTargetIndex,
 } from './shared.js';
+import { resolveUnitCommandTemplate } from './unit-command.js';
 import {
   buildEpochMigrateBranch,
   buildEpochParityVerifyBranch,
@@ -268,18 +269,6 @@ export function computeEpochs(
   return allEpochs;
 }
 
-function resolveUnitCommand(
-  template: string,
-  unitId: string,
-  unitPathsById: ReadonlyMap<string, string>,
-): string {
-  let command = template.replaceAll('{unit}', unitId);
-  if (command.includes('{unitPath}')) {
-    command = command.replaceAll('{unitPath}', unitPathsById.get(unitId) ?? unitId);
-  }
-  return command;
-}
-
 export async function runEpochValidation(
   ctx: MigrationFlowContext,
   options: {
@@ -338,7 +327,13 @@ export async function runEpochValidation(
       for (const unitId of affectedUnits) {
         checks.push({
           label: 'build',
-          command: resolveUnitCommand(ctx.config.target.unitBuildCommand, unitId, unitPathsById),
+          command: await resolveUnitCommandTemplate(ctx.config.target.unitBuildCommand, {
+            targetRoot: ctx.config.target.outputPath,
+            unitId,
+            unitTargetPath: unitPathsById.get(unitId),
+            targetLanguage: ctx.config.target.language,
+            customPacks: ctx.config.languages,
+          }),
           taskId: `${options.taskId}-${unitId}`,
         });
       }
@@ -356,7 +351,13 @@ export async function runEpochValidation(
       for (const unitId of affectedUnits) {
         checks.push({
           label: 'test',
-          command: resolveUnitCommand(ctx.config.target.unitTestCommand, unitId, unitPathsById),
+          command: await resolveUnitCommandTemplate(ctx.config.target.unitTestCommand, {
+            targetRoot: ctx.config.target.outputPath,
+            unitId,
+            unitTargetPath: unitPathsById.get(unitId),
+            targetLanguage: ctx.config.target.language,
+            customPacks: ctx.config.languages,
+          }),
           taskId: `${options.taskId}-${unitId}`,
         });
       }
