@@ -408,11 +408,11 @@ describe('generateScaffold', () => {
         { path: 'crates/mylib-compress' },
       ]);
 
-      // Per-package manifests and tsconfigs
+      // Per-package manifests use sanitized unit.id under the project scope
       const corePkg = JSON.parse(
         await readFile(join(tempDir, 'crates/mylib-core/package.json'), 'utf-8'),
       );
-      expect(corePkg.name).toBe('@test-project/mylib-core');
+      expect(corePkg.name).toBe('@test-project/core');
       expect(corePkg.type).toBe('module');
       expect(corePkg.scripts).toEqual({ build: 'tsc -b' });
       expect(corePkg.dependencies).toEqual({});
@@ -429,9 +429,10 @@ describe('generateScaffold', () => {
       const compressPkg = JSON.parse(
         await readFile(join(tempDir, 'crates/mylib-compress/package.json'), 'utf-8'),
       );
+      expect(compressPkg.name).toBe('@test-project/compress');
       expect(compressPkg.type).toBe('module');
       expect(compressPkg.dependencies).toEqual({
-        '@test-project/mylib-core': 'workspace:*',
+        '@test-project/core': 'workspace:*',
       });
 
       const compressTsConfig = JSON.parse(
@@ -467,6 +468,36 @@ describe('generateScaffold', () => {
       expect(await isDir(join(tempDir, 'packages/utils/src'))).toBe(true);
       expect(await exists(join(tempDir, 'src/index.ts'))).toBe(false);
       expect(await exists(join(tempDir, 'packages/utils/src/index.ts'))).toBe(false);
+    });
+
+    it('should assign distinct scoped package names when units share a basename and disambiguate sanitized collisions', async () => {
+      const units: CompilationUnit[] = [
+        { id: 'libs-common', name: 'Libs Common', targetPath: 'libs/common', sourceFiles: ['a.c'], dependsOn: [] },
+        { id: 'tools-common', name: 'Tools Common', targetPath: 'tools/common', sourceFiles: ['b.c'], dependsOn: ['libs-common'] },
+        { id: 'Foo-Bar', name: 'Mixed Case', targetPath: 'packages/a', sourceFiles: ['c.c'], dependsOn: ['tools-common'] },
+        { id: 'foo..bar', name: 'Double Dot', targetPath: 'packages/b', sourceFiles: ['d.c'], dependsOn: ['Foo-Bar'] },
+        { id: 'foo-bar', name: 'Lower Dashed', targetPath: 'packages/c', sourceFiles: ['e.c'], dependsOn: ['foo..bar'] },
+      ];
+      await generateScaffold(baseOptions(tempDir, 'typescript', units), logger);
+
+      const libsPkg = JSON.parse(await readFile(join(tempDir, 'libs/common/package.json'), 'utf-8'));
+      expect(libsPkg.name).toBe('@test-project/libs-common');
+
+      const toolsPkg = JSON.parse(await readFile(join(tempDir, 'tools/common/package.json'), 'utf-8'));
+      expect(toolsPkg.name).toBe('@test-project/tools-common');
+      expect(toolsPkg.dependencies).toEqual({ '@test-project/libs-common': 'workspace:*' });
+
+      const pkgA = JSON.parse(await readFile(join(tempDir, 'packages/a/package.json'), 'utf-8'));
+      expect(pkgA.name).toBe('@test-project/foo-bar');
+      expect(pkgA.dependencies).toEqual({ '@test-project/tools-common': 'workspace:*' });
+
+      const pkgB = JSON.parse(await readFile(join(tempDir, 'packages/b/package.json'), 'utf-8'));
+      expect(pkgB.name).toBe('@test-project/foo-bar-2');
+      expect(pkgB.dependencies).toEqual({ '@test-project/foo-bar': 'workspace:*' });
+
+      const pkgC = JSON.parse(await readFile(join(tempDir, 'packages/c/package.json'), 'utf-8'));
+      expect(pkgC.name).toBe('@test-project/foo-bar-3');
+      expect(pkgC.dependencies).toEqual({ '@test-project/foo-bar-2': 'workspace:*' });
     });
   });
 

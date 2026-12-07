@@ -242,6 +242,8 @@ export async function scaffoldTypeScript(
   logger: Logger,
 ): Promise<void> {
   const { outputPath, compilationUnits, projectName } = options;
+  const packageNames = buildNpmPackageNameMap(compilationUnits, projectName);
+  const rootPkgName = sanitizeNpmNameSegment(projectName, 'project');
 
   const rootUnits = compilationUnits.filter(u => isRootTargetPath(u.targetPath));
   const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
@@ -252,7 +254,7 @@ export async function scaffoldTypeScript(
     await mkdirSafe(join(outputPath, 'src'), result);
 
     const rootPkg = JSON.stringify({
-      name: projectName,
+      name: packageNames.get(rootUnit.id) ?? rootPkgName,
       version: '0.1.0',
       private: true,
       type: 'module',
@@ -282,7 +284,7 @@ export async function scaffoldTypeScript(
   const workspacePaths = [...new Set(subUnits.map(u => normalizeTargetPath(u.targetPath)))];
 
   const rootPkg = JSON.stringify({
-    name: projectName,
+    name: rootPkgName,
     private: true,
     type: 'module',
     workspaces: workspacePaths,
@@ -328,7 +330,7 @@ export async function scaffoldTypeScript(
     await mkdirSafe(pkgPath, result);
     await mkdirSafe(join(pkgPath, 'src'), result);
 
-    const pkgName = basename(normalizedPath);
+    const pkgName = packageNames.get(unit.id) ?? resolveNpmPackageName(unit, projectName);
     const resolvedDeps = unit.dependsOn
       .map(depId => compilationUnits.find(u => u.id === depId))
       .filter((dep): dep is CompilationUnit =>
@@ -337,13 +339,13 @@ export async function scaffoldTypeScript(
 
     const dependencies = Object.fromEntries(
       resolvedDeps.map(dep => [
-        `@${projectName}/${basename(normalizeTargetPath(dep.targetPath))}`,
+        packageNames.get(dep.id) ?? resolveNpmPackageName(dep, projectName),
         'workspace:*',
       ]),
     );
 
     const pkg = JSON.stringify({
-      name: `@${projectName}/${pkgName}`,
+      name: pkgName,
       version: '0.1.0',
       type: 'module',
       main: 'dist/index.js',
@@ -502,6 +504,51 @@ function buildRustPackageNameMap(
       suffix++;
     }
     used.add(normalizeCargoPackageKey(candidate));
+    names.set(unit.id, candidate);
+  }
+  return names;
+}
+
+const NPM_NAME_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]*$/;
+
+function sanitizeNpmNameSegment(raw: string, fallback = 'pkg'): string {
+  const lowered = raw.toLowerCase();
+  if (NPM_NAME_SEGMENT_RE.test(lowered) && !lowered.includes('..')) {
+    return lowered;
+  }
+  const cleaned = lowered
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
+  return cleaned || fallback;
+}
+
+function resolveNpmPackageName(unit: CompilationUnit, projectName: string): string {
+  const scope = sanitizeNpmNameSegment(projectName, 'project');
+  return isRootTargetPath(unit.targetPath)
+    ? scope
+    : `@${scope}/${sanitizeNpmNameSegment(unit.id, 'pkg')}`;
+}
+
+function buildNpmPackageNameMap(
+  compilationUnits: readonly CompilationUnit[],
+  projectName: string,
+): Map<string, string> {
+  const used = new Set<string>();
+  const names = new Map<string, string>();
+  const ordered = [
+    ...compilationUnits.filter(u => isRootTargetPath(u.targetPath)),
+    ...compilationUnits.filter(u => !isRootTargetPath(u.targetPath)),
+  ];
+  for (const unit of ordered) {
+    const base = resolveNpmPackageName(unit, projectName);
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate)) {
+      candidate = `${base}-${suffix}`;
+      suffix++;
+    }
+    used.add(candidate);
     names.set(unit.id, candidate);
   }
   return names;

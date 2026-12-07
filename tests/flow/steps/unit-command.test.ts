@@ -3,147 +3,11 @@ import { join } from 'node:path';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
-  parseCargoPackageName,
-  parsePackageJsonName,
   resolveUnitCommandTemplate,
   resolveUnitPackageName,
+  resolveUnitPackageNameWithResolver,
 } from '../../../src/flow/steps/unit-command.js';
-
-describe('parseCargoPackageName', () => {
-  it('parses double-quoted and single-quoted [package].name with optional inline comments and CRLF', () => {
-    expect(parseCargoPackageName('[package]\nname = "sqlite-core"\nversion = "0.1.0"\n')).toBe('sqlite-core');
-    expect(parseCargoPackageName('[package] # crate header\r\nname = \'core_pkg\' # inline comment\r\n')).toBe('core_pkg');
-  });
-
-  it('ignores [lib], [[bin]], [workspace.package], [package.metadata], and [dependencies] name entries', () => {
-    const libBeforePackage = `
-[lib]
-name = "sqlite_core"
-
-[package]
-name = "core"
-version = "0.1.0"
-`;
-    expect(parseCargoPackageName(libBeforePackage)).toBe('core');
-
-    const libAfterPackage = `
-[package]
-name = "core"
-version = "0.1.0"
-
-[lib]
-name = "sqlite_core"
-
-[[bin]]
-name = "sqlite-cli"
-`;
-    expect(parseCargoPackageName(libAfterPackage)).toBe('core');
-
-    const noPackageName = `
-[workspace.package]
-name = "workspace-pkg"
-
-[package]
-version = "0.1.0"
-
-[package.metadata]
-name = "meta-name"
-
-[package.metadata.foo]
-name = "nested-meta"
-
-[lib]
-name = "sqlite_core"
-
-[[bin]]
-name = "my-bin"
-
-[dependencies]
-name = "dep-name"
-`;
-    expect(parseCargoPackageName(noPackageName)).toBeUndefined();
-  });
-
-  it('ignores section headers and spoofed names inside multi-line TOML basic and literal strings', () => {
-    const wipInBasicDescription = `
-[package]
-description = """
-[WIP] work in progress with escaped \\"""
-"""
-name = "real-pkg"
-`;
-    expect(parseCargoPackageName(wipInBasicDescription)).toBe('real-pkg');
-
-    const wipInLiteralDescription = `
-[package]
-description = '''
-[WIP] literal description
-'''
-name = "real-pkg"
-`;
-    expect(parseCargoPackageName(wipInLiteralDescription)).toBe('real-pkg');
-
-    const spoofedBasicInEarlierTable = `
-[workspace.metadata]
-notes = """
-still inside \\"""
-[package]
-name = "spoofed"
-"""
-
-[package]
-name = "real-pkg"
-`;
-    expect(parseCargoPackageName(spoofedBasicInEarlierTable)).toBe('real-pkg');
-
-    const spoofedLiteralInEarlierTable = `
-[workspace.metadata]
-notes = '''
-[package]
-name = "spoofed"
-'''
-
-[package]
-name = "real-pkg"
-`;
-    expect(parseCargoPackageName(spoofedLiteralInEarlierTable)).toBe('real-pkg');
-
-    const singleLineQuotesAndComments = `
-[package]
-note1 = "'''"
-note2 = '"""'
-note3 = "escaped \\"\\"\\"" # """ comment
-note4 = """inline""" # ''' comment
-name = "real-pkg"
-`;
-    expect(parseCargoPackageName(singleLineQuotesAndComments)).toBe('real-pkg');
-  });
-
-  it('rejects invalid or shell-unsafe Cargo package names', () => {
-    expect(parseCargoPackageName('[package]\nname = "123-starts-with-digit"\n')).toBeUndefined();
-    expect(parseCargoPackageName('[package]\nname = "bad; rm -rf /"\n')).toBeUndefined();
-    expect(parseCargoPackageName('[package]\nname = "bad$(whoami)"\n')).toBeUndefined();
-    expect(parseCargoPackageName('[package]\nname = "has spaces"\n')).toBeUndefined();
-    expect(parseCargoPackageName('[package]\nname = "escaped\\"quote"\n')).toBeUndefined();
-  });
-});
-
-describe('parsePackageJsonName', () => {
-  it('parses scoped and unscoped package names and rejects invalid JSON or unsafe names', () => {
-    expect(parsePackageJsonName('{"name": "@proj/core", "version": "1.0.0"}')).toBe('@proj/core');
-    expect(parsePackageJsonName('{"name": "my-pkg"}')).toBe('my-pkg');
-    expect(parsePackageJsonName('{invalid json')).toBeUndefined();
-    expect(parsePackageJsonName('["not-an-object"]')).toBeUndefined();
-    expect(parsePackageJsonName('{"name": "bad; echo pwn"}')).toBeUndefined();
-    expect(parsePackageJsonName('{"version": "1.0.0"}')).toBeUndefined();
-  });
-
-  it('rejects CLI-flag-like names and dot path segments', () => {
-    for (const unsafe of ['--ignore-scripts', '-w', '.', '..', '@../pkg', '@scope/..', '@scope/-flag']) {
-      expect(parsePackageJsonName(JSON.stringify({ name: unsafe }))).toBeUndefined();
-    }
-  });
-});
+import type { LanguagePackOverrides } from '../../../src/languages/index.js';
 
 describe('resolveUnitCommandTemplate & resolveUnitPackageName', () => {
   let tempDir: string;
@@ -199,7 +63,7 @@ name = "sqlite_core"
     }
   });
 
-  it('falls back to unitId when Cargo.toml is missing', async () => {
+  it('falls back to unitId when manifest is missing or unitTargetPath is omitted', async () => {
     const cmd = await resolveUnitCommandTemplate('cargo build -p {unit}', {
       targetRoot: tempDir,
       unitId: 'sqlite-core',
@@ -207,42 +71,84 @@ name = "sqlite_core"
       targetLanguage: 'rust',
     });
     expect(cmd).toBe('cargo build -p sqlite-core');
+
+    expect(await resolveUnitPackageName({
+      targetRoot: tempDir,
+      unitId: 'sqlite-core',
+      targetLanguage: 'rust',
+    })).toBe('sqlite-core');
   });
 
-  it('supports Rust language aliases such as "rs"', async () => {
+  it('supports Rust, TypeScript, JavaScript, and Python packs and aliases', async () => {
     const crateDir = join(tempDir, 'crates', 'engine');
     await mkdir(crateDir, { recursive: true });
-    await writeFile(
-      join(crateDir, 'Cargo.toml'),
-      '[package]\nname = "engine"\nversion = "0.1.0"\n',
-      'utf-8',
-    );
-
-    const cmd = await resolveUnitCommandTemplate('cargo test -p {unit}', {
+    await writeFile(join(crateDir, 'Cargo.toml'), '[package]\nname = "engine"\n', 'utf-8');
+    expect(await resolveUnitCommandTemplate('cargo test -p {unit}', {
       targetRoot: tempDir,
       unitId: 'sqlite-engine',
       unitTargetPath: 'crates/engine',
       targetLanguage: 'rs',
-    });
-    expect(cmd).toBe('cargo test -p engine');
-  });
+    })).toBe('cargo test -p engine');
 
-  it('resolves TypeScript package.json scoped package name', async () => {
-    const pkgDir = join(tempDir, 'packages', 'core');
-    await mkdir(pkgDir, { recursive: true });
-    await writeFile(
-      join(pkgDir, 'package.json'),
-      JSON.stringify({ name: '@proj/core', version: '0.1.0' }),
-      'utf-8',
-    );
-
-    const cmd = await resolveUnitCommandTemplate('npm test --workspace {unit}', {
+    const tsDir = join(tempDir, 'packages', 'core');
+    await mkdir(tsDir, { recursive: true });
+    await writeFile(join(tsDir, 'package.json'), JSON.stringify({ name: '@proj/core' }), 'utf-8');
+    expect(await resolveUnitCommandTemplate('npm test --workspace {unit}', {
       targetRoot: tempDir,
       unitId: 'proj-core',
       unitTargetPath: 'packages/core',
       targetLanguage: 'typescript',
-    });
-    expect(cmd).toBe('npm test --workspace @proj/core');
+    })).toBe('npm test --workspace @proj/core');
+
+    const jsDir = join(tempDir, 'packages', 'util');
+    await mkdir(jsDir, { recursive: true });
+    await writeFile(join(jsDir, 'package.json'), JSON.stringify({ name: 'proj-util' }), 'utf-8');
+    expect(await resolveUnitCommandTemplate('npm test --workspace {unit}', {
+      targetRoot: tempDir,
+      unitId: 'util-unit',
+      unitTargetPath: 'packages/util',
+      targetLanguage: 'js',
+    })).toBe('npm test --workspace proj-util');
+
+    const pyDir = join(tempDir, 'services', 'worker');
+    await mkdir(pyDir, { recursive: true });
+    await writeFile(join(pyDir, 'pyproject.toml'), '[project]\nname = "worker-pkg"\n', 'utf-8');
+    expect(await resolveUnitCommandTemplate('pytest --pyargs {unit}', {
+      targetRoot: tempDir,
+      unitId: 'worker',
+      unitTargetPath: 'services/worker',
+      targetLanguage: 'py',
+    })).toBe('pytest --pyargs worker-pkg');
+  });
+
+  it('falls back cleanly to unitId for custom language packs and unknown languages', async () => {
+    const unitDir = join(tempDir, 'packages', 'core');
+    await mkdir(unitDir, { recursive: true });
+    await writeFile(join(unitDir, 'Cargo.toml'), '[package]\nname = "ignored"\n', 'utf-8');
+    await writeFile(join(unitDir, 'package.json'), JSON.stringify({ name: 'ignored' }), 'utf-8');
+
+    const customPacks: LanguagePackOverrides = {
+      nim: {
+        aliases: ['nimlang'],
+        sourceExtension: '.nim',
+        manifestNames: ['project.nimble'],
+      },
+    };
+
+    expect(await resolveUnitCommandTemplate('nimble test {unit}', {
+      targetRoot: tempDir,
+      unitId: 'nim-core',
+      unitTargetPath: 'packages/core',
+      targetLanguage: 'nimlang',
+      customPacks,
+    })).toBe('nimble test nim-core');
+
+    expect(await resolveUnitCommandTemplate('custom-build {unit}', {
+      targetRoot: tempDir,
+      unitId: 'mystery-core',
+      unitTargetPath: 'packages/core',
+      targetLanguage: 'brainfuck',
+    })).toBe('custom-build mystery-core');
   });
 
   it('expands both {unit} and {unitPath} in the same template', async () => {
@@ -290,18 +196,18 @@ name = "sqlite_core"
     }
   });
 
-  it('rejects absolute root-slash paths even when targetRoot has a root manifest', async () => {
+  it('rejects absolute root-slash and NUL unitTargetPath values even when targetRoot has a root manifest', async () => {
     await writeFile(
       join(tempDir, 'Cargo.toml'),
       '[package]\nname = "root-pkg"\nversion = "0.1.0"\n',
       'utf-8',
     );
 
-    for (const absPath of ['/', '///', '\\']) {
+    for (const badPath of ['/', '///', '\\', 'crates/\0core']) {
       expect(await resolveUnitPackageName({
         targetRoot: tempDir,
         unitId: 'sqlite-core',
-        unitTargetPath: absPath,
+        unitTargetPath: badPath,
         targetLanguage: 'rust',
       })).toBe('sqlite-core');
     }
@@ -349,5 +255,71 @@ name = "sqlite_core"
     } finally {
       await rm(outsideDir, { recursive: true, force: true });
     }
+  });
+
+  it('enforces shell-safety and reader path-containment generically for any pack resolver', async () => {
+    const unitDir = join(tempDir, 'crates', 'core');
+    await mkdir(unitDir, { recursive: true });
+    await writeFile(join(tempDir, 'root-secret.txt'), 'secret-pkg', 'utf-8');
+
+    const unsafeCandidates = [
+      '--flag',
+      '-w',
+      '.',
+      '..',
+      'foo..bar',
+      '@../pkg',
+      '@scope/..',
+      '@scope/-flag',
+      'bad; rm -rf /',
+      'bad$(whoami)',
+      'has spaces',
+      'bad\0nul',
+    ];
+    for (const candidate of unsafeCandidates) {
+      expect(await resolveUnitPackageNameWithResolver(
+        async () => candidate,
+        {
+          targetRoot: tempDir,
+          unitId: 'safe-fallback',
+          unitTargetPath: 'crates/core',
+          targetLanguage: 'custom',
+        },
+      )).toBe('safe-fallback');
+    }
+
+    // Reader rejects traversal, absolute, empty, dot, and NUL relative paths
+    const blockedPaths = [
+      '',
+      '.',
+      '..',
+      '../../root-secret.txt',
+      join(tempDir, 'root-secret.txt'),
+      '/etc/passwd',
+      'bad\0path',
+    ];
+    for (const relPath of blockedPaths) {
+      expect(await resolveUnitPackageNameWithResolver(
+        async (reader) => reader.readUnitFile(relPath),
+        {
+          targetRoot: tempDir,
+          unitId: 'safe-fallback',
+          unitTargetPath: 'crates/core',
+          targetLanguage: 'custom',
+        },
+      )).toBe('safe-fallback');
+    }
+
+    // Valid manifest inside unitDir with a shell-safe name succeeds
+    await writeFile(join(unitDir, 'custom.manifest'), 'valid-pkg', 'utf-8');
+    expect(await resolveUnitPackageNameWithResolver(
+      async (reader) => (await reader.readUnitFile('custom.manifest'))?.trim(),
+      {
+        targetRoot: tempDir,
+        unitId: 'safe-fallback',
+        unitTargetPath: 'crates/core',
+        targetLanguage: 'custom',
+      },
+    )).toBe('valid-pkg');
   });
 });
