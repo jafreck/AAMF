@@ -104,6 +104,8 @@ export interface TargetGitFingerprint {
   headFile?: string | null;
   headSha?: string | null;
   indexSha256?: string | null;
+  /** Read-only, versioned staging identity; never substitutes for a transaction's raw-index guard. */
+  indexEntriesV1?: string;
   refsSha256?: string | null;
 }
 
@@ -125,7 +127,9 @@ export interface PreparedGitPublication {
   tree: string;
   commit: string | null;
   indexBefore: string | null;
+  indexBeforeLogicalV1?: string;
   indexAfter: string;
+  installation?: { before: string | null; after: string };
 }
 
 export interface TransactionCompletionRef {
@@ -495,6 +499,7 @@ export class TargetChangeSetManager {
       completionRef?: TransactionCompletionRef;
       releaseImmediately?: boolean;
       preparedPublication?: PreparedGitPublication;
+      indexProjection?: { publicationId: string; before: string | null; after: string };
       /** Optional earlier shadow-Git tree OID to diff against (e.g. start of a multi-batch epoch). */
       diffBaselineTree?: string;
     } = {},
@@ -547,7 +552,15 @@ export class TargetChangeSetManager {
       };
     }
 
-    if ((completionRef && !entry.completionRef) || options.preparedPublication) {
+    if (options.indexProjection) {
+      const { publicationId, before, after } = options.indexProjection;
+      const pinned = entry.publication?.prepared;
+      if (entry.status !== 'accepted' || !pinned || pinned.id !== publicationId || !/^[a-f0-9]{64}$/.test(after)) {
+        throw new RecoveryAnchorIntegrityError(`No matching immutable publication for refreshed index in ${scopeId}.`);
+      }
+      await writeJson(this.journalPath(scopeId), { ...entry, publication: { ...entry.publication!,
+        prepared: { ...pinned, installation: { before, after } } } });
+    } else if ((completionRef && !entry.completionRef) || options.preparedPublication) {
       if (options.preparedPublication && (entry.status !== 'accepted' || !entry.publication || entry.publication.prepared)) {
         throw new RecoveryAnchorIntegrityError(`Cannot replace immutable publication intent for ${scopeId}`);
       }
@@ -778,6 +791,28 @@ export class TargetChangeSetManager {
   /** Project only accepted shadow blobs onto a private copy of the original Git index. */
   async projectPublicationIndex(entry: TransactionJournalEntry, paths: readonly string[], indexFile: string, parent: string | null): Promise<string> {
     return this.withPublicationRules(entry, '.gitattributes', root => this.projectIndexWithRules(entry, paths, indexFile, parent, root));
+  }
+
+  /** Apply only the already-pinned Git entries to a *private copy* of a refreshed
+   * index; do not reread worktree bytes, filters, or ignore rules during replay. */
+  async reprojectPinnedIndex(indexFile: string, tree: string): Promise<void> {
+    const git = async (args: string[], stdin?: Buffer) => {
+      const res = await runGitProcess(args, { cwd: this.targetRoot, stdin, env: { ...process.env, GIT_INDEX_FILE: indexFile, GIT_OPTIONAL_LOCKS: '0' } });
+      if (res.exitCode !== 0) throw new RecoveryAnchorIntegrityError(`Cannot reproject pinned Git tree: ${res.stderr}`);
+      return res.stdout;
+    };
+    const delta = await git(['diff', '--cached', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', '-z', tree, '--']);
+    const deletes: Buffer[] = [], writes: Buffer[] = [];
+    for (let pos = 0; pos < delta.length;) {
+      const end = delta.indexOf(0, pos), next = delta.indexOf(0, end + 1);
+      const meta = end > pos ? /^:([0-7]{6}) [0-7]{6} ([a-f0-9]{40}|[a-f0-9]{64}) [a-f0-9]+ [ADMT]$/.exec(delta.toString('ascii', pos, end)) : null;
+      if (!meta || next <= end + 1) throw new RecoveryAnchorIntegrityError('Unexpected or unmerged index in private reprojection.');
+      const deletion = meta[1] === '000000';
+      (deletion ? deletes : writes).push(Buffer.from(`${deletion ? '0' : meta[1]} ${meta[2]}\t`), delta.subarray(end + 1, next + 1));
+      pos = next + 1;
+    }
+    if (delta.length) await git(['update-index', '-z', '--index-info'], Buffer.concat([...deletes, ...writes]));
+    if ((await git(['write-tree'])).toString('ascii').trim() !== tree) throw new RecoveryAnchorIntegrityError('Reprojected index differs from the pinned publication tree.');
   }
 
   /** Resolve ignored additions from accepted .gitignore blobs, not racing live files.
@@ -1202,8 +1237,30 @@ export class TargetChangeSetManager {
     await this.pruneUnmanagedEmptyDirs(targetRootAbs, '', requiredDirs);
   }
 
+  /** Use Git's byte-preserving stage order, modes, OIDs, stages and assume/skip flags.
+   * Diffing against the intrinsic empty tree (not HEAD) also distinguishes an
+   * intent-to-add entry from a genuinely staged empty file. Neither command writes an index/tree. */
+  async logicalIndexIdentity(indexFile?: string): Promise<string> {
+    const git = async (args: string[]) => {
+      const result = await runGitProcess(['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args], { cwd: this.targetRoot,
+        env: { ...process.env, GIT_NO_LAZY_FETCH: '1', ...(indexFile ? { GIT_INDEX_FILE: indexFile } : {}) } });
+      if (result.exitCode !== 0) throw new RecoveryAnchorIntegrityError(`Cannot inspect logical Git index: ${result.stderr}`);
+      return result.stdout;
+    };
+    const entries = await git(['ls-files', '--cached', '--stage', '--full-name', '-v', '-z']);
+    const hash = createHash('sha256').update(`aamf-index-v1\0${entries.length}\0`).update(entries);
+    if (entries.length) {
+      const first = /^. [0-7]{6} ([a-f0-9]{40}|[a-f0-9]{64}) [0-3]\t/.exec(entries.subarray(0, 90).toString('latin1'));
+      if (!first) throw new RecoveryAnchorIntegrityError('Unrecognized logical Git index format.');
+      const empty = createHash(first[1]!.length === 40 ? 'sha1' : 'sha256').update('tree 0\0').digest('hex');
+      hash.update(await git(['diff', '--cached', '--ita-invisible-in-index', '--no-renames', '--no-ext-diff', '--no-textconv',
+        '--ignore-submodules=none', '--name-only', '-z', empty, '--']));
+    }
+    return hash.digest('hex');
+  }
+
   /** Capture a fingerprint of the target repo's Git metadata (without mutating it). */
-  async captureGitMetadataFingerprint(): Promise<TargetGitFingerprint> {
+  async captureGitMetadataFingerprint(options?: { logicalIndex: boolean }): Promise<TargetGitFingerprint> {
     const gitEntryPath = join(this.targetRoot, '.git');
     let gitDir: string;
     try {
@@ -1228,8 +1285,14 @@ export class TargetChangeSetManager {
     const headFile = await readFile(join(gitDir, 'HEAD'), 'utf-8').then(s => s.trim()).catch(() => null);
     const headResult = await runGitProcess(['--git-dir', gitDir, 'rev-parse', '--verify', 'HEAD']);
     const headSha = headResult.exitCode === 0 ? headResult.stdout.toString('utf-8').trim() : null;
-    const indexBytes = await readFile(join(gitDir, 'index')).catch(() => null);
-    const indexSha256 = indexBytes ? sha256Buffer(indexBytes) : null;
+    const indexPath = join(gitDir, 'index');
+    const indexChecksum = async () => {
+      try { return sha256Buffer(await readFile(indexPath)); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+    };
+    const indexSha256 = await indexChecksum();
+    const indexEntriesV1 = options?.logicalIndex ? await this.logicalIndexIdentity(indexPath) : undefined;
+    if (indexEntriesV1 && await indexChecksum() !== indexSha256) throw new RecoveryAnchorIntegrityError('Git index changed during read-only boundary inspection.');
     const refsResult = await runGitProcess(['--git-dir', gitDir, 'show-ref']);
     const refsSha256 = refsResult.exitCode === 0 ? sha256Buffer(refsResult.stdout) : null;
 
@@ -1238,6 +1301,7 @@ export class TargetChangeSetManager {
       headFile,
       headSha,
       indexSha256,
+      ...(indexEntriesV1 ? { indexEntriesV1 } : {}),
       refsSha256,
     };
   }
