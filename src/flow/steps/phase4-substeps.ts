@@ -1235,7 +1235,7 @@ export async function runParityRecheckAttempt(
     const command = await resolveTaskCommand(ctx, 'test', task);
     if (!command) throw new Error(`No unit or target test command configured for isolated ownership repair of ${task.id}`);
     const test = await runCommand(ctx, 'test', command, task.id, signal, ws.targetDir);
-    if (!test.success || await ws.captureTree() !== tree) {
+    if (!test.success || !await ws.matchesTree(tree)) {
       await raiseTerminalExhaustion(ctx, { reasonCode: 'parity-non-minor-exhausted', taskId: task.id, check: 'ownership-repair-test',
         summary: test.error ?? `Ownership repair test changed managed files for ${task.id}` });
     }

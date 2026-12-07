@@ -864,7 +864,7 @@ export function buildSyncEpochFlow(
     const command = kind === 'build' ? flow.config.target.buildCommand : flow.config.target.testCommand;
     if (!command) return { ok: false, error: `No configured workspace ${kind} command for ${taskId}` };
     const result = await runCommand(flow, kind, command, taskId, signal, dir);
-    if (await flow.targetChanges.captureSnapshotTreeFrom(dir) !== tree) {
+    if (!await flow.targetChanges.matchesSnapshotTreeFrom(dir, tree)) {
       throw new RecoveryAnchorIntegrityError(`Combined-tree ${kind} changed managed files for ${taskId}. Configure outputs outside managed source, or declare generated files as migration work.`);
     }
     return result.success ? { ok: true } : { ok: false, error: `${result.error}: ${(result.rawError ?? '').slice(0, 500)}` };
@@ -916,7 +916,7 @@ export function buildSyncEpochFlow(
     const workspace = await workspaceManager!.createWorkspace(task.id, tree);
     try {
       const passed = await verifyPrivateParity(flow, task, signal, workspace);
-      if (await workspace.captureTree() !== tree) throw new RecoveryAnchorIntegrityError(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
+      if (!await workspace.matchesTree(tree)) throw new RecoveryAnchorIntegrityError(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
       return passed;
     } finally { await workspace.cleanup(); }
   };
@@ -1354,7 +1354,7 @@ export function buildSyncEpochFlow(
                     },
                   );
                   if (failedInEpoch.has(task.id)) return;
-                  if (await ws.captureTree() !== verifiedWorkerTreeOid) throw new Error(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
+                  if (!await ws.matchesTree(verifiedWorkerTreeOid)) throw new Error(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
 
                   // Under strict policy, enforce parity BEFORE granting an IntegratedReceipt
                   // or releasing dependent child tasks!
@@ -1426,7 +1426,7 @@ export function buildSyncEpochFlow(
                       );
                       if (failedInEpoch.has(task.id)) return;
                       if (recheckOut?.status === 'passed') {
-                        if (await ws.captureTree() !== verifiedWorkerTreeOid) throw new Error(`Private parity recheck changed managed files for ${task.id}; refusing integration.`);
+                        if (!await ws.matchesTree(verifiedWorkerTreeOid)) throw new Error(`Private parity recheck changed managed files for ${task.id}; refusing integration.`);
                         if (resolveOut.ownershipBlocker) verifiedRepairPaths = resolveOut.modifiedFiles;
                         parityResolved = true;
                         break;

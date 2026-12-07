@@ -319,11 +319,17 @@ export class SingleWriterIntegrator {
   ): Promise<Preparation | undefined> {
     const currentIntegratedTreeOid = open.integratedTreeOid;
 
-    const [baseEntries, candidateEntries, currentEntries] = await Promise.all([
+    const [baseEntries, maybeCandidateEntries, maybeCurrentEntries] = await Promise.all([
       this.targetChanges.getTreeEntries(candidate.baseTreeOid),
-      this.targetChanges.getTreeEntries(candidate.candidateTreeOid),
-      this.targetChanges.getTreeEntries(currentIntegratedTreeOid),
+      candidate.candidateTreeOid === candidate.baseTreeOid
+        ? Promise.resolve(undefined)
+        : this.targetChanges.getTreeEntries(candidate.candidateTreeOid),
+      currentIntegratedTreeOid === candidate.baseTreeOid
+        ? Promise.resolve(undefined)
+        : this.targetChanges.getTreeEntries(currentIntegratedTreeOid),
     ]);
+    const candidateEntries = maybeCandidateEntries ?? baseEntries;
+    const currentEntries = maybeCurrentEntries ?? baseEntries;
 
     // 1. Compute exact worker delta & preimages (baseTreeOid -> candidateTreeOid)
     const workerPaths = new Set<string>([...baseEntries.keys(), ...candidateEntries.keys()]);
@@ -399,16 +405,23 @@ export class SingleWriterIntegrator {
     }
 
     // 4. Compose combined shadow-Git tree preserving ALL concurrent sibling changes
-    const combinedEntries = new Map<string, TreeEntry>(currentEntries);
-    for (const relPath of workerChangedPaths) {
-      const nextEntry = candidateEntries.get(relPath);
-      if (nextEntry) {
-        combinedEntries.set(relPath, nextEntry);
-      } else {
-        combinedEntries.delete(relPath);
+    let combinedTreeOid: string;
+    if (currentIntegratedTreeOid === candidate.baseTreeOid) {
+      combinedTreeOid = candidate.candidateTreeOid;
+    } else if (workerChangedPaths.length === 0) {
+      combinedTreeOid = currentIntegratedTreeOid;
+    } else {
+      const combinedEntries = new Map<string, TreeEntry>(currentEntries);
+      for (const relPath of workerChangedPaths) {
+        const nextEntry = candidateEntries.get(relPath);
+        if (nextEntry) {
+          combinedEntries.set(relPath, nextEntry);
+        } else {
+          combinedEntries.delete(relPath);
+        }
       }
+      combinedTreeOid = await this.targetChanges.writeTreeFromEntries(combinedEntries);
     }
-    const combinedTreeOid = await this.targetChanges.writeTreeFromEntries(combinedEntries);
     const finalIntegratedTreeOid = candidate.syncModuleWiring
       ? await this.editPrivateTree(combinedTreeOid, candidate.syncModuleWiring) : combinedTreeOid;
     if (allowedShared.size && finalIntegratedTreeOid !== candidate.verifiedWorkerTreeOid) {
@@ -441,7 +454,7 @@ export class SingleWriterIntegrator {
       await this.targetChanges.materializeTreeToDirectory(finalIntegratedTreeOid, checkDir);
       try {
         const check = await candidate.revalidateCombinedTree(finalIntegratedTreeOid, checkDir);
-        if (await this.targetChanges.captureSnapshotTreeFrom(checkDir) !== finalIntegratedTreeOid) {
+        if (!await this.targetChanges.matchesSnapshotTreeFrom(checkDir, finalIntegratedTreeOid)) {
           throw new RecoveryAnchorIntegrityError(`Combined-tree validation mutated managed files for ${candidate.taskId}; no receipt was granted. Configure build outputs outside the managed source tree.`);
         }
         if (!check.ok) {
@@ -472,7 +485,7 @@ export class SingleWriterIntegrator {
       try {
         for (const r of prior) {
           if (revision !== this.revision) return;
-          if (!await check(r, finalIntegratedTreeOid, dir) || await this.targetChanges.captureSnapshotTreeFrom(dir) !== finalIntegratedTreeOid) return fail(r);
+          if (!await check(r, finalIntegratedTreeOid, dir) || !await this.targetChanges.matchesSnapshotTreeFrom(dir, finalIntegratedTreeOid)) return fail(r);
         }
       } finally { await this.targetChanges.disposePrivateDirectory(dir); }
     }
