@@ -26,6 +26,7 @@ import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseId } from '../phases.js';
 import { getRuntimeTimeout } from './model-routing.js';
+import { publishImmutable } from '../../core/immutable-publication.js';
 
 export class GitPublicationError extends Error {
   constructor(
@@ -70,6 +71,7 @@ export function assertValidGitConfiguration(config: MigrationConfig): void {
 async function runGit(
   ctx: MigrationFlowContext,
   args: string[],
+  index?: string,
 ): Promise<{ success: boolean; stdout: string; stderr: string; exitCode: number }> {
   try {
     const resolvedPath = ctx.launcher.getResolvedPath()
@@ -80,6 +82,8 @@ async function runGit(
       env: {
         ...process.env,
         ...(resolvedPath ? { PATH: resolvedPath } : {}),
+        ...(index ? { GIT_INDEX_FILE: index } : {}),
+        GIT_OPTIONAL_LOCKS: '0',
       },
     });
     return {
@@ -106,8 +110,8 @@ async function filterIgnoredPaths(
   const resolvedPath = ctx.launcher.getResolvedPath()
     ?? await resolveCommandPath(ctx.config.environment);
 
-  const ignored = await new Promise<Set<string>>((resolvePromise) => {
-    const child = spawn('git', ['check-ignore', '-z', '--stdin'], {
+  const ignored = await new Promise<Set<string>>((resolvePromise, reject) => {
+    const child = spawn('git', ['check-ignore', '--no-index', '-z', '--stdin'], {
       cwd: ctx.config.target.outputPath,
       env: {
         ...process.env,
@@ -117,10 +121,11 @@ async function filterIgnoredPaths(
     });
     const chunks: Buffer[] = [];
     child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
-    child.on('error', () => resolvePromise(new Set()));
+    child.on('error', reject);
     child.on('close', (code) => {
       // git check-ignore exits 0 when matches found, 1 when none ignored.
-      if (code !== 0) {
+      if (code !== 0 && code !== 1) { reject(new Error(`Unable to check Git ignore rules (exit ${code})`)); return; }
+      if (code === 1) {
         resolvePromise(new Set());
         return;
       }
@@ -173,7 +178,7 @@ export async function ensureGitRepositoryReady(
       ctx.logger.info(`Wrote .gitignore for "${ctx.config.target.language}"`);
       const addIgnore = await runGit(ctx, ['add', '--', '.gitignore']);
       if (addIgnore.success) {
-        await runGit(ctx, ['commit', '--no-verify', '-m', 'aamf: initialize target repository']);
+        await runGit(ctx, ['commit', '--only', '--no-verify', '-m', 'aamf: initialize target repository', '--', '.gitignore']);
       }
     }
     return;
@@ -252,59 +257,35 @@ export async function publishAcceptedTransaction(
       throw new GitPublicationError(scopeId, 'missing commit message for accepted publication');
     }
     const allowEmpty = options?.allowEmpty ?? entry.publication?.allowEmpty ?? false;
-    const changedPaths = entry.changedPaths ?? [];
     try {
+      if (entry.gitFingerprint?.isGitRepo && !(await ctx.targetChanges.captureGitMetadataFingerprint()).isGitRepo) {
+        throw new Error('Accepted target repository is missing; refusing to initialize a replacement.');
+      }
       await ensureGitRepositoryReady(ctx);
+      const git = async (args: string[], index?: string) => {
+        const result = await runGit(ctx, args, index);
+        if (!result.success) throw new Error(`git ${args[0]} failed: ${result.stderr || result.stdout}`);
+        return result.stdout;
+      };
+      const changed = entry.changedPaths ?? [];
+      const parent = entry.gitFingerprint?.headSha;
+      const tracked = new Set(parent ? (await git(['ls-tree', '-r', '--name-only', '-z', parent])).split('\0') : []);
+      const paths = entry.publication?.prepared ? [] : [
+        ...changed.filter(path => tracked.has(path)), ...await filterIgnoredPaths(ctx, changed.filter(path => !tracked.has(path))),
+      ];
+      // Pre-intent/legacy crash: prove the original authorized commit before creating another.
+      const alreadyCommitted = entry.publication?.prepared ? undefined : await ctx.targetChanges.provenPublicationCommit(entry, paths);
+      if (alreadyCommitted) {
+        await ctx.targetChanges.markPublished(scopeId, alreadyCommitted);
+        return alreadyCommitted;
+      }
+      const result = await publishImmutable({ entry, changes: ctx.targetChanges, paths, message: commitMessage, allowEmpty, git });
+      ctx.logger.info(`Published accepted Git tree (${result ?? 'no commit required'}): ${commitMessage}`);
+      return result;
     } catch (err) {
       throw new GitPublicationError(scopeId, err instanceof Error ? err.message : String(err));
     }
 
-    // Stage ONLY the exact paths in the accepted transaction diff (excluding .gitignore'd paths).
-    const publicationPaths = await filterIgnoredPaths(ctx, changedPaths);
-    const alreadyCommitted = await ctx.targetChanges.provenPublicationCommit(entry, publicationPaths);
-    if (alreadyCommitted) {
-      await ctx.targetChanges.markPublished(scopeId, alreadyCommitted);
-      return alreadyCommitted;
-    }
-    const verifyIndex = (paths?: readonly string[]) => ctx.targetChanges.verifyPublicationIndex(entry, paths).catch((err: unknown) => {
-      throw new GitPublicationError(scopeId, err instanceof Error ? err.message : String(err));
-    });
-    const provenStaged = await verifyIndex();
-    const stageablePaths = publicationPaths.filter(path => !provenStaged.has(path));
-    const chunkSize = 200;
-    for (let i = 0; i < stageablePaths.length; i += chunkSize) {
-      const chunk = stageablePaths.slice(i, i + chunkSize);
-      const add = await runGit(ctx, ['add', '-A', '--', ...chunk]);
-      if (!add.success) {
-        throw new GitPublicationError(scopeId, `unable to stage accepted change set: ${add.stderr || add.stdout}`);
-      }
-    }
-
-    await verifyIndex(publicationPaths);
-    const staged = await runGit(ctx, ['diff', '--cached', '--name-only']);
-    if (!staged.success) {
-      throw new GitPublicationError(scopeId, `unable to inspect staged accepted changes: ${staged.stderr || staged.stdout}`);
-    }
-    const stagedCount = staged.stdout.split('\n').filter(Boolean).length;
-
-    if (stagedCount === 0 && !allowEmpty) {
-      await ctx.targetChanges.markPublished(scopeId, undefined);
-      return undefined;
-    }
-
-    const commitArgs = allowEmpty && stagedCount === 0
-      ? ['commit', '--no-verify', '--allow-empty', '-m', commitMessage]
-      : ['commit', '--no-verify', '-m', commitMessage];
-    const commit = await runGit(ctx, commitArgs);
-    if (!commit.success) {
-      throw new GitPublicationError(scopeId, `git commit failed: ${commit.stderr || commit.stdout}`);
-    }
-
-    const headSha = await runGit(ctx, ['rev-parse', 'HEAD']);
-    const sha = headSha.success ? headSha.stdout.trim() : undefined;
-    await ctx.targetChanges.markPublished(scopeId, sha);
-    ctx.logger.info(`Published accepted git commit (${stagedCount} file(s)): ${commitMessage}`);
-    return sha;
   });
 }
 

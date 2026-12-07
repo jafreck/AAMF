@@ -27,6 +27,7 @@ import { ContextBuilder } from '../agents/context-builder.js';
 import { MetricsCollector } from '../observability/metrics-collector.js';
 import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
+import { TransitionSetupError } from './checked-tree-transition.js';
 import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
 import { validateRecoveredEpoch } from './epoch-seal.js';
 import { FlowRunner, type FlowLifecycleEvent, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
@@ -1466,11 +1467,22 @@ export class MigrationRuntime {
         const planEpochTasks = frozenPlan?.find(e => e.index === openEpoch.epochIndex)?.taskIds ?? [];
         const openEpochTaskIds = [...new Set([...planEpochTasks, ...openEpoch.integratedTaskIds])];
         const extraPrefixes = openEpoch.receipts.flatMap(r => r.executionRefs.map(ref => ref.executionId));
-        await ctx.targetChanges.preflightTransition(openEpoch.integratedTreeOid, baselineOid);
-        openEpoch.rewindPending = true;
-        openEpoch.rewindOperationId ??= randomUUID();
-        await this.checkpoint.save(state);
-        await ctx.targetChanges.transitionSnapshotTree(openEpoch.integratedTreeOid, baselineOid, openEpoch.rewindOperationId);
+        try {
+          await ctx.targetChanges.preflightTransition(openEpoch.integratedTreeOid, baselineOid);
+          openEpoch.rewindPending = true;
+          openEpoch.rewindOperationId ??= randomUUID();
+          await this.checkpoint.save(state);
+          await ctx.targetChanges.transitionSnapshotTree(openEpoch.integratedTreeOid, baselineOid, openEpoch.rewindOperationId);
+        } catch (error) {
+          if (openEpoch.rewindPending &&
+              await ctx.targetChanges.isUnstartedTransition(openEpoch.integratedTreeOid, openEpoch.rewindOperationId)) {
+            delete openEpoch.rewindPending;
+            delete openEpoch.rewindOperationId;
+            await this.checkpoint.save(state);
+            if (resumeMode === 'integrated' && error instanceof TransitionSetupError) return;
+          }
+          throw error;
+        }
         await ctx.targetIndexer?.invalidate();
         await this.checkpoint.invalidateOpenEpochScope(
           {

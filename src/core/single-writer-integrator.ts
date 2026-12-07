@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import pLimit from 'p-limit';
+import { TransitionSetupError } from './checked-tree-transition.js';
 import type { CheckpointManager, IntegratedReceipt } from './checkpoint.js';
 import { historicalTaskIds, requireHistoricalProof } from './epoch-history.js';
 import {
@@ -486,7 +487,15 @@ export class SingleWriterIntegrator {
       throw new RecoveryAnchorIntegrityError(`Unexpected promotion baseline for ${scopeId}; retain its journal.`);
     }
     await this.assertCanonicalTargetSafe(scopeId);
-    await this.targetChanges.transitionSnapshotTree(base, intent.intendedTree, wal.provisional.operationId!);
+    try {
+      await this.targetChanges.transitionSnapshotTree(base, intent.intendedTree, wal.provisional.operationId!);
+    } catch (error) {
+      // Once anything moved, the WAL must remain authoritative. A late
+      // mount/setup failure with no displaced file need never wedge the run.
+      if ((error instanceof TransitionSetupError || (error as NodeJS.ErrnoException).code === 'EXDEV') &&
+          await this.targetChanges.isUnstartedTransition(base, wal.provisional.operationId)) await this.targetChanges.release(scopeId);
+      throw error;
+    }
     await this.targetChanges.accept(scopeId);
     const receipt = await checkpointProvisionalAcceptance(this.checkpoint, (await this.targetChanges.getJournalEntry(scopeId))!);
     await this.targetChanges.release(scopeId);
