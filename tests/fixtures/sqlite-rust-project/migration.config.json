@@ -174,19 +174,19 @@
       "adjudicator": { "model": "gpt-6.2-astra", "effort": "max" },
       "interface-contract-designer": { "model": "gpt-6.2-astra", "effort": "max" },
       "idiomatic-planner": { "model": "gpt-6.2-astra", "effort": "max" },
+      "parity-failure-resolver": { "effort": "xhigh" },
       "final-parity-checker": { "effort": "max" },
       "idiomatic-reviewer": { "effort": "max" },
       "e2e-test-crafter": { "effort": "xhigh" },
       "documentation-writer": { "effort": "high" }
     },
     "byComplexity": {
-      "simple": { "effort": "high" },
-      "moderate": { "effort": "xhigh" },
-      "complex": { "effort": "max" }
+      "simple": { "effort": "medium" },
+      "moderate": { "effort": "high" },
+      "complex": { "effort": "xhigh" }
     },
     "failureRecovery": {
-      "model": "gpt-6.2-sol",
-      "effort": "max"
+      "model": "gpt-6.2-sol"
     },
     "routing": {
       "enabled": true,

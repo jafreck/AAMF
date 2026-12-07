@@ -9,7 +9,7 @@
  * @module core/scc-splitter
  */
 
-import { computeNonOverlappingLines } from '@jafreck/lore';
+import { computeNonOverlappingLines, findStronglyConnectedComponents } from '@jafreck/lore';
 import { resolveLanguageMetadata } from '../languages/metadata.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
 
@@ -34,6 +34,21 @@ export interface Cluster {
   sccGroup?: string;
 }
 
+/**
+ * Metadata for an oversized SCC broken by peeling a small feedback vertex set.
+ * Edges from members of the original SCC to a peeled vertex target its stub
+ * cluster, while external callers outside the original SCC depend on its final
+ * implementation cluster.
+ */
+export interface FeedbackVertexSplit {
+  /** All symbol IDs in the original SCC prior to peeling. */
+  originalSccSymbolIds: ReadonlySet<number>;
+  /** Peeled cycle-breaking symbol IDs. */
+  peeledSymbolIds: ReadonlySet<number>;
+  /** Map from each peeled symbol ID to its `[stubs]` cluster ID. */
+  peeledStubBySymbolId: ReadonlyMap<number, string>;
+}
+
 /** Default multiplier allowing moderately large single symbols to stay intact without mid-function slicing. */
 export const SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER = 2;
 
@@ -43,6 +58,13 @@ export const SINGLE_SYMBOL_SOFT_CAP_MULTIPLIER = 2;
  * an agent to scan across an excessively wide source gap.
  */
 export const SAME_FILE_RAW_SPAN_MULTIPLIER = 3;
+
+const FVS_MIN_SCC_SYMBOLS = 20;
+const FVS_MIN_SCC_FILES = 3;
+const FVS_MAX_PEEL_COUNT = 3;
+const FVS_SHATTER_RATIO = 0.5;
+const FVS_LOW_CALLER_THRESHOLD = 3;
+const FVS_CANDIDATE_WINDOW = 20;
 
 /** Estimated lines per stub signature by target language (via Language Pack registry). */
 export function estimateLinesPerStub(
@@ -204,6 +226,179 @@ export function splitOversizedSCC(
 
   flushChunk();
   return chunks;
+}
+
+/**
+ * Conservatively peel a tiny feedback vertex set (at most 1–3 hub vertices)
+ * from a large oversized SCC when removing a single bottleneck vertex shatters
+ * the largest residual SCC by at least 50% (e.g., a global lazy-init or
+ * built-in registration dispatcher bridging otherwise independent subsystems).
+ *
+ * Prefers low-caller-count hubs (`globalInDegree <= 3`) so intermediate-epoch
+ * tests across unrelated subsystems are unlikely to hit a peeled stub at runtime.
+ * Returns `peeled: []` for genuine tightly-meshed SCCs so callers fall back to
+ * full `splitOversizedSCC`.
+ */
+export function peelOversizedSccFeedbackVertices(
+  symbols: readonly SymbolInfo[],
+  allEdges: ReadonlyMap<number, ReadonlySet<number>>,
+  maxLines: number,
+): { peeled: SymbolInfo[]; residualSCCs: SymbolInfo[][] } {
+  const initialFileCount = new Set(symbols.map(s => s.fileId)).size;
+  if (
+    symbols.length < FVS_MIN_SCC_SYMBOLS
+    || initialFileCount < FVS_MIN_SCC_FILES
+    || computeClusterLines([...symbols]) <= maxLines
+  ) {
+    return { peeled: [], residualSCCs: [] };
+  }
+
+  const symById = new Map<number, SymbolInfo>(symbols.map(s => [s.id, s]));
+  const remaining = new Set<number>(symbols.map(s => s.id));
+
+  // Count total inbound callers across the whole codebase so we strongly prefer
+  // peeling narrow dispatch hubs over widely called utility functions.
+  const globalInDegree = new Map<number, number>();
+  for (const id of remaining) globalInDegree.set(id, 0);
+  for (const [fromSym, toSyms] of allEdges) {
+    for (const toSym of toSyms) {
+      if (toSym !== fromSym && globalInDegree.has(toSym)) {
+        globalInDegree.set(toSym, globalInDegree.get(toSym)! + 1);
+      }
+    }
+  }
+
+  const inducedAdj = (nodeSet: ReadonlySet<number>): Map<number, number[]> => {
+    const adj = new Map<number, number[]>();
+    for (const id of nodeSet) {
+      const tos = allEdges.get(id);
+      if (!tos || tos.size === 0) {
+        adj.set(id, []);
+        continue;
+      }
+      const nexts: number[] = [];
+      for (const to of tos) {
+        if (to !== id && nodeSet.has(to)) nexts.push(to);
+      }
+      adj.set(id, nexts);
+    }
+    return adj;
+  };
+
+  const peeledIds: number[] = [];
+
+  for (let round = 0; round < FVS_MAX_PEEL_COUNT; round++) {
+    const remAdj = inducedAdj(remaining);
+    const curSCCs = findStronglyConnectedComponents([...remaining], remAdj)
+      .sort((a, b) => b.length - a.length);
+    const largest = curSCCs[0];
+    if (!largest || largest.length < FVS_MIN_SCC_SYMBOLS) break;
+    const largestSyms = largest.map(id => symById.get(id)!);
+    if (
+      new Set(largestSyms.map(s => s.fileId)).size < FVS_MIN_SCC_FILES
+      || computeClusterLines(largestSyms) <= maxLines
+    ) {
+      break;
+    }
+
+    const largestSet = new Set<number>(largest);
+    const inDeg = new Map<number, number>();
+    const outDeg = new Map<number, number>();
+    for (const id of largest) {
+      inDeg.set(id, 0);
+      outDeg.set(id, 0);
+    }
+    for (const id of largest) {
+      for (const to of remAdj.get(id) ?? []) {
+        if (largestSet.has(to)) {
+          outDeg.set(id, outDeg.get(id)! + 1);
+          inDeg.set(to, inDeg.get(to)! + 1);
+        }
+      }
+    }
+
+    // Require a true hub/dispatcher vertex (`inDeg + outDeg >= 3`) rather than
+    // a degree-2 chain vertex in a pure ring (where peeling only yields a linear chain).
+    const activeNodes = largest.filter(id => {
+      const i = inDeg.get(id) ?? 0;
+      const o = outDeg.get(id) ?? 0;
+      return i >= 1 && o >= 1 && i + o >= 3;
+    });
+    if (activeNodes.length === 0) break;
+
+    const candidateSet = new Set<number>();
+    const byProduct = [...activeNodes].sort(
+      (a, b) =>
+        (inDeg.get(b)! * outDeg.get(b)!) - (inDeg.get(a)! * outDeg.get(a)!) ||
+        a - b,
+    );
+    for (const id of byProduct.slice(0, FVS_CANDIDATE_WINDOW)) candidateSet.add(id);
+
+    const lowCallerDispatchers = activeNodes
+      .filter(id => (inDeg.get(id) ?? 0) <= FVS_LOW_CALLER_THRESHOLD)
+      .sort((a, b) => (outDeg.get(b)! - outDeg.get(a)!) || a - b);
+    for (const id of lowCallerDispatchers.slice(0, FVS_CANDIDATE_WINDOW)) candidateSet.add(id);
+
+    let bestCandidate: {
+      id: number;
+      lowCaller: boolean;
+      maxResidualSize: number;
+      globalIn: number;
+    } | undefined;
+
+    for (const cand of candidateSet) {
+      const testNodes = largest.filter(id => id !== cand);
+      const testSet = new Set<number>(testNodes);
+      const testAdj = new Map<number, number[]>();
+      for (const id of testNodes) {
+        const filtered: number[] = [];
+        for (const to of remAdj.get(id) ?? []) {
+          if (testSet.has(to)) filtered.push(to);
+        }
+        testAdj.set(id, filtered);
+      }
+      const subSCCs = findStronglyConnectedComponents(testNodes, testAdj);
+      const maxResidualSize = subSCCs.reduce((max, scc) => Math.max(max, scc.length), 1);
+      if (maxResidualSize > largest.length * FVS_SHATTER_RATIO) continue;
+
+      const globalIn = globalInDegree.get(cand) ?? 0;
+      const lowCaller = globalIn <= FVS_LOW_CALLER_THRESHOLD;
+      const better = !bestCandidate
+        || (lowCaller && !bestCandidate.lowCaller)
+        || (lowCaller === bestCandidate.lowCaller && maxResidualSize < bestCandidate.maxResidualSize)
+        || (
+          lowCaller === bestCandidate.lowCaller
+          && maxResidualSize === bestCandidate.maxResidualSize
+          && globalIn < bestCandidate.globalIn
+        )
+        || (
+          lowCaller === bestCandidate.lowCaller
+          && maxResidualSize === bestCandidate.maxResidualSize
+          && globalIn === bestCandidate.globalIn
+          && cand < bestCandidate.id
+        );
+      if (better) {
+        bestCandidate = { id: cand, lowCaller, maxResidualSize, globalIn };
+      }
+    }
+
+    if (!bestCandidate) break;
+    peeledIds.push(bestCandidate.id);
+    remaining.delete(bestCandidate.id);
+  }
+
+  if (peeledIds.length === 0) {
+    return { peeled: [], residualSCCs: [] };
+  }
+
+  const finalAdj = inducedAdj(remaining);
+  const residualSCCs = findStronglyConnectedComponents([...remaining], finalAdj)
+    .map(scc => scc.map(id => symById.get(id)!));
+
+  return {
+    peeled: peeledIds.map(id => symById.get(id)!),
+    residualSCCs,
+  };
 }
 
 /**
@@ -375,8 +570,13 @@ function splitSingleSymbolByLineRange(
 
 /**
  * Recompute directed inter-cluster dependencies from symbol edges while:
- *  - preserving structural intra-group dependencies created by `splitOversizedSCC`
- *    and line-range splitting,
+ *  - preserving structural intra-group dependencies created by `splitOversizedSCC`,
+ *    feedback-vertex peeling, and line-range splitting,
+ *  - redirecting intra-SCC edges targeting feedback-vertex-peeled symbols to
+ *    their `[stubs]` clusters while external callers depend on their final
+ *    implementation clusters,
+ *  - attaching external (non-SCC) dependencies of `[stubs]` symbols onto their
+ *    stub clusters so stub signatures always compile after referenced external types,
  *  - attaching outbound external dependencies of line-range-split symbols to
  *    their first chunk (`chunk[0]`) while inbound callers depend on their last
  *    chunk (`symbolToCluster`), and
@@ -386,6 +586,7 @@ export function recomputeInterClusterDependencies(
   clusterMap: Map<string, Cluster>,
   symbolToCluster: Map<number, string>,
   edges: Map<number, Set<number>>,
+  fvsSplits?: readonly FeedbackVertexSplit[],
 ): void {
   for (const cluster of clusterMap.values()) {
     const structuralDeps = new Set<string>();
@@ -403,10 +604,50 @@ export function recomputeInterClusterDependencies(
     for (const dep of structuralDeps) cluster.dependencies.add(dep);
   }
 
+  // Index feedback-vertex splits by peeled symbol ID and stub cluster ID.
+  const peeledSymbolToSplits = new Map<number, FeedbackVertexSplit[]>();
+  const fvsSplitByStubId = new Map<string, FeedbackVertexSplit>();
+  if (fvsSplits && fvsSplits.length > 0) {
+    for (const split of fvsSplits) {
+      for (const peeledId of split.peeledSymbolIds) {
+        const list = peeledSymbolToSplits.get(peeledId) ?? [];
+        list.push(split);
+        peeledSymbolToSplits.set(peeledId, list);
+      }
+      for (const stubId of split.peeledStubBySymbolId.values()) {
+        fvsSplitByStubId.set(stubId, split);
+      }
+    }
+  }
+
+  const resolveTargetClusterId = (fromSym: number, toSym: number): string | undefined => {
+    const splits = peeledSymbolToSplits.get(toSym);
+    if (splits) {
+      for (const split of splits) {
+        if (split.originalSccSymbolIds.has(fromSym)) {
+          const stubId = split.peeledStubBySymbolId.get(toSym);
+          if (stubId && clusterMap.has(stubId)) {
+            return stubId;
+          }
+        }
+      }
+    }
+    return symbolToCluster.get(toSym);
+  };
+
   // Map each symbol to its earliest-startLine non-stub cluster so line-range
   // split symbols attach external outbound dependencies to chunk 0.
   const symbolToOutboundCluster = new Map<number, { clusterId: string; startLine: number }>();
+  const groupSymbolIds = new Map<string, Set<number>>();
   for (const [cid, cluster] of clusterMap) {
+    if (cluster.sccGroup !== undefined) {
+      let groupSet = groupSymbolIds.get(cluster.sccGroup);
+      if (!groupSet) {
+        groupSet = new Set();
+        groupSymbolIds.set(cluster.sccGroup, groupSet);
+      }
+      for (const sym of cluster.symbols) groupSet.add(sym.id);
+    }
     if (cluster.isStubs) continue;
     for (const sym of cluster.symbols) {
       const existing = symbolToOutboundCluster.get(sym.id);
@@ -420,10 +661,10 @@ export function recomputeInterClusterDependencies(
     const fromClusterId = symbolToOutboundCluster.get(fromSym)?.clusterId ?? symbolToCluster.get(fromSym);
     if (!fromClusterId) continue;
     const fromCluster = clusterMap.get(fromClusterId);
-    if (!fromCluster) continue;
+    if (!fromCluster || fromCluster.isStubs) continue;
 
     for (const toSym of toSyms) {
-      const toClusterId = symbolToCluster.get(toSym);
+      const toClusterId = resolveTargetClusterId(fromSym, toSym);
       if (!toClusterId || toClusterId === fromClusterId) continue;
       const toCluster = clusterMap.get(toClusterId);
       if (!toCluster) continue;
@@ -433,6 +674,33 @@ export function recomputeInterClusterDependencies(
       }
 
       fromCluster.dependencies.add(toClusterId);
+    }
+  }
+
+  // Attach external (non-SCC) dependencies of stubbed symbols onto their `[stubs]`
+  // clusters so stub signatures never run ahead of the external types/definitions
+  // they reference.
+  for (const cluster of clusterMap.values()) {
+    if (!cluster.isStubs) continue;
+    const fvsSplit = fvsSplitByStubId.get(cluster.id);
+    const excludedTargets = fvsSplit
+      ? fvsSplit.originalSccSymbolIds
+      : (cluster.sccGroup !== undefined ? groupSymbolIds.get(cluster.sccGroup) : undefined);
+
+    for (const sym of cluster.symbols) {
+      const toSyms = edges.get(sym.id);
+      if (!toSyms) continue;
+      for (const toSym of toSyms) {
+        if (excludedTargets?.has(toSym)) continue;
+        const toClusterId = resolveTargetClusterId(sym.id, toSym);
+        if (!toClusterId || toClusterId === cluster.id) continue;
+        const toCluster = clusterMap.get(toClusterId);
+        if (!toCluster) continue;
+        if (cluster.sccGroup !== undefined && cluster.sccGroup === toCluster.sccGroup) {
+          continue;
+        }
+        cluster.dependencies.add(toClusterId);
+      }
     }
   }
 }
@@ -521,6 +789,7 @@ export function splitTaskLevelSCCs(
   clusterCounter: number,
   linesPerStub: number,
   maxSingleSymbolLines?: number,
+  fvsSplits?: readonly FeedbackVertexSplit[],
 ): number {
   let nextCounter = clusterCounter;
   let didSplit = false;
@@ -608,7 +877,7 @@ export function splitTaskLevelSCCs(
 
   // Recompute final inter-cluster dependencies after SCC splitting
   if (didSplit) {
-    recomputeInterClusterDependencies(clusterMap, symbolToCluster, edges);
+    recomputeInterClusterDependencies(clusterMap, symbolToCluster, edges, fvsSplits);
   }
 
   return nextCounter;

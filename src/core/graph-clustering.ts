@@ -18,16 +18,24 @@ import {
   computeClusterLines,
   computeLineSpan,
   consolidateSameFileClusters,
+  peelOversizedSccFeedbackVertices,
   recomputeInterClusterDependencies,
   SAME_FILE_RAW_SPAN_MULTIPLIER,
   splitOversizedClusters,
   splitOversizedSCC,
   splitTaskLevelSCCs,
   type Cluster,
+  type FeedbackVertexSplit,
   type SymbolInfo,
 } from './scc-splitter.js';
 
 const RESOLVED_METHOD_SET = new Set<string>(RESOLVED_METHODS);
+/**
+ * Symbol kinds that should not be trusted as call targets when matched solely
+ * via heuristic `name_unique` fallback (e.g., an external `<math.h>` `log()`
+ * call colliding with a struct field `void (*log)(...)` named `log`).
+ */
+const NON_CALLABLE_NAME_UNIQUE_TARGET_KINDS = new Set<string>(['variable', 'field', 'property']);
 const C_HEADER_EXTENSIONS = new Set(['.h', '.hh', '.hpp', '.hxx', '.h++']);
 const C_SOURCE_EXTENSIONS = new Set(['.c', '.cc', '.cpp', '.cxx', '.c++']);
 
@@ -78,7 +86,7 @@ export function buildCallEdgeMap(
     resolution_method: string;
   }>,
 ): Map<number, Set<number>> {
-  const symIds = new Set(symbols.map(s => s.id));
+  const symById = new Map<number, SymbolInfo>(symbols.map(s => [s.id, s]));
   const edges = new Map<number, Set<number>>();
   for (const sym of symbols) edges.set(sym.id, new Set());
 
@@ -86,9 +94,16 @@ export function buildCallEdgeMap(
     if (
       ref.callee_id == null ||
       ref.callee_id === ref.caller_id ||
-      !RESOLVED_METHOD_SET.has(ref.resolution_method) ||
-      !symIds.has(ref.caller_id) ||
-      !symIds.has(ref.callee_id)
+      !RESOLVED_METHOD_SET.has(ref.resolution_method)
+    ) {
+      continue;
+    }
+    const caller = symById.get(ref.caller_id);
+    const callee = symById.get(ref.callee_id);
+    if (!caller || !callee) continue;
+    if (
+      ref.resolution_method === 'name_unique'
+      && NON_CALLABLE_NAME_UNIQUE_TARGET_KINDS.has(callee.kind)
     ) {
       continue;
     }
@@ -200,30 +215,24 @@ export function buildMigrationClusters(
   const symMap = new Map(symbols.map(s => [s.id, s]));
   const clusterMap = new Map<string, Cluster>();
   const symbolToCluster = new Map<number, string>();
+  const fvsSplits: FeedbackVertexSplit[] = [];
   let clusterCounter = 0;
 
-  // Step 1: Contract Lore's multi-symbol SCCs (split oversized ones stub-first)
-  for (const scc of symbolSCCs) {
-    const clusterSyms: SymbolInfo[] = [];
-    for (const sid of scc) {
-      const sym = symMap.get(sid);
-      if (sym && !symbolToCluster.has(sym.id)) clusterSyms.push(sym);
-    }
-    if (clusterSyms.length <= 1) continue;
-
-    const totalLines = computeClusterLines(clusterSyms);
+  const registerNonOversizedOrSplitScc = (sccSyms: SymbolInfo[]): void => {
+    if (sccSyms.length <= 1) return;
+    const totalLines = computeClusterLines(sccSyms);
     if (totalLines <= maxLines) {
       const clusterId = `c${clusterCounter++}`;
-      for (const sym of clusterSyms) symbolToCluster.set(sym.id, clusterId);
+      for (const sym of sccSyms) symbolToCluster.set(sym.id, clusterId);
       clusterMap.set(clusterId, {
         id: clusterId,
-        symbols: clusterSyms,
+        symbols: sccSyms,
         totalLines,
         dependencies: new Set(),
       });
     } else {
       const subClusters = splitOversizedSCC(
-        clusterSyms,
+        sccSyms,
         edges,
         maxLines,
         clusterCounter,
@@ -238,6 +247,76 @@ export function buildMigrationClusters(
         }
       }
       clusterCounter += subClusters.length;
+    }
+  };
+
+  // Step 1: Contract Lore's multi-symbol SCCs. For large oversized SCCs bridged by
+  // 1–3 hub vertices (e.g. global lazy-init dispatchers), peel only the feedback
+  // vertices into stub+impl pairs so the shattered residual graph decomposes normally;
+  // otherwise split oversized SCCs stub-first.
+  for (const scc of symbolSCCs) {
+    const clusterSyms: SymbolInfo[] = [];
+    for (const sid of scc) {
+      const sym = symMap.get(sid);
+      if (sym && !symbolToCluster.has(sym.id)) clusterSyms.push(sym);
+    }
+    if (clusterSyms.length <= 1) continue;
+
+    const totalLines = computeClusterLines(clusterSyms);
+    if (totalLines <= maxLines) {
+      registerNonOversizedOrSplitScc(clusterSyms);
+      continue;
+    }
+
+    const { peeled, residualSCCs } = peelOversizedSccFeedbackVertices(
+      clusterSyms,
+      edges,
+      maxLines,
+    );
+    if (peeled.length > 0) {
+      const originalSccSymbolIds = new Set<number>(clusterSyms.map(s => s.id));
+      const peeledSymbolIds = new Set<number>(peeled.map(s => s.id));
+      const peeledStubBySymbolId = new Map<number, string>();
+      const effectiveLinesPerStub = Math.max(1, linesPerStub);
+      const minStubLines = Math.min(50, maxLines);
+
+      for (let i = 0; i < peeled.length; i++) {
+        const peeledSym = peeled[i]!;
+        const fvsGroupId = `fvs-${clusterCounter}-${i}`;
+        const stubId = `c${clusterCounter++}`;
+        const implId = `c${clusterCounter++}`;
+        const stubLines = Math.min(maxLines, Math.max(effectiveLinesPerStub, minStubLines));
+        clusterMap.set(stubId, {
+          id: stubId,
+          symbols: [peeledSym],
+          totalLines: stubLines,
+          dependencies: new Set(),
+          isStubs: true,
+          sccGroup: fvsGroupId,
+        });
+        clusterMap.set(implId, {
+          id: implId,
+          symbols: [peeledSym],
+          totalLines: computeClusterLines([peeledSym]),
+          dependencies: new Set([stubId]),
+          sccGroup: fvsGroupId,
+        });
+        symbolToCluster.set(peeledSym.id, implId);
+        peeledStubBySymbolId.set(peeledSym.id, stubId);
+      }
+
+      fvsSplits.push({
+        originalSccSymbolIds,
+        peeledSymbolIds,
+        peeledStubBySymbolId,
+      });
+
+      for (const resScc of residualSCCs) {
+        registerNonOversizedOrSplitScc(resScc);
+      }
+      // Remaining acyclic symbols from `clusterSyms \ peeled` fall through to singletons below.
+    } else {
+      registerNonOversizedOrSplitScc(clusterSyms);
     }
   }
 
@@ -255,25 +334,21 @@ export function buildMigrationClusters(
   }
 
   // Step 2: Cycle-aware same-file consolidation (preserves file boundaries & acyclicity).
-  // Maintain a live directed cluster adjacency map so merges that would create
-  // an artificial cycle through another file/cluster are rejected upfront.
+  // Recompute full inter-cluster dependencies first — including structural SCC/FVS
+  // chain edges and stub dependencies — so `wouldCreateCycle` sees the exact same
+  // directed graph as Step 4 and never introduces artificial task-level SCCs.
+  recomputeInterClusterDependencies(clusterMap, symbolToCluster, edges, fvsSplits);
   const clusterDeps = new Map<string, Set<string>>();
   const clusterRevDeps = new Map<string, Set<string>>();
   for (const cid of clusterMap.keys()) {
     clusterDeps.set(cid, new Set());
     clusterRevDeps.set(cid, new Set());
   }
-  for (const [fromSym, toSyms] of edges) {
-    const fromCluster = symbolToCluster.get(fromSym);
-    if (!fromCluster || !clusterMap.has(fromCluster)) continue;
-    const fromGroup = clusterMap.get(fromCluster)!.sccGroup;
-    for (const toSym of toSyms) {
-      const toCluster = symbolToCluster.get(toSym);
-      if (!toCluster || toCluster === fromCluster || !clusterMap.has(toCluster)) continue;
-      const toGroup = clusterMap.get(toCluster)!.sccGroup;
-      if (fromGroup !== undefined && fromGroup === toGroup) continue;
-      clusterDeps.get(fromCluster)!.add(toCluster);
-      clusterRevDeps.get(toCluster)!.add(fromCluster);
+  for (const [cid, cluster] of clusterMap) {
+    for (const dep of cluster.dependencies) {
+      if (dep === cid || !clusterMap.has(dep)) continue;
+      clusterDeps.get(cid)!.add(dep);
+      clusterRevDeps.get(dep)!.add(cid);
     }
   }
 
@@ -500,8 +575,8 @@ export function buildMigrationClusters(
   );
 
   // Step 4: Recompute directed inter-cluster dependencies while preserving
-  // stub/sequential ordering created by splitOversizedSCC and line-range splitting
-  recomputeInterClusterDependencies(clusterMap, symbolToCluster, edges);
+  // stub/sequential ordering created by splitOversizedSCC, FVS peeling, and line-range splitting
+  recomputeInterClusterDependencies(clusterMap, symbolToCluster, edges, fvsSplits);
 
   // Step 5: Split any oversized task-level SCCs (or SCCs touching split groups)
   // that emerged from same-file packing, iterating to a fixed point.
@@ -522,6 +597,8 @@ export function buildMigrationClusters(
       maxLines,
       clusterCounter,
       linesPerStub,
+      undefined,
+      fvsSplits,
     );
     if (updatedCounter === clusterCounter) break;
     clusterCounter = updatedCounter;

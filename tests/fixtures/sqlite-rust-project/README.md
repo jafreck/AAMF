@@ -41,10 +41,12 @@ and the migrated Rust target via isolated Rust C-ABI bindings.
   - Planning steps (`knowledge-builder`, `migration-planner`, `adjudicator`,
     `interface-contract-designer`, `idiomatic-planner`) run on frontier
     **`gpt-6.2-astra`** at **`max`** reasoning effort.
-  - Implementation, parity verification, and recovery run on **`gpt-6.2-sol`**,
-    scaling reasoning across **`high`** (normal, score < 65), **`xhigh`** (heavy,
-    score ≥ 65), and **`max`** (critical, score ≥ 85, retries, and
-    `parity-failure-resolver` / `final-parity-checker`).
+  - Implementation and per-task parity verification run on **`gpt-6.2-sol`**
+    at **`high`** (normal, score < 65), **`xhigh`** (heavy, score 65–84),
+    or **`max`** (critical, score ≥ 85). Escalated coding retries use their
+    routed tier; complex tasks without a routing tier use **`xhigh`**.
+  - The `parity-failure-resolver` runs on **`gpt-6.2-sol`** at **`xhigh`**.
+    The `final-parity-checker` and `idiomatic-reviewer` retain **`max`**.
   - **Every invocation** uses **`long_context`** (1M context window).
 - **Task sizing and coalescing:** `pipeline.maxLinesPerTask` is set to **3,000**
   lines, relying on AAMF's built-in fixed-point same-file packing and
