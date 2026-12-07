@@ -1,5 +1,14 @@
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { hasProductionCodeChange, isDedicatedTestPath } from '../../src/core/production-diff.js';
+import {
+  filterSemanticChangedPaths,
+  hasProductionCodeChange,
+  isDedicatedTestPath,
+} from '../../src/core/production-diff.js';
+import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
+import { createSilentLogger } from '../helpers/mocks.js';
 
 describe('production-diff', () => {
   describe('Rust (.rs) classification', () => {
@@ -172,6 +181,87 @@ mod tests { #[test] fn ok() { assert_eq!(value(), 2); } }
       expect(isDedicatedTestPath('src/lib.rs')).toBe(false);
       expect(isDedicatedTestPath('crates/engine/src/helper.rs')).toBe(false);
       expect(isDedicatedTestPath('Cargo.toml')).toBe(false);
+    });
+
+    it('handles nested Rust modules, doc/block comments, raw/byte/C strings, escapes, lifetimes, ranges, and fails closed on unterminated literals', () => {
+      const before = `
+#![allow(dead_code)]
+/** outer block doc */
+/* outer /* nested */ comment */
+pub mod external;
+pub mod inner {
+    pub fn r#type<'a>(s: &'a str) -> (usize, &[u8], &core::ffi::CStr, char, char, char) {
+        let _ = 0..10;
+        let _ = (-1i32).abs();
+        (s.len(), b"hi\\n", c"ok", '\\x7f', '\\u{1F600}', 'z')
+    }
+}
+`;
+      const afterFormattedWithTest = `
+#![allow(dead_code)]
+/** outer block doc */
+pub mod external;
+pub mod inner {
+    #[cfg(test)]
+    pub(crate) fn helper() {}
+
+    pub fn r#type<'a>(s: &'a str) -> (usize, &[u8], &core::ffi::CStr, char, char, char) {
+        let _ = 0..10;
+        let _ = (-1i32).abs();
+        (s.len(), b"hi\\n", c"ok", '\\x7f', '\\u{1F600}', 'z')
+    }
+}
+`;
+      expect(hasProductionCodeChange('src/complex.rs', before, afterFormattedWithTest)).toBe(false);
+      // Unterminated block comment / raw string / string / char literal fail closed
+      expect(hasProductionCodeChange('src/bad.rs', 'pub fn a() {}', '/* unterminated')).toBe(true);
+      expect(hasProductionCodeChange('src/bad.rs', 'pub fn a() {}', 'pub const S: &str = r#"unterminated;')).toBe(true);
+      expect(hasProductionCodeChange('src/bad.rs', 'pub fn a() {}', 'pub const S: &str = "unterminated;')).toBe(true);
+      expect(hasProductionCodeChange('src/bad.rs', 'pub fn a() {}', "pub const B: u8 = b'\\x7;")).toBe(true);
+      expect(hasProductionCodeChange('src/bad.rs', 'pub fn a() {}', "pub const C: char = '\\u{1234;")).toBe(true);
+    });
+
+    it('handles Java formatting diffs, block comments, and fails closed on JS template interpolations or unclosed strings/comments', () => {
+      expect(hasProductionCodeChange('A.java', 'class A{/* c */int x=1+2;}', 'class A {\n  /* c */\n  int x = 1 + 2;\n}\n')).toBe(false);
+      expect(hasProductionCodeChange('a.ts', 'export const s = `hi ${1 + 2}`;', 'export const s = `hi ${1+2}`;')).toBe(true);
+      expect(hasProductionCodeChange('a.ts', 'export const x = 1;', '/* unclosed')).toBe(true);
+      expect(hasProductionCodeChange('a.ts', 'export const x = 1;', 'export const s = "unclosed')).toBe(true);
+    });
+
+    it('filterSemanticChangedPaths filters Rust #[cfg(test)]-only edits and fails closed on invalid UTF-8 blobs and new files', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'aamf-prod-diff-'));
+      try {
+        const targetDir = join(root, 'target');
+        const stateDir = join(root, 'state');
+        await mkdir(join(targetDir, 'src'), { recursive: true });
+        await mkdir(stateDir, { recursive: true });
+        await writeFile(join(targetDir, 'src', 'a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
+        await writeFile(join(targetDir, 'src', 'b.rs'), 'pub fn b() -> i32 { 2 }\n', 'utf8');
+        await writeFile(join(targetDir, 'src', 'raw.c'), Buffer.from([0x22, 0xe9, 0x22, 0x0a]));
+
+        const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
+        const t1 = await mgr.captureSnapshotTree();
+
+        // a.rs: #[cfg(test)] only (non-semantic)
+        await writeFile(
+          join(targetDir, 'src', 'a.rs'),
+          'pub fn a() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(super::a(), 1); } }\n',
+          'utf8',
+        );
+        // b.rs: real production edit (semantic)
+        await writeFile(join(targetDir, 'src', 'b.rs'), 'pub fn b() -> i32 { 99 }\n', 'utf8');
+        // raw.c: invalid UTF-8 byte modified without NUL (must fail closed!)
+        await writeFile(join(targetDir, 'src', 'raw.c'), Buffer.from([0x22, 0xe8, 0x22, 0x0a]));
+        // new.rs: newly added file (must fail closed!)
+        await writeFile(join(targetDir, 'src', 'new.rs'), 'pub fn n() {}\n', 'utf8');
+
+        const t2 = await mgr.captureSnapshotTree();
+        const changed = (await mgr.diffTrees(t1, t2)).allChanged;
+        const semantic = await filterSemanticChangedPaths(t1, t2, changed, mgr);
+        expect(semantic.sort()).toEqual(['src/b.rs', 'src/new.rs', 'src/raw.c']);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
     });
 
     it('fails closed on Python, manifests, additions, and deletions', () => {

@@ -63,7 +63,7 @@ function cargoSeedLock(stateDir: string): ReturnType<typeof pLimit> {
  * and special permission bits (setuid/setgid/sticky), and normalizes directory/file
  * modes so subsequent sandboxed invocations and `rm -rf` cleanup never hit `EACCES`.
  */
-async function sanitizeClonedSeedTree(root: string): Promise<boolean> {
+export async function sanitizeClonedSeedTree(root: string): Promise<boolean> {
   const rootInfo = await lstat(root).catch(() => undefined);
   if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return false;
   await chmod(root, 0o700);
@@ -90,7 +90,7 @@ async function sanitizeClonedSeedTree(root: string): Promise<boolean> {
 }
 
 /** Ensure any read-only directories inside `root` are writable before `rm -rf`. */
-async function makeTreeRemovable(root: string): Promise<void> {
+export async function makeTreeRemovable(root: string): Promise<void> {
   const info = await lstat(root).catch(() => undefined);
   if (!info || info.isSymbolicLink() || !info.isDirectory()) return;
   await chmod(root, 0o700).catch(() => undefined);

@@ -1,8 +1,8 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, link, mkdir, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { chmod, copyFile, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -10,7 +10,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
 import type { AgentInvocation } from '../../src/agents/types.js';
 import { AgentLauncher } from '../../src/core/agent-launcher.js';
-import { nativeBubblewrapArgs, nativeMacSandboxProfile, protectNativeCommand, type NativeConfinement } from '../../src/core/native-confinement.js';
+import {
+  makeTreeRemovable,
+  nativeBubblewrapArgs,
+  nativeMacSandboxProfile,
+  protectNativeCommand,
+  sanitizeClonedSeedTree,
+  type NativeConfinement,
+} from '../../src/core/native-confinement.js';
 import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
 import { createMockConfig, createSilentLogger } from '../helpers/mocks.js';
@@ -554,6 +561,47 @@ output.outputFiles = ['probe.txt'];
       await execute(followUp.command, followUp.args, { cwd: fx.worker, env: followUp.env });
     } finally {
       await followUp.cleanup();
+    }
+  });
+
+  it('sanitizeClonedSeedTree normalizes read-only dirs and rejects symlinks and hard links across all platforms', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-seed-sanitize-'));
+    try {
+      const clean = join(root, 'clean');
+      await mkdir(join(clean, 'ro_sub'), { recursive: true });
+      await writeFile(join(clean, 'ro_sub', 'bin'), '#!/bin/sh\n', { mode: 0o555 });
+      await writeFile(join(clean, 'ro_sub', 'data'), 'payload', { mode: 0o444 });
+      await chmod(join(clean, 'ro_sub'), 0o500);
+
+      expect(await sanitizeClonedSeedTree(clean)).toBe(true);
+      expect((await stat(join(clean, 'ro_sub'))).mode & 0o777).toBe(0o700);
+      expect((await stat(join(clean, 'ro_sub', 'bin'))).mode & 0o777).toBe(0o700);
+      expect((await stat(join(clean, 'ro_sub', 'data'))).mode & 0o777).toBe(0o600);
+
+      // Symlink inside tree must be rejected
+      const withSym = join(root, 'with-sym');
+      await mkdir(withSym);
+      await symlink('/tmp', join(withSym, 'escape'));
+      expect(await sanitizeClonedSeedTree(withSym)).toBe(false);
+
+      // Hard-linked file (nlink > 1) must be rejected
+      const withHard = join(root, 'with-hard');
+      await mkdir(withHard);
+      await writeFile(join(withHard, 'a'), 'x');
+      await link(join(withHard, 'a'), join(withHard, 'b'));
+      expect(await sanitizeClonedSeedTree(withHard)).toBe(false);
+
+      // makeTreeRemovable makes read-only nested directories removable
+      const roTree = join(root, 'ro-tree');
+      await mkdir(join(roTree, 'nested'), { recursive: true });
+      await writeFile(join(roTree, 'nested', 'f'), 'x');
+      await chmod(join(roTree, 'nested'), 0o500);
+      await makeTreeRemovable(roTree);
+      await rm(roTree, { recursive: true, force: true });
+      expect(existsSync(roTree)).toBe(false);
+    } finally {
+      await makeTreeRemovable(root);
+      await rm(root, { recursive: true, force: true });
     }
   });
 });
