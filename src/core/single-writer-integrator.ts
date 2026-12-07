@@ -3,7 +3,16 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import pLimit from 'p-limit';
 import { TransitionSetupError } from './checked-tree-transition.js';
 import type { CheckpointManager, IntegratedReceipt, OpenEpochRecoveryState, VerifiedEpochAnchor } from './checkpoint.js';
-import { assertHistoricalPartition, historicalTaskIds, historicalProof, reusableHistoricalInputs, touchesValidationInput, type EpochContractScope } from './epoch-history.js';
+import {
+  analyzeReceiptDrift,
+  assertHistoricalPartition,
+  authoredChangedPaths,
+  historicalTaskIds,
+  historicalProof,
+  reusableHistoricalInputs,
+  touchesValidationInput,
+  type EpochContractScope,
+} from './epoch-history.js';
 import type { StubContract } from './stub-contract.js';
 import {
   RecoveryAnchorIntegrityError,
@@ -26,6 +35,16 @@ export interface TaskOwnershipSpec {
    * - `'exclusive-revalidate'`: permit only when baseTree === currentIntegratedTree AND revalidation succeeds.
    */
   unknownWritePolicy?: 'reject' | 'exclusive-revalidate';
+}
+
+export interface CombinedTreeRevalidationContext {
+  driftedPaths: readonly string[];
+  /** Paths modified solely by deterministic runtime module wiring across concurrent receipts and/or this candidate. */
+  wiringOnlyPaths: readonly string[];
+  /** True when concurrent drift includes a repair, an unknown-ownership task, or unproven lineage. */
+  hasUnsafeConcurrentDrift: boolean;
+  rebasedGeneration: boolean;
+  hasUnknownOwnership: boolean;
 }
 
 export interface IntegrationCandidate {
@@ -54,7 +73,7 @@ export interface IntegrationCandidate {
   revalidateCombinedTree?: (
     combinedTreeOid: string,
     materializedCheckDir: string,
-    context?: { driftedPaths: readonly string[]; rebasedGeneration: boolean; hasUnknownOwnership: boolean },
+    context?: CombinedTreeRevalidationContext,
   ) => Promise<{ ok: boolean; error?: string }>;
   revalidatePriorTask?: (receipt: IntegratedReceipt, treeOid: string, privateDir: string) => Promise<boolean>;
   revalidateHistoricalTask?: (taskId: string, treeOid: string, priorTreeOid: string) => Promise<boolean>;
@@ -147,6 +166,7 @@ export function provisionalReceipt(entry: TransactionJournalEntry, intent: NonNu
   return {
     receiptId: entry.scopeId, kind: intent.kind, epochIndex: intent.epochIndex, planFingerprint: intent.planFingerprint,
     baseTreeOid: entry.baselineTree, integratedTreeOid: intent.intendedTree, changedPaths: entry.changedPaths ?? [],
+    ...(intent.wiringPaths?.length ? { wiringPaths: [...intent.wiringPaths] } : {}),
     taskIds: intent.kind === 'task' ? entry.taskIds : [], executionRefs: intent.kind === 'task' ? intent.executionRefs : [],
     recordedAt: entry.createdAt,
     ...(gitCommit ? { gitCommit } : {}),
@@ -392,7 +412,7 @@ export class SingleWriterIntegrator {
       if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath)) ||
           driftedPaths.some(p => p.startsWith(`${relPath}/`) || relPath.startsWith(`${p}/`)) ||
           (!allowedShared.has(relPath) && open.receipts.some(r => !r.stale && r.kind !== 'repair' &&
-            !r.taskIds.includes(candidate.taskId) && r.changedPaths.includes(relPath)))) {
+            !r.taskIds.includes(candidate.taskId) && authoredChangedPaths(r).includes(relPath)))) {
         conflictingPaths.push(relPath);
       }
     }
@@ -425,6 +445,11 @@ export class SingleWriterIntegrator {
     }
     const finalIntegratedTreeOid = candidate.syncModuleWiring
       ? await this.editPrivateTree(combinedTreeOid, candidate.syncModuleWiring) : combinedTreeOid;
+    const workerChangedSet = new Set(workerChangedPaths);
+    const wiringPaths = finalIntegratedTreeOid === combinedTreeOid
+      ? []
+      : (await this.targetChanges.diffTrees(combinedTreeOid, finalIntegratedTreeOid)).allChanged
+          .filter(p => !workerChangedSet.has(p));
     if (allowedShared.size && finalIntegratedTreeOid !== candidate.verifiedWorkerTreeOid) {
       return { status: 'stale-revalidation-failed', currentIntegratedTreeOid, driftedPaths: [],
         reason: 'Scoped repair tests and independent parity do not attest the exact promotion tree.' };
@@ -451,11 +476,22 @@ export class SingleWriterIntegrator {
         };
       }
 
+      const drift = analyzeReceiptDrift(
+        open,
+        candidate.baseTreeOid,
+        currentIntegratedTreeOid,
+        driftedPaths,
+        this.contractScope,
+        wiringPaths,
+        workerChangedPaths,
+      );
       const checkDir = join(this.verifyTmpRoot, `check-${randomUUID().slice(0, 8)}`);
       await this.targetChanges.materializeTreeToDirectory(finalIntegratedTreeOid, checkDir);
       try {
         const check = await candidate.revalidateCombinedTree(finalIntegratedTreeOid, checkDir, {
           driftedPaths,
+          wiringOnlyPaths: drift.wiringOnlyPaths,
+          hasUnsafeConcurrentDrift: drift.hasUnsafeDrift,
           rebasedGeneration: Boolean(candidate.rebasedGeneration),
           hasUnknownOwnership,
         });
@@ -477,6 +513,11 @@ export class SingleWriterIntegrator {
     }
 
     const delta = (await this.targetChanges.diffTrees(currentIntegratedTreeOid, finalIntegratedTreeOid)).allChanged;
+    const wiringSet = new Set(wiringPaths);
+    const authoredDelta = wiringSet.size ? delta.filter(p => !wiringSet.has(p)) : delta;
+    const hasUnownedAuthoredDelta = Boolean(
+      this.contractScope && authoredDelta.length && this.contractScope.hasUnownedPath(authoredDelta),
+    );
     const scopedInputs: NonNullable<VerifiedEpochAnchor['validationInputs']> = {
       ...(anchor?.validationInputs ?? {}),
     };
@@ -491,10 +532,19 @@ export class SingleWriterIntegrator {
     const prior = open.receipts.filter(r => {
       if (r.kind !== 'task' || r.stale || r.taskIds.includes(candidate.taskId)) return false;
       if (!delta.length) return false;
-      if (!this.contractScope || hasUnknownOwnership) return receiptNeedsValidation(r, delta);
+      if (
+        !this.contractScope ||
+        hasUnknownOwnership ||
+        hasUnownedAuthoredDelta ||
+        r.taskIds.length === 0 ||
+        r.taskIds.some(id => this.contractScope!.hasUnknownOwnership(id))
+      ) {
+        return receiptNeedsValidation(r, delta);
+      }
       return (
         (r.validationPaths !== undefined && touchesValidationInput(r.validationPaths, delta)) ||
-        touchesValidationInput(r.changedPaths, delta) ||
+        touchesValidationInput(authoredChangedPaths(r), delta) ||
+        touchesValidationInput(r.changedPaths, authoredDelta) ||
         r.taskIds.some(id => affected!.has(id))
       );
     });
@@ -536,6 +586,7 @@ export class SingleWriterIntegrator {
     const intent = {
       kind: 'task' as const, intendedTree: finalIntegratedTreeOid, epochIndex: candidate.epochIndex,
       planFingerprint: candidate.planFingerprint, executionRefs: candidate.executionRefs, validationPaths,
+      ...(wiringPaths.length ? { wiringPaths } : {}),
       revalidatedReceiptIds: prior.map(r => r.receiptId),
       historicalTaskIds: proven, ...(deferred.length ? { deferredHistoricalTaskIds: deferred } : {}),
       ...(candidate.stubContract ? { stubContract: candidate.stubContract } : {}),

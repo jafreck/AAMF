@@ -1,6 +1,11 @@
-import { computeEpochPlanFingerprint, type CheckpointState, type OpenEpochRecoveryState } from './checkpoint.js';
+import {
+  computeEpochPlanFingerprint,
+  type CheckpointState,
+  type IntegratedReceipt,
+  type OpenEpochRecoveryState,
+} from './checkpoint.js';
 import { RecoveryAnchorIntegrityError, type TargetChangeSetManager, type TransactionJournalEntry } from './target-change-set.js';
-import { EpochContractScope, historicalProof, reusableHistoricalInputs } from './epoch-history.js';
+import { EpochContractScope, historicalProof, reusableHistoricalInputs, touchesValidationInput } from './epoch-history.js';
 import { readJson } from '../util/fs.js';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
@@ -73,14 +78,26 @@ export async function validateRecoveredEpoch(
   const history = historicalProof(state, epoch, !entry.taskIds.length ? seal.integratedTreeOid : undefined);
   const pending = seal.integratedTreeOid === seal.candidateTreeOid ? history.deferred : history.ids;
   const remaining = pending.filter(id => !seal.reverifiedTaskIds.includes(id));
+  const unvalidatedInEpoch: Array<{ taskId: string; receipt: IntegratedReceipt }> = [];
+  for (const proof of seal.receipts) {
+    const receipt = open?.receipts.find(
+      r => r.kind === 'task' && !r.stale && r.epochIndex === epoch && r.planFingerprint === seal.planFingerprint &&
+        r.receiptId === proof.receiptId && r.taskIds.includes(proof.taskId),
+    );
+    if (!receipt) fail();
+    if (seal.integratedTreeOid !== seal.candidateTreeOid) {
+      if (!seal.reverifiedTaskIds.includes(proof.taskId)) fail();
+    } else if (receipt!.validatedTreeOid !== seal.candidateTreeOid && !seal.reverifiedTaskIds.includes(proof.taskId)) {
+      unvalidatedInEpoch.push({ taskId: proof.taskId, receipt: receipt! });
+    }
+  }
   const regression = seal.workspaceRegression;
-  if (remaining.length || regression) {
+  if (remaining.length || unvalidatedInEpoch.length || regression) {
     const anchor = state.verifiedEpochAnchor;
-    if (!anchor) return fail();
+    if (remaining.length && !anchor) return fail();
     const tasks = await readJson<MigrationTask[]>(inputs.tasksFile);
     const scope = new EpochContractScope(tasks, inputs.targetRoot, inputs.customPacks, await inputs.loadUnits());
-    const affected = await scope.affectedSince(anchor, seal.candidateTreeOid, inputs.targetChanges);
-    const reusable = await reusableHistoricalInputs(anchor.validationInputs, seal.candidateTreeOid, inputs.targetChanges);
+    const allowedRegressionIds = new Set([...remaining, ...unvalidatedInEpoch.map(u => u.taskId)]);
     const covered = new Set(regression?.taskIds);
     if (regression) {
       const snap = state.subflowCheckpoints?.['phase-4']?.snapshot;
@@ -88,18 +105,29 @@ export async function validateRecoveredEpoch(
       if (regression.treeOid !== seal.candidateTreeOid || !output || typeof output !== 'object' ||
           !('success' in output) || output.success !== true ||
           !('workspaceTestTreeOid' in output) || output.workspaceTestTreeOid !== regression.treeOid ||
-          covered.size !== regression.taskIds.length || regression.taskIds.some(id => !remaining.includes(id))) fail();
+          covered.size !== regression.taskIds.length || regression.taskIds.some(id => !allowedRegressionIds.has(id))) fail();
     }
     const byId = new Map(tasks.map(t => [t.id, t]));
-    for (const id of remaining) {
-      const task = byId.get(id);
-      if (!task || task.name.startsWith('[stubs]') || affected.has(id) ||
-          (!covered.has(id) && !reusable.has(id) && seal.candidateTreeOid !== anchor.treeOid)) fail();
+    if (remaining.length) {
+      const affected = await scope.affectedSince(anchor!, seal.candidateTreeOid, inputs.targetChanges);
+      const reusable = await reusableHistoricalInputs(anchor!.validationInputs, seal.candidateTreeOid, inputs.targetChanges);
+      for (const id of remaining) {
+        const task = byId.get(id);
+        if (!task || task.name.startsWith('[stubs]') || scope.hasUnknownOwnership(id) || affected.has(id) ||
+            (!covered.has(id) && !reusable.has(id) && seal.candidateTreeOid !== anchor!.treeOid)) fail();
+      }
     }
-  }
-  for (const proof of seal.receipts) {
-    if (!open?.receipts.some(r => r.kind === 'task' && !r.stale && r.epochIndex === epoch && r.planFingerprint === seal.planFingerprint &&
-        r.receiptId === proof.receiptId && r.taskIds.includes(proof.taskId))) fail();
-    if (seal.integratedTreeOid !== seal.candidateTreeOid && !seal.reverifiedTaskIds.includes(proof.taskId)) fail();
+    const inEpochDeltas = new Map<string, string[]>();
+    for (const { taskId, receipt } of unvalidatedInEpoch) {
+      const task = byId.get(taskId);
+      if (!task || task.name.startsWith('[stubs]') || !receipt.validatedTreeOid) fail();
+      let delta = inEpochDeltas.get(receipt.validatedTreeOid!);
+      if (!delta) {
+        delta = (await inputs.targetChanges.diffTrees(receipt.validatedTreeOid!, seal.candidateTreeOid)).allChanged;
+        inEpochDeltas.set(receipt.validatedTreeOid!, delta);
+      }
+      if (receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, delta)) continue;
+      if (scope.hasUnknownOwnership(taskId) || scope.affected(delta).has(taskId) || !covered.has(taskId)) fail();
+    }
   }
 }

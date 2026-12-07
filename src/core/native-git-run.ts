@@ -48,7 +48,7 @@ const accepted = z.strictObject({
   provisional: z.strictObject({
     kind: z.enum(['task', 'repair']), epochIndex: index, planFingerprint: text, intendedTree: oid,
     executionRefs: z.array(completion), stubContract: stub.optional(), operationId: text.optional(), repairId: text.optional(),
-    validationPaths: ids.optional(), revalidatedReceiptIds: ids.optional(),
+    validationPaths: ids.optional(), wiringPaths: ids.optional(), revalidatedReceiptIds: ids.optional(),
     historicalTaskIds: ids.optional(), deferredHistoricalTaskIds: ids.optional(),
   }).optional(),
   epochSeal: z.strictObject({
@@ -416,7 +416,9 @@ export class NativeGitRun {
       'provisional repair membership mismatch');
     const activeReceipts = new Set([...live.values()].map(r => r.scopeId));
     insist((intent.revalidatedReceiptIds ?? []).every(id => activeReceipts.has(id)) &&
-      !(intent.historicalTaskIds ?? []).some(id => intent.deferredHistoricalTaskIds?.includes(id)), 'inconsistent provisional validation evidence');
+      !(intent.historicalTaskIds ?? []).some(id => intent.deferredHistoricalTaskIds?.includes(id)) &&
+      !(intent.wiringPaths ?? []).some(p => !entry.changedPaths.includes(p)) &&
+      (intent.kind === 'task' || !intent.wiringPaths), 'inconsistent provisional validation evidence');
     insist(sameIds(entry.changedPaths, await this.changed(head.tree, candidate)), 'provisional changed paths mismatch');
   }
 

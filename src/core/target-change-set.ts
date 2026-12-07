@@ -149,6 +149,8 @@ export interface TransactionJournalEntry {
     stubContract?: StubContract;
     operationId?: string;
     validationPaths?: string[];
+    /** Managed paths modified solely by deterministic runtime module wiring (not worker-authored). */
+    wiringPaths?: string[];
     revalidatedReceiptIds?: string[];
     historicalTaskIds?: string[];
     /** Not certified on intendedTree: consumers and the seal must discharge these checks. */

@@ -23,7 +23,14 @@ import { replayGitEpoch, rewindGitEpoch } from '../../core/native-epoch-recovery
 import { checkedWorkerDelta, generationContext, reusableCandidateTree } from '../../core/git-task-candidate.js';
 import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
-import { EpochContractScope, historicalProof, reusableHistoricalInputs, touchesValidationInput } from '../../core/epoch-history.js';
+import {
+  analyzeReceiptDrift,
+  authoredChangedPaths,
+  EpochContractScope,
+  historicalProof,
+  reusableHistoricalInputs,
+  touchesValidationInput,
+} from '../../core/epoch-history.js';
 import { captureStubContract, preservesStubContract, type StubContract } from '../../core/stub-contract.js';
 import { RecoveryAnchorIntegrityError, type EpochSeal } from '../../core/target-change-set.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
@@ -1255,11 +1262,19 @@ export function buildSyncEpochFlow(
           const deltaSince = receipt.validatedTreeOid
             ? (await flow.targetChanges.diffTrees(receipt.validatedTreeOid, tree)).allChanged
             : undefined;
+          const drift = deltaSince !== undefined && receipt.validatedTreeOid
+            ? analyzeReceiptDrift(state.openEpochRecovery, receipt.validatedTreeOid, tree, deltaSince, contractScope)
+            : undefined;
           if (
             flow.config.target.testCommand &&
             deltaSince !== undefined &&
+            drift &&
+            !drift.hasUnsafeDrift &&
+            !contractScope!.hasUnknownOwnership(id) &&
+            !contractScope!.hasUnownedPath(drift.authoredPaths) &&
             !contractScope!.affected(deltaSince).has(id) &&
-            !touchesValidationInput(receipt.changedPaths, deltaSince) &&
+            !touchesValidationInput(authoredChangedPaths(receipt), deltaSince) &&
+            !touchesValidationInput(receipt.changedPaths, drift.authoredPaths) &&
             !(receipt.validationPaths && touchesValidationInput(receipt.validationPaths, deltaSince))
           ) {
             needsRegression = true;
@@ -1597,8 +1612,12 @@ export function buildSyncEpochFlow(
                           }
                           return { ok: true };
                         }
+                        const wiringOnly = new Set(revalCtx?.wiringOnlyPaths ?? []);
+                        const authoredTreeDelta = treeDelta.filter(p => !wiringOnly.has(p));
                         if (
                           contractScope &&
+                          !revalCtx?.hasUnsafeConcurrentDrift &&
+                          !contractScope.hasUnownedPath(authoredTreeDelta) &&
                           !contractScope.affected(treeDelta).has(task.id) &&
                           c.context.config.target.testCommand
                         ) {
@@ -2647,15 +2666,35 @@ export function buildSyncEpochFlow(
           const workspaceCovered: string[] = [];
           const gate = c.getStepOutput<EpochValidationResult>(testCheckId);
           const workspaceTestAttested = Boolean(gate?.success && gate.workspaceTestTreeOid === candidateTreeOid);
-          if (!changedAfterIntegration && !workspaceTestAttested) {
+          if (!changedAfterIntegration) {
+            const inEpochDeltas = new Map<string, string[]>();
             for (const taskId of activeTaskIds) {
               const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
               if (!receipt || receipt.validatedTreeOid === candidateTreeOid) continue;
-              if (receipt.validationPaths && receipt.validatedTreeOid) {
-                const delta = (await c.context.targetChanges.diffTrees(receipt.validatedTreeOid, candidateTreeOid)).allChanged;
-                if (!touchesValidationInput(receipt.validationPaths, delta)) continue;
+              const task = taskById.get(taskId);
+              if (!task) throw new RecoveryAnchorIntegrityError(`Missing task definition for ${taskId}.`);
+              let delta: string[] | undefined;
+              if (receipt.validatedTreeOid) {
+                delta = inEpochDeltas.get(receipt.validatedTreeOid);
+                if (!delta) {
+                  delta = (await c.context.targetChanges.diffTrees(receipt.validatedTreeOid, candidateTreeOid)).allChanged;
+                  inEpochDeltas.set(receipt.validatedTreeOid, delta);
+                }
               }
-              toCheck.add(taskId);
+              if (isStubsTask(task)) {
+                toCheck.add(taskId);
+              } else if (delta !== undefined && receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, delta)) {
+                continue;
+              } else if (
+                delta === undefined ||
+                contractScope!.hasUnknownOwnership(taskId) ||
+                contractScope!.affected(delta).has(taskId) ||
+                !workspaceTestAttested
+              ) {
+                toCheck.add(taskId);
+              } else {
+                workspaceCovered.push(taskId);
+              }
             }
           }
           if (pending.length) {
@@ -2665,7 +2704,7 @@ export function buildSyncEpochFlow(
             for (const id of pending) {
               const task = taskById.get(id);
               if (!task) throw new RecoveryAnchorIntegrityError(`Missing historical definition for ${id}.`);
-              if (affected.has(id) || isStubsTask(task)) toCheck.add(id);
+              if (affected.has(id) || isStubsTask(task) || contractScope!.hasUnknownOwnership(id)) toCheck.add(id);
               else if (reusable.has(id) || candidateTreeOid === anchor.treeOid) continue;
               else if (workspaceTestAttested) workspaceCovered.push(id);
               else toCheck.add(id);
