@@ -23,7 +23,7 @@ import { resolveCommandPath, spawnWithTimeout } from '../../util/process.js';
 import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
 import { requireHistoricalProof } from '../../core/epoch-history.js';
-import type { EpochSeal } from '../../core/target-change-set.js';
+import { RecoveryAnchorIntegrityError, type EpochSeal } from '../../core/target-change-set.js';
 import { resolve } from 'node:path';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
@@ -835,16 +835,34 @@ export function buildSyncEpochFlow(
   const testEveryN = epochConfig?.testEveryNEpochs ?? 2;
   const allEpochTasks = epochs.flatMap(ep => ep.tasks);
   const taskById = new Map(allEpochTasks.map(t => [t.id, t]));
+  const verifyPinnedBuild = async (flow: MigrationFlowContext, tree: string, dir: string, taskId: string, signal: AbortSignal) => {
+    const command = flow.config.target.buildCommand;
+    if (!command) return { ok: false, error: `No configured build can validate changed stubs for ${taskId}` };
+    const path = flow.launcher.getResolvedPath() ?? await resolveCommandPath(flow.config.environment);
+    const result = await flow.buildLimiter(() => spawnWithTimeout('sh', ['-c', command], {
+      cwd: dir, timeout: flow.config.execution.commandTimeout, signal, env: { ...process.env, ...(path ? { PATH: path } : {}) },
+    }));
+    if (await flow.targetChanges.captureSnapshotTreeFrom(dir) !== tree) {
+      throw new RecoveryAnchorIntegrityError(`Combined-tree build changed managed files for ${taskId}. Configure build outputs outside managed source, or declare generated files as migration work.`);
+    }
+    return result.exitCode === 0 && !result.killed ? { ok: true } :
+      { ok: false, error: `Combined-tree build revalidation failed (exit=${result.exitCode}): ${(result.stderr || result.stdout).slice(0, 400)}` };
+  };
   const verifyTaskOnTree = async (flow: MigrationFlowContext, task: MigrationTask, tree: string, priorTree: string, signal: AbortSignal) => {
     if (isStubsTask(task)) {
-      // Stubs have no parity contract: retain byte/mode equality for their implementation.
+      // Stubs have no behavioral parity verifier. Disjoint writes preserve
+      // their prior proof; changed shared implementations must pass a real build.
       const owned = new Set(task.targetFiles.map(path => resolve(flow.config.target.outputPath, path)));
-      const touched = (await flow.targetChanges.diffTrees(priorTree, tree)).allChanged;
-      return !touched.length || (owned.size > 0 && touched.every(path => !owned.has(resolve(flow.config.target.outputPath, path))));
+      const diff = await flow.targetChanges.diffTrees(priorTree, tree);
+      if (!diff.allChanged.length || (owned.size > 0 && diff.allChanged.every(path => !owned.has(resolve(flow.config.target.outputPath, path))))) return true;
+      if (!flow.config.target.buildCommand || diff.deleted.some(path => owned.has(resolve(flow.config.target.outputPath, path)))) return false;
     }
     const workspace = await workspaceManager!.createWorkspace(task.id, tree);
     try {
-      return await verifyPrivateParity(flow, task, signal, workspace) && await workspace.captureTree() === tree;
+      if (isStubsTask(task)) return (await verifyPinnedBuild(flow, tree, workspace.targetDir, task.id, signal)).ok;
+      const passed = await verifyPrivateParity(flow, task, signal, workspace);
+      if (await workspace.captureTree() !== tree) throw new RecoveryAnchorIntegrityError(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
+      return passed;
     } finally { await workspace.cleanup(); }
   };
   const totalCompilationUnits = new Set(
@@ -1324,28 +1342,8 @@ export function buildSyncEpochFlow(
                     // must observe this image; generated managed sources are not accepted writes.
                     const buildCmd = c.context.config.target.buildCommand;
                     if (buildCmd) {
-                      const resolvedPath = c.context.launcher.getResolvedPath()
-                        ?? await resolveCommandPath(c.context.config.environment);
-                      const buildRes = await c.context.buildLimiter(() =>
-                        spawnWithTimeout('sh', ['-c', buildCmd], {
-                          cwd: checkDir,
-                          timeout: c.context.config.execution.commandTimeout,
-                          signal: c.signal,
-                          env: {
-                            ...process.env,
-                            ...(resolvedPath ? { PATH: resolvedPath } : {}),
-                          },
-                        }),
-                      );
-                      if (await c.context.targetChanges.captureSnapshotTreeFrom(checkDir) !== combinedTreeOid) {
-                        throw new Error(`Combined-tree build changed managed files for ${task.id}. Configure build outputs outside managed source, or declare generated files as migration work.`);
-                      }
-                      if (buildRes.exitCode !== 0 || buildRes.killed) {
-                        return {
-                          ok: false,
-                          error: `Combined-tree build revalidation failed (exit=${buildRes.exitCode}): ${(buildRes.stderr || buildRes.stdout).slice(0, 400)}`,
-                        };
-                      }
+                      const build = await verifyPinnedBuild(c.context, combinedTreeOid, checkDir, task.id, c.signal);
+                      if (!build.ok) return build;
                     }
 
                     // Verify the exact same managed tree without copying build side effects.
@@ -1355,6 +1353,7 @@ export function buildSyncEpochFlow(
                           return { ok: false, error: `Combined-tree parity revalidation failed for ${task.id}` };
                         }
                       } catch (err) {
+                        if (err instanceof RecoveryAnchorIntegrityError) throw err;
                         return {
                           ok: false,
                           error: `Combined-tree parity revalidation error: ${err instanceof Error ? err.message : String(err)}`,

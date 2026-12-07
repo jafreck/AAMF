@@ -224,7 +224,7 @@ async function resumeThroughStartup(fx: Fixture, resume: 'integrated' | 'epoch')
 }
 
 describe('Phase 4 opt-in ready-dag scheduler', () => {
-  it.each(['managed-binding', 'excluded-cache'])('binds combined build and parity to the exact promoted tree (%s)', { timeout: 25_000 }, async output => {
+  it.each(['managed-binding', 'mutating-verifier', 'excluded-cache'])('binds combined build and parity to the exact promoted tree (%s)', { timeout: 25_000 }, async output => {
     const tasks = [makeTask('A', 'src/flag.ts'), makeTask('B', 'src/api.ts'), makeTask('D', 'src/child.ts', ['A', 'B'])];
     const bStarted = Promise.withResolvers<void>(), aIntegrated = Promise.withResolvers<void>();
     const dispatched: string[] = [];
@@ -236,7 +236,11 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
         if (inv.workItemId === 'B') bStarted.resolve();
         await writeFile(join(dir, tasks.find(t => t.id === inv.workItemId)!.targetFiles[0]!), inv.workItemId);
         if (inv.workItemId === 'D') expect(await readFile(join(dir, 'src/binding.ts'), 'utf8')).toBe('old binding');
-      } else if (inv.agent === 'parity-verifier' && inv.workItemId === 'B') await aIntegrated.promise;
+      } else if (inv.agent === 'parity-verifier' && inv.workItemId === 'B') {
+        await aIntegrated.promise;
+        const dir = privateDir(inv, fx.targetDir);
+        if (output === 'mutating-verifier' && await fileExists(join(dir, 'src/flag.ts'))) await writeFile(join(dir, 'src/binding.ts'), 'verifier edit');
+      }
       return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
     } });
     await writeFile(join(fx.targetDir, 'src/binding.ts'), 'old binding');
@@ -246,8 +250,9 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       await save(r, opts); if (r.taskIds.includes('A')) aIntegrated.resolve();
     });
     const run = new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
-    if (output === 'managed-binding') {
-      await expect(run).rejects.toThrow(/Combined-tree build changed managed files for B/);
+    if (output !== 'excluded-cache') {
+      await expect(run).rejects.toThrow(output === 'managed-binding' ? /Combined-tree build changed managed files for B/ : /Private parity verifier changed managed files for B/);
+      expect(dispatched.filter(id => id === 'B')).toHaveLength(1);
       expect(dispatched).not.toContain('D');
       expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['A']);
       expect(await fileExists(join(fx.targetDir, 'src/api.ts'))).toBe(false);
@@ -258,7 +263,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(await readFile(join(fx.targetDir, 'src/binding.ts'), 'utf8')).toBe('old binding');
   });
 
-  it('revalidates a prior epoch before releasing a shared-file successor, including accepted-WAL resume', { timeout: 25_000 }, async () => {
+  it.each(['parity', 'stub-build'])('revalidates a prior epoch (%s) before releasing a shared-file successor, including accepted-WAL resume', { timeout: 25_000 }, async gate => {
     const tasks = [{ ...makeTask('A', 'src/api.ts'), compilationUnit: 'prior' },
       { ...makeTask('B', 'src/api.ts', ['A']), compilationUnit: 'next' },
       { ...makeTask('D', 'src/d.ts', ['A', 'B']), compilationUnit: 'next' }];
@@ -280,6 +285,10 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
     } });
     fx.config.pipeline.migration.epochs.levelsPerSync = 1;
+    if (gate === 'stub-build') {
+      tasks[0]!.name = '[stubs] A';
+      fx.config.target.buildCommand = 'grep -q A src/api.ts';
+    }
     const run = async () => new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
     await expect(run()).rejects.toThrow(/Historical task A failed validation/);
     expect(fx.checkpoint.getState().frozenEpochPlan?.map(ep => ep.taskIds)).toEqual([['A'], ['B', 'D']]);
@@ -301,8 +310,10 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(fx.checkpoint.getState().openEpochRecovery?.historicalValidation).toEqual({ treeOid: pending.candidateTree, taskIds: ['A'] });
     expect((await run()).status).toBe('completed');
     expect(dispatched).toEqual(['A', 'B', 'B', 'D']);
-    expect(historicalChecks).toContain('B');
-    expect(historicalChecks).toContain('A+B');
+    if (gate === 'parity') {
+      expect(historicalChecks).toContain('B');
+      expect(historicalChecks).toContain('A+B');
+    } else expect(historicalChecks).toEqual([]);
     expect(gitCommitCount(fx.targetDir)).toBe(3);
   });
 
