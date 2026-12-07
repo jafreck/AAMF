@@ -22,6 +22,8 @@ export interface IsolatedTaskWorkspace {
   readonly readOnlySourceRoot: string;
   /** Capture the current managed tree of this private workspace into the shadow-Git store. */
   captureTree(): Promise<string>;
+  /** Verify this private workspace matches `treeOid` without writing shadow-Git objects. */
+  matchesTree(treeOid: string): Promise<boolean>;
   /**
    * Rebase an assembled agent context JSON file (paths, outputPath, inputFiles,
    * config.target.outputPath, payload) into this private workspace and write it
@@ -95,6 +97,10 @@ export class IsolatedWorkspaceManager {
 
       async captureTree(): Promise<string> {
         return targetChanges.captureSnapshotTreeFrom(targetDir);
+      },
+
+      async matchesTree(treeOid: string): Promise<boolean> {
+        return targetChanges.matchesSnapshotTreeFrom(targetDir, treeOid);
       },
 
       async rebaseContextFile(

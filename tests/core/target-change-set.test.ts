@@ -863,4 +863,78 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
     expect(capped.diff).toContain('diff truncated at 400 bytes');
     expect(capped.diff).not.toContain('\uFFFD');
   });
+
+  it('batches shadow blobs for multi-file binary/empty/symlink trees and verifies private directories via matchesSnapshotTreeFrom', async () => {
+    const root = await makeTempDir('aamf-shadow-batch-');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(targetDir, 'src'), { recursive: true });
+    const binary = Buffer.from([0x00, 0x0a, 0x0d, 0xff, 0x42, 0x00, 0x7f]);
+    await writeFile(join(targetDir, 'src', 'empty.bin'), Buffer.alloc(0));
+    await writeFile(join(targetDir, 'src', 'raw.bin'), binary);
+    await writeFile(join(targetDir, 'src', 'raw-copy.bin'), binary);
+    await writeFile(join(targetDir, 'src', 'code.rs'), 'pub fn ok() -> u8 { 1 }\n', 'utf-8');
+    await symlink('code.rs', join(targetDir, 'src', 'alias.rs'));
+
+    const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
+    const tree = await mgr.captureSnapshotTree();
+
+    const privateDir = join(stateDir, 'workspaces', 'batch-check', 'target');
+    await mgr.materializeTreeToDirectory(tree, privateDir);
+    expect(await readFile(join(privateDir, 'src', 'empty.bin'))).toEqual(Buffer.alloc(0));
+    expect(await readFile(join(privateDir, 'src', 'raw.bin'))).toEqual(binary);
+    expect(await readFile(join(privateDir, 'src', 'raw-copy.bin'))).toEqual(binary);
+    expect(await readlink(join(privateDir, 'src', 'alias.rs'))).toBe('code.rs');
+    expect(await mgr.matchesSnapshotTreeFrom(privateDir, tree)).toBe(true);
+
+    await writeFile(join(privateDir, 'src', 'raw.bin'), Buffer.from([1, 2, 3]));
+    expect(await mgr.matchesSnapshotTreeFrom(privateDir, tree)).toBe(false);
+    await expect(mgr.matchesSnapshotTreeFrom(root, tree)).rejects.toThrow(/Not a private materialization directory/);
+
+    await writeFile(join(targetDir, 'src', 'raw.bin'), Buffer.from([9, 9]));
+    await rm(join(targetDir, 'src', 'empty.bin'));
+    await mgr.restoreSnapshotTree(tree);
+    expect(await readFile(join(targetDir, 'src', 'empty.bin'))).toEqual(Buffer.alloc(0));
+    expect(await readFile(join(targetDir, 'src', 'raw.bin'))).toEqual(binary);
+    expect(await mgr.matchesSnapshotTree(tree)).toBe(true);
+  });
+
+  it('resolves target Git repo state and HEAD OID consistently across non-git, unborn, branch, and detached HEAD', async () => {
+    const root = await makeTempDir('aamf-git-fp-');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(targetDir, { recursive: true });
+    const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
+
+    expect(await mgr.hasTargetGitRepo()).toBe(false);
+    expect(await mgr.captureGitMetadataFingerprint()).toEqual({ isGitRepo: false });
+
+    git(targetDir, 'init');
+    git(targetDir, 'config', 'user.name', 'Test User');
+    git(targetDir, 'config', 'user.email', 'test@example.com');
+    expect(await mgr.hasTargetGitRepo()).toBe(true);
+    const unborn = await mgr.captureGitMetadataFingerprint();
+    expect(unborn.isGitRepo).toBe(true);
+    expect(unborn.headSha).toBeNull();
+    expect(unborn.refsSha256).toBeNull();
+
+    await writeFile(join(targetDir, 'a.txt'), 'one\n', 'utf-8');
+    git(targetDir, 'add', 'a.txt');
+    git(targetDir, 'commit', '--no-verify', '-m', 'first');
+    const commitSha = git(targetDir, 'rev-parse', 'HEAD');
+    const onBranch = await mgr.captureGitMetadataFingerprint();
+    expect(onBranch.headSha).toBe(commitSha);
+    expect(onBranch.headFile).toMatch(/^ref: refs\/heads\//);
+
+    git(targetDir, 'checkout', '-q', '--detach', 'HEAD');
+    const detached = await mgr.captureGitMetadataFingerprint();
+    expect(detached.headSha).toBe(commitSha);
+    expect(detached.headFile).toBe(commitSha);
+
+    git(targetDir, 'checkout', '-q', '--orphan', 'unborn-branch');
+    const orphan = await mgr.captureGitMetadataFingerprint();
+    expect(orphan.headSha).toBeNull();
+    expect(orphan.headFile).toBe('ref: refs/heads/unborn-branch');
+    expect(orphan.refsSha256).toBeTruthy();
+  });
 });

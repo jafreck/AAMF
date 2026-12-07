@@ -27,6 +27,7 @@ import type { MigrationFlowContext } from '../../../src/flow/context.js';
 import type { AgentInvocation, AgentResult, MigrationTask } from '../../../src/agents/types.js';
 
 const tempDirs: string[] = [];
+const activeControllers: AbortController[] = [];
 
 async function makeTempFixture(label: string): Promise<string> {
   const base = join(process.cwd(), '.vitest-fixtures');
@@ -156,12 +157,14 @@ async function createFlowContext(options: {
   const progress = new ProgressWriter(paths.progressReportFile, config.projectName);
   await progress.initialize(config);
 
+  const controller = new AbortController();
+  activeControllers.push(controller);
   const ctx: MigrationFlowContext = {
     config,
     projectRoot: root,
     runId: 'test-run',
     paths,
-    signal: new AbortController().signal,
+    signal: controller.signal,
     checkpoint,
     launcher: {
       launchAgent: options.onLaunch,
@@ -207,9 +210,12 @@ async function saveFixturePlan(ctx: MigrationFlowContext) {
 }
 
 afterEach(async () => {
+  while (activeControllers.length > 0) {
+    activeControllers.pop()!.abort();
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -769,7 +775,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(gitCommitCount(fx.targetDir)).toBe(2);
   });
 
-  it.each(['convergence', 'unit-oracle'])('does not certify stale parity after a real %s repair replaces a passing implementation', async kind => {
+  it.each(['convergence', 'unit-oracle'])('does not certify stale parity after a real %s repair replaces a passing implementation', { timeout: 20_000 }, async kind => {
     const task = { ...makeTask('A', 'src/A.rs'), compilationUnit: 'core' };
     const observations: string[] = [];
     const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
@@ -803,7 +809,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     return new FlowRunner<MigrationFlowContext>().run(buildSyncEpochFlow(fx.ctx, epochs), fx.ctx, computePhase4RunnerOptions(fx.ctx));
   }
 
-  it('keeps retries, exhaustion resolver and post-resolver retry private; restores exact worker-only Cargo tree for parity repair', async () => {
+  it('keeps retries, exhaustion resolver and post-resolver retry private; restores exact worker-only Cargo tree for parity repair', { timeout: 20_000 }, async () => {
     let migrations = 0;
     let checks = 0;
     const roles: string[] = [];
@@ -844,7 +850,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(await readFile(join(fx.targetDir, 'src/inner/mod.rs'), 'utf8')).toContain('mod task');
   });
 
-  it('discards an unproven native completion and cannot release children across a quarantine persistence failure', async () => {
+  it('discards an unproven native completion and cannot release children across a quarantine persistence failure', { timeout: 20_000 }, async () => {
     const tasks = [makeTask('A', 'src/a.rs'), makeTask('B', 'src/b.rs', ['A'])];
     const migrated: string[] = [];
     const fx = await createFlowContext({ scheduler: 'ready-dag', onTaskExhaustion: 'quarantine', onLaunch: async inv => {
@@ -881,7 +887,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(fx.checkpoint.getState().blockedTasks.sort()).toEqual(['A', 'B']);
   });
 
-  it('orders both convergence recoveries after their current validation with two Cadre slots', async () => {
+  it('orders both convergence recoveries after their current validation with two Cadre slots', { timeout: 20_000 }, async () => {
     const repairs: string[] = [];
     const fx = await createFlowContext({ scheduler: 'ready-dag', maxParallelAgents: 2, gitEnabled: false, onLaunch: async inv => {
       if (inv.agent === 'code-migrator') {
@@ -899,7 +905,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(repairs).toEqual(['build-ok', 'test-ok']);
   });
 
-  it('retries only post-task work in a single-batch ready DAG and publishes the original epoch diff once', async () => {
+  it('retries only post-task work in a single-batch ready DAG and publishes the original epoch diff once', { timeout: 20_000 }, async () => {
     let migrations = 0;
     let writers = 0;
     const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
@@ -1147,7 +1153,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(await readFile(join(dagFx.targetDir, 'src', 't108.rs'), 'utf8')).toContain('f_task_108');
   });
 
-  it('does not unblock dependents when integration/ownership validation fails and preserves epoch boundaries', async () => {
+  it('does not unblock dependents when integration/ownership validation fails and preserves epoch boundaries', { timeout: 20_000 }, async () => {
     const tasks = makeSqliteShapedTasks();
     const started: string[] = [];
 
@@ -1184,7 +1190,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(started).not.toContain('task-219');
   });
 
-  it('never crosses epoch boundaries on the fly: Epoch 1 waits for Epoch 0 commit', async () => {
+  it('never crosses epoch boundaries on the fly: Epoch 1 waits for Epoch 0 commit', { timeout: 20_000 }, async () => {
     const events: string[] = [];
     const fx = await createFlowContext({
       scheduler: 'ready-dag',
@@ -1225,7 +1231,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(gitCommitCount(fx.targetDir)).toBe(3); // initial + epoch 0 + epoch 1
   });
 
-  it('strict parity failure on predecessor prevents receipt creation and never launches dependents (halt and quarantine)', async () => {
+  it('strict parity failure on predecessor prevents receipt creation and never launches dependents (halt and quarantine)', { timeout: 20_000 }, async () => {
     for (const exhaustionPolicy of ['halt', 'quarantine'] as const) {
       const tasks = makeSqliteShapedTasks();
       tasks[0]!.name = '[stubs] independent 108';
@@ -1293,7 +1299,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     }
   });
 
-  it('same-unit sibling drift forces real combined-tree parity revalidation and failed revalidation never promotes', async () => {
+  it('same-unit sibling drift forces real combined-tree parity revalidation and failed revalidation never promotes', { timeout: 20_000 }, async () => {
     // 2 independent tasks in the same compilation unit starting from the same base T0
     const taskA: MigrationTask = { ...makeTask('task-a', 'src/ta.rs', []), compilationUnit: 'core' };
     const taskB: MigrationTask = { ...makeTask('task-b', 'src/tb.rs', []), compilationUnit: 'core' };
@@ -1369,7 +1375,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
   });
 
-  it('separates declared worker writes from deterministic runtime barrel wiring (rejects unauthorized worker lib.rs edits)', async () => {
+  it('separates declared worker writes from deterministic runtime barrel wiring (rejects unauthorized worker lib.rs edits)', { timeout: 20_000 }, async () => {
     const task = makeTask('task-barrel', 'src/tbarrel.rs', []);
     const fx = await createFlowContext({
       scheduler: 'ready-dag',

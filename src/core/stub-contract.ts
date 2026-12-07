@@ -49,7 +49,7 @@ export async function captureStubContract(
       cwd: workspace.targetDir, signal, timeout: ctx.config.oracle?.timeout ?? (ctx.config.execution.commandTimeout || ctx.config.agent.timeout),
       env: { ...process.env, AAMF_TARGET_PATH: workspace.targetDir, AAMF_STUB_TASK_ID: task.id, AAMF_STUB_MODULES: JSON.stringify(files) },
     }, [dir]));
-    if (await workspace.captureTree() !== tree) throw new RecoveryAnchorIntegrityError(`Stub witness modified managed files for ${task.id}; refusing validation.`);
+    if (!await workspace.matchesTree(tree)) throw new RecoveryAnchorIntegrityError(`Stub witness modified managed files for ${task.id}; refusing validation.`);
     if (result.killed || result.exitCode !== 0) throw new RecoveryAnchorIntegrityError(`Compiler/consumer witness failed for ${task.id}: ${result.stderr.slice(0, 800)}`);
     if (Buffer.byteLength(result.stdout) > 1_048_576) throw new RecoveryAnchorIntegrityError(`Oversized stub contract witness for ${task.id}.`);
     const report = reportSchema.parse(JSON.parse(result.stdout));

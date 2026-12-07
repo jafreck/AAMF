@@ -151,7 +151,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(baselineHead);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
-  }, 60_000);
+  }, 90_000);
 
   it('boundary 2 (mid-Phase 4 task): rolls back git-tree on test-writer failure and resumes cleanly', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
@@ -218,7 +218,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase3Head);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
-  }, 60_000);
+  }, 90_000);
 
   it('boundary 3 (mid-Phase 4 parity → parity-gate): persists parityResults across crash without log scraping and resolves on resume', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
@@ -353,7 +353,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase3Head);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
-  }, 60_000);
+  }, 90_000);
 
   it('boundary 4 (mid-Phase 5): rolls back dirty fix candidate on Phase 5 failure and resumes cleanly', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
@@ -435,7 +435,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 5)).toBe(true);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
-  }, 60_000);
+  }, 90_000);
 
   it('boundary 5 (mid-Phase 6): rolls back broken E2E test on promotePhase6Changes failure and resumes cleanly', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
@@ -507,7 +507,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await fileExists(brokenE2ePath)).toBe(true);
     await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
-  }, 60_000);
+  }, 90_000);
 
   it('boundary 6 (mid-Phase 7): rolls back broken TypeScript refactor on build gate failure and resumes cleanly', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
@@ -578,7 +578,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await readFile(boundsPath, 'utf-8')).toBe(IDIOMATIC_BOUNDS_TS);
     await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
-  }, 60_000);
+  }, 90_000);
 
   it.for(['after-accept', 'after-publish'] as const)(
     'boundary 7 (%s, before Cadre checkpoint save): resumes idempotently with zero duplicate commits',

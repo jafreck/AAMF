@@ -235,7 +235,7 @@ export async function publishAcceptedTransaction(
         await ctx.targetChanges.markPublished(scopeId, commit, await ctx.targetChanges.captureGitMetadataFingerprint());
         return commit;
       }
-      if (entry.gitFingerprint?.isGitRepo && !(await ctx.targetChanges.captureGitMetadataFingerprint()).isGitRepo) {
+      if (entry.gitFingerprint?.isGitRepo && !(await ctx.targetChanges.hasTargetGitRepo())) {
         throw new Error('Accepted target repository is missing; refusing to initialize a replacement.');
       }
       await ensureGitRepositoryReady(ctx);
