@@ -410,7 +410,8 @@ async function prepare(
   if (!mac && agent) await access('/usr/bin/setpriv', constants.X_OK).catch(() => {
     throw new WorkspaceIsolationError('Native Linux provider access requires setpriv with Landlock TCP rules');
   });
-  const path = searchPath(extraPath);
+  const toolDirs = extraPath.map(dir => dir.replace(/^~(?=\/|$)/, homedir()));
+  const path = searchPath(toolDirs);
   const program = await executablePath(executable, path);
   const invocationDir = join(policy.stateDir, `native-process-${randomUUID()}`);
   const scratch = join(invocationDir, 'scratch');
@@ -438,7 +439,7 @@ async function prepare(
       if (value && inside(scratch, value)) await mkdir(value, { mode: 0o700 });
     }
     const tools: string[] = agent ? await cliPackageRoots(program, agent.backend) : [];
-    for (const dir of extraPath) {
+    for (const dir of toolDirs) {
       const bin = await canonicalDir(dir);
       requireSafe(!inside(bin, homedir()) && ![policy.stateDir, policy.operatorRoot, policy.gitDir].some(root => overlaps(root, bin)),
         `tool directory overlaps a protected location: ${dir}`);

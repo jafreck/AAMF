@@ -1,5 +1,13 @@
-import { spawnWithTimeout, type SpawnWithTimeoutOptions } from '../util/process.js';
+import { resolveCommandPath, spawnWithTimeout, type SpawnWithTimeoutOptions } from '../util/process.js';
 import { protectNativeCommand, type NativeConfinement } from './native-confinement.js';
+import type { MigrationFlowContext } from '../flow/context.js';
+
+export async function resolveTargetCommandPath(ctx: MigrationFlowContext): Promise<string | undefined> {
+  // The protected wrapper constructs its own PATH. Never execute a configured
+  // login shell outside that boundary just to obtain a value it would discard.
+  if (ctx.nativeConfinement) return undefined;
+  return ctx.launcher.getResolvedPath() ?? resolveCommandPath(ctx.config.environment);
+}
 
 /** Configured build/test/oracle commands can execute migrated code, including its subprocesses. */
 export async function runTargetCommand(

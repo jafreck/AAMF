@@ -11,6 +11,7 @@ const config = [
   '-c', 'core.fsmonitor=false', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
   '-c', 'submodule.recurse=false', '-c', 'protocol.allow=never', '-c', 'commit.gpgSign=false',
   '-c', 'core.fsync=loose-object,reference', '-c', 'core.fsyncMethod=fsync',
+  '-c', 'core.filesRefLockTimeout=100',
   '-c', 'worktree.useRelativePaths=false', '-c', 'core.logAllRefUpdates=false',
 ];
 
@@ -151,10 +152,10 @@ async function holdHead(admin: string, guard: string): Promise<() => Promise<voi
   };
 }
 
-/** Hold existing checkout HEADs at their observed targets during the public branch CAS. Switching
- * from a branch with the same SHA must still fail the symbolic preimage check. Git has no global
+/** Hold all existing checkout HEADs, then re-read their symbolic/detached state while locked:
+ * an OID-only Git verify can also match a newly attached branch at the same SHA. Git has no global
  * registry lock for a *new* operator worktree: operators must not concurrently create one on V. */
-export async function withCheckoutGuards(common: string, branch: string, publish: (primary: string) => Promise<void>): Promise<void> {
+export async function withCheckoutGuards(common: string, branch: string, publish: () => Promise<void>): Promise<void> {
   const listed = await registrations(common);
   const primary = listed[0];
   insist(primary && !listed.some(w => w.branch === branch), `migration branch is checked out: ${branch}`);
@@ -173,7 +174,7 @@ export async function withCheckoutGuards(common: string, branch: string, publish
   }
   const release: Array<() => Promise<void>> = [];
   try {
-    for (const w of listed.slice(1)) {
+    for (const w of listed) {
       const admin = admins.get(w.path);
       insist(admin, 'missing registered worktree administration during publication');
       release.push(await holdHead(admin, headGuard(w)));
@@ -181,7 +182,7 @@ export async function withCheckoutGuards(common: string, branch: string, publish
     const now = await registrations(common);
     insist(now.length === listed.length && now.every((w, j) => w.path === listed[j]?.path && headGuard(w) === headGuard(listed[j]!)) &&
       !now.some(w => w.branch === branch), 'operator worktree registrations changed during publication');
-    await publish(headGuard(primary));
+    await publish();
   } finally { await Promise.all(release.map(abort => abort())); }
 }
 
@@ -247,7 +248,7 @@ export class NativeWorktrees {
     const wt = found[0];
     insist(found.length === 1 && wt?.path === dir && wt.locked === this.reason(claim) && wt.detached && !wt.branch && wt.head,
       `unregistered, moved, attached, or foreign worktree: ${dir}`);
-    insist(!listed.some(r => r.path !== dir && below(dir, r.path)), `worktree contains another registration: ${dir}`);
+    insist(!listed.some(r => r.path !== dir && (below(dir, r.path) || below(r.path, dir))), `worktree overlaps another registration: ${dir}`);
     const root = join(this.common, 'worktrees');
     insist(await safeDirectory(root), 'missing worktree administration directory');
     const pinned: Binding | undefined = await statOrMissing(bindingPath) ? bindingSchema.parse(JSON.parse(await regular(bindingPath))) : undefined;
@@ -295,9 +296,9 @@ export class NativeWorktrees {
     return { admin, head: wt.head };
   }
 
-  async assert(dir: string): Promise<void> {
+  async assert(dir: string): Promise<string> {
     const { claim, bindingPath } = await this.claim(dir, false);
-    await this.binding(claim, await registrations(this.common), bindingPath, 'assert');
+    return (await this.binding(claim, await registrations(this.common), bindingPath, 'assert')).head;
   }
 
   async attach(dir: string, commit: string): Promise<void> { await mutate(dir, () => this.doAttach(dir, commit)); }

@@ -37,8 +37,7 @@ import {
 } from '../flow/steps/shared.js';
 import { syncTransactionAddedTargetModules } from '../languages/index.js';
 import { atomicWrite, ensureDir } from '../util/fs.js';
-import { resolveCommandPath } from '../util/process.js';
-import { runTargetCommand } from './run-target-command.js';
+import { resolveTargetCommandPath, runTargetCommand } from './run-target-command.js';
 import type { TransactionCompletionRef } from './target-change-set.js';
 
 export interface OracleVerifyResult {
@@ -241,8 +240,7 @@ export async function runOracleCapture(
   await ensureDir(oracleDir);
   await ensureDir(oracleLogDir);
 
-  const resolvedPath = ctx.launcher.getResolvedPath()
-    ?? await resolveCommandPath(ctx.config.environment);
+  const resolvedPath = await resolveTargetCommandPath(ctx);
   const env = buildOracleEnv(ctx, oracleDir, resolvedPath);
   const timeout = resolveOracleTimeout(ctx);
 
@@ -305,8 +303,7 @@ export async function runOracleVerify(
   await ensureDir(oracleDir);
   await ensureDir(oracleLogDir);
 
-  const resolvedPath = ctx.launcher.getResolvedPath()
-    ?? await resolveCommandPath(ctx.config.environment);
+  const resolvedPath = await resolveTargetCommandPath(ctx);
   const env = buildOracleEnv(ctx, oracleDir, resolvedPath);
   const timeout = resolveOracleTimeout(ctx);
 
@@ -398,8 +395,7 @@ export async function runUnitOracleVerify(
   await ensureDir(oracleDir);
   await ensureDir(oracleLogDir);
 
-  const resolvedPath = ctx.launcher.getResolvedPath()
-    ?? await resolveCommandPath(ctx.config.environment);
+  const resolvedPath = await resolveTargetCommandPath(ctx);
   const env = buildOracleEnv(ctx, oracleDir, resolvedPath, { AAMF_UNIT_ID: unitId });
   const timeout = resolveOracleTimeout(ctx);
 

@@ -35,6 +35,7 @@ import { FlowRunner, defineFlow, step } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../../src/flow/context.js';
 import { Phase4CheckpointAdapter } from '../../src/flow/checkpoint-adapter.js';
 import { CheckpointManager } from '../../src/core/checkpoint.js';
+import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { PER_TASK_FLOW_ID } from '../../src/flow/steps/phase4-per-task.js';
 import { SYNC_EPOCH_FLOW_ID } from '../../src/flow/steps/phase4-sync-epoch.js';
 import { launchAgentWithEvents, buildInvocation } from '../../src/flow/steps/model-routing.js';
@@ -897,6 +898,26 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
     expect(await readFile(join(targetDir, 'src', 'empty.bin'))).toEqual(Buffer.alloc(0));
     expect(await readFile(join(targetDir, 'src', 'raw.bin'))).toEqual(binary);
     expect(await mgr.matchesSnapshotTree(tree)).toBe(true);
+  });
+
+  it('detects an ignored tracked file reappearing after the worker candidate deleted it', async () => {
+    const root = await fs.realpath(await makeTempDir('aamf-native-compare-'));
+    const targetRoot = join(root, 'target'), stateDir = join(root, 'state');
+    await initRepo(targetRoot);
+    await writeFile(join(targetRoot, '.gitignore'), 'base.txt\n');
+    git(targetRoot, 'add', '.gitignore');
+    git(targetRoot, 'commit', '-qm', 'ignore the already tracked file');
+    const run = await NativeGitRun.open({ targetRoot, stateDir, projectName: 'compare', autoInit: false,
+      authorName: 'AAMF Test', authorEmail: 'aamf-test@local.invalid' }, false);
+    const mgr = new TargetChangeSetManager(run.controlDir, stateDir, createSilentLogger(root), undefined, run);
+    const worker = join(stateDir, 'workspaces', 'compare', 'target');
+    const base = await run.verified();
+    await mgr.materializeTreeToDirectory(base.tree, worker, base.commit);
+    await rm(join(worker, 'base.txt'));
+    const deleted = await mgr.captureSnapshotTreeFrom(worker);
+    expect(await mgr.matchesSnapshotTreeFrom(worker, deleted)).toBe(true);
+    await writeFile(join(worker, 'base.txt'), 'unexpected verifier output\n');
+    expect(await mgr.matchesSnapshotTreeFrom(worker, deleted)).toBe(false);
   });
 
   it('resolves target Git repo state and HEAD OID consistently across non-git, unborn, branch, and detached HEAD', async () => {

@@ -272,6 +272,12 @@ export class MigrationRuntime {
     // 2. Setup directories
     this.paths = buildRuntimePaths(this.projectRoot, this.config.projectName);
     this.progressDir = this.paths.root;
+    const bound = await fileExists(join(this.paths.stateDir, 'native-git-run.json'));
+    if (!options.stateOnly && (bound || (this.requestsNativeGit() &&
+        ((!this.resume && this.fromPhase === undefined) ||
+          (!await fileExists(this.paths.checkpointFile) && !await fileExists(this.paths.checkpointBackupFile)))))) {
+      await NativeGitRun.checkRuntimeLayout(this.nativeOptions(), this.paths.root, this.config.source.path);
+    }
     const logDir = this.paths.logsRuntimeDir;
 
     // 3. Create logger
@@ -304,7 +310,7 @@ export class MigrationRuntime {
     this.logger.info(`Loaded ${this.promptCatalog.size} bundled scenario prompts`);
 
     // Native launchers need the bound Git directory and private control worktree first.
-    if (!this.requestsNativeGit() || this.dryRun) await this.initializeLauncher();
+    if ((!bound && !this.requestsNativeGit()) || this.dryRun) await this.initializeLauncher();
 
     this.logger.info(`AAMF Runtime initialized for project: ${this.config.projectName} (runId=${this.runId})`);
     this.logger.info(`Source: ${this.config.source.language} → Target: ${this.config.target.language}`);
@@ -318,6 +324,16 @@ export class MigrationRuntime {
   private nativeOptions(): NativeGitRunOptions {
     return { targetRoot: this.operatorRoot ?? this.config.target.outputPath, stateDir: this.paths.stateDir,
       projectName: this.config.projectName, ...this.config.target.git };
+  }
+
+  private async configuredIdentity(gitRunId?: string) {
+    if (!this.config.source?.path || !this.config.target?.outputPath || !this.config.target.language) return undefined;
+    return {
+      sourcePath: await canonicalizeTargetPath(this.config.source.path),
+      targetOutputPath: await canonicalizeTargetPath(this.operatorRoot ?? this.config.target.outputPath),
+      targetLanguage: this.config.target.language, executionMode: this.config.pipeline.migration.mode,
+      ...(gitRunId ? { gitRunId } : {}),
+    };
   }
 
   private confinement(): NativeConfinement | undefined {
@@ -382,9 +398,15 @@ export class MigrationRuntime {
           if (this.fromPhase !== undefined || (prior && !bound)) {
             throw new RecoveryAnchorIntegrityError('Refusing to replace existing migration history. Use its matching runtime/config, or start a separate fresh project.');
           }
-          if (bound && prior && (!prior.migrationIdentity?.gitRunId ||
-              prior.migrationIdentity.gitRunId !== (await NativeGitRun.inspect(this.nativeOptions()))?.runId)) {
-            throw new RecoveryAnchorIntegrityError('Checkpoint belongs to a different Git run; no references were moved.');
+          if (bound && prior) {
+            const inspected = await NativeGitRun.inspect(this.nativeOptions());
+            if (!inspected || prior.projectName !== this.config.projectName || prior.migrationIdentity?.gitRunId !== inspected.runId) {
+              throw new RecoveryAnchorIntegrityError('Checkpoint belongs to a different Git run; no references were moved.');
+            }
+            // open(resume) can finish an authorized ref update and reclaim private checkouts.
+            // Prove the configured migration identity before either operation.
+            await this.checkpoint.load(this.config.projectName, { readOnly: true, expectedIdentity: await this.configuredIdentity(inspected.runId) });
+            if (this.resume && !this.stopAtEpochBoundary && prior.frozenEpochPlan?.length) assertFrozenExecutionSettings(this.config, prior);
           }
           this.nativeGit = await NativeGitRun.open(this.nativeOptions(), this.resume);
           if (!prior && this.resume && ((await this.nativeGit.verifiedHistory()).length || await this.nativeGit.currentEpoch())) {
@@ -437,16 +459,7 @@ export class MigrationRuntime {
       });
     }
     const identityRun = this.dryRun ? await this.inspectGitRun() : this.nativeGit;
-    const expectedIdentity =
-      this.config.source?.path && this.config.target?.outputPath && this.config.target?.language
-        ? {
-            sourcePath: await canonicalizeTargetPath(this.config.source.path),
-            targetOutputPath: await canonicalizeTargetPath(this.operatorRoot ?? this.config.target.outputPath),
-            targetLanguage: this.config.target.language,
-            executionMode: this.config.pipeline.migration.mode,
-            ...(identityRun ? { gitRunId: identityRun.runId } : {}),
-          }
-        : undefined;
+    const expectedIdentity = await this.configuredIdentity(identityRun?.runId);
     await this.checkpoint.load(this.config.projectName, {
       ...(this.dryRun ? { readOnly: true } : { fresh: !this.resume && !impliedResume, reuseKb: this.config.kb.reuse }),
       ...(expectedIdentity ? { expectedIdentity } : {}),
@@ -645,6 +658,10 @@ export class MigrationRuntime {
       const isMidEpochTask = Boolean(midEpochTaskMatch);
       const isFullPhase4Epoch = Boolean(fullPhase4EpochMatch);
       if (fullPhase4EpochMatch) {
+        if (this.nativeGit) {
+          const { assertNativeRecoveryGraph } = await import('../flow/steps/migration.js');
+          await assertNativeRecoveryGraph(flowContext);
+        }
         const stored = this.checkpoint.getState();
         const epoch = Number(fullPhase4EpochMatch[1]), metadata = stored.frozenEpochPlanMetadata;
         const settings = metadata?.prefixSettings?.[epoch] ?? metadata?.semanticSettings;
@@ -1225,7 +1242,7 @@ export class MigrationRuntime {
   private async reconcileGitRun(ctx: MigrationFlowContext): Promise<void> {
     const native = this.nativeGit!, state = this.checkpoint.getState();
     const published = await native.verifiedHistory();
-    const verifiedTasks = new Set(published.filter(r => /^phase-4-epoch-\d+$/.test(r.scopeId)).flatMap(r => r.taskIds));
+    const verifiedTasks = new Set(published.filter(r => r.epochSeal).flatMap(r => r.taskIds));
     if (state.completedTasks.some(id => !verifiedTasks.has(id)) || [...verifiedTasks].some(id => !state.completedTasks.includes(id))) {
       throw new RecoveryAnchorIntegrityError('Verified Git receipts and completed task accounting disagree. Restore the matching run checkpoint; no tasks were dispatched.');
     }
@@ -1234,7 +1251,8 @@ export class MigrationRuntime {
     if (lastEpoch >= 0) {
       const receipt = published[lastEpoch]!;
       const commit = published[lastEpoch + 1]?.gitFingerprint?.headSha ?? (await native.verified()).commit;
-      if (anchor?.epochIndex !== receipt.epochSeal!.epochIndex || anchor.treeOid !== receipt.candidateTree || anchor.gitFingerprint?.headSha !== commit) {
+      if (!state.frozenEpochPlan?.length || anchor?.epochIndex !== receipt.epochSeal!.epochIndex ||
+          anchor.treeOid !== receipt.candidateTree || anchor.gitFingerprint?.headSha !== commit) {
         throw new RecoveryAnchorIntegrityError('Verified epoch checkpoint does not identify the last sealed Git epoch.');
       }
     } else if (anchor && anchor.epochIndex !== -1) throw new RecoveryAnchorIntegrityError('Verified epoch checkpoint has no Git seal.');
@@ -1250,6 +1268,10 @@ export class MigrationRuntime {
       throw new RecoveryAnchorIntegrityError('Open task checkpoint has no authoritative Git epoch; refusing to reuse it.');
     }
     const done = this.checkpoint.getCompletedPhases().includes(4);
+    if (done) {
+      const { assertNativeRecoveryGraph } = await import('../flow/steps/migration.js');
+      await assertNativeRecoveryGraph(ctx);
+    }
     const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
     for (const epoch of state.frozenEpochPlan ?? []) for (const id of epoch.taskIds) {
       if (verifiedTasks.has(id) || this.checkpoint.isTaskQuarantined(id)) continue;

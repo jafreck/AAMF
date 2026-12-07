@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdir, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { OwnershipBlocker } from '../agents/scenarios/common.js';
 import type { TransactionJournalEntry } from './target-change-set.js';
+import { canonicalizeTargetPath } from './run-lock.js';
 import {
   NativeWorktrees, below, digest, directoryIdentity, gitLine, insist, installOnce, nativeGit, pointsTo, registrations,
   regular, safeDirectory, statOrMissing, withCheckoutGuards,
@@ -130,6 +132,10 @@ async function repository(target: string, state: string, create: boolean): Promi
   insist(!refFormat || refFormat === 'files', 'native worktree and publication guards require the files Git reference backend');
   const registered = await registrations(gitDir);
   insist(registered.filter(w => w.path === target).length === 1, 'target is not a registered checkout of its claimed repository');
+  insist(registered[0]?.branch || registered[0]?.detached, 'publication requires a non-bare primary checkout');
+  // Parse the symbolic HEAD guard without locking or changing anything. An older
+  // Git must fail before any paid work, not at the first public-branch update.
+  await nativeGit([`--git-dir=${gitDir}`, 'update-ref', '--no-deref', '--stdin'], 'start\nsymref-verify HEAD\nabort\n');
   if (marker?.isFile()) {
     const pointer = gitLine(await regular(join(target, '.git')));
     insist(below(join(gitDir, 'worktrees'), admin) && pointer.startsWith('gitdir: ') &&
@@ -193,6 +199,25 @@ export class NativeGitRun {
   private epochRef(tip: Pick<EpochTip, 'epoch' | 'generation'>): string { return `${this.ns}/epochs/${tip.epoch}/${tip.generation}`; }
   private rewindRef(generation: string): string { return `${this.ns}/rewinds/${generation}`; }
   private get readyFile(): string { return join(this.loc.state, 'native-git-initialized'); }
+
+  /** Check placement before even the first runtime log or lock is created. */
+  static async checkRuntimeLayout(options: NativeGitRunOptions, runtimeRoot: string, sourcePath: string): Promise<void> {
+    validateOptions(options);
+    await safeDirectory(options.stateDir);
+    await safeDirectory(options.targetRoot);
+    const [target, runtime, source] = await Promise.all([
+      canonicalizeTargetPath(options.targetRoot), canonicalizeTargetPath(runtimeRoot), canonicalizeTargetPath(sourcePath),
+    ]);
+    const overlaps = (a: string, b: string) => a === b || below(a, b) || below(b, a);
+    insist(!overlaps(target, runtime) && !overlaps(source, runtime) && !overlaps(target, source),
+      'source, target and runtime output must be separate, non-overlapping directories');
+    if (await statOrMissing(join(target, '.git'))) {
+      const repo = await repository(target, options.stateDir, false);
+      insist(!overlaps(runtime, repo.gitDir) && !(await registrations(repo.gitDir)).some(w =>
+        overlaps(runtime, w.path) && !['native-worktrees', 'workspaces', 'integrator-verify'].some(name => below(join(options.stateDir, name), w.path))),
+      'runtime output overlaps an operator checkout');
+    }
+  }
 
   private static async loaded(options: NativeGitRunOptions): Promise<NativeGitRun | undefined> {
     validateOptions(options);
@@ -275,8 +300,26 @@ export class NativeGitRun {
     return refs;
   }
 
-  private async transaction(commands: string[]): Promise<void> {
-    await this.git(['update-ref', '--no-deref', '--stdin'], ['start', ...commands, 'prepare', 'commit', ''].join('\n'));
+  private async transaction(commands: string[], guardCheckouts = false): Promise<void> {
+    const write = async () => {
+      await this.git(['update-ref', '--no-deref', '--stdin'],
+        ['start', ...commands, 'prepare', 'commit', ''].join('\n'));
+    };
+    // prepare can lose a files-backend lock *before* the winner's refs are visible.
+    // Drop all HEAD guards between attempts; retry the identical CAS, never remove a
+    // lock or acknowledge it as evidence. Logical preimage failures go straight to
+    // the caller, which can accept only its exact durable winner.
+    for (let retry = 0; ; ++retry) {
+      try {
+        if (guardCheckouts) await withCheckoutGuards(this.gitDir, this.verifiedRef, write);
+        else await write();
+        return;
+      } catch (error) {
+        if (retry >= 6 || !(error instanceof Error) ||
+            !/Unable to create '[^\n]+\.lock': File exists\./.test(error.message)) throw error;
+        await delay(20 * 2 ** retry);
+      }
+    }
   }
 
   private async bootstrap(): Promise<void> {
@@ -289,7 +332,8 @@ export class NativeGitRun {
     insist([...refs].every(([name, value]) => required.includes(name) && value === this.loc.initial),
       'unexpected references during native run initialization');
     if (required.some(name => !refs.has(name))) {
-      await this.transaction(required.map(name => refs.has(name) ? `verify ${name} ${this.loc.initial}` : `create ${name} ${this.loc.initial}`));
+      await this.transaction(required.map(name => refs.has(name) ? `verify ${name} ${this.loc.initial}` : `create ${name} ${this.loc.initial}`),
+        !refs.has(this.verifiedRef));
     }
     await installOnce(this.readyFile, this.runId).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'EEXIST') throw e; });
     insist(await regular(this.readyFile) === this.runId, 'foreign initialization marker');
@@ -410,10 +454,11 @@ export class NativeGitRun {
   private async checkPublication(data: Publication, refs: Map<string, string>, v: GitPoint, tree: string): Promise<void> {
     const entry = data.entry;
     this.checkEntry(entry, v.commit);
-    insist(data.base === v.commit && !entry.provisional && entry.candidateTree === tree, 'verified parent, kind or candidate mismatch');
+    insist(data.base === v.commit && entry.publication?.required && !entry.provisional && entry.candidateTree === tree,
+      'verified publication request, parent, kind or candidate mismatch');
     const open = await this.chain(refs, v, data.cursor, data.integrated);
     const seal = entry.epochSeal;
-    if (open || seal) {
+    if (open || seal || entry.completionRef?.ownerPhase === 4 || entry.scopeId.startsWith('phase-4-')) {
       insist(open && seal && entry.scopeId === `phase-4-epoch-${open.tip.epoch}` && seal.epochIndex === open.tip.epoch &&
         seal.planFingerprint === open.tip.plan && seal.integratedTreeOid === open.tip.tree && entry.baselineTree === open.tip.tree &&
         seal.candidateTreeOid === tree && sameIds(entry.taskIds, seal.receipts.map(r => r.taskId)) &&
@@ -537,9 +582,9 @@ export class NativeGitRun {
             checks.push(`verify ${this.epochRef(marker)} ${p.data.integrated}`, `verify ${this.rewindRef(marker.generation)} ${this.zero}`);
           }
           if (s.v.commit !== p.sha) {
-            await withCheckoutGuards(this.gitDir, this.verifiedRef, guard => this.transaction([guard, ...checks,
+            await this.transaction([...checks,
               `verify ${this.iRef} ${s.i}`, `verify ${this.cursorRef} ${s.cursor}`,
-              `verify ${this.vRef} ${s.mirror}`, `update ${this.verifiedRef} ${p.sha} ${p.data.base}`]));
+              `verify ${this.vRef} ${s.mirror}`, `update ${this.verifiedRef} ${p.sha} ${p.data.base}`], true);
           } else if (s.i !== p.sha || s.cursor !== p.sha) {
             await this.transaction([...checks, `verify ${this.verifiedRef} ${p.sha}`, `verify ${this.vRef} ${s.mirror}`,
               `update ${this.iRef} ${p.sha} ${s.i}`, `update ${this.cursorRef} ${p.sha} ${s.cursor}`]);
@@ -570,6 +615,11 @@ export class NativeGitRun {
     insist(data.kind === 'task-graph' && c.parents.length === 1 && c.parents[0] === this.loc.initial &&
       c.tree === (await this.commit(this.loc.initial)).tree, 'foreign task graph authorization');
     return data.digest;
+  }
+
+  async assertTaskGraph(digest: string): Promise<void> {
+    const graph = (await this.state()).refs.get(this.graphRef);
+    insist(graph && await this.graphDigest(graph) === digest, 'semantic task graph differs from its immutable binding');
   }
 
   /** Phase 4 binds the semantic descriptor before scheduling. The first-epoch fence never moves,
@@ -759,9 +809,10 @@ export class NativeGitRun {
     await this.worktrees.attach(dir, commit);
   }
 
-  async assertWorktree(dir: string): Promise<void> {
+  /** Authenticate the checkout and return its actual detached HEAD tree, not a cached materialization. */
+  async assertWorktree(dir: string): Promise<string> {
     insist(await directoryIdentity(this.gitDir) === this.loc.gitIdentity, 'pinned Git directory was replaced');
-    await this.worktrees.assert(dir);
+    return (await this.commit(await this.worktrees.assert(dir))).tree;
   }
   async removeWorktree(dir: string): Promise<void> {
     insist(await directoryIdentity(this.gitDir) === this.loc.gitIdentity, 'pinned Git directory was replaced');

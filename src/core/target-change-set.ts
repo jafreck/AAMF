@@ -439,7 +439,6 @@ async function walkManagedTree(
  */
 export class TargetChangeSetManager {
   private readonly objectGitDir: string;
-  private readonly worktreeBases = new Map<string, string>();
   private readonly journalDir: string;
   private readonly journalStagingDir: string;
   private readonly tempDir: string;
@@ -842,7 +841,7 @@ export class TargetChangeSetManager {
     const pendingPublication = entry.status === 'accepted' && entry.publication?.prepared;
     if (this.nativeGit) {
       const verified = await this.nativeGit.verified();
-      if (verified.commit !== entry.gitFingerprint?.headSha) {
+      if (entry.status === 'published' || verified.commit !== entry.gitFingerprint?.headSha) {
         const published = await this.nativeGit.verifiedReceipt();
         const accepted = structuredClone(entry);
         accepted.status = 'accepted';
@@ -1328,12 +1327,12 @@ export class TargetChangeSetManager {
     return this.captureSnapshotTreeFrom(this.targetRoot);
   }
 
-  private async managedEntries(root: string, seed?: string, seedEntries?: ReadonlyMap<string, TreeEntry>): Promise<ManagedEntry[]> {
+  private async managedEntries(root: string, cachedTree?: string, cachedEntries?: ReadonlyMap<string, TreeEntry>): Promise<ManagedEntry[]> {
     if (!this.nativeGit) return walkManagedTree(root, this.customPacks);
-    await this.nativeGit.assertWorktree(root);
-    const tracked = seedEntries
-      ? new Set(seedEntries.keys())
-      : new Set((await this.readTreeEntries(seed ?? this.worktreeBases.get(resolve(root)) ?? (await this.nativeGit.verified()).tree)).keys());
+    const checkoutTree = await this.nativeGit.assertWorktree(root);
+    // The pinned checkout, not the image being compared, decides which ignored paths are tracked.
+    const entriesAtHead = checkoutTree === cachedTree && cachedEntries ? cachedEntries : await this.readTreeEntries(checkoutTree);
+    const tracked = new Set(entriesAtHead.keys());
     const ancestors = new Set(tracked);
     for (const path of tracked) {
       for (let parent = dirname(path); parent !== '.' && !ancestors.has(parent); parent = dirname(parent)) ancestors.add(parent);
@@ -1535,7 +1534,6 @@ export class TargetChangeSetManager {
     const destAbs = resolve(destRoot);
     if (this.nativeGit) {
       await this.nativeGit.attachWorktree(destAbs, treeHash, commit);
-      this.worktreeBases.set(destAbs, treeHash);
     } else await this.checkPrivateDirectory(destAbs, true);
     for (const name of await readdir(destAbs)) {
       if (name === '.git' && this.nativeGit) continue;
@@ -1569,7 +1567,6 @@ export class TargetChangeSetManager {
   async disposePrivateDirectory(dir: string): Promise<void> {
     if (this.nativeGit) {
       await this.nativeGit.removeWorktree(dir);
-      this.worktreeBases.delete(resolve(dir));
     } else await rm(dir, { recursive: true, force: true });
   }
 

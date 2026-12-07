@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtemp, rm, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { link, mkdtemp, rm, mkdir, symlink, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { syncRustModuleTree, syncTransactionAddedTargetModules } from '../../src/core/rust-module-sync.js';
@@ -14,6 +14,20 @@ describe('syncRustModuleTree', () => {
 
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('does not wire declarations into an aliased file outside the selected crate', async () => {
+    const crate = join(tempDir, 'crate'), src = join(crate, 'src'), other = join(tempDir, 'notes'), root = join(src, 'lib.rs');
+    await mkdir(src, { recursive: true });
+    await writeFile(join(crate, 'Cargo.toml'), '');
+    await writeFile(join(src, 'module.rs'), '');
+    await writeFile(other, 'keep');
+    for (const alias of [symlink, link]) {
+      await alias(other, root);
+      await expect(syncRustModuleTree(crate)).rejects.toThrow(/outside|Unsafe/);
+      expect(await readFile(other, 'utf8')).toBe('keep');
+      await rm(root);
+    }
   });
 
   it('wires nested modules across a multi-crate workspace and is idempotent', async () => {

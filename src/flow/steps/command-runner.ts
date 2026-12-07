@@ -7,8 +7,8 @@ import { join } from 'node:path';
 import { classifyCommandError, type ErrorClassifierOptions } from '@cadre-dev/framework/runtime';
 import type { InvocationReason, MigrationTask } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
-import { abortableSleep, resolveCommandPath } from '../../util/process.js';
-import { runTargetCommand } from '../../core/run-target-command.js';
+import { abortableSleep } from '../../util/process.js';
+import { resolveTargetCommandPath, runTargetCommand } from '../../core/run-target-command.js';
 import { ensureDir, atomicWrite } from '../../util/fs.js';
 import type {
   MigrationFlowContext,
@@ -64,8 +64,7 @@ export async function runCommand(
     const timeout = commandTimeout > 0 ? commandTimeout : getRuntimeTimeout(ctx);
     ctx.logger.info(`Running ${label} command for task ${taskId}: ${command}`);
     try {
-      const resolvedPath = ctx.launcher.getResolvedPath()
-        ?? await resolveCommandPath(ctx.config.environment);
+      const resolvedPath = await resolveTargetCommandPath(ctx);
       const result = await runTargetCommand(ctx.nativeConfinement, cwd, 'sh', ['-c', command], {
         cwd,
         timeout,

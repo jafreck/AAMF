@@ -2,10 +2,14 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import type { MigrationFlowContext } from '../flow/context.js';
-import type { MigrationTask } from '../agents/types.js';
+import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 import type { SavedTask } from './native-git-run.js';
 import type { TargetChangeSetManager } from './target-change-set.js';
 import { resolveKbIndexInputs } from '../flow/steps/kb-fingerprint.js';
+
+export function nativeTaskGraphDigest(fingerprint: string | undefined, tasks: MigrationTask[], compilationUnits: CompilationUnit[]): string {
+  return createHash('sha256').update(JSON.stringify(['aamf-task-graph-v1', fingerprint, { tasks, compilationUnits }])).digest('hex');
+}
 
 /** Generation is reusable work, never parity evidence. Bind it to the inputs that produced it. */
 export async function generationContext(ctx: MigrationFlowContext, tasks: readonly MigrationTask[]): Promise<string> {
