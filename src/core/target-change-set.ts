@@ -14,7 +14,7 @@ import {
 } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { isPathInsideRoot, writeJson } from '../util/fs.js';
-import { preflightFileTransition, transitionFiles } from './checked-tree-transition.js';
+import { preflightFileTransition, transitionFiles, TransitionSetupError } from './checked-tree-transition.js';
 
 /** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
 export const ALWAYS_EXCLUDED_DIRS = new Set([
@@ -114,6 +114,18 @@ export interface TransactionPublicationPlan {
   commitMessage: string;
   allowEmpty: boolean;
   publishedCommitSha?: string;
+  prepared?: PreparedGitPublication;
+}
+
+export interface PreparedGitPublication {
+  id: string;
+  parent: string | null;
+  headFile: string;
+  priorRefs: string | null;
+  tree: string;
+  commit: string | null;
+  indexBefore: string | null;
+  indexAfter: string;
 }
 
 export interface TransactionCompletionRef {
@@ -482,6 +494,7 @@ export class TargetChangeSetManager {
       publish?: { commitMessage: string; allowEmpty?: boolean };
       completionRef?: TransactionCompletionRef;
       releaseImmediately?: boolean;
+      preparedPublication?: PreparedGitPublication;
       /** Optional earlier shadow-Git tree OID to diff against (e.g. start of a multi-batch epoch). */
       diffBaselineTree?: string;
     } = {},
@@ -534,8 +547,12 @@ export class TargetChangeSetManager {
       };
     }
 
-    if (completionRef && !entry.completionRef) {
-      await writeJson(this.journalPath(scopeId), { ...entry, completionRef });
+    if ((completionRef && !entry.completionRef) || options.preparedPublication) {
+      if (options.preparedPublication && (entry.status !== 'accepted' || !entry.publication || entry.publication.prepared)) {
+        throw new RecoveryAnchorIntegrityError(`Cannot replace immutable publication intent for ${scopeId}`);
+      }
+      await writeJson(this.journalPath(scopeId), { ...entry, completionRef,
+        ...(options.preparedPublication ? { publication: { ...entry.publication!, ...options.publish, required: true, prepared: options.preparedPublication } } : {}) });
     }
 
     const candidateTree = entry.candidateTree ?? entry.baselineTree;
@@ -552,14 +569,16 @@ export class TargetChangeSetManager {
   }
 
   /** Record successful user-visible Git publication on an accepted journal entry. */
-  async markPublished(scopeId: string, publishedCommitSha?: string): Promise<void> {
+  async markPublished(scopeId: string, publishedCommitSha?: string, verified?: TargetGitFingerprint): Promise<void> {
     const entry = await this.readJournal(scopeId);
     if (!entry) return;
+    if (verified) await this.assertGitMetadataUnchanged(scopeId, verified);
     const updated: TransactionJournalEntry = {
       ...entry,
       status: 'published',
-      publishedGitFingerprint: await this.captureGitMetadataFingerprint(),
+      publishedGitFingerprint: verified ?? await this.captureGitMetadataFingerprint(),
       publication: {
+        ...(entry.publication?.prepared ? { prepared: entry.publication.prepared } : {}),
         required: entry.publication?.required ?? true,
         commitMessage: entry.publication?.commitMessage ?? '',
         allowEmpty: entry.publication?.allowEmpty ?? false,
@@ -654,14 +673,17 @@ export class TargetChangeSetManager {
       throw new RecoveryAnchorIntegrityError(`Target identity changed for pending transaction ${entry.scopeId}.`);
     }
     const expected = entry.status === 'active' ? entry.baselineTree : entry.candidateTree!;
-    if (!await this.matchesSnapshotTree(expected)) {
+    if (!(entry.status === 'accepted' && entry.publication?.prepared) && !await this.matchesSnapshotTree(expected)) {
       throw new RecoveryAnchorIntegrityError(
         `Unexpected managed edits during pending ${entry.status} transaction ${entry.scopeId}. ` +
         `Nothing was overwritten. Back up the target; compare it with tree ${expected} in ${this.shadowGitDir} ` +
         '(git archive to a separate directory), restore the expected managed files and retry --resume.',
       );
     }
-    await this.validatePendingGit(entry);
+    // A pinned ref CAS may have succeeded before its matching index was
+    // installed. The publisher reconciles these two recorded images under
+    // Git's index.lock; ordinary accepted-journal checks cannot classify it.
+    if (!(entry.status === 'accepted' && entry.publication?.prepared)) await this.validatePendingGit(entry);
 
     if (entry.status === 'active') {
       return {
@@ -699,10 +721,11 @@ export class TargetChangeSetManager {
   }
 
   /** Prove the actual stage-0 index, not the working-tree view of a cached diff. */
-  async verifyPublicationIndex(entry: TransactionJournalEntry, requiredPaths: readonly string[] = []): Promise<Set<string>> {
+  async verifyPublicationIndex(entry: TransactionJournalEntry, requiredPaths: readonly string[] = [], indexFile?: string): Promise<Set<string>> {
     if (!entry.candidateTree) throw new RecoveryAnchorIntegrityError(`Missing accepted publication tree for ${entry.scopeId}`);
     const git = async (args: string[], stdin?: Buffer) => {
-      const result = await runGitProcess(args, { cwd: this.targetRoot, stdin });
+      const result = await runGitProcess(args, { cwd: this.targetRoot, stdin,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', ...(indexFile ? { GIT_INDEX_FILE: indexFile } : {}) } });
       if (result.exitCode !== 0) throw new RecoveryAnchorIntegrityError(`Cannot inspect publication index: ${result.stderr}`);
       return result.stdout.toString('utf8');
     };
@@ -744,6 +767,34 @@ export class TargetChangeSetManager {
     const commit = await this.validatePendingGit(entry);
     if (commit) await this.verifyPublicationIndex(entry, publicationPaths);
     return commit;
+  }
+
+  /** Project only accepted shadow blobs onto a private copy of the original Git index. */
+  async projectPublicationIndex(entry: TransactionJournalEntry, paths: readonly string[], indexFile: string, parent: string | null): Promise<string> {
+    const env = { ...process.env, GIT_INDEX_FILE: indexFile, GIT_OPTIONAL_LOCKS: '0' };
+    const git = async (args: string[], stdin?: Buffer) => {
+      const result = await runGitProcess(args, { cwd: this.targetRoot, env, stdin });
+      if (result.exitCode !== 0) throw new Error(`Cannot project accepted Git tree: ${result.stderr}`);
+      return result.stdout.toString('utf8');
+    };
+    const accepted = await this.readTreeEntries(entry.candidateTree!);
+    const zero = '0'.repeat((await git(['rev-parse', '--show-object-format'])).trim() === 'sha256' ? 64 : 40);
+    const updates: string[] = [];
+    for (const path of [...paths].sort((a, b) => Number(accepted.has(a)) - Number(accepted.has(b)))) {
+      const image = accepted.get(path);
+      if (!image) { updates.push(`0 ${zero}\t${path}\0`); continue; }
+      const blob = await this.runShadowGit(['cat-file', 'blob', image.sha]);
+      const oid = (await git(['hash-object', '-w', ...(image.mode === '120000' ? [] : [`--path=${path}`]), '--stdin'], blob)).trim();
+      updates.push(`${image.mode} ${oid}\t${path}\0`);
+    }
+    if (updates.length) await git(['update-index', '-z', '--index-info'], Buffer.from(updates.join('')));
+    const tree = (await git(['write-tree'])).trim();
+    const base = parent ?? (await git(['hash-object', '-w', '-t', 'tree', '--stdin'], Buffer.alloc(0))).trim();
+    const diff = (await git(['diff-tree', '--no-renames', '-r', '--name-only', '-z', base, tree])).split('\0').filter(Boolean);
+    const allowed = new Set(paths);
+    if (diff.some(p => !allowed.has(p))) throw new RecoveryAnchorIntegrityError('Projected publication contains paths outside the accepted diff.');
+    await this.verifyPublicationIndex(entry, paths, indexFile);
+    return tree;
   }
 
   private async validatePendingGit(entry: TransactionJournalEntry): Promise<string | undefined> {
@@ -823,7 +874,21 @@ export class TargetChangeSetManager {
       throw new RecoveryAnchorIntegrityError('Cannot preflight transition: a journaled shadow tree is missing or corrupt.');
     }
     const changed = await this.diffTrees(from, to);
-    await preflightFileTransition(this.targetRoot, resolve(this.shadowGitDir, '..'), changed.allChanged);
+    try { await preflightFileTransition(this.targetRoot, resolve(this.shadowGitDir, '..'), changed.allChanged); }
+    catch (error) { throw new TransitionSetupError(error instanceof Error ? error.message : String(error)); }
+  }
+
+  /** An empty/uncreated custody (or just prepared bytes) with an exact original
+   * tree proves this operation never displaced a target file. */
+  async isUnstartedTransition(tree: string, operationId: string | undefined): Promise<boolean> {
+    if (!await this.matchesSnapshotTree(tree)) return false;
+    if (!operationId) return true;
+    if (!/^[a-f0-9-]{36,64}$/.test(operationId)) return false;
+    const dir = resolve(this.shadowGitDir, '..', 'target-handoffs', operationId);
+    try {
+      if (!(await lstat(dir)).isDirectory()) return false;
+      return (await readdir(dir)).every(name => name === 'prepared');
+    } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
   }
 
   async transitionSnapshotTree(from: string, to: string, operationId: string): Promise<void> {

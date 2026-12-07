@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import {
   chmod,
@@ -294,6 +295,72 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
     }
   });
 
+  it.each(['stage-unrelated', 'unstage-accepted'])('preserves an interleaved operator index change after pinning the immutable commit: %s', async race => {
+      const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
+      try {
+        const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
+        await initRepo(root);
+        const op = join(root, 'operator.md');
+        await writeFile(op, 'original\n'); git(root, 'add', 'operator.md'); git(root, 'commit', '-qm', 'operator baseline');
+        const parent = git(root, 'rev-parse', 'HEAD');
+        await changes.begin('immutable-race');
+        await writeFile(join(root, 'a.ts'), 'accepted\n');
+        await changes.accept('immutable-race', { publish: { commitMessage: 'immutable accepted' } });
+        if (race === 'unstage-accepted') git(root, 'add', 'a.ts');
+        const link = fs.link.bind(fs);
+        let observed: Buffer | undefined;
+        const raceAtLock = vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+          if (String(to).endsWith('/index.lock')) {
+            if (race === 'stage-unrelated') {
+              await writeFile(op, 'operator staged\n'); git(root, 'add', 'operator.md'); await writeFile(op, 'original\n');
+            } else git(root, 'reset', '-q', 'HEAD', '--', 'a.ts');
+            observed = await readFile(join(root, '.git/index'));
+          }
+          return link(from, to);
+        });
+        try { await expect(publishAcceptedTransaction(env.ctx, 'immutable-race')).rejects.toThrow(/Operator Git index changed/); }
+        finally { raceAtLock.mockRestore(); }
+        expect(await readFile(join(root, '.git/index'))).toEqual(observed);
+        expect(git(root, 'rev-parse', 'HEAD')).toBe(parent);
+        const wal = (await changes.inspectPending())!;
+        expect(wal.status).toBe('accepted');
+        const planned = wal.publication!.prepared!;
+        expect(git(root, 'show', `${planned.commit}:a.ts`)).toBe('accepted');
+        expect(git(root, 'show', `${planned.commit}:operator.md`)).toBe('original');
+        expect(git(root, 'diff', '--cached', '--name-only')).toBe(race === 'stage-unrelated' ? 'operator.md' : '');
+        // The operator explicitly backs up the conflicting index and stages the intended tree.
+        await writeFile(join(env.tempDir, 'operator.index.backup'), observed!);
+        git(root, 'read-tree', planned.tree);
+        expect(await publishAcceptedTransaction(env.ctx, 'immutable-race')).toBe(planned.commit);
+        expect(git(root, 'rev-parse', 'HEAD^')).toBe(parent);
+        expect(git(root, 'status', '--porcelain')).toBe('');
+      } finally { await env.cleanup(); }
+    });
+
+  it('does not install an index over operator changes after ref CAS and unlock, even when it exactly matches the earlier index', async () => {
+    const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
+    try {
+      const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
+      const parent = await initRepo(root);
+      const beforeBytes = await readFile(join(root, '.git/index'));
+      await changes.begin('late-operator');
+      await writeFile(join(root, 'a.ts'), 'approved'); await changes.accept('late-operator', { publish: { commitMessage: 'immutable A' } });
+      const acknowledge = changes.markPublished.bind(changes);
+      const stop = vi.spyOn(changes, 'markPublished').mockImplementationOnce(async (...args) => {
+        git(root, 'reset', '-q', parent, '--', 'a.ts');
+        // Simulate an IDE restoring its exact saved staging snapshot after unlock.
+        await writeFile(join(root, '.git/index'), beforeBytes);
+        return acknowledge(...args);
+      });
+      try { await expect(publishAcceptedTransaction(env.ctx, 'late-operator')).rejects.toThrow(/index was modified/i); }
+      finally { stop.mockRestore(); }
+      expect(git(root, 'show', 'HEAD:a.ts')).toBe('approved');
+      await expect(publishAcceptedTransaction(env.ctx, 'late-operator')).rejects.toThrow(/Operator Git index changed/);
+      expect(await readFile(join(root, '.git/index'))).toEqual(beforeBytes);
+      expect((await changes.inspectPending())?.status).toBe('accepted');
+    } finally { await env.cleanup(); }
+  });
+
   it('preserves accepted work on disk and blocks advancement when Git publication fails', async () => {
     const env = await setupFlowTest(async () => ({
       agent: 'code-migrator', workItemId: '', exitCode: 0, success: true,
@@ -302,7 +369,6 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
     }), {
       target: { git: { enabled: true, autoInit: false, commitPerTask: true, allowEmptyTaskCommits: false } },
     });
-
     try {
       const targetDir = env.ctx.config.target.outputPath;
       // Target is NOT a git repo and autoInit=false -> publication fails
@@ -322,6 +388,60 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
     } finally {
       await env.cleanup();
     }
+  });
+
+  it.each(['branch', 'detached'])('projects tracked deletions/modifications and skips only untracked ignored paths on %s HEAD', async checkout => {
+    const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
+    try {
+      const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
+      await initRepo(root);
+      await writeFile(join(root, '.gitignore'), '*.generated\n');
+      await writeFile(join(root, 'tracked.generated'), 'v1');
+      git(root, 'add', '.gitignore'); git(root, 'add', '-f', 'tracked.generated'); git(root, 'commit', '-qm', 'baseline');
+      const parent = git(root, 'rev-parse', 'HEAD');
+      if (checkout === 'detached') git(root, 'switch', '--detach', '-q', parent);
+      await changes.begin('private-index');
+      await rm(join(root, 'base.txt')); await writeFile(join(root, 'tracked.generated'), 'v2');
+      await writeFile(join(root, 'skipped.generated'), 'private cache');
+      await changes.accept('private-index', { publish: { commitMessage: 'stage exact images' } });
+      const published = await publishAcceptedTransaction(env.ctx, 'private-index');
+      expect(git(root, 'rev-parse', 'HEAD')).toBe(published);
+      expect(git(root, 'rev-parse', 'HEAD^')).toBe(parent);
+      expect(git(root, 'show', 'HEAD:tracked.generated')).toBe('v2');
+      expect(git(root, 'ls-tree', '--name-only', 'HEAD').split('\n')).toEqual(['.gitignore', 'tracked.generated']);
+      expect(git(root, 'status', '--porcelain')).toBe('');
+    } finally { await env.cleanup(); }
+  });
+
+  it('CAS never advances over an intervening operator commit, and a foreign index.lock is never removed', async () => {
+    const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
+    try {
+      const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
+      const parent = await initRepo(root);
+      const beforeIndex = await readFile(join(root, '.git/index'));
+      await changes.begin('ref-race');
+      await writeFile(join(root, 'a.ts'), 'approved'); await changes.accept('ref-race', { publish: { commitMessage: 'approved' } });
+      const lock = join(root, '.git/index.lock');
+      await writeFile(lock, 'operator lock');
+      await expect(publishAcceptedTransaction(env.ctx, 'ref-race')).rejects.toThrow(/Another Git operation/);
+      expect(await readFile(lock, 'utf8')).toBe('operator lock');
+      await rm(lock);
+      const processModule = await import('../../src/util/process.js');
+      const spawn = processModule.spawnWithTimeout;
+      let operatorHead = '';
+      const interleave = vi.spyOn(processModule, 'spawnWithTimeout').mockImplementation(async (cmd, args, options) => {
+        if (cmd === 'git' && args[0] === 'update-ref') {
+          operatorHead = git(root, 'commit-tree', `${parent}^{tree}`, '-p', parent, '-m', 'operator');
+          git(root, 'update-ref', 'HEAD', operatorHead, parent);
+        }
+        return spawn(cmd, args, options);
+      });
+      try { await expect(publishAcceptedTransaction(env.ctx, 'ref-race')).rejects.toThrow(/update-ref failed/); }
+      finally { interleave.mockRestore(); }
+      expect(git(root, 'rev-parse', 'HEAD')).toBe(operatorHead);
+      expect(await readFile(join(root, '.git/index'))).toEqual(beforeIndex);
+      expect((await changes.inspectPending())?.status).toBe('accepted');
+    } finally { await env.cleanup(); }
   });
 
   it('survives a crash between targetChanges.release() and Cadre post-node checkpoint save without re-entering commit on missing journal', async () => {

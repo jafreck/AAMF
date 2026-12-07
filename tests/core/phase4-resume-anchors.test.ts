@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FlowRunner, type FlowRunResult } from '@cadre-dev/framework/flow';
@@ -793,7 +793,7 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     expect((await fx.checkpoint.peek())?.openEpochRecovery).toBeUndefined();
   });
 
-  it('refuses incompatible custody devices before persisting rewind intent and permits integrated resume', async () => {
+  it.each(['ordinary', 'relocated', 'late-device-change'])('refuses incompatible %s custody without wedging integrated resume', async layout => {
     const fx = await setupRuntimeFixture({ gitEnabled: false });
     const baseline = await fx.targetChanges.captureSnapshotTree();
     await fx.checkpoint.load('dual-recovery-test', { fresh: true });
@@ -802,21 +802,67 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     await fx.checkpoint.recordIntegratedReceipt({ epochIndex: 0, kind: 'task', receiptId: 'r', planFingerprint: 'fixture',
       baseTreeOid: baseline, integratedTreeOid: await fx.targetChanges.captureSnapshotTree(), changedPaths: ['work'], taskIds: ['t'], executionRefs: [], recordedAt: 'now' });
     const before = await readFile(fx.paths.checkpointFile);
+    const relocated = join(fx.root, 'relocated-state');
+    if (layout === 'relocated') {
+      await fs.rename(fx.paths.stateDir, relocated);
+      await fs.symlink(relocated, fx.paths.stateDir, 'dir');
+      expect(await fileExists(join(relocated, 'target-handoffs'))).toBe(false);
+    }
     const stat = fs.stat.bind(fs);
     vi.spyOn(fs, 'stat').mockImplementation(async (...args) => {
       const info = await stat(...args);
-      if (args[0] === fx.targetDir) Object.defineProperty(info, 'dev', { value: -1 });
+      if ((layout === 'ordinary' && args[0] === fx.targetDir) || (layout === 'relocated' && args[0] === relocated) ||
+          (layout === 'late-device-change' && String(args[0]).includes('/target-handoffs/'))) Object.defineProperty(info, 'dev', { value: -1 });
       return info;
     });
     vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
     const rt = createStubRuntime();
     await rt.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
     await expect(rt.run()).rejects.toThrow(/same filesystem/);
-    expect(await readFile(fx.paths.checkpointFile)).toEqual(before);
+    if (layout !== 'late-device-change') expect(await readFile(fx.paths.checkpointFile)).toEqual(before);
+    expect((await fx.checkpoint.peek())?.openEpochRecovery?.rewindPending).toBeUndefined();
     expect(await fx.targetChanges.inspectPending()).toBeUndefined();
     await rt.initialize({ configPath: fx.configPath, resume: 'integrated', silentConsole: true });
     expect((await rt.run()).success).toBe(true);
     expect(await readFile(join(fx.targetDir, 'work'), 'utf8')).toBe('integrated');
+  });
+
+  it.each(['after-lock', 'after-ref', 'after-index'])('replays a hard stop %s exactly once without leaving a public Git lock', { timeout: 20_000 }, async point => {
+    const fx = await setupRuntimeFixture({ gitEnabled: true });
+    const original = fx.initialCommit!;
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    await fx.targetChanges.begin('phase-4-epoch-0', { taskIds: ['t1'] });
+    await writeFile(join(fx.targetDir, 'new.rs'), 'accepted\n'); await rm(join(fx.targetDir, 'lib.rs'));
+    await fx.targetChanges.accept('phase-4-epoch-0', { publish: { commitMessage: 'immutable recovered epoch' } });
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import fs from 'node:fs/promises';
+      const [point, configPath] = process.argv.slice(1);
+      const link = fs.link.bind(fs), rename = fs.rename.bind(fs);
+      fs.link = async (a,b) => { await link(a,b); if (point === 'after-lock' && String(b).endsWith('/index.lock')) process.exit(79); };
+      fs.rename = async (a,b) => {
+        const install = String(b).endsWith('/.git/index') && String(a).includes('/aamf-publication-');
+        if (point === 'after-ref' && install) process.exit(79);
+        await rename(a,b);
+        if (point === 'after-index' && install) process.exit(79);
+      };
+      const { MigrationRuntime } = await import('./src/core/runtime.ts');
+      const rt = new MigrationRuntime({ createAgentLauncher: () => ({init:async()=>{},getResolvedPath:()=>process.env.PATH,launchAgent:async()=>{throw Error('no live agent')}}) });
+      await rt.initialize({configPath,resume:true,silentConsole:true}); await rt.run();
+    `, point, fx.configPath], { encoding: 'utf8' });
+    expect(child.status, child.stderr).toBe(79);
+    const intent = (await fx.targetChanges.inspectPending())!.publication!.prepared!;
+    expect(gitCommitCount(fx.targetDir)).toBe(point === 'after-lock' ? 1 : 2);
+    expect(await fileExists(join(fx.targetDir, '.git/index.lock'))).toBe(true);
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+    const resume = createStubRuntime(); await resume.initialize({ configPath: fx.configPath, resume: true, silentConsole: true });
+    expect((await resume.run()).success).toBe(true);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: fx.targetDir, encoding: 'utf8' }).trim();
+    expect(git('rev-parse', 'HEAD')).toBe(intent.commit);
+    expect(git('rev-parse', 'HEAD^')).toBe(original);
+    expect(git('ls-tree', '-r', '--name-only', 'HEAD')).toBe('new.rs');
+    expect(git('status', '--porcelain')).toBe('');
+    expect(await fileExists(join(fx.targetDir, '.git/index.lock'))).toBe(false);
+    expect(await fx.targetChanges.inspectPending()).toBeUndefined();
   });
 
   it.each(['staged', 'branch', 'identity'])('checks %s before accepting an otherwise matching pending working tree', async (drift) => {

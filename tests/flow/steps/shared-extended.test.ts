@@ -863,7 +863,7 @@ describe('Git automation helpers', () => {
       }
     }
 
-    // publishAcceptedTransaction failure paths: ensureGitRepositoryReady error, git add, git diff --cached, git commit
+    // Fail real publication commands, passing all earlier Git invocations through.
     env = await setupFlowTest(createMockLauncher(), {
       target: { git: { enabled: true, autoInit: true } },
     });
@@ -874,25 +874,16 @@ describe('Git automation helpers', () => {
       publish: { commitMessage: 'feat: x', allowEmpty: false },
     });
 
-    for (const failStage of ['add', 'diff --cached', 'commit'] as const) {
-      const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
-        const argStr = (args ?? []).join(' ');
-        if (argStr.includes('rev-parse --show-toplevel')) {
-          return { exitCode: 0, stdout: env.ctx.config.target.outputPath, stderr: '', killed: false, duration: 0 };
-        }
-        if (argStr.includes('check-ignore')) {
-          return { exitCode: 1, stdout: '', stderr: '', killed: false, duration: 0 };
-        }
-        if (argStr.includes(failStage)) {
+    const realSpawn = spawnMod.spawnWithTimeout;
+    for (const failStage of ['--git-path', 'commit-tree', 'update-ref'] as const) {
+      const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args, options) => {
+        if (args.includes(failStage)) {
           return { exitCode: 1, stdout: '', stderr: `${failStage} broke`, killed: false, duration: 0 };
         }
-        if (argStr.includes('diff --cached --name-only')) {
-          return { exitCode: 0, stdout: 'x.ts\n', stderr: '', killed: false, duration: 0 };
-        }
-        return { exitCode: 0, stdout: '', stderr: '', killed: false, duration: 0 };
+        return realSpawn(cmd, args, options);
       });
       try {
-        await expect(publishAcceptedTransaction(env.ctx, 'fail-pub')).rejects.toThrow(GitPublicationError);
+        await expect(publishAcceptedTransaction(env.ctx, 'fail-pub')).rejects.toThrow(`${failStage} broke`);
       } finally {
         spawnSpy.mockRestore();
       }
@@ -910,7 +901,7 @@ describe('Git automation helpers', () => {
     }
   });
 
-  it('bypasses host git pre-commit hooks with --no-verify during automated publication', async () => {
+  it('publishes immutable trees without invoking host working-tree pre-commit hooks', async () => {
     const { execFileSync } = await import('node:child_process');
     const { chmod } = await import('node:fs/promises');
     env = await setupFlowTest(createMockLauncher(), {
