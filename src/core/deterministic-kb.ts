@@ -283,14 +283,30 @@ export async function generateDeterministicKnowledgeBase(
   archLines.push('');
 
   const multiSccs = (summary?.sccs ?? []).filter(g => g.length > 1);
+  const fileCallSccs = (summary?.fileCallSccs ?? []).filter(g => g.length > 1);
   archLines.push('## Strongly Connected Components (Cycles)', '');
-  if (multiSccs.length === 0) {
+  if (multiSccs.length === 0 && fileCallSccs.length === 0) {
     archLines.push('None (module graph is acyclic).', '');
   } else {
-    multiSccs.forEach((group, idx) => {
-      archLines.push(`- **SCC ${idx + 1}:** ${group.map(id => `\`${id}\``).join(' ↔ ')}`);
-    });
-    archLines.push('');
+    if (multiSccs.length > 0) {
+      multiSccs.forEach((group, idx) => {
+        archLines.push(`- **SCC ${idx + 1}:** ${group.map(id => `\`${id}\``).join(' ↔ ')}`);
+      });
+      archLines.push('');
+    }
+    if (fileCallSccs.length > 0) {
+      archLines.push('### File-Level Runtime-Call SCCs', '');
+      archLines.push(
+        'Each file group below forms a runtime-call cycle and must stay inside a single compilation unit:',
+        '',
+      );
+      fileCallSccs.forEach((group, idx) => {
+        const preview = group.slice(0, 12).map(f => `\`${displayFile(f, options.sourceRoot)}\``).join(', ');
+        const suffix = group.length > 12 ? ` (+${group.length - 12} more — see \`dependency-summary.json\`)` : '';
+        archLines.push(`- **File-Call SCC ${idx + 1}** (${group.length} files): ${preview}${suffix}`);
+      });
+      archLines.push('');
+    }
   }
 
   const architecturePath = join(knowledgeBaseDir, 'architecture.md');

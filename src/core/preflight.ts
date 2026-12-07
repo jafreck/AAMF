@@ -511,7 +511,11 @@ async function defaultRunPhase0And1(
 
   try {
     const canonicalSourceRoot = await realpath(config.source.path).catch(() => config.source.path);
-    const dependencySummary = await buildDependencySummary(paths.kbDbFile, config.pipeline.maxLinesPerTask);
+    const dependencySummary = await buildDependencySummary(
+      paths.kbDbFile,
+      config.pipeline.maxLinesPerTask,
+      canonicalSourceRoot,
+    );
     const taskGraph = await buildTaskGraph({
       kbDbPath: paths.kbDbFile,
       sourceRoot: canonicalSourceRoot,

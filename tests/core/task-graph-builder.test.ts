@@ -11,8 +11,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb, presentationLineToStorage, type Database } from '@jafreck/lore';
-import { buildTaskGraph, buildDependencySummary, findSCCs } from '../../src/core/task-graph-builder.js';
+import { buildTaskGraph, buildDependencySummary, computeFileCallSCCs, findSCCs } from '../../src/core/task-graph-builder.js';
 import {
+  CompilationUnitValidationError,
+  assertSafeCompilationUnitPaths,
   buildFileToUnitMap,
   mapSourceToTargetForUnit,
   normalizeSourcePath,
@@ -2186,5 +2188,179 @@ describe('findSCCs', () => {
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('computeFileCallSCCs and buildDependencySummary detect cross-symbol file-level call SCCs, ignore weak/non-callable targets, and normalize sourceRoot paths', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'aamf-file-scc-'));
+    try {
+      const dbPath = join(tmpDir, 'file-sccs.db');
+      const db = createTestDb(dbPath);
+      try {
+        // Cross-symbol file-level cycle (no symbol-level SCC!):
+        // a.c::a_top -> b.c::b_leaf AND b.c::b_top -> a.c::a_leaf
+        const fA = insertFile(db, '/repo/src/a.c');
+        const fB = insertFile(db, '/repo/src/b.c');
+        const fC = insertFile(db, '/repo/src/c.c');
+        // Larger 3-file cycle: x.c -> y.c -> z.c -> x.c (should sort first by descending size)
+        const fX = insertFile(db, '/repo/src/x.c');
+        const fY = insertFile(db, '/repo/src/y.c');
+        const fZ = insertFile(db, '/repo/src/z.c');
+        // Weak/non-callable back-edges from c.c to a.c must NOT pull c.c into {a.c, b.c}
+        const sATop = insertSymbol(db, fA, 'a_top', 'function', 1, 30);
+        const sALeaf = insertSymbol(db, fA, 'a_leaf', 'function', 31, 60);
+        const sAMacro = insertSymbol(db, fA, 'A_FLAG', 'macro', 61, 65);
+        const sAConst = insertSymbol(db, fA, 'A_CONST', 'constant', 66, 70);
+        const sAField = insertSymbol(db, fA, 'log', 'field', 71, 75);
+
+        const sBTop = insertSymbol(db, fB, 'b_top', 'function', 1, 30);
+        const sBLeaf = insertSymbol(db, fB, 'b_leaf', 'function', 31, 60);
+
+        const sCEntry = insertSymbol(db, fC, 'c_entry', 'function', 1, 40);
+
+        const sX = insertSymbol(db, fX, 'x_fn', 'function', 1, 30);
+        const sY = insertSymbol(db, fY, 'y_fn', 'function', 1, 30);
+        const sZ = insertSymbol(db, fZ, 'z_fn', 'function', 1, 30);
+
+        // 2-file cross-symbol cycle (acyclic at symbol level!)
+        insertRef(db, sATop, 'b_leaf', 10, sBLeaf, 'scip_definition');
+        insertRef(db, sBTop, 'a_leaf', 10, sALeaf, 'scip_definition');
+
+        // One-way call from a.c -> c.c, plus macro/constant/heuristic-field back-edges c.c -> a.c
+        insertRef(db, sATop, 'c_entry', 15, sCEntry, 'scip_definition');
+        insertRef(db, sCEntry, 'A_FLAG', 10, sAMacro, 'scip_definition');
+        insertRef(db, sCEntry, 'A_CONST', 12, sAConst, 'scip_definition');
+        insertRef(db, sCEntry, 'log', 14, sAField, 'name_unique');
+
+        // 3-file cycle
+        insertRef(db, sX, 'y_fn', 10, sY, 'scip_definition');
+        insertRef(db, sY, 'z_fn', 10, sZ, 'scip_definition');
+        insertRef(db, sZ, 'x_fn', 10, sX, 'scip_definition');
+      } finally {
+        db.close();
+      }
+
+      const fileSccs = await computeFileCallSCCs(dbPath, '/repo');
+      expect(fileSccs).toEqual([
+        ['src/x.c', 'src/y.c', 'src/z.c'],
+        ['src/a.c', 'src/b.c'],
+      ]);
+
+      const summary = await buildDependencySummary(dbPath, 500, '/repo');
+      expect(summary.fileCallSccs).toEqual([
+        ['src/x.c', 'src/y.c', 'src/z.c'],
+        ['src/a.c', 'src/b.c'],
+      ]);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('throws typed CompilationUnitValidationError with structured details for all validation failures', () => {
+    const catchTyped = (fn: () => unknown): CompilationUnitValidationError => {
+      try {
+        fn();
+      } catch (err) {
+        expect(err).toBeInstanceOf(CompilationUnitValidationError);
+        return err as CompilationUnitValidationError;
+      }
+      throw new Error('Expected CompilationUnitValidationError to be thrown');
+    };
+
+    const unsafeIdErr = catchTyped(() =>
+      assertSafeCompilationUnitPaths([{ id: '../escape', name: 'Bad', targetPath: 'crates/bad', sourceFiles: [], dependsOn: [] }]),
+    );
+    expect(unsafeIdErr.reason).toBe('unsafe-path');
+
+    const unsafePathErr = catchTyped(() =>
+      assertSafeCompilationUnitPaths([{ id: 'bad', name: 'Bad', targetPath: '../escape', sourceFiles: [], dependsOn: [] }]),
+    );
+    expect(unsafePathErr.reason).toBe('unsafe-path');
+
+    const dupIdErr = catchTyped(() =>
+      buildFileToUnitMap(
+        [
+          { id: 'dup', name: 'A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+          { id: 'dup', name: 'B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: [] },
+        ],
+        '/src',
+      ),
+    );
+    expect(dupIdErr.reason).toBe('duplicate-id');
+
+    const dupFileErr = catchTyped(() =>
+      buildFileToUnitMap(
+        [
+          { id: 'u1', name: 'A', targetPath: 'crates/a', sourceFiles: ['shared.c'], dependsOn: [] },
+          { id: 'u2', name: 'B', targetPath: 'crates/b', sourceFiles: ['/src/shared.c'], dependsOn: [] },
+        ],
+        '/src',
+      ),
+    );
+    expect(dupFileErr.reason).toBe('duplicate-file');
+
+    const selfDepErr = catchTyped(() =>
+      validateCompilationUnitGraph([{ id: 'u1', name: 'A', targetPath: 'crates/a', sourceFiles: [], dependsOn: ['u1'] }]),
+    );
+    expect(selfDepErr.reason).toBe('self-dependency');
+
+    const unknownDepErr = catchTyped(() =>
+      validateCompilationUnitGraph([{ id: 'u1', name: 'A', targetPath: 'crates/a', sourceFiles: [], dependsOn: ['ghost'] }]),
+    );
+    expect(unknownDepErr.reason).toBe('unknown-dependency');
+
+    const uncoveredErr = catchTyped(() =>
+      validateCompilationUnits(
+        [
+          {
+            id: 't1', name: 'T1', sourceFiles: ['/src/missing.c'], targetFiles: ['crates/u1/src/missing.rs'],
+            knowledgeBaseRef: 'kb/missing', dependencies: [], complexity: 'simple', description: 'm',
+            acceptanceCriteria: [], parityChecks: [],
+          },
+        ],
+        [{ id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/covered.c'], dependsOn: [] }],
+        '/src',
+      ),
+    );
+    expect(uncoveredErr.reason).toBe('uncovered-files');
+    expect(uncoveredErr.uncoveredFiles).toEqual(['missing.c']);
+
+    const cycleErr = catchTyped(() =>
+      validateCompilationUnits(
+        [
+          {
+            id: 't1', name: 'T1', sourceFiles: ['src/a.c'], targetFiles: ['crates/u1/src/a.rs'],
+            knowledgeBaseRef: 'kb/a', dependencies: [], complexity: 'simple', description: 'a',
+            acceptanceCriteria: [], parityChecks: [], compilationUnit: 'u1',
+          },
+          {
+            id: 't2', name: 'T2', sourceFiles: ['src/b.c'], targetFiles: ['crates/u2/src/b.rs'],
+            knowledgeBaseRef: 'kb/b', dependencies: [], complexity: 'simple', description: 'b',
+            acceptanceCriteria: [], parityChecks: [], compilationUnit: 'u2',
+          },
+        ],
+        [
+          { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/a.c'], dependsOn: [] },
+          { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['src/b.c'], dependsOn: [] },
+        ],
+        '/src',
+        {
+          symbols: [
+            { id: 1, fileId: 1, name: 'fn_a', kind: 'function', startLine: 1, endLine: 20 },
+            { id: 2, fileId: 2, name: 'fn_b', kind: 'function', startLine: 1, endLine: 20 },
+          ],
+          callEdges: new Map([
+            [1, new Set([2])],
+            [2, new Set([1])],
+          ]),
+          fileIdToPath: new Map([[1, 'src/a.c'], [2, 'src/b.c']]),
+        },
+      ),
+    );
+    expect(cycleErr.reason).toBe('cycle');
+    expect(cycleErr.cycles).toEqual([['u1', 'u2']]);
+    expect(cycleErr.offendingEdges).toEqual([
+      'u1 -> u2 [src/a.c::fn_a -> src/b.c::fn_b]',
+      'u2 -> u1 [src/b.c::fn_b -> src/a.c::fn_a]',
+    ]);
   });
 });

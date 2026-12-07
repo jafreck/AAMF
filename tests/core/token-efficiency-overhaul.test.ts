@@ -316,6 +316,19 @@ describe('T2 — Deterministic and architecture-only Phase 2 KB modes', () => {
     expect(await fileExists(res.indexPath)).toBe(true);
     expect(await fileExists(res.architecturePath)).toBe(true);
   });
+
+  it('generateDeterministicKnowledgeBase surfaces fileCallSccs under Strongly Connected Components in architecture.md', async () => {
+    const dir = await makeTempDir('aamf-det-kb-sccs-');
+    const summaryWithFileSccs: DependencySummary = {
+      ...sampleSummary,
+      sccs: [],
+      fileCallSccs: [['src/a.c', 'src/b.c', 'src/c.c']],
+    };
+    const res = await generateDeterministicKnowledgeBase(summaryWithFileSccs, dir, { projectName: 'cyclic-proj' });
+    const arch = await readFile(res.architecturePath, 'utf-8');
+    expect(arch).toContain('### File-Level Runtime-Call SCCs');
+    expect(arch).toContain('**File-Call SCC 1** (3 files): `src/a.c`, `src/b.c`, `src/c.c`');
+  });
 });
 
 describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback, opt-in minorRepass, parity execute stripping, batched test-writer', () => {

@@ -122,6 +122,30 @@ export const CompilationUnitPayloadSchema = z.object({
   rationale: z.string().optional(),
 }).passthrough();
 
+export const ReprojectionFailurePayloadSchema = z.object({
+  attempt: z.number().int().positive(),
+  maxAttempts: z.number().int().positive(),
+  reason: z.enum([
+    'cycle',
+    'duplicate-id',
+    'duplicate-file',
+    'self-dependency',
+    'unknown-dependency',
+    'uncovered-files',
+    'unsafe-path',
+    'invalid-schema',
+  ]),
+  error: z.string().min(1),
+  cycles: z.array(z.array(z.string().min(1))).optional(),
+  offendingEdges: z.array(z.string().min(1)).optional(),
+  uncoveredFiles: z.array(z.string().min(1)).optional(),
+  fileCallSccs: z.array(z.array(z.string().min(1))).default([]),
+  compilationUnitsPath: z.string().min(1),
+  strategyPath: z.string().min(1),
+});
+
+export type ReprojectionFailurePayload = z.infer<typeof ReprojectionFailurePayloadSchema>;
+
 export const AdjudicatorDecisionSchema = z.object({
   selectedOption: z.string().trim().min(1),
   rationale: z.string().trim().min(1),
@@ -203,19 +227,35 @@ export const migrationPlannerScenario = defineScenario({
     executionStrategy: ExecutionStrategySchema,
     dependencySummaryPath: z.string().min(1),
     analysisFiles: PathArraySchema.optional(),
+    reprojectionFailure: ReprojectionFailurePayloadSchema.optional(),
   }).passthrough(),
   outputSchema: MigrationPlannerSchema,
   artifactPolicy: 'required',
   phases: [3],
   capabilities: capabilities('read', 'search', 'write', 'source-kb'),
-  buildContext: ({ helpers }) => ({
-    inputFiles: [join(helpers.paths.knowledgeBaseDir, 'index.md'), helpers.paths.dependencySummaryFile],
-    outputPath: join(helpers.progressDir, 'artifacts', 'planning'),
-    agentPayload: {
-      executionStrategy: helpers.buildExecutionStrategy(),
-      dependencySummaryPath: helpers.paths.dependencySummaryFile,
-    },
-  }),
+  buildContext: ({ payload, helpers }) => {
+    const inputFiles = [
+      join(helpers.paths.knowledgeBaseDir, 'index.md'),
+      helpers.paths.dependencySummaryFile,
+    ];
+    if (payload?.reprojectionFailure) {
+      const compilationUnitsPath = join(helpers.paths.artifactsPlanningDir, 'compilation-units.json');
+      if (existsSync(compilationUnitsPath)) {
+        inputFiles.push(compilationUnitsPath);
+      }
+      if (existsSync(helpers.paths.strategyFile)) {
+        inputFiles.push(helpers.paths.strategyFile);
+      }
+    }
+    return {
+      inputFiles,
+      outputPath: join(helpers.progressDir, 'artifacts', 'planning'),
+      agentPayload: {
+        executionStrategy: helpers.buildExecutionStrategy(),
+        dependencySummaryPath: helpers.paths.dependencySummaryFile,
+      },
+    };
+  },
 });
 
 export const adjudicatorScenario = defineScenario({

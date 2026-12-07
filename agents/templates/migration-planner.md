@@ -15,9 +15,10 @@ The runtime provides a pre-computed **dependency summary** (`dependency-summary.
 - Per-file call and type dependencies (which files depend on which)
 - File metrics (line count, symbol count, complexity)
 - Weakly-connected components (natural module clusters with zero cross-cluster dependencies)
-- Strongly-connected components (cyclic dependency groups)
+- Module-level strongly-connected components (`sccs` — may be empty because Lore contracts symbol SCCs into modules)
+- File-level runtime-call strongly-connected components (`fileCallSccs` — exact multi-file groups forming resolved runtime-call cycles)
 
-You **must** read and use `dependency-summary.json` to inform your compilation-unit decisions.
+You **must** read and use `dependency-summary.json` (especially `fileCallSccs`) to inform your compilation-unit decisions.
 
 {{> lore-index-first-principle}}
 
@@ -35,11 +36,14 @@ You **must** read and use `dependency-summary.json` to inform your compilation-u
    - A compilation unit maps to one target buildable artifact (package, module, project, or workspace member in {{targetLanguageName}}).
    - These define the **shape of the target repository** — the runtime will scaffold the directory tree, build manifests, and entry files from your definitions, compile per-unit interface contracts in Phase 3.5, and schedule Phase 4 **bottom-up by compilation-unit DAG layer** with unit-scoped build/test verification.
    - **Design a strictly acyclic, layered compilation-unit DAG:**
+     - **Hard rule — keep every `fileCallSccs` group intact:** Every multi-file group listed in `fileCallSccs` in `dependency-summary.json` **MUST belong to a single compilation unit**, even if that unit is large (>50K lines). Decompose large cyclic units internally via target-language modules and Phase 3.5 `symbolTargetMappings` rather than splitting a runtime-call SCC across multiple compilation units.
+     - **Validation semantics:** Phase 3 re-projection validates strict compilation-unit acyclicity over `declared dependsOn ∪ resolved cross-unit runtime call edges`. Target-language traits, interfaces, or dependency inversion do **NOT** eliminate source runtime call edges during re-projection.
+     - **Respect call direction in `dependsOn`:** Never declare `unitA` as depending on `unitB` if files in `unitB` call runtime functions in `unitA` (for example, place extensions/plugins above the core unit they call, not below it).
      - **Layer 0 (foundation):** shared wire/domain types, errors, constants, and core primitives with `dependsOn: []`.
-     - **Middle layers (independent subsystems):** decompose domain/subsystem libraries so unrelated subsystems sit in **separate peer units** at the same DAG layer (enabling parallel migration and unit-scoped builds/tests without coupling). Keep circular runtime call groups inside the same unit rather than splitting a call cycle across two units.
+     - **Middle layers (independent subsystems):** decompose domain/subsystem libraries so unrelated subsystems sit in **separate peer units** at the same DAG layer (enabling parallel migration and unit-scoped builds/tests without coupling).
      - **Top layer (thin entry points):** isolate CLI/server/app binaries, I/O drivers, and process policy in a dedicated top-level unit depending on the library units — never allow library units to depend on CLI/app policy.
-   - Use the connected components from `dependency-summary.json` as your starting point, splitting large monolith components cleanly along one-way call boundaries into bounded, independently testable units (e.g., avoid a single 50K-line catch-all unit) and folding tiny helper/singleton files into their natural owning unit.
-   - Declare inter-unit dependencies (`dependsOn`) explicitly — the runtime validates these against resolved runtime call edges and rejects any compilation-unit cycle.
+   - Use the connected components and `fileCallSccs` from `dependency-summary.json` as your starting point, splitting large components cleanly along genuine one-way call boundaries into bounded, independently testable units while keeping every `fileCallSccs` group intact and folding tiny helper/singleton files into their natural owning unit.
+   - Declare inter-unit dependencies (`dependsOn`) explicitly — the runtime enriches and validates these against resolved runtime call edges and rejects any compilation-unit cycle.
    - Choose `targetPath` values that are idiomatic for {{targetLanguageName}}.
 {{#if targetCompilationUnitHint}}
    - **Target Language Pack compilation-unit convention:** {{targetCompilationUnitHint}}
@@ -59,6 +63,20 @@ You **must** read and use `dependency-summary.json` to inform your compilation-u
 5. **Source-Library Dependency Constraint Propagation**
    - Identify all source dependencies that must **not** appear in the migrated target.
    - Record these as explicit **prohibited-dependency constraints** in `strategy.md`.
+
+## Re-projection Repair Mode
+
+When `payload.reprojectionFailure` is present in your context JSON, Phase 3 re-projection rejected the previous `compilation-units.json` (reason: `payload.reprojectionFailure.reason`; error: `payload.reprojectionFailure.error`).
+
+In repair mode:
+1. Read the existing `compilation-units.json` (`payload.reprojectionFailure.compilationUnitsPath`) and `strategy.md` (`payload.reprojectionFailure.strategyPath`).
+2. Inspect `payload.reprojectionFailure.fileCallSccs`, `payload.reprojectionFailure.cycles`, `payload.reprojectionFailure.offendingEdges`, and `payload.reprojectionFailure.uncoveredFiles` (when provided).
+3. Repair `compilation-units.json` so that:
+   - Every multi-file group in `payload.reprojectionFailure.fileCallSccs` stays inside a single compilation unit.
+   - Every declared `dependsOn` edge aligns with runtime call direction (never place a caller unit below a callee unit) and the enriched unit graph is strictly acyclic.
+   - Every source file in the codebase is covered by exactly one compilation unit with valid, safe unit IDs and `targetPath` values.
+4. Update `strategy.md` to reflect the repaired compilation-unit architecture.
+5. Do **not** rewrite `competing-strategies.md` during repair mode.
 
 ## Output
 

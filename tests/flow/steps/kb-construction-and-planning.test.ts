@@ -16,6 +16,7 @@ import {
   computePhase3ContractEpochs,
   launchMigrationPlanner,
   runPhase3Contracts,
+  runPhase3Reproject,
   shouldRunPhase3Contracts,
   renderInterfaceContractsMarkdown,
 } from '../../../src/flow/steps/planning.js';
@@ -1548,5 +1549,266 @@ describe('runPhase3Contracts', () => {
     } finally {
       spawnSpy.mockRestore();
     }
+  });
+});
+
+// ─── Phase 3.3 — Re-projection Remediation Loop ─────────────────────────────
+
+describe('runPhase3Reproject remediation', () => {
+  function seedCrossSymbolFileCycleKb(dbPath: string, sourceRoot: string): void {
+    const db = openDb(dbPath);
+    try {
+      db.prepare(`INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES ('', 0)`).run();
+      const fA = Number(db.prepare('INSERT INTO files (path, language) VALUES (?, ?)').run(`${sourceRoot}/src/a.c`, 'c').lastInsertRowid);
+      const fB = Number(db.prepare('INSERT INTO files (path, language) VALUES (?, ?)').run(`${sourceRoot}/src/b.c`, 'c').lastInsertRowid);
+      const fExt = Number(db.prepare('INSERT INTO files (path, language) VALUES (?, ?)').run(`${sourceRoot}/src/ext.c`, 'c').lastInsertRowid);
+      const sATop = Number(db.prepare(
+        'INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)',
+      ).run(fA, 'a_top', 'function', presentationLineToStorage(1), presentationLineToStorage(40)).lastInsertRowid);
+      const sALeaf = Number(db.prepare(
+        'INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)',
+      ).run(fA, 'a_leaf', 'function', presentationLineToStorage(41), presentationLineToStorage(80)).lastInsertRowid);
+      const sBTop = Number(db.prepare(
+        'INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)',
+      ).run(fB, 'b_top', 'function', presentationLineToStorage(1), presentationLineToStorage(40)).lastInsertRowid);
+      const sBLeaf = Number(db.prepare(
+        'INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)',
+      ).run(fB, 'b_leaf', 'function', presentationLineToStorage(41), presentationLineToStorage(80)).lastInsertRowid);
+      const sExt = Number(db.prepare(
+        'INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)',
+      ).run(fExt, 'ext_run', 'function', presentationLineToStorage(1), presentationLineToStorage(60)).lastInsertRowid);
+
+      const insertCall = db.prepare(
+        `INSERT INTO symbol_refs (caller_id, callee_id, callee_name, call_line, file_id, resolution_method)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      // Cross-symbol file cycle between a.c and b.c, plus one-way ext.c -> a.c
+      insertCall.run(sATop, sBLeaf, 'b_leaf', presentationLineToStorage(10), fA, 'scip_definition');
+      insertCall.run(sBTop, sALeaf, 'a_leaf', presentationLineToStorage(10), fB, 'scip_definition');
+      insertCall.run(sExt, sALeaf, 'a_leaf', presentationLineToStorage(15), fExt, 'scip_definition');
+    } finally {
+      db.close();
+    }
+  }
+
+  it('recovers from a compilation-unit cycle by launching migration-planner remediation with fileCallSccs computed directly from kb.db', async () => {
+    const seenContexts: AgentContext[] = [];
+    const baseLauncher = createMockLauncher();
+    const planningUnitsFile = () => join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json');
+
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'migration-planner') {
+        const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
+        seenContexts.push(ctxJson);
+        // Repair compilation-units.json by keeping {src/a.c, src/b.c} together in core and placing ext above core
+        const repaired: CompilationUnit[] = [
+          { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c', 'src/b.c'], dependsOn: [] },
+          { id: 'ext', name: 'Extension', targetPath: 'crates/ext', sourceFiles: ['src/ext.c'], dependsOn: ['core'] },
+        ];
+        await writeFile(planningUnitsFile(), JSON.stringify(repaired, null, 2));
+      }
+      return baseLauncher(inv);
+    }, {
+      source: { path: '/repo', language: 'c' },
+      target: { language: 'rust' },
+      execution: { maxRetriesPerTask: 2 },
+    });
+
+    seedCrossSymbolFileCycleKb(env.ctx.paths.kbDbFile, '/repo');
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(env.ctx.paths.strategyFile, '# Initial Strategy\n');
+    // Simulate a pre-existing dependency-summary.json that predates fileCallSccs
+    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify({
+      fileCount: 3, totalLines: 220, modules: [], connectedComponents: [], sccs: [], fileMetrics: {},
+    }));
+    // Initial cyclic plan: splits {a.c, b.c} across unit-a / unit-b
+    await writeFile(planningUnitsFile(), JSON.stringify([
+      { id: 'unit-a', name: 'A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+      { id: 'unit-b', name: 'B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: ['unit-a'] },
+      { id: 'ext', name: 'Ext', targetPath: 'crates/ext', sourceFiles: ['src/ext.c'], dependsOn: ['unit-a'] },
+    ] satisfies CompilationUnit[], null, 2));
+
+    const result = await runPhase3Reproject(env.flowCtx);
+
+    expect(result.compilationUnitCount).toBe(2);
+    expect(result.reprojectedTaskGraph?.compilationUnitCount).toBe(2);
+    expect(env.mockLauncher.invocations).toHaveLength(1);
+    const inv = env.mockLauncher.invocations[0]!;
+    expect(inv.agent).toBe('migration-planner');
+    expect(inv.workItemId).toBe('reproject-repair-1');
+    expect(inv.outputPath).toBe(env.ctx.paths.artifactsPlanningDir);
+    expect(inv.extensions?.invocationReason).toBe('reproject-remediation');
+    expect(inv.extensions?.attemptNumber).toBe(1);
+    expect(inv.extensions?.maxAttempts).toBe(2);
+
+    const repairCtx = seenContexts[0]!;
+    expect(repairCtx.inputFiles).toContain(planningUnitsFile());
+    expect(repairCtx.inputFiles).toContain(env.ctx.paths.strategyFile);
+    expect(repairCtx.payload?.reprojectionFailure).toMatchObject({
+      attempt: 1,
+      maxAttempts: 2,
+      reason: 'cycle',
+      cycles: [['unit-a', 'unit-b']],
+      fileCallSccs: [['src/a.c', 'src/b.c']],
+      compilationUnitsPath: planningUnitsFile(),
+      strategyPath: env.ctx.paths.strategyFile,
+    });
+    const failurePayload = repairCtx.payload?.reprojectionFailure as { offendingEdges?: string[] } | undefined;
+    expect((failurePayload?.offendingEdges ?? []).length).toBeGreaterThan(0);
+
+    const persistedUnits = JSON.parse(await readFile(planningUnitsFile(), 'utf-8')) as CompilationUnit[];
+    expect(persistedUnits.map(u => u.id)).toEqual(['core', 'ext']);
+    expect(persistedUnits.find(u => u.id === 'ext')?.dependsOn).toEqual(['core']);
+  });
+
+  it('fails cleanly after exhausting maxRetriesPerTask remediation attempts on persistent cycle', async () => {
+    env = await setupFlowTest(createMockLauncher(), {
+      source: { path: '/repo', language: 'c' },
+      target: { language: 'rust' },
+      execution: { maxRetriesPerTask: 2 },
+    });
+
+    seedCrossSymbolFileCycleKb(env.ctx.paths.kbDbFile, '/repo');
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'unit-a', name: 'A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+      { id: 'unit-b', name: 'B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: ['unit-a'] },
+      { id: 'ext', name: 'Ext', targetPath: 'crates/ext', sourceFiles: ['src/ext.c'], dependsOn: ['unit-a'] },
+    ]));
+
+    await expect(runPhase3Reproject(env.flowCtx)).rejects.toThrow(
+      /Failed to re-project task graph: Compilation unit dependency cycle detected: unit-a <-> unit-b/,
+    );
+    expect(env.mockLauncher.invocations).toHaveLength(2);
+    expect(env.mockLauncher.invocations.map(i => i.workItemId)).toEqual([
+      'reproject-repair-1',
+      'reproject-repair-2',
+    ]);
+  });
+
+  it('does not invoke migration-planner remediation for non-unit errors such as a corrupted KB database', async () => {
+    env = await setupFlowTest(createMockLauncher(), {
+      source: { path: '/repo', language: 'c' },
+      target: { language: 'rust' },
+      execution: { maxRetriesPerTask: 2 },
+    });
+
+    await writeFile(env.ctx.paths.kbDbFile, 'not a valid sqlite database');
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c'], dependsOn: [] },
+    ]));
+
+    await expect(runPhase3Reproject(env.flowCtx)).rejects.toThrow(/Failed to re-project task graph:/);
+    expect(env.mockLauncher.invocations).toHaveLength(0);
+  });
+
+  it('recovers from malformed JSON and invalid schema, and rejects empty array during remediation', async () => {
+    let attemptSeen = 0;
+    const baseLauncher = createMockLauncher();
+    env = await setupFlowTest(async (inv) => {
+      attemptSeen++;
+      const unitsFile = join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json');
+      const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
+      const failure = ctxJson.payload?.reprojectionFailure as { reason: string; error: string };
+      expect(failure.reason).toBe('invalid-schema');
+      if (attemptSeen === 1) {
+        // First repair writes empty array — must NOT silently return 0 units!
+        await writeFile(unitsFile, '[]');
+      } else {
+        // Second repair writes valid acyclic units
+        await writeFile(unitsFile, JSON.stringify([
+          { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c', 'src/b.c', 'src/ext.c'], dependsOn: [] },
+        ]));
+      }
+      return baseLauncher(inv);
+    }, {
+      source: { path: '/repo', language: 'c' },
+      target: { language: 'rust' },
+      execution: { maxRetriesPerTask: 2 },
+    });
+
+    seedCrossSymbolFileCycleKb(env.ctx.paths.kbDbFile, '/repo');
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), '{ malformed json');
+
+    const result = await runPhase3Reproject(env.flowCtx);
+    expect(attemptSeen).toBe(2);
+    expect(result.compilationUnitCount).toBe(1);
+    expect(result.reprojectedTaskGraph?.compilationUnitCount).toBe(1);
+  });
+
+  it('resumes directly at phase-3-reproject when phase-3-strategy and phase-3-adjudication are checkpointed, repairs cyclic units, and completes', async () => {
+    const { defineFlow, step } = await import('@cadre-dev/framework/flow');
+    const { AamfFlowCheckpointAdapter } = await import('../../../src/flow/checkpoint-adapter.js');
+    const {
+      runPhase3Strategy,
+      runPhase3Adjudication,
+      runPhase3Scaffold,
+    } = await import('../../../src/flow/steps/planning.js');
+
+    const baseLauncher = createMockLauncher();
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'migration-planner') {
+        await writeFile(
+          join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+          JSON.stringify([
+            { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c', 'src/b.c'], dependsOn: [] },
+            { id: 'ext', name: 'Ext', targetPath: 'crates/ext', sourceFiles: ['src/ext.c'], dependsOn: ['core'] },
+          ] satisfies CompilationUnit[], null, 2),
+        );
+      }
+      return baseLauncher(inv);
+    }, {
+      source: { path: '/repo', language: 'c' },
+      target: { language: 'rust', buildCommand: undefined },
+      execution: { maxRetriesPerTask: 2 },
+    });
+
+    seedCrossSymbolFileCycleKb(env.ctx.paths.kbDbFile, '/repo');
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(env.ctx.paths.strategyFile, '# Strategy\n');
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'unit-a', name: 'A', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+      { id: 'unit-b', name: 'B', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: ['unit-a'] },
+      { id: 'ext', name: 'Ext', targetPath: 'crates/ext', sourceFiles: ['src/ext.c'], dependsOn: ['unit-a'] },
+    ]));
+
+    // Simulate checkpoint right before phase-3-reproject (as in a failed Git-native run)
+    const state = env.checkpoint.getState();
+    state.__flowCheckpoint = {
+      flowId: 'aamf-migration',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedExecutionIds: [
+        'aamf-migration/phase-3-strategy',
+        'aamf-migration/phase-3-adjudication',
+      ],
+      outputs: {
+        'phase-3-strategy': { strategyPath: env.ctx.paths.strategyFile, hasCompetingStrategies: true },
+        'phase-3-adjudication': { adjudicationPath: env.ctx.paths.adjudicationResultFile },
+      },
+      executionOutputs: {},
+    };
+    await env.checkpoint.save(state);
+
+    const miniFlow = defineFlow('aamf-migration', [
+      step({ id: 'phase-3-strategy', run: runPhase3Strategy }),
+      step({ id: 'phase-3-adjudication', dependsOn: ['phase-3-strategy'], run: runPhase3Adjudication }),
+      step({ id: 'phase-3-reproject', dependsOn: ['phase-3-adjudication'], run: runPhase3Reproject }),
+      step({ id: 'phase-3-scaffold', dependsOn: ['phase-3-reproject'], run: runPhase3Scaffold }),
+    ]);
+
+    const runner = new FlowRunner<MigrationFlowContext>();
+    const runResult = await runner.run(miniFlow, env.ctx, {
+      checkpoint: new AamfFlowCheckpointAdapter(env.checkpoint),
+    });
+
+    expect(runResult.status).toBe('completed');
+    // Only the reproject-repair-1 migration-planner invocation ran (neither initial strategy nor adjudicator re-ran)
+    expect(env.mockLauncher.invocations).toHaveLength(1);
+    expect(env.mockLauncher.invocations[0]!.agent).toBe('migration-planner');
+    expect(env.mockLauncher.invocations[0]!.workItemId).toBe('reproject-repair-1');
   });
 });

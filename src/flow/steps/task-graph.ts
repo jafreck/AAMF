@@ -90,16 +90,23 @@ export async function buildTaskGraphStep(
     return failResultNoKb;
   }
 
+  const canonicalSourceRoot = await realpath(ctx.config.source.path).catch(() => ctx.config.source.path);
+
   // Dependency summary
   const depSummaryFile = ctx.paths.dependencySummaryFile;
   if (!(await fileExists(depSummaryFile))) {
     ctx.logger.info('Computing dependency summary from Lore KB…');
     try {
-      const depSummary = await buildDependencySummary(ctx.paths.kbDbFile, ctx.config.pipeline.maxLinesPerTask);
+      const depSummary = await buildDependencySummary(
+        ctx.paths.kbDbFile,
+        ctx.config.pipeline.maxLinesPerTask,
+        canonicalSourceRoot,
+      );
       await atomicWrite(depSummaryFile, JSON.stringify(depSummary, null, 2));
       ctx.logger.info(
         `Dependency summary: ${depSummary.fileCount} files, ${depSummary.totalLines} lines, ` +
-        `${depSummary.connectedComponents.length} CC(s), ${depSummary.sccs.length} SCC(s)`,
+        `${depSummary.connectedComponents.length} CC(s), ${depSummary.sccs.length} SCC(s), ` +
+        `${depSummary.fileCallSccs?.length ?? 0} file-call SCC(s)`,
       );
     } catch (err) {
       ctx.logger.warn(`Failed to compute dependency summary: ${err instanceof Error ? err.message : String(err)}`);
@@ -109,7 +116,6 @@ export async function buildTaskGraphStep(
   // Build task graph
   ctx.logger.info('Phase 1: building task graph from Lore KB');
   try {
-    const canonicalSourceRoot = await realpath(ctx.config.source.path).catch(() => ctx.config.source.path);
     const graphResult = await buildTaskGraph({
       kbDbPath: ctx.paths.kbDbFile,
       sourceRoot: canonicalSourceRoot,
