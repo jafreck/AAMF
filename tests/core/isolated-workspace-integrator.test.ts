@@ -56,7 +56,7 @@ async function setupFixture() {
   const root = await makeTempFixture('iso-ws');
   const sourceDir = join(root, 'source');
   const targetDir = join(root, 'target');
-  const progressDir = join(root, 'progress');
+  const progressDir = buildRuntimePaths(root, 'iso-test').root;
   const stateDir = join(progressDir, 'state');
   const logDir = join(progressDir, 'logs');
   await mkdir(sourceDir, { recursive: true });
@@ -612,24 +612,51 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a', 'task-b']);
   });
 
-  it('preflights worker custody before opening its WAL; a rejected device leaves the original checkpoint and tree reusable', async () => {
+  it.each(['ordinary', 'relocated', 'late-device-change'])('preflights %s worker custody without wedging integrated resume', async layout => {
     const fx = await setupFixture();
     const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
     await writeFile(join(ws.targetDir, 'a'), 'new');
     const candidate: IntegrationCandidate = { taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid,
       candidateTreeOid: await ws.captureTree(), executionRefs: [], ownership: { taskId: 'task-a', declaredTargetFiles: ['a'] } };
     const before = await readFile(join(fx.stateDir, 'checkpoint.json'));
+    const relocated = join(fx.root, 'moved-state');
+    if (layout === 'relocated') {
+      await fs.rename(fx.stateDir, relocated);
+      await fs.symlink(relocated, fx.stateDir, 'dir');
+      expect(await fileExists(join(relocated, 'target-handoffs'))).toBe(false);
+    }
     const stat = fs.stat.bind(fs);
     const device = vi.spyOn(fs, 'stat').mockImplementation(async (...args) => {
       const info = await stat(...args);
-      if (args[0] === fx.targetDir) Object.defineProperty(info, 'dev', { value: -1 });
+      if ((layout === 'ordinary' && args[0] === fx.targetDir) || (layout === 'relocated' && args[0] === relocated) ||
+          (layout === 'late-device-change' && String(args[0]).includes('/target-handoffs/'))) Object.defineProperty(info, 'dev', { value: -1 });
       return info;
     });
-    try { await expect(fx.integrator.integrate(candidate)).rejects.toThrow(/same filesystem/); }
-    finally { device.mockRestore(); }
-    expect(await fx.targetChanges.inspectPending()).toBeUndefined();
-    expect(await readFile(join(fx.stateDir, 'checkpoint.json'))).toEqual(before);
-    expect(await fx.targetChanges.matchesSnapshotTree(fx.baseTreeOid)).toBe(true);
+    try {
+      await expect(fx.integrator.integrate(candidate)).rejects.toThrow(/same filesystem/);
+      expect(await fx.targetChanges.inspectPending()).toBeUndefined();
+      expect(await readFile(join(fx.stateDir, 'checkpoint.json'))).toEqual(before);
+      expect(await fx.targetChanges.matchesSnapshotTree(fx.baseTreeOid)).toBe(true);
+      if (layout === 'relocated') {
+        // Actual startup can also retire an older WAL written before a process
+        // died, while the source tree & absent custody prove no move began.
+        await fx.targetChanges.begin('phase-4-epoch-0-task-task-a', { expectedBaseline: fx.baseTreeOid, taskIds: ['task-a'],
+          provisional: { kind: 'task', epochIndex: 0, planFingerprint: fx.planFp, intendedTree: candidate.candidateTreeOid, executionRefs: [] } });
+        const configPath = join(fx.root, 'config.json');
+        await writeFile(configPath, JSON.stringify({ projectName: 'iso-test', source: { path: fx.sourceDir, language: 'c' },
+          target: { outputPath: fx.targetDir, language: 'rust' }, pipeline: { migration: { mode: 'sync-epoch' } } }));
+        const rt = new MigrationRuntime({ createAgentLauncher: () => ({ init: async () => {}, getResolvedPath: () => process.env.PATH,
+          launchAgent: async () => { throw new Error('No live worker'); } }) });
+        const runner = vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue({ flowId: 'aamf-migration', status: 'completed', outputs: {}, executionOutputs: {},
+          context: {}, startedAt: 'now', finishedAt: 'now', completedExecutionIds: [] });
+        try {
+          await rt.initialize({ configPath, resume: true, silentConsole: true });
+          expect((await rt.run()).success).toBe(true);
+        } finally { runner.mockRestore(); }
+        expect(await fx.targetChanges.inspectPending()).toBeUndefined();
+        expect(await fx.targetChanges.matchesSnapshotTree(fx.baseTreeOid)).toBe(true);
+      }
+    } finally { device.mockRestore(); }
     expect((await fx.integrator.integrate(candidate)).status).toBe('integrated');
   });
 

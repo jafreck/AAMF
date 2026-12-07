@@ -882,6 +882,7 @@ export class TargetChangeSetManager {
   private async reversePromotion(entry: TransactionJournalEntry): Promise<void> {
     const intent = entry.provisional!;
     const operation = intent.operationId ?? createHash('sha256').update(JSON.stringify([entry.scopeId, entry.createdAt, entry.baselineTree])).digest('hex');
+    if (await this.isUnstartedTransition(entry.baselineTree, operation)) return;
     await this.transitionSnapshotTree(intent.intendedTree, entry.baselineTree, operation);
   }
 
