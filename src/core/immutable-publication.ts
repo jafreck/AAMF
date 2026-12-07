@@ -71,6 +71,8 @@ export async function publishImmutable(options: PublicationOptions): Promise<str
   const { changes, entry, git } = options;
   const index = (await git(['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trim();
   if (!index) throw new Error('Cannot locate target Git index.');
+  const indexStat = await fs.lstat(index).catch(error => { if (!absent(error)) throw error; });
+  if (indexStat && !indexStat.isFile()) throw new Error('Refusing to replace a symlinked or non-regular Git index.');
   let plan = entry.publication?.prepared;
   if (plan && entry.publishedGitFingerprint && entry.publishedGitFingerprint.headSha === (plan.commit ?? plan.parent) &&
       await changes.matchesSnapshotTree(entry.candidateTree!)) {

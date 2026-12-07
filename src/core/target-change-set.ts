@@ -12,7 +12,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isPathInsideRoot, writeJson } from '../util/fs.js';
 import { preflightFileTransition, transitionFiles, TransitionSetupError } from './checked-tree-transition.js';
 
@@ -606,6 +606,7 @@ export class TargetChangeSetManager {
       },
     };
     await writeJson(this.journalPath(scopeId), updated);
+    if (verified) await this.assertGitMetadataUnchanged(scopeId, verified);
   }
 
   /**
@@ -696,6 +697,9 @@ export class TargetChangeSetManager {
       throw new RecoveryAnchorIntegrityError(`Target identity changed for pending transaction ${entry.scopeId}.`);
     }
     const expected = entry.status === 'active' ? entry.baselineTree : entry.candidateTree!;
+    if (entry.publication?.prepared && (entry.status === 'active' || !entry.publication.required)) {
+      throw new RecoveryAnchorIntegrityError(`Invalid immutable publication state for ${entry.scopeId}; retaining the journal.`);
+    }
     // The publisher reconciles pinned ref/index crash states under Git's native lock.
     const pendingPublication = entry.status === 'accepted' && entry.publication?.prepared;
     if (!pendingPublication) await this.validatePendingGit(entry);
@@ -745,7 +749,7 @@ export class TargetChangeSetManager {
   }
 
   /** Prove the actual stage-0 index, not the working-tree view of a cached diff. */
-  async verifyPublicationIndex(entry: TransactionJournalEntry, requiredPaths: readonly string[] = [], indexFile?: string): Promise<Set<string>> {
+  async verifyPublicationIndex(entry: TransactionJournalEntry, requiredPaths: readonly string[] = [], indexFile?: string, attributeRoot?: string): Promise<Set<string>> {
     if (!entry.candidateTree) throw new RecoveryAnchorIntegrityError(`Missing accepted publication tree for ${entry.scopeId}`);
     const git = async (args: string[], stdin?: Buffer) => {
       const result = await runGitProcess(args, { cwd: this.targetRoot, stdin,
@@ -774,7 +778,9 @@ export class TargetChangeSetManager {
         if (want && have) {
           const blob = await this.runShadowGit(['cat-file', 'blob', want.sha]);
           const args = ['hash-object', ...(want.mode === '120000' ? [] : [`--path=${path}`]), '--stdin'];
-          if ((await git(args, blob)).trim() === have.sha) continue;
+          const filtered = attributeRoot ? await this.publicationGit(attributeRoot, args, blob, indexFile) :
+            await this.withPublicationRules(entry, '.gitattributes', dir => this.publicationGit(dir, args, blob, indexFile));
+          if (filtered.trim() === have.sha) continue;
         }
       }
       throw new RecoveryAnchorIntegrityError(`Staged/index image for ${path} does not match accepted publication ${entry.scopeId}. Preserve your staged edits and restore the journaled index before resuming.`);
@@ -795,12 +801,48 @@ export class TargetChangeSetManager {
 
   /** Project only accepted shadow blobs onto a private copy of the original Git index. */
   async projectPublicationIndex(entry: TransactionJournalEntry, paths: readonly string[], indexFile: string, parent: string | null): Promise<string> {
-    const env = { ...process.env, GIT_INDEX_FILE: indexFile, GIT_OPTIONAL_LOCKS: '0' };
-    const git = async (args: string[], stdin?: Buffer) => {
-      const result = await runGitProcess(args, { cwd: this.targetRoot, env, stdin });
-      if (result.exitCode !== 0) throw new Error(`Cannot project accepted Git tree: ${result.stderr}`);
-      return result.stdout.toString('utf8');
-    };
+    return this.withPublicationRules(entry, '.gitattributes', root => this.projectIndexWithRules(entry, paths, indexFile, parent, root));
+  }
+
+  /** Resolve ignored additions from accepted .gitignore blobs, not racing live files.
+   * Already tracked paths always follow the accepted delta. */
+  async publicationPaths(entry: TransactionJournalEntry): Promise<string[]> {
+    return this.withPublicationRules(entry, '.gitignore', async root => {
+      const changed = entry.changedPaths ?? [], parent = entry.gitFingerprint?.headSha;
+      const tracked = new Set(parent ? (await this.publicationGit(root, ['ls-tree', '-r', '--name-only', '-z', parent])).split('\0') : []);
+      const additions = changed.filter(path => !tracked.has(path));
+      if (!additions.length) return changed;
+      const ignored = new Set((await this.publicationGit(root, ['check-ignore', '--no-index', '-z', '--stdin'],
+        Buffer.from(additions.join('\0') + '\0'), undefined, [0, 1])).split('\0'));
+      return changed.filter(path => tracked.has(path) || !ignored.has(path));
+    });
+  }
+
+  private async withPublicationRules<T>(entry: TransactionJournalEntry, name: string, use: (dir: string) => Promise<T>): Promise<T> {
+    const dir = join(this.tempDir, `publication-policy-${randomUUID()}`);
+    await mkdir(dir, { recursive: true });
+    try {
+      for (const [path, image] of await this.readTreeEntries(entry.candidateTree!)) {
+        if (basename(path) !== name || image.mode === '120000') continue;
+        await mkdir(dirname(join(dir, path)), { recursive: true });
+        await writeFile(join(dir, path), await this.runShadowGit(['cat-file', 'blob', image.sha]));
+      }
+      return await use(dir);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }
+
+  private async publicationGit(root: string, args: string[], stdin?: Buffer, indexFile?: string, success = [0]): Promise<string> {
+    // --git-dir can be the worktree's .git file; Git resolves its gitdir
+    // indirection while all per-directory filter/ignore policy is read privately.
+    const result = await runGitProcess(args, { cwd: root, stdin, env: { ...process.env, GIT_DIR: join(this.targetRoot, '.git'),
+      GIT_WORK_TREE: root, GIT_OPTIONAL_LOCKS: '0',
+      GIT_INDEX_FILE: args[0] === 'hash-object' || !indexFile ? join(root, '.aamf-policy-index') : indexFile } });
+    if (!success.includes(result.exitCode)) throw new Error(`Cannot project accepted Git tree: ${result.stderr}`);
+    return result.stdout.toString('utf8');
+  }
+
+  private async projectIndexWithRules(entry: TransactionJournalEntry, paths: readonly string[], indexFile: string, parent: string | null, root: string): Promise<string> {
+    const git = (args: string[], stdin?: Buffer) => this.publicationGit(root, args, stdin, indexFile);
     const accepted = await this.readTreeEntries(entry.candidateTree!);
     const zero = '0'.repeat((await git(['rev-parse', '--show-object-format'])).trim() === 'sha256' ? 64 : 40);
     const updates: string[] = [];
@@ -817,7 +859,7 @@ export class TargetChangeSetManager {
     const diff = (await git(['diff-tree', '--no-renames', '-r', '--name-only', '-z', base, tree])).split('\0').filter(Boolean);
     const allowed = new Set(paths);
     if (diff.some(p => !allowed.has(p))) throw new RecoveryAnchorIntegrityError('Projected publication contains paths outside the accepted diff.');
-    await this.verifyPublicationIndex(entry, paths, indexFile);
+    await this.verifyPublicationIndex(entry, paths, indexFile, root);
     return tree;
   }
 
@@ -825,6 +867,15 @@ export class TargetChangeSetManager {
     const baseline = entry.status === 'published' ? entry.publishedGitFingerprint ?? entry.gitFingerprint : entry.gitFingerprint;
     if (!baseline) throw new RecoveryAnchorIntegrityError(`Missing Git identity for ${entry.scopeId}.`);
     const staged = await this.hasStagedGitChanges();
+    if (entry.status === 'published' && entry.publication?.prepared && entry.publishedGitFingerprint) {
+      // Inspecting a recovered checkout can refresh index stat data. The
+      // pinned commit and a clean index certify its contents without replacing
+      // the operator's index representation during release.
+      const now = await this.captureGitMetadataFingerprint(), plan = entry.publication.prepared;
+      if (!staged && now.isGitRepo && now.headFile === baseline.headFile && now.headSha === (plan.commit ?? plan.parent) &&
+          now.refsSha256 === baseline.refsSha256) return;
+      throw new RecoveryAnchorIntegrityError(`Target HEAD, refs or staged contents changed after publication of ${entry.scopeId}; retaining the journal.`);
+    }
     if (!staged) {
       try {
         await this.assertGitMetadataUnchanged(entry.scopeId, baseline);
