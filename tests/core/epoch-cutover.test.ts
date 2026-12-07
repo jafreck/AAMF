@@ -166,7 +166,8 @@ async function setupCutoverFixture(options: {
         updatedAt: '2026-01-01T00:01:00.000Z',
         completedExecutionIds: [
           `${SYNC_EPOCH_FLOW_ID}/epoch-0-start`,
-          `${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks-batch-0-accept`,
+          `${SYNC_EPOCH_FLOW_ID}/epoch-0-migrate`,
+          `${SYNC_EPOCH_FLOW_ID}/epoch-0-module-sync`,
           `${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`,
         ],
         outputs: { 'epoch-0-commit': 'ok' },

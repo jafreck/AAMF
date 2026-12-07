@@ -29,6 +29,7 @@ import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
+import { SYNC_EPOCH_FLOW_ID } from '../phase-registry.js';
 import {
   assertBudgetAvailable,
   assertPhaseSuccess,
@@ -70,7 +71,7 @@ import {
   type ParityResolveRoundOutput,
 } from './phase4-substeps.js';
 
-export const SYNC_EPOCH_FLOW_ID = 'phase-4-sync-epoch';
+export { SYNC_EPOCH_FLOW_ID };
 
 /**
  * Epoch metadata produced by {@link computeEpochs}.

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { MigrationConfig } from '../config/schema.js';
+import { MIGRATION_FLOW_ID, SYNC_EPOCH_FLOW_ID } from '../flow/phase-registry.js';
 import { computeEpochPlanFingerprint, type CheckpointState, type FrozenEpochPlanMetadata } from './checkpoint.js';
 import { RecoveryAnchorIntegrityError } from './target-change-set.js';
 
@@ -101,6 +102,54 @@ export function assertFrozenExecutionSettings(config: MigrationConfig, state: Ch
   );
 }
 
+/** Only scheduler-exclusive, correctly scoped records identify staged execution.
+ * Shared start/commit gates and children whose names resemble node IDs do not. */
+function hasStagedHistory(state: CheckpointState, fingerprint: string): boolean {
+  const plan = state.frozenEpochPlan!;
+  const reject = (reason: string): never => { throw new RecoveryAnchorIntegrityError(`Cannot attest legacy scheduler: ${reason}. Restore matching Phase 4 history.`); };
+  if (plan.some((epoch, i) => epoch.index !== i || !epoch.taskIds.length) ||
+      new Set(plan.flatMap(e => e.taskIds)).size !== plan.reduce((count, e) => count + e.taskIds.length, 0)) reject('inconsistent frozen epoch membership');
+  const single = new Set<number>(), multi = new Set<number>();
+  const ownsFlow = (flowId: string) => flowId === SYNC_EPOCH_FLOW_ID || flowId === `${MIGRATION_FLOW_ID}/iterative-migration/${SYNC_EPOCH_FLOW_ID}`;
+  const batch = (epoch: number, ordinal: number) => {
+    const tasks = plan[epoch]?.taskIds;
+    if (!tasks || tasks.length < 2 || !Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal >= tasks.length) reject('batch outside its frozen epoch');
+    multi.add(epoch);
+  };
+  const record = state.subflowCheckpoints?.['phase-4'];
+  if (record) {
+    const { flowId, completedExecutionIds } = record.snapshot;
+    if (record.ownerPhase !== 4 || !ownsFlow(flowId)) {
+      reject('wrong Phase 4 subflow identity');
+    }
+    const prefix = `${flowId}/`;
+    for (const id of completedExecutionIds) {
+      if (!id.startsWith(prefix)) reject('execution outside the owning subflow');
+      const [node, ...children] = id.slice(prefix.length).split('/');
+      const match = /^epoch-(0|[1-9]\d*)-(.+)$/.exec(node!) ?? reject('execution outside a frozen epoch node');
+      const epoch = Number(match[1]), role = match[2]!;
+      if (!plan[epoch]) reject('execution outside the frozen epoch plan');
+      if (/^task-.+-integrate$/.test(role)) reject('contradictory ready-DAG task integration');
+      if (children.length) continue;
+      if (role === 'migrate' || role === 'module-sync') single.add(epoch);
+      const accepted = /^tasks-batch-(0|[1-9]\d*)-accept$/.exec(role);
+      if (accepted) batch(epoch, Number(accepted[1]));
+    }
+  }
+  for (const r of state.openEpochRecovery?.receipts ?? []) {
+    if (r.kind !== 'batch') reject('contradictory ready-DAG integration receipt');
+    if (r.planFingerprint !== fingerprint || r.epochIndex !== state.openEpochRecovery!.epochIndex ||
+        !r.taskIds.length || r.taskIds.some(id => !plan[r.epochIndex]?.taskIds.includes(id))) reject('receipt outside its frozen epoch');
+    const ordinal = Number(/^phase-4-epoch-\d+-batch-(0|[1-9]\d*)$/.exec(r.receiptId)?.[1]);
+    batch(r.epochIndex, ordinal);
+    if ((r.batchIndex !== undefined && r.batchIndex !== ordinal) || r.receiptId !== `phase-4-epoch-${r.epochIndex}-batch-${ordinal}` ||
+        (r.executionRefs ?? []).some(ref => ref.ownerPhase !== 4 || ref.subflowKey !== 'phase-4' || !ownsFlow(ref.flowId) ||
+          ref.executionId !== `${ref.flowId}/epoch-${r.epochIndex}-tasks-batch-${ordinal}-accept`)) reject('unmatched native batch receipt identity');
+  }
+  if ([...single].some(epoch => multi.has(epoch))) reject('both single- and multi-batch execution in the same epoch');
+  return Boolean(single.size || multi.size);
+}
+
 /** Metadata-less runs cannot prove cadence or concurrency. Never infer them from task IDs. */
 export function confirmLegacyEpochSettings(config: MigrationConfig, state: CheckpointState): void {
   const plan = state.frozenEpochPlan;
@@ -110,13 +159,9 @@ export function confirmLegacyEpochSettings(config: MigrationConfig, state: Check
   }
   const fingerprint = computeEpochPlanFingerprint(plan);
   const settings = epochPlanSettings(config);
-  const nativeIds = state.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds ?? [];
-  const receipts = state.openEpochRecovery?.receipts ?? [];
-  const stagedEvidence = meta?.semanticSettings?.scheduler === 'staged' || receipts.some(r => r.kind === 'batch') ||
-    nativeIds.some(id => /\/epoch-\d+-tasks-batch-\d+-accept$/.test(id));
+  const stagedHistory = hasStagedHistory(state, fingerprint);
   if (settings.scheduler === 'ready-dag' || meta?.semanticSettings?.scheduler === 'ready-dag' ||
-      receipts.some(r => r.kind === 'task') || Object.keys(state.verifiedEpochAnchor?.stubContracts ?? {}).length ||
-      nativeIds.some(id => /\/epoch-\d+-task-.+-integrate$/.test(id)) || !stagedEvidence) {
+      Object.keys(state.verifiedEpochAnchor?.stubContracts ?? {}).length || (!stagedHistory && meta?.semanticSettings?.scheduler !== 'staged')) {
     throw new RecoveryAnchorIntegrityError('Cannot attest missing ready-DAG stub verifier bindings or an unknown scheduler from a live configuration. Restore proven history or use a verified entry-boundary cutover of a wholly untouched legacy plan with recorded settings.');
   }
   if (meta && (meta.version !== 1 || meta.cutoverFromEpoch || meta.planFingerprint !== fingerprint || meta.stubVerifierRegistrationsV1 !== undefined ||

@@ -124,6 +124,79 @@ async function initializeTargetRepository(targetDir: string): Promise<string> {
 }
 
 describe('deterministic no-network full flow', () => {
+  it.each(['one-task', 'two-batch'])('attests a real legacy %s staged checkpoint without inventing scheduler history', { timeout: 60_000 }, async shape => {
+    const fixture = await createFixture({ executionMode: 'sync-epoch' });
+    const paths = buildRuntimePaths(fixture.root, 'no-network-flow');
+    const config = structuredClone(await loadConfig(fixture.configPath));
+    config.pipeline.migration.epochs.levelsPerSync = 3;
+    config.pipeline.migration.epochs.preferCompilationUnitClosure = false;
+    await writeFile(fixture.configPath, JSON.stringify(config));
+    const run = async (phase: number, launcher: ScriptedAgentLauncher, confirmLegacySettings = false) => {
+      const rt = new MigrationRuntime({ createAgentLauncher: () => launcher });
+      await rt.initialize({ configPath: fixture.configPath, resume: phase === 4, phase, confirmLegacySettings, silentConsole: true });
+      return rt.run();
+    };
+    expect((await run(3, new ScriptedAgentLauncher())).success).toBe(true);
+    const task: MigrationTask = { id: 'only', name: 'One staged task', sourceFiles: ['calculator.py'], targetFiles: ['only.ts'],
+      dependencies: [], complexity: 'simple', description: 'Implement only', knowledgeBaseRef: 'index.md', acceptanceCriteria: [], parityChecks: [] };
+    const tasks = [task, ...(shape === 'two-batch' ? [{ ...task, id: 'next', targetFiles: ['next.ts'], dependencies: ['only'] }] : [])];
+    const taskIds = tasks.map(t => t.id);
+    await writeFile(join(paths.artifactsPlanningDir, 'tasks-merged.json'), JSON.stringify(tasks));
+    const first = new ScriptedAgentLauncher();
+    expect((await run(4, first)).success).toBe(true);
+    expect(first.invocations.filter(i => i.agent === 'code-migrator').map(i => i.workItemId)).toEqual(taskIds);
+    const original = JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState;
+    expect(original.frozenEpochPlan?.map(e => e.taskIds)).toEqual([taskIds]);
+    const { flowId, completedExecutionIds: ids } = original.subflowCheckpoints!['phase-4']!.snapshot;
+    if (shape === 'one-task') {
+      expect(ids).toEqual(expect.arrayContaining([`${flowId}/epoch-0-migrate`, `${flowId}/epoch-0-module-sync`]));
+      expect(ids.some(id => id.includes('tasks-batch-'))).toBe(false);
+    } else {
+      expect(ids).toEqual(expect.arrayContaining([`${flowId}/epoch-0-tasks-batch-0-accept`, `${flowId}/epoch-0-tasks-batch-1-accept`]));
+      expect(ids).not.toContain(`${flowId}/epoch-0-module-sync`);
+    }
+    expect(original.verifiedEpochAnchor?.epochIndex).toBe(0);
+    const legacy = structuredClone(original);
+    delete legacy.frozenEpochPlanMetadata; // The actual old serialization did not record the scheduler.
+    const checkpoint = (state: CheckpointState) => writeFile(paths.checkpointFile, JSON.stringify(state));
+    const candidates: Array<[string, string[]]> = [
+      ['unknown scheduler', []], ['unknown scheduler', [`${flowId}/epoch-0-start`, `${flowId}/epoch-0-commit`]],
+      ['unknown scheduler', [`${flowId}/epoch-0-migrate/only`]],
+      ['contradictory ready-DAG', [...ids, `${flowId}/epoch-0-task-only-integrate`]],
+      ['outside the frozen epoch plan', [...ids, `${flowId}/epoch-2-module-sync`]],
+      ['outside the owning subflow', [...ids, 'unrelated/epoch-0-module-sync']],
+      ['outside a frozen epoch node', [...ids, `${flowId}/unrelated/epoch-0-module-sync`]],
+      ['batch outside its frozen epoch', [`${flowId}/epoch-0-tasks-batch-${shape === 'one-task' ? 0 : 2}-accept`]],
+    ];
+    for (const [reason, evidence] of candidates) {
+      const unproven = structuredClone(legacy);
+      unproven.subflowCheckpoints!['phase-4']!.snapshot.completedExecutionIds = evidence;
+      await checkpoint(unproven);
+      const refused = new ScriptedAgentLauncher();
+      await expect(run(4, refused, true)).rejects.toThrow(new RegExp(reason));
+      expect(refused.invocations).toEqual([]);
+      expect((JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState).frozenEpochPlanMetadata).toBeUndefined();
+    }
+    const foreign = structuredClone(legacy);
+    const snapshot = foreign.subflowCheckpoints!['phase-4']!.snapshot;
+    snapshot.flowId = `another-migration/${flowId}`;
+    snapshot.completedExecutionIds = ids.map(id => `another-migration/${id}`);
+    await checkpoint(foreign);
+    await expect(run(4, new ScriptedAgentLauncher(), true)).rejects.toThrow(/wrong Phase 4 subflow identity/);
+    await checkpoint(legacy);
+    const resumed = new ScriptedAgentLauncher();
+    expect((await run(4, resumed, true)).success).toBe(true);
+    expect(resumed.invocations).toEqual([]);
+    const adopted = JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState;
+    expect(adopted.frozenEpochPlanMetadata?.semanticSettings).toEqual(original.frozenEpochPlanMetadata?.semanticSettings);
+    expect(adopted.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toEqual({});
+    expect(adopted.subflowCheckpoints!['phase-4']!.snapshot.completedExecutionIds).toEqual(ids);
+    expect(adopted.completedTasks).toEqual(taskIds);
+    expect(adopted.verifiedEpochAnchor).toEqual(original.verifiedEpochAnchor);
+    expect((await run(4, resumed)).success).toBe(true);
+    expect(resumed.invocations).toEqual([]);
+  });
+
   it('freezes stub witnesses before the first receipt and enforces them on ordinary resume', { timeout: 60_000 }, async () => {
     const fixture = await createFixture({ executionMode: 'sync-epoch' });
     const config = structuredClone(await loadConfig(fixture.configPath));
