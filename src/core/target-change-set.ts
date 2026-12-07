@@ -14,7 +14,7 @@ import {
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isPathInsideRoot, writeJson } from '../util/fs.js';
-import { transitionFiles } from './checked-tree-transition.js';
+import { preflightFileTransition, transitionFiles } from './checked-tree-transition.js';
 
 /** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
 export const ALWAYS_EXCLUDED_DIRS = new Set([
@@ -723,13 +723,52 @@ export class TargetChangeSetManager {
     };
   }
 
-  async provenPublicationCommit(entry: TransactionJournalEntry): Promise<string | undefined> {
+  /** Prove the actual stage-0 index, not the working-tree view of a cached diff. */
+  async verifyPublicationIndex(entry: TransactionJournalEntry, requiredPaths: readonly string[] = []): Promise<Set<string>> {
+    if (!entry.candidateTree) throw new RecoveryAnchorIntegrityError(`Missing accepted publication tree for ${entry.scopeId}`);
+    const git = async (args: string[], stdin?: Buffer) => {
+      const result = await runGitProcess(args, { cwd: this.targetRoot, stdin });
+      if (result.exitCode !== 0) throw new RecoveryAnchorIntegrityError(`Cannot inspect publication index: ${result.stderr}`);
+      return result.stdout.toString('utf8');
+    };
+    const changed = new Set(entry.changedPaths);
+    const staged = new Set((await git(['diff', '--cached', '--no-renames', '--name-only', '-z'])).split('\0').filter(Boolean));
+    const paths = new Set([...staged, ...requiredPaths]);
+    if (!paths.size) return staged;
+    const index = new Map<string, { mode: string; sha: string }>();
+    for (const record of (await git(['ls-files', '--stage', '-z'])).split('\0').filter(Boolean)) {
+      const tab = record.indexOf('\t');
+      const [mode, sha, stage] = record.slice(0, tab).split(' ');
+      if (stage !== '0') throw new RecoveryAnchorIntegrityError(`Unmerged target index for ${entry.scopeId}; refusing publication.`);
+      index.set(record.slice(tab + 1), { mode: mode!, sha: sha! });
+    }
+    const candidate = await this.readTreeEntries(entry.candidateTree);
+    for (const path of paths) {
+      const want = candidate.get(path), have = index.get(path);
+      if (changed.has(path) && have?.mode === want?.mode) {
+        if (have?.sha === want?.sha) continue;
+        // Target clean filters/line endings and an alternate Git object format
+        // can produce a different index blob for the same accepted bytes.
+        if (want && have) {
+          const blob = await this.runShadowGit(['cat-file', 'blob', want.sha]);
+          const args = ['hash-object', ...(want.mode === '120000' ? [] : [`--path=${path}`]), '--stdin'];
+          if ((await git(args, blob)).trim() === have.sha) continue;
+        }
+      }
+      throw new RecoveryAnchorIntegrityError(`Staged/index image for ${path} does not match accepted publication ${entry.scopeId}. Preserve your staged edits and restore the journaled index before resuming.`);
+    }
+    return staged;
+  }
+
+  async provenPublicationCommit(entry: TransactionJournalEntry, publicationPaths: readonly string[]): Promise<string | undefined> {
     if (!entry.publication?.required || !entry.gitFingerprint?.isGitRepo ||
         (await this.captureGitMetadataFingerprint()).headSha === entry.gitFingerprint.headSha) return undefined;
     if (!entry.candidateTree || !await this.matchesSnapshotTree(entry.candidateTree)) {
       throw new RecoveryAnchorIntegrityError('Cannot acknowledge publication: managed target differs from the accepted candidate.');
     }
-    return this.validatePendingGit(entry);
+    const commit = await this.validatePendingGit(entry);
+    if (commit) await this.verifyPublicationIndex(entry, publicationPaths);
+    return commit;
   }
 
   private async validatePendingGit(entry: TransactionJournalEntry): Promise<string | undefined> {
@@ -759,8 +798,7 @@ export class TargetChangeSetManager {
     const changed = new Set(entry.changedPaths);
     if (current.headSha === baseline.headSha) {
       if (!staged || entry.status === 'published' || baseline.refsSha256 !== current.refsSha256) fail();
-      const paths = (await git('diff', '--cached', '--no-renames', '--name-only', '-z')).split('\0').filter(Boolean);
-      if (paths.some(path => !changed.has(path)) || (await git('diff', '--name-only', '-z', '--', ...paths))) fail();
+      await this.verifyPublicationIndex(entry);
     } else {
       const [parent, subject] = (await git('log', '-1', '--format=%P%n%s')).trimEnd().split('\n');
       if (staged || parent !== (baseline.headSha ?? '') || subject !== entry.publication?.commitMessage ||
@@ -797,8 +835,19 @@ export class TargetChangeSetManager {
     await this.transitionSnapshotTree(intent.intendedTree, entry.baselineTree, operation);
   }
 
-  /** Compute exact managed-file diff between two shadow-Git tree OIDs. */
+  async preflightTransition(from: string, to: string): Promise<void> {
+    if (!await this.hasTreeObject(from) || !await this.hasTreeObject(to)) {
+      throw new RecoveryAnchorIntegrityError('Cannot preflight transition: a journaled shadow tree is missing or corrupt.');
+    }
+    const changed = await this.diffTrees(from, to);
+    await preflightFileTransition(this.targetRoot, resolve(this.shadowGitDir, '..'), changed.allChanged);
+  }
+
   async transitionSnapshotTree(from: string, to: string, operationId: string): Promise<void> {
+    if (from === to) {
+      if (!await this.matchesSnapshotTree(to)) throw new RecoveryAnchorIntegrityError('Unexpected user edits at unchanged transition boundary.');
+      return;
+    }
     const live = new Map<string, TreeEntry>();
     for (const entry of await walkManagedTree(this.targetRoot)) live.set(entry.relPath, { mode: entry.mode, sha: await this.hashExistingEntry(entry) });
     await transitionFiles({

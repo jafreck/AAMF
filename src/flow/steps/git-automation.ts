@@ -252,12 +252,6 @@ export async function publishAcceptedTransaction(
     }
     const allowEmpty = options?.allowEmpty ?? entry.publication?.allowEmpty ?? false;
     const changedPaths = entry.changedPaths ?? [];
-    const alreadyCommitted = await ctx.targetChanges.provenPublicationCommit(entry);
-    if (alreadyCommitted) {
-      await ctx.targetChanges.markPublished(scopeId, alreadyCommitted);
-      return alreadyCommitted;
-    }
-
     try {
       await ensureGitRepositoryReady(ctx);
     } catch (err) {
@@ -265,10 +259,17 @@ export async function publishAcceptedTransaction(
     }
 
     // Stage ONLY the exact paths in the accepted transaction diff (excluding .gitignore'd paths).
-    const removed = await runGit(ctx, ['diff', '--cached', '--no-renames', '--diff-filter=D', '--name-only', '-z']);
-    if (!removed.success) throw new GitPublicationError(scopeId, 'unable to inspect staged deletions');
-    const deletions = new Set(removed.stdout.split('\0').filter(Boolean));
-    const stageablePaths = await filterIgnoredPaths(ctx, changedPaths.filter(path => !deletions.has(path)));
+    const publicationPaths = await filterIgnoredPaths(ctx, changedPaths);
+    const alreadyCommitted = await ctx.targetChanges.provenPublicationCommit(entry, publicationPaths);
+    if (alreadyCommitted) {
+      await ctx.targetChanges.markPublished(scopeId, alreadyCommitted);
+      return alreadyCommitted;
+    }
+    const verifyIndex = (paths?: readonly string[]) => ctx.targetChanges.verifyPublicationIndex(entry, paths).catch((err: unknown) => {
+      throw new GitPublicationError(scopeId, err instanceof Error ? err.message : String(err));
+    });
+    const provenStaged = await verifyIndex();
+    const stageablePaths = publicationPaths.filter(path => !provenStaged.has(path));
     const chunkSize = 200;
     for (let i = 0; i < stageablePaths.length; i += chunkSize) {
       const chunk = stageablePaths.slice(i, i + chunkSize);
@@ -278,6 +279,7 @@ export async function publishAcceptedTransaction(
       }
     }
 
+    await verifyIndex(publicationPaths);
     const staged = await runGit(ctx, ['diff', '--cached', '--name-only']);
     if (!staged.success) {
       throw new GitPublicationError(scopeId, `unable to inspect staged accepted changes: ${staged.stderr || staged.stdout}`);

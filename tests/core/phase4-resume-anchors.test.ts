@@ -739,6 +739,86 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     expect((await fx.checkpoint.peek())?.openEpochRecovery).toBeUndefined();
   });
 
+  it.each(['deleted', 'mode', 'blob'])('refuses a %s index-only mismatch for an accepted modified tracked file without touching index or HEAD', async drift => {
+    const fx = await setupRuntimeFixture({ gitEnabled: true });
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    await fx.targetChanges.begin('phase-4-epoch-0', { taskIds: ['t1'] });
+    const file = join(fx.targetDir, 'lib.rs');
+    await writeFile(file, 'validated modification\n');
+    await fx.targetChanges.accept('phase-4-epoch-0', { publish: { commitMessage: 'epoch 0' } });
+    if (drift === 'deleted') execFileSync('git', ['rm', '--cached', '--force', 'lib.rs'], { cwd: fx.targetDir });
+    else if (drift === 'mode') execFileSync('git', ['add', '--chmod=+x', 'lib.rs'], { cwd: fx.targetDir });
+    else {
+      await writeFile(file, 'operator staged bytes');
+      execFileSync('git', ['add', 'lib.rs'], { cwd: fx.targetDir });
+      await writeFile(file, 'validated modification\n');
+    }
+    const before = await fx.targetChanges.captureGitMetadataFingerprint();
+    const rt = createStubRuntime();
+    await rt.initialize({ configPath: fx.configPath, resume: true, silentConsole: true });
+    await expect(rt.run()).rejects.toThrow(/Staged\/index image/i);
+    expect(await fx.targetChanges.captureGitMetadataFingerprint()).toEqual(before);
+    expect(await readFile(file, 'utf8')).toBe('validated modification\n');
+    expect((await fx.targetChanges.inspectPending())?.status).toBe('accepted');
+  });
+
+  it.each(['complete', 'interrupted'])('rewinds a nested directory to its original file with %s directory cleanup', async fault => {
+    const fx = await setupRuntimeFixture({ gitEnabled: false });
+    const pkg = join(fx.targetDir, 'pkg'), nested = join(pkg, 'sub/deeper');
+    await writeFile(pkg, 'verified file');
+    const baseline = await fx.targetChanges.captureSnapshotTree();
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: 'fixture', epochBaselineTreeOid: baseline });
+    await rm(pkg); await mkdir(nested, { recursive: true }); await writeFile(join(nested, 'file'), 'integrated');
+    await fx.checkpoint.recordIntegratedReceipt({ epochIndex: 0, kind: 'task', receiptId: 'r', planFingerprint: 'fixture',
+      baseTreeOid: baseline, integratedTreeOid: await fx.targetChanges.captureSnapshotTree(), changedPaths: ['pkg', 'pkg/sub/deeper/file'], taskIds: ['t'], executionRefs: [], recordedAt: 'now' });
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+    const run = async (resume: 'epoch' | 'integrated') => {
+      const rt = createStubRuntime(); await rt.initialize({ configPath: fx.configPath, resume, silentConsole: true }); return rt.run();
+    };
+    if (fault === 'interrupted') {
+      const rmdir = fs.rmdir.bind(fs);
+      const stop = vi.spyOn(fs, 'rmdir').mockImplementation(async (...args) => {
+        await rmdir(...args); if (args[0] === nested) throw new Error('stop after removing verified-obsolete directory');
+      });
+      await expect(run('epoch')).rejects.toThrow(/stop after removing/);
+      stop.mockRestore();
+      await writeFile(join(pkg, 'operator'), 'preserve');
+      await expect(run('integrated')).rejects.toThrow(/Unexpected user edits/);
+      expect(await readFile(join(pkg, 'operator'), 'utf8')).toBe('preserve');
+      await rm(join(pkg, 'operator'));
+      await run('integrated');
+    } else await run('epoch');
+    expect(await readFile(pkg, 'utf8')).toBe('verified file');
+    expect((await fx.checkpoint.peek())?.openEpochRecovery).toBeUndefined();
+  });
+
+  it('refuses incompatible custody devices before persisting rewind intent and permits integrated resume', async () => {
+    const fx = await setupRuntimeFixture({ gitEnabled: false });
+    const baseline = await fx.targetChanges.captureSnapshotTree();
+    await fx.checkpoint.load('dual-recovery-test', { fresh: true });
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: 'fixture', epochBaselineTreeOid: baseline });
+    await writeFile(join(fx.targetDir, 'work'), 'integrated');
+    await fx.checkpoint.recordIntegratedReceipt({ epochIndex: 0, kind: 'task', receiptId: 'r', planFingerprint: 'fixture',
+      baseTreeOid: baseline, integratedTreeOid: await fx.targetChanges.captureSnapshotTree(), changedPaths: ['work'], taskIds: ['t'], executionRefs: [], recordedAt: 'now' });
+    const before = await readFile(fx.paths.checkpointFile);
+    const stat = fs.stat.bind(fs);
+    vi.spyOn(fs, 'stat').mockImplementation(async (...args) => {
+      const info = await stat(...args);
+      if (args[0] === fx.targetDir) Object.defineProperty(info, 'dev', { value: -1 });
+      return info;
+    });
+    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
+    const rt = createStubRuntime();
+    await rt.initialize({ configPath: fx.configPath, resume: 'epoch', silentConsole: true });
+    await expect(rt.run()).rejects.toThrow(/same filesystem/);
+    expect(await readFile(fx.paths.checkpointFile)).toEqual(before);
+    expect(await fx.targetChanges.inspectPending()).toBeUndefined();
+    await rt.initialize({ configPath: fx.configPath, resume: 'integrated', silentConsole: true });
+    expect((await rt.run()).success).toBe(true);
+    expect(await readFile(join(fx.targetDir, 'work'), 'utf8')).toBe('integrated');
+  });
+
   it.each(['staged', 'branch', 'identity'])('checks %s before accepting an otherwise matching pending working tree', async (drift) => {
     const fx = await setupRuntimeFixture({ gitEnabled: true });
     await fx.checkpoint.load('dual-recovery-test', { fresh: true, expectedIdentity: {
