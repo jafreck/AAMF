@@ -21,7 +21,13 @@ import { hasScenarioCapability } from '../agents/registry.js';
 import type { ScenarioPromptCatalog, ScenarioPrompt } from '../agents/prompt-catalog.js';
 import type { Logger } from '../logging/logger.js';
 import { abortableSleep, withProcessSignal } from '../util/process.js';
+import { resolve } from 'node:path';
 import { buildRuntimePaths } from './runtime-paths.js';
+import { isPathInsideRoot } from './target-change-set.js';
+import {
+  WorkspaceIsolationError,
+  assertBackendIsolationEnforceable,
+} from './workspace-isolation.js';
 import {
   AamfCopilotBackend,
   PHASE4_EXCLUDED_LORE_TOOLS,
@@ -121,7 +127,8 @@ export function toFrameworkInvocation(inv: AgentInvocation): FrameworkInvocation
   if (inv.extensions?.mcpConfig && hasScenarioCapability(inv.agent, 'source-kb')) {
     mcpServers = { 'aamf-kb': { type: 'http', url: inv.extensions.mcpConfig.url } };
   }
-  if (inv.extensions?.targetMcpConfig && hasScenarioCapability(inv.agent, 'target-kb')) {
+  const allowSharedTargetKb = !inv.extensions?.isolation?.disableSharedTargetKb;
+  if (allowSharedTargetKb && inv.extensions?.targetMcpConfig && hasScenarioCapability(inv.agent, 'target-kb')) {
     mcpServers = { ...mcpServers, 'aamf-kb-target': { type: 'http', url: inv.extensions.targetMcpConfig.url } };
   }
 
@@ -135,6 +142,7 @@ export function toFrameworkInvocation(inv: AgentInvocation): FrameworkInvocation
     modelOverride: inv.modelOverride,
     ...(inv.effortOverride ? { effortOverride: inv.effortOverride } : {}),
     ...(inv.contextOverride !== undefined ? { contextOverride: inv.contextOverride } : {}),
+    ...(inv.extensions?.isolation ? { isolation: inv.extensions.isolation } : {}),
     ...(mcpServers ? { mcpServers } : {}),
   } as FrameworkInvocation;
 }
@@ -221,6 +229,7 @@ function launcherSleep(ms: number, signal?: AbortSignal): Promise<void> {
 export class AgentLauncher {
   private initialized = false;
   private readonly frameworkLauncher: FrameworkAgentLauncher;
+  private readonly activeBackend: AgentBackend & { supportsWorkspaceIsolation?: boolean };
   private readonly rateLimitGate: RateLimitGate;
   private readonly logDir: string;
   private readonly now: () => number;
@@ -255,6 +264,7 @@ export class AgentLauncher {
         : new AamfCopilotBackend(runtimeConfig, adaptedLogger, promptCatalog)
     );
 
+    this.activeBackend = backend as AgentBackend & { supportsWorkspaceIsolation?: boolean };
     this.frameworkLauncher = new FrameworkAgentLauncher(runtimeConfig, adaptedLogger, {
       backend,
       rateLimitGate: this.rateLimitGate,
@@ -310,12 +320,32 @@ export class AgentLauncher {
     if (invocation.workItemId) invLogger.setTaskId(invocation.workItemId);
     invLogger.setPhase(invocation.phase);
 
-    const outputBaseline = await snapshotOutputFiles(invocation.contextPath, this.projectRoot);
+    const effectiveWorkDir = invocation.extensions?.workingDirectory ?? this.projectRoot;
+    const isolation = invocation.extensions?.isolation;
+    if (isolation?.enforced) {
+      const workDirAbs = resolve(effectiveWorkDir);
+      const wsRootAbs = resolve(isolation.workspaceRoot);
+      if (workDirAbs !== wsRootAbs && !isPathInsideRoot(wsRootAbs, workDirAbs)) {
+        throw new WorkspaceIsolationError(
+          `Isolated worker working directory "${workDirAbs}" must reside inside workspaceRoot "${wsRootAbs}".`,
+        );
+      }
+      if (!(this.activeBackend instanceof AamfCopilotBackend) && !(this.activeBackend instanceof AamfClaudeBackend)) {
+        assertBackendIsolationEnforceable({
+          backendName: this.activeBackend.name ?? 'custom',
+          policy: isolation,
+          shellToolsEnabled: isolation.requiresShellExecution,
+          supportsEnforcedIsolation: this.activeBackend.supportsWorkspaceIsolation === true,
+        });
+      }
+    }
+
+    const outputBaseline = await snapshotOutputFiles(invocation.contextPath, effectiveWorkDir);
 
     // Delegate launch gating, pacing, and CLI process execution to Cadre
     const fwInvocation = toFrameworkInvocation(invocation);
     const fwResult = await withProcessSignal(
-      scopedSignal => this.frameworkLauncher.launchAgent(fwInvocation, this.projectRoot, { signal: scopedSignal }),
+      scopedSignal => this.frameworkLauncher.launchAgent(fwInvocation, effectiveWorkDir, { signal: scopedSignal }),
       signal,
     );
 
@@ -359,14 +389,14 @@ export class AgentLauncher {
     const detectedOutputFiles = await detectOutputFiles(
       invocation.contextPath,
       outputBaseline,
-      this.projectRoot,
+      effectiveWorkDir,
     );
     agentResult.extensions.outputFiles = await attributeDeclaredTestOutputs(
       invocation.contextPath,
       invocation.agent,
       stdoutForParsing,
       detectedOutputFiles,
-      this.projectRoot,
+      effectiveWorkDir,
     );
 
     // Copilot event summary & telemetry

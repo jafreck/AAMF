@@ -28,6 +28,7 @@ import { MetricsCollector } from '../observability/metrics-collector.js';
 import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
 import { TransitionSetupError } from './checked-tree-transition.js';
+import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
 import { FlowRunner, type FlowLifecycleEvent, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
 import {
   createMigrationFlow,
@@ -363,7 +364,19 @@ export class MigrationRuntime {
       ...(this.dryRun ? { readOnly: true } : { fresh: !this.resume && !impliedResume, reuseKb: this.config.kb.reuse }),
       ...(expectedIdentity ? { expectedIdentity } : {}),
     });
-    if (startupTargetChanges) recoveredBeforeLoad = await startupTargetChanges.recoverPending();
+    if (startupTargetChanges) {
+      const wal = await startupTargetChanges.inspectPending();
+      if (wal?.provisional) {
+        const state = this.checkpoint.getState();
+        const open = state.openEpochRecovery;
+        if (!open || open.epochIndex !== wal.provisional.epochIndex || open.planFingerprint !== wal.provisional.planFingerprint ||
+            (state.frozenEpochPlan && computeEpochPlanFingerprint(state.frozenEpochPlan) !== open.planFingerprint) ||
+            (wal.status === 'active' && wal.baselineTree !== open.integratedTreeOid)) {
+          throw new RecoveryAnchorIntegrityError(`Pending ${wal.scopeId} no longer matches its durable epoch. Restore the matching checkpoint before resuming.`);
+        }
+      }
+      recoveredBeforeLoad = await startupTargetChanges.recoverPending();
+    }
     if (
       recoveredBeforeLoad?.outcome === 'rolled-back' &&
       (this.resume || impliedResume)
@@ -518,8 +531,10 @@ export class MigrationRuntime {
         recoveredBeforeLoad.outcome === 'published-pending-release')
     ) {
       const midEpochBatchMatch = /^phase-4-epoch-(\d+)-batch-(\d+)$/.exec(recoveredBeforeLoad.scopeId);
+      const midEpochTaskMatch = /^phase-4-epoch-(\d+)-task-(.+)$/.exec(recoveredBeforeLoad.scopeId);
       const fullPhase4EpochMatch = /^phase-4-epoch-(\d+)$/.exec(recoveredBeforeLoad.scopeId);
       const isMidEpochBatch = Boolean(midEpochBatchMatch);
+      const isMidEpochTask = Boolean(midEpochTaskMatch);
       const isFullPhase4Epoch = Boolean(fullPhase4EpochMatch);
       if (
         recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&
@@ -533,7 +548,41 @@ export class MigrationRuntime {
       }
       const resuming = Boolean(this.resume || impliedResume);
       if (resuming) {
-        if (isMidEpochBatch) {
+        if (recoveredBeforeLoad.entry.provisional) {
+          await checkpointProvisionalAcceptance(this.checkpoint, recoveredBeforeLoad.entry);
+        } else if (/^phase-4-epoch-\d+-repair-/.test(recoveredBeforeLoad.scopeId)) {
+          throw new RecoveryAnchorIntegrityError(`Cannot certify legacy repair ${recoveredBeforeLoad.scopeId} without durable repair intent. Restore the matching pre-repair backup.`);
+        } else if (isMidEpochTask) {
+          if (this.fromPhase === undefined || this.fromPhase > 4) {
+            const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
+            if (recoveredBeforeLoad.entry.candidateTree) {
+              const cpState = this.checkpoint.getState();
+              const planFingerprint = cpState.frozenEpochPlan && cpState.frozenEpochPlan.length > 0
+                ? computeEpochPlanFingerprint(cpState.frozenEpochPlan)
+                : cpState.openEpochRecovery?.planFingerprint ?? cpState.verifiedEpochAnchor?.planFingerprint;
+              if (planFingerprint) {
+                await this.checkpoint.recordIntegratedReceipt({
+                  receiptId: recoveredBeforeLoad.scopeId,
+                  kind: 'task',
+                  epochIndex: Number(midEpochTaskMatch![1]),
+                  planFingerprint,
+                  baseTreeOid: recoveredBeforeLoad.entry.baselineTree,
+                  integratedTreeOid: recoveredBeforeLoad.entry.candidateTree,
+                  changedPaths: recoveredBeforeLoad.entry.changedPaths ?? [],
+                  taskIds: recoveredBeforeLoad.taskIds,
+                  executionRefs: completionRef ? [completionRef] : [],
+                  recordedAt: new Date().toISOString(),
+                });
+              } else {
+                cpState.acceptedWorkingTreeOid = recoveredBeforeLoad.entry.candidateTree;
+                await this.checkpoint.save(cpState);
+              }
+            }
+            if (completionRef) {
+              await this.checkpoint.recordCompletedExecution(completionRef);
+            }
+          }
+        } else if (isMidEpochBatch) {
           if (this.fromPhase === undefined || this.fromPhase > 4) {
             const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
             if (recoveredBeforeLoad.entry.candidateTree) {
@@ -1219,6 +1268,7 @@ export class MigrationRuntime {
     targetChanges?: TargetChangeSetManager,
   ): Promise<void> {
     const { scopeId } = recovery;
+    if (recovery.outcome === 'rolled-back' && recovery.entry.provisional?.kind === 'repair') return;
     const isFullPhase4Epoch = /^phase-4-epoch-\d+$/.test(scopeId);
     const hasScopedPostBatchPrefixes =
       recovery.outcome === 'rolled-back' &&

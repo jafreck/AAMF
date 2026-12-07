@@ -87,7 +87,7 @@ export interface IntegratedReceipt {
   /** Unique receipt ID (e.g. batch scopeId or task integration ID). */
   receiptId: string;
   /** Kind of integrated unit ('batch' in staged mode; 'task' in isolated/ready-dag mode). */
-  kind: 'batch' | 'task';
+  kind: 'batch' | 'task' | 'repair';
   /** Epoch index this receipt belongs to. */
   epochIndex: number;
   /** Plan fingerprint tying this receipt to the frozen epoch plan. */
@@ -98,6 +98,10 @@ export interface IntegratedReceipt {
   integratedTreeOid: string;
   /** Managed paths changed by this receipt (relative to targetRoot). */
   changedPaths: string[];
+  /** Undefined means the verifier's target reads were unbounded, not an empty read set. */
+  validationPaths?: string[];
+  /** Most recent exact tree on which this task was reverified. */
+  validatedTreeOid?: string;
   /** Task IDs provably integrated by this receipt (NOT yet completedTasks). */
   taskIds: string[];
   /** Native Cadre execution refs provably satisfied by this receipt. */
@@ -106,6 +110,10 @@ export interface IntegratedReceipt {
   batchIndex?: number;
   /** ISO timestamp when receipt was durably recorded. */
   recordedAt: string;
+  /** True when a subsequent broad/shared exclusive repair invalidated this receipt and requires recheck. */
+  stale?: boolean;
+  /** ID of the exclusive repair that marked this receipt stale. */
+  invalidatedByRepairId?: string;
 }
 
 /** Pinned verified epoch baseline anchor (Phase 4 entry = epochIndex -1, or last verified epoch >= 0). */
@@ -1149,6 +1157,47 @@ export class CheckpointManager {
     open.updatedAt = now;
     state.acceptedWorkingTreeOid = normalizedReceipt.integratedTreeOid;
     await this.save(state);
+  }
+
+  /**
+   * Mark impacted open-epoch receipts as stale after an exclusive broad/shared repair
+   * and remove their tasks from `integratedTaskIds` unless covered by another valid receipt.
+   */
+  async invalidateIntegratedReceipts(
+    receiptIds: readonly string[],
+    repairId: string,
+  ): Promise<void> {
+    const state = this.getState();
+    const open = state.openEpochRecovery;
+    if (!open) return;
+    const targetIds = new Set(receiptIds);
+    const prefixes = new Set<string>();
+    for (const receipt of open.receipts) {
+      if (targetIds.has(receipt.receiptId) && !receipt.stale) {
+        receipt.stale = true;
+        receipt.invalidatedByRepairId = repairId;
+      }
+      if (targetIds.has(receipt.receiptId)) for (const ref of receipt.executionRefs) prefixes.add(ref.executionId);
+    }
+    const validTasks = new Set<string>();
+    for (const receipt of open.receipts) {
+      if (receipt.stale) continue;
+      for (const taskId of receipt.taskIds) {
+        validTasks.add(taskId);
+      }
+    }
+    open.integratedTaskIds = [...validTasks].sort();
+    open.updatedAt = new Date().toISOString();
+    const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
+    if (snapshot) {
+      const epochPrefix = `${snapshot.flowId}/epoch-${open.epochIndex}-`;
+      for (const id of [...snapshot.completedExecutionIds, ...Object.keys(snapshot.executionOutputs ?? {})]) {
+        if (id.startsWith(epochPrefix) && id !== epochPrefix + 'start') prefixes.add(id);
+      }
+    }
+    if (prefixes.size) {
+      await this.invalidateExecutionScope({ ownerPhase: 4, subflowKey: 'phase-4', executionPrefixes: [...prefixes] });
+    } else await this.save(state);
   }
 
   /** Clear open-epoch recovery state without modifying verifiedEpochAnchor or completedTasks. */

@@ -1,0 +1,171 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
+import { writeJson } from '../util/fs.js';
+import type { TargetChangeSetManager } from './target-change-set.js';
+import {
+  WorkspaceIsolationError,
+  rebasePayloadForWorkspace,
+  rebaseTargetPathString,
+  type IsolationEnforcementMode,
+  type WorkspaceIsolationPolicy,
+} from './workspace-isolation.js';
+
+export interface IsolatedTaskWorkspace {
+  readonly workspaceId: string;
+  readonly taskId: string;
+  readonly baseTreeOid: string;
+  readonly rootDir: string;
+  readonly targetDir: string;
+  readonly artifactsDir: string;
+  readonly canonicalTargetRoot: string;
+  readonly readOnlySourceRoot: string;
+  /** Capture the current managed tree of this private workspace into the shadow-Git store. */
+  captureTree(): Promise<string>;
+  /**
+   * Rebase an assembled agent context JSON file (paths, outputPath, inputFiles,
+   * config.target.outputPath, payload) into this private workspace and write it
+   * under `workspace.artifactsDir`.
+   */
+  rebaseContextFile(
+    sourceContextPath: string,
+    sourceOutputPath?: string,
+  ): Promise<{ contextPath: string; outputPath: string }>;
+  /** Build an enforced WorkspaceIsolationPolicy for launching an agent in this workspace. */
+  createIsolationPolicy(options: {
+    requiresShellExecution: boolean;
+    enforcementMode?: IsolationEnforcementMode;
+  }): WorkspaceIsolationPolicy;
+  /** Remove this private workspace directory from disk. */
+  cleanup(): Promise<void>;
+}
+
+/**
+ * Manages private materialized target workspaces derived from pinned shadow-Git
+ * trees under AAMF's state directory. Never creates Git branches or worktrees
+ * inside the user's real repository.
+ */
+export class IsolatedWorkspaceManager {
+  private readonly workspacesRoot: string;
+
+  constructor(
+    private readonly targetChanges: TargetChangeSetManager,
+    stateDir: string,
+    private readonly canonicalTargetRoot: string,
+    private readonly readOnlySourceRoot: string,
+  ) {
+    this.workspacesRoot = resolve(stateDir, 'workspaces');
+  }
+
+  /**
+   * Materialize a new private target workspace from a pinned shadow-Git tree OID.
+   */
+  async createWorkspace(
+    taskId: string,
+    baseTreeOid: string,
+  ): Promise<IsolatedTaskWorkspace> {
+    if (!(await this.targetChanges.hasTreeObject(baseTreeOid))) {
+      throw new WorkspaceIsolationError(
+        `Cannot materialize isolated workspace for task "${taskId}": pinned shadow-Git tree ${baseTreeOid} does not exist.`,
+      );
+    }
+
+    const safeTaskSlug = taskId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const workspaceId = `${safeTaskSlug}-${randomUUID().slice(0, 8)}`;
+    const rootDir = join(this.workspacesRoot, workspaceId);
+    const targetDir = join(rootDir, 'target');
+    const artifactsDir = join(rootDir, 'artifacts');
+
+    await this.targetChanges.materializeTreeToDirectory(baseTreeOid, targetDir);
+    await mkdir(artifactsDir, { recursive: true });
+
+    const canonicalAbs = resolve(this.canonicalTargetRoot);
+    const sourceAbs = resolve(this.readOnlySourceRoot);
+    const targetChanges = this.targetChanges;
+
+    return {
+      workspaceId,
+      taskId,
+      baseTreeOid,
+      rootDir,
+      targetDir,
+      artifactsDir,
+      canonicalTargetRoot: canonicalAbs,
+      readOnlySourceRoot: sourceAbs,
+
+      async captureTree(): Promise<string> {
+        return targetChanges.captureSnapshotTreeFrom(targetDir);
+      },
+
+      async rebaseContextFile(
+        sourceContextPath: string,
+        sourceOutputPath?: string,
+      ): Promise<{ contextPath: string; outputPath: string }> {
+        const raw = await readFile(sourceContextPath, 'utf-8');
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const rebased = rebasePayloadForWorkspace(parsed, canonicalAbs, targetDir);
+
+        // Ensure config.target.outputPath explicitly points to the private workspace target
+        if (
+          rebased.config &&
+          typeof rebased.config === 'object' &&
+          (rebased.config as Record<string, unknown>).target &&
+          typeof (rebased.config as Record<string, unknown>).target === 'object'
+        ) {
+          ((rebased.config as Record<string, unknown>).target as Record<string, unknown>).outputPath = targetDir;
+        }
+
+        // Rebase outputPath into private workspace (targetDir if inside canonical target, else artifactsDir)
+        const originalOutput = typeof parsed.outputPath === 'string'
+          ? parsed.outputPath
+          : sourceOutputPath;
+        let rebasedOutputPath = targetDir;
+        if (originalOutput) {
+          const maybeTargetRebased = rebaseTargetPathString(originalOutput, canonicalAbs, targetDir);
+          if (maybeTargetRebased !== originalOutput) {
+            rebasedOutputPath = maybeTargetRebased;
+          } else {
+            rebasedOutputPath = join(artifactsDir, basename(originalOutput));
+          }
+          if (typeof rebased.outputPath === 'string') {
+            rebased.outputPath = rebasedOutputPath;
+          }
+        }
+
+        await mkdir(artifactsDir, { recursive: true });
+        const rebasedContextPath = join(artifactsDir, basename(sourceContextPath));
+        await writeJson(rebasedContextPath, rebased);
+        return {
+          contextPath: rebasedContextPath,
+          outputPath: rebasedOutputPath,
+        };
+      },
+
+      createIsolationPolicy(options: {
+        requiresShellExecution: boolean;
+        enforcementMode?: IsolationEnforcementMode;
+      }): WorkspaceIsolationPolicy {
+        return {
+          enforced: true,
+          workspaceRoot: rootDir,
+          workspaceTargetDir: targetDir,
+          workspaceArtifactsDir: artifactsDir,
+          canonicalTargetRoot: canonicalAbs,
+          readOnlySourceRoot: sourceAbs,
+          disableSharedTargetKb: true,
+          requiresShellExecution: options.requiresShellExecution,
+          ...(options.enforcementMode ? { enforcementMode: options.enforcementMode } : {}),
+        };
+      },
+
+      async cleanup(): Promise<void> {
+        await rm(rootDir, { recursive: true, force: true });
+      },
+    };
+  }
+
+  /** Remove all stale workspace directories under `state/workspaces`. */
+  async cleanupAll(): Promise<void> {
+    await rm(this.workspacesRoot, { recursive: true, force: true });
+  }
+}
