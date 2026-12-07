@@ -50,6 +50,7 @@ export async function runCommand(
   command: string,
   taskId: string,
   signal: AbortSignal = ctx.signal,
+  cwd: string = ctx.config.target.outputPath,
 ): Promise<CommandExecutionResult> {
   if (ctx.phase4Snapshot) {
     if (label === 'build') ctx.phase4Snapshot.buildCommandRuns++;
@@ -65,10 +66,10 @@ export async function runCommand(
       const resolvedPath = ctx.launcher.getResolvedPath()
         ?? await resolveCommandPath(ctx.config.environment);
       const result = await spawnWithTimeout('sh', ['-c', command], {
-        cwd: ctx.config.target.outputPath,
+        cwd,
         timeout,
         signal,
-        env: { ...process.env, ...(resolvedPath ? { PATH: resolvedPath } : {}) },
+        env: { ...process.env, ...(cwd !== ctx.config.target.outputPath ? { AAMF_TARGET_PATH: cwd } : {}), ...(resolvedPath ? { PATH: resolvedPath } : {}) },
       });
 
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');

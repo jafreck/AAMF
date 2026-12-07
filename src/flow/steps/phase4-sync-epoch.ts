@@ -19,10 +19,9 @@ import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt } from '../..
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { IsolatedWorkspaceManager } from '../../core/isolated-workspace.js';
-import { resolveCommandPath, spawnWithTimeout } from '../../util/process.js';
 import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
-import { requireHistoricalProof } from '../../core/epoch-history.js';
+import { EpochContractScope, historicalProof, reusableHistoricalInputs } from '../../core/epoch-history.js';
 import { captureStubContract, preservesStubContract, type StubContract } from '../../core/stub-contract.js';
 import { RecoveryAnchorIntegrityError, type EpochSeal } from '../../core/target-change-set.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
@@ -290,6 +289,7 @@ export async function runEpochValidation(
     tasks?: MigrationTask[];
     totalCompilationUnits?: number;
     fullWorkspace?: boolean;
+    attestWorkspaceTest?: boolean;
   },
   signal: AbortSignal,
 ): Promise<EpochValidationResult> {
@@ -329,7 +329,7 @@ export async function runEpochValidation(
     useUnitScoped = totalUnits > affectedUnits.length;
   }
 
-  const checks: Array<{ label: 'build' | 'lint' | 'test'; command: string; taskId: string }> = [];
+  const checks: Array<{ label: 'build' | 'lint' | 'test'; command: string; taskId: string; workspaceTest?: boolean }> = [];
 
   if (runBuild) {
     if (useUnitScoped && ctx.config.target.unitBuildCommand) {
@@ -358,18 +358,25 @@ export async function runEpochValidation(
           taskId: `${options.taskId}-${unitId}`,
         });
       }
-    } else if (ctx.config.target.testCommand) {
-      checks.push({ label: 'test', command: ctx.config.target.testCommand, taskId: options.taskId });
+    }
+    if (ctx.config.target.testCommand && (options.attestWorkspaceTest || !useUnitScoped || !ctx.config.target.unitTestCommand)) {
+      const existing = checks.find(check => check.label === 'test' && check.command === ctx.config.target.testCommand);
+      if (existing) existing.workspaceTest = true;
+      else checks.push({ label: 'test', command: ctx.config.target.testCommand, taskId: options.taskId, workspaceTest: true });
     }
   }
 
+  let workspaceTestTreeOid: string | undefined;
   for (const check of checks) {
+    const tree = options.attestWorkspaceTest && check.workspaceTest
+      ? await ctx.targetChanges.captureSnapshotTree() : undefined;
     const result = await runCommand(ctx, check.label, check.command, check.taskId, signal);
     if (!result.success) {
       return { success: false, failedLabel: check.label, failedCommand: check.command, failure: result };
     }
+    if (tree && await ctx.targetChanges.matchesSnapshotTree(tree)) workspaceTestTreeOid = tree;
   }
-  return { success: true };
+  return { success: true, ...(workspaceTestTreeOid ? { workspaceTestTreeOid } : {}) };
 }
 
 function hasFailedDependencyInSet(
@@ -821,30 +828,31 @@ export function buildSyncEpochFlow(
         ctx.config.source.path,
       )
     : undefined;
+  const allEpochTasks = epochs.flatMap(ep => ep.tasks);
+  const contractScope = needsWorkers
+    ? new EpochContractScope(allEpochTasks, ctx.config.target.outputPath, ctx.config.languages, ctx.phase4TaskGraph?.compilationUnits)
+    : undefined;
   const singleWriter = needsWorkers
     ? new SingleWriterIntegrator(
         ctx.config.target.outputPath,
         ctx.paths.stateDir,
         ctx.targetChanges,
         ctx.checkpoint,
+        contractScope,
       )
     : undefined;
-  const allEpochTasks = epochs.flatMap(ep => ep.tasks);
   const taskById = new Map(allEpochTasks.map(t => [t.id, t]));
-  const verifyPinnedBuild = async (flow: MigrationFlowContext, tree: string, dir: string, taskId: string, signal: AbortSignal) => {
-    const command = flow.config.target.buildCommand;
-    if (!command) return { ok: false, error: `No configured build can validate changed stubs for ${taskId}` };
-    const path = flow.launcher.getResolvedPath() ?? await resolveCommandPath(flow.config.environment);
-    const result = await flow.buildLimiter(() => spawnWithTimeout('sh', ['-c', command], {
-      cwd: dir, timeout: flow.config.execution.commandTimeout, signal, env: { ...process.env, ...(path ? { PATH: path } : {}) },
-    }));
+  const verifyPinnedCommand = async (flow: MigrationFlowContext, tree: string, dir: string, taskId: string, signal: AbortSignal, kind: 'build' | 'test') => {
+    const command = kind === 'build' ? flow.config.target.buildCommand : flow.config.target.testCommand;
+    if (!command) return { ok: false, error: `No configured workspace ${kind} command for ${taskId}` };
+    const result = await runCommand(flow, kind, command, taskId, signal, dir);
     if (await flow.targetChanges.captureSnapshotTreeFrom(dir) !== tree) {
-      throw new RecoveryAnchorIntegrityError(`Combined-tree build changed managed files for ${taskId}. Configure build outputs outside managed source, or declare generated files as migration work.`);
+      throw new RecoveryAnchorIntegrityError(`Combined-tree ${kind} changed managed files for ${taskId}. Configure outputs outside managed source, or declare generated files as migration work.`);
     }
-    return result.exitCode === 0 && !result.killed ? { ok: true } :
-      { ok: false, error: `Combined-tree build revalidation failed (exit=${result.exitCode}): ${(result.stderr || result.stdout).slice(0, 400)}` };
+    return result.success ? { ok: true } : { ok: false, error: `${result.error}: ${(result.rawError ?? '').slice(0, 500)}` };
   };
   const checkedContracts = new Map<string, Promise<boolean>>();
+  const historicalParity = new Map<string, { tree: string; result: Promise<boolean> }>();
   const stubOrigin = (flow: MigrationFlowContext, task: MigrationTask): StubContract | undefined => {
     const state = flow.checkpoint.getState();
     const receipt = state.openEpochRecovery?.receipts.find(r => r.kind === 'task' && !r.stale && r.taskIds.includes(task.id));
@@ -877,7 +885,7 @@ export function buildSyncEpochFlow(
           const ws = await workspaceManager!.createWorkspace(task.id, tree);
           try {
             if (flow.config.target.buildCommand) {
-              const build = await verifyPinnedBuild(flow, tree, ws.targetDir, task.id, signal);
+              const build = await verifyPinnedCommand(flow, tree, ws.targetDir, task.id, signal, 'build');
               if (!build.ok) throw new RecoveryAnchorIntegrityError(`Historical task ${task.id} failed validation: ${build.error}`);
             }
             return preservesStubContract(origin, await captureStubContract(flow, task, ws, tree, signal));
@@ -893,6 +901,17 @@ export function buildSyncEpochFlow(
       if (await workspace.captureTree() !== tree) throw new RecoveryAnchorIntegrityError(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
       return passed;
     } finally { await workspace.cleanup(); }
+  };
+  const verifyHistorical = (flow: MigrationFlowContext, task: MigrationTask, tree: string, signal: AbortSignal) => {
+    if (isStubsTask(task)) return verifyTaskOnTree(flow, task, tree, signal);
+    const cached = historicalParity.get(task.id);
+    if (cached?.tree === tree) return cached.result;
+    assertBudgetAvailable(flow, PHASE.MIGRATION, 'Iterative Migration', `revalidating ${task.id}`);
+    const result = verifyTaskOnTree(flow, task, tree, signal);
+    historicalParity.set(task.id, { tree, result });
+    const forget = () => { if (historicalParity.get(task.id)?.result === result) historicalParity.delete(task.id); };
+    void result.then(passed => { if (!passed) forget(); }, forget);
+    return result;
   };
   const totalCompilationUnits = new Set(
     allEpochTasks.map(t => t.compilationUnit).filter((u): u is string => Boolean(u)),
@@ -968,6 +987,8 @@ export function buildSyncEpochFlow(
     // non-periodic per-unit completion epochs) may use unit-scoped build/test
     // commands when tasks touch a strict subset of units.
     const fullWorkspaceValidation = isLastEpoch || (testEveryN > 1 && isPeriodicTestEpoch);
+    const needsWorkspaceRegression = (flow: MigrationFlowContext) => isReadyDag && Boolean(flow.config.target.testCommand &&
+      flow.checkpoint.getState().openEpochRecovery?.historicalValidation?.deferredTaskIds?.length);
 
     const idPrefix = `epoch-${e}`;
     const label = `Epoch ${e}`;
@@ -1143,28 +1164,52 @@ export function buildSyncEpochFlow(
     }));
 
     let postTasksGateId = tasksId;
-    const requireDependencyProofs = async (flow: MigrationFlowContext, task: MigrationTask, fingerprint: string) => {
-      const history = requireHistoricalProof(flow.checkpoint.getState(), e);
-      const openTree = flow.checkpoint.getState().openEpochRecovery?.integratedTreeOid;
-      if (openTree) {
-        const relevant = new Set([...history, ...task.dependencies]);
-        for (const id of relevant) {
-          const dependency = taskById.get(id);
-          if (dependency && isStubsTask(dependency) && !await verifyTaskOnTree(flow, dependency, openTree, flow.signal)) {
-            throw new RecoveryAnchorIntegrityError(`Cannot release ${task.id}: ${id}'s signature contract no longer holds.`);
-          }
-        }
-      }
+    const workspaceRegressions = new Map<string, Promise<void>>();
+    const checkWorkspaceBeforeRelease = (flow: MigrationFlowContext, tree: string, signal: AbortSignal) => {
+      const cached = workspaceRegressions.get(tree);
+      if (cached) return cached;
+      const check = (async () => {
+        const label = `epoch-${e}-dependencies-${tree.slice(0, 12)}`;
+        const ws = await workspaceManager!.createWorkspace(label, tree);
+        try {
+          const result = await verifyPinnedCommand(flow, tree, ws.targetDir, label, signal, 'test');
+          if (!result.ok) throw new RecoveryAnchorIntegrityError(`Cannot release dependents: workspace regression failed on ${tree}: ${result.error}`);
+        } finally { await ws.cleanup(); }
+      })();
+      workspaceRegressions.set(tree, check);
+      return check;
+    };
+    const requireDependencyProofs = async (flow: MigrationFlowContext, task: MigrationTask, fingerprint: string, dispatch: boolean) => {
+      const state = flow.checkpoint.getState(), proof = historicalProof(state, e);
+      const tree = state.openEpochRecovery?.integratedTreeOid;
+      if (!tree) throw new RecoveryAnchorIntegrityError(`Missing open epoch for ${task.id}.`);
       for (const dep of task.dependencies.filter(id => id !== task.id)) {
         const proved = epochTaskIdSet.has(dep) ? await hasDurableIntegratedReceipt(flow, e, fingerprint, dep)
-          : history.includes(dep);
+          : proof.ids.includes(dep);
         if (!proved || flow.checkpoint.isTaskQuarantined(dep)) throw new Error(`No durable predecessor result for ${task.id} dependency ${dep}`);
       }
+      if (dispatch) {
+        const deferred = new Set(proof.deferred);
+        const prerequisites = contractScope!.prerequisites(task.id);
+        const affected = flow.config.target.testCommand && [...prerequisites].some(id => deferred.has(id))
+          ? await contractScope!.affectedSince(state.verifiedEpochAnchor!, tree, flow.targetChanges) : undefined;
+        let needsRegression = false;
+        for (const id of prerequisites) {
+          const dep = taskById.get(id);
+          if (!dep || (!deferred.has(id) && !(isStubsTask(dep) && (proof.ids.includes(id) || task.dependencies.includes(id))))) continue;
+          if (!isStubsTask(dep) && affected && !affected.has(id)) { needsRegression = true; continue; }
+          if (!await verifyHistorical(flow, dep, tree, flow.signal)) {
+            throw new RecoveryAnchorIntegrityError(`Cannot release ${task.id}: prerequisite ${id} failed validation on its worker base.`);
+          }
+        }
+        if (needsRegression) await checkWorkspaceBeforeRelease(flow, tree, flow.signal);
+      }
+      return tree;
     };
     const requireEpochProofs = async (flow: MigrationFlowContext, active: readonly MigrationTask[]) => {
       const fingerprint = resolvePlanFingerprint(flow);
       for (const task of active) {
-        await requireDependencyProofs(flow, task, fingerprint);
+        await requireDependencyProofs(flow, task, fingerprint, false);
         if (!await hasDurableIntegratedReceipt(flow, e, fingerprint, task.id)) throw new Error(`Cannot close ${label}: no validated receipt for ${task.id}`);
       }
     };
@@ -1192,7 +1237,6 @@ export function buildSyncEpochFlow(
               return;
             }
             const planFingerprint = resolvePlanFingerprint(c.context);
-            await requireDependencyProofs(c.context, task, planFingerprint);
             if (await hasDurableIntegratedReceipt(c.context, e, planFingerprint, task.id)) {
               c.context.logger.info(
                 `${label}: skipping ${task.id} (durable matching integrated receipt present)`,
@@ -1213,10 +1257,8 @@ export function buildSyncEpochFlow(
 
             for (let attempt = 1; attempt <= maxIntegrationAttempts; attempt++) {
               assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `${task.id}`);
-              const cpState = c.context.checkpoint.getState();
-              const baseTreeOid = cpState.openEpochRecovery?.integratedTreeOid
-                ?? cpState.verifiedEpochAnchor?.treeOid
-                ?? await c.context.targetChanges.captureSnapshotTree();
+              // Use the very tree for which predecessor evidence was checked, even if a sibling publishes meanwhile.
+              const baseTreeOid = await requireDependencyProofs(c.context, task, planFingerprint, true);
 
               const ws = await workspaceManager!.createWorkspace(task.id, baseTreeOid);
               const isolatedOpts = {
@@ -1359,6 +1401,7 @@ export function buildSyncEpochFlow(
 
                 const stubContract = isStubsTask(task) ? await captureStubContract(c.context, task, ws, verifiedWorkerTreeOid, c.signal) : undefined;
                 const outcome = await singleWriter!.integrate({
+                  signal: c.signal,
                   taskId: task.id,
                   epochIndex: e,
                   planFingerprint,
@@ -1377,7 +1420,7 @@ export function buildSyncEpochFlow(
                   revalidateHistoricalTask: async (id, tree) => {
                     const historical = taskById.get(id);
                     if (!historical) throw new Error(`Historical task ${id} has no frozen task definition; restore the matching plan.`);
-                    return verifyTaskOnTree(c.context, historical, tree, c.signal);
+                    return verifyHistorical(c.context, historical, tree, c.signal);
                   },
                   revalidatePriorTask: async (receipt, tree) => {
                     for (const id of receipt.taskIds) {
@@ -1391,7 +1434,7 @@ export function buildSyncEpochFlow(
                     // must observe this image; generated managed sources are not accepted writes.
                     const buildCmd = c.context.config.target.buildCommand;
                     if (buildCmd) {
-                      const build = await verifyPinnedBuild(c.context, combinedTreeOid, checkDir, task.id, c.signal);
+                      const build = await verifyPinnedCommand(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'build');
                       if (!build.ok) return build;
                     }
 
@@ -2228,6 +2271,7 @@ export function buildSyncEpochFlow(
                   tasks: getEpochTestValidationTasks(c.context),
                   totalCompilationUnits,
                   fullWorkspace: fullWorkspaceValidation,
+                  attestWorkspaceTest: needsWorkspaceRegression(c.context),
                 },
                 c.signal,
               );
@@ -2285,6 +2329,7 @@ export function buildSyncEpochFlow(
                 tasks: validationTasks,
                 totalCompilationUnits,
                 fullWorkspace: fullWorkspaceValidation,
+                attestWorkspaceTest: needsWorkspaceRegression(c.context),
               },
               c.signal,
             );
@@ -2319,6 +2364,7 @@ export function buildSyncEpochFlow(
               summary: failureSummary,
             });
           }
+          return result;
         },
       }));
     }
@@ -2421,18 +2467,32 @@ export function buildSyncEpochFlow(
           if (!integratedTreeOid) throw new Error(`Cannot certify ${label} without a durable integration base.`);
           const candidateTreeOid = await c.context.targetChanges.captureSnapshotTree();
           const reverifiedTaskIds: string[] = [];
-          if (candidateTreeOid !== integratedTreeOid) {
-            // Test writers, convergence and milestone oracles all run inside the
-            // post-task WAL. Their changes may affect unbounded cross-epoch reads.
-            const ids = new Set([...activeTaskIds, ...cpBeforeCommit.completedTasks]);
-            for (const id of ids) {
-              const verifiedTask = taskById.get(id);
-              if (!verifiedTask || !await verifyTaskOnTree(c.context, verifiedTask, candidateTreeOid, c.signal)) {
-                throw new Error(`Cannot certify ${label}: final candidate failed parity for ${id}. No publication was accepted. ` +
-                  `Back up post-task edits, restore integrated tree ${integratedTreeOid} from the shadow store, then --resume.`);
-              }
-              reverifiedTaskIds.push(id);
+          const proof = historicalProof(cpBeforeCommit, e, perUnitOnly ? integratedTreeOid : undefined);
+          const changedAfterIntegration = candidateTreeOid !== integratedTreeOid;
+          const pending = changedAfterIntegration ? proof.ids : proof.deferred;
+          const toCheck = new Set(changedAfterIntegration ? activeTaskIds : []);
+          const workspaceCovered: string[] = [];
+          const gate = c.getStepOutput<EpochValidationResult>(testCheckId);
+          if (pending.length) {
+            const anchor = cpBeforeCommit.verifiedEpochAnchor!;
+            const affected = await contractScope!.affectedSince(anchor, candidateTreeOid, c.context.targetChanges);
+            const reusable = await reusableHistoricalInputs(anchor.validationInputs, candidateTreeOid, c.context.targetChanges);
+            for (const id of pending) {
+              const task = taskById.get(id);
+              if (!task) throw new RecoveryAnchorIntegrityError(`Missing historical definition for ${id}.`);
+              if (affected.has(id) || isStubsTask(task)) toCheck.add(id);
+              else if (reusable.has(id) || candidateTreeOid === anchor.treeOid) continue;
+              else if (gate?.success && gate.workspaceTestTreeOid === candidateTreeOid) workspaceCovered.push(id);
+              else toCheck.add(id);
             }
+          }
+          for (const id of toCheck) {
+            const task = taskById.get(id);
+            if (!task || !await verifyHistorical(c.context, task, candidateTreeOid, c.signal)) {
+              throw new Error(`Cannot certify ${label}: final candidate failed parity for ${id}. No publication was accepted. ` +
+                `Back up post-task edits, restore integrated tree ${integratedTreeOid} from the shadow store, then --resume.`);
+            }
+            reverifiedTaskIds.push(id);
           }
           const stubContractChecks: NonNullable<EpochSeal['stubContractChecks']> = {};
           for (const id of new Set([...activeTaskIds, ...cpBeforeCommit.completedTasks])) {
@@ -2445,6 +2505,7 @@ export function buildSyncEpochFlow(
             stubContractChecks[id] = { originTreeOid: origin.originTreeOid, verifierSha256: origin.witness?.sha256 };
           }
           epochSeal = { epochIndex: e, planFingerprint: resolvePlanFingerprint(c.context), integratedTreeOid, candidateTreeOid, stubContractChecks,
+            ...(workspaceCovered.length ? { workspaceRegression: { treeOid: candidateTreeOid, taskIds: workspaceCovered } } : {}),
             receipts: activeTaskIds.map(taskId => {
               const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
               if (!receipt) throw new Error(`Missing validated receipt for ${taskId} during ${label} seal.`);

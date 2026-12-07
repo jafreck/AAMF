@@ -1,8 +1,9 @@
 import { computeEpochPlanFingerprint, type CheckpointState, type OpenEpochRecoveryState } from './checkpoint.js';
-import { RecoveryAnchorIntegrityError, type TransactionJournalEntry } from './target-change-set.js';
-import { requireHistoricalProof } from './epoch-history.js';
+import { RecoveryAnchorIntegrityError, type TargetChangeSetManager, type TransactionJournalEntry } from './target-change-set.js';
+import { EpochContractScope, historicalProof, reusableHistoricalInputs } from './epoch-history.js';
 import { readJson } from '../util/fs.js';
-import type { MigrationTask } from '../agents/types.js';
+import type { CompilationUnit, MigrationTask } from '../agents/types.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
 
 /** Older seals had only a build-based historical stub flag. It cannot be
  * upgraded to signature evidence on a different tree during startup. */
@@ -33,7 +34,10 @@ export function requireCleanReceiptLineage(open: OpenEpochRecoveryState, exclude
 }
 
 /** Validate the durable completion proof BEFORE publication, task accounting or WAL release. */
-export function validateRecoveredEpoch(state: CheckpointState, entry: TransactionJournalEntry, epoch: number, readyDag: boolean): void {
+export async function validateRecoveredEpoch(
+  state: CheckpointState, entry: TransactionJournalEntry, epoch: number, readyDag: boolean,
+  inputs: { targetRoot: string; tasksFile: string; targetChanges: TargetChangeSetManager; customPacks?: LanguagePackOverrides; loadUnits: () => Promise<CompilationUnit[]> },
+): Promise<void> {
   const quarantined = new Set(state.quarantinedTasks?.map(q => q.taskId));
   const fail = (): never => { throw new RecoveryAnchorIntegrityError(`Inconsistent final epoch proof for ${entry.scopeId}; keeping the WAL. Restore a matching pre-seal backup before resuming.`); };
   if (entry.taskIds.some(id => quarantined.has(id))) fail();
@@ -61,15 +65,40 @@ export function validateRecoveredEpoch(state: CheckpointState, entry: Transactio
     const anchor = state.verifiedEpochAnchor;
     if (anchor?.epochIndex === epoch && anchor.treeOid === entry.candidateTree && anchor.planFingerprint === seal.planFingerprint &&
         entry.taskIds.every(id => state.completedTasks.includes(id))) return;
-    if (entry.taskIds.length === 0 && anchor?.treeOid === seal.integratedTreeOid) return;
-    return fail();
+    if (entry.taskIds.length || anchor?.treeOid !== seal.integratedTreeOid) return fail();
+  } else {
+    if (open.epochIndex !== epoch || open.planFingerprint !== seal.planFingerprint || open.integratedTreeOid !== seal.integratedTreeOid) fail();
+    requireCleanReceiptLineage(open, quarantined);
   }
-  if (open.epochIndex !== epoch || open.planFingerprint !== seal.planFingerprint || open.integratedTreeOid !== seal.integratedTreeOid) fail();
-  requireCleanReceiptLineage(open, quarantined);
-  const history = requireHistoricalProof(state, epoch);
-  if (seal.integratedTreeOid !== seal.candidateTreeOid && history.some(id => !seal.reverifiedTaskIds.includes(id))) fail();
+  const history = historicalProof(state, epoch, !entry.taskIds.length ? seal.integratedTreeOid : undefined);
+  const pending = seal.integratedTreeOid === seal.candidateTreeOid ? history.deferred : history.ids;
+  const remaining = pending.filter(id => !seal.reverifiedTaskIds.includes(id));
+  const regression = seal.workspaceRegression;
+  if (remaining.length || regression) {
+    const anchor = state.verifiedEpochAnchor;
+    if (!anchor) return fail();
+    const tasks = await readJson<MigrationTask[]>(inputs.tasksFile);
+    const scope = new EpochContractScope(tasks, inputs.targetRoot, inputs.customPacks, await inputs.loadUnits());
+    const affected = await scope.affectedSince(anchor, seal.candidateTreeOid, inputs.targetChanges);
+    const reusable = await reusableHistoricalInputs(anchor.validationInputs, seal.candidateTreeOid, inputs.targetChanges);
+    const covered = new Set(regression?.taskIds);
+    if (regression) {
+      const snap = state.subflowCheckpoints?.['phase-4']?.snapshot;
+      const output = snap?.executionOutputs[`${snap.flowId}/epoch-${epoch}-test-check`];
+      if (regression.treeOid !== seal.candidateTreeOid || !output || typeof output !== 'object' ||
+          !('success' in output) || output.success !== true ||
+          !('workspaceTestTreeOid' in output) || output.workspaceTestTreeOid !== regression.treeOid ||
+          covered.size !== regression.taskIds.length || regression.taskIds.some(id => !remaining.includes(id))) fail();
+    }
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    for (const id of remaining) {
+      const task = byId.get(id);
+      if (!task || task.name.startsWith('[stubs]') || affected.has(id) ||
+          (!covered.has(id) && !reusable.has(id) && seal.candidateTreeOid !== anchor.treeOid)) fail();
+    }
+  }
   for (const proof of seal.receipts) {
-    if (!open.receipts.some(r => r.kind === 'task' && !r.stale && r.epochIndex === epoch && r.planFingerprint === seal.planFingerprint &&
+    if (!open?.receipts.some(r => r.kind === 'task' && !r.stale && r.epochIndex === epoch && r.planFingerprint === seal.planFingerprint &&
         r.receiptId === proof.receiptId && r.taskIds.includes(proof.taskId))) fail();
     if (seal.integratedTreeOid !== seal.candidateTreeOid && !seal.reverifiedTaskIds.includes(proof.taskId)) fail();
   }
