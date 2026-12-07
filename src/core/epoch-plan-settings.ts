@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { MigrationConfig } from '../config/schema.js';
+import { resolveMigrationPolicy, type MigrationConfig } from '../config/schema.js';
 import { MIGRATION_FLOW_ID, SYNC_EPOCH_FLOW_ID } from '../flow/phase-registry.js';
 import { computeEpochPlanFingerprint, type CheckpointState, type FrozenEpochPlanMetadata } from './checkpoint.js';
 import { RecoveryAnchorIntegrityError } from './target-change-set.js';
@@ -29,6 +29,7 @@ const registrationsSchema = z.record(z.string().min(1), hashSchema);
 export type EpochPlanSemanticSettings = z.infer<typeof settingsSchema>;
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const defaultPolicyDigest = digest(resolveMigrationPolicy());
 const compareIds = ([a]: [string, unknown], [b]: [string, unknown]) => a < b ? -1 : a > b ? 1 : 0;
 const fingerprintRegistrations = (entries: Record<string, string>) =>
   digest(['aamf-stub-verifiers-v1', Object.entries(entries).sort(compareIds)]);
@@ -47,12 +48,17 @@ function commandFingerprint(config: MigrationConfig): string {
 export function epochPlanSettings(config: MigrationConfig): EpochPlanSemanticSettings {
   const m = config.pipeline.migration;
   const stubVerifierFingerprintV1 = fingerprintRegistrations(stubVerifierRegistrations(config));
+  const validationInputs: unknown[] = ['aamf-epoch-validation-v2', commandFingerprint(config), stubVerifierFingerprintV1];
+  const policy = resolveMigrationPolicy(config);
+  const packs = Object.entries(config.languages ?? {}).sort(compareIds);
+  // Keep the existing proof for runs with the original policy and built-in packs.
+  if (packs.length || digest(policy) !== defaultPolicyDigest) validationInputs.push(policy, packs);
   return {
     ...m.epochs, maxParallelAgents: config.execution.maxParallelAgents, maxRetriesPerTask: config.execution.maxRetriesPerTask,
     buildConcurrency: config.execution.buildConcurrency, testWriterScope: m.testWriterScope, qualityPolicy: m.qualityPolicy,
     minorRepass: m.minorRepass, onTaskExhaustion: m.onTaskExhaustion, parityVerifierExecute: m.parityVerifierExecute ?? false,
     stubVerifierFingerprintV1,
-    validationFingerprint: digest(['aamf-epoch-validation-v2', commandFingerprint(config), stubVerifierFingerprintV1]),
+    validationFingerprint: digest(validationInputs),
   };
 }
 

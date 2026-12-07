@@ -1,1 +1,1 @@
-**Check the inlined `Project Guidance` section (or `guidance` array in `context.json`).** If present, these are user-provided migration directives that you MUST follow. They take precedence over default heuristics.
+**Check the inlined `Project Guidance` and `Migration Policy` sections (or `guidance` and `policy` in `context.json`).** If present, these are user-provided migration directives and structured policy constraints that you MUST follow. They take precedence over default heuristics.

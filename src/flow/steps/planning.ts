@@ -37,7 +37,7 @@ import {
 } from './shared.js';
 import { atomicWrite, ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
-import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import { syncTargetModuleTree } from '../../languages/index.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
 import {
   coalescePostContractTasks,
@@ -205,6 +205,7 @@ export async function runPhase3Reproject(
       targetLanguage: ctx.config.target.language,
       outputPath: ctx.config.target.outputPath,
       compilationUnits: units,
+      customPacks: ctx.config.languages,
     });
     for (const excluded of graphResult.excludedWeakTypeEdges ?? []) {
       const sampleText = excluded.samples.length > 0 ? ` (${excluded.samples.join(', ')})` : '';
@@ -272,6 +273,11 @@ export async function runPhase3Scaffold(
         projectName: ctx.config.projectName,
         compilationUnits: units,
         buildCommand: ctx.config.target.buildCommand,
+        customPacks: ctx.config.languages,
+        compilationUnitsFile,
+        resolvedPath: ctx.launcher.getResolvedPath(),
+        commandTimeoutMs: ctx.config.execution.commandTimeout || ctx.config.agent.timeout,
+        signal: flowCtx.signal,
       }, ctx.logger);
 
       if (ctx.config.target.buildCommand) {
@@ -732,6 +738,7 @@ export async function buildPhase3ContractsSubflow(
               innerCtx.config.target.language,
               innerCtx.config.target.outputPath,
               innerCtx.logger,
+              undefined, innerCtx.config.languages,
             );
             for (const file of syncResult.filesUpdated) modifiedFiles.add(file);
 
@@ -907,6 +914,7 @@ export async function buildPhase3ContractsSubflow(
           targetLanguage: innerCtx.config.target.language,
           sourceRoot: canonicalSourceRoot,
           outputPath: innerCtx.config.target.outputPath,
+          customPacks: innerCtx.config.languages,
         });
         const coalesced = coalescePostContractTasks({
           tasks: remapped.tasks,

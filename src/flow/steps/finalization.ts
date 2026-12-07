@@ -23,7 +23,7 @@ import { E2eSuiteBriefSchema, E2eTestCrafterSchema } from '../../agents/registry
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
-import { syncTransactionAddedTargetModules } from '../../core/rust-module-sync.js';
+import { syncTransactionAddedTargetModules } from '../../languages/index.js';
 import { RetryExecutor } from '../../execution/retry.js';
 import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import {
@@ -222,6 +222,7 @@ export async function buildE2eSuiteBatchesSubflow(
             innerCtx.config.target.outputPath,
             innerCtx.targetChanges,
             innerCtx.logger,
+            innerCtx.config.languages,
           );
 
           await runPhase6BatchVerificationGates(

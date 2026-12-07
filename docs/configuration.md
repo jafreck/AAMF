@@ -139,6 +139,42 @@ All configuration objects use strict validation — unknown or misspelled keys f
 |-------|------|---------|-------------|
 | `projectName` | `string` (`/^[a-z0-9-]+$/`) | *required* | Unique kebab-case identifier for this migration. Used under `.aamf/migration/{projectName}/`. |
 | `guidance` | `string[]` | — | Freeform migration directives injected into every agent's context JSON (e.g. prohibited wrapper libraries, native-port constraints). Takes precedence over default heuristics. |
+| `policy` | `object` | — | Structured migration policy steering migration posture, FFI rules, API compatibility, waiver enforcement, dependency constraints, and non-functional requirements. |
+| `languages` | `Record<string, LanguagePackOverride>` | — | Optional declarative language packs that extend or override built-in target language conventions, or add brand-new languages (extensions, layouts, manifests, barrels, excludes, `.gitignore`, `scaffoldCommand`, and prompt hints) without modifying AAMF source. |
+
+#### Migration Policy (`policy`)
+
+Optional structured contract compiled into scenario prompts, injected into agent contexts, and enforced at runtime. When omitted, defaults preserve AAMF's native-rewrite idiomatic behavior (`style: 'native-rewrite'`, `ffi: 'forbid'`, `apiCompatibility: 'idiomatic'`, `waivers: 'allow-constraint-impossible'`).
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `policy.style` | `'native-rewrite' \| 'idiomatic-redesign' \| 'safe-bindings' \| 'incremental-strangler' \| 'framework-upgrade'` | `'native-rewrite'` | High-level migration posture governing generation and parity expectations. |
+| `policy.ffi` | `'forbid' \| 'allow-internal' \| 'allow'` | derived from `style` | FFI/wrapper policy. Defaults to `'allow-internal'` for `safe-bindings`, `'allow'` for `incremental-strangler`, and `'forbid'` otherwise. |
+| `policy.apiCompatibility` | `'idiomatic' \| 'strict' \| 'contract-defined'` | `'idiomatic'` | Target API surface posture (`idiomatic` adapts signatures naturally, `strict` preserves source API shapes closely, `contract-defined` enforces Phase 3.5 `interface-contracts.md`). |
+| `policy.waivers` | `'allow-constraint-impossible' \| 'record-and-report' \| 'disallow'` | `'allow-constraint-impossible'` | Controls whether `parity-failure-resolver` may self-adjudicate constraint-impossible gaps via `scopeReduced: true`. Setting `'disallow'` causes the runtime to reject `scopeReduced: true` waivers in Phases 4 and 5; `'record-and-report'` logs `[WAIVER]` warnings prominently. |
+| `policy.prohibitedDependencies` | `string[]` | `[]` | Packages, crates, or libraries explicitly prohibited in the target codebase. |
+| `policy.allowedDependencies` | `string[]` | — | Optional allowlist of permitted external dependencies in the target codebase. |
+| `policy.nonFunctionalRequirements` | `string[]` | `[]` | Explicit non-functional requirements (latency, memory, zero-`unsafe`, binary format compatibility, etc.) surfaced to migrators and verifiers. |
+
+#### Language Packs (`languages`)
+
+AAMF ships with a unified Language Pack registry (`src/languages/`) covering built-in languages (`rust`, `csharp`, `go`, `typescript`, `javascript`, `python`, `java`, `kotlin`, `swift`, `cpp`, `c`, `ruby`, `php`, `scala`, `elixir`, `haskell`, `zig`, `dart`, `lua`, `r`, `objective-c`) and common aliases (`rs`, `c#`, `cs`, `golang`, `ts`, `js`, `py`, `c++`, `kt`, `rb`, `ex`, `hs`, `flutter`, `objc`, `obj-c`). Add or override any language declaratively under `languages.<id>`:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `languages.<id>.aliases` | `string[]` | Alternate names/abbreviations mapped to `<id>`. |
+| `languages.<id>.sourceExtension` | `string` | Primary source file extension (e.g. `.zig`, `.nim`). |
+| `languages.<id>.usesSrcSubdir` | `boolean` | Whether compilation units project source files under a `src/` subdirectory. |
+| `languages.<id>.estimatedLinesPerStub` | `integer (≥1)` | Estimated lines per generated stub signature during SCC splitting. |
+| `languages.<id>.manifestNames` | `string[]` | Exact build-manifest filenames protected from task remapping and tracked as root manifests. |
+| `languages.<id>.manifestExtensions` | `string[]` | Build-manifest filename extensions (e.g. `.csproj`, `.nimble`). |
+| `languages.<id>.unitRootBarrels` | `string[]` | Shared unit-root barrel paths protected from parallel symbol-target contention. |
+| `languages.<id>.excludedDirs` | `string[]` | Heavy build/cache directory names skipped by shadow-Git snapshots. |
+| `languages.<id>.buildOutputMarkers` | `Array<{ dir, markerFiles }>` | Conditional build output directories skipped when sibling marker files exist (e.g. `target/` next to `Cargo.toml`). |
+| `languages.<id>.targetIndexExcludeGlobs` | `string[]` | Glob patterns excluded from incremental target KB indexing. |
+| `languages.<id>.gitignore` | `string` | Language-specific `.gitignore` rules (combined with AAMF's shared OS/editor footer). |
+| `languages.<id>.scaffoldCommand` | `string` | Optional external command executed in `target.outputPath` during Phase 3 scaffolding (receives `AAMF_TARGET_PATH`, `AAMF_PROJECT_NAME`, `AAMF_TARGET_LANGUAGE`, and `AAMF_COMPILATION_UNITS_FILE`). Checked on `PATH` during `preflight`. |
+| `languages.<id>.promptHints` | `{ compilationUnitExample?, testPlacement?, idiomsNote?, moduleLayoutNote?, stubSyntax? }` | Concise target-language conventions compiled into `migration-planner`, `interface-contract-designer`, `code-migrator`, `test-writer`, `final-parity-checker`, and `idiomatic-reviewer` prompts. |
 
 #### Source (`source`)
 
@@ -353,7 +389,7 @@ npx aamf reset -c migration.config.json [--phase <0-8>]
 
 ### Change scheduling for an existing Phase 4 run
 
-Ordinary resume checks the frozen execution settings, including scheduler, parallelism, retry and convergence limits, test cadence, test-writer scope, quality policy, validation commands, and the task-ID → verifier SHA-256 registration. Changing the registration order or moving the same pinned verifier bytes is safe; removing or replacing a binding is not. An explicit cutover may change registrations **only for tasks in the untouched suffix**. Use the following sequence **only on your intended run/target**:
+Ordinary resume checks the frozen execution settings, including scheduler, parallelism, retry and convergence limits, test cadence, test-writer scope, quality policy, validation commands, migration policy, language pack overrides, and the task-ID → verifier SHA-256 registration. Changing the registration order or moving the same pinned verifier bytes is safe; removing or replacing a binding is not. An explicit cutover may change registrations **only for tasks in the untouched suffix**. Use the following sequence **only on your intended run/target**:
 
 ```bash
 # Stop the existing process, then use the original config. This discards the

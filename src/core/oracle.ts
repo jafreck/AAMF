@@ -35,7 +35,7 @@ import {
   runPhaseVerificationGates,
   updateTargetIndex,
 } from '../flow/steps/shared.js';
-import { syncTransactionAddedTargetModules } from './rust-module-sync.js';
+import { syncTransactionAddedTargetModules } from '../languages/index.js';
 import { atomicWrite, ensureDir } from '../util/fs.js';
 import { resolveCommandPath, spawnWithTimeout } from '../util/process.js';
 import type { TransactionCompletionRef } from './target-change-set.js';
@@ -589,6 +589,7 @@ export async function runUnitOracleVerifyWithRecovery(
       ctx.config.target.outputPath,
       ctx.targetChanges,
       ctx.logger,
+      ctx.config.languages,
     );
 
     // Re-build / lint / test the target BEFORE re-running the unit oracle so compiled
@@ -775,6 +776,7 @@ export async function runOracleVerifyWithRecovery(
         ctx.config.target.outputPath,
         ctx.targetChanges,
         ctx.logger,
+        ctx.config.languages,
       );
 
       // Run build/lint/test gates BEFORE re-running the oracle so compiled targets

@@ -5,7 +5,8 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { MigrationRuntime } from '../../src/core/runtime.js';
 import { loadConfig } from '../../src/config/loader.js';
-import { epochPlanSettings, stubVerifierRegistrations } from '../../src/core/epoch-plan-settings.js';
+import { MigrationPolicySchema } from '../../src/config/schema.js';
+import { assertFrozenExecutionSettings, epochPlanSettings, stubVerifierRegistrations } from '../../src/core/epoch-plan-settings.js';
 import {
   CheckpointManager,
   computeEpochPlanFingerprint,
@@ -411,6 +412,16 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
         expect(await image(fx.targetDir)).toEqual(target);
       }
     });
+
+  it('does not resume a frozen plan with a different waiver policy or managed file scope', async () => {
+    const fx = await setupCutoverFixture({});
+    const config = await loadConfig(fx.configPath);
+    const state = fx.checkpoint.getState();
+    state.frozenEpochPlanMetadata!.semanticSettings = epochPlanSettings(config);
+    expect(() => assertFrozenExecutionSettings({ ...config, policy: MigrationPolicySchema.parse({}) }, state)).not.toThrow();
+    expect(() => assertFrozenExecutionSettings({ ...config, policy: MigrationPolicySchema.parse({ waivers: 'disallow' }) }, state)).toThrow(/validationFingerprint/);
+    expect(() => assertFrozenExecutionSettings({ ...config, languages: { rust: { excludedDirs: ['artifacts'] } } }, state)).toThrow(/validationFingerprint/);
+  });
 
   it('changes verifier registrations only for untouched tasks, preserving historical contract evidence', async () => {
     const fx = await setupCutoverFixture({});

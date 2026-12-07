@@ -17,7 +17,7 @@ import type {
 import { PHASE, type PhaseId } from '../phases.js';
 import { PHASE_NAMES } from '../phase-registry.js';
 import { AGENT_REGISTRY } from '../../agents/registry.js';
-import { syncTransactionAddedTargetModules } from '../../core/rust-module-sync.js';
+import { syncTransactionAddedTargetModules } from '../../languages/index.js';
 import { assertBudgetAvailable } from './phase-errors.js';
 import {
   buildInvocation,
@@ -219,6 +219,7 @@ export async function runCommandWithRecovery(
       ctx.config.target.outputPath,
       ctx.targetChanges,
       ctx.logger,
+      ctx.config.languages,
     );
 
     // Re-verify immediately — skip redundant code-migrator when the resolver fixed it.
@@ -286,6 +287,7 @@ export async function runCommandWithRecovery(
       ctx.config.target.outputPath,
       ctx.targetChanges,
       ctx.logger,
+      ctx.config.languages,
     );
 
     cmdResult = await runCommand(ctx, label, command, task.id, signal);

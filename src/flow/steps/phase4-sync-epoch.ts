@@ -26,7 +26,7 @@ import { requireHistoricalProof } from '../../core/epoch-history.js';
 import { captureStubContract, preservesStubContract, type StubContract } from '../../core/stub-contract.js';
 import { RecoveryAnchorIntegrityError, type EpochSeal } from '../../core/target-change-set.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
-import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import { syncTargetModuleTree } from '../../languages/index.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
 import { SYNC_EPOCH_FLOW_ID } from '../phase-registry.js';
@@ -657,6 +657,7 @@ function appendParityRecoveryRoundNodes(
             c.context.config.target.language,
             c.context.config.target.outputPath,
             c.context.logger,
+            undefined, c.context.config.languages,
           );
         }
       },
@@ -1244,6 +1245,7 @@ export function buildSyncEpochFlow(
                   c.context.config.target.language,
                   ws.targetDir,
                   c.context.logger,
+                  undefined, c.context.config.languages,
                 );
                 let verifiedWorkerTreeOid = await ws.captureTree();
 
@@ -1309,6 +1311,7 @@ export function buildSyncEpochFlow(
                         c.context.config.target.language,
                         ws.targetDir,
                         c.context.logger,
+                        undefined, c.context.config.languages,
                       );
                       verifiedWorkerTreeOid = await ws.captureTree();
                       const recheckOut = await runTrackedPhase4TaskSubstep<ParityRecheckRoundOutput>(
@@ -1423,6 +1426,7 @@ export function buildSyncEpochFlow(
                       c.context.config.target.language,
                       dir,
                       c.context.logger,
+                      undefined, c.context.config.languages,
                     );
                   },
                 });
@@ -1537,6 +1541,7 @@ export function buildSyncEpochFlow(
             c.context.config.target.language,
             c.context.config.target.outputPath,
             c.context.logger,
+            undefined, c.context.config.languages,
           );
         },
       }));
@@ -1635,6 +1640,7 @@ export function buildSyncEpochFlow(
               c.context.config.target.language,
               c.context.config.target.outputPath,
               c.context.logger,
+              undefined, c.context.config.languages,
             );
           },
         }));
@@ -1709,6 +1715,7 @@ export function buildSyncEpochFlow(
                   c.context.config.target.language,
                   c.context.config.target.outputPath,
                   c.context.logger,
+                  undefined, c.context.config.languages,
                 );
                 if (!isStubsTask(task)) {
                   await runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
@@ -1839,6 +1846,7 @@ export function buildSyncEpochFlow(
               c.context.config.target.language,
               c.context.config.target.outputPath,
               c.context.logger,
+              undefined, c.context.config.languages,
             );
             if (!isStubsTask(task)) {
               await runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
@@ -1957,6 +1965,7 @@ export function buildSyncEpochFlow(
           c.context.config.target.language,
           c.context.config.target.outputPath,
           c.context.logger,
+          undefined, c.context.config.languages,
         );
         const activeTaskIds = getActiveEpochTasks(c.context, epochTasks).map(t => t.id);
         c.context.logger.event({ type: 'epoch-completed', epoch: e, taskIds: activeTaskIds, duration: 0 });

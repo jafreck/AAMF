@@ -16,7 +16,7 @@ import type { MigrationFlowContext } from '../context.js';
 import type { MigrationTask } from '../../agents/types.js';
 import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
-import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import { syncTargetModuleTree } from '../../languages/index.js';
 import { PHASE } from '../phases.js';
 import {
   assertBudgetAvailable,
@@ -82,6 +82,7 @@ export function buildPerTaskFlow(
             c.context.config.target.language,
             c.context.config.target.outputPath,
             c.context.logger,
+            undefined, c.context.config.languages,
           );
           return result;
         }, { allTasks: tasks });

@@ -26,7 +26,8 @@ import { passesTaskParity } from './parity-helpers.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
-import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
+import { syncTargetModuleTree } from '../../languages/index.js';
+import { resolveMigrationPolicy } from '../../config/schema.js';
 import type { IsolatedTaskWorkspace } from '../../core/isolated-workspace.js';
 import type { IsolationEnforcementMode } from '../../core/workspace-isolation.js';
 import {
@@ -1024,8 +1025,24 @@ export async function runParityResolveAttempt(
   const resolverModifiedFiles = resolverOutputFiles.length > 0;
 
   if (resolverReducedScope(recoveryResult)) {
-    ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
-    return { status: 'scope-reduced', resolverModifiedFiles };
+    const waiversPolicy = resolveMigrationPolicy(ctx.config).waivers;
+    if (waiversPolicy === 'disallow') {
+      ctx.logger.warn(
+        `Rejected parity-failure-resolver self-waiver (scopeReduced=true) for ${task.id} because policy.waivers is "disallow"`,
+      );
+      if (!resolverModifiedFiles) {
+        return { status: 'halted', resolverModifiedFiles: false };
+      }
+    } else {
+      if (waiversPolicy === 'record-and-report') {
+        ctx.logger.warn(
+          `[WAIVER] Resolver adjudicated remaining issues as out-of-scope for ${task.id} (policy.waivers="record-and-report")`,
+        );
+      } else {
+        ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
+      }
+      return { status: 'scope-reduced', resolverModifiedFiles };
+    }
   }
   if (!recoveryResult.success) {
     if (isNeedsReview && resolverModifiedFiles) {
@@ -1248,6 +1265,7 @@ export async function runParityGateSubstep(
           ctx.config.target.language,
           ctx.config.target.outputPath,
           ctx.logger,
+          undefined, ctx.config.languages,
         );
       }
 

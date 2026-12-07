@@ -16,32 +16,15 @@ import {
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isPathInsideRoot } from '../util/fs.js';
+import { getBuildOutputMarkers, getTargetExcludedDirs } from '../languages/metadata.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
 import type { StubContract } from './stub-contract.js';
 import { preflightFileTransition, transitionFiles, TransitionSetupError } from './checked-tree-transition.js';
 
 /** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
-export const ALWAYS_EXCLUDED_DIRS = new Set([
-  '.git',
-  '.aamf',
-  'node_modules',
-  '__pycache__',
-  '.venv',
-  'venv',
-  '.pytest_cache',
-  '.mypy_cache',
-  '.ruff_cache',
-  '.tox',
-  '.next',
-  '.nuxt',
-  '.turbo',
-  '.parcel-cache',
-  '.gradle',
-  '.mvn',
-  '.svelte-kit',
-  '.angular',
-]);
+export const ALWAYS_EXCLUDED_DIRS = getTargetExcludedDirs();
 
-const BUILD_TARGET_MARKERS = ['Cargo.toml', 'pom.xml'] as const;
+const DEFAULT_BUILD_OUTPUT_MARKERS = getBuildOutputMarkers();
 export const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
@@ -60,10 +43,15 @@ const SHADOW_GIT_CONFIG_ARGS = [
 export function isExcludedManagedDir(
   entryName: string,
   siblingNames: ReadonlySet<string>,
+  customPacks?: LanguagePackOverrides,
 ): boolean {
-  if (ALWAYS_EXCLUDED_DIRS.has(entryName)) return true;
-  if (entryName === 'target' && BUILD_TARGET_MARKERS.some(marker => siblingNames.has(marker))) {
-    return true;
+  const excludedDirs = customPacks ? getTargetExcludedDirs(customPacks) : ALWAYS_EXCLUDED_DIRS;
+  if (excludedDirs.has(entryName)) return true;
+  const markers = customPacks ? getBuildOutputMarkers(customPacks) : DEFAULT_BUILD_OUTPUT_MARKERS;
+  for (const marker of markers) {
+    if (entryName === marker.dir && marker.markerFiles.some(file => siblingNames.has(file))) {
+      return true;
+    }
   }
   return false;
 }
@@ -371,6 +359,7 @@ function runGitProcess(
 
 async function walkManagedTree(
   targetRoot: string,
+  customPacks: LanguagePackOverrides | undefined,
   relPrefix = '',
   out: ManagedEntry[] = [],
 ): Promise<ManagedEntry[]> {
@@ -402,8 +391,8 @@ async function walkManagedTree(
     }
 
     if (stat.isDirectory()) {
-      if (isExcludedManagedDir(name, siblingNames)) continue;
-      await walkManagedTree(targetRoot, relPath, out);
+      if (isExcludedManagedDir(name, siblingNames, customPacks)) continue;
+      await walkManagedTree(targetRoot, customPacks, relPath, out);
     } else if (stat.isSymbolicLink()) {
       out.push({ relPath, absPath, kind: 'symlink', mode: '120000' });
     } else if (stat.isFile()) {
@@ -446,6 +435,7 @@ export class TargetChangeSetManager {
     private readonly targetRoot: string,
     stateDir: string,
     private readonly logger: TargetChangeSetLogger,
+    private readonly customPacks?: LanguagePackOverrides,
   ) {
     this.shadowGitDir = join(stateDir, 'shadow-git');
     this.journalDir = join(stateDir, 'transaction-journal');
@@ -1086,7 +1076,7 @@ export class TargetChangeSetManager {
   async matchesSnapshotTree(tree: string): Promise<boolean> {
     if (!await this.hasTreeObject(tree)) return false;
     const expected = await this.readTreeEntries(tree);
-    const actual = await walkManagedTree(this.targetRoot);
+    const actual = await walkManagedTree(this.targetRoot, this.customPacks);
     if (expected.size !== actual.length) return false;
     for (const entry of actual) {
       const image = expected.get(entry.relPath);
@@ -1130,7 +1120,7 @@ export class TargetChangeSetManager {
       return;
     }
     const live = new Map<string, TreeEntry>();
-    for (const entry of await walkManagedTree(this.targetRoot)) live.set(entry.relPath, { mode: entry.mode, sha: await this.hashExistingEntry(entry) });
+    for (const entry of await walkManagedTree(this.targetRoot, this.customPacks)) live.set(entry.relPath, { mode: entry.mode, sha: await this.hashExistingEntry(entry) });
     await transitionFiles({
       root: this.targetRoot, storage: resolve(this.shadowGitDir, '..'), operationId,
       before: await this.readTreeEntries(from), after: await this.readTreeEntries(to), live,
@@ -1269,7 +1259,7 @@ export class TargetChangeSetManager {
   async captureSnapshotTreeFrom(rootDir: string): Promise<string> {
     if (resolve(rootDir) !== resolve(this.targetRoot)) await this.checkPrivateDirectory(rootDir, false);
     await this.ensureShadowStore();
-    const entries = await walkManagedTree(rootDir);
+    const entries = await walkManagedTree(rootDir, this.customPacks);
     if (entries.length === 0) {
       return EMPTY_TREE_OID;
     }
@@ -1335,7 +1325,7 @@ export class TargetChangeSetManager {
   async restoreSnapshotTree(treeHash: string): Promise<void> {
     await this.ensureShadowStore();
     const targetEntries = await this.readTreeEntries(treeHash);
-    const currentEntries = await walkManagedTree(this.targetRoot);
+    const currentEntries = await walkManagedTree(this.targetRoot, this.customPacks);
     const currentByPath = new Map(currentEntries.map(e => [e.relPath, e]));
 
     const requiredDirs = new Set<string>();
@@ -1753,7 +1743,7 @@ export class TargetChangeSetManager {
         continue;
       }
       if (st.isDirectory()) {
-        if (isExcludedManagedDir(name, siblingNames)) {
+        if (isExcludedManagedDir(name, siblingNames, this.customPacks)) {
           keptAny = true;
           continue;
         }
