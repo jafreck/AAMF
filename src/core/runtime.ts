@@ -28,8 +28,9 @@ import { MetricsCollector } from '../observability/metrics-collector.js';
 import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
 import { assertFrozenExecutionSettings, confirmLegacyEpochSettings } from './epoch-plan-settings.js';
+import { TransitionSetupError } from './checked-tree-transition.js';
 import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
-import { validateRecoveredEpoch } from './epoch-seal.js';
+import { checkLegacyStubSeal, validateRecoveredEpoch } from './epoch-seal.js';
 import { FlowRunner, type FlowLifecycleEvent, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
 import {
   createMigrationFlow,
@@ -569,8 +570,11 @@ export class MigrationRuntime {
       const isMidEpochBatch = Boolean(midEpochBatchMatch);
       const isMidEpochTask = Boolean(midEpochTaskMatch);
       const isFullPhase4Epoch = Boolean(fullPhase4EpochMatch);
-      if (fullPhase4EpochMatch) validateRecoveredEpoch(this.checkpoint.getState(), recoveredBeforeLoad.entry,
-        Number(fullPhase4EpochMatch[1]), this.config.pipeline.migration.epochs.scheduler === 'ready-dag');
+      if (fullPhase4EpochMatch) {
+        const stored = this.checkpoint.getState();
+        await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, join(this.paths.artifactsPlanningDir, 'tasks-merged.json'));
+        validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, Number(fullPhase4EpochMatch[1]), this.config.pipeline.migration.epochs.scheduler === 'ready-dag');
+      }
       if (
         recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&
         recoveredBeforeLoad.entry.publication?.required
@@ -1554,11 +1558,22 @@ export class MigrationRuntime {
         const planEpochTasks = frozenPlan?.find(e => e.index === openEpoch.epochIndex)?.taskIds ?? [];
         const openEpochTaskIds = [...new Set([...planEpochTasks, ...openEpoch.integratedTaskIds])];
         const extraPrefixes = openEpoch.receipts.flatMap(r => r.executionRefs.map(ref => ref.executionId));
-        await ctx.targetChanges.preflightTransition(openEpoch.integratedTreeOid, baselineOid);
-        openEpoch.rewindPending = true;
-        openEpoch.rewindOperationId ??= randomUUID();
-        await this.checkpoint.save(state);
-        await ctx.targetChanges.transitionSnapshotTree(openEpoch.integratedTreeOid, baselineOid, openEpoch.rewindOperationId);
+        try {
+          await ctx.targetChanges.preflightTransition(openEpoch.integratedTreeOid, baselineOid);
+          openEpoch.rewindPending = true;
+          openEpoch.rewindOperationId ??= randomUUID();
+          await this.checkpoint.save(state);
+          await ctx.targetChanges.transitionSnapshotTree(openEpoch.integratedTreeOid, baselineOid, openEpoch.rewindOperationId);
+        } catch (error) {
+          if (openEpoch.rewindPending &&
+              await ctx.targetChanges.isUnstartedTransition(openEpoch.integratedTreeOid, openEpoch.rewindOperationId)) {
+            delete openEpoch.rewindPending;
+            delete openEpoch.rewindOperationId;
+            await this.checkpoint.save(state);
+            if (resumeMode === 'integrated' && error instanceof TransitionSetupError) return;
+          }
+          throw error;
+        }
         await ctx.targetIndexer?.invalidate();
         await this.checkpoint.invalidateOpenEpochScope(
           {

@@ -1,0 +1,165 @@
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import type { PreparedGitPublication, TargetChangeSetManager, TransactionJournalEntry } from './target-change-set.js';
+
+type Git = (args: string[], index?: string) => Promise<string>;
+const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
+const readIndex = async (path: string) => fs.readFile(path).catch(error => { if (!absent(error)) throw error; return null; });
+const checksum = (bytes: Buffer | null) => bytes && digest(bytes);
+
+function validateId(id: string) {
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error('Invalid publication operation ID.');
+}
+
+/** The file linked to index.lock is an ownership token, never a user's Git lock. */
+async function ownIndexLock(owner: string, lock: string): Promise<boolean> {
+  const token = await fs.lstat(owner);
+  if (!token.isFile()) throw new Error('Missing publication lock token.');
+  try { await fs.link(owner, lock); return false; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    const existing = await fs.lstat(lock);
+    if (existing.dev !== token.dev || existing.ino !== token.ino) throw new Error(`Another Git operation owns ${lock}. Wait for it to finish.`);
+    return true;
+  }
+}
+
+async function prepare(options: PublicationOptions, index: string, dir: string, id: string): Promise<PreparedGitPublication> {
+  const { changes, entry, paths, git, message, allowEmpty } = options;
+  const baseline = await changes.captureGitMetadataFingerprint();
+  const recorded = entry.gitFingerprint;
+  if (!baseline.isGitRepo || !baseline.headFile || (recorded?.isGitRepo && (baseline.headFile !== recorded.headFile ||
+      baseline.headSha !== recorded.headSha || baseline.refsSha256 !== recorded.refsSha256))) throw new Error('Target HEAD or refs no longer match accepted Git state.');
+  if (!await changes.matchesSnapshotTree(entry.candidateTree!)) throw new Error('Target working tree differs from the accepted candidate.');
+  const parent = baseline.headSha ?? null;
+  const bytes = await readIndex(index);
+  const preparedIndex = join(dir, 'result.index');
+  if (bytes) await fs.writeFile(preparedIndex, bytes, { flag: 'wx', mode: 0o600 });
+  else await git(['read-tree', '--empty'], preparedIndex);
+  await changes.verifyPublicationIndex(entry, [], preparedIndex);
+  const tree = await changes.projectPublicationIndex(entry, paths, preparedIndex, parent);
+  const parentTree = parent ? (await git(['rev-parse', `${parent}^{tree}`])).trim() : null;
+  const empty = tree === parentTree || (!parent && !(await git(['ls-tree', '-z', tree])));
+  let commit: string | null = null;
+  if (!empty || allowEmpty) {
+    const args = ['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', message];
+    const signing = await git(['config', '--type=bool', '--default=false', 'commit.gpgSign']);
+    if (signing.trim() === 'true') args.push('-S');
+    commit = (await git(args)).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(commit)) throw new Error('Git did not return an immutable commit OID.');
+  }
+  await fs.writeFile(join(dir, 'owner'), id, { flag: 'wx', mode: 0o600 });
+  const plan = { id, headFile: baseline.headFile, parent, tree, commit, priorRefs: baseline.refsSha256 ?? null,
+    indexBefore: checksum(bytes), indexAfter: digest(await fs.readFile(preparedIndex)) };
+  await changes.accept(entry.scopeId, { preparedPublication: plan, publish: { commitMessage: message, allowEmpty } });
+  return plan;
+}
+
+interface PublicationOptions {
+  changes: TargetChangeSetManager;
+  entry: TransactionJournalEntry;
+  paths: string[];
+  message: string;
+  allowEmpty: boolean;
+  git: Git;
+}
+
+/** Publish a pinned commit via an explicit ref CAS. Never commit or reset the shared index. */
+export async function publishImmutable(options: PublicationOptions): Promise<string | undefined> {
+  const { changes, entry, git } = options;
+  const index = (await git(['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trim();
+  if (!index) throw new Error('Cannot locate target Git index.');
+  const indexStat = await fs.lstat(index).catch(error => { if (!absent(error)) throw error; });
+  if (indexStat && !indexStat.isFile()) throw new Error('Refusing to replace a symlinked or non-regular Git index.');
+  let plan = entry.publication?.prepared;
+  if (plan && entry.publishedGitFingerprint && entry.publishedGitFingerprint.headSha === (plan.commit ?? plan.parent) &&
+      await changes.matchesSnapshotTree(entry.candidateTree!)) {
+    await changes.markPublished(entry.scopeId, plan.commit ?? undefined, entry.publishedGitFingerprint);
+    return plan.commit ?? undefined;
+  }
+  const id = plan?.id ?? randomUUID();
+  validateId(id);
+  const dir = join(dirname(index), `aamf-publication-${id}`);
+  if (!plan) {
+    await fs.mkdir(dir, { mode: 0o700 });
+    try { plan = await prepare(options, index, dir, id); }
+    catch (error) {
+      if (!(await changes.getJournalEntry(entry.scopeId))?.publication?.prepared) await fs.rm(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+  const { commit, parent, headFile, tree } = plan;
+  const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+  if (!oid.test(tree) || (parent !== null && !oid.test(parent)) || (commit !== null && !oid.test(commit)) ||
+      (!headFile.startsWith('ref: refs/') && headFile !== parent)) throw new Error('Invalid Git object or ref in prepared publication intent.');
+  const ref = headFile.startsWith('ref: refs/') ? headFile.slice(5) : 'HEAD';
+  const owner = join(dir, 'owner'), lock = `${index}.lock`, resultIndex = join(dir, 'result.index');
+  const inheritedLock = await ownIndexLock(owner, lock);
+  let proof;
+  try {
+    if (digest(await fs.readFile(resultIndex)) !== plan.indexAfter || (await git(['write-tree'], resultIndex)).trim() !== tree) throw new Error('Prepared Git index does not match its immutable publication tree.');
+    if (commit) {
+      const record = (await git(['show', '-s', '--format=%T%n%P', commit])).trimEnd().split('\n');
+      if (record[0] !== tree || (record[1] || null) !== parent) throw new Error('Prepared Git commit does not match its tree and parent.');
+    }
+    const current = await changes.captureGitMetadataFingerprint();
+    const published = Boolean(commit && current.headSha === commit);
+    if (current.headFile !== (ref === 'HEAD' && published ? commit : headFile) || (!published && (current.headSha !== parent || current.refsSha256 !== plan.priorRefs))) {
+      throw new Error('Target Git branch/HEAD/refs changed; refusing immutable publication.');
+    }
+    if (!await changes.matchesSnapshotTree(entry.candidateTree!)) throw new Error('Target working tree differs from the accepted candidate; preserve your edits and restore the accepted tree.');
+    const publicBytes = await readIndex(index);
+    const currentIndex = checksum(publicBytes);
+    let install = currentIndex !== plan.indexAfter;
+    // Only an inherited lock proves that Git writers were excluded from the
+    // ref-CAS/index-install gap. After unlock an operator may deliberately
+    // restore even the byte-identical BEFORE index; never overwrite that.
+    if (install && (currentIndex !== plan.indexBefore || (published && !inheritedLock))) {
+      // An operator may already have staged exactly the planned tree. Keep
+      // their actual index (including flags/extensions) without replacing it.
+      const probe = join(dir, `inspect-${randomUUID()}`);
+      try {
+        if (publicBytes) await fs.writeFile(probe, publicBytes, { flag: 'wx' });
+        if ((await git(['write-tree'], probe)).trim() !== tree) throw new Error(
+          `Operator Git index changed. No index was replaced. Back up your staged work, then stage the exact accepted tree ${tree} before resuming.`,
+        );
+        install = false;
+      } finally { await fs.rm(probe, { force: true }); }
+    }
+    if (commit && !published) {
+      await git(['update-ref', '--no-deref', '-m', options.message, ref, commit, parent ?? '0'.repeat(commit.length)]);
+    }
+    const advanced = await changes.captureGitMetadataFingerprint();
+    const installedHead = ref === 'HEAD' ? (commit ?? parent) : headFile;
+    if (advanced.headFile !== installedHead || advanced.headSha !== (commit ?? parent)) throw new Error('Target HEAD diverged during publication; preserving the index.');
+    // Check all refs, not just the intended advance. Detached HEAD has no refs change.
+    if (ref === 'HEAD' || !commit) {
+      if (advanced.refsSha256 !== plan.priorRefs) throw new Error('Unexpected target Git refs change.');
+    } else {
+      const lines = (await git(['show-ref'])).trimEnd().split('\n');
+      const old = lines.flatMap(line => line === `${commit} ${ref}` ? parent ? [`${parent} ${ref}`] : [] : [line]);
+      if ((old.length ? digest(Buffer.from(old.join('\n') + '\n')) : null) !== plan.priorRefs) throw new Error('Unexpected target Git refs change.');
+    }
+    if (install) {
+      const replacement = join(dir, `install-${randomUUID()}`);
+      await fs.copyFile(resultIndex, replacement);
+      await fs.rename(replacement, index);
+    }
+    proof = await changes.captureGitMetadataFingerprint();
+    if (proof.headFile !== installedHead || proof.headSha !== (commit ?? parent) || proof.refsSha256 !== advanced.refsSha256 ||
+        proof.indexSha256 !== (install ? plan.indexAfter : currentIndex) || !await changes.matchesSnapshotTree(entry.candidateTree!)) {
+      throw new Error('Target changed at publication acknowledgement; retaining immutable WAL.');
+    }
+  } finally {
+    const held = await fs.lstat(lock).catch(error => { if (!absent(error)) throw error; });
+    const token = await fs.lstat(owner);
+    if (held?.dev === token.dev && held.ino === token.ino) await fs.unlink(lock);
+  }
+  // No further index writes. Detect operator changes after unlocking, and
+  // pin the verified fingerprint rather than certifying a later observation.
+  await changes.markPublished(entry.scopeId, commit ?? undefined, proof);
+  await fs.rm(dir, { recursive: true, force: true });
+  return commit ?? undefined;
+}

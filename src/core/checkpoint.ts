@@ -11,6 +11,7 @@ import {
   nodeIdToPhase as defaultNodeIdToPhase,
 } from '../flow/phase-registry.js';
 import type { TargetGitFingerprint, TransactionCompletionRef } from './target-change-set.js';
+import type { StubContract } from './stub-contract.js';
 import type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
 export type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
 
@@ -95,6 +96,7 @@ export type ResumeMode = 'integrated' | 'epoch';
 
 /** Durable receipt for a provably integrated unit (batch or task) inside an open epoch. */
 export interface IntegratedReceipt {
+  stubContract?: StubContract;
   /** Unique receipt ID (e.g. batch scopeId or task integration ID). */
   receiptId: string;
   /** Kind of integrated unit ('batch' in staged mode; 'task' in isolated/ready-dag mode). */
@@ -129,6 +131,7 @@ export interface IntegratedReceipt {
 
 /** Pinned verified epoch baseline anchor (Phase 4 entry = epochIndex -1, or last verified epoch >= 0). */
 export interface VerifiedEpochAnchor {
+  stubContracts?: Record<string, StubContract>;
   /** -1 = Phase 4 entry before epoch 0; >= 0 = last fully verified and finalized epoch index. */
   epochIndex: number;
   /** Shadow-Git tree OID at this verified boundary. */
@@ -1076,8 +1079,16 @@ export class CheckpointManager {
   /** Record or advance the pinned verified Phase 4 epoch baseline and clear open-epoch recovery state. */
   async recordVerifiedEpochAnchor(anchor: VerifiedEpochAnchor): Promise<void> {
     const state = this.getState();
+    const stubs = anchor.epochIndex < 0 ? {} : { ...state.verifiedEpochAnchor?.stubContracts, ...anchor.stubContracts };
+    if (state.openEpochRecovery?.epochIndex === anchor.epochIndex) {
+      for (const receipt of state.openEpochRecovery.receipts) {
+        const proof = receipt.stubContract;
+        if (proof && !receipt.stale && receipt.taskIds.includes(proof.taskId) && state.completedTasks.includes(proof.taskId)) stubs[proof.taskId] = proof;
+      }
+    }
     state.verifiedEpochAnchor = {
       ...anchor,
+      ...(Object.keys(stubs).length ? { stubContracts: stubs } : {}),
       ...(anchor.gitFingerprint ? { gitFingerprint: { ...anchor.gitFingerprint } } : {}),
     };
     state.openEpochRecovery = undefined;

@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { fileExists } from '../../../src/util/fs.js';
 import { join } from 'node:path';
@@ -212,6 +213,46 @@ afterEach(async () => {
 });
 
 type Fixture = Awaited<ReturnType<typeof createFlowContext>>;
+const apiA = 'import type { T } from "./types"; export function a(value: T): T { return value; }\n';
+const apiB = 'export const b = 2;\n';
+const typeT = 'export interface T { value: string }\n';
+async function configureStubCompiler(fx: Fixture, witnessed = true) {
+  const tsc = join(process.cwd(), 'node_modules/typescript/bin/tsc');
+  fx.config.target.language = 'typescript';
+  fx.config.target.buildCommand = `"${process.execPath}" "${tsc}" -p tsconfig.json --pretty false`;
+  const options = { noEmit: true, strict: true, skipLibCheck: true, types: [], target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', allowImportingTsExtensions: true };
+  await writeFile(join(fx.targetDir, 'tsconfig.json'), JSON.stringify({ compilerOptions: options, include: ['src/**/*.ts'] }));
+  await writeFile(join(fx.targetDir, 'src/types.ts'), typeT);
+  if (fx.config.target.git.enabled) {
+    execFileSync('git', ['add', 'tsconfig.json', 'src/types.ts'], { cwd: fx.targetDir });
+    execFileSync('git', ['commit', '-qm', 'fixture compiler inputs'], { cwd: fx.targetDir });
+  }
+  if (!witnessed) return;
+  // A frozen external consumer checks the actual required value export and its
+  // full structural type. Neither API names nor types are scraped from source.
+  const program = `
+    import { execFileSync } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    import { dirname, join } from 'node:path';
+    import { fileURLToPath } from 'node:url';
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const signature = '(value: {value:string}) => {value:string}';
+    const api = join(process.cwd(), 'src/api.ts');
+    writeFileSync(join(dir, 'consumer.ts'), 'import { a } from ' + JSON.stringify(api) + ';\\n' +
+      'type Equal<X,Y> = (<T>()=>T extends X?1:2) extends (<T>()=>T extends Y?1:2) ? true : false;\\n' +
+      'import type { T as Native } from ' + JSON.stringify(join(process.cwd(), 'src/types.ts')) + ';\\n' +
+      'type Assert<T extends true> = T; type CheckSignature = Assert<Equal<typeof a, (value: Native)=>Native>>;\\n' +
+      'type CheckTransitiveType = Assert<Equal<Native,{value:string}>>;\\n');
+    writeFileSync(join(dir,'tsconfig.json'), JSON.stringify({compilerOptions:${JSON.stringify(options)},files:['consumer.ts']}));
+    try { execFileSync(process.execPath, [${JSON.stringify(tsc)}, '-p', join(dir, 'tsconfig.json'), '--pretty', 'false'], {stdio:'pipe'}); }
+    catch (err) { process.stderr.write(err.stdout || String(err)); process.exit(2); }
+    console.log(JSON.stringify({version:1,taskId:process.env.AAMF_STUB_TASK_ID,modules:{'src/api.ts':{'value:a':signature}}}));
+  `;
+  const path = join(fx.root, 'verify-A.mjs');
+  await writeFile(path, program);
+  fx.config.oracle = { stubContractWitnesses: { A: { program: path, sha256: createHash('sha256').update(program).digest('hex') } } };
+}
+
 async function planWithParent(fx: Fixture, tasks: MigrationTask[]) {
   await mkdir(fx.ctx.paths.artifactsPlanningDir, { recursive: true });
   await writeFile(join(fx.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'), JSON.stringify(tasks));
@@ -317,20 +358,21 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(await readFile(join(fx.targetDir, 'src/binding.ts'), 'utf8')).toBe('old binding');
   });
 
-  it.each(['parity', 'stub-build'])('revalidates a prior epoch (%s) before releasing a shared-file successor, including accepted-WAL resume', { timeout: 25_000 }, async gate => {
+  it.each(['parity', 'compiled-stub-consumer'])('revalidates a prior epoch (%s) before releasing a shared-file successor, including accepted-WAL resume', { timeout: 35_000 }, async gate => {
     const tasks = [{ ...makeTask('A', 'src/api.ts'), compilationUnit: 'prior' },
       { ...makeTask('B', 'src/api.ts', ['A']), compilationUnit: 'next' },
       { ...makeTask('D', 'src/d.ts', ['A', 'B']), compilationUnit: 'next' }];
     let preserve = false;
+    const originalApi = gate === 'parity' ? 'A' : apiA, badApi = gate === 'parity' ? 'B' : apiB, bothApi = gate === 'parity' ? 'A+B' : apiA + apiB;
     const dispatched: string[] = [], historicalChecks: string[] = [];
     const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
       if (inv.agent === 'code-migrator') {
         const dir = privateDir(inv, fx.targetDir);
         dispatched.push(inv.workItemId);
         if (inv.workItemId === 'D') {
-          expect(await readFile(join(dir, 'src/api.ts'), 'utf8')).toBe('A+B');
-          await writeFile(join(dir, 'src/d.ts'), 'D');
-        } else await writeFile(join(dir, 'src/api.ts'), inv.workItemId === 'A' ? 'A' : preserve ? 'A+B' : 'B');
+          expect(await readFile(join(dir, 'src/api.ts'), 'utf8')).toBe(bothApi);
+          await writeFile(join(dir, 'src/d.ts'), gate === 'parity' ? 'D' : 'import { a, b } from "./api"; export const d = a({value:String(b)});\n');
+        } else await writeFile(join(dir, 'src/api.ts'), inv.workItemId === 'A' ? originalApi : preserve ? bothApi : badApi);
       } else if (inv.agent === 'parity-verifier') {
         const bytes = await readFile(join(privateDir(inv, fx.targetDir), 'src/api.ts'), 'utf8');
         if (inv.workItemId === 'A') historicalChecks.push(bytes);
@@ -339,15 +381,15 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
     } });
     fx.config.pipeline.migration.epochs.levelsPerSync = 1;
-    if (gate === 'stub-build') {
+    if (gate === 'compiled-stub-consumer') {
       tasks[0]!.name = '[stubs] A';
-      fx.config.target.buildCommand = 'grep -q A src/api.ts';
+      await configureStubCompiler(fx);
     }
     const run = async () => new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
-    await expect(run()).rejects.toThrow(/Historical task A failed validation/);
+    await expect(run()).rejects.toThrow(gate === 'parity' ? /Historical task A failed validation/ : /Compiler\/consumer witness failed for A:[\s\S]*TS2305/);
     expect(fx.checkpoint.getState().frozenEpochPlan?.map(ep => ep.taskIds)).toEqual([['A'], ['B', 'D']]);
     expect(fx.checkpoint.getState().completedTasks).toEqual(['A']);
-    expect(await readFile(join(fx.targetDir, 'src/api.ts'), 'utf8')).toBe('A');
+    expect(await readFile(join(fx.targetDir, 'src/api.ts'), 'utf8')).toBe(originalApi);
     expect(dispatched).toEqual(['A', 'B']);
     preserve = true;
     await fx.checkpoint.load(fx.config.projectName);
@@ -362,13 +404,64 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     await resumeThroughStartup(fx, 'integrated');
     await fx.checkpoint.load(fx.config.projectName);
     expect(fx.checkpoint.getState().openEpochRecovery?.historicalValidation).toEqual({ treeOid: pending.candidateTree, taskIds: ['A'] });
-    expect((await run()).status).toBe('completed');
+    if (gate === 'compiled-stub-consumer') {
+      const witness = fx.config.oracle!.stubContractWitnesses!.A!;
+      const saved = await readFile(witness.program);
+      await writeFile(witness.program, '// unpinned replacement');
+      await expect(run()).rejects.toThrow(/witness digest mismatch/);
+      expect(dispatched).not.toContain('D');
+      await writeFile(witness.program, saved);
+      await fx.checkpoint.load(fx.config.projectName);
+      const stopAtSeal = vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (...args) => {
+        const result = await accept(...args);
+        if (args[0] === 'phase-4-epoch-1') throw new Error('crash after witnessed final seal');
+        return result;
+      });
+      try { await expect(run()).rejects.toThrow('crash after witnessed final seal'); } finally { stopAtSeal.mockRestore(); }
+      const seal = (await fx.targetChanges.inspectPending())!;
+      const dir = join(fx.ctx.paths.stateDir, 'transaction-journal'), path = join(dir, (await readdir(dir))[0]!);
+      expect(seal.epochSeal?.stubContractChecks?.A?.verifierSha256).toBe(witness.sha256);
+      await writeFile(path, JSON.stringify({ ...seal, epochSeal: { ...seal.epochSeal, stubContractChecks: undefined } }));
+      await expect(resumeThroughStartup(fx, 'integrated')).rejects.toThrow(/Legacy seal has no compiler\/consumer proof/);
+      expect(gitCommitCount(fx.targetDir)).toBe(3);
+      await writeFile(path, JSON.stringify(seal));
+      expect((await resumeThroughStartup(fx, 'integrated')).status).toBe('completed');
+    } else expect((await run()).status).toBe('completed');
     expect(dispatched).toEqual(['A', 'B', 'B', 'D']);
     if (gate === 'parity') {
       expect(historicalChecks).toContain('B');
       expect(historicalChecks).toContain('A+B');
     } else expect(historicalChecks).toEqual([]);
-    expect(gitCommitCount(fx.targetDir)).toBe(3);
+    expect(gitCommitCount(fx.targetDir)).toBe(gate === 'parity' ? 3 : 4);
+  });
+
+  it.each(['missing-import', 'changed-dependency-type', 'unwitnessed', 'unchanged'] as const)('protects historical stub compile inputs and signatures: %s', { timeout: 25_000 }, async variant => {
+    const tasks = [{ ...makeTask('A', 'src/api.ts'), name: '[stubs] A', compilationUnit: 'prior' },
+      { ...makeTask('B', 'src/types.ts', ['A']), compilationUnit: 'next' },
+      { ...makeTask('D', 'src/d.ts', ['A', 'B']), compilationUnit: 'next' }];
+    const dispatched: string[] = [];
+    const fx = await createFlowContext({ scheduler: 'ready-dag', gitEnabled: false, onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') {
+        const dir = privateDir(inv, fx.targetDir); dispatched.push(inv.workItemId);
+        if (inv.workItemId === 'A') await writeFile(join(dir, 'src/api.ts'), apiA);
+        if (inv.workItemId === 'B' && variant !== 'unchanged') await writeFile(join(dir, 'src/types.ts'),
+          variant === 'changed-dependency-type' ? 'export interface T { value: number }' : 'export interface U { value: string }');
+      }
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    fx.config.pipeline.migration.epochs.levelsPerSync = 1;
+    await configureStubCompiler(fx, variant === 'missing-import' || variant === 'changed-dependency-type');
+    const run = new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
+    if (variant === 'unchanged') {
+      expect((await run).status).toBe('completed');
+      expect(dispatched).toEqual(['A', 'B', 'D']);
+    } else {
+      await expect(run).rejects.toThrow(variant === 'unwitnessed' ? /No matching pinned signature witness.*historical stub A/ :
+        variant === 'missing-import' ? /Historical task A failed validation:[\s\S]*TS2305/ : /Compiler\/consumer witness failed for A:[\s\S]*TS2344/);
+      expect(dispatched).toEqual(['A', 'B']);
+      expect(fx.checkpoint.getState().completedTasks).toEqual(['A']);
+      expect(await readFile(join(fx.targetDir, 'src/types.ts'), 'utf8')).toBe(typeT);
+    }
   });
 
   it('recovers only the validated closure set after planner binding, quarantine and a crash following final WAL acceptance', { timeout: 20_000 }, async () => {
