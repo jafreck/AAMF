@@ -61,6 +61,7 @@ import {
   selectEffortForInvocation,
   applyRoutingCaps,
   storeParityResult,
+  recordScopeReducedWaiver,
   resolveParityResult,
   checkParityResult,
   hasNonMinorParityIssues,
@@ -761,6 +762,40 @@ function fingerprintBlockingParityIssues(
   );
 }
 
+export interface PrivateParityRegressionScope {
+  reason: string;
+  previousTreeOid: string;
+  currentTreeOid: string;
+  changedPaths: readonly string[];
+  candidateTaskId?: string;
+}
+
+function buildWaivedIssuesInlineSection(
+  ctx: MigrationFlowContext,
+  taskId: string,
+): InlineContextSection | undefined {
+  if (resolveMigrationPolicy(ctx.config).waivers === 'disallow') return undefined;
+  const persisted = typeof ctx.checkpoint?.getParityWaivers === 'function'
+    ? ctx.checkpoint.getParityWaivers(taskId)
+    : undefined;
+  const waived = persisted && persisted.length > 0
+    ? persisted
+    : resolveParityResult(ctx, taskId)?.waivedIssues;
+  if (!waived || waived.length === 0) return undefined;
+  const lines = waived.map((w, idx) => {
+    const rationale = w.rationale ? ` — rationale: ${w.rationale}` : '';
+    return `${idx + 1}. [${w.severity}] ${w.description} (source: ${w.sourceLocation})${rationale}`;
+  });
+  return {
+    title: 'Previously adjudicated out-of-scope parity waivers',
+    content:
+      'The following findings were already adjudicated as out-of-scope or valid target-language equivalents ' +
+      'for this task. Do NOT re-flag these waived findings as blocking issues unless new edits introduced ' +
+      'a genuinely new regression:\n' +
+      lines.join('\n'),
+  };
+}
+
 async function invokeParityVerifier(
   ctx: MigrationFlowContext,
   task: MigrationTask,
@@ -777,6 +812,10 @@ async function invokeParityVerifier(
     isolated?: IsolatedWorkerSubstepOptions;
   },
 ): Promise<AgentResult> {
+  const inlineSections: InlineContextSection[] = [...(options?.inlineContextSections ?? [])];
+  const waivedSection = buildWaivedIssuesInlineSection(ctx, task.id);
+  if (waivedSection) inlineSections.push(waivedSection);
+
   const parityCtx = await ctx.contextBuilder.buildContext('parity-verifier', PHASE.MIGRATION, task.id, {
     sourceFiles: task.sourceFiles,
     targetFiles: task.targetFiles,
@@ -788,9 +827,7 @@ async function invokeParityVerifier(
       ? { lastResolution: options.lastResolution }
       : {}),
     ...(options?.modifiedFiles && options.modifiedFiles.length > 0 ? { modifiedFiles: options.modifiedFiles } : {}),
-    ...(options?.inlineContextSections && options.inlineContextSections.length > 0
-      ? { inlineContextSections: options.inlineContextSections }
-      : {}),
+    ...(inlineSections.length > 0 ? { inlineContextSections: inlineSections } : {}),
   });
   const effectiveParityCtx = options?.isolated
     ? await options.isolated.workspace.rebaseContextFile(parityCtx.contextPath, parityCtx.outputPath)
@@ -846,8 +883,53 @@ async function invokeParityVerifier(
 }
 
 /** Speculative verification must not replace the canonical task's checkpointed parity result. */
-export async function verifyPrivateParity(ctx: MigrationFlowContext, task: MigrationTask, signal: AbortSignal, workspace: IsolatedTaskWorkspace): Promise<boolean> {
+export async function verifyPrivateParity(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  signal: AbortSignal,
+  workspace: IsolatedTaskWorkspace,
+  regressionScope?: PrivateParityRegressionScope,
+): Promise<boolean> {
+  const inlineContextSections: InlineContextSection[] = [];
+  if (regressionScope) {
+    let diffSection = '';
+    if (
+      regressionScope.previousTreeOid !== regressionScope.currentTreeOid &&
+      regressionScope.changedPaths.length > 0
+    ) {
+      try {
+        const unified = await ctx.targetChanges.diffTreesUnified(
+          regressionScope.previousTreeOid,
+          regressionScope.currentTreeOid,
+          { paths: [...regressionScope.changedPaths], maxBytes: 24_000 },
+        );
+        if (unified.diff.trim().length > 0) {
+          diffSection = `\n\nUnified diff of post-verification changes:\n\`\`\`diff\n${unified.diff}\n\`\`\`` +
+            (unified.truncated ? '\n(Diff truncated — inspect modified files directly if needed.)' : '');
+        }
+      } catch {
+        // Best-effort diff attachment; fall back to path list below.
+      }
+    }
+    const actor = regressionScope.candidateTaskId ? ` by ${regressionScope.candidateTaskId}` : '';
+    const pathList = regressionScope.changedPaths.length > 0
+      ? regressionScope.changedPaths.join(', ')
+      : '(none)';
+    inlineContextSections.push({
+      title: 'Targeted Regression Revalidation Scope',
+      content:
+        `Task ${task.id} already passed parity verification earlier. Reason for targeted revalidation: ${regressionScope.reason}.\n` +
+        `Changed paths${actor}: ${pathList}.\n` +
+        'Check ONLY whether these changes introduced a regression in this task\'s behavior, invariants, or public contract. ' +
+        'Do NOT re-audit unrelated unchanged code from scratch.' +
+        diffSection,
+    });
+  }
   const result = await invokeParityVerifier(ctx, task, signal, {
+    ...(inlineContextSections.length > 0 ? { inlineContextSections } : {}),
+    ...(regressionScope && regressionScope.changedPaths.length > 0
+      ? { modifiedFiles: [...regressionScope.changedPaths] }
+      : {}),
     isolated: { workspace, enforcementMode: ctx.targetChanges.nativeGit ? 'os-sandbox' : 'tool-restricted-no-shell' },
   });
   if (!isUsableParityResult(result)) return false;
@@ -1147,6 +1229,12 @@ export async function runParityResolveAttempt(
       } else {
         ctx.logger.info(`Resolver adjudicated remaining issues as out-of-scope for ${task.id}`);
       }
+      const structured = recoveryResult.extensions.structuredOutput as Record<string, unknown> | undefined;
+      const rationaleParts = [
+        typeof structured?.['strategyApplied'] === 'string' ? structured['strategyApplied'].trim() : '',
+        typeof structured?.['notes'] === 'string' ? structured['notes'].trim() : '',
+      ].filter(Boolean);
+      await recordScopeReducedWaiver(ctx, task.id, rationaleParts.join(' — ') || undefined);
       return { status: 'scope-reduced', resolverModifiedFiles };
     }
   }

@@ -17,8 +17,12 @@ export async function runTargetCommand(
   if (!policy) return spawnWithTimeout(command, args, options);
   const protectedCommand = await protectNativeCommand(policy, command, args, writableWorktree, extraOutputDirs);
   try {
-    return await spawnWithTimeout(protectedCommand.command, protectedCommand.args, {
+    const result = await spawnWithTimeout(protectedCommand.command, protectedCommand.args, {
       ...options, env: { ...options.env, ...protectedCommand.env },
     });
+    if (result.exitCode === 0 && !result.killed && protectedCommand.promoteCargoSeed) {
+      await protectedCommand.promoteCargoSeed();
+    }
+    return result;
   } finally { await protectedCommand.cleanup(); }
 }

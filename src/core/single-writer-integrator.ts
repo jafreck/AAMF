@@ -48,6 +48,18 @@ export interface CombinedTreeRevalidationContext {
   hasUnknownOwnership: boolean;
 }
 
+export interface PriorRevalidationContext {
+  /**
+   * - `'direct-overlap'`: candidate modified a file authored/touched by this prior task, its declared facade, or unknown/unowned paths.
+   * - `'transitive-dependent'`: prior task is affected solely through DAG dependency edges; none of its own files or facades changed.
+   */
+  kind: 'direct-overlap' | 'transitive-dependent';
+  candidateTaskId: string;
+  previousTreeOid: string;
+  changedPaths: readonly string[];
+  authoredChangedPaths: readonly string[];
+}
+
 export interface IntegrationCandidate {
   signal?: AbortSignal;
   stubContract?: StubContract;
@@ -76,8 +88,18 @@ export interface IntegrationCandidate {
     materializedCheckDir: string,
     context?: CombinedTreeRevalidationContext,
   ) => Promise<{ ok: boolean; error?: string }>;
-  revalidatePriorTask?: (receipt: IntegratedReceipt, treeOid: string, privateDir: string) => Promise<boolean>;
-  revalidateHistoricalTask?: (taskId: string, treeOid: string, priorTreeOid: string) => Promise<boolean>;
+  revalidatePriorTask?: (
+    receipt: IntegratedReceipt,
+    treeOid: string,
+    privateDir: string,
+    context?: PriorRevalidationContext,
+  ) => Promise<boolean>;
+  revalidateHistoricalTask?: (
+    taskId: string,
+    treeOid: string,
+    priorTreeOid: string,
+    context?: PriorRevalidationContext,
+  ) => Promise<boolean>;
   /** Optional deterministic runtime module-wiring callback (e.g. syncTargetModuleTree) run by the single writer. */
   syncModuleWiring?: (canonicalTargetDir: string) => Promise<void>;
 }
@@ -108,6 +130,10 @@ export type IntegrationOutcome =
       reason: string;
       currentIntegratedTreeOid: string;
       driftedPaths: string[];
+      /** Task whose revalidation failed (may differ from candidate.taskId for prior/historical checks). */
+      failingTaskId?: string;
+      /** Classifies whether the candidate itself, a directly overlapped prior task, a transitive dependent, or a historical task failed. */
+      failureOrigin?: 'self' | 'prior-direct' | 'prior-transitive' | 'historical-direct' | 'historical-transitive';
     };
 
 export interface ExclusiveRepairResult {
@@ -572,6 +598,8 @@ export class SingleWriterIntegrator {
             reason: check.error ?? 'Combined-tree revalidation failed after concurrent sibling drift.',
             currentIntegratedTreeOid,
             driftedPaths,
+            failingTaskId: candidate.taskId,
+            failureOrigin: 'self',
           };
         }
         revalidated = true;
@@ -588,9 +616,10 @@ export class SingleWriterIntegrator {
     );
     const scopedInputs = openEpochScopedInputs(open, anchor);
     const affected = delta.length ? this.contractScope?.promotionChecks(candidate.taskId, delta, scopedInputs) : undefined;
-    const prior = open.receipts.filter(r => {
-      if (r.kind !== 'task' || r.stale || r.taskIds.includes(candidate.taskId)) return false;
-      if (!delta.length) return false;
+    const priorEntries: Array<{ receipt: IntegratedReceipt; kind: PriorRevalidationContext['kind'] }> = [];
+    for (const r of open.receipts) {
+      if (r.kind !== 'task' || r.stale || r.taskIds.includes(candidate.taskId)) continue;
+      if (!delta.length) continue;
       if (
         !this.contractScope ||
         hasUnknownOwnership ||
@@ -598,34 +627,27 @@ export class SingleWriterIntegrator {
         r.taskIds.length === 0 ||
         r.taskIds.some(id => this.contractScope!.hasUnknownOwnership(id))
       ) {
-        return receiptNeedsValidation(r, delta) || touchesValidationInput(authoredChangedPaths(r), delta);
+        if (receiptNeedsValidation(r, delta) || touchesValidationInput(authoredChangedPaths(r), delta)) {
+          priorEntries.push({ receipt: r, kind: 'direct-overlap' });
+        }
+        continue;
       }
-      return (
+      const isDirectOverlap =
         (r.validationPaths !== undefined && touchesValidationInput(r.validationPaths, delta)) ||
         touchesValidationInput(authoredChangedPaths(r), delta) ||
         touchesValidationInput(r.changedPaths, authoredDelta) ||
-        r.taskIds.some(id => affected!.has(id))
-      );
-    });
-    if (prior.length) {
-      const check = candidate.revalidatePriorTask;
-      const fail = (r: IntegratedReceipt): Extract<IntegrationOutcome, { status: 'stale-revalidation-failed' }> => ({
-        status: 'stale-revalidation-failed', currentIntegratedTreeOid, driftedPaths: delta,
-        reason: `Cannot preserve validation for ${r.taskIds.join(', ')} on the proposed tree. Revalidate affected tasks or use staged scheduling.`,
-      });
-      if (!check) return fail(prior[0]!);
-      const dir = join(this.verifyTmpRoot, `prior-${randomUUID()}`);
-      await this.targetChanges.materializeTreeToDirectory(finalIntegratedTreeOid, dir);
-      try {
-        for (const r of prior) {
-          if (revision !== this.revision) return;
-          if (!await check(r, finalIntegratedTreeOid, dir) || !await this.targetChanges.matchesSnapshotTreeFrom(dir, finalIntegratedTreeOid)) return fail(r);
-        }
-      } finally { await this.targetChanges.disposePrivateDirectory(dir); }
+        r.taskIds.some(id => this.contractScope!.ownsOrUsesFacade(id, delta));
+      if (isDirectOverlap) {
+        priorEntries.push({ receipt: r, kind: 'direct-overlap' });
+      } else if (r.taskIds.some(id => affected!.has(id))) {
+        priorEntries.push({ receipt: r, kind: 'transitive-dependent' });
+      }
     }
+    const prior = priorEntries.map(p => p.receipt);
     const validationPaths = revalidated || !readSet ? undefined :
       [...new Set([...declaredOwned, ...allowedShared, ...workerChangedPaths, ...readSet])].sort();
     let proven = history.proven, deferred = history.deferred;
+    const historicalToCheck: Array<{ id: string; kind: PriorRevalidationContext['kind'] }> = [];
     if (delta.length && history.ids.length) {
       proven = [];
       deferred = [];
@@ -635,12 +657,90 @@ export class SingleWriterIntegrator {
         const mustCheck = hasUnknownOwnership || !affected || affected.has(id);
         if (!mustCheck && reusable.has(id)) { proven.push(id); continue; }
         if (!mustCheck) { deferred.push(id); continue; }
-        if (!await candidate.revalidateHistoricalTask?.(id, finalIntegratedTreeOid, currentIntegratedTreeOid)) {
-          return { status: 'stale-revalidation-failed', reason: `Historical task ${id} failed validation on the proposed tree for ${candidate.taskId}. Preserve its implementation before releasing dependents.`,
-            currentIntegratedTreeOid, driftedPaths: delta };
-        }
-        proven.push(id);
+        const anchorProof = anchor?.validationInputs?.[id];
+        const isDirectHistoricalOverlap =
+          !this.contractScope ||
+          hasUnknownOwnership ||
+          hasUnownedAuthoredDelta ||
+          this.contractScope.hasUnknownOwnership(id) ||
+          this.contractScope.ownsOrUsesFacade(id, delta) ||
+          (anchorProof !== undefined && touchesValidationInput(anchorProof.paths, delta));
+        historicalToCheck.push({
+          id,
+          kind: isDirectHistoricalOverlap ? 'direct-overlap' : 'transitive-dependent',
+        });
       }
+    }
+
+    // Evaluate ALL direct-overlap checks (in-epoch and historical) before any transitive-dependent
+    // checks so shared-file regressions are attributed to their direct owner and retried with
+    // remediation rather than prematurely failing fast on an unowned transitive dependent.
+    const failPrior = (
+      entry: { receipt: IntegratedReceipt; kind: PriorRevalidationContext['kind'] },
+    ): Extract<IntegrationOutcome, { status: 'stale-revalidation-failed' }> => ({
+      status: 'stale-revalidation-failed',
+      currentIntegratedTreeOid,
+      driftedPaths: delta,
+      failingTaskId: entry.receipt.taskIds[0],
+      failureOrigin: entry.kind === 'direct-overlap' ? 'prior-direct' : 'prior-transitive',
+      reason: `Cannot preserve validation for ${entry.receipt.taskIds.join(', ')} on the proposed tree. Revalidate affected tasks or use staged scheduling.`,
+    });
+    const failHistorical = (
+      entry: { id: string; kind: PriorRevalidationContext['kind'] },
+    ): Extract<IntegrationOutcome, { status: 'stale-revalidation-failed' }> => ({
+      status: 'stale-revalidation-failed',
+      reason: `Historical task ${entry.id} failed validation on the proposed tree for ${candidate.taskId}. Preserve its implementation before releasing dependents.`,
+      currentIntegratedTreeOid,
+      driftedPaths: delta,
+      failingTaskId: entry.id,
+      failureOrigin: entry.kind === 'direct-overlap' ? 'historical-direct' : 'historical-transitive',
+    });
+
+    if (priorEntries.length && !candidate.revalidatePriorTask) {
+      return failPrior(priorEntries.find(e => e.kind === 'direct-overlap') ?? priorEntries[0]!);
+    }
+
+    const priorDir = priorEntries.length ? join(this.verifyTmpRoot, `prior-${randomUUID()}`) : undefined;
+    if (priorDir) {
+      await this.targetChanges.materializeTreeToDirectory(finalIntegratedTreeOid, priorDir);
+    }
+    try {
+      for (const phaseKind of ['direct-overlap', 'transitive-dependent'] as const) {
+        for (const entry of priorEntries) {
+          if (entry.kind !== phaseKind) continue;
+          if (revision !== this.revision) return;
+          const priorContext: PriorRevalidationContext = {
+            kind: entry.kind,
+            candidateTaskId: candidate.taskId,
+            previousTreeOid: currentIntegratedTreeOid,
+            changedPaths: delta,
+            authoredChangedPaths: authoredDelta,
+          };
+          if (
+            !await candidate.revalidatePriorTask!(entry.receipt, finalIntegratedTreeOid, priorDir!, priorContext) ||
+            !await this.targetChanges.matchesSnapshotTreeFrom(priorDir!, finalIntegratedTreeOid)
+          ) {
+            return failPrior(entry);
+          }
+        }
+        for (const entry of historicalToCheck) {
+          if (entry.kind !== phaseKind) continue;
+          if (revision !== this.revision) return;
+          const historicalContext: PriorRevalidationContext = {
+            kind: entry.kind,
+            candidateTaskId: candidate.taskId,
+            previousTreeOid: currentIntegratedTreeOid,
+            changedPaths: delta,
+            authoredChangedPaths: authoredDelta,
+          };
+          if (!await candidate.revalidateHistoricalTask?.(entry.id, finalIntegratedTreeOid, currentIntegratedTreeOid, historicalContext)) {
+            return failHistorical(entry);
+          }
+          proven.push(entry.id);
+        }
+      }
+    } finally {
+      if (priorDir) await this.targetChanges.disposePrivateDirectory(priorDir);
     }
     const intent = {
       kind: 'task' as const, intendedTree: finalIntegratedTreeOid, epochIndex: candidate.epochIndex,

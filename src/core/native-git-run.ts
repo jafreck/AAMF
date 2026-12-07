@@ -466,9 +466,13 @@ export class NativeGitRun {
         seal.candidateTreeOid === tree && sameIds(entry.taskIds, seal.receipts.map(r => r.taskId)) &&
         (!entry.completionRef || (entry.completionRef.ownerPhase === 4 && entry.completionRef.executionId ===
           `${entry.completionRef.flowId}/epoch-${open.tip.epoch}-commit`)), 'epoch seal does not match integrated history');
+      const regressionCovered = seal.workspaceRegression?.treeOid === tree
+        ? new Set(seal.workspaceRegression.taskIds)
+        : undefined;
       for (const proof of seal.receipts) {
         insist(open.live.get(proof.taskId)?.scopeId === proof.receiptId &&
-          (tree === open.tip.tree || seal.reverifiedTaskIds.includes(proof.taskId)), 'unproven task in epoch seal');
+          (tree === open.tip.tree || seal.reverifiedTaskIds.includes(proof.taskId) || Boolean(regressionCovered?.has(proof.taskId))),
+        'unproven task in epoch seal');
       }
       insist(open.entries.every(({ entry: r }) => r.provisional!.kind !== 'task' || entry.taskIds.includes(r.taskIds[0]!) || r.baselineTree === r.candidateTree) &&
         (!seal.workspaceRegression || seal.workspaceRegression.treeOid === tree), 'incomplete or foreign seal evidence');

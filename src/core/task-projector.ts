@@ -1892,6 +1892,8 @@ export interface SmallTaskBatchingOptions {
   batchMaxLines?: number;
   /** Maximum symbol count for a batched multi-file task (default: 120). */
   batchMaxSymbols?: number;
+  /** Maximum distinct target files allowed in a batched multi-file task (default: 6). */
+  batchMaxTargetFiles?: number;
   /**
    * Task IDs whose targetFiles were explicitly assigned via Phase 3.5
    * `symbolTargetMappings` (#338). These tasks are never folded during small-task batching.
@@ -2161,6 +2163,7 @@ interface TaskDagContraction {
   stubsTaskIds: Set<string>;
   stubsDepSignature: (taskId: string) => string;
   wouldCreateCycle: (aId: string, bId: string) => boolean;
+  canReach: (src: string, dst: string) => boolean;
   contract: (keeperId: string, absorbedId: string) => void;
   getRemainingTasks: () => MigrationTask[];
 }
@@ -2240,6 +2243,24 @@ function createTaskDagContraction(
     return false;
   };
 
+  const canReach = (src: string, dst: string): boolean => {
+    const visited = new Set<string>();
+    const queue: string[] = [...(deps.get(src) ?? [])];
+    for (const d of queue) visited.add(d);
+    let head = 0;
+    while (head < queue.length) {
+      const cur = queue[head++]!;
+      if (cur === dst) return true;
+      for (const next of deps.get(cur) ?? []) {
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  };
+
   const wouldCreateCycle = (aId: string, bId: string): boolean =>
     hasIndirectPath(aId, bId) || hasIndirectPath(bId, aId);
 
@@ -2307,6 +2328,7 @@ function createTaskDagContraction(
     stubsTaskIds,
     stubsDepSignature,
     wouldCreateCycle,
+    canReach,
     contract,
     getRemainingTasks,
   };
@@ -2554,6 +2576,28 @@ function simulatedSafeParallelWidthAfterMerge(
  *    non-overlapping stage width) in each `(compilationUnit, layer)` whenever
  *    the layer has enough work so Phase 4 concurrency is never reduced.
  */
+function findSharedTargetFileTaskIds(tasks: readonly MigrationTask[]): Set<string> {
+  const ownersByTarget = new Map<string, string[]>();
+  for (const task of tasks) {
+    const seen = new Set<string>();
+    for (const tf of task.targetFiles) {
+      const key = normalizeTargetFileKey(tf);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const list = ownersByTarget.get(key) ?? [];
+      list.push(task.id);
+      ownersByTarget.set(key, list);
+    }
+  }
+  const shared = new Set<string>();
+  for (const ids of ownersByTarget.values()) {
+    if (ids.length >= 2) {
+      for (const id of ids) shared.add(id);
+    }
+  }
+  return shared;
+}
+
 export function coalesceSmallSiblingTasks(
   options: SmallTaskBatchingOptions,
 ): SmallTaskBatchingResult {
@@ -2561,7 +2605,11 @@ export function coalesceSmallSiblingTasks(
   const smallTaskMaxLines = options.smallTaskMaxLines ?? DEFAULT_SMALL_TASK_MAX_LINES;
   const batchMaxLines = options.batchMaxLines ?? DEFAULT_SMALL_TASK_BATCH_MAX_LINES;
   const batchMaxSymbols = options.batchMaxSymbols ?? DEFAULT_SMALL_TASK_BATCH_MAX_SYMBOLS;
+  const batchMaxTargetFiles = Math.max(1, options.batchMaxTargetFiles ?? DEFAULT_VERTICAL_CHAIN_MAX_TARGET_FILES);
   const protectedSymbolMapped = new Set<string>(options.symbolMappedTaskIds ?? []);
+  // Keep tasks that still share a targetFile with another task isolated so they do not
+  // absorb unrelated sibling files and amplify Phase 4 shared-file revalidation blast radius.
+  const sharedTargetTaskIds = findSharedTargetFileTaskIds(options.tasks);
 
   const dag = createTaskDagContraction(options.tasks, options.maxLinesPerTask);
   if (dag.clonedTasks.length <= 1) {
@@ -2575,6 +2623,7 @@ export function coalesceSmallSiblingTasks(
     if (dag.stubsTaskIds.has(task.id)) continue;
     if (dag.cyclicTaskIds.has(task.id)) continue;
     if (protectedSymbolMapped.has(task.id)) continue;
+    if (sharedTargetTaskIds.has(task.id)) continue;
     if (task.targetFiles.length === 0) continue;
     const lines = taskActualLines(task);
     if (lines > 0 && lines <= smallTaskMaxLines) {
@@ -2659,6 +2708,7 @@ export function coalesceSmallSiblingTasks(
             const combinedLines = estimateCombinedTaskLines(a, b);
             if (combinedLines > batchMaxLines) continue;
             if (combinedTaskSymbolCount(a, b) > batchMaxSymbols) continue;
+            if (combinedNormalizedTargetFileCount(a, b) > batchMaxTargetFiles) continue;
             if (dag.wouldCreateCycle(aId, bId)) continue;
 
             const [keeperId, absorbedId] = dag.orderById.get(aId)! <= dag.orderById.get(bId)!
@@ -2768,6 +2818,26 @@ export function coalesceVerticalChains(
     progress = false;
     const liveTasks = dag.getRemainingTasks();
     if (liveTasks.length <= 1) break;
+    // Isolate tasks that rewrite a targetFile already owned by an upstream predecessor
+    // so shared-file rewriters stay small and never accumulate unrelated target files.
+    const ownersByTarget = new Map<string, string[]>();
+    for (const task of liveTasks) {
+      for (const tf of task.targetFiles) {
+        const key = normalizeTargetFileKey(tf);
+        const list = ownersByTarget.get(key) ?? [];
+        if (!list.includes(task.id)) list.push(task.id);
+        ownersByTarget.set(key, list);
+      }
+    }
+    const dependentSharedRewriters = new Set<string>();
+    for (const ids of ownersByTarget.values()) {
+      if (ids.length < 2) continue;
+      for (const id of ids) {
+        if (ids.some(other => other !== id && dag.canReach(id, other))) {
+          dependentSharedRewriters.add(id);
+        }
+      }
+    }
 
     const layers = computeTopologicalLayers(
       stripSccInternalDependencies(liveTasks, dag.sccs),
@@ -2892,6 +2962,9 @@ export function coalesceVerticalChains(
         }
 
         const sharesTarget = sharesNormalizedTargetFile(consumer, dep);
+        if (!sharesTarget && (dependentSharedRewriters.has(consumerId) || dependentSharedRewriters.has(depId))) {
+          continue;
+        }
         if (!sharesTarget && !sharesSourceDirectory(consumer, dep)) continue;
         if (combinedNormalizedTargetFileCount(consumer, dep) > maxTargetFiles) continue;
 

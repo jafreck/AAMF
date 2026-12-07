@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, open, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import pLimit from 'p-limit';
 import type { AgentName } from '../agents/types.js';
 import { verifyNativeWorktreeOwnership } from './native-git-run.js';
 import { WorkspaceIsolationError, type WorkspaceIsolationPolicy } from './workspace-isolation.js';
@@ -23,6 +24,8 @@ interface ProtectedCommand {
   args: string[];
   env: NodeJS.ProcessEnv;
   cleanup: () => Promise<void>;
+  /** Promotes this command's verified `CARGO_TARGET_DIR` into the warm CoW seed cache (controlDir only). */
+  promoteCargoSeed?: () => Promise<void>;
 }
 
 interface HostMount { at: string; device: string; root: string }
@@ -43,6 +46,166 @@ interface Grants {
 
 const execute = promisify(execFile);
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+const cargoSeedLocks = new Map<string, ReturnType<typeof pLimit>>();
+
+function cargoSeedLock(stateDir: string): ReturnType<typeof pLimit> {
+  let lock = cargoSeedLocks.get(stateDir);
+  if (!lock) {
+    lock = pLimit(1);
+    cargoSeedLocks.set(stateDir, lock);
+  }
+  return lock;
+}
+
+/**
+ * Validate and sanitize a privately cloned directory tree top-down.
+ * Rejects symlinks, special files (FIFOs/sockets/devices), hard links (`nlink > 1`),
+ * and special permission bits (setuid/setgid/sticky), and normalizes directory/file
+ * modes so subsequent sandboxed invocations and `rm -rf` cleanup never hit `EACCES`.
+ */
+async function sanitizeClonedSeedTree(root: string): Promise<boolean> {
+  const rootInfo = await lstat(root).catch(() => undefined);
+  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return false;
+  await chmod(root, 0o700);
+  const entries = await readdir(root);
+  for (const name of entries) {
+    const entryPath = join(root, name);
+    const info = await lstat(entryPath).catch(() => undefined);
+    if (!info) return false;
+    if (info.isSymbolicLink()) return false;
+    if ((info.mode & 0o7000) !== 0) return false;
+    if (info.isDirectory()) {
+      if (!await sanitizeClonedSeedTree(entryPath)) return false;
+    } else if (info.isFile()) {
+      if (info.nlink > 1) return false;
+      const desiredMode = (info.mode & 0o100) !== 0 ? 0o700 : 0o600;
+      if ((info.mode & 0o777) !== desiredMode) {
+        await chmod(entryPath, desiredMode);
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Ensure any read-only directories inside `root` are writable before `rm -rf`. */
+async function makeTreeRemovable(root: string): Promise<void> {
+  const info = await lstat(root).catch(() => undefined);
+  if (!info || info.isSymbolicLink() || !info.isDirectory()) return;
+  await chmod(root, 0o700).catch(() => undefined);
+  for (const name of await readdir(root).catch(() => [])) {
+    await makeTreeRemovable(join(root, name));
+  }
+}
+
+async function hasDisallowedEntries(root: string): Promise<boolean> {
+  const entries = await readdir(root);
+  for (const name of entries) {
+    const entryPath = join(root, name);
+    const info = await lstat(entryPath).catch(() => undefined);
+    if (!info || info.isSymbolicLink() || (info.mode & 0o7000) !== 0) return true;
+    if (info.isDirectory()) {
+      if ((info.mode & 0o700) !== 0o700) return true;
+      if (await hasDisallowedEntries(entryPath)) return true;
+    } else if (info.isFile()) {
+      if (info.nlink > 1) return true;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function cloneDirCow(src: string, dest: string): Promise<boolean> {
+  try {
+    if (process.platform === 'darwin') {
+      await execute('/bin/cp', ['-cRP', `${src}/.`, dest], { timeout: 30_000 });
+      return true;
+    }
+    if (process.platform === 'linux') {
+      await execute('/bin/cp', ['--reflink=always', '-RP', '--preserve=timestamps', `${src}/.`, dest], { timeout: 30_000 });
+      return true;
+    }
+  } catch {
+    // Filesystem may not support CoW/reflinks; fall back cleanly to an empty target dir.
+  }
+  return false;
+}
+
+async function assertCanonicalRealDir(dir: string): Promise<boolean> {
+  const info = await lstat(dir).catch(() => undefined);
+  if (!info || info.isSymbolicLink() || !info.isDirectory()) return false;
+  const real = await realpath(dir).catch(() => undefined);
+  return real === dir;
+}
+
+async function seedCargoTargetDir(stateDir: string, destTargetDir: string): Promise<void> {
+  const seedDir = join(stateDir, 'cargo-target-seed');
+  await cargoSeedLock(stateDir)(async () => {
+    if (!await assertCanonicalRealDir(seedDir)) return;
+    if (!await assertCanonicalRealDir(destTargetDir)) return;
+    const entries = await readdir(seedDir).catch(() => undefined);
+    if (!entries || entries.length === 0) return;
+    if (await hasDisallowedEntries(seedDir).catch(() => true)) return;
+    const cloned = await cloneDirCow(seedDir, destTargetDir);
+    if (cloned) {
+      await rm(join(destTargetDir, '.cargo-lock'), { force: true }).catch(() => undefined);
+    } else {
+      // Remove any partial copy if CoW failed midway.
+      for (const child of await readdir(destTargetDir).catch(() => [])) {
+        await rm(join(destTargetDir, child), { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  });
+}
+
+async function promoteCargoTargetSeed(stateDir: string, sourceTargetDir: string): Promise<void> {
+  const seedDir = join(stateDir, 'cargo-target-seed');
+  await cargoSeedLock(stateDir)(async () => {
+    // Reject symlinks or path aliases on sourceTargetDir before reading with host privileges.
+    if (!await assertCanonicalRealDir(sourceTargetDir)) return;
+    const entries = await readdir(sourceTargetDir).catch(() => undefined);
+    if (!entries || entries.length === 0) return;
+    const tmpDir = join(stateDir, `cargo-target-seed.tmp-${randomUUID().slice(0, 8)}`);
+    const oldDir = join(stateDir, `cargo-target-seed.old-${randomUUID().slice(0, 8)}`);
+    await mkdir(tmpDir, { mode: 0o700 });
+    try {
+      const cloned = await cloneDirCow(sourceTargetDir, tmpDir);
+      if (!cloned) {
+        await makeTreeRemovable(tmpDir);
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+        return;
+      }
+      // Validate and sanitize tmpDir AFTER cloning (outside any confined process's write scope)
+      // to eliminate post-exit TOCTOU races and normalize read-only directory modes.
+      const safe = await sanitizeClonedSeedTree(tmpDir).catch(() => false);
+      if (!safe) {
+        await makeTreeRemovable(tmpDir);
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+        return;
+      }
+      await rm(join(tmpDir, '.cargo-lock'), { force: true }).catch(() => undefined);
+      const existingStat = await lstat(seedDir).catch(() => undefined);
+      if (existingStat) {
+        await rename(seedDir, oldDir);
+      }
+      try {
+        await rename(tmpDir, seedDir);
+      } catch (err) {
+        if (existingStat) await rename(oldDir, seedDir).catch(() => undefined);
+        throw err;
+      }
+      if (existingStat) {
+        await makeTreeRemovable(oldDir);
+        await rm(oldDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    } catch {
+      await makeTreeRemovable(tmpDir);
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+}
 
 function requireSafe(condition: unknown, detail: string): asserts condition {
   if (!condition) throw new WorkspaceIsolationError(`Native process confinement: ${detail}`);
@@ -425,6 +588,9 @@ async function prepare(
   const program = await executablePath(executable, path);
   const invocationDir = join(policy.stateDir, `native-process-${randomUUID()}`);
   const scratch = join(invocationDir, 'scratch');
+  // Place CARGO_TARGET_DIR directly under non-writable invocationDir (not inside writable scratch)
+  // so confined processes cannot unlink or replace the directory inode with a symlink.
+  const cargoTargetDir = join(invocationDir, 'cargo-target');
   const wrapper = join(invocationDir, 'launch');
   const placeholders: { path: string; ino: bigint }[] = [];
   await mkdir(invocationDir, { mode: 0o700 });
@@ -434,20 +600,25 @@ async function prepare(
         const info = await lstat(entry.path, { bigint: true }).catch(() => undefined);
         if (info?.ino === entry.ino && info.size === 0n) await rm(entry.path);
       }
-    } finally { await rm(invocationDir, { recursive: true, force: true }); }
+    } finally {
+      await makeTreeRemovable(invocationDir);
+      await rm(invocationDir, { recursive: true, force: true });
+    }
   };
   try {
     await mkdir(scratch, { mode: 0o700 });
+    await mkdir(cargoTargetDir, { mode: 0o700 });
     const env: NodeJS.ProcessEnv = {
       PATH: path, LANG: 'en_US.UTF-8', HOME: join(scratch, 'home'), TMPDIR: join(scratch, 'tmp'),
       XDG_CACHE_HOME: join(scratch, 'cache'), XDG_CONFIG_HOME: join(scratch, 'config'), XDG_DATA_HOME: join(scratch, 'data'),
-      XDG_RUNTIME_DIR: join(scratch, 'run'), CARGO_HOME: join(scratch, 'cargo'), CARGO_TARGET_DIR: join(scratch, 'target'),
+      XDG_RUNTIME_DIR: join(scratch, 'run'), CARGO_HOME: join(scratch, 'cargo'), CARGO_TARGET_DIR: cargoTargetDir,
       RUSTUP_HOME: join(homedir(), '.rustup'), RUSTUP_AUTO_INSTALL: '0',
       GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0',
     };
     for (const value of Object.values(env)) {
       if (value && inside(scratch, value)) await mkdir(value, { mode: 0o700 });
     }
+    await seedCargoTargetDir(policy.stateDir, cargoTargetDir);
     const tools: string[] = agent ? await cliPackageRoots(program, agent.backend) : [];
     for (const dir of toolDirs) {
       const bin = await canonicalDir(dir);
@@ -475,7 +646,7 @@ async function prepare(
       if (await realpath(path).catch(() => undefined) === path) tools.push(path);
     }
     const read = await readRoots([...systemRead, ...tools, program, process.execPath, policy.gitDir, policy.sourceRoot, grants.worktree, ...grants.read]);
-    const paths = { read, dirs: [...dirs, scratch], files: grants.writeFiles, readOnlyFiles: [
+    const paths = { read, dirs: [...dirs, scratch, cargoTargetDir], files: grants.writeFiles, readOnlyFiles: [
       ...grants.readOnlyFiles, ...(grants.writeTarget ? [join(grants.worktree, '.git')] : []),
     ] };
     const command = mac ? sandbox : '/bin/sh';
@@ -548,7 +719,16 @@ export async function protectNativeCommand(
       ...inputs.map(k => `if [ "\${${k}+x}" = x ]; then set -- "${k}=$${k}" "$@"; fi`),
       `exec /usr/bin/env -i ${base} "$@"`, ''].join('\n');
     await writeFile(wrapped.wrapper, script, { mode: 0o500, flag: 'wx' });
-    return { command: wrapped.wrapper, args: [...args], env: wrapped.env, cleanup: wrapped.cleanup };
+    const canPromoteCargoSeed = worktree === validated.controlDir && Boolean(wrapped.env.CARGO_TARGET_DIR);
+    return {
+      command: wrapped.wrapper,
+      args: [...args],
+      env: wrapped.env,
+      cleanup: wrapped.cleanup,
+      ...(canPromoteCargoSeed
+        ? { promoteCargoSeed: () => promoteCargoTargetSeed(validated.stateDir, wrapped.env.CARGO_TARGET_DIR!) }
+        : {}),
+    };
   } catch (error) { await wrapped.cleanup(); throw error; }
 }
 

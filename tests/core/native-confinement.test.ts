@@ -481,4 +481,79 @@ output.outputFiles = ['probe.txt'];
       expect(stdout).toContain('Policy check PASSED');
     } finally { await cmd.cleanup(); }
   });
+
+  it.runIf(runProcesses && process.platform === 'darwin')('promotes verified controlDir CARGO_TARGET_DIR into an isolated CoW seed without letting workers mutate the seed', async () => {
+    const fx = await fixture();
+    // 1. Control-dir command populates CARGO_TARGET_DIR and promotes it into stateDir/cargo-target-seed.
+    const seedCmd = await protectNativeCommand(
+      fx.policy,
+      process.execPath,
+      ['-e', 'const fs=require("node:fs"); fs.mkdirSync(process.env.CARGO_TARGET_DIR+"/debug",{recursive:true}); fs.writeFileSync(process.env.CARGO_TARGET_DIR+"/debug/artifact","v1");'],
+      fx.policy.controlDir,
+    );
+    try {
+      await execute(seedCmd.command, seedCmd.args, { cwd: fx.policy.controlDir, env: seedCmd.env });
+      expect(seedCmd.promoteCargoSeed).toBeDefined();
+      await seedCmd.promoteCargoSeed!();
+    } finally {
+      await seedCmd.cleanup();
+    }
+
+    // 2. Isolated worker receives a CoW copy of the seed and mutates its own scratch copy.
+    const workerCmd = await protectNativeCommand(
+      fx.policy,
+      process.execPath,
+      ['-e', 'const fs=require("node:fs"); const p=process.env.CARGO_TARGET_DIR+"/debug/artifact"; if(fs.readFileSync(p,"utf8")!=="v1") process.exit(2); fs.writeFileSync(p,"mutated-by-worker");'],
+      fx.worker,
+    );
+    try {
+      expect(workerCmd.promoteCargoSeed).toBeUndefined();
+      await execute(workerCmd.command, workerCmd.args, { cwd: fx.worker, env: workerCmd.env });
+      expect(await readFile(join(workerCmd.env.CARGO_TARGET_DIR!, 'debug', 'artifact'), 'utf8')).toBe('mutated-by-worker');
+    } finally {
+      await workerCmd.cleanup();
+    }
+
+    // 3. Shared seed remains untouched ("v1").
+    expect(await readFile(join(fx.paths.stateDir, 'cargo-target-seed', 'debug', 'artifact'), 'utf8')).toBe('v1');
+
+    // 4. Confined controlDir process cannot unlink/replace CARGO_TARGET_DIR with a symlink.
+    const attackCmd = await protectNativeCommand(
+      fx.policy,
+      process.execPath,
+      ['-e', 'const fs=require("node:fs"); try { fs.rmSync(process.env.CARGO_TARGET_DIR,{recursive:true,force:true}); fs.symlinkSync("/tmp", process.env.CARGO_TARGET_DIR); process.exit(2); } catch { process.exit(0); }'],
+      fx.policy.controlDir,
+    );
+    try {
+      await execute(attackCmd.command, attackCmd.args, { cwd: fx.policy.controlDir, env: attackCmd.env });
+    } finally {
+      await attackCmd.cleanup();
+    }
+    expect(await readFile(join(fx.paths.stateDir, 'cargo-target-seed', 'debug', 'artifact'), 'utf8')).toBe('v1');
+
+    // 5. Read-only (0500) subdirectories inside CARGO_TARGET_DIR are normalized during promotion so subsequent cleanup never hits EACCES.
+    const roCmd = await protectNativeCommand(
+      fx.policy,
+      process.execPath,
+      ['-e', 'const fs=require("node:fs"); const d=process.env.CARGO_TARGET_DIR+"/ro_sub"; fs.mkdirSync(d,{recursive:true}); fs.writeFileSync(d+"/file","ok"); fs.chmodSync(d,0o500);'],
+      fx.policy.controlDir,
+    );
+    try {
+      await execute(roCmd.command, roCmd.args, { cwd: fx.policy.controlDir, env: roCmd.env });
+      await roCmd.promoteCargoSeed!();
+    } finally {
+      await roCmd.cleanup();
+    }
+    const followUp = await protectNativeCommand(
+      fx.policy,
+      process.execPath,
+      ['-e', 'const fs=require("node:fs"); if(fs.readFileSync(process.env.CARGO_TARGET_DIR+"/ro_sub/file","utf8")!=="ok") process.exit(2);'],
+      fx.worker,
+    );
+    try {
+      await execute(followUp.command, followUp.args, { cwd: fx.worker, env: followUp.env });
+    } finally {
+      await followUp.cleanup();
+    }
+  });
 });

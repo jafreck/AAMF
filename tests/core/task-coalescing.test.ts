@@ -1229,4 +1229,54 @@ describe('Phase 3.5 -> Post-Contract Coalescing -> Schedule Report integration',
     expect(result.tasks.some(t => t.id === 'conflict_top')).toBe(true);
     expect(result.tasks.find(t => t.id === 'c1')!.targetFiles).toEqual(['/out/crates/core/src/c1.rs']);
   });
+
+  it('isolates dependent shared-target-file rewriters from absorbing unrelated files during small-task batching and vertical contraction', () => {
+    // Reproduces SQLite task-119-0 (hash.h -> hash.rs) -> task-174-0 (schema.rs) -> task-198-0 (hash.c -> hash.rs)
+    // alongside unrelated small siblings in the same layer.
+    const hashHeader = makeTask('hash-h', {
+      sourceFiles: ['/src/hash.h'],
+      targetFiles: ['/out/crates/engine/src/support/hash.rs'],
+      symbols: [makeSymbol('Hash', '/src/hash.h', 1, 80)],
+      totalLines: 80,
+    });
+    const schema = makeTask('schema', {
+      sourceFiles: ['/src/schema.h'],
+      targetFiles: ['/out/crates/engine/src/catalog/schema.rs'],
+      dependencies: ['hash-h'],
+      symbols: [makeSymbol('Schema', '/src/schema.h', 1, 2950)],
+      totalLines: 2950,
+    });
+    const hashImpl = makeTask('hash-c', {
+      sourceFiles: ['/src/hash.c'],
+      targetFiles: ['/out/crates/engine/src/support/hash.rs'],
+      dependencies: ['schema'],
+      symbols: [makeSymbol('sqlite3HashInsert', '/src/hash.c', 1, 150)],
+      totalLines: 150,
+    });
+    const smallSib1 = makeTask('sib-1', {
+      sourceFiles: ['/src/fault.c'],
+      targetFiles: ['/out/crates/engine/src/support/fault.rs'],
+      dependencies: ['schema'],
+      symbols: [makeSymbol('fault', '/src/fault.c', 1, 80)],
+      totalLines: 80,
+    });
+    const smallSib2 = makeTask('sib-2', {
+      sourceFiles: ['/src/threads.c'],
+      targetFiles: ['/out/crates/engine/src/support/threads.rs'],
+      dependencies: ['schema'],
+      symbols: [makeSymbol('threads', '/src/threads.c', 1, 80)],
+      totalLines: 80,
+    });
+
+    const result = coalescePostContractTasks({
+      tasks: [hashHeader, schema, hashImpl, smallSib1, smallSib2],
+      maxLinesPerTask: 3000,
+      maxParallelAgents: 1,
+    });
+
+    const survivingHashImpl = result.tasks.find(t => t.id === 'hash-c');
+    expect(survivingHashImpl).toBeDefined();
+    // hash-c MUST remain isolated to hash.rs rather than absorbing unrelated fault.rs / threads.rs!
+    expect(survivingHashImpl!.targetFiles).toEqual(['/out/crates/engine/src/support/hash.rs']);
+  });
 });

@@ -57,6 +57,15 @@ export interface SubflowCheckpointRecord {
   snapshot: SerialisableFlowSnapshot;
 }
 
+export interface WaivedParityIssue {
+  fingerprint: string;
+  severity: 'critical' | 'major';
+  description: string;
+  sourceLocation: string;
+  rationale?: string;
+  waivedAt: string;
+}
+
 /** Parity result data extracted from parity-verifier aamf-json output. */
 export interface ParityResultData {
   ownershipBlocker?: OwnershipBlocker;
@@ -70,6 +79,10 @@ export interface ParityResultData {
     targetLocation?: string;
     suggestedFix?: string;
   }>;
+  /** True when a parity-failure-resolver adjudicated remaining blocking findings as out-of-scope under an allowed waiver policy. */
+  scopeReduced?: boolean;
+  /** Durable audit trail of blocking findings previously waived via scopeReduced so subsequent rechecks do not relitigate them. */
+  waivedIssues?: WaivedParityIssue[];
 }
 
 export interface CheckpointFailedTask {
@@ -228,6 +241,8 @@ export interface CheckpointState {
   migrationIdentity?: MigrationIdentity;
   terminalExhaustion?: TerminalExhaustionState;
   parityResults?: Record<string, ParityResultData>;
+  /** Durable cross-epoch audit trail of `scopeReduced` parity waivers keyed by taskId. */
+  parityWaivers?: Record<string, WaivedParityIssue[]>;
   /** Top-level Cadre flow checkpoint snapshot. */
   __flowCheckpoint?: SerialisableFlowSnapshot;
   /** Native Cadre checkpoints for dynamic subflows keyed by stable scope key. */
@@ -440,6 +455,9 @@ function toPersistedState(state: CheckpointState): CheckpointState {
   if (state.parityResults !== undefined && Object.keys(state.parityResults).length > 0) {
     persisted.parityResults = state.parityResults;
   }
+  if (state.parityWaivers !== undefined && Object.keys(state.parityWaivers).length > 0) {
+    persisted.parityWaivers = state.parityWaivers;
+  }
   if (state.__flowCheckpoint !== undefined) persisted.__flowCheckpoint = state.__flowCheckpoint;
   if (state.subflowCheckpoints && Object.keys(state.subflowCheckpoints).length > 0) {
     persisted.subflowCheckpoints = state.subflowCheckpoints;
@@ -631,6 +649,24 @@ export class CheckpointManager {
     const state = this.getState();
     state.parityResults ??= {};
     state.parityResults[taskId] = result;
+    await this.save(state);
+  }
+
+  getParityWaivers(taskId: string): WaivedParityIssue[] | undefined {
+    return this.state?.parityWaivers?.[taskId];
+  }
+
+  async setParityWaivers(taskId: string, waivers: WaivedParityIssue[]): Promise<void> {
+    const state = this.getState();
+    if (waivers.length === 0) {
+      if (state.parityWaivers) {
+        delete state.parityWaivers[taskId];
+        if (Object.keys(state.parityWaivers).length === 0) state.parityWaivers = undefined;
+      }
+    } else {
+      state.parityWaivers ??= {};
+      state.parityWaivers[taskId] = waivers;
+    }
     await this.save(state);
   }
 
@@ -897,6 +933,10 @@ export class CheckpointManager {
       if (state.parityResults) {
         for (const id of affected) delete state.parityResults[id];
         if (Object.keys(state.parityResults).length === 0) state.parityResults = undefined;
+      }
+      if (state.parityWaivers) {
+        for (const id of affected) delete state.parityWaivers[id];
+        if (Object.keys(state.parityWaivers).length === 0) state.parityWaivers = undefined;
       }
     }
 
@@ -1372,6 +1412,7 @@ export class CheckpointManager {
       state.quarantinedTasks = undefined;
       state.completedTaskDurationsMs = [];
       state.parityResults = undefined;
+      state.parityWaivers = undefined;
       state.frozenEpochPlan = undefined;
       state.frozenEpochPlanMetadata = undefined;
       state.acceptedWorkingTreeOid = undefined;
