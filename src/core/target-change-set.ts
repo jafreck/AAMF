@@ -115,6 +115,8 @@ export interface TransactionPublicationPlan {
   required: boolean;
   commitMessage: string;
   allowEmpty: boolean;
+  /** Stage manifest at durable acceptance, before the publisher may touch any public Git state. */
+  acceptedIndexEntriesV1?: string;
   publishedCommitSha?: string;
   prepared?: PreparedGitPublication;
 }
@@ -129,7 +131,7 @@ export interface PreparedGitPublication {
   indexBefore: string | null;
   indexBeforeLogicalV1?: string;
   indexAfter: string;
-  installation?: { before: string | null; after: string };
+  installation?: { before: string | null; after: string; lockGeneration?: string };
 }
 
 export interface TransactionCompletionRef {
@@ -499,7 +501,7 @@ export class TargetChangeSetManager {
       completionRef?: TransactionCompletionRef;
       releaseImmediately?: boolean;
       preparedPublication?: PreparedGitPublication;
-      indexProjection?: { publicationId: string; before: string | null; after: string };
+      indexProjection?: { publicationId: string; before: string | null; after: string; lockGeneration?: string };
       /** Optional earlier shadow-Git tree OID to diff against (e.g. start of a multi-batch epoch). */
       diffBaselineTree?: string;
     } = {},
@@ -512,10 +514,11 @@ export class TargetChangeSetManager {
     const completionRef = options.completionRef ?? entry.completionRef ?? this.scopeCompletionRefs.get(scopeId);
 
     if (entry.status === 'active') {
-      await this.assertGitMetadataUnchanged(scopeId, entry.gitFingerprint);
       const candidateTree = await this.captureSnapshotTree();
       const diffBase = options.diffBaselineTree ?? entry.baselineTree;
       const diff = await this.diffTrees(diffBase, candidateTree);
+      const acceptedGit = await this.captureGitMetadataFingerprint({ logicalIndex: Boolean(options.publish) });
+      await this.assertGitMetadataUnchanged(scopeId, entry.gitFingerprint, acceptedGit);
 
       const updated: TransactionJournalEntry = {
         ...entry,
@@ -528,6 +531,7 @@ export class TargetChangeSetManager {
               required: true,
               commitMessage: options.publish.commitMessage,
               allowEmpty: options.publish.allowEmpty ?? false,
+              ...(acceptedGit.indexEntriesV1 ? { acceptedIndexEntriesV1: acceptedGit.indexEntriesV1 } : {}),
             }
           : {
               required: false,
@@ -553,13 +557,14 @@ export class TargetChangeSetManager {
     }
 
     if (options.indexProjection) {
-      const { publicationId, before, after } = options.indexProjection;
+      const { publicationId, ...handoff } = options.indexProjection;
       const pinned = entry.publication?.prepared;
-      if (entry.status !== 'accepted' || !pinned || pinned.id !== publicationId || !/^[a-f0-9]{64}$/.test(after)) {
+      if (entry.status !== 'accepted' || !pinned || pinned.id !== publicationId || !/^[a-f0-9]{64}$/.test(handoff.after) ||
+          (handoff.before !== null && !/^[a-f0-9]{64}$/.test(handoff.before))) {
         throw new RecoveryAnchorIntegrityError(`No matching immutable publication for refreshed index in ${scopeId}.`);
       }
       await writeJson(this.journalPath(scopeId), { ...entry, publication: { ...entry.publication!,
-        prepared: { ...pinned, installation: { before, after } } } });
+        prepared: { ...pinned, installation: handoff } } });
     } else if ((completionRef && !entry.completionRef) || options.preparedPublication) {
       if (options.preparedPublication && (entry.status !== 'accepted' || !entry.publication || entry.publication.prepared)) {
         throw new RecoveryAnchorIntegrityError(`Cannot replace immutable publication intent for ${scopeId}`);
@@ -778,6 +783,7 @@ export class TargetChangeSetManager {
   }
 
   async provenPublicationCommit(entry: TransactionJournalEntry, publicationPaths: readonly string[]): Promise<string | undefined> {
+    if (entry.publication?.acceptedIndexEntriesV1 !== undefined) return undefined; // No publisher could have advanced HEAD before its immutable intent.
     if (!entry.publication?.required || !entry.gitFingerprint?.isGitRepo ||
         (await this.captureGitMetadataFingerprint()).headSha === entry.gitFingerprint.headSha) return undefined;
     if (!entry.candidateTree || !await this.matchesSnapshotTree(entry.candidateTree)) {
@@ -877,6 +883,15 @@ export class TargetChangeSetManager {
   private async validatePendingGit(entry: TransactionJournalEntry): Promise<string | undefined> {
     const baseline = entry.status === 'published' ? entry.publishedGitFingerprint ?? entry.gitFingerprint : entry.gitFingerprint;
     if (!baseline) throw new RecoveryAnchorIntegrityError(`Missing Git identity for ${entry.scopeId}.`);
+    const acceptedIndex = entry.publication?.acceptedIndexEntriesV1;
+    if (entry.status === 'accepted' && entry.publication?.required && !entry.publication.prepared && acceptedIndex !== undefined) {
+      const now = await this.captureGitMetadataFingerprint({ logicalIndex: true });
+      if (!baseline.isGitRepo || !now.isGitRepo || now.headFile !== baseline.headFile || now.headSha !== baseline.headSha ||
+          now.refsSha256 !== baseline.refsSha256 || now.indexEntriesV1 !== acceptedIndex) {
+        throw new RecoveryAnchorIntegrityError(`Staged/index image, HEAD or refs differ from durable acceptance of ${entry.scopeId}. Preserve your edits and restore the accepted staging and ref before resuming.`);
+      }
+      return;
+    }
     const staged = await this.hasStagedGitChanges();
     if (entry.status === 'published' && entry.publication?.prepared && entry.publishedGitFingerprint) {
       // Inspecting a recovered checkout can refresh index stat data. The
@@ -1338,9 +1353,10 @@ export class TargetChangeSetManager {
   async assertGitMetadataUnchanged(
     scopeId: string,
     baseline: TargetGitFingerprint | undefined,
+    observed?: TargetGitFingerprint,
   ): Promise<void> {
     if (!baseline) return;
-    const current = await this.captureGitMetadataFingerprint();
+    const current = observed ?? await this.captureGitMetadataFingerprint();
     const diffs: string[] = [];
     if (baseline.isGitRepo !== current.isGitRepo) {
       diffs.push(`isGitRepo changed (${baseline.isGitRepo} -> ${current.isGitRepo})`);

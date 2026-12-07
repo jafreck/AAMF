@@ -303,10 +303,13 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
         const op = join(root, 'operator.md');
         await writeFile(op, 'original\n'); git(root, 'add', 'operator.md'); git(root, 'commit', '-qm', 'operator baseline');
         const parent = git(root, 'rev-parse', 'HEAD');
+        if (race === 'unstage-accepted') {
+          await writeFile(join(root, 'a.ts'), 'accepted\n');
+          git(root, 'add', 'a.ts'); await rm(join(root, 'a.ts'));
+        }
         await changes.begin('immutable-race');
         await writeFile(join(root, 'a.ts'), 'accepted\n');
         await changes.accept('immutable-race', { publish: { commitMessage: 'immutable accepted' } });
-        if (race === 'unstage-accepted') git(root, 'add', 'a.ts');
         const link = fs.link.bind(fs);
         let observed: Buffer | undefined;
         const raceAtLock = vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
@@ -496,6 +499,28 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
           git(root, 'update-ref', 'HEAD', operatorHead, parent);
         }
         return spawn(cmd, args, options);
+      });
+
+      it('does not unlink a foreign native lock that replaced the acquisition during durable retirement', async () => {
+        const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
+        try {
+          const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
+          await initRepo(root); await changes.begin('foreign-retirement');
+          await writeFile(join(root, 'new.ts'), 'accepted');
+          await changes.accept('foreign-retirement', { publish: { commitMessage: 'accepted' } });
+          const lock = join(root, '.git/index.lock'), accept = changes.accept.bind(changes);
+          vi.spyOn(changes, 'accept').mockImplementation(async (...args) => {
+            const result = await accept(...args);
+            if (args[1]?.indexProjection && !args[1].indexProjection.lockGeneration) {
+              await rm(lock); await writeFile(lock, 'operator lock');
+            }
+            return result;
+          });
+          await expect(publishAcceptedTransaction(env.ctx, 'foreign-retirement')).rejects.toThrow(/preserving the external lock/);
+          expect(await readFile(lock, 'utf8')).toBe('operator lock');
+          expect((await changes.inspectPending())?.status).toBe('accepted');
+          expect(git(root, 'show', 'HEAD:new.ts')).toBe('accepted');
+        } finally { await env.cleanup(); }
       });
       try { await expect(publishAcceptedTransaction(env.ctx, 'ref-race')).rejects.toThrow(/update-ref failed/); }
       finally { interleave.mockRestore(); }
