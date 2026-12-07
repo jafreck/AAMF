@@ -1179,6 +1179,63 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     }
   });
 
+  it('should resolve {unit} in sync-epoch unitBuildCommand and unitTestCommand from Cargo.toml [package].name', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('a'), compilationUnit: 'sqlite-core' },
+      { ...makeTask('b', ['a']), compilationUnit: 'sqlite-engine' },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      target: {
+        language: 'rust',
+        buildCommand: 'cargo build --workspace',
+        testCommand: 'cargo test --workspace',
+        unitBuildCommand: 'cargo build -p {unit}',
+        unitTestCommand: 'cargo test -p {unit}',
+      },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          qualityPolicy: 'strict',
+        },
+      },
+    });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'sqlite-core', name: 'SQLite Core', targetPath: 'crates/core', sourceFiles: ['src/a.py'], dependsOn: [] },
+        { id: 'sqlite-engine', name: 'SQLite Engine', targetPath: 'crates/engine', sourceFiles: ['src/b.py'], dependsOn: ['sqlite-core'] },
+      ]),
+    );
+    const coreDir = join(env.ctx.config.target.outputPath, 'crates', 'core');
+    await mkdir(coreDir, { recursive: true });
+    await writeFile(
+      join(coreDir, 'Cargo.toml'),
+      '[package]\nname = "core"\nversion = "0.1.0"\n\n[lib]\nname = "sqlite_core"\n',
+      'utf-8',
+    );
+
+    const executedCommands: string[] = [];
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      executedCommands.push((args ?? [])[1] ?? '');
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(executedCommands).toEqual([
+        'cargo build -p core',
+        'cargo test -p core',
+        'cargo build --workspace',
+        'cargo test --workspace',
+      ]);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
   // ─── Item 5: Intra-Phase-4 Budget Gating in Sync-Epoch Mode ───────
 
   it('should halt before starting the next epoch when options.tokenBudget is exceeded', async () => {

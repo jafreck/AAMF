@@ -38,6 +38,7 @@ import {
   assertPhaseSuccess, assertBudgetAvailable, finalizePhaseTransaction, rollbackPhaseCandidate,
   resolveIndexedTargetFiles, updateTargetIndex,
 } from './shared.js';
+import { resolveUnitCommandTemplate } from './unit-command.js';
 import { atomicWrite, ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
 import { syncTargetModuleTree } from '../../languages/index.js';
@@ -559,16 +560,18 @@ export function renderInterfaceContractsMarkdown(
   return lines.join('\n');
 }
 
-function resolveContractVerifyBuildCommand(
+async function resolveContractVerifyBuildCommand(
   ctx: MigrationFlowContext,
   unit: CompilationUnit,
-): string | undefined {
+): Promise<string | undefined> {
   if (ctx.config.target.unitBuildCommand) {
-    let command = ctx.config.target.unitBuildCommand.replaceAll('{unit}', unit.id);
-    if (command.includes('{unitPath}')) {
-      command = command.replaceAll('{unitPath}', unit.targetPath);
-    }
-    return command;
+    return resolveUnitCommandTemplate(ctx.config.target.unitBuildCommand, {
+      targetRoot: ctx.config.target.outputPath,
+      unitId: unit.id,
+      unitTargetPath: unit.targetPath,
+      targetLanguage: ctx.config.target.language,
+      customPacks: ctx.config.languages,
+    });
   }
   return ctx.config.target.buildCommand;
 }
@@ -758,7 +761,6 @@ interface UnitContractAttemptState {
   compactUpstreamContracts: UnitInterfaceContract[];
   upstreamContractFiles: string[];
   unitTasks: UnitTaskOwnershipSummary[];
-  verifyBuildCmd?: string;
   parsedData?: ReturnType<typeof InterfaceContractDesignerSchema.parse>;
   outputFiles: string[];
   buildFailure?: { error: string; logPath?: string; attempt: number };
@@ -894,7 +896,6 @@ export async function buildPhase3ContractsSubflow(
               compactUpstreamContracts,
               upstreamContractFiles,
               unitTasks,
-              verifyBuildCmd: resolveContractVerifyBuildCommand(innerCtx, unit),
               outputFiles: [],
             });
           }
@@ -1041,10 +1042,11 @@ export async function buildPhase3ContractsSubflow(
             for (const state of activeStates) state.buildFailure = undefined;
             const statesByBuildCmd = new Map<string, UnitContractAttemptState[]>();
             for (const state of activeStates) {
-              if (!state.verifyBuildCmd) continue;
-              const group = statesByBuildCmd.get(state.verifyBuildCmd) ?? [];
+              const verifyBuildCmd = await resolveContractVerifyBuildCommand(innerCtx, state.unit);
+              if (!verifyBuildCmd) continue;
+              const group = statesByBuildCmd.get(verifyBuildCmd) ?? [];
               group.push(state);
-              statesByBuildCmd.set(state.verifyBuildCmd, group);
+              statesByBuildCmd.set(verifyBuildCmd, group);
             }
 
             for (const [verifyBuildCmd, cmdStates] of statesByBuildCmd) {

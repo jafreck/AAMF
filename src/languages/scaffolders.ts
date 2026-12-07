@@ -29,6 +29,7 @@ export async function scaffoldRust(
   logger: Logger,
 ): Promise<void> {
   const { outputPath, compilationUnits, projectName } = options;
+  const packageNames = buildRustPackageNameMap(compilationUnits, projectName);
 
   const rootUnits = compilationUnits.filter(u => isRootTargetPath(u.targetPath));
   const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
@@ -38,8 +39,9 @@ export async function scaffoldRust(
     if (!unit) return;
     await mkdirSafe(join(outputPath, 'src'), result);
 
+    const rootPkgName = packageNames.get(unit.id) ?? resolveRustPackageName(unit, projectName);
     const rootCargo = `[package]
-name = "${projectName}"
+name = "${rootPkgName}"
 version = "0.1.0"
 edition = "2021"
 
@@ -69,10 +71,18 @@ edition = "2021"
 `;
 
   if (rootUnit) {
-    const rootDeps = formatRustDependencies(rootUnit, outputPath, outputPath, compilationUnits, projectName);
+    const rootDeps = formatRustDependencies(
+      rootUnit,
+      outputPath,
+      outputPath,
+      compilationUnits,
+      projectName,
+      packageNames,
+    );
+    const rootPkgName = packageNames.get(rootUnit.id) ?? resolveRustPackageName(rootUnit, projectName);
     rootCargo += `
 [package]
-name = "${projectName}"
+name = "${rootPkgName}"
 version = "0.1.0"
 edition.workspace = true
 
@@ -90,8 +100,15 @@ ${rootDeps ? `${rootDeps}\n` : ''}`;
     await mkdirSafe(cratePath, result);
     await mkdirSafe(join(cratePath, 'src'), result);
 
-    const deps = formatRustDependencies(unit, cratePath, outputPath, compilationUnits, projectName);
-    const crateName = basename(normalizedPath);
+    const deps = formatRustDependencies(
+      unit,
+      cratePath,
+      outputPath,
+      compilationUnits,
+      projectName,
+      packageNames,
+    );
+    const crateName = packageNames.get(unit.id) ?? resolveRustPackageName(unit, projectName);
     const crateCargo = `[package]
 name = "${crateName}"
 version = "0.1.0"
@@ -112,13 +129,14 @@ function formatRustDependencies(
   outputPath: string,
   compilationUnits: CompilationUnit[],
   projectName: string,
+  packageNames: ReadonlyMap<string, string>,
 ): string {
   return unit.dependsOn
     .map(depId => {
       const dep = compilationUnits.find(u => u.id === depId);
       if (!dep || dep.id === unit.id) return '';
       const depNormalized = normalizeTargetPath(dep.targetPath);
-      const depCrateName = resolveUnitName(dep.targetPath, projectName);
+      const depCrateName = packageNames.get(dep.id) ?? resolveRustPackageName(dep, projectName);
       const relPath = toPosixPath(relative(cratePath, join(outputPath, depNormalized)));
       return `${depCrateName} = { path = "${relPath || '.'}" }`;
     })
@@ -444,6 +462,49 @@ function isRootTargetPath(targetPath: string): boolean {
 
 function toPosixPath(p: string): string {
   return p.replace(/\\/g, '/');
+}
+
+const RUST_PACKAGE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+function sanitizeRustPackageName(raw: string): string {
+  if (RUST_PACKAGE_NAME_RE.test(raw)) return raw;
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!cleaned) return 'crate_pkg';
+  return /^[A-Za-z_]/.test(cleaned) ? cleaned : `crate-${cleaned}`;
+}
+
+function resolveRustPackageName(unit: CompilationUnit, projectName: string): string {
+  return isRootTargetPath(unit.targetPath)
+    ? sanitizeRustPackageName(projectName)
+    : sanitizeRustPackageName(unit.id);
+}
+
+function normalizeCargoPackageKey(name: string): string {
+  return name.replace(/-/g, '_').toLowerCase();
+}
+
+function buildRustPackageNameMap(
+  compilationUnits: readonly CompilationUnit[],
+  projectName: string,
+): Map<string, string> {
+  const used = new Set<string>();
+  const names = new Map<string, string>();
+  const ordered = [
+    ...compilationUnits.filter(u => isRootTargetPath(u.targetPath)),
+    ...compilationUnits.filter(u => !isRootTargetPath(u.targetPath)),
+  ];
+  for (const unit of ordered) {
+    const base = resolveRustPackageName(unit, projectName);
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(normalizeCargoPackageKey(candidate))) {
+      candidate = `${base}-${suffix}`;
+      suffix++;
+    }
+    used.add(normalizeCargoPackageKey(candidate));
+    names.set(unit.id, candidate);
+  }
+  return names;
 }
 
 function resolveUnitName(targetPath: string, projectName: string): string {

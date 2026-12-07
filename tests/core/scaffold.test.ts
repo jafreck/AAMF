@@ -97,13 +97,13 @@ describe('generateScaffold', () => {
       expect(rootCargo).toContain('crates/mylib-core');
       expect(rootCargo).toContain('crates/mylib-compress');
 
-      // Per-crate Cargo.toml
+      // Per-crate Cargo.toml uses unit.id as package name
       const coreCargo = await readFile(join(tempDir, 'crates/mylib-core/Cargo.toml'), 'utf-8');
-      expect(coreCargo).toContain('name = "mylib-core"');
+      expect(coreCargo).toContain('name = "core"');
 
       const compressCargo = await readFile(join(tempDir, 'crates/mylib-compress/Cargo.toml'), 'utf-8');
-      expect(compressCargo).toContain('name = "mylib-compress"');
-      expect(compressCargo).toContain('mylib-core = { path = "../mylib-core" }');
+      expect(compressCargo).toContain('name = "compress"');
+      expect(compressCargo).toContain('core = { path = "../mylib-core" }');
 
       // lib.rs targets exist without placeholder/stub markers
       const coreLib = await readFile(join(tempDir, 'crates/mylib-core/src/lib.rs'), 'utf-8');
@@ -156,6 +156,82 @@ describe('generateScaffold', () => {
       expect(rootCargo).toContain('helper = { path = "crates/helper" }');
       expect(await exists(join(tempDir, 'src/lib.rs'))).toBe(true);
       expect(await exists(join(tempDir, 'crates/helper/src/lib.rs'))).toBe(true);
+    });
+
+    it('should name sub-crates using unit.id so crates/core does not shadow std::core', async () => {
+      const units: CompilationUnit[] = [
+        { id: 'sqlite-core', name: 'SQLite Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+        { id: 'sqlite-engine', name: 'SQLite Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: ['sqlite-core'] },
+      ];
+      await generateScaffold(baseOptions(tempDir, 'rust', units), logger);
+
+      const coreCargo = await readFile(join(tempDir, 'crates/core/Cargo.toml'), 'utf-8');
+      expect(coreCargo).toContain('name = "sqlite-core"');
+      expect(coreCargo).not.toContain('name = "core"');
+
+      const engineCargo = await readFile(join(tempDir, 'crates/engine/Cargo.toml'), 'utf-8');
+      expect(engineCargo).toContain('name = "sqlite-engine"');
+      expect(engineCargo).toContain('sqlite-core = { path = "../core" }');
+    });
+
+    it('should assign distinct Cargo package names when two units share the same directory basename', async () => {
+      const units: CompilationUnit[] = [
+        { id: 'libs-common', name: 'Libs Common', targetPath: 'libs/common', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'tools-common', name: 'Tools Common', targetPath: 'tools/common', sourceFiles: ['src/b.c'], dependsOn: ['libs-common'] },
+      ];
+      await generateScaffold(baseOptions(tempDir, 'rust', units), logger);
+
+      const libsCargo = await readFile(join(tempDir, 'libs/common/Cargo.toml'), 'utf-8');
+      expect(libsCargo).toContain('name = "libs-common"');
+
+      const toolsCargo = await readFile(join(tempDir, 'tools/common/Cargo.toml'), 'utf-8');
+      expect(toolsCargo).toContain('name = "tools-common"');
+      expect(toolsCargo).toContain('libs-common = { path = "../../libs/common" }');
+    });
+
+    it('should sanitize non-Cargo unit IDs and disambiguate sanitized collisions consistently', async () => {
+      const units: CompilationUnit[] = [
+        { id: '123.core', name: 'Numeric Core', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'foo.bar', name: 'Foo Bar Dotted', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: ['123.core'] },
+        { id: 'foo-bar', name: 'Foo Bar Dashed', targetPath: 'crates/c', sourceFiles: ['src/c.c'], dependsOn: ['foo.bar'] },
+      ];
+      await generateScaffold(baseOptions(tempDir, 'rust', units), logger);
+
+      const cargoA = await readFile(join(tempDir, 'crates/a/Cargo.toml'), 'utf-8');
+      expect(cargoA).toContain('name = "crate-123-core"');
+
+      const cargoB = await readFile(join(tempDir, 'crates/b/Cargo.toml'), 'utf-8');
+      expect(cargoB).toContain('name = "foo-bar"');
+      expect(cargoB).toContain('crate-123-core = { path = "../a" }');
+
+      const cargoC = await readFile(join(tempDir, 'crates/c/Cargo.toml'), 'utf-8');
+      expect(cargoC).toContain('name = "foo-bar-2"');
+      expect(cargoC).toContain('foo-bar = { path = "../b" }');
+    });
+
+    it('should disambiguate Cargo package collisions across hyphen/underscore and case differences', async () => {
+      const units: CompilationUnit[] = [
+        { id: 'foo_bar', name: 'Underscore', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'foo.bar', name: 'Dotted', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: ['foo_bar'] },
+        { id: 'foo-bar', name: 'Dashed', targetPath: 'crates/c', sourceFiles: ['src/c.c'], dependsOn: ['foo.bar'] },
+        { id: 'Foo-Bar', name: 'Mixed Case', targetPath: 'crates/d', sourceFiles: ['src/d.c'], dependsOn: ['foo-bar'] },
+      ];
+      await generateScaffold(baseOptions(tempDir, 'rust', units), logger);
+
+      const cargoA = await readFile(join(tempDir, 'crates/a/Cargo.toml'), 'utf-8');
+      expect(cargoA).toContain('name = "foo_bar"');
+
+      const cargoB = await readFile(join(tempDir, 'crates/b/Cargo.toml'), 'utf-8');
+      expect(cargoB).toContain('name = "foo-bar-2"');
+      expect(cargoB).toContain('foo_bar = { path = "../a" }');
+
+      const cargoC = await readFile(join(tempDir, 'crates/c/Cargo.toml'), 'utf-8');
+      expect(cargoC).toContain('name = "foo-bar-3"');
+      expect(cargoC).toContain('foo-bar-2 = { path = "../b" }');
+
+      const cargoD = await readFile(join(tempDir, 'crates/d/Cargo.toml'), 'utf-8');
+      expect(cargoD).toContain('name = "Foo-Bar-4"');
+      expect(cargoD).toContain('foo-bar-3 = { path = "../c" }');
     });
   });
 

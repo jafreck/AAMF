@@ -1371,6 +1371,76 @@ describe('runPhase3Contracts', () => {
     }
   });
 
+  it('resolves {unit} in Phase 3.5 unitBuildCommand from pre-existing Cargo.toml [package].name on resume', async () => {
+    const buildCommandsSeen: string[] = [];
+
+    env = await setupFlowTest(async (inv) => {
+      const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
+      const unit = ctxJson.payload?.unit as CompilationUnit;
+      const contractPath = join(env.ctx.config.target.outputPath, unit.targetPath, 'src', 'contract.rs');
+      await mkdir(join(env.ctx.config.target.outputPath, unit.targetPath, 'src'), { recursive: true });
+      await writeFile(contractPath, 'pub struct CoreApi;\n', 'utf-8');
+      return makeAgentResult({
+        agent: inv.agent,
+        workItemId: inv.workItemId,
+        extensions: {
+          outputParsed: true,
+          outputFiles: [join(unit.targetPath, 'src', 'contract.rs')],
+          structuredOutput: {
+            status: 'completed',
+            unitId: unit.id,
+            outputFiles: [join(unit.targetPath, 'src', 'contract.rs')],
+            contracts: [{ name: 'CoreApi', kind: 'struct', modulePath: 'sqlite_core::contract', signature: 'pub struct CoreApi' }],
+            errorTypes: [],
+          },
+        },
+      });
+    }, {
+      target: {
+        language: 'rust',
+        buildCommand: 'cargo build --workspace',
+        unitBuildCommand: 'cargo build -p {unit}',
+        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+      },
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: { interfaceContracts: { enabled: true } },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'sqlite-core', name: 'SQLite Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ]),
+    );
+    // Simulate a pre-scaffolded crate committed before `--resume` where
+    // `[package].name` ("core") differs from `unit.id` ("sqlite-core").
+    const crateDir = join(env.ctx.config.target.outputPath, 'crates', 'core');
+    await mkdir(join(crateDir, 'src'), { recursive: true });
+    await writeFile(
+      join(crateDir, 'Cargo.toml'),
+      '[package]\nname = "core"\nversion = "0.1.0"\n\n[lib]\nname = "sqlite_core"\n',
+      'utf-8',
+    );
+    await writeFile(join(crateDir, 'src', 'lib.rs'), '//! SQLite Core\n', 'utf-8');
+
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      buildCommandsSeen.push((args ?? []).join(' '));
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase3Contracts(env.flowCtx);
+      expect(result.unitCount).toBe(1);
+      expect(result.contractCount).toBe(1);
+      expect(buildCommandsSeen.some(cmd => cmd.includes('cargo build -p core'))).toBe(true);
+      expect(buildCommandsSeen.some(cmd => cmd.includes('cargo build -p sqlite-core'))).toBe(false);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
   it('persists designDecisions in interface-contracts.json and renders them into interface-contracts.md and unit slices', async () => {
     const units: CompilationUnit[] = [
       { id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: ['src/core.c'], dependsOn: [] },
