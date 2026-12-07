@@ -413,6 +413,46 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
     } finally { await env.cleanup(); }
   });
 
+  it('projects publication policy from accepted ignore/attribute blobs even during interleaved working-tree edits', async () => {
+    const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
+    try {
+      const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
+      await initRepo(root);
+      const ignore = join(root, '.gitignore'), attrs = join(root, '.gitattributes');
+      await changes.begin('immutable-rules');
+      await writeFile(ignore, 'excluded.data\n'); await writeFile(attrs, '*.data text eol=crlf\n');
+      await writeFile(join(root, 'keep.data'), 'accepted\r\nvalue\r\n'); await writeFile(join(root, 'excluded.data'), 'skip');
+      await changes.accept('immutable-rules', { publish: { commitMessage: 'frozen conversion rules' } });
+      const paths = changes.publicationPaths.bind(changes);
+      vi.spyOn(changes, 'publicationPaths').mockImplementationOnce(async entry => {
+        await writeFile(ignore, '*.data\n'); try { return await paths(entry); } finally { await writeFile(ignore, 'excluded.data\n'); }
+      });
+      const project = changes.projectPublicationIndex.bind(changes);
+      vi.spyOn(changes, 'projectPublicationIndex').mockImplementationOnce(async (...args) => {
+        await writeFile(attrs, '*.data -text\n'); try { return await project(...args); } finally { await writeFile(attrs, '*.data text eol=crlf\n'); }
+      });
+      await publishAcceptedTransaction(env.ctx, 'immutable-rules');
+      expect(execFileSync('git', ['show', 'HEAD:keep.data'], { cwd: root, encoding: 'utf8' })).toBe('accepted\nvalue\n');
+      expect(git(root, 'ls-tree', '--name-only', 'HEAD')).not.toContain('excluded.data');
+      expect(git(root, 'status', '--porcelain')).toBe('');
+    } finally { await env.cleanup(); }
+  });
+
+  it('retains the operator index representation when recovering after acknowledgement but before release', async () => {
+    const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
+    try {
+      const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
+      await initRepo(root); await changes.begin('published-index');
+      await writeFile(join(root, 'a'), 'approved'); await changes.accept('published-index', { publish: { commitMessage: 'approved' } });
+      const commit = await publishAcceptedTransaction(env.ctx, 'published-index');
+      git(root, 'update-index', '--index-version', '4');
+      const before = await readFile(join(root, '.git/index'));
+      expect((await changes.recoverPending())?.outcome).toBe('published-pending-release');
+      expect(await readFile(join(root, '.git/index'))).toEqual(before);
+      expect(git(root, 'rev-parse', 'HEAD')).toBe(commit);
+    } finally { await env.cleanup(); }
+  });
+
   it('CAS never advances over an intervening operator commit, and a foreign index.lock is never removed', async () => {
     const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
     try {

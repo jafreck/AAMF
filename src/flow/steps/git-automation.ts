@@ -9,7 +9,6 @@
  * than rolling back accepted code.
  */
 
-import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import type { MigrationTask } from '../../agents/types.js';
 import type { MigrationConfig } from '../../config/schema.js';
@@ -100,42 +99,6 @@ async function runGit(
       exitCode: -1,
     };
   }
-}
-
-async function filterIgnoredPaths(
-  ctx: MigrationFlowContext,
-  relPaths: readonly string[],
-): Promise<string[]> {
-  if (relPaths.length === 0) return [];
-  const resolvedPath = ctx.launcher.getResolvedPath()
-    ?? await resolveCommandPath(ctx.config.environment);
-
-  const ignored = await new Promise<Set<string>>((resolvePromise, reject) => {
-    const child = spawn('git', ['check-ignore', '--no-index', '-z', '--stdin'], {
-      cwd: ctx.config.target.outputPath,
-      env: {
-        ...process.env,
-        ...(resolvedPath ? { PATH: resolvedPath } : {}),
-      },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const chunks: Buffer[] = [];
-    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
-    child.on('error', reject);
-    child.on('close', (code) => {
-      // git check-ignore exits 0 when matches found, 1 when none ignored.
-      if (code !== 0 && code !== 1) { reject(new Error(`Unable to check Git ignore rules (exit ${code})`)); return; }
-      if (code === 1) {
-        resolvePromise(new Set());
-        return;
-      }
-      const names = Buffer.concat(chunks).toString('utf-8').split('\0').filter(Boolean);
-      resolvePromise(new Set(names));
-    });
-    child.stdin.end(relPaths.join('\0') + '\0');
-  });
-
-  return relPaths.filter(path => !ignored.has(path));
 }
 
 export async function ensureGitRepositoryReady(
@@ -267,12 +230,7 @@ export async function publishAcceptedTransaction(
         if (!result.success) throw new Error(`git ${args[0]} failed: ${result.stderr || result.stdout}`);
         return result.stdout;
       };
-      const changed = entry.changedPaths ?? [];
-      const parent = entry.gitFingerprint?.headSha;
-      const tracked = new Set(parent ? (await git(['ls-tree', '-r', '--name-only', '-z', parent])).split('\0') : []);
-      const paths = entry.publication?.prepared ? [] : [
-        ...changed.filter(path => tracked.has(path)), ...await filterIgnoredPaths(ctx, changed.filter(path => !tracked.has(path))),
-      ];
+      const paths = entry.publication?.prepared ? [] : await ctx.targetChanges.publicationPaths(entry);
       // Pre-intent/legacy crash: prove the original authorized commit before creating another.
       const alreadyCommitted = entry.publication?.prepared ? undefined : await ctx.targetChanges.provenPublicationCommit(entry, paths);
       if (alreadyCommitted) {
