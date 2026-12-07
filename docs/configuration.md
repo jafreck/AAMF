@@ -389,7 +389,7 @@ npx aamf reset -c migration.config.json [--phase <0-8>]
 
 ### Git-native ready-DAG runs
 
-Start a **fresh** project with `target.git.enabled: true`, `pipeline.migration.mode: "sync-epoch"` and `pipeline.migration.epochs.scheduler: "ready-dag"`. The starting image is the target's **committed** `HEAD`, not staged or uncommitted changes. With `autoInit: true` an empty target can be initialized. Keep the target repository, source, and runtime state in separate locations. Use Git with the files ref backend and `update-ref --stdin` symbolic-ref verification.
+Start a **fresh** project with `target.git.enabled: true`, `pipeline.migration.mode: "sync-epoch"` and `pipeline.migration.epochs.scheduler: "ready-dag"`. The starting image is the target's **committed** `HEAD`, not staged or uncommitted changes. With `autoInit: true` an empty target can be initialized. Keep the target repository, source, and runtime output in separate locations; do not put the migration config in the operator checkout if that would place `.aamf` there. Use a repository with a non-bare primary checkout, the files ref backend and `update-ref --stdin` symbolic-ref verification.
 
 | What finished? | Durable location | What may run next? |
 |---|---|---|
@@ -399,11 +399,13 @@ Start a **fresh** project with `target.git.enabled: true`, `pipeline.migration.m
 
 `aamf status -c migration.config.json` prints the actual branch. Inspect it with `git log <branch>`, `git show <branch>:<path>` or `git worktree add --detach <review-directory> <verified-commit>`. **Do not check out, move or delete the reserved branch during the run.** Your existing branch, index and working files stay yours. When the run finishes you can merge or push the verified branch yourself.
 
-`--resume=integrated` (the default) replays Git receipts that landed before the Cadre checkpoint. Saved generations with matching inputs can skip generation, but never skip required checks. A successful `--resume=epoch --stop-at-boundary` abandons the current generation, including its eligibility and cache entries, without moving the verified branch. A stale worker cannot publish into the replacement generation. `reset` and `--from-phase` are refused for a bound native run; use a new project for a fresh plan. Existing shadow-Git checkpoints, including migrations already in flight, are **not upgraded on resume**.
+`--resume=integrated` (the default) replays Git receipts that landed before the Cadre checkpoint. Saved generations with matching inputs can skip generation, but never skip required checks. A retry can save different output without replacing the first attempt. Only the managed Git tree—not ignored worker scratch—is passed to parity. A successful `--resume=epoch --stop-at-boundary` abandons the current generation, including its eligibility and cache entries, without moving the verified branch. A stale worker cannot publish into the replacement generation. `reset` and `--from-phase` are refused for a bound native run; use a new project for a fresh plan. Existing shadow-Git checkpoints, including migrations already in flight, are **not upgraded on resume**.
 
 For backup, stop the runtime and preserve **both** the target Git repository (objects, private `refs/aamf/runs/…`, delivery branch and worktree metadata) **and** the matching `.aamf/migration/<project>` directory (Cadre checkpoints, journals, plan and locator). Pushing the delivery branch or making a normal clone preserves deliverables, **not** task-level resume. Native state is bound to the original target/repository identity; a relocated clone is not a supported resume target.
 
 Native Copilot and Claude Code subprocesses and commands that run target code need OS-enforced confinement. macOS uses `/usr/bin/sandbox-exec`; Linux needs usable Bubblewrap and, for provider access, `setpriv`/Landlock network rules. Unsupported environments fail closed; an ordinary worktree is not a sandbox. Use `COPILOT_GITHUB_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` rather than expecting the private process to use your login directories. Build/test commands must use their supplied working directory and have locally available toolchains/dependencies. Until Lore target subprocesses can be confined, native runs use its non-executing target index; source SCIP and the configured build, parity, test and oracle gates are unchanged.
+
+Native target commands do not execute a login shell to discover tools. Set `environment.extraPath` to the required tool directories (`~` is supported). If Git reports a persistent ref lock, AAMF stops without removing it; check for another Git process before investigating a stale lock.
 
 ### Change scheduling for an existing Phase 4 run
 

@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { dirname, join, resolve } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NativeGitRun, verifyNativeWorktreeOwnership, type EpochTip, type NativeGitRunOptions } from '../../src/core/native-git-run.js';
-import type { TransactionJournalEntry } from '../../src/core/target-change-set.js';
+import * as plumbing from '../../src/core/native-git-worktrees.js';
+import { TargetChangeSetManager, type TransactionJournalEntry } from '../../src/core/target-change-set.js';
+import { IsolatedWorkspaceManager } from '../../src/core/isolated-workspace.js';
 
 const fixtures: string[] = [];
 const identity = { authorName: 'AAMF Test', authorEmail: 'aamf@example.test' };
@@ -126,6 +128,10 @@ describe('isolated native Git migration', () => {
     expect(git(run.controlDir, ['diff', '--cached', '--name-only'])).toBe('');
     const output = tree(targetRoot, { 'output.txt': 'generated\n' });
     const entry = await publication(run, 'phase-3', output);
+    await plumbing.withCheckoutGuards(run.gitDir, run.verifiedRef, async () => {
+      expect(await readdir(run.gitDir)).toContain('HEAD.lock');
+      expect(git(targetRoot, ['symbolic-ref', 'HEAD']).trim()).toBe('refs/heads/operator');
+    });
     const sha = await run.publishVerified(entry);
     expect(await run.publishVerified(entry)).toBe(sha);
     expect(await run.verifiedReceipt()).toEqual(entry);
@@ -246,6 +252,7 @@ describe('isolated native Git migration', () => {
       { ...seal, epochSeal: { ...seal.epochSeal!, integratedTreeOid: v.tree } },
     ]) await expect(run.publishVerified(invalid)).rejects.toThrow();
     const sha = await run.publishVerified(seal), r = privateRefs(run);
+    await expect(run.publishVerified(await publication(run, 'phase-4-epoch-2', output))).rejects.toThrow(/seal/);
     expect(await run.currentEpoch()).toBeUndefined();
     expect(git(targetRoot, ['rev-list', '--parents', '-1', sha]).trim()).toBe(`${sha} ${v.commit}`);
     expect(git(targetRoot, ['rev-parse', `${sha}^{tree}`]).trim()).toBe(output);
@@ -284,6 +291,73 @@ describe('isolated native Git migration', () => {
     const resume = await NativeGitRun.open(options, true);
     expect(await resume.verifiedHistory()).toEqual([entry]);
     expect(await resume.publishVerified(entry)).toBe(one);
+  });
+
+  it('retries an actual prepare lock collision without adopting or removing a persistent lock', { timeout: 15_000 }, async () => {
+    const { options, targetRoot } = await fixture();
+    const a = await NativeGitRun.open(options, false), b = await NativeGitRun.open(options, true);
+    const v = await a.verified(), entry = await publication(a, 'phase-3', v.tree);
+    const ref = `${privateRefs(a).ns}/publications/${v.commit}`, lock = join(a.gitDir, `${ref}.lock`);
+    await mkdir(dirname(lock), { recursive: true });
+    await writeFile(lock, 'fixture holds this lock', { flag: 'wx' });
+    const before = refs(targetRoot);
+    await expect(a.publishVerified(entry)).rejects.toThrow(/\.lock.*File exists/);
+    expect(await readFile(lock, 'utf8')).toBe('fixture holds this lock');
+    expect(refs(targetRoot)).toBe(before);
+
+    // Release our fixture lock only after real Git reports that a contender hit it.
+    const gitCommand = plumbing.nativeGit;
+    let released = false;
+    const probe = vi.spyOn(plumbing, 'nativeGit').mockImplementation(async (...args) => {
+      try { return await gitCommand(...args); } catch (error) {
+        if (!released && args[1]?.includes(`create ${ref} `) && String(error).includes(`${lock}': File exists`)) {
+          released = true;
+          await unlink(lock);
+        }
+        throw error;
+      }
+    });
+    try {
+      const [left, right] = await Promise.all([a.publishVerified(entry), b.publishVerified(entry)]);
+      expect(released).toBe(true);
+      expect(left).toBe(right);
+      expect(git(targetRoot, ['rev-list', '--parents', '-1', left]).trim()).toBe(`${left} ${v.commit}`);
+      expect(await b.verifiedHistory()).toEqual([entry]);
+    } finally { probe.mockRestore(); }
+  });
+
+  it('worker cleanup leaves an unowned checkout beside the claimed target and its files intact', async () => {
+    const { options, stateDir, targetRoot } = await fixture();
+    const run = await NativeGitRun.open(options, false), v = await run.verified();
+    const changes = new TargetChangeSetManager(run.controlDir, stateDir, { info: vi.fn(), warn: vi.fn() }, undefined, run);
+    const workspace = await new IsolatedWorkspaceManager(changes, stateDir, run.controlDir, targetRoot).createWorkspace('task', v.tree, v.commit);
+    const foreign = join(workspace.rootDir, 'review');
+    git(targetRoot, ['worktree', 'add', '--detach', '--', foreign, v.commit]);
+    await writeFile(join(foreign, 'notes'), 'operator notes');
+    await workspace.cleanup();
+    expect(await readFile(join(foreign, 'notes'), 'utf8')).toBe('operator notes');
+    expect(git(foreign, ['rev-parse', 'HEAD']).trim()).toBe(v.commit);
+    await expect(readdir(workspace.targetDir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps already published files tracked when a later gate adds ignore rules and rejects a WAL-only publication', async () => {
+    const { options, stateDir, targetRoot } = await fixture();
+    const run = await NativeGitRun.open(options, false), v = await run.verified();
+    const changes = new TargetChangeSetManager(run.controlDir, stateDir, { info: vi.fn(), warn: vi.fn() }, undefined, run);
+    await changes.materializeTreeToDirectory(v.tree, run.controlDir, v.commit);
+    await writeFile(join(run.controlDir, 'generated.ts'), 'export const generated = true;');
+    const generated = await changes.captureSnapshotTree();
+    const published = await run.publishVerified(await publication(run, 'phase-3-scaffold', generated));
+    await run.attachWorktree(run.controlDir, generated, published);
+    await changes.begin('phase-5');
+    await writeFile(join(run.controlDir, '.gitignore'), '*.ts\n');
+    await writeFile(join(run.controlDir, 'ignored.ts'), 'build product');
+    const accepted = await changes.accept('phase-5', { publish: { commitMessage: 'gate', allowEmpty: false } });
+    expect(accepted.changedPaths).toEqual(['.gitignore']);
+    await changes.markPublished('phase-5', published); // missing Git publication, despite WAL status
+    await expect(changes.recoverPending()).rejects.toThrow(/retaining the transaction/);
+    expect((await changes.inspectPending())?.status).toBe('published');
+    expect(git(targetRoot, ['rev-parse', run.verifiedRef]).trim()).toBe(published);
   });
 
   it('rejects private receipt bodies with a fabricated preimage or wrong Git parent even when the archive ref also moved', async () => {

@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { link, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { createServer } from 'node:net';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
@@ -220,7 +220,9 @@ try{fs.openSync(p,'a');process.exit(2)}catch{} }`;
 fs.writeFileSync(${JSON.stringify(allowed)},require('node:child_process').execFileSync('project-compiler'));
 fs.writeFileSync(process.env.CARGO_TARGET_DIR+'/cache','ok'); for(const p of ${JSON.stringify([...fx.held, join(fx.worker, 'other'), join(fx.policy.controlDir, '.git')])}) {
 try{fs.openSync(p,'a');process.exit(2)}catch{} }`;
-    const wrapped = await protectNativeCommand({ ...fx.policy, extraPath: [bin] }, process.execPath, ['-e', code], fx.policy.controlDir);
+    const fromHome = relative(homedir(), bin);
+    const wrapped = await protectNativeCommand({ ...fx.policy, extraPath: [fromHome.startsWith('..') ? bin : `~/${fromHome}`] },
+      process.execPath, ['-e', code], fx.policy.controlDir);
     try {
       expect(wrapped.env).not.toHaveProperty('GH_TOKEN');
       expect(wrapped.env).not.toHaveProperty('SSH_AUTH_SOCK');

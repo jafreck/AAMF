@@ -124,6 +124,23 @@ afterEach(async () => {
 });
 
 describe('Isolated task workspaces & single-writer integration', () => {
+  it('rejects a stale file/directory collision before composing a tree or releasing the task', async () => {
+    const fx = await setupFixture();
+    const early = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    const late = await fx.workspaces.createWorkspace('task-b', fx.baseTreeOid);
+    await mkdir(join(early.targetDir, 'pkg'));
+    await writeFile(join(early.targetDir, 'pkg/module'), 'first');
+    await writeFile(join(late.targetDir, 'pkg'), 'second');
+    const integrate = async (id: string, dir: typeof early, path: string) => fx.integrator.integrate({
+      taskId: id, epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid, candidateTreeOid: await dir.captureTree(),
+      executionRefs: [], ownership: { taskId: id, declaredTargetFiles: [path] }, revalidateCombinedTree: async () => ({ ok: true }),
+    });
+    expect((await integrate('task-a', early, 'pkg/module')).status).toBe('integrated');
+    expect(await integrate('task-b', late, 'pkg')).toMatchObject({ status: 'conflict', conflictingPaths: ['pkg'] });
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
+    expect(await readFile(join(fx.targetDir, 'pkg/module'), 'utf8')).toBe('first');
+  });
+
   it('replays only a saved delta over disjoint work, never over a changed ownership preimage', async () => {
     const { targetDir, baseTreeOid, targetChanges } = await setupFixture();
     const task = { id: 'a', targetFiles: ['a.rs', 'src/lib.rs'] };

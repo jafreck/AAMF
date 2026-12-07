@@ -6,7 +6,7 @@
  * execution mode flow builder (per-task, wave-barrier, or sync-epoch).
  */
 
-import { createHash } from 'node:crypto';
+import { nativeTaskGraphDigest } from '../../core/git-task-candidate.js';
 import { join } from 'node:path';
 import {
   defineFlow,
@@ -110,6 +110,14 @@ function sortTasksSccAware(
   return topologicalSort(stripSccInternalDependencies(tasks, sccs));
 }
 
+/** Recovery can publish an accepted seal without ever re-entering the Phase 4 flow builder. */
+export async function assertNativeRecoveryGraph(ctx: MigrationFlowContext): Promise<void> {
+  const graph = await discoverTaskGraph(ctx);
+  if (!graph) throw new RecoveryAnchorIntegrityError('The Git-bound Phase 4 task graph is missing.');
+  await ctx.targetChanges.nativeGit!.assertTaskGraph(nativeTaskGraphDigest(ctx.checkpoint.getState().phase0Fingerprint,
+    sortTasksSccAware(graph.tasks, graph.sccs), await loadCompilationUnits(ctx)));
+}
+
 // ─── Subflow Entry Point ─────────────────────────────────────────────
 
 /**
@@ -163,8 +171,9 @@ export async function buildPhase4Subflow(
   }
   const tasks = discovered!.tasks;
   if (tasks.length === 0) {
-    if (ctx.targetChanges?.nativeGit && ctx.checkpoint.getState().frozenEpochPlan?.length) {
-      throw new RecoveryAnchorIntegrityError('The Git-bound Phase 4 task graph is no longer present.');
+    if (ctx.targetChanges?.nativeGit) {
+      if (ctx.checkpoint.getState().frozenEpochPlan?.length) throw new RecoveryAnchorIntegrityError('The Git-bound Phase 4 task graph is no longer present.');
+      await ctx.targetChanges.nativeGit.bindTaskGraph(nativeTaskGraphDigest(ctx.checkpoint.getState().phase0Fingerprint, tasks, await loadCompilationUnits(ctx)));
     }
     ctx.logger.warn('No tasks found in task graph');
     // Return an empty flow — the subflow completes immediately as a no-op.
@@ -211,8 +220,7 @@ export async function buildPhase4Subflow(
   const compilationUnits = await loadCompilationUnits(ctx);
   ctx.phase4TaskGraph = { tasks: sortedTasks, compilationUnits };
   if (ctx.targetChanges?.nativeGit) {
-    const graph = JSON.stringify(['aamf-task-graph-v1', ctx.checkpoint.getState().phase0Fingerprint, ctx.phase4TaskGraph]);
-    await ctx.targetChanges.nativeGit.bindTaskGraph(createHash('sha256').update(graph).digest('hex'));
+    await ctx.targetChanges.nativeGit.bindTaskGraph(nativeTaskGraphDigest(ctx.checkpoint.getState().phase0Fingerprint, sortedTasks, compilationUnits));
   }
 
   // 3. Build the nested Phase 4 flow

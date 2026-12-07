@@ -125,6 +125,92 @@ async function initializeTargetRepository(targetDir: string): Promise<string> {
 }
 
 describe('deterministic no-network full flow', () => {
+  it('rejects native state inside the operator checkout before even creating logs or locks', async () => {
+    const fixture = await createFixture({ git: true, executionMode: 'sync-epoch' });
+    const base = await initializeTargetRepository(fixture.targetDir);
+    const config = structuredClone(await loadConfig(fixture.configPath));
+    config.pipeline.migration.epochs.scheduler = 'ready-dag';
+    const file = join(fixture.targetDir, 'project.json');
+    await writeFile(file, JSON.stringify(config));
+    const runtime = new MigrationRuntime({ createAgentLauncher: () => new ScriptedAgentLauncher() });
+    await expect(runtime.initialize({ configPath: file })).rejects.toThrow(/overlap|separate/);
+    expect(await fileExists(join(fixture.targetDir, '.aamf'))).toBe(false);
+    expect(git(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(base);
+  });
+
+  it('saves corrected output on the same integration base and seals per-unit tests for earlier work after quarantine', { timeout: 90_000 }, async () => {
+    const fixture = await createFixture({ git: true, executionMode: 'sync-epoch' });
+    await initializeTargetRepository(fixture.targetDir);
+    const config = structuredClone(await loadConfig(fixture.configPath));
+    config.execution.maxRetriesPerTask = 2;
+    config.pipeline.migration.onTaskExhaustion = 'quarantine';
+    config.pipeline.migration.testWriterScope = 'per-unit';
+    Object.assign(config.pipeline.migration.epochs, { scheduler: 'ready-dag', levelsPerSync: 2, preferCompilationUnitClosure: false });
+    await writeFile(fixture.configPath, JSON.stringify(config));
+    const paths = buildRuntimePaths(fixture.root, config.projectName);
+    const launcher = new ScriptedAgentLauncher({
+      fail: inv => inv.workItemId === 'C' && ['code-migrator', 'parity-failure-resolver'].includes(inv.agent) ? 'fixture failure' : undefined,
+    });
+    const run = async (phase: number, resume = false) => {
+      const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
+      await runtime.initialize({ configPath: fixture.configPath, phase, resume, silentConsole: true });
+      return runtime.run();
+    };
+    expect((await run(3)).success).toBe(true);
+    const tasks: MigrationTask[] = ['A', 'B', 'C'].map((id, i, all) => ({
+      id, name: id, compilationUnit: 'core', sourceFiles: ['calculator.py'], targetFiles: [`${id}.ts`], dependencies: i ? [all[i - 1]!] : [],
+      complexity: 'simple', description: id, knowledgeBaseRef: 'index.md', acceptanceCriteria: [], parityChecks: [],
+    }));
+    await writeFile(join(paths.artifactsPlanningDir, 'tasks-merged.json'), JSON.stringify(tasks));
+    let bGenerated = 0, rejected = 0;
+    const stop = vi.spyOn(NativeGitRun.prototype, 'publishVerified');
+    const launch = launcher.launchAgent.bind(launcher);
+    vi.spyOn(launcher, 'launchAgent').mockImplementation(async inv => {
+      const result = await launch(inv);
+      if (inv.agent === 'test-writer' && inv.workItemId === 'epoch-1-unit-core') {
+        stop.mockRejectedValueOnce(new Error('test interruption: accepted final gate before public CAS'));
+      }
+      if (inv.agent === 'code-migrator' && inv.workItemId === 'B' && ++bGenerated === 1) {
+        await writeFile(join(inv.extensions!.workingDirectory!, 'B.ts'), 'incorrect for A');
+      }
+      if (inv.agent === 'code-migrator' && inv.workItemId === 'A') {
+        const modules = join(inv.extensions!.workingDirectory!, 'node_modules');
+        await mkdir(modules);
+        await writeFile(join(modules, 'worker-only'), 'not in the candidate');
+      }
+      if (inv.agent === 'parity-verifier' && inv.workItemId === 'A') {
+        expect(await fileExists(join(inv.extensions!.workingDirectory!, 'node_modules', 'worker-only'))).toBe(false);
+        const b = await readFile(join(inv.extensions!.workingDirectory!, 'B.ts'), 'utf8').catch(() => undefined);
+        if (b === 'incorrect for A') {
+          ++rejected;
+          result.extensions.structuredOutput = { status: 'completed', parity: 'fail', issues: [] };
+        }
+      }
+      return result;
+    });
+    try { expect((await run(4, true)).success).toBe(false); } finally { stop.mockRestore(); }
+    const native = (await NativeGitRun.inspect({ targetRoot: fixture.targetDir, stateDir: paths.stateDir,
+      projectName: config.projectName, ...config.target.git }))!;
+    const previous = await native.verified();
+    const graph = join(paths.artifactsPlanningDir, 'tasks-merged.json');
+    await writeFile(graph, JSON.stringify(tasks.map(t => ({ ...t, targetFiles: ['changed.ts'] }))));
+    await expect(run(4, true)).rejects.toThrow(/task graph differs/);
+    expect(await native.verified()).toEqual(previous);
+    await writeFile(graph, JSON.stringify(tasks));
+    const migration = await run(4, true);
+    const checkpoint = JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState;
+    expect(checkpoint.completedTasks, JSON.stringify(migration.phases)).toEqual(['A', 'B']);
+    expect(checkpoint.quarantinedTasks?.map(q => q.taskId)).toEqual(['C']);
+    expect(bGenerated).toBe(2);
+    expect(rejected).toBe(1);
+    const seals = (await native.verifiedHistory()).filter(r => r.epochSeal);
+    expect(seals.map(r => r.taskIds)).toEqual([['A', 'B'], []]);
+    expect(seals[1]!.changedPaths).toContain('tests/epoch-1-unit-core.test.ts');
+    expect(await native.currentEpoch()).toBeUndefined();
+    expect(git(fixture.targetDir, 'show', `${native.verifiedRef}:B.ts`)).toContain('export const B');
+    expect(await fileExists(join(fixture.targetDir, 'B.ts'))).toBe(false);
+  });
+
   it('releases a dependent from its Git integration while an unrelated worker is still generating', { timeout: 60_000 }, async () => {
     const fixture = await createFixture({ git: true, executionMode: 'sync-epoch' });
     const config = structuredClone(await loadConfig(fixture.configPath));
@@ -144,7 +230,19 @@ describe('deterministic no-network full flow', () => {
       id, name: id, sourceFiles: ['calculator.py'], targetFiles: [`${id}.ts`], dependencies: id === 'child' ? ['needed'] : [],
       complexity: 'simple', description: id, knowledgeBaseRef: 'index.md', acceptanceCriteria: [], parityChecks: [],
     }));
-    await writeFile(join(paths.artifactsPlanningDir, 'tasks-merged.json'), JSON.stringify(tasks));
+    const graph = join(paths.artifactsPlanningDir, 'tasks-merged.json');
+    await writeFile(graph, JSON.stringify(tasks));
+    const bound = vi.spyOn(NativeGitRun.prototype, 'bindTaskGraph').mockImplementationOnce(async function (this: NativeGitRun, digest) {
+      bound.mockRestore();
+      await this.bindTaskGraph(digest);
+      throw new Error('test interruption: graph bound before Cadre froze the plan');
+    });
+    try { expect((await run(4, true)).success).toBe(false); } finally { bound.mockRestore(); }
+    await writeFile(graph, '[]');
+    const empty = await run(4, true);
+    expect(empty.success).toBe(false);
+    expect(JSON.stringify(empty.phases)).toMatch(/task graph digest/);
+    await writeFile(graph, JSON.stringify(tasks));
     const release = Promise.withResolvers<void>(), events: string[] = [];
     const launch = launcher.launchAgent.bind(launcher);
     vi.spyOn(launcher, 'launchAgent').mockImplementation(async inv => {
@@ -223,6 +321,13 @@ describe('deterministic no-network full flow', () => {
     expect(await native.verified()).toEqual(baseline);
     expect(migrated).toEqual(['A']);
     if (resumeMode === 'integrated') {
+      const stale = join(paths.stateDir, 'workspaces', 'interrupted-worker', 'target');
+      await native.attachWorktree(stale, first.tree, first.commit);
+      await writeFile(fixture.configPath, JSON.stringify({ ...config, target: { ...config.target, language: 'python' } }));
+      try {
+        await expect(run(4, launcher(), 'integrated')).rejects.toThrow(/targetLanguage/);
+        expect(await native.assertWorktree(stale)).toBe(first.tree);
+      } finally { await writeFile(fixture.configPath, JSON.stringify(config)); }
       const original = await readFile(paths.checkpointFile);
       const edited = JSON.parse(original.toString()) as CheckpointState;
       edited.completedTasks = ['B'];
@@ -277,6 +382,10 @@ describe('deterministic no-network full flow', () => {
     expect(await fileExists(join(fixture.targetDir, 'A.ts'))).toBe(false);
     expect((JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState).completedTasks.sort()).toEqual(['A', 'B']);
     if (resumeMode === 'integrated') {
+      const graph = join(paths.artifactsPlanningDir, 'tasks-merged.json');
+      await writeFile(graph, '[]');
+      try { await expect(run(undefined, launcher(), 'integrated')).rejects.toThrow(/task graph differs/); }
+      finally { await writeFile(graph, JSON.stringify(tasks)); }
       const final = await run(undefined, launcher(), 'integrated');
       expect(final.success, JSON.stringify(final.phases)).toBe(true);
       expect(git(fixture.targetDir, 'show', `${native.verifiedRef}:tests/e2e/calculator.test.ts`)).toContain('scripted migration');

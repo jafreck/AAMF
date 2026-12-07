@@ -227,6 +227,20 @@ export class SingleWriterIntegrator {
     this.verifyTmpRoot = resolve(stateDir, 'integrator-verify');
   }
 
+  /** Wait out the short Git-to-checkpoint handoff. A failed handoff needs
+   * recovery; an unchanged checkpoint must not send ready siblings into a spin. */
+  async checkedGitTip(epochIndex: number, planFingerprint: string) {
+    return this.writeMutex(async () => {
+      const tip = await this.targetChanges.nativeGit!.currentEpoch();
+      const open = this.requireOpenEpoch({ epochIndex, planFingerprint });
+      if (!tip || tip.epoch !== epochIndex || tip.plan !== planFingerprint || tip.generation !== open.gitGeneration ||
+          tip.commit !== open.gitIntegratedCommit || tip.tree !== open.integratedTreeOid) {
+        throw new RecoveryAnchorIntegrityError('Git integration head differs from its checkpoint. Resume to reconcile receipts.');
+      }
+      return tip;
+    });
+  }
+
   /**
    * Prepare on immutable private trees. If a sibling promoted in the meantime,
    * recompose/recheck from the new head without rerunning the migrator.
@@ -365,9 +379,11 @@ export class SingleWriterIntegrator {
     }
 
     // 3. Detect concurrent-sibling conflicts on any changed path (NO last-writer-wins / auto-merge)
+    const driftedPaths = await this.computeDriftedPaths(baseEntries, currentEntries);
     const conflictingPaths: string[] = [];
     for (const relPath of workerChangedPaths) {
       if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath)) ||
+          driftedPaths.some(p => p.startsWith(`${relPath}/`) || relPath.startsWith(`${p}/`)) ||
           (!allowedShared.has(relPath) && open.receipts.some(r => !r.stale && r.kind !== 'repair' &&
             !r.taskIds.includes(candidate.taskId) && r.changedPaths.includes(relPath)))) {
         conflictingPaths.push(relPath);
@@ -401,7 +417,6 @@ export class SingleWriterIntegrator {
     }
 
     // 5. Check whether base drifted or verified reads cannot be proven disjoint
-    const driftedPaths = await this.computeDriftedPaths(baseEntries, currentEntries);
     let revalidated = false;
     const readSet = completeReadSet(this.targetRoot, candidate.verifiedReadPaths);
     const needsRevalidation = candidate.rebasedGeneration || (driftedPaths.length > 0 && (!readSet || touchesValidationInput(readSet, driftedPaths)));

@@ -73,6 +73,15 @@ describe('generateScaffold', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  it('rejects nonlocal unit directories and multi-component artifact IDs before creating any scaffold', async () => {
+    const target = join(tempDir, 'target');
+    for (const [id, targetPath] of [['safe', '../sibling'], ['safe', '.Git/data'], ['units/one', 'unit']]) {
+      const units = [{ ...makeUnits()[0]!, id: id!, targetPath: targetPath! }];
+      await expect(generateScaffold(baseOptions(target, 'typescript', units), logger)).rejects.toThrow(/unit.*(targetPath|safe path)/i);
+      expect(await exists(target)).toBe(false);
+    }
+  });
+
   // ─── Rust ──────────────────────────────────────────────────────────
 
   describe('Rust scaffold', () => {

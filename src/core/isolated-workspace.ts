@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, rmdir, unlink } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { writeJson } from '../util/fs.js';
 import type { TargetChangeSetManager } from './target-change-set.js';
+import { directoryIdentity, safeDirectory, statOrMissing } from './native-git-worktrees.js';
 import {
   WorkspaceIsolationError,
   rebasePayloadForWorkspace,
@@ -75,9 +76,16 @@ export class IsolatedWorkspaceManager {
     const rootDir = join(this.workspacesRoot, workspaceId);
     const targetDir = join(rootDir, 'target');
     const artifactsDir = join(rootDir, 'artifacts');
+    const native = this.targetChanges.nativeGit;
+    if (native) {
+      await safeDirectory(this.workspacesRoot, true);
+      await mkdir(rootDir, { mode: 0o700 }); // never adopt an existing workspace container
+    }
 
     await this.targetChanges.materializeTreeToDirectory(baseTreeOid, targetDir, baseCommit);
-    await mkdir(artifactsDir, { recursive: true });
+    await mkdir(artifactsDir, { recursive: !native, mode: 0o700 });
+    const artifactsIdentity = native && await directoryIdentity(artifactsDir);
+    const contextFiles = new Map<string, bigint>();
 
     const canonicalAbs = resolve(this.canonicalTargetRoot);
     const sourceAbs = resolve(this.readOnlySourceRoot);
@@ -135,6 +143,7 @@ export class IsolatedWorkspaceManager {
         await mkdir(artifactsDir, { recursive: true });
         const rebasedContextPath = join(artifactsDir, basename(sourceContextPath));
         await writeJson(rebasedContextPath, rebased);
+        if (native) contextFiles.set(rebasedContextPath, (await statOrMissing(rebasedContextPath))!.ino);
         return {
           contextPath: rebasedContextPath,
           outputPath: rebasedOutputPath,
@@ -159,8 +168,17 @@ export class IsolatedWorkspaceManager {
       },
 
       async cleanup(): Promise<void> {
-        if (targetChanges.nativeGit) await targetChanges.disposePrivateDirectory(targetDir);
-        await rm(rootDir, { recursive: true, force: true });
+        if (!native) return rm(rootDir, { recursive: true, force: true });
+        await targetChanges.disposePrivateDirectory(targetDir);
+        // The target registration does not authorize deleting arbitrary siblings.
+        if (await safeDirectory(artifactsDir) && await directoryIdentity(artifactsDir) === artifactsIdentity) {
+          for (const [file, inode] of contextFiles) {
+            if ((await statOrMissing(file))?.ino === inode) await unlink(file);
+          }
+          for (const dir of [artifactsDir, rootDir]) await rmdir(dir).catch((err: NodeJS.ErrnoException) => {
+            if (err.code !== 'ENOTEMPTY' && err.code !== 'EEXIST') throw err;
+          });
+        }
       },
     };
   }

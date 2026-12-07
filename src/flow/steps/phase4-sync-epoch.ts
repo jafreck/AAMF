@@ -1085,6 +1085,11 @@ export function buildSyncEpochFlow(
     ): Promise<void> => {
       if (await c.context.targetChanges.has(targetChangeScope)) return;
       assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `epoch ${e}`);
+      if (native) {
+        // All of this epoch's tasks were quarantined, but earlier members of the
+        // unit still need tested output. Seal that work from a clean generation.
+        await replayGitEpoch(c.context.checkpoint, c.context.targetChanges, await native.beginEpoch(e, resolvePlanFingerprint(c.context)));
+      }
       await c.context.targetChanges.begin(targetChangeScope, {
         taskIds: [],
         executionScopePrefix: executionPrefix,
@@ -1285,10 +1290,7 @@ export function buildSyncEpochFlow(
               c.signal.throwIfAborted();
               const eligibleCommit = c.context.checkpoint.getState().openEpochRecovery?.gitIntegratedCommit;
               const baseTreeOid = await requireDependencyProofs(c.context, task, planFingerprint, true);
-              const tip = await native?.currentEpoch();
-              if (native && (!tip || tip.epoch !== e || tip.plan !== planFingerprint)) {
-                throw new RecoveryAnchorIntegrityError(`Cannot launch ${task.id} from a different Git epoch.`);
-              }
+              const tip = native ? await singleWriter!.checkedGitTip(e, planFingerprint) : undefined;
               if (tip && (tip.commit !== eligibleCommit || tip.tree !== baseTreeOid)) { attempt--; continue; }
               const ws = await workspaceManager!.createWorkspace(task.id, baseTreeOid, tip?.commit);
               const isolatedOpts = {
@@ -1296,8 +1298,11 @@ export function buildSyncEpochFlow(
                 enforcementMode: native ? 'os-sandbox' as const : 'tool-restricted-no-shell' as const,
               };
               try {
-                const contextHash = native && task.targetFiles.length ? await (savedContext ??= generationContext(c.context, allEpochTasks)) : undefined;
-                const saved = native && tip && contextHash && attempt === 1 ? await native.savedTask(tip, task.id, contextHash) : undefined;
+                const inputs = native && task.targetFiles.length ? await (savedContext ??= generationContext(c.context, allEpochTasks)) : undefined;
+                // A failed integration can require different output on the *same* base.
+                // Keep its retry in a distinct immutable slot, including on replay.
+                const contextHash = inputs && (attempt === 1 ? inputs : `${inputs}:attempt:${attempt}`);
+                const saved = native && tip && contextHash ? await native.savedTask(tip, task.id, contextHash) : undefined;
                 const restored = saved ? await reusableCandidateTree(c.context.targetChanges, c.context.config.target.outputPath, task, saved, baseTreeOid) : undefined;
                 if (restored) {
                   await c.context.targetChanges.materializeTreeToDirectory(restored, ws.targetDir);
@@ -1322,6 +1327,10 @@ export function buildSyncEpochFlow(
                   await checkedWorkerDelta(c.context.targetChanges, c.context.config.target.outputPath, task, baseTreeOid, workerOnlyCandidateTreeOid);
                   await native.saveTask(tip, task.id, workerOnlyCandidateTreeOid, contextHash, migration?.ownershipBlocker);
                 }
+                // Ignored build products and other unpublished files are not part of
+                // the candidate. Wiring and parity must see the same inputs on a fresh
+                // generation as they do after restoring it.
+                if (native && !restored) await c.context.targetChanges.materializeTreeToDirectory(workerOnlyCandidateTreeOid, ws.targetDir);
                 let verifiedRepairPaths: string[] | undefined;
 
                 // Run deterministic module wiring inside the private workspace ONLY for parity verification.
@@ -1392,6 +1401,7 @@ export function buildSyncEpochFlow(
                       }
                       // status === 'needs-recheck': capture pure worker writes, sync module tree, recheck
                       workerOnlyCandidateTreeOid = await ws.captureTree();
+                      if (native) await c.context.targetChanges.materializeTreeToDirectory(workerOnlyCandidateTreeOid, ws.targetDir);
                       await syncTargetModuleTree(
                         c.context.config.target.language,
                         ws.targetDir,

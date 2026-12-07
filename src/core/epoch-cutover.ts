@@ -20,6 +20,7 @@ import {
 import type { RuntimePaths } from './runtime-paths.js';
 import type { TargetChangeSetManager } from './target-change-set.js';
 import { epochPlanSettings, stubVerifierRegistrations, validateEpochMetadata } from './epoch-plan-settings.js';
+import { nativeTaskGraphDigest } from './git-task-candidate.js';
 
 export class UnsafeEpochCutoverError extends Error {
   constructor(
@@ -304,7 +305,8 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
   try {
     validateEpochMetadata(state, 'cutover');
     const id = state.migrationIdentity;
-    if (state.projectName !== config.projectName || !id || id.sourcePath !== await realpath(config.source.path) ||
+    if (native) await native.assertTaskGraph(nativeTaskGraphDigest(state.phase0Fingerprint, sortedTasks, compilationUnits));
+    if (state.projectName !== config.projectName || !id || id.gitRunId !== native?.runId || id.sourcePath !== await realpath(config.source.path) ||
         id.targetOutputPath !== await realpath(native?.targetRoot ?? config.target.outputPath) || id.targetLanguage !== config.target.language ||
         id.executionMode !== config.pipeline.migration.mode) {
       blockingReasons.push('Migration identity does not prove the configured source and target.');
