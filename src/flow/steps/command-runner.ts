@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { classifyCommandError, type ErrorClassifierOptions } from '@cadre-dev/framework/runtime';
 import type { InvocationReason, MigrationTask } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
-import { abortableSleep, spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
+import { abortableSleep, resolveCommandPath } from '../../util/process.js';
+import { runTargetCommand } from '../../core/run-target-command.js';
 import { ensureDir, atomicWrite } from '../../util/fs.js';
 import type {
   MigrationFlowContext,
@@ -65,11 +66,11 @@ export async function runCommand(
     try {
       const resolvedPath = ctx.launcher.getResolvedPath()
         ?? await resolveCommandPath(ctx.config.environment);
-      const result = await spawnWithTimeout('sh', ['-c', command], {
+      const result = await runTargetCommand(ctx.nativeConfinement, cwd, 'sh', ['-c', command], {
         cwd,
         timeout,
         signal,
-        env: { ...process.env, ...(cwd !== ctx.config.target.outputPath ? { AAMF_TARGET_PATH: cwd } : {}), ...(resolvedPath ? { PATH: resolvedPath } : {}) },
+        env: { ...process.env, ...(ctx.nativeConfinement || cwd !== ctx.config.target.outputPath ? { AAMF_TARGET_PATH: cwd } : {}), ...(resolvedPath ? { PATH: resolvedPath } : {}) },
       });
 
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');

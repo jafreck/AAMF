@@ -7,7 +7,7 @@ import type { MigrationFlowContext } from '../flow/context.js';
 import type { IsolatedTaskWorkspace } from './isolated-workspace.js';
 import { RecoveryAnchorIntegrityError } from './target-change-set.js';
 import { isPathInsideRoot } from '../util/fs.js';
-import { spawnWithTimeout } from '../util/process.js';
+import { runTargetCommand } from './run-target-command.js';
 
 const signatures = z.record(z.string().min(1), z.string().trim().min(1));
 const reportSchema = z.object({ version: z.literal(1), taskId: z.string().min(1), modules: z.record(z.string().min(1), signatures) }).strict();
@@ -45,10 +45,10 @@ export async function captureStubContract(
   try {
     const executable = join(dir, 'verifier.mjs');
     await writeFile(executable, source, { flag: 'wx', mode: 0o600 });
-    const result = await ctx.buildLimiter(() => spawnWithTimeout(process.execPath, [executable], {
+    const result = await ctx.buildLimiter(() => runTargetCommand(ctx.nativeConfinement, workspace.targetDir, process.execPath, [executable], {
       cwd: workspace.targetDir, signal, timeout: ctx.config.oracle?.timeout ?? (ctx.config.execution.commandTimeout || ctx.config.agent.timeout),
       env: { ...process.env, AAMF_TARGET_PATH: workspace.targetDir, AAMF_STUB_TASK_ID: task.id, AAMF_STUB_MODULES: JSON.stringify(files) },
-    }));
+    }, [dir]));
     if (await workspace.captureTree() !== tree) throw new RecoveryAnchorIntegrityError(`Stub witness modified managed files for ${task.id}; refusing validation.`);
     if (result.killed || result.exitCode !== 0) throw new RecoveryAnchorIntegrityError(`Compiler/consumer witness failed for ${task.id}: ${result.stderr.slice(0, 800)}`);
     if (Buffer.byteLength(result.stdout) > 1_048_576) throw new RecoveryAnchorIntegrityError(`Oversized stub contract witness for ${task.id}.`);

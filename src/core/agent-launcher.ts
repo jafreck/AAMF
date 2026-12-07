@@ -22,6 +22,7 @@ import type { ScenarioPromptCatalog, ScenarioPrompt } from '../agents/prompt-cat
 import type { Logger } from '../logging/logger.js';
 import { abortableSleep, withProcessSignal } from '../util/process.js';
 import { resolve } from 'node:path';
+import type { NativeConfinement } from './native-confinement.js';
 import { buildRuntimePaths } from './runtime-paths.js';
 import { isPathInsideRoot } from './target-change-set.js';
 import {
@@ -211,6 +212,8 @@ export interface AgentLauncherOptions {
   transportStormThreshold?: number;
   /** Optional pre-built backend override (primarily for deterministic testing). */
   backend?: AgentBackend;
+  /** Enforce native worktree write confinement at the actual CLI spawn boundary. */
+  nativeConfinement?: NativeConfinement;
 }
 
 function launcherSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -233,6 +236,7 @@ export class AgentLauncher {
   private readonly rateLimitGate: RateLimitGate;
   private readonly logDir: string;
   private readonly now: () => number;
+  private readonly nativeConfinement?: NativeConfinement;
 
   constructor(
     private readonly config: MigrationConfig,
@@ -247,6 +251,10 @@ export class AgentLauncher {
     const sleep = options?.sleep ?? launcherSleep;
     const backoff = config.agent.rateLimitBackoff;
 
+    if (options?.nativeConfinement && options.backend) {
+      throw new WorkspaceIsolationError('Native confinement requires a process-wrapped Copilot or Claude backend; refusing a backend override.');
+    }
+    this.nativeConfinement = options?.nativeConfinement && Object.freeze({ ...options.nativeConfinement });
     this.now = now;
     this.rateLimitGate = new RateLimitGate({
       baseDelayMs: backoff.initialDelayMs,
@@ -260,8 +268,8 @@ export class AgentLauncher {
 
     const backend = options?.backend ?? (
       runtimeConfig.agent.backend === 'claude'
-        ? new AamfClaudeBackend(runtimeConfig, adaptedLogger, promptCatalog)
-        : new AamfCopilotBackend(runtimeConfig, adaptedLogger, promptCatalog)
+        ? new AamfClaudeBackend(runtimeConfig, adaptedLogger, promptCatalog, this.nativeConfinement)
+        : new AamfCopilotBackend(runtimeConfig, adaptedLogger, promptCatalog, this.nativeConfinement)
     );
 
     this.activeBackend = backend as AgentBackend & { supportsWorkspaceIsolation?: boolean };
@@ -320,7 +328,7 @@ export class AgentLauncher {
     if (invocation.workItemId) invLogger.setTaskId(invocation.workItemId);
     invLogger.setPhase(invocation.phase);
 
-    const effectiveWorkDir = invocation.extensions?.workingDirectory ?? this.projectRoot;
+    const effectiveWorkDir = invocation.extensions?.workingDirectory ?? this.nativeConfinement?.controlDir ?? this.projectRoot;
     const isolation = invocation.extensions?.isolation;
     if (isolation?.enforced) {
       const workDirAbs = resolve(effectiveWorkDir);

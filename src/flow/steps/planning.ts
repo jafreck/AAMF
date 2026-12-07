@@ -279,7 +279,7 @@ export async function runPhase3Scaffold(
         resolvedPath: ctx.launcher.getResolvedPath(),
         commandTimeoutMs: ctx.config.execution.commandTimeout || ctx.config.agent.timeout,
         signal: flowCtx.signal,
-      }, ctx.logger);
+      }, ctx.logger, ctx.nativeConfinement);
 
       if (ctx.config.target.buildCommand) {
         ctx.logger.info('Verifying scaffold compiles…');

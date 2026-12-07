@@ -280,6 +280,11 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
 
   const blockingReasons: string[] = [];
   const remediationSteps: string[] = [];
+  const native = targetChanges.nativeGit;
+  if (native && (!config.target.git.enabled || config.pipeline.migration.epochs.scheduler !== 'ready-dag')) {
+    blockingReasons.push('A Git-native run cannot cut over to a non-ready-DAG scheduler or disable Git.');
+  }
+  if (native && await native.currentEpoch()) blockingReasons.push('The Git integration ref still has an open epoch; rewind or finish it before cutover.');
   const frozenIds = frozenPlan.flatMap(e => e.taskIds);
   if (frozenPlan.some((e, i) => e.index !== i || !e.taskIds.length) || frozenIds.length !== taskById.size ||
       new Set(frozenIds).size !== frozenIds.length || frozenIds.some(id => !taskById.has(id))) {
@@ -300,7 +305,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     validateEpochMetadata(state, 'cutover');
     const id = state.migrationIdentity;
     if (state.projectName !== config.projectName || !id || id.sourcePath !== await realpath(config.source.path) ||
-        id.targetOutputPath !== await realpath(config.target.outputPath) || id.targetLanguage !== config.target.language ||
+        id.targetOutputPath !== await realpath(native?.targetRoot ?? config.target.outputPath) || id.targetLanguage !== config.target.language ||
         id.executionMode !== config.pipeline.migration.mode) {
       blockingReasons.push('Migration identity does not prove the configured source and target.');
     }
@@ -345,7 +350,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     }
     if (!(await targetChanges.hasTreeObject(anchor.treeOid))) {
       blockingReasons.push(`Verified epoch anchor shadow-Git tree ${anchor.treeOid} is missing or corrupt.`);
-    } else if (!await targetChanges.matchesSnapshotTree(anchor.treeOid)) {
+    } else if (!(native ? (await native.verified()).tree === anchor.treeOid : await targetChanges.matchesSnapshotTree(anchor.treeOid))) {
       blockingReasons.push(`Target working tree does not match verified epoch anchor (${anchor.treeOid.slice(0, 12)}).`);
       remediationSteps.push('Restore or reconcile unexpected working-tree edits before applying cutover.');
     }

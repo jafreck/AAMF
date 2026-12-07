@@ -19,6 +19,8 @@ import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt } from '../..
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { IsolatedWorkspaceManager } from '../../core/isolated-workspace.js';
+import { replayGitEpoch, rewindGitEpoch } from '../../core/native-epoch-recovery.js';
+import { checkedWorkerDelta, generationContext, reusableCandidateTree } from '../../core/git-task-candidate.js';
 import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
 import { EpochContractScope, historicalProof, reusableHistoricalInputs } from '../../core/epoch-history.js';
@@ -421,8 +423,21 @@ function isEpochAlreadyCompleted(
 
 async function rollbackMultiBatchEpochToBaseline(
   ctx: MigrationFlowContext,
+  abandon = false,
 ): Promise<void> {
   const state = ctx.checkpoint.getState();
+  const native = ctx.targetChanges.nativeGit;
+  if (native) {
+    const tip = await native.currentEpoch();
+    if (abandon && tip && state.openEpochRecovery) {
+      state.openEpochRecovery.eligibilityAtStart = { quarantined: structuredClone(state.quarantinedTasks ?? []),
+        failed: structuredClone(state.failedTasks), blocked: [...state.blockedTasks] };
+      await rewindGitEpoch(ctx.checkpoint, native, tip);
+    }
+    const point = (!abandon && tip) || await native.verified();
+    await ctx.targetChanges.materializeTreeToDirectory(point.tree, native.controlDir, point.commit);
+    return;
+  }
   const baselineOid = state.openEpochRecovery?.epochBaselineTreeOid ?? state.epochBaselineTreeOid;
   if (baselineOid) {
     await ctx.targetChanges.restoreSnapshotTree(baselineOid);
@@ -830,6 +845,8 @@ export function buildSyncEpochFlow(
       )
     : undefined;
   const allEpochTasks = epochs.flatMap(ep => ep.tasks);
+  const native = ctx.targetChanges.nativeGit;
+  let savedContext: Promise<string> | undefined;
   const contractScope = needsWorkers
     ? new EpochContractScope(allEpochTasks, ctx.config.target.outputPath, ctx.config.languages, ctx.phase4TaskGraph?.compilationUnits)
     : undefined;
@@ -1115,7 +1132,9 @@ export function buildSyncEpochFlow(
         const stateBeforeEpoch = c.context.checkpoint.getState();
         const alreadyOpen = stateBeforeEpoch.openEpochRecovery;
         if (isReadyDag && alreadyOpen?.epochIndex === e) {
-          if (alreadyOpen.planFingerprint !== planFingerprint || !await c.context.targetChanges.matchesSnapshotTree(alreadyOpen.integratedTreeOid)) {
+          const matches = native ? (await native.currentEpoch())?.commit === alreadyOpen.gitIntegratedCommit
+            : await c.context.targetChanges.matchesSnapshotTree(alreadyOpen.integratedTreeOid);
+          if (alreadyOpen.planFingerprint !== planFingerprint || !matches) {
             throw new Error(`Cannot reopen ${label}: durable integration baseline does not match the target`);
           }
           return;
@@ -1137,7 +1156,11 @@ export function buildSyncEpochFlow(
             recordedAt: new Date().toISOString(),
           });
         }
-        await c.context.checkpoint.initializeOpenEpoch({
+        if (native) {
+          const verified = await native.verified();
+          if (!isReadyDag || baselineTree !== verified.tree) throw new RecoveryAnchorIntegrityError('Git epoch must begin from the exact verified branch tree.');
+          await replayGitEpoch(c.context.checkpoint, c.context.targetChanges, await native.beginEpoch(e, planFingerprint));
+        } else await c.context.checkpoint.initializeOpenEpoch({
           epochIndex: e,
           planFingerprint,
           epochBaselineTreeOid: baselineTree,
@@ -1259,15 +1282,28 @@ export function buildSyncEpochFlow(
             for (let attempt = 1; attempt <= maxIntegrationAttempts; attempt++) {
               assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `${task.id}`);
               // Use the very tree for which predecessor evidence was checked, even if a sibling publishes meanwhile.
+              c.signal.throwIfAborted();
+              const eligibleCommit = c.context.checkpoint.getState().openEpochRecovery?.gitIntegratedCommit;
               const baseTreeOid = await requireDependencyProofs(c.context, task, planFingerprint, true);
-
-              const ws = await workspaceManager!.createWorkspace(task.id, baseTreeOid);
+              const tip = await native?.currentEpoch();
+              if (native && (!tip || tip.epoch !== e || tip.plan !== planFingerprint)) {
+                throw new RecoveryAnchorIntegrityError(`Cannot launch ${task.id} from a different Git epoch.`);
+              }
+              if (tip && (tip.commit !== eligibleCommit || tip.tree !== baseTreeOid)) { attempt--; continue; }
+              const ws = await workspaceManager!.createWorkspace(task.id, baseTreeOid, tip?.commit);
               const isolatedOpts = {
                 workspace: ws,
-                enforcementMode: 'tool-restricted-no-shell' as const,
+                enforcementMode: native ? 'os-sandbox' as const : 'tool-restricted-no-shell' as const,
               };
               try {
-                const migration = await runTrackedPhase4TaskSubstep(
+                const contextHash = native && task.targetFiles.length ? await (savedContext ??= generationContext(c.context, allEpochTasks)) : undefined;
+                const saved = native && tip && contextHash && attempt === 1 ? await native.savedTask(tip, task.id, contextHash) : undefined;
+                const restored = saved ? await reusableCandidateTree(c.context.targetChanges, c.context.config.target.outputPath, task, saved, baseTreeOid) : undefined;
+                if (restored) {
+                  await c.context.targetChanges.materializeTreeToDirectory(restored, ws.targetDir);
+                  c.context.logger.info(`Reusing saved generation for ${task.id}; parity and integration are still required.`);
+                }
+                const migration = restored ? { ownershipBlocker: saved?.ownershipBlocker } : await runTrackedPhase4TaskSubstep(
                   c,
                   task,
                   'migrate',
@@ -1282,6 +1318,10 @@ export function buildSyncEpochFlow(
                 // Capture pure worker writes BEFORE runtime module wiring so declared
                 // worker ownership is validated strictly without mixing in runtime barrel edits.
                 let workerOnlyCandidateTreeOid = await ws.captureTree();
+                if (native && tip && contextHash && !restored) {
+                  await checkedWorkerDelta(c.context.targetChanges, c.context.config.target.outputPath, task, baseTreeOid, workerOnlyCandidateTreeOid);
+                  await native.saveTask(tip, task.id, workerOnlyCandidateTreeOid, contextHash, migration?.ownershipBlocker);
+                }
                 let verifiedRepairPaths: string[] | undefined;
 
                 // Run deterministic module wiring inside the private workspace ONLY for parity verification.
@@ -1411,6 +1451,8 @@ export function buildSyncEpochFlow(
                   epochIndex: e,
                   planFingerprint,
                   baseTreeOid,
+                  baseGitCommit: tip?.commit,
+                  rebasedGeneration: Boolean(restored && saved?.baseTree !== baseTreeOid),
                   candidateTreeOid: workerOnlyCandidateTreeOid,
                   verifiedWorkerTreeOid,
                   stubContract,
@@ -1530,18 +1572,26 @@ export function buildSyncEpochFlow(
         run: async (c) => {
           if (isEpochSkipped(c.context)) {
             if (getActiveEpochTasks(c.context, epochTasks).length === 0) {
-              await rollbackMultiBatchEpochToBaseline(c.context);
+              await rollbackMultiBatchEpochToBaseline(c.context, true);
             }
             return;
           }
           const activeTasks = getActiveEpochTasks(c.context, epochTasks);
           if (activeTasks.length === 0) {
             skippedEpochs.add(e);
-            await rollbackMultiBatchEpochToBaseline(c.context);
+            await rollbackMultiBatchEpochToBaseline(c.context, true);
             return;
           }
           const epochCompletionRef = makeEpochCompletionRef(c);
           await requireEpochProofs(c.context, activeTasks);
+          if (native) {
+            const tip = await native.currentEpoch();
+            const open = c.context.checkpoint.getState().openEpochRecovery;
+            if (!tip || tip.commit !== open?.gitIntegratedCommit || tip.tree !== open.integratedTreeOid) {
+              throw new RecoveryAnchorIntegrityError('Cannot validate epoch: Git head and integration receipts differ.');
+            }
+            await c.context.targetChanges.materializeTreeToDirectory(tip.tree, native.controlDir, tip.commit);
+          }
           for (const task of activeTasks) {
             c.context.targetChanges.bindTask(task.id, targetChangeScope, executionPrefix, epochCompletionRef);
           }
@@ -1937,7 +1987,6 @@ export function buildSyncEpochFlow(
           await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
             preserveFlowCheckpoint: true,
           });
-          await rollbackMultiBatchEpochToBaseline(c.context);
           const rolledBackSiblings = activeTasks
             .filter(t => t.id !== rootTask.id)
             .map(t => ({
@@ -1951,6 +2000,7 @@ export function buildSyncEpochFlow(
             [{ taskId: rootTask.id, summary }],
             rolledBackSiblings,
           );
+          await rollbackMultiBatchEpochToBaseline(c.context, true);
           skippedEpochs.add(e);
           if (substepName === 'test-writer') {
             perUnitFinalizationSkipped = true;
@@ -2117,12 +2167,12 @@ export function buildSyncEpochFlow(
             await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
               preserveFlowCheckpoint: true,
             });
-            await rollbackMultiBatchEpochToBaseline(c.context);
             await quarantinePhase4Tasks(
               c.context,
               allEpochTasks,
               activeTasks.map(t => ({ taskId: t.id, summary: failureSummary })),
             );
+            await rollbackMultiBatchEpochToBaseline(c.context, true);
             skippedEpochs.add(e);
             return;
           }
@@ -2351,12 +2401,12 @@ export function buildSyncEpochFlow(
               await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
                 preserveFlowCheckpoint: true,
               });
-              await rollbackMultiBatchEpochToBaseline(c.context);
               await quarantinePhase4Tasks(
                 c.context,
                 allEpochTasks,
                 validationTasks.map(t => ({ taskId: t.id, summary: failureSummary })),
               );
+              await rollbackMultiBatchEpochToBaseline(c.context, true);
               skippedEpochs.add(e);
               perUnitFinalizationSkipped = true;
               return;
@@ -2443,12 +2493,12 @@ export function buildSyncEpochFlow(
                 await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
                   preserveFlowCheckpoint: true,
                 });
-                await rollbackMultiBatchEpochToBaseline(c.context);
                 await quarantinePhase4Tasks(
                   c.context,
                   allEpochTasks,
                   activeTasks.map(t => ({ taskId: t.id, summary })),
                 );
+                await rollbackMultiBatchEpochToBaseline(c.context, true);
                 skippedEpochs.add(e);
                 return;
               }

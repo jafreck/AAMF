@@ -6,6 +6,7 @@
  * execution mode flow builder (per-task, wave-barrier, or sync-epoch).
  */
 
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import {
   defineFlow,
@@ -162,6 +163,9 @@ export async function buildPhase4Subflow(
   }
   const tasks = discovered!.tasks;
   if (tasks.length === 0) {
+    if (ctx.targetChanges?.nativeGit && ctx.checkpoint.getState().frozenEpochPlan?.length) {
+      throw new RecoveryAnchorIntegrityError('The Git-bound Phase 4 task graph is no longer present.');
+    }
     ctx.logger.warn('No tasks found in task graph');
     // Return an empty flow — the subflow completes immediately as a no-op.
     return defineFlow('phase-4-empty', []);
@@ -206,6 +210,10 @@ export async function buildPhase4Subflow(
   const sortedTasks = sortTasksSccAware(tasks, discovered!.sccs);
   const compilationUnits = await loadCompilationUnits(ctx);
   ctx.phase4TaskGraph = { tasks: sortedTasks, compilationUnits };
+  if (ctx.targetChanges?.nativeGit) {
+    const graph = JSON.stringify(['aamf-task-graph-v1', ctx.checkpoint.getState().phase0Fingerprint, ctx.phase4TaskGraph]);
+    await ctx.targetChanges.nativeGit.bindTaskGraph(createHash('sha256').update(graph).digest('hex'));
+  }
 
   // 3. Build the nested Phase 4 flow
   const executionMode = ctx.config.pipeline.migration.mode;
@@ -284,6 +292,9 @@ export async function buildPhase4Subflow(
     ) {
       const entryTreeOid = await ctx.targetChanges.captureSnapshotTree();
       const entryGitFp = await ctx.targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
+      if (ctx.targetChanges.nativeGit && entryTreeOid !== (await ctx.targetChanges.nativeGit.verified()).tree) {
+        throw new RecoveryAnchorIntegrityError('Phase 4 entry checkout differs from the verified Git branch.');
+      }
       await ctx.checkpoint.recordVerifiedEpochAnchor({
         epochIndex: -1,
         treeOid: entryTreeOid,

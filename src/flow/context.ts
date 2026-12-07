@@ -19,6 +19,7 @@ import type { RuntimePaths } from '../core/runtime-paths.js';
 import type { EmbeddingProvider, LoreHttpServer } from '@jafreck/lore';
 import type { TargetIndexer } from '../core/target-indexer.js';
 import type { TargetChangeSetManager } from '../core/target-change-set.js';
+import type { NativeConfinement } from '../core/native-confinement.js';
 import type { RoutingBudgetTracker } from './steps/model-routing.js';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 
@@ -89,6 +90,8 @@ export interface MigrationFlowContext {
   readonly buildLimiter: ReturnType<typeof pLimit>;
   readonly gitLimiter: ReturnType<typeof pLimit>;
   readonly targetChanges: TargetChangeSetManager;
+  readonly nativeConfinement?: NativeConfinement;
+  readonly migratorPromptSha?: string;
   readonly terminateActiveProcesses: () => void | Promise<void>;
 
   // ── Bounded mutable run-time state (services & telemetry; not flow outputs) ──

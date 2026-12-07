@@ -286,6 +286,7 @@ describe('TargetIndexer', () => {
     expect(tsBuilder.build).toHaveBeenCalledTimes(1);
     expect(factory).toHaveBeenCalledTimes(1);
     expect(factory.mock.calls[0]![2]?.scip).toBeUndefined();
+    expect(indexer.isScipFresh).toBe(false);
   });
 
   it('rebuildWithScip() falls back gracefully to tree-sitter build when SCIP fails', async () => {

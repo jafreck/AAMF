@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { resolveMigrationPolicy, type MigrationConfig } from '../config/schema.js';
-import { MIGRATION_FLOW_ID, SYNC_EPOCH_FLOW_ID } from '../flow/phase-registry.js';
+import { isSyncEpochFlowId } from '../flow/phase-registry.js';
 import { computeEpochPlanFingerprint, type CheckpointState, type FrozenEpochPlanMetadata } from './checkpoint.js';
 import { RecoveryAnchorIntegrityError } from './target-change-set.js';
 
@@ -116,7 +116,6 @@ function hasStagedHistory(state: CheckpointState, fingerprint: string): boolean 
   if (plan.some((epoch, i) => epoch.index !== i || !epoch.taskIds.length) ||
       new Set(plan.flatMap(e => e.taskIds)).size !== plan.reduce((count, e) => count + e.taskIds.length, 0)) reject('inconsistent frozen epoch membership');
   const single = new Set<number>(), multi = new Set<number>();
-  const ownsFlow = (flowId: string) => flowId === SYNC_EPOCH_FLOW_ID || flowId === `${MIGRATION_FLOW_ID}/iterative-migration/${SYNC_EPOCH_FLOW_ID}`;
   const batch = (epoch: number, ordinal: number) => {
     const tasks = plan[epoch]?.taskIds;
     if (!tasks || tasks.length < 2 || !Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal >= tasks.length) reject('batch outside its frozen epoch');
@@ -125,7 +124,7 @@ function hasStagedHistory(state: CheckpointState, fingerprint: string): boolean 
   const record = state.subflowCheckpoints?.['phase-4'];
   if (record) {
     const { flowId, completedExecutionIds } = record.snapshot;
-    if (record.ownerPhase !== 4 || !ownsFlow(flowId)) {
+    if (record.ownerPhase !== 4 || !isSyncEpochFlowId(flowId)) {
       reject('wrong Phase 4 subflow identity');
     }
     const prefix = `${flowId}/`;
@@ -149,7 +148,7 @@ function hasStagedHistory(state: CheckpointState, fingerprint: string): boolean 
     const ordinal = Number(/^phase-4-epoch-\d+-batch-(0|[1-9]\d*)$/.exec(r.receiptId)?.[1]);
     batch(r.epochIndex, ordinal);
     if ((r.batchIndex !== undefined && r.batchIndex !== ordinal) || r.receiptId !== `phase-4-epoch-${r.epochIndex}-batch-${ordinal}` ||
-        (r.executionRefs ?? []).some(ref => ref.ownerPhase !== 4 || ref.subflowKey !== 'phase-4' || !ownsFlow(ref.flowId) ||
+        (r.executionRefs ?? []).some(ref => ref.ownerPhase !== 4 || ref.subflowKey !== 'phase-4' || !isSyncEpochFlowId(ref.flowId) ||
           ref.executionId !== `${ref.flowId}/epoch-${r.epochIndex}-tasks-batch-${ordinal}-accept`)) reject('unmatched native batch receipt identity');
   }
   if ([...single].some(epoch => multi.has(epoch))) reject('both single- and multi-batch execution in the same epoch');

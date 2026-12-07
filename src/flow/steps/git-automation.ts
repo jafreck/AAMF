@@ -107,6 +107,10 @@ export async function ensureGitRepositoryReady(
 ): Promise<void> {
   if (!isGitAutomationEnabled(ctx)) return;
   assertValidGitConfiguration(ctx.config);
+  if (ctx.targetChanges?.nativeGit) {
+    await ctx.targetChanges.nativeGit.verified();
+    return;
+  }
   const gitCfg = ctx.config.target.git;
   await ensureDir(ctx.config.target.outputPath);
   const outputPath = await resolveCanonicalPath(ctx.config.target.outputPath);
@@ -221,6 +225,16 @@ export async function publishAcceptedTransaction(
     }
     const allowEmpty = options?.allowEmpty ?? entry.publication?.allowEmpty ?? false;
     try {
+      if (ctx.targetChanges.nativeGit) {
+        const native = ctx.targetChanges.nativeGit;
+        if (!entry.candidateTree || entry.targetPath !== native.controlDir) throw new GitPublicationError(scopeId, 'unbound native transaction');
+        const receipt = { ...entry };
+        delete receipt.targetPath; // The delivery history must not expose absolute paths on the operator's machine.
+        const commit = await native.publishVerified(receipt);
+        await native.attachWorktree(native.controlDir, entry.candidateTree, commit);
+        await ctx.targetChanges.markPublished(scopeId, commit, await ctx.targetChanges.captureGitMetadataFingerprint());
+        return commit;
+      }
       if (entry.gitFingerprint?.isGitRepo && !(await ctx.targetChanges.captureGitMetadataFingerprint()).isGitRepo) {
         throw new Error('Accepted target repository is missing; refusing to initialize a replacement.');
       }

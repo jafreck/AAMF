@@ -21,6 +21,7 @@ export interface MigrationIdentity {
   targetOutputPath: string;
   targetLanguage: string;
   executionMode: string;
+  gitRunId?: string;
 }
 
 export class CheckpointCorruptionError extends Error {
@@ -100,6 +101,8 @@ export type ResumeMode = 'integrated' | 'epoch';
 
 /** Durable receipt for a provably integrated unit (batch or task) inside an open epoch. */
 export interface IntegratedReceipt {
+  /** Authoritative private integration commit when using the target Git object store. */
+  gitCommit?: string;
   stubContract?: StubContract;
   /** Unique receipt ID (e.g. batch scopeId or task integration ID). */
   receiptId: string;
@@ -153,6 +156,8 @@ export interface VerifiedEpochAnchor {
 
 /** Durable integrated state for the currently open (unverified, unpublished) Phase 4 epoch. */
 export interface OpenEpochRecoveryState {
+  gitGeneration?: string;
+  gitIntegratedCommit?: string;
   historicalValidation?: { treeOid: string; taskIds: string[]; deferredTaskIds?: string[] };
   rewindPending?: boolean;
   rewindOperationId?: string;
@@ -1116,6 +1121,8 @@ export class CheckpointManager {
     planFingerprint: string;
     epochBaselineTreeOid: string;
     gitFingerprint?: TargetGitFingerprint;
+    gitGeneration?: string;
+    gitIntegratedCommit?: string;
   }): Promise<void> {
     const state = this.getState();
     if (
@@ -1134,6 +1141,7 @@ export class CheckpointManager {
       planFingerprint: params.planFingerprint,
       epochBaselineTreeOid: params.epochBaselineTreeOid,
       integratedTreeOid: params.epochBaselineTreeOid,
+      ...(params.gitGeneration ? { gitGeneration: params.gitGeneration, gitIntegratedCommit: params.gitIntegratedCommit } : {}),
       eligibilityAtStart: {
         quarantined: structuredClone(state.quarantinedTasks ?? []),
         blocked: [...state.blockedTasks],
@@ -1204,6 +1212,7 @@ export class CheckpointManager {
     }
     open.integratedTaskIds = [...integratedSet].sort();
     open.integratedTreeOid = normalizedReceipt.integratedTreeOid;
+    if (normalizedReceipt.gitCommit) open.gitIntegratedCommit = normalizedReceipt.gitCommit;
     open.updatedAt = now;
     state.acceptedWorkingTreeOid = normalizedReceipt.integratedTreeOid;
     await this.save(state);
@@ -1468,6 +1477,7 @@ export class CheckpointManager {
     if (stored.executionMode !== expected.executionMode) {
       mismatches.push(`executionMode: checkpoint="${stored.executionMode}" vs config="${expected.executionMode}"`);
     }
+    if (stored.gitRunId !== expected.gitRunId) mismatches.push('Git run binding differs');
     if (mismatches.length > 0) {
       throw new MigrationIdentityMismatchError(mismatches);
     }

@@ -41,9 +41,8 @@ export interface IsolatedTaskWorkspace {
 }
 
 /**
- * Manages private materialized target workspaces derived from pinned shadow-Git
- * trees under AAMF's state directory. Never creates Git branches or worktrees
- * inside the user's real repository.
+ * Manages disposable worker directories derived from pinned Git objects.
+ * Native runs use registered detached worktrees; legacy runs use raw snapshots.
  */
 export class IsolatedWorkspaceManager {
   private readonly workspacesRoot: string;
@@ -63,6 +62,7 @@ export class IsolatedWorkspaceManager {
   async createWorkspace(
     taskId: string,
     baseTreeOid: string,
+    baseCommit?: string,
   ): Promise<IsolatedTaskWorkspace> {
     if (!(await this.targetChanges.hasTreeObject(baseTreeOid))) {
       throw new WorkspaceIsolationError(
@@ -76,7 +76,7 @@ export class IsolatedWorkspaceManager {
     const targetDir = join(rootDir, 'target');
     const artifactsDir = join(rootDir, 'artifacts');
 
-    await this.targetChanges.materializeTreeToDirectory(baseTreeOid, targetDir);
+    await this.targetChanges.materializeTreeToDirectory(baseTreeOid, targetDir, baseCommit);
     await mkdir(artifactsDir, { recursive: true });
 
     const canonicalAbs = resolve(this.canonicalTargetRoot);
@@ -159,6 +159,7 @@ export class IsolatedWorkspaceManager {
       },
 
       async cleanup(): Promise<void> {
+        if (targetChanges.nativeGit) await targetChanges.disposePrivateDirectory(targetDir);
         await rm(rootDir, { recursive: true, force: true });
       },
     };
@@ -166,6 +167,7 @@ export class IsolatedWorkspaceManager {
 
   /** Remove all stale workspace directories under `state/workspaces`. */
   async cleanupAll(): Promise<void> {
-    await rm(this.workspacesRoot, { recursive: true, force: true });
+    if (this.targetChanges.nativeGit) await this.targetChanges.nativeGit.cleanupStaleWorktrees();
+    else await rm(this.workspacesRoot, { recursive: true, force: true });
   }
 }

@@ -137,7 +137,7 @@ export function assertBackendIsolationEnforceable(options: {
 
   // Never trust `enforcementMode === 'os-sandbox'` as a policy label alone:
   // require actual verifiable OS sandbox wrapping (`sandboxWrapped === true`).
-  if (policy.enforcementMode === 'os-sandbox') {
+  if (sandboxWrapped || policy.enforcementMode === 'os-sandbox') {
     if (!sandboxWrapped) {
       throw new WorkspaceIsolationError(
         `Backend "${backendName}" requested enforcementMode="os-sandbox", but the active launcher/backend ` +

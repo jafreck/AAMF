@@ -12,6 +12,7 @@ import {
 import type { AgentName, ScenarioCapability } from '../agents/types.js';
 import { AGENT_REGISTRY } from '../agents/registry.js';
 import type { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
+import { withNativeAgentCli, type NativeConfinement } from './native-confinement.js';
 import {
   assertBackendIsolationEnforceable,
   type WorkspaceIsolationPolicy,
@@ -418,6 +419,7 @@ export class AamfCopilotBackend implements AgentBackend {
     config: BackendRuntimeConfig,
     logger: BackendLoggerLike,
     private readonly catalog: ScenarioPromptCatalog,
+    private readonly nativeConfinement?: NativeConfinement,
   ) {
     this.defaultModel = config.agent.model;
     this.defaultEffort = config.agent.copilot?.effort;
@@ -488,7 +490,7 @@ export class AamfCopilotBackend implements AgentBackend {
   }
 
   async init(): Promise<void> {
-    await this.getOrCreateBackend(this.defaultEffort, this.defaultContext);
+    if (!this.nativeConfinement) await this.getOrCreateBackend(this.defaultEffort, this.defaultContext);
   }
 
   async invoke(
@@ -501,13 +503,13 @@ export class AamfCopilotBackend implements AgentBackend {
     const model = invocation.modelOverride ?? this.defaultModel;
     const isolation = invocation.isolation;
     const stripShellForIsolation = Boolean(
-      isolation?.enforced && isolation.enforcementMode === 'tool-restricted-no-shell',
+      !this.nativeConfinement && isolation?.enforced && isolation.enforcementMode === 'tool-restricted-no-shell',
     );
     const effectiveCapabilities = stripShellForIsolation
       ? scenario.capabilities.filter(cap => cap !== 'execute')
       : scenario.capabilities;
 
-    if (isolation?.enforced) {
+    if (isolation?.enforced && !this.nativeConfinement) {
       assertBackendIsolationEnforceable({
         backendName: 'copilot',
         policy: isolation,
@@ -524,12 +526,6 @@ export class AamfCopilotBackend implements AgentBackend {
     const effectiveContext = invocation.contextOverride === null
       ? undefined
       : (invocation.contextOverride ?? this.defaultContext);
-    const backend = await this.getOrCreateBackend(
-      effectiveEffort,
-      effectiveContext,
-      isolation?.enforced ? false : undefined,
-    );
-
     const slimLore = isPhase4SlimLoreInvocation(agentName, invocation.phase);
     const mcpServers = getAuthorizedMcpServers(
       effectiveCapabilities,
@@ -547,6 +543,26 @@ export class AamfCopilotBackend implements AgentBackend {
       mcpServers,
     };
 
+    if (this.nativeConfinement) {
+      return withNativeAgentCli(this.nativeConfinement, {
+        backend: 'copilot', agent: agentName, workItemId: invocation.workItemId, canWrite: effectiveCapabilities.includes('write'), cwd: worktreePath,
+        contextPath: invocation.contextPath, outputPath: invocation.outputPath, isolation, mcpServers, signal: controls?.signal,
+      }, this.baseConfig.agent.copilot?.cliCommand ?? 'copilot', this.baseConfig.environment.extraPath, async cliCommand => {
+        if (isolation) assertBackendIsolationEnforceable({
+          backendName: 'copilot', policy: isolation, allowAllPathsEnabled: false,
+          shellToolsEnabled: effectiveCapabilities.includes('execute'), sandboxWrapped: true,
+        });
+        const backend = new FrameworkCopilotBackend({
+          ...this.baseConfig, agent: { ...this.baseConfig.agent, copilot: {
+            ...this.baseConfig.agent.copilot, cliCommand, effort: effectiveEffort, context: effectiveContext,
+            ...(isolation ? { allowAllPaths: false } : {}),
+          } },
+        }, this.logger);
+        await backend.init();
+        return backend.invoke(enrichedInvocation, worktreePath, controls);
+      });
+    }
+    const backend = await this.getOrCreateBackend(effectiveEffort, effectiveContext, isolation?.enforced ? false : undefined);
     return backend.invoke(enrichedInvocation, worktreePath, controls);
   }
 }
