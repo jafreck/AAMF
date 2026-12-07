@@ -28,6 +28,7 @@ import {
   authoredChangedPaths,
   EpochContractScope,
   historicalProof,
+  openEpochScopedInputs,
   reusableHistoricalInputs,
   touchesValidationInput,
 } from '../../core/epoch-history.js';
@@ -1273,6 +1274,7 @@ export function buildSyncEpochFlow(
         const prerequisites = contractScope!.prerequisites(task.id);
         const affected = flow.config.target.testCommand && [...prerequisites].some(id => deferred.has(id))
           ? await contractScope!.affectedSince(state.verifiedEpochAnchor!, tree, flow.targetChanges) : undefined;
+        const inEpochScopedInputs = openEpochScopedInputs(state.openEpochRecovery, state.verifiedEpochAnchor);
         let needsRegression = false;
         for (const id of prerequisites) {
           const dep = taskById.get(id);
@@ -1307,7 +1309,7 @@ export function buildSyncEpochFlow(
             !drift.hasUnsafeDrift &&
             !contractScope!.hasUnknownOwnership(id) &&
             !contractScope!.hasUnownedPath(drift.authoredPaths) &&
-            !contractScope!.affected(deltaSince).has(id) &&
+            !contractScope!.affected(deltaSince, inEpochScopedInputs).has(id) &&
             !touchesValidationInput(authoredChangedPaths(receipt), deltaSince) &&
             !touchesValidationInput(receipt.changedPaths, drift.authoredPaths) &&
             !(receipt.validationPaths && touchesValidationInput(receipt.validationPaths, deltaSince))
@@ -1650,11 +1652,13 @@ export function buildSyncEpochFlow(
                         }
                         const wiringOnly = new Set(revalCtx?.wiringOnlyPaths ?? []);
                         const authoredTreeDelta = treeDelta.filter(p => !wiringOnly.has(p));
+                        const cpState = c.context.checkpoint.getState();
+                        const scopedInputs = openEpochScopedInputs(cpState.openEpochRecovery, cpState.verifiedEpochAnchor);
                         if (
                           contractScope &&
                           !revalCtx?.hasUnsafeConcurrentDrift &&
                           !contractScope.hasUnownedPath(authoredTreeDelta) &&
-                          !contractScope.affected(treeDelta).has(task.id) &&
+                          !contractScope.affected(treeDelta, scopedInputs).has(task.id) &&
                           c.context.config.target.testCommand
                         ) {
                           return verifyPinnedCommand(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'test');
@@ -2705,6 +2709,7 @@ export function buildSyncEpochFlow(
           const gate = c.getStepOutput<EpochValidationResult>(testCheckId);
           const workspaceTestAttested = Boolean(gate?.success && gate.workspaceTestTreeOid === candidateTreeOid);
           if (!changedAfterIntegration) {
+            const inEpochScopedInputs = openEpochScopedInputs(open, cpBeforeCommit.verifiedEpochAnchor);
             const inEpochDeltas = new Map<string, string[]>();
             for (const taskId of activeTaskIds) {
               const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
@@ -2726,7 +2731,7 @@ export function buildSyncEpochFlow(
               } else if (
                 delta === undefined ||
                 contractScope!.hasUnknownOwnership(taskId) ||
-                contractScope!.affected(delta).has(taskId) ||
+                contractScope!.affected(delta, inEpochScopedInputs).has(taskId) ||
                 !workspaceTestAttested
               ) {
                 toCheck.add(taskId);

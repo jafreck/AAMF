@@ -1610,4 +1610,300 @@ describe('Isolated task workspaces & single-writer integration', () => {
     await gWsPre.cleanup();
     await gWsD.cleanup();
   });
+
+  it('rejects fresh-base shared-file extension in Step 3 when revalidatePriorTask is omitted and fails closed in Native Git after runExclusiveRepair + re-integration', { timeout: 20_000 }, async () => {
+    // 1. Step 3 rejects with 'conflict' when revalidatePriorTask is omitted even on a fresh base
+    const fx = await setupFixture();
+    const wsA = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    await writeFile(join(wsA.targetDir, 'src/shared.rs'), 'pub fn a() {}\n', 'utf8');
+    const resA = await fx.integrator.integrate({
+      taskId: 'task-a',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: await wsA.captureTree(),
+      ownership: { taskId: 'task-a', declaredTargetFiles: ['src/shared.rs'] },
+      executionRefs: [],
+    });
+    expect(resA.status).toBe('integrated');
+    if (resA.status !== 'integrated') throw new Error('expected integrated');
+    const wsB = await fx.workspaces.createWorkspace('task-b', resA.newIntegratedTreeOid);
+    await writeFile(join(wsB.targetDir, 'src/shared.rs'), 'pub fn a() {}\npub fn b() {}\n', 'utf8');
+    const noRevalOutcome = await fx.integrator.integrate({
+      taskId: 'task-b',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: resA.newIntegratedTreeOid,
+      candidateTreeOid: await wsB.captureTree(),
+      ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },
+      executionRefs: [],
+    });
+    expect(noRevalOutcome).toMatchObject({ status: 'conflict', conflictingPaths: ['src/shared.rs'] });
+    await wsA.cleanup();
+    await wsB.cleanup();
+
+    // 2. Native Git: runExclusiveRepair -> task-a re-integration overwrites slot 0 in place;
+    //    both stale-base and fresh-base shared-file extensions must fail closed when chronological
+    //    chain / repair-after-live-task / tip-commit invariants are broken.
+    const fxGit = await setupFixture();
+    const native = await NativeGitRun.open({
+      targetRoot: fxGit.targetDir,
+      stateDir: fxGit.stateDir,
+      projectName: 'iso-test',
+      autoInit: true,
+      authorName: 'AAMF Test',
+      authorEmail: 'test@aamf.local',
+    }, false);
+    const gitChanges = new TargetChangeSetManager(
+      native.controlDir,
+      fxGit.stateDir,
+      new Logger({ logDir: join(fxGit.root, 'git-repair-logs'), level: 'error', console: false }),
+      undefined,
+      native,
+    );
+    const verified = await native.verified();
+    await gitChanges.materializeTreeToDirectory(verified.tree, native.controlDir, verified.commit);
+    await fxGit.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: -1,
+      treeOid: verified.tree,
+      gitFingerprint: await gitChanges.captureGitMetadataFingerprint(),
+      planFingerprint: fxGit.planFp,
+      recordedAt: new Date().toISOString(),
+    });
+    const tip0 = await native.beginEpoch(0, fxGit.planFp);
+    await replayGitEpoch(fxGit.checkpoint, gitChanges, tip0);
+    const gitWs = new IsolatedWorkspaceManager(gitChanges, fxGit.stateDir, native.controlDir, fxGit.sourceDir);
+    const gitIntegrator = new SingleWriterIntegrator(native.controlDir, fxGit.stateDir, gitChanges, fxGit.checkpoint);
+
+    // 2a. task-a integrates src/shared.rs (T0 -> T1)
+    const gWsA1 = await gitWs.createWorkspace('task-a', tip0.tree, tip0.commit);
+    await writeFile(join(gWsA1.targetDir, 'src/shared.rs'), 'v1\n', 'utf8');
+    expect((await gitIntegrator.integrate({
+      taskId: 'task-a',
+      epochIndex: 0,
+      planFingerprint: fxGit.planFp,
+      baseTreeOid: tip0.tree,
+      baseGitCommit: tip0.commit,
+      candidateTreeOid: await gWsA1.captureTree(),
+      ownership: { taskId: 'task-a', declaredTargetFiles: ['src/shared.rs'] },
+      executionRefs: [],
+    })).status).toBe('integrated');
+
+    // 2b. runExclusiveRepair invalidates task-a and advances (T1 -> T2)
+    await gitIntegrator.runExclusiveRepair({
+      epochIndex: 0,
+      planFingerprint: fxGit.planFp,
+      repairId: 'repair-1',
+      taskIds: ['task-a'],
+      mutate: async dir => {
+        await writeFile(join(dir, 'src/shared.rs'), 'v2\n', 'utf8');
+      },
+    });
+    const tip2 = (await native.currentEpoch())!;
+
+    // 2c. Stale worker task-b starts from tip2 (before task-a re-integrates)
+    const gWsStaleB = await gitWs.createWorkspace('task-b', tip2.tree, tip2.commit);
+    await writeFile(join(gWsStaleB.targetDir, 'src/shared.rs'), 'stale-b\n', 'utf8');
+    const staleCandB = await gWsStaleB.captureTree();
+
+    // 2d. task-a re-integrates from tip2 (T2 -> T3), overwriting receipt slot 0 before repair at slot 1
+    const gWsA2 = await gitWs.createWorkspace('task-a', tip2.tree, tip2.commit);
+    await writeFile(join(gWsA2.targetDir, 'src/shared.rs'), 'v3\n', 'utf8');
+    expect((await gitIntegrator.integrate({
+      taskId: 'task-a',
+      epochIndex: 0,
+      planFingerprint: fxGit.planFp,
+      baseTreeOid: tip2.tree,
+      baseGitCommit: tip2.commit,
+      candidateTreeOid: await gWsA2.captureTree(),
+      ownership: { taskId: 'task-a', declaredTargetFiles: ['src/shared.rs'] },
+      executionRefs: [],
+    })).status).toBe('integrated');
+    const tip3 = (await native.currentEpoch())!;
+
+    const openAfterReint = fxGit.checkpoint.getState().openEpochRecovery!;
+    expect(openAfterReint.receipts[0]?.kind).toBe('task');
+    expect(openAfterReint.receipts[1]?.kind).toBe('repair');
+    expect(openAfterReint.receipts[1]?.gitCommit).not.toBe(openAfterReint.gitIntegratedCommit);
+
+    // 2e. Stale worker from tip2 fails closed with conflict
+    expect(await gitIntegrator.integrate({
+      taskId: 'task-b',
+      epochIndex: 0,
+      planFingerprint: fxGit.planFp,
+      baseTreeOid: tip2.tree,
+      baseGitCommit: tip2.commit,
+      candidateTreeOid: staleCandB,
+      ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },
+      executionRefs: [],
+      revalidateCombinedTree: async () => ({ ok: true }),
+      revalidatePriorTask: async () => true,
+    })).toMatchObject({ status: 'conflict', conflictingPaths: ['src/shared.rs'] });
+
+    // 2f. Fresh-base worker from tip3 also fails closed because receipts are out of chronological order
+    const gWsFreshB = await gitWs.createWorkspace('task-b', tip3.tree, tip3.commit);
+    await writeFile(join(gWsFreshB.targetDir, 'src/shared.rs'), 'v3\nfresh-b\n', 'utf8');
+    expect(await gitIntegrator.integrate({
+      taskId: 'task-b',
+      epochIndex: 0,
+      planFingerprint: fxGit.planFp,
+      baseTreeOid: tip3.tree,
+      baseGitCommit: tip3.commit,
+      candidateTreeOid: await gWsFreshB.captureTree(),
+      ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },
+      executionRefs: [],
+      revalidatePriorTask: async () => true,
+    })).toMatchObject({ status: 'conflict', conflictingPaths: ['src/shared.rs'] });
+
+    // 2g. Even if task-b reverts src/shared.rs back to tip2 bytes via allowedSharedPaths (so concurrentDrift
+    //     is false and last receipt commit matches gitIntegratedCommit), stale worker from tip2 MUST still
+    //     fail closed because the receipt chain is non-contiguous and repair follows a live task receipt.
+    const gWsRevertB = await gitWs.createWorkspace('task-b', tip3.tree, tip3.commit);
+    await writeFile(join(gWsRevertB.targetDir, 'src/shared.rs'), 'v2\n', 'utf8');
+    const revertCandB = await gWsRevertB.captureTree();
+    expect((await gitIntegrator.integrate({
+      taskId: 'task-b',
+      epochIndex: 0,
+      planFingerprint: fxGit.planFp,
+      baseTreeOid: tip3.tree,
+      baseGitCommit: tip3.commit,
+      candidateTreeOid: revertCandB,
+      verifiedWorkerTreeOid: revertCandB,
+      ownership: { taskId: 'task-b', declaredTargetFiles: ['src/b.rs'], allowedSharedPaths: ['src/shared.rs'] },
+      executionRefs: [],
+      revalidatePriorTask: async () => true,
+    })).status).toBe('integrated');
+
+    expect(await gitIntegrator.integrate({
+      taskId: 'task-b',
+      epochIndex: 0,
+      planFingerprint: fxGit.planFp,
+      baseTreeOid: tip2.tree,
+      baseGitCommit: tip2.commit,
+      candidateTreeOid: staleCandB,
+      ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },
+      executionRefs: [],
+      revalidateCombinedTree: async () => ({ ok: true }),
+      revalidatePriorTask: async () => true,
+    })).toMatchObject({ status: 'conflict', conflictingPaths: ['src/shared.rs'] });
+
+    await gWsA1.cleanup();
+    await gWsA2.cleanup();
+    await gWsStaleB.cleanup();
+    await gWsFreshB.cleanup();
+    await gWsRevertB.cleanup();
+  });
+
+  it('revalidates transitive dependent C when A modified shared file F via allowedSharedPaths and B later extends F', async () => {
+    const fx = await setupFixture();
+    const scope = new EpochContractScope(
+      [
+        { id: 'task-a', name: 'A', dependencies: [], targetFiles: ['src/a.rs'] },
+        { id: 'task-c', name: 'C', dependencies: ['task-a'], targetFiles: ['src/c.rs'] },
+        { id: 'task-b', name: 'B', dependencies: [], targetFiles: ['src/shared.rs'] },
+        { id: 'task-d', name: 'D', dependencies: [], targetFiles: ['src/d.rs'] },
+      ],
+      fx.targetDir,
+    );
+    const scopedIntegrator = new SingleWriterIntegrator(
+      fx.targetDir,
+      fx.stateDir,
+      fx.targetChanges,
+      fx.checkpoint,
+      scope,
+    );
+
+    // 1. task-a modifies src/a.rs and shared file src/shared.rs via allowedSharedPaths (no verifiedReadPaths)
+    const wsA = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    await writeFile(join(wsA.targetDir, 'src/a.rs'), 'pub fn a() {}\n', 'utf8');
+    await writeFile(join(wsA.targetDir, 'src/shared.rs'), 'pub fn from_a() {}\n', 'utf8');
+    const candA = await wsA.captureTree();
+    const resA = await scopedIntegrator.integrate({
+      taskId: 'task-a',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: candA,
+      verifiedWorkerTreeOid: candA,
+      ownership: {
+        taskId: 'task-a',
+        declaredTargetFiles: ['src/a.rs'],
+        allowedSharedPaths: ['src/shared.rs'],
+      },
+      executionRefs: [],
+    });
+    expect(resA.status).toBe('integrated');
+    if (resA.status !== 'integrated') throw new Error('expected integrated');
+    const treeA = resA.newIntegratedTreeOid;
+    expect(resA.receipt.validationPaths).toBeUndefined();
+
+    // 2. task-c (dependent of task-a) integrates on treeA
+    const wsC = await fx.workspaces.createWorkspace('task-c', treeA);
+    await writeFile(join(wsC.targetDir, 'src/c.rs'), 'pub fn c() { crate::a::a(); }\n', 'utf8');
+    const candC = await wsC.captureTree();
+    const resC = await scopedIntegrator.integrate({
+      taskId: 'task-c',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: treeA,
+      candidateTreeOid: candC,
+      verifiedWorkerTreeOid: candC,
+      ownership: { taskId: 'task-c', declaredTargetFiles: ['src/c.rs'] },
+      executionRefs: [],
+    });
+    expect(resC.status).toBe('integrated');
+    if (resC.status !== 'integrated') throw new Error('expected integrated');
+    const treeC = resC.newIntegratedTreeOid;
+
+    // 3. Disjoint task-d integrates on treeC
+    const wsD = await fx.workspaces.createWorkspace('task-d', treeC);
+    await writeFile(join(wsD.targetDir, 'src/d.rs'), 'pub fn d() {}\n', 'utf8');
+    const candD = await wsD.captureTree();
+    const resD = await scopedIntegrator.integrate({
+      taskId: 'task-d',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: treeC,
+      candidateTreeOid: candD,
+      verifiedWorkerTreeOid: candD,
+      ownership: { taskId: 'task-d', declaredTargetFiles: ['src/d.rs'] },
+      executionRefs: [],
+    });
+    expect(resD.status).toBe('integrated');
+    if (resD.status !== 'integrated') throw new Error('expected integrated');
+    const treeD = resD.newIntegratedTreeOid;
+
+    // 4. task-b extends src/shared.rs on treeD -> MUST revalidate BOTH task-a and transitive dependent task-c (not task-d)
+    const wsB = await fx.workspaces.createWorkspace('task-b', treeD);
+    await writeFile(join(wsB.targetDir, 'src/shared.rs'), 'pub fn from_a() {}\npub fn from_b() {}\n', 'utf8');
+    const candB = await wsB.captureTree();
+    const checkedPriorIds: string[] = [];
+    const resB = await scopedIntegrator.integrate({
+      taskId: 'task-b',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: treeD,
+      candidateTreeOid: candB,
+      verifiedWorkerTreeOid: candB,
+      ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },
+      executionRefs: [],
+      revalidatePriorTask: async receipt => {
+        checkedPriorIds.push(...receipt.taskIds);
+        return true;
+      },
+    });
+    expect(resB.status).toBe('integrated');
+    if (resB.status !== 'integrated') throw new Error('expected integrated');
+    expect(checkedPriorIds.sort()).toEqual(['task-a', 'task-c']);
+
+    const open = fx.checkpoint.getState().openEpochRecovery!;
+    expect(open.receipts.find(r => r.taskIds.includes('task-a'))?.validatedTreeOid).toBe(resB.newIntegratedTreeOid);
+    expect(open.receipts.find(r => r.taskIds.includes('task-c'))?.validatedTreeOid).toBe(resB.newIntegratedTreeOid);
+    expect(open.receipts.find(r => r.taskIds.includes('task-d'))?.validatedTreeOid).toBe(treeD);
+
+    await wsA.cleanup();
+    await wsC.cleanup();
+    await wsD.cleanup();
+    await wsB.cleanup();
+  });
 });

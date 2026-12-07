@@ -9,6 +9,7 @@ import {
   authoredChangedPaths,
   historicalTaskIds,
   historicalProof,
+  openEpochScopedInputs,
   reusableHistoricalInputs,
   touchesValidationInput,
   type EpochContractScope,
@@ -216,31 +217,46 @@ function provenBaseReceiptIndex(
   baseTreeOid: string,
   baseGitCommit?: string,
 ): number | undefined {
-  if (open.gitIntegratedCommit !== undefined) {
+  const isNativeGit = open.gitIntegratedCommit !== undefined;
+  let cursor = open.epochBaselineTreeOid;
+  let seenLiveTask = false;
+  const seenGitCommits = isNativeGit ? new Set<string>() : undefined;
+  for (const r of open.receipts) {
+    if (r.baseTreeOid !== cursor) return undefined;
+    if (r.kind === 'repair') {
+      if (seenLiveTask) return undefined;
+    } else if (!r.stale) {
+      seenLiveTask = true;
+    }
+    if (seenGitCommits) {
+      if (!r.gitCommit || seenGitCommits.has(r.gitCommit)) return undefined;
+      seenGitCommits.add(r.gitCommit);
+    }
+    cursor = r.integratedTreeOid;
+  }
+  if (cursor !== open.integratedTreeOid) return undefined;
+
+  if (isNativeGit) {
     if (!baseGitCommit) return undefined;
+    if (
+      open.receipts.length > 0 &&
+      open.receipts[open.receipts.length - 1]!.gitCommit !== open.gitIntegratedCommit
+    ) {
+      return undefined;
+    }
     if (baseGitCommit === open.gitIntegratedCommit) {
       return baseTreeOid === open.integratedTreeOid ? open.receipts.length - 1 : undefined;
     }
-    const idx = open.receipts.findIndex(
-      r => r.gitCommit === baseGitCommit && r.integratedTreeOid === baseTreeOid,
-    );
-    if (idx >= 0) return idx;
-    if (
-      baseTreeOid === open.epochBaselineTreeOid &&
-      !open.receipts.some(r => r.gitCommit === baseGitCommit) &&
-      (open.receipts.length === 0 || open.receipts[0]!.baseTreeOid === open.epochBaselineTreeOid)
-    ) {
+    const idx = open.receipts.findIndex(r => r.gitCommit === baseGitCommit);
+    if (idx >= 0) {
+      return open.receipts[idx]!.integratedTreeOid === baseTreeOid ? idx : undefined;
+    }
+    if (open.receipts.length > 0 && baseTreeOid === open.epochBaselineTreeOid) {
       return -1;
     }
     return undefined;
   }
 
-  let cursor = open.epochBaselineTreeOid;
-  for (const r of open.receipts) {
-    if (r.baseTreeOid !== cursor) return undefined;
-    cursor = r.integratedTreeOid;
-  }
-  if (cursor !== open.integratedTreeOid) return undefined;
   if (baseTreeOid === open.epochBaselineTreeOid) return -1;
   for (let i = 0; i < open.receipts.length; i++) {
     if (open.receipts[i]!.integratedTreeOid === baseTreeOid) return i;
@@ -570,16 +586,7 @@ export class SingleWriterIntegrator {
     const hasUnownedAuthoredDelta = Boolean(
       this.contractScope && authoredDelta.length && this.contractScope.hasUnownedPath(authoredDelta),
     );
-    const scopedInputs: NonNullable<VerifiedEpochAnchor['validationInputs']> = {
-      ...(anchor?.validationInputs ?? {}),
-    };
-    for (const r of open.receipts) {
-      if (r.kind === 'task' && !r.stale && r.validationPaths && r.validatedTreeOid) {
-        for (const id of r.taskIds) {
-          scopedInputs[id] = { treeOid: r.validatedTreeOid, paths: r.validationPaths };
-        }
-      }
-    }
+    const scopedInputs = openEpochScopedInputs(open, anchor);
     const affected = delta.length ? this.contractScope?.promotionChecks(candidate.taskId, delta, scopedInputs) : undefined;
     const prior = open.receipts.filter(r => {
       if (r.kind !== 'task' || r.stale || r.taskIds.includes(candidate.taskId)) return false;

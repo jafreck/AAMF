@@ -77,6 +77,33 @@ export function authoredChangedPaths(receipt: Pick<IntegratedReceipt, 'changedPa
   return receipt.changedPaths.filter(p => !wiring.has(p));
 }
 
+/**
+ * Positive impact inputs for `EpochContractScope.affected` / `promotionChecks`
+ * merging historical anchor inputs with active open-epoch receipts' authored
+ * paths and validation paths. Never pass to `reusableHistoricalInputs`.
+ */
+export function openEpochScopedInputs(
+  open: OpenEpochRecoveryState | undefined,
+  anchor?: VerifiedEpochAnchor,
+): NonNullable<VerifiedEpochAnchor['validationInputs']> {
+  const scopedInputs: NonNullable<VerifiedEpochAnchor['validationInputs']> = {
+    ...(anchor?.validationInputs ?? {}),
+  };
+  for (const r of open?.receipts ?? []) {
+    if (r.kind !== 'task' || r.stale) continue;
+    const paths = [...new Set([...authoredChangedPaths(r), ...(r.validationPaths ?? [])])];
+    if (!paths.length) continue;
+    const treeOid = r.validatedTreeOid ?? r.integratedTreeOid;
+    for (const id of r.taskIds) {
+      const existing = scopedInputs[id];
+      scopedInputs[id] = existing
+        ? { treeOid, paths: [...new Set([...existing.paths, ...paths])] }
+        : { treeOid, paths };
+    }
+  }
+  return scopedInputs;
+}
+
 /** Return the contiguous open-epoch receipts transitioning `fromTreeOid -> toTreeOid`, or undefined if unproven. */
 export function receiptsBetweenTrees(
   open: OpenEpochRecoveryState | undefined,
