@@ -8,6 +8,7 @@ import pLimit from 'p-limit';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { MigrationConfigSchema } from '../../../src/config/schema.js';
 import { CheckpointManager, computeEpochPlanFingerprint } from '../../../src/core/checkpoint.js';
+import { epochPlanSettings, stubVerifierRegistrations } from '../../../src/core/epoch-plan-settings.js';
 import { TargetChangeSetManager } from '../../../src/core/target-change-set.js';
 import { buildRuntimePaths } from '../../../src/core/runtime-paths.js';
 import { ProgressWriter } from '../../../src/core/progress.js';
@@ -195,6 +196,16 @@ function makeSqliteShapedTasks(): MigrationTask[] {
   ];
 }
 
+async function saveFixturePlan(ctx: MigrationFlowContext) {
+  const state = ctx.checkpoint.getState();
+  state.frozenEpochPlanMetadata ??= {
+    version: 1, planFingerprint: computeEpochPlanFingerprint(state.frozenEpochPlan!),
+    stubVerifierRegistrationsV1: stubVerifierRegistrations(ctx.config),
+    semanticSettings: epochPlanSettings(ctx.config), updatedAt: new Date().toISOString(),
+  };
+  await ctx.checkpoint.save(state);
+}
+
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -265,6 +276,61 @@ async function resumeThroughStartup(fx: Fixture, resume: 'integrated' | 'epoch')
 }
 
 describe('Phase 4 opt-in ready-dag scheduler', () => {
+  it('cutover preserves inherited quarantine in untouched epochs after a real verified epoch is recovered and released', { timeout: 25_000 }, async () => {
+    const tasks = [makeTask('bad', 'src/bad.rs'), makeTask('good', 'src/good.rs'),
+      makeTask('child', 'src/child.rs', ['bad']), makeTask('sibling', 'src/sibling.rs', ['good']), makeTask('tail', 'src/tail.rs', ['child'])];
+    const fx = await createFlowContext({ scheduler: 'ready-dag', onTaskExhaustion: 'quarantine', onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') await writeFile(join(privateDir(inv, fx.targetDir), inv.workItemId === 'bad' ? 'unowned' : `src/${inv.workItemId}.rs`), 'worker');
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    fx.config.pipeline.migration.epochs.levelsPerSync = 1;
+    fx.config.pipeline.migration.epochs.preferCompilationUnitClosure = false;
+    await fx.checkpoint.load(fx.config.projectName, { fresh: true, expectedIdentity: {
+      sourcePath: fx.config.source.path, targetOutputPath: fx.targetDir, executionMode: 'sync-epoch', targetLanguage: 'rust',
+    } });
+    const flow = await planWithParent(fx, tasks);
+    expect(fx.checkpoint.getState().frozenEpochPlan).toHaveLength(3);
+    const accept = fx.targetChanges.accept.bind(fx.targetChanges);
+    const crash = vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (...args) => {
+      const result = await accept(...args);
+      if (args[0] === 'phase-4-epoch-0') throw new Error('stop before suffix');
+      return result;
+    });
+    await expect(new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx))).rejects.toThrow('stop before suffix');
+    crash.mockRestore();
+    const original = join(fx.root, 'original.json');
+    await writeFile(original, JSON.stringify(fx.config));
+    const rt = new MigrationRuntime();
+    await rt.initialize({ configPath: original, resume: 'epoch', stopAtEpochBoundary: true, silentConsole: true });
+    expect((await rt.run()).status).toBe('paused-at-boundary');
+    const before = (await fx.checkpoint.peek())!;
+    expect(before.verifiedEpochAnchor?.epochIndex).toBe(0);
+    expect(before.completedTasks).toEqual(['good']);
+    expect(before.blockedTasks.sort()).toEqual(['bad', 'child', 'tail']);
+    expect(before.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds.some(id => /\/epoch-[12]-/.test(id))).toBe(false);
+    const recorded = before.verifiedEpochAnchor!.gitFingerprint!;
+    expect(recorded.indexEntriesV1).toBeTruthy();
+    expect(execFileSync('git', ['status', '--porcelain'], {
+      cwd: fx.targetDir, env: { ...process.env, GIT_OPTIONAL_LOCKS: '1' }, encoding: 'utf8',
+    })).toBe('');
+    const refreshed = await fx.targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
+    expect(refreshed.indexSha256).not.toBe(recorded.indexSha256);
+    expect(refreshed.indexEntriesV1).toBe(recorded.indexEntriesV1);
+    await rt.initialize({ configPath: original, resume: 'epoch', stopAtEpochBoundary: true, silentConsole: true });
+    expect((await rt.run()).status).toBe('paused-at-boundary');
+    fx.config.pipeline.migration.epochs.levelsPerSync = 3;
+    const next = join(fx.root, 'next.json');
+    await writeFile(next, JSON.stringify(fx.config));
+    await rt.initialize({ configPath: next, stateOnly: true, silentConsole: true });
+    const preview = await rt.previewEpochCutover();
+    expect((await fx.targetChanges.captureGitMetadataFingerprint()).indexSha256).toBe(refreshed.indexSha256);
+    expect(preview).toMatchObject({ safe: true, cutoverFromEpoch: 1 });
+    expect(preview.replannedSuffix.flatMap(e => e.taskIds).sort()).toEqual(['child', 'sibling', 'tail']);
+    expect((await rt.applyEpochCutover()).applied).toBe(true);
+    expect((await fx.checkpoint.peek())?.quarantinedTasks).toEqual(before.quarantinedTasks);
+    expect(gitCommitCount(fx.targetDir)).toBe(2);
+  });
+
   it.each(['managed-binding', 'mutating-verifier', 'excluded-cache'])('binds combined build and parity to the exact promoted tree (%s)', { timeout: 25_000 }, async output => {
     const tasks = [makeTask('A', 'src/flag.ts'), makeTask('B', 'src/api.ts'), makeTask('D', 'src/child.ts', ['A', 'B'])];
     const bStarted = Promise.withResolvers<void>(), aIntegrated = Promise.withResolvers<void>();
@@ -503,7 +569,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     const epochs = [{ index: 0, levels: [0], tasks }];
     const state = fx.checkpoint.getState();
     state.frozenEpochPlan ??= [{ index: 0, levels: [0], taskIds: tasks.map(t => t.id) }];
-    await fx.checkpoint.save(state);
+    await saveFixturePlan(fx.ctx);
     return new FlowRunner<MigrationFlowContext>().run(buildSyncEpochFlow(fx.ctx, epochs), fx.ctx, computePhase4RunnerOptions(fx.ctx));
   }
 
@@ -694,7 +760,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     const epoch: Epoch = { index: 0, tasks, levels: [0, 1] };
     const st = fx.checkpoint.getState();
     st.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
-    await fx.checkpoint.save(st);
+    await saveFixturePlan(fx.ctx);
 
     const storeReceipt = fx.checkpoint.recordIntegratedReceipt.bind(fx.checkpoint);
     vi.spyOn(fx.checkpoint, 'recordIntegratedReceipt').mockImplementation(async (receipt, options) => {
@@ -750,7 +816,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     });
     const refSt = refFx.checkpoint.getState();
     refSt.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
-    await refFx.checkpoint.save(refSt);
+    await saveFixturePlan(refFx.ctx);
     const refFlow = buildSyncEpochFlow(refFx.ctx, [epoch]);
     const refResult = await new FlowRunner<MigrationFlowContext>().run(refFlow, refFx.ctx, computePhase4RunnerOptions(refFx.ctx));
     expect(refResult.status).toBe('completed');
@@ -804,7 +870,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     });
     const dagSt = dagFx.checkpoint.getState();
     dagSt.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
-    await dagFx.checkpoint.save(dagSt);
+    await saveFixturePlan(dagFx.ctx);
 
     const flow1 = buildSyncEpochFlow(dagFx.ctx, [epoch]);
     await expect(
@@ -878,7 +944,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     const epoch: Epoch = { index: 0, tasks, levels: [0, 1] };
     const st = fx.checkpoint.getState();
     st.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
-    await fx.checkpoint.save(st);
+    await saveFixturePlan(fx.ctx);
 
     const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
     await expect(
@@ -920,7 +986,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     ];
     const st = fx.checkpoint.getState();
     st.frozenEpochPlan = epochs.map(ep => ({ index: ep.index, levels: ep.levels, taskIds: ep.tasks.map(t => t.id) }));
-    await fx.checkpoint.save(st);
+    await saveFixturePlan(fx.ctx);
 
     const flow = buildSyncEpochFlow(fx.ctx, epochs);
     const res = await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
@@ -973,7 +1039,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       const epoch: Epoch = { index: 0, tasks, levels: [0, 1] };
       const st = fx.checkpoint.getState();
       st.frozenEpochPlan = [{ index: 0, levels: [0, 1], taskIds: tasks.map(t => t.id) }];
-      await fx.checkpoint.save(st);
+      await saveFixturePlan(fx.ctx);
 
       const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
       if (exhaustionPolicy === 'halt') {
@@ -1058,7 +1124,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     const epoch: Epoch = { index: 0, tasks, levels: [0] };
     const st = fx.checkpoint.getState();
     st.frozenEpochPlan = [{ index: 0, levels: [0], taskIds: tasks.map(t => t.id) }];
-    await fx.checkpoint.save(st);
+    await saveFixturePlan(fx.ctx);
 
     const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
     await expect(
@@ -1093,7 +1159,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     const epoch: Epoch = { index: 0, tasks: [task], levels: [0] };
     const st = fx.checkpoint.getState();
     st.frozenEpochPlan = [{ index: 0, levels: [0], taskIds: [task.id] }];
-    await fx.checkpoint.save(st);
+    await saveFixturePlan(fx.ctx);
 
     const flow = buildSyncEpochFlow(fx.ctx, [epoch]);
     await expect(

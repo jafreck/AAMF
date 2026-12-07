@@ -543,7 +543,7 @@ export interface MigrationResult {
   success: boolean;
 
   /** Terminal runtime state, including partial completion (quarantined tasks) and cancellation. */
-  status?: 'completed' | 'partial' | 'failed' | 'cancelled' | 'timed-out';
+  status?: 'completed' | 'partial' | 'failed' | 'cancelled' | 'timed-out' | 'paused-at-boundary';
 
   /** Name of the project that was migrated. */
   projectName: string;

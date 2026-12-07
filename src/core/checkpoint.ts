@@ -12,6 +12,8 @@ import {
 } from '../flow/phase-registry.js';
 import type { TargetGitFingerprint, TransactionCompletionRef } from './target-change-set.js';
 import type { StubContract } from './stub-contract.js';
+import type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
+export type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
 
 export interface MigrationIdentity {
   sourcePath: string;
@@ -74,7 +76,18 @@ export interface CheckpointFailedTask {
   recoveryAttempted: boolean;
 }
 
-/** Persisted frozen epoch plan so Phase 4 resumes never renumber epoch IDs. */
+/** Versioned metadata for `frozenEpochPlan` (tracks semantic settings and suffix cutovers). */
+export interface FrozenEpochPlanMetadata {
+  version: number;
+  planFingerprint: string;
+  semanticSettings: EpochPlanSemanticSettings;
+  /** Serialized once for the joined plan; prefix registrations cannot be changed by a suffix cutover. */
+  stubVerifierRegistrationsV1: Record<string, string>;
+  prefixSettings?: EpochPlanSemanticSettings[];
+  cutoverFromEpoch?: number;
+  updatedAt: string;
+}
+
 export interface FrozenEpochPlanEntry {
   index: number;
   levels: number[];
@@ -214,6 +227,8 @@ export interface CheckpointState {
   invalidatedSubflowPrefixes?: Record<string, string[]>;
   /** Frozen Phase 4 sync-epoch plan persisted on first build so resume preserves epoch numbering. */
   frozenEpochPlan?: FrozenEpochPlanEntry[];
+  /** Versioned metadata and semantic settings for `frozenEpochPlan`. */
+  frozenEpochPlanMetadata?: FrozenEpochPlanMetadata;
   /** Shadow-Git working tree OID of the last accepted mid-epoch batch (for clean-tree resume checks). */
   acceptedWorkingTreeOid?: string;
   /** Shadow-Git working tree OID captured at the start of a multi-batch epoch (for full epoch Git diff at commit). */
@@ -425,6 +440,9 @@ function toPersistedState(state: CheckpointState): CheckpointState {
   if (state.frozenEpochPlan && state.frozenEpochPlan.length > 0) {
     persisted.frozenEpochPlan = state.frozenEpochPlan;
   }
+  if (state.frozenEpochPlanMetadata !== undefined) {
+    persisted.frozenEpochPlanMetadata = state.frozenEpochPlanMetadata;
+  }
   if (state.acceptedWorkingTreeOid !== undefined) {
     persisted.acceptedWorkingTreeOid = state.acceptedWorkingTreeOid;
   }
@@ -542,6 +560,15 @@ export class CheckpointManager {
   /** Inspect persisted checkpoint without mutating state or disk. */
   async peek(): Promise<CheckpointState | undefined> {
     return this.readStoredState();
+  }
+
+  /** Cutover must not silently authorize against an older backup or log to disk on inspection failure. */
+  async inspectPrimary(): Promise<CheckpointState | undefined> {
+    try { return this.hydrateLoadedState(await readJson<CheckpointState>(this.checkpointPath)); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw err;
+    }
   }
 
   getState(): CheckpointState {
@@ -1323,6 +1350,7 @@ export class CheckpointManager {
       state.completedTaskDurationsMs = [];
       state.parityResults = undefined;
       state.frozenEpochPlan = undefined;
+      state.frozenEpochPlanMetadata = undefined;
       state.acceptedWorkingTreeOid = undefined;
       state.epochBaselineTreeOid = undefined;
       state.verifiedEpochAnchor = undefined;

@@ -27,6 +27,7 @@ import { ContextBuilder } from '../agents/context-builder.js';
 import { MetricsCollector } from '../observability/metrics-collector.js';
 import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
+import { assertFrozenExecutionSettings, confirmLegacyEpochSettings, validateEpochMetadata } from './epoch-plan-settings.js';
 import { TransitionSetupError } from './checked-tree-transition.js';
 import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
 import { checkLegacyStubSeal, validateRecoveredEpoch } from './epoch-seal.js';
@@ -53,6 +54,12 @@ import {
   type TransactionJournalEntry,
 } from './target-change-set.js';
 import { runPreflight, validateSourceAvailability, type PreflightReport } from './preflight.js';
+import {
+  applyEpochCutover,
+  previewEpochCutover,
+  type EpochCutoverAppliedResult,
+  type EpochCutoverPreview,
+} from './epoch-cutover.js';
 import { resolveLoreExecutionOptions } from '../flow/steps/kb-fingerprint.js';
 
 export { validateSourceAvailability };
@@ -90,6 +97,8 @@ export interface RuntimeOptions {
   configPath: string;
   resume?: boolean | ResumeMode;
   resumeMode?: ResumeMode;
+  stopAtEpochBoundary?: boolean;
+  confirmLegacySettings?: boolean;
   dryRun?: boolean;
   phase?: number;      // run up to and including this phase
   fromPhase?: number;  // restart from this phase, preserving earlier phases
@@ -190,6 +199,8 @@ export class MigrationRuntime {
   private paths!: ReturnType<typeof buildRuntimePaths>;
   private projectRoot!: string;
   private dryRun = false;
+  private stopAtEpochBoundary = false;
+  private confirmLegacySettings = false;
   private resume = false;
   private resumeMode: ResumeMode = 'integrated';
   private phase?: number;
@@ -220,6 +231,15 @@ export class MigrationRuntime {
     this.resumeMode = parsedResume.resumeMode;
     this.phase = options.phase;
     this.fromPhase = options.fromPhase;
+    this.stopAtEpochBoundary = Boolean(options.stopAtEpochBoundary);
+    this.confirmLegacySettings = Boolean(options.confirmLegacySettings);
+    if (this.stopAtEpochBoundary && (!this.resume || this.resumeMode !== 'epoch' || this.dryRun ||
+        this.phase !== undefined || this.fromPhase !== undefined || this.config.pipeline.migration.mode !== 'sync-epoch')) {
+      throw new Error('--stop-at-boundary requires --resume=epoch in sync-epoch mode without --phase, --from-phase or --dry-run.');
+    }
+    if (this.confirmLegacySettings && (!this.resume || this.dryRun || this.fromPhase !== undefined)) {
+      throw new Error('--confirm-legacy-settings requires --resume with the original run configuration.');
+    }
 
     for (const [name, phase] of [['--phase', this.phase], ['--from-phase', this.fromPhase]] as const) {
       if (phase !== undefined && (!Number.isInteger(phase) || phase < 0 || phase > MAX_PHASE)) {
@@ -260,7 +280,6 @@ export class MigrationRuntime {
     this.checkpoint = new CheckpointManager(this.progressDir, this.logger);
 
     if (options.stateOnly) {
-      this.logger.info(`AAMF checkpoint services initialized for project: ${this.config.projectName}`);
       return;
     }
 
@@ -285,7 +304,7 @@ export class MigrationRuntime {
       this.logger,
       this.promptCatalog,
     ) ?? new AgentLauncher(this.config, this.projectRoot, this.logger, this.promptCatalog);
-    await this.launcher.init();
+    if (!this.stopAtEpochBoundary) await this.launcher.init();
 
     this.logger.info(`AAMF Runtime initialized for project: ${this.config.projectName} (runId=${this.runId})`);
     this.logger.info(`Source: ${this.config.source.language} → Target: ${this.config.target.language}`);
@@ -307,6 +326,12 @@ export class MigrationRuntime {
     //   --from-phase implies resume for earlier phases (load existing checkpoint).
     //   resume=false (without --from-phase) forces a fresh start.
     const impliedResume = this.fromPhase !== undefined;
+    if (this.stopAtEpochBoundary) {
+      const before = await this.checkpoint.inspectPrimary();
+      if (!before?.verifiedEpochAnchor || !before.migrationIdentity || !before.frozenEpochPlan?.length) {
+        throw new RecoveryAnchorIntegrityError('Stopping at a boundary requires an existing verified epoch anchor, migration identity and frozen plan.');
+      }
+    }
     let startupTargetChanges: TargetChangeSetManager | undefined;
     let recoveredBeforeLoad: import('./target-change-set.js').TargetChangeRecovery | undefined;
     if (!this.dryRun) {
@@ -365,6 +390,17 @@ export class MigrationRuntime {
       ...(this.dryRun ? { readOnly: true } : { fresh: !this.resume && !impliedResume, reuseKb: this.config.kb.reuse }),
       ...(expectedIdentity ? { expectedIdentity } : {}),
     });
+    if (this.confirmLegacySettings) {
+      const stored = this.checkpoint.getState();
+      confirmLegacyEpochSettings(this.config, stored);
+      await this.checkpoint.save(stored);
+    }
+    if (this.resume && !this.stopAtEpochBoundary) {
+      const stored = this.checkpoint.getState();
+      if (stored.frozenEpochPlanMetadata || (stored.frozenEpochPlan?.length && this.config.pipeline.migration.epochs.scheduler === 'ready-dag')) {
+        assertFrozenExecutionSettings(this.config, stored);
+      }
+    }
     if (startupTargetChanges) {
       const wal = await startupTargetChanges.inspectPending();
       if (wal?.provisional) {
@@ -539,8 +575,12 @@ export class MigrationRuntime {
       const isFullPhase4Epoch = Boolean(fullPhase4EpochMatch);
       if (fullPhase4EpochMatch) {
         const stored = this.checkpoint.getState();
+        const epoch = Number(fullPhase4EpochMatch[1]), metadata = stored.frozenEpochPlanMetadata;
+        const settings = metadata?.prefixSettings?.[epoch] ?? metadata?.semanticSettings;
+        const readyDag = (settings?.scheduler ?? this.config.pipeline.migration.epochs.scheduler) === 'ready-dag';
+        if (this.stopAtEpochBoundary && readyDag && metadata) validateEpochMetadata(stored);
         await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, join(this.paths.artifactsPlanningDir, 'tasks-merged.json'));
-        validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, Number(fullPhase4EpochMatch[1]), this.config.pipeline.migration.epochs.scheduler === 'ready-dag');
+        validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, epoch, readyDag);
       }
       if (
         recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&
@@ -635,7 +675,7 @@ export class MigrationRuntime {
               : cpState.verifiedEpochAnchor?.planFingerprint ?? cpState.openEpochRecovery?.planFingerprint;
             const candidateTree = recoveredBeforeLoad.entry.candidateTree;
             if (planFingerprint && candidateTree) {
-              const verifiedGitFp = await targetChanges.captureGitMetadataFingerprint();
+              const verifiedGitFp = await targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
               await this.checkpoint.recordVerifiedEpochAnchor({
                 epochIndex: Number(fullPhase4EpochMatch![1]),
                 treeOid: candidateTree,
@@ -671,6 +711,21 @@ export class MigrationRuntime {
     // Git clean-tree checks and flow execution.
     if ((this.resume || impliedResume) && (this.fromPhase === undefined || this.fromPhase > 4)) {
       await this.reconcilePhase4ResumeAnchors(flowContext, this.resumeMode);
+    }
+    if (this.stopAtEpochBoundary) {
+      const stopped = this.checkpoint.getState();
+      const anchor = stopped.verifiedEpochAnchor;
+      if (!anchor?.gitFingerprint || (anchor.publishedCommitSha && anchor.publishedCommitSha !== anchor.gitFingerprint.headSha) ||
+          stopped.openEpochRecovery || await targetChanges.inspectPending() || !await targetChanges.matchesSnapshotTree(anchor.treeOid) ||
+          await targetChanges.hasStagedGitChanges()) {
+        throw new RecoveryAnchorIntegrityError('Could not prove a released epoch boundary; no suffix was dispatched.');
+      }
+      await targetChanges.assertReleasedGitMetadata('stopped epoch boundary', anchor.gitFingerprint);
+      this.logger.info(`Stopped at verified epoch boundary ${anchor.epochIndex}; no suffix tasks were dispatched.`);
+      return {
+        status: 'paused-at-boundary', success: false, projectName: this.config.projectName, phases: [],
+        totalDuration: 0, tokenUsage: stopped.tokenUsage, failedTasks: stopped.failedTasks.map(f => f.taskId), blockedTasks: stopped.blockedTasks,
+      };
     }
 
     // Ensure git is ready before flow execution (requires clean initial repo when publication is enabled)
@@ -1014,6 +1069,47 @@ export class MigrationRuntime {
     status += `Last Checkpoint: ${state.lastCheckpoint}\n`;
     status += `Resume Count: ${state.resumeCount}\n`;
     return status;
+  }
+
+  /** Read-only preview of a safe Phase 4 suffix cutover/replan. Never mutates state. */
+  async previewEpochCutover(): Promise<EpochCutoverPreview> {
+    const targetChanges = (this.dependencies.createTargetChanges
+      ?? ((...args: ConstructorParameters<typeof TargetChangeSetManager>) => new TargetChangeSetManager(...args)))(
+      this.config.target.outputPath,
+      this.paths.stateDir ?? join(this.paths.root, 'state'),
+      this.logger,
+    );
+    return previewEpochCutover({
+      config: this.config,
+      paths: this.paths,
+      checkpoint: this.checkpoint,
+      targetChanges,
+    });
+  }
+
+  /**
+   * Explicitly apply a validated Phase 4 suffix cutover/replan under run + target locks.
+   * Refuses unsafe mid-epoch or pending-journal states.
+   */
+  async applyEpochCutover(): Promise<EpochCutoverAppliedResult> {
+    if (this.dryRun) throw new Error('Cannot apply an epoch cutover in dry-run mode. Preview instead, or apply with both run and target locks.');
+    await this.acquireRunLock();
+    try {
+      const targetChanges = (this.dependencies.createTargetChanges
+        ?? ((...args: ConstructorParameters<typeof TargetChangeSetManager>) => new TargetChangeSetManager(...args)))(
+        this.config.target.outputPath,
+        this.paths.stateDir ?? join(this.paths.root, 'state'),
+        this.logger,
+      );
+      return await applyEpochCutover({
+        config: this.config,
+        paths: this.paths,
+        checkpoint: this.checkpoint,
+        targetChanges,
+      });
+    } finally {
+      await this.releaseRunLock();
+    }
   }
 
   async reset(fromPhase?: number): Promise<void> {

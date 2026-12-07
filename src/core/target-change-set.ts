@@ -4,16 +4,18 @@ import {
   chmod,
   lstat,
   mkdir,
+  open,
   readFile,
   readdir,
   readlink,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { isPathInsideRoot, writeJson } from '../util/fs.js';
+import { isPathInsideRoot } from '../util/fs.js';
 import type { StubContract } from './stub-contract.js';
 import { preflightFileTransition, transitionFiles, TransitionSetupError } from './checked-tree-transition.js';
 
@@ -194,6 +196,38 @@ export interface EpochSeal {
   /** The validated task set, never all planner bindings or quarantined tasks. */
   receipts: Array<{ taskId: string; receiptId: string }>;
   reverifiedTaskIds: string[];
+}
+
+interface JournalInspection {
+  entry?: TransactionJournalEntry;
+  stages?: Array<{ path: string; status: TransactionStatus; tree: string; operationId: string }>;
+}
+
+const uuidPattern = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
+const looseJournalStage = new RegExp(`^\\.tmp-${uuidPattern}$`);
+const namedJournalStage = new RegExp(`^([a-f0-9]{64})-(active|accepted|published)-([a-f0-9]{40})-${uuidPattern}\\.prepared$`);
+const oldNamedJournalStage = /^([a-f0-9]{64})-(active|accepted|published)\.prepared$/;
+const archivedJournalStage = new RegExp(`^${uuidPattern}\\.abandoned$`);
+
+function uniqueTaskIds(ids: unknown): ids is string[] {
+  return Array.isArray(ids) && ids.every(id => typeof id === 'string' && id.length > 0) && new Set(ids).size === ids.length;
+}
+
+function compatibleJournalTasks(entry: TransactionJournalEntry, image: TransactionJournalEntry): boolean {
+  if (!uniqueTaskIds(entry.taskIds) || !uniqueTaskIds(image.taskIds)) return false;
+  const eligible = new Set(entry.taskIds);
+  if (!image.taskIds.every(id => eligible.has(id))) return false;
+  const closing = /^phase-4-epoch-(\d+)$/.exec(entry.scopeId);
+  if (entry.status === 'active' && image.status === 'accepted' && closing) {
+    if (image.epochSeal) {
+      const sealed = image.epochSeal.receipts.map(r => r.taskId);
+      return image.epochSeal.epochIndex === Number(closing[1]) && image.epochSeal.candidateTreeOid === image.candidateTree &&
+        uniqueTaskIds(sealed) && sealed.length === image.taskIds.length && sealed.every(id => image.taskIds.includes(id));
+    }
+    // Legacy finalization could narrow planner bindings to the validated subset.
+    return true;
+  }
+  return image.taskIds.length === eligible.size;
 }
 
 export interface TreeDiffResult {
@@ -401,6 +435,7 @@ async function walkManagedTree(
 export class TargetChangeSetManager {
   private readonly shadowGitDir: string;
   private readonly journalDir: string;
+  private readonly journalStagingDir: string;
   private readonly tempDir: string;
   private readonly taskScopes = new Map<string, string>();
   private readonly scopePrefixes = new Map<string, string>();
@@ -414,6 +449,7 @@ export class TargetChangeSetManager {
   ) {
     this.shadowGitDir = join(stateDir, 'shadow-git');
     this.journalDir = join(stateDir, 'transaction-journal');
+    this.journalStagingDir = join(stateDir, 'transaction-journal-staging');
     this.tempDir = join(stateDir, 'shadow-tmp');
   }
 
@@ -515,7 +551,7 @@ export class TargetChangeSetManager {
       gitFingerprint,
     };
 
-    await writeJson(this.journalPath(scopeId), entry);
+    await this.writeJournal(entry);
     this.logger.info(`Captured target transaction baseline ${scopeId} (tree=${baselineTree.slice(0, 12)})`);
     return entry;
   }
@@ -581,7 +617,7 @@ export class TargetChangeSetManager {
               allowEmpty: false,
             },
       };
-      await writeJson(this.journalPath(scopeId), updated);
+      await this.writeJournal(updated);
       this.logger.info(
         `Durably accepted target transaction ${scopeId} (${diff.allChanged.length} changed path(s), tree=${candidateTree.slice(0, 12)})`,
       );
@@ -605,13 +641,13 @@ export class TargetChangeSetManager {
           (handoff.before !== null && !/^[a-f0-9]{64}$/.test(handoff.before))) {
         throw new RecoveryAnchorIntegrityError(`No matching immutable publication for refreshed index in ${scopeId}.`);
       }
-      await writeJson(this.journalPath(scopeId), { ...entry, publication: { ...entry.publication!,
+      await this.writeJournal({ ...entry, publication: { ...entry.publication!,
         prepared: { ...pinned, installation: handoff } } });
     } else if ((completionRef && !entry.completionRef) || options.preparedPublication) {
       if (options.preparedPublication && (entry.status !== 'accepted' || !entry.publication || entry.publication.prepared)) {
         throw new RecoveryAnchorIntegrityError(`Cannot replace immutable publication intent for ${scopeId}`);
       }
-      await writeJson(this.journalPath(scopeId), { ...entry, completionRef,
+      await this.writeJournal({ ...entry, completionRef,
         ...(options.preparedPublication ? { publication: { ...entry.publication!, ...options.publish, required: true, prepared: options.preparedPublication } } : {}) });
     }
 
@@ -645,7 +681,7 @@ export class TargetChangeSetManager {
         ...(publishedCommitSha ? { publishedCommitSha } : {}),
       },
     };
-    await writeJson(this.journalPath(scopeId), updated);
+    await this.writeJournal(updated);
     if (verified) await this.assertGitMetadataUnchanged(scopeId, verified);
   }
 
@@ -654,6 +690,11 @@ export class TargetChangeSetManager {
    * required Git publication are acknowledged.
    */
   async release(scopeId: string): Promise<void> {
+    const { entry, stages } = await this.inspectJournal();
+    if (entry?.scopeId === scopeId && stages?.length) {
+      await this.ensureJournalStaging();
+      for (const stage of stages) await rename(stage.path, join(this.journalStagingDir, `${randomUUID()}.abandoned`));
+    }
     await rm(this.journalPath(scopeId), { force: true });
     this.deleteBindings(scopeId);
   }
@@ -678,8 +719,7 @@ export class TargetChangeSetManager {
       await this.validatePendingGit(entry);
       await this.reversePromotion(entry);
     } else await this.restoreSnapshotTree(entry.baselineTree);
-    await rm(this.journalPath(scopeId), { force: true });
-    this.deleteBindings(scopeId);
+    await this.release(scopeId);
     this.logger.warn(`Rolled back target transaction ${scopeId} to baseline tree ${entry.baselineTree.slice(0, 12)}`);
   }
 
@@ -693,15 +733,25 @@ export class TargetChangeSetManager {
 
   /** Inspect the WAL without modifying the target, the journal or the shadow store. */
   async inspectPending(): Promise<TransactionJournalEntry | undefined> {
-    let files: string[];
+    return (await this.inspectJournal()).entry;
+  }
+
+  private async inspectJournal(): Promise<JournalInspection> {
+    const privateStages = await this.listPrivateStages();
     try {
-      files = (await readdir(this.journalDir)).filter(name => name.endsWith('.json'));
+      if (!(await lstat(this.journalDir)).isDirectory()) {
+        throw new RecoveryAnchorIntegrityError(`Invalid transaction journal directory ${this.journalDir}.`);
+      }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !privateStages.some(file => looseJournalStage.test(file))) return {};
       throw error;
     }
-
-    if (files.length === 0) return undefined;
+    const entriesOnDisk = await readdir(this.journalDir, { withFileTypes: true });
+    if (entriesOnDisk.some(entry => !entry.isFile() || (!entry.name.endsWith('.json') && !looseJournalStage.test(entry.name)))) {
+      throw new RecoveryAnchorIntegrityError(`Unexpected entry in transaction journal directory ${this.journalDir}; cannot prove absence of a pending transaction.`);
+    }
+    if (!entriesOnDisk.length && !privateStages.some(file => looseJournalStage.test(file))) return {};
+    const files = entriesOnDisk.filter(file => file.name.endsWith('.json')).map(file => file.name);
 
     const entries: TransactionJournalEntry[] = [];
     for (const file of files) {
@@ -710,7 +760,7 @@ export class TargetChangeSetManager {
         const parsed = JSON.parse(raw) as TransactionJournalEntry;
         if (parsed.version === 2 && typeof parsed.scopeId === 'string' &&
           this.journalPath(parsed.scopeId) === join(this.journalDir, file) &&
-          /^[a-f0-9]{40}$/.test(parsed.baselineTree) && Array.isArray(parsed.taskIds) &&
+          /^[a-f0-9]{40}$/.test(parsed.baselineTree) && uniqueTaskIds(parsed.taskIds) &&
           (parsed.status === 'active' || (['accepted', 'published'].includes(parsed.status) &&
             /^[a-f0-9]{40}$/.test(parsed.candidateTree ?? '')))) {
           entries.push(parsed);
@@ -726,12 +776,50 @@ export class TargetChangeSetManager {
       }
     }
 
-    if (entries.length !== 1) throw new RecoveryAnchorIntegrityError('Multiple pending target transactions; inspect the journals before resuming.');
-    return entries[0];
+    if (!entries.length) throw new RecoveryAnchorIntegrityError('Unpaired legacy staging file; back it up and inspect the missing authoritative journal before resuming.');
+    if (entries.length > 1) throw new RecoveryAnchorIntegrityError('Multiple pending target transactions; inspect the journals before resuming.');
+    const entry = entries[0]!;
+    const key = this.stageKey(entry), identity = this.stageIdentity(entry);
+    const sources = [
+      ...entriesOnDisk.filter(f => looseJournalStage.test(f.name)).map(f => ({ dir: this.journalDir, name: f.name })),
+      ...privateStages.filter(name => looseJournalStage.test(name) || oldNamedJournalStage.exec(name)?.[1] === key ||
+        namedJournalStage.exec(name)?.[1] === identity).map(name => ({ dir: this.journalStagingDir, name })),
+    ];
+    const stages: NonNullable<JournalInspection['stages']> = [];
+    for (const { dir, name } of sources) {
+      const path = join(dir, name), descriptor = namedJournalStage.exec(name);
+      const raw = await readFile(path, 'utf8');
+      let image: TransactionJournalEntry | undefined;
+      try {
+        image = JSON.parse(raw) as TransactionJournalEntry;
+        if (!image || typeof image !== 'object' || Array.isArray(image)) throw new RecoveryAnchorIntegrityError(`Malformed staged record ${path}.`);
+      }
+      catch (error) {
+        // A new exclusive slot names the rollback tree at creation, even if the
+        // writer was killed mid-payload. Old loose scratch has no such identity.
+        if (!descriptor || !(error instanceof SyntaxError)) throw new RecoveryAnchorIntegrityError(`Unreadable journal staging image ${path}: ${String(error)}`);
+        const prefix = JSON.stringify(this.stageHeader(entry, descriptor[2] as TransactionStatus, descriptor[3]!), null, 2).slice(0, -2);
+        if (!prefix.startsWith(raw) && !raw.startsWith(prefix)) throw new RecoveryAnchorIntegrityError(`Invalid partial prepared journal ${path}; inspect before recovery.`);
+      }
+      const status = (image?.status ?? descriptor?.[2]) as TransactionStatus;
+      const tree = image?.candidateTree ?? (image?.status === 'active' ? image.baselineTree : descriptor?.[3]);
+      if ((image && (image.version !== entry.version || image.scopeId !== entry.scopeId || image.createdAt !== entry.createdAt ||
+          image.baselineTree !== entry.baselineTree || image.targetPath !== entry.targetPath ||
+          JSON.stringify(image.gitFingerprint) !== JSON.stringify(entry.gitFingerprint) || !compatibleJournalTasks(entry, image))) ||
+          (descriptor && (descriptor[2] !== status || descriptor[3] !== tree)) ||
+          (oldNamedJournalStage.test(name) && oldNamedJournalStage.exec(name)?.[2] !== status) ||
+          !(status === entry.status || (entry.status === 'active' && status === 'accepted') || (entry.status === 'accepted' && status === 'published')) ||
+          !tree || !await this.hasTreeObject(tree) || (entry.candidateTree && entry.candidateTree !== tree)) {
+        throw new RecoveryAnchorIntegrityError(`Unrecognized legacy journal staging image or invalid prepared transition ${path}; retain it for inspection.`);
+      }
+      stages.push({ path, status, tree, operationId: dir === this.journalDir ? name.slice(5) : key });
+    }
+    if (new Set(stages.map(s => s.tree)).size > 1) throw new RecoveryAnchorIntegrityError('Ambiguous prepared journal trees; inspect before resuming.');
+    return { entry, stages };
   }
 
   async recoverPending(): Promise<TargetChangeRecovery | undefined> {
-    const entry = await this.inspectPending();
+    const { entry, stages } = await this.inspectJournal();
     if (!entry) return undefined;
     if (entry.targetPath && entry.targetPath !== await realpath(this.targetRoot)) {
       throw new RecoveryAnchorIntegrityError(`Target identity changed for pending transaction ${entry.scopeId}.`);
@@ -743,8 +831,13 @@ export class TargetChangeSetManager {
     // The publisher reconciles pinned ref/index crash states under Git's native lock.
     const pendingPublication = entry.status === 'accepted' && entry.publication?.prepared;
     if (!pendingPublication) await this.validatePendingGit(entry);
+    const staged = stages?.find(s => s.status === 'accepted');
     if (entry.status === 'active' && entry.provisional) {
       await this.reversePromotion(entry);
+    } else if (entry.status === 'active' && staged?.status === 'accepted') {
+      // A prepared accept is NOT acceptance. Its known bytes only explain how
+      // to return to the authoritative active WAL's baseline without guessing.
+      await this.transitionSnapshotTree(staged.tree, expected, staged.operationId);
     } else if (!pendingPublication && !await this.matchesSnapshotTree(expected)) {
       throw new RecoveryAnchorIntegrityError(
         `Unexpected managed edits during pending ${entry.status} transaction ${entry.scopeId}. ` +
@@ -1481,13 +1574,14 @@ export class TargetChangeSetManager {
   async hasStagedGitChanges(): Promise<boolean> {
     const fp = await this.captureGitMetadataFingerprint();
     if (!fp.isGitRepo) return false;
-    const staged = await runGitProcess(['diff', '--cached', '--name-only'], {
-      cwd: this.targetRoot,
+    const staged = await runGitProcess(['--no-optional-locks', '-c', 'core.fsmonitor=false', 'diff', '--cached', '--no-ext-diff',
+      '--no-textconv', '--ita-visible-in-index', '--ignore-submodules=none', '--name-only', '-z', '--'], {
+      cwd: this.targetRoot, env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
     });
     if (staged.exitCode !== 0) {
       return true;
     }
-    return staged.stdout.toString('utf-8').trim().length > 0;
+    return staged.stdout.length > 0;
   }
 
   /** Verify target Git metadata did not change unexpectedly during an active transaction. */
@@ -1497,7 +1591,17 @@ export class TargetChangeSetManager {
     observed?: TargetGitFingerprint,
   ): Promise<void> {
     if (!baseline) return;
-    const current = observed ?? await this.captureGitMetadataFingerprint();
+    this.compareGitMetadata(scopeId, baseline, observed ?? await this.captureGitMetadataFingerprint(), false);
+  }
+
+  /** Only released, clean boundaries can substitute logical staging for raw
+   * index identity. An older anchor with no logical evidence stays byte-strict. */
+  async assertReleasedGitMetadata(scopeId: string, baseline: TargetGitFingerprint): Promise<void> {
+    const current = await this.captureGitMetadataFingerprint({ logicalIndex: baseline.indexEntriesV1 !== undefined });
+    this.compareGitMetadata(scopeId, baseline, current, true);
+  }
+
+  private compareGitMetadata(scopeId: string, baseline: TargetGitFingerprint, current: TargetGitFingerprint, released: boolean): void {
     const diffs: string[] = [];
     if (baseline.isGitRepo !== current.isGitRepo) {
       diffs.push(`isGitRepo changed (${baseline.isGitRepo} -> ${current.isGitRepo})`);
@@ -1508,8 +1612,9 @@ export class TargetChangeSetManager {
       if (baseline.headSha !== current.headSha) {
         diffs.push(`HEAD commit changed (${baseline.headSha} -> ${current.headSha})`);
       }
-      if (baseline.indexSha256 !== current.indexSha256) {
-        diffs.push('Git index was modified');
+      const compareEntries = released && baseline.indexEntriesV1 !== undefined;
+      if (compareEntries ? baseline.indexEntriesV1 !== current.indexEntriesV1 : baseline.indexSha256 !== current.indexSha256) {
+        diffs.push(released && !compareEntries ? 'Legacy raw Git index differs; no recorded logical staging proof' : 'Git index was modified');
       }
       if (baseline.refsSha256 !== current.refsSha256) {
         diffs.push('Git refs were modified');
@@ -1669,6 +1774,51 @@ export class TargetChangeSetManager {
   private journalPath(scopeId: string): string {
     const key = createHash('sha256').update(scopeId).digest('hex').slice(0, 24);
     return join(this.journalDir, `${key}.json`);
+  }
+
+  private async ensureJournalStaging(): Promise<void> {
+    await mkdir(this.journalStagingDir, { recursive: true, mode: 0o700 });
+    if (!(await lstat(this.journalStagingDir)).isDirectory()) throw new RecoveryAnchorIntegrityError('Unsafe transaction journal staging directory.');
+  }
+
+  private async writeJournal(entry: TransactionJournalEntry): Promise<void> {
+    await this.ensureJournalStaging();
+    const stage = join(this.journalStagingDir, `${this.stageIdentity(entry)}-${entry.status}-${entry.candidateTree ?? entry.baselineTree}-${randomUUID()}.prepared`);
+    const fd = await open(stage, 'wx', 0o600);
+    try {
+      const header = this.stageHeader(entry, entry.status, entry.candidateTree ?? entry.baselineTree);
+      await fd.writeFile(JSON.stringify({ ...header, ...entry }, null, 2) + '\n', 'utf8');
+      await fd.sync();
+    } finally { await fd.close(); }
+    // This is the ONLY install point. Keep the descriptor/bytes on an error.
+    await rename(stage, this.journalPath(entry.scopeId));
+  }
+
+  private stageKey(entry: TransactionJournalEntry): string {
+    return createHash('sha256').update(JSON.stringify([entry.scopeId, entry.createdAt, entry.baselineTree])).digest('hex');
+  }
+
+  private stageIdentity(entry: TransactionJournalEntry): string {
+    return createHash('sha256').update(JSON.stringify([this.stageKey(entry), entry.targetPath, entry.gitFingerprint])).digest('hex');
+  }
+
+  private stageHeader(entry: TransactionJournalEntry, status: TransactionStatus, tree: string) {
+    return { version: entry.version, scopeId: entry.scopeId, createdAt: entry.createdAt, baselineTree: entry.baselineTree,
+      targetPath: entry.targetPath, gitFingerprint: entry.gitFingerprint, status, ...(status === 'active' ? {} : { candidateTree: tree }) };
+  }
+
+  private async listPrivateStages(): Promise<string[]> {
+    try {
+      if (!(await lstat(this.journalStagingDir)).isDirectory()) throw new RecoveryAnchorIntegrityError('Unsafe transaction journal staging directory.');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+    const files = await readdir(this.journalStagingDir, { withFileTypes: true });
+    if (files.some(f => !f.isFile() || !(looseJournalStage.test(f.name) || oldNamedJournalStage.test(f.name) || namedJournalStage.test(f.name) || archivedJournalStage.test(f.name)))) {
+      throw new RecoveryAnchorIntegrityError('Unknown file in private journal staging directory; inspect before resuming.');
+    }
+    return files.map(f => f.name);
   }
 
   private async readJournal(scopeId: string): Promise<TransactionJournalEntry | undefined> {
