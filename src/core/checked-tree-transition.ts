@@ -7,6 +7,8 @@ export interface FileImage {
   sha: string;
 }
 
+export class TransitionSetupError extends Error {}
+
 const same = (a?: FileImage, b?: FileImage) => a?.mode === b?.mode && a?.sha === b?.sha;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
 
@@ -39,15 +41,31 @@ async function installWithoutReplacement(source: string, dest: string): Promise<
 export async function preflightFileTransition(root: string, storage: string, paths: readonly string[]): Promise<void> {
   if (!paths.length) return;
   const device = (await fs.stat(root)).dev;
+  // Custody is a directory we will WRITE INTO, not a symlink inode we move.
+  // Resolve the nearest existing ancestor even before target-handoffs exists.
+  let custody = join(storage, 'target-handoffs');
+  for (;;) {
+    const info = await fs.lstat(custody).catch(error => { if (!missing(error)) throw error; });
+    if (info) {
+      const actual = await fs.stat(await fs.realpath(custody));
+      if (!actual.isDirectory() || actual.dev !== device) throw new TransitionSetupError(`Checked target transitions require custody and target on the same filesystem (${custody}). No transition was started.`);
+      if (custody !== storage && info.isSymbolicLink()) throw new TransitionSetupError(`Unsafe custody directory symlink: ${custody}`);
+      break;
+    }
+    const parent = dirname(custody);
+    if (parent === custody) throw new Error('Cannot resolve target custody directory.');
+    custody = parent;
+  }
   const checked = new Set<string>();
-  for (const path of [storage, join(storage, 'target-handoffs'), ...paths.map(p => join(root, p))]) {
+  for (const path of paths.map(p => join(root, p))) {
     for (let current = path; !checked.has(current); current = dirname(current)) {
       checked.add(current);
-      const info = await fs.lstat(current).catch(error => {
+      const inode = await fs.lstat(current).catch(error => {
         if (!missing(error) && (error as NodeJS.ErrnoException).code !== 'ENOTDIR') throw error;
       });
+      const info = current !== path && inode?.isSymbolicLink() ? await fs.stat(await fs.realpath(current)) : inode;
       if (info && info.dev !== device) {
-        throw new Error(`Checked target transitions require state and target on the same filesystem (${current}). No transition was started; continue with --resume=integrated or use a co-located state and target.`);
+        throw new TransitionSetupError(`Checked target transitions require state and target on the same filesystem (${current}). No transition was started; continue with --resume=integrated or use a co-located state and target.`);
       }
       if (current === storage || current === root) break;
     }
@@ -91,9 +109,11 @@ export async function transitionFiles(options: {
   const { root, storage, operationId, before, after, live } = options;
   if (!/^[a-f0-9-]{36,64}$/.test(operationId)) throw new Error('Invalid journaled filesystem transition ID');
   const dir = join(storage, 'target-handoffs', operationId);
-  await ensureDirs(storage, dir);
-  if ((await fs.stat(dir)).dev !== (await fs.stat(root)).dev) {
-    throw new Error('Checked target transitions require state and target on the same filesystem. Restore a co-located backup before resuming; no target files were changed.');
+  try {
+    await ensureDirs(storage, dir);
+    if ((await fs.stat(dir)).dev !== (await fs.stat(root)).dev) throw new Error('custody and target must be on the same filesystem');
+  } catch (error) {
+    throw new TransitionSetupError(`Could not start checked target transition: ${error instanceof Error ? error.message : String(error)}`);
   }
   const slot = (path: string, image: FileImage) => join(dir, `${createHash('sha256').update(path).digest('hex')}-${image.mode}-${image.sha}`);
   const changed: string[] = [];
