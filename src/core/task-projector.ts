@@ -48,8 +48,46 @@ export interface DependencySummary {
   connectedComponents: Array<{ moduleIds: string[]; totalLines: number }>;
   /** Module-level SCCs (cyclic dependency groups). */
   sccs: string[][];
+  /** File-level runtime-call SCCs (multi-file cycles that must stay in a single compilation unit). */
+  fileCallSccs?: string[][];
   /** Per-file metrics for context. */
   fileMetrics: Record<string, { lines: number; symbolCount: number }>;
+}
+
+export type CompilationUnitValidationReason =
+  | 'cycle'
+  | 'duplicate-id'
+  | 'duplicate-file'
+  | 'self-dependency'
+  | 'unknown-dependency'
+  | 'uncovered-files'
+  | 'unsafe-path'
+  | 'invalid-schema';
+
+export interface CompilationUnitValidationErrorDetails {
+  cycles?: string[][];
+  offendingEdges?: string[];
+  uncoveredFiles?: string[];
+}
+
+export class CompilationUnitValidationError extends Error {
+  readonly reason: CompilationUnitValidationReason;
+  readonly cycles?: string[][];
+  readonly offendingEdges?: string[];
+  readonly uncoveredFiles?: string[];
+
+  constructor(
+    reason: CompilationUnitValidationReason,
+    message: string,
+    details?: CompilationUnitValidationErrorDetails,
+  ) {
+    super(message);
+    this.name = 'CompilationUnitValidationError';
+    this.reason = reason;
+    if (details?.cycles !== undefined) this.cycles = details.cycles;
+    if (details?.offendingEdges !== undefined) this.offendingEdges = details.offendingEdges;
+    if (details?.uncoveredFiles !== undefined) this.uncoveredFiles = details.uncoveredFiles;
+  }
 }
 
 export function normalizeSourcePath(sourcePath: string, sourceRoot: string): string {
@@ -586,7 +624,7 @@ export function buildFileToUnitMap(
 
   for (const unit of units) {
     if (seenUnitIds.has(unit.id)) {
-      throw new Error(`Duplicate compilation unit ID "${unit.id}"`);
+      throw new CompilationUnitValidationError('duplicate-id', `Duplicate compilation unit ID "${unit.id}"`);
     }
     seenUnitIds.add(unit.id);
 
@@ -594,7 +632,8 @@ export function buildFileToUnitMap(
       const normalized = normalizeSourcePath(sf, sourceRoot);
       const existingOwner = normalizedOwner.get(normalized);
       if (existingOwner !== undefined && existingOwner !== unit.id) {
-        throw new Error(
+        throw new CompilationUnitValidationError(
+          'duplicate-file',
           `Duplicate compilation unit assignment for source file "${normalized}": ` +
           `assigned to both "${existingOwner}" and "${unit.id}"`,
         );
@@ -639,7 +678,7 @@ function canReachUnit(
   return false;
 }
 
-const WEAK_CALL_TARGET_KINDS = new Set(['macro', 'constant']);
+export const WEAK_CALL_TARGET_KINDS: ReadonlySet<string> = new Set(['macro', 'constant']);
 
 function buildStrongUnitAdjacency(
   units: readonly CompilationUnit[],
@@ -803,11 +842,17 @@ export function assertSafeCompilationUnitPaths(units: readonly CompilationUnit[]
   for (const unit of units) {
     const path = unit.targetPath.trim().replaceAll('\\', '/');
     if (!unit.id.trim() || /[/\\:]|\p{Cc}|\p{Cf}/u.test(unit.id) || ['.', '..', '.git'].includes(unit.id.toLowerCase())) {
-      throw new Error(`Compilation unit ID must be a single safe path component: ${unit.id}`);
+      throw new CompilationUnitValidationError(
+        'unsafe-path',
+        `Compilation unit ID must be a single safe path component: ${unit.id}`,
+      );
     }
     if (posix.isAbsolute(path) || /:|\p{Cc}|\p{Cf}/u.test(path) ||
         path.split('/').some(part => part === '..' || part.toLowerCase() === '.git')) {
-      throw new Error(`Compilation unit "${unit.id}" targetPath must stay within the managed worktree: ${unit.targetPath}`);
+      throw new CompilationUnitValidationError(
+        'unsafe-path',
+        `Compilation unit "${unit.id}" targetPath must stay within the managed worktree: ${unit.targetPath}`,
+      );
     }
   }
 }
@@ -828,7 +873,7 @@ export function validateCompilationUnitGraph(
   const validUnitIds = new Set<string>();
   for (const unit of units) {
     if (validUnitIds.has(unit.id)) {
-      throw new Error(`Duplicate compilation unit ID "${unit.id}"`);
+      throw new CompilationUnitValidationError('duplicate-id', `Duplicate compilation unit ID "${unit.id}"`);
     }
     validUnitIds.add(unit.id);
   }
@@ -837,10 +882,16 @@ export function validateCompilationUnitGraph(
   for (const unit of units) {
     for (const depId of unit.dependsOn) {
       if (depId === unit.id) {
-        throw new Error(`Compilation unit "${unit.id}" cannot depend on itself`);
+        throw new CompilationUnitValidationError(
+          'self-dependency',
+          `Compilation unit "${unit.id}" cannot depend on itself`,
+        );
       }
       if (!validUnitIds.has(depId)) {
-        throw new Error(`Compilation unit "${unit.id}" declares unknown dependency "${depId}"`);
+        throw new CompilationUnitValidationError(
+          'unknown-dependency',
+          `Compilation unit "${unit.id}" declares unknown dependency "${depId}"`,
+        );
       }
     }
     adjacency.set(unit.id, [...new Set(unit.dependsOn)].sort());
@@ -848,15 +899,17 @@ export function validateCompilationUnitGraph(
 
   const cycles = findSCCs(units.map(u => u.id), adjacency);
   if (cycles.length > 0) {
-    const formatted = cycles
-      .map(scc => [...scc].sort().join(' <-> '))
-      .sort()
+    const sortedCycles = cycles
+      .map(scc => [...scc].sort())
+      .sort((a, b) => a.join(' <-> ').localeCompare(b.join(' <-> ')));
+    const formatted = sortedCycles
+      .map(scc => scc.join(' <-> '))
       .join('; ');
     const details: string[] = [];
     if (edgeSamples && edgeSamples.size > 0) {
-      for (const scc of cycles) {
+      for (const scc of sortedCycles) {
         const sccSet = new Set(scc);
-        for (const fromUnit of [...scc].sort()) {
+        for (const fromUnit of scc) {
           for (const toUnit of adjacency.get(fromUnit) ?? []) {
             if (!sccSet.has(toUnit)) continue;
             const samples = edgeSamples.get(`${fromUnit}\0${toUnit}`);
@@ -868,8 +921,13 @@ export function validateCompilationUnitGraph(
       }
     }
     const detailSuffix = details.length > 0 ? ` (offending edges: ${details.join('; ')})` : '';
-    throw new Error(
+    throw new CompilationUnitValidationError(
+      'cycle',
       `Compilation unit dependency cycle detected: ${formatted}${detailSuffix}`,
+      {
+        cycles: sortedCycles,
+        ...(details.length > 0 ? { offendingEdges: details } : {}),
+      },
     );
   }
 }
@@ -903,10 +961,16 @@ export function validateCompilationUnits(
   for (const unit of clonedUnits) {
     for (const depId of unit.dependsOn) {
       if (depId === unit.id) {
-        throw new Error(`Compilation unit "${unit.id}" cannot depend on itself`);
+        throw new CompilationUnitValidationError(
+          'self-dependency',
+          `Compilation unit "${unit.id}" cannot depend on itself`,
+        );
       }
       if (!validUnitIds.has(depId)) {
-        throw new Error(`Compilation unit "${unit.id}" declares unknown dependency "${depId}"`);
+        throw new CompilationUnitValidationError(
+          'unknown-dependency',
+          `Compilation unit "${unit.id}" declares unknown dependency "${depId}"`,
+        );
       }
     }
   }
@@ -1072,9 +1136,14 @@ export function validateCompilationUnits(
   if (uncoveredFiles.length > 0) {
     const sample = uncoveredFiles.slice(0, 10).join(', ');
     const suffix = uncoveredFiles.length > 10 ? ` (+${uncoveredFiles.length - 10} more)` : '';
-    throw new Error(
+    const normalizedUncovered = [...new Set(
+      uncoveredFiles.map(f => normalizeSourcePath(f, sourceRoot) || f),
+    )].sort();
+    throw new CompilationUnitValidationError(
+      'uncovered-files',
       `Compilation unit validation failed: ${uncoveredFiles.length} source file(s) appear in tasks ` +
       `but are not covered by any compilation unit: ${sample}${suffix}`,
+      { uncoveredFiles: normalizedUncovered },
     );
   }
 

@@ -24,6 +24,7 @@ import {
   type SymbolInfo,
 } from './scc-splitter.js';
 import {
+  WEAK_CALL_TARGET_KINDS,
   buildFileToUnitMap,
   filterBackwardCrossUnitTypeEdges,
   normalizeSourcePath,
@@ -114,20 +115,96 @@ function loadAllResolvedTypeRefs(
 
 // ─── Public Functions ────────────────────────────────────────────────────────
 
+function computeFileCallSCCsFromDb(
+  db: Database.Database,
+  lore: typeof import('@jafreck/lore'),
+  sourceRoot?: string,
+): string[][] {
+  const files = loadAllFiles(db);
+  if (files.length === 0) return [];
+
+  const fileIdToPath = new Map<number, string>();
+  const fileAdj = new Map<string, Set<string>>();
+  for (const f of files) {
+    const path = sourceRoot ? (normalizeSourcePath(f.path, sourceRoot) || f.path) : f.path;
+    fileIdToPath.set(f.id, path);
+    if (!fileAdj.has(path)) fileAdj.set(path, new Set());
+  }
+
+  const allSymbols = lore.listSymbols(db, { limit: null });
+  if (allSymbols.length === 0) return [];
+
+  const symInfos: SymbolInfo[] = allSymbols.map(s => ({
+    id: s.id, name: s.name, kind: s.kind,
+    fileId: s.file_id, startLine: s.start_line, endLine: s.end_line,
+  }));
+  const symById = new Map<number, SymbolInfo>(symInfos.map(s => [s.id, s]));
+  const callEdges = buildCallEdgeMap(symInfos, loadAllResolvedCallEdges(db));
+
+  for (const [fromSym, toSyms] of callEdges) {
+    const srcSym = symById.get(fromSym);
+    if (!srcSym) continue;
+    const fromFile = fileIdToPath.get(srcSym.fileId);
+    if (!fromFile) continue;
+    const neighbors = fileAdj.get(fromFile);
+    if (!neighbors) continue;
+    for (const toSym of toSyms) {
+      const dstSym = symById.get(toSym);
+      if (!dstSym || WEAK_CALL_TARGET_KINDS.has(dstSym.kind)) continue;
+      const toFile = fileIdToPath.get(dstSym.fileId);
+      if (!toFile || toFile === fromFile) continue;
+      neighbors.add(toFile);
+    }
+  }
+
+  const nodeIds = [...fileAdj.keys()].sort((a, b) => a.localeCompare(b));
+  const adjacency = new Map<string, string[]>();
+  for (const node of nodeIds) {
+    adjacency.set(node, [...fileAdj.get(node)!].sort((a, b) => a.localeCompare(b)));
+  }
+
+  return findSCCs(nodeIds, adjacency)
+    .filter(scc => scc.length > 1)
+    .map(scc => [...scc].sort((a, b) => a.localeCompare(b)))
+    .sort((a, b) => b.length - a.length || a[0]!.localeCompare(b[0]!));
+}
+
+/**
+ * Compute exact file-level strongly connected components over resolved runtime
+ * call edges (excluding weak macro/constant targets and heuristic non-callable
+ * `name_unique` targets — matching `validateCompilationUnits`).
+ */
+export async function computeFileCallSCCs(
+  kbDbPath: string,
+  sourceRoot?: string,
+): Promise<string[][]> {
+  const lore = await import('@jafreck/lore');
+  const db = lore.openReadOnly(kbDbPath);
+  try {
+    return computeFileCallSCCsFromDb(db, lore, sourceRoot);
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Build a condensed dependency summary by delegating structural clustering,
- * module dependency analysis, and per-file metrics to Lore's `buildCodebaseSummary`.
+ * module dependency analysis, and per-file metrics to Lore's `buildCodebaseSummary`,
+ * augmented with exact file-level runtime-call SCCs (`fileCallSccs`).
  */
 export async function buildDependencySummary(
   kbDbPath: string,
   maxLinesPerModule: number = 500,
+  sourceRoot?: string,
 ): Promise<DependencySummary> {
   const lore = await import('@jafreck/lore');
   const db = lore.openReadOnly(kbDbPath);
 
   try {
     const summary = lore.buildCodebaseSummary(db, { maxLinesPerModule });
-    return projectLoreCodebaseSummary(summary);
+    const projected = projectLoreCodebaseSummary(summary);
+    const fileCallSccs = computeFileCallSCCsFromDb(db, lore, sourceRoot);
+    return { ...projected, fileCallSccs };
   } finally {
     db.close();
   }

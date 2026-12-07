@@ -73,7 +73,8 @@ export type InvocationReason =
   | 'parity-recheck'
   | 'minor-repass'
   | 'epoch-convergence'
-  | 'contract-retry';
+  | 'contract-retry'
+  | 'reproject-remediation';
 
 /** AAMF-specific extensions on AgentInvocation (not in the framework). */
 export interface AgentInvocationExtensions {

@@ -11,6 +11,7 @@
 import { isAbsolute, join, resolve } from 'node:path';
 import { readdir, realpath, rm } from 'node:fs/promises';
 import pLimit from 'p-limit';
+import { z } from 'zod';
 import {
   FlowRunner,
   defineFlow,
@@ -29,6 +30,7 @@ import {
   type UnitTaskOwnershipSummary,
 } from '../../agents/registry.js';
 import { resolveUnitContractSlicePath } from '../../agents/scenarios/common.js';
+import { CompilationUnitPayloadSchema } from '../../agents/scenarios/planning-scenarios.js';
 import { SubflowCheckpointAdapter } from '../checkpoint-adapter.js';
 import { resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import {
@@ -39,8 +41,9 @@ import {
 import { atomicWrite, ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
 import { syncTargetModuleTree } from '../../languages/index.js';
-import { buildTaskGraph } from '../../core/task-graph-builder.js';
+import { buildTaskGraph, computeFileCallSCCs } from '../../core/task-graph-builder.js';
 import {
+  CompilationUnitValidationError,
   coalescePostContractTasks,
   normalizeSourcePath,
   remapTasksFromInterfaceContracts,
@@ -174,7 +177,16 @@ export async function runPhase3Adjudication(
   return { adjudicationPath: adjCtx.outputPath };
 }
 
-/** Step 3.3: Re-project task graph when compilation-units.json exists. */
+const CompilationUnitsFileSchema = z.array(
+  CompilationUnitPayloadSchema.extend({
+    name: z.string().min(1).optional(),
+  }).transform(unit => ({
+    ...unit,
+    name: unit.name ?? unit.id,
+  })),
+);
+
+/** Step 3.3: Re-project task graph when compilation-units.json exists, with bounded remediation on unit validation errors. */
 export async function runPhase3Reproject(
   flowCtx: FlowExecutionContext<MigrationFlowContext>,
 ): Promise<Phase3ReprojectOutput> {
@@ -188,55 +200,174 @@ export async function runPhase3Reproject(
     return { compilationUnitCount: 0 };
   }
 
-  try {
-    const units = await readJson<CompilationUnit[]>(compilationUnitsFile);
-    if (units.length === 0) {
-      return { compilationUnitCount: 0 };
-    }
+  const maxRemediationAttempts = Math.max(1, ctx.config.execution.maxRetriesPerTask);
+  const canonicalSourceRoot = await realpath(ctx.config.source.path).catch(() => ctx.config.source.path);
+  let cachedFileCallSccs: string[][] | undefined;
 
-    if (!(await fileExists(ctx.paths.kbDbFile))) {
-      return { compilationUnitCount: units.length };
-    }
+  for (let attempt = 0; attempt <= maxRemediationAttempts; attempt++) {
+    try {
+      if (attempt > 0 && !(await fileExists(compilationUnitsFile))) {
+        throw new CompilationUnitValidationError(
+          'invalid-schema',
+          'compilation-units.json was removed or not written during re-projection remediation',
+        );
+      }
 
-    ctx.logger.info(`Re-projecting task graph with ${units.length} compilation unit(s)…`);
-    const canonicalSourceRoot = await realpath(ctx.config.source.path).catch(() => ctx.config.source.path);
-    const graphResult = await buildTaskGraph({
-      kbDbPath: ctx.paths.kbDbFile,
-      sourceRoot: canonicalSourceRoot,
-      maxLinesPerTask: ctx.config.pipeline.maxLinesPerTask,
-      targetLanguage: ctx.config.target.language,
-      outputPath: ctx.config.target.outputPath,
-      compilationUnits: units,
-      customPacks: ctx.config.languages,
-    });
-    for (const excluded of graphResult.excludedWeakTypeEdges ?? []) {
-      const sampleText = excluded.samples.length > 0 ? ` (${excluded.samples.join(', ')})` : '';
-      ctx.logger.warn(
-        `Excluded ${excluded.edgeCount} backward cross-unit type/macro ref(s) ${excluded.fromUnit} -> ${excluded.toUnit} ` +
-        `running counter to the strong unit DAG${sampleText}`,
+      let rawUnits: unknown;
+      try {
+        rawUnits = await readJson<unknown>(compilationUnitsFile);
+      } catch (readErr) {
+        if (readErr instanceof SyntaxError) {
+          throw new CompilationUnitValidationError(
+            'invalid-schema',
+            `Invalid JSON in compilation-units.json: ${readErr.message}`,
+          );
+        }
+        const errCode = (readErr as NodeJS.ErrnoException | null)?.code;
+        if (attempt > 0 && errCode === 'ENOENT') {
+          throw new CompilationUnitValidationError(
+            'invalid-schema',
+            'compilation-units.json was removed or not written during re-projection remediation',
+          );
+        }
+        throw readErr;
+      }
+
+      const parsedUnits = CompilationUnitsFileSchema.safeParse(rawUnits);
+      if (!parsedUnits.success) {
+        const issues = parsedUnits.error.issues
+          .map(issue => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+          .join('; ');
+        throw new CompilationUnitValidationError(
+          'invalid-schema',
+          `Invalid compilation-units.json schema: ${issues}`,
+        );
+      }
+
+      const units = parsedUnits.data as CompilationUnit[];
+      if (units.length === 0) {
+        if (attempt === 0) {
+          return { compilationUnitCount: 0 };
+        }
+        throw new CompilationUnitValidationError(
+          'invalid-schema',
+          'compilation-units.json must not be empty after re-projection remediation',
+        );
+      }
+
+      if (!(await fileExists(ctx.paths.kbDbFile))) {
+        return { compilationUnitCount: units.length };
+      }
+
+      ctx.logger.info(`Re-projecting task graph with ${units.length} compilation unit(s)…`);
+      const graphResult = await buildTaskGraph({
+        kbDbPath: ctx.paths.kbDbFile,
+        sourceRoot: canonicalSourceRoot,
+        maxLinesPerTask: ctx.config.pipeline.maxLinesPerTask,
+        targetLanguage: ctx.config.target.language,
+        outputPath: ctx.config.target.outputPath,
+        compilationUnits: units,
+        customPacks: ctx.config.languages,
+      });
+      for (const excluded of graphResult.excludedWeakTypeEdges ?? []) {
+        const sampleText = excluded.samples.length > 0 ? ` (${excluded.samples.join(', ')})` : '';
+        ctx.logger.warn(
+          `Excluded ${excluded.edgeCount} backward cross-unit type/macro ref(s) ${excluded.fromUnit} -> ${excluded.toUnit} ` +
+          `running counter to the strong unit DAG${sampleText}`,
+        );
+      }
+      const reprojectedTaskGraph = await persistTaskGraphArtifacts(ctx, graphResult);
+      // Clear any stale pre-contract baseline snapshot from an earlier run so
+      // Phase 3.5 captures the freshly re-projected tasks-merged.json.
+      await rm(join(planningDir, 'tasks-pre-contracts.json'), { force: true }).catch(() => {});
+      ctx.logger.info(
+        `Re-projected task graph: ${graphResult.tasks.length} task(s), ` +
+        `${graphResult.sccs.length} SCC(s), ${graphResult.compilationUnits.length} compilation unit(s)`,
       );
-    }
-    const reprojectedTaskGraph = await persistTaskGraphArtifacts(ctx, graphResult);
-    // Clear any stale pre-contract baseline snapshot from an earlier run so
-    // Phase 3.5 captures the freshly re-projected tasks-merged.json.
-    await rm(join(planningDir, 'tasks-pre-contracts.json'), { force: true }).catch(() => {});
-    ctx.logger.info(
-      `Re-projected task graph: ${graphResult.tasks.length} task(s), ` +
-      `${graphResult.sccs.length} SCC(s), ${graphResult.compilationUnits.length} compilation unit(s)`,
-    );
 
-    return {
-      reprojectedTaskGraph,
-      compilationUnitCount: graphResult.compilationUnits.length,
-    };
-  } catch (err) {
-    assertPhaseSuccess({
-      phase: 3, name: 'Migration Strategy', success: false,
-      duration: Date.now() - start,
-      error: `Failed to re-project task graph: ${err instanceof Error ? err.message : String(err)}`,
-    });
-    return { compilationUnitCount: 0 }; // unreachable
+      return {
+        reprojectedTaskGraph,
+        compilationUnitCount: graphResult.compilationUnits.length,
+      };
+    } catch (err) {
+      if (
+        !(err instanceof CompilationUnitValidationError)
+        || attempt >= maxRemediationAttempts
+        || flowCtx.signal.aborted
+      ) {
+        assertPhaseSuccess({
+          phase: 3, name: 'Migration Strategy', success: false,
+          duration: Date.now() - start,
+          error: `Failed to re-project task graph: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        return { compilationUnitCount: 0 }; // unreachable
+      }
+
+      const repairAttempt = attempt + 1;
+      assertBudgetAvailable(
+        ctx,
+        PHASE.PLANNING,
+        'Migration Strategy',
+        `migration-planner (reproject remediation ${repairAttempt}/${maxRemediationAttempts})`,
+      );
+
+      if (cachedFileCallSccs === undefined) {
+        cachedFileCallSccs = (await fileExists(ctx.paths.kbDbFile))
+          ? await computeFileCallSCCs(ctx.paths.kbDbFile, canonicalSourceRoot).catch(() => [])
+          : [];
+      }
+
+      ctx.logger.warn(
+        `Phase 3 re-projection validation failed (${err.reason}); launching migration-planner ` +
+        `remediation ${repairAttempt}/${maxRemediationAttempts}: ${err.message}`,
+      );
+
+      const repairTaskId = `reproject-repair-${repairAttempt}`;
+      const repairContext = await ctx.contextBuilder.buildContext(
+        'migration-planner',
+        PHASE.PLANNING,
+        repairTaskId,
+        {
+          reprojectionFailure: {
+            attempt: repairAttempt,
+            maxAttempts: maxRemediationAttempts,
+            reason: err.reason,
+            error: err.message,
+            ...(err.cycles && err.cycles.length > 0 ? { cycles: err.cycles } : {}),
+            ...(err.offendingEdges && err.offendingEdges.length > 0
+              ? { offendingEdges: err.offendingEdges.slice(0, 60) }
+              : {}),
+            ...(err.uncoveredFiles && err.uncoveredFiles.length > 0
+              ? { uncoveredFiles: err.uncoveredFiles.slice(0, 100) }
+              : {}),
+            fileCallSccs: cachedFileCallSccs,
+            compilationUnitsPath: compilationUnitsFile,
+            strategyPath: ctx.paths.strategyFile,
+          },
+        },
+      );
+      const repairInv = buildInvocation(ctx, 'migration-planner', repairContext, PHASE.PLANNING, repairTaskId);
+      repairInv.extensions = {
+        ...repairInv.extensions,
+        attemptNumber: repairAttempt,
+        maxAttempts: maxRemediationAttempts,
+        invocationReason: 'reproject-remediation',
+      };
+
+      const repairResult = await launchAgentWithInfraRetry(ctx, repairInv, flowCtx.signal);
+      if (!repairResult.success) {
+        assertPhaseSuccess({
+          phase: 3, name: 'Migration Strategy', success: false,
+          duration: Date.now() - start,
+          error: repairResult.error ?? 'migration-planner remediation failed',
+          exitCode: repairResult.exitCode ?? undefined,
+          stderr: repairResult.stderr,
+        });
+      }
+    }
   }
+
+  return { compilationUnitCount: 0 }; // unreachable
 }
 
 /** Step 3.4: Generate & verify target-repo scaffold inside a bounded shadow-Git transaction. */

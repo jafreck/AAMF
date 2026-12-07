@@ -187,6 +187,37 @@ output.outputFiles = [${JSON.stringify(fx.paths.strategyFile)}];`);
     }
   });
 
+  it.runIf(runAgents)('allows migration-planner reproject remediation to overwrite existing compilation-units.json and strategy.md while staying confined', async () => {
+    const fx = await fixture();
+    await mkdir(fx.paths.artifactsPlanningDir, { recursive: true });
+    const unitsFile = join(fx.paths.artifactsPlanningDir, 'compilation-units.json');
+    await writeFile(unitsFile, '[{"id":"cyclic"}]');
+    await writeFile(fx.paths.strategyFile, '# Old Strategy\n');
+    await fake(fx, `const repaired = JSON.stringify([{id:'core',name:'Core',targetPath:'crates/core',sourceFiles:['src/a.c'],dependsOn:[]}]);
+output.repairedUnits = succeeds(() => fs.writeFileSync(${JSON.stringify(unitsFile)}, repaired));
+output.updatedStrategy = succeeds(() => fs.writeFileSync(${JSON.stringify(fx.paths.strategyFile)}, '# Repaired Strategy\\n'));
+output.controlDenied = !put('control.txt');
+output.graphDenied = !put(${JSON.stringify(join(fx.paths.artifactsPlanningDir, 'tasks-merged.json'))});
+output.outputFiles = [${JSON.stringify(unitsFile)}, ${JSON.stringify(fx.paths.strategyFile)}];`);
+    const launcher = await fx.launcher('claude-code');
+    const result = await launcher.launchAgent({
+      agent: 'migration-planner',
+      phase: 3,
+      workItemId: 'reproject-repair-1',
+      contextPath: fx.mainContext,
+      outputPath: fx.paths.artifactsPlanningDir,
+    });
+    expect(result.success, result.stderr || result.error).toBe(true);
+    expect(result.extensions.structuredOutput).toMatchObject({
+      repairedUnits: true,
+      updatedStrategy: true,
+      controlDenied: true,
+      graphDenied: true,
+    });
+    expect(await readFile(fx.paths.strategyFile, 'utf8')).toBe('# Repaired Strategy\n');
+    expect(JSON.parse(await readFile(unitsFile, 'utf8'))).toHaveLength(1);
+  });
+
   it.runIf(runProcesses)('narrows oracle and witness output grants while preserving a read-only external cwd', async () => {
     const fx = await fixture();
     const oracle = join(fx.paths.artifactsDir, 'oracle');
