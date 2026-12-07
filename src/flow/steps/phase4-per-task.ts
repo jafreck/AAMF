@@ -40,6 +40,7 @@ import {
   runFormatSubstep,
   runLintSubstep,
   runMigrateSubstep,
+  type MigrateOutput,
   runMinorRepassSubstep,
   runParityGateSubstep,
   runParitySubstep,
@@ -129,7 +130,7 @@ export function buildPerTaskFlow(
         id: parityId,
         dependsOn: [lastId],
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
-          runParitySubstep(c.context, task, c.signal), { allTasks: tasks }),
+          runParitySubstep(c.context, task, c.signal, undefined, c.getStepOutput<MigrateOutput>(migrateId)?.ownershipBlocker), { allTasks: tasks }),
       }));
       lastId = parityId;
 
@@ -138,7 +139,7 @@ export function buildPerTaskFlow(
         id: parityGateId,
         dependsOn: [lastId],
         run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-          runParityGateSubstep(c.context, task, c.signal), { allTasks: tasks }),
+          runParityGateSubstep(c.context, task, c.signal, true), { allTasks: tasks }),
       }));
 
       const repassId = `${task.id}/minor-repass`;

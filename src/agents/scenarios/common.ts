@@ -41,6 +41,14 @@ export const PathArraySchema = z.array(z.string().min(1));
 export const StringArraySchema = z.array(z.string());
 export const LooseObjectSchema = z.object({}).passthrough();
 
+export const OwnershipBlockerSchema = z.object({
+  entryPoint: z.string().trim().min(1),
+  reason: z.string().trim().min(1),
+  facadeFile: z.string().trim().min(1).describe('One facade declared read-only for this task.'),
+  relatedFiles: PathArraySchema.optional().describe('Only directly affected, already migrated same-unit implementation files.'),
+});
+export type OwnershipBlocker = z.infer<typeof OwnershipBlockerSchema>;
+
 export const InlineContextSectionSchema = z.object({
   title: z.string().min(1),
   content: z.string(),

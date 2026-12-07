@@ -4,6 +4,7 @@ import { atomicWrite, ensureDir, fileExists, readJson } from '../util/fs.js';
 import { Logger } from '../logging/logger.js';
 import { invalidateFlowSnapshot, type FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import type { QuarantinedTaskRecord, TerminalReasonCode } from '../agents/types.js';
+import type { OwnershipBlocker } from '../agents/scenarios/common.js';
 import {
   MAX_PHASE,
   MIGRATION_FLOW_ID,
@@ -57,6 +58,7 @@ export interface SubflowCheckpointRecord {
 
 /** Parity result data extracted from parity-verifier aamf-json output. */
 export interface ParityResultData {
+  ownershipBlocker?: OwnershipBlocker;
   status?: 'completed' | 'failed' | 'needs-review';
   parity: 'pass' | 'partial' | 'fail';
   issues: Array<{

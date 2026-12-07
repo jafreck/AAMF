@@ -130,6 +130,12 @@ describe('Per-agent output schemas', () => {
   });
 
   describe('CodeMigratorSchema', () => {
+    it('does not accept an ownership blocker as a completed migration or passing parity', () => {
+      const ownershipBlocker = { entryPoint: 'Handle.reset', facadeFile: 'src/handle.ts', reason: 'Missing shared state' };
+      expect(CodeMigratorSchema.safeParse({ status: 'needs-review', ownershipBlocker }).success).toBe(true);
+      expect(CodeMigratorSchema.safeParse({ status: 'completed', ownershipBlocker }).success).toBe(false);
+      expect(ParityVerifierSchema.safeParse({ status: 'completed', parity: 'pass', ownershipBlocker }).success).toBe(false);
+    });
     it('accepts valid output', () => {
       expect(() =>
         CodeMigratorSchema.parse({ status: VALID_STATUS }),

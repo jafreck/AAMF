@@ -21,7 +21,8 @@ import type {
   RemediationContext,
 } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
-import type { InlineContextSection } from '../../agents/scenarios/common.js';
+import { OwnershipBlockerSchema, type OwnershipBlocker, type InlineContextSection } from '../../agents/scenarios/common.js';
+import { canonicalBlocker, checkOwnershipRepairDiff, ownershipRepairFiles } from './ownership-repair.js';
 import { passesTaskParity } from './parity-helpers.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
@@ -29,6 +30,7 @@ import { RetryExecutor } from '../../execution/retry.js';
 import { syncTargetModuleTree } from '../../languages/index.js';
 import { resolveMigrationPolicy } from '../../config/schema.js';
 import type { IsolatedTaskWorkspace } from '../../core/isolated-workspace.js';
+import type { TreeEntry } from '../../core/target-change-set.js';
 import type { IsolationEnforcementMode } from '../../core/workspace-isolation.js';
 import {
   buildRecheckInlineContextSections,
@@ -443,6 +445,7 @@ export function buildEpochMigrateBranch(
 export function buildEpochParityVerifyBranch(
   task: MigrationTask,
   options?: EpochTaskBranchOptions,
+  migrateNodeId?: string,
 ): FlowNode<MigrationFlowContext>[] {
   if (isStubsTask(task)) return [];
 
@@ -456,8 +459,14 @@ export function buildEpochParityVerifyBranch(
   return [
     step<MigrationFlowContext>({
       id: `${task.id}/parity`,
-      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
-        runParitySubstep(c.context, task, c.signal), substepOpts),
+      run: (c) => {
+        const branches = migrateNodeId
+          ? c.getStepOutput<Record<string, Record<string, MigrateOutput>>>(migrateNodeId)
+          : undefined;
+        const migration = branches?.[task.id]?.[`${task.id}/migrate`];
+        return runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
+          runParitySubstep(c.context, task, c.signal, undefined, migration?.ownershipBlocker), substepOpts);
+      },
     }),
   ];
 }
@@ -502,6 +511,11 @@ export interface IsolatedWorkerSubstepOptions {
   enforcementMode?: IsolationEnforcementMode;
 }
 
+export interface MigrateOutput {
+  durationMs: number;
+  ownershipBlocker?: OwnershipBlocker;
+}
+
 async function scopeWorkerInvocation(inv: AgentInvocation, isolated?: IsolatedWorkerSubstepOptions): Promise<AgentInvocation> {
   if (!isolated) return inv;
   const ws = isolated.workspace;
@@ -522,7 +536,7 @@ export async function runMigrateSubstep(
   signal: AbortSignal,
   remediationContext?: RemediationContext,
   isolated?: IsolatedWorkerSubstepOptions,
-): Promise<{ durationMs: number }> {
+): Promise<MigrateOutput> {
   if (!isolated) {
     const changeScope = ctx.targetChanges.scopeForTask(task.id);
     if (!ctx.targetChanges.isSharedTaskScope(task.id)) {
@@ -552,12 +566,25 @@ export async function runMigrateSubstep(
   );
 
   const retryPriorAttempts: PriorRecoveryAttempt[] = [...(remediationContext?.priorAttempts ?? [])];
+  const handoff = (result: AgentResult): OwnershipBlocker | undefined => {
+    if (isStubsTask(task) || getQualityGateMode(ctx) !== 'enforce' || !task.facadeFiles?.length ||
+        result.agent !== 'code-migrator' || !result.extensions.outputParsed || result.exitCode !== 0 || result.timedOut ||
+        !result.extensions.outputFiles?.length || result.extensions.structuredStatus !== 'needs-review' ||
+        result.extensions.failureKind !== 'review-required' ||
+        result.extensions.structuredOutput?.taskId !== task.id) return undefined;
+    const parsed = OwnershipBlockerSchema.safeParse(result.extensions.structuredOutput.ownershipBlocker);
+    if (!parsed.success) return undefined;
+    const root = ctx.config.target.outputPath;
+    const blocker = isolated ? canonicalBlocker(parsed.data, root, isolated.workspace.targetDir) : parsed.data;
+    return task.facadeFiles.some(file => resolve(root, file) === resolve(root, blocker.facadeFile)) ? blocker : undefined;
+  };
   const migratorResult = await retryExec.executeWithRetry(migratorInv, {
     maxAttempts: ctx.config.execution.maxRetriesPerTask,
     maxInfraRetries: backoff.maxRetries,
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,
+    deferFailure: result => !!handoff(result),
     onInfraRetry: async (_infraAttempt, error, failedResult) => {
       if (fallbackModel && isTransientModelFailure(error, failedResult) && migratorInv.modelOverride !== fallbackModel) {
         migratorInv.modelOverride = fallbackModel;
@@ -684,6 +711,7 @@ export async function runMigrateSubstep(
       migratorInv.outputPath = retryContext.outputPath;
       const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, taskId, {
         failureReport: lastError, sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
+        ...readOnlyFacades,
         attemptNumber: ctx.config.execution.maxRetriesPerTask,
         ...taskScopePayload(task, ctx.config.source.path, ctx), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
@@ -699,6 +727,11 @@ export async function runMigrateSubstep(
   });
 
   if (!migratorResult.success) {
+    const blocker = handoff(migratorResult);
+    if (blocker) {
+      ctx.logger.warn(`Deferring ${task.id} to independent parity review: ${blocker.entryPoint}: ${blocker.reason}`);
+      return { durationMs: migratorResult.duration, ownershipBlocker: blocker };
+    }
     await raiseTerminalExhaustion(ctx, {
       reasonCode: 'task-retries-exhausted', taskId: task.id,
       check: remediationContext?.failureTarget.check ?? 'code-migrator',
@@ -828,8 +861,15 @@ export async function runParitySubstep(
   task: MigrationTask,
   signal: AbortSignal,
   isolated?: IsolatedWorkerSubstepOptions,
+  ownershipBlocker?: OwnershipBlocker,
 ): Promise<void> {
-  const parityResult = await invokeParityVerifier(ctx, task, signal, isolated ? { isolated } : undefined);
+  const parityResult = await invokeParityVerifier(ctx, task, signal, {
+    isolated,
+    ...(ownershipBlocker && { inlineContextSections: [{
+      title: 'Ownership blocker reported by migrator (verify independently)',
+      content: JSON.stringify(ownershipBlocker),
+    }] }),
+  });
   await storeParityResult(ctx, parityResult, task.id);
   if (!isUsableParityResult(parityResult)) {
     assertPhaseSuccess({
@@ -889,6 +929,7 @@ export async function runTestWriterSubstep(
 }
 
 export interface ParityResolveRoundOutput {
+  ownershipBlocker?: OwnershipBlocker;
   status: 'skipped' | 'passed' | 'scope-reduced' | 'needs-recheck' | 'retry-next' | 'halted';
   /** Blocking issue fingerprints captured before this round's resolver ran. */
   priorBlockingFingerprints?: string[];
@@ -931,12 +972,26 @@ export async function runParityResolveAttempt(
     priorAttempts?: PriorRecoveryAttempt[];
     priorBlockingFingerprints?: string[];
     isolated?: IsolatedWorkerSubstepOptions;
+    exclusive?: boolean;
+    isolatedHandoff?: OwnershipBlocker;
   },
 ): Promise<ParityResolveRoundOutput> {
   const { attempt, maxAttempts } = options;
   const priorAttempts = options.priorAttempts ?? [];
   const storedParityResult = resolveParityResult(ctx, task.id);
   const parityIssues = storedParityResult?.issues ?? [];
+  const reported = storedParityResult?.ownershipBlocker;
+  const ws = options.isolated?.workspace;
+  const blocker = reported && ws ? canonicalBlocker(reported, ctx.config.target.outputPath, ws.targetDir) : reported;
+  const handoff = options.isolatedHandoff;
+  const authorized = ws ? blocker && handoff && blocker.entryPoint === handoff.entryPoint && blocker.facadeFile === handoff.facadeFile &&
+    (blocker.relatedFiles ?? []).every(f => handoff.relatedFiles?.includes(f)) : options.exclusive;
+  if (blocker && (!authorized || priorAttempts.some(a => a.ownershipRepair))) {
+    await raiseTerminalExhaustion(ctx, {
+      reasonCode: 'parity-non-minor-exhausted', taskId: task.id, check: 'ownership-repair',
+      summary: `Cannot grant another exclusive repair for ${blocker.entryPoint}: ${blocker.reason}`,
+    });
+  }
   const blockingFingerprints = options.priorBlockingFingerprints
     ?? [...fingerprintBlockingParityIssues(parityIssues)];
   const issueSummary = getParityIssueSummary(ctx, task.id);
@@ -971,20 +1026,43 @@ export async function runParityResolveAttempt(
   });
 
   let preResolveTree: string | undefined;
-  try {
-    preResolveTree = await (options.isolated?.workspace.captureTree() ?? ctx.targetChanges.captureSnapshotTree());
-  } catch (err) {
-    ctx.logger.warn(
-      `Failed to capture pre-resolver target snapshot for ${task.id}: ` +
-      `${err instanceof Error ? err.message : String(err)}`,
-    );
+  let repairFiles: string[] | undefined;
+  let beforeRepair: ReadonlyMap<string, TreeEntry> | undefined;
+  if (blocker) {
+    preResolveTree = await (ws?.captureTree() ?? ctx.targetChanges.captureSnapshotTree());
+    beforeRepair = await ctx.targetChanges.getTreeEntries(preResolveTree);
+    if (ws) {
+      const owned = new Set(task.targetFiles.map(f => resolve(ctx.config.target.outputPath, f)));
+      const initialDiff = await ctx.targetChanges.diffTrees(ws.baseTreeOid, preResolveTree);
+      if (initialDiff.allChanged.some(f => !owned.has(resolve(ctx.config.target.outputPath, f)))) {
+        throw new Error(`Migrator changed files outside declared ownership before repair of ${task.id}`);
+      }
+    }
+    repairFiles = ownershipRepairFiles(ctx, task, blocker, beforeRepair);
+    resolverInlineSections.push({
+      title: 'Exclusive ownership repair (exact write scope)',
+      content: `${JSON.stringify(blocker)}\nRepair the underlying state used by the contracted public entry point. ` +
+        'Use only the Writable Target Files, preserve public contracts and add or update focused tests exercising the real entry point. ' +
+        'Do not waive the blocker, create a second source of state, or defer the implementation to later tasks.',
+    });
+  } else {
+    try {
+      preResolveTree = await (options.isolated?.workspace.captureTree() ?? ctx.targetChanges.captureSnapshotTree());
+    } catch (err) {
+      ctx.logger.warn(
+        `Failed to capture pre-resolver target snapshot for ${task.id}: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, task.id, {
     failureReport: enrichedSummary,
     sourceFiles: task.sourceFiles,
-    targetFiles: task.targetFiles,
-    ...(task.facadeFiles && task.facadeFiles.length > 0 ? { readOnlyContextFiles: task.facadeFiles } : {}),
+    targetFiles: repairFiles ?? task.targetFiles,
+    ...(task.facadeFiles?.length ? { readOnlyContextFiles: task.facadeFiles.filter(
+      f => !repairFiles?.includes(resolve(ctx.config.target.outputPath, f)),
+    ) } : {}),
     attemptNumber: attempt,
     ...taskScopePayload(task, ctx.config.source.path, ctx),
     remediationContext: toAgentRemediationContext(parityRemediation),
@@ -1018,17 +1096,45 @@ export async function runParityResolveAttempt(
         (file): file is string => typeof file === 'string' && file.length > 0,
       )
     : [];
-  const resolverOutputFiles = [...new Set([
+  let resolverOutputFiles = [...new Set([
     ...(recoveryResult.extensions.outputFiles ?? []),
     ...structuredOutputFiles,
   ])];
+  let postResolveTree: string | undefined;
+  if (repairFiles && beforeRepair && blocker) {
+    postResolveTree = await (ws?.captureTree() ?? ctx.targetChanges.captureSnapshotTree());
+    resolverOutputFiles = checkOwnershipRepairDiff(ctx.config.target.outputPath, repairFiles, beforeRepair,
+      await ctx.targetChanges.getTreeEntries(postResolveTree));
+    const reviewable = isNeedsReview && recoveryResult.exitCode === 0 && !recoveryResult.timedOut;
+    if ((!recoveryResult.success && !reviewable) || resolverReducedScope(recoveryResult) || !resolverOutputFiles.length) {
+      const notes = recoveryResult.extensions.structuredOutput?.notes;
+      await raiseTerminalExhaustion(ctx, {
+        reasonCode: 'parity-non-minor-exhausted', taskId: task.id, check: 'ownership-repair',
+        summary: `Exclusive repair failed for ${blocker.entryPoint}: ${typeof notes === 'string' ? notes : recoveryResult.error ?? blocker.reason}`,
+      });
+    }
+    const testCommand = await resolveTaskCommand(ctx, 'test', task);
+    if (ws && !testCommand) throw new Error(`No unit or target test command configured for isolated ownership repair of ${task.id}`);
+    if (!ws && testCommand) {
+      const tested = await runCommand(ctx, 'test', testCommand, task.id, signal);
+      if (!tested.success) {
+        await raiseTerminalExhaustion(ctx, {
+          reasonCode: 'parity-non-minor-exhausted', taskId: task.id, check: 'ownership-repair-test',
+          summary: tested.error ?? `Ownership repair tests failed for ${blocker.entryPoint}`,
+        });
+      }
+      if (!await ctx.targetChanges.matchesSnapshotTree(postResolveTree)) {
+        throw new Error(`Ownership repair tests changed the managed target for ${task.id}`);
+      }
+    }
+  }
   const resolverModifiedFiles = resolverOutputFiles.length > 0;
 
   if (resolverReducedScope(recoveryResult)) {
     const waiversPolicy = resolveMigrationPolicy(ctx.config).waivers;
-    if (waiversPolicy === 'disallow') {
+    if (waiversPolicy === 'disallow' || priorAttempts.some(a => a.ownershipRepair)) {
       ctx.logger.warn(
-        `Rejected parity-failure-resolver self-waiver (scopeReduced=true) for ${task.id} because policy.waivers is "disallow"`,
+        `Rejected parity-failure-resolver self-waiver (scopeReduced=true) for ${task.id}: an ownership repair or strict waiver policy requires independent verification`,
       );
       if (!resolverModifiedFiles) {
         return { status: 'halted', resolverModifiedFiles: false };
@@ -1066,8 +1172,7 @@ export async function runParityResolveAttempt(
     }
   }
 
-  let postResolveTree: string | undefined;
-  if (preResolveTree) {
+  if (preResolveTree && !postResolveTree) {
     try {
       postResolveTree = await (options.isolated?.workspace.captureTree() ?? ctx.targetChanges.captureSnapshotTree());
     } catch (err) {
@@ -1094,6 +1199,7 @@ export async function runParityResolveAttempt(
 
   return {
     status: 'needs-recheck',
+    ...(blocker && { ownershipBlocker: blocker }),
     resolverModifiedFiles,
     priorBlockingFingerprints: blockingFingerprints,
     priorIssues: parityIssues.map(issue => ({ ...issue })),
@@ -1121,6 +1227,17 @@ export async function runParityRecheckAttempt(
   },
 ): Promise<ParityRecheckRoundOutput> {
   const { attempt, maxAttempts, resolveOutput } = options;
+  if (resolveOutput.ownershipBlocker && options.isolated) {
+    const ws = options.isolated.workspace;
+    const tree = await ws.captureTree();
+    const command = await resolveTaskCommand(ctx, 'test', task);
+    if (!command) throw new Error(`No unit or target test command configured for isolated ownership repair of ${task.id}`);
+    const test = await runCommand(ctx, 'test', command, task.id, signal, ws.targetDir);
+    if (!test.success || await ws.captureTree() !== tree) {
+      await raiseTerminalExhaustion(ctx, { reasonCode: 'parity-non-minor-exhausted', taskId: task.id, check: 'ownership-repair-test',
+        summary: test.error ?? `Ownership repair test changed managed files for ${task.id}` });
+    }
+  }
   const priorAttempts = resolveOutput.priorAttempts ?? [];
   const recheckInlineSections = await buildRecheckInlineContextSections({
     priorIssues: (resolveOutput.priorIssues ?? []) as Array<{
@@ -1135,9 +1252,16 @@ export async function runParityRecheckAttempt(
     preResolveTree: resolveOutput.preResolveTree,
     postResolveTree: resolveOutput.postResolveTree,
   });
+  if (resolveOutput.ownershipBlocker) {
+    recheckInlineSections.push({
+      title: 'Verify the public entry point after exclusive ownership repair',
+      content: `${JSON.stringify(resolveOutput.ownershipBlocker)}\nVerify the full task and inspect tests invoking the public entry point. ` +
+        'Passing helper tests alone is not evidence that the public path works. Report ownershipBlocker again if still unresolved.',
+    });
+  }
 
   const reParityResult = await invokeParityVerifier(ctx, task, signal, {
-    ...(resolveOutput.priorIssues && resolveOutput.priorIssues.length > 0
+    ...(!resolveOutput.ownershipBlocker && resolveOutput.priorIssues && resolveOutput.priorIssues.length > 0
       ? { priorIssues: resolveOutput.priorIssues }
       : {}),
     ...(priorAttempts.length > 0 ? { priorAttempts: priorAttempts.map(a => ({ ...a })) } : {}),
@@ -1166,6 +1290,12 @@ export async function runParityRecheckAttempt(
   }
 
   const storedResult = resolveParityResult(ctx, task.id);
+  if (resolveOutput.ownershipBlocker && storedResult?.ownershipBlocker) {
+    await raiseTerminalExhaustion(ctx, {
+      reasonCode: 'parity-non-minor-exhausted', taskId: task.id, check: 'ownership-repair',
+      summary: `Exclusive repair did not resolve ${storedResult.ownershipBlocker.entryPoint}: ${storedResult.ownershipBlocker.reason}`,
+    });
+  }
   const currentBlockingFingerprints = fingerprintBlockingParityIssues(storedResult?.issues ?? []);
   const previousBlockingFingerprints = new Set(resolveOutput.priorBlockingFingerprints ?? []);
   if (
@@ -1192,6 +1322,7 @@ export async function runParityRecheckAttempt(
     ...priorAttempts,
     {
       attempt,
+      ...(resolveOutput.ownershipBlocker && { ownershipRepair: true }),
       issueCount: storedResult?.issues?.length ?? 0,
       unresolvedIssues,
       ...(strategyApplied ? { strategyApplied } : {}),
@@ -1231,6 +1362,7 @@ export async function runParityGateSubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,
   signal: AbortSignal,
+  exclusive = false,
 ): Promise<void> {
   const gateMode = getQualityGateMode(ctx);
   const maxParityRetries = ctx.config.execution.maxRetriesPerTask;
@@ -1244,6 +1376,7 @@ export async function runParityGateSubstep(
     for (let attempt = 1; attempt <= maxParityRetries; attempt++) {
       const resolveOut = await runParityResolveAttempt(ctx, task, signal, {
         attempt,
+        exclusive,
         maxAttempts: maxParityRetries,
         priorAttempts,
         priorBlockingFingerprints,

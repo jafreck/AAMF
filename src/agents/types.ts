@@ -349,6 +349,8 @@ export function toAgentRemediationContext(state: RemediationContext): AgentRemed
 
 /** Outcome record from a single prior recovery attempt. */
 export interface PriorRecoveryAttempt {
+  /** True when this round consumed the task's exclusive facade repair. */
+  ownershipRepair?: boolean;
   /** 1-based attempt number. */
   attempt: number;
   /** Number of issues found by parity-verifier on this attempt. */

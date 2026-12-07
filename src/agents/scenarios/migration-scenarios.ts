@@ -11,6 +11,7 @@ import { AamfOutputBase } from '../agent-output-schemas.js';
 import {
   InlineContextSectionSchema,
   LooseObjectSchema,
+  OwnershipBlockerSchema,
   PathArraySchema,
   RemediationContextSchema,
   TaskScopeSchema,
@@ -18,9 +19,14 @@ import {
   defineScenario,
 } from './common.js';
 
-export const CodeMigratorSchema = AamfOutputBase;
+export const CodeMigratorSchema = AamfOutputBase.extend({
+  ownershipBlocker: OwnershipBlockerSchema.optional(),
+}).refine(data => !data.ownershipBlocker || data.status === 'needs-review', {
+  message: 'A task with an ownership blocker must report needs-review',
+});
 
 export const ParityVerifierSchema = AamfOutputBase.extend({
+  ownershipBlocker: OwnershipBlockerSchema.optional(),
   parity: z.enum(['pass', 'partial', 'fail']),
   issues: z.array(z.object({
     severity: z.enum(['critical', 'major', 'minor']),
@@ -30,6 +36,8 @@ export const ParityVerifierSchema = AamfOutputBase.extend({
     targetLocation: z.string().optional(),
     suggestedFix: z.string().optional(),
   })).default([]),
+}).refine(data => !data.ownershipBlocker || (data.parity !== 'pass' && data.issues.some(i => i.severity !== 'minor')), {
+  message: 'An ownership blocker requires a blocking parity finding',
 });
 
 export const TestWriterSchema = AamfOutputBase;

@@ -42,6 +42,8 @@ export interface RetryOptions {
   maxDelayMs?: number;
   /** Called after each failed non-infrastructure attempt (before the next retry). */
   onRetry?: (attempt: number, error: string) => Promise<void>;
+  /** Return this unsuccessful result to the caller for a different recovery stage. */
+  deferFailure?: (result: AgentResult) => boolean;
   /** Called after each transient infrastructure failure (before the next infra retry). */
   onInfraRetry?: (infraAttempt: number, error: string, result: AgentResult) => Promise<void>;
   /**
@@ -167,6 +169,7 @@ export class RetryExecutor {
       sleep: this.sleepFn,
       rateLimitGate: this.rateLimitGate,
       isInfraFailure: (err) => err instanceof FailedInvocationError && err.infra,
+      shouldRetry: err => !(err instanceof FailedInvocationError && options.deferFailure?.(err.result)),
       computeDelay: (attempt, _err, defaults) => {
         if (defaults.baseDelayMs <= 0) return 0;
         const exponential = defaults.baseDelayMs * Math.pow(2, attempt - 1);
@@ -215,6 +218,7 @@ export class RetryExecutor {
       },
       onExhausted: options.onExhausted && taskId
         ? async (err) => {
+            if (err instanceof FailedInvocationError && options.deferFailure?.(err.result)) return null;
             const errorStr = err instanceof FailedInvocationError
               ? (err.result.error ?? 'unknown')
               : (lastResult?.error ?? 'unknown');

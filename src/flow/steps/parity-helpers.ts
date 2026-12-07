@@ -272,8 +272,8 @@ export async function storeParityResult(
   if (!agentResult.extensions.outputParsed) return;
   const parsed = ParityVerifierSchema.safeParse(agentResult.extensions.structuredOutput);
   if (!parsed.success) return;
-  const { status, parity, issues } = parsed.data;
-  const data: ParityResultData = { status, parity, issues };
+  const { status, parity, issues, ownershipBlocker } = parsed.data;
+  const data: ParityResultData = { status, parity, issues, ...(ownershipBlocker && { ownershipBlocker }) };
   ctx.parityResults.set(taskId, data);
   if (typeof ctx.checkpoint?.setParityResult === 'function') {
     await ctx.checkpoint.setParityResult(taskId, data);
@@ -377,8 +377,8 @@ function rehydrateParityFromLog(ctx: MigrationFlowContext, taskId: string): Pari
           : raw;
         const parsed = parseAamfOutput(textToParse, ParityVerifierSchema);
         if (!parsed.parsed) continue;
-        const { status, parity, issues } = parsed.data;
-        const data: ParityResultData = { status, parity, issues };
+        const { status, parity, issues, ownershipBlocker } = parsed.data;
+        const data: ParityResultData = { status, parity, issues, ...(ownershipBlocker && { ownershipBlocker }) };
         ctx.parityResults.set(taskId, data);
         ctx.logger.info(`Rehydrated parity result for ${taskId} (${parity}, ${issues.length} issues)`);
         return data;

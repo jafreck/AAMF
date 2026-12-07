@@ -172,6 +172,85 @@ describe('computeEpochs', () => {
 // ─── Sync-Epoch Basic Execution ─────────────────────────────────────────
 
 describe('buildPhase4Subflow — sync-epoch mode', () => {
+  it.each(['passes', 'undeclared peer', 'unreported write', 'waives', 'still blocked', 'test fails'] as const)(
+    'handles a confirmed ownership blocker at the exclusive barrier: %s', async outcome => {
+      const owner = { ...makeTask('owner'), compilationUnit: 'core' };
+      const task = { ...makeTask('consumer', ['owner']), compilationUnit: 'core', facadeFiles: ['src/facade.ts'] };
+      const blocker = { entryPoint: 'Handle.reset', reason: 'Handle is missing its canonical state',
+        facadeFile: 'src/facade.ts', relatedFiles: [outcome === 'undeclared peer' ? 'src/unowned.ts' : owner.targetFiles[0]!] };
+      const issue = { severity: 'critical', description: blocker.reason, details: 'The public reset method panics',
+        sourceLocation: 'consumer.py:1', targetLocation: 'src/consumer.ts:1' };
+      const calls: string[] = [];
+      let repairScope: string[] | undefined;
+      env = await setupFlowTestWithTasks(async inv => {
+        const base = await createMockLauncher()(inv);
+        const root = env.ctx.config.target.outputPath;
+        if (inv.workItemId !== task.id) return base;
+        calls.push(inv.agent);
+        const { payload } = JSON.parse(await readFile(inv.contextPath, 'utf8')) as {
+          payload: { targetFiles: string[]; readOnlyContextFiles?: string[]; inlineContextSections?: Array<{content: string}> };
+        };
+        if (inv.agent === 'code-migrator') {
+          expect(payload.readOnlyContextFiles).toContain(blocker.facadeFile);
+          await writeFile(join(root, task.targetFiles[0]!), 'implementation candidate');
+          return { ...base, success: false, error: 'needs review', extensions: {
+            outputParsed: true, outputFiles: task.targetFiles, failureKind: 'review-required', structuredStatus: 'needs-review',
+            structuredOutput: { status: 'needs-review', taskId: task.id, ownershipBlocker: blocker },
+          } };
+        }
+        if (inv.agent === 'parity-verifier') {
+          expect(payload.inlineContextSections?.some(s => s.content.includes(blocker.reason))).toBe(true);
+          if (!repairScope || outcome === 'still blocked') {
+            return { ...base, extensions: { outputParsed: true, structuredOutput: {
+              status: 'completed', parity: 'fail', issues: [issue], ownershipBlocker: blocker,
+            } } };
+          }
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          repairScope = payload.targetFiles;
+          expect(repairScope.map(f => resolve(root, f)).sort()).toEqual(
+            [...task.targetFiles, ...owner.targetFiles, blocker.facadeFile].map(f => resolve(root, f)).sort());
+          expect(payload.readOnlyContextFiles ?? []).not.toContain(blocker.facadeFile);
+          await writeFile(join(root, blocker.facadeFile), 'wired');
+          if (outcome === 'unreported write') await writeFile(join(root, 'src/unowned.ts'), 'unreported');
+          return { ...base, extensions: { outputParsed: true, structuredOutput: { status: 'completed',
+            outputFiles: [], scopeReduced: outcome === 'waives' } } };
+        }
+        return base;
+      }, [owner, task], {
+        target: { unitTestCommand: outcome === 'test fails' ? 'exit 1' : undefined },
+        execution: { maxRetriesPerTask: 3 },
+        pipeline: { migration: { mode: 'sync-epoch', qualityPolicy: 'strict', epochs: { levelsPerSync: 2 } } },
+      });
+      const root = env.ctx.config.target.outputPath;
+      await mkdir(join(root, 'src'), { recursive: true });
+      for (const file of [blocker.facadeFile, ...owner.targetFiles]) await writeFile(join(root, file), 'original');
+      await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+        { id: 'core', name: 'Core', targetPath: 'src', sourceFiles: [], dependsOn: [] },
+      ]));
+      const run = runPhase4(env);
+      if (outcome === 'passes') {
+        expect((await run).status).toBe('completed');
+        expect(calls.filter(a => a === 'parity-verifier')).toHaveLength(2);
+        expect(env.checkpoint.getState().completedTasks).toContain(task.id);
+        expect(await readFile(join(root, blocker.facadeFile), 'utf8')).toBe('wired');
+      } else {
+        await expect(run).rejects.toThrow({
+          'undeclared peer': /Undeclared same-unit repair dependency/,
+          'unreported write': /unauthorized target change/,
+          waives: /Exclusive repair failed/,
+          'still blocked': /Exclusive repair did not resolve/,
+          'test fails': /ownership-repair-test/,
+        }[outcome]);
+        expect(env.checkpoint.getState().completedTasks).not.toContain(task.id);
+        expect(await readFile(join(root, blocker.facadeFile), 'utf8')).toBe('original');
+        await expect(readFile(join(root, 'src/unowned.ts'))).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+      expect(calls.filter(a => a === 'code-migrator')).toHaveLength(1);
+      expect(calls.filter(a => a === 'parity-failure-resolver')).toHaveLength(outcome === 'undeclared peer' ? 0 : 1);
+    },
+  );
+
   it('should complete all tasks in sync-epoch mode', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {

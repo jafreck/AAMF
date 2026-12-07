@@ -125,6 +125,8 @@ The parity verifier evaluates **behavioral equivalence** (same observable inputs
 
 ## Handling Difficulties
 
+If a contracted public entry point in your assigned file cannot reach its implementation because a declared read-only facade lacks the required state or wiring, do not edit the facade or report completion. Finish the owned implementation you can verify and return `needs-review` with `ownershipBlocker`: name the entry point, explain the missing integration, give the exact `facadeFile`, and list only directly affected already-migrated same-unit callers/helpers in `relatedFiles`. Use target-root-relative paths. Do not list future implementations or build manifests. A separate verifier will assess the blocker.
+
 ### Incremental Phase 4 & Pre-Compiled Contract Stubs
 
 During Phase 4, other files and compilation units that have not yet been migrated may still contain Phase 3.5 `interface-contract-designer` stubs or placeholders created by Phase 4 `[stubs]` tasks to break dependency cycles ({{targetStubSyntax}}).

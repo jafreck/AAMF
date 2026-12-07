@@ -619,6 +619,7 @@ function appendParityRecoveryRoundNodes(
             'parity-gate',
             async () => {
               const res = await runParityResolveAttempt(c.context, task, c.signal, {
+                exclusive: true,
                 attempt: round,
                 maxAttempts: maxRetries,
                 priorAttempts,
@@ -1266,7 +1267,7 @@ export function buildSyncEpochFlow(
                 enforcementMode: 'tool-restricted-no-shell' as const,
               };
               try {
-                await runTrackedPhase4TaskSubstep(
+                const migration = await runTrackedPhase4TaskSubstep(
                   c,
                   task,
                   'migrate',
@@ -1281,6 +1282,7 @@ export function buildSyncEpochFlow(
                 // Capture pure worker writes BEFORE runtime module wiring so declared
                 // worker ownership is validated strictly without mixing in runtime barrel edits.
                 let workerOnlyCandidateTreeOid = await ws.captureTree();
+                let verifiedRepairPaths: string[] | undefined;
 
                 // Run deterministic module wiring inside the private workspace ONLY for parity verification.
                 await syncTargetModuleTree(
@@ -1296,7 +1298,7 @@ export function buildSyncEpochFlow(
                     c,
                     task,
                     'parity',
-                    () => runParitySubstep(c.context, task, c.signal, isolatedOpts),
+                    () => runParitySubstep(c.context, task, c.signal, isolatedOpts, migration?.ownershipBlocker),
                     {
                       shouldSkip: () => branchOptions.shouldSkipTask(task.id),
                       onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
@@ -1326,6 +1328,7 @@ export function buildSyncEpochFlow(
                             priorAttempts,
                             priorBlockingFingerprints,
                             isolated: isolatedOpts,
+                            isolatedHandoff: migration?.ownershipBlocker,
                           });
                           return res;
                         },
@@ -1374,9 +1377,11 @@ export function buildSyncEpochFlow(
                       if (failedInEpoch.has(task.id)) return;
                       if (recheckOut?.status === 'passed') {
                         if (await ws.captureTree() !== verifiedWorkerTreeOid) throw new Error(`Private parity recheck changed managed files for ${task.id}; refusing integration.`);
+                        if (resolveOut.ownershipBlocker) verifiedRepairPaths = resolveOut.modifiedFiles;
                         parityResolved = true;
                         break;
                       }
+                      if (resolveOut.ownershipBlocker) throw new Error(`Isolated ownership repair did not pass full-task parity for ${task.id}`);
                       if (!recheckOut || recheckOut.status === 'halted') break;
                       priorAttempts = recheckOut.priorAttempts;
                       priorBlockingFingerprints = recheckOut.blockingFingerprints;
@@ -1414,6 +1419,7 @@ export function buildSyncEpochFlow(
                   ownership: {
                     taskId: task.id,
                     declaredTargetFiles: task.targetFiles,
+                    allowedSharedPaths: verifiedRepairPaths,
                     unknownWritePolicy: task.targetFiles.length === 0 ? 'exclusive-revalidate' : 'reject',
                   },
                   executionRefs: [integrateCompletionRef],
@@ -1596,7 +1602,7 @@ export function buildSyncEpochFlow(
           dependsOn: [moduleSyncId],
           branches: Object.fromEntries(parityTasks.map(task => [
             task.id,
-            buildEpochParityVerifyBranch(task, branchOptions),
+            buildEpochParityVerifyBranch(task, branchOptions, migrateId),
           ])),
         }));
         // Batch-level parity recovery rounds: serial resolvers -> quiescent module sync
@@ -1697,7 +1703,7 @@ export function buildSyncEpochFlow(
             dependsOn: [batchModuleSyncId],
             branches: Object.fromEntries(parityTasks.map(task => [
               task.id,
-              buildEpochParityVerifyBranch(task, branchOptions),
+              buildEpochParityVerifyBranch(task, branchOptions, batchMigrateId),
             ])),
           }));
 
@@ -1751,7 +1757,7 @@ export function buildSyncEpochFlow(
               };
               for (const task of remaining) {
                 if (c.context.checkpoint.isTaskQuarantined(task.id)) continue;
-                await runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
+                const migration = await runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
                   runMigrateSubstep(c.context, task, c.signal), replayOpts);
                 if (failedInEpoch.size > 0) break;
                 await syncTargetModuleTree(
@@ -1762,10 +1768,10 @@ export function buildSyncEpochFlow(
                 );
                 if (!isStubsTask(task)) {
                   await runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
-                    runParitySubstep(c.context, task, c.signal), replayOpts);
+                    runParitySubstep(c.context, task, c.signal, undefined, migration?.ownershipBlocker), replayOpts);
                   if (failedInEpoch.size > 0) break;
                   await runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-                    runParityGateSubstep(c.context, task, c.signal), replayOpts);
+                    runParityGateSubstep(c.context, task, c.signal, true), replayOpts);
                   if (failedInEpoch.size > 0) break;
                 }
               }
@@ -1882,7 +1888,7 @@ export function buildSyncEpochFlow(
           };
           for (const task of remaining) {
             if (c.context.checkpoint.isTaskQuarantined(task.id)) continue;
-            await runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
+            const migration = await runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
               runMigrateSubstep(c.context, task, c.signal), replayOpts);
             if (failedInEpoch.size > 0) break;
             await syncTargetModuleTree(
@@ -1893,10 +1899,10 @@ export function buildSyncEpochFlow(
             );
             if (!isStubsTask(task)) {
               await runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
-                runParitySubstep(c.context, task, c.signal), replayOpts);
+                runParitySubstep(c.context, task, c.signal, undefined, migration?.ownershipBlocker), replayOpts);
               if (failedInEpoch.size > 0) break;
               await runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-                runParityGateSubstep(c.context, task, c.signal), replayOpts);
+                runParityGateSubstep(c.context, task, c.signal, true), replayOpts);
               if (failedInEpoch.size > 0) break;
             }
           }
