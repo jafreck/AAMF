@@ -15,13 +15,18 @@ import {
   type FlowNode,
 } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext, EpochValidationResult } from '../context.js';
-import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt } from '../../agents/types.js';
+import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt, RemediationContext } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { IsolatedWorkspaceManager } from '../../core/isolated-workspace.js';
 import { replayGitEpoch, rewindGitEpoch } from '../../core/native-epoch-recovery.js';
 import { checkedWorkerDelta, generationContext, reusableCandidateTree } from '../../core/git-task-candidate.js';
-import { normalizeDeclaredPaths, SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
+import { filterSemanticChangedPaths, isDedicatedTestPath } from '../../core/production-diff.js';
+import {
+  normalizeDeclaredPaths,
+  SingleWriterIntegrator,
+  type PriorRevalidationContext,
+} from '../../core/single-writer-integrator.js';
 import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
 import {
   analyzeReceiptDrift,
@@ -42,6 +47,7 @@ import { SYNC_EPOCH_FLOW_ID } from '../phase-registry.js';
 import {
   assertBudgetAvailable,
   assertPhaseSuccess,
+  buildRemediationContext,
   checkBudget,
   checkParityResult,
   finalizeEpochTransaction,
@@ -80,6 +86,7 @@ import {
   type EpochTaskBranchOptions,
   type ParityRecheckRoundOutput,
   type ParityResolveRoundOutput,
+  type PrivateParityRegressionScope,
 } from './phase4-substeps.js';
 
 export { SYNC_EPOCH_FLOW_ID };
@@ -905,6 +912,7 @@ export function buildSyncEpochFlow(
       )
     : undefined;
   const taskById = new Map(allEpochTasks.map(t => [t.id, t]));
+  const verifiedTreeCommands = new Map<string, Promise<{ ok: boolean; error?: string }>>();
   const verifyPinnedCommand = async (flow: MigrationFlowContext, tree: string, dir: string, taskId: string, signal: AbortSignal, kind: 'build' | 'test') => {
     const command = kind === 'build' ? flow.config.target.buildCommand : flow.config.target.testCommand;
     if (!command) return { ok: false, error: `No configured workspace ${kind} command for ${taskId}` };
@@ -913,6 +921,53 @@ export function buildSyncEpochFlow(
       throw new RecoveryAnchorIntegrityError(`Combined-tree ${kind} changed managed files for ${taskId}. Configure outputs outside managed source, or declare generated files as migration work.`);
     }
     return result.success ? { ok: true } : { ok: false, error: `${result.error}: ${(result.rawError ?? '').slice(0, 500)}` };
+  };
+  const verifyPinnedCommandMemoized = (flow: MigrationFlowContext, tree: string, dir: string, taskId: string, signal: AbortSignal, kind: 'build' | 'test') => {
+    const command = kind === 'build' ? flow.config.target.buildCommand : flow.config.target.testCommand;
+    if (!command) return Promise.resolve({ ok: false, error: `No configured workspace ${kind} command for ${taskId}` });
+    const cacheKey = `${tree}\0${kind}\0${command}`;
+    const cached = verifiedTreeCommands.get(cacheKey);
+    if (cached) return cached;
+    const pending = verifyPinnedCommand(flow, tree, dir, taskId, signal, kind);
+    verifiedTreeCommands.set(cacheKey, pending);
+    const forget = () => { if (verifiedTreeCommands.get(cacheKey) === pending) verifiedTreeCommands.delete(cacheKey); };
+    void pending.then(res => { if (!res.ok) forget(); }, forget);
+    return pending;
+  };
+  /**
+   * Deterministically verify an unmodified transitive dependent on `tree` via workspace
+   * build + test when both commands are configured. Returns `undefined` when either command
+   * is unconfigured so callers fall back to diff-scoped parity verification.
+   */
+  const verifyTransitiveDeterministically = async (
+    flow: MigrationFlowContext,
+    tree: string,
+    dir: string | undefined,
+    taskId: string,
+    signal: AbortSignal,
+  ): Promise<boolean | undefined> => {
+    const buildCmd = flow.config.target.buildCommand;
+    const testCmd = flow.config.target.testCommand;
+    if (!buildCmd || !testCmd) return undefined;
+    const buildCached = verifiedTreeCommands.get(`${tree}\0build\0${buildCmd}`);
+    const testCached = verifiedTreeCommands.get(`${tree}\0test\0${testCmd}`);
+    if (buildCached && testCached) {
+      const [b, t] = await Promise.all([buildCached, testCached]);
+      return b.ok && t.ok;
+    }
+    if (dir) {
+      const b = await verifyPinnedCommandMemoized(flow, tree, dir, taskId, signal, 'build');
+      if (!b.ok) return false;
+      const t = await verifyPinnedCommandMemoized(flow, tree, dir, taskId, signal, 'test');
+      return t.ok;
+    }
+    const ws = await workspaceManager!.createWorkspace(taskId, tree);
+    try {
+      const b = await verifyPinnedCommandMemoized(flow, tree, ws.targetDir, taskId, signal, 'build');
+      if (!b.ok) return false;
+      const t = await verifyPinnedCommandMemoized(flow, tree, ws.targetDir, taskId, signal, 'test');
+      return t.ok;
+    } finally { await ws.cleanup(); }
   };
   const checkedContracts = new Map<string, Promise<boolean>>();
   const historicalParity = new Map<string, { tree: string; result: Promise<boolean> }>();
@@ -929,7 +984,14 @@ export function buildSyncEpochFlow(
     }
     return undefined;
   };
-  const verifyTaskOnTree = async (flow: MigrationFlowContext, task: MigrationTask, tree: string, signal: AbortSignal, initialStub?: StubContract) => {
+  const verifyTaskOnTree = async (
+    flow: MigrationFlowContext,
+    task: MigrationTask,
+    tree: string,
+    signal: AbortSignal,
+    initialStub?: StubContract,
+    regressionScope?: PrivateParityRegressionScope,
+  ) => {
     if (isStubsTask(task)) {
       const origin = initialStub ?? stubOrigin(flow, task);
       const registered = flow.config.oracle?.stubContractWitnesses?.[task.id]?.sha256;
@@ -948,7 +1010,7 @@ export function buildSyncEpochFlow(
           const ws = await workspaceManager!.createWorkspace(task.id, tree);
           try {
             if (flow.config.target.buildCommand) {
-              const build = await verifyPinnedCommand(flow, tree, ws.targetDir, task.id, signal, 'build');
+              const build = await verifyPinnedCommandMemoized(flow, tree, ws.targetDir, task.id, signal, 'build');
               if (!build.ok) throw new RecoveryAnchorIntegrityError(`Historical task ${task.id} failed validation: ${build.error}`);
             }
             return preservesStubContract(origin, await captureStubContract(flow, task, ws, tree, signal));
@@ -960,17 +1022,23 @@ export function buildSyncEpochFlow(
     }
     const workspace = await workspaceManager!.createWorkspace(task.id, tree);
     try {
-      const passed = await verifyPrivateParity(flow, task, signal, workspace);
+      const passed = await verifyPrivateParity(flow, task, signal, workspace, regressionScope);
       if (!await workspace.matchesTree(tree)) throw new RecoveryAnchorIntegrityError(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
       return passed;
     } finally { await workspace.cleanup(); }
   };
-  const verifyHistorical = (flow: MigrationFlowContext, task: MigrationTask, tree: string, signal: AbortSignal) => {
+  const verifyHistorical = (
+    flow: MigrationFlowContext,
+    task: MigrationTask,
+    tree: string,
+    signal: AbortSignal,
+    regressionScope?: PrivateParityRegressionScope,
+  ) => {
     if (isStubsTask(task)) return verifyTaskOnTree(flow, task, tree, signal);
     const cached = historicalParity.get(task.id);
     if (cached?.tree === tree) return cached.result;
     assertBudgetAvailable(flow, PHASE.MIGRATION, 'Iterative Migration', `revalidating ${task.id}`);
-    const result = verifyTaskOnTree(flow, task, tree, signal);
+    const result = verifyTaskOnTree(flow, task, tree, signal, undefined, regressionScope);
     historicalParity.set(task.id, { tree, result });
     const forget = () => { if (historicalParity.get(task.id)?.result === result) historicalParity.delete(task.id); };
     void result.then(passed => { if (!passed) forget(); }, forget);
@@ -1050,14 +1118,17 @@ export function buildSyncEpochFlow(
     // non-periodic per-unit completion epochs) may use unit-scoped build/test
     // commands when tasks touch a strict subset of units.
     const fullWorkspaceValidation = isLastEpoch || (testEveryN > 1 && isPeriodicTestEpoch);
-    const needsWorkspaceRegression = (flow: MigrationFlowContext) => {
+    const needsWorkspaceRegression = async (flow: MigrationFlowContext) => {
       if (!isReadyDag || !flow.config.target.testCommand) return false;
       const open = flow.checkpoint.getState().openEpochRecovery;
       if (!open) return false;
       if (open.historicalValidation?.deferredTaskIds?.length) return true;
-      return open.receipts.some(
+      if (open.receipts.some(
         r => r.kind === 'task' && !r.stale && r.validatedTreeOid !== open.integratedTreeOid,
-      );
+      )) {
+        return true;
+      }
+      return !(await flow.targetChanges.matchesSnapshotTree(open.integratedTreeOid));
     };
 
     const idPrefix = `epoch-${e}`;
@@ -1249,15 +1320,24 @@ export function buildSyncEpochFlow(
     const checkWorkspaceBeforeRelease = (flow: MigrationFlowContext, tree: string, signal: AbortSignal) => {
       const cached = workspaceRegressions.get(tree);
       if (cached) return cached;
+      const testCmd = flow.config.target.testCommand;
       const check = (async () => {
+        const alreadyVerified = testCmd ? verifiedTreeCommands.get(`${tree}\0test\0${testCmd}`) : undefined;
+        if (alreadyVerified) {
+          const result = await alreadyVerified;
+          if (result.ok) return;
+        }
         const label = `epoch-${e}-dependencies-${tree.slice(0, 12)}`;
         const ws = await workspaceManager!.createWorkspace(label, tree);
         try {
-          const result = await verifyPinnedCommand(flow, tree, ws.targetDir, label, signal, 'test');
+          const result = await verifyPinnedCommandMemoized(flow, tree, ws.targetDir, label, signal, 'test');
           if (!result.ok) throw new RecoveryAnchorIntegrityError(`Cannot release dependents: workspace regression failed on ${tree}: ${result.error}`);
         } finally { await ws.cleanup(); }
       })();
       workspaceRegressions.set(tree, check);
+      void check.catch(() => {
+        if (workspaceRegressions.get(tree) === check) workspaceRegressions.delete(tree);
+      });
       return check;
     };
     const requireDependencyProofs = async (flow: MigrationFlowContext, task: MigrationTask, fingerprint: string, dispatch: boolean) => {
@@ -1374,6 +1454,8 @@ export function buildSyncEpochFlow(
 
             let integrated = false;
             let lastFailureReason = '';
+            const integrationPriorAttempts: PriorRecoveryAttempt[] = [];
+            let integrationRemediation: RemediationContext | undefined;
 
             for (let attempt = 1; attempt <= maxIntegrationAttempts; attempt++) {
               assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `${task.id}`);
@@ -1393,17 +1475,41 @@ export function buildSyncEpochFlow(
                 // A failed integration can require different output on the *same* base.
                 // Keep its retry in a distinct immutable slot, including on replay.
                 const contextHash = inputs && (attempt === 1 ? inputs : `${inputs}:attempt:${attempt}`);
-                const saved = native && tip && contextHash ? await native.savedTask(tip, task.id, contextHash) : undefined;
-                const restored = saved ? await reusableCandidateTree(c.context.targetChanges, c.context.config.target.outputPath, task, saved, baseTreeOid) : undefined;
+                const verifiedContextHash = contextHash ? `${contextHash}:verified` : undefined;
+                const savedVerified = native && tip && verifiedContextHash
+                  ? await native.savedTask(tip, task.id, verifiedContextHash)
+                  : undefined;
+                const restoredVerified = savedVerified
+                  ? await reusableCandidateTree(c.context.targetChanges, c.context.config.target.outputPath, task, savedVerified, baseTreeOid)
+                  : undefined;
+                const savedRaw = native && tip && contextHash
+                  ? await native.savedTask(tip, task.id, contextHash)
+                  : undefined;
+                // Fall back to savedRaw whenever savedVerified is absent/unusable, or when a
+                // newer raw candidate already exists at tip.commit (prevents overwriting tip's immutable ref on resume).
+                const preferRawOverVerified = Boolean(
+                  savedRaw && (
+                    !restoredVerified ||
+                    (savedVerified && savedRaw.baseCommit === tip!.commit && savedVerified.baseCommit !== tip!.commit)
+                  ),
+                );
+                const restoredRaw = preferRawOverVerified && savedRaw
+                  ? await reusableCandidateTree(c.context.targetChanges, c.context.config.target.outputPath, task, savedRaw, baseTreeOid)
+                  : undefined;
+                const usedVerified = Boolean(restoredVerified && !restoredRaw);
+                const saved = usedVerified ? savedVerified : (restoredRaw ? savedRaw : undefined);
+                const restored = usedVerified ? restoredVerified : restoredRaw;
                 if (restored) {
                   await c.context.targetChanges.materializeTreeToDirectory(restored, ws.targetDir);
-                  c.context.logger.info(`Reusing saved generation for ${task.id}; parity and integration are still required.`);
+                  c.context.logger.info(
+                    `Reusing saved ${usedVerified ? 'post-parity ' : ''}generation for ${task.id}; parity and integration are still required.`,
+                  );
                 }
                 const migration = restored ? { ownershipBlocker: saved?.ownershipBlocker } : await runTrackedPhase4TaskSubstep(
                   c,
                   task,
                   'migrate',
-                  () => runMigrateSubstep(c.context, task, c.signal, undefined, isolatedOpts),
+                  () => runMigrateSubstep(c.context, task, c.signal, integrationRemediation, isolatedOpts),
                   {
                     shouldSkip: () => branchOptions.shouldSkipTask(task.id),
                     onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
@@ -1595,7 +1701,22 @@ export function buildSyncEpochFlow(
                   }
                 }
 
+                // Persist post-parity candidate so resume after a crash or later rejection
+                // restores resolver fixes rather than replaying a broken pre-parity snapshot.
+                if (
+                  native &&
+                  tip &&
+                  verifiedContextHash &&
+                  !verifiedRepairPaths &&
+                  task.targetFiles.length > 0 &&
+                  (!savedVerified || savedVerified.baseCommit !== tip.commit || savedVerified.tree === workerOnlyCandidateTreeOid)
+                ) {
+                  await checkedWorkerDelta(c.context.targetChanges, c.context.config.target.outputPath, task, baseTreeOid, workerOnlyCandidateTreeOid);
+                  await native.saveTask(tip, task.id, workerOnlyCandidateTreeOid, verifiedContextHash, migration?.ownershipBlocker);
+                }
+
                 const stubContract = isStubsTask(task) ? await captureStubContract(c.context, task, ws, verifiedWorkerTreeOid, c.signal) : undefined;
+                const deterministicBuildFailureIds = new Set<string>();
                 const outcome = await singleWriter!.integrate({
                   signal: c.signal,
                   taskId: task.id,
@@ -1616,15 +1737,51 @@ export function buildSyncEpochFlow(
                     unknownWritePolicy: task.targetFiles.length === 0 ? 'exclusive-revalidate' : 'reject',
                   },
                   executionRefs: [integrateCompletionRef],
-                  revalidateHistoricalTask: async (id, tree) => {
+                  revalidateHistoricalTask: async (id, tree, priorTreeOid, priorCtx?: PriorRevalidationContext) => {
                     const historical = taskById.get(id);
                     if (!historical) throw new Error(`Historical task ${id} has no frozen task definition; restore the matching plan.`);
-                    return verifyHistorical(c.context, historical, tree, c.signal);
+                    if (!isStubsTask(historical) && priorCtx?.kind === 'transitive-dependent') {
+                      const det = await verifyTransitiveDeterministically(c.context, tree, undefined, `${task.id}-reval-${id}`, c.signal);
+                      if (det !== undefined) {
+                        if (!det) deterministicBuildFailureIds.add(id);
+                        return det;
+                      }
+                    }
+                    const regressionScope: PrivateParityRegressionScope | undefined = priorCtx
+                      ? {
+                          reason: `Historical task regression check after ${priorCtx.candidateTaskId} modified [${priorCtx.authoredChangedPaths.join(', ')}]`,
+                          previousTreeOid: priorTreeOid,
+                          currentTreeOid: tree,
+                          changedPaths: priorCtx.changedPaths,
+                          candidateTaskId: priorCtx.candidateTaskId,
+                        }
+                      : undefined;
+                    return verifyHistorical(c.context, historical, tree, c.signal, regressionScope);
                   },
-                  revalidatePriorTask: async (receipt, tree) => {
+                  revalidatePriorTask: async (receipt, tree, dir, priorCtx?: PriorRevalidationContext) => {
                     for (const id of receipt.taskIds) {
                       const previous = taskById.get(id);
-                      if (!previous || !await verifyTaskOnTree(c.context, previous, tree, c.signal, receipt.stubContract)) return false;
+                      if (!previous) return false;
+                      if (!isStubsTask(previous) && priorCtx?.kind === 'transitive-dependent') {
+                        const det = await verifyTransitiveDeterministically(c.context, tree, dir, `${task.id}-reval-${id}`, c.signal);
+                        if (det !== undefined) {
+                          if (!det) {
+                            deterministicBuildFailureIds.add(id);
+                            return false;
+                          }
+                          continue;
+                        }
+                      }
+                      const regressionScope: PrivateParityRegressionScope | undefined = priorCtx
+                        ? {
+                            reason: `Prior in-epoch task regression check (${priorCtx.kind}) after ${priorCtx.candidateTaskId} modified [${priorCtx.authoredChangedPaths.join(', ')}]`,
+                            previousTreeOid: priorCtx.previousTreeOid,
+                            currentTreeOid: tree,
+                            changedPaths: priorCtx.changedPaths,
+                            candidateTaskId: priorCtx.candidateTaskId,
+                          }
+                        : undefined;
+                      if (!await verifyTaskOnTree(c.context, previous, tree, c.signal, receipt.stubContract, regressionScope)) return false;
                     }
                     return true;
                   },
@@ -1633,7 +1790,7 @@ export function buildSyncEpochFlow(
                     // must observe this image; generated managed sources are not accepted writes.
                     const buildCmd = c.context.config.target.buildCommand;
                     if (buildCmd) {
-                      const build = await verifyPinnedCommand(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'build');
+                      const build = await verifyPinnedCommandMemoized(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'build');
                       if (!build.ok) return build;
                     }
 
@@ -1646,7 +1803,7 @@ export function buildSyncEpochFlow(
                       if (parityAlreadyVerified && treeDelta !== undefined && !revalCtx?.hasUnknownOwnership) {
                         if (treeDelta.length === 0) {
                           if (c.context.config.target.testCommand) {
-                            return verifyPinnedCommand(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'test');
+                            return verifyPinnedCommandMemoized(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'test');
                           }
                           return { ok: true };
                         }
@@ -1661,11 +1818,20 @@ export function buildSyncEpochFlow(
                           !contractScope.affected(treeDelta, scopedInputs).has(task.id) &&
                           c.context.config.target.testCommand
                         ) {
-                          return verifyPinnedCommand(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'test');
+                          return verifyPinnedCommandMemoized(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'test');
                         }
                       }
                       try {
-                        if (!await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal)) {
+                        const combinedRegressionScope: PrivateParityRegressionScope | undefined =
+                          verifiedWorkerTreeOid && treeDelta && treeDelta.length > 0
+                            ? {
+                                reason: `Combined-tree drift revalidation after concurrent sibling integration on [${treeDelta.join(', ')}]`,
+                                previousTreeOid: verifiedWorkerTreeOid,
+                                currentTreeOid: combinedTreeOid,
+                                changedPaths: treeDelta,
+                              }
+                            : undefined;
+                        if (!await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal, undefined, combinedRegressionScope)) {
                           return { ok: false, error: `Combined-tree parity revalidation failed for ${task.id}` };
                         }
                       } catch (err) {
@@ -1705,10 +1871,54 @@ export function buildSyncEpochFlow(
                 }
 
                 lastFailureReason = outcome.reason;
+
+                // Fail fast on unwinnable non-stub transitive prior-task parity rejections when
+                // this task has declared ownership that does not overlap the failing task's files
+                // and no deterministic build/test regression occurred.
+                if (
+                  outcome.status === 'stale-revalidation-failed' &&
+                  (outcome.failureOrigin === 'prior-transitive' || outcome.failureOrigin === 'historical-transitive') &&
+                  task.targetFiles.length > 0 &&
+                  outcome.failingTaskId &&
+                  outcome.failingTaskId !== task.id &&
+                  !deterministicBuildFailureIds.has(outcome.failingTaskId)
+                ) {
+                  const failingTask = taskById.get(outcome.failingTaskId);
+                  if (failingTask && !isStubsTask(failingTask)) {
+                    const ownPaths = normalizeDeclaredPaths(c.context.config.target.outputPath, task.targetFiles);
+                    const failingPaths = normalizeDeclaredPaths(c.context.config.target.outputPath, [
+                      ...failingTask.targetFiles,
+                      ...(failingTask.facadeFiles ?? []),
+                    ]);
+                    const hasOwnershipOverlap = [...ownPaths].some(p => failingPaths.has(p));
+                    if (!hasOwnershipOverlap) {
+                      c.context.logger.warn(
+                        `${label} ${task.id}: failing fast after ${outcome.failureOrigin} revalidation failure on ${outcome.failingTaskId} ` +
+                        `(${outcome.reason}); ${task.id} does not own ${outcome.failingTaskId}'s target files`,
+                      );
+                      break;
+                    }
+                  }
+                }
+
                 if (
                   (outcome.status === 'conflict' || outcome.status === 'stale-revalidation-failed') &&
                   attempt < maxIntegrationAttempts
                 ) {
+                  integrationPriorAttempts.push({
+                    attempt,
+                    issueCount: 1,
+                    unresolvedIssues: [outcome.reason],
+                  });
+                  integrationRemediation = buildRemediationContext({
+                    failureKind: 'task-retry',
+                    failureSummary: `Integration attempt ${attempt}/${maxIntegrationAttempts} rejected (${outcome.status}): ${outcome.reason}`,
+                    taskId: task.id,
+                    check: 'single-writer-integrator',
+                    artifactPaths: [...task.sourceFiles, ...task.targetFiles],
+                    expectedSuccessCondition: `Preserve existing verified implementations and pass integration for ${task.id}`,
+                  });
+                  integrationRemediation.priorAttempts = [...integrationPriorAttempts];
                   c.context.logger.warn(
                     `${label} ${task.id}: integration attempt ${attempt}/${maxIntegrationAttempts} rejected (${outcome.status}: ${outcome.reason}); retrying on fresh integrated tree`,
                   );
@@ -2505,7 +2715,7 @@ export function buildSyncEpochFlow(
                   tasks: getEpochTestValidationTasks(c.context),
                   totalCompilationUnits,
                   fullWorkspace: fullWorkspaceValidation,
-                  attestWorkspaceTest: needsWorkspaceRegression(c.context),
+                  attestWorkspaceTest: await needsWorkspaceRegression(c.context),
                 },
                 c.signal,
               );
@@ -2563,7 +2773,7 @@ export function buildSyncEpochFlow(
                 tasks: validationTasks,
                 totalCompilationUnits,
                 fullWorkspace: fullWorkspaceValidation,
-                attestWorkspaceTest: needsWorkspaceRegression(c.context),
+                attestWorkspaceTest: await needsWorkspaceRegression(c.context),
               },
               c.signal,
             );
@@ -2703,59 +2913,121 @@ export function buildSyncEpochFlow(
           const reverifiedTaskIds: string[] = [];
           const proof = historicalProof(cpBeforeCommit, e, perUnitOnly ? integratedTreeOid : undefined);
           const changedAfterIntegration = candidateTreeOid !== integratedTreeOid;
-          const pending = changedAfterIntegration ? proof.ids : proof.deferred;
-          const toCheck = new Set(changedAfterIntegration ? activeTaskIds : []);
+          const postIntegrationDelta = changedAfterIntegration
+            ? (await c.context.targetChanges.diffTrees(integratedTreeOid, candidateTreeOid)).allChanged
+            : [];
+          const semanticPostIntegrationDelta = changedAfterIntegration
+            ? await filterSemanticChangedPaths(integratedTreeOid, candidateTreeOid, postIntegrationDelta, c.context.targetChanges)
+            : [];
+          const hasUnownedProductionPostDelta = semanticPostIntegrationDelta.some(
+            p => contractScope!.hasUnownedPath([p]) && !isDedicatedTestPath(p),
+          );
+          const pending = changedAfterIntegration && semanticPostIntegrationDelta.length > 0 ? proof.ids : proof.deferred;
+          const toCheck = new Set<string>();
           const workspaceCovered: string[] = [];
           const gate = c.getStepOutput<EpochValidationResult>(testCheckId);
           const workspaceTestAttested = Boolean(gate?.success && gate.workspaceTestTreeOid === candidateTreeOid);
-          if (!changedAfterIntegration) {
-            const inEpochScopedInputs = openEpochScopedInputs(open, cpBeforeCommit.verifiedEpochAnchor);
-            const inEpochDeltas = new Map<string, string[]>();
-            for (const taskId of activeTaskIds) {
-              const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
-              if (!receipt || receipt.validatedTreeOid === candidateTreeOid) continue;
-              const task = taskById.get(taskId);
-              if (!task) throw new RecoveryAnchorIntegrityError(`Missing task definition for ${taskId}.`);
-              let delta: string[] | undefined;
-              if (receipt.validatedTreeOid) {
-                delta = inEpochDeltas.get(receipt.validatedTreeOid);
-                if (!delta) {
-                  delta = (await c.context.targetChanges.diffTrees(receipt.validatedTreeOid, candidateTreeOid)).allChanged;
-                  inEpochDeltas.set(receipt.validatedTreeOid, delta);
-                }
+          const inEpochScopedInputs = openEpochScopedInputs(open, cpBeforeCommit.verifiedEpochAnchor);
+          const postAffected = semanticPostIntegrationDelta.length > 0
+            ? contractScope!.affected(semanticPostIntegrationDelta, inEpochScopedInputs)
+            : new Set<string>();
+          const inEpochDeltas = new Map<string, string[]>();
+          const inEpochReceiptByTask = new Map<string, typeof open extends undefined ? never : NonNullable<typeof open>['receipts'][number]>();
+          for (const taskId of activeTaskIds) {
+            const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
+            if (!receipt) continue;
+            inEpochReceiptByTask.set(taskId, receipt);
+            if (!changedAfterIntegration && receipt.validatedTreeOid === candidateTreeOid) continue;
+            const task = taskById.get(taskId);
+            if (!task) throw new RecoveryAnchorIntegrityError(`Missing task definition for ${taskId}.`);
+            if (isStubsTask(task) || contractScope!.hasUnknownOwnership(taskId) || !receipt.validatedTreeOid || hasUnownedProductionPostDelta) {
+              toCheck.add(taskId);
+              continue;
+            }
+            const semanticallyTouchedPost =
+              semanticPostIntegrationDelta.length > 0 &&
+              (
+                postAffected.has(taskId) ||
+                touchesValidationInput(authoredChangedPaths(receipt), semanticPostIntegrationDelta) ||
+                (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, semanticPostIntegrationDelta))
+              );
+            if (semanticallyTouchedPost) {
+              toCheck.add(taskId);
+              continue;
+            }
+            let preSealAffected = false;
+            if (receipt.validatedTreeOid !== integratedTreeOid) {
+              let preSealDelta = inEpochDeltas.get(receipt.validatedTreeOid);
+              if (!preSealDelta) {
+                preSealDelta = (await c.context.targetChanges.diffTrees(receipt.validatedTreeOid, integratedTreeOid)).allChanged;
+                inEpochDeltas.set(receipt.validatedTreeOid, preSealDelta);
               }
-              if (isStubsTask(task)) {
-                toCheck.add(taskId);
-              } else if (delta !== undefined && receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, delta)) {
+              if (receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, preSealDelta) && !changedAfterIntegration) {
                 continue;
-              } else if (
-                delta === undefined ||
-                contractScope!.hasUnknownOwnership(taskId) ||
-                contractScope!.affected(delta, inEpochScopedInputs).has(taskId) ||
-                !workspaceTestAttested
-              ) {
-                toCheck.add(taskId);
-              } else {
-                workspaceCovered.push(taskId);
               }
+              preSealAffected = contractScope!.affected(preSealDelta, inEpochScopedInputs).has(taskId);
+            }
+            if (preSealAffected || !workspaceTestAttested) {
+              toCheck.add(taskId);
+            } else {
+              workspaceCovered.push(taskId);
             }
           }
+          let anchorTreeOidForSeal: string | undefined;
+          let anchorDeltaForSeal: string[] | undefined;
           if (pending.length) {
             const anchor = cpBeforeCommit.verifiedEpochAnchor!;
-            const affected = await contractScope!.affectedSince(anchor, candidateTreeOid, c.context.targetChanges);
+            anchorTreeOidForSeal = anchor.treeOid;
+            anchorDeltaForSeal = (await c.context.targetChanges.diffTrees(anchor.treeOid, candidateTreeOid)).allChanged;
+            const semanticAnchorDelta = await filterSemanticChangedPaths(anchor.treeOid, candidateTreeOid, anchorDeltaForSeal, c.context.targetChanges);
+            const preSealAnchorDelta = anchor.treeOid === integratedTreeOid
+              ? []
+              : (await c.context.targetChanges.diffTrees(anchor.treeOid, integratedTreeOid)).allChanged;
+            const anchorDrift = analyzeReceiptDrift(open, anchor.treeOid, integratedTreeOid, preSealAnchorDelta, contractScope);
+            const semanticPostSet = new Set(semanticPostIntegrationDelta);
+            const wiringOnlyFromAnchor = new Set(
+              anchorDrift.hasUnsafeDrift
+                ? []
+                : anchorDrift.wiringOnlyPaths.filter(p => !semanticPostSet.has(p)),
+            );
+            const hasUnownedProductionAnchorDelta = semanticAnchorDelta.some(
+              p => !wiringOnlyFromAnchor.has(p) && contractScope!.hasUnownedPath([p]) && !isDedicatedTestPath(p),
+            );
+            const affected = contractScope!.affected(semanticAnchorDelta, anchor.validationInputs);
             const reusable = await reusableHistoricalInputs(anchor.validationInputs, candidateTreeOid, c.context.targetChanges);
             for (const id of pending) {
               const task = taskById.get(id);
               if (!task) throw new RecoveryAnchorIntegrityError(`Missing historical definition for ${id}.`);
-              if (affected.has(id) || isStubsTask(task) || contractScope!.hasUnknownOwnership(id)) toCheck.add(id);
+              if (hasUnownedProductionAnchorDelta || hasUnownedProductionPostDelta || affected.has(id) || isStubsTask(task) || contractScope!.hasUnknownOwnership(id)) toCheck.add(id);
               else if (reusable.has(id) || candidateTreeOid === anchor.treeOid) continue;
               else if (workspaceTestAttested) workspaceCovered.push(id);
               else toCheck.add(id);
             }
           }
+          const fullDeltaFromBase = new Map<string, string[]>();
           for (const id of toCheck) {
             const task = taskById.get(id);
-            if (!task || !await verifyHistorical(c.context, task, candidateTreeOid, c.signal)) {
+            let taskRegressionScope: PrivateParityRegressionScope | undefined;
+            const receipt = inEpochReceiptByTask.get(id);
+            const lastVerifiedTree = receipt ? receipt.validatedTreeOid : anchorTreeOidForSeal;
+            if (lastVerifiedTree && lastVerifiedTree !== candidateTreeOid) {
+              let fullChanged = lastVerifiedTree === anchorTreeOidForSeal && anchorDeltaForSeal
+                ? anchorDeltaForSeal
+                : fullDeltaFromBase.get(lastVerifiedTree);
+              if (!fullChanged) {
+                fullChanged = (await c.context.targetChanges.diffTrees(lastVerifiedTree, candidateTreeOid)).allChanged;
+                fullDeltaFromBase.set(lastVerifiedTree, fullChanged);
+              }
+              if (fullChanged.length > 0) {
+                taskRegressionScope = {
+                  reason: `Epoch ${e} seal revalidation for ${id} across changes since last verified tree`,
+                  previousTreeOid: lastVerifiedTree,
+                  currentTreeOid: candidateTreeOid,
+                  changedPaths: fullChanged,
+                };
+              }
+            }
+            if (!task || !await verifyHistorical(c.context, task, candidateTreeOid, c.signal, taskRegressionScope)) {
               throw new Error(`Cannot certify ${label}: final candidate failed parity for ${id}. No publication was accepted. ` +
                 `Back up post-task edits, restore integrated tree ${integratedTreeOid} from the shadow store, then --resume.`);
             }

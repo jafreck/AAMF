@@ -74,6 +74,7 @@ export {
   recordRetryTarget,
   raiseTerminalExhaustion,
   storeParityResult,
+  recordScopeReducedWaiver,
   resolveParityResult,
   checkParityResult,
   hasNonMinorParityIssues,

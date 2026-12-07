@@ -17,6 +17,7 @@ import type {
   TerminalExhaustionDetails,
 } from '../context.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
+import { resolveMigrationPolicy } from '../../config/schema.js';
 import { parseAamfOutput } from '../../agents/agent-output-schemas.js';
 import { normalizeSourcePath } from '../../core/task-projector.js';
 import { parseCopilotJsonl } from '../../core/copilot-backend.js';
@@ -273,10 +274,70 @@ export async function storeParityResult(
   const parsed = ParityVerifierSchema.safeParse(agentResult.extensions.structuredOutput);
   if (!parsed.success) return;
   const { status, parity, issues, ownershipBlocker } = parsed.data;
-  const data: ParityResultData = { status, parity, issues, ...(ownershipBlocker && { ownershipBlocker }) };
+  const previous = ctx.parityResults.get(taskId)
+    ?? (typeof ctx.checkpoint?.getParityResult === 'function' ? ctx.checkpoint.getParityResult(taskId) : undefined);
+  const existingWaivers = previous?.waivedIssues;
+  const data: ParityResultData = {
+    status,
+    parity,
+    issues,
+    ...(ownershipBlocker && { ownershipBlocker }),
+    ...(existingWaivers && existingWaivers.length > 0 ? { waivedIssues: existingWaivers } : {}),
+  };
   ctx.parityResults.set(taskId, data);
   if (typeof ctx.checkpoint?.setParityResult === 'function') {
     await ctx.checkpoint.setParityResult(taskId, data);
+  }
+}
+
+/**
+ * Durably record a `scopeReduced: true` waiver for `taskId` after `parity-failure-resolver`
+ * adjudicates remaining blocking issues as out-of-scope (when permitted by migration policy).
+ * Moves blocking issues into `waivedIssues` so `checkParityResult` passes across resumes and
+ * future targeted revalidations receive the recorded waiver rationale.
+ */
+export async function recordScopeReducedWaiver(
+  ctx: MigrationFlowContext,
+  taskId: string,
+  rationale?: string,
+): Promise<void> {
+  const existing = resolveParityResult(ctx, taskId);
+  const now = new Date().toISOString();
+  const persistedWaived = typeof ctx.checkpoint?.getParityWaivers === 'function'
+    ? (ctx.checkpoint.getParityWaivers(taskId) ?? [])
+    : [];
+  const priorWaived = persistedWaived.length > 0 ? persistedWaived : (existing?.waivedIssues ?? []);
+  const seenFingerprints = new Set(priorWaived.map(w => w.fingerprint));
+  const newlyWaived = (existing?.issues ?? [])
+    .filter((i): i is typeof i & { severity: 'critical' | 'major' } => i.severity !== 'minor')
+    .map(i => ({
+      fingerprint: `${i.severity}|${i.sourceLocation.trim()}|${i.description.trim().replace(/\s+/g, ' ').toLowerCase()}`,
+      severity: i.severity,
+      description: i.description,
+      sourceLocation: i.sourceLocation,
+      ...(rationale ? { rationale } : {}),
+      waivedAt: now,
+    }))
+    .filter(w => {
+      if (seenFingerprints.has(w.fingerprint)) return false;
+      seenFingerprints.add(w.fingerprint);
+      return true;
+    });
+  const combinedWaived = [...priorWaived, ...newlyWaived];
+  const minorIssues = (existing?.issues ?? []).filter(i => i.severity === 'minor');
+  const updated: ParityResultData = {
+    ...(existing?.status ? { status: existing.status } : { status: 'completed' }),
+    parity: minorIssues.length > 0 ? 'partial' : 'pass',
+    issues: minorIssues,
+    scopeReduced: true,
+    ...(combinedWaived.length > 0 ? { waivedIssues: combinedWaived } : {}),
+  };
+  ctx.parityResults.set(taskId, updated);
+  if (typeof ctx.checkpoint?.setParityResult === 'function') {
+    await ctx.checkpoint.setParityResult(taskId, updated);
+  }
+  if (combinedWaived.length > 0 && typeof ctx.checkpoint?.setParityWaivers === 'function') {
+    await ctx.checkpoint.setParityWaivers(taskId, combinedWaived);
   }
 }
 
@@ -299,10 +360,16 @@ export function checkParityResult(ctx: MigrationFlowContext, taskId: string): bo
     ctx.logger.warn(`Parity result missing for ${taskId} — treating as failed`);
     return false;
   }
-  return passesTaskParity(result);
+  const allowWaivers = resolveMigrationPolicy(ctx.config).waivers !== 'disallow';
+  return passesTaskParity(result, { allowWaivers });
 }
 
-export function passesTaskParity(result: ParityResultData): boolean {
+export function passesTaskParity(
+  result: ParityResultData,
+  options?: { allowWaivers?: boolean },
+): boolean {
+  const allowWaivers = options?.allowWaivers ?? true;
+  if (result.scopeReduced) return allowWaivers;
   if (result.status && result.status !== 'completed') return false;
   if (result.parity === 'pass') return true;
   if (result.parity === 'partial') return result.issues.every(i => i.severity === 'minor');
@@ -315,6 +382,8 @@ export function hasNonMinorParityIssues(ctx: MigrationFlowContext, taskId: strin
     ctx.logger.warn(`Parity result missing for ${taskId} — assuming blocking`);
     return true;
   }
+  const allowWaivers = resolveMigrationPolicy(ctx.config).waivers !== 'disallow';
+  if (result.scopeReduced) return !allowWaivers;
   if (result.status && result.status !== 'completed') return true;
   return result.issues.some(i => i.severity !== 'minor');
 }

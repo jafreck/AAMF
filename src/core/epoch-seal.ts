@@ -5,7 +5,16 @@ import {
   type OpenEpochRecoveryState,
 } from './checkpoint.js';
 import { RecoveryAnchorIntegrityError, type TargetChangeSetManager, type TransactionJournalEntry } from './target-change-set.js';
-import { EpochContractScope, historicalProof, openEpochScopedInputs, reusableHistoricalInputs, touchesValidationInput } from './epoch-history.js';
+import {
+  analyzeReceiptDrift,
+  authoredChangedPaths,
+  EpochContractScope,
+  historicalProof,
+  openEpochScopedInputs,
+  reusableHistoricalInputs,
+  touchesValidationInput,
+} from './epoch-history.js';
+import { filterSemanticChangedPaths, isDedicatedTestPath } from './production-diff.js';
 import { readJson } from '../util/fs.js';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
@@ -76,7 +85,14 @@ export async function validateRecoveredEpoch(
     requireCleanReceiptLineage(open, quarantined);
   }
   const history = historicalProof(state, epoch, !entry.taskIds.length ? seal.integratedTreeOid : undefined);
-  const pending = seal.integratedTreeOid === seal.candidateTreeOid ? history.deferred : history.ids;
+  const changedAfterIntegration = seal.integratedTreeOid !== seal.candidateTreeOid;
+  const postIntegrationDelta = changedAfterIntegration
+    ? (await inputs.targetChanges.diffTrees(seal.integratedTreeOid, seal.candidateTreeOid)).allChanged
+    : [];
+  const semanticPostIntegrationDelta = changedAfterIntegration
+    ? await filterSemanticChangedPaths(seal.integratedTreeOid, seal.candidateTreeOid, postIntegrationDelta, inputs.targetChanges)
+    : [];
+  const pending = changedAfterIntegration && semanticPostIntegrationDelta.length > 0 ? history.ids : history.deferred;
   const remaining = pending.filter(id => !seal.reverifiedTaskIds.includes(id));
   const unvalidatedInEpoch: Array<{ taskId: string; receipt: IntegratedReceipt }> = [];
   for (const proof of seal.receipts) {
@@ -85,9 +101,8 @@ export async function validateRecoveredEpoch(
         r.receiptId === proof.receiptId && r.taskIds.includes(proof.taskId),
     );
     if (!receipt) fail();
-    if (seal.integratedTreeOid !== seal.candidateTreeOid) {
-      if (!seal.reverifiedTaskIds.includes(proof.taskId)) fail();
-    } else if (receipt!.validatedTreeOid !== seal.candidateTreeOid && !seal.reverifiedTaskIds.includes(proof.taskId)) {
+    if (seal.reverifiedTaskIds.includes(proof.taskId)) continue;
+    if (changedAfterIntegration || receipt!.validatedTreeOid !== seal.candidateTreeOid) {
       unvalidatedInEpoch.push({ taskId: proof.taskId, receipt: receipt! });
     }
   }
@@ -108,27 +123,67 @@ export async function validateRecoveredEpoch(
           covered.size !== regression.taskIds.length || regression.taskIds.some(id => !allowedRegressionIds.has(id))) fail();
     }
     const byId = new Map(tasks.map(t => [t.id, t]));
+    const hasUnownedProductionPostDelta = semanticPostIntegrationDelta.some(
+      p => scope.hasUnownedPath([p]) && !isDedicatedTestPath(p),
+    );
     if (remaining.length) {
-      const affected = await scope.affectedSince(anchor!, seal.candidateTreeOid, inputs.targetChanges);
+      const anchorDelta = (await inputs.targetChanges.diffTrees(anchor!.treeOid, seal.candidateTreeOid)).allChanged;
+      const semanticAnchorDelta = await filterSemanticChangedPaths(anchor!.treeOid, seal.candidateTreeOid, anchorDelta, inputs.targetChanges);
+      const preSealAnchorDelta = anchor!.treeOid === seal.integratedTreeOid
+        ? []
+        : (await inputs.targetChanges.diffTrees(anchor!.treeOid, seal.integratedTreeOid)).allChanged;
+      const anchorDrift = analyzeReceiptDrift(open, anchor!.treeOid, seal.integratedTreeOid, preSealAnchorDelta, scope);
+      const semanticPostSet = new Set(semanticPostIntegrationDelta);
+      const wiringOnlyFromAnchor = new Set(
+        anchorDrift.hasUnsafeDrift
+          ? []
+          : anchorDrift.wiringOnlyPaths.filter(p => !semanticPostSet.has(p)),
+      );
+      const hasUnownedProductionAnchorDelta = semanticAnchorDelta.some(
+        p => !wiringOnlyFromAnchor.has(p) && scope.hasUnownedPath([p]) && !isDedicatedTestPath(p),
+      );
+      const affected = scope.affected(semanticAnchorDelta, anchor!.validationInputs);
       const reusable = await reusableHistoricalInputs(anchor!.validationInputs, seal.candidateTreeOid, inputs.targetChanges);
       for (const id of remaining) {
         const task = byId.get(id);
-        if (!task || task.name.startsWith('[stubs]') || scope.hasUnknownOwnership(id) || affected.has(id) ||
+        if (!task || task.name.startsWith('[stubs]') || scope.hasUnknownOwnership(id) ||
+            hasUnownedProductionAnchorDelta || hasUnownedProductionPostDelta || affected.has(id) ||
             (!covered.has(id) && !reusable.has(id) && seal.candidateTreeOid !== anchor!.treeOid)) fail();
       }
     }
     const inEpochScopedInputs = openEpochScopedInputs(open, anchor);
     const inEpochDeltas = new Map<string, string[]>();
+    const postAffected = semanticPostIntegrationDelta.length > 0
+      ? scope.affected(semanticPostIntegrationDelta, inEpochScopedInputs)
+      : new Set<string>();
     for (const { taskId, receipt } of unvalidatedInEpoch) {
       const task = byId.get(taskId);
       if (!task || task.name.startsWith('[stubs]') || !receipt.validatedTreeOid) fail();
-      let delta = inEpochDeltas.get(receipt.validatedTreeOid!);
-      if (!delta) {
-        delta = (await inputs.targetChanges.diffTrees(receipt.validatedTreeOid!, seal.candidateTreeOid)).allChanged;
-        inEpochDeltas.set(receipt.validatedTreeOid!, delta);
+      if (scope.hasUnknownOwnership(taskId) || hasUnownedProductionPostDelta) fail();
+      // If post-integration edits semantically altered this task (or its dependencies/authored paths),
+      // it MUST be in reverifiedTaskIds rather than attested solely by workspaceRegression.
+      if (
+        semanticPostIntegrationDelta.length > 0 &&
+        (
+          postAffected.has(taskId) ||
+          touchesValidationInput(authoredChangedPaths(receipt), semanticPostIntegrationDelta) ||
+          (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, semanticPostIntegrationDelta))
+        )
+      ) {
+        fail();
       }
-      if (receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, delta)) continue;
-      if (scope.hasUnknownOwnership(taskId) || scope.affected(delta, inEpochScopedInputs).has(taskId) || !covered.has(taskId)) fail();
+      if (receipt.validatedTreeOid !== seal.integratedTreeOid) {
+        let preSealDelta = inEpochDeltas.get(receipt.validatedTreeOid!);
+        if (!preSealDelta) {
+          preSealDelta = (await inputs.targetChanges.diffTrees(receipt.validatedTreeOid!, seal.integratedTreeOid)).allChanged;
+          inEpochDeltas.set(receipt.validatedTreeOid!, preSealDelta);
+        }
+        if (receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, preSealDelta) && !changedAfterIntegration) {
+          continue;
+        }
+        if (scope.affected(preSealDelta, inEpochScopedInputs).has(taskId)) fail();
+      }
+      if (!covered.has(taskId)) fail();
     }
   }
 }

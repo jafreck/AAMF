@@ -293,6 +293,37 @@ describe('isolated native Git migration', () => {
     expect(await resume.publishVerified(entry)).toBe(one);
   });
 
+  it('accepts post-integration seal attested via workspaceRegression matching exact candidateTree, while rejecting foreign treeOid', async () => {
+    const { options, targetRoot } = await fixture();
+    const run = await NativeGitRun.open(options, false), base = await run.beginEpoch(1, 'frozen');
+    const entry = integration(run, base, 'a', tree(targetRoot, { 'a.rs': 'pub fn a() {}\n' }));
+    await run.integrate(base, entry);
+    const tip = (await run.currentEpoch())!;
+    const output = tree(targetRoot, { 'a.rs': 'pub fn a() {}\n#[cfg(test)] mod t {}\n' });
+    const baseSeal = await publication(run, 'phase-4-epoch-1', output, tip);
+    // Reject mismatched workspaceRegression.treeOid when reverifiedTaskIds is empty
+    const foreignTreeSeal = {
+      ...baseSeal,
+      epochSeal: {
+        ...baseSeal.epochSeal!,
+        reverifiedTaskIds: [],
+        workspaceRegression: { treeOid: tip.tree, taskIds: ['a'] },
+      },
+    };
+    await expect(run.publishVerified(foreignTreeSeal)).rejects.toThrow();
+    // Accept matching workspaceRegression.treeOid covering task 'a'
+    const validRegressionSeal = {
+      ...baseSeal,
+      epochSeal: {
+        ...baseSeal.epochSeal!,
+        reverifiedTaskIds: [],
+        workspaceRegression: { treeOid: output, taskIds: ['a'] },
+      },
+    };
+    const sha = await run.publishVerified(validRegressionSeal);
+    expect(git(targetRoot, ['rev-parse', `${sha}^{tree}`]).trim()).toBe(output);
+  });
+
   it('retries an actual prepare lock collision without adopting or removing a persistent lock', { timeout: 15_000 }, async () => {
     const { options, targetRoot } = await fixture();
     const a = await NativeGitRun.open(options, false), b = await NativeGitRun.open(options, true);

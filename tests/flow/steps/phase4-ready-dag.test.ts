@@ -9,7 +9,8 @@ import { FlowRunner } from '@cadre-dev/framework/flow';
 import { MigrationConfigSchema } from '../../../src/config/schema.js';
 import { CheckpointManager, computeEpochPlanFingerprint } from '../../../src/core/checkpoint.js';
 import { epochPlanSettings, stubVerifierRegistrations } from '../../../src/core/epoch-plan-settings.js';
-import { TargetChangeSetManager } from '../../../src/core/target-change-set.js';
+import { TargetChangeSetManager, type TransactionJournalEntry } from '../../../src/core/target-change-set.js';
+import { validateRecoveredEpoch } from '../../../src/core/epoch-seal.js';
 import { buildRuntimePaths } from '../../../src/core/runtime-paths.js';
 import { ProgressWriter } from '../../../src/core/progress.js';
 import { Logger } from '../../../src/logging/logger.js';
@@ -29,7 +30,11 @@ import {
   SYNC_EPOCH_FLOW_ID,
   type Epoch,
 } from '../../../src/flow/steps/phase4-sync-epoch.js';
-import { RoutingBudgetTracker } from '../../../src/flow/steps/shared.js';
+import {
+  checkParityResult,
+  hasNonMinorParityIssues,
+  RoutingBudgetTracker,
+} from '../../../src/flow/steps/shared.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
 import type { AgentInvocation, AgentResult, MigrationTask } from '../../../src/agents/types.js';
 
@@ -1604,8 +1609,8 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
         expect(parityCalls.get('task-b')).toBe(1);
         expect(parityCalls.get('task-c')).toBe(1);
         const privateRuns = (await readFile(regressionLog, 'utf8')).trim().split('\n')
-          .filter(line => line.includes('/state/workspaces/'));
-        // One deterministic workspace regression ran on the combined tree before releasing task-c
+          .filter(line => line.includes('/state/workspaces/') || line.includes('/state/integrator-verify/'));
+        // Exactly one deterministic workspace regression ran on the combined tree (reused before releasing task-c)
         expect(privateRuns).toHaveLength(1);
       } else {
         // Without testCommand, task-a is NOT re-audited on disjoint task-b integration,
@@ -2356,5 +2361,485 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(failedIds).not.toContain('task-ok-retry');
     expect(failedIds).toEqual(['task-fail-int']);
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-ok-retry']);
+  });
+
+  it('verifies unmodified transitive dependents deterministically when build+test are configured while running diff-scoped parity on direct shared-file owners', { timeout: 25_000 }, async () => {
+    // Reproduces the SQLite task-119-0 -> task-174-0 -> task-198-0 pattern:
+    // task-a owns src/shared.rs, task-c owns src/consumer.rs (depends on task-a),
+    // task-b owns src/shared.rs (depends on task-a and task-c).
+    const taskA = makeTask('task-a', 'src/shared.rs', []);
+    const taskC = makeTask('task-c', 'src/consumer.rs', ['task-a']);
+    const taskB = makeTask('task-b', 'src/shared.rs', ['task-a', 'task-c']);
+    const parityCalls = new Map<string, number>();
+    let sawTargetedRegressionPromptForA = false;
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 2,
+      onLaunch: async inv => {
+        const ok = makeSuccessAgentResult(inv, { status: 'completed', taskId: inv.workItemId, parity: 'pass', issues: [], summary: 'ok' });
+        if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [] });
+        const dir = privateDir(inv, fx.targetDir);
+        const sharedPath = join(dir, 'src/shared.rs');
+        if (inv.agent === 'code-migrator') {
+          if (inv.workItemId === 'task-a') {
+            await writeFile(sharedPath, 'pub fn a() -> i32 { 1 }\n', 'utf8');
+          } else if (inv.workItemId === 'task-c') {
+            await writeFile(join(dir, 'src/consumer.rs'), 'pub fn c() -> i32 { crate::shared::a() }\n', 'utf8');
+          } else if (inv.workItemId === 'task-b') {
+            const existing = await readFile(sharedPath, 'utf8');
+            await writeFile(sharedPath, `${existing}pub fn b() -> i32 { 2 }\n`, 'utf8');
+          }
+          return ok;
+        }
+        if (inv.agent === 'parity-verifier') {
+          parityCalls.set(inv.workItemId, (parityCalls.get(inv.workItemId) ?? 0) + 1);
+          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf8')) as {
+            payload?: { inlineContextSections?: Array<{ title: string; content: string }> };
+          };
+          if (
+            inv.workItemId === 'task-a' &&
+            (ctxJson.payload?.inlineContextSections ?? []).some(s =>
+              s.title === 'Targeted Regression Revalidation Scope' && s.content.includes('task-b'),
+            )
+          ) {
+            sawTargetedRegressionPromptForA = true;
+          }
+          return ok;
+        }
+        return ok;
+      },
+    });
+    fx.config.target.buildCommand = 'true';
+    fx.config.target.testCommand = 'true';
+
+    const flow = await planWithParent(fx, [taskA, taskC, taskB]);
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx))).status).toBe('completed');
+    // Direct overlap task-a got diff-scoped revalidation (initial + targeted regression = 2).
+    expect(parityCalls.get('task-a')).toBe(2);
+    expect(sawTargetedRegressionPromptForA).toBe(true);
+    // Unmodified transitive dependent task-c was verified deterministically via build+test — NO spurious LLM re-audit!
+    expect(parityCalls.get('task-c')).toBe(1);
+    expect(parityCalls.get('task-b')).toBe(1);
+  });
+
+  it('seals post-integration #[cfg(test)] additions via workspaceRegression without re-auditing tasks, while still requiring re-audit for semantic production edits', { timeout: 25_000 }, async () => {
+    const taskA = makeTask('task-a', 'src/mod_a.rs', []);
+    const parityCalls = new Map<string, number>();
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          await writeFile(join(privateDir(inv, fx.targetDir), 'src/mod_a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['src/mod_a.rs'], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          parityCalls.set(inv.workItemId, (parityCalls.get(inv.workItemId) ?? 0) + 1);
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        if (inv.agent === 'test-writer') {
+          // Append an inline Rust #[cfg(test)] module directly to src/mod_a.rs (non-semantic production change)
+          const file = join(fx.targetDir, 'src/mod_a.rs');
+          const existing = await readFile(file, 'utf8');
+          await writeFile(
+            file,
+            `${existing}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_a() { assert_eq!(super::a(), 1); }\n}\n`,
+            'utf8',
+          );
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: ['src/mod_a.rs'], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
+    fx.config.target.testCommand = 'true';
+
+    let capturedWal: TransactionJournalEntry | undefined;
+    let preSealState: ReturnType<CheckpointManager['getState']> | undefined;
+    const origAccept = fx.targetChanges.accept.bind(fx.targetChanges);
+    vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (scopeId, opts) => {
+      const res = await origAccept(scopeId, opts);
+      if (scopeId === 'phase-4-epoch-0') {
+        capturedWal = await fx.targetChanges.getJournalEntry(scopeId);
+        preSealState = structuredClone(fx.checkpoint.getState());
+      }
+      return res;
+    });
+
+    const flow = await planWithParent(fx, [taskA]);
+    const tasksFile = join(fx.ctx.paths.artifactsPlanningDir, 'tasks-merged.json');
+    await writeFile(tasksFile, JSON.stringify([taskA]), 'utf8');
+    const adapter = new Phase4CheckpointAdapter(fx.checkpoint);
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, {
+      ...computePhase4RunnerOptions(fx.ctx),
+      checkpoint: adapter,
+    })).status).toBe('completed');
+    // Zero extra LLM parity re-audit at epoch seal!
+    expect(parityCalls.get('task-a')).toBe(1);
+    expect(capturedWal?.epochSeal?.reverifiedTaskIds).toEqual([]);
+    expect(capturedWal?.epochSeal?.workspaceRegression).toEqual({
+      treeOid: capturedWal?.candidateTree,
+      taskIds: ['task-a'],
+    });
+    // Recovery validation independently accepts the test-only seal:
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      capturedWal!,
+      0,
+      true,
+      {
+        targetRoot: fx.targetDir,
+        tasksFile,
+        targetChanges: fx.targetChanges,
+        loadUnits: async () => [],
+      },
+    )).resolves.toBeUndefined();
+
+    // Tamper 1 production token on candidateTree without adding task-a to reverifiedTaskIds -> MUST fail closed!
+    await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 999 }\n', 'utf8');
+    const tamperedTree = await fx.targetChanges.captureSnapshotTree();
+    const tamperedWal: TransactionJournalEntry = {
+      ...capturedWal!,
+      candidateTree: tamperedTree,
+      epochSeal: {
+        ...capturedWal!.epochSeal!,
+        candidateTreeOid: tamperedTree,
+        workspaceRegression: { treeOid: tamperedTree, taskIds: ['task-a'] },
+      },
+    };
+    // Even if test-check output were updated to tamperedTree, semantic production edit MUST still reject without reverifiedTaskIds!
+    const snap = preSealState!.subflowCheckpoints?.['phase-4']?.snapshot;
+    if (snap) {
+      snap.executionOutputs[`${snap.flowId}/epoch-0-test-check`] = { success: true, workspaceTestTreeOid: tamperedTree };
+    }
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      tamperedWal,
+      0,
+      true,
+      {
+        targetRoot: fx.targetDir,
+        tasksFile,
+        targetChanges: fx.targetChanges,
+        loadUnits: async () => [],
+      },
+    )).rejects.toThrow(/Inconsistent final epoch proof/);
+
+    // Semantic post-integration edit to an UNOWNED production file (e.g. src/lib.rs) MUST also reject without reverifiedTaskIds!
+    await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
+    await writeFile(join(fx.targetDir, 'src/unowned_helper.rs'), 'pub fn sneaky() -> i32 { 7 }\n', 'utf8');
+    const unownedTree = await fx.targetChanges.captureSnapshotTree();
+    const unownedWal: TransactionJournalEntry = {
+      ...capturedWal!,
+      candidateTree: unownedTree,
+      epochSeal: {
+        ...capturedWal!.epochSeal!,
+        candidateTreeOid: unownedTree,
+        workspaceRegression: { treeOid: unownedTree, taskIds: ['task-a'] },
+      },
+    };
+    if (snap) {
+      snap.executionOutputs[`${snap.flowId}/epoch-0-test-check`] = { success: true, workspaceTestTreeOid: unownedTree };
+    }
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      unownedWal,
+      0,
+      true,
+      {
+        targetRoot: fx.targetDir,
+        tasksFile,
+        targetChanges: fx.targetChanges,
+        loadUnits: async () => [],
+      },
+    )).rejects.toThrow(/Inconsistent final epoch proof/);
+  });
+
+  it('persists scope-reduced waivers durably and forwards them to subsequent parity revalidation', { timeout: 25_000 }, async () => {
+    const taskA = makeTask('task-a', 'src/shared.rs', []);
+    const taskB = makeTask('task-b', 'src/shared.rs', ['task-a']);
+    let aParityCount = 0;
+    let sawWaiverOnRevalidation = false;
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [] });
+        const dir = privateDir(inv, fx.targetDir);
+        if (inv.agent === 'code-migrator') {
+          const sharedPath = join(dir, 'src/shared.rs');
+          const prev = await fileExists(sharedPath) ? await readFile(sharedPath, 'utf8') : '';
+          await writeFile(sharedPath, `${prev}pub fn ${inv.workItemId.replace('-', '_')}() {}\n`, 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['src/shared.rs'], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          if (inv.workItemId === 'task-a') {
+            aParityCount++;
+            if (aParityCount === 1) {
+              return makeSuccessAgentResult(inv, {
+                status: 'completed',
+                parity: 'partial',
+                issues: [{
+                  severity: 'major',
+                  description: 'Allocator rounding differs from C malloc',
+                  details: 'Safe Rust uses standard allocator.',
+                  sourceLocation: 'src/hash.c:123-145',
+                }],
+                summary: 'partial',
+              });
+            }
+            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf8')) as {
+              payload?: { inlineContextSections?: Array<{ title: string; content: string }> };
+            };
+            if ((ctxJson.payload?.inlineContextSections ?? []).some(s =>
+              s.title === 'Previously adjudicated out-of-scope parity waivers' &&
+              s.content.includes('Allocator rounding differs from C malloc'),
+            )) {
+              sawWaiverOnRevalidation = true;
+            }
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          return makeSuccessAgentResult(inv, {
+            status: 'completed',
+            scopeReduced: true,
+            strategyApplied: 'Adjudicated allocator rounding as target-language equivalent',
+            outputFiles: [],
+          });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
+
+    const flow = await planWithParent(fx, [taskA, taskB]);
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx))).status).toBe('completed');
+    expect(sawWaiverOnRevalidation).toBe(true);
+    // Waivers survive epoch completion (unlike transient parityResults which are pruned on task completion).
+    const waivers = fx.checkpoint.getParityWaivers('task-a');
+    expect(waivers).toHaveLength(1);
+    expect(waivers?.[0]?.description).toBe('Allocator rounding differs from C malloc');
+  });
+
+  it('persists post-parity candidate fixes on native Git so resume restores fixed output instead of raw pre-parity generation', { timeout: 25_000 }, async () => {
+    const taskA = makeTask('task-a', 'src/fixed.rs', []);
+    let migratorCalls = 0;
+    let resolverCalls = 0;
+    let crashOnce = true;
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [] });
+        const dir = privateDir(inv, fx.targetDir);
+        const file = join(dir, 'src/fixed.rs');
+        if (inv.agent === 'code-migrator') {
+          migratorCalls++;
+          await writeFile(file, 'pub fn broken() -> i32 { 0 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['src/fixed.rs'], summary: 'raw' });
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          resolverCalls++;
+          await writeFile(file, 'pub fn fixed() -> i32 { 42 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', outputFiles: ['src/fixed.rs'], scopeReduced: false });
+        }
+        if (inv.agent === 'parity-verifier') {
+          const content = await readFile(file, 'utf8');
+          if (content.includes('fixed()')) {
+            return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'fixed' });
+          }
+          return makeSuccessAgentResult(inv, {
+            status: 'completed',
+            parity: 'fail',
+            issues: [{ severity: 'major', description: 'missing fixed()', details: 'broken', sourceLocation: 'src/a.c:1' }],
+            summary: 'broken',
+          });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
+    const native = await NativeGitRun.open({
+      targetRoot: fx.targetDir, stateDir: fx.ctx.paths.stateDir, projectName: fx.config.projectName,
+      ...fx.config.target.git,
+    }, false);
+    fx.config.target.outputPath = native.controlDir;
+    const changes = new TargetChangeSetManager(native.controlDir, fx.ctx.paths.stateDir, fx.ctx.logger, undefined, native);
+    const v = await native.verified();
+    await changes.materializeTreeToDirectory(v.tree, native.controlDir, v.commit);
+    fx.ctx = {
+      ...fx.ctx,
+      targetChanges: changes,
+      contextBuilder: new ContextBuilder(fx.config, fx.ctx.paths.root, fx.ctx.paths),
+    };
+    fx.targetChanges = changes;
+
+    const crashSpy = vi.spyOn(SingleWriterIntegrator.prototype, 'integrate').mockImplementation(async function (this: SingleWriterIntegrator, cand) {
+      if (crashOnce) {
+        crashOnce = false;
+        throw new Error('simulated crash after post-parity save');
+      }
+      crashSpy.mockRestore();
+      return this.integrate(cand);
+    });
+
+    try {
+      await expect(
+        new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, [taskA]), fx.ctx, computePhase4RunnerOptions(fx.ctx)),
+      ).rejects.toThrow(/simulated crash after post-parity save/);
+      expect(migratorCalls).toBe(1);
+      expect(resolverCalls).toBe(1);
+
+      const res = await new FlowRunner<MigrationFlowContext>().run(
+        await planWithParent(fx, [taskA]),
+        fx.ctx,
+        computePhase4RunnerOptions(fx.ctx),
+      );
+      expect(res.status).toBe('completed');
+      // Resume restored the post-parity fixed candidate: no second migrator AND no second resolver round!
+      expect(migratorCalls).toBe(1);
+      expect(resolverCalls).toBe(1);
+      expect(execFileSync('git', ['show', `${native.verifiedRef}:src/fixed.rs`], { cwd: fx.targetDir, encoding: 'utf8' })).toBe('pub fn fixed() -> i32 { 42 }\n');
+    } finally {
+      crashSpy.mockRestore();
+    }
+  });
+
+  it('passes rejection remediationContext on retryable integration failure and fails fast on unfixable transitive prior-task parity rejection', { timeout: 25_000 }, async () => {
+    // Part A: task-b breaks task-a (direct overlap on src/shared.rs) on attempt 1 -> attempt 2 receives remediationContext and succeeds.
+    const taskA = makeTask('task-a', 'src/shared.rs', []);
+    const taskB = makeTask('task-b', 'src/shared.rs', ['task-a']);
+    let bAttempts = 0;
+    let sawRejectionRemediation = false;
+
+    const fxA = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        const ok = makeSuccessAgentResult(inv, { status: 'completed', taskId: inv.workItemId, parity: 'pass', issues: [], summary: 'ok' });
+        if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [] });
+        const dir = privateDir(inv, fxA.targetDir);
+        const sharedPath = join(dir, 'src/shared.rs');
+        if (inv.agent === 'code-migrator') {
+          if (inv.workItemId === 'task-a') {
+            await writeFile(sharedPath, 'pub fn a() -> i32 { 1 }\n', 'utf8');
+          } else {
+            bAttempts++;
+            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf8')) as {
+              payload?: {
+                remediationContext?: {
+                  priorAttempts?: Array<{ unresolvedIssues?: string[] }>;
+                };
+              };
+            };
+            const priorReasons = (ctxJson.payload?.remediationContext?.priorAttempts ?? [])
+              .flatMap(a => a.unresolvedIssues ?? []);
+            if (bAttempts === 2 && priorReasons.some(r => r.includes('task-a'))) {
+              sawRejectionRemediation = true;
+            }
+            await writeFile(
+              sharedPath,
+              bAttempts === 1
+                ? 'pub fn b() -> i32 { 2 }\n'
+                : 'pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n',
+              'utf8',
+            );
+          }
+          return ok;
+        }
+        if (inv.agent === 'parity-verifier' && inv.workItemId === 'task-a') {
+          const content = await readFile(sharedPath, 'utf8');
+          if (!content.includes('pub fn a()')) {
+            return makeSuccessAgentResult(inv, {
+              status: 'completed', parity: 'fail',
+              issues: [{ severity: 'major', description: 'missing a()', details: 'deleted', sourceLocation: 'src/a.c:1' }],
+              summary: 'missing a()',
+            });
+          }
+        }
+        return ok;
+      },
+    });
+    fxA.config.execution.maxRetriesPerTask = 3;
+    expect((await new FlowRunner<MigrationFlowContext>().run(
+      await planWithParent(fxA, [taskA, taskB]), fxA.ctx, computePhase4RunnerOptions(fxA.ctx),
+    )).status).toBe('completed');
+    expect(bAttempts).toBe(2);
+    expect(sawRejectionRemediation).toBe(true);
+
+    // Part B: task-c (unowned consumer) fails parity with no build/test configured -> task-b fails fast on attempt 1 instead of burning 3 retries!
+    const taskA2 = makeTask('task-a', 'src/shared.rs', []);
+    const taskC2 = makeTask('task-c', 'src/consumer.rs', ['task-a']);
+    const taskB2 = makeTask('task-b', 'src/shared.rs', ['task-a', 'task-c']);
+    let b2Attempts = 0;
+
+    const fxB = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        const ok = makeSuccessAgentResult(inv, { status: 'completed', taskId: inv.workItemId, parity: 'pass', issues: [], summary: 'ok' });
+        if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [] });
+        const dir = privateDir(inv, fxB.targetDir);
+        if (inv.agent === 'code-migrator') {
+          if (inv.workItemId === 'task-a') await writeFile(join(dir, 'src/shared.rs'), 'pub fn a() {}\n', 'utf8');
+          if (inv.workItemId === 'task-c') await writeFile(join(dir, 'src/consumer.rs'), 'pub fn c() {}\n', 'utf8');
+          if (inv.workItemId === 'task-b') {
+            b2Attempts++;
+            await writeFile(join(dir, 'src/shared.rs'), 'pub fn a() {}\npub fn b() {}\n', 'utf8');
+          }
+          return ok;
+        }
+        if (inv.agent === 'parity-verifier' && inv.workItemId === 'task-c') {
+          const shared = await readFile(join(dir, 'src/shared.rs'), 'utf8');
+          if (shared.includes('pub fn b()')) {
+            return makeSuccessAgentResult(inv, {
+              status: 'completed', parity: 'fail',
+              issues: [{ severity: 'major', description: 'Unrelated consumer flake', details: 'flake', sourceLocation: 'src/c.c:1' }],
+              summary: 'flake',
+            });
+          }
+        }
+        return ok;
+      },
+    });
+    fxB.config.execution.maxRetriesPerTask = 3;
+    await expect(new FlowRunner<MigrationFlowContext>().run(
+      await planWithParent(fxB, [taskA2, taskC2, taskB2]), fxB.ctx, computePhase4RunnerOptions(fxB.ctx),
+    )).rejects.toThrow(/Integration failed for task-b/);
+    expect(b2Attempts).toBe(1);
+  });
+
+  it('rejects persisted scopeReduced parity waivers when policy.waivers is disallow', async () => {
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      onLaunch: async inv => makeSuccessAgentResult(inv, { status: 'completed' }),
+    });
+    fx.ctx.parityResults.set('task-w', {
+      status: 'completed',
+      parity: 'pass',
+      issues: [],
+      scopeReduced: true,
+      waivedIssues: [{
+        fingerprint: 'major|src/a.c:1|waived',
+        severity: 'major',
+        description: 'waived',
+        sourceLocation: 'src/a.c:1',
+        waivedAt: new Date().toISOString(),
+      }],
+    });
+    expect(checkParityResult(fx.ctx, 'task-w')).toBe(true);
+    expect(hasNonMinorParityIssues(fx.ctx, 'task-w')).toBe(false);
+
+    fx.config.policy = {
+      style: 'native-rewrite',
+      apiCompatibility: 'idiomatic',
+      prohibitedDependencies: [],
+      nonFunctionalRequirements: [],
+      waivers: 'disallow',
+    };
+    expect(checkParityResult(fx.ctx, 'task-w')).toBe(false);
+    expect(hasNonMinorParityIssues(fx.ctx, 'task-w')).toBe(true);
   });
 });

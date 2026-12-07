@@ -231,6 +231,21 @@ export class EpochContractScope {
     return changed.some(path => !this.ownedPaths.has(path.replaceAll('\\', '/').replace(/^\.\//, '')));
   }
 
+  /** True when `changed` directly touches a declared targetFile or facadeFile of `taskId`, or a protected manifest. */
+  ownsOrUsesFacade(taskId: string, changed: readonly string[]): boolean {
+    if (changed.some(path => isProtectedManifestFilename(basename(path), this.customPacks))) return true;
+    for (const raw of changed) {
+      const norm = raw.replaceAll('\\', '/').replace(/^\.\//, '');
+      const owners = this.paths.get(norm);
+      if (owners?.has(taskId)) return true;
+      for (const [trackedPath, trackedOwners] of this.paths) {
+        if (!trackedOwners.has(taskId)) continue;
+        if (norm.startsWith(`${trackedPath}/`) || trackedPath.startsWith(`${norm}/`)) return true;
+      }
+    }
+    return false;
+  }
+
   prerequisites(id: string): Set<string> {
     const result = this.closure(this.dependencies, this.dependencies.get(id) ?? []);
     result.delete(id);

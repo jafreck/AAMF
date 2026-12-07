@@ -1493,6 +1493,19 @@ export class TargetChangeSetManager {
     return this.readTreeEntries(treeHash);
   }
 
+  /** Read a shadow-Git blob object as strict UTF-8 text, or undefined if missing/binary/invalid UTF-8. */
+  async readBlobUtf8(blobSha: string): Promise<string | undefined> {
+    await this.ensureShadowStore();
+    try {
+      const buf = await this.runShadowGit(['cat-file', 'blob', blobSha]);
+      // Fail closed on NUL bytes (binary files) and invalid UTF-8 byte sequences.
+      if (buf.includes(0)) return undefined;
+      return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Deterministically compose and write a new shadow-Git tree OID from a map of entries. */
   async writeTreeFromEntries(entries: ReadonlyMap<string, TreeEntry>): Promise<string> {
     await this.ensureShadowStore();
