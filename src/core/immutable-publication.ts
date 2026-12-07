@@ -13,17 +13,46 @@ function validateId(id: string) {
   if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error('Invalid publication operation ID.');
 }
 
-/** The file linked to index.lock is an ownership token, never a user's Git lock. */
-async function ownIndexLock(owner: string, lock: string): Promise<boolean> {
-  const token = await fs.lstat(owner);
-  if (!token.isFile()) throw new Error('Missing publication lock token.');
-  try { await fs.link(owner, lock); return false; }
+interface IndexLease { owner: string; generation: string }
+async function holdsIndexLock(owner: string, lock: string): Promise<boolean> {
+  const token = await fs.lstat(owner).catch(error => { if (!absent(error)) throw error; });
+  const held = await fs.lstat(lock).catch(error => { if (!absent(error)) throw error; });
+  return Boolean(token?.isFile() && held?.isFile() && held.dev === token.dev && held.ino === token.ino);
+}
+
+/** Never relink an earlier acquisition's inode. The native lock identifies its
+ * private token even after a crash before that generation was armed in the WAL. */
+async function ownIndexLock(dir: string, lock: string, id: string): Promise<IndexLease> {
+  const generation = randomUUID(), owner = join(dir, `lease-${generation}`);
+  await fs.writeFile(owner, `${id}:${generation}`, { flag: 'wx', mode: 0o600 });
+  try { await fs.link(owner, lock); return { owner, generation }; }
   catch (error) {
+    await fs.unlink(owner);
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    const existing = await fs.lstat(lock);
-    if (existing.dev !== token.dev || existing.ino !== token.ino) throw new Error(`Another Git operation owns ${lock}. Wait for it to finish.`);
-    return true;
+    const held = await fs.lstat(lock);
+    if (held.isFile() && held.size === 73) {
+      const token = await fs.readFile(lock, 'utf8');
+      const nonce = token.slice(37), prior = join(dir, `lease-${nonce}`);
+      if (token.slice(0, 37) === `${id}:` && /^[a-f0-9-]{36}$/.test(nonce) && await holdsIndexLock(prior, lock)) return { owner: prior, generation: nonce };
+    }
+    // The old operation-wide token cannot prove uninterrupted ownership. Drop
+    // only its proven hard link; even a post-ref retry gets a fresh generation.
+    if (await holdsIndexLock(join(dir, 'owner'), lock)) {
+      await fs.unlink(lock);
+      return ownIndexLock(dir, lock, id);
+    }
+    throw new Error(`Another Git operation owns ${lock}. Wait for it to finish.`);
   }
+}
+
+async function releaseIndexLock(lease: IndexLease, lock: string, retire: () => Promise<void>): Promise<void> {
+  if (!await holdsIndexLock(lease.owner, lock)) throw new Error('Lost Git index acquisition; retaining the WAL.');
+  // Revoke while still holding the native lock, even on failure. A crash
+  // between retirement and unlink leaves ownership, but no install right.
+  await retire();
+  if (!await holdsIndexLock(lease.owner, lock)) throw new Error('Git index lock ownership changed during release; preserving the external lock and WAL.');
+  await fs.unlink(lock);
+  await fs.unlink(lease.owner);
 }
 
 async function prepare(options: PublicationOptions, index: string, dir: string, id: string): Promise<PreparedGitPublication> {
@@ -38,8 +67,11 @@ async function prepare(options: PublicationOptions, index: string, dir: string, 
   const preparedIndex = join(dir, 'result.index');
   if (bytes) await fs.writeFile(preparedIndex, bytes, { flag: 'wx', mode: 0o600 });
   else await git(['read-tree', '--empty'], preparedIndex);
-  await changes.verifyPublicationIndex(entry, [], preparedIndex);
   const indexBeforeLogicalV1 = await changes.logicalIndexIdentity(preparedIndex);
+  if (entry.publication?.acceptedIndexEntriesV1 !== undefined && entry.publication.acceptedIndexEntriesV1 !== indexBeforeLogicalV1) {
+    throw new Error(`Staged/index image differs from durable acceptance of ${entry.scopeId}. Preserve staged edits and restore the accepted index.`);
+  }
+  await changes.verifyPublicationIndex(entry, [], preparedIndex);
   const tree = await changes.projectPublicationIndex(entry, paths, preparedIndex, parent);
   const parentTree = parent ? (await git(['rev-parse', `${parent}^{tree}`])).trim() : null;
   const empty = tree === parentTree || (!parent && !(await git(['ls-tree', '-z', tree])));
@@ -51,7 +83,6 @@ async function prepare(options: PublicationOptions, index: string, dir: string, 
     commit = (await git(args)).trim();
     if (!/^[0-9a-f]{40,64}$/.test(commit)) throw new Error('Git did not return an immutable commit OID.');
   }
-  await fs.writeFile(join(dir, 'owner'), id, { flag: 'wx', mode: 0o600 });
   const plan = { id, headFile: baseline.headFile, parent, tree, commit, priorRefs: baseline.refsSha256 ?? null,
     indexBefore: checksum(bytes), indexBeforeLogicalV1, indexAfter: digest(await fs.readFile(preparedIndex)) };
   await changes.accept(entry.scopeId, { preparedPublication: plan, publish: { commitMessage: message, allowEmpty } });
@@ -96,8 +127,9 @@ export async function publishImmutable(options: PublicationOptions): Promise<str
   if (!oid.test(tree) || (parent !== null && !oid.test(parent)) || (commit !== null && !oid.test(commit)) ||
       (!headFile.startsWith('ref: refs/') && headFile !== parent)) throw new Error('Invalid Git object or ref in prepared publication intent.');
   const ref = headFile.startsWith('ref: refs/') ? headFile.slice(5) : 'HEAD';
-  const owner = join(dir, 'owner'), lock = `${index}.lock`, resultIndex = join(dir, 'result.index');
-  const inheritedLock = await ownIndexLock(owner, lock);
+  const lock = `${index}.lock`, resultIndex = join(dir, 'result.index');
+  const lease = await ownIndexLock(dir, lock, id);
+  let armed = plan.installation?.lockGeneration === lease.generation ? plan.installation : undefined;
   let proof;
   try {
     if (digest(await fs.readFile(resultIndex)) !== plan.indexAfter || (await git(['write-tree'], resultIndex)).trim() !== tree) throw new Error('Prepared Git index does not match its immutable publication tree.');
@@ -115,14 +147,13 @@ export async function publishImmutable(options: PublicationOptions): Promise<str
     const currentIndex = checksum(publicBytes);
     const handoff = plan.installation ?? { before: plan.indexBefore, after: plan.indexAfter };
     if (!/^[a-f0-9]{64}$/.test(handoff.after)) throw new Error('Invalid prepared index handoff.');
-    let source = plan.installation ? join(dir, `projection-${handoff.after}.index`) : resultIndex;
+    let source = handoff.after !== plan.indexAfter ? join(dir, `projection-${handoff.after}.index`) : resultIndex;
     let after = handoff.after;
     if (plan.installation && digest(await fs.readFile(source)) !== after) throw new Error('Refreshed publication index no longer matches its pinned handoff.');
     let install = currentIndex !== after;
-    // Only an inherited lock proves that Git writers were excluded from the
-    // ref-CAS/index-install gap. After unlock an operator may deliberately
-    // restore even the byte-identical BEFORE index; never overwrite that.
-    if (install && (currentIndex !== handoff.before || (published && !inheritedLock))) {
+    // Owning a lock is not authorization. Only the exact generation armed on
+    // the parent, still excluding Git writers, can finish a post-ref handoff.
+    if (install && (currentIndex !== handoff.before || (published && !armed))) {
       const probe = join(dir, `inspect-${randomUUID()}`);
       try {
         if (publicBytes) await fs.writeFile(probe, publicBytes, { flag: 'wx' });
@@ -137,9 +168,6 @@ export async function publishImmutable(options: PublicationOptions): Promise<str
           after = digest(await fs.readFile(probe));
           source = join(dir, `projection-${after}.index`);
           await fs.rename(probe, source);
-          // Persist the exact byte pair before CAS. Only an inherited lock
-          // may finish that precise handoff after the ref has advanced.
-          await changes.accept(entry.scopeId, { indexProjection: { publicationId: id, before: currentIndex, after } });
         } else {
           throw new Error(`Operator Git index changed${!plan.indexBeforeLogicalV1 ? ' or legacy pre-publication staging cannot be proven' : ''}. ` +
             `No index was replaced. Back up your staged work, then stage the exact accepted tree ${tree} before resuming.`);
@@ -147,6 +175,10 @@ export async function publishImmutable(options: PublicationOptions): Promise<str
       } finally { await fs.rm(probe, { force: true }); }
     }
     if (commit && !published) {
+      const handoff = { before: currentIndex, after, ...(install ? { lockGeneration: lease.generation } : {}) };
+      await changes.accept(entry.scopeId, { indexProjection: { publicationId: id, ...handoff } });
+      armed = install ? handoff : undefined;
+      if (!await holdsIndexLock(lease.owner, lock)) throw new Error('Lost Git index acquisition before ref CAS; retaining the WAL.');
       await git(['update-ref', '--no-deref', '-m', options.message, ref, commit, parent ?? '0'.repeat(commit.length)]);
     }
     const advanced = await changes.captureGitMetadataFingerprint();
@@ -163,6 +195,7 @@ export async function publishImmutable(options: PublicationOptions): Promise<str
     if (install) {
       const replacement = join(dir, `install-${randomUUID()}`);
       await fs.copyFile(source, replacement);
+      if (!await holdsIndexLock(lease.owner, lock)) throw new Error('Lost Git index acquisition; preserving staged edits.');
       await fs.rename(replacement, index);
     }
     proof = await changes.captureGitMetadataFingerprint();
@@ -171,9 +204,9 @@ export async function publishImmutable(options: PublicationOptions): Promise<str
       throw new Error('Target changed at publication acknowledgement; retaining immutable WAL.');
     }
   } finally {
-    const held = await fs.lstat(lock).catch(error => { if (!absent(error)) throw error; });
-    const token = await fs.lstat(owner);
-    if (held?.dev === token.dev && held.ino === token.ino) await fs.unlink(lock);
+    await releaseIndexLock(lease, lock, async () => {
+      if (armed) await changes.accept(entry.scopeId, { indexProjection: { publicationId: id, before: armed.before, after: armed.after } });
+    });
   }
   // No further index writes. Detect operator changes after unlocking, and
   // pin the verified fingerprint rather than certifying a later observation.
