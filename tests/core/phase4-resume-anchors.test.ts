@@ -827,18 +827,28 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
     expect(await readFile(join(fx.targetDir, 'work'), 'utf8')).toBe('integrated');
   });
 
-  it.each(['after-lock', 'after-ref', 'after-index'])('replays a hard stop %s exactly once without leaving a public Git lock', { timeout: 20_000 }, async point => {
+  it.each(['after-lock', 'after-ref', 'after-index', 'refresh-encoding', 'refresh-stat', 'refresh-then-after-ref', 'refresh-legacy'])('replays a hard stop %s exactly once without leaving a public Git lock', { timeout: 25_000 }, async point => {
     const fx = await setupRuntimeFixture({ gitEnabled: true });
     const original = fx.initialCommit!;
     await fx.checkpoint.load('dual-recovery-test', { fresh: true });
     await fx.targetChanges.begin('phase-4-epoch-0', { taskIds: ['t1'] });
     await writeFile(join(fx.targetDir, 'new.rs'), 'accepted\n'); await rm(join(fx.targetDir, 'lib.rs'));
     await fx.targetChanges.accept('phase-4-epoch-0', { publish: { commitMessage: 'immutable recovered epoch' } });
-    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: fx.targetDir, encoding: 'utf8' }).trim();
+    const refresh = point.startsWith('refresh-'), index = join(fx.targetDir, '.git/index');
+    if (refresh) {
+      git('add', 'new.rs'); // authorized partial staging: the deletion has not yet been staged
+      git('update-index', '--index-version', '2');
+      if (point === 'refresh-stat') git('update-index', '--cacheinfo', `100644,${git('rev-parse', ':new.rs')},new.rs`);
+    }
+    const crash = (at: string) => spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
       import fs from 'node:fs/promises';
       const [point, configPath] = process.argv.slice(1);
       const link = fs.link.bind(fs), rename = fs.rename.bind(fs);
-      fs.link = async (a,b) => { await link(a,b); if (point === 'after-lock' && String(b).endsWith('/index.lock')) process.exit(79); };
+      fs.link = async (a,b) => {
+        if (point === 'before-lock' && String(b).endsWith('/index.lock')) process.exit(79);
+        await link(a,b); if (point === 'after-lock' && String(b).endsWith('/index.lock')) process.exit(79);
+      };
       fs.rename = async (a,b) => {
         const install = String(b).endsWith('/.git/index') && String(a).includes('/aamf-publication-');
         if (point === 'after-ref' && install) process.exit(79);
@@ -848,19 +858,49 @@ describe('Phase 4 Shadow-Git dual recovery and CLI', () => {
       const { MigrationRuntime } = await import('./src/core/runtime.ts');
       const rt = new MigrationRuntime({ createAgentLauncher: () => ({init:async()=>{},getResolvedPath:()=>process.env.PATH,launchAgent:async()=>{throw Error('no live agent')}}) });
       await rt.initialize({configPath,resume:true,silentConsole:true}); await rt.run();
-    `, point, fx.configPath], { encoding: 'utf8' });
+    `, at, fx.configPath], { encoding: 'utf8' });
+    const child = crash(refresh ? 'before-lock' : point);
     expect(child.status, child.stderr).toBe(79);
     const intent = (await fx.targetChanges.inspectPending())!.publication!.prepared!;
-    expect(gitCommitCount(fx.targetDir)).toBe(point === 'after-lock' ? 1 : 2);
-    expect(await fileExists(join(fx.targetDir, '.git/index.lock'))).toBe(true);
+    expect(gitCommitCount(fx.targetDir)).toBe(refresh || point === 'after-lock' ? 1 : 2);
+    expect(await fileExists(join(fx.targetDir, '.git/index.lock'))).toBe(!refresh);
+    if (refresh) {
+      const before = await readFile(index), staged = git('ls-files', '-v', '--stage');
+      if (point === 'refresh-stat') {
+        await fs.utimes(join(fx.targetDir, 'new.rs'), 1_600_000_000, 1_600_000_000);
+        execFileSync('git', ['status', '--porcelain'], { cwd: fx.targetDir, env: { ...process.env, GIT_OPTIONAL_LOCKS: '1' } });
+      } else git('update-index', '--index-version', '4');
+      expect(await readFile(index)).not.toEqual(before);
+      expect(git('ls-files', '-v', '--stage')).toBe(staged);
+      expect(await fx.targetChanges.logicalIndexIdentity()).toBe(intent.indexBeforeLogicalV1);
+      if (point === 'refresh-then-after-ref') {
+        const second = crash('after-ref');
+        expect(second.status, second.stderr).toBe(79);
+        expect(git('rev-parse', 'HEAD')).toBe(intent.commit);
+        expect((await fx.targetChanges.inspectPending())?.publication?.prepared?.installation).toBeDefined();
+      } else if (point === 'refresh-legacy') {
+        const dir = join(fx.paths.stateDir, 'transaction-journal'), path = join(dir, (await readdir(dir))[0]!);
+        const wal = (await fx.targetChanges.inspectPending())!;
+        delete wal.publication!.prepared!.indexBeforeLogicalV1;
+        await writeFile(path, JSON.stringify(wal));
+        const blocked = createStubRuntime();
+        await blocked.initialize({ configPath: fx.configPath, resume: true, silentConsole: true });
+        const saved = await readFile(index);
+        await expect(blocked.run()).rejects.toThrow(/legacy pre-publication staging cannot be proven/);
+        expect(await readFile(index)).toEqual(saved);
+        expect(git('rev-parse', 'HEAD')).toBe(original);
+        git('read-tree', intent.tree); // explicit operator reconciliation, not inferred from HEAD
+        git('update-index', '--index-version', '4');
+      }
+    }
     vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue(makeCompletedFlowResult());
     const resume = createStubRuntime(); await resume.initialize({ configPath: fx.configPath, resume: true, silentConsole: true });
     expect((await resume.run()).success).toBe(true);
-    const git = (...args: string[]) => execFileSync('git', args, { cwd: fx.targetDir, encoding: 'utf8' }).trim();
     expect(git('rev-parse', 'HEAD')).toBe(intent.commit);
     expect(git('rev-parse', 'HEAD^')).toBe(original);
     expect(git('ls-tree', '-r', '--name-only', 'HEAD')).toBe('new.rs');
     expect(git('status', '--porcelain')).toBe('');
+    if (refresh && point !== 'refresh-stat') expect((await readFile(index)).readUInt32BE(4)).toBe(4);
     expect(await fileExists(join(fx.targetDir, '.git/index.lock'))).toBe(false);
     expect(await fx.targetChanges.inspectPending()).toBeUndefined();
   });

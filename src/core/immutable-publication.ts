@@ -39,6 +39,7 @@ async function prepare(options: PublicationOptions, index: string, dir: string, 
   if (bytes) await fs.writeFile(preparedIndex, bytes, { flag: 'wx', mode: 0o600 });
   else await git(['read-tree', '--empty'], preparedIndex);
   await changes.verifyPublicationIndex(entry, [], preparedIndex);
+  const indexBeforeLogicalV1 = await changes.logicalIndexIdentity(preparedIndex);
   const tree = await changes.projectPublicationIndex(entry, paths, preparedIndex, parent);
   const parentTree = parent ? (await git(['rev-parse', `${parent}^{tree}`])).trim() : null;
   const empty = tree === parentTree || (!parent && !(await git(['ls-tree', '-z', tree])));
@@ -52,7 +53,7 @@ async function prepare(options: PublicationOptions, index: string, dir: string, 
   }
   await fs.writeFile(join(dir, 'owner'), id, { flag: 'wx', mode: 0o600 });
   const plan = { id, headFile: baseline.headFile, parent, tree, commit, priorRefs: baseline.refsSha256 ?? null,
-    indexBefore: checksum(bytes), indexAfter: digest(await fs.readFile(preparedIndex)) };
+    indexBefore: checksum(bytes), indexBeforeLogicalV1, indexAfter: digest(await fs.readFile(preparedIndex)) };
   await changes.accept(entry.scopeId, { preparedPublication: plan, publish: { commitMessage: message, allowEmpty } });
   return plan;
 }
@@ -112,20 +113,37 @@ export async function publishImmutable(options: PublicationOptions): Promise<str
     if (!await changes.matchesSnapshotTree(entry.candidateTree!)) throw new Error('Target working tree differs from the accepted candidate; preserve your edits and restore the accepted tree.');
     const publicBytes = await readIndex(index);
     const currentIndex = checksum(publicBytes);
-    let install = currentIndex !== plan.indexAfter;
+    const handoff = plan.installation ?? { before: plan.indexBefore, after: plan.indexAfter };
+    if (!/^[a-f0-9]{64}$/.test(handoff.after)) throw new Error('Invalid prepared index handoff.');
+    let source = plan.installation ? join(dir, `projection-${handoff.after}.index`) : resultIndex;
+    let after = handoff.after;
+    if (plan.installation && digest(await fs.readFile(source)) !== after) throw new Error('Refreshed publication index no longer matches its pinned handoff.');
+    let install = currentIndex !== after;
     // Only an inherited lock proves that Git writers were excluded from the
     // ref-CAS/index-install gap. After unlock an operator may deliberately
     // restore even the byte-identical BEFORE index; never overwrite that.
-    if (install && (currentIndex !== plan.indexBefore || (published && !inheritedLock))) {
-      // An operator may already have staged exactly the planned tree. Keep
-      // their actual index (including flags/extensions) without replacing it.
+    if (install && (currentIndex !== handoff.before || (published && !inheritedLock))) {
       const probe = join(dir, `inspect-${randomUUID()}`);
       try {
         if (publicBytes) await fs.writeFile(probe, publicBytes, { flag: 'wx' });
-        if ((await git(['write-tree'], probe)).trim() !== tree) throw new Error(
-          `Operator Git index changed. No index was replaced. Back up your staged work, then stage the exact accepted tree ${tree} before resuming.`,
-        );
-        install = false;
+        const actual = await changes.logicalIndexIdentity(probe);
+        const result = await changes.logicalIndexIdentity(resultIndex);
+        if (actual === result) {
+          // Keep the operator's own semantically complete representation.
+          install = false;
+        } else if (!published && plan.indexBeforeLogicalV1 === actual) {
+          await changes.reprojectPinnedIndex(probe, tree);
+          if (await changes.logicalIndexIdentity(probe) !== result) throw new Error('Refreshed index did not reproduce the pinned staging evidence.');
+          after = digest(await fs.readFile(probe));
+          source = join(dir, `projection-${after}.index`);
+          await fs.rename(probe, source);
+          // Persist the exact byte pair before CAS. Only an inherited lock
+          // may finish that precise handoff after the ref has advanced.
+          await changes.accept(entry.scopeId, { indexProjection: { publicationId: id, before: currentIndex, after } });
+        } else {
+          throw new Error(`Operator Git index changed${!plan.indexBeforeLogicalV1 ? ' or legacy pre-publication staging cannot be proven' : ''}. ` +
+            `No index was replaced. Back up your staged work, then stage the exact accepted tree ${tree} before resuming.`);
+        }
       } finally { await fs.rm(probe, { force: true }); }
     }
     if (commit && !published) {
@@ -144,12 +162,12 @@ export async function publishImmutable(options: PublicationOptions): Promise<str
     }
     if (install) {
       const replacement = join(dir, `install-${randomUUID()}`);
-      await fs.copyFile(resultIndex, replacement);
+      await fs.copyFile(source, replacement);
       await fs.rename(replacement, index);
     }
     proof = await changes.captureGitMetadataFingerprint();
     if (proof.headFile !== installedHead || proof.headSha !== (commit ?? parent) || proof.refsSha256 !== advanced.refsSha256 ||
-        proof.indexSha256 !== (install ? plan.indexAfter : currentIndex) || !await changes.matchesSnapshotTree(entry.candidateTree!)) {
+        proof.indexSha256 !== (install ? after : currentIndex) || !await changes.matchesSnapshotTree(entry.candidateTree!)) {
       throw new Error('Target changed at publication acknowledgement; retaining immutable WAL.');
     }
   } finally {
