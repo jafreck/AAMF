@@ -1,10 +1,20 @@
-import { basename, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { OwnershipBlocker } from '../../agents/scenarios/common.js';
 import type { MigrationTask } from '../../agents/types.js';
 import type { TreeEntry } from '../../core/target-change-set.js';
 import { isProtectedManifestFilename } from '../../languages/metadata.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 import type { MigrationFlowContext } from '../context.js';
+
+/** Translate the verifier's private paths back to the planner's namespace before comparing grants. */
+export function canonicalBlocker(blocker: OwnershipBlocker, root: string, privateRoot: string): OwnershipBlocker {
+  const file = (path: string) => {
+    const planned = isAbsolute(path) && isPathInsideRoot(privateRoot, path)
+      ? resolve(root, relative(privateRoot, path)) : resolve(root, path);
+    return isPathInsideRoot(root, planned) ? relative(root, planned).split(sep).join('/') : planned;
+  };
+  return { ...blocker, facadeFile: file(blocker.facadeFile), ...(blocker.relatedFiles && { relatedFiles: blocker.relatedFiles.map(file) }) };
+}
 
 /** Grant exact managed paths, never a directory or an agent-selected unit. */
 export function ownershipRepairFiles(

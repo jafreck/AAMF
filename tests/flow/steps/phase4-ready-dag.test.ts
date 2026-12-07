@@ -276,6 +276,72 @@ async function resumeThroughStartup(fx: Fixture, resume: 'integrated' | 'epoch')
 }
 
 describe('Phase 4 opt-in ready-dag scheduler', () => {
+  it.each(['passes', 'migrator widened scope', 'mismatched confirmation', 'unreported write', 'waives', 'failed test', 'still blocked', 'breaks owner'] as const)(
+    'promotes only an independently confirmed and tested isolated facade repair: %s', { timeout: 25_000 }, async outcome => {
+      const owner = { ...makeTask('owner', 'src/owner.rs'), compilationUnit: 'core' };
+      const consumer = { ...makeTask('consumer', 'src/consumer.rs', ['owner']), compilationUnit: 'core', facadeFiles: ['src/facade.rs'] };
+      let resolvers = 0, ownerRechecks = 0;
+      const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
+        const ok = makeSuccessAgentResult(inv, { status: 'completed', taskId: inv.workItemId, parity: 'pass', issues: [], summary: 'ok' });
+        if (!['code-migrator', 'parity-verifier', 'parity-failure-resolver'].includes(inv.agent)) return ok;
+        const dir = privateDir(inv, fx.targetDir);
+        const facade = join(dir, 'src/facade.rs'), sibling = join(dir, 'src/owner.rs');
+        if (inv.workItemId === 'owner') {
+          if (inv.agent === 'code-migrator') await writeFile(sibling, 'owner');
+          if (inv.agent === 'parity-verifier' && await readFile(facade, 'utf8') === 'fixed') {
+            ownerRechecks++;
+            if (outcome === 'breaks owner') return makeSuccessAgentResult(inv, { status: 'completed', parity: 'fail', issues: [] });
+          }
+          return ok;
+        }
+        const blocker = { entryPoint: 'reset', facadeFile: facade, relatedFiles: [sibling], reason: 'needs canonical state' };
+        if (inv.agent === 'code-migrator') {
+          await writeFile(join(dir, 'src/consumer.rs'), 'impl');
+          if (outcome === 'migrator widened scope') await writeFile(facade, 'sneaked');
+          return { ...ok, success: false, error: 'ownership blocker', extensions: { outputParsed: true, outputFiles: ['src/consumer.rs'],
+            structuredStatus: 'needs-review', failureKind: 'review-required', structuredOutput: { status: 'needs-review', taskId: consumer.id, ownershipBlocker: blocker } } };
+        }
+        if (inv.agent === 'parity-verifier') {
+          if (await readFile(facade, 'utf8') === 'fixed' && outcome !== 'still blocked') return ok;
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'fail',
+            issues: [{ severity: 'critical', description: 'blocked', details: 'public entry is not wired', sourceLocation: 'orig.c:1' }],
+            ownershipBlocker: { ...blocker, entryPoint: outcome === 'mismatched confirmation' ? 'other' : blocker.entryPoint } });
+        }
+        const { payload } = JSON.parse(await readFile(inv.contextPath, 'utf8'));
+        expect(payload.targetFiles).toContain(facade);
+        expect(payload.targetFiles).toContain(sibling);
+        resolvers++;
+        await writeFile(facade, 'fixed'); await writeFile(sibling, 'fixed-owner');
+        if (outcome === 'unreported write') await writeFile(join(dir, 'src/other.rs'), 'out of scope');
+        return makeSuccessAgentResult(inv, { status: 'completed', outputFiles: [], scopeReduced: outcome === 'waives' });
+      } });
+      await writeFile(join(fx.targetDir, 'src/facade.rs'), 'original');
+      execFileSync('git', ['add', '--', 'src/facade.rs'], { cwd: fx.targetDir });
+      execFileSync('git', ['commit', '-qm', 'fixture facade'], { cwd: fx.targetDir });
+      await mkdir(fx.ctx.paths.artifactsPlanningDir, { recursive: true });
+      await writeFile(join(fx.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+        { id: 'core', name: 'Core', targetPath: 'src', sourceFiles: [], dependsOn: [] },
+      ]));
+      fx.config.target.testCommand = outcome === 'failed test' ? 'exit 1' : 'test "$(cat src/facade.rs)" = fixed';
+      const flow = await planWithParent(fx, [owner, consumer]);
+      const run = new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
+      if (outcome === 'passes') {
+        expect((await run).status).toBe('completed');
+        expect(ownerRechecks).toBeGreaterThan(0);
+        expect(await readFile(join(fx.targetDir, 'src/owner.rs'), 'utf8')).toBe('fixed-owner');
+      } else {
+        await expect(run).rejects.toThrow({
+          'migrator widened scope': /outside declared ownership before repair/, 'mismatched confirmation': /exclusive repair/,
+          'unreported write': /unauthorized target change/, waives: /Exclusive repair failed/, 'failed test': /ownership-repair-test/,
+          'still blocked': /Exclusive repair did not resolve/, 'breaks owner': /Cannot preserve validation/,
+        }[outcome]);
+        expect(await readFile(join(fx.targetDir, 'src/facade.rs'), 'utf8')).toBe('original');
+        expect(await readFile(join(fx.targetDir, 'src/owner.rs'), 'utf8')).toBe('owner');
+        expect(await fileExists(join(fx.targetDir, 'src/other.rs'))).toBe(false);
+        expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['owner']);
+      }
+      expect(resolvers).toBe(['migrator widened scope', 'mismatched confirmation'].includes(outcome) ? 0 : 1);
+    });
   it.each(['workspace', 'no-suite', 'suite-mutates-source'])('does not re-run independent sealed tasks per promotion (%s)', { timeout: 25_000 }, async mode => {
     const pastTrees: string[] = [];
     const tasks = ['past', 'one', 'two', 'three', 'tail'].map((id, i, ids) => ({

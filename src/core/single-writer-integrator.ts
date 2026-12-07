@@ -319,6 +319,10 @@ export class SingleWriterIntegrator {
     const allowedShared = normalizeDeclaredPaths(this.targetRoot, candidate.ownership.allowedSharedPaths ?? []);
     const unknownPolicy = candidate.ownership.unknownWritePolicy ?? 'reject';
     const hasUnknownOwnership = declaredOwned.size === 0;
+    if (allowedShared.size && (candidate.baseTreeOid !== currentIntegratedTreeOid || !candidate.verifiedWorkerTreeOid)) {
+      return { status: 'stale-revalidation-failed', currentIntegratedTreeOid, driftedPaths: [],
+        reason: 'A scoped repair requires its original integration base and independently verified candidate; retry on the current tree.' };
+    }
 
     if (workerChangedPaths.length > 0) {
       if (hasUnknownOwnership) {
@@ -356,7 +360,8 @@ export class SingleWriterIntegrator {
     const conflictingPaths: string[] = [];
     for (const relPath of workerChangedPaths) {
       if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath)) ||
-          open.receipts.some(r => !r.stale && r.kind !== 'repair' && !r.taskIds.includes(candidate.taskId) && r.changedPaths.includes(relPath))) {
+          (!allowedShared.has(relPath) && open.receipts.some(r => !r.stale && r.kind !== 'repair' &&
+            !r.taskIds.includes(candidate.taskId) && r.changedPaths.includes(relPath)))) {
         conflictingPaths.push(relPath);
       }
     }
@@ -382,6 +387,10 @@ export class SingleWriterIntegrator {
     const combinedTreeOid = await this.targetChanges.writeTreeFromEntries(combinedEntries);
     const finalIntegratedTreeOid = candidate.syncModuleWiring
       ? await this.editPrivateTree(combinedTreeOid, candidate.syncModuleWiring) : combinedTreeOid;
+    if (allowedShared.size && finalIntegratedTreeOid !== candidate.verifiedWorkerTreeOid) {
+      return { status: 'stale-revalidation-failed', currentIntegratedTreeOid, driftedPaths: [],
+        reason: 'Scoped repair tests and independent parity do not attest the exact promotion tree.' };
+    }
 
     // 5. Check whether base drifted or verified reads cannot be proven disjoint
     const driftedPaths = await this.computeDriftedPaths(baseEntries, currentEntries);
