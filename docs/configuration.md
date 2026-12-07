@@ -190,7 +190,7 @@ Whole-target oracle verification (`policyCommand`, `verifyCommand`, `differentia
 | `oracle.stubContractWitnesses` | `Record<taskId, { program, sha256 }>` | — | Optional **ready-DAG** compiler/consumer witnesses for `[stubs]` tasks. `program` is a trusted standalone Node ES module (path relative to the config directory or absolute), outside the managed target and AAMF state. `sha256` pins the exact program bytes. No effect on staged scheduling. |
 | `oracle.timeout` | `integer (≥1)` | `execution.commandTimeout` | Timeout in ms for oracle commands (falls back to `agent.timeout` when `commandTimeout` is `0`). |
 
-**Stub signature evidence.** Configure a witness **before the stub is integrated** when later work must preserve its API on a changed tree. The verifier runs privately on the exact target image with `AAMF_STUB_TASK_ID`, `AAMF_TARGET_PATH` and `AAMF_STUB_MODULES` (JSON array of target-relative owned/facade modules). Use an operator-maintained compiler or frozen consumer that checks the required public exports, overloads, re-exports and their resolved transitive types; never derive the answer from a candidate-supplied script or a prose report. Exit nonzero on compilation or contract failure. Emit one JSON object on stdout, for example:
+**Stub signature evidence.** Register the witness **before Phase 4 freezes its plan**, not just before the first task runs. The verifier runs privately on the exact target image with `AAMF_STUB_TASK_ID`, `AAMF_TARGET_PATH` and `AAMF_STUB_MODULES` (JSON array of target-relative owned/facade modules). Use an operator-maintained compiler or frozen consumer that checks the required public exports, overloads, re-exports and their resolved transitive types; never derive the answer from a candidate-supplied script or a prose report. Exit nonzero on compilation or contract failure. Emit one JSON object on stdout, for example:
 
 ```json
 {"version":1,"taskId":"task-017","modules":{"src/api.ts":{"value:a":"(value: string) => number"}}}
@@ -353,7 +353,7 @@ npx aamf reset -c migration.config.json [--phase <0-8>]
 
 ### Change scheduling for an existing Phase 4 run
 
-Ordinary resume checks the frozen execution settings, including scheduler, parallelism, retry and convergence limits, test cadence, test-writer scope, quality policy and validation commands. It refuses divergent settings rather than running a different graph. Use the following sequence **only on your intended run/target**:
+Ordinary resume checks the frozen execution settings, including scheduler, parallelism, retry and convergence limits, test cadence, test-writer scope, quality policy, validation commands, and the task-ID → verifier SHA-256 registration. Changing the registration order or moving the same pinned verifier bytes is safe; removing or replacing a binding is not. An explicit cutover may change registrations **only for tasks in the untouched suffix**. Use the following sequence **only on your intended run/target**:
 
 ```bash
 # Stop the existing process, then use the original config. This discards the
@@ -369,13 +369,15 @@ npx aamf migrate -c new.config.json --resume
 
 If already at a verified, released boundary, skip the first command. Rewind-only recovery finishes an accepted transaction before considering rollback; if it requires Git publication, use the original authorized Git settings. Unexplained files, staged changes, a different Git branch/HEAD, unreadable journals, inconsistent checkpoint proofs or an unknown target identity block cutover. Back up edits and restore the matching state rather than deleting journals.
 
+At a released boundary, `git status` refreshing the index stat cache, or Git rewriting its encoding, does not invalidate new anchors. The read-only check compares the ref, commit, refs, managed tree and logical staging (including paths, modes, blob IDs, stages, and staging flags). Active transactions retain their stricter checks. Older anchors without a logical index fingerprint require the original raw index; do not reset operator staging to manufacture a match.
+
 An upstream quarantine remains an eligibility constraint when replanning: a dependent task may be blocked before its epoch ever starts. Only recorded execution/completion evidence or the open-epoch state marks that epoch as touched. Journal updates are prepared separately; only the installed `.json` is authoritative. A complete legacy `.tmp-<uuid>` matching that journal can explain rollback, never acceptance. Unrecognized or ambiguous files still require inspection; preview does not remove them.
 
 The private writer has a single install rename. From creation, its exclusive preparation filename identifies the operation and immutable rollback candidate, even if payload writing was interrupted. Complete legacy preparations in either journal location are checked against scope, baseline, Git identity and duplicate-free task membership (a final epoch can narrow to validated tasks). Task order is not evidence of a different transaction.
 
 Ready-DAG promotion and checked rewinds require state and target on the same filesystem. Displaced inodes are retained in state for inspection rather than discarded while an editor could still hold a file descriptor. When validation reads cannot be bounded, later changes require private revalidation; this can increase agent cost relative to staged scheduling.
 
-Legacy plans missing execution settings require explicit attestation: add `--confirm-legacy-settings` **only with the original config** to `migrate --resume`. With an existing verified anchor, combine it with `--resume=epoch --stop-at-boundary` to attest and stop. A legacy task list without a verified target tree/Git anchor cannot authorize a cutover. Resume that run with its original settings to establish a real verified checkpoint. Prior cutover metadata missing the prefix history must be recovered from the pre-cutover backup; AAMF does not invent historical settings.
+For a provably staged legacy run, add `--confirm-legacy-settings` **only with the original config** to `migrate --resume`; a recorded staged scheduler or native batch evidence is required. With an existing verified anchor, combine it with `--resume=epoch --stop-at-boundary` to attest and stop. A legacy ready-DAG plan missing its verifier registration cannot use ordinary resume or attestation: use an explicit cutover of a wholly untouched plan at its verified entry boundary, or restore a compatible checkpoint and runtime. A task list alone cannot establish a boundary, and AAMF does not invent missing prefix history.
 
 ---
 

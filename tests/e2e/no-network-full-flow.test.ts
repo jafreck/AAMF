@@ -3,13 +3,17 @@ import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { loadConfig } from '../../src/config/loader.js';
+import { CheckpointManager, type CheckpointState } from '../../src/core/checkpoint.js';
 import { MigrationRuntime } from '../../src/core/runtime.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
 import { fileExists } from '../../src/util/fs.js';
 import { ScriptedAgentLauncher } from '../helpers/scripted-agent-launcher.js';
 import { openReadOnly, listFiles } from '@jafreck/lore';
 import { makeAgentResult } from '../helpers/mocks.js';
-import type { AgentInvocation } from '../../src/agents/types.js';
+import type { AgentInvocation, MigrationTask } from '../../src/agents/types.js';
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
 
 const temporaryRoots: string[] = [];
@@ -120,6 +124,93 @@ async function initializeTargetRepository(targetDir: string): Promise<string> {
 }
 
 describe('deterministic no-network full flow', () => {
+  it('freezes stub witnesses before the first receipt and enforces them on ordinary resume', { timeout: 60_000 }, async () => {
+    const fixture = await createFixture({ executionMode: 'sync-epoch' });
+    const config = structuredClone(await loadConfig(fixture.configPath));
+    config.pipeline.migration.epochs.scheduler = 'ready-dag';
+    config.pipeline.migration.epochs.levelsPerSync = 3;
+    const source = `
+      import { resolve } from 'node:path';
+      import { pathToFileURL } from 'node:url';
+      const id = process.env.AAMF_STUB_TASK_ID, [file] = JSON.parse(process.env.AAMF_STUB_MODULES);
+      if ((await import(pathToFileURL(resolve(file)).href))[id] !== true) throw Error('missing required export ' + id);
+      console.log(JSON.stringify({version:1,taskId:id,modules:{[file]:{[id]:'true'}}}));
+    `;
+    const program = join(fixture.root, 'verify.mjs');
+    await writeFile(program, source);
+    const registration = { program, sha256: createHash('sha256').update(source).digest('hex') };
+    config.oracle = { stubContractWitnesses: { A: registration, D: registration } };
+    const configure = () => writeFile(fixture.configPath, JSON.stringify(config));
+    const run = async (launcher: ScriptedAgentLauncher, phase: number, resume = true, confirmLegacySettings = false) => {
+      const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
+      await runtime.initialize({ configPath: fixture.configPath, phase, resume, confirmLegacySettings, silentConsole: true });
+      return runtime.run();
+    };
+    await configure();
+    expect((await run(new ScriptedAgentLauncher(), 3, false)).success).toBe(true);
+    const paths = buildRuntimePaths(fixture.root, config.projectName);
+    const readCheckpoint = () => JSON.parse(readFileSync(paths.checkpointFile, 'utf8')) as CheckpointState;
+    const tasks: MigrationTask[] = ['A', 'D'].map(id => ({ id, name: `[stubs] ${id}`, sourceFiles: ['calculator.py'],
+      targetFiles: [`${id}.ts`], dependencies: id === 'D' ? ['A'] : [], complexity: 'simple',
+      description: `Export ${id}`, knowledgeBaseRef: 'index.md', acceptanceCriteria: [], parityChecks: [] }));
+    await writeFile(join(paths.artifactsPlanningDir, 'tasks-merged.json'), JSON.stringify(tasks));
+    const stop = vi.spyOn(CheckpointManager.prototype, 'initializeOpenEpoch').mockRejectedValueOnce(new Error('stop at the durable plan before scheduling'));
+    const first = new ScriptedAgentLauncher();
+    try { expect((await run(first, 4)).success).toBe(false); } finally { stop.mockRestore(); }
+    expect(first.invocations).toEqual([]);
+    const frozen = readCheckpoint();
+    expect(frozen.verifiedEpochAnchor?.epochIndex).toBe(-1);
+    expect(frozen.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toEqual({ A: registration.sha256, D: registration.sha256 });
+    expect(frozen.openEpochRecovery).toBeUndefined();
+
+    for (const replacement of [undefined, { ...registration, sha256: '1'.repeat(64) }]) {
+      config.oracle.stubContractWitnesses = { D: registration, ...(replacement ? { A: replacement } : {}) };
+      await configure();
+      const refused = new ScriptedAgentLauncher();
+      await expect(run(refused, 4)).rejects.toThrow(/stubVerifierFingerprintV1/);
+      expect(refused.invocations).toEqual([]);
+      expect(readCheckpoint().completedTasks).toEqual([]);
+      expect(readCheckpoint().openEpochRecovery).toBeUndefined();
+    }
+
+    // A legacy frozen plan recorded command settings but not the witness map.
+    // The operator's current registration cannot authenticate that missing history.
+    const primary = await readFile(paths.checkpointFile);
+    const legacy = readCheckpoint().frozenEpochPlanMetadata!;
+    Reflect.deleteProperty(legacy, 'stubVerifierRegistrationsV1');
+    Reflect.deleteProperty(legacy.semanticSettings, 'stubVerifierFingerprintV1');
+    legacy.semanticSettings.validationFingerprint = createHash('sha256').update(JSON.stringify([null, null, null, null, null, null, []])).digest('hex');
+    await writeFile(paths.checkpointFile, JSON.stringify({ ...frozen, frozenEpochPlanMetadata: legacy }));
+    const unproven = new ScriptedAgentLauncher();
+    await expect(run(unproven, 4)).rejects.toThrow(/lacks a proven stub verifier registration/);
+    await expect(run(unproven, 4, true, true)).rejects.toThrow(/Cannot attest missing ready-DAG/);
+    expect(unproven.invocations).toEqual([]);
+    const legacyCutover = new MigrationRuntime();
+    await legacyCutover.initialize({ configPath: fixture.configPath, stateOnly: true, silentConsole: true });
+    expect(await legacyCutover.previewEpochCutover()).toMatchObject({ safe: true, cutoverFromEpoch: 0, preservedPrefix: [] });
+    await writeFile(paths.checkpointFile, primary);
+
+    const moved = join(fixture.root, 'same-verifier.mjs');
+    await writeFile(moved, source);
+    config.oracle.stubContractWitnesses = { D: registration, A: { ...registration, program: moved } };
+    await configure();
+    const dispatched: string[] = [];
+    const resumed = new ScriptedAgentLauncher({ fail: inv => {
+      if (inv.agent === 'code-migrator') {
+        dispatched.push(inv.workItemId);
+        if (inv.workItemId === 'D') {
+          const receipt = readCheckpoint().openEpochRecovery?.receipts.find(r => r.taskIds.includes('A'));
+          expect(receipt?.stubContract?.witness).toMatchObject({ sha256: registration.sha256, modules: { 'A.ts': { A: 'true' } } });
+        }
+      }
+      return undefined;
+    } });
+    const result = await run(resumed, 4);
+    expect(result.success, JSON.stringify(result.phases)).toBe(true);
+    expect(dispatched).toEqual(['A', 'D']);
+    expect(readCheckpoint().verifiedEpochAnchor?.stubContracts?.D?.witness?.sha256).toBe(registration.sha256);
+  });
+
   it.each(['per-task', 'sync-epoch'] as const)(
     'runs the production runtime, Lore index, Cadre flow, checkpoint, and reports in %s mode without a live agent',
     async executionMode => {

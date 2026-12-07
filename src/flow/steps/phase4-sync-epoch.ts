@@ -859,8 +859,12 @@ export function buildSyncEpochFlow(
   const verifyTaskOnTree = async (flow: MigrationFlowContext, task: MigrationTask, tree: string, signal: AbortSignal, initialStub?: StubContract) => {
     if (isStubsTask(task)) {
       const origin = initialStub ?? stubOrigin(flow, task);
+      const registered = flow.config.oracle?.stubContractWitnesses?.[task.id]?.sha256;
+      if (origin && origin.witness?.sha256 !== registered) {
+        throw new RecoveryAnchorIntegrityError(`Historical stub ${task.id} has no matching proof for its frozen verifier registration; restore its original witnessed checkpoint.`);
+      }
       if (origin?.originTreeOid === tree) return true;
-      if (!origin?.witness || flow.config.oracle?.stubContractWitnesses?.[task.id]?.sha256 !== origin.witness.sha256) {
+      if (!origin?.witness) {
         throw new RecoveryAnchorIntegrityError(`No matching pinned signature witness for historical stub ${task.id} on a changed tree. ` +
           'Preserve the original verified tree, configure oracle.stubContractWitnesses before verifying the stub, or use staged scheduling at a verified boundary.');
       }
@@ -1093,7 +1097,7 @@ export function buildSyncEpochFlow(
           return;
         }
         const baselineTree = await c.context.targetChanges.captureSnapshotTree();
-        const baselineGitFp = await c.context.targetChanges.captureGitMetadataFingerprint();
+        const baselineGitFp = await c.context.targetChanges.captureGitMetadataFingerprint({ logicalIndex: !stateBeforeEpoch.verifiedEpochAnchor && e === 0 });
         if (
           !stateBeforeEpoch.verifiedEpochAnchor &&
           e === 0 &&
@@ -2467,7 +2471,7 @@ export function buildSyncEpochFlow(
               }
             }
             const journalAfterPublish = await c.context.targetChanges.getJournalEntry(targetChangeScope);
-            const verifiedGitFp = await c.context.targetChanges.captureGitMetadataFingerprint();
+            const verifiedGitFp = await c.context.targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
             await c.context.checkpoint.recordVerifiedEpochAnchor({
               epochIndex: e,
               treeOid: accepted.candidateTree,

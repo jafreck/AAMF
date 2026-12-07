@@ -8,7 +8,7 @@ import pLimit from 'p-limit';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { MigrationConfigSchema } from '../../../src/config/schema.js';
 import { CheckpointManager, computeEpochPlanFingerprint } from '../../../src/core/checkpoint.js';
-import { epochPlanSettings } from '../../../src/core/epoch-plan-settings.js';
+import { epochPlanSettings, stubVerifierRegistrations } from '../../../src/core/epoch-plan-settings.js';
 import { TargetChangeSetManager } from '../../../src/core/target-change-set.js';
 import { buildRuntimePaths } from '../../../src/core/runtime-paths.js';
 import { ProgressWriter } from '../../../src/core/progress.js';
@@ -200,6 +200,7 @@ async function saveFixturePlan(ctx: MigrationFlowContext) {
   const state = ctx.checkpoint.getState();
   state.frozenEpochPlanMetadata ??= {
     version: 1, planFingerprint: computeEpochPlanFingerprint(state.frozenEpochPlan!),
+    stubVerifierRegistrationsV1: stubVerifierRegistrations(ctx.config),
     semanticSettings: epochPlanSettings(ctx.config), updatedAt: new Date().toISOString(),
   };
   await ctx.checkpoint.save(state);
@@ -307,11 +308,22 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(before.completedTasks).toEqual(['good']);
     expect(before.blockedTasks.sort()).toEqual(['bad', 'child', 'tail']);
     expect(before.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds.some(id => /\/epoch-[12]-/.test(id))).toBe(false);
+    const recorded = before.verifiedEpochAnchor!.gitFingerprint!;
+    expect(recorded.indexEntriesV1).toBeTruthy();
+    expect(execFileSync('git', ['status', '--porcelain'], {
+      cwd: fx.targetDir, env: { ...process.env, GIT_OPTIONAL_LOCKS: '1' }, encoding: 'utf8',
+    })).toBe('');
+    const refreshed = await fx.targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
+    expect(refreshed.indexSha256).not.toBe(recorded.indexSha256);
+    expect(refreshed.indexEntriesV1).toBe(recorded.indexEntriesV1);
+    await rt.initialize({ configPath: original, resume: 'epoch', stopAtEpochBoundary: true, silentConsole: true });
+    expect((await rt.run()).status).toBe('paused-at-boundary');
     fx.config.pipeline.migration.epochs.levelsPerSync = 3;
     const next = join(fx.root, 'next.json');
     await writeFile(next, JSON.stringify(fx.config));
     await rt.initialize({ configPath: next, stateOnly: true, silentConsole: true });
     const preview = await rt.previewEpochCutover();
+    expect((await fx.targetChanges.captureGitMetadataFingerprint()).indexSha256).toBe(refreshed.indexSha256);
     expect(preview).toMatchObject({ safe: true, cutoverFromEpoch: 1 });
     expect(preview.replannedSuffix.flatMap(e => e.taskIds).sort()).toEqual(['child', 'sibling', 'tail']);
     expect((await rt.applyEpochCutover()).applied).toBe(true);

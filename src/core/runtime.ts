@@ -27,7 +27,7 @@ import { ContextBuilder } from '../agents/context-builder.js';
 import { MetricsCollector } from '../observability/metrics-collector.js';
 import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
-import { assertFrozenExecutionSettings, confirmLegacyEpochSettings } from './epoch-plan-settings.js';
+import { assertFrozenExecutionSettings, confirmLegacyEpochSettings, validateEpochMetadata } from './epoch-plan-settings.js';
 import { TransitionSetupError } from './checked-tree-transition.js';
 import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
 import { checkLegacyStubSeal, validateRecoveredEpoch } from './epoch-seal.js';
@@ -395,8 +395,11 @@ export class MigrationRuntime {
       confirmLegacyEpochSettings(this.config, stored);
       await this.checkpoint.save(stored);
     }
-    if (this.resume && !this.stopAtEpochBoundary && this.checkpoint.getState().frozenEpochPlanMetadata) {
-      assertFrozenExecutionSettings(this.config, this.checkpoint.getState());
+    if (this.resume && !this.stopAtEpochBoundary) {
+      const stored = this.checkpoint.getState();
+      if (stored.frozenEpochPlanMetadata || (stored.frozenEpochPlan?.length && this.config.pipeline.migration.epochs.scheduler === 'ready-dag')) {
+        assertFrozenExecutionSettings(this.config, stored);
+      }
     }
     if (startupTargetChanges) {
       const wal = await startupTargetChanges.inspectPending();
@@ -572,8 +575,12 @@ export class MigrationRuntime {
       const isFullPhase4Epoch = Boolean(fullPhase4EpochMatch);
       if (fullPhase4EpochMatch) {
         const stored = this.checkpoint.getState();
+        const epoch = Number(fullPhase4EpochMatch[1]), metadata = stored.frozenEpochPlanMetadata;
+        const settings = metadata?.prefixSettings?.[epoch] ?? metadata?.semanticSettings;
+        const readyDag = (settings?.scheduler ?? this.config.pipeline.migration.epochs.scheduler) === 'ready-dag';
+        if (this.stopAtEpochBoundary && readyDag && metadata) validateEpochMetadata(stored);
         await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, join(this.paths.artifactsPlanningDir, 'tasks-merged.json'));
-        validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, Number(fullPhase4EpochMatch[1]), this.config.pipeline.migration.epochs.scheduler === 'ready-dag');
+        validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, epoch, readyDag);
       }
       if (
         recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&
@@ -668,7 +675,7 @@ export class MigrationRuntime {
               : cpState.verifiedEpochAnchor?.planFingerprint ?? cpState.openEpochRecovery?.planFingerprint;
             const candidateTree = recoveredBeforeLoad.entry.candidateTree;
             if (planFingerprint && candidateTree) {
-              const verifiedGitFp = await targetChanges.captureGitMetadataFingerprint();
+              const verifiedGitFp = await targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
               await this.checkpoint.recordVerifiedEpochAnchor({
                 epochIndex: Number(fullPhase4EpochMatch![1]),
                 treeOid: candidateTree,
@@ -708,11 +715,12 @@ export class MigrationRuntime {
     if (this.stopAtEpochBoundary) {
       const stopped = this.checkpoint.getState();
       const anchor = stopped.verifiedEpochAnchor;
-      if (!anchor?.gitFingerprint || stopped.openEpochRecovery || await targetChanges.inspectPending() ||
-          !await targetChanges.matchesSnapshotTree(anchor.treeOid) || await targetChanges.hasStagedGitChanges()) {
+      if (!anchor?.gitFingerprint || (anchor.publishedCommitSha && anchor.publishedCommitSha !== anchor.gitFingerprint.headSha) ||
+          stopped.openEpochRecovery || await targetChanges.inspectPending() || !await targetChanges.matchesSnapshotTree(anchor.treeOid) ||
+          await targetChanges.hasStagedGitChanges()) {
         throw new RecoveryAnchorIntegrityError('Could not prove a released epoch boundary; no suffix was dispatched.');
       }
-      await targetChanges.assertGitMetadataUnchanged('stopped epoch boundary', anchor.gitFingerprint);
+      await targetChanges.assertReleasedGitMetadata('stopped epoch boundary', anchor.gitFingerprint);
       this.logger.info(`Stopped at verified epoch boundary ${anchor.epochIndex}; no suffix tasks were dispatched.`);
       return {
         status: 'paused-at-boundary', success: false, projectName: this.config.projectName, phases: [],

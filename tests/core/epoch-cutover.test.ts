@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { MigrationRuntime } from '../../src/core/runtime.js';
 import { loadConfig } from '../../src/config/loader.js';
-import { epochPlanSettings } from '../../src/core/epoch-plan-settings.js';
+import { epochPlanSettings, stubVerifierRegistrations } from '../../src/core/epoch-plan-settings.js';
 import {
   CheckpointManager,
   computeEpochPlanFingerprint,
@@ -137,7 +137,7 @@ async function setupCutoverFixture(options: {
   const checkpoint = new CheckpointManager(paths.root, logger);
   const targetChanges = new TargetChangeSetManager(targetDir, paths.stateDir, logger);
   const verifiedTreeOid = await targetChanges.captureSnapshotTree();
-  const verifiedGitFp = await targetChanges.captureGitMetadataFingerprint();
+  const verifiedGitFp = await targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
 
   // Original frozen plan (levelsPerSync=1, staged): 4 epochs (0: [t0], 1: [t1], 2: [t2, t4], 3: [t3])
   const initialPlan: FrozenEpochPlanEntry[] = options.orderedSuffix ? [
@@ -166,6 +166,7 @@ async function setupCutoverFixture(options: {
         updatedAt: '2026-01-01T00:01:00.000Z',
         completedExecutionIds: [
           `${SYNC_EPOCH_FLOW_ID}/epoch-0-start`,
+          `${SYNC_EPOCH_FLOW_ID}/epoch-0-tasks-batch-0-accept`,
           `${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`,
         ],
         outputs: { 'epoch-0-commit': 'ok' },
@@ -177,6 +178,7 @@ async function setupCutoverFixture(options: {
     st.frozenEpochPlanMetadata = {
       version: 1,
       planFingerprint: initialFp,
+      stubVerifierRegistrationsV1: {},
       semanticSettings: {
         ...epochPlanSettings(await loadConfig(configPath)),
         scheduler: 'staged',
@@ -366,6 +368,82 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
     const missing = await image(fx.paths.root);
     expect((await rt.previewEpochCutover()).blockingReasons.join()).toContain('missing or corrupt');
     expect(await image(fx.paths.root)).toEqual(missing);
+  });
+
+  it.each(['cache-only', 'index-only', 'intent-to-add', 'assume-unchanged', 'legacy-raw'] as const)(
+    'uses read-only logical staging at a released boundary; handles %s', async kind => {
+      const fx = await setupCutoverFixture({});
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: fx.targetDir });
+      const reencode = async () => git('update-index', '--index-version', (await readFile(join(fx.targetDir, '.git/index'))).readUInt32BE(4) === 4 ? '2' : '4');
+      if (kind === 'legacy-raw') {
+        const state = fx.checkpoint.getState();
+        delete state.verifiedEpochAnchor!.gitFingerprint!.indexEntriesV1;
+        await fx.checkpoint.save(state);
+      }
+      if (kind === 'index-only') git('rm', '--cached', 'src/t0.rs');
+      else if (kind === 'intent-to-add') {
+        await writeFile(join(fx.targetDir, 'operator'), '');
+        git('add', '-N', 'operator');
+      } else if (kind === 'assume-unchanged') git('update-index', '--assume-unchanged', 'src/t0.rs');
+      else await reencode();
+      const now = await fx.targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
+      expect(now.indexSha256).not.toBe(fx.verifiedGitFp.indexSha256);
+      expect(now.indexEntriesV1 === fx.verifiedGitFp.indexEntriesV1).toBe(kind === 'cache-only' || kind === 'legacy-raw');
+      const rt = new MigrationRuntime();
+      await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
+      const target = await image(fx.targetDir), state = await image(fx.paths.root);
+      const preview = await rt.previewEpochCutover();
+      expect(preview.safe).toBe(kind === 'cache-only');
+      expect(await image(fx.targetDir)).toEqual(target);
+      expect(await image(fx.paths.root)).toEqual(state);
+      if (kind === 'cache-only') {
+        expect((await rt.applyEpochCutover()).applied).toBe(true);
+        await fx.targetChanges.begin('active-control');
+        await reencode();
+        await expect(fx.targetChanges.recoverPending()).rejects.toThrow(/Git index was modified/);
+        expect((await fx.targetChanges.inspectPending())?.status).toBe('active');
+      } else {
+        if (kind === 'legacy-raw') expect(preview.blockingReasons.join()).toMatch(/Legacy raw Git index/);
+        await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
+        await rt.initialize({ configPath: fx.configPath, resume: 'epoch', stopAtEpochBoundary: true, silentConsole: true });
+        await expect(rt.run()).rejects.toThrow(/Git index|released epoch boundary/);
+        expect(await image(fx.targetDir)).toEqual(target);
+      }
+    });
+
+  it('changes verifier registrations only for untouched tasks, preserving historical contract evidence', async () => {
+    const fx = await setupCutoverFixture({});
+    const config = structuredClone(await loadConfig(fx.configPath));
+    const prior = { program: 'prior.mjs', sha256: '1'.repeat(64) }, next = { program: 'next.mjs', sha256: '2'.repeat(64) };
+    config.oracle = { stubContractWitnesses: { t0: prior, t1: prior } };
+    const st = fx.checkpoint.getState(), meta = st.frozenEpochPlanMetadata!;
+    meta.semanticSettings = epochPlanSettings(config);
+    meta.stubVerifierRegistrationsV1 = stubVerifierRegistrations(config);
+    const historical = { taskId: 't0', originTreeOid: fx.verifiedTreeOid, witness: { sha256: prior.sha256, modules: { 'src/t0.rs': { f: 'fn()' } } } };
+    st.verifiedEpochAnchor!.stubContracts = { t0: historical };
+    await fx.checkpoint.save(st);
+    const rt = new MigrationRuntime();
+    const preview = async () => {
+      await writeFile(fx.configPath, JSON.stringify(config));
+      await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
+      return rt.previewEpochCutover();
+    };
+    for (const changedPrefix of [undefined, next]) {
+      config.oracle.stubContractWitnesses = { ...(changedPrefix ? { t0: changedPrefix } : {}), t1: next };
+      expect((await preview()).blockingReasons.join()).toMatch(/t0 outside the untouched suffix/);
+      await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
+    }
+    config.oracle.stubContractWitnesses = { t1: next, t0: prior };
+    expect((await preview()).safe).toBe(true);
+    expect((await rt.applyEpochCutover()).applied).toBe(true);
+    const joined = (await fx.checkpoint.inspectPrimary())!;
+    expect(joined.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toEqual({ t0: prior.sha256, t1: next.sha256 });
+    expect(joined.frozenEpochPlanMetadata?.prefixSettings?.[0]).toEqual(meta.semanticSettings);
+    expect(joined.verifiedEpochAnchor?.stubContracts?.t0).toEqual(historical);
+    delete joined.verifiedEpochAnchor!.stubContracts!.t0!.witness;
+    await fx.checkpoint.save(joined);
+    expect((await rt.previewEpochCutover()).blockingReasons.join()).toMatch(/Recorded verifier for t0 differs from its historical contract/);
+    await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
   });
 
   it.each(['anchor fingerprint', 'metadata fingerprint', 'target identity', 'branch', 'HEAD', 'missing commit proof'])(

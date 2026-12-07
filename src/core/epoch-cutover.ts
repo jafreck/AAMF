@@ -19,7 +19,7 @@ import {
 } from './checkpoint.js';
 import type { RuntimePaths } from './runtime-paths.js';
 import type { TargetChangeSetManager } from './target-change-set.js';
-import { epochPlanSettings, validateEpochMetadata } from './epoch-plan-settings.js';
+import { epochPlanSettings, stubVerifierRegistrations, validateEpochMetadata } from './epoch-plan-settings.js';
 
 export class UnsafeEpochCutoverError extends Error {
   constructor(
@@ -297,7 +297,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     blockingReasons.push(`Cannot inspect transaction journal: ${err instanceof Error ? err.message : String(err)}`);
   }
   try {
-    validateEpochMetadata(state);
+    validateEpochMetadata(state, 'cutover');
     const id = state.migrationIdentity;
     if (state.projectName !== config.projectName || !id || id.sourcePath !== await realpath(config.source.path) ||
         id.targetOutputPath !== await realpath(config.target.outputPath) || id.targetLanguage !== config.target.language ||
@@ -340,7 +340,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     if (!anchor.gitFingerprint || (anchor.publishedCommitSha && anchor.gitFingerprint.headSha !== anchor.publishedCommitSha)) {
       blockingReasons.push('Verified anchor has no matching target Git identity.');
     } else {
-      try { await targetChanges.assertGitMetadataUnchanged('cutover boundary', anchor.gitFingerprint); }
+      try { await targetChanges.assertReleasedGitMetadata('cutover boundary', anchor.gitFingerprint); }
       catch (err) { blockingReasons.push(err instanceof Error ? err.message : String(err)); }
     }
     if (!(await targetChanges.hasTreeObject(anchor.treeOid))) {
@@ -360,6 +360,13 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     .map(e => ({ index: e.index, levels: [...e.levels], taskIds: [...e.taskIds] }));
 
   const suffixTaskIdSet = new Set(previousSuffix.flatMap(e => e.taskIds));
+  const previousVerifiers = new Map(Object.entries(state.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1 ?? {}));
+  const nextVerifiers = new Map(Object.entries(stubVerifierRegistrations(config)));
+  for (const id of new Set([...previousVerifiers.keys(), ...nextVerifiers.keys()])) {
+    if (!suffixTaskIdSet.has(id) && previousVerifiers.get(id) !== nextVerifiers.get(id)) {
+      blockingReasons.push(`Cannot change the stub verifier for ${id} outside the untouched suffix; preserve its frozen registration.`);
+    }
+  }
   const suffixTasks = sortedTasks.filter(t => suffixTaskIdSet.has(t.id));
 
   const targetSettings = epochPlanSettings(config);
@@ -452,7 +459,7 @@ export async function applyEpochCutover(options: CutoverInputs): Promise<EpochCu
     throw new UnsafeEpochCutoverError(preview.blockingReasons, preview.remediationSteps);
   }
 
-  const oldMetadata = validateEpochMetadata(state);
+  const oldMetadata = validateEpochMetadata(state, 'cutover');
   const targetSettings = epochPlanSettings(options.config);
   const now = new Date().toISOString();
 
@@ -477,6 +484,7 @@ export async function applyEpochCutover(options: CutoverInputs): Promise<EpochCu
     version: preview.nextVersion,
     planFingerprint: preview.after.planFingerprint,
     semanticSettings: targetSettings,
+    stubVerifierRegistrationsV1: stubVerifierRegistrations(options.config),
     prefixSettings: preview.preservedPrefix.map(e => oldMetadata.prefixSettings?.[e.index] ?? oldMetadata.semanticSettings),
     cutoverFromEpoch: preview.cutoverFromEpoch,
     updatedAt: now,

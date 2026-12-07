@@ -81,6 +81,8 @@ export interface FrozenEpochPlanMetadata {
   version: number;
   planFingerprint: string;
   semanticSettings: EpochPlanSemanticSettings;
+  /** Serialized once for the joined plan; prefix registrations cannot be changed by a suffix cutover. */
+  stubVerifierRegistrationsV1: Record<string, string>;
   prefixSettings?: EpochPlanSemanticSettings[];
   cutoverFromEpoch?: number;
   updatedAt: string;

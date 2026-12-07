@@ -636,7 +636,7 @@ export class TargetChangeSetManager {
       if (entry.status !== 'accepted' || !pinned || pinned.id !== publicationId || !/^[a-f0-9]{64}$/.test(after)) {
         throw new RecoveryAnchorIntegrityError(`No matching immutable publication for refreshed index in ${scopeId}.`);
       }
-      await writeJson(this.journalPath(scopeId), { ...entry, publication: { ...entry.publication!,
+      await this.writeJournal({ ...entry, publication: { ...entry.publication!,
         prepared: { ...pinned, installation: { before, after } } } });
     } else if ((completionRef && !entry.completionRef) || options.preparedPublication) {
       if (options.preparedPublication && (entry.status !== 'accepted' || !entry.publication || entry.publication.prepared)) {
@@ -1559,13 +1559,14 @@ export class TargetChangeSetManager {
   async hasStagedGitChanges(): Promise<boolean> {
     const fp = await this.captureGitMetadataFingerprint();
     if (!fp.isGitRepo) return false;
-    const staged = await runGitProcess(['diff', '--cached', '--name-only'], {
-      cwd: this.targetRoot,
+    const staged = await runGitProcess(['--no-optional-locks', '-c', 'core.fsmonitor=false', 'diff', '--cached', '--no-ext-diff',
+      '--no-textconv', '--ita-visible-in-index', '--ignore-submodules=none', '--name-only', '-z', '--'], {
+      cwd: this.targetRoot, env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
     });
     if (staged.exitCode !== 0) {
       return true;
     }
-    return staged.stdout.toString('utf-8').trim().length > 0;
+    return staged.stdout.length > 0;
   }
 
   /** Verify target Git metadata did not change unexpectedly during an active transaction. */
@@ -1574,7 +1575,17 @@ export class TargetChangeSetManager {
     baseline: TargetGitFingerprint | undefined,
   ): Promise<void> {
     if (!baseline) return;
-    const current = await this.captureGitMetadataFingerprint();
+    this.compareGitMetadata(scopeId, baseline, await this.captureGitMetadataFingerprint(), false);
+  }
+
+  /** Only released, clean boundaries can substitute logical staging for raw
+   * index identity. An older anchor with no logical evidence stays byte-strict. */
+  async assertReleasedGitMetadata(scopeId: string, baseline: TargetGitFingerprint): Promise<void> {
+    const current = await this.captureGitMetadataFingerprint({ logicalIndex: baseline.indexEntriesV1 !== undefined });
+    this.compareGitMetadata(scopeId, baseline, current, true);
+  }
+
+  private compareGitMetadata(scopeId: string, baseline: TargetGitFingerprint, current: TargetGitFingerprint, released: boolean): void {
     const diffs: string[] = [];
     if (baseline.isGitRepo !== current.isGitRepo) {
       diffs.push(`isGitRepo changed (${baseline.isGitRepo} -> ${current.isGitRepo})`);
@@ -1585,8 +1596,9 @@ export class TargetChangeSetManager {
       if (baseline.headSha !== current.headSha) {
         diffs.push(`HEAD commit changed (${baseline.headSha} -> ${current.headSha})`);
       }
-      if (baseline.indexSha256 !== current.indexSha256) {
-        diffs.push('Git index was modified');
+      const compareEntries = released && baseline.indexEntriesV1 !== undefined;
+      if (compareEntries ? baseline.indexEntriesV1 !== current.indexEntriesV1 : baseline.indexSha256 !== current.indexSha256) {
+        diffs.push(released && !compareEntries ? 'Legacy raw Git index differs; no recorded logical staging proof' : 'Git index was modified');
       }
       if (baseline.refsSha256 !== current.refsSha256) {
         diffs.push('Git refs were modified');
