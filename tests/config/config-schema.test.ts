@@ -69,6 +69,7 @@ describe('MigrationConfigSchema', () => {
       migration: {
         mode: 'sync-epoch',
         epochs: {
+          scheduler: 'staged',
           levelsPerSync: 2,
           testEveryNEpochs: 2,
           preferCompilationUnitClosure: true,

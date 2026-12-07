@@ -86,6 +86,7 @@ describe('Config Loader', () => {
     expect(config.execution.commandTimeout).toBe(300_000);
     expect(config.pipeline.migration.mode).toBe('sync-epoch');
     expect(config.pipeline.migration.epochs).toEqual({
+      scheduler: 'staged',
       levelsPerSync: 2,
       testEveryNEpochs: 2,
       preferCompilationUnitClosure: true,
@@ -126,6 +127,7 @@ describe('Config Loader', () => {
     expect(config.target.outputPath).toBe(join(tempDir, 'relative-out'));
     expect(config.pipeline.migration.mode).toBe('sync-epoch');
     expect(config.pipeline.migration.epochs).toEqual({
+      scheduler: 'staged',
       levelsPerSync: 1,
       testEveryNEpochs: 1,
       preferCompilationUnitClosure: false,

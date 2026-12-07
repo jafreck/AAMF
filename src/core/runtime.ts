@@ -29,6 +29,7 @@ import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
 import { TransitionSetupError } from './checked-tree-transition.js';
 import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
+import { checkLegacyStubSeal, validateRecoveredEpoch } from './epoch-seal.js';
 import { FlowRunner, type FlowLifecycleEvent, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
 import {
   createMigrationFlow,
@@ -536,6 +537,11 @@ export class MigrationRuntime {
       const isMidEpochBatch = Boolean(midEpochBatchMatch);
       const isMidEpochTask = Boolean(midEpochTaskMatch);
       const isFullPhase4Epoch = Boolean(fullPhase4EpochMatch);
+      if (fullPhase4EpochMatch) {
+        const stored = this.checkpoint.getState();
+        await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, join(this.paths.artifactsPlanningDir, 'tasks-merged.json'));
+        validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, Number(fullPhase4EpochMatch[1]), this.config.pipeline.migration.epochs.scheduler === 'ready-dag');
+      }
       if (
         recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&
         recoveredBeforeLoad.entry.publication?.required
@@ -956,6 +962,9 @@ export class MigrationRuntime {
 
     let status = `\nProject: ${state.projectName}\n`;
     status += `Phase: ${currentPhase}/${MAX_PHASE}\n`;
+    if (this.config.pipeline?.migration?.mode === 'sync-epoch') {
+      status += `Phase 4 Scheduler: ${this.config.pipeline.migration.epochs.scheduler}\n`;
+    }
     status += `Completed Phases: ${completedPhases.join(', ') || 'none'}\n`;
     status += `Completed Tasks: ${state.completedTasks.length}\n`;
     status += `Failed Tasks: ${state.failedTasks.length}\n`;

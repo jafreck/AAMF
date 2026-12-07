@@ -187,7 +187,16 @@ Whole-target oracle verification (`policyCommand`, `verifyCommand`, `differentia
 | `oracle.verifyCommand` | `string` | — | Command executed in `target.outputPath` at the end of Phase 5 (and post-Phase-7) to verify migrated code against golden fixtures. |
 | `oracle.differentialCommand` | `string` | — | Command executed in the config directory (`projectRoot`) at the end of Phase 5 (and post-Phase-7) comparing source vs. target directly (exits `0` on match). |
 | `oracle.unitVerifyCommands` | `Record<string, string>` | — | Optional map from compilation-unit ID to a verification command executed in `target.outputPath` (with `AAMF_UNIT_ID`) in Phase 4 as soon as all tasks for that unit complete, before transaction acceptance. |
+| `oracle.stubContractWitnesses` | `Record<taskId, { program, sha256 }>` | — | Optional **ready-DAG** compiler/consumer witnesses for `[stubs]` tasks. `program` is a trusted standalone Node ES module (path relative to the config directory or absolute), outside the managed target and AAMF state. `sha256` pins the exact program bytes. No effect on staged scheduling. |
 | `oracle.timeout` | `integer (≥1)` | `execution.commandTimeout` | Timeout in ms for oracle commands (falls back to `agent.timeout` when `commandTimeout` is `0`). |
+
+**Stub signature evidence.** Configure a witness **before the stub is integrated** when later work must preserve its API on a changed tree. The verifier runs privately on the exact target image with `AAMF_STUB_TASK_ID`, `AAMF_TARGET_PATH` and `AAMF_STUB_MODULES` (JSON array of target-relative owned/facade modules). Use an operator-maintained compiler or frozen consumer that checks the required public exports, overloads, re-exports and their resolved transitive types; never derive the answer from a candidate-supplied script or a prose report. Exit nonzero on compilation or contract failure. Emit one JSON object on stdout, for example:
+
+```json
+{"version":1,"taskId":"task-017","modules":{"src/api.ts":{"value:a":"(value: string) => number"}}}
+```
+
+Report every declared module and a stable compiler-backed signature for each required export. AAMF pins the original report and verifies all original names/signatures on later images; additional compatible exports are allowed. It also runs a configured build privately and rejects managed source changes by either check. A plain green build, unchanged owned file, or missing/changed witness is **not** evidence on a changed tree. Without a trustworthy witness, keep using the identical verified image or choose staged execution at a verified boundary. The program and the toolchain it calls are trusted operator inputs.
 
 #### Agent (`agent`)
 
@@ -289,6 +298,7 @@ Phase-specific policies and optional phase toggles across Phases 1–7.
 | `pipeline.maxLinesPerTask` | `integer` | `1000` | Maximum source lines per clustered migration task (Phases 1 & 3). |
 | `pipeline.interfaceContracts.enabled` | `boolean` | `false` | Enable optional Phase 3.5 compiled per-unit target interface contracts (`interface-contract-designer`) after target scaffolding. |
 | `pipeline.migration.mode` | `'sync-epoch' \| 'per-task'` | `'sync-epoch'` | Phase 4 scheduler policy (`sync-epoch` for parallel generation + quiescent barriers; `per-task` for serial per-task transactions). |
+| `pipeline.migration.epochs.scheduler` | `'staged' \| 'ready-dag'` | `'staged'` | Intra-epoch task scheduler for `sync-epoch` mode. `'staged'` (default) runs topological sub-levels in non-overlapping batches; `'ready-dag'` opts into Cadre's `concurrentNodes: true` DAG execution with explicit integrated-predecessor edges, isolated task workspaces, and deterministic single-writer integration while preserving epoch/unit barriers and single-commit epoch closure. **Backend isolation requirement:** currently supported on `copilot` in `tool-restricted-no-shell` mode (`--allow-all-paths` disabled, shell tools excluded/denied, shared target KB stripped); `claude-code` and unsandboxed shell backends fail closed because Cadre does not wrap CLI subprocesses in an OS sandbox. |
 | `pipeline.migration.epochs.levelsPerSync` | `integer (1–10)` | `2` | Topological levels merged per sync-epoch (`1` for per-level barriers). |
 | `pipeline.migration.epochs.testEveryNEpochs` | `integer (≥1)` | `2` | Run full test command every N epochs (`1` to test every epoch; final epoch always runs tests). |
 | `pipeline.migration.epochs.preferCompilationUnitClosure` | `boolean` | `true` | Expand epoch boundaries to keep compilation units intact when dependency order allows. |
