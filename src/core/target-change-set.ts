@@ -144,6 +144,8 @@ export interface TransactionJournalEntry {
     validationPaths?: string[];
     revalidatedReceiptIds?: string[];
     historicalTaskIds?: string[];
+    /** Not certified on intendedTree: consumers and the seal must discharge these checks. */
+    deferredHistoricalTaskIds?: string[];
     kind: 'task' | 'repair';
     epochIndex: number;
     planFingerprint: string;
@@ -176,6 +178,8 @@ export interface TransactionAcceptResult {
 }
 
 export interface EpochSeal {
+  /** Exact managed tree on which the configured whole-workspace test suite passed. */
+  workspaceRegression?: { treeOid: string; taskIds: string[] };
   stubContractChecks?: Record<string, { originTreeOid: string; verifierSha256?: string }>;
   epochIndex: number;
   planFingerprint: string;

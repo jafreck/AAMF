@@ -10,6 +10,7 @@ import {
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
 import { IsolatedWorkspaceManager } from '../../src/core/isolated-workspace.js';
 import { SingleWriterIntegrator, checkpointProvisionalAcceptance, type IntegrationCandidate } from '../../src/core/single-writer-integrator.js';
+import { EpochContractScope } from '../../src/core/epoch-history.js';
 import fs from 'node:fs/promises';
 import {
   WorkspaceIsolationError,
@@ -341,6 +342,67 @@ describe('Isolated task workspaces & single-writer integration', () => {
 
     await wsA.cleanup();
     await wsB.cleanup();
+  });
+
+  it('promotes a sibling while private validation is held, then checks the slow candidate against the new head', { timeout: 20_000 }, async () => {
+    const fx = await setupFixture();
+    const make = async (id: string) => {
+      const ws = await fx.workspaces.createWorkspace(id, fx.baseTreeOid);
+      await writeFile(join(ws.targetDir, id), id);
+      return { taskId: id, epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid,
+        candidateTreeOid: await ws.captureTree(), ownership: { taskId: id, declaredTargetFiles: [id] }, executionRefs: [] };
+    };
+    const [seed, slow, fast] = await Promise.all(['seed', 'slow', 'fast'].map(make));
+    expect((await fx.integrator.integrate({ ...seed!, verifiedReadPaths: ['seed'] })).status).toBe('integrated');
+    const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    const images: boolean[] = [];
+    const slowResult = fx.integrator.integrate({ ...slow!, revalidateCombinedTree: async (_tree, dir) => {
+      const hasFast = await fileExists(join(dir, 'fast'));
+      images.push(hasFast); started.resolve();
+      await finish.promise;
+      return { ok: !hasFast, error: 'fast changed the validation result' };
+    } });
+    await started.promise;
+    const fastResult = fx.integrator.integrate({ ...fast!, verifiedReadPaths: ['fast'] });
+    try {
+      await vi.waitFor(() => expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toContain('fast'), { timeout: 5000 });
+    } finally { finish.resolve(); }
+    expect((await fastResult).status).toBe('integrated');
+    expect((await slowResult).status).toBe('stale-revalidation-failed');
+    expect(images).toEqual([false, true]);
+    expect(await fileExists(join(fx.targetDir, 'slow'))).toBe(false);
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['fast', 'seed']);
+  });
+
+  it.each(['src/lib.rs', 'src'])('carries a bounded proof across epochs but rechecks an unwritten verified input: %s', async verifiedInput => {
+    const fx = await setupFixture();
+    const epochs = [{ index: 0, levels: [0], taskIds: ['A'] }, { index: 1, levels: [1], taskIds: ['B','C'] }];
+    const fp = computeEpochPlanFingerprint(epochs);
+    fx.checkpoint.getState().frozenEpochPlan = epochs;
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: fp, epochBaselineTreeOid: fx.baseTreeOid });
+    const scope = new EpochContractScope(['A', 'B', 'C'].map((id, i) => ({ id, name: id, dependencies: [], targetFiles: [i === 2 ? 'src/lib.rs' : id] })), fx.targetDir);
+    const integrator = new SingleWriterIntegrator(fx.targetDir, fx.stateDir, fx.targetChanges, fx.checkpoint, scope);
+    const propose = async (id: string, file: string, epoch: number, check?: IntegrationCandidate['revalidateHistoricalTask']) => {
+      const base = fx.checkpoint.getState().openEpochRecovery!.integratedTreeOid;
+      const ws = await fx.workspaces.createWorkspace(id, base);
+      await writeFile(join(ws.targetDir, file), id);
+      return integrator.integrate({ taskId: id, epochIndex: epoch, planFingerprint: fp, executionRefs: [], baseTreeOid: base,
+        candidateTreeOid: await ws.captureTree(), verifiedReadPaths: id === 'A' ? [verifiedInput] : [file],
+        ownership: { taskId: id, declaredTargetFiles: [file] }, revalidateHistoricalTask: check });
+    };
+    expect((await propose('A', 'A', 0)).status).toBe('integrated');
+    const anchor = fx.checkpoint.getState().openEpochRecovery!.integratedTreeOid;
+    await fx.checkpoint.completeTasks([{ taskId: 'A' }]);
+    await fx.checkpoint.recordVerifiedEpochAnchor({ epochIndex: 0, planFingerprint: fp, treeOid: anchor, recordedAt: new Date().toISOString() });
+    await fx.checkpoint.load('iso-test', { readOnly: true });
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 1, planFingerprint: fp, epochBaselineTreeOid: anchor });
+    const check = vi.fn(async () => false);
+    expect((await propose('B', 'B', 1, check)).status).toBe('integrated');
+    expect(check).not.toHaveBeenCalled();
+    expect(fx.checkpoint.getState().openEpochRecovery?.historicalValidation?.taskIds).toEqual(['A']);
+    expect((await propose('C', 'src/lib.rs', 1, check)).status).toBe('stale-revalidation-failed');
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(await readFile(join(fx.targetDir, 'src/lib.rs'), 'utf8')).toBe('// base lib\n');
   });
 
   it('rejects conflicting concurrent writes (no last-writer-wins), out-of-scope writes, unknown ownership, and failed stale revalidation', async () => {

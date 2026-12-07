@@ -129,11 +129,12 @@ Phase 4 supports two scheduler policies via `pipeline.migration.mode`:
 
 - **`sync-epoch` (default):** Groups consecutive topological levels into epochs (`pipeline.migration.epochs.levelsPerSync`), optionally expanding boundaries to keep compilation units intact (`preferCompilationUnitClosure`). Inside each epoch:
   1. Snapshot baseline into the shadow-Git store.
-  2. Run non-overlapping task batches in parallel (up to `execution.maxParallelAgents`).
+  2. Run non-overlapping task batches in parallel (up to `execution.maxParallelAgents`). With `epochs.scheduler: "ready-dag"`, workers prepare and validate private snapshots concurrently. One writer promotes each checked candidate and records its receipt before releasing dependents; if another worker advanced the epoch, the candidate is rechecked on the new base.
   3. At the exclusive quiescent barrier, run minor parity repasses, formatting, build/lint, and tests (every `testEveryNEpochs` epochs and on the final epoch).
   4. On validation failure, run bounded recovery iterations up to `pipeline.migration.epochs.maxConvergenceIterations` (`0` = unlimited).
   5. Durably accept the validated tree, update `kb-target.db`, optionally publish a Git commit of only the accepted change set, and checkpoint completion.
   - Set `levelsPerSync: 1`, `testEveryNEpochs: 1`, and `preferCompilationUnitClosure: false` for strict single-level barrier validation.
+  - Ready-DAG keeps earlier epochs accepted. An edit to a historical implementation, facade, or known input rechecks the affected contracts, not every earlier task. See [ready-DAG validation and recovery](docs/configuration.md#change-scheduling-for-an-existing-phase-4-run) for handling unknown inputs.
 - **`per-task`:** Runs one serial transaction and validation boundary per task (format → build → lint → parity → unit tests → target re-index → accept/commit) in topological order. Useful for fine-grained debugging.
 
 ---

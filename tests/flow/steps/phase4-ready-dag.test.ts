@@ -276,6 +276,170 @@ async function resumeThroughStartup(fx: Fixture, resume: 'integrated' | 'epoch')
 }
 
 describe('Phase 4 opt-in ready-dag scheduler', () => {
+  it.each(['workspace', 'no-suite', 'suite-mutates-source'])('does not re-run independent sealed tasks per promotion (%s)', { timeout: 25_000 }, async mode => {
+    const pastTrees: string[] = [];
+    const tasks = ['past', 'one', 'two', 'three', 'tail'].map((id, i, ids) => ({
+      ...makeTask(id, `src/${id}.rs`, i > 1 ? [ids[i - 1]!] : []), compilationUnit: i === 0 ? 'prior' : 'next',
+    }));
+    const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') await writeFile(join(privateDir(inv, fx.targetDir), `src/${inv.workItemId}.rs`), inv.workItemId);
+      if (inv.agent === 'parity-verifier' && inv.workItemId === 'past') {
+        pastTrees.push((await readdir(join(privateDir(inv, fx.targetDir), 'src'))).sort().join(','));
+      }
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    const workspaceTest = mode === 'workspace';
+    const trace = join(fx.root, 'test-commands.log');
+    if (workspaceTest) fx.config.target.unitTestCommand = `echo unit-{unit} >> "${trace}"`;
+    if (mode !== 'no-suite') fx.config.target.testCommand = workspaceTest ? `test -f src/past.rs && echo workspace >> "${trace}"` :
+      'test -f src/past.rs && if test -f src/three.rs; then printf generated > binding; fi';
+    const epochs = [{ index: 0, levels: [0], tasks: tasks.slice(0, 1) }, { index: 1, levels: [1, 2, 3], tasks: tasks.slice(1, 4) },
+      { index: 2, levels: [4], tasks: tasks.slice(4) }];
+    fx.checkpoint.getState().frozenEpochPlan = epochs.map(({ index, levels, tasks: batch }) => ({ index, levels, taskIds: batch.map(t => t.id) }));
+    await saveFixturePlan(fx.ctx);
+    await mkdir(fx.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(fx.ctx.paths.artifactsPlanningDir, 'tasks-merged.json'), JSON.stringify(tasks));
+    const accept = fx.targetChanges.accept.bind(fx.targetChanges);
+    const crash = vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (...args) => {
+      const result = await accept(...args);
+      if (args[0] === 'phase-4-epoch-1') throw new Error('stop after seal');
+      return result;
+    });
+    await expect(new FlowRunner<MigrationFlowContext>().run(buildSyncEpochFlow(fx.ctx, epochs), fx.ctx, computePhase4RunnerOptions(fx.ctx))).rejects.toThrow('stop after seal');
+    crash.mockRestore();
+    expect(pastTrees).toEqual(workspaceTest ? ['lib.rs,past.rs'] : ['lib.rs,past.rs', 'lib.rs,one.rs,past.rs,three.rs,two.rs']);
+    const wal = (await fx.targetChanges.inspectPending())!;
+    if (workspaceTest) {
+      expect((await readFile(trace, 'utf8')).trim().split('\n')).toEqual(['unit-prior', 'unit-next', 'workspace']);
+      expect(wal.epochSeal?.workspaceRegression).toEqual({ treeOid: wal.candidateTree, taskIds: ['past'] });
+      const disk = (await fx.checkpoint.peek())!;
+      const snapshot = disk.subflowCheckpoints!['phase-4']!.snapshot;
+      const key = `${snapshot.flowId}/epoch-1-test-check`;
+      const gate = snapshot.executionOutputs[key];
+      snapshot.executionOutputs[key] = { success: true };
+      await fx.checkpoint.save(disk);
+      await expect(resumeThroughStartup(fx, 'integrated')).rejects.toThrow(/Inconsistent final epoch proof/);
+      expect(gitCommitCount(fx.targetDir)).toBe(2);
+      snapshot.executionOutputs[key] = gate;
+      await fx.checkpoint.save(disk);
+    } else {
+      expect(wal.epochSeal?.workspaceRegression).toBeUndefined();
+      expect(wal.epochSeal?.reverifiedTaskIds).toContain('past');
+    }
+    expect((await resumeThroughStartup(fx, 'integrated')).status).toBe('completed');
+    expect((await fx.checkpoint.peek())?.completedTasks.sort()).toEqual(['one', 'past', 'three', 'two']);
+  });
+
+  it('holds a consumer for uncertain historical reads after a provisional WAL is replayed', { timeout: 20_000 }, async () => {
+    const tasks = [makeTask('A', 'src/a.rs'), makeTask('B', 'src/helper.rs'), makeTask('D', 'src/d.rs', ['A', 'B'])];
+    const dispatched: string[] = [];
+    const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
+      if (inv.agent !== 'code-migrator' && inv.agent !== 'parity-verifier') return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      const dir = privateDir(inv, fx.targetDir);
+      if (inv.agent === 'code-migrator') {
+        dispatched.push(inv.workItemId);
+        await writeFile(join(dir, tasks.find(t => t.id === inv.workItemId)!.targetFiles[0]!), inv.workItemId);
+      }
+      const fails = inv.workItemId === 'A' && inv.agent === 'parity-verifier' && await fileExists(join(dir, 'src/helper.rs'));
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: fails ? 'fail' : 'pass', issues: [], summary: 'ok' });
+    } });
+    const epochs = [{ index: 0, levels: [0], tasks: tasks.slice(0, 1) }, { index: 1, levels: [1, 2], tasks: tasks.slice(1) }];
+    fx.checkpoint.getState().frozenEpochPlan = epochs.map(({ index, levels, tasks: batch }) => ({ index, levels, taskIds: batch.map(t => t.id) }));
+    await saveFixturePlan(fx.ctx);
+    const run = () => new FlowRunner<MigrationFlowContext>().run(buildSyncEpochFlow(fx.ctx, epochs), fx.ctx, computePhase4RunnerOptions(fx.ctx));
+    const accept = fx.targetChanges.accept.bind(fx.targetChanges);
+    const crash = vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (...args) => {
+      const result = await accept(...args);
+      if (args[0] === 'phase-4-epoch-1-task-B') throw new Error('interrupt promotion');
+      return result;
+    });
+    await expect(run()).rejects.toThrow('interrupt promotion');
+    crash.mockRestore();
+    const wal = (await fx.targetChanges.inspectPending())!;
+    expect(wal.provisional).toMatchObject({ historicalTaskIds: [], deferredHistoricalTaskIds: ['A'] });
+    const dir = join(fx.ctx.paths.stateDir, 'transaction-journal'), path = join(dir, (await readdir(dir))[0]!);
+    await writeFile(path, JSON.stringify({ ...wal, provisional: { ...wal.provisional, deferredHistoricalTaskIds: [] } }));
+    await expect(resumeThroughStartup(fx, 'integrated')).rejects.toThrow(/Incomplete historical task validation/);
+    await writeFile(path, JSON.stringify(wal));
+    await resumeThroughStartup(fx, 'integrated');
+    await fx.checkpoint.load(fx.config.projectName);
+    await expect(run()).rejects.toThrow(/Cannot release D: prerequisite A failed/);
+    expect(dispatched).toEqual(['A', 'B']);
+    expect(fx.checkpoint.getState().completedTasks).toEqual(['A']);
+    expect(fx.checkpoint.getState().verifiedEpochAnchor?.epochIndex).toBe(0);
+    expect(gitCommitCount(fx.targetDir)).toBe(2);
+  });
+
+  it.each(['pass', 'fail', 'mutate'])('holds two dependent workers for one pinned workspace regression (%s)', { timeout: 25_000 }, async mode => {
+    const tasks = [makeTask('A', 'src/a.rs'), makeTask('B', 'src/b.rs'),
+      makeTask('C', 'src/c.rs', ['B']), makeTask('D', 'src/d.rs', ['B'])].map(t => ({
+        ...t, compilationUnit: t.id === 'A' ? 'prior' : 'next',
+      }));
+    const dispatched: string[] = [], bothStarted = Promise.withResolvers<void>();
+    let pastCalls = 0;
+    const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') {
+        dispatched.push(inv.workItemId);
+        const dir = privateDir(inv, fx.targetDir);
+        if (['C', 'D'].includes(inv.workItemId)) {
+          expect(await readFile(join(dir, 'src/b.rs'), 'utf8')).toBe('B');
+          if (dispatched.includes('C') && dispatched.includes('D')) bothStarted.resolve();
+          await bothStarted.promise;
+        } else await writeFile(join(dir, `src/${inv.workItemId.toLowerCase()}.rs`), inv.workItemId);
+      }
+      if (inv.agent === 'parity-verifier' && inv.workItemId === 'A') pastCalls++;
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    const log = join(fx.root, 'tested-workspaces');
+    const action = mode === 'pass' ? 'test "$(cat src/b.rs)" = B' : mode === 'fail' ? 'exit 1' : 'echo changed > src/b.rs';
+    fx.config.target.testCommand = `if test -f src/b.rs; then pwd >> "${log}"; ${action}; fi`;
+    await mkdir(fx.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(fx.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
+      { id: 'prior', name: 'prior', dependsOn: [], sourceFiles: ['src/A.c'], targetPath: 'prior' },
+      { id: 'next', name: 'next', dependsOn: ['prior'], sourceFiles: ['src/B.c', 'src/C.c', 'src/D.c'], targetPath: 'next' },
+    ]));
+    const flow = await planWithParent(fx, tasks);
+    expect(fx.checkpoint.getState().frozenEpochPlan?.map(epoch => epoch.taskIds)).toEqual([['A'], ['B', 'C', 'D']]);
+    const run = new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
+    if (mode === 'pass') {
+      expect((await run).status).toBe('completed');
+      expect(dispatched.sort()).toEqual(['A', 'B', 'C', 'D']);
+    } else {
+      await expect(run).rejects.toThrow(mode === 'fail' ? /workspace regression failed/ : /test changed managed files/);
+      expect(dispatched).toEqual(['A', 'B']);
+      expect(fx.checkpoint.getState().verifiedEpochAnchor?.epochIndex).toBe(0);
+    }
+    const privateTests = (await readFile(log, 'utf8')).trim().split('\n').filter(dir => dir.includes('/state/workspaces/'));
+    expect(privateTests).toHaveLength(1);
+    expect(pastCalls).toBe(1);
+    expect(await readFile(join(fx.targetDir, 'src/b.rs'), 'utf8')).toBe('B');
+  });
+
+  it('rechecks sealed facade owners and their consumers, but not unrelated sealed tasks', { timeout: 20_000 }, async () => {
+    const a = { ...makeTask('A', 'src/a.rs'), facadeFiles: ['src/api.rs'] };
+    const past = [a, makeTask('consumer', 'src/consumer.rs', ['A']), makeTask('independent', 'src/free.rs')];
+    const writer = makeTask('writer', 'src/api.rs');
+    const checked: string[] = [];
+    const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') {
+        const t = [...past, writer].find(t => t.id === inv.workItemId)!;
+        await writeFile(join(privateDir(inv, fx.targetDir), t.targetFiles[0]!), t.id);
+      } else if (inv.agent === 'parity-verifier' && inv.workItemId !== writer.id &&
+          await fileExists(join(privateDir(inv, fx.targetDir), 'src/api.rs'))) {
+        checked.push(inv.workItemId);
+        if (inv.workItemId === 'consumer') return makeSuccessAgentResult(inv, { status: 'completed', parity: 'fail', issues: [] });
+      }
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    const epochs = [{ index: 0, levels: [0, 1], tasks: past }, { index: 1, levels: [2], tasks: [writer] }];
+    fx.checkpoint.getState().frozenEpochPlan = epochs.map(({ index, levels, tasks }) => ({ index, levels, taskIds: tasks.map(t => t.id) }));
+    await saveFixturePlan(fx.ctx);
+    await expect(new FlowRunner<MigrationFlowContext>().run(buildSyncEpochFlow(fx.ctx, epochs), fx.ctx, computePhase4RunnerOptions(fx.ctx))).rejects.toThrow(/Historical task consumer failed/);
+    expect(checked).toEqual(['A', 'consumer']);
+    expect(await fileExists(join(fx.targetDir, 'src/api.rs'))).toBe(false);
+    expect(fx.checkpoint.getState().completedTasks.sort()).toEqual(['A', 'consumer', 'independent']);
+  });
+
   it('cutover preserves inherited quarantine in untouched epochs after a real verified epoch is recovered and released', { timeout: 25_000 }, async () => {
     const tasks = [makeTask('bad', 'src/bad.rs'), makeTask('good', 'src/good.rs'),
       makeTask('child', 'src/child.rs', ['bad']), makeTask('sibling', 'src/sibling.rs', ['good']), makeTask('tail', 'src/tail.rs', ['child'])];
