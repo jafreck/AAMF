@@ -202,8 +202,9 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
 
     // Delegate symbol-level SCC detection to Lore's SQL-backed graph analysis,
     // then apply AAMF's file-respecting packing and stub-first splitting.
-    const callEdges = buildCallEdgeMap(symInfos, loadAllResolvedCallEdges(db));
+    const rawCallEdges = buildCallEdgeMap(symInfos, loadAllResolvedCallEdges(db));
     const rawTypeEdges = buildTypeEdgeMap(symInfos, loadAllResolvedTypeRefs(db));
+    let callEdges = rawCallEdges;
     let typeEdges = rawTypeEdges;
     let excludedWeakTypeEdges: ExcludedWeakTypeEdge[] = [];
 
@@ -212,10 +213,11 @@ export async function buildTaskGraph(options: TaskGraphBuilderOptions): Promise<
         units: compilationUnits,
         sourceRoot,
         symbols: symInfos,
-        callEdges,
+        callEdges: rawCallEdges,
         typeEdges: rawTypeEdges,
         fileIdToPath,
       });
+      callEdges = partitioned.filteredCallEdges;
       typeEdges = partitioned.filteredTypeEdges;
       excludedWeakTypeEdges = partitioned.excludedWeakTypeEdges;
     }

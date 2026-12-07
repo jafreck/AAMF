@@ -10,6 +10,7 @@
 
 import { isAbsolute, join, resolve } from 'node:path';
 import { readdir, realpath, rm } from 'node:fs/promises';
+import pLimit from 'p-limit';
 import {
   FlowRunner,
   defineFlow,
@@ -35,7 +36,7 @@ import {
   assertPhaseSuccess, assertBudgetAvailable, finalizePhaseTransaction, rollbackPhaseCandidate,
   resolveIndexedTargetFiles, updateTargetIndex,
 } from './shared.js';
-import { atomicWrite, ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
+import { atomicWrite, ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
 import { syncTargetModuleTree } from '../../languages/index.js';
 import { buildTaskGraph } from '../../core/task-graph-builder.js';
@@ -210,7 +211,7 @@ export async function runPhase3Reproject(
     for (const excluded of graphResult.excludedWeakTypeEdges ?? []) {
       const sampleText = excluded.samples.length > 0 ? ` (${excluded.samples.join(', ')})` : '';
       ctx.logger.warn(
-        `Excluded ${excluded.edgeCount} backward cross-unit type_ref(s) ${excluded.fromUnit} -> ${excluded.toUnit} ` +
+        `Excluded ${excluded.edgeCount} backward cross-unit type/macro ref(s) ${excluded.fromUnit} -> ${excluded.toUnit} ` +
         `running counter to the strong unit DAG${sampleText}`,
       );
     }
@@ -523,6 +524,85 @@ export function buildUnitTaskOwnershipSummaries(
   return summaries;
 }
 
+export interface ContractEpoch {
+  /** Zero-based sequential contract epoch index. */
+  index: number;
+  /** Compilation-unit DAG topological layer index. */
+  layer: number;
+  /** Disjoint sibling units executed in parallel within this epoch. */
+  units: CompilationUnit[];
+}
+
+function resolveUnitTargetDir(outputPath: string, targetPath: string): string {
+  const trimmed = targetPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!trimmed || trimmed === '.') return resolve(outputPath);
+  return resolve(outputPath, trimmed);
+}
+
+function unitTargetPathsOverlap(dirA: string, dirB: string): boolean {
+  return dirA === dirB || isPathInsideRoot(dirA, dirB) || isPathInsideRoot(dirB, dirA);
+}
+
+/**
+ * Partition compilation units into dependency-ordered Phase 3.5 contract epochs.
+ *
+ * Units are first grouped by compilation-unit DAG topological layer so every
+ * upstream dependency is compiled, indexed, and persisted in an earlier epoch.
+ * Within each layer, units are partitioned into greedy batches whose resolved
+ * `targetPath` directories are pairwise disjoint so parallel
+ * `interface-contract-designer` invocations never contend on files.
+ */
+export function computePhase3ContractEpochs(
+  units: readonly CompilationUnit[],
+  outputPath: string,
+): ContractEpoch[] {
+  if (units.length === 0) return [];
+
+  const layers = computeTopologicalLayers(
+    units.map(unit => ({ ...unit, dependencies: unit.dependsOn })),
+    { missingDependencyPolicy: 'ignore' },
+  );
+
+  const epochs: ContractEpoch[] = [];
+  for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
+    const layerUnits = [...layers[layerIdx]!]
+      .map(({ dependencies: _deps, ...unit }): CompilationUnit => unit)
+      .sort((a, b) => a.id.localeCompare(b.id));
+
+    const remaining = layerUnits.map(unit => ({
+      unit,
+      dir: resolveUnitTargetDir(outputPath, unit.targetPath),
+    }));
+
+    while (remaining.length > 0) {
+      const batch: CompilationUnit[] = [];
+      const batchDirs: string[] = [];
+      const deferred: typeof remaining = [];
+
+      for (const item of remaining) {
+        const conflicts = batchDirs.some(existingDir => unitTargetPathsOverlap(existingDir, item.dir));
+        if (conflicts) {
+          deferred.push(item);
+        } else {
+          batch.push(item.unit);
+          batchDirs.push(item.dir);
+        }
+      }
+
+      epochs.push({
+        index: epochs.length,
+        layer: layerIdx,
+        units: batch,
+      });
+
+      remaining.length = 0;
+      remaining.push(...deferred);
+    }
+  }
+
+  return epochs;
+}
+
 /** Runner options for the Phase 3.5 per-unit interface-contracts dynamic subflow. */
 export function computePhase3ContractsRunnerOptions(
   ctx: MigrationFlowContext,
@@ -533,14 +613,37 @@ export function computePhase3ContractsRunnerOptions(
       PHASE3_CONTRACTS_FLOW_ID,
       PHASE.PLANNING,
     ),
+    // Epochs themselves run strictly sequentially so each epoch owns a single
+    // shadow-Git transaction; disjoint sibling units *within* an epoch execute
+    // in parallel up to `execution.maxParallelAgents`.
     concurrency: 1,
   };
 }
 
+interface UnitContractAttemptState {
+  unit: CompilationUnit;
+  upstreamContracts: UnitInterfaceContract[];
+  compactUpstreamContracts: UnitInterfaceContract[];
+  upstreamContractFiles: string[];
+  unitTasks: UnitTaskOwnershipSummary[];
+  verifyBuildCmd?: string;
+  parsedData?: ReturnType<typeof InterfaceContractDesignerSchema.parse>;
+  outputFiles: string[];
+  buildFailure?: { error: string; logPath?: string; attempt: number };
+}
+
 /**
- * Step 3.5 (dynamic subflow): Design and compile per-unit target interface
- * contracts in topological dependency order, with each unit owning its own
- * checkpointed step and bounded shadow-Git transaction.
+ * Step 3.5 (dynamic subflow): Design and compile target interface contracts in
+ * compilation-unit DAG layer epochs.
+ *
+ * Each contract epoch groups sibling units in the same topological layer with
+ * pairwise-disjoint `targetPath` directories under a single bounded shadow-Git
+ * transaction:
+ *   1. Parallel `interface-contract-designer` launches (bounded by `maxParallelAgents`)
+ *   2. Quiescent `syncTargetModuleTree` + serial build verification
+ *   3. Per-failing-unit retry convergence loop (up to `maxRetriesPerTask`)
+ *   4. Single-writer persistence of `interface-contracts.json`, per-unit slices,
+ *      target KB update, and atomic shadow-Git commit (or clean rollback on failure)
  */
 export async function buildPhase3ContractsSubflow(
   parentCtx: FlowExecutionContext<MigrationFlowContext>,
@@ -564,6 +667,8 @@ export async function buildPhase3ContractsSubflow(
     units.map(unit => ({ ...unit, dependencies: unit.dependsOn })),
   ).map(({ dependencies: _deps, ...unit }): CompilationUnit => unit);
   const unitsById = new Map(orderedUnits.map(u => [u.id, u]));
+  const unitOrderIndex = new Map(orderedUnits.map((u, idx) => [u.id, idx]));
+  const contractEpochs = computePhase3ContractEpochs(orderedUnits, ctx.config.target.outputPath);
   const contractsDir = join(planningDir, 'contracts');
   const contractsJsonPath = join(planningDir, 'interface-contracts.json');
   const contractsMarkdownPath = join(planningDir, 'interface-contracts.md');
@@ -571,10 +676,14 @@ export async function buildPhase3ContractsSubflow(
   const nodes: FlowNode<MigrationFlowContext>[] = [];
   let prevId: string | undefined;
 
-  for (let i = 0; i < orderedUnits.length; i++) {
-    const unit = orderedUnits[i]!;
-    const nodeId = `contract-${unit.id}`;
-    const unitScope = `phase-3-contract-${unit.id}`;
+  for (const epoch of contractEpochs) {
+    const isSingleUnitEpoch = epoch.units.length === 1;
+    const nodeId = isSingleUnitEpoch
+      ? `contract-${epoch.units[0]!.id}`
+      : `contract-epoch-${epoch.index}`;
+    const epochScope = isSingleUnitEpoch
+      ? `phase-3-contract-${epoch.units[0]!.id}`
+      : `phase-3-contract-epoch-${epoch.index}`;
 
     nodes.push(step<MigrationFlowContext>({
       id: nodeId,
@@ -582,158 +691,209 @@ export async function buildPhase3ContractsSubflow(
       run: async (c) => {
         const innerCtx = c.context;
         const start = Date.now();
-        const unitCompletionRef = {
+        await ensureDir(planningDir);
+        await ensureDir(contractsDir);
+
+        const persistedContracts = await loadPersistedInterfaceContracts(contractsJsonPath);
+        const persistedIds = new Set(persistedContracts.map(item => item.unitId));
+        const pendingUnits = epoch.units.filter(u => !persistedIds.has(u.id));
+        if (pendingUnits.length === 0) {
+          innerCtx.logger.info(
+            `Skipping Phase 3.5 contract epoch ${epoch.index} (${epoch.units.map(u => u.id).join(', ')}): already persisted`,
+          );
+          return {
+            ...(isSingleUnitEpoch ? { unitId: epoch.units[0]!.id } : { epochIndex: epoch.index, unitIds: epoch.units.map(u => u.id) }),
+            contractCount: 0,
+          };
+        }
+
+        const epochCompletionRef = {
           executionId: c.executionId,
           flowId: resolveCheckpointFlowId(c),
           ownerPhase: PHASE.PLANNING,
           subflowKey: PHASE3_CONTRACTS_FLOW_ID,
         };
-        await innerCtx.targetChanges.begin(unitScope, {
+        await innerCtx.targetChanges.begin(epochScope, {
           executionScopePrefix: `${PHASE3_CONTRACTS_FLOW_ID}/${nodeId}`,
-          completionRef: unitCompletionRef,
+          completionRef: epochCompletionRef,
         });
 
         try {
-          await ensureDir(planningDir);
-          await ensureDir(contractsDir);
-          assertBudgetAvailable(
-            innerCtx,
-            PHASE.PLANNING,
-            'Migration Strategy',
-            `interface-contract-designer (${unit.id})`,
-          );
-
-          const persistedContracts = await loadPersistedInterfaceContracts(contractsJsonPath);
-          const upstreamContracts = collectUpstreamContracts(unit, unitsById, persistedContracts);
-          const compactUpstreamContracts: UnitInterfaceContract[] = upstreamContracts.map(u => ({
-            unitId: u.unitId,
-            unitName: u.unitName,
-            targetPath: u.targetPath,
-            dependsOn: u.dependsOn,
-            outputFiles: u.outputFiles,
-            errorTypes: u.errorTypes,
-            contracts: [],
-            ...(u.notes ? { notes: u.notes } : {}),
-          }));
-          // Each unit slice already includes its transitive upstream contracts, so
-          // referencing direct dependencies' contract files covers all upstream contracts concisely.
-          const upstreamContractFiles: string[] = [];
-          for (const depId of unit.dependsOn) {
-            const depSlicePath = resolveUnitContractSlicePath(planningDir, depId);
-            if (depSlicePath && await fileExists(depSlicePath)) {
-              upstreamContractFiles.push(depSlicePath);
-            }
-          }
-
-          let unitTasks: UnitTaskOwnershipSummary[] = [];
           const preContractTasksPath = join(planningDir, 'tasks-pre-contracts.json');
           const mergedTasksPath = join(planningDir, 'tasks-merged.json');
           const ownershipSourcePath = (await fileExists(preContractTasksPath))
             ? preContractTasksPath
             : mergedTasksPath;
-          if (await fileExists(ownershipSourcePath)) {
-            const canonicalSourceRoot = await realpath(innerCtx.config.source.path).catch(() => innerCtx.config.source.path);
-            const allTasks = await readJson<MigrationTask[]>(ownershipSourcePath);
-            unitTasks = buildUnitTaskOwnershipSummaries(allTasks, unit.id, canonicalSourceRoot);
+          const canonicalSourceRoot = await realpath(innerCtx.config.source.path).catch(() => innerCtx.config.source.path);
+          const allTasks = (await fileExists(ownershipSourcePath))
+            ? await readJson<MigrationTask[]>(ownershipSourcePath)
+            : [];
+
+          const unitStates: UnitContractAttemptState[] = [];
+          for (const unit of pendingUnits) {
+            const upstreamContracts = collectUpstreamContracts(unit, unitsById, persistedContracts);
+            const compactUpstreamContracts: UnitInterfaceContract[] = upstreamContracts.map(u => ({
+              unitId: u.unitId,
+              unitName: u.unitName,
+              targetPath: u.targetPath,
+              dependsOn: u.dependsOn,
+              outputFiles: u.outputFiles,
+              errorTypes: u.errorTypes,
+              contracts: [],
+              ...(u.notes ? { notes: u.notes } : {}),
+            }));
+            // Each unit slice already includes its transitive upstream contracts, so
+            // referencing direct dependencies' contract files covers all upstream contracts concisely.
+            const upstreamContractFiles: string[] = [];
+            for (const depId of unit.dependsOn) {
+              const depSlicePath = resolveUnitContractSlicePath(planningDir, depId);
+              if (depSlicePath && await fileExists(depSlicePath)) {
+                upstreamContractFiles.push(depSlicePath);
+              }
+            }
+            const unitTasks = allTasks.length > 0
+              ? buildUnitTaskOwnershipSummaries(allTasks, unit.id, canonicalSourceRoot)
+              : [];
+
+            unitStates.push({
+              unit,
+              upstreamContracts,
+              compactUpstreamContracts,
+              upstreamContractFiles,
+              unitTasks,
+              verifyBuildCmd: resolveContractVerifyBuildCommand(innerCtx, unit),
+              outputFiles: [],
+            });
           }
 
-          const taskId = `contract-${unit.id}`;
-          innerCtx.logger.info(
-            `Designing target interface contracts for compilation unit "${unit.id}" ` +
-            `(${i + 1}/${orderedUnits.length}, ${upstreamContracts.length} upstream contract(s))…`,
-          );
+          if (pendingUnits.length === 1) {
+            const st = unitStates[0]!;
+            const ordinal = (unitOrderIndex.get(st.unit.id) ?? 0) + 1;
+            innerCtx.logger.info(
+              `Designing target interface contracts for compilation unit "${st.unit.id}" ` +
+              `(${ordinal}/${orderedUnits.length}, ${st.upstreamContracts.length} upstream contract(s))…`,
+            );
+          } else {
+            innerCtx.logger.info(
+              `Designing target interface contracts in parallel for contract epoch ${epoch.index} ` +
+              `(layer ${epoch.layer}, ${pendingUnits.length} disjoint unit(s): ${pendingUnits.map(u => u.id).join(', ')})…`,
+            );
+          }
 
           const maxContractAttempts = Math.max(1, innerCtx.config.execution.maxRetriesPerTask);
-          let buildFailure: { error: string; logPath?: string; attempt: number } | undefined;
-          let parsedData: ReturnType<typeof InterfaceContractDesignerSchema.parse> | undefined;
-          let unitOutputFiles: string[] = [];
+          const maxConcurrency = Math.max(1, innerCtx.config.execution.maxParallelAgents);
           const modifiedFiles = new Set<string>();
-          const verifyBuildCmd = resolveContractVerifyBuildCommand(innerCtx, unit);
 
           for (let attempt = 1; attempt <= maxContractAttempts; attempt++) {
-            if (attempt > 1) {
+            const activeStates = attempt === 1
+              ? unitStates
+              : unitStates.filter(s => s.buildFailure !== undefined);
+            if (activeStates.length === 0) break;
+
+            for (const state of activeStates) {
               assertBudgetAvailable(
                 innerCtx,
                 PHASE.PLANNING,
                 'Migration Strategy',
-                `interface-contract-designer (${unit.id} retry ${attempt}/${maxContractAttempts})`,
+                attempt > 1
+                  ? `interface-contract-designer (${state.unit.id} retry ${attempt}/${maxContractAttempts})`
+                  : `interface-contract-designer (${state.unit.id})`,
               );
-              innerCtx.logger.warn(
-                `Retrying interface-contract-designer for unit "${unit.id}" ` +
-                `(attempt ${attempt}/${maxContractAttempts}) after build failure: ${buildFailure?.error ?? 'unknown'}`,
-              );
+              if (attempt > 1) {
+                innerCtx.logger.warn(
+                  `Retrying interface-contract-designer for unit "${state.unit.id}" ` +
+                  `(attempt ${attempt}/${maxContractAttempts}) after build failure: ${state.buildFailure?.error ?? 'unknown'}`,
+                );
+              }
             }
 
-            const contractCtx = await innerCtx.contextBuilder.buildContext(
-              'interface-contract-designer',
-              PHASE.PLANNING,
-              taskId,
-              {
-                unit,
-                upstreamContracts: compactUpstreamContracts,
-                ...(upstreamContractFiles.length > 0 ? { upstreamContractFiles } : {}),
-                ...(unitTasks.length > 0 ? { unitTasks } : {}),
-                ...(buildFailure ? { buildFailure } : {}),
-              },
+            const limit = pLimit(Math.min(maxConcurrency, activeStates.length));
+            const settled = await Promise.allSettled(
+              activeStates.map(state => limit(async () => {
+                const taskId = `contract-${state.unit.id}`;
+                const contractCtx = await innerCtx.contextBuilder.buildContext(
+                  'interface-contract-designer',
+                  PHASE.PLANNING,
+                  taskId,
+                  {
+                    unit: state.unit,
+                    upstreamContracts: state.compactUpstreamContracts,
+                    ...(state.upstreamContractFiles.length > 0 ? { upstreamContractFiles: state.upstreamContractFiles } : {}),
+                    ...(state.unitTasks.length > 0 ? { unitTasks: state.unitTasks } : {}),
+                    ...(state.buildFailure ? { buildFailure: state.buildFailure } : {}),
+                  },
+                );
+                const contractInv = buildInvocation(
+                  innerCtx,
+                  'interface-contract-designer',
+                  contractCtx,
+                  PHASE.PLANNING,
+                  taskId,
+                );
+                contractInv.extensions = {
+                  ...contractInv.extensions,
+                  attemptNumber: attempt,
+                  maxAttempts: maxContractAttempts,
+                  invocationReason: attempt > 1 ? 'contract-retry' : 'initial',
+                };
+                const contractResult = await launchAgentWithInfraRetry(innerCtx, contractInv, c.signal);
+                return { state, contractResult };
+              })),
             );
-            const contractInv = buildInvocation(
-              innerCtx,
-              'interface-contract-designer',
-              contractCtx,
-              PHASE.PLANNING,
-              taskId,
-            );
-            contractInv.extensions = {
-              ...contractInv.extensions,
-              attemptNumber: attempt,
-              maxAttempts: maxContractAttempts,
-              invocationReason: attempt > 1 ? 'contract-retry' : 'initial',
-            };
-            const contractResult = await launchAgentWithInfraRetry(innerCtx, contractInv, c.signal);
 
-            if (!contractResult.success) {
-              assertPhaseSuccess({
-                phase: 3,
-                name: 'Migration Strategy',
-                success: false,
-                duration: Date.now() - start,
-                error: contractResult.error ?? `interface-contract-designer failed for unit ${unit.id}`,
-                exitCode: contractResult.exitCode ?? undefined,
-                stderr: contractResult.stderr,
-              });
+            // Inspect all settled parallel invocations after quiescence.
+            for (let idx = 0; idx < settled.length; idx++) {
+              const outcome = settled[idx]!;
+              const state = activeStates[idx]!;
+              if (outcome.status === 'rejected') {
+                throw outcome.reason;
+              }
+              const { contractResult } = outcome.value;
+              if (!contractResult.success) {
+                assertPhaseSuccess({
+                  phase: 3,
+                  name: 'Migration Strategy',
+                  success: false,
+                  duration: Date.now() - start,
+                  error: contractResult.error ?? `interface-contract-designer failed for unit ${state.unit.id}`,
+                  exitCode: contractResult.exitCode ?? undefined,
+                  stderr: contractResult.stderr,
+                });
+              }
+
+              const parsed = InterfaceContractDesignerSchema.safeParse(contractResult.extensions.structuredOutput);
+              if (!parsed.success) {
+                assertPhaseSuccess({
+                  phase: 3,
+                  name: 'Migration Strategy',
+                  success: false,
+                  duration: Date.now() - start,
+                  error: `Invalid interface-contract-designer output for unit ${state.unit.id}: ${parsed.error.message}`,
+                });
+                throw new Error('unreachable');
+              }
+              if (parsed.data.status !== 'completed') {
+                assertPhaseSuccess({
+                  phase: 3,
+                  name: 'Migration Strategy',
+                  success: false,
+                  duration: Date.now() - start,
+                  error: `interface-contract-designer did not complete for unit ${state.unit.id} (status=${parsed.data.status})`,
+                });
+              }
+
+              state.parsedData = parsed.data;
+              state.outputFiles = [
+                ...new Set([
+                  ...state.outputFiles,
+                  ...(contractResult.extensions.outputFiles ?? []),
+                  ...parsed.data.outputFiles,
+                ].filter(Boolean)),
+              ];
+              for (const file of state.outputFiles) modifiedFiles.add(file);
             }
 
-            const parsed = InterfaceContractDesignerSchema.safeParse(contractResult.extensions.structuredOutput);
-            if (!parsed.success) {
-              assertPhaseSuccess({
-                phase: 3,
-                name: 'Migration Strategy',
-                success: false,
-                duration: Date.now() - start,
-                error: `Invalid interface-contract-designer output for unit ${unit.id}: ${parsed.error.message}`,
-              });
-              throw new Error('unreachable');
-            }
-            if (parsed.data.status !== 'completed') {
-              assertPhaseSuccess({
-                phase: 3,
-                name: 'Migration Strategy',
-                success: false,
-                duration: Date.now() - start,
-                error: `interface-contract-designer did not complete for unit ${unit.id} (status=${parsed.data.status})`,
-              });
-            }
-
-            parsedData = parsed.data;
-            unitOutputFiles = [
-              ...new Set([
-                ...unitOutputFiles,
-                ...(contractResult.extensions.outputFiles ?? []),
-                ...parsed.data.outputFiles,
-              ].filter(Boolean)),
-            ];
-            for (const file of unitOutputFiles) modifiedFiles.add(file);
-
+            // Quiescent module-tree sync before running build verification.
             const syncResult = await syncTargetModuleTree(
               innerCtx.config.target.language,
               innerCtx.config.target.outputPath,
@@ -742,77 +902,111 @@ export async function buildPhase3ContractsSubflow(
             );
             for (const file of syncResult.filesUpdated) modifiedFiles.add(file);
 
-            if (!verifyBuildCmd) {
-              break;
+            // Quiescent serial build verification: deduplicate identical workspace-wide
+            // build commands while still verifying per-unit commands individually so
+            // only failing units are retried.
+            for (const state of activeStates) state.buildFailure = undefined;
+            const statesByBuildCmd = new Map<string, UnitContractAttemptState[]>();
+            for (const state of activeStates) {
+              if (!state.verifyBuildCmd) continue;
+              const group = statesByBuildCmd.get(state.verifyBuildCmd) ?? [];
+              group.push(state);
+              statesByBuildCmd.set(state.verifyBuildCmd, group);
             }
 
-            innerCtx.logger.info(`Verifying interface contracts compile for unit "${unit.id}"…`);
-            const buildResult = await runCommand(
-              innerCtx,
-              'build',
-              verifyBuildCmd,
-              `contracts-verify-${unit.id}`,
-              c.signal,
-            );
-            if (buildResult.success) {
-              buildFailure = undefined;
-              break;
+            for (const [verifyBuildCmd, cmdStates] of statesByBuildCmd) {
+              const unitListLabel = cmdStates.map(s => s.unit.id).join(', ');
+              const verifyTaskId = cmdStates.length === 1
+                ? `contracts-verify-${cmdStates[0]!.unit.id}`
+                : `contracts-verify-epoch-${epoch.index}`;
+              innerCtx.logger.info(
+                cmdStates.length === 1
+                  ? `Verifying interface contracts compile for unit "${cmdStates[0]!.unit.id}"…`
+                  : `Verifying interface contracts compile for epoch ${epoch.index} (${unitListLabel})…`,
+              );
+              const buildResult = await runCommand(
+                innerCtx,
+                'build',
+                verifyBuildCmd,
+                verifyTaskId,
+                c.signal,
+              );
+              if (!buildResult.success) {
+                for (const state of cmdStates) {
+                  state.buildFailure = {
+                    error: buildResult.error ?? 'unknown',
+                    ...(buildResult.logPath ? { logPath: buildResult.logPath } : {}),
+                    attempt,
+                  };
+                }
+              }
             }
 
-            buildFailure = {
-              error: buildResult.error ?? 'unknown',
-              ...(buildResult.logPath ? { logPath: buildResult.logPath } : {}),
-              attempt,
-            };
+            const failedStates = activeStates.filter(s => s.buildFailure !== undefined);
+            if (failedStates.length === 0) {
+              break;
+            }
             if (attempt === maxContractAttempts) {
+              const failedSummary = failedStates
+                .map(s => `${s.unit.id}: ${s.buildFailure?.error ?? 'unknown'}`)
+                .join('; ');
               assertPhaseSuccess({
                 phase: 3,
                 name: 'Migration Strategy',
                 success: false,
                 duration: Date.now() - start,
-                error: `Interface contract build verification failed for unit ${unit.id}: ${buildResult.error ?? 'unknown'}`,
+                error: failedStates.length === 1
+                  ? `Interface contract build verification failed for unit ${failedStates[0]!.unit.id}: ${failedStates[0]!.buildFailure?.error ?? 'unknown'}`
+                  : `Interface contract build verification failed for epoch ${epoch.index} (${failedSummary})`,
               });
             }
           }
 
-          const unitContract: UnitInterfaceContract = {
-            unitId: unit.id,
-            unitName: unit.name,
-            targetPath: unit.targetPath,
-            dependsOn: [...unit.dependsOn],
-            outputFiles: unitOutputFiles,
-            contracts: parsedData!.contracts,
-            errorTypes: parsedData!.errorTypes,
-            sourceFileMappings: parsedData!.sourceFileMappings ?? {},
-            ...(parsedData!.symbolTargetMappings && parsedData!.symbolTargetMappings.length > 0
-              ? { symbolTargetMappings: parsedData!.symbolTargetMappings }
+          const newUnitContracts: UnitInterfaceContract[] = unitStates.map(state => ({
+            unitId: state.unit.id,
+            unitName: state.unit.name,
+            targetPath: state.unit.targetPath,
+            dependsOn: [...state.unit.dependsOn],
+            outputFiles: state.outputFiles,
+            contracts: state.parsedData!.contracts,
+            errorTypes: state.parsedData!.errorTypes,
+            sourceFileMappings: state.parsedData!.sourceFileMappings ?? {},
+            ...(state.parsedData!.symbolTargetMappings && state.parsedData!.symbolTargetMappings.length > 0
+              ? { symbolTargetMappings: state.parsedData!.symbolTargetMappings }
               : {}),
-            ...(parsedData!.designDecisions && parsedData!.designDecisions.length > 0
-              ? { designDecisions: parsedData!.designDecisions }
+            ...(state.parsedData!.designDecisions && state.parsedData!.designDecisions.length > 0
+              ? { designDecisions: state.parsedData!.designDecisions }
               : {}),
-            ...(parsedData!.notes ? { notes: parsedData!.notes } : {}),
-          };
-
+            ...(state.parsedData!.notes ? { notes: state.parsedData!.notes } : {}),
+          }));
+          const newIds = new Set(newUnitContracts.map(u => u.unitId));
           const updatedContracts = [
-            ...persistedContracts.filter(cItem => cItem.unitId !== unit.id),
-            unitContract,
+            ...persistedContracts.filter(cItem => !newIds.has(cItem.unitId)),
+            ...newUnitContracts,
           ];
+          const commitScopeLabel = pendingUnits.length === 1
+            ? pendingUnits[0]!.id
+            : `epoch ${epoch.index}: ${pendingUnits.map(u => u.id).join(', ')}`;
 
           await finalizePhaseTransaction(
             innerCtx,
-            unitScope,
+            epochScope,
             PHASE.PLANNING,
-            `validated target interface contracts (${unit.id})`,
+            `validated target interface contracts (${commitScopeLabel})`,
             async (accepted) => {
               await writeJson(contractsJsonPath, updatedContracts);
-              // Write per-unit markdown slice immediately so downstream units can reference it via inputFiles.
-              const unitSlicePath = resolveUnitContractSlicePath(planningDir, unit.id);
-              if (unitSlicePath) {
-                await ensureDir(contractsDir);
-                await atomicWrite(
-                  unitSlicePath,
-                  renderInterfaceContractsMarkdown([...upstreamContracts, unitContract]),
-                );
+              await ensureDir(contractsDir);
+              // Write per-unit markdown slices immediately so downstream epochs can reference them via inputFiles.
+              for (let idx = 0; idx < unitStates.length; idx++) {
+                const state = unitStates[idx]!;
+                const unitContract = newUnitContracts[idx]!;
+                const unitSlicePath = resolveUnitContractSlicePath(planningDir, state.unit.id);
+                if (unitSlicePath) {
+                  await atomicWrite(
+                    unitSlicePath,
+                    renderInterfaceContractsMarkdown([...state.upstreamContracts, unitContract]),
+                  );
+                }
               }
               const indexedFiles = resolveIndexedTargetFiles(
                 innerCtx,
@@ -824,30 +1018,38 @@ export async function buildPhase3ContractsSubflow(
               await updateTargetIndex(
                 innerCtx,
                 indexedFiles,
-                `Phase 3 target index update (contracts:${unit.id})`,
+                `Phase 3 target index update (contracts:${commitScopeLabel})`,
               );
             },
-            unitCompletionRef,
+            epochCompletionRef,
           );
 
-          return { unitId: unit.id, contractCount: unitContract.contracts.length };
+          const totalContractCount = newUnitContracts.reduce((sum, u) => sum + u.contracts.length, 0);
+          return isSingleUnitEpoch
+            ? { unitId: epoch.units[0]!.id, contractCount: totalContractCount }
+            : { epochIndex: epoch.index, unitIds: epoch.units.map(u => u.id), contractCount: totalContractCount };
         } catch (error) {
-          const failedSlicePath = resolveUnitContractSlicePath(planningDir, unit.id);
-          if (failedSlicePath) {
-            await rm(failedSlicePath, { force: true }).catch(() => {});
+          for (const unit of pendingUnits) {
+            const failedSlicePath = resolveUnitContractSlicePath(planningDir, unit.id);
+            if (failedSlicePath) {
+              await rm(failedSlicePath, { force: true }).catch(() => {});
+            }
           }
-          await rollbackPhaseCandidate(innerCtx, unitScope, PHASE.PLANNING, {
+          await rollbackPhaseCandidate(innerCtx, epochScope, PHASE.PLANNING, {
             onlyIfPending: true,
             subflowKey: PHASE3_CONTRACTS_FLOW_ID,
             executionPrefix: `${PHASE3_CONTRACTS_FLOW_ID}/${nodeId}`,
           });
           if (error instanceof Error && error.name === 'MigrationError') throw error;
+          const errLabel = pendingUnits.length === 1
+            ? `unit ${pendingUnits[0]!.id}`
+            : `epoch ${epoch.index} (${pendingUnits.map(u => u.id).join(', ')})`;
           assertPhaseSuccess({
             phase: 3,
             name: 'Migration Strategy',
             success: false,
             duration: Date.now() - start,
-            error: `Failed to design target interface contracts for unit ${unit.id}: ${error instanceof Error ? error.message : String(error)}`,
+            error: `Failed to design target interface contracts for ${errLabel}: ${error instanceof Error ? error.message : String(error)}`,
           });
           throw error;
         }
@@ -937,7 +1139,8 @@ export async function buildPhase3ContractsSubflow(
           if (coalesced.totalMergedTasks > 0) {
             innerCtx.logger.info(
               `Coalesced ${baselineTasks.length} → ${coalesced.tasks.length} task(s) post-Phase-3.5 ` +
-              `(${coalesced.targetFileMerges} target-file merge(s), ${coalesced.smallTaskMerges} small-task batch merge(s))`,
+              `(${coalesced.targetFileMerges} target-file merge(s), ${coalesced.smallTaskMerges} small-task batch merge(s), ` +
+              `${coalesced.verticalChainMerges} vertical-chain merge(s))`,
             );
           }
         }

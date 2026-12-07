@@ -300,5 +300,8 @@ describe('scenario template directive resolution', () => {
     });
     expect(stranglerCatalog.get('parity-verifier').instructions).toContain('Dependency & Policy Compliance Check');
     expect(stranglerCatalog.get('code-migrator').instructions).toContain('Strict API Compatibility Principle');
+    for (const role of ['code-migrator', 'parity-verifier', 'parity-failure-resolver'] as const) {
+      expect(stranglerCatalog.get(role).instructions).toMatch(/\[stubs\][^\n]*TODO\("unimplemented"\)/);
+    }
   });
 });

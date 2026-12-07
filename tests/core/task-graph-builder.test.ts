@@ -49,7 +49,14 @@ function insertSymbol(db: Database.Database, fileId: number, name: string, kind:
   ).lastInsertRowid);
 }
 
-function insertRef(db: Database.Database, callerId: number, calleeName: string, callLine: number, calleeId?: number): void {
+function insertRef(
+  db: Database.Database,
+  callerId: number,
+  calleeName: string,
+  callLine: number,
+  calleeId?: number,
+  resolutionMethod?: string,
+): void {
   // Look up caller's file_id for the denormalized column
   const row = db.prepare('SELECT file_id FROM symbols WHERE id = ?').get(callerId) as { file_id: number } | undefined;
   const fileId = row?.file_id ?? null;
@@ -63,7 +70,7 @@ function insertRef(db: Database.Database, callerId: number, calleeName: string, 
     calleeName,
     presentationLineToStorage(callLine),
     fileId,
-    calleeId === undefined ? 'unresolved' : 'name_unique',
+    resolutionMethod ?? (calleeId === undefined ? 'unresolved' : 'name_unique'),
   );
 }
 
@@ -2110,6 +2117,72 @@ describe('findSCCs', () => {
           ],
         }),
       ).rejects.toThrow(/Compilation unit dependency cycle detected: pkg-a <-> pkg-b.*a\.py::TypeA -> b\.py::TypeB/);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('excludes antiparallel cross-unit macro/constant refs and ignores heuristic name_unique variable call matches while keeping forward macros', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'aamf-weak-macro-'));
+    try {
+      const dbPath = join(tmpDir, 'weak-macro-backedge.db');
+      const db = createTestDb(dbPath);
+      try {
+        const fBase = insertFile(db, '/src/base/defs.c');
+        const fCore = insertFile(db, '/src/core/engine.c');
+        const fCapi = insertFile(db, '/src/capi/public.h');
+
+        const sBaseHelper = insertSymbol(db, fBase, 'base_helper', 'function', 1, 30);
+        const sBaseConst = insertSymbol(db, fBase, 'BASE_FLAG', 'macro', 31, 35);
+        const sCoreRun = insertSymbol(db, fCore, 'core_run', 'function', 1, 50);
+        const sCoreMacro = insertSymbol(db, fCore, 'UNUSED_PARAM', 'macro', 51, 55);
+        const sCapiOk = insertSymbol(db, fCapi, 'PUBLIC_OK', 'macro', 1, 5);
+        const sCapiField = insertSymbol(db, fCapi, 'log', 'variable', 6, 10);
+
+        // Real forward call core -> base, plus forward macro ref core -> base (undeclared in dependsOn to check inference)
+        insertRef(db, sCoreRun, 'base_helper', 10, sBaseHelper, 'scip_definition');
+        insertRef(db, sCoreRun, 'BASE_FLAG', 15, sBaseConst, 'scip_definition');
+
+        // Antiparallel macro refs: base -> core::UNUSED_PARAM and core -> capi::PUBLIC_OK
+        insertRef(db, sBaseHelper, 'UNUSED_PARAM', 5, sCoreMacro, 'scip_definition');
+        insertRef(db, sCoreRun, 'PUBLIC_OK', 20, sCapiOk, 'scip_definition');
+
+        // Heuristic name_unique false-positive matching `<math.h>::log` to a struct field variable in capi
+        insertRef(db, sCoreRun, 'log', 25, sCapiField, 'name_unique');
+      } finally {
+        db.close();
+      }
+
+      const units: CompilationUnit[] = [
+        { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: ['/src/base/defs.c'], dependsOn: [] },
+        { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['/src/core/engine.c'], dependsOn: [] },
+        { id: 'capi', name: 'CAPI', targetPath: 'crates/capi', sourceFiles: ['/src/capi/public.h'], dependsOn: ['core'] },
+      ];
+
+      const result = await buildTaskGraph({
+        ...DEFAULT_OPTIONS,
+        kbDbPath: dbPath,
+        compilationUnits: units,
+      });
+
+      expect(result.sccs).toEqual([]);
+      expect(result.compilationUnits.find(u => u.id === 'base')?.dependsOn).toEqual([]);
+      expect(result.compilationUnits.find(u => u.id === 'core')?.dependsOn).toEqual(['base']);
+      expect(result.compilationUnits.find(u => u.id === 'capi')?.dependsOn).toEqual(['core']);
+      expect(result.excludedWeakTypeEdges).toEqual([
+        {
+          fromUnit: 'base',
+          toUnit: 'core',
+          edgeCount: 1,
+          samples: ['base/defs.c::base_helper -> core/engine.c::UNUSED_PARAM'],
+        },
+        {
+          fromUnit: 'core',
+          toUnit: 'capi',
+          edgeCount: 1,
+          samples: ['core/engine.c::core_run -> capi/public.h::PUBLIC_OK'],
+        },
+      ]);
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
