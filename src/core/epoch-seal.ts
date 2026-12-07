@@ -5,7 +5,7 @@ import {
   type OpenEpochRecoveryState,
 } from './checkpoint.js';
 import { RecoveryAnchorIntegrityError, type TargetChangeSetManager, type TransactionJournalEntry } from './target-change-set.js';
-import { EpochContractScope, historicalProof, reusableHistoricalInputs, touchesValidationInput } from './epoch-history.js';
+import { EpochContractScope, historicalProof, openEpochScopedInputs, reusableHistoricalInputs, touchesValidationInput } from './epoch-history.js';
 import { readJson } from '../util/fs.js';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
@@ -117,6 +117,7 @@ export async function validateRecoveredEpoch(
             (!covered.has(id) && !reusable.has(id) && seal.candidateTreeOid !== anchor!.treeOid)) fail();
       }
     }
+    const inEpochScopedInputs = openEpochScopedInputs(open, anchor);
     const inEpochDeltas = new Map<string, string[]>();
     for (const { taskId, receipt } of unvalidatedInEpoch) {
       const task = byId.get(taskId);
@@ -127,7 +128,7 @@ export async function validateRecoveredEpoch(
         inEpochDeltas.set(receipt.validatedTreeOid!, delta);
       }
       if (receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, delta)) continue;
-      if (scope.hasUnknownOwnership(taskId) || scope.affected(delta).has(taskId) || !covered.has(taskId)) fail();
+      if (scope.hasUnknownOwnership(taskId) || scope.affected(delta, inEpochScopedInputs).has(taskId) || !covered.has(taskId)) fail();
     }
   }
 }

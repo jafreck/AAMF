@@ -21,13 +21,14 @@ import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core
 import { IsolatedWorkspaceManager } from '../../core/isolated-workspace.js';
 import { replayGitEpoch, rewindGitEpoch } from '../../core/native-epoch-recovery.js';
 import { checkedWorkerDelta, generationContext, reusableCandidateTree } from '../../core/git-task-candidate.js';
-import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
+import { normalizeDeclaredPaths, SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
 import {
   analyzeReceiptDrift,
   authoredChangedPaths,
   EpochContractScope,
   historicalProof,
+  openEpochScopedInputs,
   reusableHistoricalInputs,
   touchesValidationInput,
 } from '../../core/epoch-history.js';
@@ -837,6 +838,41 @@ async function hasDurableIntegratedReceipt(
   return ctx.targetChanges.hasTreeObject(matching.integratedTreeOid);
 }
 
+export function computeReadyDagInEpochDependencies(
+  epochTasks: readonly MigrationTask[],
+  targetRoot: string,
+): Map<string, string[]> {
+  const ordered = computeTopologicalLayers([...epochTasks], { missingDependencyPolicy: 'ignore' }).flat();
+  const epochTaskIdSet = new Set(ordered.map(t => t.id));
+  const depsByTask = new Map<string, string[]>();
+  const lastOwnerByPath = new Map<string, string>();
+
+  for (const task of ordered) {
+    const depSet = new Set<string>(
+      task.dependencies.filter(dep => dep !== task.id && epochTaskIdSet.has(dep)),
+    );
+    const normalizedPaths = normalizeDeclaredPaths(targetRoot, task.targetFiles);
+    for (const p of normalizedPaths) {
+      const exactOwner = lastOwnerByPath.get(p);
+      if (exactOwner && exactOwner !== task.id) {
+        depSet.add(exactOwner);
+      }
+      for (const [otherPath, otherOwner] of lastOwnerByPath) {
+        if (otherOwner === task.id || otherPath === p) continue;
+        if (otherPath.startsWith(`${p}/`) || p.startsWith(`${otherPath}/`)) {
+          depSet.add(otherOwner);
+        }
+      }
+    }
+    for (const p of normalizedPaths) {
+      lastOwnerByPath.set(p, task.id);
+    }
+    depsByTask.set(task.id, [...depSet]);
+  }
+
+  return depsByTask;
+}
+
 export function buildSyncEpochFlow(
   ctx: MigrationFlowContext,
   epochs: Epoch[],
@@ -1238,6 +1274,7 @@ export function buildSyncEpochFlow(
         const prerequisites = contractScope!.prerequisites(task.id);
         const affected = flow.config.target.testCommand && [...prerequisites].some(id => deferred.has(id))
           ? await contractScope!.affectedSince(state.verifiedEpochAnchor!, tree, flow.targetChanges) : undefined;
+        const inEpochScopedInputs = openEpochScopedInputs(state.openEpochRecovery, state.verifiedEpochAnchor);
         let needsRegression = false;
         for (const id of prerequisites) {
           const dep = taskById.get(id);
@@ -1272,7 +1309,7 @@ export function buildSyncEpochFlow(
             !drift.hasUnsafeDrift &&
             !contractScope!.hasUnknownOwnership(id) &&
             !contractScope!.hasUnownedPath(drift.authoredPaths) &&
-            !contractScope!.affected(deltaSince).has(id) &&
+            !contractScope!.affected(deltaSince, inEpochScopedInputs).has(id) &&
             !touchesValidationInput(authoredChangedPaths(receipt), deltaSince) &&
             !touchesValidationInput(receipt.changedPaths, drift.authoredPaths) &&
             !(receipt.validationPaths && touchesValidationInput(receipt.validationPaths, deltaSince))
@@ -1298,11 +1335,12 @@ export function buildSyncEpochFlow(
     if (isReadyDag) {
       const integrateNodeIds: string[] = [];
       const maxIntegrationAttempts = Math.max(1, ctx.config.execution.maxRetriesPerTask);
+      const readyDagDepsByTask = computeReadyDagInEpochDependencies(epochTasks, ctx.config.target.outputPath);
 
       for (const task of epochTasks) {
         const integrateId = `${idPrefix}-task-${task.id}-integrate`;
         integrateNodeIds.push(integrateId);
-        const inEpochDeps = task.dependencies.filter(dep => epochTaskIdSet.has(dep) && dep !== task.id);
+        const inEpochDeps = readyDagDepsByTask.get(task.id) ?? [];
         const dependsOn = inEpochDeps.length > 0
           ? inEpochDeps.map(dep => `${idPrefix}-task-${dep}-integrate`)
           : [startId];
@@ -1614,11 +1652,13 @@ export function buildSyncEpochFlow(
                         }
                         const wiringOnly = new Set(revalCtx?.wiringOnlyPaths ?? []);
                         const authoredTreeDelta = treeDelta.filter(p => !wiringOnly.has(p));
+                        const cpState = c.context.checkpoint.getState();
+                        const scopedInputs = openEpochScopedInputs(cpState.openEpochRecovery, cpState.verifiedEpochAnchor);
                         if (
                           contractScope &&
                           !revalCtx?.hasUnsafeConcurrentDrift &&
                           !contractScope.hasUnownedPath(authoredTreeDelta) &&
-                          !contractScope.affected(treeDelta).has(task.id) &&
+                          !contractScope.affected(treeDelta, scopedInputs).has(task.id) &&
                           c.context.config.target.testCommand
                         ) {
                           return verifyPinnedCommand(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'test');
@@ -1659,6 +1699,7 @@ export function buildSyncEpochFlow(
                 });
 
                 if (outcome.status === 'integrated') {
+                  await c.context.checkpoint.clearFailedTask(task.id);
                   integrated = true;
                   break;
                 }
@@ -1690,6 +1731,7 @@ export function buildSyncEpochFlow(
                 await branchOptions.onTaskQuarantineFailure(task.id, summary);
                 return;
               }
+              await c.context.checkpoint.failTask(task.id, summary, maxIntegrationAttempts, false);
               assertPhaseSuccess({
                 phase: PHASE.MIGRATION,
                 name: 'Iterative Migration',
@@ -2667,6 +2709,7 @@ export function buildSyncEpochFlow(
           const gate = c.getStepOutput<EpochValidationResult>(testCheckId);
           const workspaceTestAttested = Boolean(gate?.success && gate.workspaceTestTreeOid === candidateTreeOid);
           if (!changedAfterIntegration) {
+            const inEpochScopedInputs = openEpochScopedInputs(open, cpBeforeCommit.verifiedEpochAnchor);
             const inEpochDeltas = new Map<string, string[]>();
             for (const taskId of activeTaskIds) {
               const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
@@ -2688,7 +2731,7 @@ export function buildSyncEpochFlow(
               } else if (
                 delta === undefined ||
                 contractScope!.hasUnknownOwnership(taskId) ||
-                contractScope!.affected(delta).has(taskId) ||
+                contractScope!.affected(delta, inEpochScopedInputs).has(taskId) ||
                 !workspaceTestAttested
               ) {
                 toCheck.add(taskId);
