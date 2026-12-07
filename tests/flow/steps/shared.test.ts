@@ -213,12 +213,18 @@ describe('SQLite-to-Rust fixture invocation policy', () => {
     expect(selectEffortForInvocation(ctx, mediumTask, 'code-migrator', dMedium.tier)).toBe('xhigh');
     expect(selectEffortForInvocation(ctx, hardTask, 'code-migrator', dHard.tier)).toBe('max');
 
-    // Parity verification also scales with task difficulty, while final parity & recovery stay at max.
+    // Per-task parity verification follows the same routing tiers.
     expect(selectEffortForInvocation(ctx, smallTask, 'parity-verifier', dSmall.tier)).toBe('high');
     expect(selectEffortForInvocation(ctx, mediumTask, 'parity-verifier', dMedium.tier)).toBe('xhigh');
     expect(selectEffortForInvocation(ctx, hardTask, 'parity-verifier', dHard.tier)).toBe('max');
-    expect(selectEffortForInvocation(ctx, smallTask, 'code-migrator', { routingTier: dSmall.tier, isFailureRecovery: true })).toBe('max');
-    expect(selectEffortForInvocation(ctx, smallTask, 'parity-failure-resolver')).toBe('max');
+    expect(selectEffortForInvocation(ctx, hardTask, 'code-migrator')).toBe('xhigh');
+    expect(selectEffortForInvocation(ctx, smallTask, 'code-migrator', {
+      routingTier: 'heavy', isFailureRecovery: true,
+    })).toBe('xhigh');
+    expect(selectEffortForInvocation(ctx, mediumTask, 'code-migrator', {
+      routingTier: 'critical', isFailureRecovery: true,
+    })).toBe('max');
+    expect(selectEffortForInvocation(ctx, smallTask, 'parity-failure-resolver')).toBe('xhigh');
     expect(selectEffortForInvocation(ctx, undefined, 'final-parity-checker')).toBe('max');
     expect(getFailureRecoveryModel(ctx)).toBe('gpt-6.2-sol');
   });

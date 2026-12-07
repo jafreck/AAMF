@@ -12,6 +12,7 @@ import {
 import { buildMigrationClusters } from '../../src/core/graph-clustering.js';
 import {
   coalescePostContractTasks,
+  coalesceVerticalChains,
   coalesceSmallSiblingTasks,
   coalesceTasksByTargetFiles,
   remapTasksFromInterfaceContracts,
@@ -1068,5 +1069,164 @@ describe('Phase 3.5 -> Post-Contract Coalescing -> Schedule Report integration',
     });
     expect(defaultScale.tasks).toHaveLength(1);
     expect(defaultScale.tasks[0]!.complexity).toBe('complex');
+  });
+
+  it('scales coalesceMaxSymbols proportionally when maxLinesPerTask > DEFAULT_COALESCE_MAX_LINES', () => {
+    const symsA = Array.from({ length: 120 }, (_, i) => makeSymbol(`sym_a_${i}`, '/src/a.h', i * 2 + 1, i * 2 + 2));
+    const symsB = Array.from({ length: 120 }, (_, i) => makeSymbol(`sym_b_${i}`, '/src/a.h', 300 + i * 2 + 1, 300 + i * 2 + 2));
+    const t1 = makeTask('t1', {
+      sourceFiles: ['/src/a.h'],
+      targetFiles: ['/out/crates/core/src/a.rs'],
+      symbols: symsA,
+      totalLines: 240,
+    });
+    const t2 = makeTask('t2', {
+      sourceFiles: ['/src/a.h'],
+      targetFiles: ['/out/crates/core/src/a.rs'],
+      dependencies: ['t1'],
+      symbols: symsB,
+      totalLines: 240,
+    });
+
+    // At maxLinesPerTask=1000 (default cap 180 symbols), 240 combined symbols must NOT coalesce
+    const unscaled = coalescePostContractTasks({
+      tasks: [t1, t2],
+      maxLinesPerTask: 1000,
+      maxParallelAgents: 4,
+    });
+    expect(unscaled.tasks).toHaveLength(2);
+
+    // At maxLinesPerTask=3000 (scaled cap 450 symbols), 240 combined symbols coalesce cleanly
+    const scaled = coalescePostContractTasks({
+      tasks: [t1, t2],
+      maxLinesPerTask: 3000,
+      maxParallelAgents: 4,
+    });
+    expect(scaled.tasks).toHaveLength(1);
+    expect(scaled.targetFileMerges).toBe(1);
+  });
+
+  it('contracts vertical chains within a unit across strictly-different-level symbol-mapped tasks while preserving unit boundaries, facadeFiles, and same-level peers', () => {
+    // Vertical chain in same dir + unit: c1 (400L) <- c2 (500L) <- c3 (450L) across 3 files
+    const c1 = makeTask('c1', {
+      sourceFiles: ['/src/fts/a.c'],
+      targetFiles: ['/out/crates/fts/src/a.rs'],
+      facadeFiles: ['/out/crates/fts/src/mod.rs'],
+      symbols: [makeSymbol('fts_a', '/src/fts/a.c', 1, 400)],
+      totalLines: 400,
+      compilationUnit: 'fts',
+    });
+    const c2 = makeTask('c2', {
+      sourceFiles: ['/src/fts/b.c'],
+      targetFiles: ['/out/crates/fts/src/b.rs'],
+      facadeFiles: ['/out/crates/fts/src/mod.rs'],
+      dependencies: ['c1'],
+      symbols: [makeSymbol('fts_b', '/src/fts/b.c', 1, 500)],
+      totalLines: 500,
+      compilationUnit: 'fts',
+    });
+    const c3 = makeTask('c3', {
+      sourceFiles: ['/src/fts/c.c'],
+      targetFiles: ['/out/crates/fts/src/c.rs'],
+      dependencies: ['c2'],
+      symbols: [makeSymbol('fts_c', '/src/fts/c.c', 1, 450)],
+      totalLines: 450,
+      compilationUnit: 'fts',
+    });
+    // Independent same-level symbol-mapped sibling of c1 must stay separate and parallel
+    const peer = makeTask('peer', {
+      sourceFiles: ['/src/fts/peer.c'],
+      targetFiles: ['/out/crates/fts/src/peer.rs'],
+      facadeFiles: ['/out/crates/fts/src/mod.rs'],
+      symbols: [makeSymbol('fts_peer', '/src/fts/peer.c', 1, 100)],
+      totalLines: 100,
+      compilationUnit: 'fts',
+    });
+    // Task in a different compilation unit depending on c3 must NOT merge into fts
+    const upper = makeTask('upper', {
+      sourceFiles: ['/src/fts/d.c'],
+      targetFiles: ['/out/crates/app/src/d.rs'],
+      dependencies: ['c3'],
+      symbols: [makeSymbol('app_d', '/src/fts/d.c', 1, 100)],
+      totalLines: 100,
+      compilationUnit: 'app',
+    });
+
+    const result = coalescePostContractTasks({
+      tasks: [c1, c2, c3, peer, upper],
+      maxLinesPerTask: 3000,
+      maxParallelAgents: 1,
+      symbolMappedTaskIds: ['c1', 'c2', 'peer'],
+    });
+
+    // c1, c2, c3 contract vertically into c1 (1350L, preserving facadeFiles);
+    // same-level symbol-mapped peer and upper-unit task stay strictly separate!
+    expect(result.verticalChainMerges).toBe(2);
+    expect(result.tasks.map(t => t.id)).toEqual(['c1', 'peer', 'upper']);
+    expect(result.tasks.find(t => t.id === 'c1')!.totalLines).toBe(1350);
+    expect(result.tasks.find(t => t.id === 'c1')!.facadeFiles).toEqual(['/out/crates/fts/src/mod.rs']);
+    expect(result.tasks.find(t => t.id === 'upper')!.dependencies).toEqual(['c1']);
+  });
+
+  it('packs medium vertical chains on multi-task layers toward maxLinesPerTask while rejecting target-file sibling conflicts', () => {
+    // Layer 0 has 3 parallel tasks (a1, b1, c1), each 600L; Layer 1 has a2 -> a1 (700L) and b2 -> b1 (700L)
+    // and conflict_top -> c1 (700L) where conflict_top writes b1.rs (which would collide with b1 on Layer 0!).
+    const a1 = makeTask('a1', {
+      sourceFiles: ['/src/a1.c'],
+      targetFiles: ['/out/crates/core/src/a1.rs'],
+      symbols: [makeSymbol('a1_fn', '/src/a1.c', 1, 600)],
+      totalLines: 600,
+    });
+    const b1 = makeTask('b1', {
+      sourceFiles: ['/src/b1.c'],
+      targetFiles: ['/out/crates/core/src/b1.rs'],
+      symbols: [makeSymbol('b1_fn', '/src/b1.c', 1, 600)],
+      totalLines: 600,
+    });
+    const c1 = makeTask('c1', {
+      sourceFiles: ['/src/c1.c'],
+      targetFiles: ['/out/crates/core/src/c1.rs'],
+      symbols: [makeSymbol('c1_fn', '/src/c1.c', 1, 600)],
+      totalLines: 600,
+    });
+    const a2 = makeTask('a2', {
+      sourceFiles: ['/src/a2.c'],
+      targetFiles: ['/out/crates/core/src/a2.rs'],
+      dependencies: ['a1'],
+      symbols: [makeSymbol('a2_fn', '/src/a2.c', 1, 700)],
+      totalLines: 700,
+    });
+    const b2 = makeTask('b2', {
+      sourceFiles: ['/src/b2.c'],
+      targetFiles: ['/out/crates/core/src/b2.rs'],
+      dependencies: ['b1'],
+      symbols: [makeSymbol('b2_fn', '/src/b2.c', 1, 700)],
+      totalLines: 700,
+    });
+    const conflictTop = makeTask('conflict_top', {
+      sourceFiles: ['/src/c2.c'],
+      targetFiles: ['/out/crates/core/src/b1.rs'],
+      dependencies: ['c1'],
+      symbols: [makeSymbol('c2_fn', '/src/c2.c', 1, 700)],
+      totalLines: 700,
+    });
+
+    const result = coalesceVerticalChains({
+      tasks: [a1, b1, c1, a2, b2, conflictTop],
+      maxLines: 3000,
+      maxLinesPerTask: 3000,
+      maxSymbols: 540,
+      maxParallelAgents: 12,
+    });
+
+    // a2 -> a1 and b2 -> b1 pack to 1300L each; conflict_top writes b1.rs which collides with b1 on Layer 0,
+    // so conflict_top must NOT fold into c1!
+    expect(result.mergeCount).toBe(2);
+    expect(result.tasks.find(t => t.id === 'a1')!.totalLines).toBe(1300);
+    expect(result.tasks.find(t => t.id === 'b1')!.totalLines).toBe(1300);
+    expect(result.tasks.some(t => t.id === 'a2')).toBe(false);
+    expect(result.tasks.some(t => t.id === 'b2')).toBe(false);
+    expect(result.tasks.some(t => t.id === 'conflict_top')).toBe(true);
+    expect(result.tasks.find(t => t.id === 'c1')!.targetFiles).toEqual(['/out/crates/core/src/c1.rs']);
   });
 });

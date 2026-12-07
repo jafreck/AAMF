@@ -639,10 +639,13 @@ function canReachUnit(
   return false;
 }
 
+const WEAK_CALL_TARGET_KINDS = new Set(['macro', 'constant']);
+
 function buildStrongUnitAdjacency(
   units: readonly CompilationUnit[],
   symToUnit: ReadonlyMap<number, string>,
   callEdges?: ReadonlyMap<number, ReadonlySet<number>>,
+  symById?: ReadonlyMap<number, SymbolInfo>,
 ): Map<string, Set<string>> {
   const validIds = new Set(units.map(u => u.id));
   const strongAdj = new Map<string, Set<string>>();
@@ -660,6 +663,8 @@ function buildStrongUnitAdjacency(
       const deps = strongAdj.get(fromUnit);
       if (!deps) continue;
       for (const toSym of toSyms) {
+        const targetKind = symById?.get(toSym)?.kind;
+        if (targetKind !== undefined && WEAK_CALL_TARGET_KINDS.has(targetKind)) continue;
         const toUnit = symToUnit.get(toSym);
         if (toUnit && toUnit !== fromUnit) deps.add(toUnit);
       }
@@ -669,16 +674,17 @@ function buildStrongUnitAdjacency(
 }
 
 /**
- * Filter cross-unit `type_refs` that run strictly backward against the strong
- * unit graph (`declaredDependsOn ∪ crossUnit(callEdges)`).
+ * Filter cross-unit `type_refs` and declaration-only `macro`/`constant`
+ * `symbol_refs` that run strictly backward against the strong unit graph
+ * (`declaredDependsOn ∪ crossUnit(runtimeCallEdges)`).
  *
- * Across source languages (C/C++ opaque forward-declaration typedefs, TS
- * `import type`, Python `TYPE_CHECKING`, decoupled interfaces), a lower-layer
- * unit may carry type-only mentions pointing to an upper-layer unit that
- * already depends on it via declared unit dependencies or runtime calls.
- * Excluding only those antiparallel type-only edges preserves all forward
- * type dependencies and still allows genuine mutual type cycles between
- * unrelated units to be detected.
+ * Across source languages (C/C++ opaque forward-declaration typedefs and
+ * shared `#define` constants/helper macros, TS `import type`, Python
+ * `TYPE_CHECKING`, decoupled interfaces), a lower-layer unit may reference
+ * types or macros from an upper-layer unit that already depends on it via
+ * declared unit dependencies or runtime calls. Excluding only those
+ * antiparallel weak edges preserves all forward type/macro dependencies and
+ * all genuine runtime function-call cycles.
  */
 export function filterBackwardCrossUnitTypeEdges(options: {
   units: CompilationUnit[];
@@ -688,20 +694,30 @@ export function filterBackwardCrossUnitTypeEdges(options: {
   typeEdges: Map<number, Set<number>>;
   fileIdToPath: Map<number, string>;
 }): {
+  filteredCallEdges: Map<number, Set<number>>;
   filteredTypeEdges: Map<number, Set<number>>;
   excludedWeakTypeEdges: ExcludedWeakTypeEdge[];
 } {
   const { units, sourceRoot, symbols, callEdges, typeEdges, fileIdToPath } = options;
+  const filteredCallEdges = new Map<number, Set<number>>();
   const filteredTypeEdges = new Map<number, Set<number>>();
-  for (const sym of symbols) filteredTypeEdges.set(sym.id, new Set());
+  for (const sym of symbols) {
+    filteredCallEdges.set(sym.id, new Set());
+    filteredTypeEdges.set(sym.id, new Set());
+  }
 
   if (units.length === 0) {
+    for (const [fromSym, toSyms] of callEdges) {
+      const target = filteredCallEdges.get(fromSym);
+      if (!target) continue;
+      for (const toSym of toSyms) target.add(toSym);
+    }
     for (const [fromSym, toSyms] of typeEdges) {
       const target = filteredTypeEdges.get(fromSym);
       if (!target) continue;
       for (const toSym of toSyms) target.add(toSym);
     }
-    return { filteredTypeEdges, excludedWeakTypeEdges: [] };
+    return { filteredCallEdges, filteredTypeEdges, excludedWeakTypeEdges: [] };
   }
 
   const fileToUnit = buildFileToUnitMap(units, sourceRoot);
@@ -718,8 +734,49 @@ export function filterBackwardCrossUnitTypeEdges(options: {
     if (unitId) symToUnit.set(sym.id, unitId);
   }
 
-  const strongAdj = buildStrongUnitAdjacency(units, symToUnit, callEdges);
+  const strongAdj = buildStrongUnitAdjacency(units, symToUnit, callEdges, symById);
   const excludedByPair = new Map<string, { fromUnit: string; toUnit: string; edgeCount: number; samples: string[]; sampleSet: Set<string> }>();
+  const recordExcluded = (fromUnit: string, toUnit: string, fromSym: number, toSym: number): void => {
+    const key = `${fromUnit}\0${toUnit}`;
+    let entry = excludedByPair.get(key);
+    if (!entry) {
+      entry = { fromUnit, toUnit, edgeCount: 0, samples: [], sampleSet: new Set() };
+      excludedByPair.set(key, entry);
+    }
+    entry.edgeCount++;
+    if (entry.samples.length < 5) {
+      const srcSym = symById.get(fromSym);
+      const dstSym = symById.get(toSym);
+      const srcFile = srcSym ? normalizeSourcePath(fileIdToPath.get(srcSym.fileId) ?? `file:${srcSym.fileId}`, sourceRoot) : `sym:${fromSym}`;
+      const dstFile = dstSym ? normalizeSourcePath(fileIdToPath.get(dstSym.fileId) ?? `file:${dstSym.fileId}`, sourceRoot) : `sym:${toSym}`;
+      const sample = `${srcFile}::${srcSym?.name ?? fromSym} -> ${dstFile}::${dstSym?.name ?? toSym}`;
+      if (!entry.sampleSet.has(sample)) {
+        entry.sampleSet.add(sample);
+        entry.samples.push(sample);
+      }
+    }
+  };
+
+  for (const [fromSym, toSyms] of callEdges) {
+    const target = filteredCallEdges.get(fromSym);
+    const fromUnit = symToUnit.get(fromSym);
+    for (const toSym of toSyms) {
+      const dstKind = symById.get(toSym)?.kind;
+      const toUnit = symToUnit.get(toSym);
+      if (
+        dstKind !== undefined
+        && WEAK_CALL_TARGET_KINDS.has(dstKind)
+        && fromUnit
+        && toUnit
+        && fromUnit !== toUnit
+        && canReachUnit(strongAdj, toUnit, fromUnit)
+      ) {
+        recordExcluded(fromUnit, toUnit, fromSym, toSym);
+        continue;
+      }
+      target?.add(toSym);
+    }
+  }
 
   for (const [fromSym, toSyms] of typeEdges) {
     const target = filteredTypeEdges.get(fromSym);
@@ -727,24 +784,7 @@ export function filterBackwardCrossUnitTypeEdges(options: {
     for (const toSym of toSyms) {
       const toUnit = symToUnit.get(toSym);
       if (fromUnit && toUnit && fromUnit !== toUnit && canReachUnit(strongAdj, toUnit, fromUnit)) {
-        const key = `${fromUnit}\0${toUnit}`;
-        let entry = excludedByPair.get(key);
-        if (!entry) {
-          entry = { fromUnit, toUnit, edgeCount: 0, samples: [], sampleSet: new Set() };
-          excludedByPair.set(key, entry);
-        }
-        entry.edgeCount++;
-        if (entry.samples.length < 5) {
-          const srcSym = symById.get(fromSym);
-          const dstSym = symById.get(toSym);
-          const srcFile = srcSym ? normalizeSourcePath(fileIdToPath.get(srcSym.fileId) ?? `file:${srcSym.fileId}`, sourceRoot) : `sym:${fromSym}`;
-          const dstFile = dstSym ? normalizeSourcePath(fileIdToPath.get(dstSym.fileId) ?? `file:${dstSym.fileId}`, sourceRoot) : `sym:${toSym}`;
-          const sample = `${srcFile}::${srcSym?.name ?? fromSym} -> ${dstFile}::${dstSym?.name ?? toSym}`;
-          if (!entry.sampleSet.has(sample)) {
-            entry.sampleSet.add(sample);
-            entry.samples.push(sample);
-          }
-        }
+        recordExcluded(fromUnit, toUnit, fromSym, toSym);
         continue;
       }
       target?.add(toSym);
@@ -755,7 +795,7 @@ export function filterBackwardCrossUnitTypeEdges(options: {
     .sort((a, b) => a.fromUnit.localeCompare(b.fromUnit) || a.toUnit.localeCompare(b.toUnit))
     .map(({ fromUnit, toUnit, edgeCount, samples }) => ({ fromUnit, toUnit, edgeCount, samples }));
 
-  return { filteredTypeEdges, excludedWeakTypeEdges };
+  return { filteredCallEdges, filteredTypeEdges, excludedWeakTypeEdges };
 }
 
 /**
@@ -912,24 +952,33 @@ export function validateCompilationUnits(
     };
 
     if (edgeContext.callEdges || edgeContext.typeEdges) {
-      // Strong edges: all cross-unit runtime call edges always infer dependencies.
+      const strongAdj = buildStrongUnitAdjacency(clonedUnits, symToUnit, edgeContext.callEdges, symById);
+
+      // Strong edges: runtime call edges always infer dependencies; macro/constant
+      // refs infer dependencies unless antiparallel to the strong unit DAG.
       if (edgeContext.callEdges) {
         for (const [fromSym, toSyms] of edgeContext.callEdges) {
           const fromUnit = symToUnit.get(fromSym);
           if (!fromUnit) continue;
           for (const toSym of toSyms) {
             const toUnit = symToUnit.get(toSym);
-            if (toUnit && toUnit !== fromUnit) {
-              recordCrossUnitDep(fromUnit, toUnit, formatSymEdge(fromSym, toSym));
+            if (!toUnit || toUnit === fromUnit) continue;
+            const dstKind = symById.get(toSym)?.kind;
+            if (
+              dstKind !== undefined
+              && WEAK_CALL_TARGET_KINDS.has(dstKind)
+              && canReachUnit(strongAdj, toUnit, fromUnit)
+            ) {
+              continue;
             }
+            recordCrossUnitDep(fromUnit, toUnit, formatSymEdge(fromSym, toSym));
           }
         }
       }
 
       // Weak type-only edges: infer dependency unless antiparallel to the strong
-      // graph (declaredDependsOn ∪ crossUnit(callEdges)).
+      // graph (declaredDependsOn ∪ crossUnit(runtimeCallEdges)).
       if (edgeContext.typeEdges) {
-        const strongAdj = buildStrongUnitAdjacency(clonedUnits, symToUnit, edgeContext.callEdges);
         for (const [fromSym, toSyms] of edgeContext.typeEdges) {
           const fromUnit = symToUnit.get(fromSym);
           if (!fromUnit) continue;
@@ -1773,6 +1822,34 @@ export interface SmallTaskBatchingResult {
   mergeCount: number;
 }
 
+/** Default maximum distinct target files allowed when contracting vertical task chains. */
+export const DEFAULT_VERTICAL_CHAIN_MAX_TARGET_FILES = 6;
+
+export interface VerticalChainCoalesceOptions {
+  tasks: readonly MigrationTask[];
+  /** Configured concurrency limit (reserved for future heuristics; preserved in options). */
+  maxParallelAgents?: number;
+  /** Hard upper cap on actual symbol lines per contracted task (default: 1200). */
+  maxLines?: number;
+  /** Configured `pipeline.maxLinesPerTask` used to scale complexity thresholds for large-task budgets. */
+  maxLinesPerTask?: number;
+  /** Hard upper cap on symbol count per contracted task (default: 180). */
+  maxSymbols?: number;
+  /** Maximum distinct target files allowed in a vertically contracted task (default: 6). */
+  maxTargetFiles?: number;
+  /**
+   * Task IDs whose targetFiles were explicitly assigned via Phase 3.5
+   * `symbolTargetMappings` (#338). These tasks are never folded during vertical chain contraction.
+   */
+  symbolMappedTaskIds?: ReadonlySet<string> | readonly string[];
+}
+
+export interface VerticalChainCoalesceResult {
+  tasks: MigrationTask[];
+  mergedTaskCount: number;
+  mergeCount: number;
+}
+
 export interface PostContractCoalesceOptions {
   tasks: readonly MigrationTask[];
   maxLinesPerTask: number;
@@ -1782,6 +1859,7 @@ export interface PostContractCoalesceOptions {
   smallTaskMaxLines?: number;
   smallTaskBatchMaxLines?: number;
   smallTaskBatchMaxSymbols?: number;
+  verticalChainMaxTargetFiles?: number;
   symbolMappedTaskIds?: ReadonlySet<string> | readonly string[];
   symbolMappedTargetsByTask?: Readonly<Record<string, readonly string[]>>;
 }
@@ -1790,6 +1868,7 @@ export interface PostContractCoalesceResult {
   tasks: MigrationTask[];
   targetFileMerges: number;
   smallTaskMerges: number;
+  verticalChainMerges: number;
   totalMergedTasks: number;
 }
 
@@ -2554,12 +2633,256 @@ export function coalesceSmallSiblingTasks(
   };
 }
 
+function sharesNormalizedTargetFile(a: MigrationTask, b: MigrationTask): boolean {
+  const aKeys = new Set(a.targetFiles.map(normalizeTargetFileKey));
+  return b.targetFiles.some(tf => aKeys.has(normalizeTargetFileKey(tf)));
+}
+
+function combinedNormalizedTargetFileCount(a: MigrationTask, b: MigrationTask): number {
+  const keys = new Set<string>();
+  for (const tf of a.targetFiles) keys.add(normalizeTargetFileKey(tf));
+  for (const tf of b.targetFiles) keys.add(normalizeTargetFileKey(tf));
+  return keys.size;
+}
+
+/**
+ * Cycle-safe vertical chain contraction within the same compilation unit.
+ *
+ * Contracts direct dependency edges `consumer -> dep` up to the configured
+ * line/symbol/file budget (`maxLines`, `maxSymbols`, `maxTargetFiles`) to pack
+ * tasks toward `maxLinesPerTask` and reduce DAG depth, while strictly
+ * enforcing hard correctness & safety invariants:
+ *  - Never touches `[stubs]` tasks or cyclic tasks.
+ *  - Never crosses compilation-unit boundaries or mixes `stubsDepSignature`.
+ *  - Enforces hard actual-line (`maxLines`), symbol-count (`maxSymbols`), and
+ *    distinct target-file (`maxTargetFiles`) caps.
+ *  - Requires shared targetFile or shared source directory (`sharesSourceDirectory`).
+ *  - Strictly rejects any contraction that would introduce a DAG cycle.
+ *  - Never lifts `dep` off a multi-task parallel layer onto a higher layer
+ *    when another sibling dependency already pins `consumer` higher.
+ *  - Strictly rejects any contraction that would introduce a new target-file
+ *    overlap with a sibling task on the merged layer or turn a shared read-only
+ *    `facadeFile` into a `targetFile`.
+ *  - Strictly-different-level `#338` `symbolTargetMappings` tasks may contract
+ *    vertically (they cannot run concurrently anyway) while preserving their
+ *    `facadeFiles` and keeping same-level peers strictly disjoint.
+ */
+export function coalesceVerticalChains(
+  options: VerticalChainCoalesceOptions,
+): VerticalChainCoalesceResult {
+  const maxLines = options.maxLines ?? DEFAULT_COALESCE_MAX_LINES;
+  const maxSymbols = options.maxSymbols ?? DEFAULT_COALESCE_MAX_SYMBOLS;
+  const maxTargetFiles = Math.max(1, options.maxTargetFiles ?? DEFAULT_VERTICAL_CHAIN_MAX_TARGET_FILES);
+
+  const dag = createTaskDagContraction(options.tasks, options.maxLinesPerTask);
+  if (dag.clonedTasks.length <= 1) {
+    return { tasks: dag.getRemainingTasks(), mergedTaskCount: 0, mergeCount: 0 };
+  }
+
+  let mergeCount = 0;
+  let progress = true;
+  while (progress) {
+    progress = false;
+    const liveTasks = dag.getRemainingTasks();
+    if (liveTasks.length <= 1) break;
+
+    const layers = computeTopologicalLayers(
+      stripSccInternalDependencies(liveTasks, dag.sccs),
+      { missingDependencyPolicy: 'ignore' },
+    );
+
+    const taskLayerIndex = new Map<string, number>();
+    const unitLayerTasks = new Map<string, MigrationTask[]>();
+    for (let l = 0; l < layers.length; l++) {
+      for (const task of layers[l]!) {
+        taskLayerIndex.set(task.id, l);
+        const key = `${task.compilationUnit ?? ''}\0${l}`;
+        const bucket = unitLayerTasks.get(key) ?? [];
+        bucket.push(task);
+        unitLayerTasks.set(key, bucket);
+      }
+    }
+
+    const getUnitLayer = (task: MigrationTask): MigrationTask[] => {
+      const l = taskLayerIndex.get(task.id);
+      if (l === undefined) return [];
+      return unitLayerTasks.get(`${task.compilationUnit ?? ''}\0${l}`) ?? [];
+    };
+
+    const computeMergedLayerIndex = (consumer: MigrationTask, dep: MigrationTask): number => {
+      const depLayerIdx = taskLayerIndex.get(dep.id) ?? 0;
+      let mergedLayerIdx = depLayerIdx;
+      for (const otherDepId of dag.deps.get(consumer.id) ?? []) {
+        if (otherDepId === dep.id) continue;
+        const otherLayer = taskLayerIndex.get(otherDepId);
+        if (otherLayer !== undefined) {
+          mergedLayerIdx = Math.max(mergedLayerIdx, otherLayer + 1);
+        }
+      }
+      return mergedLayerIdx;
+    };
+
+    // Verify that placing the contracted `{dep, consumer}` task on `mergedLayerIdx`
+    // does not introduce a brand-new overlap with any sibling on that layer.
+    const introducesMergedLayerTargetConflict = (
+      consumer: MigrationTask,
+      dep: MigrationTask,
+      mergedLayerIdx: number,
+    ): boolean => {
+      const mergedTargetKeys = new Set<string>();
+      for (const tf of dep.targetFiles) mergedTargetKeys.add(normalizeTargetFileKey(tf));
+      for (const tf of consumer.targetFiles) mergedTargetKeys.add(normalizeTargetFileKey(tf));
+
+      const unitKey = `${dep.compilationUnit ?? ''}\0${mergedLayerIdx}`;
+      const siblings = unitLayerTasks.get(unitKey) ?? [];
+      for (const sibling of siblings) {
+        if (sibling.id === dep.id || sibling.id === consumer.id) continue;
+        for (const tf of sibling.targetFiles) {
+          const key = normalizeTargetFileKey(tf);
+          if (!mergedTargetKeys.has(key)) continue;
+          // Reject if this overlap is newly introduced (neither task previously
+          // sat on `mergedLayerIdx` with this targetFile).
+          const depAlreadyHadOnLayer =
+            taskLayerIndex.get(dep.id) === mergedLayerIdx
+            && dep.targetFiles.some(dtf => normalizeTargetFileKey(dtf) === key);
+          const consumerAlreadyHadOnLayer =
+            taskLayerIndex.get(consumer.id) === mergedLayerIdx
+            && consumer.targetFiles.some(ctf => normalizeTargetFileKey(ctf) === key);
+          if (!depAlreadyHadOnLayer && !consumerAlreadyHadOnLayer) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    let bestPair: {
+      keeperId: string;
+      absorbedId: string;
+      sharesTarget: boolean;
+      bothSingleton: boolean;
+      privateDep: boolean;
+      combinedLines: number;
+      orderKey: number;
+    } | undefined;
+
+    for (const consumer of liveTasks) {
+      const consumerId = consumer.id;
+      if (dag.stubsTaskIds.has(consumerId) || dag.cyclicTaskIds.has(consumerId)) continue;
+      if (consumer.targetFiles.length === 0) continue;
+
+      const consumerLayer = getUnitLayer(consumer);
+      const consumerWidth = consumerLayer.length;
+      const consumerFacadeKeys = new Set((consumer.facadeFiles ?? []).map(normalizeTargetFileKey));
+      const consumerTargetKeys = new Set(consumer.targetFiles.map(normalizeTargetFileKey));
+
+      for (const depId of dag.deps.get(consumerId) ?? []) {
+        const dep = dag.taskMap.get(depId);
+        if (!dep) continue;
+        if (dag.stubsTaskIds.has(depId) || dag.cyclicTaskIds.has(depId)) continue;
+        if (dep.targetFiles.length === 0) continue;
+        if (consumer.compilationUnit !== dep.compilationUnit) continue;
+        if (dag.stubsDepSignature(consumerId) !== dag.stubsDepSignature(depId)) continue;
+
+        // Never merge if either task writes a file that the other treats as a read-only facade.
+        const depFacadeKeys = new Set((dep.facadeFiles ?? []).map(normalizeTargetFileKey));
+        if (
+          dep.targetFiles.some(tf => consumerFacadeKeys.has(normalizeTargetFileKey(tf)))
+          || consumer.targetFiles.some(tf => depFacadeKeys.has(normalizeTargetFileKey(tf)))
+          || [...consumerTargetKeys].some(k => depFacadeKeys.has(k))
+        ) {
+          continue;
+        }
+
+        const depLayer = getUnitLayer(dep);
+        const depWidth = depLayer.length;
+        const bothSingleton = consumerWidth === 1 && depWidth === 1;
+        const privateDep = (dag.revDeps.get(depId)?.size ?? 0) === 1;
+
+        const depLayerIdx = taskLayerIndex.get(dep.id) ?? 0;
+        const mergedLayerIdx = computeMergedLayerIndex(consumer, dep);
+        // Never lift `dep` off a multi-task parallel layer onto a higher layer
+        // when another sibling dependency already pins `consumer` above `depLayerIdx`:
+        // that would destroy parallel width on `depLayerIdx` without reducing depth.
+        if (mergedLayerIdx > depLayerIdx && depWidth > 1) {
+          continue;
+        }
+
+        const sharesTarget = sharesNormalizedTargetFile(consumer, dep);
+        if (!sharesTarget && !sharesSourceDirectory(consumer, dep)) continue;
+        if (combinedNormalizedTargetFileCount(consumer, dep) > maxTargetFiles) continue;
+
+        const combinedLines = estimateCombinedTaskLines(consumer, dep);
+        if (combinedLines > maxLines) continue;
+        if (combinedTaskSymbolCount(consumer, dep) > maxSymbols) continue;
+        if (dag.wouldCreateCycle(consumerId, depId)) continue;
+
+        if (introducesMergedLayerTargetConflict(consumer, dep, mergedLayerIdx)) {
+          continue;
+        }
+
+        const keeperId = depId;
+        const absorbedId = consumerId;
+        const orderKey = dag.orderById.get(keeperId)! * dag.clonedTasks.length + dag.orderById.get(absorbedId)!;
+
+        const better = !bestPair
+          || (sharesTarget && !bestPair.sharesTarget)
+          || (sharesTarget === bestPair.sharesTarget && bothSingleton && !bestPair.bothSingleton)
+          || (
+            sharesTarget === bestPair.sharesTarget
+            && bothSingleton === bestPair.bothSingleton
+            && privateDep && !bestPair.privateDep
+          )
+          || (
+            sharesTarget === bestPair.sharesTarget
+            && bothSingleton === bestPair.bothSingleton
+            && privateDep === bestPair.privateDep
+            && combinedLines < bestPair.combinedLines
+          )
+          || (
+            sharesTarget === bestPair.sharesTarget
+            && bothSingleton === bestPair.bothSingleton
+            && privateDep === bestPair.privateDep
+            && combinedLines === bestPair.combinedLines
+            && orderKey < bestPair.orderKey
+          );
+        if (better) {
+          bestPair = {
+            keeperId,
+            absorbedId,
+            sharesTarget,
+            bothSingleton,
+            privateDep,
+            combinedLines,
+            orderKey,
+          };
+        }
+      }
+    }
+
+    if (bestPair) {
+      dag.contract(bestPair.keeperId, bestPair.absorbedId);
+      mergeCount++;
+      progress = true;
+    }
+  }
+
+  const remaining = dag.getRemainingTasks();
+  return {
+    tasks: remaining,
+    mergedTaskCount: options.tasks.length - remaining.length,
+    mergeCount,
+  };
+}
+
 /**
  * Combined post-Phase-3.5 coalescing pipeline (#343):
  *   1. Cycle-aware target-file coalescing for tasks still sharing `targetFiles`
  *      after `remapTasksFromInterfaceContracts`.
  *   2. Parallelism-preserving small-task sibling batching within the same
  *      compilation unit and topological layer.
+ *   3. Conservative vertical chain contraction for narrow/singleton layers
+ *      within the same compilation unit.
  *
  * Strictly preserves `#338` `symbolTargetMappings` / `facadeFiles`, compilation
  * unit boundaries, `[stubs]` semantics, DAG acyclicity, and `maxParallelAgents`
@@ -2570,11 +2893,17 @@ export function coalescePostContractTasks(
 ): PostContractCoalesceResult {
   const coalesceMaxLines = options.coalesceMaxLines
     ?? Math.max(options.maxLinesPerTask, DEFAULT_COALESCE_MAX_LINES);
-  const coalesceMaxSymbols = options.coalesceMaxSymbols ?? DEFAULT_COALESCE_MAX_SYMBOLS;
+  const symbolScale = Math.max(1, options.maxLinesPerTask / 1000);
+  const coalesceMaxSymbols = options.coalesceMaxSymbols
+    ?? Math.round(DEFAULT_COALESCE_MAX_SYMBOLS * symbolScale);
   const smallTaskMaxLines = options.smallTaskMaxLines ?? DEFAULT_SMALL_TASK_MAX_LINES;
   const smallTaskBatchMaxLines = options.smallTaskBatchMaxLines
     ?? Math.min(coalesceMaxLines, Math.max(options.maxLinesPerTask, DEFAULT_SMALL_TASK_BATCH_MAX_LINES));
-  const smallTaskBatchMaxSymbols = options.smallTaskBatchMaxSymbols ?? DEFAULT_SMALL_TASK_BATCH_MAX_SYMBOLS;
+  const smallBatchScale = Math.max(1, smallTaskBatchMaxLines / DEFAULT_SMALL_TASK_BATCH_MAX_LINES);
+  const smallTaskBatchMaxSymbols = options.smallTaskBatchMaxSymbols
+    ?? Math.round(DEFAULT_SMALL_TASK_BATCH_MAX_SYMBOLS * Math.min(symbolScale, smallBatchScale));
+  const verticalChainMaxTargetFiles = options.verticalChainMaxTargetFiles
+    ?? DEFAULT_VERTICAL_CHAIN_MAX_TARGET_FILES;
 
   const targetPass = coalesceTasksByTargetFiles({
     tasks: options.tasks,
@@ -2595,10 +2924,22 @@ export function coalescePostContractTasks(
     symbolMappedTaskIds: targetPass.symbolMappedTaskIds,
   });
 
-  return {
+  const verticalPass = coalesceVerticalChains({
     tasks: smallPass.tasks,
+    maxParallelAgents: options.maxParallelAgents,
+    maxLines: coalesceMaxLines,
+    maxLinesPerTask: options.maxLinesPerTask,
+    maxSymbols: coalesceMaxSymbols,
+    maxTargetFiles: verticalChainMaxTargetFiles,
+    symbolMappedTaskIds: targetPass.symbolMappedTaskIds,
+  });
+
+  return {
+    tasks: verticalPass.tasks,
     targetFileMerges: targetPass.mergeCount,
     smallTaskMerges: smallPass.mergeCount,
-    totalMergedTasks: targetPass.mergedTaskCount + smallPass.mergedTaskCount,
+    verticalChainMerges: verticalPass.mergeCount,
+    totalMergedTasks:
+      targetPass.mergedTaskCount + smallPass.mergedTaskCount + verticalPass.mergedTaskCount,
   };
 }

@@ -127,8 +127,8 @@ The parity verifier evaluates **behavioral equivalence** (same observable inputs
 
 ### Incremental Phase 4 & Pre-Compiled Contract Stubs
 
-During Phase 4, other files and compilation units that have not yet been migrated may still contain Phase 3.5 `interface-contract-designer` stubs ({{targetStubSyntax}}).
-- **Do NOT mark a task as `"needs-review"`** solely because calling into an unmigrated sibling or downstream file/unit hits a Phase 3.5 stub, or because end-to-end tests spanning unmigrated units cannot pass yet.
+During Phase 4, other files and compilation units that have not yet been migrated may still contain Phase 3.5 `interface-contract-designer` stubs or placeholders created by Phase 4 `[stubs]` tasks to break dependency cycles ({{targetStubSyntax}}).
+- **Do NOT mark a task as `"needs-review"`** solely because calling into an unmigrated sibling, Phase 4 `[stubs]` collaborator, or downstream file/unit hits a stub, or because end-to-end tests spanning unmigrated tasks/units cannot pass yet.
 - If `payload.sourceFiles` is a declaration-only header or public API facade whose underlying algorithm implementations belong to separate tasks/files, migrate all constants, types, validation, wrappers, and inline/macro logic belonging to `payload.targetFiles` while preserving the compiled interface contract, verify that `payload.targetFiles` compiles cleanly and passes unit tests scoped to your task's own behavior, and return `status: "completed"`.
 - Reserve `status: "needs-review"` strictly for genuine unresolvable migration blockers inside `payload.sourceFiles` / `payload.targetFiles` themselves — never for unmigrated stubs outside your write scope.
 

@@ -13,6 +13,7 @@ import { FlowRunner } from '@cadre-dev/framework/flow';
 import { launchKnowledgeBuilder, buildKbChunks, shouldUseChunkedKb } from '../../../src/flow/steps/kb-construction.js';
 import type { DependencySummary } from '../../../src/core/task-projector.js';
 import {
+  computePhase3ContractEpochs,
   launchMigrationPlanner,
   runPhase3Contracts,
   shouldRunPhase3Contracts,
@@ -1429,5 +1430,123 @@ describe('runPhase3Contracts', () => {
     const unitSlice = await readFile(join(env.ctx.paths.artifactsPlanningDir, 'contracts', 'core.md'), 'utf-8');
     expect(unitSlice).toContain('### Design Decisions & Replaced Source APIs');
     expect(unitSlice).toContain('Standard language ownership and garbage collection');
+  });
+
+  it('computePhase3ContractEpochs groups disjoint same-layer sibling units together and separates overlapping targetPaths', () => {
+    const units: CompilationUnit[] = [
+      { id: 'types', name: 'Types', targetPath: 'crates/types', sourceFiles: ['src/types.c'], dependsOn: [] },
+      { id: 'vfs', name: 'VFS', targetPath: 'crates/vfs', sourceFiles: ['src/vfs.c'], dependsOn: ['types'] },
+      { id: 'syntax', name: 'Syntax', targetPath: 'crates/syntax', sourceFiles: ['src/syntax.c'], dependsOn: ['types'] },
+      // Nested inside crates/vfs -> overlaps vfs, must be split into a separate epoch in layer 1
+      { id: 'vfs-unix', name: 'VFS Unix', targetPath: 'crates/vfs/unix', sourceFiles: ['src/unix.c'], dependsOn: ['types'] },
+      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['vfs', 'syntax', 'vfs-unix'] },
+    ];
+
+    const epochs = computePhase3ContractEpochs(units, '/out');
+    expect(epochs.map(e => ({ layer: e.layer, units: e.units.map(u => u.id) }))).toEqual([
+      { layer: 0, units: ['types'] },
+      { layer: 1, units: ['syntax', 'vfs'] },
+      { layer: 1, units: ['vfs-unix'] },
+      { layer: 2, units: ['app'] },
+    ]);
+  });
+
+  it('runs disjoint sibling units concurrently inside a Phase 3.5 contract epoch and retries only the failing unit on build error', async () => {
+    const units: CompilationUnit[] = [
+      { id: 'types', name: 'Types', targetPath: 'crates/types', sourceFiles: ['src/types.c'], dependsOn: [] },
+      { id: 'ext-a', name: 'Ext A', targetPath: 'crates/ext-a', sourceFiles: ['src/a.c'], dependsOn: ['types'] },
+      { id: 'ext-b', name: 'Ext B', targetPath: 'crates/ext-b', sourceFiles: ['src/b.c'], dependsOn: ['types'] },
+      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['ext-a', 'ext-b'] },
+    ];
+
+    let activeCount = 0;
+    let peakConcurrency = 0;
+    const callsByUnit: Record<string, number> = {};
+    const order: string[] = [];
+
+    env = await setupFlowTest(async (inv) => {
+      if (inv.agent !== 'interface-contract-designer') return createMockLauncher()(inv);
+      const unitId = inv.workItemId.replace(/^contract-/, '');
+      callsByUnit[unitId] = (callsByUnit[unitId] ?? 0) + 1;
+      order.push(unitId);
+
+      activeCount++;
+      peakConcurrency = Math.max(peakConcurrency, activeCount);
+      // Small delay so ext-a and ext-b genuinely overlap when launched concurrently
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 40));
+      activeCount--;
+
+      const relFile = `crates/${unitId}/src/lib.rs`;
+      const absFile = join(env.ctx.config.target.outputPath, relFile);
+      await mkdir(join(env.ctx.config.target.outputPath, 'crates', unitId, 'src'), { recursive: true });
+      await writeFile(absFile, `pub fn ${unitId.replace('-', '_')}() {}\n`, 'utf-8');
+
+      return {
+        ...(await createMockLauncher()(inv)),
+        extensions: {
+          outputParsed: true,
+          outputFiles: [relFile],
+          structuredOutput: {
+            status: 'completed',
+            outputFiles: [relFile],
+            contracts: [{ name: `${unitId}_api`, kind: 'function', modulePath: unitId, signature: `pub fn ${unitId.replace('-', '_')}()` }],
+            errorTypes: [],
+            sourceFileMappings: {},
+          },
+        },
+      };
+    }, {
+      target: {
+        language: 'rust',
+        buildCommand: 'cargo check --workspace',
+        unitBuildCommand: 'cargo check -p {unit}',
+      },
+      execution: {
+        maxParallelAgents: 4,
+        maxRetriesPerTask: 2,
+      },
+      pipeline: {
+        interfaceContracts: { enabled: true },
+      },
+    });
+
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify(units));
+
+    // Fail ext-b's first unit build verification so only ext-b is retried in epoch 1
+    let extBBuildCount = 0;
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const joined = (args ?? []).join(' ');
+      if (joined.includes('-p ext-b') && extBBuildCount === 0) {
+        extBBuildCount++;
+        return { exitCode: 1, stdout: '', stderr: 'error[E0425]: missing type in ext-b', killed: false, duration: 5 };
+      }
+      if (joined.includes('-p ext-b')) extBBuildCount++;
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 5 };
+    });
+
+    try {
+      const result = await runPhase3Contracts(env.flowCtx);
+      expect(result.unitCount).toBe(4);
+      expect(result.contractCount).toBe(4);
+      // Disjoint sibling units ext-a and ext-b must execute in parallel within epoch 1
+      expect(peakConcurrency).toBeGreaterThanOrEqual(2);
+      // Topological ordering: types completes before ext-a/ext-b, and both complete before app
+      expect(order[0]).toBe('types');
+      expect(order[order.length - 1]).toBe('app');
+      // Only ext-b should have been retried after its build failure; ext-a ran once
+      expect(callsByUnit['types']).toBe(1);
+      expect(callsByUnit['ext-a']).toBe(1);
+      expect(callsByUnit['ext-b']).toBe(2);
+      expect(callsByUnit['app']).toBe(1);
+      // All 4 unit contract slices and consolidated JSON persisted cleanly
+      const persisted = JSON.parse(await readFile(result.contractsJsonPath!, 'utf-8')) as Array<{ unitId: string }>;
+      expect(persisted.map(p => p.unitId).sort()).toEqual(['app', 'ext-a', 'ext-b', 'types']);
+      expect(await fileExists(join(env.ctx.paths.artifactsPlanningDir, 'contracts', 'ext-a.md'))).toBe(true);
+      expect(await fileExists(join(env.ctx.paths.artifactsPlanningDir, 'contracts', 'ext-b.md'))).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+    }
   });
 });

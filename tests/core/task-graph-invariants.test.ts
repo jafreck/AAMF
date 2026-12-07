@@ -524,6 +524,185 @@ describe('SCC splitting and line-range chunking regression tests', () => {
       }
     }
   });
+
+  it('seeds split SCC structural chain deps into Step 2 wouldCreateCycle so acyclic same-file symbols never get fused into a mega-SCC', async () => {
+    // Oversized SCC across scc_1..scc_4 (each 100L, maxLines=250 -> 2 sequential impl chunks + 1 stubs chunk).
+    // Two acyclic functions in src/helper.c sit on opposite sides of the SCC chain:
+    //   early_chunk -> helper_low, and helper_high -> late_chunk.
+    // Without seeding structural chunk[1] -> chunk[0] edges before Step 2 same-file packing,
+    // Step 2 merges {helper_low, helper_high}, creating an artificial task-level cycle that
+    // absorbs helper.c into the SCC stubs.
+    const symbols: SymbolInfo[] = [
+      { id: 1, name: 'scc_1', kind: 'function', fileId: 1, startLine: 1, endLine: 100 },
+      { id: 2, name: 'scc_2', kind: 'function', fileId: 1, startLine: 101, endLine: 200 },
+      { id: 3, name: 'scc_3', kind: 'function', fileId: 1, startLine: 201, endLine: 300 },
+      { id: 4, name: 'scc_4', kind: 'function', fileId: 1, startLine: 301, endLine: 400 },
+      { id: 5, name: 'helper_low', kind: 'function', fileId: 2, startLine: 1, endLine: 60 },
+      { id: 6, name: 'helper_high', kind: 'function', fileId: 2, startLine: 61, endLine: 120 },
+    ];
+    const edges = new Map<number, Set<number>>([
+      [1, new Set([2])],
+      [2, new Set([3])],
+      [3, new Set([4, 5])],
+      [4, new Set([1])],
+      [5, new Set()],
+      [6, new Set([1, 2, 3, 4])],
+    ]);
+
+    const dbPath = join(tempDir, 'scc-step2-structural.db');
+    writeGraphToDb(dbPath, {
+      files: [
+        { id: 1, path: 'src/scc.c' },
+        { id: 2, path: 'src/helper.c' },
+      ],
+      symbols,
+      edges,
+      maxLines: 250,
+    });
+
+    const result = await buildTaskGraph({
+      kbDbPath: dbPath,
+      sourceRoot: '/src',
+      maxLinesPerTask: 250,
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+    });
+
+    expect(result.sccs).toEqual([]);
+    expect(() => topologicalSort(result.tasks)).not.toThrow();
+    const stubsTasks = result.tasks.filter(t => t.name.startsWith('[stubs]'));
+    expect(stubsTasks).toHaveLength(1);
+    const stubSymNames = new Set(stubsTasks.flatMap(t => (t.symbols ?? []).map(s => s.name)));
+    // Acyclic helper functions must NOT be fused into the SCC stubs
+    expect(stubSymNames.has('helper_low')).toBe(false);
+    expect(stubSymNames.has('helper_high')).toBe(false);
+    expect(stubSymNames.size).toBe(4);
+  });
+
+  it('preserves external dependencies on [stubs] clusters so stub signatures run after referenced external types', async () => {
+    const symbols: SymbolInfo[] = [
+      { id: 100, name: 'SharedType', kind: 'class', fileId: 2, startLine: 1, endLine: 60 },
+      { id: 1, name: 'cyc_1', kind: 'function', fileId: 1, startLine: 1, endLine: 120 },
+      { id: 2, name: 'cyc_2', kind: 'function', fileId: 1, startLine: 121, endLine: 240 },
+      { id: 3, name: 'cyc_3', kind: 'function', fileId: 1, startLine: 241, endLine: 360 },
+      { id: 4, name: 'cyc_4', kind: 'function', fileId: 1, startLine: 361, endLine: 480 },
+    ];
+    const edges = new Map<number, Set<number>>([
+      [1, new Set([2, 100])],
+      [2, new Set([3])],
+      [3, new Set([4])],
+      [4, new Set([1])],
+      [100, new Set()],
+    ]);
+
+    const dbPath = join(tempDir, 'stubs-ext-deps.db');
+    writeGraphToDb(dbPath, {
+      files: [
+        { id: 1, path: 'src/cyc.c' },
+        { id: 2, path: 'src/types.h' },
+      ],
+      symbols,
+      edges,
+      maxLines: 250,
+    });
+
+    const result = await buildTaskGraph({
+      kbDbPath: dbPath,
+      sourceRoot: '/src',
+      maxLinesPerTask: 250,
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+    });
+
+    expect(result.sccs).toEqual([]);
+    const sorted = topologicalSort(result.tasks);
+    const pos = new Map(sorted.map((t, idx) => [t.id, idx]));
+    const typeTask = result.tasks.find(t => t.symbols?.some(s => s.name === 'SharedType'))!;
+    const stubsTask = result.tasks.find(t => t.name.startsWith('[stubs]'))!;
+
+    expect(stubsTask.dependencies).toContain(typeTask.id);
+    expect(pos.get(typeTask.id)!).toBeLessThan(pos.get(stubsTask.id)!);
+  });
+
+  it('peels a single low-caller hub dispatcher from a multi-file oversized SCC instead of stubbing every member', async () => {
+    // Construct a 25-symbol, 5-file oversized SCC bridged solely through one hub dispatcher `global_init`:
+    //   - `global_init` (file 1) calls entry points of 4 separate subsystems (files 2..5, 6 functions each).
+    //   - Each subsystem calls `global_init` back via a single auto-init guard.
+    //   - `ext_type` (file 6) is referenced by `global_init`, and `ext_caller` (file 7) calls `global_init`.
+    const files: SyntheticFile[] = [
+      { id: 1, path: 'src/init.c' },
+      { id: 2, path: 'src/sub_a.c' },
+      { id: 3, path: 'src/sub_b.c' },
+      { id: 4, path: 'src/sub_c.c' },
+      { id: 5, path: 'src/sub_d.c' },
+      { id: 6, path: 'src/types.h' },
+      { id: 7, path: 'src/app.c' },
+    ];
+    const symbols: SymbolInfo[] = [
+      { id: 1, name: 'global_init', kind: 'function', fileId: 1, startLine: 1, endLine: 80 },
+      { id: 200, name: 'InitConfig', kind: 'class', fileId: 6, startLine: 1, endLine: 50 },
+      { id: 201, name: 'app_main', kind: 'function', fileId: 7, startLine: 1, endLine: 50 },
+    ];
+    const edges = new Map<number, Set<number>>([
+      [1, new Set([200])],
+      [200, new Set()],
+      [201, new Set([1])],
+    ]);
+    let nextId = 2;
+    for (let f = 2; f <= 5; f++) {
+      const subIds: number[] = [];
+      for (let k = 0; k < 6; k++) {
+        const sid = nextId++;
+        symbols.push({
+          id: sid,
+          name: `sub${f}_fn_${k}`,
+          kind: 'function',
+          fileId: f,
+          startLine: k * 60 + 1,
+          endLine: (k + 1) * 60,
+        });
+        edges.set(sid, new Set());
+        subIds.push(sid);
+      }
+      // global_init dispatches to subIds[0], linear chain within subsystem, leaf calls back to global_init
+      addEdge(edges, 1, subIds[0]!);
+      for (let k = 0; k < subIds.length - 1; k++) {
+        addEdge(edges, subIds[k]!, subIds[k + 1]!);
+      }
+      addEdge(edges, subIds[subIds.length - 1]!, 1);
+    }
+
+    const dbPath = join(tempDir, 'fvs-hub-peel.db');
+    writeGraphToDb(dbPath, { files, symbols, edges, maxLines: 400 });
+
+    const result = await buildTaskGraph({
+      kbDbPath: dbPath,
+      sourceRoot: '/src',
+      maxLinesPerTask: 400,
+      targetLanguage: 'rust',
+      outputPath: 'target/src',
+    });
+
+    expect(result.sccs).toEqual([]);
+    const sorted = topologicalSort(result.tasks);
+    const pos = new Map(sorted.map((t, idx) => [t.id, idx]));
+
+    // Only the single hub `global_init` should be stubbed — NOT all 25 SCC symbols
+    const stubsTasks = result.tasks.filter(t => t.name.startsWith('[stubs]'));
+    expect(stubsTasks).toHaveLength(1);
+    expect(stubsTasks[0]!.symbols?.map(s => s.name)).toEqual(['global_init']);
+
+    const typeTask = result.tasks.find(t => t.symbols?.some(s => s.name === 'InitConfig'))!;
+    const initImplTask = result.tasks.find(t => !t.name.startsWith('[stubs]') && t.symbols?.some(s => s.name === 'global_init'))!;
+    const appTask = result.tasks.find(t => t.symbols?.some(s => s.name === 'app_main'))!;
+
+    // Ordering: InitConfig -> [stubs] global_init -> subsystems -> impl global_init -> app_main
+    expect(pos.get(typeTask.id)!).toBeLessThan(pos.get(stubsTasks[0]!.id)!);
+    expect(pos.get(stubsTasks[0]!.id)!).toBeLessThan(pos.get(initImplTask.id)!);
+    // External caller depends on the real implementation, NOT the stub
+    expect(appTask.dependencies).toContain(initImplTask.id);
+    expect(pos.get(initImplTask.id)!).toBeLessThan(pos.get(appTask.id)!);
+  });
 });
 
 // ─── Seeded Randomized Graph Generators ─────────────────────────────────────
