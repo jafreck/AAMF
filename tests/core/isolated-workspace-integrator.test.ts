@@ -1061,4 +1061,103 @@ describe('Isolated task workspaces & single-writer integration', () => {
     }
     await wsA.cleanup();
   });
+
+  it('scopes in-epoch prior-receipt revalidation via EpochContractScope and passes drift context to revalidateCombinedTree', async () => {
+    const fx = await setupFixture();
+    const scope = new EpochContractScope(
+      [
+        { id: 'task-a', name: 'A', dependencies: [], targetFiles: ['src/a.rs'], facadeFiles: ['src/facade.rs'] },
+        { id: 'task-b', name: 'B', dependencies: [], targetFiles: ['src/b.rs'] },
+        { id: 'task-c', name: 'C', dependencies: [], targetFiles: ['src/facade.rs'] },
+      ],
+      fx.targetDir,
+    );
+    const scopedIntegrator = new SingleWriterIntegrator(fx.targetDir, fx.stateDir, fx.targetChanges, fx.checkpoint, scope);
+
+    // 1. Integrate task-a on baseTreeOid
+    const wsA = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    await writeFile(join(wsA.targetDir, 'src/a.rs'), 'pub fn a() {}\n');
+    const candA = await wsA.captureTree();
+    const resA = await scopedIntegrator.integrate({
+      taskId: 'task-a',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: candA,
+      verifiedWorkerTreeOid: candA,
+      ownership: { taskId: 'task-a', declaredTargetFiles: ['src/a.rs'] },
+      executionRefs: [],
+    });
+    expect(resA.status).toBe('integrated');
+    if (resA.status !== 'integrated') throw new Error('expected integrated');
+    const treeA = resA.newIntegratedTreeOid;
+
+    // 2. Integrate disjoint task-b from stale baseTreeOid:
+    //    - revalidateCombinedTree receives drift context
+    //    - revalidatePriorTask is NOT called on unaffected task-a
+    //    - task-a's receipt preserves its original validatedTreeOid (treeA)
+    const wsB = await fx.workspaces.createWorkspace('task-b', fx.baseTreeOid);
+    await writeFile(join(wsB.targetDir, 'src/b.rs'), 'pub fn b() {}\n');
+    const candB = await wsB.captureTree();
+    let observedCtx: { driftedPaths: readonly string[]; rebasedGeneration: boolean; hasUnknownOwnership: boolean } | undefined;
+    const priorCheckedOnB: string[] = [];
+    const resB = await scopedIntegrator.integrate({
+      taskId: 'task-b',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: candB,
+      verifiedWorkerTreeOid: candB,
+      ownership: { taskId: 'task-b', declaredTargetFiles: ['src/b.rs'] },
+      executionRefs: [],
+      revalidateCombinedTree: async (_tree, _dir, ctx) => {
+        observedCtx = ctx;
+        return { ok: true };
+      },
+      revalidatePriorTask: async receipt => {
+        priorCheckedOnB.push(...receipt.taskIds);
+        return true;
+      },
+    });
+    expect(resB.status).toBe('integrated');
+    if (resB.status !== 'integrated') throw new Error('expected integrated');
+    expect(observedCtx).toEqual({ driftedPaths: ['src/a.rs'], rebasedGeneration: false, hasUnknownOwnership: false });
+    expect(priorCheckedOnB).toEqual([]);
+    const receiptAAfterB = fx.checkpoint.getState().openEpochRecovery?.receipts.find(r => r.taskIds.includes('task-a'));
+    expect(receiptAAfterB?.validatedTreeOid).toBe(treeA);
+
+    // 3. Integrate task-c modifying task-a's facadeFile ('src/facade.rs'):
+    //    - revalidatePriorTask IS called for affected task-a, NOT for unaffected task-b
+    //    - task-a's receipt validatedTreeOid advances to treeC while task-b's stays at treeB
+    const treeB = resB.newIntegratedTreeOid;
+    const wsC = await fx.workspaces.createWorkspace('task-c', treeB);
+    await writeFile(join(wsC.targetDir, 'src/facade.rs'), 'pub struct Facade;\n');
+    const candC = await wsC.captureTree();
+    const priorCheckedOnC: string[] = [];
+    const resC = await scopedIntegrator.integrate({
+      taskId: 'task-c',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: treeB,
+      candidateTreeOid: candC,
+      verifiedWorkerTreeOid: candC,
+      ownership: { taskId: 'task-c', declaredTargetFiles: ['src/facade.rs'] },
+      executionRefs: [],
+      revalidatePriorTask: async receipt => {
+        priorCheckedOnC.push(...receipt.taskIds);
+        return true;
+      },
+    });
+    expect(resC.status).toBe('integrated');
+    if (resC.status !== 'integrated') throw new Error('expected integrated');
+    expect(priorCheckedOnC).toEqual(['task-a']);
+    const receiptAAfterC = fx.checkpoint.getState().openEpochRecovery?.receipts.find(r => r.taskIds.includes('task-a'));
+    const receiptBAfterC = fx.checkpoint.getState().openEpochRecovery?.receipts.find(r => r.taskIds.includes('task-b'));
+    expect(receiptAAfterC?.validatedTreeOid).toBe(resC.newIntegratedTreeOid);
+    expect(receiptBAfterC?.validatedTreeOid).toBe(treeB);
+
+    await wsA.cleanup();
+    await wsB.cleanup();
+    await wsC.cleanup();
+  });
 });

@@ -1041,7 +1041,8 @@ export async function runParityResolveAttempt(
       title: 'Exclusive ownership repair (exact write scope)',
       content: `${JSON.stringify(blocker)}\nRepair the underlying state used by the contracted public entry point. ` +
         'Use only the Writable Target Files, preserve public contracts and add or update focused tests exercising the real entry point. ' +
-        'Do not waive the blocker, create a second source of state, or defer the implementation to later tasks.',
+        'Do not waive the blocker, create a second source of state, or defer the implementation to later tasks. ' +
+        'You MUST set scopeReduced to false on an exclusive ownership repair because self-waivers are rejected and independent parity verification always re-checks the full task and any out-of-scope collaborator findings (explain collaborator boundaries in notes).',
     });
   } else {
     try {
@@ -1104,7 +1105,7 @@ export async function runParityResolveAttempt(
     resolverOutputFiles = checkOwnershipRepairDiff(ctx.config.target.outputPath, repairFiles, beforeRepair,
       await ctx.targetChanges.getTreeEntries(postResolveTree));
     const reviewable = isNeedsReview && recoveryResult.exitCode === 0 && !recoveryResult.timedOut;
-    if ((!recoveryResult.success && !reviewable) || resolverReducedScope(recoveryResult) || !resolverOutputFiles.length) {
+    if ((!recoveryResult.success && !reviewable) || !resolverOutputFiles.length) {
       const notes = recoveryResult.extensions.structuredOutput?.notes;
       await raiseTerminalExhaustion(ctx, {
         reasonCode: 'parity-non-minor-exhausted', taskId: task.id, check: 'ownership-repair',
@@ -1130,7 +1131,7 @@ export async function runParityResolveAttempt(
 
   if (resolverReducedScope(recoveryResult)) {
     const waiversPolicy = resolveMigrationPolicy(ctx.config).waivers;
-    if (waiversPolicy === 'disallow' || priorAttempts.some(a => a.ownershipRepair)) {
+    if (waiversPolicy === 'disallow' || Boolean(blocker) || priorAttempts.some(a => a.ownershipRepair)) {
       ctx.logger.warn(
         `Rejected parity-failure-resolver self-waiver (scopeReduced=true) for ${task.id}: an ownership repair or strict waiver policy requires independent verification`,
       );

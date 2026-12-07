@@ -23,7 +23,7 @@ import { replayGitEpoch, rewindGitEpoch } from '../../core/native-epoch-recovery
 import { checkedWorkerDelta, generationContext, reusableCandidateTree } from '../../core/git-task-candidate.js';
 import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
-import { EpochContractScope, historicalProof, reusableHistoricalInputs } from '../../core/epoch-history.js';
+import { EpochContractScope, historicalProof, reusableHistoricalInputs, touchesValidationInput } from '../../core/epoch-history.js';
 import { captureStubContract, preservesStubContract, type StubContract } from '../../core/stub-contract.js';
 import { RecoveryAnchorIntegrityError, type EpochSeal } from '../../core/target-change-set.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
@@ -57,6 +57,7 @@ import {
   isStubsTask,
   quarantinePhase4Tasks,
   recoverEpochValidationFailure,
+  resolveTaskCommand,
   rollbackScopeCandidate,
   runMigrateSubstep,
   runMinorRepassSubstep,
@@ -1006,8 +1007,15 @@ export function buildSyncEpochFlow(
     // non-periodic per-unit completion epochs) may use unit-scoped build/test
     // commands when tasks touch a strict subset of units.
     const fullWorkspaceValidation = isLastEpoch || (testEveryN > 1 && isPeriodicTestEpoch);
-    const needsWorkspaceRegression = (flow: MigrationFlowContext) => isReadyDag && Boolean(flow.config.target.testCommand &&
-      flow.checkpoint.getState().openEpochRecovery?.historicalValidation?.deferredTaskIds?.length);
+    const needsWorkspaceRegression = (flow: MigrationFlowContext) => {
+      if (!isReadyDag || !flow.config.target.testCommand) return false;
+      const open = flow.checkpoint.getState().openEpochRecovery;
+      if (!open) return false;
+      if (open.historicalValidation?.deferredTaskIds?.length) return true;
+      return open.receipts.some(
+        r => r.kind === 'task' && !r.stale && r.validatedTreeOid !== open.integratedTreeOid,
+      );
+    };
 
     const idPrefix = `epoch-${e}`;
     const label = `Epoch ${e}`;
@@ -1226,8 +1234,37 @@ export function buildSyncEpochFlow(
         let needsRegression = false;
         for (const id of prerequisites) {
           const dep = taskById.get(id);
-          if (!dep || (!deferred.has(id) && !(isStubsTask(dep) && (proof.ids.includes(id) || task.dependencies.includes(id))))) continue;
-          if (!isStubsTask(dep) && affected && !affected.has(id)) { needsRegression = true; continue; }
+          if (!dep) continue;
+          if (deferred.has(id) || (isStubsTask(dep) && (proof.ids.includes(id) || task.dependencies.includes(id)))) {
+            if (!isStubsTask(dep) && affected && !affected.has(id)) { needsRegression = true; continue; }
+            if (!await verifyHistorical(flow, dep, tree, flow.signal)) {
+              throw new RecoveryAnchorIntegrityError(`Cannot release ${task.id}: prerequisite ${id} failed validation on its worker base.`);
+            }
+            continue;
+          }
+          const receipt = state.openEpochRecovery?.receipts.find(
+            r => !r.stale && r.kind === 'task' && r.epochIndex === e && r.planFingerprint === fingerprint && r.taskIds.includes(id),
+          );
+          if (!receipt || receipt.validatedTreeOid === tree) continue;
+          if (isStubsTask(dep)) {
+            if (!await verifyTaskOnTree(flow, dep, tree, flow.signal, receipt.stubContract)) {
+              throw new RecoveryAnchorIntegrityError(`Cannot release ${task.id}: prerequisite ${id} failed validation on its worker base.`);
+            }
+            continue;
+          }
+          const deltaSince = receipt.validatedTreeOid
+            ? (await flow.targetChanges.diffTrees(receipt.validatedTreeOid, tree)).allChanged
+            : undefined;
+          if (
+            flow.config.target.testCommand &&
+            deltaSince !== undefined &&
+            !contractScope!.affected(deltaSince).has(id) &&
+            !touchesValidationInput(receipt.changedPaths, deltaSince) &&
+            !(receipt.validationPaths && touchesValidationInput(receipt.validationPaths, deltaSince))
+          ) {
+            needsRegression = true;
+            continue;
+          }
           if (!await verifyHistorical(flow, dep, tree, flow.signal)) {
             throw new RecoveryAnchorIntegrityError(`Cannot release ${task.id}: prerequisite ${id} failed validation on its worker base.`);
           }
@@ -1342,6 +1379,7 @@ export function buildSyncEpochFlow(
                   undefined, c.context.config.languages,
                 );
                 let verifiedWorkerTreeOid = await ws.captureTree();
+                let parityResolved = false;
 
                 if (!isStubsTask(task)) {
                   await runTrackedPhase4TaskSubstep(
@@ -1362,9 +1400,9 @@ export function buildSyncEpochFlow(
                   if (getQualityGateMode(c.context) === 'enforce' && !checkParityResult(c.context, task.id)) {
                     let priorAttempts: PriorRecoveryAttempt[] | undefined;
                     let priorBlockingFingerprints: string[] | undefined;
-                    let parityResolved = false;
 
                     for (let round = 1; round <= maxParityRetries; round++) {
+                      const preRoundWorkerTree = workerOnlyCandidateTreeOid;
                       const resolveOut = await runTrackedPhase4TaskSubstep<ParityResolveRoundOutput>(
                         c,
                         task,
@@ -1390,8 +1428,19 @@ export function buildSyncEpochFlow(
                       if (failedInEpoch.has(task.id)) return;
                       if (!resolveOut || resolveOut.status === 'halted') break;
                       if (resolveOut.status === 'passed' || resolveOut.status === 'scope-reduced') {
-                        workerOnlyCandidateTreeOid = await ws.captureTree();
-                        verifiedWorkerTreeOid = workerOnlyCandidateTreeOid;
+                        const nextWorkerTree = await ws.captureTree();
+                        if (verifiedRepairPaths && !resolveOut.ownershipBlocker) {
+                          await checkedWorkerDelta(c.context.targetChanges, c.context.config.target.outputPath, task, preRoundWorkerTree, nextWorkerTree);
+                        }
+                        workerOnlyCandidateTreeOid = nextWorkerTree;
+                        if (native) await c.context.targetChanges.materializeTreeToDirectory(workerOnlyCandidateTreeOid, ws.targetDir);
+                        await syncTargetModuleTree(
+                          c.context.config.target.language,
+                          ws.targetDir,
+                          c.context.logger,
+                          undefined, c.context.config.languages,
+                        );
+                        verifiedWorkerTreeOid = await ws.captureTree();
                         parityResolved = true;
                         break;
                       }
@@ -1401,7 +1450,11 @@ export function buildSyncEpochFlow(
                         continue;
                       }
                       // status === 'needs-recheck': capture pure worker writes, sync module tree, recheck
-                      workerOnlyCandidateTreeOid = await ws.captureTree();
+                      const nextWorkerTree = await ws.captureTree();
+                      if (verifiedRepairPaths && !resolveOut.ownershipBlocker) {
+                        await checkedWorkerDelta(c.context.targetChanges, c.context.config.target.outputPath, task, preRoundWorkerTree, nextWorkerTree);
+                      }
+                      workerOnlyCandidateTreeOid = nextWorkerTree;
                       if (native) await c.context.targetChanges.materializeTreeToDirectory(workerOnlyCandidateTreeOid, ws.targetDir);
                       await syncTargetModuleTree(
                         c.context.config.target.language,
@@ -1428,11 +1481,45 @@ export function buildSyncEpochFlow(
                       if (failedInEpoch.has(task.id)) return;
                       if (recheckOut?.status === 'passed') {
                         if (!await ws.matchesTree(verifiedWorkerTreeOid)) throw new Error(`Private parity recheck changed managed files for ${task.id}; refusing integration.`);
-                        if (resolveOut.ownershipBlocker) verifiedRepairPaths = resolveOut.modifiedFiles;
+                        if (resolveOut.ownershipBlocker) {
+                          verifiedRepairPaths = resolveOut.modifiedFiles;
+                        } else if (verifiedRepairPaths) {
+                          await runTrackedPhase4TaskSubstep(
+                            c,
+                            task,
+                            'parity-gate',
+                            async () => {
+                              const repairTestCmd = await resolveTaskCommand(c.context, 'test', task, ws.targetDir);
+                              if (!repairTestCmd) {
+                                throw new Error(`No unit or target test command configured for isolated ownership repair of ${task.id}`);
+                              }
+                              const repairTest = await runCommand(c.context, 'test', repairTestCmd, task.id, c.signal, ws.targetDir);
+                              if (!repairTest.success || !await ws.matchesTree(verifiedWorkerTreeOid)) {
+                                await raiseTerminalExhaustion(c.context, {
+                                  reasonCode: 'parity-non-minor-exhausted',
+                                  taskId: task.id,
+                                  check: 'ownership-repair-test',
+                                  summary: repairTest.error ?? `Ownership repair test changed managed files for ${task.id}`,
+                                });
+                              }
+                            },
+                            {
+                              shouldSkip: () => branchOptions.shouldSkipTask(task.id),
+                              onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
+                            },
+                          );
+                          if (failedInEpoch.has(task.id)) return;
+                        }
                         parityResolved = true;
                         break;
                       }
-                      if (resolveOut.ownershipBlocker) throw new Error(`Isolated ownership repair did not pass full-task parity for ${task.id}`);
+                      if (resolveOut.ownershipBlocker) {
+                        if (recheckOut?.status === 'failed') {
+                          verifiedRepairPaths = resolveOut.modifiedFiles;
+                        } else {
+                          break;
+                        }
+                      }
                       if (!recheckOut || recheckOut.status === 'halted') break;
                       priorAttempts = recheckOut.priorAttempts;
                       priorBlockingFingerprints = recheckOut.blockingFingerprints;
@@ -1488,7 +1575,7 @@ export function buildSyncEpochFlow(
                     }
                     return true;
                   },
-                  revalidateCombinedTree: async (combinedTreeOid, checkDir) => {
+                  revalidateCombinedTree: async (combinedTreeOid, checkDir, revalCtx) => {
                     // The integrator already wired and pinned the candidate. Build and parity
                     // must observe this image; generated managed sources are not accepted writes.
                     const buildCmd = c.context.config.target.buildCommand;
@@ -1499,6 +1586,25 @@ export function buildSyncEpochFlow(
 
                     // Verify the exact same managed tree without copying build side effects.
                     if (!isStubsTask(task)) {
+                      const treeDelta = verifiedWorkerTreeOid
+                        ? (await c.context.targetChanges.diffTrees(verifiedWorkerTreeOid, combinedTreeOid)).allChanged
+                        : undefined;
+                      const parityAlreadyVerified = checkParityResult(c.context, task.id) || parityResolved;
+                      if (parityAlreadyVerified && treeDelta !== undefined && !revalCtx?.hasUnknownOwnership) {
+                        if (treeDelta.length === 0) {
+                          if (c.context.config.target.testCommand) {
+                            return verifyPinnedCommand(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'test');
+                          }
+                          return { ok: true };
+                        }
+                        if (
+                          contractScope &&
+                          !contractScope.affected(treeDelta).has(task.id) &&
+                          c.context.config.target.testCommand
+                        ) {
+                          return verifyPinnedCommand(c.context, combinedTreeOid, checkDir, task.id, c.signal, 'test');
+                        }
+                      }
                       try {
                         if (!await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal)) {
                           return { ok: false, error: `Combined-tree parity revalidation failed for ${task.id}` };
@@ -2540,6 +2646,18 @@ export function buildSyncEpochFlow(
           const toCheck = new Set(changedAfterIntegration ? activeTaskIds : []);
           const workspaceCovered: string[] = [];
           const gate = c.getStepOutput<EpochValidationResult>(testCheckId);
+          const workspaceTestAttested = Boolean(gate?.success && gate.workspaceTestTreeOid === candidateTreeOid);
+          if (!changedAfterIntegration && !workspaceTestAttested) {
+            for (const taskId of activeTaskIds) {
+              const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
+              if (!receipt || receipt.validatedTreeOid === candidateTreeOid) continue;
+              if (receipt.validationPaths && receipt.validatedTreeOid) {
+                const delta = (await c.context.targetChanges.diffTrees(receipt.validatedTreeOid, candidateTreeOid)).allChanged;
+                if (!touchesValidationInput(receipt.validationPaths, delta)) continue;
+              }
+              toCheck.add(taskId);
+            }
+          }
           if (pending.length) {
             const anchor = cpBeforeCommit.verifiedEpochAnchor!;
             const affected = await contractScope!.affectedSince(anchor, candidateTreeOid, c.context.targetChanges);
@@ -2549,7 +2667,7 @@ export function buildSyncEpochFlow(
               if (!task) throw new RecoveryAnchorIntegrityError(`Missing historical definition for ${id}.`);
               if (affected.has(id) || isStubsTask(task)) toCheck.add(id);
               else if (reusable.has(id) || candidateTreeOid === anchor.treeOid) continue;
-              else if (gate?.success && gate.workspaceTestTreeOid === candidateTreeOid) workspaceCovered.push(id);
+              else if (workspaceTestAttested) workspaceCovered.push(id);
               else toCheck.add(id);
             }
           }

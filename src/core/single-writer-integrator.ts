@@ -54,6 +54,7 @@ export interface IntegrationCandidate {
   revalidateCombinedTree?: (
     combinedTreeOid: string,
     materializedCheckDir: string,
+    context?: { driftedPaths: readonly string[]; rebasedGeneration: boolean; hasUnknownOwnership: boolean },
   ) => Promise<{ ok: boolean; error?: string }>;
   revalidatePriorTask?: (receipt: IntegratedReceipt, treeOid: string, privateDir: string) => Promise<boolean>;
   revalidateHistoricalTask?: (taskId: string, treeOid: string, priorTreeOid: string) => Promise<boolean>;
@@ -453,7 +454,11 @@ export class SingleWriterIntegrator {
       const checkDir = join(this.verifyTmpRoot, `check-${randomUUID().slice(0, 8)}`);
       await this.targetChanges.materializeTreeToDirectory(finalIntegratedTreeOid, checkDir);
       try {
-        const check = await candidate.revalidateCombinedTree(finalIntegratedTreeOid, checkDir);
+        const check = await candidate.revalidateCombinedTree(finalIntegratedTreeOid, checkDir, {
+          driftedPaths,
+          rebasedGeneration: Boolean(candidate.rebasedGeneration),
+          hasUnknownOwnership,
+        });
         if (!await this.targetChanges.matchesSnapshotTreeFrom(checkDir, finalIntegratedTreeOid)) {
           throw new RecoveryAnchorIntegrityError(`Combined-tree validation mutated managed files for ${candidate.taskId}; no receipt was granted. Configure build outputs outside the managed source tree.`);
         }
@@ -472,7 +477,27 @@ export class SingleWriterIntegrator {
     }
 
     const delta = (await this.targetChanges.diffTrees(currentIntegratedTreeOid, finalIntegratedTreeOid)).allChanged;
-    const prior = open.receipts.filter(r => r.kind === 'task' && !r.stale && !r.taskIds.includes(candidate.taskId) && receiptNeedsValidation(r, delta));
+    const scopedInputs: NonNullable<VerifiedEpochAnchor['validationInputs']> = {
+      ...(anchor?.validationInputs ?? {}),
+    };
+    for (const r of open.receipts) {
+      if (r.kind === 'task' && !r.stale && r.validationPaths && r.validatedTreeOid) {
+        for (const id of r.taskIds) {
+          scopedInputs[id] = { treeOid: r.validatedTreeOid, paths: r.validationPaths };
+        }
+      }
+    }
+    const affected = delta.length ? this.contractScope?.promotionChecks(candidate.taskId, delta, scopedInputs) : undefined;
+    const prior = open.receipts.filter(r => {
+      if (r.kind !== 'task' || r.stale || r.taskIds.includes(candidate.taskId)) return false;
+      if (!delta.length) return false;
+      if (!this.contractScope || hasUnknownOwnership) return receiptNeedsValidation(r, delta);
+      return (
+        (r.validationPaths !== undefined && touchesValidationInput(r.validationPaths, delta)) ||
+        touchesValidationInput(r.changedPaths, delta) ||
+        r.taskIds.some(id => affected!.has(id))
+      );
+    });
     if (prior.length) {
       const check = candidate.revalidatePriorTask;
       const fail = (r: IntegratedReceipt): Extract<IntegrationOutcome, { status: 'stale-revalidation-failed' }> => ({
@@ -495,7 +520,6 @@ export class SingleWriterIntegrator {
     if (delta.length && history.ids.length) {
       proven = [];
       deferred = [];
-      const affected = this.contractScope?.promotionChecks(candidate.taskId, delta, anchor?.validationInputs);
       const reusable = await reusableHistoricalInputs(anchor?.validationInputs, finalIntegratedTreeOid, this.targetChanges);
       for (const id of history.ids) {
         if (revision !== this.revision) return;
