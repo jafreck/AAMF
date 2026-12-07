@@ -313,7 +313,6 @@ describe('MigrationRunLock', () => {
       'utf-8',
     );
 
-    const tsxBin = resolve(process.cwd(), 'node_modules', '.bin', 'tsx');
     const workerCount = 6;
     const outputs: Array<{ outcome: string; errorName?: string; message?: string; pid: number; runId: string }> = [];
     let resolveWinnerSeen!: (winner: { pid: number; runId: string }) => void;
@@ -325,7 +324,7 @@ describe('MigrationRunLock', () => {
       const runId = `proc-${idx}`;
       const readyFile = join(readyDir, `${idx}.ready`);
       return new Promise<void>((resolveChild, rejectChild) => {
-        const child = spawn(tsxBin, [workerScript, lockPath, runId, readyFile, goFlag, releaseFlag], {
+        const child = spawn(process.execPath, ['--import', 'tsx', workerScript, lockPath, runId, readyFile, goFlag, releaseFlag], {
           stdio: ['ignore', 'pipe', 'pipe'],
         });
         let stdout = '';

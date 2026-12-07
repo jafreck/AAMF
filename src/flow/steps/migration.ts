@@ -24,6 +24,8 @@ import {
   topologicalSort,
 } from '../../execution/task-graph.js';
 import { CostEstimator } from '../../budget/cost-estimator.js';
+import { computeEpochPlanFingerprint } from '../../core/checkpoint.js';
+import { RecoveryAnchorIntegrityError } from '../../core/target-change-set.js';
 import { Phase4CheckpointAdapter } from '../checkpoint-adapter.js';
 import { fileExists, readJson, countFileLines } from '../../util/fs.js';
 import {
@@ -243,6 +245,40 @@ export async function buildPhase4Subflow(
         taskIds: ep.tasks.map(t => t.id),
       }));
       await ctx.checkpoint.save(state);
+    }
+
+    const cpState = ctx.checkpoint.getState();
+    const frozenPlan = cpState.frozenEpochPlan ?? plannedEpochs.map(ep => ({
+      index: ep.index,
+      levels: [...ep.levels],
+      taskIds: ep.tasks.map(t => t.id),
+    }));
+    const planFingerprint = computeEpochPlanFingerprint(frozenPlan);
+    if (cpState.verifiedEpochAnchor) {
+      if (cpState.verifiedEpochAnchor.planFingerprint !== planFingerprint) {
+        throw new RecoveryAnchorIntegrityError(
+          `Verified epoch anchor plan fingerprint mismatch (anchor=${cpState.verifiedEpochAnchor.planFingerprint.slice(0, 12)}, ` +
+          `current=${planFingerprint.slice(0, 12)}). Refusing to resume against a diverged epoch plan.`,
+        );
+      }
+    } else if (
+      cpState.completedTasks.length === 0 &&
+      !cpState.openEpochRecovery &&
+      !cpState.acceptedWorkingTreeOid &&
+      !cpState.epochBaselineTreeOid
+    ) {
+      const entryTreeOid = await ctx.targetChanges.captureSnapshotTree();
+      const entryGitFp = await ctx.targetChanges.captureGitMetadataFingerprint();
+      await ctx.checkpoint.recordVerifiedEpochAnchor({
+        epochIndex: -1,
+        treeOid: entryTreeOid,
+        gitFingerprint: entryGitFp,
+        planFingerprint,
+        recordedAt: new Date().toISOString(),
+      });
+      ctx.logger.info(
+        `Pinned Phase 4 entry verified baseline (tree=${entryTreeOid.slice(0, 12)}, plan=${planFingerprint.slice(0, 12)})`,
+      );
     }
   }
 
