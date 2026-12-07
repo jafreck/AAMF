@@ -3,8 +3,8 @@ import { rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import pLimit from 'p-limit';
 import { TransitionSetupError } from './checked-tree-transition.js';
-import type { CheckpointManager, IntegratedReceipt } from './checkpoint.js';
-import { historicalTaskIds, requireHistoricalProof } from './epoch-history.js';
+import type { CheckpointManager, IntegratedReceipt, OpenEpochRecoveryState, VerifiedEpochAnchor } from './checkpoint.js';
+import { assertHistoricalPartition, historicalTaskIds, historicalProof, reusableHistoricalInputs, touchesValidationInput, type EpochContractScope } from './epoch-history.js';
 import type { StubContract } from './stub-contract.js';
 import {
   RecoveryAnchorIntegrityError,
@@ -30,6 +30,7 @@ export interface TaskOwnershipSpec {
 }
 
 export interface IntegrationCandidate {
+  signal?: AbortSignal;
   stubContract?: StubContract;
   taskId: string;
   epochIndex: number;
@@ -97,9 +98,12 @@ export interface ExclusiveRepairResult {
   receipt: IntegratedReceipt;
 }
 
+type Preparation = Exclude<IntegrationOutcome, { status: 'integrated' }> |
+  { status: 'prepared'; intent: NonNullable<TransactionJournalEntry['provisional']>; revalidated: boolean };
+
 /** Unknown reads include negative lookups; only an explicitly complete footprint proves disjointness. */
 export function receiptNeedsValidation(receipt: IntegratedReceipt, changes: readonly string[]): boolean {
-  return changes.length > 0 && (!receipt.validationPaths || changes.some(path => receipt.validationPaths!.includes(path)));
+  return changes.length > 0 && (!receipt.validationPaths || touchesValidationInput(receipt.validationPaths, changes));
 }
 
 /** Replays the exact provisional transition written before promotion; never completes epoch tasks. */
@@ -118,11 +122,10 @@ export async function checkpointProvisionalAcceptance(checkpoint: CheckpointMana
     delete open.historicalValidation;
   } else {
     const history = historicalTaskIds(checkpoint.getState(), intent.epochIndex);
-    const proved = new Set(intent.historicalTaskIds ?? []);
-    if (history.length !== proved.size || history.some(id => !proved.has(id))) {
-      throw new RecoveryAnchorIntegrityError(`Missing historical task validation in ${entry.scopeId}; retain the journal and restore matching pre-promotion state.`);
-    }
-    open.historicalValidation = { taskIds: history, treeOid: intent.intendedTree };
+    const proven = intent.historicalTaskIds ?? [], deferred = intent.deferredHistoricalTaskIds ?? [];
+    assertHistoricalPartition(history, proven, deferred);
+    open.historicalValidation = { taskIds: [...proven], treeOid: intent.intendedTree,
+      ...(deferred.length ? { deferredTaskIds: [...deferred] } : {}) };
   }
   for (const id of intent.revalidatedReceiptIds ?? []) {
     const previous = open.receipts.find(r => r.receiptId === id && !r.stale && r.kind === 'task');
@@ -181,6 +184,18 @@ function normalizeDeclaredPaths(
   return out;
 }
 
+function completeReadSet(root: string, reads: readonly string[] | undefined): string[] | undefined {
+  if (!reads) return undefined;
+  const paths = new Set<string>();
+  for (const raw of reads) {
+    const [path] = normalizeDeclaredPaths(root, [raw]);
+    // Unbounded, out-of-root and pattern reads cannot become an empty (thus disjoint) footprint.
+    if (!path || /[*?[\]{}]/.test(path)) return undefined;
+    paths.add(path);
+  }
+  return [...paths];
+}
+
 /**
  * Deterministic, runtime-owned single-writer integrator for canonical target mutations.
  *
@@ -193,6 +208,7 @@ function normalizeDeclaredPaths(
  */
 export class SingleWriterIntegrator {
   private readonly writeMutex = pLimit(1);
+  private revision = 0;
   private readonly verifyTmpRoot: string;
 
   constructor(
@@ -200,16 +216,41 @@ export class SingleWriterIntegrator {
     stateDir: string,
     private readonly targetChanges: TargetChangeSetManager,
     private readonly checkpoint: CheckpointManager,
+    private readonly contractScope?: EpochContractScope,
   ) {
     this.verifyTmpRoot = resolve(stateDir, 'integrator-verify');
   }
 
   /**
-   * Integrate a validated worker's candidate shadow-Git tree into the current
-   * canonical integrated tree under the single-writer mutex.
+   * Prepare on immutable private trees. If a sibling promoted in the meantime,
+   * recompose/recheck from the new head without rerunning the migrator.
    */
   async integrate(candidate: IntegrationCandidate): Promise<IntegrationOutcome> {
-    return this.writeMutex(() => this.integrateLocked(candidate));
+    for (;;) {
+      candidate.signal?.throwIfAborted();
+      const snapshot = await this.writeMutex(() => ({
+        revision: this.revision,
+        open: structuredClone(this.requireOpenEpoch(candidate)),
+        history: historicalProof(this.checkpoint.getState(), candidate.epochIndex),
+        anchor: this.checkpoint.getState().verifiedEpochAnchor,
+      }));
+      const prepared = await this.prepare(candidate, snapshot.open, snapshot.history, snapshot.anchor, snapshot.revision);
+      if (!prepared) continue;
+      const result = await this.writeMutex(async (): Promise<IntegrationOutcome | undefined> => {
+        candidate.signal?.throwIfAborted();
+        if (this.requireOpenEpoch(candidate).integratedTreeOid !== snapshot.open.integratedTreeOid ||
+            this.revision !== snapshot.revision) return undefined;
+        if (prepared.status !== 'prepared') return prepared;
+        if (this.checkpoint.isTaskQuarantined(candidate.taskId)) throw new RecoveryAnchorIntegrityError(`Cannot promote quarantined task ${candidate.taskId}.`);
+        const base = snapshot.open.integratedTreeOid;
+        const receipt = await this.promote(`phase-4-epoch-${candidate.epochIndex}-task-${candidate.taskId}`, base, [candidate.taskId], prepared.intent);
+        return {
+          status: 'integrated', receipt, baseTreeOid: candidate.baseTreeOid, previousIntegratedTreeOid: base,
+          newIntegratedTreeOid: receipt.integratedTreeOid, changedPaths: receipt.changedPaths, revalidated: prepared.revalidated,
+        };
+      });
+      if (result) return result;
+    }
   }
 
   /**
@@ -251,11 +292,10 @@ export class SingleWriterIntegrator {
     });
   }
 
-  private async integrateLocked(candidate: IntegrationCandidate): Promise<IntegrationOutcome> {
-    const scopeLabel = `integrate-epoch-${candidate.epochIndex}-${candidate.taskId}`;
-    await this.assertCanonicalTargetSafe(scopeLabel);
-
-    const open = this.requireOpenEpoch(candidate);
+  private async prepare(
+    candidate: IntegrationCandidate, open: OpenEpochRecoveryState,
+    history: ReturnType<typeof historicalProof>, anchor: VerifiedEpochAnchor | undefined, revision: number,
+  ): Promise<Preparation | undefined> {
     const currentIntegratedTreeOid = open.integratedTreeOid;
 
     const [baseEntries, candidateEntries, currentEntries] = await Promise.all([
@@ -346,19 +386,12 @@ export class SingleWriterIntegrator {
     // 5. Check whether base drifted or verified reads cannot be proven disjoint
     const driftedPaths = await this.computeDriftedPaths(baseEntries, currentEntries);
     let revalidated = false;
-    const needsRevalidation =
-      driftedPaths.length > 0 &&
-      (() => {
-        if (candidate.verifiedReadPaths === undefined) {
-          // Impact/reads cannot be proven -> must revalidate on combined tree
-          return true;
-        }
-        const readSet = normalizeDeclaredPaths(this.targetRoot, candidate.verifiedReadPaths);
-        return driftedPaths.some(dp => readSet.has(dp));
-      })();
+    const readSet = completeReadSet(this.targetRoot, candidate.verifiedReadPaths);
+    const needsRevalidation = driftedPaths.length > 0 && (!readSet || touchesValidationInput(readSet, driftedPaths));
 
     const requiresUnknownRevalidation = hasUnknownOwnership && unknownPolicy === 'exclusive-revalidate' && workerChangedPaths.length > 0;
 
+    if (revision !== this.revision) return;
     if (needsRevalidation || requiresUnknownRevalidation || (candidate.verifiedWorkerTreeOid && candidate.verifiedWorkerTreeOid !== finalIntegratedTreeOid)) {
       if (!candidate.revalidateCombinedTree) {
         return {
@@ -393,17 +426,11 @@ export class SingleWriterIntegrator {
       }
     }
 
-    // 6. Write-ahead journal (WAL) around canonical target promotion:
-    //    begin('active') -> restore combined tree + deterministic runtime module wiring ->
-    //    accept('accepted') -> recordIntegratedReceipt + recordCompletedExecution -> release().
-    //    A crash mid-restore rolls back to baselineTree; a crash after accept() before receipt
-    //    recording recovers idempotently and exactly once on startup.
-    const integrationScopeId = `phase-4-epoch-${candidate.epochIndex}-task-${candidate.taskId}`;
     const delta = (await this.targetChanges.diffTrees(currentIntegratedTreeOid, finalIntegratedTreeOid)).allChanged;
     const prior = open.receipts.filter(r => r.kind === 'task' && !r.stale && !r.taskIds.includes(candidate.taskId) && receiptNeedsValidation(r, delta));
     if (prior.length) {
       const check = candidate.revalidatePriorTask;
-      const fail = (r: IntegratedReceipt): IntegrationOutcome => ({
+      const fail = (r: IntegratedReceipt): Extract<IntegrationOutcome, { status: 'stale-revalidation-failed' }> => ({
         status: 'stale-revalidation-failed', currentIntegratedTreeOid, driftedPaths: delta,
         reason: `Cannot preserve validation for ${r.taskIds.join(', ')} on the proposed tree. Revalidate affected tasks or use staged scheduling.`,
       });
@@ -412,39 +439,39 @@ export class SingleWriterIntegrator {
       await this.targetChanges.materializeTreeToDirectory(finalIntegratedTreeOid, dir);
       try {
         for (const r of prior) {
+          if (revision !== this.revision) return;
           if (!await check(r, finalIntegratedTreeOid, dir) || await this.targetChanges.captureSnapshotTreeFrom(dir) !== finalIntegratedTreeOid) return fail(r);
         }
       } finally { await rm(dir, { recursive: true, force: true }); }
     }
-    const validationPaths = revalidated || candidate.verifiedReadPaths === undefined ? undefined :
-      [...new Set([...declaredOwned, ...allowedShared, ...workerChangedPaths, ...normalizeDeclaredPaths(this.targetRoot, candidate.verifiedReadPaths)])].sort();
-    const state = this.checkpoint.getState();
-    const history = requireHistoricalProof(state, candidate.epochIndex);
-    if (delta.length) {
-      for (const id of history) {
+    const validationPaths = revalidated || !readSet ? undefined :
+      [...new Set([...declaredOwned, ...allowedShared, ...workerChangedPaths, ...readSet])].sort();
+    let proven = history.proven, deferred = history.deferred;
+    if (delta.length && history.ids.length) {
+      proven = [];
+      deferred = [];
+      const affected = this.contractScope?.promotionChecks(candidate.taskId, delta, anchor?.validationInputs);
+      const reusable = await reusableHistoricalInputs(anchor?.validationInputs, finalIntegratedTreeOid, this.targetChanges);
+      for (const id of history.ids) {
+        if (revision !== this.revision) return;
+        const mustCheck = hasUnknownOwnership || !affected || affected.has(id);
+        if (!mustCheck && reusable.has(id)) { proven.push(id); continue; }
+        if (!mustCheck) { deferred.push(id); continue; }
         if (!await candidate.revalidateHistoricalTask?.(id, finalIntegratedTreeOid, currentIntegratedTreeOid)) {
           return { status: 'stale-revalidation-failed', reason: `Historical task ${id} failed validation on the proposed tree for ${candidate.taskId}. Preserve its implementation before releasing dependents.`,
             currentIntegratedTreeOid, driftedPaths: delta };
         }
+        proven.push(id);
       }
     }
-    const receipt = await this.promote(integrationScopeId, currentIntegratedTreeOid, [candidate.taskId], {
-      kind: 'task', intendedTree: finalIntegratedTreeOid, epochIndex: candidate.epochIndex,
+    const intent = {
+      kind: 'task' as const, intendedTree: finalIntegratedTreeOid, epochIndex: candidate.epochIndex,
       planFingerprint: candidate.planFingerprint, executionRefs: candidate.executionRefs, validationPaths,
       revalidatedReceiptIds: prior.map(r => r.receiptId),
-      historicalTaskIds: history,
+      historicalTaskIds: proven, ...(deferred.length ? { deferredHistoricalTaskIds: deferred } : {}),
       ...(candidate.stubContract ? { stubContract: candidate.stubContract } : {}),
-    });
-
-    return {
-      status: 'integrated',
-      receipt,
-      baseTreeOid: candidate.baseTreeOid,
-      previousIntegratedTreeOid: currentIntegratedTreeOid,
-      newIntegratedTreeOid: finalIntegratedTreeOid,
-      changedPaths: receipt.changedPaths,
-      revalidated,
     };
+    return { status: 'prepared', intent, revalidated };
   }
 
   private async computeDriftedPaths(
@@ -480,6 +507,8 @@ export class SingleWriterIntegrator {
   }
 
   private async promote(scopeId: string, base: string, taskIds: string[], intent: NonNullable<TransactionJournalEntry['provisional']>): Promise<IntegratedReceipt> {
+    // Even a no-op can add a receipt and change what the next promotion must verify.
+    this.revision++;
     await this.assertCanonicalTargetSafe(scopeId);
     if (this.requireOpenEpoch(intent).integratedTreeOid !== base) throw new RecoveryAnchorIntegrityError('Durable integration base changed.');
     await this.targetChanges.preflightTransition(base, intent.intendedTree);

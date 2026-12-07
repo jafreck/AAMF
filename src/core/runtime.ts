@@ -561,6 +561,7 @@ export class MigrationRuntime {
     // BEFORE enforcing clean initial working-tree preconditions.
     const {
       ensureGitRepositoryReady,
+      loadCompilationUnits,
       publishAcceptedTransaction,
     } = await import('../flow/steps/shared.js');
     if (
@@ -580,8 +581,12 @@ export class MigrationRuntime {
         const settings = metadata?.prefixSettings?.[epoch] ?? metadata?.semanticSettings;
         const readyDag = (settings?.scheduler ?? this.config.pipeline.migration.epochs.scheduler) === 'ready-dag';
         if (this.stopAtEpochBoundary && readyDag && metadata) validateEpochMetadata(stored);
-        await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, join(this.paths.artifactsPlanningDir, 'tasks-merged.json'));
-        validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, epoch, readyDag);
+        const tasksFile = join(this.paths.artifactsPlanningDir, 'tasks-merged.json');
+        await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, tasksFile);
+        await validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, epoch, readyDag, {
+          tasksFile, targetRoot: this.config.target.outputPath, targetChanges, customPacks: this.config.languages,
+          loadUnits: () => loadCompilationUnits(flowContext),
+        });
       }
       if (
         recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&

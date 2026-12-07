@@ -136,6 +136,8 @@ export interface IntegratedReceipt {
 /** Pinned verified epoch baseline anchor (Phase 4 entry = epochIndex -1, or last verified epoch >= 0). */
 export interface VerifiedEpochAnchor {
   stubContracts?: Record<string, StubContract>;
+  /** Complete, observed validation inputs only; absent entries have unknown reads. */
+  validationInputs?: Record<string, { treeOid: string; paths: string[] }>;
   /** -1 = Phase 4 entry before epoch 0; >= 0 = last fully verified and finalized epoch index. */
   epochIndex: number;
   /** Shadow-Git tree OID at this verified boundary. */
@@ -151,7 +153,7 @@ export interface VerifiedEpochAnchor {
 
 /** Durable integrated state for the currently open (unverified, unpublished) Phase 4 epoch. */
 export interface OpenEpochRecoveryState {
-  historicalValidation?: { treeOid: string; taskIds: string[] };
+  historicalValidation?: { treeOid: string; taskIds: string[]; deferredTaskIds?: string[] };
   rewindPending?: boolean;
   rewindOperationId?: string;
   eligibilityAtStart?: {
@@ -1084,15 +1086,22 @@ export class CheckpointManager {
   async recordVerifiedEpochAnchor(anchor: VerifiedEpochAnchor): Promise<void> {
     const state = this.getState();
     const stubs = anchor.epochIndex < 0 ? {} : { ...state.verifiedEpochAnchor?.stubContracts, ...anchor.stubContracts };
+    const inputs = new Map(Object.entries(anchor.epochIndex < 0 ? {} : state.verifiedEpochAnchor?.validationInputs ?? {}));
     if (state.openEpochRecovery?.epochIndex === anchor.epochIndex) {
       for (const receipt of state.openEpochRecovery.receipts) {
         const proof = receipt.stubContract;
         if (proof && !receipt.stale && receipt.taskIds.includes(proof.taskId) && state.completedTasks.includes(proof.taskId)) stubs[proof.taskId] = proof;
+        if (receipt.kind === 'task' && !receipt.stale && receipt.validationPaths && receipt.validatedTreeOid) {
+          for (const id of receipt.taskIds) if (state.completedTasks.includes(id)) {
+            inputs.set(id, { treeOid: receipt.validatedTreeOid, paths: [...receipt.validationPaths] });
+          }
+        }
       }
     }
     state.verifiedEpochAnchor = {
       ...anchor,
       ...(Object.keys(stubs).length ? { stubContracts: stubs } : {}),
+      ...(inputs.size ? { validationInputs: Object.fromEntries(inputs) } : {}),
       ...(anchor.gitFingerprint ? { gitFingerprint: { ...anchor.gitFingerprint } } : {}),
     };
     state.openEpochRecovery = undefined;

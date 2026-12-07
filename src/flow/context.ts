@@ -52,6 +52,7 @@ export type CommandExecutionResult = {
 
 export interface EpochValidationResult {
   success: boolean;
+  workspaceTestTreeOid?: string;
   failedLabel?: 'build' | 'lint' | 'test';
   failedCommand?: string;
   failure?: CommandExecutionResult;
