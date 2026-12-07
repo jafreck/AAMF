@@ -208,6 +208,31 @@ describe('generateScaffold', () => {
       expect(cargoC).toContain('name = "foo-bar-2"');
       expect(cargoC).toContain('foo-bar = { path = "../b" }');
     });
+
+    it('should disambiguate Cargo package collisions across hyphen/underscore and case differences', async () => {
+      const units: CompilationUnit[] = [
+        { id: 'foo_bar', name: 'Underscore', targetPath: 'crates/a', sourceFiles: ['src/a.c'], dependsOn: [] },
+        { id: 'foo.bar', name: 'Dotted', targetPath: 'crates/b', sourceFiles: ['src/b.c'], dependsOn: ['foo_bar'] },
+        { id: 'foo-bar', name: 'Dashed', targetPath: 'crates/c', sourceFiles: ['src/c.c'], dependsOn: ['foo.bar'] },
+        { id: 'Foo-Bar', name: 'Mixed Case', targetPath: 'crates/d', sourceFiles: ['src/d.c'], dependsOn: ['foo-bar'] },
+      ];
+      await generateScaffold(baseOptions(tempDir, 'rust', units), logger);
+
+      const cargoA = await readFile(join(tempDir, 'crates/a/Cargo.toml'), 'utf-8');
+      expect(cargoA).toContain('name = "foo_bar"');
+
+      const cargoB = await readFile(join(tempDir, 'crates/b/Cargo.toml'), 'utf-8');
+      expect(cargoB).toContain('name = "foo-bar-2"');
+      expect(cargoB).toContain('foo_bar = { path = "../a" }');
+
+      const cargoC = await readFile(join(tempDir, 'crates/c/Cargo.toml'), 'utf-8');
+      expect(cargoC).toContain('name = "foo-bar-3"');
+      expect(cargoC).toContain('foo-bar-2 = { path = "../b" }');
+
+      const cargoD = await readFile(join(tempDir, 'crates/d/Cargo.toml'), 'utf-8');
+      expect(cargoD).toContain('name = "Foo-Bar-4"');
+      expect(cargoD).toContain('foo-bar-3 = { path = "../c" }');
+    });
   });
 
   // ─── C# ────────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
   parseCargoPackageName,
@@ -64,6 +64,61 @@ name = "dep-name"
     expect(parseCargoPackageName(noPackageName)).toBeUndefined();
   });
 
+  it('ignores section headers and spoofed names inside multi-line TOML basic and literal strings', () => {
+    const wipInBasicDescription = `
+[package]
+description = """
+[WIP] work in progress with escaped \\"""
+"""
+name = "real-pkg"
+`;
+    expect(parseCargoPackageName(wipInBasicDescription)).toBe('real-pkg');
+
+    const wipInLiteralDescription = `
+[package]
+description = '''
+[WIP] literal description
+'''
+name = "real-pkg"
+`;
+    expect(parseCargoPackageName(wipInLiteralDescription)).toBe('real-pkg');
+
+    const spoofedBasicInEarlierTable = `
+[workspace.metadata]
+notes = """
+still inside \\"""
+[package]
+name = "spoofed"
+"""
+
+[package]
+name = "real-pkg"
+`;
+    expect(parseCargoPackageName(spoofedBasicInEarlierTable)).toBe('real-pkg');
+
+    const spoofedLiteralInEarlierTable = `
+[workspace.metadata]
+notes = '''
+[package]
+name = "spoofed"
+'''
+
+[package]
+name = "real-pkg"
+`;
+    expect(parseCargoPackageName(spoofedLiteralInEarlierTable)).toBe('real-pkg');
+
+    const singleLineQuotesAndComments = `
+[package]
+note1 = "'''"
+note2 = '"""'
+note3 = "escaped \\"\\"\\"" # """ comment
+note4 = """inline""" # ''' comment
+name = "real-pkg"
+`;
+    expect(parseCargoPackageName(singleLineQuotesAndComments)).toBe('real-pkg');
+  });
+
   it('rejects invalid or shell-unsafe Cargo package names', () => {
     expect(parseCargoPackageName('[package]\nname = "123-starts-with-digit"\n')).toBeUndefined();
     expect(parseCargoPackageName('[package]\nname = "bad; rm -rf /"\n')).toBeUndefined();
@@ -81,6 +136,12 @@ describe('parsePackageJsonName', () => {
     expect(parsePackageJsonName('["not-an-object"]')).toBeUndefined();
     expect(parsePackageJsonName('{"name": "bad; echo pwn"}')).toBeUndefined();
     expect(parsePackageJsonName('{"version": "1.0.0"}')).toBeUndefined();
+  });
+
+  it('rejects CLI-flag-like names and dot path segments', () => {
+    for (const unsafe of ['--ignore-scripts', '-w', '.', '..', '@../pkg', '@scope/..', '@scope/-flag']) {
+      expect(parsePackageJsonName(JSON.stringify({ name: unsafe }))).toBeUndefined();
+    }
   });
 });
 
@@ -224,6 +285,67 @@ name = "sqlite_core"
         unitTargetPath: outsideDir,
         targetLanguage: 'rust',
       })).toBe('sqlite-core');
+    } finally {
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects absolute root-slash paths even when targetRoot has a root manifest', async () => {
+    await writeFile(
+      join(tempDir, 'Cargo.toml'),
+      '[package]\nname = "root-pkg"\nversion = "0.1.0"\n',
+      'utf-8',
+    );
+
+    for (const absPath of ['/', '///', '\\']) {
+      expect(await resolveUnitPackageName({
+        targetRoot: tempDir,
+        unitId: 'sqlite-core',
+        unitTargetPath: absPath,
+        targetLanguage: 'rust',
+      })).toBe('sqlite-core');
+    }
+  });
+
+  it('rejects symlinked unit directories and symlinked manifests pointing outside targetRoot', async () => {
+    const outsideDir = await mkdtemp(join(tmpdir(), 'aamf-unit-symlink-outside-'));
+    try {
+      const outsideCargo = join(outsideDir, 'Cargo.toml');
+      const outsidePkg = join(outsideDir, 'package.json');
+      await writeFile(outsideCargo, '[package]\nname = "escaped-cargo"\nversion = "0.1.0"\n', 'utf-8');
+      await writeFile(outsidePkg, JSON.stringify({ name: 'escaped-pkg', version: '1.0.0' }), 'utf-8');
+
+      await mkdir(join(tempDir, 'crates'), { recursive: true });
+      await symlink(outsideDir, join(tempDir, 'crates', 'linked-unit'));
+
+      const cargoLinkDir = join(tempDir, 'crates', 'linked-cargo');
+      await mkdir(cargoLinkDir, { recursive: true });
+      await symlink(outsideCargo, join(cargoLinkDir, 'Cargo.toml'));
+
+      const pkgLinkDir = join(tempDir, 'packages', 'linked-pkg');
+      await mkdir(pkgLinkDir, { recursive: true });
+      await symlink(outsidePkg, join(pkgLinkDir, 'package.json'));
+
+      expect(await resolveUnitPackageName({
+        targetRoot: tempDir,
+        unitId: 'unit-dir-link',
+        unitTargetPath: 'crates/linked-unit',
+        targetLanguage: 'rust',
+      })).toBe('unit-dir-link');
+
+      expect(await resolveUnitPackageName({
+        targetRoot: tempDir,
+        unitId: 'unit-cargo-link',
+        unitTargetPath: 'crates/linked-cargo',
+        targetLanguage: 'rust',
+      })).toBe('unit-cargo-link');
+
+      expect(await resolveUnitPackageName({
+        targetRoot: tempDir,
+        unitId: 'unit-pkg-link',
+        unitTargetPath: 'packages/linked-pkg',
+        targetLanguage: 'typescript',
+      })).toBe('unit-pkg-link');
     } finally {
       await rm(outsideDir, { recursive: true, force: true });
     }

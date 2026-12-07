@@ -9,16 +9,105 @@
  * @module flow/steps/unit-command
  */
 
-import { readFile } from 'node:fs/promises';
-import { join, posix, resolve } from 'node:path';
+import { readFile, realpath } from 'node:fs/promises';
+import { isAbsolute, join, posix, resolve } from 'node:path';
 import { resolveLanguageMetadata } from '../../languages/metadata.js';
 import type { LanguagePackOverrides } from '../../languages/types.js';
 import { fileExists, isPathInsideRoot } from '../../util/fs.js';
 
 const CARGO_PACKAGE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
-const PACKAGE_JSON_NAME_RE = /^(@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+$/;
+const PACKAGE_JSON_NAME_RE = /^(@[A-Za-z0-9][A-Za-z0-9._-]*\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const TOML_SECTION_HEADER_RE = /^\s*(\[{1,2})\s*([^\]]+?)\s*(\]{1,2})\s*(?:#.*)?$/;
 const TOML_NAME_ASSIGN_RE = /^\s*name\s*=\s*(?:"([^"\\]+)"|'([^']+)')\s*(?:#.*)?$/;
+
+type TomlMultilineState = 'basic' | 'literal' | null;
+
+function advanceTomlMultilineState(
+  line: string,
+  state: TomlMultilineState,
+): TomlMultilineState {
+  let current = state;
+  let i = 0;
+  const len = line.length;
+
+  while (i < len) {
+    if (current === 'basic') {
+      if (line[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (line.startsWith('"""', i)) {
+        let count = 3;
+        while (i + count < len && line[i + count] === '"' && count < 5) {
+          count++;
+        }
+        i += count;
+        current = null;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (current === 'literal') {
+      if (line.startsWith("'''", i)) {
+        let count = 3;
+        while (i + count < len && line[i + count] === "'" && count < 5) {
+          count++;
+        }
+        i += count;
+        current = null;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    const ch = line[i];
+    if (ch === '#') {
+      break;
+    }
+    if (line.startsWith('"""', i)) {
+      current = 'basic';
+      i += 3;
+      continue;
+    }
+    if (line.startsWith("'''", i)) {
+      current = 'literal';
+      i += 3;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < len) {
+        if (line[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (line[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      while (i < len) {
+        if (line[i] === "'") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+
+  return current;
+}
 
 export interface ResolveUnitCommandOptions {
   targetRoot: string;
@@ -32,11 +121,19 @@ export interface ResolveUnitCommandOptions {
  * Extract the Cargo `[package].name` from a `Cargo.toml` file.
  *
  * Ignores `name = ...` declarations in other TOML tables such as `[lib]`,
- * `[[bin]]`, `[workspace.package]`, `[package.metadata]`, and `[dependencies]`.
+ * `[[bin]]`, `[workspace.package]`, `[package.metadata]`, and `[dependencies]`,
+ * as well as section-like or key-like text inside multi-line TOML strings.
  */
 export function parseCargoPackageName(content: string): string | undefined {
   let inPackageSection = false;
+  let multilineState: TomlMultilineState = null;
+
   for (const line of content.split(/\r?\n/)) {
+    if (multilineState !== null) {
+      multilineState = advanceTomlMultilineState(line, multilineState);
+      continue;
+    }
+
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
@@ -49,16 +146,18 @@ export function parseCargoPackageName(content: string): string | undefined {
       continue;
     }
 
-    if (!inPackageSection) continue;
-
-    const nameMatch = TOML_NAME_ASSIGN_RE.exec(line);
-    if (nameMatch) {
-      const candidate = nameMatch[1] ?? nameMatch[2];
-      if (candidate && CARGO_PACKAGE_NAME_RE.test(candidate)) {
-        return candidate;
+    if (inPackageSection) {
+      const nameMatch = TOML_NAME_ASSIGN_RE.exec(line);
+      if (nameMatch) {
+        const candidate = nameMatch[1] ?? nameMatch[2];
+        if (candidate && CARGO_PACKAGE_NAME_RE.test(candidate)) {
+          return candidate;
+        }
+        return undefined;
       }
-      return undefined;
     }
+
+    multilineState = advanceTomlMultilineState(line, multilineState);
   }
   return undefined;
 }
@@ -82,6 +181,27 @@ export function parsePackageJsonName(content: string): string | undefined {
   }
 }
 
+async function readManifestInsideRoot(
+  targetRootAbs: string,
+  manifestPath: string,
+): Promise<string | undefined> {
+  if (!(await fileExists(manifestPath))) {
+    return undefined;
+  }
+  try {
+    const [realRoot, realManifest] = await Promise.all([
+      realpath(targetRootAbs),
+      realpath(manifestPath),
+    ]);
+    if (!isPathInsideRoot(realRoot, realManifest)) {
+      return undefined;
+    }
+    return await readFile(realManifest, 'utf-8');
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Resolve the package name to substitute for `{unit}` by inspecting the
  * target unit's manifest on disk when available, falling back to `unitId`.
@@ -94,6 +214,9 @@ export async function resolveUnitPackageName(
   }
 
   const cleaned = options.unitTargetPath.replace(/\\/g, '/').trim();
+  if (posix.isAbsolute(cleaned) || isAbsolute(cleaned)) {
+    return options.unitId;
+  }
   const normalized = posix.normalize(cleaned).replace(/\/+$/, '');
   const targetRootAbs = resolve(options.targetRoot);
   const unitDir = !normalized || normalized === '.'
@@ -107,29 +230,13 @@ export async function resolveUnitPackageName(
   const langId = resolveLanguageMetadata(options.targetLanguage, options.customPacks).id;
 
   if (langId === 'rust') {
-    const cargoPath = join(unitDir, 'Cargo.toml');
-    if (await fileExists(cargoPath)) {
-      try {
-        const content = await readFile(cargoPath, 'utf-8');
-        return parseCargoPackageName(content) ?? options.unitId;
-      } catch {
-        return options.unitId;
-      }
-    }
-    return options.unitId;
+    const content = await readManifestInsideRoot(targetRootAbs, join(unitDir, 'Cargo.toml'));
+    return content !== undefined ? (parseCargoPackageName(content) ?? options.unitId) : options.unitId;
   }
 
   if (langId === 'typescript' || langId === 'javascript') {
-    const pkgPath = join(unitDir, 'package.json');
-    if (await fileExists(pkgPath)) {
-      try {
-        const content = await readFile(pkgPath, 'utf-8');
-        return parsePackageJsonName(content) ?? options.unitId;
-      } catch {
-        return options.unitId;
-      }
-    }
-    return options.unitId;
+    const content = await readManifestInsideRoot(targetRootAbs, join(unitDir, 'package.json'));
+    return content !== undefined ? (parsePackageJsonName(content) ?? options.unitId) : options.unitId;
   }
 
   return options.unitId;

@@ -479,6 +479,10 @@ function resolveRustPackageName(unit: CompilationUnit, projectName: string): str
     : sanitizeRustPackageName(unit.id);
 }
 
+function normalizeCargoPackageKey(name: string): string {
+  return name.replace(/-/g, '_').toLowerCase();
+}
+
 function buildRustPackageNameMap(
   compilationUnits: readonly CompilationUnit[],
   projectName: string,
@@ -493,11 +497,11 @@ function buildRustPackageNameMap(
     const base = resolveRustPackageName(unit, projectName);
     let candidate = base;
     let suffix = 2;
-    while (used.has(candidate)) {
+    while (used.has(normalizeCargoPackageKey(candidate))) {
       candidate = `${base}-${suffix}`;
       suffix++;
     }
-    used.add(candidate);
+    used.add(normalizeCargoPackageKey(candidate));
     names.set(unit.id, candidate);
   }
   return names;
