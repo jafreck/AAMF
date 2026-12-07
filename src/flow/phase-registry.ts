@@ -2,6 +2,7 @@ import { MAX_PHASE } from './phases.js';
 
 /** Top-level Cadre migration flow identifier. */
 export const MIGRATION_FLOW_ID = 'aamf-migration';
+export const SYNC_EPOCH_FLOW_ID = 'phase-4-sync-epoch';
 
 /** Stable node-to-phase metadata shared without importing any flow definition. */
 export const NODE_PHASES: Readonly<Record<string, number>> = {

@@ -1,0 +1,523 @@
+import { randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import pLimit from 'p-limit';
+import { TransitionSetupError } from './checked-tree-transition.js';
+import type { CheckpointManager, IntegratedReceipt } from './checkpoint.js';
+import { historicalTaskIds, requireHistoricalProof } from './epoch-history.js';
+import type { StubContract } from './stub-contract.js';
+import {
+  RecoveryAnchorIntegrityError,
+  isPathInsideRoot,
+  type TargetChangeSetManager,
+  type TransactionCompletionRef,
+  type TransactionJournalEntry,
+  type TreeEntry,
+} from './target-change-set.js';
+
+export interface TaskOwnershipSpec {
+  taskId: string;
+  /** Declared target files owned by this task (relative to targetRoot or absolute inside targetRoot). */
+  declaredTargetFiles: readonly string[];
+  /** Optional explicitly permitted shared paths (e.g. module barrel files when allowed). */
+  allowedSharedPaths?: readonly string[];
+  /**
+   * Policy when a task has no declared target files (unknown ownership):
+   * - `'reject'` (default): fail closed on any write when ownership is undeclared.
+   * - `'exclusive-revalidate'`: permit only when baseTree === currentIntegratedTree AND revalidation succeeds.
+   */
+  unknownWritePolicy?: 'reject' | 'exclusive-revalidate';
+}
+
+export interface IntegrationCandidate {
+  stubContract?: StubContract;
+  taskId: string;
+  epochIndex: number;
+  planFingerprint: string;
+  /** Pinned shadow-Git tree OID the worker started from. */
+  baseTreeOid: string;
+  /** Shadow-Git tree OID produced in the worker's private workspace. */
+  candidateTreeOid: string;
+  /** Exact worker tree seen by parity, after deterministic wiring but before any verifier side effects. */
+  verifiedWorkerTreeOid?: string;
+  /**
+   * Paths the worker actually read/verified (relative to targetRoot or absolute inside targetRoot).
+   * Omit when reads cannot be proven — the integrator will then require combined-tree revalidation
+   * whenever concurrent siblings advanced the integrated tree.
+   */
+  verifiedReadPaths?: readonly string[];
+  ownership: TaskOwnershipSpec;
+  executionRefs: TransactionCompletionRef[];
+  /** Optional combined-tree revalidation callback run before mutating canonical target when base drifted. */
+  revalidateCombinedTree?: (
+    combinedTreeOid: string,
+    materializedCheckDir: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  revalidatePriorTask?: (receipt: IntegratedReceipt, treeOid: string, privateDir: string) => Promise<boolean>;
+  revalidateHistoricalTask?: (taskId: string, treeOid: string, priorTreeOid: string) => Promise<boolean>;
+  /** Optional deterministic runtime module-wiring callback (e.g. syncTargetModuleTree) run by the single writer. */
+  syncModuleWiring?: (canonicalTargetDir: string) => Promise<void>;
+}
+
+export type IntegrationOutcome =
+  | {
+      status: 'integrated';
+      receipt: IntegratedReceipt;
+      baseTreeOid: string;
+      previousIntegratedTreeOid: string;
+      newIntegratedTreeOid: string;
+      changedPaths: string[];
+      revalidated: boolean;
+    }
+  | {
+      status: 'conflict';
+      reason: string;
+      conflictingPaths: string[];
+      currentIntegratedTreeOid: string;
+    }
+  | {
+      status: 'out-of-scope';
+      reason: string;
+      unauthorizedPaths: string[];
+    }
+  | {
+      status: 'stale-revalidation-failed';
+      reason: string;
+      currentIntegratedTreeOid: string;
+      driftedPaths: string[];
+    };
+
+export interface ExclusiveRepairResult {
+  previousIntegratedTreeOid: string;
+  newIntegratedTreeOid: string;
+  changedPaths: string[];
+  /** Existing open-epoch receipts whose changed paths or taskIds overlap the exclusive repair and must be rechecked. */
+  impactedReceiptIds: string[];
+  impactedTaskIds: string[];
+  receipt: IntegratedReceipt;
+}
+
+/** Unknown reads include negative lookups; only an explicitly complete footprint proves disjointness. */
+export function receiptNeedsValidation(receipt: IntegratedReceipt, changes: readonly string[]): boolean {
+  return changes.length > 0 && (!receipt.validationPaths || changes.some(path => receipt.validationPaths!.includes(path)));
+}
+
+/** Replays the exact provisional transition written before promotion; never completes epoch tasks. */
+export async function checkpointProvisionalAcceptance(checkpoint: CheckpointManager, entry: TransactionJournalEntry): Promise<IntegratedReceipt> {
+  const intent = entry.provisional;
+  const open = checkpoint.getState().openEpochRecovery;
+  if (!intent || entry.status !== 'accepted' || entry.candidateTree !== intent.intendedTree ||
+      !open || open.rewindPending || open.epochIndex !== intent.epochIndex || open.planFingerprint !== intent.planFingerprint ||
+      (open.integratedTreeOid !== entry.baselineTree && !(open.integratedTreeOid === entry.candidateTree &&
+        open.receipts.some(r => r.receiptId === entry.scopeId && r.integratedTreeOid === entry.candidateTree)))) {
+    throw new RecoveryAnchorIntegrityError(`Provisional transaction ${entry.scopeId} has no matching open epoch; retain its journal.`);
+  }
+  if (intent.kind === 'repair') {
+    // Read sets are unproven for a broad repair, including transitive consumers.
+    await checkpoint.invalidateIntegratedReceipts(open.receipts.filter(r => r.kind !== 'repair').map(r => r.receiptId), intent.repairId!);
+    delete open.historicalValidation;
+  } else {
+    const history = historicalTaskIds(checkpoint.getState(), intent.epochIndex);
+    const proved = new Set(intent.historicalTaskIds ?? []);
+    if (history.length !== proved.size || history.some(id => !proved.has(id))) {
+      throw new RecoveryAnchorIntegrityError(`Missing historical task validation in ${entry.scopeId}; retain the journal and restore matching pre-promotion state.`);
+    }
+    open.historicalValidation = { taskIds: history, treeOid: intent.intendedTree };
+  }
+  for (const id of intent.revalidatedReceiptIds ?? []) {
+    const previous = open.receipts.find(r => r.receiptId === id && !r.stale && r.kind === 'task');
+    if (!previous) throw new RecoveryAnchorIntegrityError(`Missing revalidated prior receipt ${id}; retain the WAL.`);
+    previous.validatedTreeOid = intent.intendedTree;
+    // Validation on a new tree may follow different branches/imports. The
+    // callback attests the result, not a complete newly observed read set.
+    delete previous.validationPaths;
+  }
+  const receipt: IntegratedReceipt = {
+    receiptId: entry.scopeId, kind: intent.kind, epochIndex: intent.epochIndex, planFingerprint: intent.planFingerprint,
+    baseTreeOid: entry.baselineTree, integratedTreeOid: intent.intendedTree, changedPaths: entry.changedPaths ?? [],
+    taskIds: intent.kind === 'task' ? entry.taskIds : [], executionRefs: intent.kind === 'task' ? intent.executionRefs : [],
+    recordedAt: entry.createdAt,
+    ...(intent.stubContract ? { stubContract: intent.stubContract } : {}),
+    ...(intent.kind === 'task' ? { validationPaths: intent.validationPaths, validatedTreeOid: intent.intendedTree } : {}),
+  };
+  await checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: entry.gitFingerprint });
+  for (const ref of receipt.executionRefs) await checkpoint.recordCompletedExecution(ref);
+  return receipt;
+}
+
+function entriesEqual(a: TreeEntry | undefined, b: TreeEntry | undefined): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return a.mode === b.mode && a.sha === b.sha;
+}
+
+function normalizeDeclaredPaths(
+  targetRoot: string,
+  rawPaths: readonly string[],
+): Set<string> {
+  const targetAbs = resolve(targetRoot);
+  const out = new Set<string>();
+  for (const raw of rawPaths) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes('\0')) continue;
+    const posix = trimmed.replaceAll('\\', '/');
+    let rel: string | undefined;
+    if (isAbsolute(posix)) {
+      const abs = resolve(posix);
+      if (isPathInsideRoot(targetAbs, abs)) {
+        rel = relative(targetAbs, abs);
+      }
+    } else {
+      const abs = resolve(targetAbs, posix);
+      if (isPathInsideRoot(targetAbs, abs)) {
+        rel = relative(targetAbs, abs);
+      }
+    }
+    if (!rel) continue;
+    const cleaned = rel.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (!cleaned || cleaned === '.' || cleaned === '.git' || cleaned.startsWith('.git/')) continue;
+    out.add(cleaned);
+  }
+  return out;
+}
+
+/**
+ * Deterministic, runtime-owned single-writer integrator for canonical target mutations.
+ *
+ * Serializes all target writes via a mutex, computes exact diff/preimages from
+ * shadow-Git trees, enforces declared ownership, rejects overlapping concurrent
+ * edits (no last-writer-wins or automatic conflict merges), revalidates on the
+ * combined tree when base/verified inputs drifted or reads are unproven, runs
+ * deterministic runtime module wiring, and journals durable IntegratedReceipts
+ * BEFORE releasing dependents. Never touches user Git HEAD or index.
+ */
+export class SingleWriterIntegrator {
+  private readonly writeMutex = pLimit(1);
+  private readonly verifyTmpRoot: string;
+
+  constructor(
+    private readonly targetRoot: string,
+    stateDir: string,
+    private readonly targetChanges: TargetChangeSetManager,
+    private readonly checkpoint: CheckpointManager,
+  ) {
+    this.verifyTmpRoot = resolve(stateDir, 'integrator-verify');
+  }
+
+  /**
+   * Integrate a validated worker's candidate shadow-Git tree into the current
+   * canonical integrated tree under the single-writer mutex.
+   */
+  async integrate(candidate: IntegrationCandidate): Promise<IntegrationOutcome> {
+    return this.writeMutex(() => this.integrateLocked(candidate));
+  }
+
+  /**
+   * Build an exclusive broad repair privately. Promote the checked delta and
+   * invalidate open-epoch validation evidence, without advancing Git HEAD.
+   */
+  async runExclusiveRepair(options: {
+    epochIndex: number;
+    planFingerprint: string;
+    repairId: string;
+    taskIds: readonly string[];
+    mutate: (privateTargetDir: string) => Promise<void>;
+    syncModuleWiring?: (privateTargetDir: string) => Promise<void>;
+  }): Promise<ExclusiveRepairResult> {
+    return this.writeMutex(async () => {
+      await this.assertCanonicalTargetSafe(`exclusive-repair-${options.repairId}`);
+      const repairScopeId = `phase-4-epoch-${options.epochIndex}-repair-${options.repairId}`;
+      const open = this.requireOpenEpoch(options);
+      const previousTreeOid = open.integratedTreeOid;
+      const impacted = open.receipts.filter(r => !r.stale && r.kind !== 'repair');
+      const newTreeOid = await this.editPrivateTree(previousTreeOid, async dir => {
+        await options.mutate(dir);
+        await this.targetChanges.captureSnapshotTreeFrom(dir);
+        await options.syncModuleWiring?.(dir);
+      });
+      const receipt = await this.promote(repairScopeId, previousTreeOid, [...options.taskIds], {
+        kind: 'repair', intendedTree: newTreeOid, repairId: options.repairId, epochIndex: options.epochIndex,
+        planFingerprint: options.planFingerprint, executionRefs: [],
+      });
+
+      return {
+        previousIntegratedTreeOid: previousTreeOid,
+        newIntegratedTreeOid: newTreeOid,
+        changedPaths: receipt.changedPaths,
+        impactedReceiptIds: impacted.map(r => r.receiptId),
+        impactedTaskIds: [...new Set(impacted.flatMap(r => r.taskIds))].sort(),
+        receipt,
+      };
+    });
+  }
+
+  private async integrateLocked(candidate: IntegrationCandidate): Promise<IntegrationOutcome> {
+    const scopeLabel = `integrate-epoch-${candidate.epochIndex}-${candidate.taskId}`;
+    await this.assertCanonicalTargetSafe(scopeLabel);
+
+    const open = this.requireOpenEpoch(candidate);
+    const currentIntegratedTreeOid = open.integratedTreeOid;
+
+    const [baseEntries, candidateEntries, currentEntries] = await Promise.all([
+      this.targetChanges.getTreeEntries(candidate.baseTreeOid),
+      this.targetChanges.getTreeEntries(candidate.candidateTreeOid),
+      this.targetChanges.getTreeEntries(currentIntegratedTreeOid),
+    ]);
+
+    // 1. Compute exact worker delta & preimages (baseTreeOid -> candidateTreeOid)
+    const workerPaths = new Set<string>([...baseEntries.keys(), ...candidateEntries.keys()]);
+    const workerChangedPaths: string[] = [];
+    for (const relPath of workerPaths) {
+      if (!entriesEqual(baseEntries.get(relPath), candidateEntries.get(relPath))) {
+        workerChangedPaths.push(relPath);
+      }
+    }
+    workerChangedPaths.sort();
+
+    // 2. Validate declared ownership (secure normal & unknown ownership handling)
+    const declaredOwned = normalizeDeclaredPaths(this.targetRoot, candidate.ownership.declaredTargetFiles);
+    const allowedShared = normalizeDeclaredPaths(this.targetRoot, candidate.ownership.allowedSharedPaths ?? []);
+    const unknownPolicy = candidate.ownership.unknownWritePolicy ?? 'reject';
+    const hasUnknownOwnership = declaredOwned.size === 0;
+
+    if (workerChangedPaths.length > 0) {
+      if (hasUnknownOwnership) {
+        if (unknownPolicy === 'reject') {
+          return {
+            status: 'out-of-scope',
+            reason: `Task "${candidate.taskId}" has no declared target file ownership; refusing to integrate ${workerChangedPaths.length} write(s).`,
+            unauthorizedPaths: workerChangedPaths,
+          };
+        }
+        // 'exclusive-revalidate': only allow if base has not drifted at all
+        if (candidate.baseTreeOid !== currentIntegratedTreeOid) {
+          return {
+            status: 'stale-revalidation-failed',
+            reason: `Task "${candidate.taskId}" has unknown file ownership and base tree drifted; must retry on exclusive fresh base.`,
+            currentIntegratedTreeOid,
+            driftedPaths: await this.computeDriftedPaths(baseEntries, currentEntries),
+          };
+        }
+      } else {
+        const unauthorizedPaths = workerChangedPaths.filter(
+          p => !declaredOwned.has(p) && !allowedShared.has(p),
+        );
+        if (unauthorizedPaths.length > 0) {
+          return {
+            status: 'out-of-scope',
+            reason: `Task "${candidate.taskId}" modified path(s) outside declared ownership: ${unauthorizedPaths.join(', ')}`,
+            unauthorizedPaths,
+          };
+        }
+      }
+    }
+
+    // 3. Detect concurrent-sibling conflicts on any changed path (NO last-writer-wins / auto-merge)
+    const conflictingPaths: string[] = [];
+    for (const relPath of workerChangedPaths) {
+      if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath)) ||
+          open.receipts.some(r => !r.stale && r.kind !== 'repair' && !r.taskIds.includes(candidate.taskId) && r.changedPaths.includes(relPath))) {
+        conflictingPaths.push(relPath);
+      }
+    }
+    if (conflictingPaths.length > 0) {
+      return {
+        status: 'conflict',
+        reason: `Another verified task owns changes to [${conflictingPaths.join(', ')}]. Preserve its implementation; if both tasks must rewrite the same file, use staged scheduling or split ownership.`,
+        conflictingPaths,
+        currentIntegratedTreeOid,
+      };
+    }
+
+    // 4. Compose combined shadow-Git tree preserving ALL concurrent sibling changes
+    const combinedEntries = new Map<string, TreeEntry>(currentEntries);
+    for (const relPath of workerChangedPaths) {
+      const nextEntry = candidateEntries.get(relPath);
+      if (nextEntry) {
+        combinedEntries.set(relPath, nextEntry);
+      } else {
+        combinedEntries.delete(relPath);
+      }
+    }
+    const combinedTreeOid = await this.targetChanges.writeTreeFromEntries(combinedEntries);
+    const finalIntegratedTreeOid = candidate.syncModuleWiring
+      ? await this.editPrivateTree(combinedTreeOid, candidate.syncModuleWiring) : combinedTreeOid;
+
+    // 5. Check whether base drifted or verified reads cannot be proven disjoint
+    const driftedPaths = await this.computeDriftedPaths(baseEntries, currentEntries);
+    let revalidated = false;
+    const needsRevalidation =
+      driftedPaths.length > 0 &&
+      (() => {
+        if (candidate.verifiedReadPaths === undefined) {
+          // Impact/reads cannot be proven -> must revalidate on combined tree
+          return true;
+        }
+        const readSet = normalizeDeclaredPaths(this.targetRoot, candidate.verifiedReadPaths);
+        return driftedPaths.some(dp => readSet.has(dp));
+      })();
+
+    const requiresUnknownRevalidation = hasUnknownOwnership && unknownPolicy === 'exclusive-revalidate' && workerChangedPaths.length > 0;
+
+    if (needsRevalidation || requiresUnknownRevalidation || (candidate.verifiedWorkerTreeOid && candidate.verifiedWorkerTreeOid !== finalIntegratedTreeOid)) {
+      if (!candidate.revalidateCombinedTree) {
+        return {
+          status: 'stale-revalidation-failed',
+          reason:
+            driftedPaths.length > 0
+              ? `Integrated tree drifted on [${driftedPaths.join(', ')}] since base ${candidate.baseTreeOid.slice(0, 12)} and no combined-tree revalidation callback was provided.`
+              : `Task "${candidate.taskId}" requires combined-tree revalidation for unknown ownership.`,
+          currentIntegratedTreeOid,
+          driftedPaths,
+        };
+      }
+
+      const checkDir = join(this.verifyTmpRoot, `check-${randomUUID().slice(0, 8)}`);
+      await this.targetChanges.materializeTreeToDirectory(finalIntegratedTreeOid, checkDir);
+      try {
+        const check = await candidate.revalidateCombinedTree(finalIntegratedTreeOid, checkDir);
+        if (await this.targetChanges.captureSnapshotTreeFrom(checkDir) !== finalIntegratedTreeOid) {
+          throw new RecoveryAnchorIntegrityError(`Combined-tree validation mutated managed files for ${candidate.taskId}; no receipt was granted. Configure build outputs outside the managed source tree.`);
+        }
+        if (!check.ok) {
+          return {
+            status: 'stale-revalidation-failed',
+            reason: check.error ?? 'Combined-tree revalidation failed after concurrent sibling drift.',
+            currentIntegratedTreeOid,
+            driftedPaths,
+          };
+        }
+        revalidated = true;
+      } finally {
+        await rm(checkDir, { recursive: true, force: true });
+      }
+    }
+
+    // 6. Write-ahead journal (WAL) around canonical target promotion:
+    //    begin('active') -> restore combined tree + deterministic runtime module wiring ->
+    //    accept('accepted') -> recordIntegratedReceipt + recordCompletedExecution -> release().
+    //    A crash mid-restore rolls back to baselineTree; a crash after accept() before receipt
+    //    recording recovers idempotently and exactly once on startup.
+    const integrationScopeId = `phase-4-epoch-${candidate.epochIndex}-task-${candidate.taskId}`;
+    const delta = (await this.targetChanges.diffTrees(currentIntegratedTreeOid, finalIntegratedTreeOid)).allChanged;
+    const prior = open.receipts.filter(r => r.kind === 'task' && !r.stale && !r.taskIds.includes(candidate.taskId) && receiptNeedsValidation(r, delta));
+    if (prior.length) {
+      const check = candidate.revalidatePriorTask;
+      const fail = (r: IntegratedReceipt): IntegrationOutcome => ({
+        status: 'stale-revalidation-failed', currentIntegratedTreeOid, driftedPaths: delta,
+        reason: `Cannot preserve validation for ${r.taskIds.join(', ')} on the proposed tree. Revalidate affected tasks or use staged scheduling.`,
+      });
+      if (!check) return fail(prior[0]!);
+      const dir = join(this.verifyTmpRoot, `prior-${randomUUID()}`);
+      await this.targetChanges.materializeTreeToDirectory(finalIntegratedTreeOid, dir);
+      try {
+        for (const r of prior) {
+          if (!await check(r, finalIntegratedTreeOid, dir) || await this.targetChanges.captureSnapshotTreeFrom(dir) !== finalIntegratedTreeOid) return fail(r);
+        }
+      } finally { await rm(dir, { recursive: true, force: true }); }
+    }
+    const validationPaths = revalidated || candidate.verifiedReadPaths === undefined ? undefined :
+      [...new Set([...declaredOwned, ...allowedShared, ...workerChangedPaths, ...normalizeDeclaredPaths(this.targetRoot, candidate.verifiedReadPaths)])].sort();
+    const state = this.checkpoint.getState();
+    const history = requireHistoricalProof(state, candidate.epochIndex);
+    if (delta.length) {
+      for (const id of history) {
+        if (!await candidate.revalidateHistoricalTask?.(id, finalIntegratedTreeOid, currentIntegratedTreeOid)) {
+          return { status: 'stale-revalidation-failed', reason: `Historical task ${id} failed validation on the proposed tree for ${candidate.taskId}. Preserve its implementation before releasing dependents.`,
+            currentIntegratedTreeOid, driftedPaths: delta };
+        }
+      }
+    }
+    const receipt = await this.promote(integrationScopeId, currentIntegratedTreeOid, [candidate.taskId], {
+      kind: 'task', intendedTree: finalIntegratedTreeOid, epochIndex: candidate.epochIndex,
+      planFingerprint: candidate.planFingerprint, executionRefs: candidate.executionRefs, validationPaths,
+      revalidatedReceiptIds: prior.map(r => r.receiptId),
+      historicalTaskIds: history,
+      ...(candidate.stubContract ? { stubContract: candidate.stubContract } : {}),
+    });
+
+    return {
+      status: 'integrated',
+      receipt,
+      baseTreeOid: candidate.baseTreeOid,
+      previousIntegratedTreeOid: currentIntegratedTreeOid,
+      newIntegratedTreeOid: finalIntegratedTreeOid,
+      changedPaths: receipt.changedPaths,
+      revalidated,
+    };
+  }
+
+  private async computeDriftedPaths(
+    baseEntries: ReadonlyMap<string, TreeEntry>,
+    currentEntries: ReadonlyMap<string, TreeEntry>,
+  ): Promise<string[]> {
+    const allPaths = new Set<string>([...baseEntries.keys(), ...currentEntries.keys()]);
+    const drifted: string[] = [];
+    for (const relPath of allPaths) {
+      if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath))) {
+        drifted.push(relPath);
+      }
+
+    }
+    return drifted.sort();
+  }
+
+  private requireOpenEpoch(identity: { epochIndex: number; planFingerprint: string }) {
+    const open = this.checkpoint.getState().openEpochRecovery;
+    if (!open || open.rewindPending || open.epochIndex !== identity.epochIndex || open.planFingerprint !== identity.planFingerprint) {
+      throw new RecoveryAnchorIntegrityError('Worker epoch or plan identity differs from the durable open epoch.');
+    }
+    return open;
+  }
+
+  private async editPrivateTree(tree: string, edit: (dir: string) => Promise<void>): Promise<string> {
+    const dir = join(this.verifyTmpRoot, `edit-${randomUUID()}`);
+    await this.targetChanges.materializeTreeToDirectory(tree, dir);
+    try {
+      await edit(dir);
+      return await this.targetChanges.captureSnapshotTreeFrom(dir);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }
+
+  private async promote(scopeId: string, base: string, taskIds: string[], intent: NonNullable<TransactionJournalEntry['provisional']>): Promise<IntegratedReceipt> {
+    await this.assertCanonicalTargetSafe(scopeId);
+    if (this.requireOpenEpoch(intent).integratedTreeOid !== base) throw new RecoveryAnchorIntegrityError('Durable integration base changed.');
+    await this.targetChanges.preflightTransition(base, intent.intendedTree);
+    const ref = intent.executionRefs[0];
+    const wal = await this.targetChanges.begin(scopeId, {
+      expectedBaseline: base, provisional: { ...intent, operationId: randomUUID() }, taskIds, executionScopePrefix: ref?.executionId, completionRef: ref,
+    });
+    if (wal.baselineTree !== base || wal.provisional?.intendedTree !== intent.intendedTree) {
+      throw new RecoveryAnchorIntegrityError(`Unexpected promotion baseline for ${scopeId}; retain its journal.`);
+    }
+    await this.assertCanonicalTargetSafe(scopeId);
+    try {
+      await this.targetChanges.transitionSnapshotTree(base, intent.intendedTree, wal.provisional.operationId!);
+    } catch (error) {
+      // Once anything moved, the WAL must remain authoritative. A late
+      // mount/setup failure with no displaced file need never wedge the run.
+      if ((error instanceof TransitionSetupError || (error as NodeJS.ErrnoException).code === 'EXDEV') &&
+          await this.targetChanges.isUnstartedTransition(base, wal.provisional.operationId)) await this.targetChanges.release(scopeId);
+      throw error;
+    }
+    await this.targetChanges.accept(scopeId);
+    const receipt = await checkpointProvisionalAcceptance(this.checkpoint, (await this.targetChanges.getJournalEntry(scopeId))!);
+    await this.targetChanges.release(scopeId);
+    return receipt;
+  }
+
+  private async assertCanonicalTargetSafe(scopeLabel: string): Promise<void> {
+    if (await this.targetChanges.hasStagedGitChanges()) {
+      throw new RecoveryAnchorIntegrityError(
+        `Refusing single-writer integration (${scopeLabel}): target Git repository has staged changes.`,
+      );
+    }
+    const open = this.checkpoint.getState().openEpochRecovery;
+    if (open && !await this.targetChanges.matchesSnapshotTree(open.integratedTreeOid)) {
+      throw new RecoveryAnchorIntegrityError(`Canonical target drift before ${scopeLabel}; preserve operator edits and restore the durable integrated tree.`);
+    }
+    if (open?.gitFingerprint) {
+      await this.targetChanges.assertGitMetadataUnchanged(scopeLabel, open.gitFingerprint);
+    }
+  }
+}

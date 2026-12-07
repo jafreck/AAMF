@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../util/fs.js';
 import { Logger } from '../logging/logger.js';
@@ -9,7 +10,10 @@ import {
   PHASE_BOUNDARY_NODE_IDS,
   nodeIdToPhase as defaultNodeIdToPhase,
 } from '../flow/phase-registry.js';
-import type { TransactionCompletionRef } from './target-change-set.js';
+import type { TargetGitFingerprint, TransactionCompletionRef } from './target-change-set.js';
+import type { StubContract } from './stub-contract.js';
+import type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
+export type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
 
 export interface MigrationIdentity {
   sourcePath: string;
@@ -72,11 +76,112 @@ export interface CheckpointFailedTask {
   recoveryAttempted: boolean;
 }
 
-/** Persisted frozen epoch plan so Phase 4 resumes never renumber epoch IDs. */
+/** Versioned metadata for `frozenEpochPlan` (tracks semantic settings and suffix cutovers). */
+export interface FrozenEpochPlanMetadata {
+  version: number;
+  planFingerprint: string;
+  semanticSettings: EpochPlanSemanticSettings;
+  /** Serialized once for the joined plan; prefix registrations cannot be changed by a suffix cutover. */
+  stubVerifierRegistrationsV1: Record<string, string>;
+  prefixSettings?: EpochPlanSemanticSettings[];
+  cutoverFromEpoch?: number;
+  updatedAt: string;
+}
+
 export interface FrozenEpochPlanEntry {
   index: number;
   levels: number[];
   taskIds: string[];
+}
+
+export type ResumeMode = 'integrated' | 'epoch';
+
+/** Durable receipt for a provably integrated unit (batch or task) inside an open epoch. */
+export interface IntegratedReceipt {
+  stubContract?: StubContract;
+  /** Unique receipt ID (e.g. batch scopeId or task integration ID). */
+  receiptId: string;
+  /** Kind of integrated unit ('batch' in staged mode; 'task' in isolated/ready-dag mode). */
+  kind: 'batch' | 'task' | 'repair';
+  /** Epoch index this receipt belongs to. */
+  epochIndex: number;
+  /** Plan fingerprint tying this receipt to the frozen epoch plan. */
+  planFingerprint: string;
+  /** Shadow-Git tree OID before this receipt was applied. */
+  baseTreeOid: string;
+  /** Shadow-Git tree OID after this receipt was integrated. */
+  integratedTreeOid: string;
+  /** Managed paths changed by this receipt (relative to targetRoot). */
+  changedPaths: string[];
+  /** Undefined means the verifier's target reads were unbounded, not an empty read set. */
+  validationPaths?: string[];
+  /** Most recent exact tree on which this task was reverified. */
+  validatedTreeOid?: string;
+  /** Task IDs provably integrated by this receipt (NOT yet completedTasks). */
+  taskIds: string[];
+  /** Native Cadre execution refs provably satisfied by this receipt. */
+  executionRefs: TransactionCompletionRef[];
+  /** Optional batch index for staged multi-batch epochs. */
+  batchIndex?: number;
+  /** ISO timestamp when receipt was durably recorded. */
+  recordedAt: string;
+  /** True when a subsequent broad/shared exclusive repair invalidated this receipt and requires recheck. */
+  stale?: boolean;
+  /** ID of the exclusive repair that marked this receipt stale. */
+  invalidatedByRepairId?: string;
+}
+
+/** Pinned verified epoch baseline anchor (Phase 4 entry = epochIndex -1, or last verified epoch >= 0). */
+export interface VerifiedEpochAnchor {
+  stubContracts?: Record<string, StubContract>;
+  /** -1 = Phase 4 entry before epoch 0; >= 0 = last fully verified and finalized epoch index. */
+  epochIndex: number;
+  /** Shadow-Git tree OID at this verified boundary. */
+  treeOid: string;
+  /** Target Git metadata fingerprint at this verified boundary. */
+  gitFingerprint?: TargetGitFingerprint;
+  /** Plan fingerprint tying this anchor to the frozen epoch plan. */
+  planFingerprint: string;
+  /** Published Git commit SHA if publication ran for this epoch. */
+  publishedCommitSha?: string;
+  recordedAt: string;
+}
+
+/** Durable integrated state for the currently open (unverified, unpublished) Phase 4 epoch. */
+export interface OpenEpochRecoveryState {
+  historicalValidation?: { treeOid: string; taskIds: string[] };
+  rewindPending?: boolean;
+  rewindOperationId?: string;
+  eligibilityAtStart?: {
+    quarantined: QuarantinedTaskRecord[];
+    blocked: string[];
+    failed: CheckpointFailedTask[];
+  };
+  /** Currently open epoch index. */
+  epochIndex: number;
+  /** Plan fingerprint tying this open epoch state to the frozen epoch plan. */
+  planFingerprint: string;
+  /** Shadow-Git tree OID captured at the start of this open epoch. */
+  epochBaselineTreeOid: string;
+  /** Shadow-Git tree OID of the latest durably integrated state in this open epoch. */
+  integratedTreeOid: string;
+  /** Target Git metadata fingerprint at the open epoch baseline. */
+  gitFingerprint?: TargetGitFingerprint;
+  /** Durable receipts of provably integrated batches/tasks in this open epoch (set-based, not numeric prefix). */
+  receipts: IntegratedReceipt[];
+  /** Deduplicated set of task IDs provably integrated in this open epoch (NOT completedTasks). */
+  integratedTaskIds: string[];
+  updatedAt: string;
+}
+
+/** Compute a deterministic SHA-256 fingerprint of the frozen epoch plan. */
+export function computeEpochPlanFingerprint(plan: readonly FrozenEpochPlanEntry[]): string {
+  const canonical = plan.map(entry => ({
+    index: entry.index,
+    levels: [...entry.levels],
+    taskIds: [...entry.taskIds],
+  }));
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
 /**
@@ -122,10 +227,16 @@ export interface CheckpointState {
   invalidatedSubflowPrefixes?: Record<string, string[]>;
   /** Frozen Phase 4 sync-epoch plan persisted on first build so resume preserves epoch numbering. */
   frozenEpochPlan?: FrozenEpochPlanEntry[];
+  /** Versioned metadata and semantic settings for `frozenEpochPlan`. */
+  frozenEpochPlanMetadata?: FrozenEpochPlanMetadata;
   /** Shadow-Git working tree OID of the last accepted mid-epoch batch (for clean-tree resume checks). */
   acceptedWorkingTreeOid?: string;
   /** Shadow-Git working tree OID captured at the start of a multi-batch epoch (for full epoch Git diff at commit). */
   epochBaselineTreeOid?: string;
+  /** Pinned verified Phase 4 epoch baseline (Phase 4 entry before epoch 0, or last finalized epoch). */
+  verifiedEpochAnchor?: VerifiedEpochAnchor;
+  /** Durable integrated anchor and receipts for the currently open Phase 4 epoch. */
+  openEpochRecovery?: OpenEpochRecoveryState;
 }
 
 const CHECKPOINT_VERSION = 2;
@@ -329,11 +440,20 @@ function toPersistedState(state: CheckpointState): CheckpointState {
   if (state.frozenEpochPlan && state.frozenEpochPlan.length > 0) {
     persisted.frozenEpochPlan = state.frozenEpochPlan;
   }
+  if (state.frozenEpochPlanMetadata !== undefined) {
+    persisted.frozenEpochPlanMetadata = state.frozenEpochPlanMetadata;
+  }
   if (state.acceptedWorkingTreeOid !== undefined) {
     persisted.acceptedWorkingTreeOid = state.acceptedWorkingTreeOid;
   }
   if (state.epochBaselineTreeOid !== undefined) {
     persisted.epochBaselineTreeOid = state.epochBaselineTreeOid;
+  }
+  if (state.verifiedEpochAnchor !== undefined) {
+    persisted.verifiedEpochAnchor = state.verifiedEpochAnchor;
+  }
+  if (state.openEpochRecovery !== undefined) {
+    persisted.openEpochRecovery = state.openEpochRecovery;
   }
   return persisted;
 }
@@ -363,6 +483,7 @@ export class CheckpointManager {
   ): Promise<CheckpointState> {
     if (options.readOnly) {
       const stored = await this.readStoredState();
+      if (stored && options.expectedIdentity) this.validateMigrationIdentity(stored, options.expectedIdentity);
       this.state = stored ?? this.buildInitialState(projectName, options.expectedIdentity);
       return this.state;
     }
@@ -439,6 +560,15 @@ export class CheckpointManager {
   /** Inspect persisted checkpoint without mutating state or disk. */
   async peek(): Promise<CheckpointState | undefined> {
     return this.readStoredState();
+  }
+
+  /** Cutover must not silently authorize against an older backup or log to disk on inspection failure. */
+  async inspectPrimary(): Promise<CheckpointState | undefined> {
+    try { return this.hydrateLoadedState(await readJson<CheckpointState>(this.checkpointPath)); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw err;
+    }
   }
 
   getState(): CheckpointState {
@@ -948,6 +1078,232 @@ export class CheckpointManager {
     );
   }
 
+  /** Record or advance the pinned verified Phase 4 epoch baseline and clear open-epoch recovery state. */
+  async recordVerifiedEpochAnchor(anchor: VerifiedEpochAnchor): Promise<void> {
+    const state = this.getState();
+    const stubs = anchor.epochIndex < 0 ? {} : { ...state.verifiedEpochAnchor?.stubContracts, ...anchor.stubContracts };
+    if (state.openEpochRecovery?.epochIndex === anchor.epochIndex) {
+      for (const receipt of state.openEpochRecovery.receipts) {
+        const proof = receipt.stubContract;
+        if (proof && !receipt.stale && receipt.taskIds.includes(proof.taskId) && state.completedTasks.includes(proof.taskId)) stubs[proof.taskId] = proof;
+      }
+    }
+    state.verifiedEpochAnchor = {
+      ...anchor,
+      ...(Object.keys(stubs).length ? { stubContracts: stubs } : {}),
+      ...(anchor.gitFingerprint ? { gitFingerprint: { ...anchor.gitFingerprint } } : {}),
+    };
+    state.openEpochRecovery = undefined;
+    state.acceptedWorkingTreeOid = undefined;
+    state.epochBaselineTreeOid = undefined;
+    await this.save(state);
+  }
+
+  /** Initialize open-epoch recovery tracking at epoch start before any mutation. */
+  async initializeOpenEpoch(params: {
+    epochIndex: number;
+    planFingerprint: string;
+    epochBaselineTreeOid: string;
+    gitFingerprint?: TargetGitFingerprint;
+  }): Promise<void> {
+    const state = this.getState();
+    if (
+      state.openEpochRecovery &&
+      state.openEpochRecovery.epochIndex === params.epochIndex &&
+      state.openEpochRecovery.planFingerprint === params.planFingerprint &&
+      state.openEpochRecovery.epochBaselineTreeOid === params.epochBaselineTreeOid
+    ) {
+      state.epochBaselineTreeOid = params.epochBaselineTreeOid;
+      await this.save(state);
+      return;
+    }
+    const now = new Date().toISOString();
+    state.openEpochRecovery = {
+      epochIndex: params.epochIndex,
+      planFingerprint: params.planFingerprint,
+      epochBaselineTreeOid: params.epochBaselineTreeOid,
+      integratedTreeOid: params.epochBaselineTreeOid,
+      eligibilityAtStart: {
+        quarantined: structuredClone(state.quarantinedTasks ?? []),
+        blocked: [...state.blockedTasks],
+        failed: structuredClone(state.failedTasks),
+      },
+      ...(params.gitFingerprint ? { gitFingerprint: { ...params.gitFingerprint } } : {}),
+      receipts: [],
+      integratedTaskIds: [],
+      updatedAt: now,
+    };
+    state.epochBaselineTreeOid = params.epochBaselineTreeOid;
+    state.acceptedWorkingTreeOid = undefined;
+    await this.save(state);
+  }
+
+  /**
+   * Durably record an integrated receipt inside the open epoch.
+   * Integrating is NOT task completion and does NOT add to completedTasks.
+   */
+  async recordIntegratedReceipt(
+    receipt: IntegratedReceipt,
+    options: {
+      epochBaselineTreeOid?: string;
+      gitFingerprint?: TargetGitFingerprint;
+    } = {},
+  ): Promise<void> {
+    const state = this.getState();
+    const now = new Date().toISOString();
+    if (!state.openEpochRecovery || state.openEpochRecovery.epochIndex !== receipt.epochIndex) {
+      const baseline = options.epochBaselineTreeOid
+        ?? state.epochBaselineTreeOid
+        ?? state.verifiedEpochAnchor?.treeOid
+        ?? receipt.baseTreeOid;
+      state.openEpochRecovery = {
+        epochIndex: receipt.epochIndex,
+        planFingerprint: receipt.planFingerprint,
+        epochBaselineTreeOid: baseline,
+        integratedTreeOid: receipt.integratedTreeOid,
+        ...(options.gitFingerprint
+          ? { gitFingerprint: { ...options.gitFingerprint } }
+          : state.verifiedEpochAnchor?.gitFingerprint
+            ? { gitFingerprint: { ...state.verifiedEpochAnchor.gitFingerprint } }
+            : {}),
+        receipts: [],
+        integratedTaskIds: [],
+        updatedAt: now,
+      };
+      state.epochBaselineTreeOid = baseline;
+    }
+
+    const open = state.openEpochRecovery;
+    const existingIdx = open.receipts.findIndex(r => r.receiptId === receipt.receiptId);
+    const normalizedReceipt: IntegratedReceipt = {
+      ...receipt,
+      changedPaths: [...receipt.changedPaths],
+      taskIds: [...new Set(receipt.taskIds)],
+      executionRefs: receipt.executionRefs.map(ref => ({ ...ref })),
+    };
+    if (existingIdx >= 0) {
+      open.receipts[existingIdx] = normalizedReceipt;
+    } else {
+      open.receipts.push(normalizedReceipt);
+    }
+
+    const integratedSet = new Set<string>(open.integratedTaskIds);
+    for (const id of normalizedReceipt.taskIds) {
+      integratedSet.add(id);
+    }
+    open.integratedTaskIds = [...integratedSet].sort();
+    open.integratedTreeOid = normalizedReceipt.integratedTreeOid;
+    open.updatedAt = now;
+    state.acceptedWorkingTreeOid = normalizedReceipt.integratedTreeOid;
+    await this.save(state);
+  }
+
+  /**
+   * Mark impacted open-epoch receipts as stale after an exclusive broad/shared repair
+   * and remove their tasks from `integratedTaskIds` unless covered by another valid receipt.
+   */
+  async invalidateIntegratedReceipts(
+    receiptIds: readonly string[],
+    repairId: string,
+  ): Promise<void> {
+    const state = this.getState();
+    const open = state.openEpochRecovery;
+    if (!open) return;
+    const targetIds = new Set(receiptIds);
+    const prefixes = new Set<string>();
+    for (const receipt of open.receipts) {
+      if (targetIds.has(receipt.receiptId) && !receipt.stale) {
+        receipt.stale = true;
+        receipt.invalidatedByRepairId = repairId;
+      }
+      if (targetIds.has(receipt.receiptId)) for (const ref of receipt.executionRefs) prefixes.add(ref.executionId);
+    }
+    const validTasks = new Set<string>();
+    for (const receipt of open.receipts) {
+      if (receipt.stale) continue;
+      for (const taskId of receipt.taskIds) {
+        validTasks.add(taskId);
+      }
+    }
+    open.integratedTaskIds = [...validTasks].sort();
+    open.updatedAt = new Date().toISOString();
+    const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
+    if (snapshot) {
+      const epochPrefix = `${snapshot.flowId}/epoch-${open.epochIndex}-`;
+      for (const id of [...snapshot.completedExecutionIds, ...Object.keys(snapshot.executionOutputs ?? {})]) {
+        if (id.startsWith(epochPrefix) && id !== epochPrefix + 'start') prefixes.add(id);
+      }
+    }
+    if (prefixes.size) {
+      await this.invalidateExecutionScope({ ownerPhase: 4, subflowKey: 'phase-4', executionPrefixes: [...prefixes] });
+    } else await this.save(state);
+  }
+
+  /** Clear open-epoch recovery state without modifying verifiedEpochAnchor or completedTasks. */
+  async clearOpenEpochRecovery(): Promise<void> {
+    const state = this.getState();
+    if (
+      state.openEpochRecovery === undefined &&
+      state.acceptedWorkingTreeOid === undefined &&
+      state.epochBaselineTreeOid === undefined
+    ) {
+      return;
+    }
+    state.openEpochRecovery = undefined;
+    state.acceptedWorkingTreeOid = undefined;
+    state.epochBaselineTreeOid = undefined;
+    await this.save(state);
+  }
+
+  /**
+   * Scoped invalidation for abandoning ONLY the open epoch (--resume=epoch):
+   * strips native Cadre execution IDs/outputs for the open epoch (preserving prior epochs),
+   * removes parity/failed/blocked entries for open-epoch tasks without touching completedTasks
+   * from prior epochs, clears open-epoch recovery anchors, and preserves token/phase accounting.
+   */
+  async invalidateOpenEpochScope(
+    options: {
+      epochIndex: number;
+      flowId: string;
+      taskIds: readonly string[];
+      extraExecutionPrefixes?: readonly string[];
+    },
+    nodeIdToPhase: (id: string) => number = defaultNodeIdToPhase,
+  ): Promise<void> {
+    const prefixes = [
+      `${options.flowId}/epoch-${options.epochIndex}-`,
+      ...(options.extraExecutionPrefixes ?? []),
+    ];
+    await this.invalidateExecutionScope(
+      {
+        ownerPhase: 4,
+        subflowKey: 'phase-4',
+        executionPrefixes: [...new Set(prefixes)],
+        taskIds: options.taskIds,
+      },
+      nodeIdToPhase,
+    );
+    const state = this.getState();
+    const eligibility = state.openEpochRecovery?.eligibilityAtStart;
+    if (eligibility) {
+      state.quarantinedTasks = eligibility.quarantined;
+      state.failedTasks = eligibility.failed;
+      state.blockedTasks = eligibility.blocked;
+    } else {
+      const roots = new Set(options.taskIds);
+      const affected = new Set(state.quarantinedTasks?.filter(q => roots.has(q.rootCauseTaskId)).map(q => q.taskId));
+      state.quarantinedTasks = state.quarantinedTasks?.filter(q => !affected.has(q.taskId));
+      state.failedTasks = state.failedTasks.filter(f => !affected.has(f.taskId));
+      state.blockedTasks = [...new Set([...state.blockedTasks.filter(id => !affected.has(id)),
+        ...(state.quarantinedTasks ?? []).map(q => q.taskId)])];
+    }
+    state.openEpochRecovery = undefined;
+    state.acceptedWorkingTreeOid = undefined;
+    state.epochBaselineTreeOid = undefined;
+    state.currentTask = null;
+    await this.save(state);
+  }
+
   async resetAll(projectName = this.getState().projectName): Promise<void> {
     const existingIdentity = this.state?.migrationIdentity;
     this.state = this.buildInitialState(projectName, existingIdentity);
@@ -994,8 +1350,11 @@ export class CheckpointManager {
       state.completedTaskDurationsMs = [];
       state.parityResults = undefined;
       state.frozenEpochPlan = undefined;
+      state.frozenEpochPlanMetadata = undefined;
       state.acceptedWorkingTreeOid = undefined;
       state.epochBaselineTreeOid = undefined;
+      state.verifiedEpochAnchor = undefined;
+      state.openEpochRecovery = undefined;
     }
     if (state.subflowCheckpoints) {
       for (const [key, rec] of Object.entries(state.subflowCheckpoints)) {

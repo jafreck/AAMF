@@ -222,6 +222,7 @@ export async function buildE2eSuiteBatchesSubflow(
             innerCtx.config.target.outputPath,
             innerCtx.targetChanges,
             innerCtx.logger,
+            innerCtx.config.languages,
           );
 
           await runPhase6BatchVerificationGates(

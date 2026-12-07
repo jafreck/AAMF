@@ -1029,6 +1029,7 @@ export async function runFinalParityEntryGate(
         ctx.config.target.outputPath,
         ctx.targetChanges,
         ctx.logger,
+        ctx.config.languages,
       );
       await runPhaseVerificationGates(
         ctx,
@@ -2459,6 +2460,7 @@ export async function buildFinalParityFixSubflow(
             innerCtx.config.target.outputPath,
             innerCtx.targetChanges,
             innerCtx.logger,
+            innerCtx.config.languages,
           );
 
           await runFinalParityBatchVerificationGates(

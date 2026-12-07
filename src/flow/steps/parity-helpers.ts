@@ -299,6 +299,10 @@ export function checkParityResult(ctx: MigrationFlowContext, taskId: string): bo
     ctx.logger.warn(`Parity result missing for ${taskId} — treating as failed`);
     return false;
   }
+  return passesTaskParity(result);
+}
+
+export function passesTaskParity(result: ParityResultData): boolean {
   if (result.status && result.status !== 'completed') return false;
   if (result.parity === 'pass') return true;
   if (result.parity === 'partial') return result.issues.every(i => i.severity === 'minor');

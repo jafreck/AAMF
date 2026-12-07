@@ -13,6 +13,10 @@ import type { AgentName, ScenarioCapability } from '../agents/types.js';
 import { AGENT_REGISTRY } from '../agents/registry.js';
 import type { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
 import {
+  assertBackendIsolationEnforceable,
+  type WorkspaceIsolationPolicy,
+} from './workspace-isolation.js';
+import {
   classifyTransientFailure,
   parseRetryAfterMs,
 } from './output-artifact-tracker.js';
@@ -398,6 +402,7 @@ export function getCopilotExcludedTools(
 export type AamfFrameworkInvocation = FrameworkInvocation & {
   effortOverride?: NonNullable<BackendRuntimeConfig['agent']['copilot']>['effort'];
   contextOverride?: string | null;
+  isolation?: WorkspaceIsolationPolicy;
 };
 
 export class AamfCopilotBackend implements AgentBackend {
@@ -440,8 +445,8 @@ export class AamfCopilotBackend implements AgentBackend {
     });
   }
 
-  private cacheKey(effort: string | undefined, context: string | undefined): string {
-    return `${effort ?? ''}:${context ?? ''}`;
+  private cacheKey(effort: string | undefined, context: string | undefined, allowAllPaths?: boolean): string {
+    return allowAllPaths === false ? `${effort ?? ''}:${context ?? ''}:restricted` : `${effort ?? ''}:${context ?? ''}`;
   }
 
   /** Return cache keys for initialized/created `(effort, context)` backend variants. */
@@ -452,8 +457,9 @@ export class AamfCopilotBackend implements AgentBackend {
   private async getOrCreateBackend(
     effort: NonNullable<BackendRuntimeConfig['agent']['copilot']>['effort'],
     context: string | undefined,
+    allowAllPathsOverride?: boolean,
   ): Promise<FrameworkCopilotBackend> {
-    const key = this.cacheKey(effort, context);
+    const key = this.cacheKey(effort, context, allowAllPathsOverride);
     let entry = this.backends.get(key);
     if (!entry) {
       const variantConfig: BackendRuntimeConfig = {
@@ -464,6 +470,7 @@ export class AamfCopilotBackend implements AgentBackend {
             ...this.baseConfig.agent.copilot,
             effort,
             context,
+            ...(allowAllPathsOverride !== undefined ? { allowAllPaths: allowAllPathsOverride } : {}),
           },
         },
       };
@@ -492,19 +499,40 @@ export class AamfCopilotBackend implements AgentBackend {
     const agentName = requireAgentName(invocation.agent);
     const scenario = this.catalog.get(agentName);
     const model = invocation.modelOverride ?? this.defaultModel;
+    const isolation = invocation.isolation;
+    const stripShellForIsolation = Boolean(
+      isolation?.enforced && isolation.enforcementMode === 'tool-restricted-no-shell',
+    );
+    const effectiveCapabilities = stripShellForIsolation
+      ? scenario.capabilities.filter(cap => cap !== 'execute')
+      : scenario.capabilities;
+
+    if (isolation?.enforced) {
+      assertBackendIsolationEnforceable({
+        backendName: 'copilot',
+        policy: isolation,
+        allowAllPathsEnabled: false,
+        shellToolsEnabled: effectiveCapabilities.includes('execute'),
+      });
+    }
+
     const denyTools: string[] = [];
-    if (!scenario.capabilities.includes('write')) denyTools.push('write');
-    if (!scenario.capabilities.includes('execute')) denyTools.push('shell');
+    if (!effectiveCapabilities.includes('write')) denyTools.push('write');
+    if (!effectiveCapabilities.includes('execute')) denyTools.push('shell');
 
     const effectiveEffort = invocation.effortOverride ?? this.defaultEffort;
     const effectiveContext = invocation.contextOverride === null
       ? undefined
       : (invocation.contextOverride ?? this.defaultContext);
-    const backend = await this.getOrCreateBackend(effectiveEffort, effectiveContext);
+    const backend = await this.getOrCreateBackend(
+      effectiveEffort,
+      effectiveContext,
+      isolation?.enforced ? false : undefined,
+    );
 
     const slimLore = isPhase4SlimLoreInvocation(agentName, invocation.phase);
     const mcpServers = getAuthorizedMcpServers(
-      scenario.capabilities,
+      effectiveCapabilities,
       invocation.mcpServers,
       slimLore ? { allowedLoreTools: PHASE4_SLIM_LORE_TOOLS } : undefined,
     );
@@ -514,7 +542,7 @@ export class AamfCopilotBackend implements AgentBackend {
       systemPrompt,
       prompt,
       promptSeparator: '\n\n---\n\n',
-      excludedTools: getCopilotExcludedTools(scenario.capabilities, { model }),
+      excludedTools: getCopilotExcludedTools(effectiveCapabilities, { model }),
       ...(denyTools.length > 0 ? { denyTools } : {}),
       mcpServers,
     };

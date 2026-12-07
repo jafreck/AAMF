@@ -738,6 +738,7 @@ export async function buildPhase3ContractsSubflow(
               innerCtx.config.target.language,
               innerCtx.config.target.outputPath,
               innerCtx.logger,
+              undefined, innerCtx.config.languages,
             );
             for (const file of syncResult.filesUpdated) modifiedFiles.add(file);
 

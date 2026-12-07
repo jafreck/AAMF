@@ -7,6 +7,7 @@
  */
 
 import type { EffortLevel } from '../config/schema.js';
+import type { WorkspaceIsolationPolicy } from '../core/workspace-isolation.js';
 import type {
   AgentName as ContractAgentName,
   AgentOutputByName,
@@ -98,6 +99,10 @@ export interface AgentInvocationExtensions {
   maxAttempts?: number;
   /** Why this invocation was launched (initial vs retry/recovery category). */
   invocationReason?: InvocationReason;
+  /** Optional override for the agent CLI working directory (e.g. private isolated task workspace). */
+  workingDirectory?: string;
+  /** Enforced workspace isolation policy for isolated task workers. */
+  isolation?: WorkspaceIsolationPolicy;
 }
 
 export interface AgentInvocation {
@@ -538,7 +543,7 @@ export interface MigrationResult {
   success: boolean;
 
   /** Terminal runtime state, including partial completion (quarantined tasks) and cancellation. */
-  status?: 'completed' | 'partial' | 'failed' | 'cancelled' | 'timed-out';
+  status?: 'completed' | 'partial' | 'failed' | 'cancelled' | 'timed-out' | 'paused-at-boundary';
 
   /** Name of the project that was migrated. */
   projectName: string;

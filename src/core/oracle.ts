@@ -589,6 +589,7 @@ export async function runUnitOracleVerifyWithRecovery(
       ctx.config.target.outputPath,
       ctx.targetChanges,
       ctx.logger,
+      ctx.config.languages,
     );
 
     // Re-build / lint / test the target BEFORE re-running the unit oracle so compiled
@@ -775,6 +776,7 @@ export async function runOracleVerifyWithRecovery(
         ctx.config.target.outputPath,
         ctx.targetChanges,
         ctx.logger,
+        ctx.config.languages,
       );
 
       // Run build/lint/test gates BEFORE re-running the oracle so compiled targets

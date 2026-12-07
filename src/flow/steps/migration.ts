@@ -24,6 +24,9 @@ import {
   topologicalSort,
 } from '../../execution/task-graph.js';
 import { CostEstimator } from '../../budget/cost-estimator.js';
+import { computeEpochPlanFingerprint } from '../../core/checkpoint.js';
+import { assertFrozenExecutionSettings, epochPlanSettings, stubVerifierRegistrations } from '../../core/epoch-plan-settings.js';
+import { RecoveryAnchorIntegrityError } from '../../core/target-change-set.js';
 import { Phase4CheckpointAdapter } from '../checkpoint-adapter.js';
 import { fileExists, readJson, countFileLines } from '../../util/fs.js';
 import {
@@ -123,9 +126,14 @@ export function computePhase4Concurrency(ctx: MigrationFlowContext): number {
  * Used to dynamically populate the subflow's runnerOptions ref before execution.
  */
 export function computePhase4RunnerOptions(ctx: MigrationFlowContext): FlowRunnerOptions<MigrationFlowContext> {
+  if (ctx.config.pipeline.migration.mode === 'sync-epoch') assertFrozenExecutionSettings(ctx.config, ctx.checkpoint.getState());
+  const useReadyDag =
+    ctx.config.pipeline.migration.mode === 'sync-epoch' &&
+    ctx.config.pipeline.migration.epochs.scheduler === 'ready-dag';
   return {
-    checkpoint: new Phase4CheckpointAdapter(ctx.checkpoint),
+    checkpoint: new Phase4CheckpointAdapter(ctx.checkpoint, ctx),
     concurrency: computePhase4Concurrency(ctx),
+    ...(useReadyDag ? { concurrentNodes: true } : {}),
   };
 }
 
@@ -205,6 +213,7 @@ export async function buildPhase4Subflow(
   if (executionMode === 'sync-epoch') {
     const taskById = new Map(sortedTasks.map(t => [t.id, t]));
     const frozen = ctx.checkpoint.getState().frozenEpochPlan;
+    if (frozen?.length) assertFrozenExecutionSettings(ctx.config, ctx.checkpoint.getState());
     const canReuseFrozen = Boolean(
       frozen &&
       frozen.length > 0 &&
@@ -223,6 +232,7 @@ export async function buildPhase4Subflow(
         `Phase 4: reusing frozen epoch plan (${plannedEpochs.length} epoch(s)) from checkpoint`,
       );
     } else {
+      if (frozen?.length) throw new RecoveryAnchorIntegrityError('Frozen epoch plan task membership differs from the discovered graph; refusing silent replanning.');
       const respectUnitOrder = ctx.config.pipeline.migration.epochs.respectCompilationUnitOrder;
       plannedEpochs = computeEpochs(
         sortedTasks,
@@ -242,7 +252,48 @@ export async function buildPhase4Subflow(
         levels: [...ep.levels],
         taskIds: ep.tasks.map(t => t.id),
       }));
+      state.frozenEpochPlanMetadata = {
+        version: 1,
+        planFingerprint: computeEpochPlanFingerprint(state.frozenEpochPlan),
+        semanticSettings: epochPlanSettings(ctx.config),
+        stubVerifierRegistrationsV1: stubVerifierRegistrations(ctx.config),
+        updatedAt: new Date().toISOString(),
+      };
       await ctx.checkpoint.save(state);
+    }
+
+    const cpState = ctx.checkpoint.getState();
+    const frozenPlan = cpState.frozenEpochPlan ?? plannedEpochs.map(ep => ({
+      index: ep.index,
+      levels: [...ep.levels],
+      taskIds: ep.tasks.map(t => t.id),
+    }));
+    const planFingerprint = computeEpochPlanFingerprint(frozenPlan);
+    if (cpState.verifiedEpochAnchor) {
+      if (cpState.verifiedEpochAnchor.planFingerprint !== planFingerprint) {
+        throw new RecoveryAnchorIntegrityError(
+          `Verified epoch anchor plan fingerprint mismatch (anchor=${cpState.verifiedEpochAnchor.planFingerprint.slice(0, 12)}, ` +
+          `current=${planFingerprint.slice(0, 12)}). Refusing to resume against a diverged epoch plan.`,
+        );
+      }
+    } else if (
+      cpState.completedTasks.length === 0 &&
+      !cpState.openEpochRecovery &&
+      !cpState.acceptedWorkingTreeOid &&
+      !cpState.epochBaselineTreeOid
+    ) {
+      const entryTreeOid = await ctx.targetChanges.captureSnapshotTree();
+      const entryGitFp = await ctx.targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
+      await ctx.checkpoint.recordVerifiedEpochAnchor({
+        epochIndex: -1,
+        treeOid: entryTreeOid,
+        gitFingerprint: entryGitFp,
+        planFingerprint,
+        recordedAt: new Date().toISOString(),
+      });
+      ctx.logger.info(
+        `Pinned Phase 4 entry verified baseline (tree=${entryTreeOid.slice(0, 12)}, plan=${planFingerprint.slice(0, 12)})`,
+      );
     }
   }
 
@@ -290,7 +341,8 @@ export async function buildPhase4Subflow(
     const testEveryN = ctx.config.pipeline.migration.epochs.testEveryNEpochs;
     ctx.logger.info(
       `Phase 4 epoch plan: ${plannedEpochs.length} epoch(s) for ${sortedTasks.length} task(s) ` +
-      `(levelsPerSync=${ctx.config.pipeline.migration.epochs.levelsPerSync}, ` +
+      `(scheduler=${ctx.config.pipeline.migration.epochs.scheduler}, ` +
+      `levelsPerSync=${ctx.config.pipeline.migration.epochs.levelsPerSync}, ` +
       `testEvery=${testEveryN}, ` +
       `compilationUnitClosure=${ctx.config.pipeline.migration.epochs.preferCompilationUnitClosure})`,
     );

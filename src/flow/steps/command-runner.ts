@@ -219,6 +219,7 @@ export async function runCommandWithRecovery(
       ctx.config.target.outputPath,
       ctx.targetChanges,
       ctx.logger,
+      ctx.config.languages,
     );
 
     // Re-verify immediately — skip redundant code-migrator when the resolver fixed it.
@@ -286,6 +287,7 @@ export async function runCommandWithRecovery(
       ctx.config.target.outputPath,
       ctx.targetChanges,
       ctx.logger,
+      ctx.config.languages,
     );
 
     cmdResult = await runCommand(ctx, label, command, task.id, signal);

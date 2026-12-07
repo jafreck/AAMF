@@ -13,6 +13,7 @@ import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import {
   buildPhase4Subflow,
   computePhase4Concurrency,
+  computePhase4RunnerOptions,
   computeEpochs,
 } from '../../../src/flow/steps/migration.js';
 import { buildWaveRecoveryTask } from '../../../src/flow/steps/phase4-substeps.js';
@@ -1957,7 +1958,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(firstResolverIdx).toBeGreaterThan(parityEndB);
   });
 
-  it('persists frozenEpochPlan and reuses it across resume even when levelsPerSync changes', async () => {
+  it('binds both graph construction and runner concurrency to the persisted epoch execution settings', async () => {
     const tasks: MigrationTask[] = [
       { ...makeTask('t1'), targetFiles: ['src/t1.ts'] },
       { ...makeTask('t2', ['t1']), targetFiles: ['src/t2.ts'] },
@@ -1981,14 +1982,19 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     ]);
     expect(firstFlow.nodes.some(n => n.id === 'epoch-2-commit')).toBe(true);
 
-    // Mutate config levelsPerSync=3 before resume — frozenEpochPlan must preserve 3 epochs
+    const original = { ...env.ctx.config.pipeline.migration.epochs };
+    const concurrency = env.ctx.config.execution.maxParallelAgents;
+    await env.checkpoint.load(env.ctx.config.projectName);
     env.ctx.config.pipeline.migration.epochs = {
-      ...env.ctx.config.pipeline.migration.epochs,
-      levelsPerSync: 3,
-      testEveryNEpochs: 1,
-      preferCompilationUnitClosure: false,
-      maxConvergenceIterations: 1,
+      ...original, scheduler: 'ready-dag', levelsPerSync: 3, testEveryNEpochs: 2,
     };
+    await expect(buildPhase4Subflow(env.flowCtx)).rejects.toThrow(/execution settings differ/);
+    expect(() => computePhase4RunnerOptions(env.ctx)).toThrow(/scheduler/);
+    env.ctx.config.pipeline.migration.epochs = original;
+    env.ctx.config.execution.maxParallelAgents++;
+    expect(() => computePhase4RunnerOptions(env.ctx)).toThrow(/maxParallelAgents/);
+    env.ctx.config.execution.maxParallelAgents = concurrency;
+    expect(computePhase4RunnerOptions(env.ctx).concurrentNodes).toBeUndefined();
     const resumedFlow = await buildPhase4Subflow(env.flowCtx);
     expect(resumedFlow.nodes.some(n => n.id === 'epoch-2-commit')).toBe(true);
     expect(env.ctx.phase4Snapshot?.plannedEpochCount).toBe(3);

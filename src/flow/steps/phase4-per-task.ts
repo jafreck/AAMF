@@ -82,6 +82,7 @@ export function buildPerTaskFlow(
             c.context.config.target.language,
             c.context.config.target.outputPath,
             c.context.logger,
+            undefined, c.context.config.languages,
           );
           return result;
         }, { allTasks: tasks });

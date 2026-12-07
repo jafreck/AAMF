@@ -27,7 +27,7 @@ import {
   mapSourceToTargetForUnit,
   remapTasksFromInterfaceContracts,
 } from '../../src/core/task-projector.js';
-import { isExcludedManagedDir } from '../../src/core/target-change-set.js';
+import { isExcludedManagedDir, TargetChangeSetManager } from '../../src/core/target-change-set.js';
 import type { CompilationUnit, MigrationTask } from '../../src/agents/types.js';
 import { createSilentLogger } from '../helpers/mocks.js';
 
@@ -170,6 +170,26 @@ describe('Declarative Language Pack Registry', () => {
     });
     expect(remapped.remappedTaskCount).toBe(0);
     expect(remapped.tasks[0]!.targetFiles).toEqual([projected]);
+  });
+
+  it('uses the same pack exclusions for worker capture, promotion, and resume checks', async () => {
+    const target = join(tempDir, 'target'), state = join(tempDir, 'state');
+    const worker = join(state, 'workspaces', 'task1');
+    const manager = new TargetChangeSetManager(target, state, logger, { nim: { excludedDirs: ['nimcache'] } });
+    await mkdir(join(target, 'nimcache'), { recursive: true });
+    await writeFile(join(target, 'nimcache', 'cache'), 'canonical cache');
+    await writeFile(join(target, 'code.nim'), 'before');
+    const before = await manager.captureSnapshotTree();
+    await manager.materializeTreeToDirectory(before, worker);
+    await mkdir(join(worker, 'nimcache'));
+    await writeFile(join(worker, 'nimcache', 'cache'), 'worker cache');
+    await writeFile(join(worker, 'code.nim'), 'after');
+    const after = await manager.captureSnapshotTreeFrom(worker);
+    expect((await manager.diffTrees(before, after)).allChanged).toEqual(['code.nim']);
+    await manager.transitionSnapshotTree(before, after, '11111111-1111-4111-8111-111111111111');
+    expect(await manager.matchesSnapshotTree(after)).toBe(true);
+    expect(await readFile(join(target, 'code.nim'), 'utf8')).toBe('after');
+    expect(await readFile(join(target, 'nimcache', 'cache'), 'utf8')).toBe('canonical cache');
   });
 
   it('merges partial overrides onto built-in packs and handles empty/unknown inputs gracefully', () => {
