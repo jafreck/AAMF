@@ -649,6 +649,29 @@ describe('launchAgentWithEvents', () => {
     expect(recorded.contextTier).toBe('default');
   });
 
+  it('should mark wasRetry true on first reproject-remediation invocation', async () => {
+    env = await setupFlowTest(createMockLauncher());
+
+    await launchAgentWithEvents(env.ctx, {
+      agent: 'migration-planner',
+      contextPath: join(env.tempDir, 'ctx.json'),
+      outputPath: '',
+      phase: 3,
+      workItemId: 'reproject-repair-1',
+      timeout: 300_000,
+      extensions: {
+        attemptNumber: 1,
+        maxAttempts: 2,
+        invocationReason: 'reproject-remediation',
+      },
+    });
+
+    const recorded = env.ctx.metricsCollector.getMetrics()[0]!;
+    expect(recorded.invocationReason).toBe('reproject-remediation');
+    expect(recorded.attemptNumber).toBe(1);
+    expect(recorded.wasRetry).toBe(true);
+  });
+
   it('should clear live agent status when launcher throws', async () => {
     const launcherFn = createMockLauncher(() => {
       throw new Error('boom');

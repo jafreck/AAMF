@@ -563,6 +563,7 @@ const RETRY_INVOCATION_REASONS: ReadonlySet<InvocationReason> = new Set([
   'parity-recheck',
   'epoch-convergence',
   'contract-retry',
+  'reproject-remediation',
 ]);
 
 export async function launchAgentWithEvents(

@@ -1641,6 +1641,11 @@ describe('runPhase3Reproject remediation', () => {
     expect(inv.extensions?.attemptNumber).toBe(1);
     expect(inv.extensions?.maxAttempts).toBe(2);
 
+    const recordedMetric = env.ctx.metricsCollector.getMetrics()[0]!;
+    expect(recordedMetric.invocationReason).toBe('reproject-remediation');
+    expect(recordedMetric.attemptNumber).toBe(1);
+    expect(recordedMetric.wasRetry).toBe(true);
+
     const repairCtx = seenContexts[0]!;
     expect(repairCtx.inputFiles).toContain(planningUnitsFile());
     expect(repairCtx.inputFiles).toContain(env.ctx.paths.strategyFile);
@@ -1700,6 +1705,19 @@ describe('runPhase3Reproject remediation', () => {
     ]));
 
     await expect(runPhase3Reproject(env.flowCtx)).rejects.toThrow(/Failed to re-project task graph:/);
+    expect(env.mockLauncher.invocations).toHaveLength(0);
+  });
+
+  it('does not invoke migration-planner remediation for non-JSON filesystem read errors such as EISDIR', async () => {
+    env = await setupFlowTest(createMockLauncher(), {
+      source: { path: '/repo', language: 'c' },
+      target: { language: 'rust' },
+      execution: { maxRetriesPerTask: 2 },
+    });
+
+    await mkdir(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), { recursive: true });
+
+    await expect(runPhase3Reproject(env.flowCtx)).rejects.toThrow(/Failed to re-project task graph:.*EISDIR/);
     expect(env.mockLauncher.invocations).toHaveLength(0);
   });
 

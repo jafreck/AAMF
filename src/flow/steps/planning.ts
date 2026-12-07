@@ -217,10 +217,20 @@ export async function runPhase3Reproject(
       try {
         rawUnits = await readJson<unknown>(compilationUnitsFile);
       } catch (readErr) {
-        throw new CompilationUnitValidationError(
-          'invalid-schema',
-          `Invalid JSON in compilation-units.json: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
-        );
+        if (readErr instanceof SyntaxError) {
+          throw new CompilationUnitValidationError(
+            'invalid-schema',
+            `Invalid JSON in compilation-units.json: ${readErr.message}`,
+          );
+        }
+        const errCode = (readErr as NodeJS.ErrnoException | null)?.code;
+        if (attempt > 0 && errCode === 'ENOENT') {
+          throw new CompilationUnitValidationError(
+            'invalid-schema',
+            'compilation-units.json was removed or not written during re-projection remediation',
+          );
+        }
+        throw readErr;
       }
 
       const parsedUnits = CompilationUnitsFileSchema.safeParse(rawUnits);
