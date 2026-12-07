@@ -133,6 +133,7 @@ export interface TransactionJournalEntry {
     operationId?: string;
     validationPaths?: string[];
     revalidatedReceiptIds?: string[];
+    historicalTaskIds?: string[];
     kind: 'task' | 'repair';
     epochIndex: number;
     planFingerprint: string;

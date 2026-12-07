@@ -18,10 +18,11 @@ import type { MigrationFlowContext, EpochValidationResult } from '../context.js'
 import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt } from '../../agents/types.js';
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core/checkpoint.js';
-import { IsolatedWorkspaceManager, type IsolatedTaskWorkspace } from '../../core/isolated-workspace.js';
+import { IsolatedWorkspaceManager } from '../../core/isolated-workspace.js';
 import { resolveCommandPath, spawnWithTimeout } from '../../util/process.js';
 import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
+import { requireHistoricalProof } from '../../core/epoch-history.js';
 import type { EpochSeal } from '../../core/target-change-set.js';
 import { resolve } from 'node:path';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
@@ -1090,9 +1091,10 @@ export function buildSyncEpochFlow(
 
     let postTasksGateId = tasksId;
     const requireDependencyProofs = async (flow: MigrationFlowContext, task: MigrationTask, fingerprint: string) => {
+      const history = requireHistoricalProof(flow.checkpoint.getState(), e);
       for (const dep of task.dependencies.filter(id => id !== task.id)) {
         const proved = epochTaskIdSet.has(dep) ? await hasDurableIntegratedReceipt(flow, e, fingerprint, dep)
-          : flow.checkpoint.getState().completedTasks.includes(dep);
+          : history.includes(dep);
         if (!proved || flow.checkpoint.isTaskQuarantined(dep)) throw new Error(`No durable predecessor result for ${task.id} dependency ${dep}`);
       }
     };
@@ -1181,6 +1183,7 @@ export function buildSyncEpochFlow(
                   ws.targetDir,
                   c.context.logger,
                 );
+                let verifiedWorkerTreeOid = await ws.captureTree();
 
                 if (!isStubsTask(task)) {
                   await runTrackedPhase4TaskSubstep(
@@ -1194,6 +1197,7 @@ export function buildSyncEpochFlow(
                     },
                   );
                   if (failedInEpoch.has(task.id)) return;
+                  if (await ws.captureTree() !== verifiedWorkerTreeOid) throw new Error(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
 
                   // Under strict policy, enforce parity BEFORE granting an IntegratedReceipt
                   // or releasing dependent child tasks!
@@ -1228,6 +1232,7 @@ export function buildSyncEpochFlow(
                       if (!resolveOut || resolveOut.status === 'halted') break;
                       if (resolveOut.status === 'passed' || resolveOut.status === 'scope-reduced') {
                         workerOnlyCandidateTreeOid = await ws.captureTree();
+                        verifiedWorkerTreeOid = workerOnlyCandidateTreeOid;
                         parityResolved = true;
                         break;
                       }
@@ -1243,6 +1248,7 @@ export function buildSyncEpochFlow(
                         ws.targetDir,
                         c.context.logger,
                       );
+                      verifiedWorkerTreeOid = await ws.captureTree();
                       const recheckOut = await runTrackedPhase4TaskSubstep<ParityRecheckRoundOutput>(
                         c,
                         task,
@@ -1260,6 +1266,7 @@ export function buildSyncEpochFlow(
                       );
                       if (failedInEpoch.has(task.id)) return;
                       if (recheckOut?.status === 'passed') {
+                        if (await ws.captureTree() !== verifiedWorkerTreeOid) throw new Error(`Private parity recheck changed managed files for ${task.id}; refusing integration.`);
                         parityResolved = true;
                         break;
                       }
@@ -1291,6 +1298,7 @@ export function buildSyncEpochFlow(
                   planFingerprint,
                   baseTreeOid,
                   candidateTreeOid: workerOnlyCandidateTreeOid,
+                  verifiedWorkerTreeOid,
                   // Never pass a pretend read set: any concurrent sibling drift from baseTreeOid
                   // MUST trigger real combined-tree revalidation below.
                   ownership: {
@@ -1299,6 +1307,11 @@ export function buildSyncEpochFlow(
                     unknownWritePolicy: task.targetFiles.length === 0 ? 'exclusive-revalidate' : 'reject',
                   },
                   executionRefs: [integrateCompletionRef],
+                  revalidateHistoricalTask: async (id, tree, priorTree) => {
+                    const historical = taskById.get(id);
+                    if (!historical) throw new Error(`Historical task ${id} has no frozen task definition; restore the matching plan.`);
+                    return verifyTaskOnTree(c.context, historical, tree, priorTree, c.signal);
+                  },
                   revalidatePriorTask: async (receipt, tree) => {
                     for (const id of receipt.taskIds) {
                       const previous = taskById.get(id);
@@ -1307,14 +1320,8 @@ export function buildSyncEpochFlow(
                     return true;
                   },
                   revalidateCombinedTree: async (combinedTreeOid, checkDir) => {
-                    // 1. Run deterministic runtime module wiring on the combined check tree
-                    await syncTargetModuleTree(
-                      c.context.config.target.language,
-                      checkDir,
-                      c.context.logger,
-                    );
-
-                    // 2. If a build command is configured, run real build verification in checkDir
+                    // The integrator already wired and pinned the candidate. Build and parity
+                    // must observe this image; generated managed sources are not accepted writes.
                     const buildCmd = c.context.config.target.buildCommand;
                     if (buildCmd) {
                       const resolvedPath = c.context.launcher.getResolvedPath()
@@ -1330,6 +1337,9 @@ export function buildSyncEpochFlow(
                           },
                         }),
                       );
+                      if (await c.context.targetChanges.captureSnapshotTreeFrom(checkDir) !== combinedTreeOid) {
+                        throw new Error(`Combined-tree build changed managed files for ${task.id}. Configure build outputs outside managed source, or declare generated files as migration work.`);
+                      }
                       if (buildRes.exitCode !== 0 || buildRes.killed) {
                         return {
                           ok: false,
@@ -1338,58 +1348,16 @@ export function buildSyncEpochFlow(
                       }
                     }
 
-                    // 3. For non-stub tasks, re-verify parity against the ACTUAL combined tree
+                    // Verify the exact same managed tree without copying build side effects.
                     if (!isStubsTask(task)) {
-                      const checkWs: IsolatedTaskWorkspace = {
-                        ...ws,
-                        baseTreeOid: combinedTreeOid,
-                        rootDir: checkDir,
-                        targetDir: checkDir,
-                        artifactsDir: ws.artifactsDir,
-                        captureTree: () => c.context.targetChanges.captureSnapshotTreeFrom(checkDir),
-                        rebaseContextFile: (srcCtx, srcOut) =>
-                          ws.rebaseContextFile(srcCtx, srcOut).then(async (rebased) => {
-                            // Rewrite workspace targetDir -> checkDir in rebased context
-                            const { readFile, writeFile } = await import('node:fs/promises');
-                            const raw = await readFile(rebased.contextPath, 'utf-8');
-                            await writeFile(
-                              rebased.contextPath,
-                              raw.replaceAll(ws.targetDir, checkDir),
-                              'utf-8',
-                            );
-                            return {
-                              contextPath: rebased.contextPath,
-                              outputPath: rebased.outputPath.replaceAll(ws.targetDir, checkDir),
-                            };
-                          }),
-                        createIsolationPolicy: (opts) => ({
-                          enforced: true,
-                          workspaceRoot: checkDir,
-                          workspaceTargetDir: checkDir,
-                          workspaceArtifactsDir: ws.artifactsDir,
-                          canonicalTargetRoot: ws.canonicalTargetRoot,
-                          readOnlySourceRoot: ws.readOnlySourceRoot,
-                          disableSharedTargetKb: true,
-                          requiresShellExecution: opts.requiresShellExecution,
-                          ...(opts.enforcementMode ? { enforcementMode: opts.enforcementMode } : {}),
-                        }),
-                        cleanup: async () => undefined,
-                      };
                       try {
-                        await runParitySubstep(c.context, task, c.signal, {
-                          workspace: checkWs,
-                          enforcementMode: 'tool-restricted-no-shell',
-                        });
+                        if (!await verifyTaskOnTree(c.context, task, combinedTreeOid, combinedTreeOid, c.signal)) {
+                          return { ok: false, error: `Combined-tree parity revalidation failed for ${task.id}` };
+                        }
                       } catch (err) {
                         return {
                           ok: false,
                           error: `Combined-tree parity revalidation error: ${err instanceof Error ? err.message : String(err)}`,
-                        };
-                      }
-                      if (getQualityGateMode(c.context) === 'enforce' && !checkParityResult(c.context, task.id)) {
-                        return {
-                          ok: false,
-                          error: `Combined-tree parity revalidation failed for ${task.id}`,
                         };
                       }
                       return { ok: true };
