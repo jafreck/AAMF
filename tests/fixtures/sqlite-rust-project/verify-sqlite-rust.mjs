@@ -34,7 +34,7 @@
  */
 
 import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, existsSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpus } from 'node:os';
@@ -1665,7 +1665,10 @@ function runSyncOrThrow(cmd, args, options = {}) {
 
 function getTclBuildFlags() {
   if (process.platform === 'darwin') {
-    const sdk = runSyncOrThrow('xcrun', ['--sdk', 'macosx', '--show-sdk-path']).trim();
+    const sdkFromEnv = process.env.SDKROOT?.trim();
+    const sdk = sdkFromEnv && existsSync(join(sdkFromEnv, 'System', 'Library', 'Frameworks', 'Tcl.framework', 'Headers'))
+      ? sdkFromEnv
+      : runSyncOrThrow('xcrun', ['--sdk', 'macosx', '--show-sdk-path']).trim();
     const frameworkHeaders = join(sdk, 'System', 'Library', 'Frameworks', 'Tcl.framework', 'Headers');
     return {
       cflags: ['-isysroot', sdk, `-I${frameworkHeaders}`],
@@ -1718,12 +1721,16 @@ async function resolveReferenceLibrary(sourceDir) {
 async function buildAndResolveRustCapiLibrary(targetDir) {
   runSyncOrThrow('cargo', ['build', '--workspace'], { cwd: targetDir });
 
+  const cargoTargetDir = process.env.CARGO_TARGET_DIR?.trim()
+    ? resolve(targetDir, process.env.CARGO_TARGET_DIR.trim())
+    : join(targetDir, 'target');
+  const debugDir = join(cargoTargetDir, 'debug');
   const ext = getSharedLibExt();
   const candidates = [
-    join(targetDir, 'target', 'debug', `libsqlite3_capi${ext}`),
-    join(targetDir, 'target', 'debug', `libsqlite3${ext}`),
-    join(targetDir, 'target', 'debug', 'libsqlite3_capi.a'),
-    join(targetDir, 'target', 'debug', 'libsqlite3.a'),
+    join(debugDir, `libsqlite3_capi${ext}`),
+    join(debugDir, `libsqlite3${ext}`),
+    join(debugDir, 'libsqlite3_capi.a'),
+    join(debugDir, 'libsqlite3.a'),
   ];
 
   for (const candidate of candidates) {
@@ -1736,8 +1743,7 @@ async function buildAndResolveRustCapiLibrary(targetDir) {
     }
   }
 
-  // Fallback: scan target/debug for any lib*sqlite*capi* library
-  const debugDir = join(targetDir, 'target', 'debug');
+  // Fallback: scan <cargoTargetDir>/debug for any lib*sqlite*capi* library
   if (await fileExists(debugDir)) {
     const entries = await readdir(debugDir);
     const match = entries.find(name => /^lib.*sqlite.*capi.*\.(?:dylib|so|a)$/.test(name));
@@ -1749,7 +1755,7 @@ async function buildAndResolveRustCapiLibrary(targetDir) {
 
   throw new Error(
     `Built Cargo workspace in ${targetDir}, but no C-ABI library ` +
-    `(libsqlite3_capi${ext}/.a or libsqlite3${ext}/.a) was found under target/debug.`,
+    `(libsqlite3_capi${ext}/.a or libsqlite3${ext}/.a) was found under ${debugDir}.`,
   );
 }
 
@@ -1962,101 +1968,111 @@ function runSltSuite({ runners, sltFiles }) {
 
 // ─── Capture & Differential Flows ────────────────────────────────────────────
 
+function resolveWorkDir(oracleDir, label) {
+  const tmpRoot = process.env.TMPDIR?.trim();
+  if (tmpRoot) {
+    return join(tmpRoot, `sqlite-oracle-${label}-${process.pid}`);
+  }
+  return join(oracleDir, `.work-${label}`);
+}
+
 async function runReferenceCapture(opts) {
   await mkdir(opts.oracleDir, { recursive: true });
-  const workDir = join(opts.oracleDir, '.work-ref');
+  const workDir = resolveWorkDir(opts.oracleDir, 'ref');
   await rm(workDir, { recursive: true, force: true });
   await mkdir(workDir, { recursive: true });
 
-  const refLib = await resolveReferenceLibrary(opts.sourceDir);
-  const runners = await buildOracleRunners({
-    workDir,
-    label: 'ref',
-    sourceDir: opts.sourceDir,
-    headerDir: refLib.headerDir,
-    libPath: refLib.libPath,
-    libDir: refLib.libDir,
-    isShared: refLib.isShared,
-  });
-
-  const candidateTests = await discoverCandidateTclTests(opts.sourceDir, opts);
-  console.log(
-    `Capturing SQLite C reference baseline (${candidateTests.length} candidate Tcl test file(s), ` +
-    `suite=${opts.suite}, jobs=${opts.jobs})...`,
-  );
-
-  const scratchRoot = join(workDir, 'tcl-runs');
-  await mkdir(scratchRoot, { recursive: true });
-  const tclResults = await runTclSuite({
-    runners,
-    sourceDir: opts.sourceDir,
-    testNames: candidateTests,
-    scratchRoot,
-    jobs: opts.jobs,
-    timeoutMs: opts.testTimeoutMs,
-  });
-
-  const passingTcl = tclResults.filter(r => r.passed && r.reportedTests > 0);
-  const skippedOrIncompatible = tclResults.filter(r => !r.passed || r.reportedTests === 0);
-  const totalAssertions = passingTcl.reduce((sum, r) => sum + r.reportedTests, 0);
-
-  if (passingTcl.length === 0) {
-    const sample = skippedOrIncompatible.slice(0, 5)
-      .map(r => `${r.testName}: ${r.stderr || r.stdoutTail}`).join('\n');
-    throw new Error(`Reference C Tcl test capture produced 0 passing test files!\n${sample}`);
-  }
-
-  const sltFiles = await collectSltFiles(runners.builtinSltPath, opts.sqllogictestDir);
-  const sltResult = runSltSuite({ runners, sltFiles });
-  if (!sltResult.passed) {
-    throw new Error(`Reference C sqllogictest suite failed:\n${sltResult.stderr || sltResult.stdout}`);
-  }
-
-  let gitCommit = 'unknown';
   try {
-    gitCommit = runSyncOrThrow('git', ['-C', opts.sourceDir, 'rev-parse', 'HEAD']).trim();
-  } catch { /* non-git checkout */ }
-  const sqliteVersion = (await readFile(join(opts.sourceDir, 'VERSION'), 'utf8').catch(() => 'unknown')).trim();
+    const refLib = await resolveReferenceLibrary(opts.sourceDir);
+    const runners = await buildOracleRunners({
+      workDir,
+      label: 'ref',
+      sourceDir: opts.sourceDir,
+      headerDir: refLib.headerDir,
+      libPath: refLib.libPath,
+      libDir: refLib.libDir,
+      isShared: refLib.isShared,
+    });
 
-  const baseline = {
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    sqliteVersion,
-    gitCommit,
-    suite: opts.suite,
-    tcl: {
-      candidateCount: candidateTests.length,
-      passingFileCount: passingTcl.length,
-      excludedIncompatibleCount: skippedOrIncompatible.length,
-      totalAssertions,
-      passingFiles: passingTcl.map(r => ({
-        name: r.testName,
-        assertions: r.reportedTests,
-        durationMs: r.durationMs,
-      })),
-    },
-    sqllogictest: {
-      fileCount: sltFiles.length,
-      checks: sltResult.checks,
-      externalDir: opts.sqllogictestDir || null,
-      corpusSha256: createHash('sha256').update(BUILTIN_SQLLOGICTEST).digest('hex'),
-    },
-  };
+    const candidateTests = await discoverCandidateTclTests(opts.sourceDir, opts);
+    console.log(
+      `Capturing SQLite C reference baseline (${candidateTests.length} candidate Tcl test file(s), ` +
+      `suite=${opts.suite}, jobs=${opts.jobs})...`,
+    );
 
-  const baselinePath = join(opts.oracleDir, 'reference-baseline.json');
-  await writeFile(baselinePath, `${JSON.stringify(baseline, null, 2)}\n`);
-  await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    const scratchRoot = join(workDir, 'tcl-runs');
+    await mkdir(scratchRoot, { recursive: true });
+    const tclResults = await runTclSuite({
+      runners,
+      sourceDir: opts.sourceDir,
+      testNames: candidateTests,
+      scratchRoot,
+      jobs: opts.jobs,
+      timeoutMs: opts.testTimeoutMs,
+    });
 
-  console.log(
-    `Reference C baseline captured: ${passingTcl.length}/${candidateTests.length} upstream Tcl test files ` +
-    `(${totalAssertions} assertions) + ${sltResult.checks} sqllogictest checks PASSED. ` +
-    `Manifest: ${baselinePath}`,
-  );
-  return baseline;
+    const passingTcl = tclResults.filter(r => r.passed && r.reportedTests > 0);
+    const skippedOrIncompatible = tclResults.filter(r => !r.passed || r.reportedTests === 0);
+    const totalAssertions = passingTcl.reduce((sum, r) => sum + r.reportedTests, 0);
+
+    if (passingTcl.length === 0) {
+      const sample = skippedOrIncompatible.slice(0, 5)
+        .map(r => `${r.testName}: ${r.stderr || r.stdoutTail}`).join('\n');
+      throw new Error(`Reference C Tcl test capture produced 0 passing test files!\n${sample}`);
+    }
+
+    const sltFiles = await collectSltFiles(runners.builtinSltPath, opts.sqllogictestDir);
+    const sltResult = runSltSuite({ runners, sltFiles });
+    if (!sltResult.passed) {
+      throw new Error(`Reference C sqllogictest suite failed:\n${sltResult.stderr || sltResult.stdout}`);
+    }
+
+    let gitCommit = 'unknown';
+    try {
+      gitCommit = runSyncOrThrow('git', ['-C', opts.sourceDir, 'rev-parse', 'HEAD']).trim();
+    } catch { /* non-git checkout */ }
+    const sqliteVersion = (await readFile(join(opts.sourceDir, 'VERSION'), 'utf8').catch(() => 'unknown')).trim();
+
+    const baseline = {
+      schemaVersion: 1,
+      generatedAt: new Date().toISOString(),
+      sqliteVersion,
+      gitCommit,
+      suite: opts.suite,
+      tcl: {
+        candidateCount: candidateTests.length,
+        passingFileCount: passingTcl.length,
+        excludedIncompatibleCount: skippedOrIncompatible.length,
+        totalAssertions,
+        passingFiles: passingTcl.map(r => ({
+          name: r.testName,
+          assertions: r.reportedTests,
+          durationMs: r.durationMs,
+        })),
+      },
+      sqllogictest: {
+        fileCount: sltFiles.length,
+        checks: sltResult.checks,
+        externalDir: opts.sqllogictestDir || null,
+        corpusSha256: createHash('sha256').update(BUILTIN_SQLLOGICTEST).digest('hex'),
+      },
+    };
+
+    const baselinePath = join(opts.oracleDir, 'reference-baseline.json');
+    await writeFile(baselinePath, `${JSON.stringify(baseline, null, 2)}\n`);
+
+    console.log(
+      `Reference C baseline captured: ${passingTcl.length}/${candidateTests.length} upstream Tcl test files ` +
+      `(${totalAssertions} assertions) + ${sltResult.checks} sqllogictest checks PASSED. ` +
+      `Manifest: ${baselinePath}`,
+    );
+    return baseline;
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 async function runDifferentialCheck(opts) {
-  await mkdir(opts.oracleDir, { recursive: true });
   const baselinePath = join(opts.oracleDir, 'reference-baseline.json');
 
   let baseline;
@@ -2069,91 +2085,93 @@ async function runDifferentialCheck(opts) {
   const refLib = await resolveReferenceLibrary(opts.sourceDir);
   const rustLib = await buildAndResolveRustCapiLibrary(opts.targetDir);
 
-  const workDir = join(opts.oracleDir, '.work-rust');
+  const workDir = resolveWorkDir(opts.oracleDir, 'rust');
   await rm(workDir, { recursive: true, force: true });
   await mkdir(workDir, { recursive: true });
 
-  const runners = await buildOracleRunners({
-    workDir,
-    label: 'rust',
-    sourceDir: opts.sourceDir,
-    headerDir: refLib.headerDir,
-    libPath: rustLib.libPath,
-    libDir: rustLib.libDir,
-    isShared: rustLib.isShared,
-  });
+  try {
+    const runners = await buildOracleRunners({
+      workDir,
+      label: 'rust',
+      sourceDir: opts.sourceDir,
+      headerDir: refLib.headerDir,
+      libPath: rustLib.libPath,
+      libDir: rustLib.libDir,
+      isShared: rustLib.isShared,
+    });
 
-  const testNames = opts.explicitTests.length > 0
-    ? opts.explicitTests.map(name => (name.endsWith('.test') ? name : `${name}.test`))
-    : baseline.tcl.passingFiles.map(f => f.name);
+    const testNames = opts.explicitTests.length > 0
+      ? opts.explicitTests.map(name => (name.endsWith('.test') ? name : `${name}.test`))
+      : baseline.tcl.passingFiles.map(f => f.name);
 
-  console.log(
-    `Running differential SQLite verification against Rust C-ABI bindings (${rustLib.libPath}): ` +
-    `${testNames.length} upstream Tcl test files + sqllogictest...`,
-  );
-
-  const scratchRoot = join(workDir, 'tcl-runs');
-  await mkdir(scratchRoot, { recursive: true });
-  const rustTclResults = await runTclSuite({
-    runners,
-    sourceDir: opts.sourceDir,
-    testNames,
-    scratchRoot,
-    jobs: opts.jobs,
-    timeoutMs: opts.testTimeoutMs,
-  });
-
-  const expectedByName = new Map(baseline.tcl.passingFiles.map(f => [f.name, f.assertions]));
-  const tclFailures = [];
-  let passedAssertions = 0;
-
-  for (const r of rustTclResults) {
-    const expectedAssertions = expectedByName.get(r.testName);
-    if (!r.passed) {
-      tclFailures.push(r);
-    } else if (expectedAssertions !== undefined && r.reportedTests < expectedAssertions) {
-      tclFailures.push({
-        ...r,
-        passed: false,
-        stderr: `Assertion count dropped: expected >=${expectedAssertions}, got ${r.reportedTests}`,
-      });
-    } else {
-      passedAssertions += r.reportedTests;
-    }
-  }
-
-  const sltFiles = await collectSltFiles(runners.builtinSltPath, opts.sqllogictestDir);
-  const rustSltResult = runSltSuite({ runners, sltFiles });
-
-  await rm(workDir, { recursive: true, force: true }).catch(() => {});
-
-  const ok = tclFailures.length === 0 && rustSltResult.passed && rustSltResult.checks >= baseline.sqllogictest.checks;
-  if (!ok) {
-    console.error(
-      `Differential oracle FAILED: Tcl ${testNames.length - tclFailures.length}/${testNames.length} files passed ` +
-      `(${tclFailures.length} failed); sqllogictest ${rustSltResult.passed ? 'PASSED' : 'FAILED'} ` +
-      `(checks=${rustSltResult.checks}, failures=${rustSltResult.failures}).`,
+    console.log(
+      `Running differential SQLite verification against Rust C-ABI bindings (${rustLib.libPath}): ` +
+      `${testNames.length} upstream Tcl test files + sqllogictest...`,
     );
-    for (const f of tclFailures.slice(0, 15)) {
-      const reason = f.timedOut
-        ? `timed out after ${opts.testTimeoutMs}ms`
-        : f.stderr || f.stdoutTail || `exit code ${f.exitCode}`;
-      console.error(`  [TCL FAIL] ${f.testName} (errors=${f.reportedErrors}/${f.reportedTests}): ${reason.split('\n')[0]}`);
-    }
-    if (tclFailures.length > 15) {
-      console.error(`  ... (${tclFailures.length - 15} more failing Tcl test files)`);
-    }
-    if (!rustSltResult.passed) {
-      console.error('  [SLT FAIL]\n' + (rustSltResult.stderr || rustSltResult.stdout).split('\n').slice(0, 20).join('\n'));
-    }
-    return false;
-  }
 
-  console.log(
-    `Differential oracle PASSED: ${testNames.length}/${testNames.length} upstream Tcl test files ` +
-    `(${passedAssertions} assertions) + ${rustSltResult.checks} sqllogictest checks matched C reference!`,
-  );
-  return true;
+    const scratchRoot = join(workDir, 'tcl-runs');
+    await mkdir(scratchRoot, { recursive: true });
+    const rustTclResults = await runTclSuite({
+      runners,
+      sourceDir: opts.sourceDir,
+      testNames,
+      scratchRoot,
+      jobs: opts.jobs,
+      timeoutMs: opts.testTimeoutMs,
+    });
+
+    const expectedByName = new Map(baseline.tcl.passingFiles.map(f => [f.name, f.assertions]));
+    const tclFailures = [];
+    let passedAssertions = 0;
+
+    for (const r of rustTclResults) {
+      const expectedAssertions = expectedByName.get(r.testName);
+      if (!r.passed) {
+        tclFailures.push(r);
+      } else if (expectedAssertions !== undefined && r.reportedTests < expectedAssertions) {
+        tclFailures.push({
+          ...r,
+          passed: false,
+          stderr: `Assertion count dropped: expected >=${expectedAssertions}, got ${r.reportedTests}`,
+        });
+      } else {
+        passedAssertions += r.reportedTests;
+      }
+    }
+
+    const sltFiles = await collectSltFiles(runners.builtinSltPath, opts.sqllogictestDir);
+    const rustSltResult = runSltSuite({ runners, sltFiles });
+
+    const ok = tclFailures.length === 0 && rustSltResult.passed && rustSltResult.checks >= baseline.sqllogictest.checks;
+    if (!ok) {
+      console.error(
+        `Differential oracle FAILED: Tcl ${testNames.length - tclFailures.length}/${testNames.length} files passed ` +
+        `(${tclFailures.length} failed); sqllogictest ${rustSltResult.passed ? 'PASSED' : 'FAILED'} ` +
+        `(checks=${rustSltResult.checks}, failures=${rustSltResult.failures}).`,
+      );
+      for (const f of tclFailures.slice(0, 15)) {
+        const reason = f.timedOut
+          ? `timed out after ${opts.testTimeoutMs}ms`
+          : f.stderr || f.stdoutTail || `exit code ${f.exitCode}`;
+        console.error(`  [TCL FAIL] ${f.testName} (errors=${f.reportedErrors}/${f.reportedTests}): ${reason.split('\n')[0]}`);
+      }
+      if (tclFailures.length > 15) {
+        console.error(`  ... (${tclFailures.length - 15} more failing Tcl test files)`);
+      }
+      if (!rustSltResult.passed) {
+        console.error('  [SLT FAIL]\n' + (rustSltResult.stderr || rustSltResult.stdout).split('\n').slice(0, 20).join('\n'));
+      }
+      return false;
+    }
+
+    console.log(
+      `Differential oracle PASSED: ${testNames.length}/${testNames.length} upstream Tcl test files ` +
+      `(${passedAssertions} assertions) + ${rustSltResult.checks} sqllogictest checks matched C reference!`,
+    );
+    return true;
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 // ─── Main ────────────────────────────────────────────────────────────────────

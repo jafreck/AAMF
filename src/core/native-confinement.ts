@@ -234,6 +234,9 @@ const systemRead = [
   '/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt/homebrew', '/nix/store',
   '/etc/ssl', '/etc/alternatives', '/etc/hosts', '/etc/localtime', '/etc/resolv.conf', '/etc/ld.so.cache',
   '/etc/nsswitch.conf', '/etc/passwd', '/etc/group', '/System', '/Library/Developer', '/Applications/Xcode.app',
+  // Full Xcode.app xcrun/xcodebuild reads the root-owned license-agreement plist and dlopens
+  // CoreDevice -> MobileDevice, which symlinks into SIP-protected Apple private frameworks.
+  '/Library/Apple/System/Library/PrivateFrameworks', '/Library/Preferences/com.apple.dt.Xcode.plist',
   '/private/var/db/xcode_select_link', '/dev/null', '/dev/urandom', '/dev/random', '/dev/zero',
 ];
 

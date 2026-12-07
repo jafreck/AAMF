@@ -1,7 +1,7 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { link, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { createServer } from 'node:net';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -377,5 +377,77 @@ output.outputFiles = ['probe.txt'];
       const { stdout } = await execute(offline.command, offline.args, { cwd: fx.worker, env: offline.env, timeout: 10_000 });
       expect((stdout.match(/keychain: /g) || []).length).toBe(0);
     } finally { await offline.cleanup(); }
+  });
+
+  it.runIf(process.platform === 'darwin')('allows macOS xcrun SDK lookup in offline confined commands while keeping the Xcode license plist read-only', async () => {
+    const fx = await fixture();
+    const xcodePlist = '/Library/Preferences/com.apple.dt.Xcode.plist';
+    const cmd = await protectNativeCommand(fx.policy, '/usr/bin/xcrun', ['--sdk', 'macosx', '--show-sdk-path'], fx.worker);
+    try {
+      const { stdout } = await execute(cmd.command, cmd.args, { cwd: fx.worker, env: cmd.env, timeout: 15_000 });
+      const sdkPath = stdout.trim();
+      expect(sdkPath.length).toBeGreaterThan(0);
+      expect((await stat(sdkPath)).isDirectory()).toBe(true);
+    } finally { await cmd.cleanup(); }
+
+    if (existsSync(xcodePlist)) {
+      const probe = await protectNativeCommand(
+        fx.policy,
+        process.execPath,
+        ['-e', `const fs=require('node:fs'); try { fs.openSync(${JSON.stringify(xcodePlist)}, 'a'); process.exit(2); } catch {}`],
+        fx.worker,
+      );
+      try {
+        await execute(probe.command, probe.args, { cwd: fx.worker, env: probe.env, timeout: 10_000 });
+      } finally { await probe.cleanup(); }
+    }
+  });
+
+  it.runIf(runProcesses)('runs the SQLite oracle policyCommand via AAMF_SOURCE_PATH from a native worktree', async () => {
+    const fx = await fixture();
+    const fixtureDir = resolve(import.meta.dirname, '..', 'fixtures', 'sqlite-rust-project');
+    const sqliteConfig = JSON.parse(await readFile(join(fixtureDir, 'migration.config.json'), 'utf8')) as {
+      oracle?: { policyCommand?: string };
+    };
+    const policyCommand = sqliteConfig.oracle?.policyCommand;
+    expect(policyCommand).toBeDefined();
+
+    const sourceDir = join(fx.root, 'sqlite-src', 'sqlite');
+    await mkdir(sourceDir, { recursive: true });
+    await copyFile(join(fixtureDir, 'verify-sqlite-rust.mjs'), join(fx.root, 'verify-sqlite-rust.mjs'));
+
+    await mkdir(join(fx.policy.controlDir, 'crates', 'sqlite-core', 'src'), { recursive: true });
+    await mkdir(join(fx.policy.controlDir, 'crates', 'sqlite-capi', 'src'), { recursive: true });
+    await writeFile(
+      join(fx.policy.controlDir, 'Cargo.toml'),
+      '[workspace]\nmembers = ["crates/sqlite-core", "crates/sqlite-capi"]\n',
+    );
+    await writeFile(
+      join(fx.policy.controlDir, 'crates', 'sqlite-core', 'Cargo.toml'),
+      '[package]\nname = "sqlite-core"\nversion = "0.1.0"\nedition = "2021"\n',
+    );
+    await writeFile(
+      join(fx.policy.controlDir, 'crates', 'sqlite-core', 'src', 'lib.rs'),
+      'pub fn version() -> u32 { 3 }\n',
+    );
+    await writeFile(
+      join(fx.policy.controlDir, 'crates', 'sqlite-capi', 'Cargo.toml'),
+      '[package]\nname = "sqlite-capi"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\nname = "sqlite3_capi"\ncrate-type = ["cdylib", "staticlib", "rlib"]\n',
+    );
+    await writeFile(
+      join(fx.policy.controlDir, 'crates', 'sqlite-capi', 'src', 'lib.rs'),
+      '#[no_mangle]\npub extern "C" fn sqlite3_libversion_number() -> i32 { 3049000 }\n',
+    );
+
+    const policy: NativeConfinement = { ...fx.policy, sourceRoot: sourceDir, extraPath: [dirname(process.execPath)] };
+    const cmd = await protectNativeCommand(policy, 'sh', ['-c', policyCommand!], policy.controlDir);
+    try {
+      const { stdout } = await execute(cmd.command, cmd.args, {
+        cwd: policy.controlDir,
+        env: { ...cmd.env, AAMF_SOURCE_PATH: sourceDir, AAMF_TARGET_PATH: policy.controlDir },
+        timeout: 15_000,
+      });
+      expect(stdout).toContain('Policy check PASSED');
+    } finally { await cmd.cleanup(); }
   });
 });

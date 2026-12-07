@@ -157,7 +157,7 @@
   },
   "oracle": {
     "captureCommand": "node ../../verify-sqlite-rust.mjs --capture",
-    "policyCommand": "node ../../verify-sqlite-rust.mjs --policy",
+    "policyCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-sqlite-rust.mjs --policy",
     "differentialCommand": "node verify-sqlite-rust.mjs --differential",
     "timeout": 1800000
   },
