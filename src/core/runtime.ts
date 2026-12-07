@@ -29,7 +29,7 @@ import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
 import { TransitionSetupError } from './checked-tree-transition.js';
 import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
-import { validateRecoveredEpoch } from './epoch-seal.js';
+import { checkLegacyStubSeal, validateRecoveredEpoch } from './epoch-seal.js';
 import { FlowRunner, type FlowLifecycleEvent, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
 import {
   createMigrationFlow,
@@ -537,8 +537,11 @@ export class MigrationRuntime {
       const isMidEpochBatch = Boolean(midEpochBatchMatch);
       const isMidEpochTask = Boolean(midEpochTaskMatch);
       const isFullPhase4Epoch = Boolean(fullPhase4EpochMatch);
-      if (fullPhase4EpochMatch) validateRecoveredEpoch(this.checkpoint.getState(), recoveredBeforeLoad.entry,
-        Number(fullPhase4EpochMatch[1]), this.config.pipeline.migration.epochs.scheduler === 'ready-dag');
+      if (fullPhase4EpochMatch) {
+        const stored = this.checkpoint.getState();
+        await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, join(this.paths.artifactsPlanningDir, 'tasks-merged.json'));
+        validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, Number(fullPhase4EpochMatch[1]), this.config.pipeline.migration.epochs.scheduler === 'ready-dag');
+      }
       if (
         recoveredBeforeLoad.outcome === 'accepted-pending-publish' &&
         recoveredBeforeLoad.entry.publication?.required

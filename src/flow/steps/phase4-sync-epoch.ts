@@ -23,8 +23,8 @@ import { resolveCommandPath, spawnWithTimeout } from '../../util/process.js';
 import { SingleWriterIntegrator } from '../../core/single-writer-integrator.js';
 import { requireCleanReceiptLineage } from '../../core/epoch-seal.js';
 import { requireHistoricalProof } from '../../core/epoch-history.js';
+import { captureStubContract, preservesStubContract, type StubContract } from '../../core/stub-contract.js';
 import { RecoveryAnchorIntegrityError, type EpochSeal } from '../../core/target-change-set.js';
-import { resolve } from 'node:path';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { syncTargetModuleTree } from '../../core/rust-module-sync.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
@@ -848,18 +848,47 @@ export function buildSyncEpochFlow(
     return result.exitCode === 0 && !result.killed ? { ok: true } :
       { ok: false, error: `Combined-tree build revalidation failed (exit=${result.exitCode}): ${(result.stderr || result.stdout).slice(0, 400)}` };
   };
-  const verifyTaskOnTree = async (flow: MigrationFlowContext, task: MigrationTask, tree: string, priorTree: string, signal: AbortSignal) => {
+  const checkedContracts = new Map<string, Promise<boolean>>();
+  const stubOrigin = (flow: MigrationFlowContext, task: MigrationTask): StubContract | undefined => {
+    const state = flow.checkpoint.getState();
+    const receipt = state.openEpochRecovery?.receipts.find(r => r.kind === 'task' && !r.stale && r.taskIds.includes(task.id));
+    if (receipt) return receipt.stubContract ?? { taskId: task.id, originTreeOid: receipt.integratedTreeOid };
+    const anchor = state.verifiedEpochAnchor;
+    if (anchor?.stubContracts?.[task.id]) return anchor.stubContracts[task.id];
+    // A legacy anchor certifies its actual boundary only; never infer a
+    // historical interface from a subsequent successful whole-project build.
+    if (anchor && state.frozenEpochPlan?.find(e => e.taskIds.includes(task.id))?.index === anchor.epochIndex) {
+      return { taskId: task.id, originTreeOid: anchor.treeOid };
+    }
+    return undefined;
+  };
+  const verifyTaskOnTree = async (flow: MigrationFlowContext, task: MigrationTask, tree: string, signal: AbortSignal, initialStub?: StubContract) => {
     if (isStubsTask(task)) {
-      // Stubs have no behavioral parity verifier. Disjoint writes preserve
-      // their prior proof; changed shared implementations must pass a real build.
-      const owned = new Set(task.targetFiles.map(path => resolve(flow.config.target.outputPath, path)));
-      const diff = await flow.targetChanges.diffTrees(priorTree, tree);
-      if (!diff.allChanged.length || (owned.size > 0 && diff.allChanged.every(path => !owned.has(resolve(flow.config.target.outputPath, path))))) return true;
-      if (!flow.config.target.buildCommand || diff.deleted.some(path => owned.has(resolve(flow.config.target.outputPath, path)))) return false;
+      const origin = initialStub ?? stubOrigin(flow, task);
+      if (origin?.originTreeOid === tree) return true;
+      if (!origin?.witness || flow.config.oracle?.stubContractWitnesses?.[task.id]?.sha256 !== origin.witness.sha256) {
+        throw new RecoveryAnchorIntegrityError(`No matching pinned signature witness for historical stub ${task.id} on a changed tree. ` +
+          'Preserve the original verified tree, configure oracle.stubContractWitnesses before verifying the stub, or use staged scheduling at a verified boundary.');
+      }
+      const key = JSON.stringify([task.id, origin.originTreeOid, origin.witness.sha256, tree]);
+      let proof = checkedContracts.get(key);
+      if (!proof) {
+        proof = (async () => {
+          const ws = await workspaceManager!.createWorkspace(task.id, tree);
+          try {
+            if (flow.config.target.buildCommand) {
+              const build = await verifyPinnedBuild(flow, tree, ws.targetDir, task.id, signal);
+              if (!build.ok) throw new RecoveryAnchorIntegrityError(`Historical task ${task.id} failed validation: ${build.error}`);
+            }
+            return preservesStubContract(origin, await captureStubContract(flow, task, ws, tree, signal));
+          } finally { await ws.cleanup(); }
+        })();
+        checkedContracts.set(key, proof);
+      }
+      return proof;
     }
     const workspace = await workspaceManager!.createWorkspace(task.id, tree);
     try {
-      if (isStubsTask(task)) return (await verifyPinnedBuild(flow, tree, workspace.targetDir, task.id, signal)).ok;
       const passed = await verifyPrivateParity(flow, task, signal, workspace);
       if (await workspace.captureTree() !== tree) throw new RecoveryAnchorIntegrityError(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
       return passed;
@@ -1110,6 +1139,16 @@ export function buildSyncEpochFlow(
     let postTasksGateId = tasksId;
     const requireDependencyProofs = async (flow: MigrationFlowContext, task: MigrationTask, fingerprint: string) => {
       const history = requireHistoricalProof(flow.checkpoint.getState(), e);
+      const openTree = flow.checkpoint.getState().openEpochRecovery?.integratedTreeOid;
+      if (openTree) {
+        const relevant = new Set([...history, ...task.dependencies]);
+        for (const id of relevant) {
+          const dependency = taskById.get(id);
+          if (dependency && isStubsTask(dependency) && !await verifyTaskOnTree(flow, dependency, openTree, flow.signal)) {
+            throw new RecoveryAnchorIntegrityError(`Cannot release ${task.id}: ${id}'s signature contract no longer holds.`);
+          }
+        }
+      }
       for (const dep of task.dependencies.filter(id => id !== task.id)) {
         const proved = epochTaskIdSet.has(dep) ? await hasDurableIntegratedReceipt(flow, e, fingerprint, dep)
           : history.includes(dep);
@@ -1310,6 +1349,7 @@ export function buildSyncEpochFlow(
                   }
                 }
 
+                const stubContract = isStubsTask(task) ? await captureStubContract(c.context, task, ws, verifiedWorkerTreeOid, c.signal) : undefined;
                 const outcome = await singleWriter!.integrate({
                   taskId: task.id,
                   epochIndex: e,
@@ -1317,6 +1357,7 @@ export function buildSyncEpochFlow(
                   baseTreeOid,
                   candidateTreeOid: workerOnlyCandidateTreeOid,
                   verifiedWorkerTreeOid,
+                  stubContract,
                   // Never pass a pretend read set: any concurrent sibling drift from baseTreeOid
                   // MUST trigger real combined-tree revalidation below.
                   ownership: {
@@ -1325,15 +1366,15 @@ export function buildSyncEpochFlow(
                     unknownWritePolicy: task.targetFiles.length === 0 ? 'exclusive-revalidate' : 'reject',
                   },
                   executionRefs: [integrateCompletionRef],
-                  revalidateHistoricalTask: async (id, tree, priorTree) => {
+                  revalidateHistoricalTask: async (id, tree) => {
                     const historical = taskById.get(id);
                     if (!historical) throw new Error(`Historical task ${id} has no frozen task definition; restore the matching plan.`);
-                    return verifyTaskOnTree(c.context, historical, tree, priorTree, c.signal);
+                    return verifyTaskOnTree(c.context, historical, tree, c.signal);
                   },
                   revalidatePriorTask: async (receipt, tree) => {
                     for (const id of receipt.taskIds) {
                       const previous = taskById.get(id);
-                      if (!previous || !await verifyTaskOnTree(c.context, previous, tree, receipt.validatedTreeOid ?? receipt.integratedTreeOid, c.signal)) return false;
+                      if (!previous || !await verifyTaskOnTree(c.context, previous, tree, c.signal, receipt.stubContract)) return false;
                     }
                     return true;
                   },
@@ -1349,7 +1390,7 @@ export function buildSyncEpochFlow(
                     // Verify the exact same managed tree without copying build side effects.
                     if (!isStubsTask(task)) {
                       try {
-                        if (!await verifyTaskOnTree(c.context, task, combinedTreeOid, combinedTreeOid, c.signal)) {
+                        if (!await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal)) {
                           return { ok: false, error: `Combined-tree parity revalidation failed for ${task.id}` };
                         }
                       } catch (err) {
@@ -1362,14 +1403,15 @@ export function buildSyncEpochFlow(
                       return { ok: true };
                     }
 
-                    // 4. Stubs task with no build command and drifted base: reject stale base to retry fresh
-                    if (!buildCmd) {
+                    // A new worker can retry on the exact fresh base. A plain
+                    // build is never a signature witness for an older image.
+                    if (stubContract?.originTreeOid !== combinedTreeOid && !stubContract?.witness) {
                       return {
                         ok: false,
-                        error: `Stale base tree for stubs task ${task.id} with no build command; retry on fresh snapshot`,
+                        error: `Stale verified tree for stubs task ${task.id}; retry on fresh snapshot or configure a pinned contract witness`,
                       };
                     }
-                    return { ok: true };
+                    return { ok: await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal, stubContract) };
                   },
                   syncModuleWiring: async (dir) => {
                     await syncTargetModuleTree(
@@ -2371,14 +2413,24 @@ export function buildSyncEpochFlow(
             const ids = new Set([...activeTaskIds, ...cpBeforeCommit.completedTasks]);
             for (const id of ids) {
               const verifiedTask = taskById.get(id);
-              if (!verifiedTask || !await verifyTaskOnTree(c.context, verifiedTask, candidateTreeOid, integratedTreeOid, c.signal)) {
+              if (!verifiedTask || !await verifyTaskOnTree(c.context, verifiedTask, candidateTreeOid, c.signal)) {
                 throw new Error(`Cannot certify ${label}: final candidate failed parity for ${id}. No publication was accepted. ` +
                   `Back up post-task edits, restore integrated tree ${integratedTreeOid} from the shadow store, then --resume.`);
               }
               reverifiedTaskIds.push(id);
             }
           }
-          epochSeal = { epochIndex: e, planFingerprint: resolvePlanFingerprint(c.context), integratedTreeOid, candidateTreeOid,
+          const stubContractChecks: NonNullable<EpochSeal['stubContractChecks']> = {};
+          for (const id of new Set([...activeTaskIds, ...cpBeforeCommit.completedTasks])) {
+            const stub = taskById.get(id);
+            if (!stub || !isStubsTask(stub)) continue;
+            const origin = stubOrigin(c.context, stub);
+            if (!origin || !await verifyTaskOnTree(c.context, stub, candidateTreeOid, c.signal)) {
+              throw new RecoveryAnchorIntegrityError(`Cannot certify ${label}: missing stub signature proof for ${id}.`);
+            }
+            stubContractChecks[id] = { originTreeOid: origin.originTreeOid, verifierSha256: origin.witness?.sha256 };
+          }
+          epochSeal = { epochIndex: e, planFingerprint: resolvePlanFingerprint(c.context), integratedTreeOid, candidateTreeOid, stubContractChecks,
             receipts: activeTaskIds.map(taskId => {
               const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
               if (!receipt) throw new Error(`Missing validated receipt for ${taskId} during ${label} seal.`);

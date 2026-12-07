@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isPathInsideRoot, writeJson } from '../util/fs.js';
+import type { StubContract } from './stub-contract.js';
 import { preflightFileTransition, transitionFiles, TransitionSetupError } from './checked-tree-transition.js';
 
 /** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
@@ -142,6 +143,7 @@ export interface TransactionCompletionRef {
 export interface TransactionJournalEntry {
   epochSeal?: EpochSeal;
   provisional?: {
+    stubContract?: StubContract;
     operationId?: string;
     validationPaths?: string[];
     revalidatedReceiptIds?: string[];
@@ -178,6 +180,7 @@ export interface TransactionAcceptResult {
 }
 
 export interface EpochSeal {
+  stubContractChecks?: Record<string, { originTreeOid: string; verifierSha256?: string }>;
   epochIndex: number;
   planFingerprint: string;
   integratedTreeOid: string;

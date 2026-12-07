@@ -5,6 +5,7 @@ import pLimit from 'p-limit';
 import { TransitionSetupError } from './checked-tree-transition.js';
 import type { CheckpointManager, IntegratedReceipt } from './checkpoint.js';
 import { historicalTaskIds, requireHistoricalProof } from './epoch-history.js';
+import type { StubContract } from './stub-contract.js';
 import {
   RecoveryAnchorIntegrityError,
   isPathInsideRoot,
@@ -29,6 +30,7 @@ export interface TaskOwnershipSpec {
 }
 
 export interface IntegrationCandidate {
+  stubContract?: StubContract;
   taskId: string;
   epochIndex: number;
   planFingerprint: string;
@@ -135,6 +137,7 @@ export async function checkpointProvisionalAcceptance(checkpoint: CheckpointMana
     baseTreeOid: entry.baselineTree, integratedTreeOid: intent.intendedTree, changedPaths: entry.changedPaths ?? [],
     taskIds: intent.kind === 'task' ? entry.taskIds : [], executionRefs: intent.kind === 'task' ? intent.executionRefs : [],
     recordedAt: entry.createdAt,
+    ...(intent.stubContract ? { stubContract: intent.stubContract } : {}),
     ...(intent.kind === 'task' ? { validationPaths: intent.validationPaths, validatedTreeOid: intent.intendedTree } : {}),
   };
   await checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: entry.gitFingerprint });
@@ -430,6 +433,7 @@ export class SingleWriterIntegrator {
       planFingerprint: candidate.planFingerprint, executionRefs: candidate.executionRefs, validationPaths,
       revalidatedReceiptIds: prior.map(r => r.receiptId),
       historicalTaskIds: history,
+      ...(candidate.stubContract ? { stubContract: candidate.stubContract } : {}),
     });
 
     return {
