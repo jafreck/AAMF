@@ -2050,13 +2050,6 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       ...fx.ctx,
       targetChanges: changes,
       contextBuilder: new ContextBuilder(fx.config, fx.ctx.paths.root, fx.ctx.paths),
-      nativeConfinement: {
-        operatorRoot: fx.targetDir,
-        sourceRoot: fx.config.source.path,
-        stateDir: fx.ctx.paths.stateDir,
-        controlDir: native.controlDir,
-        gitDir: native.gitDir,
-      },
     };
     fx.targetChanges = changes;
     fx.config.target.buildCommand = 'true';
