@@ -501,32 +501,33 @@ describe('TargetChangeSetManager (shadow-Git transaction engine)', () => {
         return spawn(cmd, args, options);
       });
 
-      it('does not unlink a foreign native lock that replaced the acquisition during durable retirement', async () => {
-        const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
-        try {
-          const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
-          await initRepo(root); await changes.begin('foreign-retirement');
-          await writeFile(join(root, 'new.ts'), 'accepted');
-          await changes.accept('foreign-retirement', { publish: { commitMessage: 'accepted' } });
-          const lock = join(root, '.git/index.lock'), accept = changes.accept.bind(changes);
-          vi.spyOn(changes, 'accept').mockImplementation(async (...args) => {
-            const result = await accept(...args);
-            if (args[1]?.indexProjection && !args[1].indexProjection.lockGeneration) {
-              await rm(lock); await writeFile(lock, 'operator lock');
-            }
-            return result;
-          });
-          await expect(publishAcceptedTransaction(env.ctx, 'foreign-retirement')).rejects.toThrow(/preserving the external lock/);
-          expect(await readFile(lock, 'utf8')).toBe('operator lock');
-          expect((await changes.inspectPending())?.status).toBe('accepted');
-          expect(git(root, 'show', 'HEAD:new.ts')).toBe('accepted');
-        } finally { await env.cleanup(); }
-      });
       try { await expect(publishAcceptedTransaction(env.ctx, 'ref-race')).rejects.toThrow(/update-ref failed/); }
       finally { interleave.mockRestore(); }
       expect(git(root, 'rev-parse', 'HEAD')).toBe(operatorHead);
       expect(await readFile(join(root, '.git/index'))).toEqual(beforeIndex);
       expect((await changes.inspectPending())?.status).toBe('accepted');
+    } finally { await env.cleanup(); }
+  });
+
+  it('does not unlink a foreign native lock that replaced the acquisition during durable retirement', async () => {
+    const env = await setupFlowTest(async () => { throw new Error('No live agent'); }, { target: { git: { enabled: true } } });
+    try {
+      const { targetChanges: changes } = env.ctx, root = env.ctx.config.target.outputPath;
+      await initRepo(root); await changes.begin('foreign-retirement');
+      await writeFile(join(root, 'new.ts'), 'accepted');
+      await changes.accept('foreign-retirement', { publish: { commitMessage: 'accepted' } });
+      const lock = join(root, '.git/index.lock'), accept = changes.accept.bind(changes);
+      vi.spyOn(changes, 'accept').mockImplementation(async (...args) => {
+        const result = await accept(...args);
+        if (args[1]?.indexProjection && !args[1].indexProjection.lockGeneration) {
+          await rm(lock); await writeFile(lock, 'operator lock');
+        }
+        return result;
+      });
+      await expect(publishAcceptedTransaction(env.ctx, 'foreign-retirement')).rejects.toThrow(/preserving the external lock/);
+      expect(await readFile(lock, 'utf8')).toBe('operator lock');
+      expect((await changes.inspectPending())?.status).toBe('accepted');
+      expect(git(root, 'show', 'HEAD:new.ts')).toBe('accepted');
     } finally { await env.cleanup(); }
   });
 
