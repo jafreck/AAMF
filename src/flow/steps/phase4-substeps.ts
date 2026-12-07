@@ -850,7 +850,9 @@ async function invokeParityVerifier(
 
 /** Speculative verification must not replace the canonical task's checkpointed parity result. */
 export async function verifyPrivateParity(ctx: MigrationFlowContext, task: MigrationTask, signal: AbortSignal, workspace: IsolatedTaskWorkspace): Promise<boolean> {
-  const result = await invokeParityVerifier(ctx, task, signal, { isolated: { workspace, enforcementMode: 'tool-restricted-no-shell' } });
+  const result = await invokeParityVerifier(ctx, task, signal, {
+    isolated: { workspace, enforcementMode: ctx.targetChanges.nativeGit ? 'os-sandbox' : 'tool-restricted-no-shell' },
+  });
   if (!isUsableParityResult(result)) return false;
   const output = ParityVerifierSchema.parse(result.extensions.structuredOutput);
   return getQualityGateMode(ctx) !== 'enforce' || passesTaskParity(output);

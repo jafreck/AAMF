@@ -10,9 +10,11 @@
  * @module core/rust-module-sync
  */
 
-import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isExcludedManagedDir } from './target-change-set.js';
+import { isPathInsideRoot } from '../util/fs.js';
 import type { Logger } from '../logging/logger.js';
 
 const RUST_STRICT_OR_RESERVED_KEYWORDS = new Set([
@@ -183,6 +185,7 @@ async function collectRsFiles(dir: string, srcRoot: string, out: string[] = []):
 }
 
 async function ensureModuleDeclaration(
+  root: string,
   parentFile: string,
   childIdent: string,
   updatedFiles: Set<string>,
@@ -190,8 +193,10 @@ async function ensureModuleDeclaration(
 ): Promise<boolean> {
   let existing = '';
   const exists = await pathExistsAsFile(parentFile);
+  const destination = exists ? await realpath(parentFile) : join(await realpath(dirname(parentFile)), basename(parentFile));
+  if (!isPathInsideRoot(root, destination)) throw new Error(`Rust module declaration outside the target worktree: ${parentFile}`);
   if (exists) {
-    existing = await readFile(parentFile, 'utf-8');
+    existing = await readFile(destination, 'utf-8');
     if (hasModuleDeclaration(existing, childIdent)) {
       return false;
     }
@@ -206,7 +211,20 @@ async function ensureModuleDeclaration(
       : existing.endsWith('\n')
         ? `${existing}${decl}`
         : `${existing}\n${decl}`;
-  await writeFile(parentFile, nextContent, 'utf-8');
+  if (!exists) await writeFile(destination, nextContent, { flag: 'wx' });
+  else {
+    // This write runs in the trusted runtime, not the agent sandbox. Never truncate
+    // until the descriptor identifies a single regular inode inside this checkout.
+    const file = await open(destination, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const current = await realpath(parentFile), pinned = await file.stat({ bigint: true }), now = await stat(current, { bigint: true });
+      if (!isPathInsideRoot(root, current) || !pinned.isFile() || pinned.nlink !== 1n || pinned.dev !== now.dev || pinned.ino !== now.ino) {
+        throw new Error(`Unsafe Rust module declaration destination: ${parentFile}`);
+      }
+      await file.truncate(0);
+      await file.writeFile(nextContent);
+    } finally { await file.close(); }
+  }
   updatedFiles.add(parentFile);
   return true;
 }
@@ -254,10 +272,12 @@ export async function syncRustModuleTree(
   }
 
   const srcDirs = await discoverRustCrateSrcDirs(targetRoot);
+  const root = srcDirs.length ? await realpath(targetRoot) : targetRoot;
   const updatedFiles = new Set<string>();
   let declarationsAdded = 0;
 
   for (const srcDir of srcDirs) {
+    if (!isPathInsideRoot(root, await realpath(srcDir))) throw new Error(`Rust source directory outside the target worktree: ${srcDir}`);
     const libRs = join(srcDir, 'lib.rs');
     const mainRs = join(srcDir, 'main.rs');
     const crateRootFile = (await pathExistsAsFile(libRs))
@@ -330,7 +350,7 @@ export async function syncRustModuleTree(
             }
           }
         }
-        if (await ensureModuleDeclaration(parentFile, childIdent, updatedFiles, explicitPathAttr)) {
+        if (await ensureModuleDeclaration(root, parentFile, childIdent, updatedFiles, explicitPathAttr)) {
           declarationsAdded++;
         }
       }

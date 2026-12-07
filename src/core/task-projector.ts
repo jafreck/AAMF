@@ -798,6 +798,20 @@ export function filterBackwardCrossUnitTypeEdges(options: {
   return { filteredCallEdges, filteredTypeEdges, excludedWeakTypeEdges };
 }
 
+/** Both values feed host-side artifact/scaffold paths, outside the agent sandbox. */
+export function assertSafeCompilationUnitPaths(units: readonly CompilationUnit[]): void {
+  for (const unit of units) {
+    const path = unit.targetPath.trim().replaceAll('\\', '/');
+    if (!unit.id.trim() || /[/\\:]|\p{Cc}|\p{Cf}/u.test(unit.id) || ['.', '..', '.git'].includes(unit.id.toLowerCase())) {
+      throw new Error(`Compilation unit ID must be a single safe path component: ${unit.id}`);
+    }
+    if (posix.isAbsolute(path) || /:|\p{Cc}|\p{Cf}/u.test(path) ||
+        path.split('/').some(part => part === '..' || part.toLowerCase() === '.git')) {
+      throw new Error(`Compilation unit "${unit.id}" targetPath must stay within the managed worktree: ${unit.targetPath}`);
+    }
+  }
+}
+
 /**
  * Validate structural integrity of a compilation-unit dependency graph:
  * - unique unit IDs
@@ -810,7 +824,7 @@ export function validateCompilationUnitGraph(
   edgeSamples?: ReadonlyMap<string, readonly string[]>,
 ): void {
   if (units.length === 0) return;
-
+  assertSafeCompilationUnitPaths(units);
   const validUnitIds = new Set<string>();
   for (const unit of units) {
     if (validUnitIds.has(unit.id)) {

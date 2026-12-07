@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, rmdir, unlink } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { writeJson } from '../util/fs.js';
 import type { TargetChangeSetManager } from './target-change-set.js';
+import { directoryIdentity, safeDirectory, statOrMissing } from './native-git-worktrees.js';
 import {
   WorkspaceIsolationError,
   rebasePayloadForWorkspace,
@@ -41,9 +42,8 @@ export interface IsolatedTaskWorkspace {
 }
 
 /**
- * Manages private materialized target workspaces derived from pinned shadow-Git
- * trees under AAMF's state directory. Never creates Git branches or worktrees
- * inside the user's real repository.
+ * Manages disposable worker directories derived from pinned Git objects.
+ * Native runs use registered detached worktrees; legacy runs use raw snapshots.
  */
 export class IsolatedWorkspaceManager {
   private readonly workspacesRoot: string;
@@ -63,6 +63,7 @@ export class IsolatedWorkspaceManager {
   async createWorkspace(
     taskId: string,
     baseTreeOid: string,
+    baseCommit?: string,
   ): Promise<IsolatedTaskWorkspace> {
     if (!(await this.targetChanges.hasTreeObject(baseTreeOid))) {
       throw new WorkspaceIsolationError(
@@ -75,9 +76,16 @@ export class IsolatedWorkspaceManager {
     const rootDir = join(this.workspacesRoot, workspaceId);
     const targetDir = join(rootDir, 'target');
     const artifactsDir = join(rootDir, 'artifacts');
+    const native = this.targetChanges.nativeGit;
+    if (native) {
+      await safeDirectory(this.workspacesRoot, true);
+      await mkdir(rootDir, { mode: 0o700 }); // never adopt an existing workspace container
+    }
 
-    await this.targetChanges.materializeTreeToDirectory(baseTreeOid, targetDir);
-    await mkdir(artifactsDir, { recursive: true });
+    await this.targetChanges.materializeTreeToDirectory(baseTreeOid, targetDir, baseCommit);
+    await mkdir(artifactsDir, { recursive: !native, mode: 0o700 });
+    const artifactsIdentity = native && await directoryIdentity(artifactsDir);
+    const contextFiles = new Map<string, bigint>();
 
     const canonicalAbs = resolve(this.canonicalTargetRoot);
     const sourceAbs = resolve(this.readOnlySourceRoot);
@@ -135,6 +143,7 @@ export class IsolatedWorkspaceManager {
         await mkdir(artifactsDir, { recursive: true });
         const rebasedContextPath = join(artifactsDir, basename(sourceContextPath));
         await writeJson(rebasedContextPath, rebased);
+        if (native) contextFiles.set(rebasedContextPath, (await statOrMissing(rebasedContextPath))!.ino);
         return {
           contextPath: rebasedContextPath,
           outputPath: rebasedOutputPath,
@@ -159,13 +168,24 @@ export class IsolatedWorkspaceManager {
       },
 
       async cleanup(): Promise<void> {
-        await rm(rootDir, { recursive: true, force: true });
+        if (!native) return rm(rootDir, { recursive: true, force: true });
+        await targetChanges.disposePrivateDirectory(targetDir);
+        // The target registration does not authorize deleting arbitrary siblings.
+        if (await safeDirectory(artifactsDir) && await directoryIdentity(artifactsDir) === artifactsIdentity) {
+          for (const [file, inode] of contextFiles) {
+            if ((await statOrMissing(file))?.ino === inode) await unlink(file);
+          }
+          for (const dir of [artifactsDir, rootDir]) await rmdir(dir).catch((err: NodeJS.ErrnoException) => {
+            if (err.code !== 'ENOTEMPTY' && err.code !== 'EEXIST') throw err;
+          });
+        }
       },
     };
   }
 
   /** Remove all stale workspace directories under `state/workspaces`. */
   async cleanupAll(): Promise<void> {
-    await rm(this.workspacesRoot, { recursive: true, force: true });
+    if (this.targetChanges.nativeGit) await this.targetChanges.nativeGit.cleanupStaleWorktrees();
+    else await rm(this.workspacesRoot, { recursive: true, force: true });
   }
 }

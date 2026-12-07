@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import pLimit from 'p-limit';
 import { TransitionSetupError } from './checked-tree-transition.js';
@@ -37,6 +36,8 @@ export interface IntegrationCandidate {
   planFingerprint: string;
   /** Pinned shadow-Git tree OID the worker started from. */
   baseTreeOid: string;
+  baseGitCommit?: string;
+  rebasedGeneration?: boolean;
   /** Shadow-Git tree OID produced in the worker's private workspace. */
   candidateTreeOid: string;
   /** Exact worker tree seen by parity, after deterministic wiring but before any verifier side effects. */
@@ -107,7 +108,7 @@ export function receiptNeedsValidation(receipt: IntegratedReceipt, changes: read
 }
 
 /** Replays the exact provisional transition written before promotion; never completes epoch tasks. */
-export async function checkpointProvisionalAcceptance(checkpoint: CheckpointManager, entry: TransactionJournalEntry): Promise<IntegratedReceipt> {
+export async function checkpointProvisionalAcceptance(checkpoint: CheckpointManager, entry: TransactionJournalEntry, gitCommit?: string): Promise<IntegratedReceipt> {
   const intent = entry.provisional;
   const open = checkpoint.getState().openEpochRecovery;
   if (!intent || entry.status !== 'accepted' || entry.candidateTree !== intent.intendedTree ||
@@ -135,17 +136,22 @@ export async function checkpointProvisionalAcceptance(checkpoint: CheckpointMana
     // callback attests the result, not a complete newly observed read set.
     delete previous.validationPaths;
   }
-  const receipt: IntegratedReceipt = {
+  const receipt = provisionalReceipt(entry, intent, gitCommit);
+  await checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: entry.gitFingerprint });
+  for (const ref of receipt.executionRefs) await checkpoint.recordCompletedExecution(ref);
+  return receipt;
+}
+
+export function provisionalReceipt(entry: TransactionJournalEntry, intent: NonNullable<TransactionJournalEntry['provisional']>, gitCommit?: string): IntegratedReceipt {
+  return {
     receiptId: entry.scopeId, kind: intent.kind, epochIndex: intent.epochIndex, planFingerprint: intent.planFingerprint,
     baseTreeOid: entry.baselineTree, integratedTreeOid: intent.intendedTree, changedPaths: entry.changedPaths ?? [],
     taskIds: intent.kind === 'task' ? entry.taskIds : [], executionRefs: intent.kind === 'task' ? intent.executionRefs : [],
     recordedAt: entry.createdAt,
+    ...(gitCommit ? { gitCommit } : {}),
     ...(intent.stubContract ? { stubContract: intent.stubContract } : {}),
     ...(intent.kind === 'task' ? { validationPaths: intent.validationPaths, validatedTreeOid: intent.intendedTree } : {}),
   };
-  await checkpoint.recordIntegratedReceipt(receipt, { gitFingerprint: entry.gitFingerprint });
-  for (const ref of receipt.executionRefs) await checkpoint.recordCompletedExecution(ref);
-  return receipt;
 }
 
 function entriesEqual(a: TreeEntry | undefined, b: TreeEntry | undefined): boolean {
@@ -221,6 +227,20 @@ export class SingleWriterIntegrator {
     this.verifyTmpRoot = resolve(stateDir, 'integrator-verify');
   }
 
+  /** Wait out the short Git-to-checkpoint handoff. A failed handoff needs
+   * recovery; an unchanged checkpoint must not send ready siblings into a spin. */
+  async checkedGitTip(epochIndex: number, planFingerprint: string) {
+    return this.writeMutex(async () => {
+      const tip = await this.targetChanges.nativeGit!.currentEpoch();
+      const open = this.requireOpenEpoch({ epochIndex, planFingerprint });
+      if (!tip || tip.epoch !== epochIndex || tip.plan !== planFingerprint || tip.generation !== open.gitGeneration ||
+          tip.commit !== open.gitIntegratedCommit || tip.tree !== open.integratedTreeOid) {
+        throw new RecoveryAnchorIntegrityError('Git integration head differs from its checkpoint. Resume to reconcile receipts.');
+      }
+      return tip;
+    });
+  }
+
   /**
    * Prepare on immutable private trees. If a sibling promoted in the meantime,
    * recompose/recheck from the new head without rerunning the migrator.
@@ -238,7 +258,8 @@ export class SingleWriterIntegrator {
       if (!prepared) continue;
       const result = await this.writeMutex(async (): Promise<IntegrationOutcome | undefined> => {
         candidate.signal?.throwIfAborted();
-        if (this.requireOpenEpoch(candidate).integratedTreeOid !== snapshot.open.integratedTreeOid ||
+        const current = this.requireOpenEpoch(candidate);
+        if (current.integratedTreeOid !== snapshot.open.integratedTreeOid || current.gitIntegratedCommit !== snapshot.open.gitIntegratedCommit ||
             this.revision !== snapshot.revision) return undefined;
         if (prepared.status !== 'prepared') return prepared;
         if (this.checkpoint.isTaskQuarantined(candidate.taskId)) throw new RecoveryAnchorIntegrityError(`Cannot promote quarantined task ${candidate.taskId}.`);
@@ -319,7 +340,8 @@ export class SingleWriterIntegrator {
     const allowedShared = normalizeDeclaredPaths(this.targetRoot, candidate.ownership.allowedSharedPaths ?? []);
     const unknownPolicy = candidate.ownership.unknownWritePolicy ?? 'reject';
     const hasUnknownOwnership = declaredOwned.size === 0;
-    if (allowedShared.size && (candidate.baseTreeOid !== currentIntegratedTreeOid || !candidate.verifiedWorkerTreeOid)) {
+    const sameBase = candidate.baseTreeOid === currentIntegratedTreeOid && candidate.baseGitCommit === open.gitIntegratedCommit;
+    if (allowedShared.size && (!sameBase || !candidate.verifiedWorkerTreeOid)) {
       return { status: 'stale-revalidation-failed', currentIntegratedTreeOid, driftedPaths: [],
         reason: 'A scoped repair requires its original integration base and independently verified candidate; retry on the current tree.' };
     }
@@ -334,7 +356,7 @@ export class SingleWriterIntegrator {
           };
         }
         // 'exclusive-revalidate': only allow if base has not drifted at all
-        if (candidate.baseTreeOid !== currentIntegratedTreeOid) {
+        if (!sameBase) {
           return {
             status: 'stale-revalidation-failed',
             reason: `Task "${candidate.taskId}" has unknown file ownership and base tree drifted; must retry on exclusive fresh base.`,
@@ -357,9 +379,11 @@ export class SingleWriterIntegrator {
     }
 
     // 3. Detect concurrent-sibling conflicts on any changed path (NO last-writer-wins / auto-merge)
+    const driftedPaths = await this.computeDriftedPaths(baseEntries, currentEntries);
     const conflictingPaths: string[] = [];
     for (const relPath of workerChangedPaths) {
       if (!entriesEqual(baseEntries.get(relPath), currentEntries.get(relPath)) ||
+          driftedPaths.some(p => p.startsWith(`${relPath}/`) || relPath.startsWith(`${p}/`)) ||
           (!allowedShared.has(relPath) && open.receipts.some(r => !r.stale && r.kind !== 'repair' &&
             !r.taskIds.includes(candidate.taskId) && r.changedPaths.includes(relPath)))) {
         conflictingPaths.push(relPath);
@@ -393,10 +417,9 @@ export class SingleWriterIntegrator {
     }
 
     // 5. Check whether base drifted or verified reads cannot be proven disjoint
-    const driftedPaths = await this.computeDriftedPaths(baseEntries, currentEntries);
     let revalidated = false;
     const readSet = completeReadSet(this.targetRoot, candidate.verifiedReadPaths);
-    const needsRevalidation = driftedPaths.length > 0 && (!readSet || touchesValidationInput(readSet, driftedPaths));
+    const needsRevalidation = candidate.rebasedGeneration || (driftedPaths.length > 0 && (!readSet || touchesValidationInput(readSet, driftedPaths)));
 
     const requiresUnknownRevalidation = hasUnknownOwnership && unknownPolicy === 'exclusive-revalidate' && workerChangedPaths.length > 0;
 
@@ -431,7 +454,7 @@ export class SingleWriterIntegrator {
         }
         revalidated = true;
       } finally {
-        await rm(checkDir, { recursive: true, force: true });
+        await this.targetChanges.disposePrivateDirectory(checkDir);
       }
     }
 
@@ -451,7 +474,7 @@ export class SingleWriterIntegrator {
           if (revision !== this.revision) return;
           if (!await check(r, finalIntegratedTreeOid, dir) || await this.targetChanges.captureSnapshotTreeFrom(dir) !== finalIntegratedTreeOid) return fail(r);
         }
-      } finally { await rm(dir, { recursive: true, force: true }); }
+      } finally { await this.targetChanges.disposePrivateDirectory(dir); }
     }
     const validationPaths = revalidated || !readSet ? undefined :
       [...new Set([...declaredOwned, ...allowedShared, ...workerChangedPaths, ...readSet])].sort();
@@ -512,14 +535,30 @@ export class SingleWriterIntegrator {
     try {
       await edit(dir);
       return await this.targetChanges.captureSnapshotTreeFrom(dir);
-    } finally { await rm(dir, { recursive: true, force: true }); }
+    } finally { await this.targetChanges.disposePrivateDirectory(dir); }
   }
 
   private async promote(scopeId: string, base: string, taskIds: string[], intent: NonNullable<TransactionJournalEntry['provisional']>): Promise<IntegratedReceipt> {
     // Even a no-op can add a receipt and change what the next promotion must verify.
     this.revision++;
     await this.assertCanonicalTargetSafe(scopeId);
-    if (this.requireOpenEpoch(intent).integratedTreeOid !== base) throw new RecoveryAnchorIntegrityError('Durable integration base changed.');
+    const open = this.requireOpenEpoch(intent);
+    if (open.integratedTreeOid !== base) throw new RecoveryAnchorIntegrityError('Durable integration base changed.');
+    const native = this.targetChanges.nativeGit;
+    if (native) {
+      const tip = await native.currentEpoch();
+      if (!tip || tip.commit !== open.gitIntegratedCommit || tip.generation !== open.gitGeneration || tip.tree !== base ||
+          tip.epoch !== intent.epochIndex || tip.plan !== intent.planFingerprint) throw new RecoveryAnchorIntegrityError('Git integration head differs from its checkpoint. Resume to reconcile receipts.');
+      const entry: TransactionJournalEntry = {
+        version: 2, scopeId, status: 'accepted', createdAt: new Date().toISOString(), taskIds: [...taskIds],
+        baselineTree: base, candidateTree: intent.intendedTree, provisional: intent,
+        changedPaths: (await this.targetChanges.diffTrees(base, intent.intendedTree)).allChanged,
+        gitFingerprint: await this.targetChanges.captureGitMetadataFingerprint(),
+        ...(intent.executionRefs[0] ? { completionRef: intent.executionRefs[0], executionScopePrefix: intent.executionRefs[0].executionId } : {}),
+      };
+      const promoted = await native.integrate(tip, entry);
+      return checkpointProvisionalAcceptance(this.checkpoint, entry, promoted.commit);
+    }
     await this.targetChanges.preflightTransition(base, intent.intendedTree);
     const ref = intent.executionRefs[0];
     const wal = await this.targetChanges.begin(scopeId, {
@@ -545,6 +584,11 @@ export class SingleWriterIntegrator {
   }
 
   private async assertCanonicalTargetSafe(scopeLabel: string): Promise<void> {
+    if (this.targetChanges.nativeGit) {
+      const open = this.checkpoint.getState().openEpochRecovery;
+      if (open?.gitFingerprint) await this.targetChanges.assertGitMetadataUnchanged(scopeLabel, open.gitFingerprint);
+      return;
+    }
     if (await this.targetChanges.hasStagedGitChanges()) {
       throw new RecoveryAnchorIntegrityError(
         `Refusing single-writer integration (${scopeLabel}): target Git repository has staged changes.`,

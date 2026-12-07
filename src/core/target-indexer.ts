@@ -243,7 +243,7 @@ export class TargetIndexer {
         this.scipFresh = false;
         throw error;
       }
-      this.scipFresh = useScip;
+      this.scipFresh = false;
       await this.markBuildComplete(
         !this.built
           ? `Target index initial build (triggered by ${files.length} file(s))`

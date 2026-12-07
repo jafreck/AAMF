@@ -21,6 +21,7 @@ import { ReportGenerator } from '../../../src/observability/report-generator.js'
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
 import { buildPhase4Subflow, computePhase4RunnerOptions } from '../../../src/flow/steps/migration.js';
 import { MigrationRuntime } from '../../../src/core/runtime.js';
+import { NativeGitRun } from '../../../src/core/native-git-run.js';
 import { buildSyncEpochFlow, SYNC_EPOCH_FLOW_ID, type Epoch } from '../../../src/flow/steps/phase4-sync-epoch.js';
 import { RoutingBudgetTracker } from '../../../src/flow/steps/shared.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
@@ -276,7 +277,8 @@ async function resumeThroughStartup(fx: Fixture, resume: 'integrated' | 'epoch')
 }
 
 describe('Phase 4 opt-in ready-dag scheduler', () => {
-  it.each(['passes', 'migrator widened scope', 'mismatched confirmation', 'unreported write', 'waives', 'failed test', 'still blocked', 'breaks owner'] as const)(
+  it.each(['passes', ...(process.platform === 'darwin' ? ['passes in native Git' as const] : []),
+    'migrator widened scope', 'mismatched confirmation', 'unreported write', 'waives', 'failed test', 'still blocked', 'breaks owner'] as const)(
     'promotes only an independently confirmed and tested isolated facade repair: %s', { timeout: 25_000 }, async outcome => {
       const owner = { ...makeTask('owner', 'src/owner.rs'), compilationUnit: 'core' };
       const consumer = { ...makeTask('consumer', 'src/consumer.rs', ['owner']), compilationUnit: 'core', facadeFiles: ['src/facade.rs'] };
@@ -323,12 +325,28 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
         { id: 'core', name: 'Core', targetPath: 'src', sourceFiles: [], dependsOn: [] },
       ]));
       fx.config.target.testCommand = outcome === 'failed test' ? 'exit 1' : 'test "$(cat src/facade.rs)" = fixed';
+      let native: NativeGitRun | undefined;
+      if (outcome === 'passes in native Git') {
+        native = await NativeGitRun.open({ targetRoot: fx.targetDir, stateDir: fx.ctx.paths.stateDir,
+          projectName: fx.config.projectName, ...fx.config.target.git }, false);
+        fx.config.target.outputPath = native.controlDir;
+        const changes = new TargetChangeSetManager(native.controlDir, fx.ctx.paths.stateDir, fx.ctx.logger, undefined, native);
+        const v = await native.verified();
+        await changes.materializeTreeToDirectory(v.tree, native.controlDir, v.commit);
+        fx.ctx = { ...fx.ctx, targetChanges: changes, contextBuilder: new ContextBuilder(fx.config, fx.ctx.paths.root, fx.ctx.paths),
+          nativeConfinement: { operatorRoot: fx.targetDir, sourceRoot: fx.config.source.path, stateDir: fx.ctx.paths.stateDir,
+            controlDir: native.controlDir, gitDir: native.gitDir } };
+      }
       const flow = await planWithParent(fx, [owner, consumer]);
       const run = new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
-      if (outcome === 'passes') {
+      if (outcome === 'passes' || outcome === 'passes in native Git') {
         expect((await run).status).toBe('completed');
         expect(ownerRechecks).toBeGreaterThan(0);
-        expect(await readFile(join(fx.targetDir, 'src/owner.rs'), 'utf8')).toBe('fixed-owner');
+        expect(await readFile(join(fx.config.target.outputPath, 'src/owner.rs'), 'utf8')).toBe('fixed-owner');
+        if (native) {
+          expect(execFileSync('git', ['show', `${native.verifiedRef}:src/facade.rs`], { cwd: fx.targetDir, encoding: 'utf8' })).toBe('fixed');
+          expect(await readFile(join(fx.targetDir, 'src/facade.rs'), 'utf8')).toBe('original');
+        }
       } else {
         await expect(run).rejects.toThrow({
           'migrator widened scope': /outside declared ownership before repair/, 'mismatched confirmation': /exclusive repair/,

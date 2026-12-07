@@ -6,6 +6,7 @@
  * execution mode flow builder (per-task, wave-barrier, or sync-epoch).
  */
 
+import { nativeTaskGraphDigest } from '../../core/git-task-candidate.js';
 import { join } from 'node:path';
 import {
   defineFlow,
@@ -109,6 +110,14 @@ function sortTasksSccAware(
   return topologicalSort(stripSccInternalDependencies(tasks, sccs));
 }
 
+/** Recovery can publish an accepted seal without ever re-entering the Phase 4 flow builder. */
+export async function assertNativeRecoveryGraph(ctx: MigrationFlowContext): Promise<void> {
+  const graph = await discoverTaskGraph(ctx);
+  if (!graph) throw new RecoveryAnchorIntegrityError('The Git-bound Phase 4 task graph is missing.');
+  await ctx.targetChanges.nativeGit!.assertTaskGraph(nativeTaskGraphDigest(ctx.checkpoint.getState().phase0Fingerprint,
+    sortTasksSccAware(graph.tasks, graph.sccs), await loadCompilationUnits(ctx)));
+}
+
 // ─── Subflow Entry Point ─────────────────────────────────────────────
 
 /**
@@ -162,6 +171,10 @@ export async function buildPhase4Subflow(
   }
   const tasks = discovered!.tasks;
   if (tasks.length === 0) {
+    if (ctx.targetChanges?.nativeGit) {
+      if (ctx.checkpoint.getState().frozenEpochPlan?.length) throw new RecoveryAnchorIntegrityError('The Git-bound Phase 4 task graph is no longer present.');
+      await ctx.targetChanges.nativeGit.bindTaskGraph(nativeTaskGraphDigest(ctx.checkpoint.getState().phase0Fingerprint, tasks, await loadCompilationUnits(ctx)));
+    }
     ctx.logger.warn('No tasks found in task graph');
     // Return an empty flow — the subflow completes immediately as a no-op.
     return defineFlow('phase-4-empty', []);
@@ -206,6 +219,9 @@ export async function buildPhase4Subflow(
   const sortedTasks = sortTasksSccAware(tasks, discovered!.sccs);
   const compilationUnits = await loadCompilationUnits(ctx);
   ctx.phase4TaskGraph = { tasks: sortedTasks, compilationUnits };
+  if (ctx.targetChanges?.nativeGit) {
+    await ctx.targetChanges.nativeGit.bindTaskGraph(nativeTaskGraphDigest(ctx.checkpoint.getState().phase0Fingerprint, sortedTasks, compilationUnits));
+  }
 
   // 3. Build the nested Phase 4 flow
   const executionMode = ctx.config.pipeline.migration.mode;
@@ -284,6 +300,9 @@ export async function buildPhase4Subflow(
     ) {
       const entryTreeOid = await ctx.targetChanges.captureSnapshotTree();
       const entryGitFp = await ctx.targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
+      if (ctx.targetChanges.nativeGit && entryTreeOid !== (await ctx.targetChanges.nativeGit.verified()).tree) {
+        throw new RecoveryAnchorIntegrityError('Phase 4 entry checkout differs from the verified Git branch.');
+      }
       await ctx.checkpoint.recordVerifiedEpochAnchor({
         epochIndex: -1,
         treeOid: entryTreeOid,

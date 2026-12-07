@@ -44,6 +44,7 @@ import {
   coalescePostContractTasks,
   normalizeSourcePath,
   remapTasksFromInterfaceContracts,
+  assertSafeCompilationUnitPaths,
 } from '../../core/task-projector.js';
 import { computeTopologicalLayers, topologicalSort } from '../../execution/task-graph.js';
 import { persistTaskGraphArtifacts, type TaskGraphArtifactRef } from './task-graph.js';
@@ -279,7 +280,7 @@ export async function runPhase3Scaffold(
         resolvedPath: ctx.launcher.getResolvedPath(),
         commandTimeoutMs: ctx.config.execution.commandTimeout || ctx.config.agent.timeout,
         signal: flowCtx.signal,
-      }, ctx.logger);
+      }, ctx.logger, ctx.nativeConfinement);
 
       if (ctx.config.target.buildCommand) {
         ctx.logger.info('Verifying scaffold compiles…');
@@ -663,6 +664,7 @@ export async function buildPhase3ContractsSubflow(
     return defineFlow<MigrationFlowContext>(PHASE3_CONTRACTS_FLOW_ID, []);
   }
 
+  assertSafeCompilationUnitPaths(units);
   const orderedUnits = topologicalSort(
     units.map(unit => ({ ...unit, dependencies: unit.dependsOn })),
   ).map(({ dependencies: _deps, ...unit }): CompilationUnit => unit);

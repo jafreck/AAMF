@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import {
   chmod,
   lstat,
@@ -19,6 +20,7 @@ import { isPathInsideRoot } from '../util/fs.js';
 import { getBuildOutputMarkers, getTargetExcludedDirs } from '../languages/metadata.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
 import type { StubContract } from './stub-contract.js';
+import type { NativeGitRun } from './native-git-run.js';
 import { preflightFileTransition, transitionFiles, TransitionSetupError } from './checked-tree-transition.js';
 
 /** Heavy dependency/cache directories skipped by snapshots and preserved across rollbacks. */
@@ -29,6 +31,11 @@ export const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 const SHADOW_GIT_CONFIG_ARGS = [
+  '-c', `core.hooksPath=${NULL_DEVICE}`,
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.splitIndex=false',
+  '-c', 'core.sparseCheckout=false',
+  '-c', 'core.ignorecase=false',
   '-c', 'core.autocrlf=false',
   '-c', 'core.safecrlf=false',
   '-c', 'core.eol=lf',
@@ -197,7 +204,7 @@ interface JournalInspection {
 
 const uuidPattern = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
 const looseJournalStage = new RegExp(`^\\.tmp-${uuidPattern}$`);
-const namedJournalStage = new RegExp(`^([a-f0-9]{64})-(active|accepted|published)-([a-f0-9]{40})-${uuidPattern}\\.prepared$`);
+const namedJournalStage = new RegExp(`^([a-f0-9]{64})-(active|accepted|published)-([a-f0-9]{40}|[a-f0-9]{64})-${uuidPattern}\\.prepared$`);
 const oldNamedJournalStage = /^([a-f0-9]{64})-(active|accepted|published)\.prepared$/;
 const archivedJournalStage = new RegExp(`^${uuidPattern}\\.abandoned$`);
 
@@ -366,6 +373,8 @@ async function walkManagedTree(
   customPacks: LanguagePackOverrides | undefined,
   relPrefix = '',
   out: ManagedEntry[] = [],
+  tracked?: ReadonlySet<string>,
+  trackedOnly = false,
 ): Promise<ManagedEntry[]> {
   const dirPath = relPrefix ? join(targetRoot, relPrefix) : targetRoot;
   let names: string[];
@@ -381,6 +390,7 @@ async function walkManagedTree(
 
   for (const name of names) {
     const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+    if (trackedOnly && !tracked?.has(relPath)) continue;
     const absPath = join(dirPath, name);
     const stat = await lstat(absPath);
 
@@ -395,8 +405,9 @@ async function walkManagedTree(
     }
 
     if (stat.isDirectory()) {
-      if (isExcludedManagedDir(name, siblingNames, customPacks)) continue;
-      await walkManagedTree(targetRoot, customPacks, relPath, out);
+      const excluded = isExcludedManagedDir(name, siblingNames, customPacks);
+      if (excluded && !tracked?.has(relPath)) continue;
+      await walkManagedTree(targetRoot, customPacks, relPath, out, tracked, trackedOnly || excluded);
     } else if (stat.isSymbolicLink()) {
       out.push({ relPath, absPath, kind: 'symlink', mode: '120000' });
     } else if (stat.isFile()) {
@@ -426,7 +437,7 @@ async function walkManagedTree(
  * Git repository and never touch the target repository's index or refs.
  */
 export class TargetChangeSetManager {
-  private readonly shadowGitDir: string;
+  private readonly objectGitDir: string;
   private readonly journalDir: string;
   private readonly journalStagingDir: string;
   private readonly tempDir: string;
@@ -437,11 +448,12 @@ export class TargetChangeSetManager {
 
   constructor(
     private readonly targetRoot: string,
-    stateDir: string,
+    private readonly stateDir: string,
     private readonly logger: TargetChangeSetLogger,
     private readonly customPacks?: LanguagePackOverrides,
+    readonly nativeGit?: NativeGitRun,
   ) {
-    this.shadowGitDir = join(stateDir, 'shadow-git');
+    this.objectGitDir = nativeGit?.gitDir ?? join(stateDir, 'shadow-git');
     this.journalDir = join(stateDir, 'transaction-journal');
     this.journalStagingDir = join(stateDir, 'transaction-journal-staging');
     this.tempDir = join(stateDir, 'shadow-tmp');
@@ -611,6 +623,8 @@ export class TargetChangeSetManager {
               allowEmpty: false,
             },
       };
+      // The WAL must never be the only reference to an accepted, otherwise collectable gate tree.
+      if (this.nativeGit) await this.nativeGit.attachWorktree(this.targetRoot, candidateTree);
       await this.writeJournal(updated);
       this.logger.info(
         `Durably accepted target transaction ${scopeId} (${diff.allChanged.length} changed path(s), tree=${candidateTree.slice(0, 12)})`,
@@ -754,9 +768,9 @@ export class TargetChangeSetManager {
         const parsed = JSON.parse(raw) as TransactionJournalEntry;
         if (parsed.version === 2 && typeof parsed.scopeId === 'string' &&
           this.journalPath(parsed.scopeId) === join(this.journalDir, file) &&
-          /^[a-f0-9]{40}$/.test(parsed.baselineTree) && uniqueTaskIds(parsed.taskIds) &&
+          /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(parsed.baselineTree) && uniqueTaskIds(parsed.taskIds) &&
           (parsed.status === 'active' || (['accepted', 'published'].includes(parsed.status) &&
-            /^[a-f0-9]{40}$/.test(parsed.candidateTree ?? '')))) {
+            /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(parsed.candidateTree ?? '')))) {
           entries.push(parsed);
         } else {
           throw new Error(`Unsupported journal format in ${file}`);
@@ -824,18 +838,34 @@ export class TargetChangeSetManager {
     }
     // The publisher reconciles pinned ref/index crash states under Git's native lock.
     const pendingPublication = entry.status === 'accepted' && entry.publication?.prepared;
-    if (!pendingPublication) await this.validatePendingGit(entry);
+    if (this.nativeGit) {
+      const verified = await this.nativeGit.verified();
+      if (entry.status === 'published' || verified.commit !== entry.gitFingerprint?.headSha) {
+        const published = await this.nativeGit.verifiedReceipt();
+        const accepted = structuredClone(entry);
+        accepted.status = 'accepted';
+        delete accepted.targetPath;
+        delete accepted.publishedGitFingerprint;
+        if (accepted.publication) delete accepted.publication.publishedCommitSha;
+        if (entry.status === 'active' || !published || !isDeepStrictEqual(accepted, published) ||
+            (entry.status === 'published' && entry.publication?.publishedCommitSha !== verified.commit)) {
+          throw new RecoveryAnchorIntegrityError(`Verified branch changed during ${entry.scopeId}; retaining the transaction.`);
+        }
+      }
+      // This is a disposable gate checkout, never the operator's directory or index.
+      await this.materializeTreeToDirectory(expected, this.targetRoot, expected === verified.tree ? verified.commit : undefined);
+    } else if (!pendingPublication) await this.validatePendingGit(entry);
     const staged = stages?.find(s => s.status === 'accepted');
     if (entry.status === 'active' && entry.provisional) {
       await this.reversePromotion(entry);
-    } else if (entry.status === 'active' && staged?.status === 'accepted') {
+    } else if (!this.nativeGit && entry.status === 'active' && staged?.status === 'accepted') {
       // A prepared accept is NOT acceptance. Its known bytes only explain how
       // to return to the authoritative active WAL's baseline without guessing.
       await this.transitionSnapshotTree(staged.tree, expected, staged.operationId);
     } else if (!pendingPublication && !await this.matchesSnapshotTree(expected)) {
       throw new RecoveryAnchorIntegrityError(
         `Unexpected managed edits during pending ${entry.status} transaction ${entry.scopeId}. ` +
-        `Nothing was overwritten. Back up the target; compare it with tree ${expected} in ${this.shadowGitDir} ` +
+        `Nothing was overwritten. Back up the target; compare it with tree ${expected} in ${this.objectGitDir} ` +
         '(git archive to a separate directory), restore the expected managed files and retry --resume.',
       );
     }
@@ -1080,7 +1110,7 @@ export class TargetChangeSetManager {
   async matchesSnapshotTree(tree: string): Promise<boolean> {
     if (!await this.hasTreeObject(tree)) return false;
     const expected = await this.readTreeEntries(tree);
-    const actual = await walkManagedTree(this.targetRoot, this.customPacks);
+    const actual = await this.managedEntries(this.targetRoot, tree);
     if (expected.size !== actual.length) return false;
     for (const entry of actual) {
       const image = expected.get(entry.relPath);
@@ -1101,7 +1131,7 @@ export class TargetChangeSetManager {
       throw new RecoveryAnchorIntegrityError('Cannot preflight transition: a journaled shadow tree is missing or corrupt.');
     }
     const changed = await this.diffTrees(from, to);
-    try { await preflightFileTransition(this.targetRoot, resolve(this.shadowGitDir, '..'), changed.allChanged); }
+    try { await preflightFileTransition(this.targetRoot, this.stateDir, changed.allChanged); }
     catch (error) { throw new TransitionSetupError(error instanceof Error ? error.message : String(error)); }
   }
 
@@ -1111,7 +1141,7 @@ export class TargetChangeSetManager {
     if (!await this.matchesSnapshotTree(tree)) return false;
     if (!operationId) return true;
     if (!/^[a-f0-9-]{36,64}$/.test(operationId)) return false;
-    const dir = resolve(this.shadowGitDir, '..', 'target-handoffs', operationId);
+    const dir = resolve(this.stateDir, 'target-handoffs', operationId);
     try {
       if (!(await lstat(dir)).isDirectory()) return false;
       return (await readdir(dir)).every(name => name === 'prepared');
@@ -1126,7 +1156,7 @@ export class TargetChangeSetManager {
     const live = new Map<string, TreeEntry>();
     for (const entry of await walkManagedTree(this.targetRoot, this.customPacks)) live.set(entry.relPath, { mode: entry.mode, sha: await this.hashExistingEntry(entry) });
     await transitionFiles({
-      root: this.targetRoot, storage: resolve(this.shadowGitDir, '..'), operationId,
+      root: this.targetRoot, storage: this.stateDir, operationId,
       before: await this.readTreeEntries(from), after: await this.readTreeEntries(to), live,
       readBlob: sha => this.runShadowGit(['cat-file', 'blob', sha]), verify: () => this.matchesSnapshotTree(to),
     });
@@ -1138,7 +1168,7 @@ export class TargetChangeSetManager {
     }
     await this.ensureShadowStore();
     const out = await this.runShadowGit([
-      'diff-tree', '-r', '--no-commit-id', '--name-status', '-z', fromTree, toTree,
+      'diff-tree', '-r', '--no-commit-id', '--name-status', '--no-renames', '--no-textconv', '--no-ext-diff', '-z', fromTree, toTree,
     ]);
     const added: string[] = [];
     const modified: string[] = [];
@@ -1259,31 +1289,49 @@ export class TargetChangeSetManager {
     return this.captureSnapshotTreeFrom(this.targetRoot);
   }
 
+  private async managedEntries(root: string, seed?: string): Promise<ManagedEntry[]> {
+    if (!this.nativeGit) return walkManagedTree(root, this.customPacks);
+    const checkoutTree = await this.nativeGit.assertWorktree(root);
+    const tracked = new Set((await this.readTreeEntries(seed ?? checkoutTree)).keys());
+    const ancestors = new Set(tracked);
+    for (const path of tracked) {
+      for (let parent = dirname(path); parent !== '.' && !ancestors.has(parent); parent = dirname(parent)) ancestors.add(parent);
+    }
+    const entries = await walkManagedTree(root, this.customPacks, '', [], ancestors);
+    const untracked = entries.filter(e => !tracked.has(e.relPath));
+    if (!untracked.length) return entries;
+    const result = await runGitProcess([...SHADOW_GIT_CONFIG_ARGS, 'check-ignore', '--no-index', '-z', '--stdin'], {
+      cwd: root, env: this.buildShadowEnv({ GIT_WORK_TREE: root }), stdin: Buffer.from(untracked.map(e => `./${e.relPath}\0`).join('')),
+    });
+    if (result.exitCode === 1) return entries;
+    if (result.exitCode !== 0) throw new Error(`Could not classify untracked files for Git publication: ${result.stderr}`);
+    const ignored = new Set(result.stdout.toString('utf8').split('\0').map(p => p.replace(/^\.\//, '')));
+    return entries.filter(e => !ignored.has(e.relPath));
+  }
+
   /** Capture any managed working tree directory into the private shadow-Git object store. */
   async captureSnapshotTreeFrom(rootDir: string): Promise<string> {
     if (resolve(rootDir) !== resolve(this.targetRoot)) await this.checkPrivateDirectory(rootDir, false);
     await this.ensureShadowStore();
-    const entries = await walkManagedTree(rootDir, this.customPacks);
+    const entries = await this.managedEntries(rootDir);
     if (entries.length === 0) {
-      return EMPTY_TREE_OID;
+      return this.nativeGit?.emptyTreeOid ?? EMPTY_TREE_OID;
     }
 
     const fileEntries = entries.filter(e => e.kind === 'file');
     const symlinkEntries = entries.filter(e => e.kind === 'symlink');
-    if (resolve(rootDir) !== resolve(this.targetRoot)) {
+    if (this.nativeGit || resolve(rootDir) !== resolve(this.targetRoot)) {
       const files = new Set(fileEntries.map(e => e.relPath));
       for (const entry of symlinkEntries) this.assertPrivateLink(entry.relPath, await readlink(entry.absPath), files);
     }
     const hashed = new Map<string, { mode: ManagedEntry['mode']; sha: string }>();
 
     if (fileEntries.length > 0) {
-      const chunkSize = 500;
+      const chunkSize = 32;
       for (let i = 0; i < fileEntries.length; i += chunkSize) {
         const chunk = fileEntries.slice(i, i + chunkSize);
-        const stdin = chunk.map(e => e.absPath).join('\n') + '\n';
         const out = await this.runShadowGit(
-          ['hash-object', '-w', '--no-filters', '--stdin-paths'],
-          { stdin },
+          ['hash-object', '-w', '--no-filters', '--', ...chunk.map(e => e.absPath)],
         );
         const shas = out.toString('utf-8').trim().split('\n').filter(Boolean);
         if (shas.length !== chunk.length) {
@@ -1327,6 +1375,7 @@ export class TargetChangeSetManager {
 
   /** Restore managed files & supported attributes in targetRoot to match `treeHash`. */
   async restoreSnapshotTree(treeHash: string): Promise<void> {
+    if (this.nativeGit) return this.materializeTreeToDirectory(treeHash, this.targetRoot);
     await this.ensureShadowStore();
     const targetEntries = await this.readTreeEntries(treeHash);
     const currentEntries = await walkManagedTree(this.targetRoot, this.customPacks);
@@ -1398,7 +1447,7 @@ export class TargetChangeSetManager {
   async writeTreeFromEntries(entries: ReadonlyMap<string, TreeEntry>): Promise<string> {
     await this.ensureShadowStore();
     if (entries.size === 0) {
-      return EMPTY_TREE_OID;
+      return this.nativeGit?.emptyTreeOid ?? EMPTY_TREE_OID;
     }
     const sortedPaths = [...entries.keys()].sort();
     await mkdir(this.tempDir, { recursive: true });
@@ -1422,11 +1471,8 @@ export class TargetChangeSetManager {
     }
   }
 
-  /**
-   * Materialize a pinned shadow-Git tree OID into a private managed workspace
-   * directory (never creating a Git worktree or touching the user's .git).
-   */
-  async materializeTreeToDirectory(treeHash: string, destRoot: string): Promise<void> {
+  /** Restore exact managed bytes; Git-native directories must be authenticated linked worktrees. */
+  async materializeTreeToDirectory(treeHash: string, destRoot: string, commit?: string): Promise<void> {
     await this.ensureShadowStore();
     const targetEntries = await this.readTreeEntries(treeHash);
     const files = new Set([...targetEntries].filter(([, e]) => e.mode !== '120000').map(([path]) => path));
@@ -1434,32 +1480,50 @@ export class TargetChangeSetManager {
       if (entry.mode === '120000') this.assertPrivateLink(path, (await this.runShadowGit(['cat-file', 'blob', entry.sha])).toString('utf8'), files);
     }
     const destAbs = resolve(destRoot);
-    await this.checkPrivateDirectory(destAbs, true);
-    for (const name of await readdir(destAbs)) await rm(join(destAbs, name), { recursive: true, force: true });
+    if (this.nativeGit) {
+      await this.nativeGit.attachWorktree(destAbs, treeHash, commit);
+    } else await this.checkPrivateDirectory(destAbs, true);
+    for (const name of await readdir(destAbs)) {
+      if (name === '.git' && this.nativeGit) continue;
+      await rm(join(destAbs, name), { recursive: true, force: true });
+    }
 
-    for (const [relPath, desired] of targetEntries) {
-      const absPath = join(destAbs, relPath);
-      const parts = relPath.split('/');
-      if (parts.length > 1) {
-        await mkdir(join(destAbs, ...parts.slice(0, -1)), { recursive: true });
-      }
-      const blob = await this.runShadowGit(['cat-file', 'blob', desired.sha]);
-      if (desired.mode === '120000') {
-        await rm(absPath, { force: true });
-        await symlink(blob.toString('utf-8'), absPath);
-      } else {
-        await writeFile(absPath, blob);
-        if (process.platform !== 'win32') {
-          await chmod(absPath, desired.mode === '100755' ? 0o755 : 0o644);
+    // Raw blobs preserve the certified bytes; checkout filters could rewrite them or execute target code.
+    const entries = [...targetEntries];
+    for (let i = 0; i < entries.length; i += 32) {
+      const batch = entries.slice(i, i + 32);
+      const data = await this.runShadowGit(['cat-file', '--batch'], { stdin: batch.map(([, entry]) => `${entry.sha}\n`).join('') });
+      let offset = 0;
+      for (const [relPath, desired] of batch) {
+        const end = data.indexOf(10, offset);
+        const [oid, type, len] = data.toString('ascii', offset, end).split(' ');
+        const size = Number(len);
+        if (end < 0 || oid !== desired.sha || type !== 'blob' || !Number.isSafeInteger(size) || size < 0 || data[end + 1 + size] !== 10) {
+          throw new RecoveryAnchorIntegrityError(`Malformed Git blob batch for ${relPath}.`);
+        }
+        const blob = data.subarray(end + 1, end + 1 + size);
+        offset = end + 2 + size;
+        const absPath = join(destAbs, relPath);
+        await mkdir(dirname(absPath), { recursive: true });
+        if (desired.mode === '120000') await symlink(blob.toString('utf-8'), absPath);
+        else {
+          await writeFile(absPath, blob, { flag: 'wx' });
+          if (process.platform !== 'win32') await chmod(absPath, desired.mode === '100755' ? 0o755 : 0o644);
         }
       }
     }
   }
 
+  async disposePrivateDirectory(dir: string): Promise<void> {
+    if (this.nativeGit) {
+      await this.nativeGit.removeWorktree(dir);
+    } else await rm(dir, { recursive: true, force: true });
+  }
+
   private async checkPrivateDirectory(dir: string, create: boolean): Promise<void> {
-    const stateRoot = dirname(this.shadowGitDir);
+    const stateRoot = this.stateDir;
     const dest = resolve(dir);
-    if (!['workspaces', 'integrator-verify'].some(name => {
+    if (dest !== this.nativeGit?.controlDir && !['workspaces', 'integrator-verify'].some(name => {
       const root = join(stateRoot, name);
       return dest !== root && isPathInsideRoot(root, dest);
     })) throw new RecoveryAnchorIntegrityError(`Not a private materialization directory: ${dest}`);
@@ -1504,6 +1568,10 @@ export class TargetChangeSetManager {
 
   /** Capture a fingerprint of the target repo's Git metadata (without mutating it). */
   async captureGitMetadataFingerprint(options?: { logicalIndex: boolean }): Promise<TargetGitFingerprint> {
+    if (this.nativeGit) {
+      const point = await this.nativeGit.verified();
+      return { isGitRepo: true, headFile: this.nativeGit.verifiedRef, headSha: point.commit };
+    }
     const gitEntryPath = join(this.targetRoot, '.git');
     let gitDir: string;
     try {
@@ -1551,10 +1619,10 @@ export class TargetChangeSetManager {
 
   /** Verify that a shadow-Git tree OID is valid and exists as a tree object in the shadow store. */
   async hasTreeObject(treeOid: string): Promise<boolean> {
-    if (typeof treeOid !== 'string' || !/^[0-9a-f]{40}$/i.test(treeOid)) {
+    if (typeof treeOid !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(treeOid)) {
       return false;
     }
-    if (treeOid === EMPTY_TREE_OID) {
+    if (treeOid === (this.nativeGit?.emptyTreeOid ?? EMPTY_TREE_OID)) {
       return true;
     }
     const result = await runGitProcess(
@@ -1566,6 +1634,7 @@ export class TargetChangeSetManager {
 
   /** Return whether the target Git repository currently has staged changes in its index. */
   async hasStagedGitChanges(): Promise<boolean> {
+    if (this.nativeGit) return false; // Native publication never reads or writes an operator index.
     const fp = await this.captureGitMetadataFingerprint();
     if (!fp.isGitRepo) return false;
     const staged = await runGitProcess(['--no-optional-locks', '-c', 'core.fsmonitor=false', 'diff', '--cached', '--no-ext-diff',
@@ -1631,12 +1700,13 @@ export class TargetChangeSetManager {
       );
     }
 
-    const headPath = join(this.shadowGitDir, 'HEAD');
+    const headPath = join(this.objectGitDir, 'HEAD');
     try {
       await readFile(headPath, 'utf-8');
     } catch {
-      await mkdir(this.shadowGitDir, { recursive: true });
-      const init = await runGitProcess(['init', '--bare', this.shadowGitDir], {
+      if (this.nativeGit) throw new RecoveryAnchorIntegrityError('The Git repository bound to this run is no longer available.');
+      await mkdir(this.objectGitDir, { recursive: true });
+      const init = await runGitProcess(['init', '--bare', this.objectGitDir], {
         env: this.buildShadowEnv(),
       });
       if (init.exitCode !== 0) {
@@ -1648,10 +1718,14 @@ export class TargetChangeSetManager {
 
   private buildShadowEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     return {
-      ...process.env,
-      GIT_DIR: this.shadowGitDir,
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+      GIT_DIR: this.objectGitDir,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: NULL_DEVICE,
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_ATTR_NOSYSTEM: '1',
+      GIT_NO_REPLACE_OBJECTS: '1',
+      GIT_NO_LAZY_FETCH: '1',
       ...extra,
     };
   }
@@ -1661,7 +1735,7 @@ export class TargetChangeSetManager {
     options: { env?: NodeJS.ProcessEnv; stdin?: Buffer | string } = {},
   ): Promise<Buffer> {
     const result = await runGitProcess(
-      [...SHADOW_GIT_CONFIG_ARGS, ...args],
+      [...SHADOW_GIT_CONFIG_ARGS, ...(this.nativeGit ? ['-c', 'core.fsync=loose-object,reference', '-c', 'core.fsyncMethod=fsync'] : []), ...args],
       {
         env: this.buildShadowEnv(options.env),
         stdin: options.stdin,
@@ -1677,9 +1751,9 @@ export class TargetChangeSetManager {
 
   private async readTreeEntries(treeHash: string): Promise<Map<string, TreeEntry>> {
     const entries = new Map<string, TreeEntry>();
-    if (treeHash === EMPTY_TREE_OID) return entries;
+    if (treeHash === (this.nativeGit?.emptyTreeOid ?? EMPTY_TREE_OID)) return entries;
     const out = await this.runShadowGit(['ls-tree', '-r', '-z', treeHash]);
-    const records = out.toString('utf-8').split('\0');
+    const records = new TextDecoder('utf-8', { fatal: true }).decode(out).split('\0');
     for (const record of records) {
       if (!record) continue;
       const tabIdx = record.indexOf('\t');
@@ -1688,6 +1762,10 @@ export class TargetChangeSetManager {
       const relPath = record.slice(tabIdx + 1);
       const mode = meta[0] as TreeEntry['mode'];
       const sha = meta[2]!;
+      if (this.nativeGit && (meta[1] !== 'blob' || !['100644', '100755', '120000'].includes(mode) ||
+          /[\\:]|\p{Cc}|\p{Cf}/u.test(relPath) || relPath.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))) {
+        throw new UnsupportedTargetEntryError(relPath, 'unsupported Git entry in a private migration checkout');
+      }
       entries.set(relPath, { mode, sha });
     }
     return entries;
@@ -1695,7 +1773,7 @@ export class TargetChangeSetManager {
 
   private async hashExistingEntry(entry: ManagedEntry): Promise<string> {
     const bytes = entry.kind === 'symlink' ? await readlink(entry.absPath, { encoding: 'buffer' }) : await readFile(entry.absPath);
-    return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    return createHash(this.nativeGit?.emptyTreeOid.length === 64 ? 'sha256' : 'sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
   }
 
   private async ensureParentDirsClean(relPath: string): Promise<void> {

@@ -14,7 +14,8 @@
 import { mkdir } from 'node:fs/promises';
 import type { Logger } from '../logging/logger.js';
 import { fileExists } from '../util/fs.js';
-import { spawnWithTimeout } from '../util/process.js';
+import { runTargetCommand } from './run-target-command.js';
+import type { NativeConfinement } from './native-confinement.js';
 import {
   resolveTargetLanguagePack,
   scaffoldGeneric,
@@ -37,6 +38,7 @@ const DEFAULT_SCAFFOLD_COMMAND_TIMEOUT_MS = 300_000;
 export async function generateScaffold(
   options: ScaffoldOptions,
   logger: Logger,
+  nativeConfinement?: NativeConfinement,
 ): Promise<ScaffoldResult> {
   const { outputPath, targetLanguage, compilationUnits, customPacks } = options;
 
@@ -67,7 +69,7 @@ export async function generateScaffold(
       AAMF_TARGET_LANGUAGE: pack.id,
       ...(options.compilationUnitsFile ? { AAMF_COMPILATION_UNITS_FILE: options.compilationUnitsFile } : {}),
     };
-    const proc = await spawnWithTimeout('sh', ['-c', pack.scaffoldCommand], {
+    const proc = await runTargetCommand(nativeConfinement, outputPath, 'sh', ['-c', pack.scaffoldCommand], {
       cwd: outputPath,
       env,
       timeout: options.commandTimeoutMs ?? DEFAULT_SCAFFOLD_COMMAND_TIMEOUT_MS,

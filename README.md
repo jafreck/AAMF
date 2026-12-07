@@ -64,7 +64,7 @@ flowchart LR
       t2["task-2<br/>AST reader"]:::task
     end
 
-    g0{"Quiescent barrier<br/>format · build · lint · test · shadow-Git accept"}:::gate
+    g0{"Quiescent barrier<br/>format · build · lint · test · accept"}:::gate
 
     subgraph epoch1["Epoch 1 (parallel non-overlapping batches)"]
       direction LR
@@ -73,7 +73,7 @@ flowchart LR
       t5["task-5<br/>Planner"]:::task
     end
 
-    g1{"Quiescent barrier<br/>format · build · lint · test · shadow-Git accept"}:::gate
+    g1{"Quiescent barrier<br/>format · build · lint · test · accept"}:::gate
 
     p4done["Accepted tree + target KB updated"]:::done
 
@@ -121,14 +121,16 @@ Migration units are derived deterministically from Lore's indexed symbol graph b
 3. **Compilation-unit projection (Phase 3):** After `migration-planner` defines `compilation-units.json`, AAMF projects target paths, scaffolds the units, and optionally compiles their interfaces. The post-contract pass can combine a task with its direct dependency in the same unit, subject to size, ownership, and cycle checks. It does not merge stub tasks into implementation tasks.
 4. **Incremental target KB (Phases 4–7):** As tasks and epochs are accepted, `TargetIndexer` incrementally indexes `target.outputPath` into `kb-target.db`, served alongside `kb.db` so downstream agents inspect already-migrated target symbols directly.
 
-### Phase 4 Execution Modes & Shadow-Git Transactions
+### Phase 4 execution modes and Git transactions
 
-All target mutations run inside AAMF's shadow-Git transaction engine (`TargetChangeSetManager`), which snapshots the managed baseline tree into a private Git store, validates candidate changes, rolls back cleanly on failure or crash recovery, and separates durable acceptance from optional user-visible Git commits.
+**New Git-enabled ready-DAG runs use one repository: the target's.** Workers start in detached linked worktrees. Saving a worker's output makes generation resumable; it does not release a dependent. After ownership and parity checks, integration advances a private Git ref and releases dependents. After the whole epoch passes its gates, one commit advances the local `migration/<project>-<run-id>` branch. The operator's checkout and index are not scratch space, and AAMF never pushes. `aamf status` reports the branch and the open integration tip. See [running and backing up a Git-native migration](docs/configuration.md#git-native-ready-dag-runs).
+
+Other execution modes and already-started shadow-Git runs keep their existing storage and publication model. Resume does not convert an ongoing migration.
 
 Phase 4 supports two scheduler policies via `pipeline.migration.mode`:
 
 - **`sync-epoch` (default):** Groups consecutive topological levels into epochs (`pipeline.migration.epochs.levelsPerSync`), optionally expanding boundaries to keep compilation units intact (`preferCompilationUnitClosure`). Inside each epoch:
-  1. Snapshot baseline into the shadow-Git store.
+  1. Pin the verified baseline.
   2. Run non-overlapping task batches in parallel (up to `execution.maxParallelAgents`). With `epochs.scheduler: "ready-dag"`, workers prepare and validate private snapshots concurrently. One writer promotes each checked candidate and records its receipt before releasing dependents; if another worker advanced the epoch, the candidate is rechecked on the new base.
   3. At the exclusive quiescent barrier, run minor parity repasses, formatting, build/lint, and tests (every `testEveryNEpochs` epochs and on the final epoch).
   4. On validation failure, run bounded recovery iterations up to `pipeline.migration.epochs.maxConvergenceIterations` (`0` = unlimited).
@@ -230,17 +232,17 @@ Both servers shut down cleanly in a `finally` block when the run finishes or abo
 
 ### Checkpointing, Crash Recovery & Locking
 
-- **Native Cadre snapshots:** Execution state is persisted to `state/checkpoint.json` (with `state/checkpoint.backup.json` fallback) after phase, epoch, and task boundaries. Resume with `npx aamf migrate -c migration.config.json --resume` or restart selectively with `--from-phase N`.
+- **Native Cadre snapshots:** Execution state is persisted to `state/checkpoint.json` (with `state/checkpoint.backup.json` fallback) after phase, epoch, and task boundaries. Resume with `npx aamf migrate -c migration.config.json --resume`. Selective `--from-phase N` resets are available for legacy runs, not Git-bound runs.
 - **Opt-in `ready-dag` intra-epoch scheduler:** Set `pipeline.migration.epochs.scheduler: "ready-dag"` in `sync-epoch` mode to execute tasks via Cadre `concurrentNodes: true` as soon as their in-epoch predecessors integrate (using isolated task workspaces and deterministic single-writer integration) without crossing epoch or compilation-unit gates.
-- **Shadow-Git dual recovery:** Phase 4 pins a verified epoch baseline (at Phase 4 entry and after each finalized epoch) alongside durable integrated receipts inside an open epoch. On resume, `--resume` / `--resume=integrated` (default) retains proven integrated work without prematurely marking tasks complete or publishing Git commits, while `--resume=epoch` abandons only the open epoch and restores the last verified epoch baseline without rewriting user Git history. Accepted/published final epoch transactions always finish publication and checkpointing idempotently before any rollback choice.
-- **Interrupted writes:** Resume never guesses whether an unjournaled edit came from an agent or an operator. If it reports a pending transaction with unexpected files, back up the target, then extract the reported tree **to a separate empty directory** (`git --git-dir="<reported shadow-git>" archive <reported-tree> | tar -x -C <empty-directory>`). Compare paths, modes and links, move your edits to safety and restore the expected managed files before retrying `--resume`. Do not reset/delete the journal or change HEAD. If the journal requires Git publication, resume with publication enabled.
+- **Two resume points:** `--resume` / `--resume=integrated` (default) retains proven integrated tasks and, on native runs, matching saved generations. `--resume=epoch` abandons only the open epoch, not the verified branch. Already accepted final transactions finish publication and checkpointing before either choice.
+- **Legacy shadow-Git recovery and publication:** The following index and working-tree reconciliation rules apply to shadow-Git runs, not to the native delivery branch. Resume never guesses whether an unjournaled edit came from an agent or an operator. If it reports unexpected files, back up the target and extract the reported tree **to a separate empty directory** (`git --git-dir="<reported shadow-git>" archive <reported-tree> | tar -x -C <empty-directory>`). Reconcile the expected managed files before retrying. Do not delete the journal or reset HEAD.
 - A dry run only inspects checkpoints; it never resets them or finishes pending recovery. Checked epoch rewinds require state and target on the same filesystem. Replaced files are retained under `state/target-handoffs/<operation-id>` so even writes through an editor's old file descriptor survive. Inspect and back up displaced files before removing **finished** operation directories while the migration is stopped. Never delete the directory for a pending operation.
 - Git publication compares staged entries (including deletion, blob and mode) to the accepted shadow tree before staging more paths. Rewind checks filesystem compatibility before recording intent and removes only previously managed, now-empty directories when restoring a file in their place.
 - Publication projects accepted blobs into a private index, pins the resulting tree/commit and parent in the WAL, and advances the recorded ref by compare-and-swap. It reconciles only a matching public index under native `index.lock`, not by committing or resetting the shared staging area. An intervening stage/unstage is preserved and blocks acknowledgement until the operator backs up and reconciles it. A crashed lock is reclaimed only if its inode matches the WAL operation’s own token. Custody preflight follows the real directory behind a relocated state path.
 - Acceptance records logical staging (paths, modes, blobs, stages and indexing flags). A cache or encoding refresh alone is safe both before publication intent and before the ref advances; a new stage, unstage, or ref move is not. Legacy WALs without that proof cannot infer equivalence.
 - Each acquisition of `index.lock` uses a new private token. Before ref CAS the WAL authorizes that **specific acquisition** to install an exact before/after index pair. The grant is retired before unlock. A post-CAS retry may acknowledge an already-matching index, but cannot overwrite restored operator staging, even if the retry itself crashes while holding a lock. If the original acquisition was lost or cannot be proven, back up the operator’s index and explicitly stage the pinned tree before resuming.
 - **Isolated integration:** Promotion checks the durable base again after private verification and changes only journaled paths. A later worker cannot replace a prior task’s verified implementation merely by retrying on a fresh tree. Split conflicting writes or use the staged scheduler. Private trees reject unproven symlink referents; canonical snapshots retain the links themselves. Broad repair records a tree, not task completion, and invalidates prior open-epoch proofs for revalidation.
-- **Ready-DAG recovery:** Task retries and their fallback resolver use the same private workspace and no-shell policy. Dependency dispatch requires a durable predecessor receipt; a quarantined root and its blocked descendants are saved before returning to Cadre. Independent integrated workers are not replayed. Post-task retries preserve the epoch’s original publication baseline; build and test repairs await the validation result from their own iteration.
+- **Ready-DAG recovery:** Retries and fallback resolvers use the same private workspace and confinement policy as the original worker. Dependency dispatch requires a durable predecessor receipt; a quarantined root and its blocked descendants are saved before returning to Cadre. Independent integrated workers are not replayed. Post-task retries preserve the epoch’s original publication baseline.
 - The final ready-DAG journal records the exact validated task set and candidate tree. An orphaned task with a nonempty delta requires `--resume=epoch`, rather than publishing its bytes under another task’s receipt. Changes during post-task tests or repair trigger private revalidation on the exact seal candidate, including historical completed tasks whose reads are unbounded. A failed final parity check leaves the WAL active and gives the integrated tree ID for safe operator recovery; no commit is published.
 - Ready-DAG integration wires one immutable candidate for both validation and promotion. A build or verifier that changes managed files blocks integration; excluded caches are fine. Writes that touch previously verified epochs require parity evidence for those tasks on the new tree before dependents can start. Valid shared-file changes can therefore proceed, but conservatively rechecking historical tasks may cost more.
 - A historical `[stubs]` task has unbounded compiler inputs. If its **whole verified tree** changes, ready-DAG requires a pinned external compiler/consumer witness for the original exported signatures (`oracle.stubContractWitnesses`); unchanged owned paths or build success alone do not release a dependent. See [configuration](docs/configuration.md). Staged scheduling is unchanged.

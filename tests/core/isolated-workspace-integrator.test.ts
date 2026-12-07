@@ -8,6 +8,7 @@ import {
   type FrozenEpochPlanEntry,
 } from '../../src/core/checkpoint.js';
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
+import { reusableCandidateTree } from '../../src/core/git-task-candidate.js';
 import { IsolatedWorkspaceManager } from '../../src/core/isolated-workspace.js';
 import { SingleWriterIntegrator, checkpointProvisionalAcceptance, type IntegrationCandidate } from '../../src/core/single-writer-integrator.js';
 import { EpochContractScope } from '../../src/core/epoch-history.js';
@@ -123,6 +124,39 @@ afterEach(async () => {
 });
 
 describe('Isolated task workspaces & single-writer integration', () => {
+  it('rejects a stale file/directory collision before composing a tree or releasing the task', async () => {
+    const fx = await setupFixture();
+    const early = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    const late = await fx.workspaces.createWorkspace('task-b', fx.baseTreeOid);
+    await mkdir(join(early.targetDir, 'pkg'));
+    await writeFile(join(early.targetDir, 'pkg/module'), 'first');
+    await writeFile(join(late.targetDir, 'pkg'), 'second');
+    const integrate = async (id: string, dir: typeof early, path: string) => fx.integrator.integrate({
+      taskId: id, epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid, candidateTreeOid: await dir.captureTree(),
+      executionRefs: [], ownership: { taskId: id, declaredTargetFiles: [path] }, revalidateCombinedTree: async () => ({ ok: true }),
+    });
+    expect((await integrate('task-a', early, 'pkg/module')).status).toBe('integrated');
+    expect(await integrate('task-b', late, 'pkg')).toMatchObject({ status: 'conflict', conflictingPaths: ['pkg'] });
+    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
+    expect(await readFile(join(fx.targetDir, 'pkg/module'), 'utf8')).toBe('first');
+  });
+
+  it('replays only a saved delta over disjoint work, never over a changed ownership preimage', async () => {
+    const { targetDir, baseTreeOid, targetChanges } = await setupFixture();
+    const task = { id: 'a', targetFiles: ['a.rs', 'src/lib.rs'] };
+    await writeFile(join(targetDir, 'a.rs'), 'saved');
+    const saved = { baseCommit: 'base', baseTree: baseTreeOid, tree: await targetChanges.captureSnapshotTree() };
+    await rm(join(targetDir, 'a.rs'));
+    await writeFile(join(targetDir, 'b.rs'), 'sibling');
+    const other = await targetChanges.captureSnapshotTree();
+    const composed = await reusableCandidateTree(targetChanges, targetDir, task, saved, other);
+    expect((await targetChanges.diffTrees(other, composed!)).allChanged).toEqual(['a.rs']);
+    expect((await targetChanges.diffTrees(saved.tree, composed!)).allChanged).toEqual(['b.rs']);
+    await expect(reusableCandidateTree(targetChanges, targetDir, { ...task, targetFiles: ['other'] }, saved, other)).rejects.toThrow(/outside declared/);
+    await writeFile(join(targetDir, 'src/lib.rs'), 'changed by sibling');
+    expect(await reusableCandidateTree(targetChanges, targetDir, task, saved, await targetChanges.captureSnapshotTree())).toBeUndefined();
+  });
+
   it('materializes private target from pinned shadow tree (no .git worktree) and rebases context + strips shared target KB', async () => {
     const fx = await setupFixture();
     const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);

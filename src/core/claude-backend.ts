@@ -10,6 +10,7 @@ import {
 } from '@cadre-dev/framework/runtime';
 import type { AgentResult, ScenarioCapability } from '../agents/types.js';
 import type { ScenarioPromptCatalog } from '../agents/prompt-catalog.js';
+import { withNativeAgentCli, type NativeConfinement } from './native-confinement.js';
 import { assertBackendIsolationEnforceable } from './workspace-isolation.js';
 import {
   type AamfFrameworkInvocation,
@@ -71,11 +72,13 @@ function getClaudeBuiltInTools(capabilityList: readonly ScenarioCapability[]): s
 export class AamfClaudeBackend implements AgentBackend {
   readonly name = 'claude';
   private readonly inner: FrameworkClaudeBackend;
+  private readonly config: BackendRuntimeConfig;
 
   constructor(
     config: BackendRuntimeConfig,
-    logger: BackendLoggerLike,
+    private readonly logger: BackendLoggerLike,
     private readonly catalog: ScenarioPromptCatalog,
+    private readonly nativeConfinement?: NativeConfinement,
   ) {
     const claudeConfig: BackendRuntimeConfig = {
       ...config,
@@ -91,11 +94,12 @@ export class AamfClaudeBackend implements AgentBackend {
         },
       },
     };
+    this.config = claudeConfig;
     this.inner = new FrameworkClaudeBackend(claudeConfig, logger);
   }
 
   async init(): Promise<void> {
-    await this.inner.init();
+    if (!this.nativeConfinement) await this.inner.init();
   }
 
   async invoke(
@@ -106,7 +110,7 @@ export class AamfClaudeBackend implements AgentBackend {
     const agentName = requireAgentName(invocation.agent);
     const scenario = this.catalog.get(agentName);
     const isolation = (invocation as AamfFrameworkInvocation).isolation;
-    if (isolation?.enforced) {
+    if (isolation?.enforced && !this.nativeConfinement) {
       assertBackendIsolationEnforceable({
         backendName: 'claude',
         policy: isolation,
@@ -135,9 +139,24 @@ export class AamfClaudeBackend implements AgentBackend {
       allowedTools,
       disallowedTools: [...CLAUDE_DELEGATION_TOOLS, ...disallowedLoreTools],
       mcpServers,
-      strictMcpConfig: Boolean(mcpServers),
+      strictMcpConfig: Boolean(this.nativeConfinement || mcpServers),
     };
 
+    if (this.nativeConfinement) {
+      return withNativeAgentCli(this.nativeConfinement, {
+        backend: 'claude', agent: agentName, workItemId: invocation.workItemId, canWrite: scenario.capabilities.includes('write'), cwd: worktreePath,
+        contextPath: invocation.contextPath, outputPath: invocation.outputPath, isolation, mcpServers, signal: controls?.signal,
+      }, this.config.agent.claude?.cliCommand ?? 'claude', this.config.environment.extraPath, async cliCommand => {
+        if (isolation) assertBackendIsolationEnforceable({
+          backendName: 'claude', policy: isolation, shellToolsEnabled: scenario.capabilities.includes('execute'), sandboxWrapped: true,
+        });
+        const backend = new FrameworkClaudeBackend({
+          ...this.config, agent: { ...this.config.agent, claude: { ...this.config.agent.claude, cliCommand } },
+        }, this.logger);
+        await backend.init();
+        return backend.invoke(enrichedInvocation, worktreePath, controls);
+      });
+    }
     return this.inner.invoke(enrichedInvocation, worktreePath, controls);
   }
 }

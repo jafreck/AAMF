@@ -37,7 +37,7 @@ import {
 } from '../flow/steps/shared.js';
 import { syncTransactionAddedTargetModules } from '../languages/index.js';
 import { atomicWrite, ensureDir } from '../util/fs.js';
-import { resolveCommandPath, spawnWithTimeout } from '../util/process.js';
+import { resolveTargetCommandPath, runTargetCommand } from './run-target-command.js';
 import type { TransactionCompletionRef } from './target-change-set.js';
 
 export interface OracleVerifyResult {
@@ -161,6 +161,7 @@ export function summarizeOracleDiff(
 }
 
 async function executeOracleCommand(
+  ctx: MigrationFlowContext,
   spec: OracleCommandSpec,
   env: NodeJS.ProcessEnv,
   timeout: number,
@@ -168,12 +169,12 @@ async function executeOracleCommand(
 ): Promise<OracleCommandOutcome> {
   const start = Date.now();
   try {
-    const result = await spawnWithTimeout('sh', ['-c', spec.command], {
+    const result = await runTargetCommand(ctx.nativeConfinement, ctx.config.target.outputPath, 'sh', ['-c', spec.command], {
       cwd: spec.cwd,
       timeout,
       signal,
       env,
-    });
+    }, spec.label === 'capture' && env.AAMF_ORACLE_DIR ? [env.AAMF_ORACLE_DIR] : undefined);
     const passed = result.exitCode === 0 && !result.killed;
     const error = passed
       ? undefined
@@ -239,13 +240,13 @@ export async function runOracleCapture(
   await ensureDir(oracleDir);
   await ensureDir(oracleLogDir);
 
-  const resolvedPath = ctx.launcher.getResolvedPath()
-    ?? await resolveCommandPath(ctx.config.environment);
+  const resolvedPath = await resolveTargetCommandPath(ctx);
   const env = buildOracleEnv(ctx, oracleDir, resolvedPath);
   const timeout = resolveOracleTimeout(ctx);
 
   ctx.logger.info(`Running oracle capture command in ${ctx.config.source.path}: ${command}`);
   const outcome = await executeOracleCommand(
+    ctx,
     { label: 'capture', command, cwd: ctx.config.source.path },
     env,
     timeout,
@@ -302,8 +303,7 @@ export async function runOracleVerify(
   await ensureDir(oracleDir);
   await ensureDir(oracleLogDir);
 
-  const resolvedPath = ctx.launcher.getResolvedPath()
-    ?? await resolveCommandPath(ctx.config.environment);
+  const resolvedPath = await resolveTargetCommandPath(ctx);
   const env = buildOracleEnv(ctx, oracleDir, resolvedPath);
   const timeout = resolveOracleTimeout(ctx);
 
@@ -339,7 +339,7 @@ export async function runOracleVerify(
       };
     }
     ctx.logger.info(`Running oracle ${spec.label} command in ${spec.cwd}: ${spec.command}`);
-    const outcome = await executeOracleCommand(spec, env, timeout, signal);
+    const outcome = await executeOracleCommand(ctx, spec, env, timeout, signal);
     outcomes.push(outcome);
   }
 
@@ -395,8 +395,7 @@ export async function runUnitOracleVerify(
   await ensureDir(oracleDir);
   await ensureDir(oracleLogDir);
 
-  const resolvedPath = ctx.launcher.getResolvedPath()
-    ?? await resolveCommandPath(ctx.config.environment);
+  const resolvedPath = await resolveTargetCommandPath(ctx);
   const env = buildOracleEnv(ctx, oracleDir, resolvedPath, { AAMF_UNIT_ID: unitId });
   const timeout = resolveOracleTimeout(ctx);
 
@@ -427,7 +426,7 @@ export async function runUnitOracleVerify(
     ctx.logger.info(
       `Running oracle ${spec.label} command for unit "${unitId}" in ${spec.cwd}: ${spec.command}`,
     );
-    const outcome = await executeOracleCommand(spec, env, timeout, signal);
+    const outcome = await executeOracleCommand(ctx, spec, env, timeout, signal);
     outcomes.push(outcome);
   }
 
