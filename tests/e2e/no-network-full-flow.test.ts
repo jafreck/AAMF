@@ -159,6 +159,7 @@ describe('deterministic no-network full flow', () => {
     expect((await run(3)).success).toBe(true);
     const tasks: MigrationTask[] = ['A', 'B', 'C'].map((id, i, all) => ({
       id, name: id, compilationUnit: 'core', sourceFiles: ['calculator.py'], targetFiles: [`${id}.ts`], dependencies: i ? [all[i - 1]!] : [],
+      ...(id === 'A' ? { facadeFiles: ['B.ts'] } : {}),
       complexity: 'simple', description: id, knowledgeBaseRef: 'index.md', acceptanceCriteria: [], parityChecks: [],
     }));
     await writeFile(join(paths.artifactsPlanningDir, 'tasks-merged.json'), JSON.stringify(tasks));

@@ -562,4 +562,29 @@ describe('isolated native Git migration', () => {
     await run.integrate(marker, integration(run, marker, 'sha256'));
     expect(await run.integrations((await run.currentEpoch())!)).toHaveLength(1);
   });
+
+  it('persists optional wiringPaths on task receipts, validates subset invariant, and remains compatible with legacy receipts', async () => {
+    const { options, targetRoot } = await fixture();
+    const run = await NativeGitRun.open(options, false);
+    const base = await run.beginEpoch(0, 'plan');
+    const t1 = tree(targetRoot, { 'a.rs': 'pub fn a() {}', 'lib.rs': 'pub mod a;\n' });
+    const legacy = integration(run, base, 'legacy', t1);
+    delete legacy.provisional!.wiringPaths;
+    await run.integrate(base, legacy);
+    const tip1 = (await run.currentEpoch())!;
+
+    const t2 = tree(targetRoot, { 'a.rs': 'pub fn a() {}', 'b.rs': 'pub fn b() {}', 'lib.rs': 'pub mod a;\npub mod b;\n' });
+    const invalidWiring = integration(run, tip1, 'bad', t2);
+    invalidWiring.provisional!.wiringPaths = ['not-changed.rs'];
+    await expect(run.integrate(tip1, invalidWiring)).rejects.toThrow(/inconsistent provisional validation evidence/);
+
+    const wired = integration(run, tip1, 'wired', t2);
+    wired.provisional!.wiringPaths = ['lib.rs'];
+    await run.integrate(tip1, wired);
+    const reopened = await NativeGitRun.open(options, true);
+    const entries = await reopened.integrations((await reopened.currentEpoch())!);
+    expect(entries).toHaveLength(2);
+    expect(entries[0]?.entry.provisional?.wiringPaths).toBeUndefined();
+    expect(entries[1]?.entry.provisional?.wiringPaths).toEqual(['lib.rs']);
+  });
 });

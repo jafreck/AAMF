@@ -2,7 +2,13 @@ import { basename, relative, resolve } from 'node:path';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 import { isProtectedManifestFilename } from '../languages/metadata.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
-import { computeEpochPlanFingerprint, type CheckpointState, type VerifiedEpochAnchor } from './checkpoint.js';
+import {
+  computeEpochPlanFingerprint,
+  type CheckpointState,
+  type IntegratedReceipt,
+  type OpenEpochRecoveryState,
+  type VerifiedEpochAnchor,
+} from './checkpoint.js';
 import { RecoveryAnchorIntegrityError, type TargetChangeSetManager } from './target-change-set.js';
 
 export function historicalTaskIds(state: CheckpointState, epochIndex: number): string[] {
@@ -64,9 +70,82 @@ export async function reusableHistoricalInputs(
   return reusable;
 }
 
+/** Paths in a receipt modified by worker/repair code rather than solely by deterministic runtime module wiring. */
+export function authoredChangedPaths(receipt: Pick<IntegratedReceipt, 'changedPaths' | 'wiringPaths'>): string[] {
+  if (!receipt.wiringPaths?.length) return receipt.changedPaths;
+  const wiring = new Set(receipt.wiringPaths);
+  return receipt.changedPaths.filter(p => !wiring.has(p));
+}
+
+/** Return the contiguous open-epoch receipts transitioning `fromTreeOid -> toTreeOid`, or undefined if unproven. */
+export function receiptsBetweenTrees(
+  open: OpenEpochRecoveryState | undefined,
+  fromTreeOid: string,
+  toTreeOid: string,
+): IntegratedReceipt[] | undefined {
+  if (fromTreeOid === toTreeOid) return [];
+  if (!open || open.integratedTreeOid !== toTreeOid) return undefined;
+  let startIdx = fromTreeOid === open.epochBaselineTreeOid ? 0 : -1;
+  if (startIdx < 0) {
+    for (let i = 0; i < open.receipts.length; i++) {
+      if (open.receipts[i]!.integratedTreeOid === fromTreeOid) startIdx = i + 1;
+    }
+  }
+  if (startIdx < 0) return undefined;
+  const slice = open.receipts.slice(startIdx);
+  let cursor = fromTreeOid;
+  for (const r of slice) {
+    if (r.baseTreeOid !== cursor) return undefined;
+    cursor = r.integratedTreeOid;
+  }
+  return cursor === toTreeOid ? slice : undefined;
+}
+
+/**
+ * Separate deterministic runtime-wired barrel edits from worker/repair-authored changes across a receipt range,
+ * and flag unsafe concurrent drift (repairs, unknown-ownership tasks, or unproven lineage).
+ */
+export function analyzeReceiptDrift(
+  open: OpenEpochRecoveryState | undefined,
+  fromTreeOid: string,
+  toTreeOid: string,
+  delta: readonly string[],
+  contractScope?: EpochContractScope,
+  candidateWiringPaths: readonly string[] = [],
+  candidateAuthoredPaths: readonly string[] = [],
+): { authoredPaths: string[]; wiringOnlyPaths: string[]; hasUnsafeDrift: boolean } {
+  const slice = receiptsBetweenTrees(open, fromTreeOid, toTreeOid);
+  if (slice === undefined) {
+    return { authoredPaths: [...delta], wiringOnlyPaths: [], hasUnsafeDrift: true };
+  }
+  const hasUnsafeDrift = slice.some(
+    r => r.kind !== 'task' || !contractScope || r.taskIds.length === 0 ||
+      r.taskIds.some(id => contractScope.hasUnknownOwnership(id)),
+  );
+  const authoredSet = new Set<string>(candidateAuthoredPaths);
+  const wiredSet = new Set<string>(candidateWiringPaths);
+  for (const r of slice) {
+    if (r.kind === 'task') {
+      for (const p of authoredChangedPaths(r)) authoredSet.add(p);
+      for (const p of r.wiringPaths ?? []) wiredSet.add(p);
+    } else {
+      for (const p of r.changedPaths) authoredSet.add(p);
+    }
+  }
+  const wiringOnlySet = new Set<string>();
+  for (const p of wiredSet) {
+    if (!authoredSet.has(p)) wiringOnlySet.add(p);
+  }
+  const wiringOnlyPaths = [...wiringOnlySet].sort();
+  const authoredPaths = wiringOnlySet.size ? delta.filter(p => !wiringOnlySet.has(p)) : [...delta];
+  return { authoredPaths, wiringOnlyPaths, hasUnsafeDrift };
+}
+
 /** Ownership and DAG edges are positive impact signals, never a claim that verifier reads were bounded. */
 export class EpochContractScope {
   private readonly paths = new Map<string, Set<string>>();
+  private readonly ownedPaths = new Set<string>();
+  private readonly unknownOwnership = new Set<string>();
   private readonly dependencies = new Map<string | symbol, Set<string | symbol>>();
   private readonly dependents = new Map<string | symbol, Set<string | symbol>>();
   private readonly ids: Set<string>;
@@ -85,6 +164,13 @@ export class EpochContractScope {
       this.add(this.dependencies, from, to);
       this.add(this.dependents, to, from);
     };
+    const normalize = (raw: string): string | undefined => {
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.includes('\0')) return undefined;
+      const rel = relative(targetRoot, resolve(targetRoot, trimmed.replaceAll('\\', '/'))).replaceAll('\\', '/').replace(/^\.\//, '');
+      if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || rel === '.git' || rel.startsWith('.git/')) return undefined;
+      return rel;
+    };
     for (const [unit, parents] of upstream) for (const parent of parents) edge(gates.get(unit)!, parent);
     for (const task of tasks) {
       if (task.name.startsWith('[stubs]')) this.stubs.add(task.id);
@@ -94,10 +180,28 @@ export class EpochContractScope {
         edge(gate, task.id);
         for (const parent of upstream.get(task.compilationUnit) ?? []) edge(task.id, parent);
       }
-      for (const path of [...task.targetFiles, ...(task.facadeFiles ?? [])]) {
-        this.add(this.paths, relative(targetRoot, resolve(targetRoot, path.replaceAll('\\', '/'))).replaceAll('\\', '/'), task.id);
+      let ownedCount = 0;
+      for (const path of task.targetFiles) {
+        const rel = normalize(path);
+        if (!rel) continue;
+        ownedCount++;
+        this.ownedPaths.add(rel);
+        this.add(this.paths, rel, task.id);
+      }
+      if (ownedCount === 0) this.unknownOwnership.add(task.id);
+      for (const path of task.facadeFiles ?? []) {
+        const rel = normalize(path);
+        if (rel) this.add(this.paths, rel, task.id);
       }
     }
+  }
+
+  hasUnknownOwnership(id: string): boolean {
+    return !this.ids.has(id) || this.unknownOwnership.has(id);
+  }
+
+  hasUnownedPath(changed: readonly string[]): boolean {
+    return changed.some(path => !this.ownedPaths.has(path.replaceAll('\\', '/').replace(/^\.\//, '')));
   }
 
   prerequisites(id: string): Set<string> {

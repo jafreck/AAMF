@@ -172,7 +172,16 @@ describe('computeEpochs', () => {
 // ─── Sync-Epoch Basic Execution ─────────────────────────────────────────
 
 describe('buildPhase4Subflow — sync-epoch mode', () => {
-  it.each(['passes', 'undeclared peer', 'unreported write', 'waives', 'still blocked', 'test fails'] as const)(
+  it.each([
+    'passes',
+    'edits with scopeReduced then passes',
+    'edits with scopeReduced still blocked',
+    'undeclared peer',
+    'unreported write',
+    'waives without edits',
+    'still blocked',
+    'test fails',
+  ] as const)(
     'handles a confirmed ownership blocker at the exclusive barrier: %s', async outcome => {
       const owner = { ...makeTask('owner'), compilationUnit: 'core' };
       const task = { ...makeTask('consumer', ['owner']), compilationUnit: 'core', facadeFiles: ['src/facade.ts'] };
@@ -200,7 +209,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         }
         if (inv.agent === 'parity-verifier') {
           expect(payload.inlineContextSections?.some(s => s.content.includes(blocker.reason))).toBe(true);
-          if (!repairScope || outcome === 'still blocked') {
+          if (!repairScope || outcome === 'still blocked' || outcome === 'edits with scopeReduced still blocked') {
             return { ...base, extensions: { outputParsed: true, structuredOutput: {
               status: 'completed', parity: 'fail', issues: [issue], ownershipBlocker: blocker,
             } } };
@@ -211,10 +220,15 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           expect(repairScope.map(f => resolve(root, f)).sort()).toEqual(
             [...task.targetFiles, ...owner.targetFiles, blocker.facadeFile].map(f => resolve(root, f)).sort());
           expect(payload.readOnlyContextFiles ?? []).not.toContain(blocker.facadeFile);
-          await writeFile(join(root, blocker.facadeFile), 'wired');
+          if (outcome !== 'waives without edits') {
+            await writeFile(join(root, blocker.facadeFile), 'wired');
+          }
           if (outcome === 'unreported write') await writeFile(join(root, 'src/unowned.ts'), 'unreported');
+          const setsScopeReduced = outcome === 'waives without edits' ||
+            outcome === 'edits with scopeReduced then passes' ||
+            outcome === 'edits with scopeReduced still blocked';
           return { ...base, extensions: { outputParsed: true, structuredOutput: { status: 'completed',
-            outputFiles: [], scopeReduced: outcome === 'waives' } } };
+            outputFiles: [], scopeReduced: setsScopeReduced } } };
         }
         return base;
       }, [owner, task], {
@@ -229,8 +243,9 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         { id: 'core', name: 'Core', targetPath: 'src', sourceFiles: [], dependsOn: [] },
       ]));
       const run = runPhase4(env);
-      if (outcome === 'passes') {
+      if (outcome === 'passes' || outcome === 'edits with scopeReduced then passes') {
         expect((await run).status).toBe('completed');
+        // Independent parity-verifier MUST run both initially and after the repair (never short-circuited by scopeReduced)
         expect(calls.filter(a => a === 'parity-verifier')).toHaveLength(2);
         expect(env.checkpoint.getState().completedTasks).toContain(task.id);
         expect(await readFile(join(root, blocker.facadeFile), 'utf8')).toBe('wired');
@@ -238,13 +253,17 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         await expect(run).rejects.toThrow({
           'undeclared peer': /Undeclared same-unit repair dependency/,
           'unreported write': /unauthorized target change/,
-          waives: /Exclusive repair failed/,
+          'waives without edits': /Exclusive repair failed/,
           'still blocked': /Exclusive repair did not resolve/,
+          'edits with scopeReduced still blocked': /Exclusive repair did not resolve/,
           'test fails': /ownership-repair-test/,
         }[outcome]);
         expect(env.checkpoint.getState().completedTasks).not.toContain(task.id);
         expect(await readFile(join(root, blocker.facadeFile), 'utf8')).toBe('original');
         await expect(readFile(join(root, 'src/unowned.ts'))).rejects.toMatchObject({ code: 'ENOENT' });
+        if (outcome === 'edits with scopeReduced still blocked') {
+          expect(calls.filter(a => a === 'parity-verifier')).toHaveLength(2);
+        }
       }
       expect(calls.filter(a => a === 'code-migrator')).toHaveLength(1);
       expect(calls.filter(a => a === 'parity-failure-resolver')).toHaveLength(outcome === 'undeclared peer' ? 0 : 1);

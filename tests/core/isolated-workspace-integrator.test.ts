@@ -1061,4 +1061,219 @@ describe('Isolated task workspaces & single-writer integration', () => {
     }
     await wsA.cleanup();
   });
+
+  it('scopes in-epoch prior-receipt revalidation via EpochContractScope and passes drift context to revalidateCombinedTree', async () => {
+    const fx = await setupFixture();
+    const scope = new EpochContractScope(
+      [
+        { id: 'task-a', name: 'A', dependencies: [], targetFiles: ['src/a.rs'], facadeFiles: ['src/facade.rs'] },
+        { id: 'task-b', name: 'B', dependencies: [], targetFiles: ['src/b.rs'] },
+        { id: 'task-c', name: 'C', dependencies: [], targetFiles: ['src/facade.rs'] },
+      ],
+      fx.targetDir,
+    );
+    const scopedIntegrator = new SingleWriterIntegrator(fx.targetDir, fx.stateDir, fx.targetChanges, fx.checkpoint, scope);
+
+    // 1. Integrate task-a on baseTreeOid
+    const wsA = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    await writeFile(join(wsA.targetDir, 'src/a.rs'), 'pub fn a() {}\n');
+    const candA = await wsA.captureTree();
+    const resA = await scopedIntegrator.integrate({
+      taskId: 'task-a',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: candA,
+      verifiedWorkerTreeOid: candA,
+      ownership: { taskId: 'task-a', declaredTargetFiles: ['src/a.rs'] },
+      executionRefs: [],
+    });
+    expect(resA.status).toBe('integrated');
+    if (resA.status !== 'integrated') throw new Error('expected integrated');
+    const treeA = resA.newIntegratedTreeOid;
+
+    // 2. Integrate disjoint task-b from stale baseTreeOid:
+    //    - revalidateCombinedTree receives drift context
+    //    - revalidatePriorTask is NOT called on unaffected task-a
+    //    - task-a's receipt preserves its original validatedTreeOid (treeA)
+    const wsB = await fx.workspaces.createWorkspace('task-b', fx.baseTreeOid);
+    await writeFile(join(wsB.targetDir, 'src/b.rs'), 'pub fn b() {}\n');
+    const candB = await wsB.captureTree();
+    let observedCtx: {
+      driftedPaths: readonly string[];
+      wiringOnlyPaths: readonly string[];
+      hasUnsafeConcurrentDrift: boolean;
+      rebasedGeneration: boolean;
+      hasUnknownOwnership: boolean;
+    } | undefined;
+    const priorCheckedOnB: string[] = [];
+    const resB = await scopedIntegrator.integrate({
+      taskId: 'task-b',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: candB,
+      verifiedWorkerTreeOid: candB,
+      ownership: { taskId: 'task-b', declaredTargetFiles: ['src/b.rs'] },
+      executionRefs: [],
+      revalidateCombinedTree: async (_tree, _dir, ctx) => {
+        observedCtx = ctx;
+        return { ok: true };
+      },
+      revalidatePriorTask: async receipt => {
+        priorCheckedOnB.push(...receipt.taskIds);
+        return true;
+      },
+    });
+    expect(resB.status).toBe('integrated');
+    if (resB.status !== 'integrated') throw new Error('expected integrated');
+    expect(observedCtx).toEqual({
+      driftedPaths: ['src/a.rs'],
+      wiringOnlyPaths: [],
+      hasUnsafeConcurrentDrift: false,
+      rebasedGeneration: false,
+      hasUnknownOwnership: false,
+    });
+    expect(priorCheckedOnB).toEqual([]);
+    const receiptAAfterB = fx.checkpoint.getState().openEpochRecovery?.receipts.find(r => r.taskIds.includes('task-a'));
+    expect(receiptAAfterB?.validatedTreeOid).toBe(treeA);
+
+    // 3. Integrate task-c modifying task-a's facadeFile ('src/facade.rs'):
+    //    - revalidatePriorTask IS called for affected task-a, NOT for unaffected task-b
+    //    - task-a's receipt validatedTreeOid advances to treeC while task-b's stays at treeB
+    const treeB = resB.newIntegratedTreeOid;
+    const wsC = await fx.workspaces.createWorkspace('task-c', treeB);
+    await writeFile(join(wsC.targetDir, 'src/facade.rs'), 'pub struct Facade;\n');
+    const candC = await wsC.captureTree();
+    const priorCheckedOnC: string[] = [];
+    const resC = await scopedIntegrator.integrate({
+      taskId: 'task-c',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: treeB,
+      candidateTreeOid: candC,
+      verifiedWorkerTreeOid: candC,
+      ownership: { taskId: 'task-c', declaredTargetFiles: ['src/facade.rs'] },
+      executionRefs: [],
+      revalidatePriorTask: async receipt => {
+        priorCheckedOnC.push(...receipt.taskIds);
+        return true;
+      },
+    });
+    expect(resC.status).toBe('integrated');
+    if (resC.status !== 'integrated') throw new Error('expected integrated');
+    expect(priorCheckedOnC).toEqual(['task-a']);
+    const receiptAAfterC = fx.checkpoint.getState().openEpochRecovery?.receipts.find(r => r.taskIds.includes('task-a'));
+    const receiptBAfterC = fx.checkpoint.getState().openEpochRecovery?.receipts.find(r => r.taskIds.includes('task-b'));
+    expect(receiptAAfterC?.validatedTreeOid).toBe(resC.newIntegratedTreeOid);
+    expect(receiptBAfterC?.validatedTreeOid).toBe(treeB);
+
+    await wsA.cleanup();
+    await wsB.cleanup();
+    await wsC.cleanup();
+  });
+
+  it('fails closed on unknown-ownership prior receipts and flags unsafe concurrent drift in revalidateCombinedTree', async () => {
+    const fx = await setupFixture();
+    const scope = new EpochContractScope(
+      [
+        { id: 'task-a', name: 'Unknown owner', dependencies: [], targetFiles: [] },
+        { id: 'task-b', name: 'Owned B', dependencies: [], targetFiles: ['src/b.rs'] },
+        { id: 'task-c', name: 'Owned C', dependencies: [], targetFiles: ['src/c.rs'] },
+      ],
+      fx.targetDir,
+    );
+    expect(scope.hasUnknownOwnership('task-a')).toBe(true);
+    expect(scope.hasUnknownOwnership('unregistered')).toBe(true);
+    expect(scope.hasUnknownOwnership('task-b')).toBe(false);
+    expect(scope.hasUnownedPath(['src/b.rs'])).toBe(false);
+    expect(scope.hasUnownedPath(['src/unowned.rs'])).toBe(true);
+
+    const scopedIntegrator = new SingleWriterIntegrator(fx.targetDir, fx.stateDir, fx.targetChanges, fx.checkpoint, scope);
+
+    // 1. Unknown-ownership task-a integrates exclusively on baseTreeOid
+    const wsA = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
+    await writeFile(join(wsA.targetDir, 'src/extra.rs'), 'pub fn extra() {}\n');
+    const candA = await wsA.captureTree();
+    const resA = await scopedIntegrator.integrate({
+      taskId: 'task-a',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: candA,
+      verifiedWorkerTreeOid: candA,
+      ownership: { taskId: 'task-a', declaredTargetFiles: [], unknownWritePolicy: 'exclusive-revalidate' },
+      executionRefs: [],
+      revalidateCombinedTree: async () => ({ ok: true }),
+    });
+    expect(resA.status).toBe('integrated');
+
+    // 2. Disjoint task-b started from baseTreeOid before task-a integrated:
+    //    - revalidateCombinedTree MUST see hasUnsafeConcurrentDrift = true
+    //    - revalidatePriorTask MUST still be called for unknown-ownership task-a (validationPaths === undefined)
+    const wsB = await fx.workspaces.createWorkspace('task-b', fx.baseTreeOid);
+    await writeFile(join(wsB.targetDir, 'src/b.rs'), 'pub fn b() {}\n');
+    const candB = await wsB.captureTree();
+    let seenCtx: { driftedPaths: readonly string[]; wiringOnlyPaths: readonly string[]; hasUnsafeConcurrentDrift: boolean } | undefined;
+    const priorChecked: string[] = [];
+    const resB = await scopedIntegrator.integrate({
+      taskId: 'task-b',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: fx.baseTreeOid,
+      candidateTreeOid: candB,
+      verifiedWorkerTreeOid: candB,
+      ownership: { taskId: 'task-b', declaredTargetFiles: ['src/b.rs'] },
+      executionRefs: [],
+      revalidateCombinedTree: async (_tree, _dir, ctx) => {
+        seenCtx = ctx;
+        return { ok: true };
+      },
+      revalidatePriorTask: async receipt => {
+        priorChecked.push(...receipt.taskIds);
+        return true;
+      },
+    });
+    expect(resB.status).toBe('integrated');
+    expect(seenCtx?.hasUnsafeConcurrentDrift).toBe(true);
+    expect(seenCtx?.driftedPaths).toEqual(['src/extra.rs']);
+    expect(priorChecked).toEqual(['task-a']);
+
+    // 3. Broad exclusive repair between task-c's base and head MUST also set hasUnsafeConcurrentDrift = true
+    const baseForC = fx.checkpoint.getState().openEpochRecovery!.integratedTreeOid;
+    const wsC = await fx.workspaces.createWorkspace('task-c', baseForC);
+    await writeFile(join(wsC.targetDir, 'src/c.rs'), 'pub fn c() {}\n');
+    const candC = await wsC.captureTree();
+    await scopedIntegrator.runExclusiveRepair({
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      repairId: 'broad-1',
+      taskIds: ['task-b'],
+      mutate: async dir => {
+        await writeFile(join(dir, 'src/b.rs'), 'pub fn b() -> i32 { 2 }\n');
+      },
+    });
+    let seenRepairCtx: { hasUnsafeConcurrentDrift: boolean; driftedPaths: readonly string[] } | undefined;
+    const resC = await scopedIntegrator.integrate({
+      taskId: 'task-c',
+      epochIndex: 0,
+      planFingerprint: fx.planFp,
+      baseTreeOid: baseForC,
+      candidateTreeOid: candC,
+      verifiedWorkerTreeOid: candC,
+      ownership: { taskId: 'task-c', declaredTargetFiles: ['src/c.rs'] },
+      executionRefs: [],
+      revalidateCombinedTree: async (_tree, _dir, ctx) => {
+        seenRepairCtx = ctx;
+        return { ok: true };
+      },
+    });
+    expect(resC.status).toBe('integrated');
+    expect(seenRepairCtx?.hasUnsafeConcurrentDrift).toBe(true);
+    expect(seenRepairCtx?.driftedPaths).toEqual(['src/b.rs']);
+
+    await wsA.cleanup();
+    await wsB.cleanup();
+    await wsC.cleanup();
+  });
 });

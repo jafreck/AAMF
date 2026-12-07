@@ -118,6 +118,8 @@ export interface IntegratedReceipt {
   integratedTreeOid: string;
   /** Managed paths changed by this receipt (relative to targetRoot). */
   changedPaths: string[];
+  /** Subset of changedPaths modified solely by deterministic runtime module wiring. */
+  wiringPaths?: string[];
   /** Undefined means the verifier's target reads were unbounded, not an empty read set. */
   validationPaths?: string[];
   /** Most recent exact tree on which this task was reverified. */
@@ -1197,6 +1199,7 @@ export class CheckpointManager {
     const normalizedReceipt: IntegratedReceipt = {
       ...receipt,
       changedPaths: [...receipt.changedPaths],
+      ...(receipt.wiringPaths?.length ? { wiringPaths: [...receipt.wiringPaths] } : {}),
       taskIds: [...new Set(receipt.taskIds)],
       executionRefs: receipt.executionRefs.map(ref => ({ ...ref })),
     };
