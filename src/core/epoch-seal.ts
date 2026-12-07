@@ -1,5 +1,6 @@
 import { computeEpochPlanFingerprint, type CheckpointState, type OpenEpochRecoveryState } from './checkpoint.js';
 import { RecoveryAnchorIntegrityError, type TransactionJournalEntry } from './target-change-set.js';
+import { requireHistoricalProof } from './epoch-history.js';
 
 export function requireCleanReceiptLineage(open: OpenEpochRecoveryState, excluded: ReadonlySet<string>): void {
   if (open.receipts.some(r => r.kind === 'task' && (r.stale || r.taskIds.some(id => excluded.has(id))) && r.baseTreeOid !== r.integratedTreeOid)) {
@@ -33,6 +34,8 @@ export function validateRecoveredEpoch(state: CheckpointState, entry: Transactio
   }
   if (open.epochIndex !== epoch || open.planFingerprint !== seal.planFingerprint || open.integratedTreeOid !== seal.integratedTreeOid) fail();
   requireCleanReceiptLineage(open, quarantined);
+  const history = requireHistoricalProof(state, epoch);
+  if (seal.integratedTreeOid !== seal.candidateTreeOid && history.some(id => !seal.reverifiedTaskIds.includes(id))) fail();
   for (const proof of seal.receipts) {
     if (!open.receipts.some(r => r.kind === 'task' && !r.stale && r.epochIndex === epoch && r.planFingerprint === seal.planFingerprint &&
         r.receiptId === proof.receiptId && r.taskIds.includes(proof.taskId))) fail();

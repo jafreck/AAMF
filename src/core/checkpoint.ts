@@ -144,6 +144,7 @@ export interface VerifiedEpochAnchor {
 
 /** Durable integrated state for the currently open (unverified, unpublished) Phase 4 epoch. */
 export interface OpenEpochRecoveryState {
+  historicalValidation?: { treeOid: string; taskIds: string[] };
   rewindPending?: boolean;
   rewindOperationId?: string;
   eligibilityAtStart?: {

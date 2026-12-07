@@ -278,6 +278,88 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(gitCommitCount(fx.targetDir)).toBe(2);
   });
 
+  it.each(['managed-binding', 'excluded-cache'])('binds combined build and parity to the exact promoted tree (%s)', { timeout: 25_000 }, async output => {
+    const tasks = [makeTask('A', 'src/flag.ts'), makeTask('B', 'src/api.ts'), makeTask('D', 'src/child.ts', ['A', 'B'])];
+    const bStarted = Promise.withResolvers<void>(), aIntegrated = Promise.withResolvers<void>();
+    const dispatched: string[] = [];
+    const fx = await createFlowContext({ scheduler: 'ready-dag', gitEnabled: false, onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') {
+        dispatched.push(inv.workItemId);
+        const dir = privateDir(inv, fx.targetDir);
+        if (inv.workItemId === 'A') await bStarted.promise;
+        if (inv.workItemId === 'B') bStarted.resolve();
+        await writeFile(join(dir, tasks.find(t => t.id === inv.workItemId)!.targetFiles[0]!), inv.workItemId);
+        if (inv.workItemId === 'D') expect(await readFile(join(dir, 'src/binding.ts'), 'utf8')).toBe('old binding');
+      } else if (inv.agent === 'parity-verifier' && inv.workItemId === 'B') await aIntegrated.promise;
+      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+    } });
+    await writeFile(join(fx.targetDir, 'src/binding.ts'), 'old binding');
+    fx.config.target.buildCommand = output === 'managed-binding' ? 'printf generated > src/binding.ts' : 'mkdir -p node_modules/generated && printf cache > node_modules/generated/binding';
+    const save = fx.checkpoint.recordIntegratedReceipt.bind(fx.checkpoint);
+    vi.spyOn(fx.checkpoint, 'recordIntegratedReceipt').mockImplementation(async (r, opts) => {
+      await save(r, opts); if (r.taskIds.includes('A')) aIntegrated.resolve();
+    });
+    const run = new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
+    if (output === 'managed-binding') {
+      await expect(run).rejects.toThrow(/Combined-tree build changed managed files for B/);
+      expect(dispatched).not.toContain('D');
+      expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['A']);
+      expect(await fileExists(join(fx.targetDir, 'src/api.ts'))).toBe(false);
+    } else {
+      expect((await run).status).toBe('completed');
+      expect(dispatched).toContain('D');
+    }
+    expect(await readFile(join(fx.targetDir, 'src/binding.ts'), 'utf8')).toBe('old binding');
+  });
+
+  it('revalidates a prior epoch before releasing a shared-file successor, including accepted-WAL resume', { timeout: 25_000 }, async () => {
+    const tasks = [{ ...makeTask('A', 'src/api.ts'), compilationUnit: 'prior' },
+      { ...makeTask('B', 'src/api.ts', ['A']), compilationUnit: 'next' },
+      { ...makeTask('D', 'src/d.ts', ['A', 'B']), compilationUnit: 'next' }];
+    let preserve = false;
+    const dispatched: string[] = [], historicalChecks: string[] = [];
+    const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
+      if (inv.agent === 'code-migrator') {
+        const dir = privateDir(inv, fx.targetDir);
+        dispatched.push(inv.workItemId);
+        if (inv.workItemId === 'D') {
+          expect(await readFile(join(dir, 'src/api.ts'), 'utf8')).toBe('A+B');
+          await writeFile(join(dir, 'src/d.ts'), 'D');
+        } else await writeFile(join(dir, 'src/api.ts'), inv.workItemId === 'A' ? 'A' : preserve ? 'A+B' : 'B');
+      } else if (inv.agent === 'parity-verifier') {
+        const bytes = await readFile(join(privateDir(inv, fx.targetDir), 'src/api.ts'), 'utf8');
+        if (inv.workItemId === 'A') historicalChecks.push(bytes);
+        return makeSuccessAgentResult(inv, { status: 'completed', parity: inv.workItemId === 'A' && !bytes.includes('A') ? 'fail' : 'pass', issues: [], summary: 'exact API checked' });
+      }
+      return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+    } });
+    fx.config.pipeline.migration.epochs.levelsPerSync = 1;
+    const run = async () => new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
+    await expect(run()).rejects.toThrow(/Historical task A failed validation/);
+    expect(fx.checkpoint.getState().frozenEpochPlan?.map(ep => ep.taskIds)).toEqual([['A'], ['B', 'D']]);
+    expect(fx.checkpoint.getState().completedTasks).toEqual(['A']);
+    expect(await readFile(join(fx.targetDir, 'src/api.ts'), 'utf8')).toBe('A');
+    expect(dispatched).toEqual(['A', 'B']);
+    preserve = true;
+    await fx.checkpoint.load(fx.config.projectName);
+    const accept = fx.targetChanges.accept.bind(fx.targetChanges);
+    const stop = vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (...args) => {
+      const result = await accept(...args); if (args[0] === 'phase-4-epoch-1-task-B') throw new Error('crash after validated shared write'); return result;
+    });
+    await expect(run()).rejects.toThrow(/crash after validated shared write/);
+    stop.mockRestore();
+    const pending = (await fx.targetChanges.inspectPending())!;
+    expect(pending.provisional?.historicalTaskIds).toEqual(['A']);
+    await resumeThroughStartup(fx, 'integrated');
+    await fx.checkpoint.load(fx.config.projectName);
+    expect(fx.checkpoint.getState().openEpochRecovery?.historicalValidation).toEqual({ treeOid: pending.candidateTree, taskIds: ['A'] });
+    expect((await run()).status).toBe('completed');
+    expect(dispatched).toEqual(['A', 'B', 'B', 'D']);
+    expect(historicalChecks).toContain('B');
+    expect(historicalChecks).toContain('A+B');
+    expect(gitCommitCount(fx.targetDir)).toBe(3);
+  });
+
   it('recovers only the validated closure set after planner binding, quarantine and a crash following final WAL acceptance', { timeout: 20_000 }, async () => {
     const tasks = [makeTask('good', 'src/good.rs'), makeTask('bad', 'src/bad.rs')];
     const fx = await createFlowContext({ scheduler: 'ready-dag', onTaskExhaustion: 'quarantine', onLaunch: async inv => {

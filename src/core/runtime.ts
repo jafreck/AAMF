@@ -342,6 +342,12 @@ export class MigrationRuntime {
         this.logger,
       );
       const pending = await startupTargetChanges.inspectPending();
+      if (!pending && this.resume && this.resumeMode === 'epoch') {
+        const previous = await this.checkpoint.peek();
+        const from = previous?.openEpochRecovery?.integratedTreeOid ?? previous?.acceptedWorkingTreeOid;
+        const to = previous?.verifiedEpochAnchor?.treeOid ?? previous?.openEpochRecovery?.epochBaselineTreeOid ?? previous?.epochBaselineTreeOid;
+        if (from && to) await startupTargetChanges.preflightTransition(from, to);
+      }
       if ((!this.resume || impliedResume) && (await this.checkpoint.peek())?.openEpochRecovery?.rewindPending) {
         throw new RecoveryAnchorIntegrityError('Pending epoch rewind; finish with --resume before starting fresh or resetting.');
       }
@@ -1548,6 +1554,7 @@ export class MigrationRuntime {
         const planEpochTasks = frozenPlan?.find(e => e.index === openEpoch.epochIndex)?.taskIds ?? [];
         const openEpochTaskIds = [...new Set([...planEpochTasks, ...openEpoch.integratedTaskIds])];
         const extraPrefixes = openEpoch.receipts.flatMap(r => r.executionRefs.map(ref => ref.executionId));
+        await ctx.targetChanges.preflightTransition(openEpoch.integratedTreeOid, baselineOid);
         openEpoch.rewindPending = true;
         openEpoch.rewindOperationId ??= randomUUID();
         await this.checkpoint.save(state);
@@ -1646,6 +1653,7 @@ export class MigrationRuntime {
           );
         }
         const targetEpochIndex = legacyOpenEpochIndex ?? ((verifiedAnchor?.epochIndex ?? -1) + 1);
+        await ctx.targetChanges.preflightTransition(expectedTree, baselineOid);
         state.openEpochRecovery = {
           epochIndex: targetEpochIndex, planFingerprint: currentPlanFingerprint ?? verifiedAnchor?.planFingerprint ?? '',
           epochBaselineTreeOid: baselineOid, integratedTreeOid: expectedTree,
