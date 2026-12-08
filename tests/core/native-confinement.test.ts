@@ -11,6 +11,7 @@ import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
 import type { AgentInvocation } from '../../src/agents/types.js';
 import { AgentLauncher } from '../../src/core/agent-launcher.js';
 import {
+  linuxLandlockTcpArgs,
   makeTreeRemovable,
   nativeBubblewrapArgs,
   nativeMacSandboxProfile,
@@ -94,8 +95,10 @@ console.log(process.argv.includes('--append-system-prompt') ? JSON.stringify({ty
 const linuxNamespaces = process.platform === 'linux' && ['arm64', 'x64'].includes(process.arch) &&
   spawnSync('/usr/bin/bwrap', ['--unshare-all', '--unshare-user', '--disable-userns', '--ro-bind', '/', '/', '--', '/usr/bin/true']).status === 0;
 const runProcesses = process.platform === 'darwin' || linuxNamespaces;
-const runAgents = process.platform === 'darwin' || (linuxNamespaces && spawnSync('/usr/bin/setpriv',
-  ['--no-new-privs', '--landlock-access', 'net:bind-tcp,connect-tcp', '--landlock-rule', 'net-port:connect-tcp:443', '--', '/usr/bin/true']).status === 0);
+const runAgents = process.platform === 'darwin' || (linuxNamespaces && (() => {
+  const [cmd, ...args] = linuxLandlockTcpArgs([443]);
+  return spawnSync(cmd!, [...args, '/usr/bin/true']).status === 0;
+})());
 describe('Git-native process boundary', () => {
   it.runIf(runAgents).each(['copilot', 'claude-code'] as const)('runs the real %s host-spawn adapter and confines its shell children', async runtime => {
     const fx = await fixture();
@@ -357,12 +360,16 @@ fs.writeFileSync('ready',JSON.stringify({home:process.env.HOME,pid:child.pid}));
     expect(args).toContain('--disable-userns');
     expect(args).not.toContain('--share-net');
     expect(args.slice(args.indexOf('--bind'))).toEqual(['--bind', worker, worker, '--bind', '/scratch', '/scratch',
-      '--ro-bind', marker, marker, '--']);
+      '--ro-bind', marker, marker, '--remount-ro', '/', '--']);
     const online = nativeBubblewrapArgs({ read: [], dirs: [], files: [], readOnlyFiles: [] }, [4091]);
     expect(online).toContain('--share-net');
-    expect(online.slice(online.indexOf('/usr/bin/setpriv'))).toEqual(['/usr/bin/setpriv', '--no-new-privs',
-      '--landlock-access', 'net:bind-tcp,connect-tcp', '--landlock-rule', 'net-port:connect-tcp:53',
-      '--landlock-rule', 'net-port:connect-tcp:443', '--landlock-rule', 'net-port:connect-tcp:4091', '--']);
+    const landlockIdx = online.indexOf('/usr/bin/python3');
+    expect(landlockIdx).toBeGreaterThan(-1);
+    expect(online.slice(landlockIdx, landlockIdx + 4)).toEqual(['/usr/bin/python3', '-I', '-B', '-c']);
+    expect(online[landlockIdx + 4]).toContain('(53,443,4091,)');
+    expect(online[landlockIdx + 4]).toContain('444');
+    expect(online[landlockIdx + 4]).toContain('445');
+    expect(online[landlockIdx + 4]).toContain('446');
   });
 
   it('grants macOS SecurityServer trust-root lookup only to online agents, never offline commands', () => {

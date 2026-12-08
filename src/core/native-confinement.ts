@@ -466,6 +466,26 @@ export function nativeMacSandboxProfile(paths: SandboxPaths, agentPorts?: readon
   return rules.join('\n');
 }
 
+/** Enforce kernel Landlock ABI v4 TCP port rules without depending on util-linux 2.42+ setpriv. */
+export function linuxLandlockTcpArgs(agentPorts: readonly number[]): string[] {
+  const ports = [...new Set([53, 443, ...agentPorts])];
+  for (const port of ports) requireSafe(Number.isInteger(port) && port >= 1 && port <= 65_535, `invalid TCP port ${port}`);
+  const script = [
+    'import ctypes,os,struct,sys',
+    'c=ctypes.CDLL(None,use_errno=True);c.syscall.restype=ctypes.c_long',
+    'def k(n,*a):',
+    ' r=c.syscall(ctypes.c_long(n),*a)',
+    ' if r<0:sys.exit(f"landlock syscall {n}: {os.strerror(ctypes.get_errno())}")',
+    ' return r',
+    'if c.prctl(ctypes.c_int(38),ctypes.c_ulong(1),ctypes.c_ulong(0),ctypes.c_ulong(0),ctypes.c_ulong(0))<0:sys.exit(f"prctl: {os.strerror(ctypes.get_errno())}")',
+    'attr=ctypes.create_string_buffer(struct.pack("<QQ",0,3),16)',
+    'fd=k(444,attr,ctypes.c_size_t(16),ctypes.c_uint32(0))',
+    `for p in (${ports.join(',')},):k(445,ctypes.c_int(fd),ctypes.c_uint32(2),ctypes.create_string_buffer(struct.pack("<QQ",2,p),16),ctypes.c_uint32(0))`,
+    'k(446,ctypes.c_int(fd),ctypes.c_uint32(0));os.close(fd);os.execv(sys.argv[1],sys.argv[1:])',
+  ].join('\n');
+  return ['/usr/bin/python3', '-I', '-B', '-c', script];
+}
+
 /** Only provider CLIs get networking; the kernel must enforce TCP port restrictions before exec. */
 export function nativeBubblewrapArgs(paths: SandboxPaths, agentPorts?: readonly number[]): string[] {
   const args = ['--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent', '--new-session', '--cap-drop', 'ALL'];
@@ -476,17 +496,14 @@ export function nativeBubblewrapArgs(paths: SandboxPaths, agentPorts?: readonly 
   args.push('--proc', '/proc', '--dev', '/dev');
   for (const path of [...paths.dirs, ...paths.files]) args.push('--bind', path, path);
   for (const file of paths.readOnlyFiles) args.push('--ro-bind', file, file);
-  args.push('--');
-  if (agentPorts) {
-    args.push('/usr/bin/setpriv', '--no-new-privs', '--landlock-access', 'net:bind-tcp,connect-tcp');
-    for (const port of new Set([53, 443, ...agentPorts])) args.push('--landlock-rule', `net-port:connect-tcp:${port}`);
-    args.push('--');
-  }
+  // Make the root tmpfs (and every synthesized ancestor directory) read-only without affecting child --bind mounts.
+  args.push('--remount-ro', '/', '--');
+  if (agentPorts) args.push(...linuxLandlockTcpArgs(agentPorts));
   return args;
 }
 
 // Mount namespaces alone don't prevent connecting to an AF_UNIX socket inode
-// in a read-only mount. Permit only IP and anonymous stream socketpairs; for
+// in a read-only mount. Permit only IP and anonymous stream/seqpacket socketpairs; for
 // online agents Landlock can mediate TCP but NOT UDP/SCTP/raw sockets.
 function linuxSocketFilter(online: boolean): Buffer {
   const arch = process.arch;
@@ -498,7 +515,8 @@ function linuxSocketFilter(online: boolean): Buffer {
   const oneOf = (...values: number[]) => [...values.map((v, i) => eq(v, values.length - i, 0)), deny];
   const stream = [load(24), [0x54, 0, 0, 0xf], ...oneOf(1)]; // args[1] & SOCK_TYPE_MASK
   const socket = [load(16), ...oneOf(2, 10), ...(online ? [...stream, load(32), ...oneOf(0, 6)] : []), allow];
-  const pair = [...stream, allow];
+  // Anonymous socketpairs cannot connect to host AF_UNIX paths; Rust Command::spawn uses SOCK_SEQPACKET (5) on fork+pre_exec.
+  const pair = [load(24), [0x54, 0, 0, 0xf], ...oneOf(1, 5), allow];
   const code = [
     load(4), eq(arch === 'x64' ? 0xc000003e : 0xc00000b7, 1, 0), ret(0x80000000),
     load(0), [0x35, 0, 1, 0x40000000], deny, // exclude the alternate x32 syscall table
@@ -580,8 +598,8 @@ async function prepare(
   requireSafe(mac || process.platform === 'linux', `unsupported platform ${process.platform}`);
   const sandbox = mac ? '/usr/bin/sandbox-exec' : '/usr/bin/bwrap';
   await access(sandbox, constants.X_OK).catch(() => { throw new WorkspaceIsolationError(`Native process confinement requires ${sandbox}`); });
-  if (!mac && agent) await access('/usr/bin/setpriv', constants.X_OK).catch(() => {
-    throw new WorkspaceIsolationError('Native Linux provider access requires setpriv with Landlock TCP rules');
+  if (!mac && agent) await access('/usr/bin/python3', constants.X_OK).catch(() => {
+    throw new WorkspaceIsolationError('Native Linux provider access requires /usr/bin/python3 for Landlock TCP rules');
   });
   const toolDirs = extraPath.map(dir => dir.replace(/^~(?=\/|$)/, homedir()));
   const path = searchPath(toolDirs);
