@@ -124,6 +124,408 @@ mod tests { #[test] fn ok() { assert_eq!(value(), 2); } }
         'pub fn f(a: bool, b: bool) -> bool { a & &b }\n',
       )).toBe(true);
     });
+
+    it('strips safe diagnostic lint-suppression attributes across top-level, impl, trait, enum, struct, and mod boundaries (modeling Epoch 1 files)', () => {
+      // pressure.rs: impl method + top-level pub(crate) functions
+      const pressureBefore = `
+pub struct Mem0Global;
+impl Mem0Global {
+    pub(crate) fn configure(&mut self, limit: usize) -> usize { limit }
+}
+pub(crate) fn free(ptr: usize) -> usize { ptr }
+pub(crate) fn memory_alarm(threshold: i64) -> i64 { threshold }
+`;
+      const pressureAfter = `
+pub struct Mem0Global;
+impl Mem0Global {
+    #[allow(dead_code, reason = "called in epoch 2")]
+    pub(crate) fn configure(&mut self, limit: usize) -> usize { limit }
+}
+#[allow(dead_code, reason = "called in epoch 2")]
+pub(crate) fn free(ptr: usize) -> usize { ptr }
+#[expect(dead_code, reason = r#"called in epoch 3"#)]
+pub(crate) fn memory_alarm(threshold: i64) -> i64 { threshold }
+`;
+      expect(hasProductionCodeChange('crates/engine/src/mem/pressure.rs', pressureBefore, pressureAfter)).toBe(false);
+
+      // guards.rs: lifetime-parameterized impl method
+      const guardsBefore = `
+pub struct MutexGuard<'a>(&'a u8);
+impl<'a> MutexGuard<'a> {
+    pub(crate) fn try_enter(&self) -> bool { true }
+}
+`;
+      const guardsAfter = `
+pub struct MutexGuard<'a>(&'a u8);
+impl<'a> MutexGuard<'a> {
+    #[allow(dead_code, reason = "used by future pager epoch")]
+    pub(crate) fn try_enter(&self) -> bool { true }
+}
+`;
+      expect(hasProductionCodeChange('crates/engine/src/os/guards.rs', guardsBefore, guardsAfter)).toBe(false);
+
+      // registry.rs: #[derive(Clone, Copy)] enum, enum variant, impl const fn + methods, top-level fn
+      const registryBefore = `
+#[derive(Clone, Copy, std::fmt::Debug, core::cmp::PartialEq)]
+pub(crate) enum MutexKind {
+    Fast,
+    Recursive,
+}
+
+pub(crate) enum MutexHandle {
+    Static(usize),
+    Custom(Box<dyn EngineMutex>),
+    StructVariant { inner: i32, },
+}
+
+pub struct MutexRegistry;
+impl MutexRegistry {
+    pub(crate) const fn new() -> Self { Self }
+    pub(crate) fn init(&mut self) {}
+    pub(crate) fn end(&mut self) {}
+}
+
+pub(crate) fn free(_id: usize) {}
+`;
+      const registryAfter = `
+#[derive(Clone, Copy, std::fmt::Debug, core::cmp::PartialEq)]
+#[allow(dead_code, reason = "future epoch")]
+pub(crate) enum MutexKind {
+    Fast,
+    Recursive,
+}
+
+pub(crate) enum MutexHandle {
+    Static(usize),
+    #[allow(dead_code, reason = "custom mutex registered in epoch 3")]
+    Custom(Box<dyn EngineMutex>),
+    StructVariant {
+        #[allow(dead_code)]
+        inner: i32,
+    },
+}
+
+pub struct MutexRegistry;
+impl MutexRegistry {
+    #[allow(dead_code, reason = "init path")]
+    pub(crate) const fn new() -> Self { Self }
+    #[allow(dead_code, clippy::too_many_arguments,)]
+    pub(crate) fn init(&mut self) {}
+    #[expect(dead_code)]
+    pub(crate) fn end(&mut self) {}
+}
+
+#[allow(dead_code, reason = "cleanup")]
+pub(crate) fn free(_id: usize) {}
+`;
+      expect(hasProductionCodeChange('crates/engine/src/os/registry.rs', registryBefore, registryAfter)).toBe(false);
+
+      // counters.rs: pub(super) impl method, crate/mod inner #![allow], trait items, struct fields, safe coexisting compiler attrs
+      const countersBefore = `
+#[repr(C)]
+#[must_use = "counters"]
+#[non_exhaustive]
+pub struct StatusCounters {
+    pub(super) hits: u64,
+    pub map: HashMap<String, (u32, [u8; 4])>,
+}
+
+impl StatusCounters {
+    #[inline(always)]
+    #[cold]
+    #[track_caller]
+    #[deprecated(note = "old")]
+    #[doc = "snapshot helper"]
+    #[warn(unused_variables)]
+    pub(super) fn snapshot(&self) -> u64 { self.hits }
+}
+
+pub trait Metrics {
+    type Output;
+    const ZERO: u64 = 0;
+    fn read(&self) -> Self::Output;
+    fn reset(&mut self) {}
+}
+
+#[cfg(unix)]
+pub mod nested {
+    pub const LIMIT: usize = 8;
+    pub type Alias = u64;
+    pub static GLOBAL: u64 = 0;
+    pub struct Unit;
+    pub struct Tuple(pub i32);
+    pub fn helper() -> usize { LIMIT }
+}
+`;
+      const countersAfter = `
+#![allow(dead_code)]
+#![expect(unused_imports, reason = "scaffolding")]
+#[repr(C)]
+#[must_use = "counters"]
+#[non_exhaustive]
+#[allow(dead_code)]
+pub struct StatusCounters {
+    #[allow(dead_code, reason = "metrics")]
+    pub(super) hits: u64,
+    #[expect(dead_code)]
+    pub map: HashMap<String, (u32, [u8; 4])>,
+}
+
+impl StatusCounters {
+    #[inline(always)]
+    #[cold]
+    #[track_caller]
+    #[deprecated(note = "old")]
+    #[doc = "snapshot helper"]
+    #[warn(unused_variables)]
+    #[allow(dead_code, reason = "used in diagnostics epoch")]
+    pub(super) fn snapshot(&self) -> u64 { self.hits }
+}
+
+#[allow(dead_code)]
+pub trait Metrics {
+    #[allow(dead_code)]
+    type Output;
+    #[allow(dead_code)]
+    const ZERO: u64 = 0;
+    #[allow(dead_code)]
+    fn read(&self) -> Self::Output;
+    #[expect(dead_code)]
+    fn reset(&mut self) {}
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub mod nested {
+    #![allow(dead_code, reason = "module")]
+    #[allow(dead_code)]
+    pub const LIMIT: usize = 8;
+    #[allow(dead_code)]
+    pub type Alias = u64;
+    #[allow(dead_code)]
+    pub static GLOBAL: u64 = 0;
+    #[allow(dead_code)]
+    pub struct Unit;
+    #[allow(dead_code)]
+    pub struct Tuple(pub i32);
+    #[allow(dead_code)]
+    pub fn helper() -> usize { LIMIT }
+}
+`;
+      expect(hasProductionCodeChange('crates/engine/src/status/counters.rs', countersBefore, countersAfter)).toBe(false);
+    });
+
+    it('fails closed on lint attributes in macros, function bodies, proc-macro/custom-derive items, cfg_attr, malformed args, and real edits', () => {
+      // 1. Inside macro invocations
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub const S: &str = stringify!(fn f() {});\n',
+        'pub const S: &str = stringify!(#[allow(dead_code)] fn f() {});\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'my_macro! { fn f() {} }\n',
+        '#[allow(dead_code)]\nmy_macro! { fn f() {} }\n',
+      )).toBe(true);
+
+      // 2. Inside function / method / default trait method bodies
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub fn f() { let x = 1; }\n',
+        'pub fn f() { #[allow(dead_code)] let x = 1; }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'impl Foo { pub fn f() { let x = 1; } }\n',
+        'impl Foo { pub fn f() { #[allow(dead_code)] let x = 1; } }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub trait T { fn f(&self) { let x = 1; } }\n',
+        'pub trait T { fn f(&self) { #[allow(dead_code)] let x = 1; } }\n',
+      )).toBe(true);
+
+      // 3. Item with unknown / proc-macro outer attribute
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        '#[my_proc_macro]\npub fn f() {}\n',
+        '#[my_proc_macro]\n#[allow(dead_code)]\npub fn f() {}\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        '#[tokio::main]\nasync fn main() {}\n',
+        '#[tokio::main]\n#[allow(dead_code)]\nasync fn main() {}\n',
+      )).toBe(true);
+
+      // 4. Struct / enum with custom derive (proc-macro derive!)
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        '#[derive(MyMacro)]\npub struct S { pub x: i32 }\n',
+        '#[derive(MyMacro)]\n#[allow(dead_code)]\npub struct S { pub x: i32 }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        '#[derive(Clone, Serialize)]\npub enum E { A }\n',
+        '#[derive(Clone, Serialize)]\npub enum E { #[allow(dead_code)] A }\n',
+      )).toBe(true);
+
+      // 5. Members inside proc-macro-annotated impl / struct / enum containers
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        '#[my_proc_macro]\nimpl Foo { pub fn bar() {} }\n',
+        '#[my_proc_macro]\nimpl Foo { #[allow(dead_code)] pub fn bar() {} }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        '#[my_proc_macro]\npub struct S { pub x: i32 }\n',
+        '#[my_proc_macro]\npub struct S { #[allow(dead_code)] pub x: i32 }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'impl Foo { #[my_proc_macro] pub fn bar() {} }\n',
+        'impl Foo { #[my_proc_macro] #[allow(dead_code)] pub fn bar() {} }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub struct S { #[serde(default)] pub x: i32 }\n',
+        'pub struct S { #[serde(default)] #[allow(dead_code)] pub x: i32 }\n',
+      )).toBe(true);
+
+      // 6. cfg_attr, malformed #[allow(...)] args, inner #![allow] inside impl, and non-strippable warn/deny/forbid
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub fn f() {}\n',
+        '#[cfg_attr(feature = "a", allow(dead_code))]\npub fn f() {}\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub fn f() {}\n',
+        '#[allow()]\npub fn f() {}\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub fn f() {}\n',
+        '#[allow(reason = "no lint name")]\npub fn f() {}\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub fn f() {}\n',
+        '#[allow(dead_code, unknown = "x")]\npub fn f() {}\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub fn f() {}\n',
+        '#[allow(dead_code, reason = b"not utf8 str")]\npub fn f() {}\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub fn f() {}\n',
+        '#[allow(foo(bar))]\npub fn f() {}\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'impl Foo { pub fn f() {} }\n',
+        'impl Foo { #![allow(dead_code)] pub fn f() {} }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub fn f() {}\n',
+        '#[deny(dead_code)]\npub fn f() {}\n',
+      )).toBe(true);
+
+      // 7. Real production code edit alongside #[allow(dead_code)] addition MUST be detected
+      expect(hasProductionCodeChange(
+        'src/a.rs',
+        'pub fn f() -> i32 { 1 }\n',
+        '#[allow(dead_code, reason = "ok")]\npub fn f() -> i32 { 2 }\n',
+      )).toBe(true);
+    });
+
+    it('restricts strippable Rust lint names to an explicit benign allowlist (both outer and inner attributes)', () => {
+      // Non-allowlisted / soundness / correctness / catch-all / unknown lints MUST fail closed (true)
+      const disallowedOuter = [
+        '#[allow(unsafe_code)]',
+        '#[expect(unsafe_code)]',
+        '#[allow(unsafe_op_in_unsafe_fn)]',
+        '#[allow(warnings)]',
+        '#[allow(unused)]',
+        '#[allow(unused_must_use)]',
+        '#[allow(improper_ctypes)]',
+        '#[allow(improper_ctypes_definitions)]',
+        '#[allow(arithmetic_overflow)]',
+        '#[allow(unconditional_panic)]',
+        '#[allow(unknown_lints)]',
+        '#[allow(clippy::all)]',
+        '#[allow(clippy::correctness)]',
+        '#[allow(clippy::suspicious)]',
+        '#[allow(clippy::perf)]',
+        '#[allow(clippy::pedantic)]',
+        '#[allow(clippy::restriction)]',
+        '#[allow(clippy::nursery)]',
+        '#[allow(my_custom_lint)]',
+        '#[allow(dead_code, unsafe_code)]',
+        '#[allow(dead_code, clippy::all, reason = "mixed")]',
+      ];
+      for (const attr of disallowedOuter) {
+        expect(
+          hasProductionCodeChange('src/a.rs', 'pub fn f() {}\n', `${attr}\npub fn f() {}\n`),
+          attr,
+        ).toBe(true);
+      }
+
+      const disallowedInner = [
+        '#![allow(warnings)]',
+        '#![allow(unsafe_code)]',
+        '#![expect(unsafe_code)]',
+        '#![allow(unused_must_use)]',
+        '#![allow(clippy::all)]',
+        '#![allow(clippy::correctness)]',
+        '#![allow(my_custom_lint)]',
+      ];
+      for (const attr of disallowedInner) {
+        expect(
+          hasProductionCodeChange('src/lib.rs', 'pub fn f() {}\n', `${attr}\npub fn f() {}\n`),
+          attr,
+        ).toBe(true);
+      }
+
+      // Allowlisted benign diagnostic/scaffolding lints (with optional reason = "...") return false
+      const allowedCases = [
+        '#[allow(dead_code, reason = "epoch 2")]\npub fn f() {}\n',
+        '#[expect(unused_variables, unused_mut, reason = r#"scaffolding"#)]\npub fn f() {}\n',
+        '#[allow(clippy::too_many_arguments, clippy::needless_return)]\npub fn f() {}\n',
+        '#![allow(dead_code, unused_imports, reason = "scaffolding")]\npub fn f() {}\n',
+      ];
+      for (const after of allowedCases) {
+        expect(
+          hasProductionCodeChange('src/a.rs', 'pub fn f() {}\n', after),
+          after,
+        ).toBe(false);
+      }
+    });
+
+    it('fails closed on weak-keyword union! macro invocations while still handling genuine union items', () => {
+      expect(hasProductionCodeChange(
+        'src/u.rs',
+        'union!(foo);\n',
+        '#[allow(dead_code)]\nunion!(foo);\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/u.rs',
+        'union! { a: i32 }\n',
+        '#[allow(dead_code)]\nunion! { #[allow(dead_code)] a: i32 }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/u.rs',
+        'union! { a: i32 }\n',
+        'union! { #[allow(dead_code)] a: i32 }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/u.rs',
+        'pub union MyUnion { pub a: i32, pub b: f32 }\n',
+        '#[allow(dead_code)]\npub union MyUnion { #[allow(dead_code)] pub a: i32, pub b: f32 }\n',
+      )).toBe(false);
+    });
   });
 
   describe('brace-delimited and fail-closed file classification', () => {
@@ -174,12 +576,18 @@ mod tests { #[test] fn ok() { assert_eq!(value(), 2); } }
 
     it('distinguishes dedicated test paths from unowned production files', () => {
       expect(isDedicatedTestPath('crates/core/tests/unit_tests.rs')).toBe(true);
+      expect(isDedicatedTestPath('crates/engine/tests/epoch_1_contracts.rs')).toBe(true);
       expect(isDedicatedTestPath('tests/integration.rs')).toBe(true);
       expect(isDedicatedTestPath('src/foo_test.go')).toBe(true);
       expect(isDedicatedTestPath('src/foo.test.ts')).toBe(true);
       expect(isDedicatedTestPath('src/__tests__/bar.ts')).toBe(true);
       expect(isDedicatedTestPath('src/lib.rs')).toBe(false);
       expect(isDedicatedTestPath('crates/engine/src/helper.rs')).toBe(false);
+      // Rust compiles .rs files under src/ into production code, so NEVER classify them as dedicated test paths
+      expect(isDedicatedTestPath('crates/engine/src/tests/helper.rs')).toBe(false);
+      expect(isDedicatedTestPath('crates/engine/src/foo_test.rs')).toBe(false);
+      expect(isDedicatedTestPath('src/tests/helper.rs')).toBe(false);
+      expect(isDedicatedTestPath('src/foo_test.rs')).toBe(false);
       expect(isDedicatedTestPath('Cargo.toml')).toBe(false);
     });
 

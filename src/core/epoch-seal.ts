@@ -10,6 +10,7 @@ import {
   authoredChangedPaths,
   EpochContractScope,
   historicalProof,
+  isExcludableUnownedTestPath,
   openEpochScopedInputs,
   reusableHistoricalInputs,
   touchesValidationInput,
@@ -92,7 +93,24 @@ export async function validateRecoveredEpoch(
   const semanticPostIntegrationDelta = changedAfterIntegration
     ? await filterSemanticChangedPaths(seal.integratedTreeOid, seal.candidateTreeOid, postIntegrationDelta, inputs.targetChanges)
     : [];
-  const pending = changedAfterIntegration && semanticPostIntegrationDelta.length > 0 ? history.ids : history.deferred;
+  let cachedTasks: MigrationTask[] | undefined;
+  let cachedScope: EpochContractScope | undefined;
+  const ensureScope = async (): Promise<{ tasks: MigrationTask[]; scope: EpochContractScope }> => {
+    if (!cachedTasks || !cachedScope) {
+      cachedTasks = await readJson<MigrationTask[]>(inputs.tasksFile);
+      cachedScope = new EpochContractScope(cachedTasks, inputs.targetRoot, inputs.customPacks, await inputs.loadUnits());
+    }
+    return { tasks: cachedTasks, scope: cachedScope };
+  };
+  const semanticProductionPostDelta = changedAfterIntegration && semanticPostIntegrationDelta.length > 0
+    ? await (async () => {
+        const { scope } = await ensureScope();
+        return semanticPostIntegrationDelta.filter(
+          p => !isExcludableUnownedTestPath(p, scope, open, state.verifiedEpochAnchor),
+        );
+      })()
+    : [];
+  const pending = changedAfterIntegration && semanticProductionPostDelta.length > 0 ? history.ids : history.deferred;
   const remaining = pending.filter(id => !seal.reverifiedTaskIds.includes(id));
   const unvalidatedInEpoch: Array<{ taskId: string; receipt: IntegratedReceipt }> = [];
   for (const proof of seal.receipts) {
@@ -110,21 +128,32 @@ export async function validateRecoveredEpoch(
   if (remaining.length || unvalidatedInEpoch.length || regression) {
     const anchor = state.verifiedEpochAnchor;
     if (remaining.length && !anchor) return fail();
-    const tasks = await readJson<MigrationTask[]>(inputs.tasksFile);
-    const scope = new EpochContractScope(tasks, inputs.targetRoot, inputs.customPacks, await inputs.loadUnits());
+    const { tasks, scope } = await ensureScope();
     const allowedRegressionIds = new Set([...remaining, ...unvalidatedInEpoch.map(u => u.taskId)]);
     const covered = new Set(regression?.taskIds);
     if (regression) {
       const snap = state.subflowCheckpoints?.['phase-4']?.snapshot;
       const output = snap?.executionOutputs[`${snap.flowId}/epoch-${epoch}-test-check`];
-      if (regression.treeOid !== seal.candidateTreeOid || !output || typeof output !== 'object' ||
-          !('success' in output) || output.success !== true ||
-          !('workspaceTestTreeOid' in output) || output.workspaceTestTreeOid !== regression.treeOid ||
-          covered.size !== regression.taskIds.length || regression.taskIds.some(id => !allowedRegressionIds.has(id))) fail();
+      const testCheckAttested = Boolean(
+        output && typeof output === 'object' &&
+        'success' in output && output.success === true &&
+        'workspaceTestTreeOid' in output && output.workspaceTestTreeOid === regression.treeOid,
+      );
+      const sealRecoveryAttested = Boolean(
+        open?.epochIndex === epoch &&
+        open.sealWorkspaceTestTreeOid === regression.treeOid &&
+        open.sealWorkspaceTestTreeOid === seal.candidateTreeOid,
+      );
+      if (
+        regression.treeOid !== seal.candidateTreeOid ||
+        (!testCheckAttested && !sealRecoveryAttested) ||
+        covered.size !== regression.taskIds.length ||
+        regression.taskIds.some(id => !allowedRegressionIds.has(id))
+      ) fail();
     }
     const byId = new Map(tasks.map(t => [t.id, t]));
-    const hasUnownedProductionPostDelta = semanticPostIntegrationDelta.some(
-      p => scope.hasUnownedPath([p]) && !isDedicatedTestPath(p),
+    const hasUnownedProductionPostDelta = semanticProductionPostDelta.some(
+      p => scope.hasUnownedPath([p]),
     );
     if (remaining.length) {
       const anchorDelta = (await inputs.targetChanges.diffTrees(anchor!.treeOid, seal.candidateTreeOid)).allChanged;
@@ -133,7 +162,7 @@ export async function validateRecoveredEpoch(
         ? []
         : (await inputs.targetChanges.diffTrees(anchor!.treeOid, seal.integratedTreeOid)).allChanged;
       const anchorDrift = analyzeReceiptDrift(open, anchor!.treeOid, seal.integratedTreeOid, preSealAnchorDelta, scope);
-      const semanticPostSet = new Set(semanticPostIntegrationDelta);
+      const semanticPostSet = new Set(semanticProductionPostDelta);
       const wiringOnlyFromAnchor = new Set(
         anchorDrift.hasUnsafeDrift
           ? []
@@ -153,8 +182,8 @@ export async function validateRecoveredEpoch(
     }
     const inEpochScopedInputs = openEpochScopedInputs(open, anchor);
     const inEpochDeltas = new Map<string, string[]>();
-    const postAffected = semanticPostIntegrationDelta.length > 0
-      ? scope.affected(semanticPostIntegrationDelta, inEpochScopedInputs)
+    const postAffected = semanticProductionPostDelta.length > 0
+      ? scope.affected(semanticProductionPostDelta, inEpochScopedInputs)
       : new Set<string>();
     for (const { taskId, receipt } of unvalidatedInEpoch) {
       const task = byId.get(taskId);
@@ -163,11 +192,11 @@ export async function validateRecoveredEpoch(
       // If post-integration edits semantically altered this task (or its dependencies/authored paths),
       // it MUST be in reverifiedTaskIds rather than attested solely by workspaceRegression.
       if (
-        semanticPostIntegrationDelta.length > 0 &&
+        semanticProductionPostDelta.length > 0 &&
         (
           postAffected.has(taskId) ||
-          touchesValidationInput(authoredChangedPaths(receipt), semanticPostIntegrationDelta) ||
-          (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, semanticPostIntegrationDelta))
+          touchesValidationInput(authoredChangedPaths(receipt), semanticProductionPostDelta) ||
+          (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, semanticProductionPostDelta))
         )
       ) {
         fail();

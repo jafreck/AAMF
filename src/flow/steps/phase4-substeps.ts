@@ -28,7 +28,7 @@ import { resolveUnitCommandTemplate } from './unit-command.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
 import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
-import { syncTargetModuleTree } from '../../languages/index.js';
+import { syncTargetModuleTree, syncTransactionAddedTargetModules } from '../../languages/index.js';
 import { resolveMigrationPolicy } from '../../config/schema.js';
 import type { IsolatedTaskWorkspace } from '../../core/isolated-workspace.js';
 import type { TreeEntry } from '../../core/target-change-set.js';
@@ -41,6 +41,7 @@ import {
   BudgetExceededError,
   MigrationError,
   TerminalExhaustionError,
+  assertBudgetAvailable,
   checkBudget,
   computeEscalationIncrementalCost,
   buildInvocation,
@@ -275,6 +276,7 @@ export async function rollbackScopeCandidate(
   if (!entry || entry.status !== 'active') return;
   await ctx.targetChanges.rollback(scopeId);
   await invalidateRolledBackTarget(ctx);
+  await ctx.checkpoint.clearSealWorkspaceTestAttestation();
   if (!options?.preserveFlowCheckpoint) {
     await ctx.checkpoint.invalidatePhase4Tasks(
       options?.preserveTaskAccounting ? [] : taskIds.length > 0 ? taskIds : entry.taskIds,
@@ -882,38 +884,108 @@ async function invokeParityVerifier(
   return parityResult;
 }
 
-/** Speculative verification must not replace the canonical task's checkpointed parity result. */
-export async function verifyPrivateParity(
+export interface PrivateParityIssue {
+  severity: 'critical' | 'major' | 'minor';
+  description: string;
+  details: string;
+  sourceLocation: string;
+  targetLocation?: string;
+  suggestedFix?: string;
+}
+
+export interface PrivateParityResult {
+  passed: boolean;
+  issues: PrivateParityIssue[];
+  notes?: string;
+  error?: string;
+}
+
+function normalizeTargetRelativePath(targetRoot: string, rawPath: string): string {
+  const resolvedRoot = resolve(targetRoot);
+  const rel = isAbsolute(rawPath) ? relative(resolvedRoot, rawPath) : rawPath;
+  return rel.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+/**
+ * Speculative verification must not replace the canonical task's checkpointed
+ * parity result. Returns structured parity details so seal recovery can pass
+ * concrete issues to `parity-failure-resolver` when needed.
+ */
+export async function verifyPrivateParityDetailed(
   ctx: MigrationFlowContext,
   task: MigrationTask,
   signal: AbortSignal,
   workspace: IsolatedTaskWorkspace,
   regressionScope?: PrivateParityRegressionScope,
-): Promise<boolean> {
+): Promise<PrivateParityResult> {
   const inlineContextSections: InlineContextSection[] = [];
+  let orderedChangedPaths: string[] = [];
   if (regressionScope) {
+    const ownedPaths = [...task.targetFiles, ...(task.facadeFiles ?? [])]
+      .map(p => normalizeTargetRelativePath(ctx.config.target.outputPath, p))
+      .filter(Boolean);
+    const isTaskOwned = (candidatePath: string): boolean => {
+      const norm = normalizeTargetRelativePath(ctx.config.target.outputPath, candidatePath);
+      return ownedPaths.some(owned => norm === owned || norm.startsWith(`${owned}/`));
+    };
+    const priorityPaths: string[] = [];
+    const otherPaths: string[] = [];
+    for (const p of regressionScope.changedPaths) {
+      if (isTaskOwned(p)) priorityPaths.push(p);
+      else otherPaths.push(p);
+    }
+    orderedChangedPaths = [...priorityPaths, ...otherPaths];
+
     let diffSection = '';
     if (
       regressionScope.previousTreeOid !== regressionScope.currentTreeOid &&
-      regressionScope.changedPaths.length > 0
+      orderedChangedPaths.length > 0
     ) {
       try {
-        const unified = await ctx.targetChanges.diffTreesUnified(
-          regressionScope.previousTreeOid,
-          regressionScope.currentTreeOid,
-          { paths: [...regressionScope.changedPaths], maxBytes: 24_000 },
-        );
-        if (unified.diff.trim().length > 0) {
-          diffSection = `\n\nUnified diff of post-verification changes:\n\`\`\`diff\n${unified.diff}\n\`\`\`` +
-            (unified.truncated ? '\n(Diff truncated — inspect modified files directly if needed.)' : '');
+        const MAX_DIFF_BYTES = 24_000;
+        const diffParts: string[] = [];
+        let truncated = false;
+        let remainingBytes = MAX_DIFF_BYTES;
+
+        if (priorityPaths.length > 0) {
+          const primary = await ctx.targetChanges.diffTreesUnified(
+            regressionScope.previousTreeOid,
+            regressionScope.currentTreeOid,
+            { paths: priorityPaths, maxBytes: remainingBytes },
+          );
+          if (primary.diff.trim().length > 0) {
+            diffParts.push(primary.diff);
+            remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(primary.diff, 'utf8'));
+          }
+          if (primary.truncated) truncated = true;
+        }
+        if (otherPaths.length > 0) {
+          if (remainingBytes > 0) {
+            const secondary = await ctx.targetChanges.diffTreesUnified(
+              regressionScope.previousTreeOid,
+              regressionScope.currentTreeOid,
+              { paths: otherPaths, maxBytes: remainingBytes },
+            );
+            if (secondary.diff.trim().length > 0) {
+              diffParts.push(secondary.diff);
+            }
+            if (secondary.truncated) truncated = true;
+          } else {
+            truncated = true;
+          }
+        }
+        const combinedDiff = diffParts.join('\n');
+        if (combinedDiff.trim().length > 0) {
+          diffSection = `\n\nUnified diff of post-verification changes:\n\`\`\`diff\n${combinedDiff}\n\`\`\`` +
+            (truncated ? '\n(Diff truncated — inspect modified files directly if needed.)' : '');
         }
       } catch {
         // Best-effort diff attachment; fall back to path list below.
       }
     }
     const actor = regressionScope.candidateTaskId ? ` by ${regressionScope.candidateTaskId}` : '';
-    const pathList = regressionScope.changedPaths.length > 0
-      ? regressionScope.changedPaths.join(', ')
+    const pathList = orderedChangedPaths.length > 0
+      ? orderedChangedPaths.join(', ')
       : '(none)';
     inlineContextSections.push({
       title: 'Targeted Regression Revalidation Scope',
@@ -927,14 +999,145 @@ export async function verifyPrivateParity(
   }
   const result = await invokeParityVerifier(ctx, task, signal, {
     ...(inlineContextSections.length > 0 ? { inlineContextSections } : {}),
-    ...(regressionScope && regressionScope.changedPaths.length > 0
-      ? { modifiedFiles: [...regressionScope.changedPaths] }
-      : {}),
+    ...(orderedChangedPaths.length > 0 ? { modifiedFiles: orderedChangedPaths } : {}),
     isolated: { workspace, enforcementMode: ctx.targetChanges.nativeGit ? 'os-sandbox' : 'tool-restricted-no-shell' },
   });
-  if (!isUsableParityResult(result)) return false;
+  if (!isUsableParityResult(result)) {
+    return {
+      passed: false,
+      issues: [],
+      error: result.error ?? result.extensions.parseError ?? `Unusable parity verifier result for ${task.id}`,
+    };
+  }
   const output = ParityVerifierSchema.parse(result.extensions.structuredOutput);
-  return getQualityGateMode(ctx) !== 'enforce' || passesTaskParity(output);
+  return {
+    passed: getQualityGateMode(ctx) !== 'enforce' || passesTaskParity(output),
+    issues: output.issues,
+    ...(output.notes ? { notes: output.notes } : {}),
+  };
+}
+
+/** Speculative verification must not replace the canonical task's checkpointed parity result. */
+export async function verifyPrivateParity(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  signal: AbortSignal,
+  workspace: IsolatedTaskWorkspace,
+  regressionScope?: PrivateParityRegressionScope,
+): Promise<boolean> {
+  const detailed = await verifyPrivateParityDetailed(ctx, task, signal, workspace, regressionScope);
+  return detailed.passed;
+}
+
+/**
+ * Execute one bounded `parity-failure-resolver` attempt on the active target
+ * workspace when a post-integration semantic edit triggers a parity failure
+ * during `epoch-N-commit`.
+ */
+export async function runSealParityRecoveryAttempt(
+  ctx: MigrationFlowContext,
+  task: MigrationTask,
+  signal: AbortSignal,
+  options: {
+    epoch: number;
+    attempt: number;
+    maxAttempts: number;
+    parityResult: PrivateParityResult;
+    validationFailure?: string;
+  },
+): Promise<{ recovered: boolean }> {
+  const { epoch, attempt, maxAttempts, parityResult, validationFailure } = options;
+  assertBudgetAvailable(ctx, PHASE.MIGRATION, 'Iterative Migration', `seal parity recovery for ${task.id}`);
+
+  const issueLines = parityResult.issues.map(
+    (issue, idx) => `${idx + 1}. [${issue.severity}] ${issue.description} (source: ${issue.sourceLocation}${issue.targetLocation ? `, target: ${issue.targetLocation}` : ''})`,
+  );
+  const issueSummary = issueLines.length > 0
+    ? issueLines.join('; ')
+    : (parityResult.error ?? parityResult.notes ?? `Final epoch seal parity failed for ${task.id}`);
+  const failureReport =
+    `Epoch ${epoch} seal parity regression recovery (attempt ${attempt}/${maxAttempts}) for ${task.id} after post-integration edits.\n` +
+    `Parity failure summary: ${issueSummary}` +
+    (validationFailure ? `\nPrevious recovery validation failure: ${validationFailure}` : '') +
+    '\nFix the parity regression in the target codebase while keeping build, lint, and tests passing.';
+
+  const remediation = buildRemediationContext({
+    failureKind: 'parity',
+    failureSummary: failureReport,
+    taskId: task.id,
+    wave: epoch,
+    check: 'epoch-seal-parity',
+    artifactPaths: [...new Set([...task.sourceFiles, ...task.targetFiles])],
+    expectedSuccessCondition: `Parity checks, build, lint, and tests pass for ${task.id} at Epoch ${epoch} seal`,
+  });
+  if (parityResult.issues.length > 0) {
+    remediation.parityIssues = parityResult.issues;
+  }
+
+  await recordRetryTarget(ctx, {
+    scope: 'parity',
+    attempt,
+    maxAttempts,
+    taskId: task.id,
+    wave: epoch,
+    check: 'epoch-seal-parity',
+    summary: issueSummary,
+  });
+
+  const resolverInlineSections = await buildResolverInlineContextSections({
+    parityIssues: parityResult.issues,
+    sourceRoot: ctx.config.source.path,
+    targetRoot: ctx.config.target.outputPath,
+    projectRoot: ctx.projectRoot,
+  });
+  resolverInlineSections.push({
+    title: `Epoch ${epoch} Seal Parity Regression Recovery`,
+    content:
+      `This recovery runs during Epoch ${epoch} seal after post-integration edits introduced a parity regression on ${task.id}. ` +
+      'Repair the regression cleanly without breaking existing build, lint, or workspace test checks.',
+  });
+
+  const preRecoveryTree = await ctx.targetChanges.captureSnapshotTree();
+  const recoveryCtx = await ctx.contextBuilder.buildContext('parity-failure-resolver', PHASE.MIGRATION, task.id, {
+    failureReport,
+    sourceFiles: task.sourceFiles,
+    targetFiles: task.targetFiles,
+    ...(task.facadeFiles && task.facadeFiles.length > 0 ? { readOnlyContextFiles: task.facadeFiles } : {}),
+    attemptNumber: attempt,
+    ...taskScopePayload(task, ctx.config.source.path, ctx),
+    remediationContext: toAgentRemediationContext(remediation),
+    inlineContextSections: resolverInlineSections,
+  });
+  const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
+  recoveryInv.extensions = {
+    ...recoveryInv.extensions,
+    attemptNumber: attempt,
+    maxAttempts,
+    invocationReason: 'parity-recovery',
+  };
+
+  const recoveryResult = await launchAgentWithInfraRetry(ctx, recoveryInv, signal);
+  const postRecoveryTree = await ctx.targetChanges.captureSnapshotTree();
+  const treeChanged = postRecoveryTree !== preRecoveryTree;
+  const reviewable = recoveryResult.extensions.structuredStatus === 'needs-review' && treeChanged;
+  if ((!recoveryResult.success && !reviewable) || !treeChanged) {
+    if (treeChanged) {
+      await ctx.targetChanges.restoreSnapshotTree(preRecoveryTree);
+    }
+    ctx.logger.warn(
+      `Epoch ${epoch} seal parity recovery attempt ${attempt}/${maxAttempts} failed or made no target edits for ${task.id}: ${recoveryResult.error ?? 'no target tree changes'}`,
+    );
+    return { recovered: false };
+  }
+
+  await syncTransactionAddedTargetModules(
+    ctx.config.target.language,
+    ctx.config.target.outputPath,
+    ctx.targetChanges,
+    ctx.logger,
+    ctx.config.languages,
+  );
+  return { recovered: true };
 }
 
 export async function runParitySubstep(

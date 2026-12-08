@@ -195,6 +195,8 @@ export interface OpenEpochRecoveryState {
   receipts: IntegratedReceipt[];
   /** Deduplicated set of task IDs provably integrated in this open epoch (NOT completedTasks). */
   integratedTaskIds: string[];
+  /** Tree OID attested by workspace test revalidation during bounded seal parity recovery inside epoch-N-commit. */
+  sealWorkspaceTestTreeOid?: string;
   updatedAt: string;
 }
 
@@ -1256,6 +1258,7 @@ export class CheckpointManager {
     open.integratedTaskIds = [...integratedSet].sort();
     open.integratedTreeOid = normalizedReceipt.integratedTreeOid;
     if (normalizedReceipt.gitCommit) open.gitIntegratedCommit = normalizedReceipt.gitCommit;
+    delete open.sealWorkspaceTestTreeOid;
     open.updatedAt = now;
     state.acceptedWorkingTreeOid = normalizedReceipt.integratedTreeOid;
     await this.save(state);
@@ -1289,6 +1292,7 @@ export class CheckpointManager {
       }
     }
     open.integratedTaskIds = [...validTasks].sort();
+    delete open.sealWorkspaceTestTreeOid;
     open.updatedAt = new Date().toISOString();
     const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
     if (snapshot) {
@@ -1300,6 +1304,36 @@ export class CheckpointManager {
     if (prefixes.size) {
       await this.invalidateExecutionScope({ ownerPhase: 4, subflowKey: 'phase-4', executionPrefixes: [...prefixes] });
     } else await this.save(state);
+  }
+
+  /**
+   * Durably record (or clear when `treeOid` is `undefined`) a workspace test
+   * attestation produced during bounded seal parity recovery inside
+   * `epoch-N-commit` so crash recovery can validate the recovered tree.
+   */
+  async recordSealWorkspaceTestAttestation(epochIndex: number, treeOid: string | undefined): Promise<void> {
+    const state = this.getState();
+    const open = state.openEpochRecovery;
+    if (!open || open.epochIndex !== epochIndex) return;
+    if (treeOid === undefined) {
+      if (open.sealWorkspaceTestTreeOid === undefined) return;
+      delete open.sealWorkspaceTestTreeOid;
+    } else {
+      open.sealWorkspaceTestTreeOid = treeOid;
+    }
+    open.updatedAt = new Date().toISOString();
+    await this.save(state);
+  }
+
+  /** Clear any recorded seal workspace test attestation on the open epoch. */
+  async clearSealWorkspaceTestAttestation(epochIndex?: number): Promise<void> {
+    const state = this.getState();
+    const open = state.openEpochRecovery;
+    if (!open || open.sealWorkspaceTestTreeOid === undefined) return;
+    if (epochIndex !== undefined && open.epochIndex !== epochIndex) return;
+    delete open.sealWorkspaceTestTreeOid;
+    open.updatedAt = new Date().toISOString();
+    await this.save(state);
   }
 
   /** Clear open-epoch recovery state without modifying verifiedEpochAnchor or completedTasks. */
