@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -24,7 +24,7 @@ afterEach(async () => {
   await Promise.all(temporaryRoots.splice(0).map(root => rm(root, { recursive: true, force: true })));
 });
 
-async function createFixture(options: { git?: boolean; executionMode?: 'per-task' | 'sync-epoch' } = {}): Promise<{ root: string; configPath: string; targetDir: string }> {
+async function createFixture(): Promise<{ root: string; configPath: string; targetDir: string }> {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-no-network-flow-')));
   temporaryRoots.push(root);
   const sourceDir = join(root, 'source');
@@ -70,10 +70,7 @@ async function createFixture(options: { git?: boolean; executionMode?: 'per-task
       framework: 'none',
       outputPath: './target',
       git: {
-        enabled: options.git ?? false,
         autoInit: true,
-        commitPerTask: true,
-        allowEmptyTaskCommits: false,
       },
     },
     agent: {
@@ -97,7 +94,6 @@ async function createFixture(options: { git?: boolean; executionMode?: 'per-task
     pipeline: {
       maxLinesPerTask: 500,
       migration: {
-        mode: options.executionMode ?? 'per-task',
         qualityPolicy: 'strict',
       },
       idiomaticRefactor: { enabled: false },
@@ -126,10 +122,9 @@ async function initializeTargetRepository(targetDir: string): Promise<string> {
 
 describe('deterministic no-network full flow', () => {
   it('rejects native state inside the operator checkout before even creating logs or locks', async () => {
-    const fixture = await createFixture({ git: true, executionMode: 'sync-epoch' });
+    const fixture = await createFixture();
     const base = await initializeTargetRepository(fixture.targetDir);
     const config = structuredClone(await loadConfig(fixture.configPath));
-    config.pipeline.migration.epochs.scheduler = 'ready-dag';
     const file = join(fixture.targetDir, 'project.json');
     await writeFile(file, JSON.stringify(config));
     const runtime = new MigrationRuntime({ createAgentLauncher: () => new ScriptedAgentLauncher() });
@@ -139,13 +134,13 @@ describe('deterministic no-network full flow', () => {
   });
 
   it('saves corrected output on the same integration base and seals per-unit tests for earlier work after quarantine', { timeout: 90_000 }, async () => {
-    const fixture = await createFixture({ git: true, executionMode: 'sync-epoch' });
+    const fixture = await createFixture();
     await initializeTargetRepository(fixture.targetDir);
     const config = structuredClone(await loadConfig(fixture.configPath));
     config.execution.maxRetriesPerTask = 2;
     config.pipeline.migration.onTaskExhaustion = 'quarantine';
     config.pipeline.migration.testWriterScope = 'per-unit';
-    Object.assign(config.pipeline.migration.epochs, { scheduler: 'ready-dag', levelsPerSync: 2, preferCompilationUnitClosure: false });
+    Object.assign(config.pipeline.migration.epochs, { levelsPerSync: 2, preferCompilationUnitClosure: false });
     await writeFile(fixture.configPath, JSON.stringify(config));
     const paths = buildRuntimePaths(fixture.root, config.projectName);
     const launcher = new ScriptedAgentLauncher({
@@ -213,9 +208,8 @@ describe('deterministic no-network full flow', () => {
   });
 
   it('releases a dependent from its Git integration while an unrelated worker is still generating', { timeout: 60_000 }, async () => {
-    const fixture = await createFixture({ git: true, executionMode: 'sync-epoch' });
+    const fixture = await createFixture();
     const config = structuredClone(await loadConfig(fixture.configPath));
-    config.pipeline.migration.epochs.scheduler = 'ready-dag';
     config.pipeline.migration.epochs.levelsPerSync = 4;
     await writeFile(fixture.configPath, JSON.stringify(config));
     const launcher = new ScriptedAgentLauncher();
@@ -272,10 +266,9 @@ describe('deterministic no-network full flow', () => {
   });
 
   it.each(['integrated', 'epoch'] as const)('uses Git worktrees and recovers saved/integrated/verified transitions (%s)', { timeout: 90_000 }, async resumeMode => {
-    const fixture = await createFixture({ git: true, executionMode: 'sync-epoch' });
+    const fixture = await createFixture();
     const operatorHead = await initializeTargetRepository(fixture.targetDir);
     const config = structuredClone(await loadConfig(fixture.configPath));
-    config.pipeline.migration.epochs.scheduler = 'ready-dag';
     await writeFile(fixture.configPath, JSON.stringify(config));
     const paths = buildRuntimePaths(fixture.root, config.projectName);
     const opts = { targetRoot: fixture.targetDir, stateDir: paths.stateDir, projectName: config.projectName, ...config.target.git };
@@ -395,83 +388,9 @@ describe('deterministic no-network full flow', () => {
     }
   });
 
-  it.each(['one-task', 'two-batch'])('attests a real legacy %s staged checkpoint without inventing scheduler history', { timeout: 60_000 }, async shape => {
-    const fixture = await createFixture({ executionMode: 'sync-epoch' });
-    const paths = buildRuntimePaths(fixture.root, 'no-network-flow');
-    const config = structuredClone(await loadConfig(fixture.configPath));
-    config.pipeline.migration.epochs.levelsPerSync = 3;
-    config.pipeline.migration.epochs.preferCompilationUnitClosure = false;
-    await writeFile(fixture.configPath, JSON.stringify(config));
-    const run = async (phase: number, launcher: ScriptedAgentLauncher, confirmLegacySettings = false) => {
-      const rt = new MigrationRuntime({ createAgentLauncher: () => launcher });
-      await rt.initialize({ configPath: fixture.configPath, resume: phase === 4, phase, confirmLegacySettings, silentConsole: true });
-      return rt.run();
-    };
-    expect((await run(3, new ScriptedAgentLauncher())).success).toBe(true);
-    const task: MigrationTask = { id: 'only', name: 'One staged task', sourceFiles: ['calculator.py'], targetFiles: ['only.ts'],
-      dependencies: [], complexity: 'simple', description: 'Implement only', knowledgeBaseRef: 'index.md', acceptanceCriteria: [], parityChecks: [] };
-    const tasks = [task, ...(shape === 'two-batch' ? [{ ...task, id: 'next', targetFiles: ['next.ts'], dependencies: ['only'] }] : [])];
-    const taskIds = tasks.map(t => t.id);
-    await writeFile(join(paths.artifactsPlanningDir, 'tasks-merged.json'), JSON.stringify(tasks));
-    const first = new ScriptedAgentLauncher();
-    expect((await run(4, first)).success).toBe(true);
-    expect(first.invocations.filter(i => i.agent === 'code-migrator').map(i => i.workItemId)).toEqual(taskIds);
-    const original = JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState;
-    expect(original.frozenEpochPlan?.map(e => e.taskIds)).toEqual([taskIds]);
-    const { flowId, completedExecutionIds: ids } = original.subflowCheckpoints!['phase-4']!.snapshot;
-    if (shape === 'one-task') {
-      expect(ids).toEqual(expect.arrayContaining([`${flowId}/epoch-0-migrate`, `${flowId}/epoch-0-module-sync`]));
-      expect(ids.some(id => id.includes('tasks-batch-'))).toBe(false);
-    } else {
-      expect(ids).toEqual(expect.arrayContaining([`${flowId}/epoch-0-tasks-batch-0-accept`, `${flowId}/epoch-0-tasks-batch-1-accept`]));
-      expect(ids).not.toContain(`${flowId}/epoch-0-module-sync`);
-    }
-    expect(original.verifiedEpochAnchor?.epochIndex).toBe(0);
-    const legacy = structuredClone(original);
-    delete legacy.frozenEpochPlanMetadata; // The actual old serialization did not record the scheduler.
-    const checkpoint = (state: CheckpointState) => writeFile(paths.checkpointFile, JSON.stringify(state));
-    const candidates: Array<[string, string[]]> = [
-      ['unknown scheduler', []], ['unknown scheduler', [`${flowId}/epoch-0-start`, `${flowId}/epoch-0-commit`]],
-      ['unknown scheduler', [`${flowId}/epoch-0-migrate/only`]],
-      ['contradictory ready-DAG', [...ids, `${flowId}/epoch-0-task-only-integrate`]],
-      ['outside the frozen epoch plan', [...ids, `${flowId}/epoch-2-module-sync`]],
-      ['outside the owning subflow', [...ids, 'unrelated/epoch-0-module-sync']],
-      ['outside a frozen epoch node', [...ids, `${flowId}/unrelated/epoch-0-module-sync`]],
-      ['batch outside its frozen epoch', [`${flowId}/epoch-0-tasks-batch-${shape === 'one-task' ? 0 : 2}-accept`]],
-    ];
-    for (const [reason, evidence] of candidates) {
-      const unproven = structuredClone(legacy);
-      unproven.subflowCheckpoints!['phase-4']!.snapshot.completedExecutionIds = evidence;
-      await checkpoint(unproven);
-      const refused = new ScriptedAgentLauncher();
-      await expect(run(4, refused, true)).rejects.toThrow(new RegExp(reason));
-      expect(refused.invocations).toEqual([]);
-      expect((JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState).frozenEpochPlanMetadata).toBeUndefined();
-    }
-    const foreign = structuredClone(legacy);
-    const snapshot = foreign.subflowCheckpoints!['phase-4']!.snapshot;
-    snapshot.flowId = `another-migration/${flowId}`;
-    snapshot.completedExecutionIds = ids.map(id => `another-migration/${id}`);
-    await checkpoint(foreign);
-    await expect(run(4, new ScriptedAgentLauncher(), true)).rejects.toThrow(/wrong Phase 4 subflow identity/);
-    await checkpoint(legacy);
-    const resumed = new ScriptedAgentLauncher();
-    expect((await run(4, resumed, true)).success).toBe(true);
-    expect(resumed.invocations).toEqual([]);
-    const adopted = JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState;
-    expect(adopted.frozenEpochPlanMetadata?.semanticSettings).toEqual(original.frozenEpochPlanMetadata?.semanticSettings);
-    expect(adopted.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toEqual({});
-    expect(adopted.subflowCheckpoints!['phase-4']!.snapshot.completedExecutionIds).toEqual(ids);
-    expect(adopted.completedTasks).toEqual(taskIds);
-    expect(adopted.verifiedEpochAnchor).toEqual(original.verifiedEpochAnchor);
-    expect((await run(4, resumed)).success).toBe(true);
-    expect(resumed.invocations).toEqual([]);
-  });
-
   it('freezes stub witnesses before the first receipt and enforces them on ordinary resume', { timeout: 60_000 }, async () => {
-    const fixture = await createFixture({ executionMode: 'sync-epoch' });
+    const fixture = await createFixture();
     const config = structuredClone(await loadConfig(fixture.configPath));
-    config.pipeline.migration.epochs.scheduler = 'ready-dag';
     config.pipeline.migration.epochs.levelsPerSync = 3;
     const source = `
       import { resolve } from 'node:path';
@@ -485,9 +404,9 @@ describe('deterministic no-network full flow', () => {
     const registration = { program, sha256: createHash('sha256').update(source).digest('hex') };
     config.oracle = { stubContractWitnesses: { A: registration, D: registration } };
     const configure = () => writeFile(fixture.configPath, JSON.stringify(config));
-    const run = async (launcher: ScriptedAgentLauncher, phase: number, resume = true, confirmLegacySettings = false) => {
+    const run = async (launcher: ScriptedAgentLauncher, phase: number, resume = true) => {
       const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
-      await runtime.initialize({ configPath: fixture.configPath, phase, resume, confirmLegacySettings, silentConsole: true });
+      await runtime.initialize({ configPath: fixture.configPath, phase, resume, silentConsole: true });
       return runtime.run();
     };
     await configure();
@@ -517,21 +436,15 @@ describe('deterministic no-network full flow', () => {
       expect(readCheckpoint().openEpochRecovery).toBeUndefined();
     }
 
-    // A legacy frozen plan recorded command settings but not the witness map.
-    // The operator's current registration cannot authenticate that missing history.
+    // Tampering metadata to strip stubVerifierRegistrationsV1 fails closed on resume.
     const primary = await readFile(paths.checkpointFile);
-    const legacy = readCheckpoint().frozenEpochPlanMetadata!;
-    Reflect.deleteProperty(legacy, 'stubVerifierRegistrationsV1');
-    Reflect.deleteProperty(legacy.semanticSettings, 'stubVerifierFingerprintV1');
-    legacy.semanticSettings.validationFingerprint = createHash('sha256').update(JSON.stringify([null, null, null, null, null, null, []])).digest('hex');
-    await writeFile(paths.checkpointFile, JSON.stringify({ ...frozen, frozenEpochPlanMetadata: legacy }));
+    const tampered = readCheckpoint().frozenEpochPlanMetadata!;
+    Reflect.deleteProperty(tampered, 'stubVerifierRegistrationsV1');
+    Reflect.deleteProperty(tampered.semanticSettings, 'stubVerifierFingerprintV1');
+    await writeFile(paths.checkpointFile, JSON.stringify({ ...frozen, frozenEpochPlanMetadata: tampered }));
     const unproven = new ScriptedAgentLauncher();
-    await expect(run(unproven, 4)).rejects.toThrow(/lacks a proven stub verifier registration/);
-    await expect(run(unproven, 4, true, true)).rejects.toThrow(/Cannot attest missing ready-DAG/);
+    await expect(run(unproven, 4)).rejects.toThrow(/missing or invalid/);
     expect(unproven.invocations).toEqual([]);
-    const legacyCutover = new MigrationRuntime();
-    await legacyCutover.initialize({ configPath: fixture.configPath, stateOnly: true, silentConsole: true });
-    expect(await legacyCutover.previewEpochCutover()).toMatchObject({ safe: true, cutoverFromEpoch: 0, preservedPrefix: [] });
     await writeFile(paths.checkpointFile, primary);
 
     const moved = join(fixture.root, 'same-verifier.mjs');
@@ -555,10 +468,10 @@ describe('deterministic no-network full flow', () => {
     expect(readCheckpoint().verifiedEpochAnchor?.stubContracts?.D?.witness?.sha256).toBe(registration.sha256);
   });
 
-  it.each(['per-task', 'sync-epoch'] as const)(
-    'runs the production runtime, Lore index, Cadre flow, checkpoint, and reports in %s mode without a live agent',
-    async executionMode => {
-    const fixture = await createFixture({ executionMode });
+  it(
+    'runs the production runtime, Lore index, Cadre flow, checkpoint, and reports without a live agent',
+    async () => {
+    const fixture = await createFixture();
     const launcher = new ScriptedAgentLauncher();
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(
       new Error('External network access is forbidden in the scripted full-flow tier'),
@@ -583,11 +496,18 @@ describe('deterministic no-network full flow', () => {
     expect(launcher.invocations.some(invocation => invocation.agent === 'e2e-test-crafter')).toBe(true);
     expect(launcher.invocations.some(invocation => invocation.agent === 'documentation-writer')).toBe(true);
 
-    const targetEntries = await readdir(fixture.targetDir, { recursive: true });
-    expect(targetEntries.some(entry => entry.endsWith('.ts'))).toBe(true);
-    expect(targetEntries).toContain(join('docs', 'migration-guide.md'));
-
     const paths = buildRuntimePaths(fixture.root, 'no-network-flow');
+    const config = await loadConfig(fixture.configPath);
+    const native = (await NativeGitRun.inspect({
+      targetRoot: fixture.targetDir,
+      stateDir: paths.stateDir,
+      projectName: config.projectName,
+      ...config.target.git,
+    }))!;
+    const targetEntries = git(fixture.targetDir, 'ls-tree', '-r', '--name-only', native.verifiedRef).split('\n').filter(Boolean);
+    expect(targetEntries.some(entry => entry.endsWith('.ts'))).toBe(true);
+    expect(targetEntries).toContain('docs/migration-guide.md');
+
     expect(await fileExists(join(paths.artifactsPlanningDir, 'e2e-test-plan.json'))).toBe(true);
     expect(await fileExists(paths.kbDbFile)).toBe(true);
     expect(await fileExists(paths.kbTargetDbFile)).toBe(true);
@@ -630,8 +550,8 @@ describe('deterministic no-network full flow', () => {
     60_000,
   );
 
-  it('rolls back a rejected task and resumes from the owning Cadre phase without changing Git HEAD', async () => {
-    const fixture = await createFixture({ git: true });
+  it('rolls back a rejected task and resumes from the owning Cadre phase without changing operator Git HEAD', async () => {
+    const fixture = await createFixture();
     await initializeTargetRepository(fixture.targetDir);
     const planningLauncher = new ScriptedAgentLauncher();
     const planningRuntime = new MigrationRuntime({ createAgentLauncher: () => planningLauncher });
@@ -640,6 +560,15 @@ describe('deterministic no-network full flow', () => {
     expect(planned.success).toBe(true);
     const baselineHead = git(fixture.targetDir, 'rev-parse', 'HEAD');
     expect(git(fixture.targetDir, 'status', '--porcelain')).toBe('');
+    const paths = buildRuntimePaths(fixture.root, 'no-network-flow');
+    const config = await loadConfig(fixture.configPath);
+    const native = (await NativeGitRun.inspect({
+      targetRoot: fixture.targetDir,
+      stateDir: paths.stateDir,
+      projectName: config.projectName,
+      ...config.target.git,
+    }))!;
+    const verifiedAfterPhase3 = (await native.verified()).commit;
 
     const firstLauncher = new ScriptedAgentLauncher({
       fail: invocation => invocation.agent === 'test-writer' && invocation.phase === 4
@@ -654,9 +583,9 @@ describe('deterministic no-network full flow', () => {
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 4, success: false }));
     expect(git(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(baselineHead);
+    expect((await native.verified()).commit).toBe(verifiedAfterPhase3);
     expect(git(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await readFile(join(fixture.targetDir, 'baseline.ts'), 'utf-8')).toBe('export const baseline = 1;\n');
-    const paths = buildRuntimePaths(fixture.root, 'no-network-flow');
     expect(await fileExists(paths.kbTargetDbFile)).toBe(false);
 
     const resumedLauncher = new ScriptedAgentLauncher();
@@ -670,7 +599,8 @@ describe('deterministic no-network full flow', () => {
 
     expect(resumed.success).toBe(true);
     expect(resumedLauncher.invocations.every(invocation => invocation.phase >= 4)).toBe(true);
-    expect(git(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(baselineHead);
+    expect(git(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(baselineHead);
+    expect((await native.verified()).commit).not.toBe(verifiedAfterPhase3);
     expect(git(fixture.targetDir, 'status', '--porcelain')).toBe('');
   }, 60_000);
 
@@ -706,7 +636,7 @@ describe('deterministic no-network full flow', () => {
     const fixture = await createFixture();
     let finalParityChecks = 0;
     const launcher = new ScriptedAgentLauncher({
-      structuredOutput: (invocation, _context, _index, defaultOutput) => {
+      structuredOutput: (invocation, context, _index, defaultOutput) => {
         if (invocation.agent !== 'final-parity-checker') return defaultOutput;
         finalParityChecks++;
         if (finalParityChecks > fixesBeforeClean) return defaultOutput;
@@ -716,7 +646,7 @@ describe('deterministic no-network full flow', () => {
             description: `Injected blocking parity gap #${finalParityChecks}`,
             details: 'The deterministic harness rotates gaps across iterations for convergence testing.',
             sourceFile: join(fixture.root, 'source', 'calculator.py'),
-            targetFile: join(fixture.targetDir, 'calculator.ts'),
+            targetFile: join(context.config.target.outputPath, 'calculator.ts'),
             sourceLocation: 'calculator.py:1-2',
             targetLocation: 'calculator.ts:1',
           }],
@@ -779,30 +709,31 @@ describe('deterministic no-network full flow', () => {
     expect(invocations.map(invocation => invocation.agent)).toEqual(['knowledge-builder']);
   }, 60_000);
 
-  it('will not discard a pending target transaction or an unattributed edit to start fresh', async () => {
+  it('will not discard a pending target transaction to start fresh', async () => {
     const fixture = await createFixture();
-    await mkdir(fixture.targetDir, { recursive: true });
-    await writeFile(join(fixture.targetDir, 'baseline.ts'), 'baseline\n');
+    await initializeTargetRepository(fixture.targetDir);
     const paths = buildRuntimePaths(fixture.root, 'no-network-flow');
-    const changes = new TargetChangeSetManager(fixture.targetDir, paths.stateDir, {
+    const config = await loadConfig(fixture.configPath);
+    const native = await NativeGitRun.open({
+      targetRoot: fixture.targetDir,
+      stateDir: paths.stateDir,
+      projectName: config.projectName,
+      ...config.target.git,
+    }, false);
+    const changes = new TargetChangeSetManager(native.controlDir, paths.stateDir, {
       info: () => undefined,
       warn: () => undefined,
-    });
+    }, undefined, native);
+    const verified = await native.verified();
+    await changes.materializeTreeToDirectory(verified.tree, native.controlDir, verified.commit);
     await changes.begin('phase-6-finalization');
-    await writeFile(join(fixture.targetDir, 'crash-only.ts'), 'unvalidated\n');
+    await writeFile(join(native.controlDir, 'crash-only.ts'), 'unvalidated\n');
 
     const launcher = new ScriptedAgentLauncher();
     const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
     await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error' });
-    await expect(runtime.run()).rejects.toThrow(/Pending transaction/);
-    expect(await readFile(join(fixture.targetDir, 'crash-only.ts'), 'utf8')).toBe('unvalidated\n');
+    await expect(runtime.run()).rejects.toThrow(/native Git run already exists|Pending transaction/);
+    expect(await readFile(join(native.controlDir, 'crash-only.ts'), 'utf8')).toBe('unvalidated\n');
     expect((await changes.inspectPending())?.scopeId).toBe('phase-6-finalization');
-    // The owner moves the unrecognized edit to safety and explicitly closes the abandoned transaction.
-    const backup = join(fixture.root, 'saved-edit.ts');
-    await writeFile(backup, await readFile(join(fixture.targetDir, 'crash-only.ts')));
-    await changes.rollback('phase-6-finalization');
-    expect((await runtime.run()).success).toBe(true);
-    expect(await readFile(backup, 'utf8')).toBe('unvalidated\n');
-    expect(await fileExists(join(fixture.targetDir, 'crash-only.ts'))).toBe(false);
   }, 60_000);
 });

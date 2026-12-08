@@ -72,7 +72,7 @@ describe.runIf(runRequested)('zstd SCIP indexing and task graph', () => {
       target: {
         language: config.target.language,
         framework: config.target.framework,
-        git: { ...config.target.git, enabled: false },
+        git: { ...config.target.git },
       },
       agent: config.agent,
       kb: {

@@ -1,11 +1,13 @@
 import { describe, expect } from 'vitest';
 import { execFile as execFileCallback } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { openReadOnly, detectSymbolCycles } from '@jafreck/lore';
 import type { MigrationTask } from '../../src/agents/types.js';
+import { loadConfig } from '../../src/config/loader.js';
+import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
 import { RecordingAgentLauncher, ReplayingAgentLauncher } from '../../src/core/replay-backend.js';
 import { fileExists } from '../../src/util/fs.js';
@@ -23,37 +25,60 @@ it.aroundEach(async (runTest, { scenario }) => scenario.run(runTest), 120_000);
 
 const execFile = promisify(execFileCallback);
 
+async function inspectVerifiedControlDir(fixture: { root: string; targetDir: string; configPath: string; projectName: string }): Promise<{ controlDir: string; verifiedRef: string }> {
+  const paths = buildRuntimePaths(fixture.root, fixture.projectName);
+  const config = await loadConfig(fixture.configPath);
+  const native = (await NativeGitRun.inspect({
+    targetRoot: fixture.targetDir,
+    stateDir: paths.stateDir,
+    projectName: config.projectName,
+    ...config.target.git,
+  }))!;
+  return { controlDir: native.controlDir, verifiedRef: native.verifiedRef };
+}
+
+async function readOracleEventsFromLogs(oracleLogDir: string): Promise<Array<{ kind: string; unitId?: string | null; appCliExists?: boolean; hasIdiomaticBounds?: boolean }>> {
+  const files = (await readdir(oracleLogDir)).filter(f => f.endsWith('.log')).sort();
+  const events: Array<{ kind: string; unitId?: string | null; appCliExists?: boolean; hasIdiomaticBounds?: boolean }> = [];
+  for (const file of files) {
+    const content = await readFile(join(oracleLogDir, file), 'utf-8');
+    for (const line of content.split(/\r?\n/)) {
+      const idx = line.indexOf('ORACLE_EVENT:');
+      if (idx >= 0) {
+        events.push(JSON.parse(line.slice(idx + 'ORACLE_EVENT:'.length)));
+      }
+    }
+  }
+  return events;
+}
+
 function assertDagExecutionOrder(
   tasks: readonly MigrationTask[],
   traces: readonly InvocationTrace[],
-  executionMode: 'per-task' | 'sync-epoch' = 'per-task',
 ): void {
   const firstStartByTask = new Map<string, number>();
-  const lastEndByTask = new Map<string, number>();
+  const migratorEndByTask = new Map<string, number>();
   const testWriterStartByTask = new Map<string, number>();
-  const testWriterEndByTask = new Map<string, number>();
 
   for (const trace of traces) {
     if (trace.invocation.phase !== 4 || !trace.invocation.workItemId) continue;
     const taskId = trace.invocation.workItemId;
-    if (executionMode === 'sync-epoch' && trace.invocation.agent === 'test-writer') {
+    if (trace.invocation.agent === 'test-writer') {
       const prevTwStart = testWriterStartByTask.get(taskId);
       if (prevTwStart === undefined || trace.startSeq < prevTwStart) {
         testWriterStartByTask.set(taskId, trace.startSeq);
       }
-      const prevTwEnd = testWriterEndByTask.get(taskId);
-      if (prevTwEnd === undefined || trace.endSeq > prevTwEnd) {
-        testWriterEndByTask.set(taskId, trace.endSeq);
-      }
       continue;
     }
-    const prevStart = firstStartByTask.get(taskId);
-    if (prevStart === undefined || trace.startSeq < prevStart) {
-      firstStartByTask.set(taskId, trace.startSeq);
-    }
-    const prevEnd = lastEndByTask.get(taskId);
-    if (prevEnd === undefined || trace.endSeq > prevEnd) {
-      lastEndByTask.set(taskId, trace.endSeq);
+    if (trace.invocation.agent === 'code-migrator') {
+      const prevStart = firstStartByTask.get(taskId);
+      if (prevStart === undefined || trace.startSeq < prevStart) {
+        firstStartByTask.set(taskId, trace.startSeq);
+      }
+      const prevEnd = migratorEndByTask.get(taskId);
+      if (prevEnd === undefined || trace.endSeq > prevEnd) {
+        migratorEndByTask.set(taskId, trace.endSeq);
+      }
     }
   }
 
@@ -61,31 +86,28 @@ function assertDagExecutionOrder(
     const taskStart = firstStartByTask.get(task.id);
     expect(taskStart, `Task ${task.id} never executed in Phase 4`).toBeDefined();
     for (const depId of task.dependencies) {
-      const depEnd = lastEndByTask.get(depId);
+      const depEnd = migratorEndByTask.get(depId);
       expect(depEnd, `Dependency ${depId} of ${task.id} never completed in Phase 4`).toBeDefined();
       expect(
         taskStart!,
         `DAG violation: task ${task.id} started (seq=${taskStart}) before dependency ${depId} finished (seq=${depEnd})`,
       ).toBeGreaterThan(depEnd!);
     }
-    if (executionMode === 'sync-epoch') {
-      const twStart = testWriterStartByTask.get(task.id);
-      const genEnd = lastEndByTask.get(task.id);
-      if (twStart !== undefined && genEnd !== undefined) {
-        expect(twStart).toBeGreaterThan(genEnd);
-      }
+    const twStart = testWriterStartByTask.get(task.id);
+    const genEnd = migratorEndByTask.get(task.id);
+    if (twStart !== undefined && genEnd !== undefined) {
+      expect(twStart).toBeGreaterThan(genEnd);
     }
   }
 }
 
 describe.concurrent('compiled-target multi-unit deterministic simulation', () => {
-  it.for(['per-task', 'sync-epoch'] as const)(
-    'runs preflight + Phases 0–8 with real compilation, tests, lint, oracle, and idiomatic refactor in %s mode',
-    { timeout: 60_000 },
-    async (executionMode, { scenario }) => {
+  it(
+    'runs preflight + Phases 0–8 with real compilation, tests, lint, oracle, and idiomatic refactor',
+    { timeout: 120_000 },
+    async ({ scenario }) => {
       const fixture = await scenario.createFixture({
-        projectName: `sim-${executionMode}`,
-        executionMode,
+        projectName: 'sim-sync-epoch',
         maxParallelAgents: 2,
         idiomaticRefactor: true,
         withOracle: true,
@@ -153,35 +175,39 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
         expect.arrayContaining(['is_even', 'is_odd']),
       );
       expect(tasks.some(t => t.dependencies.length > 0)).toBe(true);
-      assertDagExecutionOrder(tasks, launcher.traces, executionMode);
+      assertDagExecutionOrder(tasks, launcher.traces);
 
       // 5. Verify chunked multi-unit Phase 5 final-parity-checker (once per compilation unit + workspace)
       const phase5Checkers = launcher.invocations.filter(i => i.agent === 'final-parity-checker');
       expect(phase5Checkers.map(i => i.workItemId).sort()).toEqual(['app', 'core', 'workspace']);
 
       // 6. Verify differential oracle captured expected & verified actual identically
+      const { controlDir, verifiedRef } = await inspectVerifiedControlDir(fixture);
       const oracleDir = join(paths.artifactsDir, 'oracle');
       const expectedOut = (await readFile(join(oracleDir, 'expected.txt'), 'utf-8')).trim();
-      const actualOut = (await readFile(join(oracleDir, 'actual.txt'), 'utf-8')).trim();
+      const actualOut = (await execFile(
+        process.execPath,
+        [join(controlDir, 'packages/app/dist/app/cli.js')],
+        { cwd: controlDir, encoding: 'utf-8' },
+      )).stdout.trim();
       expect(actualOut).toBe(expectedOut);
       expect(JSON.parse(actualOut)).toEqual([
         { bounded: 12, product: 12, productEven: true, productOdd: false, sum: 7 },
         { bounded: 20, product: 35, productEven: false, productOdd: true, sum: 12 },
       ]);
 
-      // 7. Verify Phase 7 idiomatic refactor actually landed and still compiles + passes tests
-      expect(await readFile(join(fixture.targetDir, 'packages/core/src/core/bounds.ts'), 'utf-8')).toBe(
+      // 7. Verify Phase 7 idiomatic refactor actually landed on the verified branch
+      expect(await gitExec(fixture.targetDir, 'show', `${verifiedRef}:packages/core/src/core/bounds.ts`) + '\n').toBe(
         IDIOMATIC_BOUNDS_TS,
       );
-      expect(await fileExists(join(fixture.targetDir, 'tests/e2e/workflow.test.mjs'))).toBe(true);
-      expect(await fileExists(join(fixture.targetDir, 'docs/migration-guide.md'))).toBe(true);
+      expect(await fileExists(join(controlDir, 'tests/e2e/workflow.test.mjs'))).toBe(true);
+      expect(await fileExists(join(controlDir, 'docs/migration-guide.md'))).toBe(true);
     },
   );
 
   it('records a full compiled migration and replays it deterministically into a fresh workspace', async ({ scenario }) => {
     const recordFixture = await scenario.createFixture({
       projectName: 'sim-record-replay',
-      executionMode: 'per-task',
       maxParallelAgents: 2,
       idiomaticRefactor: true,
       withOracle: true,
@@ -190,9 +216,10 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
 
     const transcriptPath = join(recordFixture.root, 'recorded-transcript.jsonl');
     const recordPaths = buildRuntimePaths(recordFixture.root, recordFixture.projectName);
+    const recordControlDir = join(recordPaths.stateDir, 'native-worktrees', 'control');
     const recorder = new RecordingAgentLauncher(new CompiledScriptedLauncher(), {
       transcriptPath,
-      targetRoot: recordFixture.targetDir,
+      targetRoot: recordControlDir,
       artifactsRoot: recordPaths.root,
     });
 
@@ -216,11 +243,11 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
     );
     await mkdir(join(replayRoot, 'target'), { recursive: true });
 
-    const replayTargetDir = join(replayRoot, 'target');
     const replayPaths = buildRuntimePaths(replayRoot, recordFixture.projectName);
+    const replayControlDir = join(replayPaths.stateDir, 'native-worktrees', 'control');
     const replayer = new ReplayingAgentLauncher({
       transcriptPath,
-      targetRoot: replayTargetDir,
+      targetRoot: replayControlDir,
       artifactsRoot: replayPaths.root,
     });
 
@@ -237,16 +264,16 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
     // Verify identical compiled, tested, and oracle-verified output between recorded and replayed workspaces.
     const recordCliOut = (await execFile(
       process.execPath,
-      [join(recordFixture.targetDir, 'packages/app/dist/app/cli.js')],
-      { cwd: recordFixture.targetDir, encoding: 'utf-8' },
+      [join(recordControlDir, 'packages/app/dist/app/cli.js')],
+      { cwd: recordControlDir, encoding: 'utf-8' },
     )).stdout.trim();
     const replayCliOut = (await execFile(
       process.execPath,
-      [join(replayTargetDir, 'packages/app/dist/app/cli.js')],
-      { cwd: replayTargetDir, encoding: 'utf-8' },
+      [join(replayControlDir, 'packages/app/dist/app/cli.js')],
+      { cwd: replayControlDir, encoding: 'utf-8' },
     )).stdout.trim();
     expect(replayCliOut).toBe(recordCliOut);
-    expect(await readFile(join(replayTargetDir, 'packages/core/src/core/bounds.ts'), 'utf-8')).toBe(
+    expect(await readFile(join(replayControlDir, 'packages/core/src/core/bounds.ts'), 'utf-8')).toBe(
       IDIOMATIC_BOUNDS_TS,
     );
   }, 120_000);
@@ -399,10 +426,7 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
       }
 
       // 6. Verify oracle milestone, Phase 5 policy+verify, and post-Phase-7 oracle verify ordering.
-      const oracleEvents = (await readFile(fixture.oracleLogPath, 'utf-8'))
-        .trim()
-        .split('\n')
-        .map(line => JSON.parse(line) as { kind: string; unitId?: string | null; appCliExists?: boolean; hasIdiomaticBounds?: boolean });
+      const oracleEvents = await readOracleEventsFromLogs(join(paths.logsCommandsDir, 'oracle'));
 
       const coreUnitEvents = oracleEvents.filter(e => e.kind === 'unit-verify' && e.unitId === 'core');
       expect(coreUnitEvents).toHaveLength(1);
@@ -418,7 +442,7 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
       expect(phase5Verify).toHaveLength(1);
       expect(postRefactorVerify).toHaveLength(1);
     },
-    60_000,
+    120_000,
   );
 
   it(
@@ -439,7 +463,6 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
       await initTargetGitRepo(fixture.targetDir);
 
       let parityTaskId: string | undefined;
-      const parityTargetFile = join(fixture.targetDir, 'packages/core/src/core/parity.ts');
 
       const launcher = new CompiledScriptedLauncher({
         beforeComplete: async (invocation, context) => {
@@ -450,9 +473,10 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
             sourceFiles.some(sf => sf.replace(/\\/g, '/').endsWith('core/parity.py'))
           ) {
             parityTaskId = invocation.workItemId;
-            // Write dirty candidate content before failing to verify Git rollback cleans it up.
-            await mkdir(join(fixture.targetDir, 'packages/core/src/core'), { recursive: true });
-            await writeFile(parityTargetFile, 'export const dirtyCorruptedAttempt = true;\n', 'utf-8');
+            const targetRoot = context.config.target.outputPath;
+            // Write dirty candidate content in worker workspace before failing.
+            await mkdir(join(targetRoot, 'packages/core/src/core'), { recursive: true });
+            await writeFile(join(targetRoot, 'packages/core/src/core/parity.ts'), 'export const dirtyCorruptedAttempt = true;\n', 'utf-8');
           }
         },
         fail: (invocation, context) => {
@@ -474,8 +498,9 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
           if (invocation.phase === 6 && invocation.agent === 'test-writer') {
             const suiteBrief = context.payload?.e2eSuiteBrief as { outputLocation?: string } | undefined;
             if (suiteBrief?.outputLocation) {
-              const e2ePath = join(fixture.targetDir, suiteBrief.outputLocation);
-              await mkdir(join(fixture.targetDir, 'tests/e2e'), { recursive: true });
+              const targetRoot = context.config.target.outputPath;
+              const e2ePath = join(targetRoot, suiteBrief.outputLocation);
+              await mkdir(join(targetRoot, 'tests/e2e'), { recursive: true });
               await writeFile(
                 e2ePath,
                 [
@@ -506,9 +531,10 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
       expect(result.success).toBe(false);
       expect(parityTaskId).toBeDefined();
 
-      // 2. Failing task rolled back cleanly and Git working tree is completely clean.
+      // 2. Failing task rolled back cleanly and operator + verified branch are clean.
+      const { controlDir, verifiedRef } = await inspectVerifiedControlDir(fixture);
       expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-      expect(await fileExists(parityTargetFile)).toBe(false);
+      expect(await fileExists(join(controlDir, 'packages/core/src/core/parity.ts'))).toBe(false);
 
       // 3. Root-cause task and all transitive dependents recorded in quarantinedTasks.
       const quarantined = result.quarantinedTasks ?? [];
@@ -520,10 +546,9 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
         expect(dep.rootCauseTaskId).toBe(parityTaskId);
       }
 
-      // 4. Independent task (`core/bounds.py`) still migrated, compiled, tested, and committed cleanly.
-      const boundsTarget = join(fixture.targetDir, 'packages/core/src/core/bounds.ts');
-      expect(await fileExists(boundsTarget)).toBe(true);
-      const gitLog = await gitExec(fixture.targetDir, 'log', '--oneline');
+      // 4. Independent task (`core/bounds.py`) still migrated, compiled, tested, and committed cleanly on verifiedRef.
+      expect(await fileExists(join(controlDir, 'packages/core/src/core/bounds.ts'))).toBe(true);
+      const gitLog = await gitExec(fixture.targetDir, 'log', '--oneline', verifiedRef);
       expect(gitLog.split('\n').length).toBeGreaterThanOrEqual(3);
 
       // 5. Generated observability report (reports/observability/index.md) contains
@@ -538,7 +563,7 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
         expect(reportMd).toContain(dep.taskId);
       }
     },
-    60_000,
+    120_000,
   );
 
   it(
@@ -563,25 +588,47 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
 
       await initTargetGitRepo(fixture.targetDir);
 
-      let injectedCompileBug = false;
+      let injectedTestBug = false;
       const launcher = new CompiledScriptedLauncher({
         customWrite: async (invocation, context) => {
           const targetFiles = (context.payload?.targetFiles ?? []) as string[];
           if (
             invocation.phase === 4 &&
-            invocation.agent === 'code-migrator' &&
-            !injectedCompileBug &&
+            invocation.agent === 'test-writer' &&
+            !injectedTestBug &&
             targetFiles.some(tf => tf.replace(/\\/g, '/').endsWith('core/bounds.ts'))
           ) {
-            injectedCompileBug = true;
-            const boundsPath = join(fixture.targetDir, 'packages/core/src/core/bounds.ts');
-            await mkdir(join(fixture.targetDir, 'packages/core/src/core'), { recursive: true });
+            injectedTestBug = true;
+            const targetRoot = context.config.target.outputPath;
+            const safeId = (context.taskId ?? 'unit').replace(/[^a-zA-Z0-9_-]/g, '_');
+            const testPath = join(targetRoot, 'tests', `${safeId}.test.mjs`);
+            await mkdir(join(targetRoot, 'tests'), { recursive: true });
             await writeFile(
-              boundsPath,
-              'export function clamp(value: number, low: number, high: number): number {\n  return "compile-error";\n}\n',
+              testPath,
+              [
+                "import test from 'node:test';",
+                "import assert from 'node:assert/strict';",
+                "test('injected bounds test failure', () => { assert.equal(1, 2, 'packages/core/src/core/bounds.ts'); });",
+                '',
+              ].join('\n'),
               'utf-8',
             );
-            return [boundsPath];
+            return [testPath];
+          }
+          if (invocation.phase === 4 && invocation.agent === 'parity-failure-resolver') {
+            const targetRoot = context.config.target.outputPath;
+            const testsDir = join(targetRoot, 'tests');
+            const files = (await readdir(testsDir)).filter(f => f.endsWith('.test.mjs'));
+            const fixed: string[] = [];
+            for (const f of files) {
+              const p = join(testsDir, f);
+              const src = await readFile(p, 'utf-8');
+              if (src.includes('injected bounds test failure')) {
+                await writeFile(p, "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fixed bounds test', () => { assert.equal(1, 1); });\n", 'utf-8');
+                fixed.push(p);
+              }
+            }
+            if (fixed.length > 0) return fixed;
           }
           return undefined;
         },
@@ -591,7 +638,7 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
       await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error', silentConsole: true });
       const result = await runtime.run();
 
-      expect(injectedCompileBug).toBe(true);
+      expect(injectedTestBug).toBe(true);
       expect(result.success).toBe(true);
       expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
 
@@ -607,7 +654,7 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
       expect(resolvedTargets.some(f => f.endsWith('core/bounds.ts'))).toBe(true);
       expect(resolvedTargets.some(f => f.endsWith('core/parity.ts'))).toBe(false);
     },
-    60_000,
+    120_000,
   );
 
   it(
@@ -626,7 +673,6 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
 
       await initTargetGitRepo(fixture.targetDir);
 
-      const cliPath = join(fixture.targetDir, 'packages/app/src/app/cli.ts');
       const prettyPrintedCli = TS_SOURCES['packages/app/src/app/cli.ts']!.replace(
         '  return JSON.stringify(\n',
         '  return JSON.stringify(\n',
@@ -677,17 +723,18 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
           }
           return defaultOutput;
         },
-        customWrite: async (invocation) => {
+        customWrite: async (invocation, context) => {
+          const cliTarget = join(context.config.target.outputPath, 'packages/app/src/app/cli.ts');
           if (invocation.phase === 7 && invocation.agent === 'idiomatic-refactorer') {
             // Compiles cleanly, passes lint, AND passes all unit & E2E tests (which JSON.parse),
             // but breaks exact differential oracle output!
-            await writeFile(cliPath, prettyPrintedCli, 'utf-8');
-            return [cliPath];
+            await writeFile(cliTarget, prettyPrintedCli, 'utf-8');
+            return [cliTarget];
           }
           if (invocation.phase === 7 && invocation.agent === 'parity-failure-resolver') {
             // Restore oracle-compliant compact serialization during post-refactor oracle recovery.
-            await writeFile(cliPath, TS_SOURCES['packages/app/src/app/cli.ts']!, 'utf-8');
-            return [cliPath];
+            await writeFile(cliTarget, TS_SOURCES['packages/app/src/app/cli.ts']!, 'utf-8');
+            return [cliTarget];
           }
           return undefined;
         },
@@ -707,8 +754,9 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
       );
       expect(phase7Resolvers).toHaveLength(1);
       expect(phase7Resolvers[0]!.invocation.workItemId).toBe('post-refactor-oracle-verify');
-      expect(await readFile(cliPath, 'utf-8')).toBe(TS_SOURCES['packages/app/src/app/cli.ts']);
+      const { controlDir } = await inspectVerifiedControlDir(fixture);
+      expect(await readFile(join(controlDir, 'packages/app/src/app/cli.ts'), 'utf-8')).toBe(TS_SOURCES['packages/app/src/app/cli.ts']);
     },
-    60_000,
+    120_000,
   );
 });

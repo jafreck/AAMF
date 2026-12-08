@@ -3,12 +3,10 @@ import { join } from 'node:path';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 import type { MigrationConfig } from '../config/schema.js';
 import {
-  computeTopologicalLayers,
   stripSccInternalDependencies,
   topologicalSort,
 } from '../execution/task-graph.js';
 import { computeEpochs, SYNC_EPOCH_FLOW_ID } from '../flow/steps/phase4-sync-epoch.js';
-import { splitTasksIntoSafeParallelBatches } from '../flow/steps/phase4-substeps.js';
 import { fileExists, readJson } from '../util/fs.js';
 import {
   computeEpochPlanFingerprint,
@@ -40,10 +38,9 @@ export interface EpochPlanComparisonStats {
   totalEpochs: number;
   preservedPrefixEpochs: number;
   suffixEpochs: number;
-  /** Number of intra-epoch stages (parallel non-overlapping batches for staged; per-epoch DAG waves for ready-dag). */
+  /** Number of intra-epoch ready-DAG waves (1 concurrent DAG per non-empty epoch). */
   suffixStages: number;
   suffixTasks: number;
-  scheduler: 'staged' | 'ready-dag';
   levelsPerSync: number;
   testEveryNEpochs: number;
   preferCompilationUnitClosure: boolean;
@@ -78,23 +75,11 @@ export interface EpochCutoverAppliedResult extends EpochCutoverPreview {
 function estimateSuffixStages(
   entries: readonly FrozenEpochPlanEntry[],
   taskById: ReadonlyMap<string, MigrationTask>,
-  scheduler: 'staged' | 'ready-dag',
 ): number {
   let stages = 0;
   for (const entry of entries) {
-    const tasks = entry.taskIds
-      .map(id => taskById.get(id))
-      .filter((t): t is MigrationTask => Boolean(t));
-    if (tasks.length === 0) continue;
-    if (scheduler === 'ready-dag') {
-      // In ready-dag mode, tasks execute inside a single concurrent Cadre DAG per epoch
-      // (1 concurrent integration wave per epoch, bounded only by explicit predecessor edges).
-      stages += 1;
-    } else {
-      const subLevels = computeTopologicalLayers(tasks, { missingDependencyPolicy: 'ignore' });
-      const batches = subLevels.flatMap(level => splitTasksIntoSafeParallelBatches(level));
-      stages += batches.length;
-    }
+    const hasTask = entry.taskIds.some(id => taskById.has(id));
+    if (hasTask) stages += 1;
   }
   return stages;
 }
@@ -262,11 +247,6 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
   if (!state) {
     throw new Error(`No checkpoint found for project "${config.projectName}"; nothing to cut over.`);
   }
-  if (config.pipeline.migration.mode !== 'sync-epoch') {
-    throw new Error(
-      `Epoch cutover is only supported in pipeline.migration.mode="sync-epoch" (current: "${config.pipeline.migration.mode}").`,
-    );
-  }
   const frozenPlan = state.frozenEpochPlan;
   if (!frozenPlan || frozenPlan.length === 0) {
     throw new Error(
@@ -282,10 +262,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
   const blockingReasons: string[] = [];
   const remediationSteps: string[] = [];
   const native = targetChanges.nativeGit;
-  if (native && (!config.target.git.enabled || config.pipeline.migration.epochs.scheduler !== 'ready-dag')) {
-    blockingReasons.push('A Git-native run cannot cut over to a non-ready-DAG scheduler or disable Git.');
-  }
-  if (native && await native.currentEpoch()) blockingReasons.push('The Git integration ref still has an open epoch; rewind or finish it before cutover.');
+  if (await native.currentEpoch()) blockingReasons.push('The Git integration ref still has an open epoch; rewind or finish it before cutover.');
   const frozenIds = frozenPlan.flatMap(e => e.taskIds);
   if (frozenPlan.some((e, i) => e.index !== i || !e.taskIds.length) || frozenIds.length !== taskById.size ||
       new Set(frozenIds).size !== frozenIds.length || frozenIds.some(id => !taskById.has(id))) {
@@ -303,12 +280,12 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     blockingReasons.push(`Cannot inspect transaction journal: ${err instanceof Error ? err.message : String(err)}`);
   }
   try {
-    validateEpochMetadata(state, 'cutover');
+    validateEpochMetadata(state);
     const id = state.migrationIdentity;
-    if (native) await native.assertTaskGraph(nativeTaskGraphDigest(state.phase0Fingerprint, sortedTasks, compilationUnits));
-    if (state.projectName !== config.projectName || !id || id.gitRunId !== native?.runId || id.sourcePath !== await realpath(config.source.path) ||
-        id.targetOutputPath !== await realpath(native?.targetRoot ?? config.target.outputPath) || id.targetLanguage !== config.target.language ||
-        id.executionMode !== config.pipeline.migration.mode) {
+    await native.assertTaskGraph(nativeTaskGraphDigest(state.phase0Fingerprint, sortedTasks, compilationUnits));
+    if (state.projectName !== config.projectName || !id || id.gitRunId !== native.runId || id.sourcePath !== await realpath(config.source.path) ||
+        id.targetOutputPath !== await realpath(native.targetRoot) || id.targetLanguage !== config.target.language ||
+        id.executionMode !== 'sync-epoch') {
       blockingReasons.push('Migration identity does not prove the configured source and target.');
     }
   } catch (err) {
@@ -317,7 +294,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
 
   // 2. Must be at a clean verified/released boundary (no open epoch)
   const { preservedPrefixEnd, openEpochIndex } = classifyFrozenPlanBoundary(state, frozenPlan);
-  if (openEpochIndex !== undefined || state.openEpochRecovery || state.acceptedWorkingTreeOid || state.epochBaselineTreeOid) {
+  if (openEpochIndex !== undefined || state.openEpochRecovery) {
     const openLabel = openEpochIndex !== undefined ? `epoch ${openEpochIndex}` : 'an open epoch';
     blockingReasons.push(`Mid-epoch state detected (${openLabel} is open/unverified); cutover is only allowed at a verified/released epoch boundary.`);
     remediationSteps.push(
@@ -325,11 +302,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     );
   }
 
-  // 3. No staged user edits and verified tree integrity
-  if (await targetChanges.hasStagedGitChanges()) {
-    blockingReasons.push('Target Git repository has staged changes; refusing cutover to protect user edits.');
-    remediationSteps.push('Unstage or commit manual edits in target.outputPath before applying cutover.');
-  }
+  // 3. Verified tree and Git branch integrity
   if (state.verifiedEpochAnchor) {
     const anchor = state.verifiedEpochAnchor;
     if (anchor.planFingerprint !== computeEpochPlanFingerprint(frozenPlan) ||
@@ -347,16 +320,16 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     if (!anchor.gitFingerprint || (anchor.publishedCommitSha && anchor.gitFingerprint.headSha !== anchor.publishedCommitSha)) {
       blockingReasons.push('Verified anchor has no matching target Git identity.');
     } else {
-      try { await targetChanges.assertReleasedGitMetadata('cutover boundary', anchor.gitFingerprint); }
+      try { await targetChanges.assertGitMetadataUnchanged('cutover boundary', anchor.gitFingerprint); }
       catch (err) { blockingReasons.push(err instanceof Error ? err.message : String(err)); }
     }
     if (!(await targetChanges.hasTreeObject(anchor.treeOid))) {
-      blockingReasons.push(`Verified epoch anchor shadow-Git tree ${anchor.treeOid} is missing or corrupt.`);
-    } else if (!(native ? (await native.verified()).tree === anchor.treeOid : await targetChanges.matchesSnapshotTree(anchor.treeOid))) {
-      blockingReasons.push(`Target working tree does not match verified epoch anchor (${anchor.treeOid.slice(0, 12)}).`);
-      remediationSteps.push('Restore or reconcile unexpected working-tree edits before applying cutover.');
+      blockingReasons.push(`Verified epoch anchor Git tree ${anchor.treeOid} is missing or corrupt.`);
+    } else if ((await native.verified()).tree !== anchor.treeOid) {
+      blockingReasons.push(`Target verified branch tree does not match verified epoch anchor (${anchor.treeOid.slice(0, 12)}).`);
+      remediationSteps.push('Restore or reconcile unexpected verified branch state before applying cutover.');
     }
-  } else blockingReasons.push('No verified target tree/Git boundary proof; a legacy task list is not a recovery anchor.');
+  } else blockingReasons.push('No verified target tree/Git boundary proof; a task list alone is not a recovery anchor.');
 
   const cutoverFromEpoch = preservedPrefixEnd + 1;
   const preservedPrefix = frozenPlan
@@ -377,7 +350,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
   const suffixTasks = sortedTasks.filter(t => suffixTaskIdSet.has(t.id));
 
   const targetSettings = epochPlanSettings(config);
-  const previousSettings = state.frozenEpochPlanMetadata?.semanticSettings ?? { ...targetSettings, scheduler: 'staged' as const };
+  const previousSettings = state.frozenEpochPlanMetadata?.semanticSettings ?? targetSettings;
 
   const prefixMaxLevel = preservedPrefix.reduce(
     (max, e) => Math.max(max, ...e.levels),
@@ -420,7 +393,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     totalEpochs: frozenPlan.length,
     preservedPrefixEpochs: preservedPrefix.length,
     suffixEpochs: previousSuffix.length,
-    suffixStages: estimateSuffixStages(previousSuffix, taskById, previousSettings.scheduler),
+    suffixStages: estimateSuffixStages(previousSuffix, taskById),
     suffixTasks: suffixTasks.length,
     ...previousSettings,
     planFingerprint: prevFp,
@@ -430,7 +403,7 @@ async function evaluateCutover(options: CutoverInputs, state: CheckpointState | 
     totalEpochs: joinedPlan.length,
     preservedPrefixEpochs: preservedPrefix.length,
     suffixEpochs: replannedSuffix.length,
-    suffixStages: estimateSuffixStages(replannedSuffix, taskById, targetSettings.scheduler),
+    suffixStages: estimateSuffixStages(replannedSuffix, taskById),
     suffixTasks: suffixTasks.length,
     ...targetSettings,
     planFingerprint: nextFp,
@@ -466,7 +439,7 @@ export async function applyEpochCutover(options: CutoverInputs): Promise<EpochCu
     throw new UnsafeEpochCutoverError(preview.blockingReasons, preview.remediationSteps);
   }
 
-  const oldMetadata = validateEpochMetadata(state, 'cutover');
+  const oldMetadata = validateEpochMetadata(state);
   const targetSettings = epochPlanSettings(options.config);
   const now = new Date().toISOString();
 
@@ -520,7 +493,7 @@ export function formatEpochCutoverReport(result: EpochCutoverPreview): string {
   lines.push(`Mode: ${result.applied ? 'APPLIED' : 'PREVIEW (read-only)'}`);
   lines.push(`Safety: ${result.safe ? 'SAFE (verified boundary)' : 'BLOCKED (unsafe boundary)'}`);
   if (result.legacyCheckpoint) {
-    lines.push('Checkpoint Origin: Legacy frozen run (incomplete boundary or execution settings; no file-based inference)');
+    lines.push('Checkpoint Origin: Incomplete boundary or execution settings (no file-based inference)');
   }
   lines.push(`Plan Version: v${result.previousVersion} -> v${result.nextVersion}`);
   lines.push(`Preserved Verified Prefix: ${result.preservedPrefix.length} epoch(s) (0..${result.cutoverFromEpoch - 1})`);
@@ -528,12 +501,12 @@ export function formatEpochCutoverReport(result: EpochCutoverPreview): string {
   lines.push('');
   lines.push('Suffix Comparison (same remaining task set):');
   lines.push(
-    `  Before: scheduler=${result.before.scheduler}, levelsPerSync=${result.before.levelsPerSync}, ` +
+    `  Before: levelsPerSync=${result.before.levelsPerSync}, ` +
     `testEvery=${result.before.testEveryNEpochs} -> ${result.before.suffixEpochs} suffix epoch(s), ` +
     `${result.before.suffixStages} estimated stage(s) (${result.before.totalEpochs} total epochs)`,
   );
   lines.push(
-    `  After:  scheduler=${result.after.scheduler}, levelsPerSync=${result.after.levelsPerSync}, ` +
+    `  After:  levelsPerSync=${result.after.levelsPerSync}, ` +
     `testEvery=${result.after.testEveryNEpochs} -> ${result.after.suffixEpochs} suffix epoch(s), ` +
     `${result.after.suffixStages} estimated stage(s) (${result.after.totalEpochs} total epochs)`,
   );

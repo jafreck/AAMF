@@ -32,9 +32,7 @@ Relative paths in `source.path` and `target.outputPath` are resolved relative to
     "formatCommand": "npm run format",
     "lintCommand": "npm run lint",
     "git": {
-      "enabled": true,
-      "autoInit": true,
-      "commitPerTask": true
+      "autoInit": true
     }
   },
   "oracle": {
@@ -104,7 +102,6 @@ Relative paths in `source.path` and `target.outputPath` are resolved relative to
       "enabled": false
     },
     "migration": {
-      "mode": "sync-epoch",
       "qualityPolicy": "strict",
       "onTaskExhaustion": "halt",
       "testWriterScope": "per-task",
@@ -169,7 +166,7 @@ AAMF ships with a unified Language Pack registry (`src/languages/`) covering bui
 | `languages.<id>.manifestNames` | `string[]` | Exact build-manifest filenames protected from task remapping and tracked as root manifests. |
 | `languages.<id>.manifestExtensions` | `string[]` | Build-manifest filename extensions (e.g. `.csproj`, `.nimble`). |
 | `languages.<id>.unitRootBarrels` | `string[]` | Shared unit-root barrel paths protected from parallel symbol-target contention. |
-| `languages.<id>.excludedDirs` | `string[]` | Heavy build/cache directory names skipped by shadow-Git snapshots. |
+| `languages.<id>.excludedDirs` | `string[]` | Heavy build/cache directory names skipped by Git tree snapshots. |
 | `languages.<id>.buildOutputMarkers` | `Array<{ dir, markerFiles }>` | Conditional build output directories skipped when sibling marker files exist (e.g. `target/` next to `Cargo.toml`). |
 | `languages.<id>.targetIndexExcludeGlobs` | `string[]` | Glob patterns excluded from incremental target KB indexing. |
 | `languages.<id>.gitignore` | `string` | Language-specific `.gitignore` rules (combined with AAMF's shared OS/editor footer). |
@@ -203,11 +200,8 @@ AAMF ships with a unified Language Pack registry (`src/languages/`) covering bui
 | `target.unitTestCommand` | `string` | — | Optional compilation-unit-scoped test command for Phase 4 verification. Supports `{unit}` (resolved via the target Language Pack from the unit's manifest when present, e.g. `[package].name` in `Cargo.toml`, `name` in `package.json`, or `[project].name` in `pyproject.toml`, falling back to the compilation unit ID) and `{unitPath}` placeholders; falls back to `target.testCommand`. |
 | `target.unitLintCommand` | `string` | — | Optional compilation-unit-scoped strict linter command run in Phase 4 when a compilation unit completes while other units remain incomplete. Supports `{unit}` and `{unitPath}` placeholders; when omitted, the target Language Pack derives a unit-scoped strict lint command from `target.lintCommand` when supported (e.g. replacing `--workspace` with `-p <crate>` for `cargo clippy`). |
 | `target.formatCommand` | `string` | — | Optional formatter command run before build/lint checks. |
-| `target.lintCommand` | `string` | — | Optional linter command run after build checks. During intermediate Phase 4 `sync-epoch` runs where compilation units remain incomplete, the target Language Pack may relax expected bottom-up dead-code diagnostics (e.g. appending `-A dead_code` to `cargo clippy`) while strictly linting newly completed units and running unmodified strict linting once all units complete and in Phases 5–7. |
-| `target.git.enabled` | `boolean` | `true` | Publish verified changes to the target repository. Fresh ready-DAG runs use a dedicated local migration branch; existing shadow-Git runs keep their original publication model. |
+| `target.lintCommand` | `string` | — | Optional linter command run after build checks. During intermediate Phase 4 epochs where compilation units remain incomplete, the target Language Pack may relax expected bottom-up dead-code diagnostics (e.g. appending `-A dead_code` to `cargo clippy`) while strictly linting newly completed units and running unmodified strict linting once all units complete and in Phases 5–7. |
 | `target.git.autoInit` | `boolean` | `true` | Initialize a Git repository in `target.outputPath` if one does not exist. |
-| `target.git.commitPerTask` | `boolean` | `true` | Required for Git-enabled `per-task` mode. Does not split epoch publication into public task commits. |
-| `target.git.allowEmptyTaskCommits` | `boolean` | `true` | Allow empty commits when an accepted task produces no file diffs. |
 | `target.git.authorName` | `string` | `'AAMF Migration Bot'` | Fallback Git author name when repository identity is unset. |
 | `target.git.authorEmail` | `string` | `'aamf@local.invalid'` | Fallback Git author email when repository identity is unset. |
 
@@ -224,7 +218,7 @@ Whole-target oracle verification (`policyCommand`, `verifyCommand`, `differentia
 | `oracle.verifyCommand` | `string` | — | Command executed in `target.outputPath` at the end of Phase 5 (and post-Phase-7) to verify migrated code against golden fixtures. |
 | `oracle.differentialCommand` | `string` | — | Command executed in the config directory (`projectRoot`) at the end of Phase 5 (and post-Phase-7) comparing source vs. target directly (exits `0` on match). |
 | `oracle.unitVerifyCommands` | `Record<string, string>` | — | Optional map from compilation-unit ID to a verification command executed in `target.outputPath` (with `AAMF_UNIT_ID`) in Phase 4 as soon as all tasks for that unit complete, before transaction acceptance. |
-| `oracle.stubContractWitnesses` | `Record<taskId, { program, sha256 }>` | — | Optional **ready-DAG** compiler/consumer witnesses for `[stubs]` tasks. `program` is a trusted standalone Node ES module (path relative to the config directory or absolute), outside the managed target and AAMF state. `sha256` pins the exact program bytes. No effect on staged scheduling. |
+| `oracle.stubContractWitnesses` | `Record<taskId, { program, sha256 }>` | — | Optional compiler/consumer witnesses for `[stubs]` tasks. `program` is a trusted standalone Node ES module (path relative to the config directory or absolute), outside the managed target and AAMF state. `sha256` pins the exact program bytes. |
 | `oracle.timeout` | `integer (≥1)` | `execution.commandTimeout` | Timeout in ms for oracle commands (falls back to `agent.timeout` when `commandTimeout` is `0`). |
 
 **Stub signature evidence.** Register the witness **before Phase 4 freezes its plan**, not just before the first task runs. The verifier runs privately on the exact target image with `AAMF_STUB_TASK_ID`, `AAMF_TARGET_PATH` and `AAMF_STUB_MODULES` (JSON array of target-relative owned/facade modules). Use an operator-maintained compiler or frozen consumer that checks the required public exports, overloads, re-exports and their resolved transitive types; never derive the answer from a candidate-supplied script or a prose report. Exit nonzero on compilation or contract failure. Emit one JSON object on stdout, for example:
@@ -233,7 +227,7 @@ Whole-target oracle verification (`policyCommand`, `verifyCommand`, `differentia
 {"version":1,"taskId":"task-017","modules":{"src/api.ts":{"value:a":"(value: string) => number"}}}
 ```
 
-Report every declared module and a stable compiler-backed signature for each required export. AAMF pins the original report and verifies all original names/signatures on later images; additional compatible exports are allowed. It also runs a configured build privately and rejects managed source changes by either check. A plain green build, unchanged owned file, or missing/changed witness is **not** evidence on a changed tree. Without a trustworthy witness, keep using the identical verified image or choose staged execution at a verified boundary. The program and the toolchain it calls are trusted operator inputs.
+Report every declared module and a stable compiler-backed signature for each required export. AAMF pins the original report and verifies all original names/signatures on later images; additional compatible exports are allowed. It also runs a configured build privately and rejects managed source changes by either check. A plain green build, unchanged owned file, or missing/changed witness is **not** evidence on a changed tree. Without a trustworthy witness, keep using the identical verified image. The program and the toolchain it calls are trusted operator inputs.
 
 #### Agent (`agent`)
 
@@ -334,17 +328,15 @@ Phase-specific policies and optional phase toggles across Phases 1–7.
 |-------|------|---------|-------------|
 | `pipeline.maxLinesPerTask` | `integer` | `1000` | Maximum source lines per clustered migration task (Phases 1 & 3). |
 | `pipeline.interfaceContracts.enabled` | `boolean` | `false` | Enable optional Phase 3.5 compiled per-unit target interface contracts (`interface-contract-designer`) after target scaffolding. |
-| `pipeline.migration.mode` | `'sync-epoch' \| 'per-task'` | `'sync-epoch'` | Phase 4 scheduler policy (`sync-epoch` for parallel generation + quiescent barriers; `per-task` for serial per-task transactions). |
-| `pipeline.migration.epochs.scheduler` | `'staged' \| 'ready-dag'` | `'staged'` | `staged` runs topological sub-levels in batches. `ready-dag` releases work when its own predecessors integrate, without crossing epoch/unit gates. See [Git-native ready-DAG runs](#git-native-ready-dag-runs). On existing shadow runs or with Git disabled, isolated workers still require Copilot's restricted no-shell policy. |
-| `pipeline.migration.epochs.levelsPerSync` | `integer (1–10)` | `2` | Topological levels merged per sync-epoch (`1` for per-level barriers). |
+| `pipeline.migration.epochs.levelsPerSync` | `integer (1–10)` | `2` | Topological levels merged per ready-DAG epoch (`1` for per-level barriers). |
 | `pipeline.migration.epochs.testEveryNEpochs` | `integer (≥1)` | `2` | Run full test command every N epochs (`1` to test every epoch; final epoch always runs tests). |
 | `pipeline.migration.epochs.preferCompilationUnitClosure` | `boolean` | `true` | Expand epoch boundaries to keep compilation units intact when dependency order allows. |
 | `pipeline.migration.epochs.respectCompilationUnitOrder` | `boolean` | `true` | Schedule epochs bottom-up by compilation-unit DAG layer when `compilation-units.json` is present. |
 | `pipeline.migration.epochs.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix cycles per epoch before halting (`0` = unlimited). |
 | `pipeline.migration.qualityPolicy` | `'strict' \| 'advisory'` | `'strict'` | Phase 4 intermediate quality gate policy (`strict` enforces recovery/blocking; `advisory` logs warnings and defers). Final verification gates in Phases 5–7 are always mandatory. |
 | `pipeline.migration.onTaskExhaustion` | `'halt' \| 'quarantine'` | `'halt'` | Phase 4 exhaustion policy: `'halt'` fails fast; `'quarantine'` rolls back and quarantines failing tasks + transitive dependents, continues unaffected work, and finishes with `status: 'partial'` (`success: false`) plus a handoff report. |
-| `pipeline.migration.testWriterScope` | `'per-task' \| 'per-epoch-unit'` | `'per-task'` | Granularity of Phase 4 `test-writer` invocations in `sync-epoch` mode. |
-| `pipeline.migration.parityVerifierExecute` | `boolean` | `false` (`sync-epoch`) / `true` (`per-task`) | Whether `parity-verifier` is granted shell execution (`execute` capability). |
+| `pipeline.migration.testWriterScope` | `'per-task' \| 'per-unit'` | `'per-task'` | Granularity of Phase 4 `test-writer` invocations. |
+| `pipeline.migration.parityVerifierExecute` | `boolean` | `false` | Whether `parity-verifier` is granted shell execution (`execute` capability). |
 | `pipeline.migration.minorRepass` | `boolean` | `false` | Run an extra `code-migrator` pass for tasks that pass parity with only minor issues. |
 | `pipeline.finalParity.maxIterations` | `integer (≥0)` | `3` | Max Phase 5 final parity check-and-fix iterations before failing convergence (`0` = unlimited). |
 | `pipeline.idiomaticRefactor.enabled` | `boolean` | `false` | Enable optional Phase 7 idiomatic review, planning, and refactoring. |
@@ -390,7 +382,7 @@ npx aamf reset -c migration.config.json [--phase <0-8>]
 
 ### Git-native ready-DAG runs
 
-Start a **fresh** project with `target.git.enabled: true`, `pipeline.migration.mode: "sync-epoch"` and `pipeline.migration.epochs.scheduler: "ready-dag"`. The starting image is the target's **committed** `HEAD`, not staged or uncommitted changes. With `autoInit: true` an empty target can be initialized. Keep the target repository, source, and runtime output in separate locations; do not put the migration config in the operator checkout if that would place `.aamf` there. Use a repository with a non-bare primary checkout, the files ref backend and `update-ref --stdin` symbolic-ref verification.
+Every AAMF migration runs natively on Git with the ready-DAG epoch scheduler. The starting image is the target's **committed** `HEAD`, not staged or uncommitted changes. With `target.git.autoInit: true` (the default) an empty target can be initialized automatically. Keep the target repository, source, and runtime output in separate locations; do not put the migration config in the operator checkout if that would place `.aamf` there. Use a repository with a non-bare primary checkout, the files ref backend and `update-ref --stdin` symbolic-ref verification.
 
 | What finished? | Durable location | What may run next? |
 |---|---|---|
@@ -400,7 +392,7 @@ Start a **fresh** project with `target.git.enabled: true`, `pipeline.migration.m
 
 `aamf status -c migration.config.json` prints the actual branch. Inspect it with `git log <branch>`, `git show <branch>:<path>` or `git worktree add --detach <review-directory> <verified-commit>`. **Do not check out, move or delete the reserved branch during the run.** Your existing branch, index and working files stay yours. When the run finishes you can merge or push the verified branch yourself.
 
-`--resume=integrated` (the default) replays Git receipts that landed before the Cadre checkpoint. Saved generations with matching inputs can skip generation, but never skip required checks. A retry can save different output without replacing the first attempt. Only the managed Git tree—not ignored worker scratch—is passed to parity. A successful `--resume=epoch --stop-at-boundary` abandons the current generation, including its eligibility and cache entries, without moving the verified branch. A stale worker cannot publish into the replacement generation. `reset` and `--from-phase` are refused for a bound native run; use a new project for a fresh plan. Existing shadow-Git checkpoints, including migrations already in flight, are **not upgraded on resume**.
+`--resume=integrated` (the default) replays Git receipts that landed before the Cadre checkpoint. Saved generations with matching inputs can skip generation, but never skip required checks. A retry can save different output without replacing the first attempt. Only the managed Git tree—not ignored worker scratch—is passed to parity. A successful `--resume=epoch --stop-at-boundary` abandons the current generation, including its eligibility and cache entries, without moving the verified branch. A stale worker cannot publish into the replacement generation. `reset` and `--from-phase` are refused for a bound native run; use a new project for a fresh plan.
 
 For backup, stop the runtime and preserve **both** the target Git repository (objects, private `refs/aamf/runs/…`, delivery branch and worktree metadata) **and** the matching `.aamf/migration/<project>` directory (Cadre checkpoints, journals, plan and locator). Pushing the delivery branch or making a normal clone preserves deliverables, **not** task-level resume. Native state is bound to the original target/repository identity; a relocated clone is not a supported resume target.
 
@@ -410,9 +402,9 @@ Native target commands do not execute a login shell to discover tools. Set `envi
 
 ### Change scheduling for an existing Phase 4 run
 
-In enforced Phase 4 parity checks, a migrator can return `needs-review` with an `ownershipBlocker` when a contracted entry point requires a change to its read-only facade. Independent verification checks the claim. Only a scoped resolver may edit the declared facade and named, previously integrated same-unit implementation files; migrators and inline retries never receive that grant. Staged/per-task repair runs at an exclusive barrier. Ready-DAG repair runs privately on a pinned base, after matching the verifier's blocker to the migrator's handoff and checking the migrator's own diff. It requires a configured unit or target test, an unchanged tested tree, and full independent parity. Its actual repair paths may be promoted only on that same base with affected prior contracts revalidated. An unauthorized edit, self-waiver, failed test, or unresolved blocker does not pass.
+In enforced Phase 4 parity checks, a migrator can return `needs-review` with an `ownershipBlocker` when a contracted entry point requires a change to its read-only facade. Independent verification checks the claim. Only a scoped resolver may edit the declared facade and named, previously integrated same-unit implementation files; migrators and inline retries never receive that grant. Ready-DAG repair runs privately on a pinned base, after matching the verifier's blocker to the migrator's handoff and checking the migrator's own diff. It requires a configured unit or target test, an unchanged tested tree, and full independent parity. Its actual repair paths may be promoted only on that same base with affected prior contracts revalidated. An unauthorized edit, self-waiver, failed test, or unresolved blocker does not pass.
 
-Ordinary resume checks the frozen execution settings, including scheduler, parallelism, retry and convergence limits, test cadence, test-writer scope, quality policy, validation commands, migration policy, language pack overrides, and the task-ID → verifier SHA-256 registration. Changing the registration order or moving the same pinned verifier bytes is safe; removing or replacing a binding is not. An explicit cutover may change registrations **only for tasks in the untouched suffix**. Use the following sequence **only on your intended run/target**:
+Ordinary resume checks the frozen execution settings, including parallelism, retry and convergence limits, test cadence, test-writer scope, quality policy, validation commands, migration policy, language pack overrides, and the task-ID → verifier SHA-256 registration. Changing the registration order or moving the same pinned verifier bytes is safe; removing or replacing a binding is not. An explicit cutover may change registrations **only for tasks in the untouched suffix**. Use the following sequence **only on your intended run/target**:
 
 ```bash
 # Stop the existing process, then use the original config. This discards the
@@ -426,23 +418,15 @@ npx aamf cutover-epochs -c new.config.json --apply
 npx aamf migrate -c new.config.json --resume
 ```
 
-If already at a verified, released boundary, skip the first command. Rewind-only recovery finishes an accepted transaction before considering rollback. Unreadable journals, inconsistent checkpoint proofs or an unknown target identity block cutover. On legacy shadow runs, unexplained files, staged changes or a different Git branch/HEAD can also block it. Back up edits and restore the matching state rather than deleting journals.
+If already at a verified, released boundary, skip the first command. Rewind-only recovery finishes an accepted transaction before considering rollback. Unreadable journals, inconsistent checkpoint proofs or an unknown target identity block cutover.
 
-At a released boundary, `git status` refreshing the index stat cache, or Git rewriting its encoding, does not invalidate new anchors. The read-only check compares the ref, commit, refs, managed tree and logical staging (including paths, modes, blob IDs, stages, and staging flags). Active transactions retain their stricter checks. Older anchors without a logical index fingerprint require the original raw index; do not reset operator staging to manufacture a match.
+An upstream quarantine remains an eligibility constraint when replanning: a dependent task may be blocked before its epoch ever starts. Only recorded execution/completion evidence or the open-epoch state marks that epoch as touched. Journal updates are prepared separately; only the installed `.json` is authoritative.
 
-An upstream quarantine remains an eligibility constraint when replanning: a dependent task may be blocked before its epoch ever starts. Only recorded execution/completion evidence or the open-epoch state marks that epoch as touched. Journal updates are prepared separately; only the installed `.json` is authoritative. A complete legacy `.tmp-<uuid>` matching that journal can explain rollback, never acceptance. Unrecognized or ambiguous files still require inspection; preview does not remove them.
-
-The private writer has a single install rename. From creation, its exclusive preparation filename identifies the operation and immutable rollback candidate, even if payload writing was interrupted. Complete legacy preparations in either journal location are checked against scope, baseline, Git identity and duplicate-free task membership (a final epoch can narrow to validated tasks). Task order is not evidence of a different transaction.
-
-Shadow-Git ready-DAG promotion and checked rewinds require state and target on the same filesystem. Displaced inodes are retained in state for inspection rather than discarded while an editor could still hold a file descriptor. Native runs instead advance private Git refs and leave operator files alone.
-
-Ready-DAG workers compose changes, wire modules, and validate immutable private snapshots concurrently. Only the final promotion and receipt/checkpoint operations have one writer per target. If a sibling wins promotion, the losing candidate is recomposed and rechecked against the new head without rerunning its migrator just for losing the race. A receipt, not a finished worker, releases the task's dependents. Broad shared repairs remain exclusive.
+Ready-DAG workers compose changes, wire modules, and validate immutable private worktrees concurrently. Only the final promotion and receipt/checkpoint operations have one writer per target, advancing private Git refs while leaving operator files untouched. If a sibling wins promotion, the losing candidate is recomposed and rechecked against the new head without rerunning its migrator just for losing the race. A receipt, not a finished worker, releases the task's dependents. Broad shared repairs remain exclusive.
 
 A sealed epoch stays accepted. Changing a historical implementation, facade, or known validation input triggers checks of the affected contract and its transitive consumers in the task and compilation-unit graphs; a build manifest or a worker with unknown write ownership can affect every contract. If a verifier had a complete input footprint, unchanged path contents, modes and absence can carry its proof forward. Declared write ownership alone is **not** such a footprint. Otherwise the new tree's historical proof is deferred. Before releasing a dependent, AAMF checks known impacts individually. For other uncertain prerequisites it runs `target.testCommand` once per pinned worker base, shared by waiting consumers, or checks their parity individually if no workspace suite is configured. A failed or source-mutating private gate does not release the dependent. Private commands must operate on their working directory (`AAMF_TARGET_PATH`), not a hardcoded checkout. Pending checks survive crash/replay and never mark old tasks incomplete.
 
 At closure the runtime still runs its configured build, lint, test and applicable oracle gates. A scheduled test barrier can additionally run the configured workspace test after required unit tests. A passing workspace test can cover deferred history **without a known contract impact** only on the exact managed tree it tested. Without that evidence those contracts are checked at the barrier, not after every promotion. Known affected contracts, active-epoch changes and pinned stub witnesses are not waived by a workspace test. Greater worker overlap can still cost extra verification when concurrent inputs change.
-
-For a provably staged legacy run, add `--confirm-legacy-settings` **only with the original config** to `migrate --resume`. AAMF requires a recorded staged scheduler or staged-only evidence for an epoch in the frozen Phase 4 plan: a completed single-batch `migrate` or `module-sync` node, or a matching multi-batch acceptance. Common start/commit nodes are not scheduler evidence; contradictory ready-DAG history or a different flow/epoch is refused. With a verified anchor, combine `--resume=epoch --stop-at-boundary` with confirmation to attest and stop. A legacy ready-DAG plan missing its verifier registration cannot use ordinary resume or attestation: use an explicit cutover of a wholly untouched plan at its verified entry boundary, or restore a compatible checkpoint and runtime. A task list alone cannot establish a boundary, and AAMF does not invent missing prefix history.
 
 ---
 

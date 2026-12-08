@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -7,6 +7,7 @@ import {
   hasProductionCodeChange,
   isDedicatedTestPath,
 } from '../../src/core/production-diff.js';
+import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
 import { createSilentLogger } from '../helpers/mocks.js';
 
@@ -637,17 +638,28 @@ pub mod inner {
     });
 
     it('filterSemanticChangedPaths filters Rust #[cfg(test)]-only edits and fails closed on invalid UTF-8 blobs and new files', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'aamf-prod-diff-'));
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-prod-diff-')));
       try {
-        const targetDir = join(root, 'target');
+        const repoDir = join(root, 'target');
         const stateDir = join(root, 'state');
-        await mkdir(join(targetDir, 'src'), { recursive: true });
         await mkdir(stateDir, { recursive: true });
+        const nativeGit = await NativeGitRun.open({
+          targetRoot: repoDir,
+          stateDir,
+          projectName: 'prod-diff-test',
+          authorName: 'Test',
+          authorEmail: 'test@local.invalid',
+          autoInit: true,
+        }, false);
+        const targetDir = nativeGit.controlDir;
+        const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root), undefined, nativeGit);
+        const verified = await nativeGit.verified();
+        await mgr.materializeTreeToDirectory(verified.tree, targetDir, verified.commit);
+        await mkdir(join(targetDir, 'src'), { recursive: true });
         await writeFile(join(targetDir, 'src', 'a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
         await writeFile(join(targetDir, 'src', 'b.rs'), 'pub fn b() -> i32 { 2 }\n', 'utf8');
         await writeFile(join(targetDir, 'src', 'raw.c'), Buffer.from([0x22, 0xe9, 0x22, 0x0a]));
 
-        const mgr = new TargetChangeSetManager(targetDir, stateDir, createSilentLogger(root));
         const t1 = await mgr.captureSnapshotTree();
 
         // a.rs: #[cfg(test)] only (non-semantic)

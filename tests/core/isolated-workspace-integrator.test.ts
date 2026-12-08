@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmod, mkdtemp, mkdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   CheckpointManager,
@@ -12,22 +12,18 @@ import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { replayGitEpoch } from '../../src/core/native-epoch-recovery.js';
 import { reusableCandidateTree } from '../../src/core/git-task-candidate.js';
 import { IsolatedWorkspaceManager } from '../../src/core/isolated-workspace.js';
-import { SingleWriterIntegrator, checkpointProvisionalAcceptance, type IntegrationCandidate } from '../../src/core/single-writer-integrator.js';
+import { SingleWriterIntegrator, type IntegrationCandidate } from '../../src/core/single-writer-integrator.js';
 import { EpochContractScope } from '../../src/core/epoch-history.js';
-import fs from 'node:fs/promises';
 import {
   WorkspaceIsolationError,
   assertBackendIsolationEnforceable,
   buildMacOsSandboxProfile,
   isMacOsSandboxAvailable,
 } from '../../src/core/workspace-isolation.js';
-import { FlowRunner } from '@cadre-dev/framework/flow';
 import { MigrationConfigSchema } from '../../src/config/schema.js';
 import { ScenarioPromptCatalog } from '../../src/agents/prompt-catalog.js';
 import { AgentLauncher, toFrameworkInvocation } from '../../src/core/agent-launcher.js';
-import { MigrationRuntime } from '../../src/core/runtime.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
-import { SYNC_EPOCH_FLOW_ID } from '../../src/flow/steps/phase4-sync-epoch.js';
 import { Logger } from '../../src/logging/logger.js';
 import { fileExists } from '../../src/util/fs.js';
 
@@ -36,7 +32,7 @@ const tempDirs: string[] = [];
 async function makeTempFixture(label: string): Promise<string> {
   const base = join(process.cwd(), '.vitest-fixtures');
   await mkdir(base, { recursive: true });
-  const dir = await mkdtemp(join(base, `${label}-`));
+  const dir = await realpath(await mkdtemp(join(base, `${label}-`)));
   tempDirs.push(dir);
   return dir;
 }
@@ -56,35 +52,53 @@ function getGitHeadAndIndex(dir: string): { head: string; staged: string } {
   return { head, staged };
 }
 
-async function setupFixture() {
+async function readIntegratedFile(fx: Awaited<ReturnType<typeof setupFixture>>, relPath: string): Promise<string | undefined> {
+  const tree = fx.checkpoint.getState().openEpochRecovery?.integratedTreeOid ?? fx.baseTreeOid;
+  const entry = (await fx.targetChanges.getTreeEntries(tree)).get(relPath);
+  if (!entry) return undefined;
+  return fx.targetChanges.readBlobUtf8(entry.sha);
+}
+
+async function setupFixture(customPlan?: FrozenEpochPlanEntry[]) {
   const root = await makeTempFixture('iso-ws');
   const sourceDir = join(root, 'source');
-  const targetDir = join(root, 'target');
+  const repoDir = join(root, 'target');
   const progressDir = buildRuntimePaths(root, 'iso-test').root;
   const stateDir = join(progressDir, 'state');
   const logDir = join(progressDir, 'logs');
   await mkdir(sourceDir, { recursive: true });
-  await mkdir(join(targetDir, 'src'), { recursive: true });
+  await mkdir(join(repoDir, 'src'), { recursive: true });
   await mkdir(stateDir, { recursive: true });
   await mkdir(logDir, { recursive: true });
 
   await writeFile(join(sourceDir, 'orig.c'), 'int orig(void) { return 42; }\n', 'utf8');
-  await writeFile(join(targetDir, 'src', 'lib.rs'), '// base lib\n', 'utf8');
-  const initialHead = initGitRepo(targetDir);
+  await writeFile(join(repoDir, 'src', 'lib.rs'), '// base lib\n', 'utf8');
+  const initialHead = initGitRepo(repoDir);
 
   const logger = new Logger({ logDir, level: 'error', console: false });
   const checkpoint = new CheckpointManager(progressDir, logger);
   await checkpoint.load('iso-test', { fresh: true });
-  const plan: FrozenEpochPlanEntry[] = [
-    { index: 0, levels: [0], taskIds: ['task-a', 'task-b', 'task-c'] },
+  const plan: FrozenEpochPlanEntry[] = customPlan ?? [
+    { index: 0, levels: [0], taskIds: ['task-a', 'task-b', 'task-c', 'task-d'] },
   ];
   const planFp = computeEpochPlanFingerprint(plan);
   const st = checkpoint.getState();
   st.frozenEpochPlan = plan;
   await checkpoint.save(st);
 
-  const targetChanges = new TargetChangeSetManager(targetDir, stateDir, logger);
-  const baseTreeOid = await targetChanges.captureSnapshotTree();
+  const nativeGit = await NativeGitRun.open({
+    targetRoot: repoDir,
+    stateDir,
+    projectName: 'iso-test',
+    autoInit: true,
+    authorName: 'AAMF Test',
+    authorEmail: 'test@aamf.local',
+  }, false);
+  const targetDir = nativeGit.controlDir;
+  const targetChanges = new TargetChangeSetManager(targetDir, stateDir, logger, undefined, nativeGit);
+  const verified = await nativeGit.verified();
+  await targetChanges.materializeTreeToDirectory(verified.tree, targetDir, verified.commit);
+  const baseTreeOid = verified.tree;
   const baseGitFp = await targetChanges.captureGitMetadataFingerprint();
   await checkpoint.recordVerifiedEpochAnchor({
     epochIndex: -1,
@@ -93,12 +107,8 @@ async function setupFixture() {
     planFingerprint: planFp,
     recordedAt: new Date().toISOString(),
   });
-  await checkpoint.initializeOpenEpoch({
-    epochIndex: 0,
-    planFingerprint: planFp,
-    epochBaselineTreeOid: baseTreeOid,
-    gitFingerprint: baseGitFp,
-  });
+  const tip0 = await nativeGit.beginEpoch(0, planFp);
+  await replayGitEpoch(checkpoint, targetChanges, tip0);
 
   const workspaces = new IsolatedWorkspaceManager(targetChanges, stateDir, targetDir, sourceDir);
   const integrator = new SingleWriterIntegrator(targetDir, stateDir, targetChanges, checkpoint);
@@ -106,9 +116,12 @@ async function setupFixture() {
   return {
     root,
     sourceDir,
+    repoDir,
     targetDir,
     stateDir,
     checkpoint,
+    nativeGit,
+    tip0,
     targetChanges,
     workspaces,
     integrator,
@@ -140,7 +153,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect((await integrate('task-a', early, 'pkg/module')).status).toBe('integrated');
     expect(await integrate('task-b', late, 'pkg')).toMatchObject({ status: 'conflict', conflictingPaths: ['pkg'] });
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
-    expect(await readFile(join(fx.targetDir, 'pkg/module'), 'utf8')).toBe('first');
+    expect(await readIntegratedFile(fx, 'pkg/module')).toBe('first');
   });
 
   it('replays only a saved delta over disjoint work, never over a changed ownership preimage', async () => {
@@ -159,13 +172,13 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(await reusableCandidateTree(targetChanges, targetDir, task, saved, await targetChanges.captureSnapshotTree())).toBeUndefined();
   });
 
-  it('materializes private target from pinned shadow tree (no .git worktree) and rebases context + strips shared target KB', async () => {
+  it('materializes private target as a registered Git worktree and rebases context + strips shared target KB', async () => {
     const fx = await setupFixture();
     const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
 
-    // Private target has materialized files and NO .git directory
+    // Private target has materialized files and a linked .git file (never a full .git directory)
     expect(await readFile(join(ws.targetDir, 'src', 'lib.rs'), 'utf8')).toBe('// base lib\n');
-    expect(await fileExists(join(ws.targetDir, '.git'))).toBe(false);
+    expect((await lstat(join(ws.targetDir, '.git'))).isFile()).toBe(true);
 
     // Rebase context JSON containing canonical target paths and read-only source paths
     const rawContextPath = join(fx.root, 'ctx-task-a.json');
@@ -366,11 +379,11 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(resB.status).toBe('integrated');
     expect(revalidatedCombined).toBe(true);
 
-    // Canonical target has both files + module wiring; Git HEAD and index are UNCHANGED; completedTasks is still empty
-    expect(await readFile(join(fx.targetDir, 'src', 'a.rs'), 'utf8')).toContain('pub fn a()');
-    expect(await readFile(join(fx.targetDir, 'src', 'b.rs'), 'utf8')).toContain('pub fn b()');
-    expect(await readFile(join(fx.targetDir, 'src', 'lib.rs'), 'utf8')).toContain('pub mod b;');
-    const gitState = getGitHeadAndIndex(fx.targetDir);
+    // Integrated Git tree has both files + module wiring; operator checkout Git HEAD and index are UNCHANGED; completedTasks is still empty
+    expect(await readIntegratedFile(fx, 'src/a.rs')).toContain('pub fn a()');
+    expect(await readIntegratedFile(fx, 'src/b.rs')).toContain('pub fn b()');
+    expect(await readIntegratedFile(fx, 'src/lib.rs')).toContain('pub mod b;');
+    const gitState = getGitHeadAndIndex(fx.repoDir);
     expect(gitState.head).toBe(fx.initialHead);
     expect(gitState.staged).toBe('');
     expect(fx.checkpoint.getState().completedTasks).toEqual([]);
@@ -411,34 +424,68 @@ describe('Isolated task workspaces & single-writer integration', () => {
   });
 
   it.each(['src/lib.rs', 'src'])('carries a bounded proof across epochs but rechecks an unwritten verified input: %s', async verifiedInput => {
-    const fx = await setupFixture();
     const epochs = [{ index: 0, levels: [0], taskIds: ['A'] }, { index: 1, levels: [1], taskIds: ['B','C'] }];
-    const fp = computeEpochPlanFingerprint(epochs);
-    fx.checkpoint.getState().frozenEpochPlan = epochs;
-    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: fp, epochBaselineTreeOid: fx.baseTreeOid });
+    const fx = await setupFixture(epochs);
+    const fp = fx.planFp;
     const scope = new EpochContractScope(['A', 'B', 'C'].map((id, i) => ({ id, name: id, dependencies: [], targetFiles: [i === 2 ? 'src/lib.rs' : id] })), fx.targetDir);
     const integrator = new SingleWriterIntegrator(fx.targetDir, fx.stateDir, fx.targetChanges, fx.checkpoint, scope);
     const propose = async (id: string, file: string, epoch: number, check?: IntegrationCandidate['revalidateHistoricalTask']) => {
-      const base = fx.checkpoint.getState().openEpochRecovery!.integratedTreeOid;
-      const ws = await fx.workspaces.createWorkspace(id, base);
+      const open = fx.checkpoint.getState().openEpochRecovery!;
+      const ws = await fx.workspaces.createWorkspace(id, open.integratedTreeOid);
       await writeFile(join(ws.targetDir, file), id);
-      return integrator.integrate({ taskId: id, epochIndex: epoch, planFingerprint: fp, executionRefs: [], baseTreeOid: base,
+      return integrator.integrate({ taskId: id, epochIndex: epoch, planFingerprint: fp, executionRefs: [], baseTreeOid: open.integratedTreeOid, baseGitCommit: open.gitIntegratedCommit,
         candidateTreeOid: await ws.captureTree(), verifiedReadPaths: id === 'A' ? [verifiedInput] : [file],
         ownership: { taskId: id, declaredTargetFiles: [file] }, revalidateHistoricalTask: check });
     };
     expect((await propose('A', 'A', 0)).status).toBe('integrated');
-    const anchor = fx.checkpoint.getState().openEpochRecovery!.integratedTreeOid;
+    const tipA = (await fx.nativeGit.currentEpoch())!;
+    const anchor = tipA.tree;
+    const receiptA = fx.checkpoint.getState().openEpochRecovery!.receipts[0]!;
+    await fx.nativeGit.publishVerified({
+      version: 2,
+      scopeId: 'phase-4-epoch-0',
+      status: 'accepted',
+      createdAt: new Date().toISOString(),
+      taskIds: ['A'],
+      baselineTree: anchor,
+      candidateTree: anchor,
+      changedPaths: ['A'],
+      publication: { required: true, commitMessage: 'epoch 0 verified', allowEmpty: true },
+      gitFingerprint: await fx.targetChanges.captureGitMetadataFingerprint(),
+      epochSeal: {
+        epochIndex: 0,
+        planFingerprint: fp,
+        integratedTreeOid: anchor,
+        candidateTreeOid: anchor,
+        receipts: [{ taskId: 'A', receiptId: receiptA.receiptId }],
+        reverifiedTaskIds: [],
+      },
+    });
+    const verifiedAfter0 = await fx.nativeGit.verified();
     await fx.checkpoint.completeTasks([{ taskId: 'A' }]);
-    await fx.checkpoint.recordVerifiedEpochAnchor({ epochIndex: 0, planFingerprint: fp, treeOid: anchor, recordedAt: new Date().toISOString() });
+    await fx.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: 0,
+      planFingerprint: fp,
+      treeOid: anchor,
+      gitFingerprint: await fx.targetChanges.captureGitMetadataFingerprint(),
+      recordedAt: new Date().toISOString(),
+    });
     await fx.checkpoint.load('iso-test', { readOnly: true });
-    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 1, planFingerprint: fp, epochBaselineTreeOid: anchor });
+    const tip1 = await fx.nativeGit.beginEpoch(1, fp);
+    await fx.checkpoint.initializeOpenEpoch({
+      epochIndex: 1,
+      planFingerprint: fp,
+      epochBaselineTreeOid: verifiedAfter0.tree,
+      gitGeneration: tip1.generation,
+      gitIntegratedCommit: tip1.commit,
+    });
     const check = vi.fn(async () => false);
     expect((await propose('B', 'B', 1, check)).status).toBe('integrated');
     expect(check).not.toHaveBeenCalled();
     expect(fx.checkpoint.getState().openEpochRecovery?.historicalValidation?.taskIds).toEqual(['A']);
     expect((await propose('C', 'src/lib.rs', 1, check)).status).toBe('stale-revalidation-failed');
     expect(check).toHaveBeenCalledTimes(1);
-    expect(await readFile(join(fx.targetDir, 'src/lib.rs'), 'utf8')).toBe('// base lib\n');
+    expect(await readIntegratedFile(fx, 'src/lib.rs')).toBe('// base lib\n');
   });
 
   it('rejects conflicting concurrent writes (no last-writer-wins), out-of-scope writes, unknown ownership, and failed stale revalidation', async () => {
@@ -512,7 +559,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(retried.status).toBe('conflict');
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
     // Worker 1's bytes are preserved untouched!
-    expect(await readFile(join(fx.targetDir, 'src', 'shared.rs'), 'utf8')).toBe('pub const V: i32 = 1;\n');
+    expect(await readIntegratedFile(fx, 'src/shared.rs')).toBe('pub const V: i32 = 1;\n');
 
     // 4. Stale base with unproven reads & failing combined-tree revalidation does NOT mutate canonical target
     const ws3 = await fx.workspaces.createWorkspace('task-c', fx.baseTreeOid);
@@ -536,105 +583,6 @@ describe('Isolated task workspaces & single-writer integration', () => {
     await ws2.cleanup();
     await ws3.cleanup();
   });
-
-  it('preserves an operator edit and new file during combined revalidation, without accepting either as worker output', async () => {
-    const fx = await setupFixture();
-    const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
-    await writeFile(join(ws.targetDir, 'owned'), 'worker');
-    await expect(fx.integrator.integrate({
-      taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid,
-      candidateTreeOid: await ws.captureTree(), ownership: { taskId: 'task-a', declaredTargetFiles: [], unknownWritePolicy: 'exclusive-revalidate' },
-      executionRefs: [], revalidateCombinedTree: async () => {
-        await writeFile(join(fx.targetDir, 'src/lib.rs'), 'operator');
-        await writeFile(join(fx.targetDir, 'notes'), 'keep me');
-        return { ok: true };
-      },
-    })).rejects.toThrow(/drift/);
-    expect(await readFile(join(fx.targetDir, 'src/lib.rs'), 'utf8')).toBe('operator');
-    expect(await readFile(join(fx.targetDir, 'notes'), 'utf8')).toBe('keep me');
-    expect(await fileExists(join(fx.targetDir, 'owned'))).toBe(false);
-    expect(await fx.targetChanges.inspectPending()).toBeUndefined();
-  });
-
-  it('refuses an external crate-root symlink in private materialization but restores the exact canonical link', async () => {
-    const fx = await setupFixture();
-    const sentinel = join(fx.root, 'sentinel');
-    const crate = join(fx.targetDir, 'src/lib.rs');
-    await writeFile(sentinel, 'untouched');
-    await rm(crate);
-    await symlink(sentinel, crate);
-    await writeFile(join(fx.targetDir, 'Cargo.toml'), '[package]\nname="safe"\nversion="0.1.0"\n');
-    const tree = await fx.targetChanges.captureSnapshotTree();
-    await expect(fx.workspaces.createWorkspace('fixture', tree)).rejects.toThrow(/private file referent/);
-    await rm(crate);
-    await fx.targetChanges.restoreSnapshotTree(tree);
-    expect(await readlink(crate)).toBe(sentinel);
-    expect(await readFile(sentinel, 'utf8')).toBe('untouched');
-  });
-
-  it('retains the active WAL and unexpected file on rollback; recovers only the journaled worker delta', async () => {
-    const fx = await setupFixture();
-    const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
-    await writeFile(join(ws.targetDir, 'owned'), 'worker');
-    const accept = fx.targetChanges.accept.bind(fx.targetChanges);
-    vi.spyOn(fx.targetChanges, 'accept').mockImplementationOnce(async (...args) => {
-      await writeFile(join(fx.targetDir, 'operator'), 'preserve');
-      return accept(...args);
-    });
-    await expect(fx.integrator.integrate({
-      taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid,
-      candidateTreeOid: await ws.captureTree(), ownership: { taskId: 'task-a', declaredTargetFiles: ['owned'] }, executionRefs: [],
-    })).rejects.toThrow(/drift/);
-    await expect(fx.targetChanges.rollback('phase-4-epoch-0-task-task-a')).rejects.toThrow(/Unexpected user edits/);
-    expect(await readFile(join(fx.targetDir, 'operator'), 'utf8')).toBe('preserve');
-    expect((await fx.targetChanges.inspectPending())?.status).toBe('active');
-    await rm(join(fx.targetDir, 'operator'));
-    expect((await fx.targetChanges.recoverPending())?.outcome).toBe('rolled-back');
-    expect(await fileExists(join(fx.targetDir, 'owned'))).toBe(false);
-    expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual([]);
-  });
-
-    it.each(['save-before-displace', 'save-before-install', 'crash-before-displace'] as const)('never overwrites an editor save or misattributes private staging: %s', async fault => {
-      const fx = await setupFixture();
-      const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
-      const path = join(fx.targetDir, 'src/lib.rs');
-      await writeFile(join(ws.targetDir, 'src/lib.rs'), 'worker');
-      await chmod(join(ws.targetDir, 'src/lib.rs'), 0o755);
-      const candidate = await ws.captureTree();
-      const rename = fs.rename.bind(fs), link = fs.link.bind(fs);
-      const renamer = vi.spyOn(fs, 'rename').mockImplementation(async (src, dst) => {
-        if (src === path && fault === 'crash-before-displace') throw new Error('hard stop before displacement');
-        if (src === path && fault === 'save-before-displace') await writeFile(path, 'operator');
-        return rename(src, dst);
-      });
-      const installer = vi.spyOn(fs, 'link').mockImplementation(async (src, dst) => {
-        if (dst === path && fault === 'save-before-install') await writeFile(path, 'operator');
-        return link(src, dst);
-      });
-      try {
-        await expect(fx.integrator.integrate({ taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, executionRefs: [],
-          ownership: { taskId: 'task-a', declaredTargetFiles: ['src/lib.rs'] }, baseTreeOid: fx.baseTreeOid, candidateTreeOid: candidate,
-        })).rejects.toThrow(/hard stop|Unexpected user edits/);
-      } finally { renamer.mockRestore(); installer.mockRestore(); }
-      const wal = (await fx.targetChanges.inspectPending())!;
-      const handoff = join(fx.stateDir, 'target-handoffs', wal.provisional!.operationId!);
-      expect(await readFile(join(handoff, 'prepared'), 'utf8')).toBe('worker');
-      expect(await fs.readdir(join(fx.targetDir, 'src'))).toEqual(['lib.rs']);
-      if (fault !== 'crash-before-displace') {
-        expect(await readFile(path, 'utf8')).toBe('operator');
-        await expect(fx.targetChanges.recoverPending()).rejects.toThrow(/Unexpected user edits/);
-        // Follow the operator recovery path while retaining both displaced versions.
-        await fs.rename(path, join(fx.root, 'operator-backup'));
-        for (const name of await fs.readdir(handoff)) {
-          if (name !== 'prepared') await fs.rename(join(handoff, name), join(fx.root, `backup-${name}`));
-        }
-        await writeFile(path, '// base lib\n');
-        expect(await readFile(join(fx.root, 'operator-backup'), 'utf8')).toBe('operator');
-      }
-      expect((await fx.targetChanges.recoverPending())?.outcome).toBe('rolled-back');
-      expect((await fx.targetChanges.recoverPending())?.outcome).toBe('rolled-back');
-      expect(await fx.targetChanges.matchesSnapshotTree(fx.baseTreeOid)).toBe(true);
-    });
 
     it('revalidates verified-but-unchanged inputs, not disjoint reads, on a fresh writer base', async () => {
       const fx = await setupFixture();
@@ -668,15 +616,22 @@ describe('Isolated task workspaces & single-writer integration', () => {
     await rm(ws.targetDir, { recursive: true });
     await symlink(fx.sourceDir, ws.targetDir);
     await expect(ws.captureTree()).rejects.toThrow(/Unsafe private workspace/);
-    await expect(fx.targetChanges.materializeTreeToDirectory(fx.baseTreeOid, ws.targetDir)).rejects.toThrow(/Unsafe private workspace/);
+    await expect(fx.targetChanges.materializeTreeToDirectory(fx.baseTreeOid, ws.targetDir)).rejects.toThrow(/expected a directory|Unsafe private workspace/);
     expect(await readFile(join(fx.sourceDir, 'orig.c'), 'utf8')).toContain('return 42');
     expect(await fileExists(join(fx.sourceDir, 'src/lib.rs'))).toBe(false);
   });
 
-  it.each(['ordinary', 'accepted-WAL-replay'])('forgets an obsolete selector footprint after %s revalidation, before releasing a third writer', async replay => {
+  it('forgets an obsolete selector footprint after revalidation, before releasing a third writer', async () => {
     const fx = await setupFixture();
-    for (const [name, value] of [['selector', 'left'], ['left', 'valid'], ['right', 'valid']] as const) await writeFile(join(fx.targetDir, name), value);
-    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: fx.planFp, epochBaselineTreeOid: await fx.targetChanges.captureSnapshotTree() });
+    // Seed selector, left, right into epoch 0 via exclusive repair
+    await fx.integrator.runExclusiveRepair({
+      epochIndex: 0, planFingerprint: fx.planFp, repairId: 'seed', taskIds: [],
+      mutate: async (dir) => {
+        for (const [name, value] of [['selector', 'left'], ['left', 'valid'], ['right', 'valid']] as const) {
+          await writeFile(join(dir, name), value);
+        }
+      },
+    });
     const observed: string[] = [];
     const propose = async (taskId: string, path: string, content: string, reads: string[]) => {
       const base = fx.checkpoint.getState().openEpochRecovery!.integratedTreeOid;
@@ -693,94 +648,12 @@ describe('Isolated task workspaces & single-writer integration', () => {
       return fx.integrator.integrate(candidate);
     };
     expect((await propose('task-a', 'a', 'A', ['selector', 'left'])).status).toBe('integrated');
-    if (replay === 'accepted-WAL-replay') {
-      vi.spyOn(fx.checkpoint, 'recordIntegratedReceipt').mockRejectedValueOnce(new Error('stop before checkpoint'));
-      await expect(propose('task-b', 'selector', 'right', ['selector'])).rejects.toThrow(/stop before checkpoint/);
-      await fx.checkpoint.load('iso-test', { readOnly: true });
-      expect(fx.checkpoint.getState().openEpochRecovery?.receipts[0]?.validationPaths).toContain('left');
-      const wal = (await fx.targetChanges.inspectPending())!;
-      expect(wal.status).toBe('accepted');
-      await checkpointProvisionalAcceptance(fx.checkpoint, wal);
-      await fx.targetChanges.release(wal.scopeId);
-    } else expect((await propose('task-b', 'selector', 'right', ['selector'])).status).toBe('integrated');
+    expect((await propose('task-b', 'selector', 'right', ['selector'])).status).toBe('integrated');
     await fx.checkpoint.load('iso-test', { readOnly: true });
     expect((await propose('task-c', 'right', 'broken', ['right'])).status).toBe('stale-revalidation-failed');
     expect(observed).toEqual(['right', 'right']);
-    expect(await readFile(join(fx.targetDir, 'right'), 'utf8')).toBe('valid');
+    expect(await readIntegratedFile(fx, 'right')).toBe('valid');
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a', 'task-b']);
-  });
-
-  it.each(['ordinary', 'relocated', 'late-device-change'])('preflights %s worker custody without wedging integrated resume', async layout => {
-    const fx = await setupFixture();
-    const ws = await fx.workspaces.createWorkspace('task-a', fx.baseTreeOid);
-    await writeFile(join(ws.targetDir, 'a'), 'new');
-    const candidate: IntegrationCandidate = { taskId: 'task-a', epochIndex: 0, planFingerprint: fx.planFp, baseTreeOid: fx.baseTreeOid,
-      candidateTreeOid: await ws.captureTree(), executionRefs: [], ownership: { taskId: 'task-a', declaredTargetFiles: ['a'] } };
-    const before = await readFile(join(fx.stateDir, 'checkpoint.json'));
-    const relocated = join(fx.root, 'moved-state');
-    if (layout === 'relocated') {
-      await fs.rename(fx.stateDir, relocated);
-      await fs.symlink(relocated, fx.stateDir, 'dir');
-      expect(await fileExists(join(relocated, 'target-handoffs'))).toBe(false);
-    }
-    const stat = fs.stat.bind(fs);
-    const device = vi.spyOn(fs, 'stat').mockImplementation(async (...args) => {
-      const info = await stat(...args);
-      if ((layout === 'ordinary' && args[0] === fx.targetDir) || (layout === 'relocated' && args[0] === relocated) ||
-          (layout === 'late-device-change' && String(args[0]).includes('/target-handoffs/'))) Object.defineProperty(info, 'dev', { value: -1 });
-      return info;
-    });
-    try {
-      await expect(fx.integrator.integrate(candidate)).rejects.toThrow(/same filesystem/);
-      expect(await fx.targetChanges.inspectPending()).toBeUndefined();
-      expect(await readFile(join(fx.stateDir, 'checkpoint.json'))).toEqual(before);
-      expect(await fx.targetChanges.matchesSnapshotTree(fx.baseTreeOid)).toBe(true);
-      if (layout === 'relocated') {
-        // Actual startup can also retire an older WAL written before a process
-        // died, while the source tree & absent custody prove no move began.
-        await fx.targetChanges.begin('phase-4-epoch-0-task-task-a', { expectedBaseline: fx.baseTreeOid, taskIds: ['task-a'],
-          provisional: { kind: 'task', epochIndex: 0, planFingerprint: fx.planFp, intendedTree: candidate.candidateTreeOid, executionRefs: [] } });
-        const configPath = join(fx.root, 'config.json');
-        await writeFile(configPath, JSON.stringify({ projectName: 'iso-test', source: { path: fx.sourceDir, language: 'c' },
-          target: { outputPath: fx.targetDir, language: 'rust' }, pipeline: { migration: { mode: 'sync-epoch' } } }));
-        const rt = new MigrationRuntime({ createAgentLauncher: () => ({ init: async () => {}, getResolvedPath: () => process.env.PATH,
-          launchAgent: async () => { throw new Error('No live worker'); } }) });
-        const runner = vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue({ flowId: 'aamf-migration', status: 'completed', outputs: {}, executionOutputs: {},
-          context: {}, startedAt: 'now', finishedAt: 'now', completedExecutionIds: [] });
-        try {
-          await rt.initialize({ configPath, resume: true, silentConsole: true });
-          expect((await rt.run()).success).toBe(true);
-        } finally { runner.mockRestore(); }
-        expect(await fx.targetChanges.inspectPending()).toBeUndefined();
-        expect(await fx.targetChanges.matchesSnapshotTree(fx.baseTreeOid)).toBe(true);
-      }
-    } finally { device.mockRestore(); }
-    expect((await fx.integrator.integrate(candidate)).status).toBe('integrated');
-  });
-
-  it('recovers an interrupted deletion of a symlink without touching its referent or a lookalike staging file', async () => {
-    const fx = await setupFixture();
-    const linkPath = join(fx.targetDir, 'src/alias.rs');
-    await symlink('lib.rs', linkPath);
-    await writeFile(join(fx.targetDir, '.aamf-write-operator'), 'not runtime staging');
-    const base = await fx.targetChanges.captureSnapshotTree();
-    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: fx.planFp, epochBaselineTreeOid: base });
-    const ws = await fx.workspaces.createWorkspace('task-a', base);
-    await rm(join(ws.targetDir, 'src/alias.rs'));
-    const rename = fs.rename.bind(fs);
-    const interrupt = vi.spyOn(fs, 'rename').mockImplementation(async (src, dst) => {
-      await rename(src, dst);
-      if (src === linkPath) throw new Error('after removal');
-    });
-    try {
-      await expect(fx.integrator.integrate({ taskId: 'task-a', epochIndex: 0, baseTreeOid: base, candidateTreeOid: await ws.captureTree(),
-        ownership: { taskId: 'task-a', declaredTargetFiles: ['src/alias.rs'] }, planFingerprint: fx.planFp, executionRefs: [],
-      })).rejects.toThrow('after removal');
-    } finally { interrupt.mockRestore(); }
-    await fx.targetChanges.recoverPending();
-    expect(await readlink(linkPath)).toBe('lib.rs');
-    expect(await readFile(join(fx.targetDir, '.aamf-write-operator'), 'utf8')).toBe('not runtime staging');
-    expect(await fx.targetChanges.matchesSnapshotTree(base)).toBe(true);
   });
 
   it('supports exclusive broad repair touching shared barrels/siblings and flags impacted receipts for recheck', async () => {
@@ -819,7 +692,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(priorReceipt?.invalidatedByRepairId).toBe('r1');
     expect(repair.receipt).toMatchObject({ kind: 'repair', taskIds: [], executionRefs: [] });
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual([]);
-    expect(getGitHeadAndIndex(fx.targetDir).head).toBe(fx.initialHead);
+    expect(getGitHeadAndIndex(fx.repoDir).head).toBe(fx.initialHead);
 
     await wsA.cleanup();
   });
@@ -907,161 +780,6 @@ describe('Isolated task workspaces & single-writer integration', () => {
     ).rejects.toThrow(WorkspaceIsolationError);
 
     await ws.cleanup();
-  });
-
-  it('recovers WAL mid-restore failure and post-accept crash through MigrationRuntime startup recovery exactly once', async () => {
-    const root = await makeTempFixture('wal-crash');
-    const sourceDir = join(root, 'source');
-    const targetDir = join(root, 'target');
-    await mkdir(sourceDir, { recursive: true });
-    await mkdir(join(targetDir, 'src'), { recursive: true });
-    await writeFile(join(sourceDir, 'orig.c'), 'int orig(void) { return 42; }\n', 'utf8');
-    await writeFile(join(targetDir, 'src', 'lib.rs'), '// base lib\n', 'utf8');
-    const initialHead = initGitRepo(targetDir);
-
-    const configPath = join(root, 'migration.config.json');
-    await writeFile(configPath, JSON.stringify({
-      projectName: 'wal-crash-test',
-      source: { path: sourceDir, language: 'c', entryPoints: ['orig.c'] },
-      target: {
-        language: 'rust',
-        outputPath: targetDir,
-        git: { enabled: true, autoInit: true, authorName: 'AAMF Test', authorEmail: 'test@aamf.local' },
-      },
-      pipeline: { migration: { mode: 'sync-epoch' } },
-    }), 'utf8');
-
-    const paths = buildRuntimePaths(root, 'wal-crash-test');
-    await mkdir(paths.stateDir, { recursive: true });
-    await mkdir(paths.logsRuntimeDir, { recursive: true });
-    const logger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
-    const checkpoint = new CheckpointManager(paths.root, logger);
-    await checkpoint.load('wal-crash-test', { fresh: true });
-    const plan: FrozenEpochPlanEntry[] = [{ index: 0, levels: [0], taskIds: ['task-a'] }];
-    const planFp = computeEpochPlanFingerprint(plan);
-    const st = checkpoint.getState();
-    st.frozenEpochPlan = plan;
-    await checkpoint.save(st);
-
-    const targetChanges = new TargetChangeSetManager(targetDir, paths.stateDir, logger);
-    const baseTreeOid = await targetChanges.captureSnapshotTree();
-    const baseGitFp = await targetChanges.captureGitMetadataFingerprint();
-    await checkpoint.recordVerifiedEpochAnchor({
-      epochIndex: -1,
-      treeOid: baseTreeOid,
-      gitFingerprint: baseGitFp,
-      planFingerprint: planFp,
-      recordedAt: new Date().toISOString(),
-    });
-    await checkpoint.initializeOpenEpoch({
-      epochIndex: 0,
-      planFingerprint: planFp,
-      epochBaselineTreeOid: baseTreeOid,
-      gitFingerprint: baseGitFp,
-    });
-
-    const workspaces = new IsolatedWorkspaceManager(targetChanges, paths.stateDir, targetDir, sourceDir);
-    const integrator = new SingleWriterIntegrator(targetDir, paths.stateDir, targetChanges, checkpoint);
-    const wsA = await workspaces.createWorkspace('task-a', baseTreeOid);
-    await writeFile(join(wsA.targetDir, 'src', 'a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
-    const candA = await wsA.captureTree();
-
-    // 1. Mid-restore failure during syncModuleWiring (before WAL accept): rolls back cleanly!
-    await expect(
-      integrator.integrate({
-        taskId: 'task-a',
-        epochIndex: 0,
-        planFingerprint: planFp,
-        baseTreeOid,
-        candidateTreeOid: candA,
-        ownership: { taskId: 'task-a', declaredTargetFiles: ['src/a.rs'] },
-        executionRefs: [],
-        syncModuleWiring: async () => {
-          throw new Error('Simulated crash mid-restore');
-        },
-      }),
-    ).rejects.toThrow('Simulated crash mid-restore');
-    expect(await fileExists(join(targetDir, 'src', 'a.rs'))).toBe(false);
-    expect(await targetChanges.getJournalEntry('phase-4-epoch-0-task-task-a')).toBeUndefined();
-
-    // 2. Crash AFTER WAL accept() and BEFORE recordIntegratedReceipt() / release()
-    const execRef = {
-      executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-0-task-task-a-integrate`,
-      flowId: SYNC_EPOCH_FLOW_ID,
-      ownerPhase: 4,
-      subflowKey: 'phase-4',
-    };
-    const spy = vi.spyOn(checkpoint, 'recordIntegratedReceipt').mockRejectedValueOnce(
-      new Error('Simulated crash before receipt persisted'),
-    );
-    await expect(
-      integrator.integrate({
-        taskId: 'task-a',
-        epochIndex: 0,
-        planFingerprint: planFp,
-        baseTreeOid,
-        candidateTreeOid: candA,
-        ownership: { taskId: 'task-a', declaredTargetFiles: ['src/a.rs'] },
-        executionRefs: [execRef],
-      }),
-    ).rejects.toThrow('Simulated crash before receipt persisted');
-    spy.mockRestore();
-
-    // WAL journal MUST still be 'accepted' on disk while receipt is not yet in checkpoint!
-    expect((await targetChanges.getJournalEntry('phase-4-epoch-0-task-task-a'))?.status).toBe('accepted');
-    expect(checkpoint.getState().openEpochRecovery?.receipts).toHaveLength(0);
-
-    // 3. Run ACTUAL MigrationRuntime startup recovery with --resume=integrated -> recovers EXACTLY ONCE!
-    vi.spyOn(FlowRunner.prototype, 'run').mockResolvedValue({
-      flowId: 'aamf-migration',
-      status: 'completed',
-      outputs: {},
-      executionOutputs: {},
-      context: {},
-      startedAt: '2026-01-01T00:00:00.000Z',
-      finishedAt: '2026-01-01T00:00:01.000Z',
-      completedExecutionIds: [],
-    });
-    const rt = new MigrationRuntime({
-      createAgentLauncher: () => ({
-        init: async () => undefined,
-        launchAgent: async () => {
-          throw new Error('Unexpected agent launch');
-        },
-        getResolvedPath: () => process.env.PATH,
-      }),
-    });
-    await rt.initialize({ configPath, resume: 'integrated', silentConsole: true });
-    await rt.run();
-
-    const recoveredState = (await checkpoint.peek())!;
-    expect(recoveredState.openEpochRecovery?.receipts).toHaveLength(1);
-    expect(recoveredState.openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
-    expect(recoveredState.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds).toContain(
-      execRef.executionId,
-    );
-    expect(await targetChanges.getJournalEntry('phase-4-epoch-0-task-task-a')).toBeUndefined();
-    expect(await readFile(join(targetDir, 'src', 'a.rs'), 'utf8')).toContain('pub fn a()');
-    expect(getGitHeadAndIndex(targetDir).head).toBe(initialHead);
-
-    await checkpoint.load('wal-crash-test', { readOnly: true });
-    vi.spyOn(checkpoint, 'invalidateIntegratedReceipts').mockRejectedValueOnce(new Error('power loss after repair acceptance'));
-    await expect(integrator.runExclusiveRepair({
-      epochIndex: 0, planFingerprint: planFp, repairId: 'barrel', taskIds: ['task-a'],
-      mutate: dir => writeFile(join(dir, 'src/a.rs'), 'repair, not a validation'),
-    })).rejects.toThrow(/power loss/);
-    expect((await targetChanges.inspectPending())?.provisional?.kind).toBe('repair');
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await rt.initialize({ configPath, resume: 'integrated', silentConsole: true });
-      await rt.run();
-      const saved = (await checkpoint.peek())!;
-      expect(saved.openEpochRecovery?.receipts.filter(r => r.kind === 'repair')).toHaveLength(1);
-      expect(saved.openEpochRecovery?.integratedTaskIds).toEqual([]);
-      expect(saved.completedTasks).toEqual([]);
-      expect(saved.subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds).not.toContain(execRef.executionId);
-      expect(await targetChanges.inspectPending()).toBeUndefined();
-    }
-    await wsA.cleanup();
   });
 
   it('scopes in-epoch prior-receipt revalidation via EpochContractScope and passes drift context to revalidateCombinedTree', async () => {
@@ -1202,6 +920,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: fx.baseTreeOid,
+      baseGitCommit: fx.tip0.commit,
       candidateTreeOid: candA,
       verifiedWorkerTreeOid: candA,
       ownership: { taskId: 'task-a', declaredTargetFiles: [], unknownWritePolicy: 'exclusive-revalidate' },
@@ -1298,6 +1017,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(resA.status).toBe('integrated');
     if (resA.status !== 'integrated') throw new Error('expected integrated');
     const treeT1 = resA.newIntegratedTreeOid;
+    const commitT1 = resA.receipt.gitCommit!;
 
     // Even if a synthetic validationPaths omits src/shared.rs without contractScope,
     // Step 5 fallback must still revalidate task-a when src/shared.rs changes.
@@ -1316,6 +1036,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: treeT1,
+      baseGitCommit: commitT1,
       candidateTreeOid: candB,
       ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },
       executionRefs: [],
@@ -1327,7 +1048,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
     });
     expect(failedB.status).toBe('stale-revalidation-failed');
     expect(checkedPriorIds).toEqual(['task-a']);
-    expect(await readFile(join(fx.targetDir, 'src/shared.rs'), 'utf8')).toBe('pub fn a() -> i32 { 1 }\n');
+    expect(await readIntegratedFile(fx, 'src/shared.rs')).toBe('pub fn a() -> i32 { 1 }\n');
     expect(fx.checkpoint.getState().openEpochRecovery?.integratedTaskIds).toEqual(['task-a']);
 
     // 2b. Disjoint sibling task-c integrates src/other.rs (T1 -> T2) while task-b still holds base T1
@@ -1338,6 +1059,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: treeT1,
+      baseGitCommit: commitT1,
       candidateTreeOid: await wsC.captureTree(),
       verifiedReadPaths: ['src/other.rs'],
       ownership: { taskId: 'task-c', declaredTargetFiles: ['src/other.rs'] },
@@ -1353,6 +1075,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: treeT1,
+      baseGitCommit: commitT1,
       candidateTreeOid: candB,
       ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },
       executionRefs: [],
@@ -1366,19 +1089,20 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(checkedPriorIds).toContain('task-a');
 
     await fx.checkpoint.load('iso-test', { readOnly: true });
-    const wal = (await fx.targetChanges.inspectPending())!;
-    expect(wal.status).toBe('accepted');
-    expect(wal.provisional?.revalidatedReceiptIds).toContain(receiptA0.receiptId);
-    const replayed = await checkpointProvisionalAcceptance(fx.checkpoint, wal);
-    await fx.targetChanges.release(wal.scopeId);
+    const tip = (await fx.nativeGit.currentEpoch())!;
+    const entries = await fx.nativeGit.integrations(tip);
+    const lastEntry = entries.at(-1)!;
+    expect(lastEntry.entry.status).toBe('accepted');
+    expect(lastEntry.entry.provisional?.revalidatedReceiptIds).toContain(receiptA0.receiptId);
+    await replayGitEpoch(fx.checkpoint, fx.targetChanges, tip);
 
     const open = fx.checkpoint.getState().openEpochRecovery!;
     const updatedA = open.receipts.find(r => r.taskIds.includes('task-a'))!;
-    expect(updatedA.validatedTreeOid).toBe(replayed.integratedTreeOid);
+    expect(updatedA.validatedTreeOid).toBe(lastEntry.entry.candidateTree);
     expect(updatedA.validationPaths).toBeUndefined();
     expect(open.integratedTaskIds).toEqual(['task-a', 'task-b', 'task-c']);
-    expect(await readFile(join(fx.targetDir, 'src/shared.rs'), 'utf8')).toBe('pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n');
-    expect(await readFile(join(fx.targetDir, 'src/other.rs'), 'utf8')).toBe('pub fn other() -> i32 { 3 }\n');
+    expect(await readIntegratedFile(fx, 'src/shared.rs')).toBe('pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n');
+    expect(await readIntegratedFile(fx, 'src/other.rs')).toBe('pub fn other() -> i32 { 3 }\n');
 
     await wsA.cleanup();
     await wsB.cleanup();
@@ -1405,12 +1129,14 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(resA.status).toBe('integrated');
     if (resA.status !== 'integrated') throw new Error('expected integrated');
     const treeT1 = resA.newIntegratedTreeOid;
+    const commitT1 = resA.receipt.gitCommit!;
 
     const staleOutcome = await fx.integrator.integrate({
       taskId: 'task-b',
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: fx.baseTreeOid,
+      baseGitCommit: fx.tip0.commit,
       candidateTreeOid: await wsStale.captureTree(),
       ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },
       executionRefs: [],
@@ -1427,6 +1153,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: treeT1,
+      baseGitCommit: commitT1,
       candidateTreeOid: await wsUnknown.captureTree(),
       ownership: { taskId: 'task-u', declaredTargetFiles: [], unknownWritePolicy: 'exclusive-revalidate' },
       executionRefs: [],
@@ -1443,6 +1170,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: treeT1,
+      baseGitCommit: commitT1,
       candidateTreeOid: await wsRevert.captureTree(),
       ownership: { taskId: 'task-c', declaredTargetFiles: ['src/shared.rs'] },
       executionRefs: [],
@@ -1457,6 +1185,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: fx.baseTreeOid,
+      baseGitCommit: fx.tip0.commit,
       candidateTreeOid: await wsStale.captureTree(),
       ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },
       executionRefs: [],
@@ -1471,28 +1200,10 @@ describe('Isolated task workspaces & single-writer integration', () => {
 
     // 4. Native-Git baseGitCommit lineage check (allows post-owner commit, rejects pre-owner/missing/mismatched)
     const fxGit = await setupFixture();
-    const native = await NativeGitRun.open({
-      targetRoot: fxGit.targetDir,
-      stateDir: fxGit.stateDir,
-      projectName: 'iso-test',
-      autoInit: true,
-      authorName: 'AAMF Test',
-      authorEmail: 'test@aamf.local',
-    }, false);
-    const gitChanges = new TargetChangeSetManager(native.controlDir, fxGit.stateDir, new Logger({ logDir: join(fxGit.root, 'git-logs'), level: 'error', console: false }), undefined, native);
-    const verified = await native.verified();
-    await gitChanges.materializeTreeToDirectory(verified.tree, native.controlDir, verified.commit);
-    await fxGit.checkpoint.recordVerifiedEpochAnchor({
-      epochIndex: -1,
-      treeOid: verified.tree,
-      gitFingerprint: await gitChanges.captureGitMetadataFingerprint(),
-      planFingerprint: fxGit.planFp,
-      recordedAt: new Date().toISOString(),
-    });
-    const tip0 = await native.beginEpoch(0, fxGit.planFp);
-    await replayGitEpoch(fxGit.checkpoint, gitChanges, tip0);
-    const gitWs = new IsolatedWorkspaceManager(gitChanges, fxGit.stateDir, native.controlDir, fxGit.sourceDir);
-    const gitIntegrator = new SingleWriterIntegrator(native.controlDir, fxGit.stateDir, gitChanges, fxGit.checkpoint);
+    const native = fxGit.nativeGit;
+    const tip0 = fxGit.tip0;
+    const gitWs = fxGit.workspaces;
+    const gitIntegrator = fxGit.integrator;
 
     const gWsA = await gitWs.createWorkspace('task-a', tip0.tree, tip0.commit);
     await writeFile(join(gWsA.targetDir, 'src/shared.rs'), 'pub fn a() {}\n', 'utf8');
@@ -1646,34 +1357,10 @@ describe('Isolated task workspaces & single-writer integration', () => {
     //    both stale-base and fresh-base shared-file extensions must fail closed when chronological
     //    chain / repair-after-live-task / tip-commit invariants are broken.
     const fxGit = await setupFixture();
-    const native = await NativeGitRun.open({
-      targetRoot: fxGit.targetDir,
-      stateDir: fxGit.stateDir,
-      projectName: 'iso-test',
-      autoInit: true,
-      authorName: 'AAMF Test',
-      authorEmail: 'test@aamf.local',
-    }, false);
-    const gitChanges = new TargetChangeSetManager(
-      native.controlDir,
-      fxGit.stateDir,
-      new Logger({ logDir: join(fxGit.root, 'git-repair-logs'), level: 'error', console: false }),
-      undefined,
-      native,
-    );
-    const verified = await native.verified();
-    await gitChanges.materializeTreeToDirectory(verified.tree, native.controlDir, verified.commit);
-    await fxGit.checkpoint.recordVerifiedEpochAnchor({
-      epochIndex: -1,
-      treeOid: verified.tree,
-      gitFingerprint: await gitChanges.captureGitMetadataFingerprint(),
-      planFingerprint: fxGit.planFp,
-      recordedAt: new Date().toISOString(),
-    });
-    const tip0 = await native.beginEpoch(0, fxGit.planFp);
-    await replayGitEpoch(fxGit.checkpoint, gitChanges, tip0);
-    const gitWs = new IsolatedWorkspaceManager(gitChanges, fxGit.stateDir, native.controlDir, fxGit.sourceDir);
-    const gitIntegrator = new SingleWriterIntegrator(native.controlDir, fxGit.stateDir, gitChanges, fxGit.checkpoint);
+    const native = fxGit.nativeGit;
+    const tip0 = fxGit.tip0;
+    const gitWs = fxGit.workspaces;
+    const gitIntegrator = fxGit.integrator;
 
     // 2a. task-a integrates src/shared.rs (T0 -> T1)
     const gWsA1 = await gitWs.createWorkspace('task-a', tip0.tree, tip0.commit);
@@ -1823,6 +1510,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: fx.baseTreeOid,
+      baseGitCommit: fx.tip0.commit,
       candidateTreeOid: candA,
       verifiedWorkerTreeOid: candA,
       ownership: {
@@ -1835,6 +1523,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(resA.status).toBe('integrated');
     if (resA.status !== 'integrated') throw new Error('expected integrated');
     const treeA = resA.newIntegratedTreeOid;
+    const commitA = resA.receipt.gitCommit!;
     expect(resA.receipt.validationPaths).toBeUndefined();
 
     // 2. task-c (dependent of task-a) integrates on treeA
@@ -1846,6 +1535,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: treeA,
+      baseGitCommit: commitA,
       candidateTreeOid: candC,
       verifiedWorkerTreeOid: candC,
       ownership: { taskId: 'task-c', declaredTargetFiles: ['src/c.rs'] },
@@ -1854,6 +1544,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(resC.status).toBe('integrated');
     if (resC.status !== 'integrated') throw new Error('expected integrated');
     const treeC = resC.newIntegratedTreeOid;
+    const commitC = resC.receipt.gitCommit!;
 
     // 3. Disjoint task-d integrates on treeC
     const wsD = await fx.workspaces.createWorkspace('task-d', treeC);
@@ -1864,6 +1555,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: treeC,
+      baseGitCommit: commitC,
       candidateTreeOid: candD,
       verifiedWorkerTreeOid: candD,
       ownership: { taskId: 'task-d', declaredTargetFiles: ['src/d.rs'] },
@@ -1872,6 +1564,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
     expect(resD.status).toBe('integrated');
     if (resD.status !== 'integrated') throw new Error('expected integrated');
     const treeD = resD.newIntegratedTreeOid;
+    const commitD = resD.receipt.gitCommit!;
 
     // 4. task-b extends src/shared.rs on treeD -> MUST revalidate BOTH task-a and transitive dependent task-c (not task-d)
     const wsB = await fx.workspaces.createWorkspace('task-b', treeD);
@@ -1883,6 +1576,7 @@ describe('Isolated task workspaces & single-writer integration', () => {
       epochIndex: 0,
       planFingerprint: fx.planFp,
       baseTreeOid: treeD,
+      baseGitCommit: commitD,
       candidateTreeOid: candB,
       verifiedWorkerTreeOid: candB,
       ownership: { taskId: 'task-b', declaredTargetFiles: ['src/shared.rs'] },

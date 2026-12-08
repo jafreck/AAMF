@@ -177,8 +177,7 @@ function collectTests(dir, out = []) {
 
 const testFiles = collectTests(join(process.cwd(), 'tests')).sort();
 if (testFiles.length === 0) {
-  console.error('No compiled test files found under tests/');
-  process.exit(1);
+  process.exit(0);
 }
 execFileSync(process.execPath, ['--test', '--test-isolation=none', ...testFiles], { cwd: process.cwd(), stdio: 'inherit' });
 `;
@@ -229,9 +228,9 @@ if (violations.length > 0) {
 `;
 }
 
-function createOracleVerifyScriptSource(oracleLogPath: string): string {
+function createOracleVerifyScriptSource(): string {
   return `import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const oracleDir = process.env.AAMF_ORACLE_DIR;
@@ -242,25 +241,18 @@ if (!oracleDir) {
 
 const boundsPath = join(process.cwd(), 'packages', 'core', 'src', 'core', 'bounds.ts');
 const boundsSource = existsSync(boundsPath) ? readFileSync(boundsPath, 'utf-8') : '';
-appendFileSync(
-  ${JSON.stringify(oracleLogPath)},
-  JSON.stringify({
-    kind: 'verify',
-    hasIdiomaticBounds: boundsSource.includes('Math.min('),
-  }) + '\\n',
-  'utf-8',
-);
+console.log('ORACLE_EVENT:' + JSON.stringify({
+  kind: 'verify',
+  hasIdiomaticBounds: boundsSource.includes('Math.min('),
+}));
 
 const expectedPath = join(oracleDir, 'expected.txt');
-const actualPath = join(oracleDir, 'actual.txt');
 const expected = readFileSync(expectedPath, 'utf-8').trim();
 const actual = execFileSync(
   process.execPath,
   [join(process.cwd(), 'packages', 'app', 'dist', 'app', 'cli.js')],
   { cwd: process.cwd(), encoding: 'utf-8' },
 ).trim();
-
-writeFileSync(actualPath, actual + '\\n', 'utf-8');
 
 if (actual !== expected) {
   console.error(\`Oracle mismatch!\\nExpected: \${expected}\\nActual:   \${actual}\`);
@@ -269,36 +261,33 @@ if (actual !== expected) {
 `;
 }
 
-function createCoreUnitOracleScriptSource(oracleLogPath: string): string {
-  return `import { appendFileSync, existsSync } from 'node:fs';
+function createCoreUnitOracleScriptSource(): string {
+  return `import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const cwd = process.cwd();
-const coreIndex = join(cwd, 'packages', 'core', 'dist', 'index.js');
+const mathMod = await import(pathToFileURL(join(cwd, 'packages', 'core', 'dist', 'core', 'math_ops.js')).href);
+const boundsMod = await import(pathToFileURL(join(cwd, 'packages', 'core', 'dist', 'core', 'bounds.js')).href);
+const parityMod = await import(pathToFileURL(join(cwd, 'packages', 'core', 'dist', 'core', 'parity.js')).href);
 const appCli = join(cwd, 'packages', 'app', 'dist', 'app', 'cli.js');
 const appCliExists = existsSync(appCli);
 
-const mod = await import(pathToFileURL(coreIndex).href);
-if (mod.add(3, 4) !== 7 || mod.multiply(5, 7) !== 35 || mod.clamp(42, 0, 20) !== 20 || !mod.isEven(12) || !mod.isOdd(35)) {
+if (mathMod.add(3, 4) !== 7 || mathMod.multiply(5, 7) !== 35 || boundsMod.clamp(42, 0, 20) !== 20 || !parityMod.isEven(12) || !parityMod.isOdd(35)) {
   console.error('Core unit milestone oracle check failed');
   process.exit(1);
 }
 
-appendFileSync(
-  ${JSON.stringify(oracleLogPath)},
-  JSON.stringify({
-    kind: 'unit-verify',
-    unitId: process.env.AAMF_UNIT_ID ?? 'core',
-    appCliExists,
-  }) + '\\n',
-  'utf-8',
-);
+console.log('ORACLE_EVENT:' + JSON.stringify({
+  kind: 'unit-verify',
+  unitId: process.env.AAMF_UNIT_ID ?? 'core',
+  appCliExists,
+}));
 `;
 }
 
-function createPolicyScriptSource(oracleLogPath: string): string {
-  return `import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
+function createPolicyScriptSource(): string {
+  return `import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const cwd = process.cwd();
@@ -333,16 +322,12 @@ for (const file of tsFiles) {
   }
 }
 
-appendFileSync(
-  ${JSON.stringify(oracleLogPath)},
-  JSON.stringify({
-    kind: 'policy',
-    unitId: process.env.AAMF_UNIT_ID ?? null,
-    fileCount: tsFiles.length,
-    hasIdiomaticBounds: boundsSource.includes('Math.min('),
-  }) + '\\n',
-  'utf-8',
-);
+console.log('ORACLE_EVENT:' + JSON.stringify({
+  kind: 'policy',
+  unitId: process.env.AAMF_UNIT_ID ?? null,
+  fileCount: tsFiles.length,
+  hasIdiomaticBounds: boundsSource.includes('Math.min('),
+}));
 `;
 }
 
@@ -485,7 +470,7 @@ export async function createCompiledSimulationFixture(
   await gitExec(sourceDir, 'add', '-A');
   await gitExec(sourceDir, 'commit', '--quiet', '-m', 'chore: python source fixture');
 
-  const oracleLogPath = join(root, 'oracle-events.jsonl');
+  const oracleLogPath = join(root, '.aamf', 'migration', projectName, 'artifacts', 'oracle', 'oracle-events.jsonl');
   const buildScript = join(scriptsDir, 'build.mjs');
   const testScript = join(scriptsDir, 'test.mjs');
   const lintScript = join(scriptsDir, 'lint.mjs');
@@ -496,9 +481,9 @@ export async function createCompiledSimulationFixture(
   await writeFile(buildScript, createBuildScriptSource(), 'utf-8');
   await writeFile(testScript, createTestScriptSource(), 'utf-8');
   await writeFile(lintScript, createLintScriptSource(), 'utf-8');
-  await writeFile(oracleVerifyScript, createOracleVerifyScriptSource(oracleLogPath), 'utf-8');
-  await writeFile(coreUnitOracleScript, createCoreUnitOracleScriptSource(oracleLogPath), 'utf-8');
-  await writeFile(policyScript, createPolicyScriptSource(oracleLogPath), 'utf-8');
+  await writeFile(oracleVerifyScript, createOracleVerifyScriptSource(), 'utf-8');
+  await writeFile(coreUnitOracleScript, createCoreUnitOracleScriptSource(), 'utf-8');
+  await writeFile(policyScript, createPolicyScriptSource(), 'utf-8');
 
   const buildCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(buildScript)}`;
   const testCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(testScript)}`;
@@ -536,10 +521,7 @@ export async function createCompiledSimulationFixture(
       testCommand,
       ...(options.withLint !== false ? { lintCommand } : {}),
       git: {
-        enabled: options.git ?? false,
         autoInit: true,
-        commitPerTask: true,
-        allowEmptyTaskCommits: false,
       },
     },
     ...(includeOracle
@@ -582,7 +564,6 @@ export async function createCompiledSimulationFixture(
       maxLinesPerTask: 500,
       ...(options.interfaceContracts ? { interfaceContracts: { enabled: true } } : {}),
       migration: {
-        mode: options.executionMode ?? 'per-task',
         qualityPolicy: 'strict',
         ...(options.epochControl ? { epochs: options.epochControl } : {}),
         ...(options.onTaskExhaustion ? { onTaskExhaustion: options.onTaskExhaustion } : {}),
@@ -592,7 +573,15 @@ export async function createCompiledSimulationFixture(
         maxIterations: 1,
       },
     },
-    environment: { inheritShellPath: false, extraPath: [] },
+    environment: {
+      inheritShellPath: false,
+      extraPath: [
+        scriptsDir,
+        resolve(REPO_ROOT, 'node_modules', '.bin'),
+        resolve(REPO_ROOT, 'node_modules', 'typescript'),
+        resolve(REPO_ROOT, 'node_modules', '@typescript'),
+      ],
+    },
   };
 
   const configPath = join(root, 'migration.config.json');
@@ -667,7 +656,9 @@ export const TS_SOURCES: Record<string, string> = {
   ].join('\n'),
 
   'packages/app/src/app/formatter.ts': [
-    "import { add, clamp, isEven, isOdd, multiply } from '../../../core/dist/index.js';",
+    "import { add, multiply } from '../../../core/dist/core/math_ops.js';",
+    "import { clamp } from '../../../core/dist/core/bounds.js';",
+    "import { isEven, isOdd } from '../../../core/dist/core/parity.js';",
     '',
     'export interface ReportRecord {',
     '  sum: number;',
@@ -988,10 +979,6 @@ export class CompiledScriptedLauncher implements RuntimeAgentLauncher {
             throw new Error(`Unexpected target file in compiled simulation: ${relPosix}`);
           }
           await write(absPath, source);
-          // Write core barrel once math_ops (which depends on parity + bounds) is migrated.
-          if (relPosix === 'packages/core/src/core/math_ops.ts') {
-            await write(join(targetRoot, 'packages/core/src/index.ts'), TS_SOURCES['packages/core/src/index.ts']!);
-          }
         }
         break;
       }

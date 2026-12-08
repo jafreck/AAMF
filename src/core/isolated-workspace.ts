@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, rmdir, unlink } from 'node:fs/promises';
+import { mkdir, readFile, rmdir, unlink } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { writeJson } from '../util/fs.js';
 import type { TargetChangeSetManager } from './target-change-set.js';
@@ -21,9 +21,9 @@ export interface IsolatedTaskWorkspace {
   readonly artifactsDir: string;
   readonly canonicalTargetRoot: string;
   readonly readOnlySourceRoot: string;
-  /** Capture the current managed tree of this private workspace into the shadow-Git store. */
+  /** Capture the current managed tree of this private workspace into the Git object store. */
   captureTree(): Promise<string>;
-  /** Verify this private workspace matches `treeOid` without writing shadow-Git objects. */
+  /** Verify this private workspace matches `treeOid` without writing Git objects. */
   matchesTree(treeOid: string): Promise<boolean>;
   /**
    * Rebase an assembled agent context JSON file (paths, outputPath, inputFiles,
@@ -44,8 +44,8 @@ export interface IsolatedTaskWorkspace {
 }
 
 /**
- * Manages disposable worker directories derived from pinned Git objects.
- * Native runs use registered detached worktrees; legacy runs use raw snapshots.
+ * Manages disposable worker directories derived from pinned Git objects
+ * using registered detached native Git worktrees.
  */
 export class IsolatedWorkspaceManager {
   private readonly workspacesRoot: string;
@@ -60,7 +60,7 @@ export class IsolatedWorkspaceManager {
   }
 
   /**
-   * Materialize a new private target workspace from a pinned shadow-Git tree OID.
+   * Materialize a new private target workspace from a pinned Git tree OID.
    */
   async createWorkspace(
     taskId: string,
@@ -69,7 +69,7 @@ export class IsolatedWorkspaceManager {
   ): Promise<IsolatedTaskWorkspace> {
     if (!(await this.targetChanges.hasTreeObject(baseTreeOid))) {
       throw new WorkspaceIsolationError(
-        `Cannot materialize isolated workspace for task "${taskId}": pinned shadow-Git tree ${baseTreeOid} does not exist.`,
+        `Cannot materialize isolated workspace for task "${taskId}": pinned Git tree ${baseTreeOid} does not exist.`,
       );
     }
 
@@ -78,15 +78,13 @@ export class IsolatedWorkspaceManager {
     const rootDir = join(this.workspacesRoot, workspaceId);
     const targetDir = join(rootDir, 'target');
     const artifactsDir = join(rootDir, 'artifacts');
-    const native = this.targetChanges.nativeGit;
-    if (native) {
-      await safeDirectory(this.workspacesRoot, true);
-      await mkdir(rootDir, { mode: 0o700 }); // never adopt an existing workspace container
-    }
+
+    await safeDirectory(this.workspacesRoot, true);
+    await mkdir(rootDir, { mode: 0o700 }); // never adopt an existing workspace container
 
     await this.targetChanges.materializeTreeToDirectory(baseTreeOid, targetDir, baseCommit);
-    await mkdir(artifactsDir, { recursive: !native, mode: 0o700 });
-    const artifactsIdentity = native && await directoryIdentity(artifactsDir);
+    await mkdir(artifactsDir, { mode: 0o700 });
+    const artifactsIdentity = await directoryIdentity(artifactsDir);
     const contextFiles = new Map<string, bigint>();
 
     const canonicalAbs = resolve(this.canonicalTargetRoot);
@@ -149,7 +147,7 @@ export class IsolatedWorkspaceManager {
         await mkdir(artifactsDir, { recursive: true });
         const rebasedContextPath = join(artifactsDir, basename(sourceContextPath));
         await writeJson(rebasedContextPath, rebased);
-        if (native) contextFiles.set(rebasedContextPath, (await statOrMissing(rebasedContextPath))!.ino);
+        contextFiles.set(rebasedContextPath, (await statOrMissing(rebasedContextPath))!.ino);
         return {
           contextPath: rebasedContextPath,
           outputPath: rebasedOutputPath,
@@ -174,7 +172,6 @@ export class IsolatedWorkspaceManager {
       },
 
       async cleanup(): Promise<void> {
-        if (!native) return rm(rootDir, { recursive: true, force: true });
         await targetChanges.disposePrivateDirectory(targetDir);
         // The target registration does not authorize deleting arbitrary siblings.
         if (await safeDirectory(artifactsDir) && await directoryIdentity(artifactsDir) === artifactsIdentity) {
@@ -191,7 +188,6 @@ export class IsolatedWorkspaceManager {
 
   /** Remove all stale workspace directories under `state/workspaces`. */
   async cleanupAll(): Promise<void> {
-    if (this.targetChanges.nativeGit) await this.targetChanges.nativeGit.cleanupStaleWorktrees();
-    else await rm(this.workspacesRoot, { recursive: true, force: true });
+    await this.targetChanges.nativeGit.cleanupStaleWorktrees();
   }
 }

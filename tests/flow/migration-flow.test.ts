@@ -356,7 +356,7 @@ describe('post-refactor oracle verification gate in Phase 7', () => {
           policyCommand: 'test -f post-refactor.ok || (echo "refactor broke policy" >&2; exit 1)',
         },
         target: {
-          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+          git: { autoInit: true, authorName: 'Test', authorEmail: 'test@local.invalid' },
         },
         execution: { maxRetriesPerTask: 2 },
         pipeline: {
@@ -445,7 +445,7 @@ describe('final-parity-loop convergence semantics', () => {
       },
       {
         target: {
-          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+          git: { autoInit: true, authorName: 'Test', authorEmail: 'test@local.invalid' },
         },
         pipeline: {
           finalParity: { maxIterations: 1 },
@@ -503,7 +503,7 @@ describe('final-parity-loop convergence semantics', () => {
       },
       {
         target: {
-          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+          git: { autoInit: true, authorName: 'Test', authorEmail: 'test@local.invalid' },
         },
         pipeline: {
           finalParity: { maxIterations: 1 },
@@ -555,7 +555,7 @@ describe('final-parity-loop convergence semantics', () => {
       {
         oracle: { policyCommand: 'exit 0' },
         target: {
-          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+          git: { autoInit: true, authorName: 'Test', authorEmail: 'test@local.invalid' },
         },
         pipeline: { finalParity: { maxIterations: 1 } },
       },
@@ -589,7 +589,7 @@ describe('final-parity-loop convergence semantics', () => {
         oracle: { policyCommand: 'echo "oracle mismatch" >&2; exit 1' },
         execution: { maxRetriesPerTask: 1 },
         target: {
-          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+          git: { autoInit: true, authorName: 'Test', authorEmail: 'test@local.invalid' },
         },
         pipeline: { finalParity: { maxIterations: 1 } },
       },
@@ -622,7 +622,7 @@ describe('final-parity-loop convergence semantics', () => {
       {
         oracle: { policyCommand: 'exit 0' },
         target: {
-          git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+          git: { autoInit: true, authorName: 'Test', authorEmail: 'test@local.invalid' },
         },
         pipeline: { finalParity: { maxIterations: 1 } },
       },

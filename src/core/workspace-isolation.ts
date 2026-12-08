@@ -142,7 +142,7 @@ export function assertBackendIsolationEnforceable(options: {
       throw new WorkspaceIsolationError(
         `Backend "${backendName}" requested enforcementMode="os-sandbox", but the active launcher/backend ` +
         'does not wrap spawned CLI subprocesses in an OS write-sandbox. Refusing to trust an unenforced policy label; ' +
-        'use enforcementMode="tool-restricted-no-shell" on Copilot or switch to pipeline.migration.epochs.scheduler="staged".',
+        'use an OS write-sandbox or enforcementMode="tool-restricted-no-shell" on Copilot.',
       );
     }
     if (allowAllPathsEnabled) {
@@ -157,15 +157,14 @@ export function assertBackendIsolationEnforceable(options: {
     if (allowAllPathsEnabled) {
       throw new WorkspaceIsolationError(
         'Isolated worker mode cannot run Copilot backend with --allow-all-paths enabled. ' +
-        'Disable allowAllPaths and either run without shell execution or use an OS write-sandbox; ' +
-        'otherwise use pipeline.migration.epochs.scheduler="staged".',
+        'Disable allowAllPaths and either run without shell execution or use an OS write-sandbox.',
       );
     }
     if (shellToolsEnabled) {
       throw new WorkspaceIsolationError(
         'Isolated worker mode requires an enforceable isolation path for Copilot backend when shell execution is enabled. ' +
         'Changing CLI cwd and adding prompt instructions cannot prevent shell writes to canonical target paths. ' +
-        'Use an OS write-sandbox, disable shell execution for the worker, or switch to pipeline.migration.epochs.scheduler="staged".',
+        'Use an OS write-sandbox or disable shell execution for the worker.',
       );
     }
     return;
@@ -174,15 +173,14 @@ export function assertBackendIsolationEnforceable(options: {
   if (backendName === 'claude') {
     throw new WorkspaceIsolationError(
       'Claude Code backend does not provide enforceable CLI filesystem-path confinement (Write/Edit/Bash can target arbitrary absolute paths). ' +
-      'Isolated worker mode fails closed on Claude Code without an OS write-sandbox. ' +
-      'Use an OS write-sandbox or switch to pipeline.migration.epochs.scheduler="staged".',
+      'Isolated worker mode fails closed on Claude Code without an OS write-sandbox.',
     );
   }
 
   if (!supportsEnforcedIsolation) {
     throw new WorkspaceIsolationError(
       `Backend "${backendName}" does not advertise an enforceable workspace isolation path. ` +
-      'Refusing to run isolated workers without verifiable write confinement; use pipeline.migration.epochs.scheduler="staged".',
+      'Refusing to run isolated workers without verifiable write confinement.',
     );
   }
 }

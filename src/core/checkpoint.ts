@@ -112,22 +112,22 @@ export interface FrozenEpochPlanEntry {
 
 export type ResumeMode = 'integrated' | 'epoch';
 
-/** Durable receipt for a provably integrated unit (batch or task) inside an open epoch. */
+/** Durable receipt for a provably integrated unit inside an open epoch. */
 export interface IntegratedReceipt {
   /** Authoritative private integration commit when using the target Git object store. */
   gitCommit?: string;
   stubContract?: StubContract;
-  /** Unique receipt ID (e.g. batch scopeId or task integration ID). */
+  /** Unique receipt ID (e.g. task integration ID or repair ID). */
   receiptId: string;
-  /** Kind of integrated unit ('batch' in staged mode; 'task' in isolated/ready-dag mode). */
-  kind: 'batch' | 'task' | 'repair';
+  /** Kind of integrated unit ('task' or 'repair'). */
+  kind: 'task' | 'repair';
   /** Epoch index this receipt belongs to. */
   epochIndex: number;
   /** Plan fingerprint tying this receipt to the frozen epoch plan. */
   planFingerprint: string;
-  /** Shadow-Git tree OID before this receipt was applied. */
+  /** Git tree OID before this receipt was applied. */
   baseTreeOid: string;
-  /** Shadow-Git tree OID after this receipt was integrated. */
+  /** Git tree OID after this receipt was integrated. */
   integratedTreeOid: string;
   /** Managed paths changed by this receipt (relative to targetRoot). */
   changedPaths: string[];
@@ -141,8 +141,6 @@ export interface IntegratedReceipt {
   taskIds: string[];
   /** Native Cadre execution refs provably satisfied by this receipt. */
   executionRefs: TransactionCompletionRef[];
-  /** Optional batch index for staged multi-batch epochs. */
-  batchIndex?: number;
   /** ISO timestamp when receipt was durably recorded. */
   recordedAt: string;
   /** True when a subsequent broad/shared exclusive repair invalidated this receipt and requires recheck. */
@@ -197,6 +195,8 @@ export interface OpenEpochRecoveryState {
   integratedTaskIds: string[];
   /** Tree OID attested by workspace test revalidation during bounded seal parity recovery inside epoch-N-commit. */
   sealWorkspaceTestTreeOid?: string;
+  /** Number of candidate generations explicitly rejected by integration/validation for each task in this open epoch. */
+  rejectedCandidateAttempts?: Record<string, number>;
   updatedAt: string;
 }
 
@@ -257,10 +257,6 @@ export interface CheckpointState {
   frozenEpochPlan?: FrozenEpochPlanEntry[];
   /** Versioned metadata and semantic settings for `frozenEpochPlan`. */
   frozenEpochPlanMetadata?: FrozenEpochPlanMetadata;
-  /** Shadow-Git working tree OID of the last accepted mid-epoch batch (for clean-tree resume checks). */
-  acceptedWorkingTreeOid?: string;
-  /** Shadow-Git working tree OID captured at the start of a multi-batch epoch (for full epoch Git diff at commit). */
-  epochBaselineTreeOid?: string;
   /** Pinned verified Phase 4 epoch baseline (Phase 4 entry before epoch 0, or last finalized epoch). */
   verifiedEpochAnchor?: VerifiedEpochAnchor;
   /** Durable integrated anchor and receipts for the currently open Phase 4 epoch. */
@@ -473,12 +469,6 @@ function toPersistedState(state: CheckpointState): CheckpointState {
   }
   if (state.frozenEpochPlanMetadata !== undefined) {
     persisted.frozenEpochPlanMetadata = state.frozenEpochPlanMetadata;
-  }
-  if (state.acceptedWorkingTreeOid !== undefined) {
-    persisted.acceptedWorkingTreeOid = state.acceptedWorkingTreeOid;
-  }
-  if (state.epochBaselineTreeOid !== undefined) {
-    persisted.epochBaselineTreeOid = state.epochBaselineTreeOid;
   }
   if (state.verifiedEpochAnchor !== undefined) {
     persisted.verifiedEpochAnchor = state.verifiedEpochAnchor;
@@ -1154,8 +1144,6 @@ export class CheckpointManager {
       ...(anchor.gitFingerprint ? { gitFingerprint: { ...anchor.gitFingerprint } } : {}),
     };
     state.openEpochRecovery = undefined;
-    state.acceptedWorkingTreeOid = undefined;
-    state.epochBaselineTreeOid = undefined;
     await this.save(state);
   }
 
@@ -1175,7 +1163,6 @@ export class CheckpointManager {
       state.openEpochRecovery.planFingerprint === params.planFingerprint &&
       state.openEpochRecovery.epochBaselineTreeOid === params.epochBaselineTreeOid
     ) {
-      state.epochBaselineTreeOid = params.epochBaselineTreeOid;
       await this.save(state);
       return;
     }
@@ -1196,8 +1183,6 @@ export class CheckpointManager {
       integratedTaskIds: [],
       updatedAt: now,
     };
-    state.epochBaselineTreeOid = params.epochBaselineTreeOid;
-    state.acceptedWorkingTreeOid = undefined;
     await this.save(state);
   }
 
@@ -1216,7 +1201,6 @@ export class CheckpointManager {
     const now = new Date().toISOString();
     if (!state.openEpochRecovery || state.openEpochRecovery.epochIndex !== receipt.epochIndex) {
       const baseline = options.epochBaselineTreeOid
-        ?? state.epochBaselineTreeOid
         ?? state.verifiedEpochAnchor?.treeOid
         ?? receipt.baseTreeOid;
       state.openEpochRecovery = {
@@ -1233,7 +1217,6 @@ export class CheckpointManager {
         integratedTaskIds: [],
         updatedAt: now,
       };
-      state.epochBaselineTreeOid = baseline;
     }
 
     const open = state.openEpochRecovery;
@@ -1260,7 +1243,6 @@ export class CheckpointManager {
     if (normalizedReceipt.gitCommit) open.gitIntegratedCommit = normalizedReceipt.gitCommit;
     delete open.sealWorkspaceTestTreeOid;
     open.updatedAt = now;
-    state.acceptedWorkingTreeOid = normalizedReceipt.integratedTreeOid;
     await this.save(state);
   }
 
@@ -1325,6 +1307,17 @@ export class CheckpointManager {
     await this.save(state);
   }
 
+  /** Record that a candidate generation for a task was rejected by integration/validation. */
+  async recordRejectedCandidateAttempt(taskId: string): Promise<void> {
+    const state = this.getState();
+    const open = state.openEpochRecovery;
+    if (!open) return;
+    open.rejectedCandidateAttempts ??= {};
+    open.rejectedCandidateAttempts[taskId] = (open.rejectedCandidateAttempts[taskId] ?? 0) + 1;
+    open.updatedAt = new Date().toISOString();
+    await this.save(state);
+  }
+
   /** Clear any recorded seal workspace test attestation on the open epoch. */
   async clearSealWorkspaceTestAttestation(epochIndex?: number): Promise<void> {
     const state = this.getState();
@@ -1339,16 +1332,10 @@ export class CheckpointManager {
   /** Clear open-epoch recovery state without modifying verifiedEpochAnchor or completedTasks. */
   async clearOpenEpochRecovery(): Promise<void> {
     const state = this.getState();
-    if (
-      state.openEpochRecovery === undefined &&
-      state.acceptedWorkingTreeOid === undefined &&
-      state.epochBaselineTreeOid === undefined
-    ) {
+    if (state.openEpochRecovery === undefined) {
       return;
     }
     state.openEpochRecovery = undefined;
-    state.acceptedWorkingTreeOid = undefined;
-    state.epochBaselineTreeOid = undefined;
     await this.save(state);
   }
 
@@ -1395,8 +1382,6 @@ export class CheckpointManager {
         ...(state.quarantinedTasks ?? []).map(q => q.taskId)])];
     }
     state.openEpochRecovery = undefined;
-    state.acceptedWorkingTreeOid = undefined;
-    state.epochBaselineTreeOid = undefined;
     state.currentTask = null;
     await this.save(state);
   }
@@ -1449,8 +1434,6 @@ export class CheckpointManager {
       state.parityWaivers = undefined;
       state.frozenEpochPlan = undefined;
       state.frozenEpochPlanMetadata = undefined;
-      state.acceptedWorkingTreeOid = undefined;
-      state.epochBaselineTreeOid = undefined;
       state.verifiedEpochAnchor = undefined;
       state.openEpochRecovery = undefined;
     }
@@ -1613,12 +1596,6 @@ export class CheckpointManager {
     }
     if (state.frozenEpochPlan && !Array.isArray(state.frozenEpochPlan)) {
       state.frozenEpochPlan = undefined;
-    }
-    if (state.acceptedWorkingTreeOid !== undefined && typeof state.acceptedWorkingTreeOid !== 'string') {
-      state.acceptedWorkingTreeOid = undefined;
-    }
-    if (state.epochBaselineTreeOid !== undefined && typeof state.epochBaselineTreeOid !== 'string') {
-      state.epochBaselineTreeOid = undefined;
     }
     if (state.quarantinedTasks && !Array.isArray(state.quarantinedTasks)) {
       state.quarantinedTasks = undefined;

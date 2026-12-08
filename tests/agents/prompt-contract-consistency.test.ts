@@ -24,7 +24,6 @@ import {
   projectClustersToTasks,
   projectEmptySymbolTasks,
 } from '../../src/core/task-projector.js';
-import { buildEpochTaskBranch } from '../../src/flow/steps/phase4-substeps.js';
 import { MAX_PHASE } from '../../src/flow/phases.js';
 
 interface JsonSchemaObject {
@@ -305,36 +304,6 @@ describe('Prompt ↔ contract static consistency', () => {
     const e2eBody = stripOutputSchemaSection(catalog.get('e2e-test-crafter').instructions);
     expect(e2eBody).toContain('buildProfiles');
     expect(e2eBody).toContain('nonCodeAssets');
-  });
-
-  it('enforces buildEpochTaskBranch NEVER includes a test-writer node (post-compilation serial test writing)', () => {
-    const normalTask = {
-      id: 'task-normal',
-      name: 'Normal Task',
-      sourceFiles: ['src/a.c'],
-      targetFiles: ['target/src/a.rs'],
-      knowledgeBaseRef: 'mod-a',
-      dependencies: [],
-      complexity: 'simple' as const,
-      description: 'Migrate a.c',
-      acceptanceCriteria: ['compiles'],
-      parityChecks: ['matches semantics'],
-    };
-    const stubTask = {
-      ...normalTask,
-      id: 'task-stubs',
-      name: 'SCC [stubs] declarations',
-    };
-
-    const normalBranch = buildEpochTaskBranch(normalTask);
-    const stubBranch = buildEpochTaskBranch(stubTask);
-    const allBranchNodes = [...normalBranch, ...stubBranch];
-
-    expect(normalBranch.length).toBeGreaterThanOrEqual(2);
-    expect(stubBranch.length).toBeGreaterThanOrEqual(1);
-    for (const node of allBranchNodes) {
-      expect(node.id, `sync-epoch parallel branch node ${node.id} must never invoke test-writer`).not.toContain('test-writer');
-    }
   });
 
   it('keeps task-projector parityChecks aligned with parity-verifier behavioral equivalence (never demands identical signatures)', () => {

@@ -41,6 +41,7 @@ import {
 import { resolveUnitCommandTemplate } from './unit-command.js';
 import { atomicWrite, ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import { generateScaffold } from '../../core/scaffold.js';
+import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
 import { syncTargetModuleTree } from '../../languages/index.js';
 import { buildTaskGraph, computeFileCallSCCs } from '../../core/task-graph-builder.js';
 import {
@@ -413,6 +414,15 @@ export async function runPhase3Scaffold(
         commandTimeoutMs: ctx.config.execution.commandTimeout || ctx.config.agent.timeout,
         signal: flowCtx.signal,
       }, ctx.logger, ctx.nativeConfinement);
+
+      const gitignorePath = join(ctx.config.target.outputPath, '.gitignore');
+      if (!(await fileExists(gitignorePath))) {
+        await atomicWrite(
+          gitignorePath,
+          gitignoreForLanguage(ctx.config.target.language, ctx.config.languages),
+        );
+        ctx.logger.info(`Wrote .gitignore for "${ctx.config.target.language}"`);
+      }
 
       if (ctx.config.target.buildCommand) {
         ctx.logger.info('Verifying scaffold compiles…');

@@ -245,7 +245,7 @@ describe('runPreflight', () => {
     await mkdir(binDir, { recursive: true });
     await writeFile(join(sourceDir, 'main.py'), 'def main():\n    return 1\n', 'utf-8');
 
-    for (const tool of ['fake-copilot', 'fake-build', 'fake-test', 'fake-oracle']) {
+    for (const tool of ['git', 'fake-copilot', 'fake-build', 'fake-test', 'fake-oracle']) {
       const p = join(binDir, tool);
       await writeFile(p, '#!/bin/sh\nexit 0\n', 'utf-8');
       await chmod(p, 0o755);
@@ -259,7 +259,7 @@ describe('runPreflight', () => {
         outputPath: join(projectRoot, 'target'),
         buildCommand: 'fake-build',
         testCommand: 'fake-test',
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        git: { autoInit: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
       oracle: {
         captureCommand: 'fake-oracle capture',
@@ -357,7 +357,7 @@ describe('runPreflight', () => {
         outputPath: join(projectRoot, 'target'),
         buildCommand: 'missing-cargo build',
         testCommand: 'missing-cargo test',
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        git: { autoInit: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
       agent: { runtime: 'claude-code', cliCommand: 'missing-claude-cli', timeout: 300_000 },
     });
@@ -394,7 +394,7 @@ describe('runPreflight', () => {
       target: {
         language: 'typescript',
         outputPath: join(projectRoot, 'target'),
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        git: { autoInit: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
       agent: { runtime: 'copilot', cliCommand: 'echo', timeout: 300_000 },
     });
@@ -464,7 +464,7 @@ describe('runPreflight', () => {
       JSON.stringify({
         projectName: 'preflight-e2e',
         source: { path: sourceDir, language: 'python', entryPoints: ['calc.py'] },
-        target: { language: 'typescript', outputPath: targetDir, git: { enabled: false } },
+        target: { language: 'typescript', outputPath: targetDir },
         agent: { runtime: 'copilot', cliCommand: 'echo' },
       }, null, 2),
       'utf-8',
@@ -521,7 +521,7 @@ describe('runPreflight', () => {
       target: {
         language: 'rust',
         outputPath: join(projectRoot, 'target'),
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        git: { autoInit: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
       agent: { runtime: 'copilot' as const, cliCommand: 'echo', timeout: 300_000 },
     };
@@ -609,7 +609,7 @@ describe('runPreflight', () => {
     await mkdir(sourceDir, { recursive: true });
     await mkdir(binDir, { recursive: true });
 
-    for (const tool of ['fake-cli', 'fake-policy', 'fake-xxhash']) {
+    for (const tool of ['git', 'fake-cli', 'fake-policy', 'fake-xxhash']) {
       const p = join(binDir, tool);
       await writeFile(p, '#!/bin/sh\nexit 0\n', 'utf-8');
       await chmod(p, 0o755);
@@ -621,7 +621,7 @@ describe('runPreflight', () => {
       target: {
         language: 'rust',
         outputPath: join(projectRoot, 'target'),
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        git: { autoInit: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
       oracle: {
         policyCommand: 'fake-policy --check',

@@ -30,10 +30,9 @@ import { ContextBuilder } from '../agents/context-builder.js';
 import { MetricsCollector } from '../observability/metrics-collector.js';
 import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
-import { assertFrozenExecutionSettings, confirmLegacyEpochSettings, validateEpochMetadata } from './epoch-plan-settings.js';
-import { TransitionSetupError } from './checked-tree-transition.js';
+import { assertFrozenExecutionSettings, validateEpochMetadata } from './epoch-plan-settings.js';
 import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
-import { checkLegacyStubSeal, validateRecoveredEpoch } from './epoch-seal.js';
+import { validateRecoveredEpoch } from './epoch-seal.js';
 import { FlowRunner, type FlowLifecycleEvent, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
 import {
   createMigrationFlow,
@@ -44,8 +43,7 @@ import {
   PHASE_NAMES,
   MAX_PHASE,
 } from '../flow/index.js';
-import { MigrationError, RoutingBudgetTracker, assertValidGitConfiguration } from '../flow/steps/shared.js';
-import { PER_TASK_FLOW_ID } from '../flow/steps/phase4-per-task.js';
+import { MigrationError, RoutingBudgetTracker } from '../flow/steps/shared.js';
 import { SYNC_EPOCH_FLOW_ID } from '../flow/steps/phase4-sync-epoch.js';
 import type { MigrationFlowContext } from '../flow/index.js';
 import { ACTIVE_AGENT_NAMES } from '../agents/registry.js';
@@ -101,7 +99,6 @@ export interface RuntimeOptions {
   resume?: boolean | ResumeMode;
   resumeMode?: ResumeMode;
   stopAtEpochBoundary?: boolean;
-  confirmLegacySettings?: boolean;
   dryRun?: boolean;
   phase?: number;      // run up to and including this phase
   fromPhase?: number;  // restart from this phase, preserving earlier phases
@@ -130,8 +127,8 @@ export interface RuntimeDependencies {
     targetRoot: string,
     stateDir: string,
     logger: Logger,
-    customPacks?: MigrationConfig['languages'],
-    nativeGit?: NativeGitRun,
+    customPacks: MigrationConfig['languages'] | undefined,
+    nativeGit: NativeGitRun,
   ) => TargetChangeSetManager;
 }
 
@@ -150,30 +147,12 @@ function resolveRecoveryCompletionRef(
         subflowKey: 'phase-4',
       };
     }
-    const taskMatch = /^phase-4-per-task\/(.+)\/$/.exec(prefix);
-    if (taskMatch) {
-      return {
-        executionId: `${PER_TASK_FLOW_ID}/${taskMatch[1]}/complete`,
-        flowId: PER_TASK_FLOW_ID,
-        ownerPhase: 4,
-        subflowKey: 'phase-4',
-      };
-    }
   }
   const epochScopeMatch = /^phase-4-epoch-(\d+)$/.exec(entry.scopeId);
   if (epochScopeMatch) {
     return {
       executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-${epochScopeMatch[1]}-commit`,
       flowId: SYNC_EPOCH_FLOW_ID,
-      ownerPhase: 4,
-      subflowKey: 'phase-4',
-    };
-  }
-  const taskScopeMatch = /^phase-4-task-(.+)$/.exec(entry.scopeId);
-  if (taskScopeMatch) {
-    return {
-      executionId: `${PER_TASK_FLOW_ID}/${taskScopeMatch[1]}/complete`,
-      flowId: PER_TASK_FLOW_ID,
       ownerPhase: 4,
       subflowKey: 'phase-4',
     };
@@ -207,7 +186,6 @@ export class MigrationRuntime {
   private projectRoot!: string;
   private dryRun = false;
   private stopAtEpochBoundary = false;
-  private confirmLegacySettings = false;
   private resume = false;
   private resumeMode: ResumeMode = 'integrated';
   private phase?: number;
@@ -241,13 +219,9 @@ export class MigrationRuntime {
     this.phase = options.phase;
     this.fromPhase = options.fromPhase;
     this.stopAtEpochBoundary = Boolean(options.stopAtEpochBoundary);
-    this.confirmLegacySettings = Boolean(options.confirmLegacySettings);
     if (this.stopAtEpochBoundary && (!this.resume || this.resumeMode !== 'epoch' || this.dryRun ||
-        this.phase !== undefined || this.fromPhase !== undefined || this.config.pipeline.migration.mode !== 'sync-epoch')) {
-      throw new Error('--stop-at-boundary requires --resume=epoch in sync-epoch mode without --phase, --from-phase or --dry-run.');
-    }
-    if (this.confirmLegacySettings && (!this.resume || this.dryRun || this.fromPhase !== undefined)) {
-      throw new Error('--confirm-legacy-settings requires --resume with the original run configuration.');
+        this.phase !== undefined || this.fromPhase !== undefined)) {
+      throw new Error('--stop-at-boundary requires --resume=epoch without --phase, --from-phase or --dry-run.');
     }
 
     for (const [name, phase] of [['--phase', this.phase], ['--from-phase', this.fromPhase]] as const) {
@@ -263,19 +237,15 @@ export class MigrationRuntime {
       );
     }
 
-    // Fail fast if source tree, entry points, or Git automation config are invalid for runs.
+    // Fail fast if source tree or entry points are invalid for runs.
     if (!options.stateOnly) {
       await validateSourceAvailability(this.config);
-      assertValidGitConfiguration(this.config);
     }
 
     // 2. Setup directories
     this.paths = buildRuntimePaths(this.projectRoot, this.config.projectName);
     this.progressDir = this.paths.root;
-    const bound = await fileExists(join(this.paths.stateDir, 'native-git-run.json'));
-    if (!options.stateOnly && (bound || (this.requestsNativeGit() &&
-        ((!this.resume && this.fromPhase === undefined) ||
-          (!await fileExists(this.paths.checkpointFile) && !await fileExists(this.paths.checkpointBackupFile)))))) {
+    if (!options.stateOnly) {
       await NativeGitRun.checkRuntimeLayout(this.nativeOptions(), this.paths.root, this.config.source.path);
     }
     const logDir = this.paths.logsRuntimeDir;
@@ -310,15 +280,10 @@ export class MigrationRuntime {
     this.logger.info(`Loaded ${this.promptCatalog.size} bundled scenario prompts`);
 
     // Native launchers need the bound Git directory and private control worktree first.
-    if ((!bound && !this.requestsNativeGit()) || this.dryRun) await this.initializeLauncher();
+    if (this.dryRun) await this.initializeLauncher();
 
     this.logger.info(`AAMF Runtime initialized for project: ${this.config.projectName} (runId=${this.runId})`);
     this.logger.info(`Source: ${this.config.source.language} → Target: ${this.config.target.language}`);
-  }
-
-  private requestsNativeGit(): boolean {
-    return this.config.pipeline?.migration?.mode === 'sync-epoch' && this.config.pipeline.migration.epochs?.scheduler === 'ready-dag'
-      && this.config.target.git.enabled;
   }
 
   private nativeOptions(): NativeGitRunOptions {
@@ -331,7 +296,7 @@ export class MigrationRuntime {
     return {
       sourcePath: await canonicalizeTargetPath(this.config.source.path),
       targetOutputPath: await canonicalizeTargetPath(this.operatorRoot ?? this.config.target.outputPath),
-      targetLanguage: this.config.target.language, executionMode: this.config.pipeline.migration.mode,
+      targetLanguage: this.config.target.language, executionMode: 'sync-epoch',
       ...(gitRunId ? { gitRunId } : {}),
     };
   }
@@ -351,13 +316,12 @@ export class MigrationRuntime {
       this.promptCatalog,
     ) ?? new AgentLauncher(this.config, this.projectRoot, this.logger, this.promptCatalog, { nativeConfinement: this.confinement() });
     if (!this.stopAtEpochBoundary) await this.launcher.init();
-
   }
 
-  private changes(native = this.nativeGit): TargetChangeSetManager {
+  private changes(native = this.nativeGit!): TargetChangeSetManager {
     const make = this.dependencies.createTargetChanges ??
       ((...args: ConstructorParameters<typeof TargetChangeSetManager>) => new TargetChangeSetManager(...args));
-    return make(native?.controlDir ?? this.config.target.outputPath, this.paths.stateDir ?? join(this.paths.root, 'state'),
+    return make(native.controlDir, this.paths.stateDir ?? join(this.paths.root, 'state'),
       this.logger, this.config.languages, native);
   }
 
@@ -388,47 +352,35 @@ export class MigrationRuntime {
       const bound = this.paths.stateDir && await fileExists(join(this.paths.stateDir, 'native-git-run.json'));
       const prior = await this.checkpoint.peek();
       if (!bound && (prior?.migrationIdentity?.gitRunId || (this.paths.stateDir && await fileExists(join(this.paths.stateDir, 'native-git-initialized'))))) {
-        throw new RecoveryAnchorIntegrityError('Missing Git run locator. Restore the matching state and target repository; refusing shadow-Git fallback.');
+        throw new RecoveryAnchorIntegrityError('Missing Git run locator. Restore the matching state and target repository.');
       }
-      if (bound || this.requestsNativeGit()) {
-        if (bound || !prior || (!this.resume && !impliedResume)) {
-          if (!this.requestsNativeGit() || !this.config.target.git.enabled) {
-            throw new RecoveryAnchorIntegrityError('Git-native runs require ready-dag scheduling and target.git.enabled=true.');
-          }
-          if (this.fromPhase !== undefined || (prior && !bound)) {
-            throw new RecoveryAnchorIntegrityError('Refusing to replace existing migration history. Use its matching runtime/config, or start a separate fresh project.');
-          }
-          if (bound && prior) {
-            const inspected = await NativeGitRun.inspect(this.nativeOptions());
-            if (!inspected || prior.projectName !== this.config.projectName || prior.migrationIdentity?.gitRunId !== inspected.runId) {
-              throw new RecoveryAnchorIntegrityError('Checkpoint belongs to a different Git run; no references were moved.');
-            }
-            // open(resume) can finish an authorized ref update and reclaim private checkouts.
-            // Prove the configured migration identity before either operation.
-            await this.checkpoint.load(this.config.projectName, { readOnly: true, expectedIdentity: await this.configuredIdentity(inspected.runId) });
-            if (this.resume && !this.stopAtEpochBoundary && prior.frozenEpochPlan?.length) assertFrozenExecutionSettings(this.config, prior);
-          }
-          this.nativeGit = await NativeGitRun.open(this.nativeOptions(), this.resume);
-          if (!prior && this.resume && ((await this.nativeGit.verifiedHistory()).length || await this.nativeGit.currentEpoch())) {
-            throw new RecoveryAnchorIntegrityError('Missing Cadre checkpoint for an existing Git history. Restore a matching checkpoint before resuming.');
-          }
-          if (this.resume) await this.nativeGit.cleanupStaleWorktrees();
-          this.config = Object.freeze({ ...this.config, target: Object.freeze({ ...this.config.target, outputPath: this.nativeGit.controlDir }) });
-          this.logger.info(`Verified output: ${this.nativeGit.verifiedRef}. The operator checkout is not used for migration writes.`);
-        } else this.logger.info('Resuming existing shadow-Git checkpoint without converting the run.');
-        await this.initializeLauncher();
+      if (this.fromPhase !== undefined || (prior && !bound)) {
+        throw new RecoveryAnchorIntegrityError('Refusing to replace existing migration history. Use its matching runtime/config, or start a separate fresh project.');
       }
+      if (bound && prior) {
+        const inspected = await NativeGitRun.inspect(this.nativeOptions());
+        if (!inspected || prior.projectName !== this.config.projectName || prior.migrationIdentity?.gitRunId !== inspected.runId) {
+          throw new RecoveryAnchorIntegrityError('Checkpoint belongs to a different Git run; no references were moved.');
+        }
+        // open(resume) can finish an authorized ref update and reclaim private checkouts.
+        // Prove the configured migration identity before either operation.
+        await this.checkpoint.load(this.config.projectName, { readOnly: true, expectedIdentity: await this.configuredIdentity(inspected.runId) });
+        if (this.resume && !this.stopAtEpochBoundary && prior.frozenEpochPlan?.length) assertFrozenExecutionSettings(this.config, prior);
+      }
+      this.nativeGit = await NativeGitRun.open(this.nativeOptions(), this.resume);
+      if (!prior && this.resume && ((await this.nativeGit.verifiedHistory()).length || await this.nativeGit.currentEpoch())) {
+        throw new RecoveryAnchorIntegrityError('Missing Cadre checkpoint for an existing Git history. Restore a matching checkpoint before resuming.');
+      }
+      if (this.resume) await this.nativeGit.cleanupStaleWorktrees();
+      this.config = Object.freeze({ ...this.config, target: Object.freeze({ ...this.config.target, outputPath: this.nativeGit.controlDir }) });
+      this.logger.info(`Verified output: ${this.nativeGit.verifiedRef}. The operator checkout is not used for migration writes.`);
+      await this.initializeLauncher();
+
       startupTargetChanges = this.changes();
       const pending = await startupTargetChanges.inspectPending();
-      if (this.nativeGit && !pending) {
+      if (!pending) {
         const verified = await this.nativeGit.verified();
         await startupTargetChanges.materializeTreeToDirectory(verified.tree, this.nativeGit.controlDir, verified.commit);
-      }
-      if (!this.nativeGit && !pending && this.resume && this.resumeMode === 'epoch') {
-        const previous = await this.checkpoint.peek();
-        const from = previous?.openEpochRecovery?.integratedTreeOid ?? previous?.acceptedWorkingTreeOid;
-        const to = previous?.verifiedEpochAnchor?.treeOid ?? previous?.openEpochRecovery?.epochBaselineTreeOid ?? previous?.epochBaselineTreeOid;
-        if (from && to) await startupTargetChanges.preflightTransition(from, to);
       }
       if ((!this.resume || impliedResume) && (await this.checkpoint.peek())?.openEpochRecovery?.rewindPending) {
         throw new RecoveryAnchorIntegrityError('Pending epoch rewind; finish with --resume before starting fresh or resetting.');
@@ -437,19 +389,16 @@ export class MigrationRuntime {
         throw new RecoveryAnchorIntegrityError(`Pending transaction ${pending.scopeId}; use --resume without --from-phase before starting fresh or resetting.`);
       }
       if (pending) {
-        const prior = await this.checkpoint.peek();
-        if (!prior || prior.projectName !== this.config.projectName ||
-            (!pending.targetPath && !prior.migrationIdentity)) {
+        const priorCheck = await this.checkpoint.peek();
+        if (!priorCheck || priorCheck.projectName !== this.config.projectName ||
+            (!pending.targetPath && !priorCheck.migrationIdentity)) {
           throw new RecoveryAnchorIntegrityError('Cannot prove the identity of the pending journal. Restore the matching checkpoint and configuration.');
         }
-        if (prior.frozenEpochPlan?.length) {
-          const fp = computeEpochPlanFingerprint(prior.frozenEpochPlan);
-          if ([prior.openEpochRecovery, prior.verifiedEpochAnchor].some(anchor => anchor && anchor.planFingerprint !== fp)) {
+        if (priorCheck.frozenEpochPlan?.length) {
+          const fp = computeEpochPlanFingerprint(priorCheck.frozenEpochPlan);
+          if ([priorCheck.openEpochRecovery, priorCheck.verifiedEpochAnchor].some(anchor => anchor && anchor.planFingerprint !== fp)) {
             throw new RecoveryAnchorIntegrityError('Pending transaction does not match checkpoint plan identity; retaining the journal.');
           }
-        }
-        if (pending.publication?.required && pending.status !== 'published' && !this.config.target.git.enabled) {
-          throw new RecoveryAnchorIntegrityError(`Pending transaction ${pending.scopeId} requires Git publication. Re-enable target.git.enabled and resume.`);
         }
       }
     }
@@ -464,14 +413,9 @@ export class MigrationRuntime {
       ...(this.dryRun ? { readOnly: true } : { fresh: !this.resume && !impliedResume, reuseKb: this.config.kb.reuse }),
       ...(expectedIdentity ? { expectedIdentity } : {}),
     });
-    if (this.confirmLegacySettings) {
-      const stored = this.checkpoint.getState();
-      confirmLegacyEpochSettings(this.config, stored);
-      await this.checkpoint.save(stored);
-    }
     if (this.resume && !this.stopAtEpochBoundary) {
       const stored = this.checkpoint.getState();
-      if (stored.frozenEpochPlanMetadata || (stored.frozenEpochPlan?.length && this.config.pipeline.migration.epochs.scheduler === 'ready-dag')) {
+      if (stored.frozenEpochPlanMetadata || stored.frozenEpochPlan?.length) {
         assertFrozenExecutionSettings(this.config, stored);
       }
     }
@@ -492,7 +436,7 @@ export class MigrationRuntime {
       recoveredBeforeLoad?.outcome === 'rolled-back' &&
       (this.resume || impliedResume)
     ) {
-      await this.invalidateRecoveredChangeSet(recoveredBeforeLoad, startupTargetChanges);
+      await this.invalidateRecoveredChangeSet(recoveredBeforeLoad);
       await new TargetIndexer(this.paths.kbTargetDbFile, this.config.target.outputPath, this.logger).invalidate();
       await startupTargetChanges!.release(recoveredBeforeLoad.scopeId);
     }
@@ -570,8 +514,8 @@ export class MigrationRuntime {
     // Target codebase indexer
     // Lore starts target indexers in-process, outside the agent/command sandbox. Do not execute
     // target-provided build logic there; its non-executing target index remains available.
-    const targetExecution = this.nativeGit ? resolveLoreExecutionOptions(undefined, this.projectRoot) : this.config.kb.execution;
-    if (this.nativeGit && this.config.kb.execution?.allowSubprocessExecution) {
+    const targetExecution = resolveLoreExecutionOptions(undefined, this.projectRoot);
+    if (this.config.kb.execution?.allowSubprocessExecution) {
       this.logger.info('Native Git: using the non-executing target index. Source SCIP indexing and sandboxed target verification are unchanged.');
     }
     const targetIndexer = new TargetIndexer(
@@ -580,7 +524,7 @@ export class MigrationRuntime {
       this.logger,
       undefined,
       {
-        ...(targetExecution ? { execution: resolveLoreExecutionOptions(targetExecution, this.projectRoot) } : {}),
+        execution: targetExecution,
         targetLanguage: this.config.target.language,
         ...(this.config.languages ? { customPacks: this.config.languages } : {}),
       },
@@ -618,7 +562,7 @@ export class MigrationRuntime {
       gitLimiter,
       targetChanges,
       nativeConfinement: this.confinement(),
-      ...(this.nativeGit ? { migratorPromptSha: this.promptCatalog.get('code-migrator').sha256 } : {}),
+      migratorPromptSha: this.promptCatalog.get('code-migrator').sha256,
       terminateActiveProcesses,
       targetIndexer,
       peakConcurrency: 0,
@@ -651,25 +595,18 @@ export class MigrationRuntime {
       (recoveredBeforeLoad.outcome === 'accepted-pending-publish' ||
         recoveredBeforeLoad.outcome === 'published-pending-release')
     ) {
-      const midEpochBatchMatch = /^phase-4-epoch-(\d+)-batch-(\d+)$/.exec(recoveredBeforeLoad.scopeId);
       const midEpochTaskMatch = /^phase-4-epoch-(\d+)-task-(.+)$/.exec(recoveredBeforeLoad.scopeId);
       const fullPhase4EpochMatch = /^phase-4-epoch-(\d+)$/.exec(recoveredBeforeLoad.scopeId);
-      const isMidEpochBatch = Boolean(midEpochBatchMatch);
       const isMidEpochTask = Boolean(midEpochTaskMatch);
       const isFullPhase4Epoch = Boolean(fullPhase4EpochMatch);
       if (fullPhase4EpochMatch) {
-        if (this.nativeGit) {
-          const { assertNativeRecoveryGraph } = await import('../flow/steps/migration.js');
-          await assertNativeRecoveryGraph(flowContext);
-        }
+        const { assertNativeRecoveryGraph } = await import('../flow/steps/migration.js');
+        await assertNativeRecoveryGraph(flowContext);
         const stored = this.checkpoint.getState();
-        const epoch = Number(fullPhase4EpochMatch[1]), metadata = stored.frozenEpochPlanMetadata;
-        const settings = metadata?.prefixSettings?.[epoch] ?? metadata?.semanticSettings;
-        const readyDag = (settings?.scheduler ?? this.config.pipeline.migration.epochs.scheduler) === 'ready-dag';
-        if (this.stopAtEpochBoundary && readyDag && metadata) validateEpochMetadata(stored);
+        const epoch = Number(fullPhase4EpochMatch[1]);
+        if (this.stopAtEpochBoundary && stored.frozenEpochPlanMetadata) validateEpochMetadata(stored);
         const tasksFile = join(this.paths.artifactsPlanningDir, 'tasks-merged.json');
-        await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, tasksFile);
-        await validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, epoch, readyDag, {
+        await validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, epoch, {
           tasksFile, targetRoot: this.config.target.outputPath, targetChanges, customPacks: this.config.languages,
           loadUnits: () => loadCompilationUnits(flowContext),
         });
@@ -689,7 +626,7 @@ export class MigrationRuntime {
         if (recoveredBeforeLoad.entry.provisional) {
           await checkpointProvisionalAcceptance(this.checkpoint, recoveredBeforeLoad.entry);
         } else if (/^phase-4-epoch-\d+-repair-/.test(recoveredBeforeLoad.scopeId)) {
-          throw new RecoveryAnchorIntegrityError(`Cannot certify legacy repair ${recoveredBeforeLoad.scopeId} without durable repair intent. Restore the matching pre-repair backup.`);
+          throw new RecoveryAnchorIntegrityError(`Cannot certify repair ${recoveredBeforeLoad.scopeId} without durable repair intent. Restore the matching pre-repair backup.`);
         } else if (isMidEpochTask) {
           if (this.fromPhase === undefined || this.fromPhase > 4) {
             const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
@@ -711,40 +648,6 @@ export class MigrationRuntime {
                   executionRefs: completionRef ? [completionRef] : [],
                   recordedAt: new Date().toISOString(),
                 });
-              } else {
-                cpState.acceptedWorkingTreeOid = recoveredBeforeLoad.entry.candidateTree;
-                await this.checkpoint.save(cpState);
-              }
-            }
-            if (completionRef) {
-              await this.checkpoint.recordCompletedExecution(completionRef);
-            }
-          }
-        } else if (isMidEpochBatch) {
-          if (this.fromPhase === undefined || this.fromPhase > 4) {
-            const completionRef = resolveRecoveryCompletionRef(recoveredBeforeLoad.entry);
-            if (recoveredBeforeLoad.entry.candidateTree) {
-              const cpState = this.checkpoint.getState();
-              const planFingerprint = cpState.frozenEpochPlan && cpState.frozenEpochPlan.length > 0
-                ? computeEpochPlanFingerprint(cpState.frozenEpochPlan)
-                : cpState.openEpochRecovery?.planFingerprint ?? cpState.verifiedEpochAnchor?.planFingerprint;
-              if (planFingerprint) {
-                await this.checkpoint.recordIntegratedReceipt({
-                  receiptId: recoveredBeforeLoad.scopeId,
-                  kind: 'batch',
-                  epochIndex: Number(midEpochBatchMatch![1]),
-                  batchIndex: Number(midEpochBatchMatch![2]),
-                  planFingerprint,
-                  baseTreeOid: recoveredBeforeLoad.entry.baselineTree,
-                  integratedTreeOid: recoveredBeforeLoad.entry.candidateTree,
-                  changedPaths: recoveredBeforeLoad.entry.changedPaths ?? [],
-                  taskIds: recoveredBeforeLoad.taskIds,
-                  executionRefs: completionRef ? [completionRef] : [],
-                  recordedAt: new Date().toISOString(),
-                });
-              } else {
-                cpState.acceptedWorkingTreeOid = recoveredBeforeLoad.entry.candidateTree;
-                await this.checkpoint.save(cpState);
               }
             }
             if (completionRef) {
@@ -753,7 +656,7 @@ export class MigrationRuntime {
           }
         } else {
           if (
-            recoveredBeforeLoad.taskIds.length > 0 && (!this.nativeGit || isFullPhase4Epoch) &&
+            recoveredBeforeLoad.taskIds.length > 0 && isFullPhase4Epoch &&
             (this.fromPhase === undefined || this.fromPhase > 4)
           ) {
             await this.checkpoint.completeTasks(
@@ -767,7 +670,7 @@ export class MigrationRuntime {
               : cpState.verifiedEpochAnchor?.planFingerprint ?? cpState.openEpochRecovery?.planFingerprint;
             const candidateTree = recoveredBeforeLoad.entry.candidateTree;
             if (planFingerprint && candidateTree) {
-              const verifiedGitFp = await targetChanges.captureGitMetadataFingerprint({ logicalIndex: true });
+              const verifiedGitFp = await targetChanges.captureGitMetadataFingerprint();
               await this.checkpoint.recordVerifiedEpochAnchor({
                 epochIndex: Number(fullPhase4EpochMatch![1]),
                 treeOid: candidateTree,
@@ -778,11 +681,7 @@ export class MigrationRuntime {
                   : {}),
                 recordedAt: new Date().toISOString(),
               });
-            } else if (
-              cpState.acceptedWorkingTreeOid !== undefined ||
-              cpState.epochBaselineTreeOid !== undefined ||
-              cpState.openEpochRecovery !== undefined
-            ) {
+            } else if (cpState.openEpochRecovery !== undefined) {
               await this.checkpoint.clearOpenEpochRecovery();
             }
           }
@@ -795,30 +694,27 @@ export class MigrationRuntime {
           }
         }
       }
-      if (this.nativeGit && recoveredBeforeLoad.entry.changedPaths?.length) {
+      if (recoveredBeforeLoad.entry.changedPaths?.length) {
         await targetIndexer.invalidate();
         await targetIndexer.updateForFiles(recoveredBeforeLoad.entry.changedPaths);
       }
       await targetChanges.release(recoveredBeforeLoad.scopeId);
     }
 
-    // Reconcile Phase 4 dual recovery anchors (--resume=integrated vs --resume=epoch)
-    // AFTER finishing any accepted/published transaction idempotently and BEFORE
-    // Git clean-tree checks and flow execution.
+    // Reconcile native Git run receipts and open epoch (--resume=integrated vs --resume=epoch)
+    // AFTER finishing any accepted/published transaction idempotently and BEFORE flow execution.
     if ((this.resume || impliedResume) && (this.fromPhase === undefined || this.fromPhase > 4)) {
-      if (this.nativeGit) await this.reconcileGitRun(flowContext);
-      else await this.reconcilePhase4ResumeAnchors(flowContext, this.resumeMode);
+      await this.reconcileGitRun(flowContext);
     }
 
     if (this.stopAtEpochBoundary) {
       const stopped = this.checkpoint.getState();
       const anchor = stopped.verifiedEpochAnchor;
       if (!anchor?.gitFingerprint || (anchor.publishedCommitSha && anchor.publishedCommitSha !== anchor.gitFingerprint.headSha) ||
-          stopped.openEpochRecovery || await targetChanges.inspectPending() || !await targetChanges.matchesSnapshotTree(anchor.treeOid) ||
-          await targetChanges.hasStagedGitChanges()) {
+          stopped.openEpochRecovery || await targetChanges.inspectPending() || !await targetChanges.matchesSnapshotTree(anchor.treeOid)) {
         throw new RecoveryAnchorIntegrityError('Could not prove a released epoch boundary; no suffix was dispatched.');
       }
-      await targetChanges.assertReleasedGitMetadata('stopped epoch boundary', anchor.gitFingerprint);
+      await targetChanges.assertGitMetadataUnchanged('stopped epoch boundary', anchor.gitFingerprint);
       this.logger.info(`Stopped at verified epoch boundary ${anchor.epochIndex}; no suffix tasks were dispatched.`);
       return {
         status: 'paused-at-boundary', success: false, projectName: this.config.projectName, phases: [],
@@ -826,8 +722,8 @@ export class MigrationRuntime {
       };
     }
 
-    // Ensure git is ready before flow execution (requires clean initial repo when publication is enabled)
-    await ensureGitRepositoryReady(flowContext, { requireCleanExisting: true });
+    // Ensure native Git repository is ready before flow execution
+    await ensureGitRepositoryReady(flowContext);
 
     // Start KB server for resume if Phase 0 already completed
     const resumePoint = this.checkpoint.getResumePoint();
@@ -1121,9 +1017,6 @@ export class MigrationRuntime {
       if (integrated) status += `Integrated Git commit: ${integrated.commit} (epoch ${integrated.epoch}; generation ${integrated.generation})\n`;
     }
     status += `Phase: ${currentPhase}/${MAX_PHASE}\n`;
-    if (this.config.pipeline?.migration?.mode === 'sync-epoch') {
-      status += `Phase 4 Scheduler: ${this.config.pipeline.migration.epochs.scheduler}\n`;
-    }
     status += `Completed Phases: ${completedPhases.join(', ') || 'none'}\n`;
     status += `Completed Tasks: ${state.completedTasks.length}\n`;
     status += `Failed Tasks: ${state.failedTasks.length}\n`;
@@ -1177,7 +1070,11 @@ export class MigrationRuntime {
 
   /** Read-only preview of a safe Phase 4 suffix cutover/replan. Never mutates state. */
   async previewEpochCutover(): Promise<EpochCutoverPreview> {
-    const targetChanges = this.changes(await this.inspectGitRun());
+    const native = await this.inspectGitRun();
+    if (!native) {
+      throw new RecoveryAnchorIntegrityError('No bound native Git run found for epoch cutover preview.');
+    }
+    const targetChanges = this.changes(native);
     return previewEpochCutover({
       config: this.config,
       paths: this.paths,
@@ -1194,7 +1091,11 @@ export class MigrationRuntime {
     if (this.dryRun) throw new Error('Cannot apply an epoch cutover in dry-run mode. Preview instead, or apply with both run and target locks.');
     await this.acquireRunLock();
     try {
-      const targetChanges = this.changes(await this.inspectGitRun());
+      const native = await this.inspectGitRun();
+      if (!native) {
+        throw new RecoveryAnchorIntegrityError('No bound native Git run found for epoch cutover.');
+      }
+      const targetChanges = this.changes(native);
       return await applyEpochCutover({
         config: this.config,
         paths: this.paths,
@@ -1208,9 +1109,6 @@ export class MigrationRuntime {
 
   async reset(fromPhase?: number): Promise<void> {
     if (await this.inspectGitRun()) throw new RecoveryAnchorIntegrityError('Reset would discard Cadre history without its Git receipts. Use --resume=epoch for open work or a new project for a fresh migration.');
-    if (this.paths && await new TargetChangeSetManager(this.config.target.outputPath, this.paths.stateDir, this.logger).inspectPending()) {
-      throw new RecoveryAnchorIntegrityError('Cannot reset with a pending target journal; recover it with --resume first.');
-    }
     const prior = await this.checkpoint.peek();
     if (prior?.openEpochRecovery?.rewindPending) throw new RecoveryAnchorIntegrityError('Pending epoch rewind; finish with --resume before resetting.');
     if (!prior) {
@@ -1502,7 +1400,7 @@ export class MigrationRuntime {
     const recoveredChangeSet = await context.targetChanges?.recoverPending().catch(() => undefined);
     if (recoveredChangeSet?.outcome === 'rolled-back') {
       await settle(async () => {
-        await this.invalidateRecoveredChangeSet(recoveredChangeSet, context.targetChanges);
+        await this.invalidateRecoveredChangeSet(recoveredChangeSet);
         await context.targetIndexer?.invalidate();
         await context.targetChanges.release(recoveredChangeSet.scopeId);
       });
@@ -1519,7 +1417,6 @@ export class MigrationRuntime {
 
   private async invalidateRecoveredChangeSet(
     recovery: import('./target-change-set.js').TargetChangeRecovery,
-    targetChanges?: TargetChangeSetManager,
   ): Promise<void> {
     const { scopeId } = recovery;
     if (recovery.outcome === 'rolled-back' && recovery.entry.provisional?.kind === 'repair') return;
@@ -1530,13 +1427,13 @@ export class MigrationRuntime {
       recovery.executionScopePrefixes.length > 0;
 
     if (isFullPhase4Epoch && hasScopedPostBatchPrefixes) {
-      const integrated = this.checkpoint.getState().acceptedWorkingTreeOid;
+      const integrated = this.checkpoint.getState().openEpochRecovery?.integratedTreeOid;
       if (integrated && recovery.entry.baselineTree !== integrated) {
         throw new RecoveryAnchorIntegrityError(`Pending post-task baseline for ${scopeId} does not match the durable integrated tree; retaining the journal.`);
       }
-      // Post-batch validation/repair/test-writer transaction rolled back to the
-      // last integrated batch tree. Retain proven integrated receipts under
-      // --resume=integrated and invalidate only the post-batch execution nodes.
+      // Post-task validation/repair/test-writer transaction rolled back to the
+      // last integrated tree. Retain proven integrated receipts under
+      // --resume=integrated and invalidate only the post-task execution nodes.
       await this.checkpoint.clearSealWorkspaceTestAttestation();
       await this.checkpoint.invalidatePhase4Tasks(
         [],
@@ -1547,24 +1444,6 @@ export class MigrationRuntime {
       return;
     }
 
-    if (isFullPhase4Epoch && targetChanges && recovery.outcome === 'rolled-back') {
-      const cpState = this.checkpoint.getState();
-      if (cpState.acceptedWorkingTreeOid) {
-        const epoch = Number(scopeId.slice('phase-4-epoch-'.length));
-        const snapshot = cpState.subflowCheckpoints?.['phase-4']?.snapshot;
-        const prefix = `${snapshot?.flowId}/epoch-${epoch}-`;
-        if (recovery.entry.baselineTree !== cpState.acceptedWorkingTreeOid ||
-            !cpState.epochBaselineTreeOid || !await targetChanges.hasTreeObject(cpState.epochBaselineTreeOid) ||
-            !cpState.frozenEpochPlan?.some(e => e.index === epoch) ||
-            !snapshot?.completedExecutionIds.some(id => id.startsWith(prefix) && /^tasks-batch-\d+-accept$/.test(id.slice(prefix.length)))) {
-          throw new RecoveryAnchorIntegrityError(`Cannot prove accepted legacy batches for ${scopeId}; restore a matching checkpoint and journal.`);
-        }
-        await this.checkpoint.clearSealWorkspaceTestAttestation();
-        await this.checkpoint.invalidatePhase4Tasks([], nodeIdToPhase, undefined,
-          ['tasks', 'quarantine-reconcile', 'minor-repass', 'minor-repass-', 'sync-enter', 'convergence', 'check', 'test-', 'commit'].map(id => prefix + id));
-        return;
-      }
-    }
     if (scopeId.startsWith('phase-4-') || recovery.taskIds.length > 0) {
       if (recovery.outcome === 'rolled-back') {
         await this.checkpoint.clearSealWorkspaceTestAttestation();
@@ -1623,230 +1502,5 @@ export class MigrationRuntime {
     const match = /^phase-([3-7])-/.exec(scopeId);
     const phase = match ? Number(match[1]) : 4;
     await this.checkpoint.invalidateExecutionFromPhase(phase, nodeIdToPhase);
-  }
-
-  /**
-   * Validate Phase 4 shadow-Git recovery anchors and apply the requested
-   * resume mode (`integrated` retains proven integrated receipts; `epoch`
-   * abandons ONLY the open epoch and restores the pinned verified baseline).
-   */
-  private async reconcilePhase4ResumeAnchors(
-    ctx: MigrationFlowContext,
-    resumeMode: ResumeMode,
-  ): Promise<void> {
-    if (ctx.config.pipeline.migration.mode !== 'sync-epoch') return;
-    const state = this.checkpoint.getState();
-    const frozenPlan = state.frozenEpochPlan;
-    const currentPlanFingerprint =
-      frozenPlan && frozenPlan.length > 0 ? computeEpochPlanFingerprint(frozenPlan) : undefined;
-
-    // 1. Validate verifiedEpochAnchor if present
-    const verifiedAnchor = state.verifiedEpochAnchor;
-    if (verifiedAnchor) {
-      if (currentPlanFingerprint && verifiedAnchor.planFingerprint !== currentPlanFingerprint) {
-        throw new RecoveryAnchorIntegrityError(
-          `Verified epoch anchor plan fingerprint mismatch (anchor=${verifiedAnchor.planFingerprint.slice(0, 12)}, ` +
-          `frozenPlan=${currentPlanFingerprint.slice(0, 12)}). Refusing to resume with stale recovery anchors.`,
-        );
-      }
-      if (!(await ctx.targetChanges.hasTreeObject(verifiedAnchor.treeOid))) {
-        throw new RecoveryAnchorIntegrityError(
-          `Verified epoch anchor shadow-Git tree ${verifiedAnchor.treeOid} is missing or corrupt in the shadow store.`,
-        );
-      }
-    }
-
-    // 2. Validate openEpochRecovery if present
-    const openEpoch = state.openEpochRecovery;
-    if (openEpoch) {
-      if (currentPlanFingerprint && openEpoch.planFingerprint !== currentPlanFingerprint) {
-        throw new RecoveryAnchorIntegrityError(
-          `Open epoch recovery plan fingerprint mismatch (openEpoch=${openEpoch.planFingerprint.slice(0, 12)}, ` +
-          `frozenPlan=${currentPlanFingerprint.slice(0, 12)}). Refusing to resume with stale recovery anchors.`,
-        );
-      }
-      if (!(await ctx.targetChanges.hasTreeObject(openEpoch.epochBaselineTreeOid))) {
-        throw new RecoveryAnchorIntegrityError(
-          `Open epoch baseline shadow-Git tree ${openEpoch.epochBaselineTreeOid} is missing or corrupt.`,
-        );
-      }
-      if (!(await ctx.targetChanges.hasTreeObject(openEpoch.integratedTreeOid))) {
-        throw new RecoveryAnchorIntegrityError(
-          `Open epoch integrated shadow-Git tree ${openEpoch.integratedTreeOid} is missing or corrupt.`,
-        );
-      }
-      for (const receipt of openEpoch.receipts) {
-        if (receipt.planFingerprint !== openEpoch.planFingerprint) {
-          throw new RecoveryAnchorIntegrityError(
-            `Integrated receipt "${receipt.receiptId}" plan fingerprint mismatch; checkpoint state is inconsistent.`,
-          );
-        }
-        if (
-          !(await ctx.targetChanges.hasTreeObject(receipt.baseTreeOid)) ||
-          !(await ctx.targetChanges.hasTreeObject(receipt.integratedTreeOid))
-        ) {
-          throw new RecoveryAnchorIntegrityError(
-            `Integrated receipt "${receipt.receiptId}" references missing shadow-Git tree object(s).`,
-          );
-        }
-      }
-      if (verifiedAnchor && openEpoch.epochBaselineTreeOid !== verifiedAnchor.treeOid) {
-        throw new RecoveryAnchorIntegrityError(
-          `Open epoch baseline (${openEpoch.epochBaselineTreeOid.slice(0, 12)}) does not match ` +
-          `pinned verified epoch anchor (${verifiedAnchor.treeOid.slice(0, 12)}).`,
-        );
-      }
-      if (await ctx.targetChanges.hasStagedGitChanges()) {
-        throw new RecoveryAnchorIntegrityError(
-          'Target Git repository has staged changes; refusing to resume or roll back open epoch to protect user edits.',
-        );
-      }
-      if (openEpoch.gitFingerprint) {
-        await ctx.targetChanges.assertGitMetadataUnchanged(
-          `phase-4-epoch-${openEpoch.epochIndex}`,
-          openEpoch.gitFingerprint,
-        );
-      }
-      if (!openEpoch.rewindPending && !await ctx.targetChanges.matchesSnapshotTree(openEpoch.integratedTreeOid)) {
-        throw new RecoveryAnchorIntegrityError(
-          `Target working tree does not match recorded integrated tree ` +
-          `(${openEpoch.integratedTreeOid.slice(0, 12)}) for open epoch ${openEpoch.epochIndex}. ` +
-          'Refusing to overwrite unexpected user edits or drifted target state.',
-        );
-      }
-
-      if (resumeMode === 'epoch' || openEpoch.rewindPending) {
-        const baselineOid = verifiedAnchor?.treeOid ?? openEpoch.epochBaselineTreeOid;
-        const planEpochTasks = frozenPlan?.find(e => e.index === openEpoch.epochIndex)?.taskIds ?? [];
-        const openEpochTaskIds = [...new Set([...planEpochTasks, ...openEpoch.integratedTaskIds])];
-        const extraPrefixes = openEpoch.receipts.flatMap(r => r.executionRefs.map(ref => ref.executionId));
-        try {
-          await ctx.targetChanges.preflightTransition(openEpoch.integratedTreeOid, baselineOid);
-          openEpoch.rewindPending = true;
-          openEpoch.rewindOperationId ??= randomUUID();
-          await this.checkpoint.save(state);
-          await ctx.targetChanges.transitionSnapshotTree(openEpoch.integratedTreeOid, baselineOid, openEpoch.rewindOperationId);
-        } catch (error) {
-          if (openEpoch.rewindPending &&
-              await ctx.targetChanges.isUnstartedTransition(openEpoch.integratedTreeOid, openEpoch.rewindOperationId)) {
-            delete openEpoch.rewindPending;
-            delete openEpoch.rewindOperationId;
-            await this.checkpoint.save(state);
-            if (resumeMode === 'integrated' && error instanceof TransitionSetupError) return;
-          }
-          throw error;
-        }
-        await ctx.targetIndexer?.invalidate();
-        await this.checkpoint.invalidateOpenEpochScope(
-          {
-            epochIndex: openEpoch.epochIndex,
-            flowId: SYNC_EPOCH_FLOW_ID,
-            taskIds: openEpochTaskIds,
-            extraExecutionPrefixes: extraPrefixes,
-          },
-          nodeIdToPhase,
-        );
-        this.progress.reconstructFromCheckpoint(this.checkpoint.getState());
-        this.logger.warn(
-          `--resume=epoch: abandoned open epoch ${openEpoch.epochIndex} ` +
-          `(discarded ${openEpoch.receipts.length} integrated receipt(s)) and restored verified baseline ` +
-          `${baselineOid.slice(0, 12)}`,
-        );
-      } else {
-        this.logger.info(
-          `--resume=integrated: retaining open epoch ${openEpoch.epochIndex} with ` +
-          `${openEpoch.receipts.length} durable receipt(s) (${openEpoch.integratedTaskIds.length} integrated task(s))`,
-        );
-      }
-      return;
-    }
-
-    // 3. Legacy frozen run (no openEpochRecovery) or clean boundary after verified epoch
-    const hasLegacyAccepted = Boolean(state.acceptedWorkingTreeOid);
-    const hasLegacyBaseline = Boolean(state.epochBaselineTreeOid);
-    if (hasLegacyAccepted) {
-      if (!(await ctx.targetChanges.hasTreeObject(state.acceptedWorkingTreeOid!))) {
-        throw new RecoveryAnchorIntegrityError(
-          `Legacy acceptedWorkingTreeOid (${state.acceptedWorkingTreeOid}) is missing or corrupt in shadow-Git store.`,
-        );
-      }
-      if (await ctx.targetChanges.hasStagedGitChanges()) {
-        throw new RecoveryAnchorIntegrityError(
-          'Target Git repository has staged changes; refusing to resume over staged user edits.',
-        );
-      }
-      const currentTreeOid = await ctx.targetChanges.captureSnapshotTree();
-      if (currentTreeOid !== state.acceptedWorkingTreeOid) {
-        throw new RecoveryAnchorIntegrityError(
-          `Target working tree (${currentTreeOid.slice(0, 12)}) does not match legacy acceptedWorkingTreeOid ` +
-          `(${state.acceptedWorkingTreeOid!.slice(0, 12)}). Refusing to resume with drifted state.`,
-        );
-      }
-    }
-    if (hasLegacyBaseline && !(await ctx.targetChanges.hasTreeObject(state.epochBaselineTreeOid!))) {
-      throw new RecoveryAnchorIntegrityError(
-        `Legacy epochBaselineTreeOid (${state.epochBaselineTreeOid}) is missing or corrupt in shadow-Git store.`,
-      );
-    }
-
-    // Detect if there is an incomplete open epoch recorded in the Phase 4 subflow snapshot
-    // (e.g. legacy frozen run interrupted mid-epoch before openEpochRecovery existed).
-    const phase4Subflow = state.subflowCheckpoints?.['phase-4']?.snapshot;
-    let legacyOpenEpochIndex: number | undefined;
-    if (phase4Subflow && frozenPlan && frozenPlan.length > 0) {
-      const completedSet = new Set(phase4Subflow.completedExecutionIds);
-      for (const entry of frozenPlan) {
-        const commitExec = `${phase4Subflow.flowId}/epoch-${entry.index}-commit`;
-        if (completedSet.has(commitExec)) continue;
-        const prefix = `${phase4Subflow.flowId}/epoch-${entry.index}-`;
-        if (phase4Subflow.completedExecutionIds.some(id => id.startsWith(prefix))) {
-          legacyOpenEpochIndex = entry.index;
-          break;
-        }
-      }
-    }
-
-    if (resumeMode === 'epoch') {
-      if (legacyOpenEpochIndex !== undefined || hasLegacyAccepted || hasLegacyBaseline) {
-        const baselineOid = verifiedAnchor?.treeOid ?? state.epochBaselineTreeOid;
-        if (!baselineOid) {
-          throw new RecoveryAnchorIntegrityError(
-            'Cannot execute --resume=epoch: this legacy checkpoint has open Phase 4 progress without a ' +
-            'verifiable epoch baseline anchor. Use --resume=integrated to continue from provably accepted batches, ' +
-            'or --from-phase 4 to restart Phase 4.',
-          );
-        }
-        if (await ctx.targetChanges.hasStagedGitChanges()) {
-          throw new RecoveryAnchorIntegrityError(
-            'Target Git repository has staged changes; refusing to roll back open epoch to protect user edits.',
-          );
-        }
-        const currentTreeOid = await ctx.targetChanges.captureSnapshotTree();
-        const expectedTree = state.acceptedWorkingTreeOid ?? baselineOid;
-        if (currentTreeOid !== expectedTree) {
-          throw new RecoveryAnchorIntegrityError(
-            `Target working tree (${currentTreeOid.slice(0, 12)}) does not match expected tree ` +
-            `(${expectedTree.slice(0, 12)}); refusing to overwrite unexpected edits on --resume=epoch.`,
-          );
-        }
-        const targetEpochIndex = legacyOpenEpochIndex ?? ((verifiedAnchor?.epochIndex ?? -1) + 1);
-        await ctx.targetChanges.preflightTransition(expectedTree, baselineOid);
-        state.openEpochRecovery = {
-          epochIndex: targetEpochIndex, planFingerprint: currentPlanFingerprint ?? verifiedAnchor?.planFingerprint ?? '',
-          epochBaselineTreeOid: baselineOid, integratedTreeOid: expectedTree,
-          gitFingerprint: verifiedAnchor?.gitFingerprint ?? await ctx.targetChanges.captureGitMetadataFingerprint(),
-          receipts: [], integratedTaskIds: [], updatedAt: new Date().toISOString(), rewindPending: true,
-        };
-        await this.checkpoint.save(state);
-        await this.reconcilePhase4ResumeAnchors(ctx, 'epoch');
-      } else {
-        this.logger.info('--resume=epoch: no open epoch in progress; resuming from last verified epoch boundary');
-      }
-    } else if (hasLegacyAccepted || legacyOpenEpochIndex !== undefined) {
-      this.logger.info(
-        '--resume=integrated: continuing legacy frozen run from provably accepted Phase 4 batch checkpoints ' +
-        '(no per-task receipts synthesized)',
-      );
-    }
   }
 }

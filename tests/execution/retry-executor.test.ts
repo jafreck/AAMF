@@ -19,7 +19,7 @@ describe('RetryExecutor', () => {
   });
 
   afterEach(async () => {
-    await rm(tempDir, { recursive: true, force: true });
+    await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   function makeInvocation(overrides?: Partial<AgentInvocation>): AgentInvocation {

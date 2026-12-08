@@ -156,12 +156,13 @@ export class RecordingAgentLauncher implements RuntimeAgentLauncher {
     await prev;
 
     try {
-      const targetBefore = await snapshotDirectory(this.options.targetRoot, TARGET_EXCLUDED_DIRS, false);
+      const effectiveTargetRoot = invocation.extensions?.workingDirectory ?? this.options.targetRoot;
+      const targetBefore = await snapshotDirectory(effectiveTargetRoot, TARGET_EXCLUDED_DIRS, false);
       const artifactsBefore = await snapshotDirectory(this.options.artifactsRoot, ARTIFACT_EXCLUDED_DIRS, true);
 
       const result = await this.inner.launchAgent(invocation, signal);
 
-      const targetAfter = await snapshotDirectory(this.options.targetRoot, TARGET_EXCLUDED_DIRS, false);
+      const targetAfter = await snapshotDirectory(effectiveTargetRoot, TARGET_EXCLUDED_DIRS, false);
       const artifactsAfter = await snapshotDirectory(this.options.artifactsRoot, ARTIFACT_EXCLUDED_DIRS, true);
 
       const entry: RecordedInvocationEntry = {
@@ -242,7 +243,8 @@ export class ReplayingAgentLauncher implements RuntimeAgentLauncher {
     this._replayedCount++;
     const entry = this.entries[matchIndex]!;
 
-    const writtenTarget = await applyFileChanges(this.options.targetRoot, entry.targetChanges);
+    const effectiveTargetRoot = invocation.extensions?.workingDirectory ?? this.options.targetRoot;
+    const writtenTarget = await applyFileChanges(effectiveTargetRoot, entry.targetChanges);
     const writtenArtifacts = await applyFileChanges(this.options.artifactsRoot, entry.artifactChanges);
     const writtenAll = [...writtenTarget, ...writtenArtifacts];
 

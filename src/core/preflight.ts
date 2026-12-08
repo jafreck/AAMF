@@ -659,10 +659,9 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   }
 
   // 3. Target toolchain & oracle commands
-  const toolchainSpecs: Array<{ name: string; command: string }> = [];
-  if (config.target.git.enabled !== false) {
-    toolchainSpecs.push({ name: 'git', command: 'git' });
-  }
+  const toolchainSpecs: Array<{ name: string; command: string }> = [
+    { name: 'git', command: 'git' },
+  ];
   const targetPack = resolveLanguageMetadata(config.target.language, config.languages);
   if (targetPack.scaffoldCommand) {
     toolchainSpecs.push({ name: `languages.${targetPack.id}.scaffoldCommand`, command: targetPack.scaffoldCommand });

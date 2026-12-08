@@ -14,7 +14,7 @@ import {
   ALL_AGENT_NAMES,
   getOutputSchema,
 } from '../../src/agents/registry.js';
-import { parseAamfOutput } from '../../src/agents/agent-output-schemas.js';
+import { MISSING_BLOCK_ERROR, parseAamfOutput } from '../../src/agents/agent-output-schemas.js';
 
 const VALID_STATUS = 'completed' as const;
 const VALID_DECISION = {
@@ -268,14 +268,14 @@ describe('Per-agent output schemas', () => {
       if (parsed.parsed) expect(parsed.data.notes).toBe(notes);
     });
 
-    it('selects the final cadre-json fallback block rather than an earlier example', () => {
+    it('rejects cadre-json blocks because only aamf-json is accepted', () => {
       const stdout = [
-        '```cadre-json\n{"status":"failed","outputFiles":[]}\n```',
         '```cadre-json\n{"status":"completed","outputFiles":[]}\n```',
       ].join('\n');
-      const parsed = parseAamfOutput(stdout, CodeMigratorSchema);
-      expect(parsed.parsed).toBe(true);
-      if (parsed.parsed) expect(parsed.data.status).toBe('completed');
+      expect(parseAamfOutput(stdout, CodeMigratorSchema)).toEqual({
+        parsed: false,
+        error: MISSING_BLOCK_ERROR,
+      });
     });
 
     it('reports malformed native output instead of accepting a fallback example', () => {

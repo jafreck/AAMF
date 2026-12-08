@@ -29,6 +29,7 @@ import { buildScenarioInvocationRequest, toFrameworkInvocation } from '../../../
 import { fileExists } from '../../../src/util/fs.js';
 import { ScriptedAgentLauncher } from '../../helpers/scripted-agent-launcher.js';
 import {
+  commitBaselineTargetFiles,
   setupFlowTest,
   createMockLauncher,
   createFailingLauncher,
@@ -671,7 +672,11 @@ describe('launchMigrationPlanner', () => {
 
   it('re-projects tasks-merged.json and compilation-units.json and feeds re-projected tasks into Phase 4', async () => {
     const baseLauncher = createMockLauncher();
+    const capturedMigratorContexts: AgentContext[] = [];
     const launcherFn = async (invocation: Parameters<typeof baseLauncher>[0]) => {
+      if (invocation.agent === 'code-migrator') {
+        capturedMigratorContexts.push(JSON.parse(await readFile(invocation.contextPath, 'utf-8')) as AgentContext);
+      }
       if (invocation.agent === 'migration-planner') {
         const planningDir = env.ctx.paths.artifactsPlanningDir;
         await mkdir(planningDir, { recursive: true });
@@ -691,16 +696,16 @@ describe('launchMigrationPlanner', () => {
     };
 
     env = await setupFlowTest(launcherFn, {
-      source: { path: '/repo', language: 'c' },
+      source: { language: 'c' },
       target: { language: 'rust' },
-      pipeline: { migration: { mode: 'per-task' } },
     });
+    const repoPath = env.ctx.config.source.path;
 
     // Populate a real Lore SQLite KB with cross-unit dependency app -> core
     const db = openDb(env.ctx.paths.kbDbFile);
     db.prepare(`INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES ('', 0)`).run();
-    const coreFileId = Number(db.prepare('INSERT INTO files (path, language) VALUES (?, ?)').run('/repo/src/core.c', 'c').lastInsertRowid);
-    const appFileId = Number(db.prepare('INSERT INTO files (path, language) VALUES (?, ?)').run('/repo/src/app.c', 'c').lastInsertRowid);
+    const coreFileId = Number(db.prepare('INSERT INTO files (path, language) VALUES (?, ?)').run(`${repoPath}/src/core.c`, 'c').lastInsertRowid);
+    const appFileId = Number(db.prepare('INSERT INTO files (path, language) VALUES (?, ?)').run(`${repoPath}/src/app.c`, 'c').lastInsertRowid);
     const coreSymId = Number(db.prepare(
       'INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)',
     ).run(coreFileId, 'core_fn', 'function', presentationLineToStorage(1), presentationLineToStorage(80)).lastInsertRowid);
@@ -729,8 +734,8 @@ describe('launchMigrationPlanner', () => {
     ) as CompilationUnit[];
 
     expect(persistedTasks).toHaveLength(2);
-    const coreTask = persistedTasks.find(t => t.sourceFiles.includes('/repo/src/core.c'))!;
-    const appTask = persistedTasks.find(t => t.sourceFiles.includes('/repo/src/app.c'))!;
+    const coreTask = persistedTasks.find(t => t.sourceFiles.includes(`${repoPath}/src/core.c`))!;
+    const appTask = persistedTasks.find(t => t.sourceFiles.includes(`${repoPath}/src/app.c`))!;
     expect(coreTask.compilationUnit).toBe('core');
     expect(coreTask.targetFiles).toEqual([join(env.ctx.config.target.outputPath, 'crates/core/src/core.rs')]);
     expect(appTask.compilationUnit).toBe('app');
@@ -748,9 +753,7 @@ describe('launchMigrationPlanner', () => {
 
     const migratorInvs = env.mockLauncher.invocations.filter(i => i.agent === 'code-migrator');
     expect(migratorInvs).toHaveLength(2);
-    const contexts = await Promise.all(
-      migratorInvs.map(async inv => JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext),
-    );
+    const contexts = capturedMigratorContexts;
     const unitIds = contexts
       .map(c => String((c.payload?.taskScope as Record<string, unknown> | undefined)?.compilationUnit))
       .sort((a, b) => a.localeCompare(b));
@@ -759,7 +762,10 @@ describe('launchMigrationPlanner', () => {
 
     // On resume without step output ref, Phase 4 discovers re-projected tasks-merged.json from disk
     const resumedSubflow = await buildPhase4Subflow(env.flowCtx);
-    const resumedTaskIds = [...new Set(resumedSubflow.nodes.map(n => n.id.split('/')[0]))].sort();
+    const resumedTaskIds = resumedSubflow.nodes
+      .map(n => /^epoch-\d+-task-(.+)-integrate$/.exec(n.id)?.[1])
+      .filter((id): id is string => Boolean(id))
+      .sort();
     expect(resumedTaskIds).toEqual(persistedTasks.map(t => t.id).sort());
   });
 });
@@ -1324,7 +1330,7 @@ describe('runPhase3Contracts', () => {
         outputPath: '/tmp/target',
         buildCommand: 'cargo check --workspace',
         unitBuildCommand: 'cargo check -p {unit} --manifest-path {unitPath}/Cargo.toml',
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        git: { autoInit: true, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
       agent: {
         rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
@@ -1400,7 +1406,7 @@ describe('runPhase3Contracts', () => {
         language: 'rust',
         buildCommand: 'cargo build --workspace',
         unitBuildCommand: 'cargo build -p {unit}',
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        git: { autoInit: true, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
       execution: { maxRetriesPerTask: 1 },
       pipeline: { interfaceContracts: { enabled: true } },
@@ -1423,6 +1429,7 @@ describe('runPhase3Contracts', () => {
       'utf-8',
     );
     await writeFile(join(crateDir, 'src', 'lib.rs'), '//! SQLite Core\n', 'utf-8');
+    await commitBaselineTargetFiles(env);
 
     const spawnMod = await import('../../../src/util/process.js');
     const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {

@@ -83,12 +83,7 @@ function isolateLastCompleteFencedBlock(content: string, marker: string): string
 }
 
 /**
- * Extract and validate the last ```aamf-json (or ```cadre-json) fenced block
- * from agent stdout.
- *
- * Tries AAMF's native ```aamf-json marker first, then falls back to the
- * @cadre-dev/framework's ```cadre-json extractor (which includes additional
- * error-recovery heuristics like unescaped-quote repair).
+ * Extract and validate the last ```aamf-json fenced block from agent stdout.
  */
 export function parseAamfOutput<T extends z.ZodTypeAny>(
   stdout: string,
@@ -96,25 +91,15 @@ export function parseAamfOutput<T extends z.ZodTypeAny>(
 ): { data: z.infer<T>; parsed: true } | { parsed: false; error: string } {
   const isolatedNative = isolateLastCompleteFencedBlock(stdout, 'aamf-json');
   const nativeResult = extractCadreJsonWithError(isolatedNative ?? stdout, 'aamf-json', { select: 'last' });
-  let raw: unknown;
 
-  if (nativeResult.parseError === null) {
-    raw = nativeResult.parsed;
-  } else if (nativeResult.parseError !== 'No aamf-json block found') {
-    return { parsed: false, error: `malformed JSON in aamf-json block: ${nativeResult.parseError}` };
-  } else {
-    const isolatedCadre = isolateLastCompleteFencedBlock(stdout, 'cadre-json');
-    const cadreResult = extractCadreJsonWithError(isolatedCadre ?? stdout, 'cadre-json', { select: 'last' });
-    if (cadreResult.parseError === null) {
-      raw = cadreResult.parsed;
-    } else if (cadreResult.parseError !== 'No cadre-json block found') {
-      return { parsed: false, error: `malformed JSON in cadre-json block: ${cadreResult.parseError}` };
-    } else {
+  if (nativeResult.parseError !== null) {
+    if (nativeResult.parseError === 'No aamf-json block found') {
       return { parsed: false, error: MISSING_BLOCK_ERROR };
     }
+    return { parsed: false, error: `malformed JSON in aamf-json block: ${nativeResult.parseError}` };
   }
 
-  const result = schema.safeParse(raw);
+  const result = schema.safeParse(nativeResult.parsed);
   if (!result.success) {
     return { parsed: false, error: `schema validation failed: ${result.error.message}` };
   }

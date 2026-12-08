@@ -53,7 +53,6 @@ describe('buildPhase4ScheduleReport', () => {
       tasks,
       compilationUnits: units,
       targetOutputPath: '/out',
-      executionMode: 'sync-epoch',
       maxParallelAgents: 12,
       epochControl: {
         levelsPerSync: 2,
@@ -107,36 +106,6 @@ describe('buildPhase4ScheduleReport', () => {
     expect(markdown).toContain('# Phase 4 Post-Contract Schedule Report');
     expect(markdown).toContain('crates/gc/src/heap.rs');
     expect(markdown).toContain('Pre-Phase-4 Review Checklist');
-  });
-
-  it('reports serial singleton stages in per-task mode while still surfacing hotspots', () => {
-    const tasks: MigrationTask[] = [
-      makeTask('t1', { targetFiles: ['/out/src/shared.rs'] }),
-      makeTask('t2', { targetFiles: ['/out/src/shared.rs'] }),
-    ];
-
-    const report = buildPhase4ScheduleReport({
-      tasks,
-      targetOutputPath: '/out',
-      executionMode: 'per-task',
-      maxParallelAgents: 4,
-      epochControl: {
-        levelsPerSync: 2,
-        testEveryNEpochs: 2,
-        preferCompilationUnitClosure: true,
-        respectCompilationUnitOrder: true,
-      },
-    });
-
-    expect(report.schedule.epochCount).toBe(0);
-    expect(report.schedule.stageCount).toBe(2);
-    expect(report.schedule.singletonStageCount).toBe(2);
-    expect(report.schedule.maxStageWidth).toBe(1);
-    expect(report.hotTargetFiles[0]).toMatchObject({
-      targetFile: 'src/shared.rs',
-      taskCount: 2,
-      sameLevelConflicts: 1,
-    });
   });
 });
 

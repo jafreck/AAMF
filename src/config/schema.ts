@@ -203,14 +203,8 @@ export interface ResolvedMigrationPolicy {
 }
 
 const TargetGitSchema = z.object({
-  /** Enable automatic git init/add/commit operations. */
-  enabled: z.boolean().default(true),
   /** Ensure `target.outputPath` is a git repository (initialise if needed). */
   autoInit: z.boolean().default(true),
-  /** Commit after each successfully accepted Phase 4 task/epoch. */
-  commitPerTask: z.boolean().default(true),
-  /** Allow empty git commits for task-level markers when no files changed. */
-  allowEmptyTaskCommits: z.boolean().default(true),
   /** Local git author name used when repository identity is not configured. */
   authorName: z.string().default('AAMF Migration Bot'),
   /** Local git author email used when repository identity is not configured. */
@@ -385,14 +379,6 @@ const ExecutionConfigSchema = z.object({
 }).strict();
 
 const EpochControlSchema = z.object({
-  /**
-   * Intra-epoch task scheduler for `sync-epoch` mode:
-   * - `'staged'` (default): executes topological sub-levels as non-overlapping parallel batches.
-   * - `'ready-dag'`: executes tasks inside each epoch via Cadre's `concurrentNodes: true`
-   *   with explicit DAG edges on integrated predecessors, isolated workspaces, and
-   *   deterministic single-writer integration.
-   */
-  scheduler: z.enum(['staged', 'ready-dag']).default('staged'),
   /** Number of consecutive topological levels to merge into one epoch. Default: 2. */
   levelsPerSync: z.number().int().min(1).max(10).default(2),
   /** Run the full test suite every N epochs. Build runs every epoch. Default: 2. */
@@ -406,14 +392,7 @@ const EpochControlSchema = z.object({
 }).strict();
 
 const Phase4MigrationConfigSchema = z.object({
-  /**
-   * Phase 4 execution & validation policy:
-   * - `sync-epoch` (default): parallel generation inside dependency-ordered epoch
-   *   transactions followed by an exclusive quiescent validation barrier.
-   * - `per-task`: serial transaction and validation boundary per task.
-   */
-  mode: z.enum(['per-task', 'sync-epoch']).default('sync-epoch'),
-  /** Controls for `sync-epoch` execution mode (ignored in `per-task` mode). */
+  /** Controls for Phase 4 ready-DAG epoch execution. */
   epochs: EpochControlSchema.prefault({}),
   /**
    * Quality gate policy for intermediate Phase 4 checks (`strict` or `advisory`).
@@ -426,11 +405,11 @@ const Phase4MigrationConfigSchema = z.object({
    * - `quarantine`: roll back and quarantine failing tasks and transitive dependents.
    */
   onTaskExhaustion: z.enum(['halt', 'quarantine']).default('halt'),
-  /** Granularity of Phase 4 `test-writer` invocations in `sync-epoch` mode. */
+  /** Granularity of Phase 4 `test-writer` invocations. */
   testWriterScope: z.enum(['per-task', 'per-epoch-unit', 'per-unit']).default('per-task'),
   /**
    * Whether `parity-verifier` is granted shell execution (`execute` capability).
-   * Defaults to `false` in `sync-epoch` mode and `true` in `per-task` mode.
+   * Defaults to `false`.
    */
   parityVerifierExecute: z.boolean().optional(),
   /** Run an extra `code-migrator` pass for tasks that pass parity with only minor issues. */
@@ -563,10 +542,7 @@ export type MigrationConfig = z.infer<typeof MigrationConfigSchema>;
  * (shell/compiler access) for a given config.
  */
 export function isParityVerifierExecuteEnabled(config: MigrationConfig): boolean {
-  if (config.pipeline.migration.parityVerifierExecute !== undefined) {
-    return config.pipeline.migration.parityVerifierExecute;
-  }
-  return config.pipeline.migration.mode === 'per-task';
+  return config.pipeline.migration.parityVerifierExecute ?? false;
 }
 
 /**

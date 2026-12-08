@@ -20,7 +20,7 @@ export type {
   RetryTargetDetails,
   TerminalExhaustionDetails,
   CommandExecutionResult,
-  WaveValidationResult,
+  EpochValidationResult,
   QualityGateMode,
 } from './context.js';
 

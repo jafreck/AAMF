@@ -49,13 +49,10 @@ export {
 
 export {
   GitPublicationError,
-  assertValidGitConfiguration,
-  isGitAutomationEnabled,
   ensureGitRepositoryReady,
   publishAcceptedTransaction,
   finalizeAcceptedTransaction,
   finalizePhaseTransaction,
-  finalizeTaskTransaction,
   finalizeEpochTransaction,
 } from './git-automation.js';
 

@@ -45,8 +45,11 @@ import {
 import {
   runMigrateSubstep,
   runMinorRepassSubstep,
-  runParityGateSubstep,
+  enforceParityGateOutcome,
+  runParityRecheckAttempt,
+  runParityResolveAttempt,
 } from '../../src/flow/steps/phase4-substeps.js';
+import { checkParityResult, resolveParityResult } from '../../src/flow/steps/shared.js';
 import { buildPhase4Subflow } from '../../src/flow/steps/migration.js';
 import { Phase4CheckpointAdapter } from '../../src/flow/checkpoint-adapter.js';
 import { FlowRunner } from '@cadre-dev/framework/flow';
@@ -346,6 +349,41 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
     compilationUnit: 'core',
   };
 
+  async function runParityGateLoop(ctx: MigrationFlowContext, task: MigrationTask, signal: AbortSignal): Promise<void> {
+    const maxRetries = ctx.config.execution.maxRetriesPerTask;
+    let passed = checkParityResult(ctx, task.id);
+    if (!passed) {
+      let priorAttempts: import('../../src/agents/types.js').PriorRecoveryAttempt[] = [];
+      let priorBlockingFingerprints = (resolveParityResult(ctx, task.id)?.issues ?? [])
+        .filter(i => i.severity === 'critical' || i.severity === 'major')
+        .map(i => `${i.severity}|${i.sourceLocation}|${i.description}`);
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        const resolveOut = await runParityResolveAttempt(ctx, task, signal, {
+          attempt,
+          maxAttempts: maxRetries,
+          priorAttempts,
+          priorBlockingFingerprints,
+        });
+        if (resolveOut.status === 'scope-reduced') { passed = true; break; }
+        if (resolveOut.status === 'halted') break;
+        if (resolveOut.status === 'retry-next') {
+          priorBlockingFingerprints = resolveOut.priorBlockingFingerprints ?? priorBlockingFingerprints;
+          continue;
+        }
+        const recheckOut = await runParityRecheckAttempt(ctx, task, signal, {
+          attempt,
+          maxAttempts: maxRetries,
+          resolveOutput: resolveOut,
+        });
+        if (recheckOut.status === 'passed') { passed = true; break; }
+        if (recheckOut.status === 'halted') break;
+        priorBlockingFingerprints = recheckOut.blockingFingerprints ?? priorBlockingFingerprints;
+        priorAttempts = recheckOut.priorAttempts ?? priorAttempts;
+      }
+      await enforceParityGateOutcome(ctx, task, maxRetries, passed);
+    }
+  }
+
   it('zero-edit circuit breaker halts parity retries immediately when resolver fails with 0 modified files', async () => {
     let resolverCalls = 0;
     env = await setupFlowTestWithTasks(createMockLauncher((inv) => {
@@ -375,7 +413,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
       }],
     });
 
-    await expect(runParityGateSubstep(env.ctx, sampleTask, env.ctx.signal)).rejects.toThrow(/parity-non-minor-exhausted/);
+    await expect(runParityGateLoop(env.ctx, sampleTask, env.ctx.signal)).rejects.toThrow(/parity-non-minor-exhausted/);
     expect(resolverCalls).toBe(1);
   });
 
@@ -436,7 +474,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
       }],
     });
 
-    await expect(runParityGateSubstep(env.ctx, sampleTask, env.ctx.signal)).rejects.toThrow(/parity-non-minor-exhausted/);
+    await expect(runParityGateLoop(env.ctx, sampleTask, env.ctx.signal)).rejects.toThrow(/parity-non-minor-exhausted/);
     // Halted after attempt 2 instead of burning attempts 3 and 4
     expect(resolverCalls).toBe(2);
     expect(verifierCalls).toBe(2);
@@ -520,7 +558,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
       }],
     });
 
-    await runParityGateSubstep(env.ctx, sampleTask, env.ctx.signal);
+    await runParityGateLoop(env.ctx, sampleTask, env.ctx.signal);
     expect(resolverCalls).toBe(2);
     expect(verifierCalls).toBe(2);
 
@@ -600,13 +638,13 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
     });
     expect(isParityVerifierExecuteEnabled(syncConfig)).toBe(false);
 
-    const perTaskConfig = MigrationConfigSchema.parse({
+    const explicitConfig = MigrationConfigSchema.parse({
       projectName: 'demo',
       source: { path: '/src', language: 'c' },
       target: { language: 'rust', outputPath: '/out' },
-      pipeline: { migration: { mode: 'per-task' } },
+      pipeline: { migration: { parityVerifierExecute: true } },
     });
-    expect(isParityVerifierExecuteEnabled(perTaskConfig)).toBe(true);
+    expect(isParityVerifierExecuteEnabled(explicitConfig)).toBe(true);
 
     const disabledCatalog = await ScenarioPromptCatalog.load({
       vars: { loreEnabled: 'true', parityExecuteEnabled: '' },
@@ -632,7 +670,6 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           testWriterScope: 'per-epoch-unit',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
         },
@@ -997,7 +1034,6 @@ describe('Adversarial review regression checks (T1–T4)', () => {
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           testWriterScope: 'per-epoch-unit',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
         },

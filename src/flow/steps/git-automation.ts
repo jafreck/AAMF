@@ -3,29 +3,18 @@
  * transaction acceptance.
  *
  * Only the runtime publishes commits, and only after a validation unit's
- * transaction has been durably accepted in the shadow-Git journal. Commits
- * stage ONLY the exact accepted change set (`baselineTree -> candidateTree`).
- * Publication failures preserve accepted work and block advancement rather
- * than rolling back accepted code.
+ * transaction has been durably accepted in the native Git transaction journal.
+ * Publication advances the local migration branch via `NativeGitRun` without
+ * touching the operator's checkout or index.
  */
 
-import { join } from 'node:path';
-import type { MigrationTask } from '../../agents/types.js';
-import type { MigrationConfig } from '../../config/schema.js';
-import { spawnWithTimeout, resolveCommandPath } from '../../util/process.js';
-import { ensureDir, atomicWrite, fileExists } from '../../util/fs.js';
-import { computeEpochPlanFingerprint } from '../../core/checkpoint.js';
-import {
-  resolveCanonicalPath,
-  type TransactionAcceptResult,
-  type EpochSeal,
-  type TransactionCompletionRef,
+import type {
+  TransactionAcceptResult,
+  EpochSeal,
+  TransactionCompletionRef,
 } from '../../core/target-change-set.js';
-import { gitignoreForLanguage } from '../../util/gitignore-templates.js';
 import type { MigrationFlowContext } from '../context.js';
 import type { PhaseId } from '../phases.js';
-import { getRuntimeTimeout } from './model-routing.js';
-import { publishImmutable } from '../../core/immutable-publication.js';
 
 export class GitPublicationError extends Error {
   constructor(
@@ -40,173 +29,24 @@ export class GitPublicationError extends Error {
   }
 }
 
-export function isGitAutomationEnabled(ctx: MigrationFlowContext): boolean {
-  return ctx.config.target.git.enabled === true;
-}
-
-/**
- * Validate that Git automation settings are compatible with the configured
- * Phase 4 execution mode.
- *
- * When `target.git.enabled === true`, automatic Git publication requires a
- * clean working tree across resumes and commits per accepted transaction.
- * Leaving `target.git.commitPerTask === false` in `per-task` mode skips
- * publishing accepted tasks, leaving uncommitted files in the working tree
- * that break subsequent resume preconditions.
- */
-export function assertValidGitConfiguration(config: MigrationConfig): void {
-  const gitCfg = config.target.git;
-  if (gitCfg.enabled !== true) return;
-  const executionMode = config.pipeline.migration.mode;
-  if (executionMode === 'per-task' && gitCfg.commitPerTask === false) {
-    throw new Error(
-      'Invalid Git automation configuration: target.git.enabled=true with target.git.commitPerTask=false ' +
-      'is incompatible with pipeline.migration.mode="per-task" because uncommitted per-task changes leave the target working tree dirty across resume. ' +
-      'Set target.git.commitPerTask=true, switch to pipeline.migration.mode="sync-epoch", or set target.git.enabled=false.',
-    );
-  }
-}
-
-async function runGit(
-  ctx: MigrationFlowContext,
-  args: string[],
-  index?: string,
-): Promise<{ success: boolean; stdout: string; stderr: string; exitCode: number }> {
-  try {
-    const resolvedPath = ctx.launcher.getResolvedPath()
-      ?? await resolveCommandPath(ctx.config.environment);
-    const result = await spawnWithTimeout('git', args, {
-      cwd: ctx.config.target.outputPath,
-      timeout: getRuntimeTimeout(ctx),
-      env: {
-        ...process.env,
-        ...(resolvedPath ? { PATH: resolvedPath } : {}),
-        ...(index ? { GIT_INDEX_FILE: index } : {}),
-        GIT_OPTIONAL_LOCKS: '0',
-      },
-    });
-    return {
-      success: result.exitCode === 0 && !result.killed,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      exitCode: result.exitCode,
-    };
-  } catch (err) {
-    return {
-      success: false,
-      stdout: '',
-      stderr: err instanceof Error ? err.message : String(err),
-      exitCode: -1,
-    };
-  }
-}
-
 export async function ensureGitRepositoryReady(
   ctx: MigrationFlowContext,
-  options: { requireCleanExisting?: boolean } = {},
 ): Promise<void> {
-  if (!isGitAutomationEnabled(ctx)) return;
-  assertValidGitConfiguration(ctx.config);
-  if (ctx.targetChanges?.nativeGit) {
-    await ctx.targetChanges.nativeGit.verified();
-    return;
-  }
-  const gitCfg = ctx.config.target.git;
-  await ensureDir(ctx.config.target.outputPath);
-  const outputPath = await resolveCanonicalPath(ctx.config.target.outputPath);
-  const probe = await runGit(ctx, ['rev-parse', '--show-toplevel']);
-  const alreadyInitialized = probe.success && (await resolveCanonicalPath(probe.stdout.trim())) === outputPath;
-
-  if (!alreadyInitialized) {
-    if (!gitCfg?.autoInit) {
-      throw new Error(
-        `Automatic Git publication is enabled for ${ctx.config.target.outputPath}, ` +
-        'but it is not a Git repository and target.git.autoInit is false.',
-      );
-    }
-    const init = await runGit(ctx, ['init']);
-    if (!init.success) {
-      throw new Error(`Failed to initialize target Git repository: ${init.stderr || init.stdout}`);
-    }
-    const userName = await runGit(ctx, ['config', 'user.name', gitCfg.authorName]);
-    if (!userName.success) {
-      throw new Error(`Failed to configure target Git user.name: ${userName.stderr || userName.stdout}`);
-    }
-    const userEmail = await runGit(ctx, ['config', 'user.email', gitCfg.authorEmail]);
-    if (!userEmail.success) {
-      throw new Error(`Failed to configure target Git user.email: ${userEmail.stderr || userEmail.stdout}`);
-    }
-    ctx.logger.info(`Initialized git repository at ${ctx.config.target.outputPath}`);
-
-    const gitignorePath = join(outputPath, '.gitignore');
-    if (!(await fileExists(gitignorePath))) {
-      const content = gitignoreForLanguage(ctx.config.target.language, ctx.config.languages);
-      await atomicWrite(gitignorePath, content);
-      ctx.logger.info(`Wrote .gitignore for "${ctx.config.target.language}"`);
-      const addIgnore = await runGit(ctx, ['add', '--', '.gitignore']);
-      if (addIgnore.success) {
-        await runGit(ctx, ['commit', '--only', '--no-verify', '-m', 'aamf: initialize target repository', '--', '.gitignore']);
-      }
-    }
-    return;
-  }
-
-  if (options.requireCleanExisting) {
-    const status = await runGit(ctx, ['status', '--porcelain']);
-    if (!status.success) {
-      throw new Error(`Unable to inspect target Git status: ${status.stderr || status.stdout}`);
-    }
-    if (status.stdout.trim().length > 0) {
-      const cpState = ctx.checkpoint.getState();
-      const openEpoch = cpState.openEpochRecovery;
-      const acceptedOid = openEpoch?.integratedTreeOid ?? cpState.acceptedWorkingTreeOid;
-      if (acceptedOid && ctx.targetChanges) {
-        const staged = await runGit(ctx, ['diff', '--cached', '--name-only']);
-        const hasStagedChanges = !staged.success || staged.stdout.trim().length > 0;
-        if (!hasStagedChanges) {
-          const planOk = !openEpoch || !cpState.frozenEpochPlan || cpState.frozenEpochPlan.length === 0
-            || computeEpochPlanFingerprint(cpState.frozenEpochPlan) === openEpoch.planFingerprint;
-          const treeExists = planOk ? await ctx.targetChanges.hasTreeObject(acceptedOid) : false;
-          if (treeExists) {
-            if (openEpoch?.gitFingerprint) {
-              await ctx.targetChanges.assertGitMetadataUnchanged(
-                `phase-4-epoch-${openEpoch.epochIndex}`,
-                openEpoch.gitFingerprint,
-              );
-            }
-            const currentTreeOid = await ctx.targetChanges.captureSnapshotTree();
-            if (currentTreeOid === acceptedOid) {
-              ctx.logger.info(
-                `Target working tree matches accepted mid-epoch shadow-Git checkpoint (${acceptedOid.slice(0, 12)}); continuing resume`,
-              );
-              return;
-            }
-          }
-        }
-      }
-      throw new Error(
-        `Automatic Git publication requires a clean initial working tree and index in ${ctx.config.target.outputPath}. ` +
-        'Commit or stash existing target changes, or set target.git.enabled=false (shadow-Git snapshots will still protect dirty files).',
-      );
-    }
-  }
+  await ctx.targetChanges.nativeGit.verified();
 }
 
 /**
- * Publish a durably accepted transaction as a user-visible Git commit
- * containing ONLY the accepted transaction's exact change set.
+ * Publish a durably accepted transaction as a verified commit on the
+ * run's native Git migration branch.
  *
  * Idempotent across crash recovery: if the journal already records
- * `status === 'published'` or `HEAD` already holds the exact commit with no
- * remaining accepted diff, no duplicate commit is created.
+ * `status === 'published'`, no duplicate commit is created.
  */
 export async function publishAcceptedTransaction(
   ctx: MigrationFlowContext,
   scopeId: string,
   options?: { commitMessage?: string; allowEmpty?: boolean },
 ): Promise<string | undefined> {
-  if (!isGitAutomationEnabled(ctx)) return undefined;
-
   return ctx.gitLimiter(async () => {
     const entry = await ctx.targetChanges.getJournalEntry(scopeId);
     if (!entry) {
@@ -223,41 +63,22 @@ export async function publishAcceptedTransaction(
     if (!commitMessage) {
       throw new GitPublicationError(scopeId, 'missing commit message for accepted publication');
     }
-    const allowEmpty = options?.allowEmpty ?? entry.publication?.allowEmpty ?? false;
     try {
-      if (ctx.targetChanges.nativeGit) {
-        const native = ctx.targetChanges.nativeGit;
-        if (!entry.candidateTree || entry.targetPath !== native.controlDir) throw new GitPublicationError(scopeId, 'unbound native transaction');
-        const receipt = { ...entry };
-        delete receipt.targetPath; // The delivery history must not expose absolute paths on the operator's machine.
-        const commit = await native.publishVerified(receipt);
-        await native.attachWorktree(native.controlDir, entry.candidateTree, commit);
-        await ctx.targetChanges.markPublished(scopeId, commit, await ctx.targetChanges.captureGitMetadataFingerprint());
-        return commit;
+      const native = ctx.targetChanges.nativeGit;
+      if (!entry.candidateTree || entry.targetPath !== native.controlDir) {
+        throw new GitPublicationError(scopeId, 'unbound native transaction');
       }
-      if (entry.gitFingerprint?.isGitRepo && !(await ctx.targetChanges.hasTargetGitRepo())) {
-        throw new Error('Accepted target repository is missing; refusing to initialize a replacement.');
-      }
-      await ensureGitRepositoryReady(ctx);
-      const git = async (args: string[], index?: string) => {
-        const result = await runGit(ctx, args, index);
-        if (!result.success) throw new Error(`git ${args[0]} failed: ${result.stderr || result.stdout}`);
-        return result.stdout;
-      };
-      const paths = entry.publication?.prepared ? [] : await ctx.targetChanges.publicationPaths(entry);
-      // Pre-intent/legacy crash: prove the original authorized commit before creating another.
-      const alreadyCommitted = entry.publication?.prepared ? undefined : await ctx.targetChanges.provenPublicationCommit(entry, paths);
-      if (alreadyCommitted) {
-        await ctx.targetChanges.markPublished(scopeId, alreadyCommitted);
-        return alreadyCommitted;
-      }
-      const result = await publishImmutable({ entry, changes: ctx.targetChanges, paths, message: commitMessage, allowEmpty, git });
-      ctx.logger.info(`Published accepted Git tree (${result ?? 'no commit required'}): ${commitMessage}`);
-      return result;
+      const receipt = { ...entry };
+      delete receipt.targetPath; // The delivery history must not expose absolute paths on the operator's machine.
+      const commit = await native.publishVerified(receipt);
+      await native.attachWorktree(native.controlDir, entry.candidateTree, commit);
+      await ctx.targetChanges.markPublished(scopeId, commit, await ctx.targetChanges.captureGitMetadataFingerprint());
+      ctx.logger.info(`Published accepted Git tree (${commit}): ${commitMessage}`);
+      return commit;
     } catch (err) {
+      if (err instanceof GitPublicationError) throw err;
       throw new GitPublicationError(scopeId, err instanceof Error ? err.message : String(err));
     }
-
   });
 }
 
@@ -302,7 +123,7 @@ export async function finalizeAcceptedTransaction(
   }
 
   const resolvedCompletionRef = options.completionRef ?? existingEntry?.completionRef;
-  const shouldPublish = options.publish ?? isGitAutomationEnabled(ctx);
+  const shouldPublish = options.publish ?? true;
   const accepted = await ctx.targetChanges.accept(
     scopeId,
     {
@@ -345,25 +166,6 @@ export async function finalizePhaseTransaction(
     onBeforeRelease,
     completionRef,
     isAlreadyCompleted: () => ctx.checkpoint.getCompletedPhases().includes(phase),
-  });
-}
-
-export async function finalizeTaskTransaction(
-  ctx: MigrationFlowContext,
-  scopeId: string,
-  task: MigrationTask,
-  onBeforeRelease?: (accepted: TransactionAcceptResult) => Promise<void>,
-  completionRef?: TransactionCompletionRef,
-): Promise<TransactionAcceptResult | undefined> {
-  const publish = isGitAutomationEnabled(ctx) && ctx.config.target.git.commitPerTask !== false;
-  const allowEmpty = ctx.config.target.git.allowEmptyTaskCommits ?? true;
-  return finalizeAcceptedTransaction(ctx, scopeId, {
-    commitMessage: `aamf: complete ${task.id} - ${task.name}`,
-    allowEmpty,
-    publish,
-    onBeforeRelease,
-    completionRef,
-    isAlreadyCompleted: () => ctx.checkpoint.getState().completedTasks.includes(task.id),
   });
 }
 

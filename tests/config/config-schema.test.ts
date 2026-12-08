@@ -23,10 +23,7 @@ describe('MigrationConfigSchema', () => {
     expect(result.source.languages).toBeUndefined();
 
     expect(result.target.git).toEqual({
-      enabled: true,
       autoInit: true,
-      commitPerTask: true,
-      allowEmptyTaskCommits: true,
       authorName: 'AAMF Migration Bot',
       authorEmail: 'aamf@local.invalid',
     });
@@ -69,9 +66,7 @@ describe('MigrationConfigSchema', () => {
     expect(result.pipeline).toEqual({
       maxLinesPerTask: 1000,
       migration: {
-        mode: 'sync-epoch',
         epochs: {
-          scheduler: 'staged',
           levelsPerSync: 2,
           testEveryNEpochs: 2,
           preferCompilationUnitClosure: true,
@@ -202,10 +197,7 @@ describe('MigrationConfigSchema', () => {
           formatCommand: 'cargo fmt --all',
           lintCommand: 'cargo clippy -- -D warnings',
           git: {
-            enabled: false,
             autoInit: false,
-            commitPerTask: false,
-            allowEmptyTaskCommits: false,
             authorName: 'Custom Bot',
             authorEmail: 'custom@example.com',
           },
@@ -218,10 +210,7 @@ describe('MigrationConfigSchema', () => {
       expect(result.target.formatCommand).toBe('cargo fmt --all');
       expect(result.target.lintCommand).toBe('cargo clippy -- -D warnings');
       expect(result.target.git).toEqual({
-        enabled: false,
         autoInit: false,
-        commitPerTask: false,
-        allowEmptyTaskCommits: false,
         authorName: 'Custom Bot',
         authorEmail: 'custom@example.com',
       });
@@ -444,12 +433,11 @@ describe('MigrationConfigSchema', () => {
           maxLinesPerTask: 2000,
           interfaceContracts: { enabled: true },
           migration: {
-            mode: 'per-task',
             epochs: { maxConvergenceIterations: 0 },
             qualityPolicy: 'advisory',
             onTaskExhaustion: 'quarantine',
             testWriterScope: 'per-epoch-unit',
-            parityVerifierExecute: false,
+            parityVerifierExecute: true,
             minorRepass: true,
           },
           finalParity: { maxIterations: 0 },
@@ -458,19 +446,12 @@ describe('MigrationConfigSchema', () => {
       });
 
       expect(parsed.pipeline.interfaceContracts).toEqual({ enabled: true });
-      expect(parsed.pipeline.migration.mode).toBe('per-task');
       expect(parsed.pipeline.migration.epochs.maxConvergenceIterations).toBe(0);
       expect(parsed.pipeline.migration.qualityPolicy).toBe('advisory');
       expect(parsed.pipeline.migration.onTaskExhaustion).toBe('quarantine');
       expect(parsed.pipeline.finalParity.maxIterations).toBe(0);
       expect(parsed.pipeline.idiomaticRefactor).toEqual({ enabled: true, maxIterations: 0 });
-      expect(isParityVerifierExecuteEnabled(parsed)).toBe(false);
-
-      const perTaskDefault = MigrationConfigSchema.parse({
-        ...validConfig,
-        pipeline: { migration: { mode: 'per-task' } },
-      });
-      expect(isParityVerifierExecuteEnabled(perTaskDefault)).toBe(true);
+      expect(isParityVerifierExecuteEnabled(parsed)).toBe(true);
 
       const syncEpochDefault = MigrationConfigSchema.parse(validConfig);
       expect(syncEpochDefault.pipeline.migration.testWriterScope).toBe('per-task');
@@ -489,7 +470,15 @@ describe('MigrationConfigSchema', () => {
 
       expect(MigrationConfigSchema.safeParse({
         ...validConfig,
-        pipeline: { migration: { mode: 'wave-barrier' } },
+        pipeline: { migration: { mode: 'per-task' } },
+      }).success).toBe(false);
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        pipeline: { migration: { epochs: { scheduler: 'staged' } } },
+      }).success).toBe(false);
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        target: { ...validConfig.target, git: { enabled: false } },
       }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({
         ...validConfig,

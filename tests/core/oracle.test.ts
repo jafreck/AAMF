@@ -17,6 +17,7 @@ import { MigrationError } from '../../src/flow/steps/shared.js';
 import { PHASE } from '../../src/flow/phases.js';
 import type { MigrationFlowContext } from '../../src/flow/context.js';
 import {
+  commitBaselineTargetFiles,
   setupFlowTest,
   makeAgentResult,
   makeTask,
@@ -44,7 +45,7 @@ async function createOracleEnv(
       oracle,
       target: {
         ...(targetOverrides ?? {}),
-        git: { enabled: false, autoInit: false, commitPerTask: false, allowEmptyTaskCommits: false, authorName: 'Test', authorEmail: 'test@local.invalid' },
+        git: { autoInit: true, authorName: 'Test', authorEmail: 'test@local.invalid' },
       },
       execution: { maxRetriesPerTask },
     },
@@ -290,6 +291,7 @@ describe('flow conditional integration', () => {
 
     // Seed mismatched target output before oracle-verify runs
     await writeFile(join(targetDir, 'actual.txt'), 'wrong-0\n', 'utf-8');
+    await commitBaselineTargetFiles(testEnv);
 
     const flow = defineFlow<MigrationFlowContext>('oracle-test-flow', [
       conditional<MigrationFlowContext>({

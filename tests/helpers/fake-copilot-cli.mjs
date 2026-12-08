@@ -76,18 +76,25 @@ export function runFakeCopilotCli(scenarioConfigPath) {
 
   function readState() {
     if (!scenario.stateFile || !existsSync(scenario.stateFile)) return {};
-    return JSON.parse(readFileSync(scenario.stateFile, 'utf-8'));
+    try {
+      return JSON.parse(readFileSync(scenario.stateFile, 'utf-8'));
+    } catch {
+      return {};
+    }
   }
 
   function writeState(nextState) {
     if (!scenario.stateFile) return;
-    mkdirSync(dirname(scenario.stateFile), { recursive: true });
-    writeFileSync(scenario.stateFile, JSON.stringify(nextState, null, 2), 'utf-8');
+    try {
+      mkdirSync(dirname(scenario.stateFile), { recursive: true });
+      writeFileSync(scenario.stateFile, JSON.stringify(nextState, null, 2), 'utf-8');
+    } catch {
+      // Confined subprocesses cannot write outside their workspace; state is inferred from target files.
+    }
   }
 
+  let pendingTraceEntry = null;
   function recordTrace(extra = {}) {
-    if (!scenario.traceFile) return;
-    mkdirSync(dirname(scenario.traceFile), { recursive: true });
     const entry = {
       agent: context.agent,
       phase: context.phase,
@@ -101,11 +108,19 @@ export function runFakeCopilotCli(scenarioConfigPath) {
       actions,
       ...extra,
     };
-    appendFileSync(scenario.traceFile, `${JSON.stringify(entry)}\n`, 'utf-8');
+    pendingTraceEntry = entry;
+    if (!scenario.traceFile) return;
+    try {
+      mkdirSync(dirname(scenario.traceFile), { recursive: true });
+      appendFileSync(scenario.traceFile, `${JSON.stringify(entry)}\n`, 'utf-8');
+    } catch {
+      // Confined subprocesses emit trace via JSONL event stream instead.
+    }
   }
 
   function emitJsonl(structuredOutput, exitCode = 0) {
     const events = [
+      ...(pendingTraceEntry ? [{ type: 'aamf.fake_trace', data: pendingTraceEntry }] : []),
       {
         type: 'assistant.tool_call',
         data: { toolName: 'view' },
@@ -164,7 +179,9 @@ export function runFakeCopilotCli(scenarioConfigPath) {
       strictCreateFile(join(context.outputPath, 'index.md'), '# Knowledge Base\n');
       strictCreateFile(join(context.outputPath, 'architecture.md'), '# Architecture\n');
       strictCreateFile(join(context.outputPath, 'integrations.md'), '# Integrations\n');
-      strictCreateFile(join(context.outputPath, 'modules', 'calculator.md'), '# Calculator Module\n');
+      if (context.taskId !== 'kb-synthesis') {
+        strictCreateFile(join(context.outputPath, 'modules', 'calculator.md'), '# Calculator Module\n');
+      }
       break;
     }
 
@@ -306,15 +323,20 @@ export function runFakeCopilotCli(scenarioConfigPath) {
     }
 
     case 'final-parity-checker': {
-      const state = readState();
-      const checkCount = (state.finalParityCheckCount ?? 0) + 1;
-      state.finalParityCheckCount = checkCount;
-      writeState(state);
       const scopeId = (context.payload?.scope && typeof context.payload.scope.scopeId === 'string')
         ? context.payload.scope.scopeId
         : (context.taskId || 'whole-repo');
 
-      if (scenario.phase5NeedsReview && checkCount === 1) {
+      const deletedStillExists = scenario.phase5NeedsReview?.verifyDeletedFile
+        ? existsSync(resolveTargetPath(scenario.phase5NeedsReview.verifyDeletedFile))
+        : false;
+      const updatedAlreadyApplied = scenario.phase5NeedsReview?.verifyUpdatedFile
+        ? (existsSync(resolveTargetPath(scenario.phase5NeedsReview.verifyUpdatedFile)) &&
+           readFileSync(resolveTargetPath(scenario.phase5NeedsReview.verifyUpdatedFile), 'utf-8').includes('remediated-in-phase-5'))
+        : true;
+      const needsFixes = Boolean(scenario.phase5NeedsReview) && (deletedStillExists || !updatedAlreadyApplied);
+
+      if (needsFixes) {
         structuredOutput = {
           ...structuredOutput,
           status: 'needs-review',

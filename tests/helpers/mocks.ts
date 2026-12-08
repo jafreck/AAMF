@@ -126,9 +126,7 @@ export function createMockConfig(overrides?: MockConfigOverrides): MigrationConf
       outputPath: '/tmp/target',
       ...(overrides?.target ?? {}),
       git: {
-        enabled: false,
         autoInit: true,
-        commitPerTask: true,
         authorName: 'AAMF Migration Bot',
         authorEmail: 'aamf@local.invalid',
         ...(overrides?.target?.git ?? {}),

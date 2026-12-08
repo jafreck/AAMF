@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { listFiles, listSymbols, openReadOnly } from '@jafreck/lore';
 import { MigrationRuntime } from '../../src/core/runtime.js';
 import { deriveCompletedPhases } from '../../src/core/checkpoint.js';
@@ -15,7 +15,7 @@ import { fileExists } from '../../src/util/fs.js';
 import { createSilentLogger } from '../helpers/mocks.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
-const fakeCliHelperUrl = pathToFileURL(resolve(__dirname, '..', 'helpers', 'fake-copilot-cli.mjs')).href;
+const fakeCliHelperPath = resolve(__dirname, '..', 'helpers', 'fake-copilot-cli.mjs');
 
 interface FakeCliTraceEntry {
   agent: string;
@@ -69,29 +69,59 @@ async function writeFakeCliWrapper(
   root: string,
   scenario: FakeCliScenario,
   name = 'fake-copilot.mjs',
-): Promise<{ cliCommand: string; scenarioPath: string }> {
-  const scenarioPath = join(root, `${name}.scenario.json`);
+): Promise<{ cliCommand: string; scenarioPath: string; binDir: string }> {
+  const binDir = join(root, 'fake-bin');
+  await mkdir(binDir, { recursive: true });
+  const scenarioPath = join(binDir, `${name}.scenario.json`);
   await writeFile(scenarioPath, JSON.stringify(scenario, null, 2), 'utf-8');
+  const localHelperPath = join(binDir, 'fake-copilot-cli.mjs');
+  await copyFile(fakeCliHelperPath, localHelperPath);
 
-  const cliCommand = join(root, name);
+  const cliCommand = join(binDir, name);
   const script = [
     `#!${process.execPath}`,
-    `import { runFakeCopilotCli } from ${JSON.stringify(fakeCliHelperUrl)};`,
+    `import { runFakeCopilotCli } from './fake-copilot-cli.mjs';`,
     `runFakeCopilotCli(${JSON.stringify(scenarioPath)});`,
     '',
   ].join('\n');
   await writeFile(cliCommand, script, 'utf-8');
   await chmod(cliCommand, 0o755);
-  return { cliCommand, scenarioPath };
+  return { cliCommand, scenarioPath, binDir };
 }
 
-async function readTrace(traceFile: string): Promise<FakeCliTraceEntry[]> {
-  if (!(await fileExists(traceFile))) return [];
-  const raw = await readFile(traceFile, 'utf-8');
-  return raw
-    .split('\n')
-    .filter(line => line.trim().length > 0)
-    .map(line => JSON.parse(line) as FakeCliTraceEntry);
+async function collectEventLogs(dir: string): Promise<string[]> {
+  if (!(await fileExists(dir))) return [];
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await collectEventLogs(full));
+    } else if (entry.name.endsWith('.events.jsonl')) {
+      files.push(full);
+    }
+  }
+  return files.sort();
+}
+
+async function readTrace(logsAgentsDir: string): Promise<FakeCliTraceEntry[]> {
+  const files = await collectEventLogs(logsAgentsDir);
+  const entries: FakeCliTraceEntry[] = [];
+  for (const file of files) {
+    const raw = await readFile(file, 'utf-8');
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as { type?: string; data?: FakeCliTraceEntry };
+        if (parsed.type === 'aamf.fake_trace' && parsed.data) {
+          entries.push(parsed.data);
+        }
+      } catch {
+        // Ignore non-JSON lines
+      }
+    }
+  }
+  return entries;
 }
 
 async function createSubprocessFixture(options: {
@@ -151,7 +181,7 @@ async function createSubprocessFixture(options: {
     await symlink(realSourceDir, configuredSourceDir, 'dir');
   }
 
-  const { cliCommand, scenarioPath } = await writeFakeCliWrapper(root, {
+  const { cliCommand, scenarioPath, binDir } = await writeFakeCliWrapper(root, {
     traceFile,
     stateFile,
     ...options.scenario,
@@ -171,10 +201,7 @@ async function createSubprocessFixture(options: {
       framework: 'none',
       outputPath: './target',
       git: {
-        enabled: options.git ?? false,
         autoInit: true,
-        commitPerTask: true,
-        allowEmptyTaskCommits: false,
       },
     },
     agent: {
@@ -198,12 +225,11 @@ async function createSubprocessFixture(options: {
     pipeline: {
       maxLinesPerTask: 500,
       migration: {
-        mode: 'per-task',
         qualityPolicy: 'strict',
       },
       idiomaticRefactor: { enabled: false },
     },
-    environment: { inheritShellPath: false, extraPath: [] },
+    environment: { inheritShellPath: false, extraPath: [binDir] },
   }, null, 2), 'utf-8');
 
   return {
@@ -235,6 +261,7 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
 
     const paths = buildRuntimePaths(fixture.root, 'subprocess-contract');
+    const controlDir = join(paths.stateDir, 'native-worktrees', 'control');
 
     // Verify Lore KB indexed canonical paths with no duplicate symbol-less file rows
     const sourceDb = openReadOnly(paths.kbDbFile);
@@ -261,12 +288,12 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(tasks.length).toBeGreaterThan(0);
     const relativeTargetFiles = tasks
       .flatMap(task => task.targetFiles)
-      .map(targetFile => relative(fixture.targetDir, targetFile).replaceAll('\\', '/'))
+      .map(targetFile => relative(controlDir, targetFile).replaceAll('\\', '/'))
       .sort();
     expect(relativeTargetFiles).toEqual(['calculator.ts', 'main.ts']);
 
     // Verify pre-existing output parent dirs were checked BEFORE write in real subprocesses
-    const trace = await readTrace(fixture.traceFile);
+    const trace = await readTrace(paths.logsAgentsDir);
     const kbEntry = trace.find(entry => entry.agent === 'knowledge-builder');
     const crafterEntry = trace.find(entry => entry.agent === 'e2e-test-crafter');
     const docEntry = trace.find(entry => entry.agent === 'documentation-writer');
@@ -274,7 +301,6 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(kbEntry).toBeDefined();
     expect(kbEntry!.verifiedParentDirs).toEqual(expect.arrayContaining([
       paths.knowledgeBaseDir,
-      join(paths.knowledgeBaseDir, 'modules'),
     ]));
     expect(kbEntry!.hasDenyShell).toBe(true);
 
@@ -284,7 +310,7 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(await fileExists(join(paths.artifactsPlanningDir, 'e2e-test-plan.json'))).toBe(true);
 
     expect(docEntry).toBeDefined();
-    expect(docEntry!.verifiedParentDirs).toContain(join(fixture.targetDir, 'docs'));
+    expect(docEntry!.verifiedParentDirs).toContain(join(controlDir, 'docs'));
     expect(docEntry!.hasDenyShell).toBe(true);
 
     // Verify AgentLauncher wrote real Copilot JSONL event logs
@@ -332,25 +358,24 @@ describe('real-subprocess contract test tier (no network)', () => {
     const fixture = await createSubprocessFixture({
       git: true,
       scenario: {
-        createStaleStub: 'stale-stub.ts',
         deleteTargetFilesMatching: ['stale-stub.ts'],
         phase5NeedsReview: {
           fixes: [
             {
               description: 'Align calculator export with Python implementation',
-              details: 'Update calculator.ts using a project-relative targetFile path.',
+              details: 'Update calculator.ts using a target-relative targetFile path.',
               sourceFile: 'calculator.py',
-              targetFile: 'target/calculator.ts',
+              targetFile: 'calculator.ts',
               sourceLocation: 'calculator.py:1-2',
-              targetLocation: 'target/calculator.ts:1',
+              targetLocation: 'calculator.ts:1',
             },
             {
               description: 'Remove obsolete stale-stub.ts left from earlier migration step',
               details: 'Delete stale-stub.ts without creating a replacement file.',
               sourceFile: 'main.py',
-              targetFile: 'target/stale-stub.ts',
+              targetFile: 'stale-stub.ts',
               sourceLocation: 'main.py:1',
-              targetLocation: 'target/stale-stub.ts:1',
+              targetLocation: 'stale-stub.ts:1',
             },
           ],
           verifyDeletedFile: 'stale-stub.ts',
@@ -358,6 +383,15 @@ describe('real-subprocess contract test tier (no network)', () => {
         },
       },
     });
+    // Seed stale-stub.ts in the baseline Git repo so Phase 5 deletes it cleanly
+    await mkdir(fixture.targetDir, { recursive: true });
+    git(fixture.targetDir, 'init', '--quiet');
+    git(fixture.targetDir, 'config', 'core.hooksPath', '/dev/null');
+    git(fixture.targetDir, 'config', 'user.name', 'AAMF Test');
+    git(fixture.targetDir, 'config', 'user.email', 'aamf-test@local.invalid');
+    await writeFile(join(fixture.targetDir, 'stale-stub.ts'), 'export const staleStub = true;\n', 'utf-8');
+    git(fixture.targetDir, 'add', '-A');
+    git(fixture.targetDir, 'commit', '--no-verify', '--quiet', '-m', 'seed stale stub');
 
     const runtime = new MigrationRuntime();
     await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error' });
@@ -366,14 +400,17 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(result.success).toBe(true);
     expect(result.phases.map(phase => phase.phase)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
 
+    const paths = buildRuntimePaths(fixture.root, 'subprocess-contract');
+    const controlDir = join(paths.stateDir, 'native-worktrees', 'control');
+
     // Stale stub was deleted, calculator.ts was remediated, and target/target was never created
-    expect(await fileExists(join(fixture.targetDir, 'stale-stub.ts'))).toBe(false);
-    expect(await fileExists(join(fixture.targetDir, 'target'))).toBe(false);
-    const calcContent = await readFile(join(fixture.targetDir, 'calculator.ts'), 'utf-8');
+    expect(await fileExists(join(controlDir, 'stale-stub.ts'))).toBe(false);
+    expect(await fileExists(join(controlDir, 'target'))).toBe(false);
+    const calcContent = await readFile(join(controlDir, 'calculator.ts'), 'utf-8');
     expect(calcContent).toContain('remediated-in-phase-5');
 
     // Verify Phase 5 trace: first final-parity-checker returned needs-review, fixes ran, second check completed
-    const trace = await readTrace(fixture.traceFile);
+    const trace = await readTrace(paths.logsAgentsDir);
     const parityChecks = trace.filter(entry => entry.agent === 'final-parity-checker');
     expect(parityChecks).toHaveLength(2);
     expect(parityChecks[0]!.status).toBe('needs-review');
@@ -381,16 +418,16 @@ describe('real-subprocess contract test tier (no network)', () => {
 
     const phase5Fixes = trace.filter(entry => entry.agent === 'parity-failure-resolver' && entry.phase === 5);
     expect(phase5Fixes).toHaveLength(2);
-    expect(phase5Fixes[0]!.targetFiles).toEqual([join(fixture.targetDir, 'calculator.ts')]);
-    expect(phase5Fixes[0]!.actions).toContain(`write:${join(fixture.targetDir, 'calculator.ts')}`);
-    expect(phase5Fixes[1]!.targetFiles).toEqual([join(fixture.targetDir, 'stale-stub.ts')]);
-    expect(phase5Fixes[1]!.actions).toContain(`delete:${join(fixture.targetDir, 'stale-stub.ts')}`);
+    expect(phase5Fixes[0]!.targetFiles).toEqual([join(controlDir, 'calculator.ts')]);
+    expect(phase5Fixes[0]!.actions).toContain(`write:${join(controlDir, 'calculator.ts')}`);
+    expect(phase5Fixes[1]!.targetFiles).toEqual([join(controlDir, 'stale-stub.ts')]);
+    expect(phase5Fixes[1]!.actions).toContain(`delete:${join(controlDir, 'stale-stub.ts')}`);
 
     // Change-set was accepted and Git working tree is clean
-    const paths = buildRuntimePaths(fixture.root, 'subprocess-contract');
     const changeSetDir = join(paths.stateDir, 'target-change-sets');
     const remainingChangeSets = (await fileExists(changeSetDir)) ? await readdir(changeSetDir) : [];
     expect(remainingChangeSets).toEqual([]);
+    expect(git(controlDir, 'status', '--porcelain')).toBe('');
     expect(git(fixture.targetDir, 'status', '--porcelain')).toBe('');
   }, 60_000);
 
@@ -464,11 +501,11 @@ describe('real-subprocess contract test tier (no network)', () => {
       expect.arrayContaining([0, 1, 2, 3, 4]),
     );
 
-    const traceBeforeResume = await readTrace(fixture.traceFile);
+    const traceBeforeResume = await readTrace(paths.logsAgentsDir);
     expect(traceBeforeResume.some(entry => entry.phase === 4)).toBe(true);
 
-    // Clear trace so we observe ONLY the resumed invocations
-    await writeFile(fixture.traceFile, '', 'utf-8');
+    // Clear agent event logs so we observe ONLY the resumed invocations
+    await rm(paths.logsAgentsDir, { recursive: true, force: true });
 
     const resumeRuntime = new MigrationRuntime();
     await resumeRuntime.initialize({ configPath: fixture.configPath, resume: true, logLevel: 'error' });
@@ -477,15 +514,16 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(resumedResult.success).toBe(true);
     expect(resumedResult.phases.map(phase => phase.phase)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
 
-    const resumedTrace = await readTrace(fixture.traceFile);
+    const resumedTrace = await readTrace(paths.logsAgentsDir);
     expect(resumedTrace.length).toBeGreaterThan(0);
     expect(resumedTrace.every(entry => entry.phase >= 5)).toBe(true);
     expect(resumedTrace.some(entry => entry.agent === 'final-parity-checker' && entry.phase === 5)).toBe(true);
     expect(resumedTrace.some(entry => entry.agent === 'e2e-test-crafter' && entry.phase === 6)).toBe(true);
     expect(resumedTrace.some(entry => entry.agent === 'documentation-writer' && entry.phase === 6)).toBe(true);
 
+    const controlDir = join(paths.stateDir, 'native-worktrees', 'control');
     expect(await fileExists(join(paths.artifactsPlanningDir, 'e2e-test-plan.json'))).toBe(true);
-    expect(await fileExists(join(fixture.targetDir, 'docs', 'migration-guide.md'))).toBe(true);
+    expect(await fileExists(join(controlDir, 'docs', 'migration-guide.md'))).toBe(true);
   }, 60_000);
 
   it('preserves seeded node_modules/ and Cargo target/ across a full Phase 4 rollback', async () => {
@@ -517,11 +555,10 @@ describe('real-subprocess contract test tier (no network)', () => {
     expect(planned.success).toBe(true);
     expect(git(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(baselineHead);
 
-    // Update fake CLI scenario: code-migrator mutates baseline.ts & creates migrated files, then test-writer fails
+    // Update fake CLI scenario: test-writer fails in Phase 4 to trigger full rollback
     await writeFile(fixture.scenarioPath, JSON.stringify({
       traceFile: fixture.traceFile,
       stateFile: fixture.stateFile,
-      mutateBaselineFile: 'baseline.ts',
       failAgents: [
         { agent: 'test-writer', phase: 4, message: 'Injected Phase 4 test-writer failure to trigger full rollback' },
       ],

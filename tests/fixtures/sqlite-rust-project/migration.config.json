@@ -151,7 +151,6 @@
     "formatCommand": "cargo fmt --all",
     "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
     "git": {
-      "enabled": true,
       "autoInit": true
     }
   },
@@ -283,7 +282,6 @@
       "enabled": true
     },
     "migration": {
-      "mode": "sync-epoch",
       "qualityPolicy": "strict",
       "testWriterScope": "per-epoch-unit",
       "epochs": {

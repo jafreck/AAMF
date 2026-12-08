@@ -35,22 +35,6 @@ export function ownershipRepairFiles(
   }
   const state = ctx.checkpoint.getState();
   const prior = new Set([...state.completedTasks, ...(state.openEpochRecovery?.integratedTaskIds ?? [])]);
-  // Legacy integrated resumes have no receipts. Require both the native
-  // migration execution and its batch acceptance, not just a dependency edge.
-  const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
-  const epoch = state.frozenEpochPlan?.find(e => e.taskIds.includes(task.id));
-  if (!state.openEpochRecovery && state.acceptedWorkingTreeOid && snapshot && epoch) {
-    const ids = new Set(snapshot.completedExecutionIds);
-    const prefix = `${snapshot.flowId}/epoch-${epoch.index}-tasks-batch-`;
-    for (const id of ids) {
-      if (!id.startsWith(prefix) || !/^\d+-accept$/.test(id.slice(prefix.length))) continue;
-      const migrateId = `${id.slice(0, -'accept'.length)}migrate`;
-      for (const dep of task.dependencies) {
-        if (epoch.taskIds.includes(dep) && ids.has(`${migrateId}/${dep}/${dep}/migrate`) &&
-            !ctx.checkpoint.isTaskQuarantined(dep)) prior.add(dep);
-      }
-    }
-  }
   const siblings = new Set(graph.tasks.filter(t => t.compilationUnit === unit.id && prior.has(t.id) && !t.name.startsWith('[stubs]'))
     .flatMap(t => t.targetFiles.map(abs)));
   const targets = new Set(task.targetFiles.map(abs));

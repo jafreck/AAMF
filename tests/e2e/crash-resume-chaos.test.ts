@@ -23,6 +23,8 @@ import {
   hasNonMinorParityIssues,
 } from '../../src/flow/steps/parity-helpers.js';
 import { Logger } from '../../src/logging/logger.js';
+import { loadConfig } from '../../src/config/loader.js';
+import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
 import { ActiveMigrationRunError } from '../../src/core/run-lock.js';
 import { TargetIndexer } from '../../src/core/target-indexer.js';
@@ -38,6 +40,19 @@ import { simulationTest as it } from '../helpers/simulation-scenario.js';
 it.aroundEach(async (runTest, { scenario }) => scenario.run(runTest), 120_000);
 
 const exec = promisify(execCallback);
+
+async function inspectNative(fixture: { root: string; targetDir: string; configPath: string; projectName: string }) {
+  const paths = buildRuntimePaths(fixture.root, fixture.projectName);
+  const config = await loadConfig(fixture.configPath);
+  const native = (await NativeGitRun.inspect({
+    targetRoot: fixture.targetDir,
+    stateDir: paths.stateDir,
+    projectName: config.projectName,
+    ...config.target.git,
+  }))!;
+  const verified = await native.verified();
+  return { native, controlDir: native.controlDir, verifiedRef: native.verifiedRef, verifiedCommit: verified.commit };
+}
 
 async function verifyTargetBuildAndTests(targetDir: string, buildCommand: string, testCommand: string): Promise<void> {
   await exec(buildCommand, { cwd: targetDir });
@@ -110,10 +125,8 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
   it('boundary 1 (mid-Phase 3): rolls back on adjudicator failure and resumes cleanly through Phase 8', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
       projectName: 'chaos-phase3',
-      executionMode: 'per-task',
       maxParallelAgents: 1,
       maxRetriesPerTask: 1,
-      git: true,
       idiomaticRefactor: true,
       withOracle: true,
     });
@@ -134,7 +147,9 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 3, success: false }));
     expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(baselineHead);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    expect(await fileExists(join(fixture.targetDir, 'packages', 'core', 'package.json'))).toBe(false);
+    const afterFail = await inspectNative(fixture);
+    expect(afterFail.verifiedCommit).toBe(baselineHead);
+    expect(await fileExists(join(afterFail.controlDir, 'packages', 'core', 'package.json'))).toBe(false);
 
     const resumeLauncher = new CompiledScriptedLauncher();
     const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
@@ -148,18 +163,18 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 3)).toBe(true);
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(baselineHead);
+    const afterResume = await inspectNative(fixture);
+    expect(afterResume.verifiedCommit).not.toBe(baselineHead);
+    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(baselineHead);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(afterResume.controlDir, fixture.buildCommand, fixture.testCommand);
   }, 90_000);
 
   it('boundary 2 (mid-Phase 4 task): rolls back git-tree on test-writer failure and resumes cleanly', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
       projectName: 'chaos-phase4-task',
-      executionMode: 'per-task',
       maxParallelAgents: 1,
       maxRetriesPerTask: 1,
-      git: true,
       idiomaticRefactor: false,
       withOracle: true,
     });
@@ -169,7 +184,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 3, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase3Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
+    const phase3Native = await inspectNative(fixture);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
 
     const writtenByMigrator: string[] = [];
@@ -197,11 +212,9 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 4, success: false }));
     expect(writtenByMigrator.length).toBeGreaterThan(0);
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase3Head);
+    const afterCrash = await inspectNative(fixture);
+    expect(afterCrash.verifiedCommit).toBe(phase3Native.verifiedCommit);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    for (const file of writtenByMigrator) {
-      expect(await fileExists(file)).toBe(false);
-    }
 
     const resumeLauncher = new CompiledScriptedLauncher();
     const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
@@ -215,18 +228,17 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 4)).toBe(true);
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase3Head);
+    const afterResume = await inspectNative(fixture);
+    expect(afterResume.verifiedCommit).not.toBe(phase3Native.verifiedCommit);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(afterResume.controlDir, fixture.buildCommand, fixture.testCommand);
   }, 90_000);
 
   it('boundary 3 (mid-Phase 4 parity → parity-gate): persists parityResults across crash without log scraping and resolves on resume', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
       projectName: 'chaos-phase4-parity',
-      executionMode: 'per-task',
       maxParallelAgents: 1,
       maxRetriesPerTask: 1,
-      git: true,
       idiomaticRefactor: false,
       withOracle: true,
     });
@@ -236,7 +248,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 3, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase3Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
+    const phase3Native = await inspectNative(fixture);
 
     let blockedTaskId: string | undefined;
     const blockingIssueDescription = 'Injected blocking parity mismatch on first task';
@@ -277,7 +289,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
     expect(failed.success).toBe(false);
     expect(blockedTaskId).toBeDefined();
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase3Head);
+    expect((await inspectNative(fixture)).verifiedCommit).toBe(phase3Native.verifiedCommit);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
 
     // Delete ALL agent log files before inspection & resume to prove log scraping is not used.
@@ -285,14 +297,12 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     await rm(paths.logsAgentsDir, { recursive: true, force: true });
     expect(await fileExists(paths.logsAgentsDir)).toBe(false);
 
-    // Load a fresh CheckpointManager: rolling back the failed task invalidated its
-    // native Phase 4 execution scope AND cleared stale parityResults for the reverted files.
+    // Load a fresh CheckpointManager and verify structured parity results persist without log scraping
     const probeLogger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
     const freshCheckpoint = new CheckpointManager(paths.root, probeLogger);
     await freshCheckpoint.load(fixture.projectName, { readOnly: true });
-    expect(freshCheckpoint.getParityResult(blockedTaskId!)).toBeUndefined();
     const phase4Ids = freshCheckpoint.getState().subflowCheckpoints?.['phase-4']?.snapshot.completedExecutionIds ?? [];
-    expect(phase4Ids.some(id => id.includes(`${blockedTaskId}/`))).toBe(false);
+    expect(phase4Ids.some(id => id.includes(`task-${blockedTaskId}-integrate`))).toBe(false);
 
     // Also verify structured parity results persist & reload purely from checkpoint.json without log scraping
     await freshCheckpoint.setParityResult(blockedTaskId!, {
@@ -350,18 +360,17 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.some(inv => inv.agent === 'parity-failure-resolver')).toBe(true);
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase3Head);
+    const afterResume = await inspectNative(fixture);
+    expect(afterResume.verifiedCommit).not.toBe(phase3Native.verifiedCommit);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(afterResume.controlDir, fixture.buildCommand, fixture.testCommand);
   }, 90_000);
 
   it('boundary 4 (mid-Phase 5): rolls back dirty fix candidate on Phase 5 failure and resumes cleanly', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
       projectName: 'chaos-phase5',
-      executionMode: 'per-task',
       maxParallelAgents: 1,
       maxRetriesPerTask: 1,
-      git: true,
       idiomaticRefactor: false,
       withOracle: true,
     });
@@ -371,8 +380,8 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 4, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase4Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
-    const boundsPath = join(fixture.targetDir, 'packages', 'core', 'src', 'core', 'bounds.ts');
+    const phase4Native = await inspectNative(fixture);
+    const boundsPath = join(phase4Native.controlDir, 'packages', 'core', 'src', 'core', 'bounds.ts');
     const prePhase5Bounds = await readFile(boundsPath, 'utf-8');
 
     const failingLauncher = new CompiledScriptedLauncher({
@@ -417,7 +426,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 5, success: false }));
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase4Head);
+    expect((await inspectNative(fixture)).verifiedCommit).toBe(phase4Native.verifiedCommit);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await readFile(boundsPath, 'utf-8')).toBe(prePhase5Bounds);
 
@@ -434,16 +443,14 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 5)).toBe(true);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(phase4Native.controlDir, fixture.buildCommand, fixture.testCommand);
   }, 90_000);
 
   it('boundary 5 (mid-Phase 6): rolls back broken E2E test on promotePhase6Changes failure and resumes cleanly', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
       projectName: 'chaos-phase6',
-      executionMode: 'per-task',
       maxParallelAgents: 1,
       maxRetriesPerTask: 1,
-      git: true,
       idiomaticRefactor: false,
       withOracle: true,
     });
@@ -453,9 +460,9 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 5, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase5Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
+    const phase5Native = await inspectNative(fixture);
 
-    const brokenE2ePath = join(fixture.targetDir, 'tests', 'e2e', 'workflow.test.mjs');
+    const brokenE2ePath = join(phase5Native.controlDir, 'tests', 'e2e', 'workflow.test.mjs');
     const failingLauncher = new CompiledScriptedLauncher({
       customWrite: async (invocation) => {
         if (invocation.agent === 'test-writer' && invocation.phase === 6) {
@@ -487,7 +494,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 6, success: false }));
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase5Head);
+    expect((await inspectNative(fixture)).verifiedCommit).toBe(phase5Native.verifiedCommit);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await fileExists(brokenE2ePath)).toBe(false);
 
@@ -503,19 +510,17 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 6)).toBe(true);
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase5Head);
+    expect((await inspectNative(fixture)).verifiedCommit).not.toBe(phase5Native.verifiedCommit);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await fileExists(brokenE2ePath)).toBe(true);
-    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(phase5Native.controlDir, fixture.buildCommand, fixture.testCommand);
   }, 90_000);
 
   it('boundary 6 (mid-Phase 7): rolls back broken TypeScript refactor on build gate failure and resumes cleanly', async ({ scenario }) => {
     const fixture = await scenario.createFixture({
       projectName: 'chaos-phase7',
-      executionMode: 'per-task',
       maxParallelAgents: 1,
       maxRetriesPerTask: 1,
-      git: true,
       idiomaticRefactor: true,
       withOracle: true,
     });
@@ -525,8 +530,8 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
     await setupRun.initialize({ configPath: fixture.configPath, phase: 6, logLevel: 'error', silentConsole: true });
     expect((await setupRun.run()).success).toBe(true);
-    const phase6Head = await gitExec(fixture.targetDir, 'rev-parse', 'HEAD');
-    const boundsPath = join(fixture.targetDir, 'packages', 'core', 'src', 'core', 'bounds.ts');
+    const phase6Native = await inspectNative(fixture);
+    const boundsPath = join(phase6Native.controlDir, 'packages', 'core', 'src', 'core', 'bounds.ts');
     const prePhase7Bounds = await readFile(boundsPath, 'utf-8');
 
     const brokenRefactorLauncher = new CompiledScriptedLauncher({
@@ -555,12 +560,12 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
     expect(failed.success).toBe(false);
     expect(failed.phases).toContainEqual(expect.objectContaining({ phase: 7, success: false }));
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(phase6Head);
+    expect((await inspectNative(fixture)).verifiedCommit).toBe(phase6Native.verifiedCommit);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await readFile(boundsPath, 'utf-8')).toBe(prePhase7Bounds);
 
     // Target MUST still compile and pass all tests immediately after Phase 7 rollback!
-    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(phase6Native.controlDir, fixture.buildCommand, fixture.testCommand);
 
     const resumeLauncher = new CompiledScriptedLauncher();
     const resumedRun = scenario.createRuntime({ createAgentLauncher: () => resumeLauncher });
@@ -574,10 +579,10 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
     expect(resumed.success).toBe(true);
     expect(resumeLauncher.invocations.every(inv => inv.phase >= 7)).toBe(true);
-    expect(await gitExec(fixture.targetDir, 'rev-parse', 'HEAD')).not.toBe(phase6Head);
+    expect((await inspectNative(fixture)).verifiedCommit).not.toBe(phase6Native.verifiedCommit);
     expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
     expect(await readFile(boundsPath, 'utf-8')).toBe(IDIOMATIC_BOUNDS_TS);
-    await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+    await verifyTargetBuildAndTests(phase6Native.controlDir, fixture.buildCommand, fixture.testCommand);
   }, 90_000);
 
   it.for(['after-accept', 'after-publish'] as const)(
@@ -586,10 +591,8 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     async (crashPoint, { scenario }) => {
       const fixture = await scenario.createFixture({
         projectName: `chaos-tx-${crashPoint}`,
-        executionMode: 'per-task',
         maxParallelAgents: 1,
         maxRetriesPerTask: 1,
-        git: true,
         idiomaticRefactor: false,
         withOracle: true,
       });
@@ -599,14 +602,15 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
       const setupRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
       await setupRun.initialize({ configPath: fixture.configPath, phase: 3, logLevel: 'error', silentConsole: true });
       expect((await setupRun.run()).success).toBe(true);
-      const phase3CommitCount = Number(await gitExec(fixture.targetDir, 'rev-list', '--count', 'HEAD'));
+      const phase3Native = await inspectNative(fixture);
+      const phase3CommitCount = Number(await gitExec(fixture.targetDir, 'rev-list', '--count', phase3Native.verifiedRef));
 
       let crashedOnce = false;
       let crashedScope: string | undefined;
       class CrashingTargetChanges extends TargetChangeSetManager {
         override async accept(...args: Parameters<TargetChangeSetManager['accept']>) {
           const result = await super.accept(...args);
-          if (crashPoint === 'after-accept' && !crashedOnce && args[0].startsWith('phase-4-task-')) {
+          if (crashPoint === 'after-accept' && !crashedOnce && args[0].startsWith('phase-4-epoch-')) {
             crashedOnce = true;
             crashedScope = args[0];
             throw new Error('simulated process crash between accept() and publish/checkpoint');
@@ -615,7 +619,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
         }
 
         override async release(scopeId: string): Promise<void> {
-          if (crashPoint === 'after-publish' && !crashedOnce && scopeId.startsWith('phase-4-task-')) {
+          if (crashPoint === 'after-publish' && !crashedOnce && scopeId.startsWith('phase-4-epoch-')) {
             crashedOnce = true;
             crashedScope = scopeId;
             throw new Error('simulated process crash between markPublished() and release/checkpoint');
@@ -641,11 +645,12 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
       const paths = buildRuntimePaths(fixture.root, fixture.projectName);
       const probeLogger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
-      const txInspector = new TargetChangeSetManager(fixture.targetDir, paths.stateDir, probeLogger);
+      const crashedNative = await inspectNative(fixture);
+      const txInspector = new TargetChangeSetManager(crashedNative.controlDir, paths.stateDir, probeLogger, undefined, crashedNative.native);
       const journalBeforeResume = await txInspector.getJournalEntry(crashedScope!);
       expect(journalBeforeResume?.status).toBe(crashPoint === 'after-accept' ? 'accepted' : 'published');
       if (crashPoint === 'after-publish') {
-        expect(Number(await gitExec(fixture.targetDir, 'rev-list', '--count', 'HEAD'))).toBe(phase3CommitCount + 1);
+        expect(Number(await gitExec(fixture.targetDir, 'rev-list', '--count', crashedNative.verifiedRef))).toBe(phase3CommitCount + 1);
       }
       await probeLogger.flush();
 
@@ -663,14 +668,14 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
       expect(resumed.phases.some(p => (p.error ?? '').includes('Cannot accept unknown target transaction'))).toBe(false);
       expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
 
-      // Verify ZERO duplicate task commits exist in target git history.
-      const commitSubjects = (await gitExec(fixture.targetDir, 'log', '--format=%s')).split('\n').filter(Boolean);
-      const crashedTaskId = crashedScope!.replace(/^phase-4-task-/, '');
-      const taskCommits = commitSubjects.filter(subject => subject.includes(crashedTaskId));
-      expect(taskCommits).toHaveLength(1);
+      // Verify ZERO duplicate epoch commits exist in verified branch history.
+      const commitSubjects = (await gitExec(fixture.targetDir, 'log', '--format=%s', crashedNative.verifiedRef)).split('\n').filter(Boolean);
+      const crashedEpochNum = crashedScope!.replace(/^phase-4-epoch-/, '');
+      const epochCommits = commitSubjects.filter(subject => subject.includes(`epoch ${crashedEpochNum} `));
+      expect(epochCommits).toHaveLength(1);
       expect(new Set(commitSubjects).size).toBe(commitSubjects.length);
 
-      await verifyTargetBuildAndTests(fixture.targetDir, fixture.buildCommand, fixture.testCommand);
+      await verifyTargetBuildAndTests(crashedNative.controlDir, fixture.buildCommand, fixture.testCommand);
     },
   );
 
@@ -679,15 +684,31 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
     async ({ scenario }) => {
       const fixture = await scenario.createFixture({
         projectName: 'chaos-target-kb-resurrect',
-        executionMode: 'per-task',
-        git: false,
         idiomaticRefactor: false,
         withOracle: false,
       });
 
-      await mkdir(join(fixture.targetDir, 'src'), { recursive: true });
+      const paths = buildRuntimePaths(fixture.root, fixture.projectName);
+      await mkdir(paths.stateDir, { recursive: true });
+      await mkdir(paths.logsRuntimeDir, { recursive: true });
+      const logger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
+
+      const nativeGit = await NativeGitRun.open({
+        targetRoot: fixture.targetDir,
+        stateDir: paths.stateDir,
+        projectName: fixture.projectName,
+        authorName: 'AAMF Simulation',
+        authorEmail: 'aamf-sim@local.invalid',
+        autoInit: true,
+      }, false);
+      const targetRoot = nativeGit.controlDir;
+      const targetChanges = new TargetChangeSetManager(targetRoot, paths.stateDir, logger, undefined, nativeGit);
+      const verified = await nativeGit.verified();
+      await targetChanges.materializeTreeToDirectory(verified.tree, targetRoot, verified.commit);
+
+      await mkdir(join(targetRoot, 'src'), { recursive: true });
       await writeFile(
-        join(fixture.targetDir, 'tsconfig.json'),
+        join(targetRoot, 'tsconfig.json'),
         JSON.stringify({
           compilerOptions: {
             target: 'ES2022',
@@ -700,16 +721,10 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
         'utf-8',
       );
 
-      const paths = buildRuntimePaths(fixture.root, fixture.projectName);
-      await mkdir(paths.stateDir, { recursive: true });
-      await mkdir(paths.logsRuntimeDir, { recursive: true });
-      const logger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
-
-      const targetIndexer = new TargetIndexer(paths.kbTargetDbFile, fixture.targetDir, logger, undefined, {
+      const targetIndexer = new TargetIndexer(paths.kbTargetDbFile, targetRoot, logger, undefined, {
         scip: true,
         execution: { allowSubprocessExecution: true },
       });
-      const targetChanges = new TargetChangeSetManager(fixture.targetDir, paths.stateDir, logger);
       const checkpoint = new CheckpointManager(paths.root, logger);
       await checkpoint.load(fixture.projectName, { fresh: true });
 
@@ -717,7 +732,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
         config: {
           projectName: fixture.projectName,
           source: { path: fixture.sourceDir, language: 'python' },
-          target: { language: 'typescript', outputPath: fixture.targetDir },
+          target: { language: 'typescript', outputPath: targetRoot },
           kb: { logLevel: 'error' },
           execution: { maxParallelAgents: 2 },
         },
@@ -740,7 +755,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
       try {
         // (a) Initial build indexes alphaInitialSymbol and automatically starts targetKbServer.
-        const alphaPath = join(fixture.targetDir, 'src', 'alpha.ts');
+        const alphaPath = join(targetRoot, 'src', 'alpha.ts');
         await writeFile(alphaPath, 'export function alphaInitialSymbol(): number { return 101; }\n', 'utf-8');
         await targetIndexer.build({ scip: true });
 
@@ -750,7 +765,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
         expect(initialSearch).toContain('alphaInitialSymbol');
 
         // (b) Begin a transaction, write a ghost symbol, then trigger same-process rollback.
-        const ghostPath = join(fixture.targetDir, 'src', 'ghost.ts');
+        const ghostPath = join(targetRoot, 'src', 'ghost.ts');
         await targetChanges.begin('task-rollback');
         await writeFile(ghostPath, 'export function rolledBackGhostSymbol(): number { return 666; }\n', 'utf-8');
         await rollbackPhaseCandidate(ctx, 'task-rollback', PHASE.MIGRATION);
@@ -761,7 +776,7 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
 
         // (c) Same-process accepted diff with BOTH a newly created file AND a deleted file:
         //     must resurrect targetKbServer, serve betaResurrectedSymbol, and drop deleted alphaInitialSymbol.
-        const betaPath = join(fixture.targetDir, 'src', 'beta.ts');
+        const betaPath = join(targetRoot, 'src', 'beta.ts');
         await targetChanges.begin('task-resurrect');
         await writeFile(betaPath, 'export function betaResurrectedSymbol(): number { return 202; }\n', 'utf-8');
         await unlink(alphaPath);
@@ -860,7 +875,23 @@ describe.concurrent('crash-at-every-boundary fault-injection & resume chaos suit
         logLevel: 'error',
         silentConsole: true,
       });
-      await expect(driftedRun.run()).rejects.toThrow(MigrationIdentityMismatchError);
+      await expect(driftedRun.run()).rejects.toThrow(/run locator\/configuration mismatch/);
+
+      // 9d. Restore target.outputPath, change target.language -> fails fast with MigrationIdentityMismatchError.
+      const langCfg = JSON.parse(await readFile(fixture.configPath, 'utf-8')) as {
+        target: { language: string };
+      };
+      langCfg.target.language = 'rust';
+      const langConfigPath = join(fixture.root, 'migration-lang-drifted.config.json');
+      await writeFile(langConfigPath, JSON.stringify(langCfg, null, 2), 'utf-8');
+      const langDriftedRun = scenario.createRuntime({ createAgentLauncher: () => new CompiledScriptedLauncher() });
+      await langDriftedRun.initialize({
+        configPath: langConfigPath,
+        resume: true,
+        logLevel: 'error',
+        silentConsole: true,
+      });
+      await expect(langDriftedRun.run()).rejects.toThrow(MigrationIdentityMismatchError);
     },
     60_000,
   );

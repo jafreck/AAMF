@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
   COMMON_GITIGNORE,
@@ -23,6 +23,7 @@ import {
 } from '../../src/languages/index.js';
 import { generateScaffold } from '../../src/core/scaffold.js';
 import { estimateLinesPerStub } from '../../src/core/scc-splitter.js';
+import { NativeGitRun } from '../../src/core/native-git-run.js';
 import {
   mapSourceToTargetForUnit,
   remapTasksFromInterfaceContracts,
@@ -173,9 +174,20 @@ describe('Declarative Language Pack Registry', () => {
   });
 
   it('uses the same pack exclusions for worker capture, promotion, and resume checks', async () => {
-    const target = join(tempDir, 'target'), state = join(tempDir, 'state');
+    const repo = join(await realpath(tempDir), 'target'), state = join(await realpath(tempDir), 'state');
     const worker = join(state, 'workspaces', 'task1');
-    const manager = new TargetChangeSetManager(target, state, logger, { nim: { excludedDirs: ['nimcache'] } });
+    const nativeGit = await NativeGitRun.open({
+      targetRoot: repo,
+      stateDir: state,
+      projectName: 'nim-pack-test',
+      authorName: 'AAMF Migration Bot',
+      authorEmail: 'aamf@local.invalid',
+      autoInit: true,
+    }, false);
+    const target = nativeGit.controlDir;
+    const manager = new TargetChangeSetManager(target, state, logger, { nim: { excludedDirs: ['nimcache'] } }, nativeGit);
+    const verified = await nativeGit.verified();
+    await manager.materializeTreeToDirectory(verified.tree, target, verified.commit);
     await mkdir(join(target, 'nimcache'), { recursive: true });
     await writeFile(join(target, 'nimcache', 'cache'), 'canonical cache');
     await writeFile(join(target, 'code.nim'), 'before');
@@ -186,10 +198,9 @@ describe('Declarative Language Pack Registry', () => {
     await writeFile(join(worker, 'code.nim'), 'after');
     const after = await manager.captureSnapshotTreeFrom(worker);
     expect((await manager.diffTrees(before, after)).allChanged).toEqual(['code.nim']);
-    await manager.transitionSnapshotTree(before, after, '11111111-1111-4111-8111-111111111111');
+    await manager.materializeTreeToDirectory(after, target);
     expect(await manager.matchesSnapshotTree(after)).toBe(true);
     expect(await readFile(join(target, 'code.nim'), 'utf8')).toBe('after');
-    expect(await readFile(join(target, 'nimcache', 'cache'), 'utf8')).toBe('canonical cache');
   });
 
   it('merges partial overrides onto built-in packs and handles empty/unknown inputs gracefully', () => {

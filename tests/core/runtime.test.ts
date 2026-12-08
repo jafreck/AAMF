@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hostname, tmpdir } from 'node:os';
 import { MigrationRuntime, validateSourceAvailability } from '../../src/core/runtime.js';
@@ -8,9 +8,9 @@ import type { MigrationResult } from '../../src/agents/types.js';
 import type { FlowRunResult } from '@cadre-dev/framework/flow';
 import { Logger } from '../../src/logging/logger.js';
 import { CheckpointManager, MigrationIdentityMismatchError } from '../../src/core/checkpoint.js';
+import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
-import { SYNC_EPOCH_FLOW_ID } from '../../src/flow/steps/phase4-sync-epoch.js';
 import { ACTIVE_AGENT_NAMES } from '../../src/agents/registry.js';
 import { formatDuration } from '../../src/util/format.js';
 
@@ -164,7 +164,7 @@ describe('MigrationRuntime', () => {
     });
 
     it('uses an injected agent launcher without initializing a live CLI backend', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'aamf-injected-launcher-'));
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-injected-launcher-')));
       const sourceDir = join(root, 'source');
       const configPath = join(root, 'migration.config.json');
       await mkdir(sourceDir, { recursive: true });
@@ -186,7 +186,7 @@ describe('MigrationRuntime', () => {
         createAgentLauncher,
       });
 
-      await runtime.initialize({ configPath, logLevel: 'error' });
+      await runtime.initialize({ configPath, dryRun: true, logLevel: 'error' });
 
       expect(injectedLauncher.init).toHaveBeenCalledTimes(1);
       expect(injectedLauncher.launchAgent).not.toHaveBeenCalled();
@@ -449,8 +449,18 @@ describe('MigrationRuntime', () => {
       const { FlowRunner } = await import('@cadre-dev/framework/flow');
       const flowRunnerRunSpy = vi.spyOn(FlowRunner.prototype, 'run')
         .mockResolvedValue(makeCompletedFlowResult());
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-rt-run-')));
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      await mkdir(sourceDir, { recursive: true });
+      const paths = buildRuntimePaths(root, 'test-project');
 
-      const runtime = new MigrationRuntime() as any;
+      const mockLauncher = {
+        init: vi.fn().mockResolvedValue(undefined),
+        getResolvedPath: () => undefined,
+        launchAgent: vi.fn().mockResolvedValue({ exitCode: 0, success: true, outputFiles: [], duration: 0 }),
+      };
+      const runtime = new MigrationRuntime({ createAgentLauncher: () => mockLauncher }) as any;
       const printSummarySpy = vi.spyOn(runtime, 'printSummary').mockImplementation(() => {});
       const checkpointState = {
         projectName: 'test-project',
@@ -469,15 +479,21 @@ describe('MigrationRuntime', () => {
 
       runtime.dryRun = false;
       runtime.resume = false;
+      runtime.operatorRoot = targetDir;
+      runtime.promptCatalog = { get: () => ({ sha256: '0'.repeat(64) }) };
       runtime.config = {
         projectName: 'test-project',
         agent: { runtime: 'copilot', timeout: 300_000, invocationDelayMs: 0 },
         kb: { reuse: false, execution: {} },
         execution: { maxParallelAgents: 1, maxRetriesPerTask: 1, buildConcurrency: 1, commandInfraRetries: 1 },
-        pipeline: { maxLinesPerTask: 200, migration: { mode: 'sync-epoch' }, finalParity: { maxIterations: 3 } },
-        source: { path: '/tmp/source', language: 'python' },
-        target: { language: 'typescript', outputPath: '/tmp/target', git: { enabled: false } },
-        environment: {},
+        pipeline: { maxLinesPerTask: 200, migration: {}, finalParity: { maxIterations: 3 } },
+        source: { path: sourceDir, language: 'python' },
+        target: {
+          language: 'typescript',
+          outputPath: targetDir,
+          git: { autoInit: true, authorName: 'AAMF Migration Bot', authorEmail: 'aamf@local.invalid' },
+        },
+        environment: { extraPath: [] },
       };
       runtime.checkpoint = {
         peek: vi.fn().mockResolvedValue(undefined),
@@ -496,10 +512,7 @@ describe('MigrationRuntime', () => {
         setTotalTasks: vi.fn(),
         updatePhase: vi.fn().mockResolvedValue(undefined),
       };
-      runtime.launcher = {
-        getResolvedPath: () => undefined,
-        launchAgent: vi.fn().mockResolvedValue({ exitCode: 0, success: true, outputFiles: [], duration: 0 }),
-      };
+      runtime.launcher = mockLauncher;
       runtime.logger = {
         info: vi.fn(),
         warn: vi.fn(),
@@ -509,50 +522,27 @@ describe('MigrationRuntime', () => {
         flush: vi.fn().mockResolvedValue(undefined),
         setPhase: vi.fn(),
       };
-      runtime.projectRoot = '/tmp/project';
+      runtime.projectRoot = root;
       runtime.runId = 'test-run-id';
-      runtime.paths = {
-        root: '/tmp/.aamf/test-project',
-        stateDir: '/tmp/.aamf/test-project/state',
-        runLockFile: makeRunLockPath('non-dry-run-success'),
-        artifactsDir: '/tmp/.aamf/test-project/artifacts',
-        artifactsPlanningDir: '/tmp/.aamf/test-project/artifacts/planning',
-        artifactsContextsDir: '/tmp/.aamf/test-project/artifacts/contexts',
-        metricsDir: '/tmp/.aamf/test-project/metrics',
-        metricsInvocationsFile: '/tmp/.aamf/test-project/metrics/invocations.jsonl',
-        logsDir: '/tmp/.aamf/test-project/logs',
-        logsRuntimeDir: '/tmp/.aamf/test-project/logs/runtime',
-        logsAgentsDir: '/tmp/.aamf/test-project/logs/agents',
-        logsCommandsDir: '/tmp/.aamf/test-project/logs/commands',
-        logsCommandBuildDir: '/tmp/.aamf/test-project/logs/commands/build',
-        logsCommandTestDir: '/tmp/.aamf/test-project/logs/commands/test',
-        logsCommandFormatDir: '/tmp/.aamf/test-project/logs/commands/format',
-        logsCommandLintDir: '/tmp/.aamf/test-project/logs/commands/lint',
-        loreLogFile: '/tmp/.aamf/test-project/logs/lore.log',
-        reportsDir: '/tmp/.aamf/test-project/reports',
-        reportsObservabilityDir: '/tmp/.aamf/test-project/reports/observability',
-        progressReportFile: '/tmp/.aamf/test-project/progress.md',
-        kbDbFile: '/tmp/.aamf/test-project/kb.db',
-        strategyFile: '/tmp/.aamf/test-project/artifacts/planning/strategy.md',
-        adjudicationResultFile: '/tmp/.aamf/test-project/artifacts/adjudication/adjudication-result.md',
-        competingStrategiesFile: '/tmp/.aamf/test-project/artifacts/planning/competing-strategies.md',
-        migrationPlanFile: '/tmp/.aamf/test-project/artifacts/planning/migration-plan.md',
-      };
-      runtime.progressDir = runtime.paths.root;
+      runtime.paths = paths;
+      runtime.progressDir = paths.root;
 
-      const result = await runtime.run();
+      try {
+        const result = await runtime.run();
 
-      expect(result.success).toBe(true);
-      expect(result.projectName).toBe('test-project');
-      expect(flowRunnerRunSpy).toHaveBeenCalledTimes(1);
-      expect(flowRunnerRunSpy.mock.calls[0]?.[2]).toEqual(expect.objectContaining({
-        signal: expect.any(AbortSignal),
-      }));
-      expect(runtime.logger.flush).toHaveBeenCalled();
-      expect(printSummarySpy).toHaveBeenCalled();
-
-      flowRunnerRunSpy.mockRestore();
-      printSummarySpy.mockRestore();
+        expect(result.success).toBe(true);
+        expect(result.projectName).toBe('test-project');
+        expect(flowRunnerRunSpy).toHaveBeenCalledTimes(1);
+        expect(flowRunnerRunSpy.mock.calls[0]?.[2]).toEqual(expect.objectContaining({
+          signal: expect.any(AbortSignal),
+        }));
+        expect(runtime.logger.flush).toHaveBeenCalled();
+        expect(printSummarySpy).toHaveBeenCalled();
+      } finally {
+        flowRunnerRunSpy.mockRestore();
+        printSummarySpy.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
     });
 
     it('handles MigrationError from flow runner and records failed phase', async () => {
@@ -562,8 +552,14 @@ describe('MigrationRuntime', () => {
       const flowRunnerRunSpy = vi.spyOn(FlowRunner.prototype, 'run').mockRejectedValue(
         new MigrationError(2, 'KB Construction', failedPhaseResult),
       );
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-rt-err-')));
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      await mkdir(sourceDir, { recursive: true });
+      const paths = buildRuntimePaths(root, 'test-project');
 
-      const runtime = new MigrationRuntime() as any;
+      const mockLauncher = { init: vi.fn().mockResolvedValue(undefined), getResolvedPath: () => undefined, launchAgent: vi.fn() };
+      const runtime = new MigrationRuntime({ createAgentLauncher: () => mockLauncher }) as any;
       const printSummarySpy = vi.spyOn(runtime, 'printSummary').mockImplementation(() => {});
       const checkpointState = {
         projectName: 'test-project',
@@ -580,15 +576,21 @@ describe('MigrationRuntime', () => {
 
       runtime.dryRun = false;
       runtime.resume = false;
+      runtime.operatorRoot = targetDir;
+      runtime.promptCatalog = { get: () => ({ sha256: '0'.repeat(64) }) };
       runtime.config = {
         projectName: 'test-project',
         agent: { runtime: 'copilot', model: 'claude-sonnet-5.5', timeout: 300_000 },
         kb: { reuse: false, execution: {} },
         execution: { maxParallelAgents: 1, buildConcurrency: 1 },
-        pipeline: { migration: { mode: 'sync-epoch' }, finalParity: { maxIterations: 3 } },
-        source: { path: '/tmp/source', language: 'python' },
-        target: { language: 'typescript', outputPath: '/tmp/target', git: { enabled: false } },
-        environment: {},
+        pipeline: { migration: {}, finalParity: { maxIterations: 3 } },
+        source: { path: sourceDir, language: 'python' },
+        target: {
+          language: 'typescript',
+          outputPath: targetDir,
+          git: { autoInit: true, authorName: 'AAMF Migration Bot', authorEmail: 'aamf@local.invalid' },
+        },
+        environment: { extraPath: [] },
       };
       runtime.checkpoint = {
         peek: vi.fn().mockResolvedValue(undefined),
@@ -606,44 +608,46 @@ describe('MigrationRuntime', () => {
         setCumulativeDuration: vi.fn(),
         updatePhase: vi.fn().mockResolvedValue(undefined),
       };
-      runtime.launcher = { getResolvedPath: () => undefined };
+      runtime.launcher = mockLauncher;
       runtime.logger = {
         info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(),
         event: vi.fn(), flush: vi.fn().mockResolvedValue(undefined), setPhase: vi.fn(),
       };
-      runtime.projectRoot = '/tmp/project';
+      runtime.projectRoot = root;
       runtime.runId = 'test-run-id';
-      runtime.paths = {
-        root: '/tmp/.aamf/test-project',
-        runLockFile: makeRunLockPath('migration-error'),
-        kbDbFile: '/tmp/.aamf/test-project/kb.db',
-        metricsDir: '/tmp/.aamf/test-project/metrics',
-        reportsObservabilityDir: '/tmp/.aamf/test-project/reports/observability',
-        progressReportFile: '/tmp/.aamf/test-project/progress.md',
-      };
-      runtime.progressDir = runtime.paths.root;
+      runtime.paths = paths;
+      runtime.progressDir = paths.root;
 
-      const result = await runtime.run();
+      try {
+        const result = await runtime.run();
 
-      expect(result.success).toBe(false);
-      expect(result.phases.length).toBe(1);
-      expect(result.phases[0]!.phase).toBe(2);
-      expect(result.phases[0]!.success).toBe(false);
-      // Should have recorded the failed phase event
-      expect(runtime.logger.event).toHaveBeenCalledWith(
-        expect.objectContaining({ type: 'phase-failed', phase: 2 }),
-      );
-
-      flowRunnerRunSpy.mockRestore();
-      printSummarySpy.mockRestore();
+        expect(result.success).toBe(false);
+        expect(result.phases.length).toBe(1);
+        expect(result.phases[0]!.phase).toBe(2);
+        expect(result.phases[0]!.success).toBe(false);
+        // Should have recorded the failed phase event
+        expect(runtime.logger.event).toHaveBeenCalledWith(
+          expect.objectContaining({ type: 'phase-failed', phase: 2 }),
+        );
+      } finally {
+        flowRunnerRunSpy.mockRestore();
+        printSummarySpy.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
     });
 
     it('filters stale failed/blocked tasks from completed set', async () => {
       const { FlowRunner } = await import('@cadre-dev/framework/flow');
       const flowRunnerRunSpy = vi.spyOn(FlowRunner.prototype, 'run')
         .mockResolvedValue(makeCompletedFlowResult());
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-rt-stale-')));
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      await mkdir(sourceDir, { recursive: true });
+      const paths = buildRuntimePaths(root, 'test-project');
 
-      const runtime = new MigrationRuntime() as any;
+      const mockLauncher = { init: vi.fn().mockResolvedValue(undefined), getResolvedPath: () => undefined, launchAgent: vi.fn() };
+      const runtime = new MigrationRuntime({ createAgentLauncher: () => mockLauncher }) as any;
       vi.spyOn(runtime, 'printSummary').mockImplementation(() => {});
       const checkpointState = {
         projectName: 'test-project',
@@ -660,15 +664,21 @@ describe('MigrationRuntime', () => {
 
       runtime.dryRun = false;
       runtime.resume = false;
+      runtime.operatorRoot = targetDir;
+      runtime.promptCatalog = { get: () => ({ sha256: '0'.repeat(64) }) };
       runtime.config = {
         projectName: 'test-project',
         agent: { runtime: 'copilot', model: 'claude-sonnet-5.5', timeout: 300_000 },
         kb: { reuse: false, execution: {} },
         execution: { maxParallelAgents: 1, buildConcurrency: 1 },
-        pipeline: { migration: { mode: 'sync-epoch' }, finalParity: { maxIterations: 3 } },
-        source: { path: '/tmp/source', language: 'python' },
-        target: { language: 'typescript', outputPath: '/tmp/target', git: { enabled: false } },
-        environment: {},
+        pipeline: { migration: {}, finalParity: { maxIterations: 3 } },
+        source: { path: sourceDir, language: 'python' },
+        target: {
+          language: 'typescript',
+          outputPath: targetDir,
+          git: { autoInit: true, authorName: 'AAMF Migration Bot', authorEmail: 'aamf@local.invalid' },
+        },
+        environment: { extraPath: [] },
       };
       runtime.checkpoint = {
         peek: vi.fn().mockResolvedValue(undefined),
@@ -686,30 +696,26 @@ describe('MigrationRuntime', () => {
         setCumulativeDuration: vi.fn(),
         updatePhase: vi.fn().mockResolvedValue(undefined),
       };
-      runtime.launcher = { getResolvedPath: () => undefined };
+      runtime.launcher = mockLauncher;
       runtime.logger = {
         info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(),
         event: vi.fn(), flush: vi.fn().mockResolvedValue(undefined), setPhase: vi.fn(),
       };
-      runtime.projectRoot = '/tmp/project';
+      runtime.projectRoot = root;
       runtime.runId = 'test-run-id';
-      runtime.paths = {
-        root: '/tmp/.aamf/test-project',
-        runLockFile: makeRunLockPath('stale-filter'),
-        kbDbFile: '/tmp/.aamf/test-project/kb.db',
-        metricsDir: '/tmp/.aamf/test-project/metrics',
-        reportsObservabilityDir: '/tmp/.aamf/test-project/reports/observability',
-        progressReportFile: '/tmp/.aamf/test-project/progress.md',
-      };
-      runtime.progressDir = runtime.paths.root;
+      runtime.paths = paths;
+      runtime.progressDir = paths.root;
 
-      const result = await runtime.run();
+      try {
+        const result = await runtime.run();
 
-      // task-001 is in completedTasks, so it should be filtered from failedTasks and blockedTasks
-      expect(result.failedTasks).toEqual([]);
-      expect(result.blockedTasks).toEqual([]);
-
-      flowRunnerRunSpy.mockRestore();
+        // task-001 is in completedTasks, so it should be filtered from failedTasks and blockedTasks
+        expect(result.failedTasks).toEqual([]);
+        expect(result.blockedTasks).toEqual([]);
+      } finally {
+        flowRunnerRunSpy.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
     });
   });
 
@@ -1105,29 +1111,8 @@ describe('MigrationRuntime', () => {
       expect(runtime.flowContext.embedder).toBeUndefined();
     });
 
-    it('fails fast during initialize when git.enabled=true and commitPerTask=false in per-task mode', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'aamf-invalid-git-cfg-'));
-      const sourceDir = join(root, 'source');
-      const configPath = join(root, 'migration.config.json');
-      await mkdir(sourceDir, { recursive: true });
-      await writeFile(join(sourceDir, 'main.py'), 'print("ok")\n', 'utf-8');
-      await writeFile(configPath, JSON.stringify({
-        projectName: 'bad-git-cfg',
-        source: { path: './source', language: 'python', entryPoints: ['main.py'] },
-        target: { language: 'typescript', outputPath: './target', git: { enabled: true, commitPerTask: false } },
-        pipeline: { migration: { mode: 'per-task' } },
-      }));
-
-      const runtime = new MigrationRuntime();
-      await expect(
-        runtime.initialize({ configPath, logLevel: 'error', silentConsole: true }),
-      ).rejects.toThrow(/commitPerTask=false/);
-
-      await rm(root, { recursive: true, force: true });
-    });
-
     it('rejects resume and --from-phase when migrationIdentity does not match stored checkpoint', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'aamf-identity-runtime-'));
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-identity-runtime-')));
       const sourceDir = join(root, 'source');
       const targetA = join(root, 'target-a');
       const targetB = join(root, 'target-b');
@@ -1141,12 +1126,12 @@ describe('MigrationRuntime', () => {
       await writeFile(configPathA, JSON.stringify({
         projectName: 'id-check',
         source: { path: './source', language: 'python', entryPoints: ['main.py'] },
-        target: { language: 'typescript', outputPath: './target-a', git: { enabled: false } },
+        target: { language: 'typescript', outputPath: './target-a' },
       }));
       await writeFile(configPathB, JSON.stringify({
         projectName: 'id-check',
         source: { path: './source', language: 'python', entryPoints: ['main.py'] },
-        target: { language: 'typescript', outputPath: './target-b', git: { enabled: false } },
+        target: { language: 'typescript', outputPath: './target-b' },
       }));
 
       const noopLauncher = () => ({
@@ -1179,7 +1164,7 @@ describe('MigrationRuntime', () => {
       const flowRunnerRunSpy = vi.spyOn(FlowRunner.prototype, 'run')
         .mockResolvedValue(makeCompletedFlowResult());
 
-      const root = await mkdtemp(join(tmpdir(), 'aamf-startup-reconcile-'));
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-startup-reconcile-')));
       try {
         const sourceDir = join(root, 'source');
         const targetDir = join(root, 'target');
@@ -1201,32 +1186,48 @@ describe('MigrationRuntime', () => {
           target: {
             language: 'typescript',
             outputPath: './target',
-            git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false },
+            git: { autoInit: true },
           },
-          pipeline: { migration: { mode: 'sync-epoch' } },
         }));
 
         const paths = buildRuntimePaths(root, 'reconcile-test');
         const logger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
+        const nativeGit = await NativeGitRun.open({
+          targetRoot: targetDir,
+          stateDir: paths.stateDir,
+          projectName: 'reconcile-test',
+          authorName: 'AAMF Migration Bot',
+          authorEmail: 'aamf@local.invalid',
+          autoInit: true,
+        }, false);
 
-        // Seed checkpoint (phases 0-3 complete) and an accepted-pending-publish journal for epoch-0
+        // Seed checkpoint and an accepted-pending-publish journal for phase-3-scaffold
         const seedCheckpoint = new CheckpointManager(paths.root, logger);
-        await seedCheckpoint.load('reconcile-test', { fresh: true });
-        const changes = new TargetChangeSetManager(targetDir, paths.stateDir, logger);
+        await seedCheckpoint.load('reconcile-test', {
+          fresh: true,
+          expectedIdentity: {
+            sourcePath: await realpath(sourceDir),
+            targetOutputPath: await realpath(targetDir),
+            targetLanguage: 'typescript',
+            executionMode: 'sync-epoch',
+            gitRunId: nativeGit.runId,
+          },
+        });
+        const changes = new TargetChangeSetManager(nativeGit.controlDir, paths.stateDir, logger, undefined, nativeGit);
+        const verified = await nativeGit.verified();
+        await changes.materializeTreeToDirectory(verified.tree, nativeGit.controlDir, verified.commit);
         const completionRef = {
-          executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-0-commit`,
-          flowId: SYNC_EPOCH_FLOW_ID,
-          ownerPhase: 4,
-          subflowKey: 'phase-4',
+          executionId: 'aamf-migration/phase-3-scaffold',
+          flowId: 'aamf-migration',
+          ownerPhase: 3,
         };
-        await changes.begin('phase-4-epoch-0', {
-          taskIds: ['task-1'],
-          executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-0-`,
+        await changes.begin('phase-3-scaffold', {
+          taskIds: [],
           completionRef,
         });
-        await writeFile(join(targetDir, 'epoch0.ts'), 'export const e0 = true;\n', 'utf-8');
-        await changes.accept('phase-4-epoch-0', {
-          publish: { commitMessage: 'aamf: epoch 0 — 1 task(s) [task-1]', allowEmpty: false },
+        await writeFile(join(nativeGit.controlDir, 'scaffold.ts'), 'export const s0 = true;\n', 'utf-8');
+        await changes.accept('phase-3-scaffold', {
+          publish: { commitMessage: 'aamf: phase 3 - scaffold', allowEmpty: false },
           completionRef,
         });
 
@@ -1236,7 +1237,7 @@ describe('MigrationRuntime', () => {
           getResolvedPath: vi.fn().mockReturnValue(undefined),
         });
 
-        // Resume: startup recovery must publish commit, mark task-1 complete, record completionRef, and release journal
+        // Resume: startup recovery must publish commit to verifiedRef, record completionRef, and release journal
         const runtime = new MigrationRuntime({ createAgentLauncher: noopLauncher });
         await runtime.initialize({ configPath, resume: true, logLevel: 'error', silentConsole: true });
         vi.spyOn(runtime as any, 'printSummary').mockImplementation(() => {});
@@ -1245,35 +1246,33 @@ describe('MigrationRuntime', () => {
 
         const afterCheckpoint = new CheckpointManager(paths.root, logger);
         await afterCheckpoint.load('reconcile-test', { readOnly: true });
-        expect(afterCheckpoint.getState().completedTasks).toContain('task-1');
         expect(afterCheckpoint.hasCompletedExecution(completionRef)).toBe(true);
-        expect(await changes.has('phase-4-epoch-0')).toBe(false);
-        expect(execFileSync('git', ['log', '-1', '--pretty=%s'], { cwd: targetDir, encoding: 'utf-8' }).trim())
-          .toBe('aamf: epoch 0 — 1 task(s) [task-1]');
-        expect(execFileSync('git', ['status', '--porcelain'], { cwd: targetDir, encoding: 'utf-8' }).trim()).toBe('');
+        expect(await changes.has('phase-3-scaffold')).toBe(false);
+        expect(execFileSync('git', ['log', '-1', '--pretty=%s', nativeGit.verifiedRef], { cwd: targetDir, encoding: 'utf-8' }).trim())
+          .toBe('aamf: phase 3 - scaffold');
 
         // Now test published-pending-release recovery: commit already exists, no duplicate commit, execution ID recorded
-        const commitCountBefore = Number(execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: targetDir, encoding: 'utf-8' }).trim());
+        const commitCountBefore = Number(execFileSync('git', ['rev-list', '--count', nativeGit.verifiedRef], { cwd: targetDir, encoding: 'utf-8' }).trim());
         const completionRef1 = {
-          executionId: `${SYNC_EPOCH_FLOW_ID}/epoch-1-commit`,
-          flowId: SYNC_EPOCH_FLOW_ID,
-          ownerPhase: 4,
-          subflowKey: 'phase-4',
+          executionId: 'aamf-migration/e2e-suite-batches',
+          flowId: 'aamf-migration',
+          ownerPhase: 6,
         };
-        await changes.begin('phase-4-epoch-1', {
-          taskIds: ['task-2'],
-          executionScopePrefix: `${SYNC_EPOCH_FLOW_ID}/epoch-1-`,
+        await changes.begin('phase-6-e2e-suite-001', {
+          taskIds: [],
           completionRef: completionRef1,
         });
-        await writeFile(join(targetDir, 'epoch1.ts'), 'export const e1 = true;\n', 'utf-8');
-        await changes.accept('phase-4-epoch-1', {
-          publish: { commitMessage: 'aamf: epoch 1 — 1 task(s) [task-2]', allowEmpty: false },
+        await writeFile(join(nativeGit.controlDir, 'docs.md'), '# Docs\n', 'utf-8');
+        await changes.accept('phase-6-e2e-suite-001', {
+          publish: { commitMessage: 'aamf: phase 6 - e2e', allowEmpty: false },
           completionRef: completionRef1,
         });
-        execFileSync('git', ['add', 'epoch1.ts'], { cwd: targetDir });
-        execFileSync('git', ['commit', '--quiet', '-m', 'aamf: epoch 1 — 1 task(s) [task-2]'], { cwd: targetDir });
-        const publishedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: targetDir, encoding: 'utf-8' }).trim();
-        await changes.markPublished('phase-4-epoch-1', publishedSha);
+        const entry1 = (await changes.getJournalEntry('phase-6-e2e-suite-001'))!;
+        const receipt1 = { ...entry1 };
+        delete receipt1.targetPath;
+        const publishedSha = await nativeGit.publishVerified(receipt1);
+        await nativeGit.attachWorktree(nativeGit.controlDir, entry1.candidateTree!, publishedSha);
+        await changes.markPublished('phase-6-e2e-suite-001', publishedSha, await changes.captureGitMetadataFingerprint());
 
         const runtime2 = new MigrationRuntime({ createAgentLauncher: noopLauncher });
         await runtime2.initialize({ configPath, resume: true, logLevel: 'error', silentConsole: true });
@@ -1281,13 +1280,12 @@ describe('MigrationRuntime', () => {
         const result2 = await runtime2.run();
         expect(result2.success).toBe(true);
 
-        const commitCountAfter = Number(execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: targetDir, encoding: 'utf-8' }).trim());
+        const commitCountAfter = Number(execFileSync('git', ['rev-list', '--count', nativeGit.verifiedRef], { cwd: targetDir, encoding: 'utf-8' }).trim());
         expect(commitCountAfter).toBe(commitCountBefore + 1);
         const afterCheckpoint2 = new CheckpointManager(paths.root, logger);
         await afterCheckpoint2.load('reconcile-test', { readOnly: true });
-        expect(afterCheckpoint2.getState().completedTasks).toContain('task-2');
         expect(afterCheckpoint2.hasCompletedExecution(completionRef1)).toBe(true);
-        expect(await changes.has('phase-4-epoch-1')).toBe(false);
+        expect(await changes.has('phase-6-e2e-suite-001')).toBe(false);
 
         await logger.flush();
       } finally {
@@ -1297,7 +1295,7 @@ describe('MigrationRuntime', () => {
     });
 
     it('enforces the safety invariant: quarantined tasks ALWAYS produce status partial, success false, and populate the human-handoff report', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'aamf-quarantine-invariant-'));
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-quarantine-invariant-')));
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
       await mkdir(sourceDir, { recursive: true });
@@ -1308,7 +1306,7 @@ describe('MigrationRuntime', () => {
       await writeFile(configPath, JSON.stringify({
         projectName: 'quarantine-invariant',
         source: { path: sourceDir, language: 'python' },
-        target: { language: 'typescript', outputPath: targetDir, git: { enabled: false } },
+        target: { language: 'typescript', outputPath: targetDir },
         agent: { runtime: 'copilot', cliCommand: 'copilot' },
         pipeline: { migration: { onTaskExhaustion: 'quarantine' } },
         environment: { inheritShellPath: false },

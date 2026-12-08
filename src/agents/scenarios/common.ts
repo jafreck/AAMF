@@ -108,7 +108,7 @@ export const RemediationContextSchema = z.object({
 }).passthrough();
 
 export const ExecutionStrategySchema = z.object({
-  executionMode: z.enum(['per-task', 'sync-epoch']),
+  executionMode: z.literal('sync-epoch'),
   maxParallelAgents: z.number().int().min(1),
   epochControl: z.object({
     levelsPerSync: z.number().int().min(1),
@@ -353,7 +353,7 @@ export function createScenarioContextHelpers(
     const mig = config.pipeline.migration;
     const epochControl = mig.epochs;
     return {
-      executionMode: mig.mode,
+      executionMode: 'sync-epoch',
       maxParallelAgents: config.execution.maxParallelAgents,
       epochControl: {
         levelsPerSync: epochControl.levelsPerSync,

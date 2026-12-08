@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import pLimit from 'p-limit';
-import { TransitionSetupError } from './checked-tree-transition.js';
 import type { CheckpointManager, IntegratedReceipt, OpenEpochRecoveryState, VerifiedEpochAnchor } from './checkpoint.js';
 import {
   analyzeReceiptDrift,
@@ -513,7 +512,7 @@ export class SingleWriterIntegrator {
     if (conflictingPaths.length > 0) {
       return {
         status: 'conflict',
-        reason: `Another verified task owns changes to [${conflictingPaths.join(', ')}]. Preserve its implementation; if both tasks must rewrite the same file, use staged scheduling or split ownership.`,
+        reason: `Another verified task owns changes to [${conflictingPaths.join(', ')}]. Preserve its implementation or split ownership.`,
         conflictingPaths,
         currentIntegratedTreeOid,
       };
@@ -683,7 +682,7 @@ export class SingleWriterIntegrator {
       driftedPaths: delta,
       failingTaskId: entry.receipt.taskIds[0],
       failureOrigin: entry.kind === 'direct-overlap' ? 'prior-direct' : 'prior-transitive',
-      reason: `Cannot preserve validation for ${entry.receipt.taskIds.join(', ')} on the proposed tree. Revalidate affected tasks or use staged scheduling.`,
+      reason: `Cannot preserve validation for ${entry.receipt.taskIds.join(', ')} on the proposed tree. Revalidate affected tasks.`,
     });
     const failHistorical = (
       entry: { id: string; kind: PriorRevalidationContext['kind'] },
@@ -792,61 +791,22 @@ export class SingleWriterIntegrator {
     const open = this.requireOpenEpoch(intent);
     if (open.integratedTreeOid !== base) throw new RecoveryAnchorIntegrityError('Durable integration base changed.');
     const native = this.targetChanges.nativeGit;
-    if (native) {
-      const tip = await native.currentEpoch();
-      if (!tip || tip.commit !== open.gitIntegratedCommit || tip.generation !== open.gitGeneration || tip.tree !== base ||
-          tip.epoch !== intent.epochIndex || tip.plan !== intent.planFingerprint) throw new RecoveryAnchorIntegrityError('Git integration head differs from its checkpoint. Resume to reconcile receipts.');
-      const entry: TransactionJournalEntry = {
-        version: 2, scopeId, status: 'accepted', createdAt: new Date().toISOString(), taskIds: [...taskIds],
-        baselineTree: base, candidateTree: intent.intendedTree, provisional: intent,
-        changedPaths: (await this.targetChanges.diffTrees(base, intent.intendedTree)).allChanged,
-        gitFingerprint: await this.targetChanges.captureGitMetadataFingerprint(),
-        ...(intent.executionRefs[0] ? { completionRef: intent.executionRefs[0], executionScopePrefix: intent.executionRefs[0].executionId } : {}),
-      };
-      const promoted = await native.integrate(tip, entry);
-      return checkpointProvisionalAcceptance(this.checkpoint, entry, promoted.commit);
-    }
-    await this.targetChanges.preflightTransition(base, intent.intendedTree);
-    const ref = intent.executionRefs[0];
-    const wal = await this.targetChanges.begin(scopeId, {
-      expectedBaseline: base, provisional: { ...intent, operationId: randomUUID() }, taskIds, executionScopePrefix: ref?.executionId, completionRef: ref,
-    });
-    if (wal.baselineTree !== base || wal.provisional?.intendedTree !== intent.intendedTree) {
-      throw new RecoveryAnchorIntegrityError(`Unexpected promotion baseline for ${scopeId}; retain its journal.`);
-    }
-    await this.assertCanonicalTargetSafe(scopeId);
-    try {
-      await this.targetChanges.transitionSnapshotTree(base, intent.intendedTree, wal.provisional.operationId!);
-    } catch (error) {
-      // Once anything moved, the WAL must remain authoritative. A late
-      // mount/setup failure with no displaced file need never wedge the run.
-      if ((error instanceof TransitionSetupError || (error as NodeJS.ErrnoException).code === 'EXDEV') &&
-          await this.targetChanges.isUnstartedTransition(base, wal.provisional.operationId)) await this.targetChanges.release(scopeId);
-      throw error;
-    }
-    await this.targetChanges.accept(scopeId);
-    const receipt = await checkpointProvisionalAcceptance(this.checkpoint, (await this.targetChanges.getJournalEntry(scopeId))!);
-    await this.targetChanges.release(scopeId);
-    return receipt;
+    const tip = await native.currentEpoch();
+    if (!tip || tip.commit !== open.gitIntegratedCommit || tip.generation !== open.gitGeneration || tip.tree !== base ||
+        tip.epoch !== intent.epochIndex || tip.plan !== intent.planFingerprint) throw new RecoveryAnchorIntegrityError('Git integration head differs from its checkpoint. Resume to reconcile receipts.');
+    const entry: TransactionJournalEntry = {
+      version: 2, scopeId, status: 'accepted', createdAt: new Date().toISOString(), taskIds: [...taskIds],
+      baselineTree: base, candidateTree: intent.intendedTree, provisional: intent,
+      changedPaths: (await this.targetChanges.diffTrees(base, intent.intendedTree)).allChanged,
+      gitFingerprint: await this.targetChanges.captureGitMetadataFingerprint(),
+      ...(intent.executionRefs[0] ? { completionRef: intent.executionRefs[0], executionScopePrefix: intent.executionRefs[0].executionId } : {}),
+    };
+    const promoted = await native.integrate(tip, entry);
+    return checkpointProvisionalAcceptance(this.checkpoint, entry, promoted.commit);
   }
 
   private async assertCanonicalTargetSafe(scopeLabel: string): Promise<void> {
-    if (this.targetChanges.nativeGit) {
-      const open = this.checkpoint.getState().openEpochRecovery;
-      if (open?.gitFingerprint) await this.targetChanges.assertGitMetadataUnchanged(scopeLabel, open.gitFingerprint);
-      return;
-    }
-    if (await this.targetChanges.hasStagedGitChanges()) {
-      throw new RecoveryAnchorIntegrityError(
-        `Refusing single-writer integration (${scopeLabel}): target Git repository has staged changes.`,
-      );
-    }
     const open = this.checkpoint.getState().openEpochRecovery;
-    if (open && !await this.targetChanges.matchesSnapshotTree(open.integratedTreeOid)) {
-      throw new RecoveryAnchorIntegrityError(`Canonical target drift before ${scopeLabel}; preserve operator edits and restore the durable integrated tree.`);
-    }
-    if (open?.gitFingerprint) {
-      await this.targetChanges.assertGitMetadataUnchanged(scopeLabel, open.gitFingerprint);
-    }
+    if (open?.gitFingerprint) await this.targetChanges.assertGitMetadataUnchanged(scopeLabel, open.gitFingerprint);
   }
 }

@@ -13,7 +13,6 @@ import {
   getRuntimeTimeout,
   getPhaseTimeout,
   getQualityGateMode,
-  isGitAutomationEnabled,
   getFailureRecoveryModel,
   getDefaultRoutingModel,
   selectModelForInvocation,
@@ -412,18 +411,6 @@ describe('getQualityGateMode', () => {
   it('should return advisory for advisory policy', () => {
     const ctx = mockContext({ pipeline: { migration: { qualityPolicy: 'advisory' } } });
     expect(getQualityGateMode(ctx)).toBe('advisory');
-  });
-});
-
-describe('isGitAutomationEnabled', () => {
-  it('should return false when git is not enabled', () => {
-    const ctx = mockContext();
-    expect(isGitAutomationEnabled(ctx)).toBe(false);
-  });
-
-  it('should return true when git.enabled is true', () => {
-    const ctx = mockContext({ target: { git: { enabled: true } } });
-    expect(isGitAutomationEnabled(ctx)).toBe(true);
   });
 });
 

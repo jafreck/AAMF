@@ -754,7 +754,6 @@ describe('Phase 3.5 -> Post-Contract Coalescing -> Schedule Report integration',
         maxLinesPerTask: 500,
         interfaceContracts: { enabled: true },
         migration: {
-          mode: 'sync-epoch',
           epochs: {
             levelsPerSync: 2,
             testEveryNEpochs: 1,

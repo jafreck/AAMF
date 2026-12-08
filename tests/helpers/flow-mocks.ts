@@ -4,8 +4,8 @@
  * Builds a complete MigrationFlowContext with sensible test defaults
  * and a FlowExecutionContext wrapper that step functions expect.
  */
-import { join } from 'node:path';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { mkdtemp, mkdir, realpath, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import pLimit from 'p-limit';
 import type { MigrationFlowContext } from '../../src/flow/context.js';
@@ -19,6 +19,7 @@ import { ReportGenerator } from '../../src/observability/report-generator.js';
 import { buildRuntimePaths } from '../../src/core/runtime-paths.js';
 import { ContextBuilder } from '../../src/agents/context-builder.js';
 import { ensureDir } from '../../src/util/fs.js';
+import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
 import { RoutingBudgetTracker } from '../../src/flow/steps/model-routing.js';
 import {
@@ -201,6 +202,8 @@ export async function writeE2eTestPlan(
 export interface FlowTestEnv {
   tempDir: string;
   progressDir: string;
+  operatorTargetDir: string;
+  nativeGit: NativeGitRun;
   ctx: MigrationFlowContext;
   flowCtx: FlowExecutionContext<MigrationFlowContext>;
   mockLauncher: MockAgentLauncher;
@@ -223,9 +226,26 @@ export async function setupFlowTest(
   launcherFn: (inv: AgentInvocation) => Promise<AgentResult>,
   configOverrides?: Parameters<typeof createMockConfig>[0],
 ): Promise<FlowTestEnv> {
-  const tempDir = await mkdtemp(join(tmpdir(), 'aamf-flow-test-'));
-  const config = createMockConfig({
+  const tempDir = await realpath(await mkdtemp(join(tmpdir(), 'aamf-flow-test-')));
+  const rawOperatorTargetDir =
+    !configOverrides?.target?.outputPath || configOverrides.target.outputPath === '/tmp/target'
+      ? join(tempDir, 'target')
+      : configOverrides.target.outputPath;
+  await ensureDir(dirname(rawOperatorTargetDir));
+  const operatorTargetDir = join(await realpath(dirname(rawOperatorTargetDir)), basename(rawOperatorTargetDir));
+  const sourcePath =
+    !configOverrides?.source?.path || configOverrides.source.path === '/tmp/source'
+      ? join(tempDir, 'source')
+      : configOverrides.source.path;
+  if (sourcePath === join(tempDir, 'source')) {
+    await ensureDir(sourcePath);
+  }
+  const baseConfig = createMockConfig({
     ...configOverrides,
+    source: {
+      ...configOverrides?.source,
+      path: sourcePath,
+    },
     agent: {
       ...configOverrides?.agent,
       rateLimitBackoff: {
@@ -236,14 +256,11 @@ export async function setupFlowTest(
     },
     target: {
       ...configOverrides?.target,
-      outputPath:
-        !configOverrides?.target?.outputPath || configOverrides.target.outputPath === '/tmp/target'
-          ? join(tempDir, 'target')
-          : configOverrides.target.outputPath,
+      outputPath: operatorTargetDir,
     },
   });
   const logger = createSilentLogger(tempDir);
-  const paths = buildRuntimePaths(tempDir, config.projectName);
+  const paths = buildRuntimePaths(tempDir, baseConfig.projectName);
 
   // Create directory structure
   await ensureDir(paths.root);
@@ -256,6 +273,29 @@ export async function setupFlowTest(
   await ensureDir(paths.logsCommandsDir);
   await ensureDir(paths.reportsDir);
   await ensureDir(paths.reportsObservabilityDir);
+
+  const nativeGit = await NativeGitRun.open({
+    targetRoot: operatorTargetDir,
+    stateDir: paths.stateDir,
+    projectName: baseConfig.projectName,
+    ...baseConfig.target.git,
+  }, false);
+  const config = {
+    ...baseConfig,
+    target: {
+      ...baseConfig.target,
+      outputPath: nativeGit.controlDir,
+    },
+  };
+  const targetChanges = new TargetChangeSetManager(
+    nativeGit.controlDir,
+    paths.stateDir,
+    logger,
+    config.languages,
+    nativeGit,
+  );
+  const verified = await nativeGit.verified();
+  await targetChanges.materializeTreeToDirectory(verified.tree, nativeGit.controlDir, verified.commit);
 
   const checkpoint = new CheckpointManager(paths.root, logger);
   await checkpoint.load(config.projectName);
@@ -288,7 +328,7 @@ export async function setupFlowTest(
     contextBuilder,
     buildLimiter: pLimit(1),
     gitLimiter: pLimit(1),
-    targetChanges: new TargetChangeSetManager(config.target.outputPath, paths.stateDir, logger),
+    targetChanges,
     terminateActiveProcesses: async () => undefined,
     kbServer: undefined,
     embedder: undefined,
@@ -320,7 +360,31 @@ export async function setupFlowTest(
     await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
   };
 
-  return { tempDir, progressDir: paths.root, ctx, flowCtx, mockLauncher, logger, checkpoint, progress, cleanup };
+  return { tempDir, progressDir: paths.root, operatorTargetDir, nativeGit, ctx, flowCtx, mockLauncher, logger, checkpoint, progress, cleanup };
+}
+
+/**
+ * Publish seeded files currently present in `env.ctx.config.target.outputPath`
+ * onto the native Git verified branch so subsequent transactions see them as
+ * part of the verified baseline.
+ */
+export async function commitBaselineTargetFiles(env: FlowTestEnv, scopeId = 'test-seed-baseline'): Promise<void> {
+  const tree = await env.ctx.targetChanges.captureSnapshotTree();
+  const verified = await env.nativeGit.verified();
+  if (tree === verified.tree) return;
+  const entry = await env.ctx.targetChanges.begin(scopeId, { taskIds: [] });
+  const accepted = {
+    ...entry,
+    status: 'accepted' as const,
+    baselineTree: verified.tree,
+    candidateTree: tree,
+    changedPaths: (await env.ctx.targetChanges.diffTrees(verified.tree, tree)).allChanged,
+    publication: { required: true, commitMessage: `test: ${scopeId}`, allowEmpty: false },
+  };
+  delete accepted.targetPath;
+  const commit = await env.nativeGit.publishVerified(accepted);
+  await env.nativeGit.attachWorktree(env.nativeGit.controlDir, tree, commit);
+  await env.ctx.targetChanges.release(scopeId);
 }
 
 /**

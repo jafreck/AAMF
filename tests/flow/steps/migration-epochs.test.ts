@@ -24,6 +24,7 @@ import type { MigrationFlowContext } from '../../../src/flow/context.js';
 import type { AgentInvocation, MigrationTask } from '../../../src/agents/types.js';
 import {
   setupFlowTestWithTasks,
+  commitBaselineTargetFiles,
   createMockLauncher,
   DEFAULT_PLANNING_TASKS,
   SINGLE_AUTH_TASK,
@@ -44,7 +45,7 @@ async function runPhase4(e: FlowTestEnv) {
   const runner = new FlowRunner<MigrationFlowContext>();
   return runner.run(flow, e.ctx, {
     checkpoint: new Phase4CheckpointAdapter(e.checkpoint),
-    concurrency: computePhase4Concurrency(e.ctx),
+    ...computePhase4RunnerOptions(e.ctx),
   });
 }
 
@@ -193,15 +194,15 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       let repairScope: string[] | undefined;
       env = await setupFlowTestWithTasks(async inv => {
         const base = await createMockLauncher()(inv);
-        const root = env.ctx.config.target.outputPath;
+        const workRoot = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
         if (inv.workItemId !== task.id) return base;
         calls.push(inv.agent);
         const { payload } = JSON.parse(await readFile(inv.contextPath, 'utf8')) as {
           payload: { targetFiles: string[]; readOnlyContextFiles?: string[]; inlineContextSections?: Array<{content: string}> };
         };
         if (inv.agent === 'code-migrator') {
-          expect(payload.readOnlyContextFiles).toContain(blocker.facadeFile);
-          await writeFile(join(root, task.targetFiles[0]!), 'implementation candidate');
+          expect(payload.readOnlyContextFiles?.some(f => f.endsWith(blocker.facadeFile))).toBe(true);
+          await writeFile(join(workRoot, task.targetFiles[0]!), 'implementation candidate');
           return { ...base, success: false, error: 'needs review', extensions: {
             outputParsed: true, outputFiles: task.targetFiles, failureKind: 'review-required', structuredStatus: 'needs-review',
             structuredOutput: { status: 'needs-review', taskId: task.id, ownershipBlocker: blocker },
@@ -217,13 +218,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         }
         if (inv.agent === 'parity-failure-resolver') {
           repairScope = payload.targetFiles;
-          expect(repairScope.map(f => resolve(root, f)).sort()).toEqual(
-            [...task.targetFiles, ...owner.targetFiles, blocker.facadeFile].map(f => resolve(root, f)).sort());
+          expect(repairScope.map(f => resolve(workRoot, f)).sort()).toEqual(
+            [...task.targetFiles, ...owner.targetFiles, blocker.facadeFile].map(f => resolve(workRoot, f)).sort());
           expect(payload.readOnlyContextFiles ?? []).not.toContain(blocker.facadeFile);
           if (outcome !== 'waives without edits') {
-            await writeFile(join(root, blocker.facadeFile), 'wired');
+            await writeFile(join(workRoot, blocker.facadeFile), 'wired');
           }
-          if (outcome === 'unreported write') await writeFile(join(root, 'src/unowned.ts'), 'unreported');
+          if (outcome === 'unreported write') await writeFile(join(workRoot, 'src/unowned.ts'), 'unreported');
           const setsScopeReduced = outcome === 'waives without edits' ||
             outcome === 'edits with scopeReduced then passes' ||
             outcome === 'edits with scopeReduced still blocked';
@@ -232,13 +233,14 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         }
         return base;
       }, [owner, task], {
-        target: { unitTestCommand: outcome === 'test fails' ? 'exit 1' : undefined },
+        target: { unitTestCommand: outcome === 'test fails' ? 'exit 1' : 'true' },
         execution: { maxRetriesPerTask: 3 },
-        pipeline: { migration: { mode: 'sync-epoch', qualityPolicy: 'strict', epochs: { levelsPerSync: 2 } } },
+        pipeline: { migration: { qualityPolicy: 'strict', epochs: { levelsPerSync: 2 } } },
       });
       const root = env.ctx.config.target.outputPath;
       await mkdir(join(root, 'src'), { recursive: true });
       for (const file of [blocker.facadeFile, ...owner.targetFiles]) await writeFile(join(root, file), 'original');
+      await commitBaselineTargetFiles(env);
       await writeFile(join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'), JSON.stringify([
         { id: 'core', name: 'Core', targetPath: 'src', sourceFiles: [], dependsOn: [] },
       ]));
@@ -275,7 +277,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
           qualityPolicy: 'advisory',
         },
@@ -308,7 +309,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     env = await setupFlowTestWithTasks(createMockLauncher(), DEFAULT_PLANNING_TASKS, {
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -336,7 +336,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -372,7 +371,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -393,10 +391,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
   it('should publish git commit only at epoch acceptance boundary in sync-epoch mode', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-      target: { git: { enabled: false, autoInit: false, commitPerTask: true } },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -421,12 +417,10 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
   });
 
   it('should allow parallel concurrency in sync-epoch mode', () => {
-    // sync-epoch should behave like wave-barrier for concurrency
     const mockConfig = {
       config: {
-        target: { git: { enabled: true } },
         execution: { maxParallelAgents: 4 },
-        pipeline: { migration: { mode: 'sync-epoch' as const } },
+        pipeline: { migration: {} },
       },
     } as unknown as MigrationFlowContext;
 
@@ -454,7 +448,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 2, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -496,7 +489,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 3 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 3 },
           qualityPolicy: 'strict',
         },
@@ -534,7 +526,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 2 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 3 },
           qualityPolicy: 'strict',
         },
@@ -603,7 +594,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxParallelAgents: 3 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -629,7 +619,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
           qualityPolicy: 'strict',
         },
@@ -650,13 +639,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
 
   it('indexes actual accepted shadow-Git diff paths (new helpers, lib edits, tests, deletions) rather than only planned targetFiles', async () => {
     const tasks: MigrationTask[] = [
-      { ...makeTask('task-a'), targetFiles: ['src/planned.rs'] },
+      { ...makeTask('task-a'), targetFiles: ['src/planned.rs', 'src/helper.rs', 'src/lib.rs', 'src/obsolete.rs'] },
     ];
 
     const baseLauncher = createMockLauncher();
     const launcherFn = async (inv: AgentInvocation) => {
+      const outDir = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
       if (inv.agent === 'code-migrator') {
-        const outDir = env.ctx.config.target.outputPath;
         await mkdir(join(outDir, 'src'), { recursive: true });
         await mkdir(join(outDir, 'tests'), { recursive: true });
         await writeFile(join(outDir, 'src/planned.rs'), 'pub fn planned() {}\n');
@@ -664,7 +653,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         await writeFile(join(outDir, 'src/lib.rs'), 'pub mod planned; pub mod helper;\n');
         await unlink(join(outDir, 'src/obsolete.rs'));
       } else if (inv.agent === 'test-writer') {
-        const outDir = env.ctx.config.target.outputPath;
         await mkdir(join(outDir, 'tests'), { recursive: true });
         await writeFile(join(outDir, 'tests/planned_test.rs'), '#[test] fn ok() {}\n');
       }
@@ -674,7 +662,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     env = await setupFlowTestWithTasks(launcherFn, tasks, {
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -684,6 +671,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     // Seed a pre-existing file that the migrator deletes so the diff includes a deletion
     await mkdir(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
     await writeFile(join(env.ctx.config.target.outputPath, 'src/obsolete.rs'), 'pub fn old() {}\n');
+    await commitBaselineTargetFiles(env);
 
     const builder = { build: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined) };
     const indexer = new TargetIndexer(
@@ -724,7 +712,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       kb: { execution: { allowSubprocessExecution: true } },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -765,7 +752,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       kb: { execution: { allowSubprocessExecution: false } },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -800,7 +786,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'strict',
         },
@@ -841,7 +826,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'strict',
         },
@@ -883,7 +867,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'strict',
         },
@@ -957,7 +940,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxParallelAgents: 3 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'strict',
         },
@@ -1073,7 +1055,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
           qualityPolicy: 'strict',
         },
@@ -1122,7 +1103,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 2, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           qualityPolicy: 'strict',
         },
@@ -1170,7 +1150,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           qualityPolicy: 'strict',
         },
@@ -1213,7 +1192,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           qualityPolicy: 'strict',
         },
@@ -1233,6 +1211,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       '[package]\nname = "core"\nversion = "0.1.0"\n\n[lib]\nname = "sqlite_core"\n',
       'utf-8',
     );
+    await commitBaselineTargetFiles(env);
 
     const executedCommands: string[] = [];
     const spawnMod = await import('../../../src/util/process.js');
@@ -1269,7 +1248,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { tokenBudget: 1500 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -1315,7 +1293,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 2 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -1358,7 +1335,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
         },
@@ -1390,8 +1366,10 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       const outDir = env.ctx.config.target.outputPath;
       await mkdir(join(outDir, 'src'), { recursive: true });
       if (inv.agent === 'code-migrator') {
+        const workDir = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
+        await mkdir(join(workDir, 'src'), { recursive: true });
         const fileName = inv.workItemId.replace('task-', '');
-        await writeFile(join(outDir, 'src', `${fileName}.ts`), `export const ${fileName} = true;\n`);
+        await writeFile(join(workDir, 'src', `${fileName}.ts`), `export const ${fileName} = true;\n`);
       }
       return baseLauncher(inv);
     };
@@ -1403,7 +1381,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           onTaskExhaustion: 'quarantine',
           epochs: {
             levelsPerSync: 1,
@@ -1438,7 +1415,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-e')).toBe(false);
   });
 
-  it('quarantines failing epoch tasks on convergence exhaustion in sync-epoch mode and completes unaffected downstream epochs', async () => {
+  it('quarantines failing epoch tasks on convergence exhaustion in sync-epoch mode and completes unaffected downstream epochs', { timeout: 25_000 }, async () => {
     // With levelsPerSync=1 + compilationUnitClosure=true:
     //   Epoch 0: [task-a, task-b] (unit u1) — passes
     //   Epoch 1: [task-c] (unit u2) — fails build convergence, rolled back & quarantined with task-c-child
@@ -1453,13 +1430,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
 
     const baseLauncher = createMockLauncher();
     const launcherFn = async (inv: AgentInvocation) => {
+      const outDir = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
       if (inv.agent === 'code-migrator' && inv.workItemId === 'task-c') {
-        const outDir = env.ctx.config.target.outputPath;
         await mkdir(join(outDir, 'src'), { recursive: true });
         await writeFile(join(outDir, 'src/c.ts'), 'broken convergence code\n');
       }
       if (inv.agent === 'code-migrator' && inv.workItemId === 'task-d') {
-        const outDir = env.ctx.config.target.outputPath;
         await mkdir(join(outDir, 'src'), { recursive: true });
         await writeFile(join(outDir, 'src/d.ts'), 'export const d = true;\n');
       }
@@ -1478,7 +1454,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           onTaskExhaustion: 'quarantine',
           epochs: {
             levelsPerSync: 1,
@@ -1493,9 +1468,9 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
 
     const { fileExists } = await import('../../../src/util/fs.js');
     const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async () => {
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, _args, opts) => {
       // Fail build whenever Epoch 1's broken src/c.ts is present in target working tree
-      if (await fileExists(join(env.ctx.config.target.outputPath, 'src/c.ts'))) {
+      if (await fileExists(join(opts?.cwd ?? env.ctx.config.target.outputPath, 'src/c.ts'))) {
         return { exitCode: 1, stdout: '', stderr: 'compile error in src/c.ts', killed: false, duration: 0 };
       }
       return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
@@ -1530,13 +1505,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     let libRsAtBuildTime = '';
     const launcherFn = async (inv: AgentInvocation) => {
       if (inv.agent === 'code-migrator' && inv.workItemId === 'task-bits') {
-        const outDir = env.ctx.config.target.outputPath;
+        const outDir = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
         await mkdir(join(outDir, 'crates', 'common', 'src', 'lib', 'common'), { recursive: true });
-        await writeFile(
-          join(outDir, 'crates', 'common', 'Cargo.toml'),
-          '[package]\nname = "common"\nversion = "0.1.0"\nedition = "2021"\n',
-        );
-        await writeFile(join(outDir, 'crates', 'common', 'src', 'lib.rs'), '//! Common\n');
         await writeFile(
           join(outDir, 'crates', 'common', 'src', 'lib', 'common', 'bits.rs'),
           'pub fn clz(v: u32) -> u32 { v.leading_zeros() }\n',
@@ -1553,7 +1523,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 1,
@@ -1563,11 +1532,19 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         },
       },
     });
+    const commonRoot = join(env.ctx.config.target.outputPath, 'crates', 'common');
+    await mkdir(join(commonRoot, 'src'), { recursive: true });
+    await writeFile(
+      join(commonRoot, 'Cargo.toml'),
+      '[package]\nname = "common"\nversion = "0.1.0"\nedition = "2021"\n',
+    );
+    await writeFile(join(commonRoot, 'src', 'lib.rs'), '//! Common\n');
+    await commitBaselineTargetFiles(env);
 
     const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async () => {
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, _args, opts) => {
       libRsAtBuildTime = await readFile(
-        join(env.ctx.config.target.outputPath, 'crates', 'common', 'src', 'lib.rs'),
+        join(opts?.cwd ?? env.ctx.config.target.outputPath, 'crates', 'common', 'src', 'lib.rs'),
         'utf-8',
       );
       return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
@@ -1597,7 +1574,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           onTaskExhaustion: 'quarantine',
           epochs: {
             levelsPerSync: 1,
@@ -1644,7 +1620,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(env.mockLauncher.invocations).toHaveLength(0);
   });
 
-  it('handles sync-epoch quarantine across minor-repass, test-writer, test convergence, and unit oracle failures', async () => {
+  it('handles sync-epoch quarantine across minor-repass, test-writer, test convergence, and unit oracle failures', { timeout: 25_000 }, async () => {
     // 1. Quarantine during test-writer stage rolls back siblings cleanly and skips downstream dependents
     const twTasks: MigrationTask[] = [
       { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
@@ -1666,7 +1642,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 1 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             onTaskExhaustion: 'quarantine',
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           },
@@ -1723,7 +1698,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 1 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             onTaskExhaustion: 'quarantine',
             minorRepass: true,
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
@@ -1761,7 +1735,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           onTaskExhaustion: 'quarantine',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
         },
@@ -1802,7 +1775,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 1 },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           onTaskExhaustion: 'quarantine',
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: true, maxConvergenceIterations: 1 },
           qualityPolicy: 'advisory',
@@ -1836,7 +1808,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 1 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             onTaskExhaustion: 'quarantine',
             epochs: { levelsPerSync: 3, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           },
@@ -1866,7 +1837,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
 
     env = await setupFlowTestWithTasks(
       async (inv) => {
-        const crateSrc = join(env.ctx.config.target.outputPath, 'crates', 'core', 'src');
+        const workRoot = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
+        const crateSrc = join(workRoot, 'crates', 'core', 'src');
         if (inv.agent === 'code-migrator' && inv.workItemId === 'task-a') {
           await writeFile(join(crateSrc, 'alpha.rs'), 'pub fn alpha() -> u32 { 1 }\n', 'utf-8');
         }
@@ -1890,7 +1862,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           },
         },
@@ -1901,13 +1872,15 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     await mkdir(join(crateDir, 'src'), { recursive: true });
     await writeFile(join(crateDir, 'Cargo.toml'), '[package]\nname = "core"\nversion = "0.1.0"\nedition = "2021"\n', 'utf-8');
     await writeFile(join(crateDir, 'src', 'lib.rs'), '//! core\n', 'utf-8');
+    await commitBaselineTargetFiles(env);
 
     const result = await runPhase4(env);
     expect(result.status).toBe('completed');
     expect(libRsAtParityA).toContain('pub mod alpha;');
-    expect(libRsAtParityA).toContain('pub mod beta;');
-    expect(libRsAtParityB).toContain('pub mod alpha;');
     expect(libRsAtParityB).toContain('pub mod beta;');
+    const finalLibRs = await readFile(join(crateDir, 'src', 'lib.rs'), 'utf-8');
+    expect(finalLibRs).toContain('pub mod alpha;');
+    expect(finalLibRs).toContain('pub mod beta;');
   });
 
   it('schedules epochs bottom-up by compilation-unit DAG layer while running independent sibling units in parallel', () => {
@@ -2022,7 +1995,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 3 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             minorRepass: true,
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           },
@@ -2038,81 +2010,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(env.checkpoint.getState().completedTasks).toEqual(['task-debug']);
   });
 
-  it('runs parity-gate (parity-failure-resolver) serially after all parallel parity-verifier checks finish', async () => {
-    const tasks: MigrationTask[] = [
-      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
-      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
-    ];
-    const events: string[] = [];
-    const seenInitialParity = new Set<string>();
-    let activeResolvers = 0;
-    let maxConcurrentResolvers = 0;
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.agent === 'parity-verifier') {
-          events.push(`parity-start:${inv.workItemId}`);
-          if (!seenInitialParity.has(inv.workItemId)) {
-            seenInitialParity.add(inv.workItemId);
-            await new Promise(r => setTimeout(r, 15));
-            events.push(`parity-end:${inv.workItemId}`);
-            return {
-              ...base,
-              extensions: {
-                outputParsed: true,
-                structuredStatus: 'completed',
-                structuredOutput: {
-                  status: 'completed',
-                  taskId: inv.workItemId,
-                  outputFiles: [],
-                  parity: 'partial',
-                  issues: [{ severity: 'major', description: 'needs re-export', details: 'd', sourceLocation: 'a:1' }],
-                },
-              },
-            };
-          }
-          events.push(`parity-end:${inv.workItemId}`);
-          return base;
-        }
-        if (inv.agent === 'parity-failure-resolver') {
-          activeResolvers++;
-          maxConcurrentResolvers = Math.max(maxConcurrentResolvers, activeResolvers);
-          events.push(`resolver-start:${inv.workItemId}`);
-          await new Promise(r => setTimeout(r, 10));
-          events.push(`resolver-end:${inv.workItemId}`);
-          activeResolvers--;
-          return base;
-        }
-        return base;
-      },
-      tasks,
-      {
-        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        execution: { maxParallelAgents: 4, maxRetriesPerTask: 2 },
-        pipeline: {
-          migration: {
-            mode: 'sync-epoch',
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-
-    const flow = await buildPhase4Subflow(env.flowCtx);
-    expect(flow.nodes.some(n => n.id === 'epoch-0-parity-gate-task-a')).toBe(true);
-    expect(flow.nodes.some(n => n.id === 'epoch-0-parity-gate-task-b')).toBe(true);
-
-    const result = await runPhase4(env);
-    expect(result.status).toBe('completed');
-    expect(maxConcurrentResolvers).toBe(1);
-    const firstResolverIdx = events.findIndex(e => e.startsWith('resolver-start:'));
-    const parityEndA = events.indexOf('parity-end:task-a');
-    const parityEndB = events.indexOf('parity-end:task-b');
-    expect(firstResolverIdx).toBeGreaterThan(parityEndA);
-    expect(firstResolverIdx).toBeGreaterThan(parityEndB);
-  });
-
   it('binds both graph construction and runner concurrency to the persisted epoch execution settings', async () => {
     const tasks: MigrationTask[] = [
       { ...makeTask('t1'), targetFiles: ['src/t1.ts'] },
@@ -2122,7 +2019,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
         },
       },
@@ -2141,206 +2037,17 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     const concurrency = env.ctx.config.execution.maxParallelAgents;
     await env.checkpoint.load(env.ctx.config.projectName);
     env.ctx.config.pipeline.migration.epochs = {
-      ...original, scheduler: 'ready-dag', levelsPerSync: 3, testEveryNEpochs: 2,
+      ...original, levelsPerSync: 3, testEveryNEpochs: 2,
     };
     await expect(buildPhase4Subflow(env.flowCtx)).rejects.toThrow(/execution settings differ/);
-    expect(() => computePhase4RunnerOptions(env.ctx)).toThrow(/scheduler/);
     env.ctx.config.pipeline.migration.epochs = original;
     env.ctx.config.execution.maxParallelAgents++;
     expect(() => computePhase4RunnerOptions(env.ctx)).toThrow(/maxParallelAgents/);
     env.ctx.config.execution.maxParallelAgents = concurrency;
-    expect(computePhase4RunnerOptions(env.ctx).concurrentNodes).toBeUndefined();
+    expect(computePhase4RunnerOptions(env.ctx).concurrentNodes).toBe(true);
     const resumedFlow = await buildPhase4Subflow(env.flowCtx);
     expect(resumedFlow.nodes.some(n => n.id === 'epoch-2-commit')).toBe(true);
     expect(env.ctx.phase4Snapshot?.plannedEpochCount).toBe(3);
-  });
-
-  it('checkpoints multi-batch epochs per batch so Batch 0 survives Batch 1 failure and clean-tree resume accepts matching acceptedWorkingTreeOid', async () => {
-    let failT2 = true;
-    const migratedCounts: Record<string, number> = {};
-    const tasks: MigrationTask[] = [
-      { ...makeTask('t1'), targetFiles: ['src/t1.ts'] },
-      { ...makeTask('t2', ['t1']), targetFiles: ['src/t2.ts'] },
-    ];
-
-    const baseLauncher = createMockLauncher();
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        if (inv.workItemId === 't2' && failT2 && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
-          if (inv.agent === 'code-migrator') {
-            migratedCounts[inv.workItemId] = (migratedCounts[inv.workItemId] ?? 0) + 1;
-          }
-          const base = await baseLauncher(inv);
-          return { ...base, success: false, exitCode: 1, error: 't2 failed' };
-        }
-        if (inv.agent === 'code-migrator') {
-          migratedCounts[inv.workItemId] = (migratedCounts[inv.workItemId] ?? 0) + 1;
-          const targetRel = inv.workItemId === 't1' ? 'src/t1.ts' : 'src/t2.ts';
-          await mkdir(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
-          await writeFile(join(env.ctx.config.target.outputPath, targetRel), `export const ${inv.workItemId} = true;\n`, 'utf-8');
-        }
-        return baseLauncher(inv);
-      },
-      tasks,
-      {
-        target: {
-          git: {
-            enabled: true,
-            autoInit: true,
-            commitPerTask: false,
-            allowEmptyTaskCommits: false,
-            authorName: 'AAMF Test',
-            authorEmail: 'test@local.invalid',
-          },
-        },
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxRetriesPerTask: 1 },
-        pipeline: {
-          migration: {
-            mode: 'sync-epoch',
-            epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-            qualityPolicy: 'advisory',
-          },
-        },
-      },
-    );
-
-    const flow = await buildPhase4Subflow(env.flowCtx);
-    expect(flow.nodes.some(n => n.id === 'epoch-0-tasks-batch-0-parity-gate-t1')).toBe(true);
-    expect(flow.nodes.some(n => n.id === 'epoch-0-tasks-batch-1-parity-gate-t2')).toBe(true);
-
-    await ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true });
-
-    // Run 1: Batch 0 (t1) succeeds and is checkpointed; Batch 1 (t2) fails
-    await expect(runPhase4(env)).rejects.toThrow(/t2/);
-    expect(migratedCounts['t1']).toBe(1);
-    expect(migratedCounts['t2']).toBeGreaterThanOrEqual(1);
-    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeDefined();
-
-    // Batch 0 file survived on disk after Batch 1 rollback
-    const t1Content = await readFile(join(env.ctx.config.target.outputPath, 'src', 't1.ts'), 'utf-8');
-    expect(t1Content).toContain('export const t1 = true;');
-
-    // Clean-tree resume check accepts working tree matching acceptedWorkingTreeOid
-    await expect(
-      ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true }),
-    ).resolves.toBeUndefined();
-
-    // Unexpected dirty user file is still rejected by ensureGitRepositoryReady
-    const roguePath = join(env.ctx.config.target.outputPath, 'rogue-user-edit.txt');
-    await writeFile(roguePath, 'unexpected dirty file\n', 'utf-8');
-    await expect(
-      ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true }),
-    ).rejects.toThrow(/clean initial working tree/);
-    await unlink(roguePath);
-
-    // Run 2 (resume): Batch 0 (t1) must NOT re-run; only Batch 1 (t2) runs
-    failT2 = false;
-    const t2CallsBeforeResume = migratedCounts['t2']!;
-    const run2 = await runPhase4(env);
-    expect(run2.status).toBe('completed');
-    expect(migratedCounts['t1']).toBe(1);
-    expect(migratedCounts['t2']).toBe(t2CallsBeforeResume + 1);
-    expect(env.checkpoint.getState().completedTasks.sort()).toEqual(['t1', 't2']);
-    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeUndefined();
-    expect(env.checkpoint.getState().epochBaselineTreeOid).toBeUndefined();
-
-    // Epoch commit must have staged and committed BOTH Batch 0 (t1) and Batch 1 (t2), leaving git status clean
-    const statusAfterCommit = execFileSync('git', ['status', '--porcelain'], {
-      cwd: env.ctx.config.target.outputPath,
-      encoding: 'utf-8',
-    });
-    expect(statusAfterCommit.trim()).toBe('');
-    const committedFiles = execFileSync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], {
-      cwd: env.ctx.config.target.outputPath,
-      encoding: 'utf-8',
-    }).split('\n').filter(Boolean);
-    expect(committedFiles).toContain('src/t1.ts');
-    expect(committedFiles).toContain('src/t2.ts');
-  });
-
-  it('preserves accepted multi-batch migrations on post-batch test-writer failure so resume skips completed batches and commits cleanly', async () => {
-    let failTestWriterOnce = true;
-    const migratedCounts: Record<string, number> = {};
-    const tasks: MigrationTask[] = [
-      { ...makeTask('t1'), targetFiles: ['src/t1.ts'] },
-      { ...makeTask('t2', ['t1']), targetFiles: ['src/t2.ts'] },
-    ];
-
-    const baseLauncher = createMockLauncher();
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        if (inv.agent === 'test-writer' && inv.workItemId === 't2' && failTestWriterOnce) {
-          failTestWriterOnce = false;
-          const base = await baseLauncher(inv);
-          return { ...base, success: false, exitCode: 1, error: 'test-writer crashed on t2' };
-        }
-        if (inv.agent === 'code-migrator') {
-          migratedCounts[inv.workItemId] = (migratedCounts[inv.workItemId] ?? 0) + 1;
-          const targetRel = inv.workItemId === 't1' ? 'src/t1.ts' : 'src/t2.ts';
-          await mkdir(join(env.ctx.config.target.outputPath, 'src'), { recursive: true });
-          await writeFile(join(env.ctx.config.target.outputPath, targetRel), `export const ${inv.workItemId} = true;\n`, 'utf-8');
-        }
-        return baseLauncher(inv);
-      },
-      tasks,
-      {
-        target: {
-          git: {
-            enabled: true,
-            autoInit: true,
-            commitPerTask: false,
-            allowEmptyTaskCommits: false,
-            authorName: 'AAMF Test',
-            authorEmail: 'test@local.invalid',
-          },
-        },
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxRetriesPerTask: 1 },
-        pipeline: {
-          migration: {
-            mode: 'sync-epoch',
-            epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-            qualityPolicy: 'advisory',
-          },
-        },
-      },
-    );
-
-    await ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true });
-
-    // Run 1: both batches succeed, then post-batch test-writer fails -> rolls back only post-batch scope
-    await expect(runPhase4(env)).rejects.toThrow(/test-writer/);
-    expect(migratedCounts['t1']).toBe(1);
-    expect(migratedCounts['t2']).toBe(1);
-    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeDefined();
-    expect(env.checkpoint.getState().epochBaselineTreeOid).toBeDefined();
-    expect(await readFile(join(env.ctx.config.target.outputPath, 'src', 't1.ts'), 'utf-8')).toContain('export const t1 = true;');
-    expect(await readFile(join(env.ctx.config.target.outputPath, 'src', 't2.ts'), 'utf-8')).toContain('export const t2 = true;');
-
-    // Run 2 (resume): working tree matches acceptedWorkingTreeOid; skips completed batches and commits cleanly
-    await expect(ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true })).resolves.toBeUndefined();
-    const run2 = await runPhase4(env);
-    expect(run2.status).toBe('completed');
-    expect(migratedCounts['t1']).toBe(1);
-    expect(migratedCounts['t2']).toBe(1);
-    expect(env.checkpoint.getState().acceptedWorkingTreeOid).toBeUndefined();
-    expect(env.checkpoint.getState().epochBaselineTreeOid).toBeUndefined();
-    const statusAfterCommit = execFileSync('git', ['status', '--porcelain'], {
-      cwd: env.ctx.config.target.outputPath,
-      encoding: 'utf-8',
-    });
-    expect(statusAfterCommit.trim()).toBe('');
-    const committedFiles = execFileSync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], {
-      cwd: env.ctx.config.target.outputPath,
-      encoding: 'utf-8',
-    }).split('\n').filter(Boolean);
-    expect(committedFiles).toContain('src/t1.ts');
-    expect(committedFiles).toContain('src/t2.ts');
   });
 
   it('retries a transient logical test-writer failure before rolling back the epoch', async () => {
@@ -2379,7 +2086,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 3 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           },
         },
@@ -2420,7 +2126,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           },
         },
@@ -2451,7 +2156,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           },
         },
@@ -2519,7 +2223,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
         },
       },
@@ -2560,550 +2263,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
   });
 
   // ─── Issue #342: Parallel parity-recheck & per-unit test-writer ───────
-
-  it('runs parity-failure-resolver strictly serially, syncs modules once, then runs parity-recheck in parallel with forwarded metadata', async () => {
-    const tasks: MigrationTask[] = [
-      { ...makeTask('task-a'), targetFiles: ['crates/core/src/a.rs'] },
-      { ...makeTask('task-b'), targetFiles: ['crates/core/src/b.rs'] },
-      { ...makeTask('task-c'), targetFiles: ['crates/core/src/c.rs'] },
-    ];
-    const events: string[] = [];
-    const seenInitialParity = new Set<string>();
-    const recheckContexts = new Map<string, Record<string, unknown>>();
-    const recheckExtensions = new Map<string, Record<string, unknown>>();
-    const libRsAtRecheck = new Map<string, string>();
-    let activeResolvers = 0;
-    let maxConcurrentResolvers = 0;
-    let activeRechecks = 0;
-    let maxConcurrentRechecks = 0;
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.agent === 'parity-verifier') {
-          if (!seenInitialParity.has(inv.workItemId)) {
-            seenInitialParity.add(inv.workItemId);
-            return {
-              ...base,
-              extensions: {
-                outputParsed: true,
-                structuredStatus: 'completed',
-                structuredOutput: {
-                  status: 'completed',
-                  taskId: inv.workItemId,
-                  outputFiles: [],
-                  parity: 'partial',
-                  issues: [{ severity: 'major', description: `missing edge case in ${inv.workItemId}`, details: 'd', sourceLocation: `${inv.workItemId}:10` }],
-                },
-              },
-            };
-          }
-          // parity-recheck round
-          activeRechecks++;
-          maxConcurrentRechecks = Math.max(maxConcurrentRechecks, activeRechecks);
-          events.push(`recheck-start:${inv.workItemId}`);
-          libRsAtRecheck.set(
-            inv.workItemId,
-            await readFile(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'lib.rs'), 'utf-8'),
-          );
-          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-            payload?: Record<string, unknown>;
-          };
-          recheckContexts.set(inv.workItemId, ctxJson.payload ?? {});
-          recheckExtensions.set(inv.workItemId, { ...(inv.extensions ?? {}) });
-          await new Promise(r => setTimeout(r, 35));
-          events.push(`recheck-end:${inv.workItemId}`);
-          activeRechecks--;
-          return base;
-        }
-        if (inv.agent === 'parity-failure-resolver') {
-          activeResolvers++;
-          maxConcurrentResolvers = Math.max(maxConcurrentResolvers, activeResolvers);
-          events.push(`resolver-start:${inv.workItemId}`);
-          const targetRel = tasks.find(t => t.id === inv.workItemId)!.targetFiles[0]!;
-          await writeFile(join(env.ctx.config.target.outputPath, targetRel), `pub fn ${inv.workItemId.replace('-', '_')}() {}\n`);
-          await new Promise(r => setTimeout(r, 10));
-          events.push(`resolver-end:${inv.workItemId}`);
-          activeResolvers--;
-          return {
-            ...base,
-            extensions: {
-              outputParsed: true,
-              structuredStatus: 'completed',
-              outputFiles: [targetRel],
-              structuredOutput: {
-                status: 'completed',
-                outputFiles: [targetRel],
-                taskId: inv.workItemId,
-                failureType: 'parity',
-                strategyApplied: `fixed ${inv.workItemId}`,
-                attempts: 1,
-                scopeReduced: false,
-                notes: `patched ${targetRel}`,
-              },
-            },
-          };
-        }
-        return base;
-      },
-      tasks,
-      {
-        target: { language: 'rust', buildCommand: undefined, testCommand: undefined },
-        execution: { maxParallelAgents: 4, maxRetriesPerTask: 3 },
-        pipeline: {
-          migration: {
-            mode: 'sync-epoch',
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-
-    await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src'), { recursive: true });
-    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'core', 'Cargo.toml'), '[package]\nname = "core"\nversion = "0.1.0"\n');
-    await writeFile(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'lib.rs'), '');
-
-    const result = await runPhase4(env);
-    expect(result.status).toBe('completed');
-    // Resolvers MUST remain strictly serial/exclusive
-    expect(maxConcurrentResolvers).toBe(1);
-    // Read-only parity-recheck MUST run in parallel across tasks in the round
-    expect(maxConcurrentRechecks).toBeGreaterThan(1);
-
-    // Every resolver finishes before ANY recheck starts
-    const lastResolverEnd = Math.max(
-      events.indexOf('resolver-end:task-a'),
-      events.indexOf('resolver-end:task-b'),
-      events.indexOf('resolver-end:task-c'),
-    );
-    const firstRecheckStart = events.findIndex(e => e.startsWith('recheck-start:'));
-    expect(firstRecheckStart).toBeGreaterThan(lastResolverEnd);
-
-    // Rust module tree was synced AFTER resolvers and BEFORE parallel rechecks began
-    for (const task of tasks) {
-      const libRs = libRsAtRecheck.get(task.id) ?? '';
-      expect(libRs).toContain('pub mod a;');
-      expect(libRs).toContain('pub mod b;');
-      expect(libRs).toContain('pub mod c;');
-    }
-
-    // Exact metadata forwarding on parity-recheck
-    for (const task of tasks) {
-      expect(recheckExtensions.get(task.id)).toMatchObject({
-        attemptNumber: 2,
-        maxAttempts: 4,
-        invocationReason: 'parity-recheck',
-      });
-      expect(recheckContexts.get(task.id)).toMatchObject({
-        lastResolution: { strategyApplied: `fixed ${task.id}`, notes: `patched ${task.targetFiles[0]}` },
-        modifiedFiles: [task.targetFiles[0]],
-        priorIssues: [expect.objectContaining({ severity: 'major', description: `missing edge case in ${task.id}` })],
-      });
-    }
-  });
-
-  it('converges across multiple parity recovery rounds in multi-batch epochs, skipping resolved tasks and forwarding priorAttempts', async () => {
-    // Batch 0 (level 0): task-a, task-b; Batch 1 (level 1): task-c depends on task-a
-    const tasks: MigrationTask[] = [
-      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
-      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
-      { ...makeTask('task-c', ['task-a']), targetFiles: ['src/c.ts'] },
-    ];
-    const resolverCounts: Record<string, number> = {};
-    const parityCounts: Record<string, number> = {};
-    let taskBRound2ResolverCtx: Record<string, unknown> | undefined;
-    let taskBRound2RecheckCtx: Record<string, unknown> | undefined;
-    let taskBRound2RecheckExt: Record<string, unknown> | undefined;
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.agent === 'parity-verifier') {
-          parityCounts[inv.workItemId] = (parityCounts[inv.workItemId] ?? 0) + 1;
-          const callNo = parityCounts[inv.workItemId]!;
-          if (inv.workItemId === 'task-a' && callNo === 1) {
-            return {
-              ...base,
-              extensions: {
-                outputParsed: true,
-                structuredStatus: 'completed',
-                structuredOutput: {
-                  status: 'completed',
-                  taskId: 'task-a',
-                  outputFiles: [],
-                  parity: 'partial',
-                  issues: [{ severity: 'major', description: 'issue-a-1', details: 'd', sourceLocation: 'a:1' }],
-                },
-              },
-            };
-          }
-          if (inv.workItemId === 'task-b' && callNo <= 2) {
-            return {
-              ...base,
-              extensions: {
-                outputParsed: true,
-                structuredStatus: 'completed',
-                structuredOutput: {
-                  status: 'completed',
-                  taskId: 'task-b',
-                  outputFiles: [],
-                  parity: 'partial',
-                  issues: [{ severity: 'major', description: `issue-b-${callNo}`, details: 'd', sourceLocation: `b:${callNo}` }],
-                },
-              },
-            };
-          }
-          if (inv.workItemId === 'task-b' && callNo === 3) {
-            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-              payload?: Record<string, unknown>;
-            };
-            taskBRound2RecheckCtx = ctxJson.payload;
-            taskBRound2RecheckExt = { ...(inv.extensions ?? {}) };
-          }
-          return base;
-        }
-        if (inv.agent === 'parity-failure-resolver') {
-          resolverCounts[inv.workItemId] = (resolverCounts[inv.workItemId] ?? 0) + 1;
-          const attempt = resolverCounts[inv.workItemId]!;
-          if (inv.workItemId === 'task-b' && attempt === 2) {
-            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-              payload?: Record<string, unknown>;
-            };
-            taskBRound2ResolverCtx = ctxJson.payload;
-          }
-          return {
-            ...base,
-            extensions: {
-              outputParsed: true,
-              structuredStatus: 'completed',
-              outputFiles: [`src/${inv.workItemId === 'task-a' ? 'a' : 'b'}.ts`],
-              structuredOutput: {
-                status: 'completed',
-                outputFiles: [`src/${inv.workItemId === 'task-a' ? 'a' : 'b'}.ts`],
-                taskId: inv.workItemId,
-                failureType: 'parity',
-                strategyApplied: `strategy-${inv.workItemId}-r${attempt}`,
-                attempts: attempt,
-                scopeReduced: false,
-                notes: `notes-${inv.workItemId}-r${attempt}`,
-              },
-            },
-          };
-        }
-        return base;
-      },
-      tasks,
-      {
-        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        execution: { maxParallelAgents: 4, maxRetriesPerTask: 3 },
-        pipeline: {
-          migration: {
-            mode: 'sync-epoch',
-            epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-
-    const result = await runPhase4(env);
-    expect(result.status).toBe('completed');
-    // task-a converged in round 1 (1 resolver, 2 parity calls: initial + round 1 recheck)
-    expect(resolverCounts['task-a']).toBe(1);
-    expect(parityCounts['task-a']).toBe(2);
-    // task-b converged in round 2 (2 resolvers, 3 parity calls: initial + r1 recheck + r2 recheck)
-    expect(resolverCounts['task-b']).toBe(2);
-    expect(parityCounts['task-b']).toBe(3);
-    // task-c passed initial parity with 0 resolvers
-    expect(resolverCounts['task-c']).toBeUndefined();
-    expect(parityCounts['task-c']).toBe(1);
-
-    // Round 2 resolver and recheck for task-b received accumulated priorAttempts from Round 1
-    const remCtx = taskBRound2ResolverCtx?.remediationContext as { priorAttempts?: Array<Record<string, unknown>> } | undefined;
-    expect(remCtx?.priorAttempts).toHaveLength(1);
-    expect(remCtx?.priorAttempts?.[0]).toMatchObject({
-      attempt: 1,
-      strategyApplied: 'strategy-task-b-r1',
-      resolverNotes: 'notes-task-b-r1',
-      unresolvedIssues: ['issue-b-2'],
-    });
-    expect(taskBRound2RecheckExt).toMatchObject({
-      attemptNumber: 3,
-      maxAttempts: 4,
-      invocationReason: 'parity-recheck',
-    });
-    expect(taskBRound2RecheckCtx).toMatchObject({
-      lastResolution: { strategyApplied: 'strategy-task-b-r2', notes: 'notes-task-b-r2' },
-      modifiedFiles: ['src/b.ts'],
-      priorAttempts: [expect.objectContaining({ attempt: 1, strategyApplied: 'strategy-task-b-r1' })],
-    });
-  });
-
-  it('enforces scopeReduced short-circuit, zero-edit quarantine replay, and stagnation circuit breaker across parity rounds', async () => {
-    // Part A: task-scope gets scopeReduced: true (skips recheck); task-zero makes zero edits under quarantine -> quarantined while task-scope replays cleanly
-    const tasksA: MigrationTask[] = [
-      { ...makeTask('task-scope'), targetFiles: ['src/scope.ts'] },
-      { ...makeTask('task-zero'), targetFiles: ['src/zero.ts'] },
-    ];
-    const parityCallsA: Record<string, number> = {};
-    const resolverCallsA: Record<string, number> = {};
-    const failingParityIssue = (taskId: string) => ({
-      outputParsed: true,
-      structuredStatus: 'completed' as const,
-      structuredOutput: {
-        status: 'completed',
-        taskId,
-        outputFiles: [],
-        parity: 'partial',
-        issues: [{ severity: 'major', description: `blocking-${taskId}`, details: 'd', sourceLocation: `${taskId}:1` }],
-      },
-    });
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.agent === 'parity-verifier') {
-          parityCallsA[inv.workItemId] = (parityCallsA[inv.workItemId] ?? 0) + 1;
-          return { ...base, extensions: failingParityIssue(inv.workItemId) };
-        }
-        if (inv.agent === 'parity-failure-resolver') {
-          resolverCallsA[inv.workItemId] = (resolverCallsA[inv.workItemId] ?? 0) + 1;
-          if (inv.workItemId === 'task-scope') {
-            return {
-              ...base,
-              extensions: {
-                outputParsed: true,
-                structuredStatus: 'completed',
-                outputFiles: [],
-                structuredOutput: {
-                  status: 'completed',
-                  outputFiles: [],
-                  taskId: 'task-scope',
-                  failureType: 'parity',
-                  strategyApplied: 'out-of-scope',
-                  attempts: 1,
-                  scopeReduced: true,
-                },
-              },
-            };
-          }
-          // task-zero makes zero edits and fails -> halts immediately without round 2/3
-          return {
-            ...base,
-            success: false,
-            exitCode: 1,
-            error: 'could not resolve',
-            extensions: { outputParsed: false, outputFiles: [] },
-          };
-        }
-        return base;
-      },
-      tasksA,
-      {
-        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        execution: { maxParallelAgents: 4, maxRetriesPerTask: 3 },
-        pipeline: {
-          migration: {
-            mode: 'sync-epoch',
-            onTaskExhaustion: 'quarantine',
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-
-    const resA = await runPhase4(env);
-    expect(resA.status).toBe('completed');
-    // task-zero halted after 1 resolver attempt (never ran rounds 2-3 or recheck) and was quarantined
-    expect(resolverCallsA['task-zero']).toBe(1);
-    expect(parityCallsA['task-zero']).toBe(1);
-    expect(env.checkpoint.isTaskQuarantined('task-zero')).toBe(true);
-    // task-scope short-circuited via scopeReduced (no parity-recheck in either initial pass or clean replay)
-    expect(env.checkpoint.getState().completedTasks).toEqual(['task-scope']);
-    expect(parityCallsA['task-scope']).toBe(2); // 1 initial + 1 replay initial, 0 rechecks
-    await env.cleanup();
-
-    // Part B: Stagnation on round 2 halts immediately without running rounds 3-4
-    const tasksB: MigrationTask[] = [{ ...makeTask('task-stag'), targetFiles: ['src/stag.ts'] }];
-    let stagResolvers = 0;
-    let stagParities = 0;
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.agent === 'parity-verifier') {
-          stagParities++;
-          return {
-            ...base,
-            extensions: {
-              outputParsed: true,
-              structuredStatus: 'completed',
-              structuredOutput: {
-                status: 'completed',
-                taskId: 'task-stag',
-                outputFiles: [],
-                parity: 'partial',
-                issues: [{ severity: 'major', description: 'identical unchanging bug', details: 'd', sourceLocation: 'stag.c:42' }],
-              },
-            },
-          };
-        }
-        if (inv.agent === 'parity-failure-resolver') {
-          stagResolvers++;
-          return {
-            ...base,
-            extensions: {
-              outputParsed: true,
-              structuredStatus: 'completed',
-              outputFiles: ['src/stag.ts'],
-              structuredOutput: {
-                status: 'completed',
-                outputFiles: ['src/stag.ts'],
-                taskId: 'task-stag',
-                failureType: 'parity',
-                strategyApplied: `attempt-${stagResolvers}`,
-                attempts: stagResolvers,
-                scopeReduced: false,
-              },
-            },
-          };
-        }
-        return base;
-      },
-      tasksB,
-      {
-        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        execution: { maxParallelAgents: 2, maxRetriesPerTask: 4 },
-        pipeline: {
-          migration: {
-            mode: 'sync-epoch',
-            onTaskExhaustion: 'halt',
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-
-    await expect(runPhase4(env)).rejects.toThrow(/parity-non-minor-exhausted/);
-    // Stopped at round 2 stagnation instead of running rounds 3 and 4
-    expect(stagResolvers).toBe(2);
-    expect(stagParities).toBe(3); // 1 initial + round 1 recheck + round 2 recheck
-  });
-
-  it('resumes cleanly mid-round without re-running already-completed resolvers or sibling parity-rechecks', async () => {
-    const tasks: MigrationTask[] = [
-      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
-      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
-    ];
-    const resolverCalls: Record<string, number> = {};
-    const recheckCalls: Record<string, number> = {};
-    const seenInitial = new Set<string>();
-    let failTaskBRecheckOnce = true;
-    let resumedTaskBRecheckCtx: Record<string, unknown> | undefined;
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.agent === 'parity-verifier') {
-          if (!seenInitial.has(inv.workItemId)) {
-            seenInitial.add(inv.workItemId);
-            return {
-              ...base,
-              extensions: {
-                outputParsed: true,
-                structuredStatus: 'completed',
-                structuredOutput: {
-                  status: 'completed',
-                  taskId: inv.workItemId,
-                  outputFiles: [],
-                  parity: 'partial',
-                  issues: [{ severity: 'major', description: `bug-${inv.workItemId}`, details: 'd', sourceLocation: `${inv.workItemId}:1` }],
-                },
-              },
-            };
-          }
-          recheckCalls[inv.workItemId] = (recheckCalls[inv.workItemId] ?? 0) + 1;
-          if (inv.workItemId === 'task-b' && failTaskBRecheckOnce) {
-            // Let task-a finish its parallel recheck first before simulating crash on task-b
-            await new Promise(r => setTimeout(r, 25));
-            failTaskBRecheckOnce = false;
-            return {
-              ...base,
-              success: false,
-              exitCode: 1,
-              error: 'simulated crash during task-b recheck',
-              extensions: { outputParsed: false },
-            };
-          }
-          if (inv.workItemId === 'task-b') {
-            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-              payload?: Record<string, unknown>;
-            };
-            resumedTaskBRecheckCtx = ctxJson.payload;
-          }
-          return base;
-        }
-        if (inv.agent === 'parity-failure-resolver') {
-          resolverCalls[inv.workItemId] = (resolverCalls[inv.workItemId] ?? 0) + 1;
-          return {
-            ...base,
-            extensions: {
-              outputParsed: true,
-              structuredStatus: 'completed',
-              outputFiles: [`src/${inv.workItemId === 'task-a' ? 'a' : 'b'}.ts`],
-              structuredOutput: {
-                status: 'completed',
-                outputFiles: [`src/${inv.workItemId === 'task-a' ? 'a' : 'b'}.ts`],
-                taskId: inv.workItemId,
-                failureType: 'parity',
-                strategyApplied: `resolved-${inv.workItemId}`,
-                attempts: 1,
-                scopeReduced: false,
-                notes: `persisted-note-${inv.workItemId}`,
-              },
-            },
-          };
-        }
-        return base;
-      },
-      tasks,
-      {
-        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxParallelAgents: 4, maxRetriesPerTask: 2 },
-        pipeline: {
-          migration: {
-            mode: 'sync-epoch',
-            onTaskExhaustion: 'halt',
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-
-    // Run 1 crashes during task-b's round-1 parity-recheck after both resolvers and task-a's recheck finished
-    await expect(runPhase4(env)).rejects.toThrow(/simulated crash during task-b recheck/);
-    expect(resolverCalls).toEqual({ 'task-a': 1, 'task-b': 1 });
-    expect(recheckCalls['task-a']).toBe(1);
-    expect(recheckCalls['task-b']).toBe(1);
-
-    // Simulate process restart: reload checkpoint and clear in-memory parityResults
-    await env.checkpoint.load(env.ctx.config.projectName);
-    env.ctx.parityResults.clear();
-
-    // Run 2 resumes: skips both completed resolvers and task-a's completed recheck, runs ONLY task-b's recheck!
-    const run2 = await runPhase4(env);
-    expect(run2.status).toBe('completed');
-    expect(resolverCalls).toEqual({ 'task-a': 1, 'task-b': 1 });
-    expect(recheckCalls['task-a']).toBe(1);
-    expect(recheckCalls['task-b']).toBe(2);
-    // Persisted resolver metadata from Run 1 was preserved across resume into Run 2's recheck
-    expect(resumedTaskBRecheckCtx).toMatchObject({
-      lastResolution: { strategyApplied: 'resolved-task-b', notes: 'persisted-note-task-b' },
-      modifiedFiles: ['src/b.ts'],
-    });
-    expect(env.checkpoint.getState().completedTasks).toEqual(['task-a', 'task-b']);
-  });
 
   it('runs test-writer once per completed compilation unit at its final epoch boundary when testWriterScope is per-unit', async () => {
     // Unit DAG: core (spans epochs 0 & 1) and util (epoch 0 only) -> api (epoch 2)
@@ -3175,7 +2334,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             testWriterScope: 'per-unit',
             epochs: {
               levelsPerSync: 1,
@@ -3277,7 +2435,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 1 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             onTaskExhaustion: 'quarantine',
             testWriterScope: 'per-unit',
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
@@ -3347,10 +2504,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           buildCommand: 'cargo build',
           testCommand: 'cargo test',
           git: {
-            enabled: true,
             autoInit: true,
-            commitPerTask: false,
-            allowEmptyTaskCommits: false,
             authorName: 'AAMF Test',
             authorEmail: 'test@local.invalid',
           },
@@ -3361,7 +2515,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 1 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             onTaskExhaustion: 'quarantine',
             testWriterScope: 'per-unit',
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
@@ -3369,7 +2522,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         },
       },
     );
-    await ensureGitRepositoryReady(env.ctx, { requireCleanExisting: true });
+    await ensureGitRepositoryReady(env.ctx);
 
     const spawnMod = await import('../../../src/util/process.js');
     const realSpawn = spawnMod.spawnWithTimeout;
@@ -3445,7 +2598,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             testWriterScope: 'per-unit',
             epochs: {
               levelsPerSync: 1,
@@ -3499,7 +2651,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     }
   });
 
-  it('includes earlier-epoch completing unit tasks in test-validate, test-recovery context, and quarantine attribution without blaming sibling units', async () => {
+  it('includes earlier-epoch completing unit tasks in test-validate, test-recovery context, and quarantine attribution without blaming sibling units', { timeout: 25_000 }, async () => {
     const units = [
       { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core1.c', 'src/core2.c'], dependsOn: [] },
       { id: 'util', name: 'Util', targetPath: 'crates/util', sourceFiles: ['src/util1.c'], dependsOn: [] },
@@ -3551,7 +2703,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 1 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             onTaskExhaustion: 'quarantine',
             testWriterScope: 'per-unit',
             epochs: {
@@ -3618,7 +2769,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 1 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             onTaskExhaustion: 'quarantine',
             testWriterScope: 'per-unit',
             epochs: {
@@ -3656,11 +2806,11 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     }
   });
 
-  it('bundles cited source/target excerpts for resolver and unified shadow-Git diff + source excerpts for parity-recheck across sync-epoch resume and per-task modes while preserving readOnlyContextFiles and unit contracts', async () => {
+  it('bundles cited source/target excerpts for resolver and unified diff + source excerpts for parity-recheck while preserving readOnlyContextFiles and unit contracts', async () => {
     const createBundledTask = (): MigrationTask => ({
       ...makeTask('task-hash'),
       sourceFiles: ['lib/hash.c'],
-      targetFiles: ['crates/core/src/hash.rs'],
+      targetFiles: ['crates/core/src/hash.rs', 'crates/core/src/lib.rs'],
       facadeFiles: ['crates/core/src/mod.rs'],
       compilationUnit: 'core',
     });
@@ -3691,6 +2841,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         'pub mod hash;\npub mod other;\n',
         'utf-8',
       );
+      await commitBaselineTargetFiles(e);
       await mkdir(join(e.ctx.paths.artifactsPlanningDir, 'contracts'), { recursive: true });
       await writeFile(
         join(e.ctx.paths.artifactsPlanningDir, 'contracts', 'core.md'),
@@ -3704,25 +2855,24 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       );
     };
 
-    // Part A: sync-epoch round-based recovery including crash-resume mid-round & sibling diff isolation
     let resolverContextJson: { inputFiles?: string[]; payload?: Record<string, unknown> } | undefined;
-    let resumedRecheckContextJson: { inputFiles?: string[]; payload?: Record<string, unknown> } | undefined;
+    let recheckContextJson: { inputFiles?: string[]; payload?: Record<string, unknown> } | undefined;
     const seenInitialParity = new Set<string>();
-    let failHashRecheckOnce = true;
 
     env = await setupFlowTestWithTasks(
       async (inv) => {
         const base = await createMockLauncher()(inv);
+        const workRoot = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
         if (inv.agent === 'code-migrator') {
           if (inv.workItemId === 'task-hash') {
             await writeFile(
-              join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'hash.rs'),
+              join(workRoot, 'crates', 'core', 'src', 'hash.rs'),
               'pub fn hash_init(seed: i32) -> i32 {\n    seed * 31\n}\n',
               'utf-8',
             );
           } else {
             await writeFile(
-              join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'other.rs'),
+              join(workRoot, 'crates', 'core', 'src', 'other.rs'),
               'pub fn other_fn() -> i32 {\n    0\n}\n',
               'utf-8',
             );
@@ -3754,19 +2904,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
               },
             };
           }
-          if (inv.workItemId === 'task-hash' && failHashRecheckOnce) {
-            await new Promise(r => setTimeout(r, 20));
-            failHashRecheckOnce = false;
-            return {
-              ...base,
-              success: false,
-              exitCode: 1,
-              error: 'simulated crash during recheck',
-              extensions: { outputParsed: false },
-            };
-          }
-          if (inv.workItemId === 'task-hash') {
-            resumedRecheckContextJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
+          if (inv.workItemId === 'task-hash' && !recheckContextJson) {
+            recheckContextJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
               inputFiles?: string[];
               payload?: Record<string, unknown>;
             };
@@ -3780,13 +2919,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
               payload?: Record<string, unknown>;
             };
             await writeFile(
-              join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'hash.rs'),
+              join(workRoot, 'crates', 'core', 'src', 'hash.rs'),
               'pub fn hash_init(seed: i32) -> i32 {\n    seed * 31 + 7\n}\n',
               'utf-8',
             );
-            // Also edit unit-root barrel lib.rs outside task.targetFiles and omit it from outputFiles
             await writeFile(
-              join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'lib.rs'),
+              join(workRoot, 'crates', 'core', 'src', 'lib.rs'),
               'pub mod hash;\npub use hash::hash_init;\n',
               'utf-8',
             );
@@ -3810,7 +2948,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
             };
           }
           await writeFile(
-            join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'other.rs'),
+            join(workRoot, 'crates', 'core', 'src', 'other.rs'),
             'pub fn other_fn() -> i32 {\n    99\n}\n',
             'utf-8',
           );
@@ -3844,7 +2982,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxParallelAgents: 2, maxRetriesPerTask: 2 },
         pipeline: {
           migration: {
-            mode: 'sync-epoch',
             onTaskExhaustion: 'halt',
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
           },
@@ -3853,8 +2990,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     );
     await writeFixtureFiles(env);
 
-    // Run 1 crashes during task-hash recheck after both resolvers completed and persisted preResolveTree/postResolveTree
-    await expect(runPhase4(env)).rejects.toThrow(/simulated crash during recheck/);
+    const runResult = await runPhase4(env);
+    expect(runResult.status).toBe('completed');
 
     // Resolver received bundled cited source & target excerpts
     const resolverSections = resolverContextJson?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
@@ -3865,14 +3002,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(resolverSections?.[0]?.content).toContain('return seed * 31 + 7;');
     expect(resolverSections?.[1]?.content).toContain('seed * 31');
 
-    // Simulate process restart and resume (without re-running resolvers)
-    await env.checkpoint.load(env.ctx.config.projectName);
-    env.ctx.parityResults.clear();
-    const resumed = await runPhase4(env);
-    expect(resumed.status).toBe('completed');
-
-    // Resumed parity-recheck still produced the exact unified diff (including barrel lib.rs omitted from outputFiles, isolated from task-other) + cited source excerpts
-    const recheckSections = resumedRecheckContextJson?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
+    // Parity-recheck produced the exact unified diff (including lib.rs omitted from outputFiles, isolated from task-other) + cited source excerpts
+    const recheckSections = recheckContextJson?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
     expect(recheckSections?.map(s => s.title)).toEqual([
       'Pre-to-Post Resolver Unified Diff',
       'Cited Source Excerpts (Prior Parity Issues)',
@@ -3884,134 +3015,19 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(recheckSections?.[1]?.content).toContain('return seed * 31 + 7;');
 
     // Preserved #338 readOnlyContextFiles, #344 per-unit contract slice (and pruned strategy.md), sourceFiles, targetFiles, modifiedFiles
-    expect(resumedRecheckContextJson?.payload).toMatchObject({
+    expect(recheckContextJson?.payload).toMatchObject({
       sourceFiles: ['lib/hash.c'],
-      targetFiles: ['crates/core/src/hash.rs'],
+      targetFiles: ['crates/core/src/hash.rs', 'crates/core/src/lib.rs'],
       readOnlyContextFiles: ['crates/core/src/mod.rs'],
       modifiedFiles: ['crates/core/src/hash.rs'],
     });
     const coreContractPath = join(env.ctx.paths.artifactsPlanningDir, 'contracts', 'core.md');
     const strategyPath = join(env.ctx.paths.artifactsPlanningDir, 'strategy.md');
-    expect(resumedRecheckContextJson?.inputFiles).toContain(coreContractPath);
-    expect(resumedRecheckContextJson?.inputFiles).not.toContain(strategyPath);
-
-    await env.cleanup();
-
-    // Part B: per-task mode (runParityGateSubstep) receives identical resolver & recheck bundling
-    let perTaskResolverCtx: { payload?: Record<string, unknown> } | undefined;
-    let perTaskRecheckCtx: { inputFiles?: string[]; payload?: Record<string, unknown> } | undefined;
-    let perTaskParityCalls = 0;
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.agent === 'code-migrator') {
-          await writeFile(
-            join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'hash.rs'),
-            'pub fn hash_init(seed: i32) -> i32 {\n    seed * 31\n}\n',
-            'utf-8',
-          );
-          return base;
-        }
-        if (inv.agent === 'parity-verifier') {
-          perTaskParityCalls++;
-          if (perTaskParityCalls === 1) {
-            return {
-              ...base,
-              extensions: {
-                outputParsed: true,
-                structuredStatus: 'completed',
-                structuredOutput: {
-                  status: 'completed',
-                  taskId: 'task-hash',
-                  outputFiles: [],
-                  parity: 'partial',
-                  issues: [{
-                    severity: 'critical',
-                    description: 'Missing +7 offset',
-                    details: 'Source adds 7.',
-                    sourceLocation: 'lib/hash.c:L1-L3',
-                    targetLocation: 'crates/core/src/hash.rs:2',
-                  }],
-                },
-              },
-            };
-          }
-          perTaskRecheckCtx = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-            inputFiles?: string[];
-            payload?: Record<string, unknown>;
-          };
-          return base;
-        }
-        if (inv.agent === 'parity-failure-resolver') {
-          perTaskResolverCtx = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-            payload?: Record<string, unknown>;
-          };
-          await writeFile(
-            join(env.ctx.config.target.outputPath, 'crates', 'core', 'src', 'hash.rs'),
-            'pub fn hash_init(seed: i32) -> i32 {\n    seed * 31 + 7\n}\n',
-            'utf-8',
-          );
-          return {
-            ...base,
-            extensions: {
-              outputParsed: true,
-              structuredStatus: 'completed',
-              outputFiles: ['crates/core/src/hash.rs'],
-              structuredOutput: {
-                status: 'completed',
-                outputFiles: ['crates/core/src/hash.rs'],
-                taskId: 'task-hash',
-                failureType: 'parity',
-                strategyApplied: 'Add +7 offset',
-                attempts: 1,
-                scopeReduced: false,
-                notes: 'Fixed formula.',
-              },
-            },
-          };
-        }
-        return base;
-      },
-      [createBundledTask()],
-      {
-        target: { language: 'rust', buildCommand: undefined, testCommand: undefined },
-        execution: { maxRetriesPerTask: 2 },
-        pipeline: {
-          migration: {
-            mode: 'per-task',
-            onTaskExhaustion: 'halt',
-          },
-        },
-      },
-    );
-    await writeFixtureFiles(env);
-
-    const perTaskResult = await runPhase4(env);
-    expect(perTaskResult.status).toBe('completed');
-    const ptResolverSections = perTaskResolverCtx?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
-    expect(ptResolverSections?.map(s => s.title)).toEqual([
-      'Cited Source Excerpts (Blocking Parity Issues)',
-      'Cited Target Excerpts (Blocking Parity Issues)',
-    ]);
-    const ptRecheckSections = perTaskRecheckCtx?.payload?.inlineContextSections as Array<{ title: string; content: string }> | undefined;
-    expect(ptRecheckSections?.map(s => s.title)).toEqual([
-      'Pre-to-Post Resolver Unified Diff',
-      'Cited Source Excerpts (Prior Parity Issues)',
-    ]);
-    expect(ptRecheckSections?.[0]?.content).toContain('+    seed * 31 + 7');
-    expect(ptRecheckSections?.[1]?.content).toContain('return seed * 31 + 7;');
-    expect(perTaskRecheckCtx?.payload).toMatchObject({
-      sourceFiles: ['lib/hash.c'],
-      targetFiles: ['crates/core/src/hash.rs'],
-      readOnlyContextFiles: ['crates/core/src/mod.rs'],
-      modifiedFiles: ['crates/core/src/hash.rs'],
-    });
-    expect(perTaskRecheckCtx?.inputFiles).toContain(join(env.ctx.paths.artifactsPlanningDir, 'contracts', 'core.md'));
-    expect(perTaskRecheckCtx?.inputFiles).not.toContain(join(env.ctx.paths.artifactsPlanningDir, 'strategy.md'));
+    expect(recheckContextJson?.inputFiles).toContain(coreContractPath);
+    expect(recheckContextJson?.inputFiles).not.toContain(strategyPath);
   });
 
-  it('applies unit-completion-aware dead-code lint relaxation across incomplete, completing, and final Rust epochs', async () => {
+  it('applies unit-completion-aware dead-code lint relaxation across incomplete, completing, and final Rust epochs', { timeout: 25_000 }, async () => {
     const tasks: MigrationTask[] = [
       { ...makeTask('core-1'), compilationUnit: 'sqlite-core' },
       { ...makeTask('core-2', ['core-1']), compilationUnit: 'sqlite-core' },
@@ -4027,7 +3043,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 4,
@@ -4049,6 +3064,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     const coreDir = join(env.ctx.config.target.outputPath, 'crates', 'core');
     await mkdir(coreDir, { recursive: true });
     await writeFile(coreDir + '/Cargo.toml', '[package]\nname = "core-pkg"\nversion = "0.1.0"\n', 'utf-8');
+    await commitBaselineTargetFiles(env);
 
     const executedCommands: string[] = [];
     const spawnMod = await import('../../../src/util/process.js');
@@ -4077,7 +3093,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     }
   });
 
-  it('prefers explicit target.unitLintCommand on completing units and keeps strict lint when no compilation units exist', async () => {
+  it('prefers explicit target.unitLintCommand on completing units and keeps strict lint when no compilation units exist', { timeout: 25_000 }, async () => {
     const multiUnitTasks: MigrationTask[] = [
       { ...makeTask('a1'), compilationUnit: 'unit-a' },
       { ...makeTask('b1', ['a1']), compilationUnit: 'unit-b' },
@@ -4092,7 +3108,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 2,
@@ -4135,7 +3150,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 2,

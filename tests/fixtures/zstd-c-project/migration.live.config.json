@@ -76,7 +76,6 @@
     "unitBuildCommand": "cargo build -p {unit}",
     "unitTestCommand": "cargo test -p {unit}",
     "git": {
-      "enabled": true,
       "autoInit": true
     }
   },
@@ -170,7 +169,6 @@
       "enabled": true
     },
     "migration": {
-      "mode": "sync-epoch",
       "qualityPolicy": "strict",
       "testWriterScope": "per-epoch-unit",
       "epochs": {

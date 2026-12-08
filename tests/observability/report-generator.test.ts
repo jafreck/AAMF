@@ -203,11 +203,11 @@ describe('ReportGenerator', () => {
 
     it('should include wave fields in metrics.json aggregates', async () => {
       const metrics = [makeMetric()];
-      const aggregates = makeAggregates({ phase4ExecutionMode: 'per-task' });
+      const aggregates = makeAggregates({ phase4ExecutionMode: 'sync-epoch' });
       await generator.generate(metricsDir, reportDir, metrics, aggregates);
       const raw = await readFile(join(reportDir, 'metrics.json'), 'utf-8');
       const parsed = JSON.parse(raw);
-      expect(parsed.aggregates).toHaveProperty('phase4ExecutionMode', 'per-task');
+      expect(parsed.aggregates).toHaveProperty('phase4ExecutionMode', 'sync-epoch');
       expect(parsed.aggregates).toHaveProperty('plannedEpochCount');
       expect(parsed.aggregates).toHaveProperty('epochCount');
       expect(parsed.aggregates).toHaveProperty('buildTestInvocationsPerCompletedTask');

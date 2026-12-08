@@ -12,13 +12,14 @@ import {
   parseCitedLocation,
   resolveSafeFilePath,
 } from '../../../src/flow/steps/parity-context-bundler.js';
+import { NativeGitRun } from '../../../src/core/native-git-run.js';
 import { TargetChangeSetManager } from '../../../src/core/target-change-set.js';
 import { createSilentLogger } from '../../helpers/mocks.js';
 
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }
@@ -255,17 +256,29 @@ describe('parity-context-bundler — excerpt extraction, security confinement & 
     expect(sections[1]!.content).not.toContain('rs_hash_45();');
   });
 
-  it('builds recheck sections with unified shadow-Git diff + cited source excerpts and handles empty or huge diffs', async () => {
+  it('builds recheck sections with unified Git diff + cited source excerpts and handles empty or huge diffs', async () => {
     const root = await makeTempDir('aamf-bundler-recheck-');
     const srcRoot = join(root, 'source');
-    const targetRoot = join(root, 'target');
+    const repoRoot = join(root, 'target');
     const stateDir = join(root, 'state');
     await mkdir(join(srcRoot, 'lib'), { recursive: true });
-    await mkdir(join(targetRoot, 'src'), { recursive: true });
     await writeFile(join(srcRoot, 'lib', 'enc.c'), makeNumberedFile(40, 'c_enc'), 'utf-8');
+
+    const nativeGit = await NativeGitRun.open({
+      targetRoot: repoRoot,
+      stateDir,
+      projectName: 'bundler-recheck',
+      authorName: 'Test',
+      authorEmail: 'test@local.invalid',
+      autoInit: true,
+    }, false);
+    const targetRoot = nativeGit.controlDir;
+    const targetChanges = new TargetChangeSetManager(targetRoot, stateDir, createSilentLogger(root), undefined, nativeGit);
+    const verified = await nativeGit.verified();
+    await targetChanges.materializeTreeToDirectory(verified.tree, targetRoot, verified.commit);
+    await mkdir(join(targetRoot, 'src'), { recursive: true });
     await writeFile(join(targetRoot, 'src', 'enc.rs'), 'pub fn encode(x: u32) -> u32 {\n    x\n}\n', 'utf-8');
 
-    const targetChanges = new TargetChangeSetManager(targetRoot, stateDir, createSilentLogger(root));
     const preTree = await targetChanges.captureSnapshotTree();
 
     // Empty diff (identical tree) omits diff section while keeping cited source excerpts
@@ -362,15 +375,27 @@ describe('parity-context-bundler — excerpt extraction, security confinement & 
   it('normalizes projectRoot-relative explicit diffPaths and does not suppress unscoped diffs on malformed targetLocation', async () => {
     const projectRoot = await makeTempDir('aamf-bundler-diffpaths-');
     const srcRoot = join(projectRoot, 'source');
-    const targetRoot = join(projectRoot, 'target-sub');
+    const repoRoot = join(projectRoot, 'target-sub');
     const stateDir = join(projectRoot, 'state');
     await mkdir(join(srcRoot, 'lib'), { recursive: true });
-    await mkdir(join(targetRoot, 'src'), { recursive: true });
     await writeFile(join(srcRoot, 'lib', 'a.c'), 'int a(void) { return 1; }\n', 'utf-8');
+
+    const nativeGit = await NativeGitRun.open({
+      targetRoot: repoRoot,
+      stateDir,
+      projectName: 'bundler-diffpaths',
+      authorName: 'Test',
+      authorEmail: 'test@local.invalid',
+      autoInit: true,
+    }, false);
+    const targetRoot = nativeGit.controlDir;
+    const targetChanges = new TargetChangeSetManager(targetRoot, stateDir, createSilentLogger(projectRoot), undefined, nativeGit);
+    const verified = await nativeGit.verified();
+    await targetChanges.materializeTreeToDirectory(verified.tree, targetRoot, verified.commit);
+    await mkdir(join(targetRoot, 'src'), { recursive: true });
     await writeFile(join(targetRoot, 'src', 'a.rs'), 'pub fn a() -> i32 { 0 }\n', 'utf-8');
     await writeFile(join(targetRoot, 'src', 'lib.rs'), 'pub mod a;\n', 'utf-8');
 
-    const targetChanges = new TargetChangeSetManager(targetRoot, stateDir, createSilentLogger(projectRoot));
     const preTree = await targetChanges.captureSnapshotTree();
 
     await writeFile(join(targetRoot, 'src', 'a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf-8');
@@ -378,6 +403,7 @@ describe('parity-context-bundler — excerpt extraction, security confinement & 
     const postTree = await targetChanges.captureSnapshotTree();
 
     // 1. Explicit projectRoot-relative diffPath inside subdirectory targetRoot resolves and scopes cleanly
+    const relTargetSub = targetRoot.slice(projectRoot.length + 1);
     const scoped = await buildRecheckInlineContextSections({
       priorIssues: [{ severity: 'major', sourceLocation: 'lib/a.c:1' }],
       sourceRoot: srcRoot,
@@ -386,7 +412,7 @@ describe('parity-context-bundler — excerpt extraction, security confinement & 
       targetChanges,
       preResolveTree: preTree,
       postResolveTree: postTree,
-      diffPaths: ['target-sub/src/a.rs'],
+      diffPaths: [`${relTargetSub}/src/a.rs`],
     });
     expect(scoped[0]?.title).toBe('Pre-to-Post Resolver Unified Diff');
     expect(scoped[0]?.content).toContain('+pub fn a() -> i32 { 1 }');

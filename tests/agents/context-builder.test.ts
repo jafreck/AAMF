@@ -216,7 +216,7 @@ describe('ContextBuilder', () => {
           outputPath: '/tmp/target',
           buildCommand: 'cargo build',
           testCommand: 'cargo test',
-          git: { enabled: false, autoInit: true, commitPerTask: true, authorName: 'AAMF Migration Bot', authorEmail: 'aamf@local.invalid' },
+          git: { autoInit: true, authorName: 'AAMF Migration Bot', authorEmail: 'aamf@local.invalid' },
         },
         execution: {
           maxParallelAgents: 5,
@@ -228,7 +228,6 @@ describe('ContextBuilder', () => {
           maxLinesPerTask: 500,
           migration: {
             qualityPolicy: 'strict' as const,
-            mode: 'sync-epoch' as const,
             epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 5 },
           },
         },
@@ -256,7 +255,6 @@ describe('ContextBuilder', () => {
       const config = createMockConfig({
         pipeline: {
           migration: {
-            mode: 'sync-epoch' as const,
             epochs: { levelsPerSync: 2, testEveryNEpochs: 2, preferCompilationUnitClosure: true, maxConvergenceIterations: 0 },
           },
         },

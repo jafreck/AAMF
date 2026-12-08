@@ -49,7 +49,6 @@
   "pipeline": {
     "maxLinesPerTask": 500,
     "migration": {
-      "mode": "sync-epoch",
       "qualityPolicy": "strict",
       "epochs": {
         "levelsPerSync": 1,

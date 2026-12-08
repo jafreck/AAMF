@@ -59,9 +59,6 @@ export interface EpochValidationResult {
   failure?: CommandExecutionResult;
 }
 
-/** @deprecated Alias kept during internal migration; prefer EpochValidationResult. */
-export type WaveValidationResult = EpochValidationResult;
-
 export type QualityGateMode = 'enforce' | 'advisory';
 
 /**

@@ -1,6 +1,6 @@
 # AAMF — Autonomous Agent Migration Framework
 
-AAMF is a pre-release TypeScript runtime that orchestrates AI agents to migrate large legacy codebases between languages and frameworks. It performs no LLM reasoning itself — it is deterministic execution machinery that indexes source code, derives a dependency-ordered task graph, launches purpose-built scenarios with minimal file-path context, validates structured outputs and target changes inside shadow-Git transactions, and advances through a resumable pipeline.
+AAMF is a pre-release TypeScript runtime that orchestrates AI agents to migrate large legacy codebases between languages and frameworks. It performs no LLM reasoning itself — it is deterministic execution machinery that indexes source code, derives a dependency-ordered task graph, launches purpose-built scenarios with minimal file-path context, validates structured outputs and target changes inside native Git transactions, and advances through a resumable pipeline.
 
 This is a greenfield pre-release project. There are no backwards-compatibility constraints, no legacy shims, and no deprecated code paths to preserve. Break things when it produces a better design.
 
@@ -10,7 +10,7 @@ For user-facing pipeline overview and full configuration/CLI references, see [RE
 
 - **`@cadre-dev/framework` (Cadre)** owns flow execution, dependency scheduling, loops, gates, dynamic subflows, subprocess lifecycle, streaming/cancellation, fenced-output extraction, pricing math, and executable checkpoint snapshots.
 - **`@jafreck/lore` (Lore)** owns SCIP structural indexing, fingerprinting, symbol/call/type graph queries, structural clustering (`clusterSymbols`, `buildCodebaseSummary`), and the in-process HTTP MCP servers (`LoreHttpServer`).
-- **AAMF** owns migration policy: configuration, source-to-target task projection and SCC splitting, scenario contracts and prompt compilation, shadow-Git transactions and Git publication, deterministic verification/oracle gates, model routing, progress reporting, and observability.
+- **AAMF** owns migration policy: configuration, source-to-target task projection and SCC splitting, scenario contracts and prompt compilation, native Git transactions and branch publication, deterministic verification/oracle gates, model routing, progress reporting, and observability.
 
 ## Architecture
 
@@ -34,7 +34,7 @@ migration.config.json → MigrationRuntime (run locks + preflight)
         ┌───────────────────┼───────────────────┐
         ▼                   ▼                   ▼
  TargetChangeSetManager  TargetIndexer     CheckpointManager
- (shadow-Git txns)       (kb-target.db)    (Cadre snapshots)
+ (native Git txns)       (kb-target.db)    (Cadre snapshots)
         │                                       │
         ▼                                       ▼
  Git Publication      TokenTracker / CostEstimator / MetricsCollector / ReportGenerator
@@ -49,7 +49,7 @@ migration.config.json → MigrationRuntime (run locks + preflight)
 - `src/core/runtime.ts` — Config loading, prompt validation, run/target locking, crash-recovery rollback, Cadre `FlowRunner` execution, and graceful shutdown.
 - `src/core/agent-launcher.ts`, `copilot-backend.ts`, `claude-backend.ts`, `output-artifact-tracker.ts` — Backend adapters, capability-to-tool/MCP translation, rate-limit backoff, live `.live.log` streaming, and strict `aamf-json` validation.
 - `src/core/task-graph-builder.ts`, `graph-clustering.ts`, `scc-splitter.ts`, `task-projector.ts` — Lore-backed deterministic task graph construction, SCC splitting, and compilation-unit projection.
-- `src/core/target-change-set.ts` — Shadow-Git transaction engine separating durable acceptance and rollback from user-visible Git publication.
+- `src/core/target-change-set.ts` — Native Git (`NativeGitRun`) transaction engine separating durable acceptance and rollback from local migration-branch publication.
 - `src/core/target-indexer.ts` — Incremental Lore indexing of `target.outputPath` into `kb-target.db`.
 - `src/core/checkpoint.ts` — Persists native Cadre snapshots (`__flowCheckpoint`, `subflowCheckpoints`) as the sole execution-state authority, alongside accounting metadata.
 - `src/core/preflight.ts`, `oracle.ts`, `scaffold.ts`, `run-lock.ts`, `run-provenance.ts`, `replay-backend.ts` — `$0` pre-flight readiness checks, executable golden/differential oracle runner, target repo scaffolder, run/target locks, fresh-run provenance cleanup, and record/replay test backend.
@@ -65,7 +65,7 @@ migration.config.json → MigrationRuntime (run locks + preflight)
 | 1 | Task Graph Construction | *(runtime — Lore)* | Deterministic DAG + dependency summary; optional `oracle.captureCommand` |
 | 2 | Knowledge Base Construction | `knowledge-builder` | Single run for small repos; chunked parallel workers + synthesis for large repos |
 | 3 | Migration Strategy | `migration-planner`, `adjudicator`, `interface-contract-designer` | Strategy + `compilation-units.json`, optional adjudication, task-graph re-projection, target scaffolding, optional compiled per-unit interface contracts |
-| 4 | Iterative Migration | `code-migrator`, `parity-verifier`, `test-writer`, `parity-failure-resolver` | `sync-epoch` (default) or serial `per-task` mode; shadow-Git transactions; incremental `aamf-kb-target` |
+| 4 | Iterative Migration | `code-migrator`, `parity-verifier`, `test-writer`, `parity-failure-resolver` | Ready-DAG epochs (`sync-epoch`); native Git transactions & worktrees; incremental `aamf-kb-target` |
 | 5 | Final Parity Verification | `final-parity-checker`, `code-migrator`, `parity-failure-resolver` | Convergence loop (max 3 iterations) + optional `oracle.verifyCommand` / `oracle.differentialCommand` |
 | 6 | E2E Testing & Documentation | `e2e-test-crafter`, `test-writer`, `documentation-writer` | Suite plan → bounded `test-writer` batches → documentation |
 | 7 | Idiomatic Refactor *(optional)* | `idiomatic-reviewer`, `idiomatic-planner`, `idiomatic-refactorer` | Enabled via `pipeline.idiomaticRefactor.enabled` |

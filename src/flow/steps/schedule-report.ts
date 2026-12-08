@@ -22,8 +22,7 @@ import {
   stripSccInternalDependencies,
   topologicalSort,
 } from '../../execution/task-graph.js';
-import { computeEpochs } from './phase4-sync-epoch.js';
-import { splitTasksIntoSafeParallelBatches } from './phase4-substeps.js';
+import { computeEpochs, computeReadyDagInEpochDependencies } from './phase4-sync-epoch.js';
 import { loadCompilationUnits } from './shared.js';
 import { atomicWrite, ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 
@@ -59,7 +58,7 @@ export interface EpochScheduleSummary {
 
 export interface Phase4ScheduleReport {
   generatedAt: string;
-  executionMode: 'sync-epoch' | 'per-task';
+  executionMode: 'sync-epoch';
   maxParallelAgents: number;
   epochControl: {
     levelsPerSync: number;
@@ -110,7 +109,6 @@ export interface BuildScheduleReportOptions {
   sccs?: readonly (readonly string[])[];
   compilationUnits?: readonly CompilationUnit[];
   targetOutputPath: string;
-  executionMode: 'sync-epoch' | 'per-task';
   maxParallelAgents: number;
   epochControl: {
     levelsPerSync: number;
@@ -244,9 +242,9 @@ export function buildPhase4ScheduleReport(
   };
 
   let epochSummaries: EpochScheduleSummary[] = [];
-  let allStageWidths: number[] = [];
+  const allStageWidths: number[] = [];
 
-  if (options.executionMode === 'sync-epoch' && sortedTasks.length > 0) {
+  if (sortedTasks.length > 0) {
     const epochs = computeEpochs(
       sortedTasks,
       options.epochControl.levelsPerSync,
@@ -258,7 +256,12 @@ export function buildPhase4ScheduleReport(
     epochSummaries = epochs.map(epoch => {
       const subLevels = computeTopologicalLayers(epoch.tasks, { missingDependencyPolicy: 'ignore' });
       recordLevelConflicts(subLevels);
-      const stages = subLevels.flatMap(level => splitTasksIntoSafeParallelBatches(level));
+      const readyDagDeps = computeReadyDagInEpochDependencies(epoch.tasks, options.targetOutputPath);
+      const readyDagNodes = epoch.tasks.map(task => ({
+        id: task.id,
+        dependencies: readyDagDeps.get(task.id) ?? [],
+      }));
+      const stages = computeTopologicalLayers(readyDagNodes, { missingDependencyPolicy: 'ignore' });
       const stageWidths = stages.map(stage => stage.length);
       allStageWidths.push(...stageWidths);
 
@@ -276,10 +279,6 @@ export function buildPhase4ScheduleReport(
         maxStageWidth: stageWidths.reduce((max, w) => Math.max(max, w), 0),
       };
     });
-  } else if (sortedTasks.length > 0) {
-    const globalLevels = computeTopologicalLayers(sortedTasks, { missingDependencyPolicy: 'ignore' });
-    recordLevelConflicts(globalLevels);
-    allStageWidths = sortedTasks.map(() => 1);
   }
 
   const stageCount = allStageWidths.length;
@@ -308,7 +307,7 @@ export function buildPhase4ScheduleReport(
 
   return {
     generatedAt: options.generatedAt ?? new Date().toISOString(),
-    executionMode: options.executionMode,
+    executionMode: 'sync-epoch',
     maxParallelAgents: options.maxParallelAgents,
     epochControl: { ...options.epochControl },
     taskGraph: {
@@ -455,7 +454,6 @@ export async function runPhase3ScheduleReport(
     sccs,
     compilationUnits,
     targetOutputPath: ctx.config.target.outputPath,
-    executionMode: ctx.config.pipeline.migration.mode ?? 'sync-epoch',
     maxParallelAgents: ctx.config.execution.maxParallelAgents,
     epochControl: {
       levelsPerSync: epochCfg?.levelsPerSync ?? 2,

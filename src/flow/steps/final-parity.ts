@@ -83,7 +83,6 @@ export const DEFAULT_FINAL_PARITY_MAX_ITERATIONS = 3;
 
 const MAX_FIXES_PER_UNIT_BATCH = 4;
 const ITERATION_SEGMENT_RE = /^(?:iteration|iter)-(\d+)$/;
-const LEGACY_FIX_BATCH_EXEC_RE = /\/fix-batch-\d+$/;
 
 /**
  * Interpret `finalParityMaxIterations` (default 3, 0 = unlimited) as up to `N`
@@ -191,7 +190,7 @@ export interface FrozenFinalParityFixPlan {
   createdAt: string;
   fixesPath: string;
   fixesDigest: string;
-  nodeIdMode: 'fix-group' | 'legacy-fix-batch';
+  nodeIdMode: 'fix-group';
   groups: FrozenFixGroup[];
 }
 
@@ -2211,17 +2210,6 @@ function partitionFixesIntoSafeBatches(
   return batches;
 }
 
-function hasLegacyFixBatchExecutionIds(
-  ctx: MigrationFlowContext,
-  subflowKey: string,
-): boolean {
-  const snapshot = ctx.checkpoint.getState().subflowCheckpoints?.[subflowKey]?.snapshot;
-  if (!snapshot?.completedExecutionIds?.length) return false;
-  return snapshot.completedExecutionIds.some(
-    id => typeof id === 'string' && LEGACY_FIX_BATCH_EXEC_RE.test(id),
-  );
-}
-
 function hasActiveFixSubflowCheckpoint(
   ctx: MigrationFlowContext,
   subflowKey: string,
@@ -2239,7 +2227,6 @@ async function loadOrFreezeFixPlan(
   iterationTag?: string,
 ): Promise<FrozenFinalParityFixPlan> {
   const planPath = finalParityFixPlanArtifactPath(ctx, iterationTag);
-  const useLegacyNodeIds = hasLegacyFixBatchExecutionIds(ctx, subflowKey);
   const fixesDigest = sha256Hex(
     JSON.stringify(fixes.map(f => computeFinalParityFindingId(f, ctx)).sort()),
   );
@@ -2247,14 +2234,11 @@ async function loadOrFreezeFixPlan(
   if (await fileExists(planPath)) {
     try {
       const existing = await readJson<FrozenFinalParityFixPlan>(planPath);
-      const matchesMode = useLegacyNodeIds
-        ? existing.nodeIdMode === 'legacy-fix-batch'
-        : existing.nodeIdMode === 'fix-group';
       const shouldReuse =
         existing.version === 1 &&
         Array.isArray(existing.groups) &&
         existing.groups.length > 0 &&
-        matchesMode &&
+        existing.nodeIdMode === 'fix-group' &&
         (existing.fixesDigest === fixesDigest || hasActiveFixSubflowCheckpoint(ctx, subflowKey));
       if (shouldReuse) {
         return existing;
@@ -2269,9 +2253,7 @@ async function loadOrFreezeFixPlan(
   const groups: FrozenFixGroup[] = batches.map((batch, batchIdx) => {
     const findingIds = batch.map(item => item.findingId).sort();
     const groupHash = sha256Hex(JSON.stringify(findingIds)).slice(0, 8);
-    const nodeId = useLegacyNodeIds
-      ? `fix-batch-${batchIdx}`
-      : `fix-group-${batchIdx}-${groupHash}`;
+    const nodeId = `fix-group-${batchIdx}-${groupHash}`;
     const targetFiles = [...new Set(batch.flatMap(item => item.resolvedTargetFiles))].sort();
     const unitId = batch[0]?.resolvedTargetFile
       ? resolveOwningUnitId(targetRoot, batch[0].resolvedTargetFile, units)
@@ -2295,7 +2277,7 @@ async function loadOrFreezeFixPlan(
     createdAt: new Date().toISOString(),
     fixesPath,
     fixesDigest,
-    nodeIdMode: useLegacyNodeIds ? 'legacy-fix-batch' : 'fix-group',
+    nodeIdMode: 'fix-group',
     groups,
   };
   await ensureDir(ctx.paths.artifactsPlanningDir);
@@ -2305,8 +2287,7 @@ async function loadOrFreezeFixPlan(
 
 /**
  * Step 5.2 (dynamic subflow): Freeze partitioned fix groups to disk with
- * distinct `fix-group-*` node IDs (retaining legacy `fix-batch-*` fallback
- * when resuming pre-existing checkpoints) and enforce zero-diff detection.
+ * distinct `fix-group-*` node IDs and enforce zero-diff detection.
  */
 export async function buildFinalParityFixSubflow(
   parentCtx: FlowExecutionContext<MigrationFlowContext>,

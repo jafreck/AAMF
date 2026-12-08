@@ -84,9 +84,7 @@ describe('Config Loader', () => {
     expect(config.execution.maxRetriesPerTask).toBe(3);
     expect(config.execution.commandInfraRetries).toBe(3);
     expect(config.execution.commandTimeout).toBe(300_000);
-    expect(config.pipeline.migration.mode).toBe('sync-epoch');
     expect(config.pipeline.migration.epochs).toEqual({
-      scheduler: 'staged',
       levelsPerSync: 2,
       testEveryNEpochs: 2,
       preferCompilationUnitClosure: true,
@@ -111,7 +109,6 @@ describe('Config Loader', () => {
       target: { language: 'typescript', outputPath: './relative-out' },
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 1,
@@ -125,9 +122,7 @@ describe('Config Loader', () => {
     const config = await loadConfig(configPath);
     expect(config.source.path).toBe(join(tempDir, 'relative-src'));
     expect(config.target.outputPath).toBe(join(tempDir, 'relative-out'));
-    expect(config.pipeline.migration.mode).toBe('sync-epoch');
     expect(config.pipeline.migration.epochs).toEqual({
-      scheduler: 'staged',
       levelsPerSync: 1,
       testEveryNEpochs: 1,
       preferCompilationUnitClosure: false,
@@ -192,7 +187,6 @@ describe('Config Loader', () => {
     expect(config.target.outputPath).toBe(join(fixtureDir, 'tmp', 'coreclr-rust-output'));
     expect(config.target.language).toBe('rust');
     expect(config.pipeline.maxLinesPerTask).toBe(5_000);
-    expect(config.pipeline.migration.mode).toBe('sync-epoch');
     expect(config.pipeline.migration.epochs).toMatchObject({
       levelsPerSync: 2,
       testEveryNEpochs: 1,

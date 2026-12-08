@@ -5,11 +5,11 @@
  */
 
 import { isAbsolute, relative, resolve } from 'node:path';
-import { step, type FlowExecutionContext, type FlowNode } from '@cadre-dev/framework/flow';
+import type { FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type {
   CommandExecutionResult,
+  EpochValidationResult,
   MigrationFlowContext,
-  WaveValidationResult,
 } from '../context.js';
 import type {
   AgentInvocation,
@@ -26,9 +26,8 @@ import { canonicalBlocker, checkOwnershipRepairDiff, ownershipRepairFiles } from
 import { passesTaskParity } from './parity-helpers.js';
 import { resolveUnitCommandTemplate } from './unit-command.js';
 import { ParityVerifierSchema } from '../../agents/registry.js';
-import { splitIntoNonOverlappingBatches } from '../../execution/task-graph.js';
 import { RetryExecutor } from '../../execution/retry.js';
-import { syncTargetModuleTree, syncTransactionAddedTargetModules } from '../../languages/index.js';
+import { syncTransactionAddedTargetModules } from '../../languages/index.js';
 import { resolveMigrationPolicy } from '../../config/schema.js';
 import type { IsolatedTaskWorkspace } from '../../core/isolated-workspace.js';
 import type { TreeEntry } from '../../core/target-change-set.js';
@@ -243,28 +242,6 @@ async function invalidateRolledBackTarget(ctx: MigrationFlowContext): Promise<vo
   if (ctx.targetIndexer) await ctx.targetIndexer.invalidate();
 }
 
-export async function rollbackTaskCandidate(
-  ctx: MigrationFlowContext,
-  taskId: string,
-  options?: { preserveFlowCheckpoint?: boolean },
-): Promise<void> {
-  // A shared epoch scope is rolled back only after its parallel work has quiesced.
-  if (ctx.targetChanges.isSharedTaskScope(taskId)) return;
-  const scopeId = ctx.targetChanges.scopeForTask(taskId);
-  const entry = await ctx.targetChanges.getJournalEntry(scopeId);
-  const rolledBack = await ctx.targetChanges.rollbackTask(taskId);
-  if (rolledBack) {
-    await invalidateRolledBackTarget(ctx);
-    if (!options?.preserveFlowCheckpoint) {
-      await ctx.checkpoint.invalidatePhase4Tasks(
-        [taskId],
-        nodeIdToPhase,
-        entry?.executionScopePrefix,
-      );
-    }
-  }
-}
-
 export async function rollbackScopeCandidate(
   ctx: MigrationFlowContext,
   scopeId: string,
@@ -309,24 +286,6 @@ export async function completePhase4Tasks(
   if (ctx.phase4Snapshot) ctx.phase4Snapshot.completedTaskCount += newlyCompleted.length;
 }
 
-/**
- * Partition tasks into safe parallel batches.
- * Tasks with known disjoint targetFiles may run concurrently within a single
- * epoch transaction; tasks with unknown/empty targetFiles run exclusively.
- */
-export function splitTasksIntoSafeParallelBatches(tasks: MigrationTask[]): MigrationTask[][] {
-  const knownWriteTasks = tasks.filter(t => t.targetFiles.length > 0);
-  const unknownWriteTasks = tasks.filter(t => t.targetFiles.length === 0);
-  const batches = splitIntoNonOverlappingBatches(knownWriteTasks, task => task.targetFiles);
-  for (const exclusiveTask of unknownWriteTasks) {
-    batches.push([exclusiveTask]);
-  }
-  return batches;
-}
-
-/** @deprecated Prefer splitTasksIntoSafeParallelBatches. */
-export const splitWaveIntoNonOverlappingBatches = splitTasksIntoSafeParallelBatches;
-
 export interface TrackedPhase4SubstepOptions {
   /** Full Phase 4 task graph for computing transitive dependents on quarantine. */
   allTasks?: readonly MigrationTask[];
@@ -348,11 +307,6 @@ export async function runTrackedPhase4TaskSubstep<T>(
   if (flowCtx.context.checkpoint.isTaskQuarantined(task.id) || options?.shouldSkip?.()) {
     return undefined as T;
   }
-  const epochManaged = Boolean(options?.managedByEpoch || options?.onQuarantinedFailure);
-  const scopeId = flowCtx.context.targetChanges.scopeForTask(task.id);
-  if (!flowCtx.context.targetChanges.isSharedTaskScope(task.id) && !epochManaged) {
-    await flowCtx.context.targetChanges.begin(scopeId, { taskIds: [task.id] });
-  }
   if (substep === 'migrate') recordPhase4TaskStart(flowCtx.context, task.id);
   try {
     return await action();
@@ -366,17 +320,7 @@ export async function runTrackedPhase4TaskSubstep<T>(
         await options.onQuarantinedFailure(task.id, summary);
         return undefined as T;
       }
-      if (!flowCtx.context.targetChanges.isSharedTaskScope(task.id)) {
-        await rollbackTaskCandidate(flowCtx.context, task.id, { preserveFlowCheckpoint: true });
-        await quarantinePhase4Tasks(
-          flowCtx.context,
-          options?.allTasks ?? [task],
-          [{ taskId: task.id, summary }],
-        );
-        return undefined as T;
-      }
     }
-    await rollbackTaskCandidate(flowCtx.context, task.id);
     throw error;
   }
 }
@@ -407,100 +351,6 @@ export async function resolveTaskCommand(
     targetLanguage: ctx.config.target.language,
     customPacks: ctx.config.languages,
   });
-}
-
-/**
- * Build the per-task branch inside an epoch's parallel generation stage.
- * Speculative minor repasses and test-writer invocations are deliberately
- * excluded from concurrent branches: minor repasses run at the exclusive
- * post-quiescence barrier, and test-writer runs serially only after the
- * epoch builds and lints cleanly.
- */
-export interface EpochTaskBranchOptions {
-  shouldSkipTask?: (taskId: string) => boolean;
-  onTaskQuarantineFailure?: (taskId: string, summary: string) => void;
-}
-
-export function buildEpochMigrateBranch(
-  task: MigrationTask,
-  options?: EpochTaskBranchOptions,
-): FlowNode<MigrationFlowContext>[] {
-  const substepOpts: TrackedPhase4SubstepOptions | undefined = options
-    ? {
-        shouldSkip: options.shouldSkipTask ? () => options.shouldSkipTask!(task.id) : undefined,
-        onQuarantinedFailure: options.onTaskQuarantineFailure,
-      }
-    : undefined;
-
-  return [
-    step<MigrationFlowContext>({
-      id: `${task.id}/migrate`,
-      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'migrate', () =>
-        runMigrateSubstep(c.context, task, c.signal), substepOpts),
-    }),
-  ];
-}
-
-export function buildEpochParityVerifyBranch(
-  task: MigrationTask,
-  options?: EpochTaskBranchOptions,
-  migrateNodeId?: string,
-): FlowNode<MigrationFlowContext>[] {
-  if (isStubsTask(task)) return [];
-
-  const substepOpts: TrackedPhase4SubstepOptions | undefined = options
-    ? {
-        shouldSkip: options.shouldSkipTask ? () => options.shouldSkipTask!(task.id) : undefined,
-        onQuarantinedFailure: options.onTaskQuarantineFailure,
-      }
-    : undefined;
-
-  return [
-    step<MigrationFlowContext>({
-      id: `${task.id}/parity`,
-      run: (c) => {
-        const branches = migrateNodeId
-          ? c.getStepOutput<Record<string, Record<string, MigrateOutput>>>(migrateNodeId)
-          : undefined;
-        const migration = branches?.[task.id]?.[`${task.id}/migrate`];
-        return runTrackedPhase4TaskSubstep(c, task, 'parity', () =>
-          runParitySubstep(c.context, task, c.signal, undefined, migration?.ownershipBlocker), substepOpts);
-      },
-    }),
-  ];
-}
-
-export function buildEpochParityBranch(
-  task: MigrationTask,
-  options?: EpochTaskBranchOptions,
-): FlowNode<MigrationFlowContext>[] {
-  if (isStubsTask(task)) return [];
-
-  const substepOpts: TrackedPhase4SubstepOptions | undefined = options
-    ? {
-        shouldSkip: options.shouldSkipTask ? () => options.shouldSkipTask!(task.id) : undefined,
-        onQuarantinedFailure: options.onTaskQuarantineFailure,
-      }
-    : undefined;
-
-  return [
-    ...buildEpochParityVerifyBranch(task, options),
-    step<MigrationFlowContext>({
-      id: `${task.id}/parity-gate`,
-      run: (c) => runTrackedPhase4TaskSubstep(c, task, 'parity-gate', () =>
-        runParityGateSubstep(c.context, task, c.signal), substepOpts),
-    }),
-  ];
-}
-
-export function buildEpochTaskBranch(
-  task: MigrationTask,
-  options?: EpochTaskBranchOptions,
-): FlowNode<MigrationFlowContext>[] {
-  return [
-    ...buildEpochMigrateBranch(task, options),
-    ...buildEpochParityBranch(task, options),
-  ];
 }
 
 // ─── Substep Functions ───────────────────────────────────────────────
@@ -1000,7 +850,7 @@ export async function verifyPrivateParityDetailed(
   const result = await invokeParityVerifier(ctx, task, signal, {
     ...(inlineContextSections.length > 0 ? { inlineContextSections } : {}),
     ...(orderedChangedPaths.length > 0 ? { modifiedFiles: orderedChangedPaths } : {}),
-    isolated: { workspace, enforcementMode: ctx.targetChanges.nativeGit ? 'os-sandbox' : 'tool-restricted-no-shell' },
+    isolated: { workspace, enforcementMode: 'os-sandbox' },
   });
   if (!isUsableParityResult(result)) {
     return {
@@ -1649,71 +1499,6 @@ export async function enforceParityGateOutcome(
   ctx.logger.info(`Parity for ${task.id} has only minor issues after retries, proceeding`);
 }
 
-export async function runParityGateSubstep(
-  ctx: MigrationFlowContext,
-  task: MigrationTask,
-  signal: AbortSignal,
-  exclusive = false,
-): Promise<void> {
-  const gateMode = getQualityGateMode(ctx);
-  const maxParityRetries = ctx.config.execution.maxRetriesPerTask;
-  let parityPassed = checkParityResult(ctx, task.id);
-
-  if (!parityPassed && gateMode === 'enforce') {
-    let priorAttempts: PriorRecoveryAttempt[] = [];
-    let priorBlockingFingerprints = [
-      ...fingerprintBlockingParityIssues(resolveParityResult(ctx, task.id)?.issues ?? []),
-    ];
-    for (let attempt = 1; attempt <= maxParityRetries; attempt++) {
-      const resolveOut = await runParityResolveAttempt(ctx, task, signal, {
-        attempt,
-        exclusive,
-        maxAttempts: maxParityRetries,
-        priorAttempts,
-        priorBlockingFingerprints,
-      });
-      if (resolveOut.status === 'scope-reduced') {
-        parityPassed = true;
-        break;
-      }
-      if (resolveOut.status === 'halted') {
-        break;
-      }
-      if (resolveOut.status === 'retry-next') {
-        priorBlockingFingerprints = resolveOut.priorBlockingFingerprints ?? priorBlockingFingerprints;
-        continue;
-      }
-
-      if (resolveOut.resolverModifiedFiles) {
-        await syncTargetModuleTree(
-          ctx.config.target.language,
-          ctx.config.target.outputPath,
-          ctx.logger,
-          undefined, ctx.config.languages,
-        );
-      }
-
-      const recheckOut = await runParityRecheckAttempt(ctx, task, signal, {
-        attempt,
-        maxAttempts: maxParityRetries,
-        resolveOutput: resolveOut,
-      });
-      if (recheckOut.status === 'passed') {
-        parityPassed = true;
-        break;
-      }
-      if (recheckOut.status === 'halted') {
-        break;
-      }
-      priorBlockingFingerprints = recheckOut.blockingFingerprints ?? priorBlockingFingerprints;
-      priorAttempts = recheckOut.priorAttempts ?? priorAttempts;
-    }
-    await enforceParityGateOutcome(ctx, task, maxParityRetries, parityPassed);
-  } else if (!parityPassed) {
-    ctx.logger.warn(`Parity check failed for ${task.id}, deferring enforcement (qualityPolicy=${ctx.config.pipeline.migration.qualityPolicy})`);
-  }
-}
-
 export async function runMinorRepassSubstep(
   ctx: MigrationFlowContext,
   task: MigrationTask,
@@ -1784,62 +1569,6 @@ export async function runMinorRepassSubstep(
       ctx.logger.warn(`Code-migrator re-pass failed for ${task.id} — proceeding with existing minor issues`);
     }
   }
-}
-
-export async function runFormatSubstep(
-  ctx: MigrationFlowContext,
-  task: MigrationTask,
-  signal: AbortSignal,
-): Promise<void> {
-  if (!ctx.config.target.formatCommand) return;
-  const formatResult = await runCommand(
-    ctx, 'format', ctx.config.target.formatCommand, task.id, signal,
-  );
-  if (!formatResult.success) ctx.logger.warn(`Format failed for ${task.id}: ${formatResult.error ?? 'unknown'}`);
-}
-
-async function runGatedCommandSubstep(
-  ctx: MigrationFlowContext,
-  label: 'build' | 'lint' | 'test',
-  command: string | undefined,
-  task: MigrationTask,
-  signal: AbortSignal,
-): Promise<void> {
-  if (!command) return;
-  const gateMode = getQualityGateMode(ctx);
-  if (gateMode === 'enforce') {
-    await runCommandWithRecovery(ctx, label, command, task, { signal });
-  } else if (gateMode === 'advisory') {
-    const result = await runCommand(ctx, label, command, task.id, signal);
-    if (!result.success) {
-      const capitalized = `${label[0]!.toUpperCase()}${label.slice(1)}`;
-      ctx.logger.warn(`${capitalized} check failed for ${task.id}, deferring enforcement`);
-    }
-  }
-}
-
-export async function runBuildSubstep(
-  ctx: MigrationFlowContext,
-  task: MigrationTask,
-  signal: AbortSignal,
-): Promise<void> {
-  await runGatedCommandSubstep(ctx, 'build', await resolveTaskCommand(ctx, 'build', task), task, signal);
-}
-
-export async function runLintSubstep(
-  ctx: MigrationFlowContext,
-  task: MigrationTask,
-  signal: AbortSignal,
-): Promise<void> {
-  await runGatedCommandSubstep(ctx, 'lint', ctx.config.target.lintCommand, task, signal);
-}
-
-export async function runTestSubstep(
-  ctx: MigrationFlowContext,
-  task: MigrationTask,
-  signal: AbortSignal,
-): Promise<void> {
-  await runGatedCommandSubstep(ctx, 'test', await resolveTaskCommand(ctx, 'test', task), task, signal);
 }
 
 // ─── Shared Wave / Epoch Validation Failure Recovery ───────────────────
@@ -1959,7 +1688,7 @@ export async function recoverEpochValidationFailure(
   ctx: MigrationFlowContext,
   epoch: number,
   epochCandidates: MigrationTask[],
-  validation: WaveValidationResult,
+  validation: EpochValidationResult,
   signal: AbortSignal,
 ): Promise<boolean> {
   if (validation.success) return true;

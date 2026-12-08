@@ -32,7 +32,6 @@ import {
 } from '../../../src/flow/steps/final-parity.js';
 import { TargetIndexer } from '../../../src/core/target-indexer.js';
 import { launchE2eTestCrafter, launchE2eSuiteWriters, launchDocWriter } from '../../../src/flow/steps/finalization.js';
-import { execFileSync } from 'node:child_process';
 import {
   runIdiomaticRefactorPipeline,
   runIdiomaticReview,
@@ -42,6 +41,7 @@ import {
 import { finalizeAndReport } from '../../../src/flow/steps/completion.js';
 import { fileExists } from '../../../src/util/fs.js';
 import {
+  commitBaselineTargetFiles,
   setupFlowTest,
   setupFlowTestWithTasks,
   createMockLauncher,
@@ -143,7 +143,19 @@ describe('runFinalParityIteration', () => {
     });
     env = await setupFlowTestWithTasks(launcherFn);
 
-    // Pre-populate native Phase 5 subflow checkpoint marking legacy fix-batch-0 complete
+    // Pre-populate native Phase 5 subflow checkpoint using a frozen fix-group plan marking group 0 complete
+    const firstPassSubflow = await buildFinalParityFixSubflow(env.flowCtx, { subflowKey: 'phase-5-fixes:direct' });
+    // Actually trigger freeze via first check + fix plan artifact:
+    const fixesPath = join(env.ctx.paths.artifactsPlanningDir, 'final-parity-fixes.json');
+    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(fixesPath, JSON.stringify([
+      { description: 'fix a', sourceFile: 'src/a.py', targetFile: 'src/a.ts' },
+      { description: 'fix b', sourceFile: 'src/b.py', targetFile: 'src/b.ts' },
+    ]));
+    const frozenSubflow = await buildFinalParityFixSubflow(env.flowCtx, { subflowKey: 'phase-5-fixes:direct' });
+    expect(firstPassSubflow.nodes).toHaveLength(0);
+    const firstGroupId = frozenSubflow.nodes[0]!.id;
+
     const state = env.checkpoint.getState();
     state.subflowCheckpoints = {
       'phase-5-fixes:direct': {
@@ -153,7 +165,7 @@ describe('runFinalParityIteration', () => {
           status: 'running',
           startedAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
-          completedExecutionIds: ['phase-5-fix-batches/fix-batch-0'],
+          completedExecutionIds: [`phase-5-fix-batches/${firstGroupId}`],
           outputs: {},
           executionOutputs: {},
         },
@@ -163,7 +175,7 @@ describe('runFinalParityIteration', () => {
 
     await runFinalParityIteration(env.flowCtx);
 
-    // Only fix-batch-1 (fix-1) runs; fix-batch-0 (fix-0) is natively skipped via legacy fallback!
+    // Only group 1 (fix-1) runs; group 0 (fix-0) is natively skipped!
     const fixTaskIds = env.mockLauncher.invocations
       .filter(i => i.agent === 'parity-failure-resolver' && i.phase === 5)
       .map(i => i.workItemId);
@@ -971,6 +983,7 @@ describe('runFinalParityIteration', () => {
     await writeFile(join(crateSrc, 'lib.rs'), 'pub mod v01;\npub mod v05;\n');
     await writeFile(join(crateSrc, 'v01.rs'), 'pub fn legacy_v01() {}\n');
     await writeFile(join(crateSrc, 'v05.rs'), 'pub fn legacy_v05() {}\n');
+    await commitBaselineTargetFiles(env);
 
     const spawnMod = await import('../../../src/util/process.js');
     const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
@@ -2665,29 +2678,18 @@ describe('launchDocWriter', () => {
       return {};
     });
     env = await setupFlowTest(launcherFn, {
-      target: { git: { enabled: true, autoInit: true, commitPerTask: true, allowEmptyTaskCommits: false } },
+      target: { git: { autoInit: true } },
     });
-    const targetDir = env.ctx.config.target.outputPath;
-    await mkdir(targetDir, { recursive: true });
-    const git = (...args: string[]) => execFileSync('git', args, { cwd: targetDir, encoding: 'utf-8' }).trim();
-    git('init', '--quiet');
-    git('config', 'user.name', 'AAMF Test');
-    git('config', 'user.email', 'aamf-test@local.invalid');
-    await writeFile(join(targetDir, 'baseline.ts'), 'export const base = 1;\n');
-    git('add', '-A');
-    git('commit', '--quiet', '-m', 'baseline');
-    const baselineHead = git('rev-parse', 'HEAD');
+    const baselineHead = (await env.nativeGit.verified()).commit;
 
     await launchE2eTestCrafter(env.flowCtx);
     await writeE2eTestPlan(env.ctx.paths.artifactsPlanningDir, [{ id: 'suite-001', name: 'Auth E2E' }]);
     await launchE2eSuiteWriters(env.flowCtx);
-    const afterE2eHead = git('rev-parse', 'HEAD');
+    const afterE2eHead = (await env.nativeGit.verified()).commit;
     expect(afterE2eHead).not.toBe(baselineHead);
-    expect(git('status', '--porcelain')).toBe('');
 
     await launchDocWriter(env.flowCtx);
-    expect(git('rev-parse', 'HEAD')).not.toBe(afterE2eHead);
-    expect(git('status', '--porcelain')).toBe('');
+    expect((await env.nativeGit.verified()).commit).not.toBe(afterE2eHead);
   });
 
   it('fails cleanly when e2e-test-crafter fails without starting a target mutation transaction', async () => {

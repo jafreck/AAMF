@@ -175,7 +175,11 @@ describe('Phase 3.5 -> Schedule Report -> Phase 4 symbol-scope ownership flow', 
     ];
 
     let capturedUnitTasks: unknown;
+    const capturedContexts = new Map<string, AgentContext>();
     env = await setupFlowTest(async (inv) => {
+      if (inv.agent === 'code-migrator' || inv.agent === 'parity-verifier') {
+        capturedContexts.set(`${inv.agent}:${inv.workItemId}`, JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext);
+      }
       if (inv.agent === 'interface-contract-designer') {
         const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
         capturedUnitTasks = ctxJson.payload?.unitTasks;
@@ -241,7 +245,6 @@ describe('Phase 3.5 -> Schedule Report -> Phase 4 symbol-scope ownership flow', 
       pipeline: {
         interfaceContracts: { enabled: true },
         migration: {
-          mode: 'sync-epoch',
           epochs: {
             levelsPerSync: 2,
             testEveryNEpochs: 1,
@@ -270,7 +273,6 @@ describe('Phase 3.5 -> Schedule Report -> Phase 4 symbol-scope ownership flow', 
       tasks: initialTasks,
       compilationUnits: units,
       targetOutputPath: env.ctx.config.target.outputPath,
-      executionMode: 'sync-epoch',
       maxParallelAgents: 4,
       epochControl: {
         levelsPerSync: 2,
@@ -310,15 +312,15 @@ describe('Phase 3.5 -> Schedule Report -> Phase 4 symbol-scope ownership flow', 
     });
     expect(runResult.status).toBe('completed');
 
-    const expectedFacade = join(env.ctx.config.target.outputPath, 'crates/coreclr-gc/src/gc/mod.rs');
     for (const agentType of ['code-migrator', 'parity-verifier'] as const) {
-      const inv = env.mockLauncher.invocations.find(i => i.agent === agentType && i.workItemId === 'gc-alloc')!;
-      const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
+      const ctxJson = capturedContexts.get(`${agentType}:gc-alloc`)!;
+      const workerTargetRoot = ctxJson.config.target.outputPath;
+      const expectedFacade = join(workerTargetRoot, 'crates/coreclr-gc/src/gc/mod.rs');
       expect(ctxJson.payload?.targetFiles).toEqual([
-        join(env.ctx.config.target.outputPath, 'crates/coreclr-gc/src/gc/alloc.rs'),
+        join(workerTargetRoot, 'crates/coreclr-gc/src/gc/alloc.rs'),
       ]);
       expect(ctxJson.payload?.readOnlyContextFiles).toEqual([expectedFacade]);
       expect(ctxJson.inputFiles).toContain(expectedFacade);
     }
-  });
+  }, 15_000);
 });
