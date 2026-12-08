@@ -195,6 +195,8 @@ export interface OpenEpochRecoveryState {
   receipts: IntegratedReceipt[];
   /** Deduplicated set of task IDs provably integrated in this open epoch (NOT completedTasks). */
   integratedTaskIds: string[];
+  /** Tree OID attested by workspace test revalidation during bounded seal parity recovery inside epoch-N-commit. */
+  sealWorkspaceTestTreeOid?: string;
   updatedAt: string;
 }
 
@@ -1300,6 +1302,19 @@ export class CheckpointManager {
     if (prefixes.size) {
       await this.invalidateExecutionScope({ ownerPhase: 4, subflowKey: 'phase-4', executionPrefixes: [...prefixes] });
     } else await this.save(state);
+  }
+
+  /**
+   * Durably record a workspace test attestation produced during bounded seal parity
+   * recovery inside `epoch-N-commit` so crash recovery can validate the recovered tree.
+   */
+  async recordSealWorkspaceTestAttestation(epochIndex: number, treeOid: string): Promise<void> {
+    const state = this.getState();
+    const open = state.openEpochRecovery;
+    if (!open || open.epochIndex !== epochIndex) return;
+    open.sealWorkspaceTestTreeOid = treeOid;
+    open.updatedAt = new Date().toISOString();
+    await this.save(state);
   }
 
   /** Clear open-epoch recovery state without modifying verifiedEpochAnchor or completedTasks. */

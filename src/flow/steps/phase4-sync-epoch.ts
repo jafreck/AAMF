@@ -79,7 +79,9 @@ import {
   runParityRecheckAttempt,
   runParityResolveAttempt,
   runParitySubstep,
+  runSealParityRecoveryAttempt,
   verifyPrivateParity,
+  verifyPrivateParityDetailed,
   runTestWriterSubstep,
   runTrackedPhase4TaskSubstep,
   splitTasksIntoSafeParallelBatches,
@@ -87,6 +89,7 @@ import {
   type ParityRecheckRoundOutput,
   type ParityResolveRoundOutput,
   type PrivateParityRegressionScope,
+  type PrivateParityResult,
 } from './phase4-substeps.js';
 
 export { SYNC_EPOCH_FLOW_ID };
@@ -1025,6 +1028,35 @@ export function buildSyncEpochFlow(
       const passed = await verifyPrivateParity(flow, task, signal, workspace, regressionScope);
       if (!await workspace.matchesTree(tree)) throw new RecoveryAnchorIntegrityError(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
       return passed;
+    } finally { await workspace.cleanup(); }
+  };
+  const verifyTaskOnTreeDetailed = async (
+    flow: MigrationFlowContext,
+    task: MigrationTask,
+    tree: string,
+    signal: AbortSignal,
+    regressionScope?: PrivateParityRegressionScope,
+  ): Promise<PrivateParityResult> => {
+    if (isStubsTask(task)) {
+      const passed = await verifyTaskOnTree(flow, task, tree, signal);
+      return { passed, issues: [] };
+    }
+    const cached = historicalParity.get(task.id);
+    if (cached?.tree === tree) {
+      const passed = await cached.result;
+      if (passed) return { passed: true, issues: [] };
+    }
+    assertBudgetAvailable(flow, PHASE.MIGRATION, 'Iterative Migration', `revalidating ${task.id}`);
+    const workspace = await workspaceManager!.createWorkspace(task.id, tree);
+    try {
+      const detailed = await verifyPrivateParityDetailed(flow, task, signal, workspace, regressionScope);
+      if (!await workspace.matchesTree(tree)) {
+        throw new RecoveryAnchorIntegrityError(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
+      }
+      if (detailed.passed) {
+        historicalParity.set(task.id, { tree, result: Promise.resolve(true) });
+      }
+      return detailed;
     } finally { await workspace.cleanup(); }
   };
   const verifyHistorical = (
@@ -2909,147 +2941,257 @@ export function buildSyncEpochFlow(
           if (open) requireCleanReceiptLineage(open, new Set(cpBeforeCommit.quarantinedTasks?.map(q => q.taskId)));
           const integratedTreeOid = open?.integratedTreeOid ?? cpBeforeCommit.verifiedEpochAnchor?.treeOid;
           if (!integratedTreeOid) throw new Error(`Cannot certify ${label} without a durable integration base.`);
-          const candidateTreeOid = await c.context.targetChanges.captureSnapshotTree();
-          const reverifiedTaskIds: string[] = [];
-          const proof = historicalProof(cpBeforeCommit, e, perUnitOnly ? integratedTreeOid : undefined);
-          const changedAfterIntegration = candidateTreeOid !== integratedTreeOid;
-          const postIntegrationDelta = changedAfterIntegration
-            ? (await c.context.targetChanges.diffTrees(integratedTreeOid, candidateTreeOid)).allChanged
-            : [];
-          const semanticPostIntegrationDelta = changedAfterIntegration
-            ? await filterSemanticChangedPaths(integratedTreeOid, candidateTreeOid, postIntegrationDelta, c.context.targetChanges)
-            : [];
-          const hasUnownedProductionPostDelta = semanticPostIntegrationDelta.some(
-            p => contractScope!.hasUnownedPath([p]) && !isDedicatedTestPath(p),
-          );
-          const pending = changedAfterIntegration && semanticPostIntegrationDelta.length > 0 ? proof.ids : proof.deferred;
-          const toCheck = new Set<string>();
-          const workspaceCovered: string[] = [];
-          const gate = c.getStepOutput<EpochValidationResult>(testCheckId);
-          const workspaceTestAttested = Boolean(gate?.success && gate.workspaceTestTreeOid === candidateTreeOid);
-          const inEpochScopedInputs = openEpochScopedInputs(open, cpBeforeCommit.verifiedEpochAnchor);
-          const postAffected = semanticPostIntegrationDelta.length > 0
-            ? contractScope!.affected(semanticPostIntegrationDelta, inEpochScopedInputs)
-            : new Set<string>();
-          const inEpochDeltas = new Map<string, string[]>();
-          const inEpochReceiptByTask = new Map<string, typeof open extends undefined ? never : NonNullable<typeof open>['receipts'][number]>();
-          for (const taskId of activeTaskIds) {
-            const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
-            if (!receipt) continue;
-            inEpochReceiptByTask.set(taskId, receipt);
-            if (!changedAfterIntegration && receipt.validatedTreeOid === candidateTreeOid) continue;
-            const task = taskById.get(taskId);
-            if (!task) throw new RecoveryAnchorIntegrityError(`Missing task definition for ${taskId}.`);
-            if (isStubsTask(task) || contractScope!.hasUnknownOwnership(taskId) || !receipt.validatedTreeOid || hasUnownedProductionPostDelta) {
-              toCheck.add(taskId);
-              continue;
-            }
-            const semanticallyTouchedPost =
-              semanticPostIntegrationDelta.length > 0 &&
-              (
-                postAffected.has(taskId) ||
-                touchesValidationInput(authoredChangedPaths(receipt), semanticPostIntegrationDelta) ||
-                (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, semanticPostIntegrationDelta))
-              );
-            if (semanticallyTouchedPost) {
-              toCheck.add(taskId);
-              continue;
-            }
-            let preSealAffected = false;
-            if (receipt.validatedTreeOid !== integratedTreeOid) {
-              let preSealDelta = inEpochDeltas.get(receipt.validatedTreeOid);
-              if (!preSealDelta) {
-                preSealDelta = (await c.context.targetChanges.diffTrees(receipt.validatedTreeOid, integratedTreeOid)).allChanged;
-                inEpochDeltas.set(receipt.validatedTreeOid, preSealDelta);
-              }
-              if (receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, preSealDelta) && !changedAfterIntegration) {
+          const activeTaskIdSet = new Set(activeTaskIds);
+          const maxSealRecoveryAttempts = Math.min(2, maxParityRetries);
+          let sealRecoveryAttempts = 0;
+          let sealWorkspaceTestTreeOid: string | undefined = open?.sealWorkspaceTestTreeOid;
+
+          while (true) {
+            const candidateTreeOid = await c.context.targetChanges.captureSnapshotTree();
+            const reverifiedTaskIds: string[] = [];
+            const proof = historicalProof(cpBeforeCommit, e, perUnitOnly ? integratedTreeOid : undefined);
+            const changedAfterIntegration = candidateTreeOid !== integratedTreeOid;
+            const postIntegrationDelta = changedAfterIntegration
+              ? (await c.context.targetChanges.diffTrees(integratedTreeOid, candidateTreeOid)).allChanged
+              : [];
+            const semanticPostIntegrationDelta = changedAfterIntegration
+              ? await filterSemanticChangedPaths(integratedTreeOid, candidateTreeOid, postIntegrationDelta, c.context.targetChanges)
+              : [];
+            const semanticProductionPostDelta = semanticPostIntegrationDelta.filter(
+              p => !(isDedicatedTestPath(p) && contractScope!.hasUnownedPath([p])),
+            );
+            const hasUnownedProductionPostDelta = semanticProductionPostDelta.some(
+              p => contractScope!.hasUnownedPath([p]),
+            );
+            const pending = changedAfterIntegration && semanticProductionPostDelta.length > 0 ? proof.ids : proof.deferred;
+            const toCheck = new Set<string>();
+            const postIntegrationOnlyCheck = new Set<string>();
+            const workspaceCovered: string[] = [];
+            const gate = c.getStepOutput<EpochValidationResult>(testCheckId);
+            const workspaceTestAttested = Boolean(
+              (gate?.success && gate.workspaceTestTreeOid === candidateTreeOid) ||
+              (sealWorkspaceTestTreeOid !== undefined && sealWorkspaceTestTreeOid === candidateTreeOid),
+            );
+            const inEpochScopedInputs = openEpochScopedInputs(open, cpBeforeCommit.verifiedEpochAnchor);
+            const postAffected = semanticProductionPostDelta.length > 0
+              ? contractScope!.affected(semanticProductionPostDelta, inEpochScopedInputs)
+              : new Set<string>();
+            const inEpochDeltas = new Map<string, string[]>();
+            const inEpochReceiptByTask = new Map<string, typeof open extends undefined ? never : NonNullable<typeof open>['receipts'][number]>();
+            for (const taskId of activeTaskIds) {
+              const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
+              if (!receipt) continue;
+              inEpochReceiptByTask.set(taskId, receipt);
+              if (!changedAfterIntegration && receipt.validatedTreeOid === candidateTreeOid) continue;
+              const task = taskById.get(taskId);
+              if (!task) throw new RecoveryAnchorIntegrityError(`Missing task definition for ${taskId}.`);
+              if (isStubsTask(task) || contractScope!.hasUnknownOwnership(taskId) || !receipt.validatedTreeOid) {
+                toCheck.add(taskId);
                 continue;
               }
-              preSealAffected = contractScope!.affected(preSealDelta, inEpochScopedInputs).has(taskId);
+              let preSealAffected = false;
+              if (receipt.validatedTreeOid !== integratedTreeOid) {
+                let preSealDelta = inEpochDeltas.get(receipt.validatedTreeOid);
+                if (!preSealDelta) {
+                  preSealDelta = (await c.context.targetChanges.diffTrees(receipt.validatedTreeOid, integratedTreeOid)).allChanged;
+                  inEpochDeltas.set(receipt.validatedTreeOid, preSealDelta);
+                }
+                if (receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, preSealDelta) && !changedAfterIntegration) {
+                  continue;
+                }
+                preSealAffected = contractScope!.affected(preSealDelta, inEpochScopedInputs).has(taskId);
+              }
+              const semanticallyTouchedPost =
+                semanticProductionPostDelta.length > 0 &&
+                (
+                  postAffected.has(taskId) ||
+                  touchesValidationInput(authoredChangedPaths(receipt), semanticProductionPostDelta) ||
+                  (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, semanticProductionPostDelta))
+                );
+              if (hasUnownedProductionPostDelta || semanticallyTouchedPost) {
+                toCheck.add(taskId);
+                if (!preSealAffected) {
+                  postIntegrationOnlyCheck.add(taskId);
+                }
+                continue;
+              }
+              if (preSealAffected || !workspaceTestAttested) {
+                toCheck.add(taskId);
+              } else {
+                workspaceCovered.push(taskId);
+              }
             }
-            if (preSealAffected || !workspaceTestAttested) {
-              toCheck.add(taskId);
-            } else {
-              workspaceCovered.push(taskId);
-            }
-          }
-          let anchorTreeOidForSeal: string | undefined;
-          let anchorDeltaForSeal: string[] | undefined;
-          if (pending.length) {
-            const anchor = cpBeforeCommit.verifiedEpochAnchor!;
-            anchorTreeOidForSeal = anchor.treeOid;
-            anchorDeltaForSeal = (await c.context.targetChanges.diffTrees(anchor.treeOid, candidateTreeOid)).allChanged;
-            const semanticAnchorDelta = await filterSemanticChangedPaths(anchor.treeOid, candidateTreeOid, anchorDeltaForSeal, c.context.targetChanges);
-            const preSealAnchorDelta = anchor.treeOid === integratedTreeOid
-              ? []
-              : (await c.context.targetChanges.diffTrees(anchor.treeOid, integratedTreeOid)).allChanged;
-            const anchorDrift = analyzeReceiptDrift(open, anchor.treeOid, integratedTreeOid, preSealAnchorDelta, contractScope);
-            const semanticPostSet = new Set(semanticPostIntegrationDelta);
-            const wiringOnlyFromAnchor = new Set(
-              anchorDrift.hasUnsafeDrift
+            let anchorTreeOidForSeal: string | undefined;
+            let anchorDeltaForSeal: string[] | undefined;
+            if (pending.length) {
+              const anchor = cpBeforeCommit.verifiedEpochAnchor!;
+              anchorTreeOidForSeal = anchor.treeOid;
+              anchorDeltaForSeal = (await c.context.targetChanges.diffTrees(anchor.treeOid, candidateTreeOid)).allChanged;
+              const semanticAnchorDelta = await filterSemanticChangedPaths(anchor.treeOid, candidateTreeOid, anchorDeltaForSeal, c.context.targetChanges);
+              const preSealAnchorDelta = anchor.treeOid === integratedTreeOid
                 ? []
-                : anchorDrift.wiringOnlyPaths.filter(p => !semanticPostSet.has(p)),
-            );
-            const hasUnownedProductionAnchorDelta = semanticAnchorDelta.some(
-              p => !wiringOnlyFromAnchor.has(p) && contractScope!.hasUnownedPath([p]) && !isDedicatedTestPath(p),
-            );
-            const affected = contractScope!.affected(semanticAnchorDelta, anchor.validationInputs);
-            const reusable = await reusableHistoricalInputs(anchor.validationInputs, candidateTreeOid, c.context.targetChanges);
-            for (const id of pending) {
+                : (await c.context.targetChanges.diffTrees(anchor.treeOid, integratedTreeOid)).allChanged;
+              const anchorDrift = analyzeReceiptDrift(open, anchor.treeOid, integratedTreeOid, preSealAnchorDelta, contractScope);
+              const semanticPostSet = new Set(semanticProductionPostDelta);
+              const wiringOnlyFromAnchor = new Set(
+                anchorDrift.hasUnsafeDrift
+                  ? []
+                  : anchorDrift.wiringOnlyPaths.filter(p => !semanticPostSet.has(p)),
+              );
+              const hasUnownedProductionAnchorDelta = semanticAnchorDelta.some(
+                p => !wiringOnlyFromAnchor.has(p) && contractScope!.hasUnownedPath([p]) && !isDedicatedTestPath(p),
+              );
+              const affected = contractScope!.affected(semanticAnchorDelta, anchor.validationInputs);
+              const reusable = await reusableHistoricalInputs(anchor.validationInputs, candidateTreeOid, c.context.targetChanges);
+              for (const id of pending) {
+                const task = taskById.get(id);
+                if (!task) throw new RecoveryAnchorIntegrityError(`Missing historical definition for ${id}.`);
+                if (hasUnownedProductionAnchorDelta || hasUnownedProductionPostDelta || affected.has(id) || isStubsTask(task) || contractScope!.hasUnknownOwnership(id)) toCheck.add(id);
+                else if (reusable.has(id) || candidateTreeOid === anchor.treeOid) continue;
+                else if (workspaceTestAttested) workspaceCovered.push(id);
+                else toCheck.add(id);
+              }
+            }
+            const fullDeltaFromBase = new Map<string, string[]>();
+            let restartSealCertification = false;
+            for (const id of toCheck) {
               const task = taskById.get(id);
-              if (!task) throw new RecoveryAnchorIntegrityError(`Missing historical definition for ${id}.`);
-              if (hasUnownedProductionAnchorDelta || hasUnownedProductionPostDelta || affected.has(id) || isStubsTask(task) || contractScope!.hasUnknownOwnership(id)) toCheck.add(id);
-              else if (reusable.has(id) || candidateTreeOid === anchor.treeOid) continue;
-              else if (workspaceTestAttested) workspaceCovered.push(id);
-              else toCheck.add(id);
-            }
-          }
-          const fullDeltaFromBase = new Map<string, string[]>();
-          for (const id of toCheck) {
-            const task = taskById.get(id);
-            let taskRegressionScope: PrivateParityRegressionScope | undefined;
-            const receipt = inEpochReceiptByTask.get(id);
-            const lastVerifiedTree = receipt ? receipt.validatedTreeOid : anchorTreeOidForSeal;
-            if (lastVerifiedTree && lastVerifiedTree !== candidateTreeOid) {
-              let fullChanged = lastVerifiedTree === anchorTreeOidForSeal && anchorDeltaForSeal
-                ? anchorDeltaForSeal
-                : fullDeltaFromBase.get(lastVerifiedTree);
-              if (!fullChanged) {
-                fullChanged = (await c.context.targetChanges.diffTrees(lastVerifiedTree, candidateTreeOid)).allChanged;
-                fullDeltaFromBase.set(lastVerifiedTree, fullChanged);
+              let taskRegressionScope: PrivateParityRegressionScope | undefined;
+              if (postIntegrationOnlyCheck.has(id) && changedAfterIntegration) {
+                const postPaths = semanticProductionPostDelta.length > 0
+                  ? semanticProductionPostDelta
+                  : postIntegrationDelta;
+                if (postPaths.length > 0) {
+                  taskRegressionScope = {
+                    reason: `Epoch ${e} seal revalidation for ${id} across post-integration changes`,
+                    previousTreeOid: integratedTreeOid,
+                    currentTreeOid: candidateTreeOid,
+                    changedPaths: postPaths,
+                  };
+                }
+              } else {
+                const receipt = inEpochReceiptByTask.get(id);
+                const lastVerifiedTree = receipt ? receipt.validatedTreeOid : anchorTreeOidForSeal;
+                if (lastVerifiedTree && lastVerifiedTree !== candidateTreeOid) {
+                  let fullChanged = lastVerifiedTree === anchorTreeOidForSeal && anchorDeltaForSeal
+                    ? anchorDeltaForSeal
+                    : fullDeltaFromBase.get(lastVerifiedTree);
+                  if (!fullChanged) {
+                    fullChanged = (await c.context.targetChanges.diffTrees(lastVerifiedTree, candidateTreeOid)).allChanged;
+                    fullDeltaFromBase.set(lastVerifiedTree, fullChanged);
+                  }
+                  if (fullChanged.length > 0) {
+                    taskRegressionScope = {
+                      reason: `Epoch ${e} seal revalidation for ${id} across changes since last verified tree`,
+                      previousTreeOid: lastVerifiedTree,
+                      currentTreeOid: candidateTreeOid,
+                      changedPaths: fullChanged,
+                    };
+                  }
+                }
               }
-              if (fullChanged.length > 0) {
-                taskRegressionScope = {
-                  reason: `Epoch ${e} seal revalidation for ${id} across changes since last verified tree`,
-                  previousTreeOid: lastVerifiedTree,
-                  currentTreeOid: candidateTreeOid,
-                  changedPaths: fullChanged,
-                };
+              const parityOutcome = task
+                ? await verifyTaskOnTreeDetailed(c.context, task, candidateTreeOid, c.signal, taskRegressionScope)
+                : { passed: false, issues: [], error: `Missing task definition for ${id}` };
+              if (!parityOutcome.passed) {
+                const canRecoverSealParity = Boolean(
+                  task &&
+                  changedAfterIntegration &&
+                  activeTaskIdSet.has(id) &&
+                  !isStubsTask(task) &&
+                  getQualityGateMode(c.context) === 'enforce' &&
+                  !c.signal.aborted &&
+                  !c.context.signal.aborted &&
+                  sealRecoveryAttempts < maxSealRecoveryAttempts,
+                );
+                if (canRecoverSealParity && task) {
+                  let recoveredAndValidated = false;
+                  let lastValidationFailure: string | undefined;
+                  while (
+                    sealRecoveryAttempts < maxSealRecoveryAttempts &&
+                    !c.signal.aborted &&
+                    !c.context.signal.aborted
+                  ) {
+                    sealRecoveryAttempts++;
+                    const attemptResult = await runSealParityRecoveryAttempt(c.context, task, c.signal, {
+                      epoch: e,
+                      attempt: sealRecoveryAttempts,
+                      maxAttempts: maxSealRecoveryAttempts,
+                      parityResult: parityOutcome,
+                      validationFailure: lastValidationFailure,
+                    });
+                    if (!attemptResult.recovered) {
+                      break;
+                    }
+                    const revalidation = await runEpochValidation(
+                      c.context,
+                      {
+                        label,
+                        taskId: `${idPrefix}-seal-recovery-${sealRecoveryAttempts}`,
+                        runBuild: true,
+                        runLint: true,
+                        runTests: runTestsThisEpoch,
+                        tasks: getEpochTestValidationTasks(c.context),
+                        totalCompilationUnits,
+                        fullWorkspace: fullWorkspaceValidation,
+                        attestWorkspaceTest: runTestsThisEpoch && Boolean(c.context.config.target.testCommand),
+                      },
+                      c.signal,
+                    );
+                    if (!revalidation.success) {
+                      lastValidationFailure = `${revalidation.failedLabel ?? 'validation'} failed: ${revalidation.failure?.error ?? 'unknown'}`;
+                      c.context.logger.warn(
+                        `${label} seal parity recovery attempt ${sealRecoveryAttempts}/${maxSealRecoveryAttempts} for ${id} failed revalidation (${lastValidationFailure})`,
+                      );
+                      continue;
+                    }
+                    const updatedCandidateTree = await c.context.targetChanges.captureSnapshotTree();
+                    if (revalidation.workspaceTestTreeOid === updatedCandidateTree) {
+                      sealWorkspaceTestTreeOid = updatedCandidateTree;
+                      await c.context.checkpoint.recordSealWorkspaceTestAttestation(e, updatedCandidateTree);
+                    } else {
+                      sealWorkspaceTestTreeOid = undefined;
+                    }
+                    for (const [cachedId, cachedEntry] of historicalParity.entries()) {
+                      if (cachedEntry.tree !== updatedCandidateTree) {
+                        historicalParity.delete(cachedId);
+                      }
+                    }
+                    recoveredAndValidated = true;
+                    break;
+                  }
+                  if (recoveredAndValidated) {
+                    restartSealCertification = true;
+                    break;
+                  }
+                }
+                throw new Error(`Cannot certify ${label}: final candidate failed parity for ${id}. No publication was accepted. ` +
+                  `Back up post-task edits, restore integrated tree ${integratedTreeOid} from the shadow store, then --resume.`);
               }
+              reverifiedTaskIds.push(id);
             }
-            if (!task || !await verifyHistorical(c.context, task, candidateTreeOid, c.signal, taskRegressionScope)) {
-              throw new Error(`Cannot certify ${label}: final candidate failed parity for ${id}. No publication was accepted. ` +
-                `Back up post-task edits, restore integrated tree ${integratedTreeOid} from the shadow store, then --resume.`);
+            if (restartSealCertification) {
+              continue;
             }
-            reverifiedTaskIds.push(id);
+            const stubContractChecks: NonNullable<EpochSeal['stubContractChecks']> = {};
+            for (const id of new Set([...activeTaskIds, ...cpBeforeCommit.completedTasks])) {
+              const stub = taskById.get(id);
+              if (!stub || !isStubsTask(stub)) continue;
+              const origin = stubOrigin(c.context, stub);
+              if (!origin || !await verifyTaskOnTree(c.context, stub, candidateTreeOid, c.signal)) {
+                throw new RecoveryAnchorIntegrityError(`Cannot certify ${label}: missing stub signature proof for ${id}.`);
+              }
+              stubContractChecks[id] = { originTreeOid: origin.originTreeOid, verifierSha256: origin.witness?.sha256 };
+            }
+            epochSeal = { epochIndex: e, planFingerprint: resolvePlanFingerprint(c.context), integratedTreeOid, candidateTreeOid, stubContractChecks,
+              ...(workspaceCovered.length ? { workspaceRegression: { treeOid: candidateTreeOid, taskIds: workspaceCovered } } : {}),
+              receipts: activeTaskIds.map(taskId => {
+                const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
+                if (!receipt) throw new Error(`Missing validated receipt for ${taskId} during ${label} seal.`);
+                return { taskId, receiptId: receipt.receiptId };
+              }), reverifiedTaskIds };
+            break;
           }
-          const stubContractChecks: NonNullable<EpochSeal['stubContractChecks']> = {};
-          for (const id of new Set([...activeTaskIds, ...cpBeforeCommit.completedTasks])) {
-            const stub = taskById.get(id);
-            if (!stub || !isStubsTask(stub)) continue;
-            const origin = stubOrigin(c.context, stub);
-            if (!origin || !await verifyTaskOnTree(c.context, stub, candidateTreeOid, c.signal)) {
-              throw new RecoveryAnchorIntegrityError(`Cannot certify ${label}: missing stub signature proof for ${id}.`);
-            }
-            stubContractChecks[id] = { originTreeOid: origin.originTreeOid, verifierSha256: origin.witness?.sha256 };
-          }
-          epochSeal = { epochIndex: e, planFingerprint: resolvePlanFingerprint(c.context), integratedTreeOid, candidateTreeOid, stubContractChecks,
-            ...(workspaceCovered.length ? { workspaceRegression: { treeOid: candidateTreeOid, taskIds: workspaceCovered } } : {}),
-            receipts: activeTaskIds.map(taskId => {
-              const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
-              if (!receipt) throw new Error(`Missing validated receipt for ${taskId} during ${label} seal.`);
-              return { taskId, receiptId: receipt.receiptId };
-            }), reverifiedTaskIds };
         }
         const epochBaselineTreeOid = !perUnitOnly
           ? (cpBeforeCommit.openEpochRecovery?.epochBaselineTreeOid ?? (isMultiBatch ? cpBeforeCommit.epochBaselineTreeOid : undefined))

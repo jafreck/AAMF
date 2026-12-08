@@ -2842,4 +2842,375 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(checkParityResult(fx.ctx, 'task-w')).toBe(false);
     expect(hasNonMinorParityIssues(fx.ctx, 'task-w')).toBe(true);
   });
+
+  it('seals post-integration Rust #[allow(dead_code)] lint fixes and unowned dedicated test files with zero LLM parity re-audits and passes recovery validation', { timeout: 25_000 }, async () => {
+    const task0 = { ...makeTask('task-0', 'crates/engine/src/base.rs', []), compilationUnit: 'engine' };
+    const task1 = { ...makeTask('task-1', 'crates/engine/src/registry.rs', ['task-0']), compilationUnit: 'engine' };
+    const parityCalls = new Map<string, number>();
+
+    const registryInitial = [
+      '#[derive(Clone, Copy)]',
+      'pub(crate) enum MutexKind { Fast, Recursive }',
+      'pub(crate) enum MutexHandle {',
+      '    Static(usize),',
+      '    Custom(usize),',
+      '}',
+      'pub struct MutexRegistry;',
+      'impl MutexRegistry {',
+      '    pub(crate) const fn new() -> Self { Self }',
+      '}',
+      'pub(crate) fn free(_id: usize) {}',
+      '',
+    ].join('\n');
+
+    const registryWithAllows = [
+      '#[derive(Clone, Copy)]',
+      '#[allow(dead_code, reason = "used in later epochs")]',
+      'pub(crate) enum MutexKind { Fast, Recursive }',
+      'pub(crate) enum MutexHandle {',
+      '    Static(usize),',
+      '    #[allow(dead_code, reason = "custom mutex registered later")]',
+      '    Custom(usize),',
+      '}',
+      'pub struct MutexRegistry;',
+      'impl MutexRegistry {',
+      '    #[allow(dead_code, reason = "init path")]',
+      '    pub(crate) const fn new() -> Self { Self }',
+      '}',
+      '#[allow(dead_code, reason = "cleanup")]',
+      'pub(crate) fn free(_id: usize) {}',
+      '',
+    ].join('\n');
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          if (inv.workItemId === 'task-0') {
+            await mkdir(join(dir, 'crates/engine/src'), { recursive: true });
+            await writeFile(join(dir, 'crates/engine/src/base.rs'), 'pub fn base() -> i32 { 1 }\n', 'utf8');
+            return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['crates/engine/src/base.rs'], summary: 'ok' });
+          }
+          await mkdir(join(dir, 'crates/engine/src'), { recursive: true });
+          await writeFile(join(dir, 'crates/engine/src/registry.rs'), registryInitial, 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['crates/engine/src/registry.rs'], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          parityCalls.set(inv.workItemId, (parityCalls.get(inv.workItemId) ?? 0) + 1);
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          await writeFile(join(fx.targetDir, 'crates/engine/src/registry.rs'), registryWithAllows, 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', outputFiles: ['crates/engine/src/registry.rs'], summary: 'added allow(dead_code)' });
+        }
+        if (inv.agent === 'test-writer') {
+          if (inv.workItemId === 'task-1') {
+            await mkdir(join(fx.targetDir, 'crates/engine/tests'), { recursive: true });
+            await writeFile(
+              join(fx.targetDir, 'crates/engine/tests/epoch_1_contracts.rs'),
+              '#[test]\nfn epoch_1_smoke() { assert_eq!(1 + 1, 2); }\n',
+              'utf8',
+            );
+            return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: ['crates/engine/tests/epoch_1_contracts.rs'], summary: 'ok' });
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
+    fx.config.pipeline.migration.epochs!.levelsPerSync = 1;
+    fx.config.pipeline.migration.epochs!.testEveryNEpochs = 1;
+    fx.config.pipeline.migration.epochs!.preferCompilationUnitClosure = false;
+    // Lint passes in Epoch 0 (registry.rs absent) and fails once in Epoch 1 until #[allow(dead_code)] is added
+    fx.config.target.lintCommand = `node -e "const fs=require('fs'); const p='crates/engine/src/registry.rs'; if(fs.existsSync(p) && !fs.readFileSync(p,'utf8').includes('allow(dead_code')) process.exit(1)"`;
+    fx.config.target.testCommand = 'true';
+
+    let capturedWal: TransactionJournalEntry | undefined;
+    let preSealState: ReturnType<CheckpointManager['getState']> | undefined;
+    const origAccept = fx.targetChanges.accept.bind(fx.targetChanges);
+    vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (scopeId, opts) => {
+      const res = await origAccept(scopeId, opts);
+      if (scopeId === 'phase-4-epoch-1') {
+        capturedWal = await fx.targetChanges.getJournalEntry(scopeId);
+        preSealState = structuredClone(fx.checkpoint.getState());
+      }
+      return res;
+    });
+
+    const flow = await planWithParent(fx, [task0, task1]);
+    const tasksFile = join(fx.ctx.paths.artifactsPlanningDir, 'tasks-merged.json');
+    await writeFile(tasksFile, JSON.stringify([task0, task1]), 'utf8');
+    const adapter = new Phase4CheckpointAdapter(fx.checkpoint);
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, {
+      ...computePhase4RunnerOptions(fx.ctx),
+      checkpoint: adapter,
+    })).status).toBe('completed');
+
+    // Zero extra LLM parity re-audits for either Epoch 0 historical task-0 or Epoch 1 task-1!
+    expect(parityCalls.get('task-0')).toBe(1);
+    expect(parityCalls.get('task-1')).toBe(1);
+    expect(capturedWal?.epochSeal?.reverifiedTaskIds).toEqual([]);
+    expect(capturedWal?.epochSeal?.workspaceRegression).toEqual({
+      treeOid: capturedWal?.candidateTree,
+      taskIds: ['task-1', 'task-0'],
+    });
+
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      capturedWal!,
+      1,
+      true,
+      {
+        targetRoot: fx.targetDir,
+        tasksFile,
+        targetChanges: fx.targetChanges,
+        loadUnits: async () => [],
+      },
+    )).resolves.toBeUndefined();
+  });
+
+  it('scopes post-integration-only seal revalidation to integratedTreeOid->candidateTreeOid and orders task-owned diffs first before large unrelated files', { timeout: 25_000 }, async () => {
+    const taskEarly = makeTask('task-early', 'crates/engine/src/z_counters.rs', []);
+    const taskBig = makeTask('task-big', 'crates/engine/src/a_catalog.rs', ['task-early']);
+    const sealParityInlineContents: string[] = [];
+    const parityCalls = new Map<string, number>();
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          await mkdir(join(dir, 'crates/engine/src'), { recursive: true });
+          if (inv.workItemId === 'task-early') {
+            await writeFile(join(dir, 'crates/engine/src/z_counters.rs'), 'pub fn count() -> i32 { 1 }\n', 'utf8');
+            return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['crates/engine/src/z_counters.rs'], summary: 'ok' });
+          }
+          const initialBig = Array.from({ length: 400 }, (_, idx) => `pub fn cat_init_${idx}() -> i32 { ${idx} }`).join('\n') + '\n';
+          await writeFile(join(dir, 'crates/engine/src/a_catalog.rs'), initialBig, 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['crates/engine/src/a_catalog.rs'], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          const count = (parityCalls.get(inv.workItemId) ?? 0) + 1;
+          parityCalls.set(inv.workItemId, count);
+          if (inv.workItemId === 'task-early' && count > 1) {
+            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf8')) as {
+              payload?: { inlineContextSections?: Array<{ title: string; content: string }> };
+            };
+            const scopeSection = ctxJson.payload?.inlineContextSections?.find(
+              s => s.title === 'Targeted Regression Revalidation Scope',
+            );
+            if (scopeSection) sealParityInlineContents.push(scopeSection.content);
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        if (inv.agent === 'test-writer' && inv.workItemId === 'task-early') {
+          // Introduce a >25KB semantic edit in alphabetically-earlier a_catalog.rs AND a 1-line semantic edit in z_counters.rs
+          const bigUpdated = Array.from({ length: 500 }, (_, idx) => `pub fn cat_updated_symbol_${idx}(v: i32) -> i32 { v + ${idx * 3} }`).join('\n') + '\n';
+          await writeFile(join(fx.targetDir, 'crates/engine/src/a_catalog.rs'), bigUpdated, 'utf8');
+          await writeFile(join(fx.targetDir, 'crates/engine/src/z_counters.rs'), 'pub fn count() -> i32 { 2 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
+    fx.config.target.testCommand = 'true';
+
+    const flow = await planWithParent(fx, [taskEarly, taskBig]);
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx))).status).toBe('completed');
+    expect(sealParityInlineContents).toHaveLength(1);
+    const scopeContent = sealParityInlineContents[0]!;
+    // Must be scoped strictly to post-integration changes (integratedTreeOid -> candidateTreeOid)
+    expect(scopeContent).toContain('across post-integration changes');
+    // Owned file z_counters.rs must be prioritized BEFORE >25KB a_catalog.rs so its diff is never truncated out
+    expect(scopeContent).toContain('crates/engine/src/z_counters.rs');
+    expect(scopeContent).toContain('+pub fn count() -> i32 { 2 }');
+    expect(scopeContent.indexOf('crates/engine/src/z_counters.rs')).toBeLessThan(
+      scopeContent.indexOf('crates/engine/src/a_catalog.rs'),
+    );
+  });
+
+  it('recovers from a genuine post-integration parity regression at epoch-N-commit via bounded seal parity recovery and passes recovery validation', { timeout: 25_000 }, async () => {
+    const taskA = makeTask('task-a', 'src/mod_a.rs', []);
+    const taskB = makeTask('task-b', 'src/mod_b.rs', []);
+    let sealResolverCalls = 0;
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          if (inv.workItemId === 'task-a') {
+            await writeFile(join(dir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
+            return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['src/mod_a.rs'], summary: 'ok' });
+          }
+          await writeFile(join(dir, 'src/mod_b.rs'), 'pub fn b() -> i32 { 2 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['src/mod_b.rs'], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          const dir = privateDir(inv, fx.targetDir);
+          if (inv.workItemId === 'task-a') {
+            const content = await readFile(join(dir, 'src/mod_a.rs'), 'utf8');
+            if (content.includes('999')) {
+              return makeSuccessAgentResult(inv, {
+                status: 'completed',
+                parity: 'fail',
+                issues: [{
+                  severity: 'major',
+                  description: 'Post-integration edit changed return value to 999',
+                  details: 'Expected return value 1',
+                  sourceLocation: 'src/a.c:1',
+                  targetLocation: 'src/mod_a.rs:1',
+                }],
+                summary: 'regression detected',
+              });
+            }
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        if (inv.agent === 'test-writer' && inv.workItemId === 'task-a') {
+          // Introduce a real semantic production regression in src/mod_a.rs after integration
+          await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 999 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-failure-resolver' && inv.workItemId === 'task-a') {
+          sealResolverCalls++;
+          await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 1 + 0 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', outputFiles: ['src/mod_a.rs'], summary: 'fixed regression' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
+    fx.config.target.buildCommand = 'true';
+    fx.config.target.testCommand = 'true';
+
+    let capturedWal: TransactionJournalEntry | undefined;
+    let preSealState: ReturnType<CheckpointManager['getState']> | undefined;
+    const origAccept = fx.targetChanges.accept.bind(fx.targetChanges);
+    vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (scopeId, opts) => {
+      const res = await origAccept(scopeId, opts);
+      if (scopeId === 'phase-4-epoch-0') {
+        capturedWal = await fx.targetChanges.getJournalEntry(scopeId);
+        preSealState = structuredClone(fx.checkpoint.getState());
+      }
+      return res;
+    });
+
+    const flow = await planWithParent(fx, [taskA, taskB]);
+    const tasksFile = join(fx.ctx.paths.artifactsPlanningDir, 'tasks-merged.json');
+    await writeFile(tasksFile, JSON.stringify([taskA, taskB]), 'utf8');
+    const adapter = new Phase4CheckpointAdapter(fx.checkpoint);
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, {
+      ...computePhase4RunnerOptions(fx.ctx),
+      checkpoint: adapter,
+    })).status).toBe('completed');
+
+    expect(sealResolverCalls).toBe(1);
+    expect(fx.checkpoint.getState().completedTasks.sort()).toEqual(['task-a', 'task-b']);
+    expect(preSealState?.openEpochRecovery?.sealWorkspaceTestTreeOid).toBe(capturedWal?.candidateTree);
+    expect(capturedWal?.epochSeal?.reverifiedTaskIds).toContain('task-a');
+    expect(capturedWal?.epochSeal?.workspaceRegression).toEqual({
+      treeOid: capturedWal?.candidateTree,
+      taskIds: ['task-b'],
+    });
+
+    // Recovery validation accepts the seal-recovered WAL via open.sealWorkspaceTestTreeOid:
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      capturedWal!,
+      0,
+      true,
+      {
+        targetRoot: fx.targetDir,
+        tasksFile,
+        targetChanges: fx.targetChanges,
+        loadUnits: async () => [],
+      },
+    )).resolves.toBeUndefined();
+
+    // Tampering the tree WITHOUT matching sealWorkspaceTestTreeOid MUST still fail closed!
+    await writeFile(join(fx.targetDir, 'src/mod_b.rs'), 'pub fn b() -> i32 { 777 }\n', 'utf8');
+    const tamperedTree = await fx.targetChanges.captureSnapshotTree();
+    const tamperedWal: TransactionJournalEntry = {
+      ...capturedWal!,
+      candidateTree: tamperedTree,
+      epochSeal: {
+        ...capturedWal!.epochSeal!,
+        candidateTreeOid: tamperedTree,
+        workspaceRegression: { treeOid: tamperedTree, taskIds: ['task-b'] },
+      },
+    };
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      tamperedWal,
+      0,
+      true,
+      {
+        targetRoot: fx.targetDir,
+        tasksFile,
+        targetChanges: fx.targetChanges,
+        loadUnits: async () => [],
+      },
+    )).rejects.toThrow(/Inconsistent final epoch proof/);
+  });
+
+  it('fails closed at epoch-N-commit without accepting publication when bounded seal parity recovery exhausts retries', { timeout: 25_000 }, async () => {
+    const taskA = makeTask('task-a', 'src/mod_a.rs', []);
+    let sealResolverCalls = 0;
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          await writeFile(join(dir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['src/mod_a.rs'], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          const dir = privateDir(inv, fx.targetDir);
+          const content = await readFile(join(dir, 'src/mod_a.rs'), 'utf8');
+          if (!content.includes('{ 1 }')) {
+            return makeSuccessAgentResult(inv, {
+              status: 'completed',
+              parity: 'fail',
+              issues: [{
+                severity: 'major',
+                description: 'Still wrong return value',
+                details: 'Expected 1',
+                sourceLocation: 'src/a.c:1',
+                targetLocation: 'src/mod_a.rs:1',
+              }],
+              summary: 'still failing',
+            });
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        if (inv.agent === 'test-writer') {
+          await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 999 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-failure-resolver') {
+          sealResolverCalls++;
+          await writeFile(join(fx.targetDir, 'src/mod_a.rs'), `pub fn a() -> i32 { ${900 + sealResolverCalls} }\n`, 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', outputFiles: ['src/mod_a.rs'], summary: 'still broken' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
+    fx.config.execution.maxRetriesPerTask = 2;
+    fx.config.target.buildCommand = 'true';
+    fx.config.target.testCommand = 'true';
+
+    const flow = await planWithParent(fx, [taskA]);
+    await expect(new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx)))
+      .rejects.toThrow(/Cannot certify Epoch 0: final candidate failed parity for task-a/);
+    expect(sealResolverCalls).toBe(2);
+    expect(fx.checkpoint.getState().completedTasks).toEqual([]);
+    expect((await fx.targetChanges.inspectPending())?.status).toBe('active');
+    expect(gitCommitCount(fx.targetDir)).toBe(1);
+  });
 });
