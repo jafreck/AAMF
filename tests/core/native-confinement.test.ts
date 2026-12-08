@@ -92,7 +92,7 @@ console.log(process.argv.includes('--append-system-prompt') ? JSON.stringify({ty
 // CI may have bwrap installed with user namespaces disabled. Prove broker refusal rather
 // than skipping a missing permission or expecting an unconfined fake CLI to work.
 const linuxNamespaces = process.platform === 'linux' && ['arm64', 'x64'].includes(process.arch) &&
-  spawnSync('/usr/bin/bwrap', ['--unshare-all', '--disable-userns', '--ro-bind', '/', '/', '--', '/usr/bin/true']).status === 0;
+  spawnSync('/usr/bin/bwrap', ['--unshare-all', '--unshare-user', '--disable-userns', '--ro-bind', '/', '/', '--', '/usr/bin/true']).status === 0;
 const runProcesses = process.platform === 'darwin' || linuxNamespaces;
 const runAgents = process.platform === 'darwin' || (linuxNamespaces && spawnSync('/usr/bin/setpriv',
   ['--no-new-privs', '--landlock-access', 'net:bind-tcp,connect-tcp', '--landlock-rule', 'net-port:connect-tcp:443', '--', '/usr/bin/true']).status === 0);
@@ -353,6 +353,8 @@ fs.writeFileSync('ready',JSON.stringify({home:process.env.HOME,pid:child.pid}));
     const worker = '/state/workspaces/one/target', marker = resolve(worker, '.git');
     const args = nativeBubblewrapArgs({ read: ['/usr', '/source'], dirs: [worker, '/scratch'], files: [], readOnlyFiles: [marker] });
     expect(args).toContain('--unshare-all');
+    expect(args).toContain('--unshare-user');
+    expect(args).toContain('--disable-userns');
     expect(args).not.toContain('--share-net');
     expect(args.slice(args.indexOf('--bind'))).toEqual(['--bind', worker, worker, '--bind', '/scratch', '/scratch',
       '--ro-bind', marker, marker, '--']);

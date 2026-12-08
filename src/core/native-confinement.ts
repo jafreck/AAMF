@@ -468,7 +468,7 @@ export function nativeMacSandboxProfile(paths: SandboxPaths, agentPorts?: readon
 
 /** Only provider CLIs get networking; the kernel must enforce TCP port restrictions before exec. */
 export function nativeBubblewrapArgs(paths: SandboxPaths, agentPorts?: readonly number[]): string[] {
-  const args = ['--unshare-all', '--disable-userns', '--die-with-parent', '--new-session', '--cap-drop', 'ALL'];
+  const args = ['--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent', '--new-session', '--cap-drop', 'ALL'];
   if (agentPorts) args.push('--share-net');
   for (const path of paths.read) {
     if (!inside('/dev', path)) args.push('--ro-bind', path, path);
