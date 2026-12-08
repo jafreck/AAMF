@@ -38,7 +38,12 @@ import {
   reusableHistoricalInputs,
   touchesValidationInput,
 } from '../../core/epoch-history.js';
-import { captureStubContract, preservesStubContract, type StubContract } from '../../core/stub-contract.js';
+import {
+  captureStubContract,
+  preservesStubContract,
+  proveUnwitnessedStubPreserved,
+  type StubContract,
+} from '../../core/stub-contract.js';
 import { RecoveryAnchorIntegrityError, type EpochSeal } from '../../core/target-change-set.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { resolveTargetLanguagePack, syncTargetModuleTree } from '../../languages/index.js';
@@ -1072,8 +1077,54 @@ export function buildSyncEpochFlow(
       }
       if (origin?.originTreeOid === tree) return true;
       if (!origin?.witness) {
-        throw new RecoveryAnchorIntegrityError(`No matching pinned signature witness for historical stub ${task.id} on a changed tree. ` +
-          'Preserve the original verified tree, configure oracle.stubContractWitnesses before verifying the stub, or use staged scheduling at a verified boundary.');
+        if (!origin) {
+          throw new RecoveryAnchorIntegrityError(`No matching pinned signature witness for historical stub ${task.id} on a changed tree. ` +
+            'Preserve the original verified tree, configure oracle.stubContractWitnesses before verifying the stub, or use staged scheduling at a verified boundary.');
+        }
+        const key = JSON.stringify([task.id, origin.originTreeOid, 'unwitnessed', tree]);
+        let proof = checkedContracts.get(key);
+        if (!proof) {
+          proof = (async () => {
+            const cpState = flow.checkpoint.getState();
+            const preservation = await proveUnwitnessedStubPreserved({
+              task,
+              originTreeOid: origin.originTreeOid,
+              candidateTreeOid: tree,
+              targetRoot: flow.config.target.outputPath,
+              targetLanguage: flow.config.target.language,
+              hasBuildCommand: Boolean(flow.config.target.buildCommand),
+              requireBuildCommand: true,
+              targetChanges: flow.targetChanges,
+              scope: contractScope,
+              open: cpState.openEpochRecovery,
+              anchor: cpState.verifiedEpochAnchor,
+              customPacks: flow.config.languages,
+            });
+            if (!preservation.preserved) {
+              throw new RecoveryAnchorIntegrityError(`No matching pinned signature witness for historical stub ${task.id} on a changed tree. ` +
+                'Preserve the original verified tree, configure oracle.stubContractWitnesses before verifying the stub, or use staged scheduling at a verified boundary.');
+            }
+            const buildCmd = flow.config.target.buildCommand;
+            if (buildCmd) {
+              const cachedBuild = verifiedTreeCommands.get(`${tree}\0build\0${buildCmd}`);
+              let build: { ok: boolean; error?: string };
+              if (cachedBuild) {
+                build = await cachedBuild;
+              } else {
+                const ws = await workspaceManager!.createWorkspace(task.id, tree);
+                try {
+                  build = await verifyPinnedCommandMemoized(flow, tree, ws.targetDir, task.id, signal, 'build');
+                } finally { await ws.cleanup(); }
+              }
+              if (!build.ok) throw new RecoveryAnchorIntegrityError(`Historical task ${task.id} failed validation: ${build.error}`);
+            }
+            return true;
+          })();
+          checkedContracts.set(key, proof);
+          const forget = () => { if (checkedContracts.get(key) === proof) checkedContracts.delete(key); };
+          void proof.then(ok => { if (!ok) forget(); }, forget);
+        }
+        return proof;
       }
       const key = JSON.stringify([task.id, origin.originTreeOid, origin.witness.sha256, tree]);
       let proof = checkedContracts.get(key);
@@ -1969,13 +2020,36 @@ export function buildSyncEpochFlow(
 
                     // A new worker can retry on the exact fresh base. A plain
                     // build is never a signature witness for an older image.
-                    if (stubContract?.originTreeOid !== combinedTreeOid && !stubContract?.witness) {
-                      return {
-                        ok: false,
-                        error: `Stale verified tree for stubs task ${task.id}; retry on fresh snapshot or configure a pinned contract witness`,
-                      };
+                    if (stubContract?.originTreeOid === combinedTreeOid) {
+                      return { ok: true };
                     }
-                    return { ok: await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal, stubContract) };
+                    if (stubContract?.witness) {
+                      return { ok: await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal, stubContract) };
+                    }
+                    if (stubContract) {
+                      const cpState = c.context.checkpoint.getState();
+                      const proof = await proveUnwitnessedStubPreserved({
+                        task,
+                        originTreeOid: stubContract.originTreeOid,
+                        candidateTreeOid: combinedTreeOid,
+                        targetRoot: c.context.config.target.outputPath,
+                        targetLanguage: c.context.config.target.language,
+                        hasBuildCommand: Boolean(buildCmd),
+                        requireBuildCommand: true,
+                        targetChanges: c.context.targetChanges,
+                        scope: contractScope,
+                        open: cpState.openEpochRecovery,
+                        anchor: cpState.verifiedEpochAnchor,
+                        customPacks: c.context.config.languages,
+                      });
+                      if (proof.preserved) {
+                        return { ok: true, stubContract: { taskId: task.id, originTreeOid: combinedTreeOid } };
+                      }
+                    }
+                    return {
+                      ok: false,
+                      error: `Stale verified tree for stubs task ${task.id}; retry on fresh snapshot or configure a pinned contract witness`,
+                    };
                   },
                   syncModuleWiring: async (dir) => {
                     await syncTargetModuleTree(

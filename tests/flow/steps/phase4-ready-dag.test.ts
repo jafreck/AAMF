@@ -3700,4 +3700,359 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       { targetRoot: fx.targetDir, tasksFile, targetChanges: fx.targetChanges, loadUnits: async () => [] },
     )).rejects.toThrow(/Inconsistent final epoch proof/);
   });
+
+  it('seals an unwitnessed Rust [stubs] task cleanly across post-integration #[allow(dead_code)], #[cfg(test)], and unowned Cargo tests, and passes crash recovery', { timeout: 25_000 }, async () => {
+    const stubTask: MigrationTask = {
+      ...makeTask('task-4-0', 'crates/engine/src/connection/init_entry.rs', []),
+      name: '[stubs] sqlite3Initialize',
+      facadeFiles: ['crates/engine/src/connection/mod.rs'],
+      compilationUnit: 'engine',
+    };
+    const siblingTask: MigrationTask = {
+      ...makeTask('task-1-0', 'crates/engine/src/token.rs', []),
+      compilationUnit: 'engine',
+    };
+
+    const seedRustWorkspace = async (dir: string) => {
+      await mkdir(join(dir, 'crates/core/src'), { recursive: true });
+      await mkdir(join(dir, 'crates/engine/src/connection'), { recursive: true });
+      await writeFile(join(dir, 'Cargo.toml'), '[workspace]\nmembers = ["crates/core", "crates/engine"]\n', 'utf8');
+      await writeFile(join(dir, 'crates/core/Cargo.toml'), '[package]\nname = "core"\n[lib]\nname = "sqlite_core"\n', 'utf8');
+      await writeFile(join(dir, 'crates/core/src/lib.rs'), 'pub mod codes;\npub use codes::DbError;\n', 'utf8');
+      await writeFile(join(dir, 'crates/core/src/codes.rs'), 'pub struct DbError;\n', 'utf8');
+      await writeFile(join(dir, 'crates/engine/Cargo.toml'), '[package]\nname = "engine"\n[dependencies]\ncore = { path = "../core" }\n', 'utf8');
+      await writeFile(join(dir, 'crates/engine/src/lib.rs'), 'macro_rules! pending { ($n:expr) => { unimplemented!($n) }; }\npub mod connection;\npub mod token;\npub use sqlite_core::DbError;\npub type Result<T> = std::result::Result<T, DbError>;\n', 'utf8');
+      await writeFile(join(dir, 'crates/engine/src/connection/mod.rs'), 'pub mod init_entry;\n', 'utf8');
+      await writeFile(join(dir, 'crates/engine/src/connection/init_entry.rs'), '// placeholder\n', 'utf8');
+      await writeFile(join(dir, 'crates/engine/src/token.rs'), '// placeholder\n', 'utf8');
+    };
+
+    const stubContent = 'use crate::Result;\npub fn sqlite3_initialize() -> Result<()> { pending!("sqlite3Initialize") }\n';
+    const stubContentWithAllowAndTest = [
+      'use crate::Result;',
+      '#[allow(dead_code, reason = "used in later epochs")]',
+      'pub fn sqlite3_initialize() -> Result<()> { pending!("sqlite3Initialize") }',
+      '#[cfg(test)]',
+      'mod tests { #[test] fn ok() {} }',
+      '',
+    ].join('\n');
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          if (inv.workItemId === 'task-4-0') {
+            await writeFile(join(dir, 'crates/engine/src/connection/init_entry.rs'), stubContent, 'utf8');
+            return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['crates/engine/src/connection/init_entry.rs'], summary: 'ok' });
+          }
+          await writeFile(join(dir, 'crates/engine/src/token.rs'), 'pub fn token_kind() -> u32 { 1 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['crates/engine/src/token.rs'], summary: 'ok' });
+        }
+        if (inv.agent === 'test-writer') {
+          await writeFile(join(fx.targetDir, 'crates/engine/src/connection/init_entry.rs'), stubContentWithAllowAndTest, 'utf8');
+          await mkdir(join(fx.targetDir, 'crates/engine/tests'), { recursive: true });
+          await writeFile(join(fx.targetDir, 'crates/engine/tests/token_contract.rs'), '#[test]\nfn contract() {}\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: ['crates/engine/tests/token_contract.rs'], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+      },
+    });
+    await seedRustWorkspace(fx.targetDir);
+    execFileSync('git', ['add', '-A'], { cwd: fx.targetDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '--no-verify', '-m', 'seed workspace'], { cwd: fx.targetDir, stdio: 'pipe' });
+    fx.config.target.buildCommand = 'true';
+    fx.config.target.testCommand = 'true';
+
+    const origAccept = fx.targetChanges.accept.bind(fx.targetChanges);
+    const stop = vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (...args) => {
+      const res = await origAccept(...args);
+      if (args[0] === 'phase-4-epoch-0') throw new Error('crash after unwitnessed stub seal');
+      return res;
+    });
+    const flow = await planWithParent(fx, [stubTask, siblingTask]);
+    try {
+      await expect(new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx)))
+        .rejects.toThrow('crash after unwitnessed stub seal');
+    } finally {
+      stop.mockRestore();
+    }
+
+    const wal = (await fx.targetChanges.inspectPending())!;
+    expect(wal.epochSeal?.stubContractChecks?.['task-4-0']?.verifierSha256).toBeUndefined();
+    expect(wal.epochSeal?.stubContractChecks?.['task-4-0']?.originTreeOid).toBeTruthy();
+    expect(wal.epochSeal?.candidateTreeOid).not.toBe(wal.epochSeal?.stubContractChecks?.['task-4-0']?.originTreeOid);
+
+    expect((await resumeThroughStartup(fx, 'integrated')).status).toBe('completed');
+    const finalState = (await fx.checkpoint.peek())!;
+    expect(finalState.completedTasks.sort()).toEqual(['task-1-0', 'task-4-0']);
+    expect(finalState.verifiedEpochAnchor?.stubContracts?.['task-4-0']).toBeDefined();
+    expect(finalState.verifiedEpochAnchor?.stubContracts?.['task-4-0']?.witness).toBeUndefined();
+  });
+
+  it('preserves historical unwitnessed Rust [stubs] across multi-epoch disjoint edits and fails closed when a transitive compile input changes', { timeout: 30_000 }, async () => {
+    const runScenario = async (mutateTransitiveInput: boolean) => {
+      const stubTask: MigrationTask = {
+        ...makeTask('task-4-0', 'crates/engine/src/connection/init_entry.rs', []),
+        name: '[stubs] sqlite3Initialize',
+        facadeFiles: ['crates/engine/src/connection/mod.rs'],
+        compilationUnit: 'core-init',
+      };
+      const siblingTask: MigrationTask = {
+        ...makeTask('task-5-0', mutateTransitiveInput ? 'crates/core/src/codes.rs' : 'crates/engine/src/connection/identity.rs', ['task-4-0']),
+        facadeFiles: mutateTransitiveInput ? [] : ['crates/engine/src/connection/mod.rs'],
+        compilationUnit: 'engine-next',
+      };
+      const consumerTask: MigrationTask = {
+        ...makeTask('task-6-0', 'crates/sqlite-capi/src/lib.rs', ['task-4-0', 'task-5-0']),
+        compilationUnit: 'engine-next',
+      };
+
+      const fx = await createFlowContext({
+        scheduler: 'ready-dag',
+        maxParallelAgents: 1,
+        gitEnabled: false,
+        onLaunch: async inv => {
+          if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+          if (inv.agent === 'code-migrator') {
+            const dir = privateDir(inv, fx.targetDir);
+            if (inv.workItemId === 'task-4-0') {
+              await writeFile(
+                join(dir, 'crates/engine/src/connection/init_entry.rs'),
+                'use crate::Result;\npub fn sqlite3_initialize() -> Result<()> { pending!("sqlite3Initialize") }\n',
+                'utf8',
+              );
+            } else if (inv.workItemId === 'task-5-0') {
+              if (mutateTransitiveInput) {
+                await writeFile(join(dir, 'crates/core/src/codes.rs'), 'pub struct DbError { pub code: i64 }\n', 'utf8');
+              } else {
+                await writeFile(join(dir, 'crates/engine/src/connection/identity.rs'), 'pub fn conn_id() -> u64 { 7 }\n', 'utf8');
+              }
+            } else if (inv.workItemId === 'task-6-0') {
+              await writeFile(join(dir, 'crates/sqlite-capi/src/lib.rs'), '#[no_mangle]\npub extern "C" fn sqlite3_initialize() -> i32 { 0 }\n', 'utf8');
+            }
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        },
+      });
+
+      await mkdir(join(fx.targetDir, 'crates/core/src'), { recursive: true });
+      await mkdir(join(fx.targetDir, 'crates/engine/src/connection'), { recursive: true });
+      await mkdir(join(fx.targetDir, 'crates/sqlite-capi/src'), { recursive: true });
+      await writeFile(join(fx.targetDir, 'Cargo.toml'), '[workspace]\nmembers = ["crates/core", "crates/engine", "crates/sqlite-capi"]\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/core/Cargo.toml'), '[package]\nname = "core"\n[lib]\nname = "sqlite_core"\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/core/src/lib.rs'), 'pub mod codes;\npub use codes::DbError;\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/core/src/codes.rs'), 'pub struct DbError { pub code: i32 }\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/engine/Cargo.toml'), '[package]\nname = "engine"\n[dependencies]\ncore = { path = "../core" }\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/engine/src/lib.rs'), 'macro_rules! pending { ($n:expr) => { unimplemented!($n) }; }\npub mod connection;\npub use sqlite_core::DbError;\npub type Result<T> = std::result::Result<T, DbError>;\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/engine/src/connection/mod.rs'), 'pub mod init_entry;\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/engine/src/connection/init_entry.rs'), '// placeholder\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/sqlite-capi/Cargo.toml'), '[package]\nname = "sqlite-capi"\n[dependencies]\nengine = { path = "../engine" }\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/sqlite-capi/src/lib.rs'), 'pub fn init() {}\n', 'utf8');
+
+      fx.config.pipeline.migration.epochs.levelsPerSync = 1;
+      fx.config.target.buildCommand = 'true';
+      fx.config.target.testCommand = 'true';
+
+      const flow = await planWithParent(fx, [stubTask, siblingTask, consumerTask]);
+      const runner = new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
+      if (mutateTransitiveInput) {
+        await expect(runner).rejects.toThrow(/No matching pinned signature witness/);
+        expect(fx.checkpoint.getState().completedTasks).toEqual(['task-4-0']);
+      } else {
+        expect((await runner).status).toBe('completed');
+        expect(fx.checkpoint.getState().completedTasks.sort()).toEqual(['task-4-0', 'task-5-0', 'task-6-0']);
+      }
+    };
+
+    await runScenario(false);
+    await runScenario(true);
+  });
+
+  it('pins combinedTreeOid on same-epoch concurrent sibling drift for unwitnessed Rust [stubs] when disjoint, and rejects when drift touches a compile input', { timeout: 30_000 }, async () => {
+    const runConcurrentDrift = async (touchCompileInput: boolean) => {
+      const siblingTask: MigrationTask = {
+        ...makeTask('sibling', touchCompileInput ? 'crates/core/src/codes.rs' : 'crates/engine/src/connection/other.rs', []),
+        facadeFiles: touchCompileInput ? [] : ['crates/engine/src/connection/mod.rs'],
+        compilationUnit: 'engine',
+      };
+      const stubTask: MigrationTask = {
+        ...makeTask('stub-a', 'crates/engine/src/connection/init_entry.rs', []),
+        name: '[stubs] sqlite3Initialize',
+        facadeFiles: ['crates/engine/src/connection/mod.rs'],
+        compilationUnit: 'engine',
+      };
+
+      let releaseStub!: () => void;
+      const stubGate = new Promise<void>(resolve => { releaseStub = resolve; });
+      let stubAttempts = 0;
+
+      const fx = await createFlowContext({
+        scheduler: 'ready-dag',
+        maxParallelAgents: 2,
+        gitEnabled: false,
+        onLaunch: async inv => {
+          if (inv.agent === 'test-writer') return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+          if (inv.agent === 'code-migrator') {
+            const dir = privateDir(inv, fx.targetDir);
+            if (inv.workItemId === 'sibling') {
+              if (touchCompileInput) {
+                await writeFile(join(dir, 'crates/core/src/codes.rs'), 'pub struct DbError { pub code: i64 }\n', 'utf8');
+              } else {
+                await writeFile(join(dir, 'crates/engine/src/connection/other.rs'), 'pub fn other() -> u32 { 1 }\n', 'utf8');
+              }
+              return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+            }
+            if (inv.workItemId === 'stub-a') {
+              stubAttempts++;
+              if (stubAttempts === 1) {
+                await stubGate;
+              }
+              await writeFile(
+                join(dir, 'crates/engine/src/connection/init_entry.rs'),
+                'use crate::Result;\npub fn sqlite3_initialize() -> Result<()> { pending!("sqlite3Initialize") }\n',
+                'utf8',
+              );
+              return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+            }
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        },
+      });
+
+      await mkdir(join(fx.targetDir, 'crates/core/src'), { recursive: true });
+      await mkdir(join(fx.targetDir, 'crates/engine/src/connection'), { recursive: true });
+      await writeFile(join(fx.targetDir, 'Cargo.toml'), '[workspace]\nmembers = ["crates/core", "crates/engine"]\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/core/Cargo.toml'), '[package]\nname = "core"\n[lib]\nname = "sqlite_core"\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/core/src/lib.rs'), 'pub mod codes;\npub use codes::DbError;\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/core/src/codes.rs'), 'pub struct DbError { pub code: i32 }\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/engine/Cargo.toml'), '[package]\nname = "engine"\n[dependencies]\ncore = { path = "../core" }\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/engine/src/lib.rs'), 'macro_rules! pending { ($n:expr) => { unimplemented!($n) }; }\npub mod connection;\npub use sqlite_core::DbError;\npub type Result<T> = std::result::Result<T, DbError>;\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/engine/src/connection/mod.rs'), 'pub mod init_entry;\n', 'utf8');
+      await writeFile(join(fx.targetDir, 'crates/engine/src/connection/init_entry.rs'), '// placeholder\n', 'utf8');
+
+      const origRecord = fx.checkpoint.recordIntegratedReceipt.bind(fx.checkpoint);
+      vi.spyOn(fx.checkpoint, 'recordIntegratedReceipt').mockImplementation(async receipt => {
+        const out = await origRecord(receipt);
+        if (receipt.taskIds.includes('sibling')) releaseStub();
+        return out;
+      });
+
+      fx.config.target.buildCommand = 'true';
+      fx.config.target.testCommand = 'true';
+      fx.config.execution.maxRetriesPerTask = 2;
+
+      const flow = await planWithParent(fx, [siblingTask, stubTask]);
+      try {
+        const res = await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx));
+        expect(res.status).toBe('completed');
+      } finally {
+        releaseStub();
+      }
+
+      const finalAnchor = fx.checkpoint.getState().verifiedEpochAnchor!;
+      const stubOriginOid = finalAnchor.stubContracts?.['stub-a']?.originTreeOid;
+      expect(stubOriginOid).toBeTruthy();
+
+      if (touchCompileInput) {
+        expect(stubAttempts).toBe(2);
+      } else {
+        expect(stubAttempts).toBe(1);
+        expect(stubOriginOid).toBe(finalAnchor.treeOid);
+      }
+    };
+
+    await runConcurrentDrift(false);
+    await runConcurrentDrift(true);
+  });
+
+  it('rejects a tampered WAL in validateRecoveredEpoch when an unwitnessed stub compile input changed', { timeout: 25_000 }, async () => {
+    const stubTask: MigrationTask = {
+      ...makeTask('task-4-0', 'crates/engine/src/connection/init_entry.rs', []),
+      name: '[stubs] sqlite3Initialize',
+      facadeFiles: ['crates/engine/src/connection/mod.rs'],
+      compilationUnit: 'engine',
+    };
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      gitEnabled: false,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          await writeFile(
+            join(dir, 'crates/engine/src/connection/init_entry.rs'),
+            'use crate::Result;\npub fn sqlite3_initialize() -> Result<()> { pending!("sqlite3Initialize") }\n',
+            'utf8',
+          );
+        }
+        if (inv.agent === 'test-writer') {
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+      },
+    });
+
+    await mkdir(join(fx.targetDir, 'crates/core/src'), { recursive: true });
+    await mkdir(join(fx.targetDir, 'crates/engine/src/connection'), { recursive: true });
+    await writeFile(join(fx.targetDir, 'Cargo.toml'), '[workspace]\nmembers = ["crates/core", "crates/engine"]\n', 'utf8');
+    await writeFile(join(fx.targetDir, 'crates/core/Cargo.toml'), '[package]\nname = "core"\n[lib]\nname = "sqlite_core"\n', 'utf8');
+    await writeFile(join(fx.targetDir, 'crates/core/src/lib.rs'), 'pub mod codes;\npub use codes::DbError;\n', 'utf8');
+    await writeFile(join(fx.targetDir, 'crates/core/src/codes.rs'), 'pub struct DbError { pub code: i32 }\n', 'utf8');
+    await writeFile(join(fx.targetDir, 'crates/engine/Cargo.toml'), '[package]\nname = "engine"\n[dependencies]\ncore = { path = "../core" }\n', 'utf8');
+    await writeFile(join(fx.targetDir, 'crates/engine/src/lib.rs'), 'macro_rules! pending { ($n:expr) => { unimplemented!($n) }; }\npub mod connection;\npub use sqlite_core::DbError;\npub type Result<T> = std::result::Result<T, DbError>;\n', 'utf8');
+    await writeFile(join(fx.targetDir, 'crates/engine/src/connection/mod.rs'), 'pub mod init_entry;\n', 'utf8');
+    await writeFile(join(fx.targetDir, 'crates/engine/src/connection/init_entry.rs'), '// placeholder\n', 'utf8');
+    fx.config.target.buildCommand = 'true';
+    fx.config.target.testCommand = 'true';
+
+    let capturedWal: TransactionJournalEntry | undefined;
+    let preSealState: ReturnType<CheckpointManager['getState']> | undefined;
+    const origAccept = fx.targetChanges.accept.bind(fx.targetChanges);
+    vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (scopeId, opts) => {
+      const res = await origAccept(scopeId, opts);
+      if (scopeId === 'phase-4-epoch-0') {
+        capturedWal = await fx.targetChanges.getJournalEntry(scopeId);
+        preSealState = structuredClone(fx.checkpoint.getState());
+      }
+      return res;
+    });
+
+    const flow = await planWithParent(fx, [stubTask]);
+    const tasksFile = join(fx.ctx.paths.artifactsPlanningDir, 'tasks-merged.json');
+    await writeFile(tasksFile, JSON.stringify([stubTask]), 'utf8');
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx))).status).toBe('completed');
+
+    await writeFile(join(fx.targetDir, 'crates/core/src/codes.rs'), 'pub struct DbError { pub code: i64 }\n', 'utf8');
+    const mutatedTree = await fx.targetChanges.captureSnapshotTree();
+    const tamperedWal: TransactionJournalEntry = {
+      ...capturedWal!,
+      candidateTree: mutatedTree,
+      epochSeal: {
+        ...capturedWal!.epochSeal!,
+        candidateTreeOid: mutatedTree,
+        reverifiedTaskIds: ['task-4-0'],
+        stubContractChecks: {
+          'task-4-0': { originTreeOid: capturedWal!.epochSeal!.integratedTreeOid },
+        },
+      },
+    };
+
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      tamperedWal,
+      0,
+      true,
+      {
+        targetRoot: fx.targetDir,
+        tasksFile,
+        targetChanges: fx.targetChanges,
+        targetLanguage: 'rust',
+        hasBuildCommand: true,
+        loadUnits: async () => [],
+      },
+    )).rejects.toThrow(/Inconsistent final epoch proof/);
+  });
 });

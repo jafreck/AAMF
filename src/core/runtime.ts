@@ -671,6 +671,7 @@ export class MigrationRuntime {
         await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, tasksFile);
         await validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, epoch, readyDag, {
           tasksFile, targetRoot: this.config.target.outputPath, targetChanges, customPacks: this.config.languages,
+          targetLanguage: this.config.target.language, hasBuildCommand: Boolean(this.config.target.buildCommand),
           loadUnits: () => loadCompilationUnits(flowContext),
         });
       }

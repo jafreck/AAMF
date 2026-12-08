@@ -87,7 +87,7 @@ export interface IntegrationCandidate {
     combinedTreeOid: string,
     materializedCheckDir: string,
     context?: CombinedTreeRevalidationContext,
-  ) => Promise<{ ok: boolean; error?: string }>;
+  ) => Promise<{ ok: boolean; error?: string; stubContract?: StubContract }>;
   revalidatePriorTask?: (
     receipt: IntegratedReceipt,
     treeOid: string,
@@ -551,6 +551,7 @@ export class SingleWriterIntegrator {
 
     // 5. Check whether base drifted or verified reads cannot be proven disjoint
     let revalidated = false;
+    let effectiveStubContract = candidate.stubContract;
     const readSet = completeReadSet(this.targetRoot, candidate.verifiedReadPaths);
     const needsRevalidation = candidate.rebasedGeneration || (driftedPaths.length > 0 && (!readSet || touchesValidationInput(readSet, driftedPaths)));
 
@@ -601,6 +602,9 @@ export class SingleWriterIntegrator {
             failingTaskId: candidate.taskId,
             failureOrigin: 'self',
           };
+        }
+        if (check.stubContract) {
+          effectiveStubContract = check.stubContract;
         }
         revalidated = true;
       } finally {
@@ -748,7 +752,7 @@ export class SingleWriterIntegrator {
       ...(wiringPaths.length ? { wiringPaths } : {}),
       revalidatedReceiptIds: prior.map(r => r.receiptId),
       historicalTaskIds: proven, ...(deferred.length ? { deferredHistoricalTaskIds: deferred } : {}),
-      ...(candidate.stubContract ? { stubContract: candidate.stubContract } : {}),
+      ...(effectiveStubContract ? { stubContract: effectiveStubContract } : {}),
     };
     return { status: 'prepared', intent, revalidated };
   }

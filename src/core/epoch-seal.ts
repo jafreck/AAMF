@@ -15,6 +15,7 @@ import {
   touchesValidationInput,
 } from './epoch-history.js';
 import { filterSemanticChangedPaths, isDedicatedTestPath } from './production-diff.js';
+import { proveUnwitnessedStubPreserved } from './stub-contract.js';
 import { readJson } from '../util/fs.js';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
@@ -50,7 +51,15 @@ export function requireCleanReceiptLineage(open: OpenEpochRecoveryState, exclude
 /** Validate the durable completion proof BEFORE publication, task accounting or WAL release. */
 export async function validateRecoveredEpoch(
   state: CheckpointState, entry: TransactionJournalEntry, epoch: number, readyDag: boolean,
-  inputs: { targetRoot: string; tasksFile: string; targetChanges: TargetChangeSetManager; customPacks?: LanguagePackOverrides; loadUnits: () => Promise<CompilationUnit[]> },
+  inputs: {
+    targetRoot: string;
+    tasksFile: string;
+    targetChanges: TargetChangeSetManager;
+    customPacks?: LanguagePackOverrides;
+    targetLanguage?: string;
+    hasBuildCommand?: boolean;
+    loadUnits: () => Promise<CompilationUnit[]>;
+  },
 ): Promise<void> {
   const quarantined = new Set(state.quarantinedTasks?.map(q => q.taskId));
   const fail = (): never => { throw new RecoveryAnchorIntegrityError(`Inconsistent final epoch proof for ${entry.scopeId}; keeping the WAL. Restore a matching pre-seal backup before resuming.`); };
@@ -67,13 +76,44 @@ export async function validateRecoveredEpoch(
   if (!plan || seal.epochIndex !== epoch || seal.planFingerprint !== computeEpochPlanFingerprint(plan) ||
       seal.candidateTreeOid !== entry.candidateTree || seal.integratedTreeOid !== entry.baselineTree ||
       !sameIds(entry.taskIds) || !sameIds(seal.receipts.map(r => r.taskId))) fail();
+  let cachedTasks: MigrationTask[] | undefined;
+  let cachedScope: EpochContractScope | undefined;
+  const ensureScope = async (): Promise<{ tasks: MigrationTask[]; scope: EpochContractScope }> => {
+    if (!cachedTasks || !cachedScope) {
+      cachedTasks = await readJson<MigrationTask[]>(inputs.tasksFile);
+      cachedScope = new EpochContractScope(cachedTasks, inputs.targetRoot, inputs.customPacks, await inputs.loadUnits());
+    }
+    return { tasks: cachedTasks, scope: cachedScope };
+  };
   const stubContracts = [...Object.values(state.verifiedEpochAnchor?.stubContracts ?? {}),
     ...(open?.receipts ?? []).flatMap(r => !r.stale && r.stubContract ? [r.stubContract] : [])];
   const sealedTasks = new Set([...state.completedTasks, ...entry.taskIds]);
   for (const stub of stubContracts) {
     if (!sealedTasks.has(stub.taskId) || seal.candidateTreeOid === stub.originTreeOid) continue;
     const check = seal.stubContractChecks?.[stub.taskId];
-    if (!stub.witness || check?.originTreeOid !== stub.originTreeOid || check.verifierSha256 !== stub.witness.sha256) fail();
+    if (stub.witness) {
+      if (check?.originTreeOid !== stub.originTreeOid || check.verifierSha256 !== stub.witness.sha256) fail();
+    } else {
+      if (!check || check.originTreeOid !== stub.originTreeOid || check.verifierSha256 !== undefined) fail();
+      const { tasks, scope } = await ensureScope();
+      const stubTask = tasks.find(t => t.id === stub.taskId);
+      if (!stubTask || !stubTask.name.startsWith('[stubs]')) return fail();
+      const proof = await proveUnwitnessedStubPreserved({
+        task: stubTask,
+        originTreeOid: stub.originTreeOid,
+        candidateTreeOid: seal.candidateTreeOid,
+        targetRoot: inputs.targetRoot,
+        targetLanguage: inputs.targetLanguage,
+        hasBuildCommand: Boolean(inputs.hasBuildCommand),
+        requireBuildCommand: true,
+        targetChanges: inputs.targetChanges,
+        scope,
+        open,
+        anchor: state.verifiedEpochAnchor,
+        customPacks: inputs.customPacks,
+      });
+      if (!proof.preserved) fail();
+    }
   }
   if (!open) {
     const anchor = state.verifiedEpochAnchor;
@@ -92,15 +132,6 @@ export async function validateRecoveredEpoch(
   const semanticPostIntegrationDelta = changedAfterIntegration
     ? await filterSemanticChangedPaths(seal.integratedTreeOid, seal.candidateTreeOid, postIntegrationDelta, inputs.targetChanges)
     : [];
-  let cachedTasks: MigrationTask[] | undefined;
-  let cachedScope: EpochContractScope | undefined;
-  const ensureScope = async (): Promise<{ tasks: MigrationTask[]; scope: EpochContractScope }> => {
-    if (!cachedTasks || !cachedScope) {
-      cachedTasks = await readJson<MigrationTask[]>(inputs.tasksFile);
-      cachedScope = new EpochContractScope(cachedTasks, inputs.targetRoot, inputs.customPacks, await inputs.loadUnits());
-    }
-    return { tasks: cachedTasks, scope: cachedScope };
-  };
   const semanticProductionPostDelta = changedAfterIntegration && semanticPostIntegrationDelta.length > 0
     ? await (async () => {
         const { scope } = await ensureScope();

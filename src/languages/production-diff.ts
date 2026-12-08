@@ -149,7 +149,7 @@ const BUILTIN_STD_DERIVES = new Set([
   'Clone', 'Copy', 'Debug', 'Default', 'PartialEq', 'Eq', 'PartialOrd', 'Ord', 'Hash',
 ]);
 
-interface RustToken {
+export interface RustToken {
   kind: 'ident' | 'punct' | 'literal' | 'outer-doc' | 'inner-doc';
   value: string;
 }
@@ -1465,6 +1465,14 @@ export function isLanguageDedicatedTestPath(relPath: string): boolean {
   if (/(?:_test|\.(?:test|spec))\.[^./]+$/i.test(base)) return true;
   if (/^test_[^/]+\.py$/i.test(base)) return true;
   return false;
+}
+
+export function tokenizeRust(source: string): RustToken[] | undefined {
+  return lexRust(source);
+}
+
+export function normalizeRustProductionTokens(tokens: readonly RustToken[]): RustToken[] | undefined {
+  return stripRustNonSemanticTokens(tokens);
 }
 
 /**

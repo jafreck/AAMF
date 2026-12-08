@@ -1,13 +1,19 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { join, relative, resolve } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { MigrationTask } from '../agents/types.js';
 import type { MigrationFlowContext } from '../flow/context.js';
 import type { IsolatedTaskWorkspace } from './isolated-workspace.js';
-import { RecoveryAnchorIntegrityError } from './target-change-set.js';
+import { RecoveryAnchorIntegrityError, type TargetChangeSetManager } from './target-change-set.js';
 import { isPathInsideRoot } from '../util/fs.js';
 import { runTargetCommand } from './run-target-command.js';
+import type { OpenEpochRecoveryState, VerifiedEpochAnchor } from './checkpoint.js';
+import { isExcludableUnownedTestPath, type EpochContractScope } from './epoch-history.js';
+import { filterSemanticChangedPaths, isDedicatedTestPath } from './production-diff.js';
+import { isProtectedManifestFilename } from '../languages/metadata.js';
+import { proveLanguageUnwitnessedStubPreserved } from '../languages/stub-contract.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
 
 const signatures = z.record(z.string().min(1), z.string().trim().min(1));
 const reportSchema = z.object({ version: z.literal(1), taskId: z.string().min(1), modules: z.record(z.string().min(1), signatures) }).strict();
@@ -69,4 +75,121 @@ export function preservesStubContract(required: StubContract, candidate: StubCon
   return Object.entries(original.modules).every(([module, exports]) => Object.entries(exports).every(
     ([symbol, signature]) => Object.hasOwn(next.modules[module] ?? {}, symbol) && next.modules[module]![symbol] === signature,
   ));
+}
+
+export interface UnwitnessedStubPreservationOptions {
+  task: Pick<MigrationTask, 'id' | 'targetFiles' | 'facadeFiles'>;
+  originTreeOid: string;
+  candidateTreeOid: string;
+  targetRoot: string;
+  targetLanguage?: string;
+  hasBuildCommand?: boolean;
+  requireBuildCommand?: boolean;
+  targetChanges: TargetChangeSetManager;
+  scope?: EpochContractScope;
+  open?: OpenEpochRecoveryState;
+  anchor?: VerifiedEpochAnchor;
+  customPacks?: LanguagePackOverrides;
+}
+
+export interface UnwitnessedStubPreservationResult {
+  preserved: boolean;
+  reason: 'identical-tree' | 'non-semantic-only' | 'compile-input-disjoint' | 'unproven';
+}
+
+function normalizeStubRelativePaths(targetRoot: string, paths: readonly string[] | undefined): string[] | undefined {
+  const normalized: string[] = [];
+  for (const p of paths ?? []) {
+    const abs = resolve(targetRoot, p);
+    if (!isPathInsideRoot(targetRoot, abs)) return undefined;
+    const rel = relative(targetRoot, abs).replaceAll('\\', '/').replace(/^\.\//, '');
+    if (!rel || rel === '.') return undefined;
+    normalized.push(rel);
+  }
+  return [...new Set(normalized)];
+}
+
+/**
+ * Deterministically prove that an unwitnessed `[stubs]` contract verified at
+ * `originTreeOid` is preserved on `candidateTreeOid` without invoking any LLM.
+ *
+ * Fails closed whenever any semantic production change cannot be proven
+ * strictly disjoint from the stub's compile-input closure (or when a semantic
+ * production change occurs without a configured workspace build command or
+ * supported language prover).
+ */
+export async function proveUnwitnessedStubPreserved(
+  options: UnwitnessedStubPreservationOptions,
+): Promise<UnwitnessedStubPreservationResult> {
+  const {
+    task,
+    originTreeOid,
+    candidateTreeOid,
+    targetRoot,
+    targetLanguage,
+    hasBuildCommand,
+    requireBuildCommand,
+    targetChanges,
+    scope,
+    open,
+    anchor,
+    customPacks,
+  } = options;
+
+  if (originTreeOid === candidateTreeOid) {
+    return { preserved: true, reason: 'identical-tree' };
+  }
+
+  const { allChanged } = await targetChanges.diffTrees(originTreeOid, candidateTreeOid);
+  if (allChanged.length === 0) {
+    return { preserved: true, reason: 'identical-tree' };
+  }
+
+  const semanticChanged = await filterSemanticChangedPaths(originTreeOid, candidateTreeOid, allChanged, targetChanges);
+  const stubTargetFiles = normalizeStubRelativePaths(targetRoot, task.targetFiles);
+  const stubFacadeFiles = normalizeStubRelativePaths(targetRoot, task.facadeFiles);
+  if (!stubTargetFiles || !stubFacadeFiles) {
+    return { preserved: false, reason: 'unproven' };
+  }
+  const stubOwnedSet = new Set([...stubTargetFiles, ...stubFacadeFiles]);
+
+  const semanticProductionChanged: string[] = [];
+  for (const rawPath of semanticChanged) {
+    const relPath = rawPath.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (!stubOwnedSet.has(relPath)) {
+      const isExcludedTest = scope
+        ? isExcludableUnownedTestPath(relPath, scope, open, anchor)
+        : isDedicatedTestPath(relPath) && !isProtectedManifestFilename(basename(relPath), customPacks);
+      if (isExcludedTest) continue;
+    }
+    semanticProductionChanged.push(relPath);
+  }
+
+  if (semanticProductionChanged.length === 0) {
+    return { preserved: true, reason: 'non-semantic-only' };
+  }
+
+  if (requireBuildCommand && !hasBuildCommand) {
+    return { preserved: false, reason: 'unproven' };
+  }
+
+  if (!targetLanguage) {
+    return { preserved: false, reason: 'unproven' };
+  }
+
+  const langResult = await proveLanguageUnwitnessedStubPreserved({
+    targetLanguage,
+    stubTargetFiles,
+    stubFacadeFiles,
+    originTreeOid,
+    candidateTreeOid,
+    semanticProductionChanged,
+    treeReader: targetChanges,
+    customPacks,
+  });
+
+  if (langResult.preserved) {
+    return { preserved: true, reason: 'compile-input-disjoint' };
+  }
+  return { preserved: false, reason: 'unproven' };
 }
