@@ -41,8 +41,15 @@ export function stubVerifierRegistrations(config: MigrationConfig): Record<strin
 function commandFingerprint(config: MigrationConfig): string {
   const t = config.target;
   const units = Object.entries(config.oracle?.unitVerifyCommands ?? {});
-  return digest([t.formatCommand, t.buildCommand, t.lintCommand, t.testCommand, t.unitBuildCommand, t.unitTestCommand,
-    units.sort(([a], [b]) => a.localeCompare(b))]);
+  const inputs: unknown[] = [
+    t.formatCommand, t.buildCommand, t.lintCommand, t.testCommand, t.unitBuildCommand, t.unitTestCommand,
+    units.sort(([a], [b]) => a.localeCompare(b)),
+  ];
+  // Preserve identical fingerprints for existing configs that do not set unitLintCommand.
+  if (t.unitLintCommand !== undefined) {
+    inputs.push(['unitLintCommand', t.unitLintCommand]);
+  }
+  return digest(inputs);
 }
 
 export function epochPlanSettings(config: MigrationConfig): EpochPlanSemanticSettings {

@@ -116,6 +116,25 @@ export type LanguageUnitPackageNameFn = (
 ) => Promise<string | undefined>;
 
 /**
+ * Language-specific hook that relaxes dead-code lint diagnostics in `command`
+ * while compilation units are still incomplete during bottom-up migration.
+ * Returns `undefined` when `command` is unrecognized, unsafe to rewrite, or
+ * already allows dead code.
+ */
+export type LanguageRelaxDeadCodeLintFn = (command: string) => string | undefined;
+
+/**
+ * Language-specific hook that derives a compilation-unit-scoped strict lint
+ * command from a workspace-wide `lintCommand` when `target.unitLintCommand`
+ * is not explicitly configured.
+ * Returns `undefined` when `command` or `packageName` is unrecognized or unsafe.
+ */
+export type LanguageScopeUnitLintFn = (
+  command: string,
+  packageName: string,
+) => string | undefined;
+
+/**
  * Pure declarative metadata for a language pack (no runtime/core imports).
  */
 export interface LanguagePackMetadata {
@@ -151,13 +170,15 @@ export interface LanguagePackMetadata {
 
 /**
  * Full resolved language pack including optional built-in scaffolding,
- * post-generation module-tree synchronization, and unit manifest package-name
- * resolution hooks.
+ * post-generation module-tree synchronization, unit manifest package-name
+ * resolution, and lint-policy adaptation hooks.
  */
 export interface LanguagePack extends LanguagePackMetadata {
   readonly scaffold?: LanguageScaffoldFn;
   readonly syncModuleTree?: LanguageModuleSyncFn;
   readonly resolveUnitPackageName?: LanguageUnitPackageNameFn;
+  readonly relaxDeadCodeLintCommand?: LanguageRelaxDeadCodeLintFn;
+  readonly scopeUnitLintCommand?: LanguageScopeUnitLintFn;
 }
 
 /**

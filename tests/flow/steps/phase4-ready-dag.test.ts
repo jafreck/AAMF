@@ -3466,4 +3466,238 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(scopeContent).toContain('crates/engine/src/early.rs');
     expect(scopeContent).toContain('crates/engine/src/later.rs');
   });
+
+  it('attests unmodified post-integration transitive dependent C via workspaceRegression while requiring reverifiedTaskIds for directly edited A and rejecting tampered C or missing regression', { timeout: 25_000 }, async () => {
+    const taskA = makeTask('task-a', 'src/mod_a.rs', []);
+    const taskC = makeTask('task-c', 'src/consumer.rs', ['task-a']);
+    const parityCalls = new Map<string, number>();
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          if (inv.workItemId === 'task-a') {
+            await writeFile(join(dir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
+          } else {
+            await writeFile(join(dir, 'src/consumer.rs'), 'pub fn c() -> i32 { crate::mod_a::a() }\n', 'utf8');
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          parityCalls.set(inv.workItemId, (parityCalls.get(inv.workItemId) ?? 0) + 1);
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        if (inv.agent === 'test-writer' && inv.workItemId === 'task-a') {
+          // Semantic production edit to task-a's file post-integration; task-c's file is untouched.
+          await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 2 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: ['src/mod_a.rs'], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+      },
+    });
+    fx.config.target.testCommand = 'true';
+
+    let capturedWal: TransactionJournalEntry | undefined;
+    let preSealState: ReturnType<CheckpointManager['getState']> | undefined;
+    const origAccept = fx.targetChanges.accept.bind(fx.targetChanges);
+    vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (scopeId, opts) => {
+      const res = await origAccept(scopeId, opts);
+      if (scopeId === 'phase-4-epoch-0') {
+        capturedWal = await fx.targetChanges.getJournalEntry(scopeId);
+        preSealState = structuredClone(fx.checkpoint.getState());
+      }
+      return res;
+    });
+
+    const tasks = [taskA, taskC];
+    const flow = await planWithParent(fx, tasks);
+    const tasksFile = join(fx.ctx.paths.artifactsPlanningDir, 'tasks-merged.json');
+    await writeFile(tasksFile, JSON.stringify(tasks), 'utf8');
+    const adapter = new Phase4CheckpointAdapter(fx.checkpoint);
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, {
+      ...computePhase4RunnerOptions(fx.ctx),
+      checkpoint: adapter,
+    })).status).toBe('completed');
+
+    // Direct owner task-a was re-audited at seal; unmodified transitive dependent task-c was attested by workspaceRegression with 0 extra LLM re-audits!
+    expect(parityCalls.get('task-a')).toBe(2);
+    expect(parityCalls.get('task-c')).toBe(1);
+    expect(capturedWal?.epochSeal?.reverifiedTaskIds).toEqual(['task-a']);
+    expect(capturedWal?.epochSeal?.workspaceRegression).toEqual({
+      treeOid: capturedWal?.candidateTree,
+      taskIds: ['task-c'],
+    });
+
+    // validateRecoveredEpoch accepts the valid direct-overlap + workspaceRegression seal:
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      capturedWal!,
+      0,
+      true,
+      { targetRoot: fx.targetDir, tasksFile, targetChanges: fx.targetChanges, loadUnits: async () => [] },
+    )).resolves.toBeUndefined();
+
+    // Omitting workspaceRegression for unmodified transitive dependent task-c MUST reject:
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      { ...capturedWal!, epochSeal: { ...capturedWal!.epochSeal!, workspaceRegression: undefined } },
+      0,
+      true,
+      { targetRoot: fx.targetDir, tasksFile, targetChanges: fx.targetChanges, loadUnits: async () => [] },
+    )).rejects.toThrow(/Inconsistent final epoch proof/);
+
+    // Tampering task-c's own file on candidateTree without adding task-c to reverifiedTaskIds MUST reject even if test-check attests tamperedTree:
+    await writeFile(join(fx.targetDir, 'src/consumer.rs'), 'pub fn c() -> i32 { 999 }\n', 'utf8');
+    const tamperedTree = await fx.targetChanges.captureSnapshotTree();
+    const snap = preSealState!.subflowCheckpoints?.['phase-4']?.snapshot;
+    if (snap) {
+      snap.executionOutputs[`${snap.flowId}/epoch-0-test-check`] = { success: true, workspaceTestTreeOid: tamperedTree };
+    }
+    await expect(validateRecoveredEpoch(
+      preSealState!,
+      {
+        ...capturedWal!,
+        candidateTree: tamperedTree,
+        epochSeal: {
+          ...capturedWal!.epochSeal!,
+          candidateTreeOid: tamperedTree,
+          workspaceRegression: { treeOid: tamperedTree, taskIds: ['task-c'] },
+        },
+      },
+      0,
+      true,
+      { targetRoot: fx.targetDir, tasksFile, targetChanges: fx.targetChanges, loadUnits: async () => [] },
+    )).rejects.toThrow(/Inconsistent final epoch proof/);
+  });
+
+  it('attests unmodified historical transitive dependent via workspaceRegression while enforcing direct-overlap and fail-closed recovery invariants', { timeout: 25_000 }, async () => {
+    const taskA = makeTask('task-a', 'src/mod_a.rs', []);
+    const taskC = makeTask('task-c', 'src/consumer.rs', ['task-a']);
+    const taskD = makeTask('task-d', 'src/leaf.rs', ['task-c']);
+    const tasks = [taskA, taskC, taskD];
+    const parityCalls = new Map<string, number>();
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          if (inv.workItemId === 'task-a') {
+            await writeFile(join(dir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
+          } else if (inv.workItemId === 'task-c') {
+            await writeFile(join(dir, 'src/consumer.rs'), 'pub fn c() -> i32 { crate::mod_a::a() }\n', 'utf8');
+          } else {
+            await writeFile(join(dir, 'src/leaf.rs'), 'pub fn d() -> i32 { crate::consumer::c() }\n', 'utf8');
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          parityCalls.set(inv.workItemId, (parityCalls.get(inv.workItemId) ?? 0) + 1);
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        if (inv.agent === 'test-writer' && inv.workItemId === 'task-d') {
+          // During Epoch 1 post-integration, semantically edit historical task-a's file while leaving historical task-c untouched.
+          await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn a() -> i32 { 42 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: ['src/mod_a.rs'], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+      },
+    });
+    fx.config.target.testCommand = 'true';
+
+    let capturedEpoch1Wal: TransactionJournalEntry | undefined;
+    let preSealEpoch1State: ReturnType<CheckpointManager['getState']> | undefined;
+    const origAccept = fx.targetChanges.accept.bind(fx.targetChanges);
+    vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (scopeId, opts) => {
+      const res = await origAccept(scopeId, opts);
+      if (scopeId === 'phase-4-epoch-1') {
+        capturedEpoch1Wal = await fx.targetChanges.getJournalEntry(scopeId);
+        preSealEpoch1State = structuredClone(fx.checkpoint.getState());
+      }
+      return res;
+    });
+
+    const epochs = [
+      { index: 0, levels: [0, 1], tasks: [taskA, taskC] },
+      { index: 1, levels: [2], tasks: [taskD] },
+    ];
+    fx.checkpoint.getState().frozenEpochPlan = epochs.map(({ index, levels, tasks: batch }) => ({
+      index,
+      levels,
+      taskIds: batch.map(t => t.id),
+    }));
+    await saveFixturePlan(fx.ctx);
+    const tasksFile = join(fx.ctx.paths.artifactsPlanningDir, 'tasks-merged.json');
+    await mkdir(fx.ctx.paths.artifactsPlanningDir, { recursive: true });
+    await writeFile(tasksFile, JSON.stringify(tasks), 'utf8');
+
+    const adapter = new Phase4CheckpointAdapter(fx.checkpoint);
+    expect((await new FlowRunner<MigrationFlowContext>().run(
+      buildSyncEpochFlow(fx.ctx, epochs),
+      fx.ctx,
+      { ...computePhase4RunnerOptions(fx.ctx), checkpoint: adapter },
+    )).status).toBe('completed');
+
+    // Historical direct owner task-a was re-audited in Epoch 1; historical transitive dependent task-c
+    // and in-epoch transitive dependent task-d were attested by workspaceRegression with 0 extra LLM re-audits!
+    expect(parityCalls.get('task-a')).toBe(2);
+    expect(parityCalls.get('task-c')).toBe(1);
+    expect(parityCalls.get('task-d')).toBe(1);
+    expect(capturedEpoch1Wal?.epochSeal?.reverifiedTaskIds).toEqual(['task-a']);
+    expect(capturedEpoch1Wal?.epochSeal?.workspaceRegression?.taskIds.sort()).toEqual(['task-c', 'task-d']);
+
+    // validateRecoveredEpoch accepts the valid Epoch 1 seal:
+    await expect(validateRecoveredEpoch(
+      preSealEpoch1State!,
+      capturedEpoch1Wal!,
+      1,
+      true,
+      { targetRoot: fx.targetDir, tasksFile, targetChanges: fx.targetChanges, loadUnits: async () => [] },
+    )).resolves.toBeUndefined();
+
+    // Omitting historical transitive dependent task-c from workspaceRegression MUST reject even if anchor.validationInputs marks task-c's own file unchanged!
+    const stateWithReusableInput = structuredClone(preSealEpoch1State!);
+    stateWithReusableInput.verifiedEpochAnchor!.validationInputs = {
+      'task-c': { treeOid: stateWithReusableInput.verifiedEpochAnchor!.treeOid, paths: ['src/consumer.rs'] },
+    };
+    await expect(validateRecoveredEpoch(
+      stateWithReusableInput,
+      {
+        ...capturedEpoch1Wal!,
+        epochSeal: {
+          ...capturedEpoch1Wal!.epochSeal!,
+          workspaceRegression: { treeOid: capturedEpoch1Wal!.candidateTree!, taskIds: ['task-d'] },
+        },
+      },
+      1,
+      true,
+      { targetRoot: fx.targetDir, tasksFile, targetChanges: fx.targetChanges, loadUnits: async () => [] },
+    )).rejects.toThrow(/Inconsistent final epoch proof/);
+
+    // Tampering historical task-c's file on candidateTree MUST reject without adding task-c to reverifiedTaskIds:
+    await writeFile(join(fx.targetDir, 'src/consumer.rs'), 'pub fn c() -> i32 { -1 }\n', 'utf8');
+    const tamperedTree = await fx.targetChanges.captureSnapshotTree();
+    const snap = preSealEpoch1State!.subflowCheckpoints?.['phase-4']?.snapshot;
+    if (snap) {
+      snap.executionOutputs[`${snap.flowId}/epoch-1-test-check`] = { success: true, workspaceTestTreeOid: tamperedTree };
+    }
+    await expect(validateRecoveredEpoch(
+      preSealEpoch1State!,
+      {
+        ...capturedEpoch1Wal!,
+        candidateTree: tamperedTree,
+        epochSeal: {
+          ...capturedEpoch1Wal!.epochSeal!,
+          candidateTreeOid: tamperedTree,
+          workspaceRegression: { treeOid: tamperedTree, taskIds: ['task-c', 'task-d'] },
+        },
+      },
+      1,
+      true,
+      { targetRoot: fx.targetDir, tasksFile, targetChanges: fx.targetChanges, loadUnits: async () => [] },
+    )).rejects.toThrow(/Inconsistent final epoch proof/);
+  });
 });

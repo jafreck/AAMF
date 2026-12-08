@@ -11,7 +11,6 @@ import {
   EpochContractScope,
   historicalProof,
   isExcludableUnownedTestPath,
-  openEpochScopedInputs,
   reusableHistoricalInputs,
   touchesValidationInput,
 } from './epoch-history.js';
@@ -175,32 +174,38 @@ export async function validateRecoveredEpoch(
       const reusable = await reusableHistoricalInputs(anchor!.validationInputs, seal.candidateTreeOid, inputs.targetChanges);
       for (const id of remaining) {
         const task = byId.get(id);
-        if (!task || task.name.startsWith('[stubs]') || scope.hasUnknownOwnership(id) ||
-            hasUnownedProductionAnchorDelta || hasUnownedProductionPostDelta || affected.has(id) ||
-            (!covered.has(id) && !reusable.has(id) && seal.candidateTreeOid !== anchor!.treeOid)) fail();
+        const anchorInputPaths = anchor!.validationInputs?.[id]?.paths;
+        const directAnchorOverlap =
+          scope.ownsOrUsesFacade(id, semanticAnchorDelta) ||
+          (anchorInputPaths !== undefined && touchesValidationInput(anchorInputPaths, semanticAnchorDelta));
+        if (
+          !task ||
+          task.name.startsWith('[stubs]') ||
+          scope.hasUnknownOwnership(id) ||
+          hasUnownedProductionAnchorDelta ||
+          hasUnownedProductionPostDelta ||
+          directAnchorOverlap ||
+          (!covered.has(id) && (affected.has(id) || (!reusable.has(id) && seal.candidateTreeOid !== anchor!.treeOid)))
+        ) {
+          fail();
+        }
       }
     }
-    const inEpochScopedInputs = openEpochScopedInputs(open, anchor);
     const inEpochDeltas = new Map<string, string[]>();
-    const postAffected = semanticProductionPostDelta.length > 0
-      ? scope.affected(semanticProductionPostDelta, inEpochScopedInputs)
-      : new Set<string>();
     for (const { taskId, receipt } of unvalidatedInEpoch) {
       const task = byId.get(taskId);
       if (!task || task.name.startsWith('[stubs]') || !receipt.validatedTreeOid) fail();
       if (scope.hasUnknownOwnership(taskId) || hasUnownedProductionPostDelta) fail();
-      // If post-integration edits semantically altered this task (or its dependencies/authored paths),
-      // it MUST be in reverifiedTaskIds rather than attested solely by workspaceRegression.
-      if (
+      // Direct semantic post-integration edits to this task's own target/facade/authored/validation
+      // paths MUST be in reverifiedTaskIds rather than attested solely by workspaceRegression.
+      const directPostOverlap =
         semanticProductionPostDelta.length > 0 &&
         (
-          postAffected.has(taskId) ||
+          scope.ownsOrUsesFacade(taskId, semanticProductionPostDelta) ||
           touchesValidationInput(authoredChangedPaths(receipt), semanticProductionPostDelta) ||
           (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, semanticProductionPostDelta))
-        )
-      ) {
-        fail();
-      }
+        );
+      if (directPostOverlap) fail();
       if (receipt.validatedTreeOid !== seal.integratedTreeOid) {
         let preSealDelta = inEpochDeltas.get(receipt.validatedTreeOid!);
         if (!preSealDelta) {
@@ -210,7 +215,11 @@ export async function validateRecoveredEpoch(
         if (receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, preSealDelta) && !changedAfterIntegration) {
           continue;
         }
-        if (scope.affected(preSealDelta, inEpochScopedInputs).has(taskId)) fail();
+        const preSealDirectOverlap =
+          scope.ownsOrUsesFacade(taskId, preSealDelta) ||
+          touchesValidationInput(authoredChangedPaths(receipt), preSealDelta) ||
+          (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, preSealDelta));
+        if (preSealDirectOverlap) fail();
       }
       if (!covered.has(taskId)) fail();
     }

@@ -4010,4 +4010,156 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(perTaskRecheckCtx?.inputFiles).toContain(join(env.ctx.paths.artifactsPlanningDir, 'contracts', 'core.md'));
     expect(perTaskRecheckCtx?.inputFiles).not.toContain(join(env.ctx.paths.artifactsPlanningDir, 'strategy.md'));
   });
+
+  it('applies unit-completion-aware dead-code lint relaxation across incomplete, completing, and final Rust epochs', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('core-1'), compilationUnit: 'sqlite-core' },
+      { ...makeTask('core-2', ['core-1']), compilationUnit: 'sqlite-core' },
+      { ...makeTask('eng-1', ['core-2']), compilationUnit: 'sqlite-engine' },
+      { ...makeTask('eng-2', ['eng-1']), compilationUnit: 'sqlite-engine' },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      target: {
+        language: 'rust',
+        buildCommand: 'cargo build --workspace',
+        lintCommand: 'cargo clippy --workspace --all-targets -- -D warnings',
+        testCommand: 'cargo test --workspace',
+      },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: {
+            levelsPerSync: 1,
+            testEveryNEpochs: 4,
+            preferCompilationUnitClosure: false,
+            respectCompilationUnitOrder: true,
+            maxConvergenceIterations: 1,
+          },
+          qualityPolicy: 'strict',
+        },
+      },
+    });
+    await writeFile(
+      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
+      JSON.stringify([
+        { id: 'sqlite-core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core-1.py', 'src/core-2.py'], dependsOn: [] },
+        { id: 'sqlite-engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/eng-1.py', 'src/eng-2.py'], dependsOn: ['sqlite-core'] },
+      ]),
+    );
+    const coreDir = join(env.ctx.config.target.outputPath, 'crates', 'core');
+    await mkdir(coreDir, { recursive: true });
+    await writeFile(coreDir + '/Cargo.toml', '[package]\nname = "core-pkg"\nversion = "0.1.0"\n', 'utf-8');
+
+    const executedCommands: string[] = [];
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      executedCommands.push((args ?? [])[1] ?? '');
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      const lintCommands = executedCommands.filter(c => c.startsWith('cargo clippy'));
+      expect(lintCommands).toEqual([
+        // Epoch 0 (sqlite-core incomplete, sqlite-engine incomplete): relaxed workspace lint
+        'cargo clippy --workspace --all-targets -- -D warnings -A dead_code',
+        // Epoch 1 (sqlite-core completes while sqlite-engine incomplete): strict unit lint + relaxed workspace lint
+        'cargo clippy -p core-pkg --all-targets -- -D warnings',
+        'cargo clippy --workspace --all-targets -- -D warnings -A dead_code',
+        // Epoch 2 (sqlite-engine incomplete): relaxed workspace lint
+        'cargo clippy --workspace --all-targets -- -D warnings -A dead_code',
+        // Epoch 3 (final epoch, all units complete): unmodified strict workspace lint
+        'cargo clippy --workspace --all-targets -- -D warnings',
+      ]);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('prefers explicit target.unitLintCommand on completing units and keeps strict lint when no compilation units exist', async () => {
+    const multiUnitTasks: MigrationTask[] = [
+      { ...makeTask('a1'), compilationUnit: 'unit-a' },
+      { ...makeTask('b1', ['a1']), compilationUnit: 'unit-b' },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), multiUnitTasks, {
+      target: {
+        language: 'rust',
+        buildCommand: 'cargo build --workspace',
+        lintCommand: 'cargo clippy --workspace -- -D warnings',
+        unitLintCommand: 'cargo clippy -p {unit} --lib -- -D warnings',
+        testCommand: 'cargo test --workspace',
+      },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: {
+            levelsPerSync: 1,
+            testEveryNEpochs: 2,
+            preferCompilationUnitClosure: false,
+            respectCompilationUnitOrder: true,
+            maxConvergenceIterations: 1,
+          },
+          qualityPolicy: 'strict',
+        },
+      },
+    });
+
+    const executedMulti: string[] = [];
+    const spawnMod = await import('../../../src/util/process.js');
+    let spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      executedMulti.push((args ?? [])[1] ?? '');
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+    try {
+      expect((await runPhase4(env)).status).toBe('completed');
+      expect(executedMulti.filter(c => c.startsWith('cargo clippy'))).toEqual([
+        // Epoch 0: unit-a completes while unit-b incomplete -> explicit unitLintCommand + relaxed workspace lint
+        'cargo clippy -p unit-a --lib -- -D warnings',
+        'cargo clippy --workspace -- -D warnings -A dead_code',
+        // Epoch 1: final epoch -> strict workspace lint
+        'cargo clippy --workspace -- -D warnings',
+      ]);
+    } finally {
+      spawnSpy.mockRestore();
+      await env.cleanup();
+    }
+
+    // No compilation units -> strict lint on every epoch (no dead_code relaxation)
+    const ungroupedTasks: MigrationTask[] = [makeTask('t1'), makeTask('t2', ['t1'])];
+    env = await setupFlowTestWithTasks(createMockLauncher(), ungroupedTasks, {
+      target: {
+        language: 'rust',
+        buildCommand: 'cargo build --workspace',
+        lintCommand: 'cargo clippy --workspace -- -D warnings',
+      },
+      pipeline: {
+        migration: {
+          mode: 'sync-epoch',
+          epochs: {
+            levelsPerSync: 1,
+            testEveryNEpochs: 2,
+            preferCompilationUnitClosure: false,
+            respectCompilationUnitOrder: false,
+            maxConvergenceIterations: 1,
+          },
+          qualityPolicy: 'strict',
+        },
+      },
+    });
+    const executedUngrouped: string[] = [];
+    spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      executedUngrouped.push((args ?? [])[1] ?? '');
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+    try {
+      expect((await runPhase4(env)).status).toBe('completed');
+      expect(executedUngrouped.filter(c => c.startsWith('cargo clippy'))).toEqual([
+        'cargo clippy --workspace -- -D warnings',
+        'cargo clippy --workspace -- -D warnings',
+      ]);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
 });

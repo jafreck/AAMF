@@ -509,6 +509,7 @@ export const MigrationConfigSchema = z.object({
     testCommand: z.string().optional(),
     unitBuildCommand: z.string().optional(),
     unitTestCommand: z.string().optional(),
+    unitLintCommand: z.string().optional(),
     formatCommand: z.string().optional(),
     lintCommand: z.string().optional(),
     /** Git commit publication settings for `target.outputPath`. */

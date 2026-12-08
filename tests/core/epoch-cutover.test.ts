@@ -599,4 +599,53 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
     expect(updated.completedTasks).toEqual(['t0']);
     expect(updated.frozenEpochPlan![1]!.taskIds).toContain('t1');
   });
+
+  it('preserves exact validationFingerprint when target.unitLintCommand is absent and updates it when set', async () => {
+    const { createHash } = await import('node:crypto');
+    const { MigrationConfigSchema } = await import('../../src/config/schema.js');
+    const { epochPlanSettings } = await import('../../src/core/epoch-plan-settings.js');
+
+    const baseConfig = MigrationConfigSchema.parse({
+      projectName: 'fp-compat-test',
+      source: { path: '/src', language: 'c' },
+      target: {
+        language: 'rust',
+        outputPath: '/dst',
+        buildCommand: 'cargo build --workspace',
+        lintCommand: 'cargo clippy --workspace -- -D warnings',
+        testCommand: 'cargo test --workspace',
+        unitBuildCommand: 'cargo build -p {unit}',
+        unitTestCommand: 'cargo test -p {unit}',
+      },
+    });
+    const baseSettings = epochPlanSettings(baseConfig);
+    const expectedLegacyCommandFp = createHash('sha256')
+      .update(JSON.stringify([
+        undefined,
+        'cargo build --workspace',
+        'cargo clippy --workspace -- -D warnings',
+        'cargo test --workspace',
+        'cargo build -p {unit}',
+        'cargo test -p {unit}',
+        [],
+      ]))
+      .digest('hex');
+    const expectedValidationFp = createHash('sha256')
+      .update(JSON.stringify([
+        'aamf-epoch-validation-v2',
+        expectedLegacyCommandFp,
+        baseSettings.stubVerifierFingerprintV1,
+      ]))
+      .digest('hex');
+    expect(baseSettings.validationFingerprint).toBe(expectedValidationFp);
+
+    const withUnitLint = MigrationConfigSchema.parse({
+      ...baseConfig,
+      target: {
+        ...baseConfig.target,
+        unitLintCommand: 'cargo clippy -p {unit} -- -D warnings',
+      },
+    });
+    expect(epochPlanSettings(withUnitLint).validationFingerprint).not.toBe(baseSettings.validationFingerprint);
+  });
 });
