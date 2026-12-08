@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -104,10 +104,24 @@ async function collectEventLogs(dir: string): Promise<string[]> {
   return files.sort();
 }
 
+function extractEventLogTimestamp(filePath: string): string {
+  const match = /(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)\.events\.jsonl$/.exec(filePath);
+  return match?.[1] ?? '';
+}
+
 async function readTrace(logsAgentsDir: string): Promise<FakeCliTraceEntry[]> {
-  const files = await collectEventLogs(logsAgentsDir);
+  const rawFiles = await collectEventLogs(logsAgentsDir);
+  const dated = await Promise.all(rawFiles.map(async file => ({
+    file,
+    ts: extractEventLogTimestamp(file),
+    mtimeNs: (await stat(file, { bigint: true })).mtimeNs,
+  })));
+  dated.sort((a, b) =>
+    a.ts.localeCompare(b.ts)
+    || (a.mtimeNs < b.mtimeNs ? -1 : a.mtimeNs > b.mtimeNs ? 1 : a.file.localeCompare(b.file)),
+  );
   const entries: FakeCliTraceEntry[] = [];
-  for (const file of files) {
+  for (const { file } of dated) {
     const raw = await readFile(file, 'utf-8');
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
