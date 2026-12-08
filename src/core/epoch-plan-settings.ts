@@ -139,11 +139,21 @@ function hasStagedHistory(state: CheckpointState, fingerprint: string): boolean 
 export function confirmLegacyEpochSettings(config: MigrationConfig, state: CheckpointState): void {
   const plan = state.frozenEpochPlan;
   const meta = state.frozenEpochPlanMetadata;
-  if (!plan?.length || (meta && settingsSchema.safeParse(meta.semanticSettings).success)) {
+  if (!plan?.length) {
+    throw new RecoveryAnchorIntegrityError('No legacy epoch settings to confirm.');
+  }
+  const settings = epochPlanSettings(config);
+  const legacyValidationFingerprint = commandFingerprint(config);
+  const parsedSettings = meta ? settingsSchema.safeParse(meta.semanticSettings) : undefined;
+  const isLegacyValidationUpgrade = Boolean(
+    parsedSettings?.success &&
+    parsedSettings.data.validationFingerprint === legacyValidationFingerprint &&
+    parsedSettings.data.validationFingerprint !== settings.validationFingerprint,
+  );
+  if (parsedSettings?.success && !isLegacyValidationUpgrade) {
     throw new RecoveryAnchorIntegrityError('No legacy epoch settings to confirm.');
   }
   const fingerprint = computeEpochPlanFingerprint(plan);
-  const settings = epochPlanSettings(config);
   const stagedHistory = hasStagedHistory(state, fingerprint);
   if (settings.scheduler === 'ready-dag' || meta?.semanticSettings?.scheduler === 'ready-dag' ||
       (!stagedHistory && meta?.semanticSettings?.scheduler !== 'staged')) {
@@ -151,7 +161,7 @@ export function confirmLegacyEpochSettings(config: MigrationConfig, state: Check
   }
   if (meta && (meta.version !== 1 || meta.cutoverFromEpoch || meta.planFingerprint !== fingerprint ||
       Object.entries(meta.semanticSettings ?? {}).some(([k, v]) =>
-        (k === 'validationFingerprint' ? commandFingerprint(config) : settings[k as keyof EpochPlanSemanticSettings]) !== v))) {
+        (k === 'validationFingerprint' ? legacyValidationFingerprint : settings[k as keyof EpochPlanSemanticSettings]) !== v))) {
     throw new RecoveryAnchorIntegrityError('Original epoch settings or history do not match legacy metadata.');
   }
   if ((state.verifiedEpochAnchor && state.verifiedEpochAnchor.planFingerprint !== fingerprint) ||

@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import { MigrationRuntime } from '../../src/core/runtime.js';
 import { loadConfig } from '../../src/config/loader.js';
 import { MigrationPolicySchema } from '../../src/config/schema.js';
-import { assertFrozenExecutionSettings, epochPlanSettings } from '../../src/core/epoch-plan-settings.js';
+import {
+  assertFrozenExecutionSettings,
+  confirmLegacyEpochSettings,
+  epochPlanSettings,
+} from '../../src/core/epoch-plan-settings.js';
 import {
   CheckpointManager,
   computeEpochPlanFingerprint,
@@ -512,6 +516,38 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
     const report = JSON.parse(cli('cutover-epochs', '--json')) as { safe: boolean; cutoverFromEpoch: number };
     expect(report).toMatchObject({ safe: true, cutoverFromEpoch: 1 });
     expect(JSON.parse(cli('cutover-epochs', '--json', '--apply'))).toMatchObject({ applied: true });
+  });
+
+  it('upgrades v1 staged metadata validationFingerprint via confirmLegacyEpochSettings', async () => {
+    const fx = await setupCutoverFixture({ newScheduler: 'staged', newLevelsPerSync: 1 });
+    const config = structuredClone(await loadConfig(fx.configPath));
+    const currentSettings = epochPlanSettings(config);
+    const v1ValidationFingerprint = createHash('sha256')
+      .update(JSON.stringify([
+        config.target.formatCommand,
+        config.target.buildCommand,
+        config.target.lintCommand,
+        config.target.testCommand,
+        config.target.unitBuildCommand,
+        config.target.unitTestCommand,
+        [],
+      ]))
+      .digest('hex');
+    expect(v1ValidationFingerprint).not.toBe(currentSettings.validationFingerprint);
+
+    const state = fx.checkpoint.getState();
+    state.frozenEpochPlanMetadata = {
+      version: 1,
+      planFingerprint: fx.initialFp,
+      semanticSettings: { ...currentSettings, validationFingerprint: v1ValidationFingerprint },
+      updatedAt: new Date().toISOString(),
+    };
+
+    expect(() => assertFrozenExecutionSettings(config, state)).toThrow(/validationFingerprint/);
+    confirmLegacyEpochSettings(config, state);
+    expect(state.frozenEpochPlanMetadata?.semanticSettings).toEqual(currentSettings);
+    expect(() => assertFrozenExecutionSettings(config, state)).not.toThrow();
+    expect(() => confirmLegacyEpochSettings(config, state)).toThrow(/No legacy epoch settings to confirm/);
   });
 
   it('requires explicit confirmation of missing legacy settings using the original configuration', async () => {
