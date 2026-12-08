@@ -41,7 +41,7 @@ import {
 import { captureStubContract, preservesStubContract, type StubContract } from '../../core/stub-contract.js';
 import { RecoveryAnchorIntegrityError, type EpochSeal } from '../../core/target-change-set.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
-import { syncTargetModuleTree } from '../../languages/index.js';
+import { resolveTargetLanguagePack, syncTargetModuleTree } from '../../languages/index.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
 import { SYNC_EPOCH_FLOW_ID } from '../phase-registry.js';
@@ -61,7 +61,7 @@ import {
   runCommand,
   updateTargetIndex,
 } from './shared.js';
-import { resolveUnitCommandTemplate } from './unit-command.js';
+import { resolveUnitCommandTemplate, resolveUnitPackageName } from './unit-command.js';
 import {
   buildEpochMigrateBranch,
   buildEpochParityVerifyBranch,
@@ -301,6 +301,16 @@ export async function runEpochValidation(
     totalCompilationUnits?: number;
     fullWorkspace?: boolean;
     attestWorkspaceTest?: boolean;
+    /**
+     * Whether all non-quarantined tasks/compilation units in the migration are
+     * complete at this validation point (defaults to `true` for strict lint).
+     */
+    allUnitsComplete?: boolean;
+    /**
+     * Compilation units completing in this epoch (strictly linted without
+     * dead-code relaxation even while other units remain incomplete).
+     */
+    completingUnits?: readonly string[];
   },
   signal: AbortSignal,
 ): Promise<EpochValidationResult> {
@@ -323,21 +333,32 @@ export async function runEpochValidation(
     ? [...new Set(tasks.map(t => t.compilationUnit!))]
     : [];
 
+  const allUnitsComplete = options.allUnitsComplete ?? true;
+  const completingUnits = options.completingUnits ? [...new Set(options.completingUnits)] : [];
+  const needsCompletingUnitLint = Boolean(
+    runLint
+    && completingUnits.length > 0
+    && (ctx.config.target.unitLintCommand || (!allUnitsComplete && ctx.config.target.lintCommand)),
+  );
+
   let useUnitScoped = false;
   let unitPathsById = new Map<string, string>();
   const hasUnitCommands = Boolean(
     (runBuild && ctx.config.target.unitBuildCommand) ||
     (runTests && ctx.config.target.unitTestCommand),
   );
-  if (!options.fullWorkspace && affectedUnits.length > 0 && hasUnitCommands) {
+  const shouldCheckUnitScoped = !options.fullWorkspace && affectedUnits.length > 0 && hasUnitCommands;
+  if (shouldCheckUnitScoped || needsCompletingUnitLint) {
     const persistedUnits = await loadCompilationUnits(ctx);
     unitPathsById = new Map(persistedUnits.map(u => [u.id, u.targetPath]));
-    const knownUnitIds = new Set<string>([
-      ...persistedUnits.map(u => u.id),
-      ...affectedUnits,
-    ]);
-    const totalUnits = Math.max(knownUnitIds.size, options.totalCompilationUnits ?? 0);
-    useUnitScoped = totalUnits > affectedUnits.length;
+    if (shouldCheckUnitScoped) {
+      const knownUnitIds = new Set<string>([
+        ...persistedUnits.map(u => u.id),
+        ...affectedUnits,
+      ]);
+      const totalUnits = Math.max(knownUnitIds.size, options.totalCompilationUnits ?? 0);
+      useUnitScoped = totalUnits > affectedUnits.length;
+    }
   }
 
   const checks: Array<{ label: 'build' | 'lint' | 'test'; command: string; taskId: string; workspaceTest?: boolean }> = [];
@@ -362,8 +383,55 @@ export async function runEpochValidation(
     }
   }
 
-  if (runLint && ctx.config.target.lintCommand) {
-    checks.push({ label: 'lint', command: ctx.config.target.lintCommand, taskId: options.taskId });
+  if (runLint && (ctx.config.target.lintCommand || ctx.config.target.unitLintCommand)) {
+    const lintCommand = ctx.config.target.lintCommand;
+    const unitLintCommand = ctx.config.target.unitLintCommand;
+    if (allUnitsComplete) {
+      if (lintCommand) {
+        checks.push({ label: 'lint', command: lintCommand, taskId: options.taskId });
+      } else if (unitLintCommand) {
+        for (const unitId of completingUnits) {
+          checks.push({
+            label: 'lint',
+            command: await resolveUnitCommandTemplate(unitLintCommand, {
+              targetRoot: ctx.config.target.outputPath,
+              unitId,
+              unitTargetPath: unitPathsById.get(unitId),
+              targetLanguage: ctx.config.target.language,
+              customPacks: ctx.config.languages,
+            }),
+            taskId: `${options.taskId}-${unitId}`,
+          });
+        }
+      }
+    } else {
+      const pack = resolveTargetLanguagePack(ctx.config.target.language, ctx.config.languages);
+      for (const unitId of completingUnits) {
+        const unitOpts = {
+          targetRoot: ctx.config.target.outputPath,
+          unitId,
+          unitTargetPath: unitPathsById.get(unitId),
+          targetLanguage: ctx.config.target.language,
+          customPacks: ctx.config.languages,
+        };
+        let unitCmd: string | undefined;
+        if (unitLintCommand) {
+          unitCmd = await resolveUnitCommandTemplate(unitLintCommand, unitOpts);
+        } else if (lintCommand && pack.scopeUnitLintCommand) {
+          const pkgName = await resolveUnitPackageName(unitOpts);
+          unitCmd = pack.scopeUnitLintCommand(lintCommand, pkgName);
+        }
+        if (unitCmd) {
+          checks.push({ label: 'lint', command: unitCmd, taskId: `${options.taskId}-${unitId}` });
+        }
+      }
+      if (lintCommand) {
+        const workspaceLintCmd = pack.relaxDeadCodeLintCommand?.(lintCommand) ?? lintCommand;
+        if (!checks.some(check => check.label === 'lint' && check.command === workspaceLintCmd)) {
+          checks.push({ label: 'lint', command: workspaceLintCmd, taskId: options.taskId });
+        }
+      }
+    }
   }
 
   if (runTests) {
@@ -1080,6 +1148,28 @@ export function buildSyncEpochFlow(
   const totalCompilationUnits = new Set(
     allEpochTasks.map(t => t.compilationUnit).filter((u): u is string => Boolean(u)),
   ).size;
+  const computeLintCompletionContext = (
+    flowContext: MigrationFlowContext,
+    prospectiveTasks: readonly MigrationTask[],
+    touchedTasks: readonly MigrationTask[] = prospectiveTasks,
+  ): { allUnitsComplete: boolean; completingUnits: string[] } => {
+    if (totalCompilationUnits === 0) {
+      return { allUnitsComplete: true, completingUnits: [] };
+    }
+    const prospectiveCompleted = new Set<string>([
+      ...flowContext.checkpoint.getState().completedTasks,
+      ...prospectiveTasks.map(t => t.id),
+    ]);
+    const completingUnits = findCompletedCompilationUnits(
+      allEpochTasks,
+      touchedTasks,
+      prospectiveCompleted,
+    );
+    const hasIncompleteTask = allEpochTasks.some(
+      t => !flowContext.checkpoint.isTaskQuarantined(t.id) && !prospectiveCompleted.has(t.id),
+    );
+    return { allUnitsComplete: !hasIncompleteTask, completingUnits };
+  };
   // Precompute compilation-unit completion boundaries across the full epoch plan
   // for `testWriterScope === 'per-unit'`. Each named compilation unit runs
   // `test-writer` once at the last epoch containing tasks for that unit; tasks
@@ -2506,6 +2596,7 @@ export function buildSyncEpochFlow(
           id: validateId,
           run: async (c) => {
             if (isEpochSkipped(c.context)) return { success: true };
+            const activeTasks = getActiveEpochTasks(c.context, epochTasks);
             return runEpochValidation(
               c.context,
               {
@@ -2514,9 +2605,10 @@ export function buildSyncEpochFlow(
                 runBuild: true,
                 runLint: true,
                 runTests: false,
-                tasks: getActiveEpochTasks(c.context, epochTasks),
+                tasks: activeTasks,
                 totalCompilationUnits,
                 fullWorkspace: fullWorkspaceValidation,
+                ...computeLintCompletionContext(c.context, activeTasks),
               },
               c.signal,
             );
@@ -2573,6 +2665,7 @@ export function buildSyncEpochFlow(
               tasks: activeTasks,
               totalCompilationUnits,
               fullWorkspace: fullWorkspaceValidation,
+              ...computeLintCompletionContext(c.context, activeTasks),
             },
             c.signal,
           );
@@ -2737,6 +2830,7 @@ export function buildSyncEpochFlow(
               const perUnitOnly = isPerUnitOnlyEpoch(c);
               if (isEpochSkipped(c.context) && !perUnitOnly) return { success: true };
               const hasPriorTestFix = c.getStepOutput<boolean>(testFixId) !== undefined;
+              const validationTasks = getEpochTestValidationTasks(c.context);
               return runEpochValidation(
                 c.context,
                 {
@@ -2745,10 +2839,11 @@ export function buildSyncEpochFlow(
                   runBuild: hasPriorTestFix || perUnitOnly,
                   runLint: hasPriorTestFix || perUnitOnly,
                   runTests: true,
-                  tasks: getEpochTestValidationTasks(c.context),
+                  tasks: validationTasks,
                   totalCompilationUnits,
                   fullWorkspace: fullWorkspaceValidation,
                   attestWorkspaceTest: await needsWorkspaceRegression(c.context),
+                  ...computeLintCompletionContext(c.context, validationTasks),
                 },
                 c.signal,
               );
@@ -2807,6 +2902,7 @@ export function buildSyncEpochFlow(
                 totalCompilationUnits,
                 fullWorkspace: fullWorkspaceValidation,
                 attestWorkspaceTest: await needsWorkspaceRegression(c.context),
+                ...computeLintCompletionContext(c.context, validationTasks),
               },
               c.signal,
             );
@@ -2891,6 +2987,7 @@ export function buildSyncEpochFlow(
                         tasks: unitTasks,
                         totalCompilationUnits,
                         fullWorkspace: fullWorkspaceValidation,
+                        ...computeLintCompletionContext(c.context, activeTasks, unitTasks),
                       },
                       c.signal,
                     );
@@ -2973,10 +3070,6 @@ export function buildSyncEpochFlow(
               (gate?.success && gate.workspaceTestTreeOid === candidateTreeOid) ||
               (sealWorkspaceTestTreeOid !== undefined && sealWorkspaceTestTreeOid === candidateTreeOid),
             );
-            const inEpochScopedInputs = openEpochScopedInputs(open, cpBeforeCommit.verifiedEpochAnchor);
-            const postAffected = semanticProductionPostDelta.length > 0
-              ? contractScope!.affected(semanticProductionPostDelta, inEpochScopedInputs)
-              : new Set<string>();
             const inEpochDeltas = new Map<string, string[]>();
             const inEpochReceiptByTask = new Map<string, typeof open extends undefined ? never : NonNullable<typeof open>['receipts'][number]>();
             for (const taskId of activeTaskIds) {
@@ -2990,7 +3083,7 @@ export function buildSyncEpochFlow(
                 toCheck.add(taskId);
                 continue;
               }
-              let preSealAffected = false;
+              let preSealDirectOverlap = false;
               if (receipt.validatedTreeOid !== integratedTreeOid) {
                 let preSealDelta = inEpochDeltas.get(receipt.validatedTreeOid);
                 if (!preSealDelta) {
@@ -3000,23 +3093,26 @@ export function buildSyncEpochFlow(
                 if (receipt.validationPaths && !touchesValidationInput(receipt.validationPaths, preSealDelta) && !changedAfterIntegration) {
                   continue;
                 }
-                preSealAffected = contractScope!.affected(preSealDelta, inEpochScopedInputs).has(taskId);
+                preSealDirectOverlap =
+                  contractScope!.ownsOrUsesFacade(taskId, preSealDelta) ||
+                  touchesValidationInput(authoredChangedPaths(receipt), preSealDelta) ||
+                  (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, preSealDelta));
               }
-              const semanticallyTouchedPost =
+              const directPostOverlap =
                 semanticProductionPostDelta.length > 0 &&
                 (
-                  postAffected.has(taskId) ||
+                  contractScope!.ownsOrUsesFacade(taskId, semanticProductionPostDelta) ||
                   touchesValidationInput(authoredChangedPaths(receipt), semanticProductionPostDelta) ||
                   (receipt.validationPaths !== undefined && touchesValidationInput(receipt.validationPaths, semanticProductionPostDelta))
                 );
-              if (hasUnownedProductionPostDelta || semanticallyTouchedPost) {
+              if (hasUnownedProductionPostDelta || directPostOverlap) {
                 toCheck.add(taskId);
-                if (!preSealAffected && (workspaceTestAttested || receipt.validatedTreeOid === integratedTreeOid)) {
+                if (!preSealDirectOverlap && (workspaceTestAttested || receipt.validatedTreeOid === integratedTreeOid)) {
                   postIntegrationOnlyCheck.add(taskId);
                 }
                 continue;
               }
-              if (preSealAffected || !workspaceTestAttested) {
+              if (preSealDirectOverlap || !workspaceTestAttested) {
                 toCheck.add(taskId);
               } else {
                 workspaceCovered.push(taskId);
@@ -3047,10 +3143,25 @@ export function buildSyncEpochFlow(
               for (const id of pending) {
                 const task = taskById.get(id);
                 if (!task) throw new RecoveryAnchorIntegrityError(`Missing historical definition for ${id}.`);
-                if (hasUnownedProductionAnchorDelta || hasUnownedProductionPostDelta || affected.has(id) || isStubsTask(task) || contractScope!.hasUnknownOwnership(id)) toCheck.add(id);
-                else if (reusable.has(id) || candidateTreeOid === anchor.treeOid) continue;
-                else if (workspaceTestAttested) workspaceCovered.push(id);
-                else toCheck.add(id);
+                const anchorInputPaths = anchor.validationInputs?.[id]?.paths;
+                const directAnchorOverlap =
+                  contractScope!.ownsOrUsesFacade(id, semanticAnchorDelta) ||
+                  (anchorInputPaths !== undefined && touchesValidationInput(anchorInputPaths, semanticAnchorDelta));
+                if (
+                  hasUnownedProductionAnchorDelta ||
+                  hasUnownedProductionPostDelta ||
+                  directAnchorOverlap ||
+                  isStubsTask(task) ||
+                  contractScope!.hasUnknownOwnership(id)
+                ) {
+                  toCheck.add(id);
+                } else if (!affected.has(id) && (reusable.has(id) || candidateTreeOid === anchor.treeOid)) {
+                  continue;
+                } else if (workspaceTestAttested) {
+                  workspaceCovered.push(id);
+                } else {
+                  toCheck.add(id);
+                }
               }
             }
             const fullDeltaFromBase = new Map<string, string[]>();
@@ -3124,6 +3235,7 @@ export function buildSyncEpochFlow(
                     if (!attemptResult.recovered) {
                       break;
                     }
+                    const revalidationTasks = getEpochTestValidationTasks(c.context);
                     const revalidation = await runEpochValidation(
                       c.context,
                       {
@@ -3132,10 +3244,11 @@ export function buildSyncEpochFlow(
                         runBuild: true,
                         runLint: true,
                         runTests: runTestsThisEpoch,
-                        tasks: getEpochTestValidationTasks(c.context),
+                        tasks: revalidationTasks,
                         totalCompilationUnits,
                         fullWorkspace: fullWorkspaceValidation,
                         attestWorkspaceTest: runTestsThisEpoch && Boolean(c.context.config.target.testCommand),
+                        ...computeLintCompletionContext(c.context, revalidationTasks),
                       },
                       c.signal,
                     );

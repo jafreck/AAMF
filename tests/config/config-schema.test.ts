@@ -198,6 +198,7 @@ describe('MigrationConfigSchema', () => {
           testCommand: 'cargo test',
           unitBuildCommand: 'cargo check -p {unit}',
           unitTestCommand: 'cargo test -p {unit}',
+          unitLintCommand: 'cargo clippy -p {unit} --all-targets -- -D warnings',
           formatCommand: 'cargo fmt --all',
           lintCommand: 'cargo clippy -- -D warnings',
           git: {
@@ -213,6 +214,7 @@ describe('MigrationConfigSchema', () => {
 
       expect(result.target.unitBuildCommand).toBe('cargo check -p {unit}');
       expect(result.target.unitTestCommand).toBe('cargo test -p {unit}');
+      expect(result.target.unitLintCommand).toBe('cargo clippy -p {unit} --all-targets -- -D warnings');
       expect(result.target.formatCommand).toBe('cargo fmt --all');
       expect(result.target.lintCommand).toBe('cargo clippy -- -D warnings');
       expect(result.target.git).toEqual({

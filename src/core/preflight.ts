@@ -672,6 +672,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     ['target.testCommand', config.target.testCommand],
     ['target.unitBuildCommand', config.target.unitBuildCommand],
     ['target.unitTestCommand', config.target.unitTestCommand],
+    ['target.unitLintCommand', config.target.unitLintCommand],
     ['target.formatCommand', config.target.formatCommand],
     ['target.lintCommand', config.target.lintCommand],
     ['oracle.captureCommand', config.oracle?.captureCommand],

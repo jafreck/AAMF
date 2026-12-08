@@ -9,4 +9,5 @@ export * from './metadata.js';
 export * from './scaffolders.js';
 export * from './unit-manifest.js';
 export * from './production-diff.js';
+export * from './lint-policy.js';
 export * from './registry.js';
