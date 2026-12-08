@@ -22,7 +22,7 @@ export class MigrationError extends Error {
   }
 }
 
-/** Error thrown when token budget exhaustion halts execution. Never absorbed by task quarantine. */
+/** Error thrown when token budget exhaustion halts execution. */
 export class BudgetExceededError extends MigrationError {
   constructor(phaseId: number, phaseName: string, result: PhaseResult) {
     super(phaseId, phaseName, result);

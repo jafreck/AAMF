@@ -1140,50 +1140,6 @@ describe('AgentLauncher token usage post-processing', () => {
     expect(init).toHaveBeenCalledOnce();
     expect(launcher.getResolvedPath()).toBeUndefined();
   });
-
-  it('should delay consecutive invocations and report queue delay', async () => {
-    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-delay-test-'));
-    try {
-      const contextPath = join(tempDir, 'context.json');
-      await writeFile(contextPath, JSON.stringify({ agent: 'knowledge-builder' }), 'utf-8');
-      const config = createMockConfig({ agent: { invocationDelayMs: 100 } });
-      const logger = createSilentLogger(tempDir);
-      const catalog = await ScenarioPromptCatalog.load();
-      let clock = 1_000;
-      const invokeMock = vi.fn().mockResolvedValue({
-        agent: 'knowledge-builder',
-        exitCode: 0,
-        success: true,
-        timedOut: false,
-        duration: 1,
-        stdout: '```aamf-json\n{"status":"completed"}\n```',
-        stderr: '',
-        tokenUsage: { input: 1, output: 1 },
-        outputPath: '',
-        outputExists: true,
-      });
-      const launcher = new AgentLauncher(config, tempDir, logger, catalog, {
-        now: () => clock,
-        sleep: async (ms: number) => { clock += ms; },
-        backend: { name: 'copilot', init: vi.fn().mockResolvedValue(undefined), invoke: invokeMock },
-      });
-      const invocation: AgentInvocation = {
-        agent: 'knowledge-builder',
-        contextPath,
-        outputPath: '',
-        phase: 2,
-        workItemId: 'task-delay',
-        invocationId: 'invocation-delay',
-      };
-
-      await launcher.launchAgent(invocation);
-      const result = await launcher.launchAgent(invocation);
-      expect(invokeMock).toHaveBeenCalledTimes(2);
-      expect(result.extensions.queueDelay).toBe(100);
-    } finally {
-      await rm(tempDir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe('Copilot JSONL session.error & Retry-After parsing', () => {

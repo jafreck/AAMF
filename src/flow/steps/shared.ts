@@ -8,7 +8,7 @@
 
 import { join, resolve } from 'node:path';
 import type { AgentInvocation, AgentResult, CompilationUnit, MigrationTask } from '../../agents/types.js';
-import type { MigrationFlowContext, QualityGateMode } from '../context.js';
+import type { MigrationFlowContext } from '../context.js';
 import type { PhaseId } from '../phases.js';
 import { nodeIdToPhase } from '../phase-registry.js';
 import { ParallelExecutor } from '../../execution/parallel-executor.js';
@@ -28,23 +28,16 @@ export {
 export {
   AVG_TOKENS_PER_TASK,
   RETRY_OVERHEAD_MULTIPLIER,
-  RoutingBudgetTracker,
-  computeEscalationIncrementalCost,
   getConfiguredRuntimeModel,
   getRuntimeTimeout,
-  getPhaseTimeout,
-  getFailureRecoveryModel,
-  getDefaultRoutingModel,
   isTransientModelFailure,
-  selectModelForInvocation,
-  selectEffortForInvocation,
-  selectContextForInvocation,
-  computeEffectiveContextLines,
-  applyRoutingCaps,
+  resolveAgentProfile,
+  applyRetryEscalation,
   buildInvocation,
   launchAgentWithEvents,
   launchAgentWithInfraRetry,
   recordTokens,
+  type ResolvedAgentProfile,
 } from './model-routing.js';
 
 export {
@@ -283,12 +276,6 @@ export async function runParallelInvocations(
   const results = await executor.executeAll(invocations);
   ctx.peakConcurrency = Math.max(ctx.peakConcurrency, executor.peakConcurrency);
   return results;
-}
-
-// ─── Quality Gate & Budget Helpers ─────────────────────────────────────
-
-export function getQualityGateMode(ctx: MigrationFlowContext): QualityGateMode {
-  return ctx.config.pipeline.migration.qualityPolicy === 'advisory' ? 'advisory' : 'enforce';
 }
 
 // ─── Transient In-Memory Phase 4 Task Timing ───────────────────────────

@@ -235,15 +235,12 @@ export async function buildPhase4Subflow(
     );
   } else {
     if (frozen?.length) throw new RecoveryAnchorIntegrityError('Frozen epoch plan task membership differs from the discovered graph; refusing silent replanning.');
-    const respectUnitOrder = ctx.config.pipeline.migration.epochs.respectCompilationUnitOrder;
     plannedEpochs = computeEpochs(
       sortedTasks,
       ctx.config.pipeline.migration.epochs.levelsPerSync,
-      ctx.config.pipeline.migration.epochs.preferCompilationUnitClosure,
       compilationUnits,
-      respectUnitOrder,
     );
-    if (respectUnitOrder && compilationUnits.length > 1) {
+    if (compilationUnits.length > 1) {
       ctx.logger.info(
         `Scheduled ${plannedEpochs.length} epoch(s) bottom-up across ${compilationUnits.length} compilation unit(s)`,
       );
@@ -331,8 +328,7 @@ export async function buildPhase4Subflow(
     ctx.logger.info(
       `Phase 4 epoch plan: ${plannedEpochs.length} epoch(s) for ${sortedTasks.length} task(s) ` +
       `(levelsPerSync=${ctx.config.pipeline.migration.epochs.levelsPerSync}, ` +
-      `testEvery=${testEveryN}, ` +
-      `compilationUnitClosure=${ctx.config.pipeline.migration.epochs.preferCompilationUnitClosure})`,
+      `testEvery=${testEveryN})`,
     );
     await ctx.progress.appendEvent(
       `Phase 4 epoch plan published: ${plannedEpochs.length} epoch(s) precomputed ahead of execution`,

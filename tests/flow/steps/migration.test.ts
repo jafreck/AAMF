@@ -10,12 +10,8 @@ import { join } from 'node:path';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { buildPhase4Subflow, computePhase4RunnerOptions } from '../../../src/flow/steps/migration.js';
 import {
-  extractPhase4FailureSummary,
-  isQuarantinablePhase4Error,
-  quarantinePhase4Tasks,
   recoverEpochValidationFailure,
   resolveTaskCommand,
-  runMinorRepassSubstep,
 } from '../../../src/flow/steps/phase4-substeps.js';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
@@ -33,10 +29,7 @@ import type { FlowTestEnv } from '../../helpers/flow-mocks.js';
 import type { AgentContext, AgentInvocation, AgentResult, MigrationTask } from '../../../src/agents/types.js';
 import { ParityVerifierSchema } from '../../../src/agents/registry.js';
 import {
-  BudgetExceededError,
-  checkParityResult,
   MigrationError,
-  TerminalExhaustionError,
 } from '../../../src/flow/steps/shared.js';
 
 let env: FlowTestEnv;
@@ -125,15 +118,13 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(projectionLog).toBeDefined();
     });
 
-    it('should skip parity-verifier, parity-gate, and minor-repass on [stubs] tasks', async () => {
+    it('should skip parity-verifier and parity-gate on [stubs] tasks', async () => {
       const stubsTask: MigrationTask = {
         ...SINGLE_AUTH_TASK,
         id: 'task-stubs',
         name: '[stubs] auth_init, auth_verify',
       };
-      env = await setupFlowTestWithTasks(createMockLauncher(), [stubsTask], {
-        pipeline: { migration: { qualityPolicy: 'strict' } },
-      });
+      env = await setupFlowTestWithTasks(createMockLauncher(), [stubsTask]);
 
       const result = await runPhase4(env);
 
@@ -160,7 +151,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           unitBuildCommand: 'cargo check -p {unit} --manifest-path {unitPath}/Cargo.toml',
           unitTestCommand: 'cargo test -p {unit}',
         },
-        pipeline: { migration: { qualityPolicy: 'advisory' } },
       });
       await writeFile(
         join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
@@ -192,7 +182,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           unitBuildCommand: 'cargo build -p {unit}',
           unitTestCommand: 'cargo test -p {unit}',
         },
-        pipeline: { migration: { qualityPolicy: 'advisory' } },
       });
       await writeFile(
         join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
@@ -238,9 +227,9 @@ describe('buildPhase4Subflow (Phase 4)', () => {
 
   describe('Parity Verification', () => {
     it.each([
-      { qualityPolicy: 'strict', parity: 'partial', reviewAttempts: 1 },
-      { qualityPolicy: 'strict', parity: 'fail', reviewAttempts: 2 },
-    ] as const)('should recover a schema-parsed needs-review report under $qualityPolicy with $parity parity', async ({ qualityPolicy, parity, reviewAttempts }) => {
+      { parity: 'partial', reviewAttempts: 1 },
+      { parity: 'fail', reviewAttempts: 2 },
+    ] as const)('should recover a schema-parsed needs-review report with $parity parity', async ({ parity, reviewAttempts }) => {
       let parityCalls = 0;
       const issue = {
         severity: 'major', description: 'Clock fallback behavior differs', details: 'Preserve UTC and CPU clock fallback',
@@ -270,7 +259,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       };
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
         execution: { maxRetriesPerTask: 2 },
-        pipeline: { migration: { qualityPolicy } },
       });
 
       const result = await runPhase4(env);
@@ -283,7 +271,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(recoveryContext.payload?.remediationContext).toMatchObject({
         failureKind: 'parity', parityIssues: [issue],
       });
-      if (reviewAttempts > 1 && qualityPolicy === 'strict') {
+      if (reviewAttempts > 1) {
         expect(recoveryContext.payload?.remediationContext).toMatchObject({
           priorAttempts: [{ attempt: 1, issueCount: 1, unresolvedIssues: [issue.description], fullIssues: [issue] }],
         });
@@ -293,13 +281,13 @@ describe('buildPhase4Subflow (Phase 4)', () => {
     });
 
     it.each([
-      { qualityPolicy: 'strict', parity: 'partial', severity: 'major', maxRetriesPerTask: 2 },
-      { qualityPolicy: 'strict', parity: 'fail', severity: 'major', maxRetriesPerTask: 2 },
-      { qualityPolicy: 'strict', parity: 'partial', severity: 'minor', maxRetriesPerTask: 1 },
-      { qualityPolicy: 'strict', parity: 'partial', severity: undefined, maxRetriesPerTask: 2 },
-      { qualityPolicy: 'strict', parity: 'fail', severity: undefined, maxRetriesPerTask: 2 },
-      { qualityPolicy: 'strict', parity: 'pass', severity: undefined, maxRetriesPerTask: 2 },
-    ] as const)('should exhaust unresolved needs-review under $qualityPolicy with $parity parity and $severity issues', async ({ qualityPolicy, parity, severity, maxRetriesPerTask }) => {
+      { parity: 'partial', severity: 'major', maxRetriesPerTask: 2 },
+      { parity: 'fail', severity: 'major', maxRetriesPerTask: 2 },
+      { parity: 'partial', severity: 'minor', maxRetriesPerTask: 1 },
+      { parity: 'partial', severity: undefined, maxRetriesPerTask: 2 },
+      { parity: 'fail', severity: undefined, maxRetriesPerTask: 2 },
+      { parity: 'pass', severity: undefined, maxRetriesPerTask: 2 },
+    ] as const)('should exhaust unresolved needs-review with $parity parity and $severity issues', async ({ parity, severity, maxRetriesPerTask }) => {
       const launcherFn = createMockLauncher({
         'parity-verifier': {
           success: false, exitCode: 0, timedOut: false,
@@ -315,7 +303,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       });
       env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
         execution: { maxRetriesPerTask },
-        pipeline: { migration: { qualityPolicy } },
       });
       const eventSpy = vi.spyOn(env.logger, 'event');
 
@@ -328,28 +315,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       }));
       expect(env.checkpoint.getState().completedTasks).toEqual([]);
       expect(env.ctx.parityResults.get(SINGLE_AUTH_TASK.id)?.status).toBe('needs-review');
-    });
-
-    it('should defer advisory-policy review without marking parity passed', async () => {
-      env = await setupFlowTestWithTasks(createMockLauncher({
-        'parity-verifier': {
-          success: false,
-          extensions: {
-            outputParsed: true, structuredStatus: 'needs-review', failureKind: 'review-required',
-            structuredOutput: ParityVerifierSchema.parse({
-              status: 'needs-review', outputFiles: [], parity: 'partial',
-              issues: [{ severity: 'minor', description: 'Review needed', details: 'Unresolved review', sourceLocation: 'src/auth.py:1' }],
-            }),
-          },
-        },
-      }), [SINGLE_AUTH_TASK], { pipeline: { migration: { qualityPolicy: 'advisory' } } });
-
-      const result = await runPhase4(env);
-
-      expect(result.status).toBe('completed');
-      expect(checkParityResult(env.ctx, SINGLE_AUTH_TASK.id)).toBe(false);
-      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-failure-resolver')).toHaveLength(0);
-      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-verifier')).toHaveLength(1);
     });
 
     it.each(['minor', 'major'] as const)('should honor resolver scope reduction for needs-review with %s issues', async severity => {
@@ -367,7 +332,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         'parity-failure-resolver': {
           extensions: { outputParsed: true, structuredOutput: { status: 'completed', scopeReduced: true } },
         },
-      }), [SINGLE_AUTH_TASK], { execution: { maxRetriesPerTask: 2 }, pipeline: { migration: { qualityPolicy: 'strict' } } });
+      }), [SINGLE_AUTH_TASK], { execution: { maxRetriesPerTask: 2 } });
 
       const result = await runPhase4(env);
 
@@ -397,7 +362,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       }), [SINGLE_AUTH_TASK], {
         policy: { style: 'native-rewrite', apiCompatibility: 'idiomatic', waivers: 'disallow', prohibitedDependencies: [], nonFunctionalRequirements: [] },
         execution: { maxRetriesPerTask: 1 },
-        pipeline: { migration: { qualityPolicy: 'strict' } },
       });
 
       await expect(runPhase4(env)).rejects.toThrow(/parity-non-minor-exhausted/);
@@ -433,7 +397,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       { label: 'successful process without a report', overrides: { success: true, extensions: { structuredOutput: undefined } } },
     ];
 
-    describe.each(['initial', 'recovery', 'minor-repass'] as const)('unusable verifier result during %s verification', stage => {
+    describe.each(['initial', 'recovery'] as const)('unusable verifier result during %s verification', stage => {
       it.each(unusableParityResults)('should reject $label', async ({ label, overrides }) => {
         let parityCalls = 0;
         env = await setupFlowTestWithTasks(withParityOutput(createMockLauncher(), {
@@ -444,7 +408,7 @@ describe('buildPhase4Subflow (Phase 4)', () => {
               description: 'Parity difference', details: 'Requires a follow-up', sourceLocation: 'src/auth.py:1',
             }],
           },
-        }), [SINGLE_AUTH_TASK], { execution: { maxRetriesPerTask: 2 }, pipeline: { migration: { qualityPolicy: 'strict', minorRepass: stage === 'minor-repass' } } });
+        }), [SINGLE_AUTH_TASK], { execution: { maxRetriesPerTask: 2 } });
         const baseLauncher = env.mockLauncher.fn;
         env.mockLauncher.fn = async invocation => {
           const result = await baseLauncher(invocation);
@@ -480,7 +444,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         'test-writer': { success: false, exitCode, error: 'test-writer failed', extensions: { failureKind } },
       }), [SINGLE_AUTH_TASK], {
         execution: { maxRetriesPerTask: 2 },
-        pipeline: { migration: { qualityPolicy: 'strict' } },
       });
 
       await expect(runPhase4(env)).rejects.toThrow('test-writer failed');
@@ -607,101 +570,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       );
       expect(recoveryForParity).toHaveLength(0);
     });
-
-    it('should run minor-parity-repass producing 2 code-migrator + 2 parity-verifier invocations', async () => {
-      const launcherFn = withParityOutput(
-        createMockLauncher(),
-        {
-          'task-001': {
-            parity: 'partial',
-            issues: [{
-              severity: 'minor',
-              description: 'Style nit',
-              details: 'Formatting differs',
-              sourceLocation: 'src/auth.py:1',
-              targetLocation: 'src/auth.ts:1',
-            }],
-          },
-        },
-      );
-      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], { pipeline: { migration: { minorRepass: true } } });
-
-      const result = await runPhase4(env);
-
-      expect(result.status).toBe('completed');
-      const migrators = env.mockLauncher.invocations.filter(
-        i => i.agent === 'code-migrator' && i.phase === 4,
-      );
-      const parityRuns = env.mockLauncher.invocations.filter(
-        i => i.agent === 'parity-verifier' && i.phase === 4,
-      );
-      expect(migrators.length).toBeGreaterThanOrEqual(2);
-      expect(parityRuns.length).toBeGreaterThanOrEqual(2);
-    });
-
-    it.each([
-      { status: 'completed', parity: 'partial', severity: 'major' },
-      { status: 'needs-review', parity: 'partial', severity: 'major' },
-      { status: 'needs-review', parity: 'partial', severity: 'minor' },
-      { status: 'needs-review', parity: 'pass', severity: undefined },
-    ] as const)('should restore target files after a minor re-pass reports $status with $parity parity and $severity issues', async ({ status, parity, severity: repassSeverity }) => {
-      let targetFile = '';
-      let migratorCalls = 0;
-      let parityCalls = 0;
-      const launcherFn = async (invocation: AgentInvocation): Promise<AgentResult> => {
-        if (invocation.agent === 'code-migrator') {
-          migratorCalls++;
-          const workRoot = invocation.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
-          const workTargetFile = join(workRoot, 'src', 'auth.ts');
-          await mkdir(join(workTargetFile, '..'), { recursive: true });
-          await writeFile(workTargetFile, migratorCalls === 1 ? 'accepted candidate\n' : 'regressive candidate\n');
-          return makeAgentResult({
-            agent: invocation.agent,
-            workItemId: invocation.workItemId,
-            extensions: { outputFiles: [workTargetFile], outputParsed: true, structuredOutput: { status: 'completed' } },
-          });
-        }
-        if (invocation.agent === 'parity-verifier') {
-          parityCalls++;
-          const severity = parityCalls === 1 ? 'minor' : repassSeverity;
-          const structuredStatus = parityCalls === 1 ? 'completed' : status;
-          return makeAgentResult({
-            agent: invocation.agent,
-            workItemId: invocation.workItemId,
-            success: structuredStatus === 'completed',
-            extensions: {
-              outputParsed: true, structuredStatus,
-              failureKind: structuredStatus === 'needs-review' ? 'review-required' : undefined,
-              structuredOutput: ParityVerifierSchema.parse({
-                status: structuredStatus, parity: parityCalls === 1 ? 'partial' : parity,
-                issues: severity ? [{
-                  severity,
-                  description: `${severity} issue`,
-                  details: 'details',
-                  sourceLocation: 'src/auth.py:1',
-                  targetLocation: 'src/auth.ts:1',
-                }] : [],
-              }),
-            },
-          });
-        }
-        return makeAgentResult({ agent: invocation.agent, workItemId: invocation.workItemId });
-      };
-      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], { pipeline: { migration: { minorRepass: true } } });
-      targetFile = join(env.ctx.config.target.outputPath, 'src', 'auth.ts');
-
-      const result = await runPhase4(env);
-
-      expect(result.status).toBe('completed');
-      expect(await readFile(targetFile, 'utf-8')).toBe('accepted candidate\n');
-      expect(env.ctx.parityResults.get('task-001')?.issues).toEqual([
-        expect.objectContaining({ severity: 'minor' }),
-      ]);
-      expect(env.ctx.parityResults.get('task-001')?.status).toBe('completed');
-      expect(migratorCalls).toBe(2);
-      expect(parityCalls).toBe(2);
-      expect(env.mockLauncher.invocations.filter(invocation => invocation.agent === 'parity-failure-resolver')).toHaveLength(0);
-    });
   });
 
   // ─── Terminal Exhaustion ──────────────────────────────────────────────
@@ -753,101 +621,16 @@ describe('buildPhase4Subflow (Phase 4)', () => {
 
   // ─── Failure Recovery Model ───────────────────────────────────────────
 
-  describe('Failure Recovery Model', () => {
-    it('should apply failureRecoveryModel on transient errors', async () => {
-      let callCount = 0;
-      const capturedInvocations: AgentInvocation[] = [];
-      const launcherFn = createMockLauncher((inv) => {
-        capturedInvocations.push({ ...inv });
-        if (inv.agent === 'code-migrator' && inv.workItemId === 'task-001') {
-          callCount++;
-          if (callCount === 1) {
-            return {
-              exitCode: 1, success: false,
-              error: 'HTTP/2 GOAWAY received from upstream',
-            };
-          }
-        }
-        return {};
-      });
-      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        agent: { runtime: 'copilot', failureRecovery: { model: 'claude-haiku-5.5' } },
-      });
+  // ─── Agent Profile Overrides ──────────────────────────────────────────
 
-      await runPhase4(env);
-
-      const migratorRetries = capturedInvocations.filter(
-        i => i.agent === 'code-migrator' && i.workItemId === 'task-001',
-      );
-      expect(migratorRetries.length).toBeGreaterThanOrEqual(2);
-      expect(migratorRetries[1]?.modelOverride).toBe('claude-haiku-5.5');
-    });
-  });
-
-  // ─── Model Routing ────────────────────────────────────────────────────
-
-  describe('Model Routing', () => {
-    it('should route a task matching criticalTaskPatterns to criticalModel', async () => {
+  describe('Agent Profile Overrides', () => {
+    it('should apply per-agent model overrides via byAgent and leave unconfigured agents unset', async () => {
       const launcherFn = createMockLauncher();
       env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
         agent: {
           model: 'claude-haiku-5.5',
-          routing: {
-            enabled: true,
-            heavy: { model: 'gpt-6.2-sol' },
-            critical: { model: 'claude-opus-5.5' },
-            heavyThreshold: 40,
-            criticalThreshold: 70,
-            criticalTaskPatterns: ['task-001'],
-          },
-        },
-      });
-
-      await runPhase4(env);
-
-      const task001Migrators = env.mockLauncher.invocations.filter(
-        i => i.agent === 'code-migrator' && i.workItemId === 'task-001',
-      );
-      expect(task001Migrators.length).toBeGreaterThan(0);
-      expect(task001Migrators[0]!.modelOverride).toBe('claude-opus-5.5');
-    });
-
-    it('should downgrade to normal when maxCriticalTasks is reached', async () => {
-      const launcherFn = createMockLauncher();
-      env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
-        agent: {
-          model: 'claude-haiku-5.5',
-          routing: {
-            enabled: true,
-            heavy: { model: 'gpt-6.2-sol' },
-            critical: { model: 'claude-opus-5.5' },
-            heavyThreshold: 40,
-            criticalThreshold: 70,
-            criticalTaskPatterns: ['task-*'],
-            maxEscalatedTasks: 1,
-          },
-        },
-      });
-
-      await runPhase4(env);
-
-      const migratorInvocations = env.mockLauncher.invocations.filter(
-        i => i.agent === 'code-migrator',
-      );
-      const withOverride = migratorInvocations.filter(i => i.modelOverride === 'claude-opus-5.5');
-      const withoutOverride = migratorInvocations.filter(i => !i.modelOverride || i.modelOverride !== 'claude-opus-5.5');
-      expect(withOverride).toHaveLength(1);
-      expect(withoutOverride.length).toBeGreaterThanOrEqual(1);
-    });
-
-    it('should not set modelOverride when routing is disabled', async () => {
-      const launcherFn = createMockLauncher();
-      env = await setupFlowTestWithTasks(launcherFn, DEFAULT_PLANNING_TASKS, {
-        agent: {
-          model: 'claude-haiku-5.5',
-          routing: {
-            enabled: false,
-            criticalTaskPatterns: ['task-*'],
+          byAgent: {
+            'code-migrator': { model: 'claude-opus-5.5' },
           },
         },
       });
@@ -855,7 +638,12 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       await runPhase4(env);
 
       const migratorInvocations = env.mockLauncher.invocations.filter(i => i.agent === 'code-migrator');
+      const verifierInvocations = env.mockLauncher.invocations.filter(i => i.agent === 'parity-verifier');
+      expect(migratorInvocations.length).toBeGreaterThan(0);
       for (const inv of migratorInvocations) {
+        expect(inv.modelOverride).toBe('claude-opus-5.5');
+      }
+      for (const inv of verifierInvocations) {
         expect(inv.modelOverride).toBeUndefined();
       }
     });
@@ -932,30 +720,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       expect(env.mockLauncher.invocations).toHaveLength(0);
       expect(env.checkpoint.getState().completedTasks).toEqual(['task-001']);
       expect(env.checkpoint.getState().completedTaskDurationsMs).toHaveLength(1);
-    });
-  });
-
-  // ─── phaseTimeouts ────────────────────────────────────────────────────
-
-  describe('phaseTimeouts', () => {
-    it('should use phaseTimeouts[4] independently for Phase 4 agents', async () => {
-      const launcherFn = createMockLauncher();
-      env = await setupFlowTestWithTasks(launcherFn, [SINGLE_AUTH_TASK], {
-        agent: {
-          runtime: 'copilot',
-          timeout: 300_000,
-          phaseTimeouts: { 4: 60_000, 5: 90_000 },
-        },
-      });
-
-      await runPhase4(env);
-
-      const codeMigratorInv = env.mockLauncher.invocations.find(i => i.agent === 'code-migrator');
-      expect(codeMigratorInv).toBeDefined();
-      expect(codeMigratorInv!.timeout).toBe(60_000);
-      expect(env.mockLauncher.invocations.every(invocation => invocation.phase === 4)).toBe(true);
-      expect(env.ctx.tokenTracker.toCheckpointData().byPhase[4]).toBeGreaterThan(0);
-      expect(env.ctx.tokenTracker.toCheckpointData().byPhase[5]).toBeUndefined();
     });
   });
 
@@ -1088,7 +852,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           },
         },
         execution: { maxRetriesPerTask: 2 },
-        pipeline: { migration: { qualityPolicy: 'strict' } },
       });
 
       const result = await runPhase4(env);
@@ -1204,7 +967,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           },
         },
         execution: { maxRetriesPerTask: 2 },
-        pipeline: { migration: { qualityPolicy: 'strict' } },
       });
 
       const result = await runPhase4(env);
@@ -1224,7 +986,6 @@ describe('buildPhase4Subflow (Phase 4)', () => {
       }));
       env = await setupFlowTestWithTasks(launcherFn, tasks, {
         execution: { tokenBudget: 1500 },
-        pipeline: { migration: { qualityPolicy: 'advisory' } },
       });
 
       let caught: unknown;
@@ -1243,8 +1004,8 @@ describe('buildPhase4Subflow (Phase 4)', () => {
   // ─── Phase 4 Substep Helpers & Retry Escalation ───────────────────────
 
   describe('Phase 4 Substep Helpers & Retry Escalation', () => {
-    it('escalates model tier on retry in runMigrateSubstep and covers minor-repass revert and quarantine helpers', async () => {
-      // 1. Model routing retry escalation (normal -> heavy -> critical) during code-migrator retries
+    it('escalates model and effort on retry via agent.retryEscalation in runMigrateSubstep', async () => {
+      // 1. Model + effort escalation on retry attempt 2
       let migratorCalls = 0;
       const seenModels: Array<string | undefined> = [];
       const launcherFn = createMockLauncher((inv) => {
@@ -1262,23 +1023,20 @@ describe('buildPhase4Subflow (Phase 4)', () => {
         agent: {
           model: 'claude-haiku-5.5',
           rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-          routing: {
-            enabled: true,
-            heavy: { model: 'gpt-6.2-sol' },
-            critical: { model: 'claude-opus-5.5' },
-            heavyThreshold: 90,
-            criticalThreshold: 99,
-            escalateOnRetryAttempt: 1,
+          retryEscalation: {
+            model: 'gpt-6.2-sol',
+            onAttempt: 2,
           },
         },
         execution: { maxRetriesPerTask: 3 },
       });
       await runPhase4(env);
       expect(migratorCalls).toBe(3);
-      expect(seenModels[0]).toBeUndefined(); // normal tier on attempt 1
-      expect(seenModels[1]).toBe('gpt-6.2-sol'); // escalated on retry 1
+      expect(seenModels[0]).toBeUndefined(); // attempt 1 uses global baseline
+      expect(seenModels[1]).toBe('gpt-6.2-sol'); // escalated on attempt 2
+      expect(seenModels[2]).toBe('gpt-6.2-sol'); // stays escalated on attempt 3
 
-      // 1b. Effort-only retry escalation when routing tier specifies effort without overriding model
+      // 2. Effort-only retry escalation when retryEscalation specifies effort without overriding model
       await env.cleanup();
       let effortOnlyCalls = 0;
       const seenEffortOnlyModels: Array<string | undefined> = [];
@@ -1299,117 +1057,22 @@ describe('buildPhase4Subflow (Phase 4)', () => {
           model: 'gpt-6.2-sol',
           effort: 'high',
           rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-          routing: {
-            enabled: true,
-            normal: { effort: 'high' },
-            heavy: { effort: 'xhigh' },
-            critical: { effort: 'max' },
-            heavyThreshold: 90,
-            criticalThreshold: 99,
-            escalateOnRetryAttempt: 1,
+          retryEscalation: {
+            effort: 'xhigh',
+            onAttempt: 2,
           },
         },
         execution: { maxRetriesPerTask: 3 },
       });
       await runPhase4(env);
       expect(effortOnlyCalls).toBe(2);
-      expect(seenEffortOnlyModels[1]).toBe('gpt-6.2-sol');
-      expect(seenEffortOnlyEfforts[1]).toBe('xhigh');
-
-      // 2. Quarantine helper edge cases
-      const abortCtrl = new AbortController();
-      abortCtrl.abort();
-      env.ctx.config.pipeline.migration.onTaskExhaustion = 'quarantine';
-      expect(isQuarantinablePhase4Error(env.ctx, new MigrationError(4, 'x', { phase: 4, name: 'x', success: false, duration: 0 }), abortCtrl.signal)).toBe(false);
-      expect(
-        isQuarantinablePhase4Error(
-          env.ctx,
-          new BudgetExceededError(4, 'Iterative Migration', {
-            phase: 4,
-            name: 'Iterative Migration',
-            success: false,
-            duration: 0,
-            error: 'budget exceeded',
-          }),
-        ),
-      ).toBe(false);
-      expect(extractPhase4FailureSummary(new TerminalExhaustionError({ reasonCode: 'task-retries-exhausted', summary: 'term fail' }))).toBe('term fail');
-      expect(extractPhase4FailureSummary(new Error('plain err'))).toBe('plain err');
-      expect(extractPhase4FailureSummary('raw string err')).toBe('raw string err');
-      expect(await quarantinePhase4Tasks(env.ctx, [SINGLE_AUTH_TASK], [])).toEqual([]);
+      expect(seenEffortOnlyModels[1]).toBeUndefined();
+      expect(seenEffortOnlyEfforts).toEqual(['high', 'xhigh']);
 
       // 3. recoverEpochValidationFailure incomplete error
       await expect(
         recoverEpochValidationFailure(env.ctx, 0, [SINGLE_AUTH_TASK], { success: false }, env.ctx.signal),
       ).rejects.toThrow(/incomplete result/);
-
-      // 4. runMinorRepassSubstep revert branches:
-      //    (a) code-migrator fails -> restores preRepassTree and keeps existing minor issues
-      //    (b) re-pass introduces major issue -> reverts preRepassTree and restores prior parityResult
-      //    (c) re-pass parity-verifier returns unusable result -> reverts and throws MigrationError
-      await env.cleanup();
-      let repassMode: 'migrator-fail' | 'major-regression' | 'unusable-parity' = 'migrator-fail';
-      const repassLauncher = createMockLauncher((inv) => {
-        if (inv.agent === 'code-migrator') {
-          return repassMode === 'migrator-fail'
-            ? { exitCode: 1, success: false, error: 'repass compile fail' }
-            : {};
-        }
-        if (inv.agent === 'parity-verifier') {
-          if (repassMode === 'unusable-parity') {
-            return { exitCode: 1, success: false, error: 'parity verifier crashed' };
-          }
-          return {
-            extensions: {
-              outputParsed: true,
-              structuredOutput: {
-                status: 'completed',
-                parity: 'fail',
-                issues: [{
-                  severity: 'major',
-                  description: 'introduced bug',
-                  details: 'bad',
-                  sourceLocation: 'src/auth.c:1',
-                }],
-              },
-            },
-          };
-        }
-        return {};
-      });
-      env = await setupFlowTestWithTasks(repassLauncher, [SINGLE_AUTH_TASK], {
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        pipeline: { migration: { minorRepass: true } },
-      });
-      const minorParity = {
-        status: 'completed' as const,
-        parity: 'partial' as const,
-        issues: [{
-          severity: 'minor' as const,
-          description: 'naming nit',
-          details: 'nit',
-          sourceLocation: 'src/auth.c:1',
-        }],
-      };
-      await env.ctx.targetChanges.begin(env.ctx.targetChanges.scopeForTask(SINGLE_AUTH_TASK.id));
-
-      env.ctx.parityResults.set(SINGLE_AUTH_TASK.id, minorParity);
-      repassMode = 'migrator-fail';
-      await runMinorRepassSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal);
-      expect(env.ctx.parityResults.get(SINGLE_AUTH_TASK.id)).toEqual(minorParity);
-
-      env.ctx.parityResults.set(SINGLE_AUTH_TASK.id, minorParity);
-      repassMode = 'major-regression';
-      await runMinorRepassSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal);
-      expect(env.ctx.parityResults.get(SINGLE_AUTH_TASK.id)).toEqual(minorParity);
-
-      env.ctx.parityResults.set(SINGLE_AUTH_TASK.id, minorParity);
-      repassMode = 'unusable-parity';
-      await expect(
-        runMinorRepassSubstep(env.ctx, SINGLE_AUTH_TASK, env.ctx.signal),
-      ).rejects.toThrow(MigrationError);
     });
   });
 });

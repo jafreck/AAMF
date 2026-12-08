@@ -224,13 +224,7 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
       throw new Error(`Scenario template "${id}" must not contain YAML front matter`);
     }
 
-    const parityExecuteEnabled = Object.hasOwn(vars, 'parityExecuteEnabled')
-      ? (Boolean(vars.parityExecuteEnabled) && vars.parityExecuteEnabled !== 'false')
-      : true;
-    const baseCapabilities = [...AGENT_REGISTRY[id].capabilities];
-    const effectiveCapabilities = (id === 'parity-verifier' && !parityExecuteEnabled)
-      ? baseCapabilities.filter(cap => cap !== 'execute')
-      : baseCapabilities;
+    const effectiveCapabilities = [...AGENT_REGISTRY[id].capabilities];
     const hasSourceKb = effectiveCapabilities.includes('source-kb');
     const hasTargetKb = effectiveCapabilities.includes('target-kb');
 
@@ -251,7 +245,6 @@ async function compilePrompts(options: PromptCatalogOptions): Promise<readonly S
       ...defaultPolicyVars,
       agentName: id,
       ...vars,
-      parityExecuteEnabled: parityExecuteEnabled ? 'true' : '',
       hasSourceKb: hasSourceKb ? 'true' : '',
       hasTargetKb: hasTargetKb ? 'true' : '',
       sourceKbOnly: hasSourceKb && !hasTargetKb ? 'true' : '',

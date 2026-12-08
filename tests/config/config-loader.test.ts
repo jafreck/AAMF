@@ -29,7 +29,6 @@ describe('Config Loader', () => {
     expect(config.projectName).toBe('test-project');
     expect(config.source.language).toBe('python');
     expect(config.target.language).toBe('typescript');
-    expect(config.pipeline.migration.qualityPolicy).toBe('strict');
     expect(typeof config.source.path).toBe('string');
     expect(typeof config.target.outputPath).toBe('string');
   });
@@ -87,16 +86,9 @@ describe('Config Loader', () => {
     expect(config.pipeline.migration.epochs).toEqual({
       levelsPerSync: 2,
       testEveryNEpochs: 2,
-      preferCompilationUnitClosure: true,
-      respectCompilationUnitOrder: true,
       maxConvergenceIterations: 3,
     });
-    expect(config.kb.constructionMode).toBe('architecture-only');
     expect(config.kb.indexTimeout).toBe(300_000);
-    expect(config.pipeline.migration.minorRepass).toBe(false);
-    expect(config.pipeline.migration.parityVerifierExecute).toBeUndefined();
-    expect(config.pipeline.migration.testWriterScope).toBe('per-task');
-    expect(config.pipeline.migration.qualityPolicy).toBe('strict');
     expect(config.agent.timeout).toBe(300_000);
     expect(config.agent.cliCommand).toBe('copilot');
   });
@@ -112,7 +104,6 @@ describe('Config Loader', () => {
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 1,
-            preferCompilationUnitClosure: false,
             maxConvergenceIterations: 6,
           },
         },
@@ -125,21 +116,8 @@ describe('Config Loader', () => {
     expect(config.pipeline.migration.epochs).toEqual({
       levelsPerSync: 1,
       testEveryNEpochs: 1,
-      preferCompilationUnitClosure: false,
-      respectCompilationUnitOrder: true,
       maxConvergenceIterations: 6,
     });
-  });
-
-  it('should parse an explicit qualityPolicy value', async () => {
-    const configPath = join(tempDir, 'migration.config.json');
-    await writeFile(configPath, JSON.stringify({
-      ...validConfig,
-      pipeline: { migration: { qualityPolicy: 'advisory' } },
-    }));
-
-    const config = await loadConfig(configPath);
-    expect(config.pipeline.migration.qualityPolicy).toBe('advisory');
   });
 
   it('deeply freezes normalized configuration', async () => {
@@ -190,9 +168,7 @@ describe('Config Loader', () => {
     expect(config.pipeline.migration.epochs).toMatchObject({
       levelsPerSync: 2,
       testEveryNEpochs: 1,
-      respectCompilationUnitOrder: true,
     });
-    expect(config.pipeline.migration.testWriterScope).toBe('per-epoch-unit');
     expect(config.pipeline.interfaceContracts?.enabled).toBe(true);
     expect(config.kb.indexTimeout).toBe(14_400_000);
     expect(config.agent.byAgent?.['parity-verifier']).toEqual({ effort: 'max' });
@@ -220,13 +196,10 @@ describe('Config Loader', () => {
     expect(config.agent.context).toBe('long_context');
     expect(config.agent.byAgent?.['migration-planner']).toEqual({ model: 'gpt-6.2-astra', effort: 'max' });
     expect(config.agent.byAgent?.['interface-contract-designer']).toEqual({ model: 'gpt-6.2-astra', effort: 'max' });
-    expect(config.agent.routing).toMatchObject({
-      enabled: true,
-      normal: { effort: 'high' },
-      heavy: { model: 'gpt-6.2-sol', effort: 'xhigh' },
-      critical: { model: 'gpt-6.2-sol', effort: 'max' },
-      heavyThreshold: 65,
-      criticalThreshold: 85,
+    expect(config.agent.retryEscalation).toEqual({
+      model: 'gpt-6.2-sol',
+      effort: 'xhigh',
+      onAttempt: 2,
     });
     const joinedGuidance = (config.guidance ?? []).join('\n');
     expect(joinedGuidance).toContain('crates/sqlite-capi');

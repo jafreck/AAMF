@@ -8,17 +8,9 @@ const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const settingsSchema = z.object({
   levelsPerSync: z.number().int().positive(),
   testEveryNEpochs: z.number().int().positive(),
-  preferCompilationUnitClosure: z.boolean(),
-  respectCompilationUnitOrder: z.boolean(),
   maxConvergenceIterations: z.number().int().nonnegative(),
   maxParallelAgents: z.number().int().positive(),
   maxRetriesPerTask: z.number().int().positive(),
-  buildConcurrency: z.number().int().nonnegative(),
-  testWriterScope: z.enum(['per-task', 'per-epoch-unit', 'per-unit']),
-  onTaskExhaustion: z.enum(['halt', 'quarantine']),
-  qualityPolicy: z.enum(['strict', 'advisory']),
-  minorRepass: z.boolean(),
-  parityVerifierExecute: z.boolean(),
   validationFingerprint: hashSchema,
   stubVerifierFingerprintV1: hashSchema,
 });
@@ -59,9 +51,9 @@ export function epochPlanSettings(config: MigrationConfig): EpochPlanSemanticSet
   // Keep the existing proof for runs with the original policy and built-in packs.
   if (packs.length || digest(policy) !== defaultPolicyDigest) validationInputs.push(policy, packs);
   return {
-    ...m.epochs, maxParallelAgents: config.execution.maxParallelAgents, maxRetriesPerTask: config.execution.maxRetriesPerTask,
-    buildConcurrency: config.execution.buildConcurrency, testWriterScope: m.testWriterScope, qualityPolicy: m.qualityPolicy,
-    minorRepass: m.minorRepass, onTaskExhaustion: m.onTaskExhaustion, parityVerifierExecute: m.parityVerifierExecute ?? false,
+    ...m.epochs,
+    maxParallelAgents: config.execution.maxParallelAgents,
+    maxRetriesPerTask: config.execution.maxRetriesPerTask,
     stubVerifierFingerprintV1,
     validationFingerprint: digest(validationInputs),
   };
@@ -87,11 +79,6 @@ export function validateEpochMetadata(state: CheckpointState): FrozenEpochPlanMe
     const registered = Object.hasOwn(meta.stubVerifierRegistrationsV1, stub.taskId) ? meta.stubVerifierRegistrationsV1[stub.taskId] : undefined;
     if (registered !== stub.witness?.sha256) throw new RecoveryAnchorIntegrityError(`Recorded verifier for ${stub.taskId} differs from its historical contract.`);
   }
-  const count = meta.cutoverFromEpoch ?? 0;
-  if (!Number.isInteger(count) || count < 0 || count > plan.length || (meta.prefixSettings?.length ?? 0) !== count ||
-      meta.prefixSettings?.some(s => !settingsSchema.safeParse(s).success)) {
-    throw new RecoveryAnchorIntegrityError('Incomplete historical execution settings for the frozen prefix; restore the pre-cutover checkpoint.');
-  }
   return meta;
 }
 
@@ -101,6 +88,6 @@ export function assertFrozenExecutionSettings(config: MigrationConfig, state: Ch
   const current = epochPlanSettings(config);
   const drift = (Object.keys(current) as (keyof EpochPlanSemanticSettings)[]).filter(key => current[key] !== meta.semanticSettings[key]);
   if (drift.length) throw new RecoveryAnchorIntegrityError(
-    `Frozen epoch plan v${meta.version} execution settings differ (${drift.join(', ')}). Use the original config to resume or cutover-epochs at a verified boundary.`,
+    `Frozen epoch plan v${meta.version} execution settings differ (${drift.join(', ')}). Use the original config to resume.`,
   );
 }

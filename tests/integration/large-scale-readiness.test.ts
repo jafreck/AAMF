@@ -18,7 +18,6 @@ import { MetricsCollector } from '../../src/observability/metrics-collector.js';
 import type { MigrationFlowContext } from '../../src/flow/context.js';
 import { PHASE } from '../../src/flow/phases.js';
 import { startKbServer } from '../../src/flow/steps/kb-server-lifecycle.js';
-import { RoutingBudgetTracker } from '../../src/flow/steps/model-routing.js';
 import { runMigrateSubstep } from '../../src/flow/steps/phase4-substeps.js';
 import {
   assertBudgetAvailable,
@@ -154,7 +153,7 @@ describe('large-scale readiness: Lore HTTP MCP server sustained fan-out sessions
     });
   }
 
-  it('handles 80 distinct MCP initialize sessions with 0 HTTP 503s under scaled maxParallelAgents=12, and enforces explicit small maxSessions override', async () => {
+  it('handles 80 distinct MCP initialize sessions with 0 HTTP 503s under scaled maxParallelAgents=12', async () => {
     const dir = await makeTempDir('aamf-mcp-fanout-');
     const paths = buildRuntimePaths(dir, 'mcp-fanout');
     await mkdir(dirname(paths.kbDbFile), { recursive: true });
@@ -166,13 +165,12 @@ describe('large-scale readiness: Lore HTTP MCP server sustained fan-out sessions
 
     const logger = new Logger({ logDir: paths.logsRuntimeDir, level: 'error', console: false });
 
-    // 1. Default scaled headroom with maxParallelAgents=12 (maxSessions = max(256, 12*32) = 384 > 80)
+    // Default scaled headroom with maxParallelAgents=12 (maxSessions = max(256, 12*32) = 384 > 80)
     const scaledCtx = {
       config: MigrationConfigSchema.parse({
         projectName: 'mcp-fanout',
         source: { path: dir, language: 'c' },
         target: { language: 'rust', outputPath: join(dir, 'target') },
-        kb: { logLevel: 'error' },
         execution: { maxParallelAgents: 12 },
       }),
       paths,
@@ -196,39 +194,6 @@ describe('large-scale readiness: Lore HTTP MCP server sustained fan-out sessions
       expect(sessionIds.size).toBe(80);
     } finally {
       await scaledCtx.kbServer?.stop().catch(() => {});
-    }
-
-    // 2. Explicit small override maxSessions=3 MUST reject the 4th session with HTTP 503.
-    const cappedCtx = {
-      config: MigrationConfigSchema.parse({
-        projectName: 'mcp-fanout',
-        source: { path: dir, language: 'c' },
-        target: { language: 'rust', outputPath: join(dir, 'target') },
-        kb: { logLevel: 'error', server: { maxSessions: 3 } },
-        execution: { maxParallelAgents: 12 },
-      }),
-      paths,
-      logger,
-    } as unknown as MigrationFlowContext;
-
-    try {
-      await startKbServer(cappedCtx);
-      expect(cappedCtx.kbServer).toBeDefined();
-      const url = cappedCtx.kbServer!.url;
-
-      const firstThree: number[] = [];
-      for (let i = 1; i <= 3; i++) {
-        const res = await postMcpInitialize(url, i);
-        firstThree.push(res.status);
-        await res.text();
-      }
-      expect(firstThree).toEqual([200, 200, 200]);
-
-      const fourth = await postMcpInitialize(url, 4);
-      await fourth.text();
-      expect(fourth.status).toBe(503);
-    } finally {
-      await cappedCtx.kbServer?.stop().catch(() => {});
       await logger.flush();
     }
   }, 30_000);
@@ -510,7 +475,6 @@ describe('real AgentLauncher + output-artifact-tracker + TokenTracker integratio
       },
       peakConcurrency: 0,
       parityResults: new Map(),
-      routingBudget: new RoutingBudgetTracker(),
     } as unknown as MigrationFlowContext;
 
     return { root, sourceDir, targetDir, config, paths, logger, launcher, ctx, tokenTracker, contextBuilder };

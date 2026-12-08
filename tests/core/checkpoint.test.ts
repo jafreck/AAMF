@@ -422,62 +422,6 @@ describe('CheckpointManager (native-flow execution authority)', () => {
     expect(reloaded.hasCompletedExecution(topLevelRef)).toBe(true);
   });
 
-  it('persists quarantinedTasks, preserves them across resume, and clears them on resetFromPhase(4)', async () => {
-    await manager.load('test-project');
-    await manager.setTerminalExhaustion({
-      reasonCode: 'task-retries-exhausted',
-      taskId: 'task-001',
-      summary: 'exhausted retries',
-    });
-    await manager.quarantineTasks([
-      {
-        taskId: 'task-001',
-        reason: 'exhausted',
-        rootCauseTaskId: 'task-001',
-        summary: 'code-migrator failed',
-        quarantinedAt: '2026-01-01T00:00:00.000Z',
-      },
-      {
-        taskId: 'task-002',
-        reason: 'upstream-quarantined',
-        rootCauseTaskId: 'task-001',
-        summary: 'Skipped because upstream dependency task-001 was quarantined',
-        quarantinedAt: '2026-01-01T00:00:00.000Z',
-      },
-    ]);
-
-    // Never downgrade an 'exhausted' record to 'upstream-quarantined'
-    await manager.quarantineTasks([
-      {
-        taskId: 'task-001',
-        reason: 'upstream-quarantined',
-        rootCauseTaskId: 'task-999',
-        summary: 'should not overwrite root cause',
-        quarantinedAt: '2026-01-01T00:01:00.000Z',
-      },
-    ]);
-
-    expect(manager.isTaskQuarantined('task-001')).toBe(true);
-    expect(manager.isTaskQuarantined('task-002')).toBe(true);
-    expect(manager.isTaskQuarantined('task-003')).toBe(false);
-    expect(manager.getState().terminalExhaustion).toBeUndefined();
-    expect(manager.getState().blockedTasks).toEqual(['task-001', 'task-002']);
-    expect(manager.getQuarantinedTasks()).toHaveLength(2);
-    expect(manager.getQuarantinedTasks()[0]!.reason).toBe('exhausted');
-
-    // Resume preserves quarantinedTasks and keeps quarantined task IDs in blockedTasks
-    await manager.blockTask('task-non-quarantined');
-    const resumed = new CheckpointManager(tempDir, createSilentLogger(tempDir));
-    await resumed.load('test-project');
-    expect(resumed.getQuarantinedTasks()).toHaveLength(2);
-    expect(resumed.getState().blockedTasks).toEqual(['task-001', 'task-002']);
-
-    // resetFromPhase(4) clears quarantinedTasks
-    await resumed.resetFromPhase(4, undefined, { requirePrerequisites: false });
-    expect(resumed.getQuarantinedTasks()).toEqual([]);
-    expect(resumed.getState().blockedTasks).toEqual([]);
-  });
-
   it('preserves prior-phase tokenUsage, cumulativeDurationMs, and metricsCount on resetFromPhase(N > 0)', async () => {
     await manager.load('test-project');
     await manager.completePhase(0, 'out/p0');

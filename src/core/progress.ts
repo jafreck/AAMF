@@ -248,9 +248,7 @@ export class ProgressWriter {
   }): Promise<void> {
     const message = result.success
       ? 'Migration completed successfully!'
-      : result.status === 'partial'
-        ? 'Migration completed partially — quarantined tasks require human handoff.'
-        : 'Migration completed with issues.';
+      : 'Migration completed with issues.';
     await this.appendEvent(message);
     await this.writeCurrentState();
   }

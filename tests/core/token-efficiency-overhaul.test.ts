@@ -1,10 +1,9 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { MigrationConfigSchema, isParityVerifierExecuteEnabled } from '../../src/config/schema.js';
 import { normalizeSourcePath, projectClustersToTasks, type DependencySummary } from '../../src/core/task-projector.js';
-import { generateDeterministicKnowledgeBase } from '../../src/core/deterministic-kb.js';
+import { generateDeterministicModuleDocs } from '../../src/core/deterministic-kb.js';
 import { TargetIndexer } from '../../src/core/target-indexer.js';
 import { AamfCopilotBackend, buildScenarioInvocationRequest } from '../../src/core/copilot-backend.js';
 import { AamfClaudeBackend } from '../../src/core/claude-backend.js';
@@ -37,22 +36,15 @@ import { runPhase3Contracts } from '../../src/flow/steps/planning.js';
 import { buildRemediationContext, taskScopePayload } from '../../src/flow/steps/parity-helpers.js';
 import {
   buildInvocation,
-  computeEffectiveContextLines,
-  selectContextForInvocation,
-  selectEffortForInvocation,
-  selectModelForInvocation,
+  resolveAgentProfile,
 } from '../../src/flow/steps/model-routing.js';
 import {
   runMigrateSubstep,
-  runMinorRepassSubstep,
   enforceParityGateOutcome,
   runParityRecheckAttempt,
   runParityResolveAttempt,
 } from '../../src/flow/steps/phase4-substeps.js';
 import { checkParityResult, resolveParityResult } from '../../src/flow/steps/shared.js';
-import { buildPhase4Subflow } from '../../src/flow/steps/migration.js';
-import { Phase4CheckpointAdapter } from '../../src/flow/checkpoint-adapter.js';
-import { FlowRunner } from '@cadre-dev/framework/flow';
 import type { MigrationFlowContext } from '../../src/flow/context.js';
 import { fileExists } from '../../src/util/fs.js';
 import {
@@ -252,7 +244,7 @@ describe('T1 — Context JSON compaction, per-unit contracts, and prompt dedupli
   });
 });
 
-describe('T2 — Deterministic and architecture-only Phase 2 KB modes', () => {
+describe('T2 — Architecture-only Phase 2 KB construction', () => {
   const sampleSummary: DependencySummary = {
     fileCount: 4,
     totalLines: 600,
@@ -270,35 +262,13 @@ describe('T2 — Deterministic and architecture-only Phase 2 KB modes', () => {
     },
   };
 
-  it('generates complete deterministic KB with zero LLM invocations in deterministic mode', async () => {
-    env = await setupFlowTest(createMockLauncher(), {
-      kb: { constructionMode: 'deterministic' },
-    });
-    await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
-    await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(sampleSummary));
-
-    const result = await launchKnowledgeBuilder(env.flowCtx);
-    expect(result.success).toBe(true);
-    expect(env.mockLauncher.invocations).toHaveLength(0);
-    expect(await fileExists(join(env.ctx.paths.knowledgeBaseDir, 'index.md'))).toBe(true);
-    expect(await fileExists(join(env.ctx.paths.knowledgeBaseDir, 'architecture.md'))).toBe(true);
-    expect(await fileExists(join(env.ctx.paths.knowledgeBaseDir, 'modules', 'core.md'))).toBe(true);
-    expect(await fileExists(join(env.ctx.paths.knowledgeBaseDir, 'modules', 'cli.md'))).toBe(true);
-
-    const coreDoc = await readFile(join(env.ctx.paths.knowledgeBaseDir, 'modules', 'core.md'), 'utf-8');
-    expect(coreDoc).toContain('core_init');
-    expect(coreDoc).toContain('`cli`');
-  });
-
-  it('generates deterministic module docs and runs 1 architecture synthesis call in architecture-only mode', async () => {
+  it('generates deterministic module docs and runs 1 architecture synthesis call', async () => {
     let seenSynthCtx: AgentContext | undefined;
     const baseLauncher = createMockLauncher();
     env = await setupFlowTest(async (inv) => {
       seenSynthCtx = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext;
       await writeFile(join(env!.ctx.paths.knowledgeBaseDir, 'index.md'), '# Index\n');
       return baseLauncher(inv);
-    }, {
-      kb: { constructionMode: 'architecture-only' },
     });
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(sampleSummary));
@@ -310,31 +280,13 @@ describe('T2 — Deterministic and architecture-only Phase 2 KB modes', () => {
     expect(seenSynthCtx?.payload?.architectureOnly).toBe(true);
     expect(seenSynthCtx?.payload?.synthesisOnly).toBe(true);
     expect(await fileExists(join(env.ctx.paths.knowledgeBaseDir, 'modules', 'core.md'))).toBe(true);
-  });
-
-  it('generateDeterministicKnowledgeBase writes index and architecture even when summary is undefined', async () => {
-    const dir = await makeTempDir('aamf-det-kb-');
-    const res = await generateDeterministicKnowledgeBase(undefined, dir, { projectName: 'empty-proj' });
-    expect(res.moduleDocs).toEqual([]);
-    expect(await fileExists(res.indexPath)).toBe(true);
-    expect(await fileExists(res.architecturePath)).toBe(true);
-  });
-
-  it('generateDeterministicKnowledgeBase surfaces fileCallSccs under Strongly Connected Components in architecture.md', async () => {
-    const dir = await makeTempDir('aamf-det-kb-sccs-');
-    const summaryWithFileSccs: DependencySummary = {
-      ...sampleSummary,
-      sccs: [],
-      fileCallSccs: [['src/a.c', 'src/b.c', 'src/c.c']],
-    };
-    const res = await generateDeterministicKnowledgeBase(summaryWithFileSccs, dir, { projectName: 'cyclic-proj' });
-    const arch = await readFile(res.architecturePath, 'utf-8');
-    expect(arch).toContain('### File-Level Runtime-Call SCCs');
-    expect(arch).toContain('**File-Call SCC 1** (3 files): `src/a.c`, `src/b.c`, `src/c.c`');
+    const coreDoc = await readFile(join(env.ctx.paths.knowledgeBaseDir, 'modules', 'core.md'), 'utf-8');
+    expect(coreDoc).toContain('core_init');
+    expect(coreDoc).toContain('`cli`');
   });
 });
 
-describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback, opt-in minorRepass, parity execute stripping, batched test-writer', () => {
+describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback, non-executing parity-verifier', () => {
   const sampleTask: MigrationTask = {
     id: 'task-1',
     name: 'auth',
@@ -400,7 +352,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
         };
       }
       return {};
-    }), [sampleTask], { execution: { maxRetriesPerTask: 3 }, pipeline: { migration: { qualityPolicy: 'strict' } } });
+    }), [sampleTask], { execution: { maxRetriesPerTask: 3 } });
 
     env.ctx.parityResults.set(sampleTask.id, {
       status: 'completed',
@@ -461,7 +413,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
         seenVerifierContexts.push(JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext);
       }
       return baseLauncher(inv);
-    }, [sampleTask], { execution: { maxRetriesPerTask: 4 }, pipeline: { migration: { qualityPolicy: 'strict' } } });
+    }, [sampleTask], { execution: { maxRetriesPerTask: 4 } });
 
     env.ctx.parityResults.set(sampleTask.id, {
       status: 'completed',
@@ -545,7 +497,7 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
         seenVerifierContexts.push(JSON.parse(await readFile(inv.contextPath, 'utf-8')) as AgentContext);
       }
       return baseLauncher(inv);
-    }, [sampleTask], { execution: { maxRetriesPerTask: 4 }, pipeline: { migration: { qualityPolicy: 'strict' } } });
+    }, [sampleTask], { execution: { maxRetriesPerTask: 4 } });
 
     env.ctx.parityResults.set(sampleTask.id, {
       status: 'completed',
@@ -618,153 +570,89 @@ describe('T3 — Parity circuit breakers, scoped re-verification, retry feedback
     expect(attempt2Remediation?.priorAttempts?.[0]?.unresolvedIssues[0]).toContain('unresolved import foo');
   });
 
-  it('skips minor-repass by default when options.minorRepass is false', async () => {
-    env = await setupFlowTestWithTasks(createMockLauncher(), [sampleTask]);
-    env.ctx.parityResults.set(sampleTask.id, {
-      status: 'completed',
-      parity: 'partial',
-      issues: [{ severity: 'minor', description: 'nit', details: 'nit', sourceLocation: 'src/auth.c:1' }],
+  it('keeps parity-verifier strictly non-executing without Static Analysis section', async () => {
+    const catalog = await ScenarioPromptCatalog.load({
+      vars: { loreEnabled: 'true' },
     });
-
-    await runMinorRepassSubstep(env.ctx, sampleTask, env.ctx.signal);
-    expect(env.mockLauncher.invocations).toHaveLength(0);
-  });
-
-  it('strips execute capability and Static Analysis section from parity-verifier in sync-epoch mode', async () => {
-    const syncConfig = MigrationConfigSchema.parse({
-      projectName: 'demo',
-      source: { path: '/src', language: 'c' },
-      target: { language: 'rust', outputPath: '/out' },
-    });
-    expect(isParityVerifierExecuteEnabled(syncConfig)).toBe(false);
-
-    const explicitConfig = MigrationConfigSchema.parse({
-      projectName: 'demo',
-      source: { path: '/src', language: 'c' },
-      target: { language: 'rust', outputPath: '/out' },
-      pipeline: { migration: { parityVerifierExecute: true } },
-    });
-    expect(isParityVerifierExecuteEnabled(explicitConfig)).toBe(true);
-
-    const disabledCatalog = await ScenarioPromptCatalog.load({
-      vars: { loreEnabled: 'true', parityExecuteEnabled: '' },
-    });
-    const disabledPrompt = disabledCatalog.get('parity-verifier');
-    expect(disabledPrompt.capabilities).not.toContain('execute');
-    expect(disabledPrompt.instructions).not.toContain('**Static Analysis**');
-
-    const enabledCatalog = await ScenarioPromptCatalog.load({
-      vars: { loreEnabled: 'true', parityExecuteEnabled: 'true' },
-    });
-    const enabledPrompt = enabledCatalog.get('parity-verifier');
-    expect(enabledPrompt.capabilities).toContain('execute');
-    expect(enabledPrompt.instructions).toContain('**Static Analysis**');
-  });
-
-  it('batches test-writer per compilation unit per epoch when testWriterScope is per-epoch-unit', async () => {
-    const tasks: MigrationTask[] = [
-      { ...sampleTask, id: 'task-a', sourceFiles: ['src/a.c'], targetFiles: ['src/a.rs'], compilationUnit: 'core' },
-      { ...sampleTask, id: 'task-b', sourceFiles: ['src/b.c'], targetFiles: ['src/b.rs'], compilationUnit: 'core' },
-      { ...sampleTask, id: 'task-c', sourceFiles: ['src/c.c'], targetFiles: ['src/c.rs'], compilationUnit: 'app' },
-    ];
-    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-      pipeline: {
-        migration: {
-          testWriterScope: 'per-epoch-unit',
-          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-        },
-      },
-    });
-
-    const subflow = await buildPhase4Subflow(env.flowCtx);
-    const runner = new FlowRunner<MigrationFlowContext>();
-    const res = await runner.run(subflow, env.ctx, {
-      checkpoint: new Phase4CheckpointAdapter(env.checkpoint),
-    });
-    expect(res.status).toBe('completed');
-
-    const testWriterInvs = env.mockLauncher.invocations.filter(i => i.agent === 'test-writer');
-    // 2 compilation units ('core' with 2 tasks + 'app' with 1 task) => 2 test-writer invocations instead of 3
-    expect(testWriterInvs).toHaveLength(2);
-    const coreInv = testWriterInvs.find(i => i.workItemId === 'epoch-0-unit-core');
-    expect(coreInv).toBeDefined();
-    const coreCtx = JSON.parse(await readFile(coreInv!.contextPath, 'utf-8')) as AgentContext;
-    expect(coreCtx.payload?.targetFiles).toEqual(['src/a.rs', 'src/b.rs']);
+    const prompt = catalog.get('parity-verifier');
+    expect(prompt.capabilities).not.toContain('execute');
+    expect(prompt.instructions).not.toContain('**Static Analysis**');
   });
 });
 
-describe('T4 — Model/effort/context routing, (effort,context) backend cache, and target MCP gating', () => {
-  const smallTask: MigrationTask = {
-    id: 'task-small',
-    name: 'small',
-    sourceFiles: ['src/small.c'],
-    targetFiles: ['src/small.rs'],
-    knowledgeBaseRef: 'kb/src/small.c',
-    dependencies: [],
-    complexity: 'simple',
-    totalLines: 50,
-    description: 'Small task',
-    acceptanceCriteria: [],
-    parityChecks: [],
-  };
-
-  const largeTask: MigrationTask = {
-    ...smallTask,
-    id: 'task-large',
-    name: 'large',
-    complexity: 'complex',
-    totalLines: 800,
-  };
-
-  it('routes models byAgent/byComplexity, effort by precedence, and dynamic longContextLineThreshold', async () => {
+describe('T4 — Unified agent profile resolution, (effort,context) backend cache, and target MCP gating', () => {
+  it('resolves model, effort, and context in one pass (retryEscalation -> byAgent -> global)', async () => {
     env = await setupFlowTest(createMockLauncher(), {
       agent: {
         runtime: 'copilot',
         model: 'claude-sonnet-4.5',
         effort: 'medium',
         context: 'long_context',
-        longContextLineThreshold: 400,
         byAgent: {
-          'test-writer': { model: 'claude-haiku-4.5' },
+          'test-writer': { model: 'claude-haiku-4.5', context: null },
           'documentation-writer': { effort: 'low' },
-          'migration-planner': { context: 'long_context' },
         },
-        byComplexity: {
-          simple: { model: 'gpt-4o-mini', effort: 'minimal' },
-          complex: { model: 'claude-opus-4.5', effort: 'high' },
-        },
-        failureRecovery: { effort: 'xhigh' },
-        routing: {
-          enabled: true,
-          normal: { effort: 'low' },
-          heavy: { model: 'claude-sonnet-4.5', effort: 'medium' },
-          critical: { model: 'claude-opus-4.5', effort: 'high' },
+        retryEscalation: {
+          model: 'claude-opus-4.5',
+          effort: 'xhigh',
+          onAttempt: 2,
         },
       },
     });
 
-    expect(selectModelForInvocation(env.ctx, smallTask, 'test-writer').selectedModel).toBe('claude-haiku-4.5');
-    expect(selectModelForInvocation(env.ctx, smallTask, 'code-migrator').selectedModel).toBe('gpt-4o-mini');
-
-    expect(selectEffortForInvocation(env.ctx, smallTask, 'parity-failure-resolver', 'normal')).toBe('xhigh');
-    expect(selectEffortForInvocation(env.ctx, largeTask, 'code-migrator', 'critical')).toBe('high');
-    expect(selectEffortForInvocation(env.ctx, undefined, 'documentation-writer')).toBe('low');
-    expect(selectEffortForInvocation(env.ctx, smallTask, 'code-migrator')).toBe('minimal');
-
-    expect(selectContextForInvocation(env.ctx, smallTask, 'code-migrator')).toBeUndefined();
-    expect(selectContextForInvocation(env.ctx, largeTask, 'code-migrator')).toBe('long_context');
-    expect(selectContextForInvocation(env.ctx, undefined, 'migration-planner')).toBe('long_context');
+    expect(resolveAgentProfile(env.ctx, 'code-migrator')).toEqual({
+      model: 'claude-sonnet-4.5',
+      effort: 'medium',
+      context: 'long_context',
+      escalated: false,
+    });
+    expect(resolveAgentProfile(env.ctx, 'test-writer')).toEqual({
+      model: 'claude-haiku-4.5',
+      effort: 'medium',
+      context: null,
+      escalated: false,
+    });
+    expect(resolveAgentProfile(env.ctx, 'documentation-writer')).toEqual({
+      model: 'claude-sonnet-4.5',
+      effort: 'low',
+      context: 'long_context',
+      escalated: false,
+    });
+    expect(resolveAgentProfile(env.ctx, 'code-migrator', { retryAttempt: 2 })).toEqual({
+      model: 'claude-opus-4.5',
+      effort: 'xhigh',
+      context: 'long_context',
+      escalated: true,
+    });
+    // Retry escalation inherits byAgent context: null when escalation does not set context
+    expect(resolveAgentProfile(env.ctx, 'test-writer', { retryAttempt: 2 })).toEqual({
+      model: 'claude-opus-4.5',
+      effort: 'xhigh',
+      context: null,
+      escalated: true,
+    });
 
     const inv = buildInvocation(
       env.ctx,
       'code-migrator',
       { contextPath: '/tmp/c.json', outputPath: '/tmp/out' },
       4,
-      largeTask.id,
-      largeTask,
+      'task-1',
     );
+    expect(inv.modelOverride).toBeUndefined();
     expect(inv.effortOverride).toBe('medium');
     expect(inv.contextOverride).toBe('long_context');
+
+    const escalatedInv = buildInvocation(
+      env.ctx,
+      'code-migrator',
+      { contextPath: '/tmp/c.json', outputPath: '/tmp/out' },
+      4,
+      'task-1',
+      { retryAttempt: 2 },
+    );
+    expect(escalatedInv.modelOverride).toBe('claude-opus-4.5');
+    expect(escalatedInv.effortOverride).toBe('xhigh');
 
     const fwInv = toFrameworkInvocation(inv) as unknown as { effortOverride?: string; contextOverride?: string };
     expect(fwInv.effortOverride).toBe('medium');
@@ -867,15 +755,13 @@ describe('Adversarial review regression checks (T1–T4)', () => {
     };
 
     const kbOut = await makeTempDir('aamf-det-sanitize-');
-    const det = await generateDeterministicKnowledgeBase(summary, kbOut, { sourceRoot: '/abs/root' });
-    expect(det.moduleDocs).toHaveLength(1);
-    expect(det.moduleDocs[0]!.startsWith(join(kbOut, 'modules'))).toBe(true);
-    const modContent = await readFile(det.moduleDocs[0]!, 'utf-8');
+    const moduleDocs = await generateDeterministicModuleDocs(summary, kbOut, { sourceRoot: '/abs/root' });
+    expect(moduleDocs).toHaveLength(1);
+    expect(moduleDocs[0]!.startsWith(join(kbOut, 'modules'))).toBe(true);
+    const modContent = await readFile(moduleDocs[0]!, 'utf-8');
     expect(modContent).toContain('| `src/a.c` | 40 | 2 |');
 
-    env = await setupFlowTest(createMockLauncher(), {
-      kb: { constructionMode: 'architecture-only' },
-    });
+    env = await setupFlowTest(createMockLauncher());
     await mkdir(env.ctx.paths.artifactsPlanningDir, { recursive: true });
     await writeFile(env.ctx.paths.dependencySummaryFile, JSON.stringify(summary));
     // Synthesis succeeds without writing index.md -> must fail cleanly
@@ -948,12 +834,12 @@ describe('Adversarial review regression checks (T1–T4)', () => {
     }, [task], {
       agent: {
         model: 'claude-sonnet-4.5',
+        effort: 'low',
         rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        routing: {
-          enabled: true,
-          normal: { effort: 'low' },
-          heavy: { model: 'claude-opus-4.5', effort: 'high' },
-          escalateOnRetryAttempt: 2,
+        retryEscalation: {
+          model: 'claude-opus-4.5',
+          effort: 'high',
+          onAttempt: 3,
         },
       },
       execution: {
@@ -984,87 +870,7 @@ describe('Adversarial review regression checks (T1–T4)', () => {
     expect(seenEfforts).toEqual(['low', 'low', 'high']);
   });
 
-  it('T3: prompt-catalog keeps execute capability and Static Analysis section consistent when parityExecuteEnabled is omitted', async () => {
-    const defaultCatalog = await ScenarioPromptCatalog.load({ vars: { loreEnabled: 'true' } });
-    const prompt = defaultCatalog.get('parity-verifier');
-    expect(prompt.capabilities).toContain('execute');
-    expect(prompt.instructions).toContain('**Static Analysis**');
-  });
-
-  it('T3: per-epoch-unit test-writer separates unassigned tasks from compilationUnit="default" and skips stub-only epochs', async () => {
-    const tasks: MigrationTask[] = [
-      {
-        id: 't-stubs',
-        name: '[stubs] types',
-        sourceFiles: ['src/t.h'],
-        targetFiles: ['src/t.rs'],
-        knowledgeBaseRef: 'kb/src/t.h',
-        dependencies: [],
-        complexity: 'simple',
-        description: 'Stubs',
-        acceptanceCriteria: [],
-        parityChecks: [],
-      },
-      {
-        id: 't-undef',
-        name: 'unassigned',
-        sourceFiles: ['src/u.c'],
-        targetFiles: ['src/u.rs'],
-        knowledgeBaseRef: 'kb/src/u.c',
-        dependencies: [],
-        complexity: 'simple',
-        description: 'Unassigned',
-        acceptanceCriteria: [],
-        parityChecks: [],
-      },
-      {
-        id: 't-default-unit',
-        name: 'explicit default unit',
-        sourceFiles: ['src/d.c'],
-        targetFiles: ['src/d.rs'],
-        knowledgeBaseRef: 'kb/src/d.c',
-        dependencies: [],
-        complexity: 'simple',
-        description: 'Explicit default',
-        acceptanceCriteria: [],
-        parityChecks: [],
-        compilationUnit: 'default',
-      },
-    ];
-    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-      pipeline: {
-        migration: {
-          testWriterScope: 'per-epoch-unit',
-          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-        },
-      },
-    });
-    const subflow = await buildPhase4Subflow(env.flowCtx);
-    const runner = new FlowRunner<MigrationFlowContext>();
-    const res = await runner.run(subflow, env.ctx, {
-      checkpoint: new Phase4CheckpointAdapter(env.checkpoint),
-    });
-    expect(res.status).toBe('completed');
-    const testWriterInvs = env.mockLauncher.invocations.filter(i => i.agent === 'test-writer');
-    // Stubs skipped; unassigned and compilationUnit="default" remain distinct (2 invocations)
-    expect(testWriterInvs).toHaveLength(2);
-    expect(testWriterInvs.map(i => i.workItemId).sort()).toEqual(['t-default-unit', 't-undef']);
-  });
-
-  it('T4: byAgent & effortByAgent take precedence over routing tiers, and contextByAgent null clears global context', async () => {
-    const complexTask: MigrationTask = {
-      id: 'task-c',
-      name: 'complex',
-      sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'],
-      targetFiles: ['src/a.rs', 'src/b.rs', 'src/c.rs'],
-      knowledgeBaseRef: 'kb/src/a.c',
-      dependencies: ['d1', 'd2'],
-      complexity: 'complex',
-      totalLines: 900,
-      description: 'Complex',
-      acceptanceCriteria: [],
-      parityChecks: [],
-    };
+  it('T4: byAgent overrides global defaults, context: null clears global context, and retryEscalation overrides byAgent', async () => {
     env = await setupFlowTest(createMockLauncher(), {
       agent: {
         runtime: 'copilot',
@@ -1076,192 +882,44 @@ describe('Adversarial review regression checks (T1–T4)', () => {
           'documentation-writer': { effort: 'low' },
           'test-writer': { context: null },
         },
-        routing: {
-          enabled: true,
-          normal: { effort: 'medium' },
-          heavy: { model: 'claude-sonnet-4.5', effort: 'high' },
-          critical: { model: 'claude-opus-4.5' },
-          heavyThreshold: 30,
-          criticalThreshold: 60,
+        retryEscalation: {
+          model: 'claude-opus-4.5',
+          effort: 'xhigh',
+          context: 'long_context',
+          onAttempt: 2,
         },
       },
     });
 
-    // byAgent pin is NOT overridden by routing.heavy on a complex task
-    const verifierModel = selectModelForInvocation(env.ctx, complexTask, 'parity-verifier');
-    expect(verifierModel.selectedModel).toBe('claude-haiku-4.5');
-    expect(verifierModel.reason).toBe('model-by-agent');
-
-    // effortByAgent is NOT overridden by routing.normalEffort
-    expect(selectEffortForInvocation(env.ctx, undefined, 'documentation-writer', 'normal')).toBe('low');
-    expect(selectEffortForInvocation(env.ctx, complexTask, 'parity-verifier', 'heavy')).toBe('low');
-
-    // contextByAgent null explicitly clears global agentBackend.context
-    expect(selectContextForInvocation(env.ctx, complexTask, 'test-writer')).toBeNull();
-    expect(selectContextForInvocation(env.ctx, complexTask, 'code-migrator')).toBe('long_context');
+    expect(resolveAgentProfile(env.ctx, 'parity-verifier')).toEqual({
+      model: 'claude-haiku-4.5',
+      effort: 'low',
+      context: 'long_context',
+      escalated: false,
+    });
+    expect(resolveAgentProfile(env.ctx, 'test-writer')).toEqual({
+      model: 'claude-sonnet-4.5',
+      effort: 'medium',
+      context: null,
+      escalated: false,
+    });
+    expect(resolveAgentProfile(env.ctx, 'test-writer', { retryAttempt: 2 })).toEqual({
+      model: 'claude-opus-4.5',
+      effort: 'xhigh',
+      context: 'long_context',
+      escalated: true,
+    });
 
     const twInv = buildInvocation(
       env.ctx,
       'test-writer',
       { contextPath: '/tmp/c.json', outputPath: '/tmp/out' },
       4,
-      complexTask.id,
-      complexTask,
+      'task-c',
     );
     expect(twInv.contextOverride).toBeNull();
     const fwInv = toFrameworkInvocation(twInv) as unknown as { contextOverride?: string | null };
     expect(fwInv.contextOverride).toBeNull();
-  });
-
-  it('T4: selectContextForInvocation evaluates longContextLineThreshold against sourceLines + existingTargetFileLines + readOnlyContextFileLines', async () => {
-    env = await setupFlowTest(createMockLauncher(), {
-      agent: {
-        runtime: 'copilot',
-        model: 'claude-sonnet-5.5',
-        context: 'long_context',
-        longContextLineThreshold: 400,
-        byAgent: {
-          'test-writer': { context: null },
-        },
-      },
-    });
-
-    const targetDir = env.ctx.config.target.outputPath;
-    await mkdir(join(targetDir, 'src', 'gc'), { recursive: true });
-    // Existing target file (220 lines) + shared facade file (150 lines)
-    await writeFile(
-      join(targetDir, 'src', 'gc', 'sweep.rs'),
-      Array.from({ length: 220 }, (_, i) => `fn line_${i}() {}`).join('\n') + '\n',
-    );
-    await writeFile(
-      join(targetDir, 'src', 'gc', 'mod.rs'),
-      Array.from({ length: 150 }, (_, i) => `pub const C_${i}: usize = ${i};`).join('\n') + '\n',
-    );
-
-    const taskWithMissingFiles: MigrationTask = {
-      id: 'task-small-missing',
-      name: 'small with missing files',
-      sourceFiles: ['src/gc/sweep.c'],
-      targetFiles: ['src/gc/does_not_exist.rs'],
-      facadeFiles: ['src/gc/missing_facade.rs'],
-      knowledgeBaseRef: 'kb/src/gc/sweep.c',
-      dependencies: [],
-      complexity: 'simple',
-      totalLines: 80,
-      description: 'Small task before files exist',
-      acceptanceCriteria: [],
-      parityChecks: [],
-    };
-    // Missing files gracefully contribute 0 lines -> 80 < 400 -> no long_context
-    expect(computeEffectiveContextLines(env.ctx, taskWithMissingFiles)).toBe(80);
-    expect(selectContextForInvocation(env.ctx, taskWithMissingFiles, 'code-migrator')).toBeUndefined();
-
-    const taskWithExistingTargetAndFacade: MigrationTask = {
-      ...taskWithMissingFiles,
-      id: 'task-existing-target-facade',
-      targetFiles: ['src/gc/sweep.rs'],
-      facadeFiles: ['src/gc/mod.rs'],
-      totalLines: 80,
-    };
-    // 80 source + 220 existing target + 150 facade = 450 >= 400 -> long_context
-    expect(computeEffectiveContextLines(env.ctx, taskWithExistingTargetAndFacade)).toBe(450);
-    expect(selectContextForInvocation(env.ctx, taskWithExistingTargetAndFacade, 'code-migrator')).toBe('long_context');
-
-    // Duplicate path across targetFiles and facadeFiles is not double-counted
-    const taskWithDuplicateFacade: MigrationTask = {
-      ...taskWithExistingTargetAndFacade,
-      targetFiles: ['src/gc/sweep.rs'],
-      facadeFiles: [join(targetDir, 'src', 'gc', 'sweep.rs')],
-      totalLines: 80,
-    };
-    // 80 source + 220 target (deduplicated) = 300 < 400
-    expect(computeEffectiveContextLines(env.ctx, taskWithDuplicateFacade)).toBe(300);
-    expect(selectContextForInvocation(env.ctx, taskWithDuplicateFacade, 'code-migrator')).toBeUndefined();
-
-    // Explicit agent.byAgent.<role>.context still takes precedence over longContextLineThreshold
-    expect(selectContextForInvocation(env.ctx, taskWithExistingTargetAndFacade, 'test-writer')).toBeNull();
-
-    // Missing target/facade files must NOT fall back to reading same-named source files in projectRoot
-    await mkdir(join(env.ctx.projectRoot, 'src', 'same-name'), { recursive: true });
-    await writeFile(
-      join(env.ctx.projectRoot, 'src', 'same-name', 'index.ts'),
-      Array.from({ length: 500 }, (_, i) => `export const s_${i} = ${i};`).join('\n') + '\n',
-    );
-    await writeFile(
-      join(env.ctx.projectRoot, 'src', 'same-name', 'facade.ts'),
-      Array.from({ length: 500 }, (_, i) => `export const f_${i} = ${i};`).join('\n') + '\n',
-    );
-    const taskWithMissingTargetMatchingProjectRoot: MigrationTask = {
-      ...taskWithMissingFiles,
-      id: 'task-same-name-source',
-      targetFiles: ['src/same-name/index.ts'],
-      facadeFiles: ['src/same-name/facade.ts'],
-      totalLines: 80,
-    };
-    expect(computeEffectiveContextLines(env.ctx, taskWithMissingTargetMatchingProjectRoot)).toBe(80);
-    expect(selectContextForInvocation(env.ctx, taskWithMissingTargetMatchingProjectRoot, 'code-migrator')).toBeUndefined();
-
-    // projectRoot-relative target path that DOES resolve inside target.outputPath still resolves and deduplicates
-    const targetDirName = relative(env.ctx.projectRoot, targetDir);
-    const taskWithProjectRelativeTarget: MigrationTask = {
-      ...taskWithMissingFiles,
-      id: 'task-project-relative-target',
-      targetFiles: [`${targetDirName}/src/gc/sweep.rs`, 'src/gc/sweep.rs'],
-      facadeFiles: [`${targetDirName}/src/gc/mod.rs`],
-      totalLines: 80,
-    };
-    // 80 source + 220 target (deduplicated across both forms) + 150 facade = 450 >= 400
-    expect(computeEffectiveContextLines(env.ctx, taskWithProjectRelativeTarget)).toBe(450);
-    expect(selectContextForInvocation(env.ctx, taskWithProjectRelativeTarget, 'code-migrator')).toBe('long_context');
-
-    // Explicit extraReadOnlyContextFiles outside target.outputPath (e.g. planning artifacts under projectRoot) still resolve
-    await mkdir(join(env.ctx.projectRoot, '.aamf', 'planning'), { recursive: true });
-    await writeFile(
-      join(env.ctx.projectRoot, '.aamf', 'planning', 'contract.md'),
-      Array.from({ length: 350 }, (_, i) => `contract line ${i}`).join('\n') + '\n',
-    );
-    expect(computeEffectiveContextLines(
-      env.ctx,
-      taskWithMissingFiles,
-      ['.aamf/planning/contract.md'],
-    )).toBe(430);
-    expect(selectContextForInvocation(env.ctx, taskWithMissingFiles, 'code-migrator', {
-      readOnlyContextFiles: ['.aamf/planning/contract.md'],
-    })).toBe('long_context');
-  });
-
-  it('T4: buildBackendRuntimeConfig suppresses default Copilot --context when longContextLineThreshold is configured so below-threshold tasks omit --context', async () => {
-    const { buildBackendRuntimeConfig } = await import('../../src/core/agent-launcher.js');
-    env = await setupFlowTest(createMockLauncher(), {
-      agent: {
-        runtime: 'copilot',
-        model: 'claude-sonnet-5.5',
-        context: 'long_context',
-        longContextLineThreshold: 400,
-      },
-    });
-    const rtConfig = buildBackendRuntimeConfig(env.ctx.config);
-    expect(rtConfig.agent.copilot?.context).toBeUndefined();
-
-    const smallTask: MigrationTask = {
-      id: 'task-below',
-      name: 'below',
-      sourceFiles: ['src/small.c'],
-      targetFiles: ['src/small.rs'],
-      knowledgeBaseRef: 'kb/src/small.c',
-      dependencies: [],
-      complexity: 'simple',
-      totalLines: 100,
-      description: 'Below threshold',
-      acceptanceCriteria: [],
-      parityChecks: [],
-    };
-    const smallInv = buildInvocation(env.ctx, 'code-migrator', { contextPath: '/tmp/c.json', outputPath: '/tmp/out' }, 4, smallTask.id, smallTask);
-    expect(smallInv.contextOverride).toBeUndefined();
-
-    const largeTask: MigrationTask = { ...smallTask, id: 'task-above', totalLines: 500 };
-    const largeInv = buildInvocation(env.ctx, 'code-migrator', { contextPath: '/tmp/c.json', outputPath: '/tmp/out' }, 4, largeTask.id, largeTask);
-    expect(largeInv.contextOverride).toBe('long_context');
   });
 });
 

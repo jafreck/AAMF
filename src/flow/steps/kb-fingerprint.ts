@@ -14,7 +14,6 @@ import {
   computeIndexFingerprint,
   computeIndexFingerprints,
   executableCandidates,
-  hasPersistedEmbeddings as loreHasPersistedEmbeddings,
   resolveSourceRevision,
   type CollectHoistedBinDirsOptions,
   type IndexExecutionOptions,
@@ -59,17 +58,6 @@ export async function computeKbInputFingerprint(
   return computeIndexFingerprint(rootDir, walkerConfig, indexConfiguration, options);
 }
 
-export function hasPersistedEmbeddings(
-  lore: LoreModule,
-  db: Parameters<LoreModule['getLoreMeta']>[0],
-  embeddingModelName: string | undefined,
-): boolean {
-  if (typeof lore.hasPersistedEmbeddings === 'function') {
-    return lore.hasPersistedEmbeddings(db, embeddingModelName);
-  }
-  return loreHasPersistedEmbeddings(db, embeddingModelName);
-}
-
 const INDEX_VALIDATION_POLICY = {
   profile: 'migration-grade' as const,
   thresholds: { minCallRefs: 1, maxSymbolLessFiles: 0 },
@@ -86,7 +74,6 @@ export interface KbIndexInputs {
   walkerConfig: WalkerConfig;
   scipScope: ScipScope;
   execution: IndexExecutionOptions;
-  embeddingModelName: string | undefined;
   validationPolicy: IndexValidationPolicy & { profile: 'migration-grade' };
   fingerprintConfiguration: unknown;
   stableFingerprint: string;
@@ -112,9 +99,6 @@ export async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<K
   const resolvedSourcePath = resolve(ctx.projectRoot, ctx.config.source.path);
   const sourceRoot = await realpath(resolvedSourcePath).catch(() => resolvedSourcePath);
   const sourceRevision = await resolveSourceRevision(sourceRoot);
-  const embCfg = ctx.config.kb.embeddings;
-  const embeddingModelName = embCfg?.enabled
-    ? (embCfg.model ?? 'Qwen/Qwen3-Embedding-0.6B') : undefined;
   const includeGlobs = [...ctx.config.source.includePatterns];
   const excludeGlobs = [...ctx.config.source.excludePatterns];
   const walkerConfig: WalkerConfig = {
@@ -136,21 +120,13 @@ export async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<K
     ctx.projectRoot,
   );
   const entryPoints = ctx.config.source.entryPoints ?? [];
-  const configuredValidation = ctx.config.kb.validation;
-  const requiredGlobs = [...new Set([
-    ...entryPoints,
-    ...(configuredValidation?.requiredGlobs ?? []),
-  ])];
+  const requiredGlobs = [...new Set(entryPoints)];
   const validationPolicy: IndexValidationPolicy & { profile: 'migration-grade' } = {
     ...INDEX_VALIDATION_POLICY,
-    ...configuredValidation,
     profile: 'migration-grade',
     includeGlobs,
     excludeGlobs,
-    thresholds: {
-      ...INDEX_VALIDATION_POLICY.thresholds,
-      ...configuredValidation?.thresholds,
-    },
+    thresholds: { ...INDEX_VALIDATION_POLICY.thresholds },
     ...(requiredGlobs.length > 0 ? { requiredGlobs } : {}),
   };
   const fingerprintConfiguration = {
@@ -158,7 +134,6 @@ export async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<K
     sourceLanguage: ctx.config.source.language,
     sourceLanguages: scipScope.languages,
     scipScope,
-    embeddingModel: embeddingModelName,
     scip: true,
     lsp: false,
     execution,
@@ -176,7 +151,6 @@ export async function resolveKbIndexInputs(ctx: MigrationFlowContext): Promise<K
     walkerConfig,
     scipScope,
     execution,
-    embeddingModelName,
     validationPolicy,
     fingerprintConfiguration,
     stableFingerprint,

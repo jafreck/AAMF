@@ -9,8 +9,6 @@ import type {
   TaskDetails,
   McpServerConfig,
   InvocationMetric,
-  ModelTier,
-  RoutingDecision,
   RemediationContext,
   AgentRemediationContext,
   TerminalReasonCode,
@@ -199,8 +197,6 @@ describe('AgentInvocation', () => {
         additionalArgs: { '--dry-run': 'true' },
         mcpConfig,
         kbDbPath: '/tmp/progress/kb.sqlite',
-        routingTier: 'critical',
-        routingReason: 'retry escalation at attempt 2',
         attemptNumber: 2,
         maxAttempts: 3,
       },
@@ -209,7 +205,6 @@ describe('AgentInvocation', () => {
     expect(inv.extensions?.additionalArgs?.['--dry-run']).toBe('true');
     expect(inv.extensions?.mcpConfig?.url).toBe('http://localhost:4321/mcp');
     expect(inv.extensions?.kbDbPath).toBe('/tmp/progress/kb.sqlite');
-    expect(inv.extensions?.routingTier).toBe('critical');
     expect(inv.extensions?.attemptNumber).toBe(2);
     expect(inv.timeout).toBe(60_000);
   });
@@ -473,37 +468,6 @@ describe('InvocationMetric', () => {
     expect(metric.tokensTotal).toBe(0);
     expect(metric.costUsd).toBe(0);
   });
-
-  it('should accept optional routingTier field', () => {
-    const metric = makeBaseMetric({ routingTier: 'heavy' });
-    expect(metric.routingTier).toBe('heavy');
-  });
-
-  it('should accept optional routingReason field', () => {
-    const metric = makeBaseMetric({ routingReason: 'high complexity score' });
-    expect(metric.routingReason).toBe('high complexity score');
-  });
-
-  it('should accept optional escalationCostUsd field', () => {
-    const metric = makeBaseMetric({ escalationCostUsd: 0.12 });
-    expect(metric.escalationCostUsd).toBe(0.12);
-  });
-
-  it('should leave routing fields undefined when not provided', () => {
-    const metric = makeBaseMetric();
-    expect(metric.routingTier).toBeUndefined();
-    expect(metric.routingReason).toBeUndefined();
-    expect(metric.escalationCostUsd).toBeUndefined();
-  });
-});
-
-// ─── ModelTier ─────────────────────────────────────────────────────────────────
-
-describe('ModelTier', () => {
-  it('should accept all three tier values', () => {
-    const tiers: ModelTier[] = ['normal', 'heavy', 'critical'];
-    expect(tiers).toEqual(['normal', 'heavy', 'critical']);
-  });
 });
 
 // ─── Remediation Contracts ────────────────────────────────────────────────────
@@ -575,35 +539,5 @@ describe('TerminalReasonCode', () => {
       'parity-non-minor-exhausted',
       'command-recovery-exhausted',
     ]);
-  });
-});
-
-// ─── RoutingDecision ──────────────────────────────────────────────────────────
-
-describe('RoutingDecision', () => {
-  it('should construct with all required fields', () => {
-    const decision: RoutingDecision = {
-      tier: 'heavy',
-      selectedModel: 'claude-opus-5.5',
-      reason: 'complexity score exceeded heavy threshold',
-      score: 55,
-      escalated: false,
-    };
-    expect(decision.tier).toBe('heavy');
-    expect(decision.selectedModel).toBe('claude-opus-5.5');
-    expect(decision.reason).toBe('complexity score exceeded heavy threshold');
-    expect(decision.score).toBe(55);
-    expect(decision.escalated).toBe(false);
-  });
-
-  it('should represent an escalated decision', () => {
-    const decision: RoutingDecision = {
-      tier: 'critical',
-      selectedModel: 'gpt-6.2-sol',
-      reason: 'retry escalation at attempt 2',
-      score: 80,
-      escalated: true,
-    };
-    expect(decision.escalated).toBe(true);
   });
 });

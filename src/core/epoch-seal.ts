@@ -19,7 +19,7 @@ import { readJson } from '../util/fs.js';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
 
-export function requireCleanReceiptLineage(open: OpenEpochRecoveryState, excluded: ReadonlySet<string>): void {
+export function requireCleanReceiptLineage(open: OpenEpochRecoveryState, excluded: ReadonlySet<string> = new Set()): void {
   if (open.receipts.some(r => r.kind === 'task' && (r.stale || r.taskIds.some(id => excluded.has(id))) && r.baseTreeOid !== r.integratedTreeOid)) {
     throw new RecoveryAnchorIntegrityError('An orphaned or invalidated task contributed bytes to the integrated tree. Use --resume=epoch to rewind before continuing; the contaminated epoch cannot be sealed.');
   }
@@ -30,16 +30,14 @@ export async function validateRecoveredEpoch(
   state: CheckpointState, entry: TransactionJournalEntry, epoch: number,
   inputs: { targetRoot: string; tasksFile: string; targetChanges: TargetChangeSetManager; customPacks?: LanguagePackOverrides; loadUnits: () => Promise<CompilationUnit[]> },
 ): Promise<void> {
-  const quarantined = new Set(state.quarantinedTasks?.map(q => q.taskId));
   const fail = (): never => { throw new RecoveryAnchorIntegrityError(`Inconsistent final epoch proof for ${entry.scopeId}; keeping the WAL. Restore a matching pre-seal backup before resuming.`); };
-  if (entry.taskIds.some(id => quarantined.has(id))) fail();
   const seal = entry.epochSeal;
   const open = state.openEpochRecovery;
   if (!seal) {
     return fail();
   }
   const plan = state.frozenEpochPlan;
-  const expected = plan?.find(e => e.index === epoch)?.taskIds.filter(id => !quarantined.has(id));
+  const expected = plan?.find(e => e.index === epoch)?.taskIds;
   const sameIds = (ids: string[]) => expected && expected.length === ids.length && new Set(ids).size === ids.length && ids.every(id => expected.includes(id));
   if (!plan || seal.epochIndex !== epoch || seal.planFingerprint !== computeEpochPlanFingerprint(plan) ||
       seal.candidateTreeOid !== entry.candidateTree || seal.integratedTreeOid !== entry.baselineTree ||
@@ -59,7 +57,7 @@ export async function validateRecoveredEpoch(
     if (entry.taskIds.length || anchor?.treeOid !== seal.integratedTreeOid) return fail();
   } else {
     if (open.epochIndex !== epoch || open.planFingerprint !== seal.planFingerprint || open.integratedTreeOid !== seal.integratedTreeOid) fail();
-    requireCleanReceiptLineage(open, quarantined);
+    requireCleanReceiptLineage(open);
   }
   const history = historicalProof(state, epoch, !entry.taskIds.length ? seal.integratedTreeOid : undefined);
   const changedAfterIntegration = seal.integratedTreeOid !== seal.candidateTreeOid;

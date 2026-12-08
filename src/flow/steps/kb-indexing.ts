@@ -23,7 +23,6 @@ import {
   computeKbInputFingerprints,
   computeKbInputFingerprint,
   executableCandidates,
-  hasPersistedEmbeddings,
   resolveKbIndexInputs,
   type CollectHoistedBinDirsOptions,
   type KbFingerprintOptions,
@@ -183,30 +182,6 @@ async function promoteKbCandidate(candidatePath: string, destinationPath: string
   await unlink(`${candidatePath}-shm`).catch(() => {});
 }
 
-async function initializeKbEmbedder(
-  ctx: MigrationFlowContext,
-  lore: LoreModule,
-  embeddingModelName: string | undefined,
-): Promise<void> {
-  const embCfg = ctx.config.kb.embeddings;
-  if (!embCfg?.enabled || ctx.embedder) return;
-  const model = embeddingModelName ?? lore.DEFAULT_EMBEDDING_MODEL;
-  ctx.logger.info(`Embeddings enabled (model: ${model})`);
-  ctx.embedder = new lore.TransformersJsProvider(model);
-  try {
-    await ctx.embedder.init();
-    const device = (ctx.embedder as { device?: string }).device;
-    ctx.logger.info(`Embedding model loaded — dims: ${ctx.embedder.dims}${device ? `, device: ${device}` : ''}`);
-  } catch (err) {
-    try { await ctx.embedder.dispose(); } catch { /* ignore */ }
-    ctx.embedder = undefined;
-    throw new Error(
-      `Embedding initialization failed for configured model ${model}: ${err instanceof Error ? err.message : String(err)}`,
-      { cause: err },
-    );
-  }
-}
-
 export async function prepareExistingKbForUse(ctx: MigrationFlowContext): Promise<void> {
   const lore = await loadLore();
   const inputs = await resolveKbIndexInputs(ctx);
@@ -224,9 +199,6 @@ export async function prepareExistingKbForUse(ctx: MigrationFlowContext): Promis
       if (storedFingerprint !== inputs.currentFingerprint) {
         throw new Error('knowledge-base inputs changed');
       }
-      if (!hasPersistedEmbeddings(lore, db, inputs.embeddingModelName)) {
-        throw new Error('knowledge base lacks compatible persisted embeddings');
-      }
       const report = validateKbIndex(lore, db, inputs);
       logIndexHealth(ctx, report, 'Resume Lore index validation');
       if (!report.ok) throw qualityError(lore, report);
@@ -242,7 +214,6 @@ export async function prepareExistingKbForUse(ctx: MigrationFlowContext): Promis
     );
   }
 
-  await initializeKbEmbedder(ctx, lore, inputs.embeddingModelName);
   await startKbServer(ctx);
 }
 
@@ -257,7 +228,6 @@ export async function buildKbIndex(
     walkerConfig,
     scipScope,
     execution,
-    embeddingModelName,
     validationPolicy,
     currentFingerprint,
   } = inputs;
@@ -272,12 +242,10 @@ export async function buildKbIndex(
       const db = lore.openReadOnly(kbDbPath);
       try {
         const storedFingerprint = lore.getLoreMeta(db, AAMF_INDEX_FINGERPRINT_KEY);
-        const embeddingsReady = hasPersistedEmbeddings(lore, db, embeddingModelName);
-        if (storedFingerprint && storedFingerprint === currentFingerprint && embeddingsReady) {
+        if (storedFingerprint && storedFingerprint === currentFingerprint) {
           const report = validateKbIndex(lore, db, inputs);
           logIndexHealth(ctx, report, 'Cached Lore index validation');
           if (report.ok) {
-            await initializeKbEmbedder(ctx, lore, embeddingModelName);
             ctx.logger.info('Phase 0 reused/skipped — KB fingerprint and quality gate match');
             const checkpointState = ctx.checkpoint.getState();
             checkpointState.phase0Fingerprint = currentFingerprint;
@@ -287,11 +255,7 @@ export async function buildKbIndex(
           }
           ctx.logger.warn('Cached KB failed migration-grade validation; rebuilding');
         } else {
-          ctx.logger.info(
-            embeddingsReady
-              ? 'Cached KB fingerprint is missing or stale; rebuilding'
-              : 'Cached KB is missing compatible persisted embeddings; rebuilding',
-          );
+          ctx.logger.info('Cached KB fingerprint is missing or stale; rebuilding');
         }
       } finally { db.close(); }
     } catch (error) {
@@ -305,12 +269,9 @@ export async function buildKbIndex(
 
   ctx.logger.info('Phase 0 rebuilt — source fingerprint changed or no existing KB');
 
-  await initializeKbEmbedder(ctx, lore, embeddingModelName);
-
   // ── Logger init ──
-  const loreLogLevel = ctx.config.kb.logLevel ?? 'debug';
   lore.initLogger({
-    level: lore.LOG_LEVEL_NAMES[loreLogLevel] ?? lore.LogLevel.DEBUG,
+    level: lore.LogLevel.DEBUG,
     logFile: ctx.paths.loreLogFile,
   });
 
@@ -333,11 +294,11 @@ export async function buildKbIndex(
     }
 
     const halfTimeout = Math.round(timeout / 2);
-    const builder = new lore.IndexBuilder(candidateDbPath, walkerConfig, ctx.embedder, {
+    const builder = new lore.IndexBuilder(candidateDbPath, walkerConfig, undefined, {
       scip: true,
       scipScope,
       lsp: false,
-      embeddings: ctx.embedder !== undefined,
+      embeddings: false,
       execution,
       validation: validationPolicy,
       pipelineTimeoutMs: timeout,
@@ -395,11 +356,7 @@ export async function buildKbIndex(
 
       const db = lore.openDb(candidateDbPath);
       try {
-        if (hasPersistedEmbeddings(lore, db, embeddingModelName)) {
-          lore.setLoreMeta(db, AAMF_INDEX_FINGERPRINT_KEY, certifiedFingerprint);
-        } else {
-          ctx.logger.warn('KB cache identity not persisted because compatible embeddings are absent');
-        }
+        lore.setLoreMeta(db, AAMF_INDEX_FINGERPRINT_KEY, certifiedFingerprint);
       }
       finally { db.close(); }
 

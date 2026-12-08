@@ -164,18 +164,18 @@ output.scratch = put(path.join(process.env.TMPDIR, 'temp')); output.denyWrite = 
     } finally { await Promise.all(servers.map(server => new Promise<void>(ok => server.close(() => ok())))); }
   });
 
-  it.runIf(runAgents)('lets chunked knowledge workers write module evidence but not the synthesis index or target', async () => {
+  it.runIf(runAgents)('lets knowledge-builder synthesis write overview files but not module docs or target', async () => {
     const fx = await fixture();
     const kb = fx.paths.knowledgeBaseDir;
-    await writeFile(fx.mainContext, JSON.stringify({ outputPath: kb, payload: { chunkScope: { chunkId: 'kb-chunk-3' } } }));
+    await writeFile(fx.mainContext, JSON.stringify({ outputPath: kb, payload: { synthesisOnly: true, architectureOnly: true } }));
     await fake(fx, `output.module = put(${JSON.stringify(join(kb, 'modules', 'module.md'))});
 output.overview = put(${JSON.stringify(join(kb, 'index.md'))}); output.checkout = put('source.ts');
-output.outputFiles = [${JSON.stringify(join(kb, 'modules', 'module.md'))}];`);
+output.outputFiles = [${JSON.stringify(join(kb, 'index.md'))}];`);
     const result = await (await fx.launcher('copilot')).launchAgent({
-      agent: 'knowledge-builder', phase: 2, workItemId: 'kb-chunk-3', contextPath: fx.mainContext, outputPath: kb,
+      agent: 'knowledge-builder', phase: 2, workItemId: 'kb-synthesis', contextPath: fx.mainContext, outputPath: kb,
     });
     expect(result.success, result.stderr || result.error).toBe(true);
-    expect(result.extensions.structuredOutput).toMatchObject({ module: true, overview: false, checkout: false });
+    expect(result.extensions.structuredOutput).toMatchObject({ module: false, overview: true, checkout: false });
   });
 
   it.runIf(runAgents)('grants only declared planning files to a non-worker; rejects a state, operator, or source output', async () => {

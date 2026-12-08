@@ -21,7 +21,6 @@ export type {
   TerminalExhaustionDetails,
   CommandExecutionResult,
   EpochValidationResult,
-  QualityGateMode,
 } from './context.js';
 
 // Re-export errors for backwards compatibility

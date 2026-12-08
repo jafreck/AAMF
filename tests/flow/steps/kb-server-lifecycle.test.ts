@@ -127,7 +127,7 @@ describe('KB server failure policy', () => {
     );
   });
 
-  it('uses at least 256 maxSessions for low concurrency and preserves explicit kb.server overrides', async () => {
+  it('uses at least 256 maxSessions for low concurrency and scales with maxParallelAgents', async () => {
     env = await setupFlowTest(createMockLauncher(), {
       execution: { maxParallelAgents: 2 },
     });
@@ -140,21 +140,14 @@ describe('KB server failure policy', () => {
     await env.cleanup();
     env = await setupFlowTest(createMockLauncher(), {
       execution: { maxParallelAgents: 12 },
-      kb: {
-        server: {
-          maxSessions: 128,
-          sessionIdleTimeoutMs: 0,
-          sessionSweepIntervalMs: 15_000,
-        },
-      },
     });
     serverMocks.start.mockResolvedValue(undefined);
 
     await startTargetKbServer(env.ctx);
     expect(serverMocks.constructedOptions[0]).toMatchObject({
-      maxSessions: 128,
-      sessionIdleTimeoutMs: 0,
-      sessionSweepIntervalMs: 15_000,
+      maxSessions: 384,
+      sessionIdleTimeoutMs: 10 * 60_000,
+      sessionSweepIntervalMs: 30_000,
     });
   });
 

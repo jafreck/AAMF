@@ -28,6 +28,7 @@ import { RetryExecutor } from '../../execution/retry.js';
 import { ensureDir, fileExists, readJson, writeJson } from '../../util/fs.js';
 import {
   assertBudgetAvailable,
+  applyRetryEscalation,
   buildInvocation, launchAgentWithEvents, launchAgentWithInfraRetry,
   finalizePhaseTransaction, rollbackPhaseCandidate, runCommand, runCommandWithRecovery,
   runParallelInvocations, runPhaseVerificationGates, assertPhaseSuccess,
@@ -170,7 +171,7 @@ export async function buildE2eSuiteBatchesSubflow(
     });
   }
 
-  const maxConcurrency = ctx.config.execution.maxE2eSuiteConcurrency ?? ctx.config.execution.maxParallelAgents;
+  const maxConcurrency = ctx.config.execution.maxParallelAgents;
   const batches = partitionSuitesIntoSafeBatches(suites, ctx.config.target.outputPath, maxConcurrency);
 
   const nodes: FlowNode<MigrationFlowContext>[] = [];
@@ -308,6 +309,9 @@ export async function launchDocWriter(
       initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
       maxDelayMs: backoff.maxDelayMs,
       signal: flowCtx.signal,
+      onRetry: async (attempt) => {
+        applyRetryEscalation(ctx, docInv, attempt + 1);
+      },
     });
 
     if (!docResult.success) {
@@ -449,6 +453,9 @@ function createSuiteRetryRunner(ctx: MigrationFlowContext, signal: AbortSignal) 
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,
+    onRetry: async (attempt) => {
+      applyRetryEscalation(ctx, inv, attempt + 1);
+    },
   });
 }
 

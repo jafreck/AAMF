@@ -57,8 +57,6 @@ describe('buildPhase4ScheduleReport', () => {
       epochControl: {
         levelsPerSync: 2,
         testEveryNEpochs: 1,
-        preferCompilationUnitClosure: false,
-        respectCompilationUnitOrder: true,
       },
       generatedAt: '2026-12-04T00:00:00.000Z',
     });

@@ -16,11 +16,10 @@ import type { MetricsCollector, Phase4MetricsSnapshot } from '../observability/m
 import type { ReportGenerator } from '../observability/report-generator.js';
 import type { ContextBuilder } from '../agents/context-builder.js';
 import type { RuntimePaths } from '../core/runtime-paths.js';
-import type { EmbeddingProvider, LoreHttpServer } from '@jafreck/lore';
+import type { LoreHttpServer } from '@jafreck/lore';
 import type { TargetIndexer } from '../core/target-indexer.js';
 import type { TargetChangeSetManager } from '../core/target-change-set.js';
 import type { NativeConfinement } from '../core/native-confinement.js';
-import type { RoutingBudgetTracker } from './steps/model-routing.js';
 import type { CompilationUnit, MigrationTask } from '../agents/types.js';
 
 export type { ParityResultData };
@@ -59,8 +58,6 @@ export interface EpochValidationResult {
   failure?: CommandExecutionResult;
 }
 
-export type QualityGateMode = 'enforce' | 'advisory';
-
 /**
  * The full context object shared across all flow steps.
  * Passed as the `TContext` generic parameter to `defineFlow<MigrationFlowContext>()`.
@@ -98,16 +95,12 @@ export interface MigrationFlowContext {
   targetKbServer?: LoreHttpServer;
   /** Target codebase indexer - builds/updates kb-target.db */
   targetIndexer?: TargetIndexer;
-  /** Embedding provider - created during Phase 0 */
-  embedder?: EmbeddingProvider;
   /** Peak concurrency observed across all ParallelExecutor instances */
   peakConcurrency: number;
   /** In-memory cache of parity-verifier results */
   parityResults: Map<string, ParityResultData>;
   /** Transient in-memory start timestamps for in-flight Phase 4 tasks (for duration metrics) */
   taskStartedAtMs?: Map<string, number>;
-  /** Enforces model-routing escalation task and cost caps across invocations */
-  readonly routingBudget: RoutingBudgetTracker;
   /** Phase 4 observability counters */
   phase4Snapshot?: Phase4MetricsSnapshot;
   /** Phase 4 task graph and compilation units cached for compact per-task unit/sibling context */

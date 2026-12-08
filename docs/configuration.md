@@ -37,8 +37,7 @@ Relative paths in `source.path` and `target.outputPath` are resolved relative to
   },
   "oracle": {
     "captureCommand": "python3 scripts/capture_golden.py",
-    "verifyCommand": "npm run verify:golden",
-    "timeout": 300000
+    "verifyCommand": "npm run verify:golden"
   },
   "agent": {
     "runtime": "copilot",
@@ -46,51 +45,28 @@ Relative paths in `source.path` and `target.outputPath` are resolved relative to
     "model": "claude-sonnet-5.5",
     "effort": "high",
     "context": "long_context",
-    "longContextLineThreshold": 500,
     "timeout": 300000,
     "byAgent": {
       "migration-planner": { "context": "long_context" },
       "test-writer": { "effort": "medium", "context": null },
-      "documentation-writer": { "effort": "low", "context": null }
+      "documentation-writer": { "effort": "low", "context": null },
+      "parity-failure-resolver": { "model": "claude-opus-5.5", "effort": "max" }
     },
-    "byComplexity": {
-      "simple": { "effort": "medium" },
-      "complex": { "effort": "xhigh" }
-    },
-    "failureRecovery": {
+    "retryEscalation": {
       "model": "claude-opus-5.5",
-      "effort": "max"
-    },
-    "routing": {
-      "enabled": true,
-      "normal": { "effort": "medium" },
-      "heavy": { "model": "claude-opus-5.5", "effort": "high" },
-      "critical": { "model": "claude-opus-5.5", "effort": "xhigh" },
-      "heavyThreshold": 40,
-      "criticalThreshold": 70,
-      "escalateOnRetryAttempt": 2
+      "effort": "xhigh",
+      "onAttempt": 2
     }
   },
   "kb": {
-    "constructionMode": "architecture-only",
     "reuse": false,
     "indexTimeout": 300000,
     "execution": {
       "allowSubprocessExecution": true
-    },
-    "validation": {
-      "profile": "migration-grade",
-      "thresholds": { "minCallRefs": 1 }
-    },
-    "embeddings": {
-      "enabled": false,
-      "model": "Qwen/Qwen3-Embedding-0.6B",
-      "pythonBin": "python3"
     }
   },
   "execution": {
     "maxParallelAgents": 3,
-    "buildConcurrency": 1,
     "maxRetriesPerTask": 3,
     "commandInfraRetries": 3,
     "commandTimeout": 300000,
@@ -102,14 +78,9 @@ Relative paths in `source.path` and `target.outputPath` are resolved relative to
       "enabled": false
     },
     "migration": {
-      "qualityPolicy": "strict",
-      "onTaskExhaustion": "halt",
-      "testWriterScope": "per-task",
       "epochs": {
         "levelsPerSync": 2,
         "testEveryNEpochs": 2,
-        "preferCompilationUnitClosure": true,
-        "respectCompilationUnitOrder": true,
         "maxConvergenceIterations": 3
       }
     },
@@ -219,7 +190,8 @@ Whole-target oracle verification (`policyCommand`, `verifyCommand`, `differentia
 | `oracle.differentialCommand` | `string` | — | Command executed in the config directory (`projectRoot`) at the end of Phase 5 (and post-Phase-7) comparing source vs. target directly (exits `0` on match). |
 | `oracle.unitVerifyCommands` | `Record<string, string>` | — | Optional map from compilation-unit ID to a verification command executed in `target.outputPath` (with `AAMF_UNIT_ID`) in Phase 4 as soon as all tasks for that unit complete, before transaction acceptance. |
 | `oracle.stubContractWitnesses` | `Record<taskId, { program, sha256 }>` | — | Optional compiler/consumer witnesses for `[stubs]` tasks. `program` is a trusted standalone Node ES module (path relative to the config directory or absolute), outside the managed target and AAMF state. `sha256` pins the exact program bytes. |
-| `oracle.timeout` | `integer (≥1)` | `execution.commandTimeout` | Timeout in ms for oracle commands (falls back to `agent.timeout` when `commandTimeout` is `0`). |
+
+Oracle commands use `execution.commandTimeout` (falling back to `agent.timeout` when `commandTimeout` is `0`).
 
 **Stub signature evidence.** Register the witness **before Phase 4 freezes its plan**, not just before the first task runs. The verifier runs privately on the exact target image with `AAMF_STUB_TASK_ID`, `AAMF_TARGET_PATH` and `AAMF_STUB_MODULES` (JSON array of target-relative owned/facade modules). Use an operator-maintained compiler or frozen consumer that checks the required public exports, overloads, re-exports and their resolved transitive types; never derive the answer from a candidate-supplied script or a prose report. Exit nonzero on compilation or contract failure. Emit one JSON object on stdout, for example:
 
@@ -231,17 +203,14 @@ Report every declared module and a stable compiler-backed signature for each req
 
 #### Agent (`agent`)
 
-Unified configuration for the agent CLI runtime, baseline inference settings (`model`, `effort`, `context`), profile overrides (`byAgent`, `byComplexity`, `failureRecovery`, `routing`), timeouts, pacing, and rate-limit backoff.
+Unified configuration for the agent CLI runtime, baseline inference settings (`model`, `effort`, `context`), per-scenario overrides (`byAgent`), simple retry escalation (`retryEscalation`), timeout, and rate-limit backoff.
 
 Every profile override uses the same `AgentProfile` shape: `{ model?: string, effort?: EffortLevel, context?: string | null }` (`context: null` explicitly clears an inherited global `agent.context`).
 
-**Profile resolution precedence (most specific first):**
-1. `agent.failureRecovery` (for `parity-failure-resolver` and escalated failure-recovery retries)
-2. `agent.byAgent[scenario]` (explicit per-agent pin takes precedence over tier routing)
-3. `agent.routing.{critical | heavy | normal}` (when `agent.routing.enabled` is `true`)
-4. `agent.byComplexity.{simple | moderate | complex}`
-5. `agent.longContextLineThreshold` *(for `context` only)*
-6. Global defaults (`agent.model`, `agent.effort`, `agent.context`)
+**Single-pass profile resolution precedence (most specific first):**
+1. `agent.retryEscalation` when `retryAttempt >= agent.retryEscalation.onAttempt`
+2. `agent.byAgent[scenario]` (explicit per-scenario override, e.g. `parity-failure-resolver`, `test-writer`)
+3. Global defaults (`agent.model`, `agent.effort`, `agent.context`)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -250,60 +219,34 @@ Every profile override uses the same `AgentProfile` shape: `{ model?: string, ef
 | `agent.model` | `string` | — | Baseline model used for all invocations unless a profile override applies. |
 | `agent.effort` | `'none' \| 'minimal' \| 'low' \| 'medium' \| 'high' \| 'xhigh' \| 'max'` | — | Baseline Copilot CLI reasoning effort (`--effort`). Only applies when `runtime` is `'copilot'`. |
 | `agent.context` | `string` | — | Baseline Copilot CLI context mode (`--context`), such as `long_context`. |
-| `agent.longContextLineThreshold` | `integer (≥1)` | — | When set, apply `agent.context` (or `'long_context'`) dynamically only to tasks whose effective line count (`sourceLines + existingTargetFileLines + readOnlyContextFileLines`, counting existing `task.targetFiles` and `task.facadeFiles` on disk when present) meets or exceeds this threshold unless overridden by a profile (for example `agent.byAgent.<role>.context` or `agent.failureRecovery.context`). |
-| `agent.timeout` | `integer (≥1)` | `300000` | Default per-agent invocation timeout in ms (5 minutes). |
-| `agent.phaseTimeouts` | `Record<number, integer>` | — | Per-phase agent invocation timeout overrides in ms, keyed by phase number. (Phase 0 KB indexing uses `kb.indexTimeout`.) |
-| `agent.invocationDelayMs` | `integer (≥0)` | `0` | Delay in ms between consecutive agent invocations. |
+| `agent.timeout` | `integer (≥1)` | `300000` | Per-agent invocation timeout in ms (5 minutes). (Phase 0 KB indexing uses `kb.indexTimeout`.) |
 | `agent.rateLimitBackoff.initialDelayMs` | `integer (≥0)` | `60000` | Initial backoff delay in ms when an agent hits a rate limit. |
 | `agent.rateLimitBackoff.maxDelayMs` | `integer (≥0)` | `7200000` | Maximum backoff delay in ms (also clamps `Retry-After` headers). |
 | `agent.rateLimitBackoff.backoffMultiplier` | `number (≥1)` | `2` | Exponential backoff multiplier for consecutive rate-limit hits. |
 | `agent.rateLimitBackoff.maxRetries` | `integer (≥0)` | `10` | Max transient rate-limit/transport retries per invocation (independent of `execution.maxRetriesPerTask`). |
-| `agent.byAgent` | `Record<string, AgentProfile>` | — | Per-scenario profile overrides keyed by agent name (e.g. `parity-verifier`, `test-writer`). |
-| `agent.byComplexity` | `{ simple?, moderate?, complex?: AgentProfile }` | — | Per-task complexity profile overrides. |
-| `agent.failureRecovery` | `AgentProfile` | — | Profile used for `parity-failure-resolver` and escalated transient/recovery retries. |
-| `agent.routing.enabled` | `boolean` | `false` | Enable automatic difficulty-based tier escalation. |
-| `agent.routing.normal` | `AgentProfile` | — | Optional profile override for normal-tier invocations. |
-| `agent.routing.heavy` | `AgentProfile` | — | Profile for heavy-tier tasks (`score >= heavyThreshold`). |
-| `agent.routing.critical` | `AgentProfile` | — | Profile for critical-tier tasks (`score >= criticalThreshold`, `criticalAgents`, `criticalTaskPatterns`, or retry escalation). |
-| `agent.routing.heavyThreshold` | `integer (0–100)` | `40` | Complexity score threshold for heavy tier. |
-| `agent.routing.criticalThreshold` | `integer (0–100)` | `70` | Complexity score threshold for critical tier. |
-| `agent.routing.criticalAgents` | `string[]` | — | Scenario names that always route to the critical tier. |
-| `agent.routing.criticalTaskPatterns` | `string[]` | — | Task ID glob patterns (`*`, `?`) that always route to the critical tier. |
-| `agent.routing.maxEscalatedTasks` | `integer (≥0)` | `0` | Max unique tasks escalated above the baseline per run (`0` = unlimited). |
-| `agent.routing.maxEscalationCostUsd` | `number (≥0)` | `0` | Cumulative incremental USD cost cap for escalated invocations (`0` = unlimited). |
-| `agent.routing.escalateOnRetryAttempt` | `integer (≥1)` | `2` | Retry attempt number that triggers tier escalation. |
+| `agent.byAgent` | `Record<string, AgentProfile>` | — | Per-scenario profile overrides keyed by agent name (e.g. `parity-verifier`, `test-writer`, `parity-failure-resolver`). |
+| `agent.retryEscalation` | `AgentProfile & { onAttempt?: integer (≥1) }` | — | Optional profile applied when `retryAttempt >= onAttempt` (`onAttempt` defaults to `2`). |
 
 #### Knowledge Base (`kb`)
 
-Phase 0 (Lore SCIP structural indexing — LSP is always disabled) and Phase 2 (knowledge-base construction).
+Phase 0 (Lore SCIP structural indexing — LSP is always disabled; migration-grade certification is always enforced) and Phase 2 (deterministic `modules/*.md` generation plus a single `knowledge-builder` architecture synthesis invocation).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `kb.constructionMode` | `'deterministic' \| 'architecture-only' \| 'full'` | `'architecture-only'` | Phase 2 mode: `deterministic` (zero LLM cost), `architecture-only` (deterministic module docs + single synthesis agent), or `full` (chunked parallel workers + synthesis). |
 | `kb.reuse` | `boolean` | `false` | On a fresh run, reuse certified Phase 0–2 KB artifacts when the v3 fingerprint matches. |
 | `kb.indexTimeout` | `integer (≥1)` | `300000` | Timeout in ms for Phase 0 Lore SCIP indexing. |
-| `kb.logLevel` | `'debug' \| 'info' \| 'warn' \| 'error' \| 'silent'` | `'debug'` | Structured NDJSON log level for `LoreHttpServer` (`logs/runtime/lore.log`). |
 | `kb.execution.allowSubprocessExecution` | `boolean` | `false` | Host authorization to launch built-in SCIP indexers. Required for native indexing. |
 | `kb.execution.allowBuildExecution` | `boolean` | `false` | Separate authorization for configure/build tools that generate a compilation database. |
 | `kb.execution.allowCustomIndexerCommands` | `boolean` | `false` | Separate authorization for custom SCIP commands and arguments. |
 | `kb.execution.allowAutoInstall` | `boolean` | `false` | Separate authorization for automatic indexer installation. |
 | `kb.execution.allowedCwdRoots` | `string[]` | `[]` | Additional operator-approved command roots, resolved relative to the config file. |
-| `kb.validation` | `object` | migration-grade defaults | Host-owned certification requirements (`profile: 'migration-grade'`, `requiredGlobs`, `requiredSymbols`, `requiredCalls`, `thresholds`, `languages`, `failOnWarnings`, `maxBaselineAgeSeconds`, `maxDirtyFiles`). |
-| `kb.embeddings.enabled` | `boolean` | `false` | Enable vector embeddings for semantic search (requires Python + `sentence-transformers`; initialization failure is fatal). |
-| `kb.embeddings.model` | `string` | `'Qwen/Qwen3-Embedding-0.6B'` | HuggingFace model name compatible with `sentence-transformers`. |
-| `kb.embeddings.pythonBin` | `string` | `'python3'` | Path to the Python binary with `sentence-transformers` installed. |
-| `kb.server.maxRequestBytes` | `integer (≥1)` | `4194304` | Maximum buffered MCP POST body size (4 MiB). |
-| `kb.server.sessionIdleTimeoutMs` | `integer (≥0)` | `600000` | Evict idle MCP sessions after this duration (`0` disables expiry). |
-| `kb.server.sessionSweepIntervalMs` | `integer (≥0)` | `30000` | Idle-session scan interval (`0` disables scanning). |
-| `kb.server.maxSessions` | `integer (≥1)` | `max(256, maxParallelAgents × 32)` | Maximum retained MCP sessions (`256` schema default when `server` is specified). |
-| `kb.server.stopTimeoutMs` | `integer (≥1)` | `5000` | Shutdown timeout for sessions and the HTTP server. |
 
 **Trust boundary & KB certification:**
 
-- `migration.config.json` is the trusted operator boundary for `source.languages`, source globs, validation rules, and execution grants; a repository-owned `.lore.config` cannot widen scope or authorize execution.
+- `migration.config.json` is the trusted operator boundary for `source.languages`, source globs, and execution grants; a repository-owned `.lore.config` cannot widen scope or authorize execution.
 - Secondary execution grants (`allowBuildExecution`, `allowCustomIndexerCommands`, `allowAutoInstall`) do not authorize spawning an indexer process on their own — `allowSubprocessExecution` must also be `true`.
-- Certified KBs carry an AAMF **v3 fingerprint** (`aamf_index_fingerprint_v3`) over the Lore version, source content and Git revision, walker/scope selection, validation requirements, embeddings, execution policy, compilation database, and compiler/indexer executable identities.
-- Matching KBs are revalidated with the exact same walker, branch, scope, and policy before reuse. Rebuilds run in a candidate database and are atomically promoted only after certification passes, preserving the previous valid KB on failure (even when `kb.reuse` is `false`).
+- Certified KBs carry an AAMF **v3 fingerprint** (`aamf_index_fingerprint_v3`) over the Lore version, source content and Git revision, walker/scope selection, migration-grade validation policy, execution policy, compilation database, and compiler/indexer executable identities.
+- Matching KBs are revalidated with the exact same walker, branch, scope, and migration-grade policy before reuse. Rebuilds run in a candidate database and are atomically promoted only after certification passes, preserving the previous valid KB on failure (even when `kb.reuse` is `false`).
 - Git revision checks apply to repository roots (including worktrees and submodules) and committed subtrees; extracted, untracked, or ignored source directories are still content-fingerprinted without inheriting an enclosing repo's `HEAD`.
 
 #### Execution (`execution`)
@@ -312,17 +255,15 @@ Runtime concurrency, retry budgets, command timeouts, and token budgets.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `execution.maxParallelAgents` | `integer (≥1)` | `3` | Maximum concurrent agent subprocesses. |
-| `execution.buildConcurrency` | `integer (0–10)` | `1` | Max concurrent build/test/format/lint commands per output path (`0` = `maxParallelAgents`). |
-| `execution.maxE2eSuiteConcurrency` | `integer (1–10)` | `maxParallelAgents` | Max concurrent `test-writer` suites during Phase 6 E2E fan-out. |
+| `execution.maxParallelAgents` | `integer (≥1)` | `3` | Maximum concurrent agent subprocesses (including Phase 6 E2E suite fan-out). Build/test commands serialize per output path (`pLimit(1)`). |
 | `execution.maxRetriesPerTask` | `integer (1–10)` | `3` | Agent-level retry attempts before escalating to `parity-failure-resolver`. |
 | `execution.commandInfraRetries` | `integer (0–10)` | `3` | Max retries for command infrastructure failures (file locks, OOM, disk-full, network, timeout, permissions) without consuming `maxRetriesPerTask`. |
-| `execution.commandTimeout` | `integer (≥0)` | `300000` | Timeout in ms for build, test, format, and lint commands (`0` = fall back to `agent.timeout`). |
+| `execution.commandTimeout` | `integer (≥0)` | `300000` | Timeout in ms for build, test, format, lint, and oracle commands (`0` = fall back to `agent.timeout`). |
 | `execution.tokenBudget` | `integer` | — | Total token budget across all invocations; enforced at inter-phase budget gates. |
 
 #### Pipeline (`pipeline`)
 
-Phase-specific policies and optional phase toggles across Phases 1–7.
+Phase-specific policies and optional phase toggles across Phases 1–7. Phase 4 always enforces strict parity gates, halts on task/epoch exhaustion, keeps `parity-verifier` non-executing, writes unit tests per task, and schedules epochs bottom-up by compilation-unit DAG layer with compilation-unit closure enabled.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -330,24 +271,17 @@ Phase-specific policies and optional phase toggles across Phases 1–7.
 | `pipeline.interfaceContracts.enabled` | `boolean` | `false` | Enable optional Phase 3.5 compiled per-unit target interface contracts (`interface-contract-designer`) after target scaffolding. |
 | `pipeline.migration.epochs.levelsPerSync` | `integer (1–10)` | `2` | Topological levels merged per ready-DAG epoch (`1` for per-level barriers). |
 | `pipeline.migration.epochs.testEveryNEpochs` | `integer (≥1)` | `2` | Run full test command every N epochs (`1` to test every epoch; final epoch always runs tests). |
-| `pipeline.migration.epochs.preferCompilationUnitClosure` | `boolean` | `true` | Expand epoch boundaries to keep compilation units intact when dependency order allows. |
-| `pipeline.migration.epochs.respectCompilationUnitOrder` | `boolean` | `true` | Schedule epochs bottom-up by compilation-unit DAG layer when `compilation-units.json` is present. |
 | `pipeline.migration.epochs.maxConvergenceIterations` | `integer (≥0)` | `3` | Max validation/fix cycles per epoch before halting (`0` = unlimited). |
-| `pipeline.migration.qualityPolicy` | `'strict' \| 'advisory'` | `'strict'` | Phase 4 intermediate quality gate policy (`strict` enforces recovery/blocking; `advisory` logs warnings and defers). Final verification gates in Phases 5–7 are always mandatory. |
-| `pipeline.migration.onTaskExhaustion` | `'halt' \| 'quarantine'` | `'halt'` | Phase 4 exhaustion policy: `'halt'` fails fast; `'quarantine'` rolls back and quarantines failing tasks + transitive dependents, continues unaffected work, and finishes with `status: 'partial'` (`success: false`) plus a handoff report. |
-| `pipeline.migration.testWriterScope` | `'per-task' \| 'per-unit'` | `'per-task'` | Granularity of Phase 4 `test-writer` invocations. |
-| `pipeline.migration.parityVerifierExecute` | `boolean` | `false` | Whether `parity-verifier` is granted shell execution (`execute` capability). |
-| `pipeline.migration.minorRepass` | `boolean` | `false` | Run an extra `code-migrator` pass for tasks that pass parity with only minor issues. |
 | `pipeline.finalParity.maxIterations` | `integer (≥0)` | `3` | Max Phase 5 final parity check-and-fix iterations before failing convergence (`0` = unlimited). |
 | `pipeline.idiomaticRefactor.enabled` | `boolean` | `false` | Enable optional Phase 7 idiomatic review, planning, and refactoring. |
 | `pipeline.idiomaticRefactor.maxIterations` | `integer (≥0)` | `2` | Maximum review-plan-refactor cycles (`0` = unlimited). |
 
 #### Environment (`environment`)
 
+AAMF resolves login shell `$PATH` via `$SHELL` (falling back to `/bin/sh`) automatically.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `environment.inheritShellPath` | `boolean` | `true` | Resolve `$PATH` from a login shell at startup. |
-| `environment.shell` | `string` | `$SHELL` or `/bin/sh` | Shell binary used for login-`$PATH` resolution. |
 | `environment.extraPath` | `string[]` | `[]` | Directories prepended to `$PATH` for agent and build/test subprocesses (supports `~` expansion; takes priority over login shell `$PATH`). |
 
 ---
@@ -369,9 +303,6 @@ npx aamf migrate -c migration.config.json \
 # Show current migration status
 npx aamf status -c migration.config.json
 
-# Preview or explicitly apply a safe Phase 4 suffix epoch cutover (verified boundary only)
-npx aamf cutover-epochs -c migration.config.json [--apply] [--json]
-
 # Reset checkpoint execution state (never deletes source, target, or artifact files)
 npx aamf reset -c migration.config.json [--phase <0-8>]
 ```
@@ -392,7 +323,7 @@ Every AAMF migration runs natively on Git with the ready-DAG epoch scheduler. Th
 
 `aamf status -c migration.config.json` prints the actual branch. Inspect it with `git log <branch>`, `git show <branch>:<path>` or `git worktree add --detach <review-directory> <verified-commit>`. **Do not check out, move or delete the reserved branch during the run.** Your existing branch, index and working files stay yours. When the run finishes you can merge or push the verified branch yourself.
 
-`--resume=integrated` (the default) replays Git receipts that landed before the Cadre checkpoint. Saved generations with matching inputs can skip generation, but never skip required checks. A retry can save different output without replacing the first attempt. Only the managed Git tree—not ignored worker scratch—is passed to parity. A successful `--resume=epoch --stop-at-boundary` abandons the current generation, including its eligibility and cache entries, without moving the verified branch. A stale worker cannot publish into the replacement generation. `reset` and `--from-phase` are refused for a bound native run; use a new project for a fresh plan.
+`--resume=integrated` (the default) replays Git receipts that landed before the Cadre checkpoint. Saved generations with matching inputs can skip generation, but never skip required checks. A retry can save different output without replacing the first attempt. Only the managed Git tree—not ignored worker scratch—is passed to parity. `--resume=epoch` abandons the current open epoch generation without moving the verified branch and replays the epoch cleanly from the last verified boundary. A stale worker cannot publish into the replacement generation. `reset` and `--from-phase` are refused for a bound native run; use a new project for a fresh plan.
 
 For backup, stop the runtime and preserve **both** the target Git repository (objects, private `refs/aamf/runs/…`, delivery branch and worktree metadata) **and** the matching `.aamf/migration/<project>` directory (Cadre checkpoints, journals, plan and locator). Pushing the delivery branch or making a normal clone preserves deliverables, **not** task-level resume. Native state is bound to the original target/repository identity; a relocated clone is not a supported resume target.
 
@@ -400,27 +331,11 @@ Native Copilot and Claude Code subprocesses and commands that run target code ne
 
 Native target commands do not execute a login shell to discover tools. Set `environment.extraPath` to the required tool directories (`~` is supported). If Git reports a persistent ref lock, AAMF stops without removing it; check for another Git process before investigating a stale lock.
 
-### Change scheduling for an existing Phase 4 run
+### Ready-DAG validation and recovery
 
 In enforced Phase 4 parity checks, a migrator can return `needs-review` with an `ownershipBlocker` when a contracted entry point requires a change to its read-only facade. Independent verification checks the claim. Only a scoped resolver may edit the declared facade and named, previously integrated same-unit implementation files; migrators and inline retries never receive that grant. Ready-DAG repair runs privately on a pinned base, after matching the verifier's blocker to the migrator's handoff and checking the migrator's own diff. It requires a configured unit or target test, an unchanged tested tree, and full independent parity. Its actual repair paths may be promoted only on that same base with affected prior contracts revalidated. An unauthorized edit, self-waiver, failed test, or unresolved blocker does not pass.
 
-Ordinary resume checks the frozen execution settings, including parallelism, retry and convergence limits, test cadence, test-writer scope, quality policy, validation commands, migration policy, language pack overrides, and the task-ID → verifier SHA-256 registration. Changing the registration order or moving the same pinned verifier bytes is safe; removing or replacing a binding is not. An explicit cutover may change registrations **only for tasks in the untouched suffix**. Use the following sequence **only on your intended run/target**:
-
-```bash
-# Stop the existing process, then use the original config. This discards the
-# unverified open epoch, never verified epochs, and dispatches no new work.
-npx aamf migrate -c original.config.json --resume=epoch --stop-at-boundary
-
-# Keep project/source/target identity unchanged; edit a second config in the
-# same directory. Preview is read-only. Apply holds both run and target locks.
-npx aamf cutover-epochs -c new.config.json --json
-npx aamf cutover-epochs -c new.config.json --apply
-npx aamf migrate -c new.config.json --resume
-```
-
-If already at a verified, released boundary, skip the first command. Rewind-only recovery finishes an accepted transaction before considering rollback. Unreadable journals, inconsistent checkpoint proofs or an unknown target identity block cutover.
-
-An upstream quarantine remains an eligibility constraint when replanning: a dependent task may be blocked before its epoch ever starts. Only recorded execution/completion evidence or the open-epoch state marks that epoch as touched. Journal updates are prepared separately; only the installed `.json` is authoritative.
+Ordinary resume checks the frozen execution settings, including parallelism, retry and convergence limits, test cadence, validation commands, migration policy, language pack overrides, and the task-ID → verifier SHA-256 registration. Changing the registration order or moving the same pinned verifier bytes is safe; removing or replacing a binding is not.
 
 Ready-DAG workers compose changes, wire modules, and validate immutable private worktrees concurrently. Only the final promotion and receipt/checkpoint operations have one writer per target, advancing private Git refs while leaving operator files untouched. If a sibling wins promotion, the losing candidate is recomposed and rechecked against the new head without rerunning its migrator just for losing the race. A receipt, not a finished worker, releases the task's dependents. Broad shared repairs remain exclusive.
 
@@ -436,7 +351,7 @@ At closure the runtime still runs its configured build, lint, test and applicabl
 |---------|----------|
 | **Config validation errors** | Verify field names and types against the schema reference above, or run `npx aamf migrate -c migration.config.json --dry-run`. |
 | **Missing CLI or target toolchain** | Run `npx aamf preflight -c migration.config.json --skip-index` and add missing binary directories to `environment.extraPath`. |
-| **Agent timeout** | Increase `agent.timeout` or set per-phase overrides in `agent.phaseTimeouts` (or `kb.indexTimeout` for Phase 0 indexing). |
+| **Agent timeout** | Increase `agent.timeout` (or `kb.indexTimeout` for Phase 0 indexing). |
 | **Build/test command hung** | Adjust `execution.commandTimeout` (separate from `agent.timeout`). |
 | **Budget exceeded** | Raise `execution.tokenBudget` and continue with `--resume`. |
 | **Active run lock error** | Confirm no other AAMF process is running against the same project or `target.outputPath`; stale locks from dead PIDs are cleaned up automatically on the same host. |

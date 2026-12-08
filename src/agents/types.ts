@@ -71,7 +71,6 @@ export type InvocationReason =
   | 'task-retry'
   | 'parity-recovery'
   | 'parity-recheck'
-  | 'minor-repass'
   | 'epoch-convergence'
   | 'contract-retry'
   | 'reproject-remediation';
@@ -90,10 +89,6 @@ export interface AgentInvocationExtensions {
   targetMcpConfig?: McpServerConfig;
   /** Path to the target KB SQLite database. */
   targetKbDbPath?: string;
-  /** Routing tier assigned by the model routing policy (undefined when routing is inactive). */
-  routingTier?: ModelTier;
-  /** Human-readable reason for the routing decision. */
-  routingReason?: string;
   /** Current attempt number (1-based), set by RetryExecutor or recovery loops. */
   attemptNumber?: number;
   /** Maximum attempts allowed, set by RetryExecutor or recovery loops. */
@@ -382,23 +377,6 @@ export type TerminalReasonCode =
   | 'parity-non-minor-exhausted'
   | 'command-recovery-exhausted';
 
-/** Why a Phase 4 task was quarantined under `pipeline.migration.onTaskExhaustion = 'quarantine'`. */
-export type QuarantineReason = 'exhausted' | 'upstream-quarantined';
-
-/** Persisted record for a Phase 4 task quarantined during graceful degradation. */
-export interface QuarantinedTaskRecord {
-  /** Quarantined task identifier. */
-  taskId: string;
-  /** Whether the task itself exhausted retries/recovery or was skipped due to an upstream quarantine. */
-  reason: QuarantineReason;
-  /** Root-cause task identifier that triggered quarantine (equals `taskId` when `reason === 'exhausted'`). */
-  rootCauseTaskId: string;
-  /** Concise failure or skip summary for operator handoff. */
-  summary: string;
-  /** ISO-8601 timestamp when the task was quarantined. */
-  quarantinedAt: string;
-}
-
 // ─── E2E Suite Briefs ────────────────────────────────────────────────────────
 
 /**
@@ -542,11 +520,11 @@ export interface CompilationUnit {
  * Aggregate result of an entire migration run across all phases.
  */
 export interface MigrationResult {
-  /** Whether every phase completed successfully without quarantined or blocked tasks. */
+  /** Whether every phase completed successfully without blocked tasks. */
   success: boolean;
 
-  /** Terminal runtime state, including partial completion (quarantined tasks) and cancellation. */
-  status?: 'completed' | 'partial' | 'failed' | 'cancelled' | 'timed-out' | 'paused-at-boundary';
+  /** Terminal runtime state. */
+  status?: 'completed' | 'failed' | 'cancelled' | 'timed-out';
 
   /** Name of the project that was migrated. */
   projectName: string;
@@ -570,11 +548,8 @@ export interface MigrationResult {
   /** Task IDs that failed after exhausting retry/recovery attempts. */
   failedTasks: string[];
 
-  /** Task IDs that could not run due to unmet dependencies (including quarantined tasks). */
+  /** Task IDs that could not run due to unmet dependencies. */
   blockedTasks: string[];
-
-  /** Detailed records for tasks quarantined during Phase 4 graceful degradation. */
-  quarantinedTasks?: QuarantinedTaskRecord[];
 
   /** Sum of all session durations (in milliseconds) across all resume runs. */
   cumulativeDuration?: number;
@@ -682,12 +657,6 @@ export interface InvocationMetric {
   cacheWriteTokens?: number;
   /** Estimated premium requests consumed (Copilot only), if available. */
   premiumRequests?: number;
-  /** Model routing tier assigned to this invocation. */
-  routingTier?: ModelTier;
-  /** Human-readable reason for the routing decision. */
-  routingReason?: string;
-  /** Incremental cost (USD) attributed to model escalation. */
-  escalationCostUsd?: number;
   /** Source used for the authoritative token count. */
   tokenUsageSource?: AgentResultExtensions['tokenUsageSource'];
   /** SHA-256 digest of the stable scenario instructions. */
@@ -712,27 +681,6 @@ export interface InvocationMetric {
   effectiveEffort?: string;
   /** Effective context tier reported by the backend session. */
   contextTier?: string;
-}
-
-// ─── Model Routing ───────────────────────────────────────────────────────────
-
-/** Tier assigned to a task by the model routing policy. */
-export type ModelTier = 'normal' | 'heavy' | 'critical';
-
-/**
- * The outcome of the model routing policy for a single invocation.
- */
-export interface RoutingDecision {
-  /** Computed tier for the task. */
-  tier: ModelTier;
-  /** Model identifier selected for the invocation. */
-  selectedModel: string;
-  /** Human-readable reason for the routing decision. */
-  reason: string;
-  /** Numeric complexity score (0–100) that drove the tier selection. */
-  score: number;
-  /** Whether the model was escalated from a lower tier (e.g. due to retries). */
-  escalated: boolean;
 }
 
 // ─── Task Details ────────────────────────────────────────────────────────────

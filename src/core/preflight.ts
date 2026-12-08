@@ -21,7 +21,7 @@ import type { MigrationConfig } from '../config/schema.js';
 import type { MigrationFlowContext } from '../flow/context.js';
 import { resolveKbIndexInputs } from '../flow/steps/kb-fingerprint.js';
 import { buildKbIndex, buildKbValidationOptions } from '../flow/steps/kb-indexing.js';
-import { AVG_TOKENS_PER_TASK, RETRY_OVERHEAD_MULTIPLIER, RoutingBudgetTracker } from '../flow/steps/model-routing.js';
+import { AVG_TOKENS_PER_TASK, RETRY_OVERHEAD_MULTIPLIER } from '../flow/steps/model-routing.js';
 import {
   computeDagMetrics as computeSharedDagMetrics,
   stripSccInternalDependencies,
@@ -469,7 +469,6 @@ async function defaultRunPhase0And1(
     logger,
     peakConcurrency: 0,
     parityResults: new Map(),
-    routingBudget: new RoutingBudgetTracker(),
   } as unknown as MigrationFlowContext;
 
   const flowExecCtx = {
@@ -497,11 +496,6 @@ async function defaultRunPhase0And1(
     preflightCtx.kbServer = undefined;
     if (server) {
       await server.stop().catch(() => {});
-    }
-    const embedder = preflightCtx.embedder;
-    preflightCtx.embedder = undefined;
-    if (embedder) {
-      await embedder.dispose().catch(() => {});
     }
   }
 

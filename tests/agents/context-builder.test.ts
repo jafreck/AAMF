@@ -169,11 +169,11 @@ describe('ContextBuilder', () => {
   // ─── Per-Agent File Routing ────────────────────────────────────────
 
   describe('Per-Agent File Routing', () => {
-    it('should route knowledge-builder to source, output to KB dir', async () => {
-      const { contextPath } = await builder.buildContext('knowledge-builder', 3);
+    it('should route knowledge-builder to dependency summary and output to KB dir', async () => {
+      const { contextPath } = await builder.buildContext('knowledge-builder', 2);
       const context = await readJson<AgentContext>(contextPath);
 
-      expect(context.inputFiles).toContain('/tmp/source');
+      expect(context.inputFiles).toContain(paths.dependencySummaryFile);
       expect(context.outputPath).toContain('knowledge-base');
       expect(context.payload?.dependencySummaryPath).toContain('dependency-summary.json');
     });
@@ -202,7 +202,6 @@ describe('ContextBuilder', () => {
       expect(strategy.epochControl).toEqual({
         levelsPerSync: 2,
         testEveryNEpochs: 2,
-        preferCompilationUnitClosure: true,
         maxConvergenceIterations: 3,
       });
       expect(strategy.buildCommand).toBeUndefined();
@@ -221,14 +220,12 @@ describe('ContextBuilder', () => {
         execution: {
           maxParallelAgents: 5,
           maxRetriesPerTask: 2,
-          buildConcurrency: 1,
           commandInfraRetries: 3,
         },
         pipeline: {
           maxLinesPerTask: 500,
           migration: {
-            qualityPolicy: 'strict' as const,
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 5 },
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 5 },
           },
         },
       });
@@ -243,7 +240,6 @@ describe('ContextBuilder', () => {
       expect(strategy.epochControl).toEqual({
         levelsPerSync: 1,
         testEveryNEpochs: 1,
-        preferCompilationUnitClosure: false,
         maxConvergenceIterations: 5,
       });
       expect(strategy.buildCommand).toBe('cargo build');
@@ -255,7 +251,7 @@ describe('ContextBuilder', () => {
       const config = createMockConfig({
         pipeline: {
           migration: {
-            epochs: { levelsPerSync: 2, testEveryNEpochs: 2, preferCompilationUnitClosure: true, maxConvergenceIterations: 0 },
+            epochs: { levelsPerSync: 2, testEveryNEpochs: 2, maxConvergenceIterations: 0 },
           },
         },
       });
@@ -267,7 +263,6 @@ describe('ContextBuilder', () => {
       expect(strategy.epochControl).toEqual({
         levelsPerSync: 2,
         testEveryNEpochs: 2,
-        preferCompilationUnitClosure: true,
         maxConvergenceIterations: 0,
       });
     });
@@ -1005,16 +1000,7 @@ describe('ContextBuilder', () => {
       expect(context).not.toHaveProperty('outputPath');
     });
 
-    it('should route knowledge-builder chunkScope and synthesisOnly payloads with scoped inputFiles', async () => {
-      const { contextPath: chunkPath } = await builder.buildContext('knowledge-builder', 2, 'kb-chunk-0', {
-        moduleGroups: [{ id: 'auth', files: ['src/auth.py'], lines: 500, symbolCount: 10 }],
-        chunkScope: { chunkId: 'kb-chunk-0', moduleIds: ['auth'], files: ['src/auth.py'] },
-      });
-      const chunkCtx = await readJson<AgentContext>(chunkPath);
-      expect(chunkCtx.inputFiles).toContain('/tmp/source/src/auth.py');
-      expect(chunkCtx.inputFiles).toContain(paths.dependencySummaryFile);
-      expect(chunkCtx.inputFiles).not.toContain('/tmp/source');
-
+    it('should route knowledge-builder synthesisOnly payloads with moduleDocs and dependencySummary', async () => {
       const { contextPath: synthPath } = await builder.buildContext('knowledge-builder', 2, 'kb-synthesis', {
         synthesisOnly: true,
         moduleDocs: ['/tmp/kb/modules/auth.md'],

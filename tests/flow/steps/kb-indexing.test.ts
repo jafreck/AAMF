@@ -177,11 +177,7 @@ function executionFor(env: FlowTestEnv) {
 }
 
 function migrationGradePolicy(env: FlowTestEnv) {
-  const configured = env.ctx.config.kb.validation;
-  const requiredGlobs = [...new Set([
-    ...(env.ctx.config.source.entryPoints ?? []),
-    ...(configured?.requiredGlobs ?? []),
-  ])];
+  const requiredGlobs = [...new Set(env.ctx.config.source.entryPoints ?? [])];
   return {
     profile: 'migration-grade',
     requireStructuralIndex: true,
@@ -189,13 +185,11 @@ function migrationGradePolicy(env: FlowTestEnv) {
     requireIndexerSuccess: true,
     requireProvenance: true,
     requireExecutedCompilerDiagnostics: true,
-    ...configured,
     includeGlobs: [...env.ctx.config.source.includePatterns],
     excludeGlobs: [...env.ctx.config.source.excludePatterns],
     thresholds: {
       minCallRefs: 1,
       maxSymbolLessFiles: 0,
-      ...configured?.thresholds,
     },
     ...(requiredGlobs.length > 0 ? { requiredGlobs } : {}),
   };
@@ -235,10 +229,6 @@ async function createKbHarness(overrides: Record<string, unknown> = {}): Promise
 
 async function fingerprintFor(env: FlowTestEnv): Promise<string> {
   const sourceRoot = join(env.tempDir, 'source');
-  const embeddings = env.ctx.config.kb.embeddings;
-  const embeddingModel = embeddings?.enabled
-    ? (embeddings.model ?? 'Qwen/Qwen3-Embedding-0.6B')
-    : undefined;
   const walkerConfig = walkerConfigFor(env);
   const scipScope = scipScopeFor(env);
   const lorePkgPath = resolve(dirname(fileURLToPath(import.meta.resolve('@jafreck/lore'))), '..', 'package.json');
@@ -248,7 +238,6 @@ async function fingerprintFor(env: FlowTestEnv): Promise<string> {
     sourceLanguage: env.ctx.config.source.language,
     sourceLanguages: scipScope.languages,
     scipScope,
-    embeddingModel,
     scip: true,
     lsp: false,
     execution: executionFor(env),
@@ -857,49 +846,6 @@ describe('buildKbIndex', () => {
     expect(lifecycleMocks.startKbServer).toHaveBeenCalledWith(env.ctx);
   });
 
-  it('initializes the configured embedding provider before serving a reused KB', async () => {
-    const env = await createKbHarness({
-      kb: {
-        reuse: true,
-        embeddings: { enabled: true, model: 'test/cache-model' },
-      },
-    });
-    await writeFile(env.ctx.paths.kbDbFile, 'existing-kb');
-    const expectedFingerprint = await fingerprintFor(env);
-    loreMocks.getLoreMeta.mockImplementation((_db, key) => {
-      if (key === 'aamf_index_fingerprint_v3') return expectedFingerprint;
-      if (key === 'embedding_model') return 'test/cache-model';
-      if (key === 'embedding_dims') return '768';
-      return undefined;
-    });
-
-    await expect(buildKbIndex(env.flowCtx)).resolves.toMatchObject({ success: true });
-
-    expect(loreMocks.providerConstructor).toHaveBeenCalledWith('test/cache-model');
-    expect(loreMocks.providerInit).toHaveBeenCalledOnce();
-    expect(env.ctx.embedder).toBeDefined();
-    expect(loreMocks.build).not.toHaveBeenCalled();
-    expect(lifecycleMocks.startKbServer).toHaveBeenCalledWith(env.ctx);
-  });
-
-  it('rebuilds a matching cache when configured embeddings were not persisted', async () => {
-    const env = await createKbHarness({
-      kb: {
-        reuse: true,
-        embeddings: { enabled: true, model: 'test/cache-model' },
-      },
-    });
-    await writeFile(env.ctx.paths.kbDbFile, 'existing-kb');
-    const expectedFingerprint = await fingerprintFor(env);
-    loreMocks.getLoreMeta.mockImplementation((_db, key) =>
-      key === 'aamf_index_fingerprint_v3' ? expectedFingerprint : undefined);
-
-    await expect(buildKbIndex(env.flowCtx)).resolves.toMatchObject({ success: true });
-
-    expect(loreMocks.build).toHaveBeenCalledOnce();
-    expect(loreMocks.validateIndex).toHaveBeenCalledOnce();
-  });
-
   it.each(['missing', 'v2'])('rebuilds a schema-compatible cache with a %s identity', async (identityKind) => {
     const env = await createKbHarness({ kb: { reuse: true } });
     await writeFile(env.ctx.paths.kbDbFile, 'legacy-kb');
@@ -1046,44 +992,25 @@ describe('buildKbIndex', () => {
       },
       target: { language: 'python' },
       kb: {
-        logLevel: 'info',
-        embeddings: { enabled: true, model: 'test/embedding-model' },
         execution: { allowSubprocessExecution: true },
-        validation: {
-          requiredSymbols: [
-            { name: 'create', path: 'lib/create.c', kind: 'function' },
-            { name: 'create_advanced', path: 'lib/create.c', kind: 'function' },
-          ],
-          requiredCalls: [{
-            caller: { name: 'create', path: 'lib/create.c', kind: 'function' },
-            callee: { name: 'create_advanced', path: 'lib/create.c', kind: 'function' },
-            resolutionMethod: 'scip_definition',
-          }],
-        },
       },
     });
     loreMocks.loadScipSettingsFromLoreConfig.mockReturnValue({
       scipScope: { languages: ['python'], includeGlobs: ['scripts/**'] },
     });
-    loreMocks.getLoreMeta.mockImplementation((_db, key) => {
-      if (key === 'embedding_model') return 'test/embedding-model';
-      if (key === 'embedding_dims') return '768';
-      return undefined;
-    });
 
     const result = await buildKbIndex(env.flowCtx);
 
     expect(result.success).toBe(true);
-    expect(loreMocks.providerConstructor).toHaveBeenCalledWith('test/embedding-model');
     expect(loreMocks.indexBuilderConstructor).toHaveBeenCalledWith(
       candidatePathFor(env),
       walkerConfigFor(env),
-      expect.objectContaining({ dims: 768 }),
+      undefined,
       {
         scip: true,
         scipScope: scipScopeFor(env),
         lsp: false,
-        embeddings: true,
+        embeddings: false,
         execution: executionFor(env),
         validation: migrationGradePolicy(env),
         pipelineTimeoutMs: 300_000,
@@ -1095,9 +1022,6 @@ describe('buildKbIndex', () => {
       'lib/**/*.{c,h}',
       'programs/**/*.{c,h}',
     ]);
-    expect(migrationGradePolicy(env).requiredCalls).toEqual([
-      expect.objectContaining({ resolutionMethod: 'scip_definition' }),
-    ]);
     expect(executionFor(env)).toMatchObject({
       allowSubprocessExecution: true,
       allowBuildExecution: false,
@@ -1106,7 +1030,7 @@ describe('buildKbIndex', () => {
       allowAutoInstall: false,
     });
     expect(loreMocks.initLogger).toHaveBeenCalledWith({
-      level: 20,
+      level: 10,
       logFile: env.ctx.paths.loreLogFile,
     });
     expect(loreMocks.setLoreMeta).toHaveBeenCalledWith(
@@ -1115,25 +1039,6 @@ describe('buildKbIndex', () => {
       expect.stringMatching(/^[a-f0-9]{64}$/),
     );
     expect(lifecycleMocks.startKbServer).toHaveBeenCalledOnce();
-  });
-
-  it('disposes a failed configured embedding provider and halts before indexing', async () => {
-    const env = await createKbHarness({
-      kb: {
-        embeddings: { enabled: true, model: 'broken/model' },
-      },
-    });
-    loreMocks.providerInit.mockRejectedValue('model unavailable');
-    loreMocks.providerDispose.mockRejectedValue(new Error('dispose failed'));
-
-    await expect(buildKbIndex(env.flowCtx)).rejects.toThrow(
-      'Embedding initialization failed for configured model broken/model: model unavailable',
-    );
-
-    expect(loreMocks.providerDispose).toHaveBeenCalledOnce();
-    expect(env.ctx.embedder).toBeUndefined();
-    expect(loreMocks.indexBuilderConstructor).not.toHaveBeenCalled();
-    expect(lifecycleMocks.startKbServer).not.toHaveBeenCalled();
   });
 
   it('rebuilds when a reusable database cannot be opened', async () => {

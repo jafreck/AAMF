@@ -1,6 +1,5 @@
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { loadConfig } from '../../src/config/loader.js';
 import { validateSourceAvailability } from '../../src/core/runtime.js';
@@ -41,15 +40,9 @@ export async function validateE2ePreflight(options: {
   }
 
   if (options.checkAgentCli !== false) {
-    const path = config.environment.inheritShellPath
-      ? await resolveLoginPath({
-          shell: config.environment.shell,
-          extraPath: config.environment.extraPath,
-        })
-      : [
-          ...(config.environment.extraPath ?? []).map(entry => entry.replace(/^~(?=\/|$)/, homedir())),
-          process.env.PATH ?? '',
-        ].filter(Boolean).join(delimiter);
+    const path = await resolveLoginPath({
+      extraPath: config.environment.extraPath,
+    });
     await assertExecutableOnPath(config.agent.cliCommand, path);
   }
   return config;

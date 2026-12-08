@@ -122,30 +122,19 @@ describe.runIf(runRequested)('zstd SCIP indexing and task graph', () => {
       includeGlobs: config.source.includePatterns,
       excludeGlobs: config.source.excludePatterns,
     };
-    const configuredValidation = config.kb.validation;
     const validationPolicy: IndexValidationPolicy = {
       profile: 'migration-grade',
       includeGlobs: config.source.includePatterns,
       excludeGlobs: config.source.excludePatterns,
-      requiredGlobs: [...new Set([
-        ...(config.source.entryPoints ?? []),
-        ...(configuredValidation?.requiredGlobs ?? []),
-      ])],
+      requiredGlobs: [...new Set(config.source.entryPoints ?? [])],
       thresholds: {
         minCallRefs: 1,
         maxSymbolLessFiles: 0,
-        ...configuredValidation?.thresholds,
       },
       requireStructuralIndex: true,
       requireValidSpans: true,
       requireIndexerSuccess: true,
       requireProvenance: true,
-      requiredSymbols: configuredValidation?.requiredSymbols,
-      requiredCalls: configuredValidation?.requiredCalls,
-      languages: configuredValidation?.languages,
-      failOnWarnings: configuredValidation?.failOnWarnings,
-      maxBaselineAgeSeconds: configuredValidation?.maxBaselineAgeSeconds,
-      maxDirtyFiles: configuredValidation?.maxDirtyFiles,
     };
     const report = validateIndex(dbPath, {
       rootDir: sourceRoot,

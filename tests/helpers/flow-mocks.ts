@@ -21,7 +21,6 @@ import { ContextBuilder } from '../../src/agents/context-builder.js';
 import { ensureDir } from '../../src/util/fs.js';
 import { NativeGitRun } from '../../src/core/native-git-run.js';
 import { TargetChangeSetManager } from '../../src/core/target-change-set.js';
-import { RoutingBudgetTracker } from '../../src/flow/steps/model-routing.js';
 import {
   createMockConfig,
   createMockLauncher,
@@ -331,10 +330,8 @@ export async function setupFlowTest(
     targetChanges,
     terminateActiveProcesses: async () => undefined,
     kbServer: undefined,
-    embedder: undefined,
     peakConcurrency: 0,
     parityResults: new Map(),
-    routingBudget: new RoutingBudgetTracker(),
     phase4Snapshot: undefined,
   };
 

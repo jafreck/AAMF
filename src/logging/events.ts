@@ -1,4 +1,4 @@
-import type { ModelTier, TerminalReasonCode } from '../agents/types.js';
+import type { TerminalReasonCode } from '../agents/types.js';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -46,5 +46,4 @@ export type RuntimeEvent =
   | { type: 'budget-exceeded'; usage: number; budget: number }
   | { type: 'migration-interrupted'; reason: string }
   | { type: 'metric-recorded'; invocationId: string }
-  | { type: 'model-routing-decision'; taskId: string; tier: ModelTier; selectedModel: string; reason: string; score: number }
   | { type: 'report-generated'; path: string };

@@ -139,7 +139,6 @@ export function createMockConfig(overrides?: MockConfigOverrides): MigrationConf
       runtime: 'copilot',
       cliCommand: 'copilot',
       timeout: 300_000,
-      invocationDelayMs: 0,
       ...(overrides?.agent ?? {}),
     },
     kb: {
@@ -148,7 +147,6 @@ export function createMockConfig(overrides?: MockConfigOverrides): MigrationConf
     execution: {
       maxParallelAgents: 3,
       maxRetriesPerTask: 3,
-      buildConcurrency: 1,
       commandInfraRetries: 3,
       ...(overrides?.execution ?? {}),
     },
@@ -157,7 +155,6 @@ export function createMockConfig(overrides?: MockConfigOverrides): MigrationConf
       ...(overrides?.pipeline ?? {}),
     },
     environment: {
-      inheritShellPath: false,
       extraPath: [],
       ...(overrides?.environment ?? {}),
     },

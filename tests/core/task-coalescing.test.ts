@@ -757,8 +757,6 @@ describe('Phase 3.5 -> Post-Contract Coalescing -> Schedule Report integration',
           epochs: {
             levelsPerSync: 2,
             testEveryNEpochs: 1,
-            preferCompilationUnitClosure: false,
-            respectCompilationUnitOrder: true,
             maxConvergenceIterations: 1,
           },
         },

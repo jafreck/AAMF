@@ -303,7 +303,6 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
         epochControl: {
           levelsPerSync: 1,
           testEveryNEpochs: 1,
-          preferCompilationUnitClosure: false,
           maxConvergenceIterations: 2,
         },
       });
@@ -446,127 +445,6 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
   );
 
   it(
-    'runs onTaskExhaustion: quarantine end-to-end with real Git rollback, transitive dependent skipping, partial status, and handoff report',
-    async ({ scenario }) => {
-      const fixture = await scenario.createFixture({
-        projectName: 'sim-quarantine-e2e',
-        executionMode: 'per-task',
-        maxParallelAgents: 1,
-        maxRetriesPerTask: 1,
-        git: true,
-        idiomaticRefactor: false,
-        withOracle: false,
-        withLint: true,
-        onTaskExhaustion: 'quarantine',
-      });
-
-      await initTargetGitRepo(fixture.targetDir);
-
-      let parityTaskId: string | undefined;
-
-      const launcher = new CompiledScriptedLauncher({
-        beforeComplete: async (invocation, context) => {
-          const sourceFiles = (context.payload?.sourceFiles ?? []) as string[];
-          if (
-            invocation.phase === 4 &&
-            invocation.agent === 'code-migrator' &&
-            sourceFiles.some(sf => sf.replace(/\\/g, '/').endsWith('core/parity.py'))
-          ) {
-            parityTaskId = invocation.workItemId;
-            const targetRoot = context.config.target.outputPath;
-            // Write dirty candidate content in worker workspace before failing.
-            await mkdir(join(targetRoot, 'packages/core/src/core'), { recursive: true });
-            await writeFile(join(targetRoot, 'packages/core/src/core/parity.ts'), 'export const dirtyCorruptedAttempt = true;\n', 'utf-8');
-          }
-        },
-        fail: (invocation, context) => {
-          const sourceFiles = (context.payload?.sourceFiles ?? []) as string[];
-          const isParityTask =
-            (parityTaskId && invocation.workItemId === parityTaskId) ||
-            sourceFiles.some(sf => sf.replace(/\\/g, '/').endsWith('core/parity.py'));
-          if (
-            invocation.phase === 4 &&
-            isParityTask &&
-            (invocation.agent === 'code-migrator' || invocation.agent === 'parity-failure-resolver')
-          ) {
-            return 'injected terminal failure on core/parity.py task';
-          }
-          return undefined;
-        },
-        customWrite: async (invocation, context) => {
-          // In Phase 6, target E2E suite exercises the surviving independent `bounds` module.
-          if (invocation.phase === 6 && invocation.agent === 'test-writer') {
-            const suiteBrief = context.payload?.e2eSuiteBrief as { outputLocation?: string } | undefined;
-            if (suiteBrief?.outputLocation) {
-              const targetRoot = context.config.target.outputPath;
-              const e2ePath = join(targetRoot, suiteBrief.outputLocation);
-              await mkdir(join(targetRoot, 'tests/e2e'), { recursive: true });
-              await writeFile(
-                e2ePath,
-                [
-                  "import test from 'node:test';",
-                  "import assert from 'node:assert/strict';",
-                  "import { clamp } from '../../packages/core/dist/core/bounds.js';",
-                  '',
-                  "test('surviving independent bounds module works', () => {",
-                  '  assert.equal(clamp(42, 0, 20), 20);',
-                  '});',
-                  '',
-                ].join('\n'),
-                'utf-8',
-              );
-              return [e2ePath];
-            }
-          }
-          return undefined;
-        },
-      });
-
-      const runtime = scenario.createRuntime({ createAgentLauncher: () => launcher });
-      await runtime.initialize({ configPath: fixture.configPath, logLevel: 'error', silentConsole: true });
-      const result = await runtime.run();
-
-      // 1. Critical safety invariant: partial completion MUST NEVER report completed / success: true.
-      expect(result.status).toBe('partial');
-      expect(result.success).toBe(false);
-      expect(parityTaskId).toBeDefined();
-
-      // 2. Failing task rolled back cleanly and operator + verified branch are clean.
-      const { controlDir, verifiedRef } = await inspectVerifiedControlDir(fixture);
-      expect(await gitExec(fixture.targetDir, 'status', '--porcelain')).toBe('');
-      expect(await fileExists(join(controlDir, 'packages/core/src/core/parity.ts'))).toBe(false);
-
-      // 3. Root-cause task and all transitive dependents recorded in quarantinedTasks.
-      const quarantined = result.quarantinedTasks ?? [];
-      const rootQuarantined = quarantined.filter(q => q.reason === 'exhausted');
-      const upstreamQuarantined = quarantined.filter(q => q.reason === 'upstream-quarantined');
-      expect(rootQuarantined.map(q => q.taskId)).toEqual([parityTaskId]);
-      expect(upstreamQuarantined.length).toBeGreaterThanOrEqual(2);
-      for (const dep of upstreamQuarantined) {
-        expect(dep.rootCauseTaskId).toBe(parityTaskId);
-      }
-
-      // 4. Independent task (`core/bounds.py`) still migrated, compiled, tested, and committed cleanly on verifiedRef.
-      expect(await fileExists(join(controlDir, 'packages/core/src/core/bounds.ts'))).toBe(true);
-      const gitLog = await gitExec(fixture.targetDir, 'log', '--oneline', verifiedRef);
-      expect(gitLog.split('\n').length).toBeGreaterThanOrEqual(3);
-
-      // 5. Generated observability report (reports/observability/index.md) contains
-      //    Quarantined Tasks / Human Handoff naming root cause + skipped deps.
-      const paths = buildRuntimePaths(fixture.root, fixture.projectName);
-      const reportPath = join(paths.reportsObservabilityDir, 'index.md');
-      expect(await fileExists(reportPath)).toBe(true);
-      const reportMd = await readFile(reportPath, 'utf-8');
-      expect(reportMd).toContain('## Quarantined Tasks / Human Handoff');
-      expect(reportMd).toContain(parityTaskId!);
-      for (const dep of upstreamQuarantined) {
-        expect(reportMd).toContain(dep.taskId);
-      }
-    },
-    120_000,
-  );
-
-  it(
     'recovers and commits a sync-epoch on the final allowed convergence iteration with diagnostic task narrowing',
     async ({ scenario }) => {
       const fixture = await scenario.createFixture({
@@ -581,7 +459,6 @@ describe.concurrent('compiled-target multi-unit deterministic simulation', () =>
         epochControl: {
           levelsPerSync: 1,
           testEveryNEpochs: 1,
-          preferCompilationUnitClosure: false,
           maxConvergenceIterations: 1,
         },
       });

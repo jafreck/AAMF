@@ -63,8 +63,6 @@ export interface Phase4ScheduleReport {
   epochControl: {
     levelsPerSync: number;
     testEveryNEpochs: number;
-    preferCompilationUnitClosure: boolean;
-    respectCompilationUnitOrder: boolean;
   };
   taskGraph: {
     taskCount: number;
@@ -113,8 +111,6 @@ export interface BuildScheduleReportOptions {
   epochControl: {
     levelsPerSync: number;
     testEveryNEpochs: number;
-    preferCompilationUnitClosure: boolean;
-    respectCompilationUnitOrder: boolean;
   };
   generatedAt?: string;
 }
@@ -248,9 +244,7 @@ export function buildPhase4ScheduleReport(
     const epochs = computeEpochs(
       sortedTasks,
       options.epochControl.levelsPerSync,
-      options.epochControl.preferCompilationUnitClosure,
       compilationUnits,
-      options.epochControl.respectCompilationUnitOrder,
     );
 
     epochSummaries = epochs.map(epoch => {
@@ -355,7 +349,7 @@ export function renderPhase4ScheduleReportMarkdown(report: Phase4ScheduleReport)
     `| Singleton stages | ${report.schedule.singletonStageCount}/${report.schedule.stageCount} (${report.schedule.singletonStagePct}% of stages; ${report.schedule.tasksInSingletonStagesPct}% of tasks) |`,
     `| Max / effective / avg stage width | ${report.schedule.maxStageWidth} / ${report.schedule.effectiveMaxStageWidth} / ${report.schedule.avgStageWidth} |`,
     `| Tasks with empty \`targetFiles\` (forced exclusive) | ${report.taskGraph.unknownTargetFileTaskCount} |`,
-    `| \`epochControl\` | \`levelsPerSync=${report.epochControl.levelsPerSync}, testEveryNEpochs=${report.epochControl.testEveryNEpochs}, preferCompilationUnitClosure=${report.epochControl.preferCompilationUnitClosure}, respectCompilationUnitOrder=${report.epochControl.respectCompilationUnitOrder}\` |`,
+    `| \`epochControl\` | \`levelsPerSync=${report.epochControl.levelsPerSync}, testEveryNEpochs=${report.epochControl.testEveryNEpochs}\` |`,
     '',
   ];
 
@@ -407,7 +401,7 @@ export function renderPhase4ScheduleReportMarkdown(report: Phase4ScheduleReport)
     '- Check **effective generation-stage widths** and singleton-stage share, not just raw task-DAG width or `maxParallelAgents`.',
     '- Inspect target-file hotspots with high `Same-Level Conflicts` or many claiming tasks; consider splitting responsibilities or refining guidance if avoidable.',
     '- Confirm Phase 3.5 interface contracts compile cleanly and foundational types have clear ownership.',
-    '- Keep `respectCompilationUnitOrder`, `interfaceContracts`, and epoch validation enabled; adjust `epochControl` only after unit boundaries and ownership are sound.',
+    '- Keep `interfaceContracts` and epoch validation enabled; adjust `epochControl` only after unit boundaries and ownership are sound.',
     '',
   );
 
@@ -458,8 +452,6 @@ export async function runPhase3ScheduleReport(
     epochControl: {
       levelsPerSync: epochCfg?.levelsPerSync ?? 2,
       testEveryNEpochs: epochCfg?.testEveryNEpochs ?? 2,
-      preferCompilationUnitClosure: epochCfg?.preferCompilationUnitClosure ?? true,
-      respectCompilationUnitOrder: epochCfg?.respectCompilationUnitOrder ?? true,
     },
   });
 

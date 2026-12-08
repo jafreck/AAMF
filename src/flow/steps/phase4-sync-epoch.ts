@@ -1,7 +1,6 @@
 /**
  * Phase 4 sync-epoch execution mode: epoch scheduling with compilation-unit
- * closure, epoch validation, exclusive post-quiescence minor repasses,
- * convergence loop, and transaction lifecycle.
+ * ordering & closure, epoch validation, convergence loop, and transaction lifecycle.
  */
 
 import {
@@ -18,7 +17,7 @@ import type { CompilationUnit, MigrationTask, PriorRecoveryAttempt, RemediationC
 import { computeTopologicalLayers } from '../../execution/task-graph.js';
 import { computeEpochPlanFingerprint, resolveCheckpointFlowId } from '../../core/checkpoint.js';
 import { IsolatedWorkspaceManager } from '../../core/isolated-workspace.js';
-import { replayGitEpoch, rewindGitEpoch } from '../../core/native-epoch-recovery.js';
+import { replayGitEpoch } from '../../core/native-epoch-recovery.js';
 import { checkedWorkerDelta, generationContext, reusableCandidateTree } from '../../core/git-task-candidate.js';
 import { filterSemanticChangedPaths, isDedicatedTestPath } from '../../core/production-diff.js';
 import {
@@ -48,11 +47,9 @@ import {
   assertBudgetAvailable,
   assertPhaseSuccess,
   buildRemediationContext,
-  checkBudget,
   checkParityResult,
   finalizeEpochTransaction,
   findCompletedCompilationUnits,
-  getQualityGateMode,
   loadCompilationUnits,
   raiseTerminalExhaustion,
   rebuildTargetIndexWithScip,
@@ -64,15 +61,11 @@ import { resolveUnitCommandTemplate, resolveUnitPackageName } from './unit-comma
 import {
   completePhase4Tasks,
   enforceParityGateOutcome,
-  extractPhase4FailureSummary,
-  isQuarantinablePhase4Error,
   isStubsTask,
-  quarantinePhase4Tasks,
   recoverEpochValidationFailure,
   resolveTaskCommand,
   rollbackScopeCandidate,
   runMigrateSubstep,
-  runMinorRepassSubstep,
   runParityRecheckAttempt,
   runParityResolveAttempt,
   runParitySubstep,
@@ -105,7 +98,6 @@ export interface Epoch {
 function computeEpochsForSlice(
   tasks: MigrationTask[],
   levelsPerSync: number,
-  preferCompilationUnitClosure: boolean,
   startEpochIndex: number,
   startLevelOffset: number,
 ): { epochs: Epoch[]; levelsUsed: number } {
@@ -133,7 +125,7 @@ function computeEpochsForSlice(
 
     let nextLevelIdx = endIdx;
 
-    if (preferCompilationUnitClosure && nextLevelIdx < levels.length) {
+    if (nextLevelIdx < levels.length) {
       const epochTaskIds = new Set(epochTasks.map(t => t.id));
       const epochUnits = new Set<string>();
       for (const t of epochTasks) {
@@ -197,26 +189,19 @@ function computeEpochsForSlice(
 /**
  * Group tasks into sync-epochs from topological levels.
  *
- * When `respectCompilationUnitOrder` is true and `compilationUnits` defines a
- * multi-layer unit DAG, tasks are partitioned bottom-up by compilation-unit
- * topological layer first so lower-layer units finish migrating, building, and
- * testing before dependent upper-layer units begin. Independent sibling units
- * within the same unit layer still execute in parallel.
- *
- * Per-level wave-barrier behavior is represented by:
- *   `levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false`.
+ * Always respects compilation-unit DAG layering (when `compilationUnits` defines
+ * a multi-layer unit DAG) and expands epoch boundaries to preserve compilation-unit
+ * closure whenever dependency order allows.
  */
 export function computeEpochs(
   tasks: MigrationTask[],
   levelsPerSync: number,
-  preferCompilationUnitClosure: boolean,
   compilationUnits?: readonly CompilationUnit[],
-  respectCompilationUnitOrder: boolean = true,
 ): Epoch[] {
   if (tasks.length === 0) return [];
 
-  if (!respectCompilationUnitOrder || !compilationUnits || compilationUnits.length <= 1) {
-    return computeEpochsForSlice(tasks, levelsPerSync, preferCompilationUnitClosure, 0, 0).epochs;
+  if (!compilationUnits || compilationUnits.length <= 1) {
+    return computeEpochsForSlice(tasks, levelsPerSync, 0, 0).epochs;
   }
 
   const unitLayerById = new Map<string, number>();
@@ -230,7 +215,7 @@ export function computeEpochs(
     }
   }
   if (unitLayers.length <= 1) {
-    return computeEpochsForSlice(tasks, levelsPerSync, preferCompilationUnitClosure, 0, 0).epochs;
+    return computeEpochsForSlice(tasks, levelsPerSync, 0, 0).epochs;
   }
 
   // Compute effective unit layer per task while preserving strict task-dependency
@@ -272,7 +257,6 @@ export function computeEpochs(
     const { epochs, levelsUsed } = computeEpochsForSlice(
       layerTasks,
       levelsPerSync,
-      preferCompilationUnitClosure,
       allEpochs.length,
       levelOffset,
     );
@@ -464,101 +448,22 @@ export async function runEpochValidation(
   return { success: true, ...(workspaceTestTreeOid ? { workspaceTestTreeOid } : {}) };
 }
 
-function hasFailedDependencyInSet(
-  taskId: string,
-  failedIds: ReadonlySet<string>,
-  taskById: ReadonlyMap<string, MigrationTask>,
-): boolean {
-  if (failedIds.size === 0) return false;
-  const visited = new Set<string>();
-  const stack = [...(taskById.get(taskId)?.dependencies ?? [])];
-  while (stack.length > 0) {
-    const depId = stack.pop()!;
-    if (failedIds.has(depId)) return true;
-    if (visited.has(depId)) continue;
-    visited.add(depId);
-    const depTask = taskById.get(depId);
-    if (depTask) {
-      for (const parentDep of depTask.dependencies) {
-        if (!visited.has(parentDep)) stack.push(parentDep);
-      }
-    }
-  }
-  return false;
-}
-
-function getActiveEpochTasks(
-  ctx: MigrationFlowContext,
-  epochTasks: MigrationTask[],
-): MigrationTask[] {
-  return epochTasks.filter(t => !ctx.checkpoint.isTaskQuarantined(t.id));
-}
-
 function isEpochAlreadyCompleted(
   ctx: MigrationFlowContext,
   epochTasks: MigrationTask[],
 ): boolean {
-  const active = getActiveEpochTasks(ctx, epochTasks);
-  if (active.length === 0) return false;
+  if (epochTasks.length === 0) return false;
   const completed = new Set(ctx.checkpoint.getState().completedTasks);
-  return active.every(t => completed.has(t.id));
+  return epochTasks.every(t => completed.has(t.id));
 }
 
 async function rollbackMultiBatchEpochToBaseline(
   ctx: MigrationFlowContext,
-  abandon = false,
 ): Promise<void> {
-  const state = ctx.checkpoint.getState();
   const native = ctx.targetChanges.nativeGit;
   const tip = await native.currentEpoch();
-  if (abandon && tip && state.openEpochRecovery) {
-    state.openEpochRecovery.eligibilityAtStart = { quarantined: structuredClone(state.quarantinedTasks ?? []),
-      failed: structuredClone(state.failedTasks), blocked: [...state.blockedTasks] };
-    await rewindGitEpoch(ctx.checkpoint, native, tip);
-  }
-  const point = (!abandon && tip) || await native.verified();
+  const point = tip ?? await native.verified();
   await ctx.targetChanges.materializeTreeToDirectory(point.tree, native.controlDir, point.commit);
-}
-
-const COMPLEXITY_RANK: Record<MigrationTask['complexity'], number> = {
-  simple: 0,
-  moderate: 1,
-  complex: 2,
-};
-
-function buildConsolidatedUnitTestTask(
-  activeUnitTasks: readonly MigrationTask[],
-  options: {
-    id: string;
-    unitLabel: string;
-    scopeDescription: string;
-  },
-): MigrationTask {
-  const representative = activeUnitTasks[0]!;
-  if (activeUnitTasks.length === 1) {
-    return representative;
-  }
-  const consolidatedTotalLines = activeUnitTasks.reduce(
-    (sum, t) => sum + (t.totalLines ?? (t.lineRange ? Math.max(0, t.lineRange.end - t.lineRange.start + 1) : 0)),
-    0,
-  );
-  return {
-    id: options.id,
-    name: `Unit tests for ${options.unitLabel} (${activeUnitTasks.map(t => t.id).join(', ')})`,
-    sourceFiles: [...new Set(activeUnitTasks.flatMap(t => t.sourceFiles))],
-    targetFiles: [...new Set(activeUnitTasks.flatMap(t => t.targetFiles))],
-    knowledgeBaseRef: [...new Set(activeUnitTasks.map(t => t.knowledgeBaseRef).filter(Boolean))].join(', '),
-    dependencies: [],
-    complexity: activeUnitTasks.reduce<MigrationTask['complexity']>(
-      (best, t) => COMPLEXITY_RANK[t.complexity] > COMPLEXITY_RANK[best] ? t.complexity : best,
-      'simple',
-    ),
-    ...(consolidatedTotalLines > 0 ? { totalLines: consolidatedTotalLines } : {}),
-    description: `Write unit tests for compilation unit "${options.unitLabel}" covering ${options.scopeDescription}: ${activeUnitTasks.map(t => t.id).join(', ')}`,
-    acceptanceCriteria: [...new Set(activeUnitTasks.flatMap(t => t.acceptanceCriteria))],
-    parityChecks: [...new Set(activeUnitTasks.flatMap(t => t.parityChecks))],
-    ...(representative.compilationUnit ? { compilationUnit: representative.compilationUnit } : {}),
-  };
 }
 
 /**
@@ -566,8 +471,8 @@ function buildConsolidatedUnitTestTask(
  *
  * Each epoch owns a bounded native-Git transaction lifecycle:
  *   budget gate + epoch start -> ready-DAG concurrent isolated worker tasks
- *   with single-writer integration -> quiesce -> chained per-task minor repasses ->
- *   build/lint convergence -> chained per-task test-writer -> optional test convergence ->
+ *   with single-writer integration -> quiesce -> build/lint convergence ->
+ *   chained per-task test-writer -> optional test convergence ->
  *   durable accept + verified branch publication -> target index & completion checkpoint -> release.
  */
 async function hasDurableIntegratedReceipt(
@@ -834,34 +739,10 @@ export function buildSyncEpochFlow(
       prospectiveCompleted,
     );
     const hasIncompleteTask = allEpochTasks.some(
-      t => !flowContext.checkpoint.isTaskQuarantined(t.id) && !prospectiveCompleted.has(t.id),
+      t => !prospectiveCompleted.has(t.id),
     );
     return { allUnitsComplete: !hasIncompleteTask, completingUnits };
   };
-  // Precompute compilation-unit completion boundaries across the full epoch plan
-  // for `testWriterScope === 'per-unit'`. Each named compilation unit runs
-  // `test-writer` once at the last epoch containing tasks for that unit; tasks
-  // without a `compilationUnit` fall back to the final epoch.
-  const perUnitNonStubTasks = new Map<string, MigrationTask[]>();
-  const perUnitFinalEpoch = new Map<string, number>();
-  for (let epochIdx = 0; epochIdx < epochs.length; epochIdx++) {
-    for (const task of epochs[epochIdx]!.tasks) {
-      const mapKey = task.compilationUnit !== undefined
-        ? `unit:${task.compilationUnit}`
-        : '__unassigned__';
-      if (task.compilationUnit !== undefined) {
-        perUnitFinalEpoch.set(mapKey, epochIdx);
-      }
-      if (!isStubsTask(task)) {
-        const list = perUnitNonStubTasks.get(mapKey) ?? [];
-        list.push(task);
-        perUnitNonStubTasks.set(mapKey, list);
-      }
-    }
-  }
-  if (perUnitNonStubTasks.has('__unassigned__') && epochs.length > 0) {
-    perUnitFinalEpoch.set('__unassigned__', epochs.length - 1);
-  }
   const skippedEpochs = new Set<number>();
   const resolvePlanFingerprint = (flowCtx: MigrationFlowContext): string => {
     const frozen = flowCtx.checkpoint.getState().frozenEpochPlan;
@@ -879,7 +760,7 @@ export function buildSyncEpochFlow(
 
   for (let e = 0; e < epochs.length; e++) {
     const epoch = epochs[e]!;
-    const settings = metadata?.prefixSettings?.[e] ?? metadata?.semanticSettings;
+    const settings = metadata?.semanticSettings;
     const configuredMaxConvergence = settings?.maxConvergenceIterations ?? epochConfig?.maxConvergenceIterations ?? 3;
     const maxConvergence = resolveLoopMaxIterations(configuredMaxConvergence, 3);
     const maxConvergenceLabel = configuredMaxConvergence === 0 ? 'unlimited' : String(configuredMaxConvergence);
@@ -889,20 +770,11 @@ export function buildSyncEpochFlow(
     const epochTaskIds = epochTasks.map(t => t.id);
     const epochTaskIdSet = new Set(epochTaskIds);
     const isLastEpoch = e === epochs.length - 1;
-    const testWriterScope = settings?.testWriterScope ?? ctx.config.pipeline.migration.testWriterScope;
-    const completingPerUnitEntries: Array<{ mapKey: string; unitTasks: MigrationTask[] }> =
-      testWriterScope === 'per-unit'
-        ? [...perUnitNonStubTasks.entries()]
-            .filter(([mapKey]) => perUnitFinalEpoch.get(mapKey) === e)
-            .map(([mapKey, unitTasks]) => ({ mapKey, unitTasks }))
-        : [];
-    const hasPerUnitTestsThisEpoch = testWriterScope === 'per-unit' && completingPerUnitEntries.length > 0;
     const isPeriodicTestEpoch = (e + 1) % testEveryN === 0;
-    const runTestsThisEpoch = isLastEpoch || isPeriodicTestEpoch || hasPerUnitTestsThisEpoch;
+    const runTestsThisEpoch = isLastEpoch || isPeriodicTestEpoch;
     // Periodic full-test epochs (when testEveryN > 1) and the final epoch always
-    // validate against the full workspace; other non-final epochs (including
-    // non-periodic per-unit completion epochs) may use unit-scoped build/test
-    // commands when tasks touch a strict subset of units.
+    // validate against the full workspace; other non-final epochs may use
+    // unit-scoped build/test commands when tasks touch a strict subset of units.
     const fullWorkspaceValidation = isLastEpoch || (testEveryN > 1 && isPeriodicTestEpoch);
     const needsWorkspaceRegression = async (flow: MigrationFlowContext) => {
       if (!flow.config.target.testCommand) return false;
@@ -923,7 +795,6 @@ export function buildSyncEpochFlow(
     const executionPrefix = `${SYNC_EPOCH_FLOW_ID}/epoch-${e}-`;
     const startId = `${idPrefix}-start`;
     const tasksId = `${idPrefix}-tasks`;
-    const minorRepassId = `${idPrefix}-minor-repass`;
     const syncEnterId = `${idPrefix}-sync-enter`;
     const convergenceId = `${idPrefix}-convergence`;
     const validateId = `${idPrefix}-validate`;
@@ -946,98 +817,29 @@ export function buildSyncEpochFlow(
         subflowKey: 'phase-4',
       };
     };
-    const failedInEpoch = new Map<string, string>();
-    let perUnitFinalizationSkipped = false;
-    const getCompletingPerUnitTasks = (flowContext: MigrationFlowContext): MigrationTask[] => {
-      if (completingPerUnitEntries.length === 0) return [];
-      const completed = new Set(flowContext.checkpoint.getState().completedTasks);
-      const seen = new Set<string>();
-      const result: MigrationTask[] = [];
-      for (const { unitTasks } of completingPerUnitEntries) {
-        for (const task of unitTasks) {
-          if (seen.has(task.id)) continue;
-          if (flowContext.checkpoint.isTaskQuarantined(task.id)) continue;
-          if (!epochTaskIdSet.has(task.id) && !completed.has(task.id)) continue;
-          seen.add(task.id);
-          result.push(task);
-        }
-      }
-      return result;
-    };
-    const getEpochTestValidationTasks = (flowContext: MigrationFlowContext): MigrationTask[] => {
-      const activeEpochTasks = getActiveEpochTasks(flowContext, epochTasks);
-      const completingUnitTasks = getCompletingPerUnitTasks(flowContext);
-      if (completingUnitTasks.length === 0) return activeEpochTasks;
-      const seen = new Set(activeEpochTasks.map(t => t.id));
-      const merged = [...activeEpochTasks];
-      for (const task of completingUnitTasks) {
-        if (!seen.has(task.id)) {
-          seen.add(task.id);
-          merged.push(task);
-        }
-      }
-      return merged;
-    };
     const isEpochSkipped = (flowContext: MigrationFlowContext): boolean =>
       skippedEpochs.has(e) ||
-      getActiveEpochTasks(flowContext, epochTasks).length === 0 ||
+      epochTasks.length === 0 ||
       isEpochAlreadyCompleted(flowContext, epochTasks);
-    const isPerUnitOnlyEpoch = (c: FlowExecutionContext<MigrationFlowContext>): boolean =>
-      !perUnitFinalizationSkipped &&
-      !isEpochAlreadyCompleted(c.context, epochTasks) &&
-      !c.context.checkpoint.hasCompletedExecution(makeEpochCompletionRef(c)) &&
-      getActiveEpochTasks(c.context, epochTasks).length === 0 &&
-      getCompletingPerUnitTasks(c.context).length > 0;
-    const ensureEpochTransactionForPerUnitTests = async (
-      c: FlowExecutionContext<MigrationFlowContext>,
-    ): Promise<void> => {
-      if (await c.context.targetChanges.has(targetChangeScope)) return;
-      assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `epoch ${e}`);
-      // All of this epoch's tasks were quarantined, but earlier members of the
-      // unit still need tested output. Seal that work from a clean generation.
-      await replayGitEpoch(c.context.checkpoint, c.context.targetChanges, await native.beginEpoch(e, resolvePlanFingerprint(c.context)));
-      await c.context.targetChanges.begin(targetChangeScope, {
-        taskIds: [],
-        executionScopePrefix: executionPrefix,
-        completionRef: makeEpochCompletionRef(c),
-      });
-    };
-    const branchOptions = {
-      shouldSkipTask: (taskId: string) =>
-        skippedEpochs.has(e) ||
-        ctx.checkpoint.getState().completedTasks.includes(taskId) ||
-        failedInEpoch.has(taskId) ||
-        hasFailedDependencyInSet(taskId, new Set(failedInEpoch.keys()), taskById),
-      onTaskQuarantineFailure: async (taskId: string, summary: string) => {
-        await quarantinePhase4Tasks(ctx, allEpochTasks, [{ taskId, summary }]);
-        if (!failedInEpoch.has(taskId)) {
-          failedInEpoch.set(taskId, summary);
-        }
-      },
-    };
+    const shouldSkipTask = (taskId: string): boolean =>
+      skippedEpochs.has(e) ||
+      ctx.checkpoint.getState().completedTasks.includes(taskId);
 
     nodes.push(step<MigrationFlowContext>({
       id: startId,
       dependsOn: e > 0 ? [`epoch-${e - 1}-commit`] : undefined,
       run: async (c) => {
-        failedInEpoch.clear();
-        perUnitFinalizationSkipped = false;
-        const activeTasks = getActiveEpochTasks(c.context, epochTasks);
-        if (activeTasks.length === 0) {
+        if (epochTasks.length === 0) {
           skippedEpochs.add(e);
-          c.context.logger.warn(
-            `${label}: all ${epochTasks.length} task(s) are quarantined — skipping epoch`,
-          );
           return;
         }
         if (isEpochAlreadyCompleted(c.context, epochTasks)) {
           skippedEpochs.add(e);
           c.context.logger.info(
-            `${label}: all ${activeTasks.length} active task(s) already completed in checkpoint — skipping epoch`,
+            `${label}: all ${epochTasks.length} task(s) already completed in checkpoint — skipping epoch`,
           );
           return;
         }
-        const activeTaskIds = activeTasks.map(t => t.id);
         assertBudgetAvailable(c.context, PHASE.MIGRATION, 'Iterative Migration', `epoch ${e}`);
         const planFingerprint = resolvePlanFingerprint(c.context);
         const stateBeforeEpoch = c.context.checkpoint.getState();
@@ -1070,9 +872,9 @@ export function buildSyncEpochFlow(
         await replayGitEpoch(c.context.checkpoint, c.context.targetChanges, await native.beginEpoch(e, planFingerprint));
         if (c.context.phase4Snapshot) c.context.phase4Snapshot.epochCount++;
         c.context.logger.info(
-          `Epoch ${e}: migrating ${activeTasks.length} task(s) spanning level(s) [${epoch.levels.join(', ')}]`,
+          `Epoch ${e}: migrating ${epochTasks.length} task(s) spanning level(s) [${epoch.levels.join(', ')}]`,
         );
-        c.context.logger.event({ type: 'epoch-started', epoch: e, taskIds: activeTaskIds, levels: epoch.levels });
+        c.context.logger.event({ type: 'epoch-started', epoch: e, taskIds: epochTaskIds, levels: epoch.levels });
         await c.context.progress.appendEpochLifecycle({ epoch: e, milestone: 'started' });
       },
     }));
@@ -1109,7 +911,7 @@ export function buildSyncEpochFlow(
       for (const dep of task.dependencies.filter(id => id !== task.id)) {
         const proved = epochTaskIdSet.has(dep) ? await hasDurableIntegratedReceipt(flow, e, fingerprint, dep)
           : proof.ids.includes(dep);
-        if (!proved || flow.checkpoint.isTaskQuarantined(dep)) throw new Error(`No durable predecessor result for ${task.id} dependency ${dep}`);
+        if (!proved) throw new Error(`No durable predecessor result for ${task.id} dependency ${dep}`);
       }
       if (dispatch) {
         const deferred = new Set(proof.deferred);
@@ -1190,11 +992,7 @@ export function buildSyncEpochFlow(
           id: integrateId,
           dependsOn,
           run: async (c) => {
-            if (
-              isEpochSkipped(c.context) ||
-              branchOptions.shouldSkipTask(task.id) ||
-              c.context.checkpoint.isTaskQuarantined(task.id)
-            ) {
+            if (isEpochSkipped(c.context) || shouldSkipTask(task.id)) {
               return;
             }
             const planFingerprint = resolvePlanFingerprint(c.context);
@@ -1274,12 +1072,8 @@ export function buildSyncEpochFlow(
                   task,
                   'migrate',
                   () => runMigrateSubstep(c.context, task, c.signal, integrationRemediation, isolatedOpts),
-                  {
-                    shouldSkip: () => branchOptions.shouldSkipTask(task.id),
-                    onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
-                  },
+                  { shouldSkip: () => shouldSkipTask(task.id) },
                 );
-                if (failedInEpoch.has(task.id)) return;
 
                 // Capture pure worker writes BEFORE runtime module wiring so declared
                 // worker ownership is validated strictly without mixing in runtime barrel edits.
@@ -1317,17 +1111,12 @@ export function buildSyncEpochFlow(
                     task,
                     'parity',
                     () => runParitySubstep(c.context, task, c.signal, isolatedOpts, migration?.ownershipBlocker),
-                    {
-                      shouldSkip: () => branchOptions.shouldSkipTask(task.id),
-                      onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
-                    },
+                    { shouldSkip: () => shouldSkipTask(task.id) },
                   );
-                  if (failedInEpoch.has(task.id)) return;
                   if (!await ws.matchesTree(verifiedWorkerTreeOid)) throw new Error(`Private parity verifier changed managed files for ${task.id}; refusing integration.`);
 
-                  // Under strict policy, enforce parity BEFORE granting an IntegratedReceipt
-                  // or releasing dependent child tasks!
-                  if (getQualityGateMode(c.context) === 'enforce' && !checkParityResult(c.context, task.id)) {
+                  // Enforce parity BEFORE granting an IntegratedReceipt or releasing dependent child tasks.
+                  if (!checkParityResult(c.context, task.id)) {
                     let priorAttempts: PriorRecoveryAttempt[] | undefined;
                     let priorBlockingFingerprints: string[] | undefined;
 
@@ -1350,12 +1139,8 @@ export function buildSyncEpochFlow(
                           });
                           return res;
                         },
-                        {
-                          shouldSkip: () => branchOptions.shouldSkipTask(task.id),
-                          onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
-                        },
+                        { shouldSkip: () => shouldSkipTask(task.id) },
                       );
-                      if (failedInEpoch.has(task.id)) return;
                       if (!resolveOut || resolveOut.status === 'halted') break;
                       if (resolveOut.status === 'passed' || resolveOut.status === 'scope-reduced') {
                         const nextWorkerTree = await ws.captureTree();
@@ -1403,12 +1188,8 @@ export function buildSyncEpochFlow(
                           resolveOutput: resolveOut,
                           isolated: isolatedOpts,
                         }),
-                        {
-                          shouldSkip: () => branchOptions.shouldSkipTask(task.id),
-                          onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
-                        },
+                        { shouldSkip: () => shouldSkipTask(task.id) },
                       );
-                      if (failedInEpoch.has(task.id)) return;
                       if (recheckOut?.status === 'passed') {
                         if (!await ws.matchesTree(verifiedWorkerTreeOid)) throw new Error(`Private parity recheck changed managed files for ${task.id}; refusing integration.`);
                         if (resolveOut.ownershipBlocker) {
@@ -1433,12 +1214,8 @@ export function buildSyncEpochFlow(
                                 });
                               }
                             },
-                            {
-                              shouldSkip: () => branchOptions.shouldSkipTask(task.id),
-                              onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
-                            },
+                            { shouldSkip: () => shouldSkipTask(task.id) },
                           );
-                          if (failedInEpoch.has(task.id)) return;
                         }
                         parityResolved = true;
                         break;
@@ -1461,12 +1238,8 @@ export function buildSyncEpochFlow(
                         task,
                         'parity-gate',
                         () => enforceParityGateOutcome(c.context, task, maxParityRetries, false),
-                        {
-                          shouldSkip: () => branchOptions.shouldSkipTask(task.id),
-                          onQuarantinedFailure: branchOptions.onTaskQuarantineFailure,
-                        },
+                        { shouldSkip: () => shouldSkipTask(task.id) },
                       );
-                      // Never integrate or unblock dependents if parity gate failed/quarantined!
                       return;
                     }
                   }
@@ -1716,15 +1489,6 @@ export function buildSyncEpochFlow(
 
             if (!integrated) {
               const summary = `Integration failed for ${task.id}: ${lastFailureReason || 'unknown error'}`;
-              if (
-                c.context.config.pipeline.migration.onTaskExhaustion === 'quarantine' &&
-                !c.signal.aborted &&
-                !c.context.signal.aborted &&
-                checkBudget(c.context)
-              ) {
-                await branchOptions.onTaskQuarantineFailure(task.id, summary);
-                return;
-              }
               await c.context.checkpoint.failTask(task.id, summary, maxIntegrationAttempts, false);
               assertPhaseSuccess({
                 phase: PHASE.MIGRATION,
@@ -1742,37 +1506,24 @@ export function buildSyncEpochFlow(
         id: tasksId,
         dependsOn: integrateNodeIds.length > 0 ? integrateNodeIds : [startId],
         run: async (c) => {
-          if (isEpochSkipped(c.context)) {
-            if (getActiveEpochTasks(c.context, epochTasks).length === 0) {
-              await rollbackMultiBatchEpochToBaseline(c.context, true);
-            }
-            return;
-          }
-          const activeTasks = getActiveEpochTasks(c.context, epochTasks);
-          if (activeTasks.length === 0) {
-            skippedEpochs.add(e);
-            await rollbackMultiBatchEpochToBaseline(c.context, true);
-            return;
-          }
+          if (isEpochSkipped(c.context)) return;
           const epochCompletionRef = makeEpochCompletionRef(c);
-          await requireEpochProofs(c.context, activeTasks);
+          await requireEpochProofs(c.context, epochTasks);
           const tip = await native.currentEpoch();
           const open = c.context.checkpoint.getState().openEpochRecovery;
           if (!tip || tip.commit !== open?.gitIntegratedCommit || tip.tree !== open.integratedTreeOid) {
             throw new RecoveryAnchorIntegrityError('Cannot validate epoch: Git head and integration receipts differ.');
           }
           await c.context.targetChanges.materializeTreeToDirectory(tip.tree, native.controlDir, tip.commit);
-          for (const task of activeTasks) {
+          for (const task of epochTasks) {
             c.context.targetChanges.bindTask(task.id, targetChangeScope, executionPrefix, epochCompletionRef);
           }
           await c.context.targetChanges.begin(targetChangeScope, {
-            taskIds: activeTasks.map(t => t.id),
+            taskIds: epochTaskIds,
             executionScopePrefix: executionPrefix,
             executionScopePrefixes: [
               `${SYNC_EPOCH_FLOW_ID}/${tasksId}`,
               `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-parity-`,
-              `${SYNC_EPOCH_FLOW_ID}/${minorRepassId}`,
-              `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-minor-repass-`,
               `${SYNC_EPOCH_FLOW_ID}/${syncEnterId}`,
               `${SYNC_EPOCH_FLOW_ID}/${convergenceId}`,
               `${SYNC_EPOCH_FLOW_ID}/${checkId}`,
@@ -1786,8 +1537,6 @@ export function buildSyncEpochFlow(
 
     const postBatchExecutionPrefixes = [
       `${SYNC_EPOCH_FLOW_ID}/${tasksId}`,
-      `${SYNC_EPOCH_FLOW_ID}/${minorRepassId}`,
-      `${SYNC_EPOCH_FLOW_ID}/${idPrefix}-minor-repass-`,
       `${SYNC_EPOCH_FLOW_ID}/${syncEnterId}`,
       `${SYNC_EPOCH_FLOW_ID}/${convergenceId}`,
       `${SYNC_EPOCH_FLOW_ID}/${checkId}`,
@@ -1798,38 +1547,11 @@ export function buildSyncEpochFlow(
     const runEpochExclusiveStep = async (
       c: FlowExecutionContext<MigrationFlowContext>,
       rootTask: MigrationTask,
-      substepName: 'minor-repass' | 'test-writer',
       fn: () => Promise<void>,
     ): Promise<void> => {
       try {
-        await runTrackedPhase4TaskSubstep(c, rootTask, substepName, fn, { managedByEpoch: true });
+        await runTrackedPhase4TaskSubstep(c, rootTask, 'test-writer', fn);
       } catch (error) {
-        const activeTasks = getActiveEpochTasks(c.context, epochTasks);
-        if (isQuarantinablePhase4Error(c.context, error, c.signal)) {
-          const summary = extractPhase4FailureSummary(error);
-          await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
-            preserveFlowCheckpoint: true,
-          });
-          const rolledBackSiblings = activeTasks
-            .filter(t => t.id !== rootTask.id)
-            .map(t => ({
-              taskId: t.id,
-              rootCauseTaskId: rootTask.id,
-              summary: `Rolled back with ${label} after sibling task ${rootTask.id} failed`,
-            }));
-          await quarantinePhase4Tasks(
-            c.context,
-            allEpochTasks,
-            [{ taskId: rootTask.id, summary }],
-            rolledBackSiblings,
-          );
-          await rollbackMultiBatchEpochToBaseline(c.context, true);
-          skippedEpochs.add(e);
-          if (substepName === 'test-writer') {
-            perUnitFinalizationSkipped = true;
-          }
-          return;
-        }
         // Preserve already-integrated task receipts on disk and in the checkpoint;
         // roll back only the post-task validation/repair transaction.
         await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, undefined, {
@@ -1839,43 +1561,9 @@ export function buildSyncEpochFlow(
       }
     };
 
-    // Individual chained per-task minor-repass steps so a crash/failure on task K
-    // never re-runs tasks 1..K-1 on resume.
-    let minorRepassPrevId = postTasksGateId;
-    for (const task of epochTasks) {
-      if (isStubsTask(task)) continue;
-      const stepId = `${idPrefix}-minor-repass-${task.id}`;
-      nodes.push(step<MigrationFlowContext>({
-        id: stepId,
-        dependsOn: [minorRepassPrevId],
-        run: async (c) => {
-          if (isEpochSkipped(c.context)) return;
-          if (
-            c.context.checkpoint.isTaskQuarantined(task.id) ||
-            c.context.checkpoint.getState().completedTasks.includes(task.id)
-          ) {
-            return;
-          }
-          await runEpochExclusiveStep(c, task, 'minor-repass', () =>
-            runMinorRepassSubstep(c.context, task, c.signal));
-        },
-      }));
-      minorRepassPrevId = stepId;
-    }
-
-    nodes.push(step<MigrationFlowContext>({
-      id: minorRepassId,
-      dependsOn: [minorRepassPrevId],
-      run: async (c) => {
-        if (getActiveEpochTasks(c.context, epochTasks).length === 0) {
-          skippedEpochs.add(e);
-        }
-      },
-    }));
-
     nodes.push(step<MigrationFlowContext>({
       id: syncEnterId,
-      dependsOn: [minorRepassId],
+      dependsOn: [postTasksGateId],
       run: async (c) => {
         if (isEpochSkipped(c.context)) return;
         await syncTargetModuleTree(
@@ -1884,8 +1572,7 @@ export function buildSyncEpochFlow(
           c.context.logger,
           undefined, c.context.config.languages,
         );
-        const activeTaskIds = getActiveEpochTasks(c.context, epochTasks).map(t => t.id);
-        c.context.logger.event({ type: 'epoch-completed', epoch: e, taskIds: activeTaskIds, duration: 0 });
+        c.context.logger.event({ type: 'epoch-completed', epoch: e, taskIds: epochTaskIds, duration: 0 });
         c.context.logger.event({ type: 'epoch-sync-entered', epoch: e });
         await c.context.progress.appendEpochLifecycle({ epoch: e, milestone: 'completed' });
         await c.context.progress.appendEpochLifecycle({ epoch: e, milestone: 'sync-entered' });
@@ -1903,7 +1590,6 @@ export function buildSyncEpochFlow(
           id: validateId,
           run: async (c) => {
             if (isEpochSkipped(c.context)) return { success: true };
-            const activeTasks = getActiveEpochTasks(c.context, epochTasks);
             return runEpochValidation(
               c.context,
               {
@@ -1912,10 +1598,10 @@ export function buildSyncEpochFlow(
                 runBuild: true,
                 runLint: true,
                 runTests: false,
-                tasks: activeTasks,
+                tasks: epochTasks,
                 totalCompilationUnits,
                 fullWorkspace: fullWorkspaceValidation,
-                ...computeLintCompletionContext(c.context, activeTasks),
+                ...computeLintCompletionContext(c.context, epochTasks),
               },
               c.signal,
             );
@@ -1940,7 +1626,7 @@ export function buildSyncEpochFlow(
                 );
               }
               return recoverEpochValidationFailure(
-                c.context, e, getActiveEpochTasks(c.context, epochTasks), validation, c.signal,
+                c.context, e, epochTasks, validation, c.signal,
               );
             },
           })],
@@ -1958,7 +1644,6 @@ export function buildSyncEpochFlow(
       dependsOn: [convergenceId],
       run: async (c) => {
         if (isEpochSkipped(c.context)) return;
-        const activeTasks = getActiveEpochTasks(c.context, epochTasks);
         let result = c.getStepOutput<EpochValidationResult>(validateId);
         if (result && !result.success && c.getStepOutput<boolean>(fixId) === true) {
           result = await runEpochValidation(
@@ -1969,34 +1654,16 @@ export function buildSyncEpochFlow(
               runBuild: true,
               runLint: true,
               runTests: false,
-              tasks: activeTasks,
+              tasks: epochTasks,
               totalCompilationUnits,
               fullWorkspace: fullWorkspaceValidation,
-              ...computeLintCompletionContext(c.context, activeTasks),
+              ...computeLintCompletionContext(c.context, epochTasks),
             },
             c.signal,
           );
         }
         if (result && !result.success) {
           const failureSummary = `${label} failed to converge after ${maxConvergenceLabel} iteration(s)`;
-          if (
-            c.context.config.pipeline.migration.onTaskExhaustion === 'quarantine' &&
-            !c.signal.aborted &&
-            !c.context.signal.aborted &&
-            checkBudget(c.context)
-          ) {
-            await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
-              preserveFlowCheckpoint: true,
-            });
-            await quarantinePhase4Tasks(
-              c.context,
-              allEpochTasks,
-              activeTasks.map(t => ({ taskId: t.id, summary: failureSummary })),
-            );
-            await rollbackMultiBatchEpochToBaseline(c.context, true);
-            skippedEpochs.add(e);
-            return;
-          }
           await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
           await rollbackMultiBatchEpochToBaseline(c.context);
           await raiseTerminalExhaustion(c.context, {
@@ -2009,120 +1676,31 @@ export function buildSyncEpochFlow(
       },
     }));
 
-    // Exclusive post-compilation test-writer stage: individual chained Cadre
-    // steps (per-task, per-epoch-unit, or per-unit) so a crash/failure on step K
-    // never re-runs steps 1..K-1 on resume.
+    // Exclusive post-compilation per-task test-writer stage: individual chained
+    // Cadre steps so a crash/failure on step K never re-runs steps 1..K-1 on resume.
     let testWriterPrevId = checkId;
-    if (testWriterScope === 'per-unit') {
-      for (const { mapKey, unitTasks } of completingPerUnitEntries) {
-        const unitLabel = unitTasks[0]!.compilationUnit ?? 'default';
-        const safeUnitSlug = unitLabel.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const stepId = `${idPrefix}-test-writer-unit-${mapKey === '__unassigned__' ? 'unassigned' : safeUnitSlug}`;
-        nodes.push(step<MigrationFlowContext>({
-          id: stepId,
-          dependsOn: [testWriterPrevId],
-          run: async (c) => {
-            const perUnitOnly = isPerUnitOnlyEpoch(c);
-            if (isEpochSkipped(c.context) && !perUnitOnly) return;
-            // Include all non-stub, non-quarantined tasks for this unit across its
-            // epochs (earlier epochs' tasks are already in completedTasks).
-            const completed = new Set(c.context.checkpoint.getState().completedTasks);
-            const activeUnitTasks = unitTasks.filter((t) => {
-              if (c.context.checkpoint.isTaskQuarantined(t.id)) return false;
-              return epochTaskIdSet.has(t.id) || completed.has(t.id);
-            });
-            if (activeUnitTasks.length === 0) return;
-
-            if (perUnitOnly) {
-              await ensureEpochTransactionForPerUnitTests(c);
-            }
-
-            const activeEpochTaskIds = new Set(getActiveEpochTasks(c.context, epochTasks).map(t => t.id));
-            // Prefer an active task from this unit in the current epoch, otherwise
-            // attribute to an earlier-epoch task of this same unit — never an
-            // unrelated sibling unit's task.
-            const representative = activeUnitTasks.find(t => activeEpochTaskIds.has(t.id))
-              ?? activeUnitTasks[0]!;
-            const consolidatedTask = buildConsolidatedUnitTestTask(activeUnitTasks, {
-              id: `${idPrefix}-unit-${safeUnitSlug}`,
-              unitLabel,
-              scopeDescription: 'unit tasks',
-            });
-            await runEpochExclusiveStep(c, representative, 'test-writer', () =>
-              runTestWriterSubstep(c.context, consolidatedTask, c.signal));
-          },
-        }));
-        testWriterPrevId = stepId;
-      }
-    } else if (testWriterScope === 'per-epoch-unit') {
-      const nonStubTasks = epochTasks.filter(t => !isStubsTask(t));
-      const byUnit = new Map<string, MigrationTask[]>();
-      for (const task of nonStubTasks) {
-        const mapKey = task.compilationUnit !== undefined
-          ? `unit:${task.compilationUnit}`
-          : '__unassigned__';
-        const list = byUnit.get(mapKey) ?? [];
-        list.push(task);
-        byUnit.set(mapKey, list);
-      }
-      for (const [mapKey, unitTasks] of byUnit.entries()) {
-        const unitLabel = unitTasks[0]!.compilationUnit ?? 'default';
-        const safeUnitSlug = unitLabel.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const stepId = `${idPrefix}-test-writer-unit-${mapKey === '__unassigned__' ? 'unassigned' : safeUnitSlug}`;
-        nodes.push(step<MigrationFlowContext>({
-          id: stepId,
-          dependsOn: [testWriterPrevId],
-          run: async (c) => {
-            if (isEpochSkipped(c.context)) return;
-            const completed = new Set(c.context.checkpoint.getState().completedTasks);
-            const activeUnitTasks = unitTasks.filter(
-              t => !c.context.checkpoint.isTaskQuarantined(t.id) && !completed.has(t.id),
-            );
-            if (activeUnitTasks.length === 0) return;
-
-            const representative = activeUnitTasks[0]!;
-            const consolidatedTask = buildConsolidatedUnitTestTask(activeUnitTasks, {
-              id: `${idPrefix}-unit-${safeUnitSlug}`,
-              unitLabel,
-              scopeDescription: `epoch ${e} tasks`,
-            });
-            await runEpochExclusiveStep(c, representative, 'test-writer', () =>
-              runTestWriterSubstep(c.context, consolidatedTask, c.signal));
-          },
-        }));
-        testWriterPrevId = stepId;
-      }
-    } else {
-      for (const task of epochTasks) {
-        if (isStubsTask(task)) continue;
-        const stepId = `${idPrefix}-test-writer-${task.id}`;
-        nodes.push(step<MigrationFlowContext>({
-          id: stepId,
-          dependsOn: [testWriterPrevId],
-          run: async (c) => {
-            if (isEpochSkipped(c.context)) return;
-            if (
-              c.context.checkpoint.isTaskQuarantined(task.id) ||
-              c.context.checkpoint.getState().completedTasks.includes(task.id)
-            ) {
-              return;
-            }
-            await runEpochExclusiveStep(c, task, 'test-writer', () =>
-              runTestWriterSubstep(c.context, task, c.signal));
-          },
-        }));
-        testWriterPrevId = stepId;
-      }
+    for (const task of epochTasks) {
+      if (isStubsTask(task)) continue;
+      const stepId = `${idPrefix}-test-writer-${task.id}`;
+      nodes.push(step<MigrationFlowContext>({
+        id: stepId,
+        dependsOn: [testWriterPrevId],
+        run: async (c) => {
+          if (isEpochSkipped(c.context)) return;
+          if (c.context.checkpoint.getState().completedTasks.includes(task.id)) {
+            return;
+          }
+          await runEpochExclusiveStep(c, task, () =>
+            runTestWriterSubstep(c.context, task, c.signal));
+        },
+      }));
+      testWriterPrevId = stepId;
     }
 
     nodes.push(step<MigrationFlowContext>({
       id: testWritersId,
       dependsOn: [testWriterPrevId],
-      run: async (c) => {
-        if (getActiveEpochTasks(c.context, epochTasks).length === 0) {
-          skippedEpochs.add(e);
-        }
-      },
+      run: async () => {},
     }));
 
     if (runTestsThisEpoch) {
@@ -2134,23 +1712,21 @@ export function buildSyncEpochFlow(
           step<MigrationFlowContext>({
             id: testValidateId,
             run: async (c) => {
-              const perUnitOnly = isPerUnitOnlyEpoch(c);
-              if (isEpochSkipped(c.context) && !perUnitOnly) return { success: true };
+              if (isEpochSkipped(c.context)) return { success: true };
               const hasPriorTestFix = c.getStepOutput<boolean>(testFixId) !== undefined;
-              const validationTasks = getEpochTestValidationTasks(c.context);
               return runEpochValidation(
                 c.context,
                 {
                   label,
                   taskId: `${idPrefix}-test`,
-                  runBuild: hasPriorTestFix || perUnitOnly,
-                  runLint: hasPriorTestFix || perUnitOnly,
+                  runBuild: hasPriorTestFix,
+                  runLint: hasPriorTestFix,
                   runTests: true,
-                  tasks: validationTasks,
+                  tasks: epochTasks,
                   totalCompilationUnits,
                   fullWorkspace: fullWorkspaceValidation,
                   attestWorkspaceTest: await needsWorkspaceRegression(c.context),
-                  ...computeLintCompletionContext(c.context, validationTasks),
+                  ...computeLintCompletionContext(c.context, epochTasks),
                 },
                 c.signal,
               );
@@ -2160,14 +1736,14 @@ export function buildSyncEpochFlow(
             id: testRecoveryId,
             dependsOn: [testValidateId],
             when: (c) => {
-              if (isEpochSkipped(c.context) && !isPerUnitOnlyEpoch(c)) return false;
+              if (isEpochSkipped(c.context)) return false;
               const result = c.getStepOutput<EpochValidationResult>(testValidateId);
               return result?.success === false;
             },
             then: [step<MigrationFlowContext>({
               id: testFixId,
               run: async (c) => {
-                if (isEpochSkipped(c.context) && !isPerUnitOnlyEpoch(c)) return true;
+                if (isEpochSkipped(c.context)) return true;
                 const validation = c.getStepOutput<EpochValidationResult>(testValidateId);
                 if (!validation) {
                   throw new Error(
@@ -2175,14 +1751,14 @@ export function buildSyncEpochFlow(
                   );
                 }
                 return recoverEpochValidationFailure(
-                  c.context, e, getEpochTestValidationTasks(c.context), validation, c.signal,
+                  c.context, e, epochTasks, validation, c.signal,
                 );
               },
             })],
           }),
         ],
         until: (c) => {
-          if (isEpochSkipped(c.context) && !isPerUnitOnlyEpoch(c)) return true;
+          if (isEpochSkipped(c.context)) return true;
           const result = c.getStepOutput<EpochValidationResult>(testValidateId);
           return result?.success === true;
         },
@@ -2192,9 +1768,7 @@ export function buildSyncEpochFlow(
         id: testCheckId,
         dependsOn: [testConvergenceId],
         run: async (c) => {
-          const perUnitOnly = isPerUnitOnlyEpoch(c);
-          if (isEpochSkipped(c.context) && !perUnitOnly) return;
-          const validationTasks = getEpochTestValidationTasks(c.context);
+          if (isEpochSkipped(c.context)) return;
           let result = c.getStepOutput<EpochValidationResult>(testValidateId);
           if (result && !result.success && c.getStepOutput<boolean>(testFixId) === true) {
             result = await runEpochValidation(
@@ -2205,36 +1779,17 @@ export function buildSyncEpochFlow(
                 runBuild: true,
                 runLint: true,
                 runTests: true,
-                tasks: validationTasks,
+                tasks: epochTasks,
                 totalCompilationUnits,
                 fullWorkspace: fullWorkspaceValidation,
                 attestWorkspaceTest: await needsWorkspaceRegression(c.context),
-                ...computeLintCompletionContext(c.context, validationTasks),
+                ...computeLintCompletionContext(c.context, epochTasks),
               },
               c.signal,
             );
           }
           if (result && !result.success) {
             const failureSummary = `${label} failed to converge after ${maxConvergenceLabel} iteration(s)`;
-            if (
-              c.context.config.pipeline.migration.onTaskExhaustion === 'quarantine' &&
-              !c.signal.aborted &&
-              !c.context.signal.aborted &&
-              checkBudget(c.context)
-            ) {
-              await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
-                preserveFlowCheckpoint: true,
-              });
-              await quarantinePhase4Tasks(
-                c.context,
-                allEpochTasks,
-                validationTasks.map(t => ({ taskId: t.id, summary: failureSummary })),
-              );
-              await rollbackMultiBatchEpochToBaseline(c.context, true);
-              skippedEpochs.add(e);
-              perUnitFinalizationSkipped = true;
-              return;
-            }
             await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
             await rollbackMultiBatchEpochToBaseline(c.context);
             await raiseTerminalExhaustion(c.context, {
@@ -2253,26 +1808,17 @@ export function buildSyncEpochFlow(
       id: commitId,
       dependsOn: [runTestsThisEpoch ? testCheckId : testWritersId],
       run: async (c) => {
-        const perUnitOnly = isPerUnitOnlyEpoch(c);
-        if (isEpochSkipped(c.context) && !perUnitOnly) return;
-        const activeTasks = getActiveEpochTasks(c.context, epochTasks);
-        if (activeTasks.length === 0 && !perUnitOnly) return;
-        if (activeTasks.length === 0 && !(await c.context.targetChanges.has(targetChangeScope))) return;
-        const activeTaskIds = activeTasks.map(t => t.id);
-
+        if (isEpochSkipped(c.context)) return;
         const existingCompleted = new Set(c.context.checkpoint.getState().completedTasks);
-        if (!perUnitOnly) await requireEpochProofs(c.context, activeTasks);
-        const alreadyFinalized = activeTaskIds.length > 0
-          ? (activeTaskIds.every(id => existingCompleted.has(id))
-            && !(await c.context.targetChanges.getJournalEntry(targetChangeScope)))
-          : (!(await c.context.targetChanges.getJournalEntry(targetChangeScope))
-            && c.context.checkpoint.hasCompletedExecution(makeEpochCompletionRef(c)));
+        await requireEpochProofs(c.context, epochTasks);
+        const alreadyFinalized = epochTaskIds.every(id => existingCompleted.has(id))
+          && !(await c.context.targetChanges.getJournalEntry(targetChangeScope));
         const unitVerifyCommands = c.context.config.oracle?.unitVerifyCommands;
-        if (!alreadyFinalized && unitVerifyCommands && activeTasks.length > 0) {
-          const prospectiveCompleted = new Set<string>([...existingCompleted, ...activeTaskIds]);
+        if (!alreadyFinalized && unitVerifyCommands && epochTasks.length > 0) {
+          const prospectiveCompleted = new Set<string>([...existingCompleted, ...epochTaskIds]);
           const completingUnits = findCompletedCompilationUnits(
             allEpochTasks,
-            activeTasks,
+            epochTasks,
             prospectiveCompleted,
           );
           const milestoneUnits = completingUnits.filter(unitId => Boolean(unitVerifyCommands[unitId]));
@@ -2294,7 +1840,7 @@ export function buildSyncEpochFlow(
                         tasks: unitTasks,
                         totalCompilationUnits,
                         fullWorkspace: fullWorkspaceValidation,
-                        ...computeLintCompletionContext(c.context, activeTasks, unitTasks),
+                        ...computeLintCompletionContext(c.context, epochTasks, unitTasks),
                       },
                       c.signal,
                     );
@@ -2313,20 +1859,6 @@ export function buildSyncEpochFlow(
                 });
               }
             } catch (error) {
-              if (isQuarantinablePhase4Error(c.context, error, c.signal)) {
-                const summary = extractPhase4FailureSummary(error);
-                await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix, {
-                  preserveFlowCheckpoint: true,
-                });
-                await quarantinePhase4Tasks(
-                  c.context,
-                  allEpochTasks,
-                  activeTasks.map(t => ({ taskId: t.id, summary })),
-                );
-                await rollbackMultiBatchEpochToBaseline(c.context, true);
-                skippedEpochs.add(e);
-                return;
-              }
               await rollbackScopeCandidate(c.context, targetChangeScope, epochTaskIds, executionPrefix);
               await rollbackMultiBatchEpochToBaseline(c.context);
               throw error;
@@ -2334,19 +1866,16 @@ export function buildSyncEpochFlow(
           }
         }
         const plannedTargetFiles = [
-          ...new Set(
-            (activeTasks.length > 0 ? activeTasks : getCompletingPerUnitTasks(c.context))
-              .flatMap(t => t.targetFiles),
-          ),
+          ...new Set(epochTasks.flatMap(t => t.targetFiles)),
         ];
         const cpBeforeCommit = c.context.checkpoint.getState();
         let epochSeal: EpochSeal | undefined;
         if (!alreadyFinalized) {
           const open = cpBeforeCommit.openEpochRecovery;
-          if (open) requireCleanReceiptLineage(open, new Set(cpBeforeCommit.quarantinedTasks?.map(q => q.taskId)));
+          if (open) requireCleanReceiptLineage(open);
           const integratedTreeOid = open?.integratedTreeOid ?? cpBeforeCommit.verifiedEpochAnchor?.treeOid;
           if (!integratedTreeOid) throw new Error(`Cannot certify ${label} without a durable integration base.`);
-          const activeTaskIdSet = new Set(activeTaskIds);
+          const activeTaskIdSet = new Set(epochTaskIds);
           const maxSealRecoveryAttempts = Math.min(2, maxParityRetries);
           let sealRecoveryAttempts = 0;
           let sealWorkspaceTestTreeOid: string | undefined = open?.sealWorkspaceTestTreeOid;
@@ -2354,7 +1883,7 @@ export function buildSyncEpochFlow(
           while (true) {
             const candidateTreeOid = await c.context.targetChanges.captureSnapshotTree();
             const reverifiedTaskIds: string[] = [];
-            const proof = historicalProof(cpBeforeCommit, e, perUnitOnly ? integratedTreeOid : undefined);
+            const proof = historicalProof(cpBeforeCommit, e);
             const changedAfterIntegration = candidateTreeOid !== integratedTreeOid;
             const postIntegrationDelta = changedAfterIntegration
               ? (await c.context.targetChanges.diffTrees(integratedTreeOid, candidateTreeOid)).allChanged
@@ -2379,7 +1908,7 @@ export function buildSyncEpochFlow(
             );
             const inEpochDeltas = new Map<string, string[]>();
             const inEpochReceiptByTask = new Map<string, typeof open extends undefined ? never : NonNullable<typeof open>['receipts'][number]>();
-            for (const taskId of activeTaskIds) {
+            for (const taskId of epochTaskIds) {
               const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
               if (!receipt) continue;
               inEpochReceiptByTask.set(taskId, receipt);
@@ -2518,7 +2047,6 @@ export function buildSyncEpochFlow(
                   changedAfterIntegration &&
                   activeTaskIdSet.has(id) &&
                   !isStubsTask(task) &&
-                  getQualityGateMode(c.context) === 'enforce' &&
                   !c.signal.aborted &&
                   !c.context.signal.aborted &&
                   sealRecoveryAttempts < maxSealRecoveryAttempts,
@@ -2542,7 +2070,6 @@ export function buildSyncEpochFlow(
                     if (!attemptResult.recovered) {
                       break;
                     }
-                    const revalidationTasks = getEpochTestValidationTasks(c.context);
                     const revalidation = await runEpochValidation(
                       c.context,
                       {
@@ -2551,11 +2078,11 @@ export function buildSyncEpochFlow(
                         runBuild: true,
                         runLint: true,
                         runTests: runTestsThisEpoch,
-                        tasks: revalidationTasks,
+                        tasks: epochTasks,
                         totalCompilationUnits,
                         fullWorkspace: fullWorkspaceValidation,
                         attestWorkspaceTest: runTestsThisEpoch && Boolean(c.context.config.target.testCommand),
-                        ...computeLintCompletionContext(c.context, revalidationTasks),
+                        ...computeLintCompletionContext(c.context, epochTasks),
                       },
                       c.signal,
                     );
@@ -2596,7 +2123,7 @@ export function buildSyncEpochFlow(
               continue;
             }
             const stubContractChecks: NonNullable<EpochSeal['stubContractChecks']> = {};
-            for (const id of new Set([...activeTaskIds, ...cpBeforeCommit.completedTasks])) {
+            for (const id of new Set([...epochTaskIds, ...cpBeforeCommit.completedTasks])) {
               const stub = taskById.get(id);
               if (!stub || !isStubsTask(stub)) continue;
               const origin = stubOrigin(c.context, stub);
@@ -2607,7 +2134,7 @@ export function buildSyncEpochFlow(
             }
             epochSeal = { epochIndex: e, planFingerprint: resolvePlanFingerprint(c.context), integratedTreeOid, candidateTreeOid, stubContractChecks,
               ...(workspaceCovered.length ? { workspaceRegression: { treeOid: candidateTreeOid, taskIds: workspaceCovered } } : {}),
-              receipts: activeTaskIds.map(taskId => {
+              receipts: epochTaskIds.map(taskId => {
                 const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));
                 if (!receipt) throw new Error(`Missing validated receipt for ${taskId} during ${label} seal.`);
                 return { taskId, receiptId: receipt.receiptId };
@@ -2615,14 +2142,12 @@ export function buildSyncEpochFlow(
             break;
           }
         }
-        const epochBaselineTreeOid = !perUnitOnly
-          ? cpBeforeCommit.openEpochRecovery?.epochBaselineTreeOid
-          : undefined;
+        const epochBaselineTreeOid = cpBeforeCommit.openEpochRecovery?.epochBaselineTreeOid;
         await finalizeEpochTransaction(
           c.context,
           targetChangeScope,
           e,
-          activeTaskIds,
+          epochTaskIds,
           async (accepted) => {
             const indexedFiles = resolveIndexedTargetFiles(
               c.context,
@@ -2630,11 +2155,11 @@ export function buildSyncEpochFlow(
               plannedTargetFiles,
             );
             await updateTargetIndex(c.context, indexedFiles, `Target index update for epoch ${e}`);
-            if (activeTasks.length > 0) {
-              await completePhase4Tasks(c.context, activeTasks);
+            if (epochTasks.length > 0) {
+              await completePhase4Tasks(c.context, epochTasks);
               const completedUnits = findCompletedCompilationUnits(
                 allEpochTasks,
-                activeTasks,
+                epochTasks,
                 new Set(c.context.checkpoint.getState().completedTasks),
               );
               if (completedUnits.length > 0) {

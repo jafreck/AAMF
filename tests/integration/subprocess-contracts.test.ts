@@ -89,6 +89,8 @@ async function writeFakeCliWrapper(
   return { cliCommand, scenarioPath, binDir };
 }
 
+const EVENT_LOG_TS_RE = /(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)\.events\.jsonl$/;
+
 async function collectEventLogs(dir: string): Promise<string[]> {
   if (!(await fileExists(dir))) return [];
   const entries = await readdir(dir, { withFileTypes: true });
@@ -101,7 +103,11 @@ async function collectEventLogs(dir: string): Promise<string[]> {
       files.push(full);
     }
   }
-  return files.sort();
+  return files.sort((a, b) => {
+    const tsA = EVENT_LOG_TS_RE.exec(a)?.[1] ?? '';
+    const tsB = EVENT_LOG_TS_RE.exec(b)?.[1] ?? '';
+    return tsA.localeCompare(tsB) || a.localeCompare(b);
+  });
 }
 
 async function readTrace(logsAgentsDir: string): Promise<FakeCliTraceEntry[]> {
@@ -209,27 +215,20 @@ async function createSubprocessFixture(options: {
       cliCommand,
       model: 'claude-haiku-5.5',
       timeout: 30_000,
-      invocationDelayMs: 0,
     },
     kb: {
       reuse: false,
-      logLevel: 'error',
-      embeddings: { enabled: false },
       execution: { allowSubprocessExecution: true },
     },
     execution: {
       maxParallelAgents: 1,
       maxRetriesPerTask: 1,
-      buildConcurrency: 1,
     },
     pipeline: {
       maxLinesPerTask: 500,
-      migration: {
-        qualityPolicy: 'strict',
-      },
       idiomaticRefactor: { enabled: false },
     },
-    environment: { inheritShellPath: false, extraPath: [binDir] },
+    environment: { extraPath: [binDir] },
   }, null, 2), 'utf-8');
 
   return {

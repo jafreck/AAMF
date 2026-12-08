@@ -6,7 +6,6 @@ export const PHASE4_TASK_SUBSTEPS = [
   'lint',
   'parity',
   'parity-gate',
-  'minor-repass',
   'test-writer',
   'test',
   'complete',

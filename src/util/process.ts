@@ -260,8 +260,6 @@ function expandHomeEntries(entries: readonly string[]): string[] {
   return entries.map(p => p.replace(/^~(?=\/|$)/, home));
 }
 export interface CommandPathEnvironment {
-  inheritShellPath?: boolean;
-  shell?: string;
   extraPath?: string[];
 }
 
@@ -287,12 +285,10 @@ function mergePathEntries(extraEntries: string[], basePath: string): string {
  * Resolve the effective PATH for build/test/format/lint and git subprocesses
  * from `config.environment`.
  *
- * - Returns `undefined` when no shell inheritance or `extraPath` is configured.
- * - Expands leading `~` in `extraPath` entries using `homedir()`.
- * - When `inheritShellPath` is true, resolves the login shell PATH once per
- *   shell binary and caches the result with a short timeout and fallback to
- *   `process.env.PATH`.
- * - Prepends deduplicated `extraPath` entries ahead of the base PATH.
+ * - Always resolves the login shell PATH via `$SHELL || /bin/sh` once per
+ *   shell binary (cached with a short timeout and fallback to `process.env.PATH`).
+ * - Expands leading `~` in `extraPath` entries using `homedir()` and prepends
+ *   deduplicated `extraPath` entries ahead of the base PATH.
  */
 export async function resolveCommandPath(
   environment?: CommandPathEnvironment,
@@ -300,25 +296,14 @@ export async function resolveCommandPath(
 ): Promise<string | undefined> {
   if (!environment) return undefined;
 
-  const inheritShellPath = environment.inheritShellPath ?? true;
   const extraPath = environment.extraPath ?? [];
-
-  if (!inheritShellPath && extraPath.length === 0) {
-    return undefined;
+  const shell = process.env.SHELL ?? '/bin/sh';
+  let pending = loginPathCache.get(shell);
+  if (!pending) {
+    pending = resolveLoginPath({ shell, timeout: options.timeout ?? 5_000 });
+    loginPathCache.set(shell, pending);
   }
-
-  let basePath: string;
-  if (inheritShellPath) {
-    const shell = environment.shell ?? process.env.SHELL ?? '/bin/sh';
-    let pending = loginPathCache.get(shell);
-    if (!pending) {
-      pending = resolveLoginPath({ shell, timeout: options.timeout ?? 5_000 });
-      loginPathCache.set(shell, pending);
-    }
-    basePath = await pending;
-  } else {
-    basePath = process.env.PATH ?? '';
-  }
+  const basePath = await pending;
 
   if (extraPath.length === 0) {
     return basePath;

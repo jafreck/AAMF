@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import {
   MigrationConfigSchema,
   buildPromptCatalogVars,
-  isParityVerifierExecuteEnabled,
   resolveMigrationPolicy,
 } from '../../src/config/schema.js';
 
@@ -32,7 +31,6 @@ describe('MigrationConfigSchema', () => {
       runtime: 'copilot',
       cliCommand: 'copilot',
       timeout: 300_000,
-      invocationDelayMs: 0,
       rateLimitBackoff: {
         initialDelayMs: 60_000,
         maxDelayMs: 7_200_000,
@@ -42,10 +40,8 @@ describe('MigrationConfigSchema', () => {
     });
 
     expect(result.kb).toEqual({
-      constructionMode: 'architecture-only',
       reuse: false,
       indexTimeout: 300_000,
-      logLevel: 'debug',
       execution: {
         allowSubprocessExecution: false,
         allowBuildExecution: false,
@@ -57,7 +53,6 @@ describe('MigrationConfigSchema', () => {
 
     expect(result.execution).toEqual({
       maxParallelAgents: 3,
-      buildConcurrency: 1,
       maxRetriesPerTask: 3,
       commandInfraRetries: 3,
       commandTimeout: 300_000,
@@ -69,14 +64,8 @@ describe('MigrationConfigSchema', () => {
         epochs: {
           levelsPerSync: 2,
           testEveryNEpochs: 2,
-          preferCompilationUnitClosure: true,
-          respectCompilationUnitOrder: true,
           maxConvergenceIterations: 3,
         },
-        qualityPolicy: 'strict',
-        onTaskExhaustion: 'halt',
-        testWriterScope: 'per-task',
-        minorRepass: false,
       },
       finalParity: {
         maxIterations: 3,
@@ -84,7 +73,6 @@ describe('MigrationConfigSchema', () => {
     });
 
     expect(result.environment).toEqual({
-      inheritShellPath: true,
       extraPath: [],
     });
   });
@@ -236,7 +224,7 @@ describe('MigrationConfigSchema', () => {
       }).success).toBe(false);
     });
 
-    it('accepts unified AgentProfile overrides for byAgent, byComplexity, failureRecovery, and routing', () => {
+    it('accepts unified AgentProfile overrides for byAgent and retryEscalation', () => {
       const result = MigrationConfigSchema.parse({
         ...validConfig,
         agent: {
@@ -244,10 +232,7 @@ describe('MigrationConfigSchema', () => {
           model: 'gpt-6.2-sol',
           effort: 'high',
           context: 'long_context',
-          longContextLineThreshold: 500,
           timeout: 600_000,
-          phaseTimeouts: { 4: 900_000 },
-          invocationDelayMs: 250,
           rateLimitBackoff: {
             initialDelayMs: 15_000,
             maxDelayMs: 600_000,
@@ -258,28 +243,11 @@ describe('MigrationConfigSchema', () => {
             'parity-verifier': { model: 'claude-opus-5.5', effort: 'max', context: null },
             'test-writer': { effort: 'medium' },
           },
-          byComplexity: {
-            simple: { model: 'claude-haiku-5.5', effort: 'low' },
-            moderate: { effort: 'medium' },
-            complex: { model: 'claude-opus-5.5', effort: 'xhigh', context: 'long_context' },
-          },
-          failureRecovery: {
+          retryEscalation: {
             model: 'claude-opus-5.5',
-            effort: 'max',
+            effort: 'xhigh',
             context: 'long_context',
-          },
-          routing: {
-            enabled: true,
-            normal: { effort: 'medium' },
-            heavy: { model: 'claude-opus-5.5', effort: 'high' },
-            critical: { model: 'claude-opus-5.5', effort: 'xhigh' },
-            heavyThreshold: 40,
-            criticalThreshold: 70,
-            criticalAgents: ['code-migrator'],
-            criticalTaskPatterns: ['task-00*'],
-            maxEscalatedTasks: 5,
-            maxEscalationCostUsd: 10,
-            escalateOnRetryAttempt: 2,
+            onAttempt: 2,
           },
         },
       });
@@ -290,18 +258,11 @@ describe('MigrationConfigSchema', () => {
         effort: 'max',
         context: null,
       });
-      expect(result.agent.byComplexity?.simple).toEqual({
-        model: 'claude-haiku-5.5',
-        effort: 'low',
-      });
-      expect(result.agent.failureRecovery).toEqual({
+      expect(result.agent.retryEscalation).toEqual({
         model: 'claude-opus-5.5',
-        effort: 'max',
+        effort: 'xhigh',
         context: 'long_context',
-      });
-      expect(result.agent.routing?.heavy).toEqual({
-        model: 'claude-opus-5.5',
-        effort: 'high',
+        onAttempt: 2,
       });
       expect(result.agent.rateLimitBackoff).toEqual({
         initialDelayMs: 15_000,
@@ -309,6 +270,12 @@ describe('MigrationConfigSchema', () => {
         backoffMultiplier: 1.5,
         maxRetries: 6,
       });
+
+      const defaultOnAttempt = MigrationConfigSchema.parse({
+        ...validConfig,
+        agent: { retryEscalation: { model: 'claude-opus-5.5' } },
+      });
+      expect(defaultOnAttempt.agent.retryEscalation?.onAttempt).toBe(2);
     });
 
     it('rejects blank context, invalid rateLimitBackoff values, and non-positive timeout', () => {
@@ -340,7 +307,7 @@ describe('MigrationConfigSchema', () => {
   });
 
   describe('KB', () => {
-    it('accepts trusted source scope, execution grants, validation facts, embeddings, and server bounds', () => {
+    it('accepts trusted source scope and Lore execution grants', () => {
       const result = MigrationConfigSchema.parse({
         ...validConfig,
         source: {
@@ -351,63 +318,31 @@ describe('MigrationConfigSchema', () => {
           includePatterns: ['lib/**/*.{c,h}'],
         },
         kb: {
-          constructionMode: 'deterministic',
           reuse: true,
           indexTimeout: 1_800_000,
-          logLevel: 'warn',
-          embeddings: { enabled: true },
           execution: { allowSubprocessExecution: true },
-          validation: {
-            profile: 'migration-grade',
-            thresholds: { minCallRefs: 1 },
-            requiredSymbols: [{ name: 'create', path: 'lib/create.c', kind: 'function' }],
-            requiredCalls: [{
-              caller: { name: 'create', path: 'lib/create.c' },
-              callee: { name: 'create_advanced', path: 'lib/create.c' },
-              resolutionMethod: 'scip_definition',
-            }],
-          },
-          server: {},
         },
       });
 
-      expect(result.kb.constructionMode).toBe('deterministic');
       expect(result.kb.reuse).toBe(true);
       expect(result.kb.indexTimeout).toBe(1_800_000);
-      expect(result.kb.embeddings).toEqual({
-        enabled: true,
-        model: 'Qwen/Qwen3-Embedding-0.6B',
-        pythonBin: 'python3',
-      });
       expect(result.kb.execution.allowSubprocessExecution).toBe(true);
       expect(result.kb.execution.allowBuildExecution).toBe(false);
-      expect(result.kb.validation?.requiredCalls?.[0]?.resolutionMethod).toBe('scip_definition');
-      expect(result.kb.server).toEqual({
-        maxRequestBytes: 4 * 1024 * 1024,
-        sessionIdleTimeoutMs: 10 * 60_000,
-        sessionSweepIntervalMs: 30_000,
-        maxSessions: 256,
-        stopTimeoutMs: 5_000,
-      });
     });
 
-    it('rejects downgrading Lore certification or relaxing migration thresholds', () => {
-      expect(MigrationConfigSchema.safeParse({
-        ...validConfig,
-        kb: { validation: { profile: 'standard' } },
-      }).success).toBe(false);
-
-      for (const thresholds of [{ minCallRefs: 0 }, { maxSymbolLessFiles: 1 }]) {
+    it('rejects removed KB options (constructionMode, embeddings, validation, logLevel, server)', () => {
+      for (const removed of [
+        { constructionMode: 'deterministic' },
+        { embeddings: { enabled: true } },
+        { validation: { profile: 'migration-grade' } },
+        { logLevel: 'warn' },
+        { server: { maxSessions: 128 } },
+      ]) {
         expect(MigrationConfigSchema.safeParse({
           ...validConfig,
-          kb: { validation: { thresholds } },
+          kb: removed,
         }).success).toBe(false);
       }
-
-      expect(MigrationConfigSchema.safeParse({
-        ...validConfig,
-        kb: { server: { maxRequestBytes: 0, maxSessions: 0, stopTimeoutMs: 0 } },
-      }).success).toBe(false);
     });
   });
 
@@ -415,30 +350,25 @@ describe('MigrationConfigSchema', () => {
     it('validates concurrency, retry, and timeout bounds in execution', () => {
       expect(MigrationConfigSchema.safeParse({
         ...validConfig,
-        execution: { maxParallelAgents: 20, buildConcurrency: 0, commandTimeout: 0 },
+        execution: { maxParallelAgents: 20, commandTimeout: 0 },
       }).success).toBe(true);
 
       expect(MigrationConfigSchema.safeParse({ ...validConfig, execution: { maxParallelAgents: 0 } }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({ ...validConfig, execution: { maxRetriesPerTask: 0 } }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({ ...validConfig, execution: { maxRetriesPerTask: 11 } }).success).toBe(false);
-      expect(MigrationConfigSchema.safeParse({ ...validConfig, execution: { buildConcurrency: -1 } }).success).toBe(false);
-      expect(MigrationConfigSchema.safeParse({ ...validConfig, execution: { buildConcurrency: 11 } }).success).toBe(false);
+      expect(MigrationConfigSchema.safeParse({ ...validConfig, execution: { buildConcurrency: 1 } }).success).toBe(false);
+      expect(MigrationConfigSchema.safeParse({ ...validConfig, execution: { maxE2eSuiteConcurrency: 2 } }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({ ...validConfig, execution: { commandInfraRetries: 11 } }).success).toBe(false);
     });
 
-    it('validates pipeline migration mode, epochs, qualityPolicy, exhaustion, finalParity, interfaceContracts, and idiomaticRefactor', () => {
+    it('validates pipeline epochs, finalParity, interfaceContracts, and idiomaticRefactor', () => {
       const parsed = MigrationConfigSchema.parse({
         ...validConfig,
         pipeline: {
           maxLinesPerTask: 2000,
           interfaceContracts: { enabled: true },
           migration: {
-            epochs: { maxConvergenceIterations: 0 },
-            qualityPolicy: 'advisory',
-            onTaskExhaustion: 'quarantine',
-            testWriterScope: 'per-epoch-unit',
-            parityVerifierExecute: true,
-            minorRepass: true,
+            epochs: { levelsPerSync: 3, testEveryNEpochs: 1, maxConvergenceIterations: 0 },
           },
           finalParity: { maxIterations: 0 },
           idiomaticRefactor: { enabled: true, maxIterations: 0 },
@@ -446,47 +376,33 @@ describe('MigrationConfigSchema', () => {
       });
 
       expect(parsed.pipeline.interfaceContracts).toEqual({ enabled: true });
-      expect(parsed.pipeline.migration.epochs.maxConvergenceIterations).toBe(0);
-      expect(parsed.pipeline.migration.qualityPolicy).toBe('advisory');
-      expect(parsed.pipeline.migration.onTaskExhaustion).toBe('quarantine');
+      expect(parsed.pipeline.migration.epochs).toEqual({
+        levelsPerSync: 3,
+        testEveryNEpochs: 1,
+        maxConvergenceIterations: 0,
+      });
       expect(parsed.pipeline.finalParity.maxIterations).toBe(0);
       expect(parsed.pipeline.idiomaticRefactor).toEqual({ enabled: true, maxIterations: 0 });
-      expect(isParityVerifierExecuteEnabled(parsed)).toBe(true);
 
-      const syncEpochDefault = MigrationConfigSchema.parse(validConfig);
-      expect(syncEpochDefault.pipeline.migration.testWriterScope).toBe('per-task');
+      for (const removed of [
+        { mode: 'per-task' },
+        { qualityPolicy: 'advisory' },
+        { onTaskExhaustion: 'quarantine' },
+        { testWriterScope: 'per-unit' },
+        { parityVerifierExecute: true },
+        { minorRepass: true },
+        { epochs: { preferCompilationUnitClosure: false } },
+        { epochs: { respectCompilationUnitOrder: false } },
+      ]) {
+        expect(MigrationConfigSchema.safeParse({
+          ...validConfig,
+          pipeline: { migration: removed },
+        }).success).toBe(false);
+      }
 
-      const perUnitParsed = MigrationConfigSchema.parse({
-        ...validConfig,
-        pipeline: { migration: { testWriterScope: 'per-unit' } },
-      });
-      expect(perUnitParsed.pipeline.migration.testWriterScope).toBe('per-unit');
-
-      expect(MigrationConfigSchema.safeParse({
-        ...validConfig,
-        pipeline: { migration: { testWriterScope: 'per-file' } },
-      }).success).toBe(false);
-      expect(isParityVerifierExecuteEnabled(syncEpochDefault)).toBe(false);
-
-      expect(MigrationConfigSchema.safeParse({
-        ...validConfig,
-        pipeline: { migration: { mode: 'per-task' } },
-      }).success).toBe(false);
-      expect(MigrationConfigSchema.safeParse({
-        ...validConfig,
-        pipeline: { migration: { epochs: { scheduler: 'staged' } } },
-      }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({
         ...validConfig,
         target: { ...validConfig.target, git: { enabled: false } },
-      }).success).toBe(false);
-      expect(MigrationConfigSchema.safeParse({
-        ...validConfig,
-        pipeline: { migration: { qualityPolicy: 'lenient' } },
-      }).success).toBe(false);
-      expect(MigrationConfigSchema.safeParse({
-        ...validConfig,
-        pipeline: { migration: { onTaskExhaustion: 'skip' } },
       }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({
         ...validConfig,
@@ -508,14 +424,12 @@ describe('MigrationConfigSchema', () => {
           verifyCommand: 'cargo test --test golden',
           differentialCommand: './scripts/diff_oracle.sh',
           unitVerifyCommands: { core: 'cargo test -p core' },
-          timeout: 60_000,
         },
       });
-      expect(full.oracle?.timeout).toBe(60_000);
       expect(full.oracle?.unitVerifyCommands).toEqual({ core: 'cargo test -p core' });
 
       expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { captureCommand: '' } }).success).toBe(false);
-      expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { timeout: 0 } }).success).toBe(false);
+      expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { timeout: 60_000 } }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { unknownOption: true } }).success).toBe(false);
     });
   });

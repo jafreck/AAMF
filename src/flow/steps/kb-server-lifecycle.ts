@@ -3,20 +3,21 @@
  * (fresh runs) and the runtime's resume path.
  */
 
-import type { EmbeddingProvider, LoreHttpServer, LoreHttpServerOptions } from '@jafreck/lore';
+import type { LoreHttpServer, LoreHttpServerOptions } from '@jafreck/lore';
 import type { MigrationFlowContext } from '../context.js';
 import { fileExists } from '../../util/fs.js';
 import { recordAdvisoryFailure } from '../failure-policy.js';
 
+export const DEFAULT_LORE_SERVER_MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_LORE_SERVER_MAX_SESSIONS = 256;
 export const DEFAULT_LORE_SERVER_SESSION_IDLE_TIMEOUT_MS = 10 * 60_000;
 export const DEFAULT_LORE_SERVER_SESSION_SWEEP_INTERVAL_MS = 30_000;
+export const DEFAULT_LORE_SERVER_STOP_TIMEOUT_MS = 5_000;
 export const LORE_SESSIONS_PER_PARALLEL_AGENT = 32;
 
 /**
  * Compute effective HTTP MCP server options for Lore, scaling session headroom
- * with `maxParallelAgents` while preserving any explicit `kb.server`
- * overrides provided by the operator.
+ * with `maxParallelAgents` using hardcoded defaults.
  */
 export function resolveLoreServerOptions(ctx: MigrationFlowContext): LoreHttpServerOptions {
   const maxParallelAgents = ctx.config.execution.maxParallelAgents ?? 3;
@@ -24,12 +25,12 @@ export function resolveLoreServerOptions(ctx: MigrationFlowContext): LoreHttpSer
     DEFAULT_LORE_SERVER_MAX_SESSIONS,
     maxParallelAgents * LORE_SESSIONS_PER_PARALLEL_AGENT,
   );
-  const configured = ctx.config.kb.server;
   return {
-    ...(configured ?? {}),
-    maxSessions: configured?.maxSessions ?? scaledMaxSessions,
-    sessionIdleTimeoutMs: configured?.sessionIdleTimeoutMs ?? DEFAULT_LORE_SERVER_SESSION_IDLE_TIMEOUT_MS,
-    sessionSweepIntervalMs: configured?.sessionSweepIntervalMs ?? DEFAULT_LORE_SERVER_SESSION_SWEEP_INTERVAL_MS,
+    maxRequestBytes: DEFAULT_LORE_SERVER_MAX_REQUEST_BYTES,
+    maxSessions: scaledMaxSessions,
+    sessionIdleTimeoutMs: DEFAULT_LORE_SERVER_SESSION_IDLE_TIMEOUT_MS,
+    sessionSweepIntervalMs: DEFAULT_LORE_SERVER_SESSION_SWEEP_INTERVAL_MS,
+    stopTimeoutMs: DEFAULT_LORE_SERVER_STOP_TIMEOUT_MS,
   };
 }
 
@@ -39,22 +40,20 @@ async function createAndStartLoreServer(
     dbFile: string;
     logFile: string;
     searchEventName: string;
-    embedder?: EmbeddingProvider;
   },
 ): Promise<{ server: LoreHttpServer; serverOptions: LoreHttpServerOptions }> {
   const lore = await import('@jafreck/lore');
-  const loreLogLevel = ctx.config.kb.logLevel ?? 'debug';
   const serverOptions = resolveLoreServerOptions(ctx);
   const server = new lore.LoreHttpServer(
     options.dbFile,
-    options.embedder,
+    undefined,
     (obs) => {
       ctx.logger.debug(
         `${options.searchEventName}: query=${JSON.stringify(obs.query)} mode=${obs.requestedMode}→${obs.modeUsed} results=${obs.resultCount} topScore=${obs.topScore} latency=${obs.latencyMs}ms`,
       );
     },
     {
-      level: lore.LOG_LEVEL_NAMES[loreLogLevel] ?? lore.LogLevel.DEBUG,
+      level: lore.LogLevel.DEBUG,
       logFile: options.logFile,
     },
     serverOptions,
@@ -74,7 +73,6 @@ export async function startKbServer(ctx: MigrationFlowContext): Promise<void> {
       dbFile: ctx.paths.kbDbFile,
       logFile: ctx.paths.loreLogFile,
       searchEventName: 'lore_search',
-      embedder: ctx.embedder,
     });
     ctx.kbServer = server;
     ctx.logger.info(

@@ -32,20 +32,12 @@
     "model": "claude-sonnet-5.5",
     "timeout": 1800000
   },
-  "kb": {
-    "embeddings": {
-      "enabled": true
-    }
-  },
   "execution": {
     "maxParallelAgents": 3,
     "maxRetriesPerTask": 2,
     "tokenBudget": 3000000
   },
   "pipeline": {
-    "maxLinesPerTask": 500,
-    "migration": {
-      "qualityPolicy": "strict"
-    }
+    "maxLinesPerTask": 500
   }
 }

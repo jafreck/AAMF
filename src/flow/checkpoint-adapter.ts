@@ -166,7 +166,7 @@ export class Phase4CheckpointAdapter extends SubflowCheckpointAdapter {
         for (const task of this.context?.phase4TaskGraph?.tasks ?? []) {
           if (!valid.has(task.id)) continue;
           const unproven = task.dependencies.some(dep => dep !== task.id &&
-            (this.store.isTaskQuarantined(dep) || !(epochTasks.has(dep) ? valid.has(dep) : state.completedTasks.includes(dep))));
+            !(epochTasks.has(dep) ? valid.has(dep) : state.completedTasks.includes(dep)));
           if (unproven) {
             valid.delete(task.id);
             orphans.add(task.id);
@@ -174,7 +174,7 @@ export class Phase4CheckpointAdapter extends SubflowCheckpointAdapter {
           }
         }
       } while (removed);
-      requireCleanReceiptLineage(open, new Set([...orphans, ...(state.quarantinedTasks ?? []).map(q => q.taskId)]));
+      requireCleanReceiptLineage(open, orphans);
       if (orphans.size) {
         await this.store.invalidateIntegratedReceipts(
           open.receipts.filter(r => r.taskIds.some(id => orphans.has(id))).map(r => r.receiptId),
@@ -185,7 +185,7 @@ export class Phase4CheckpointAdapter extends SubflowCheckpointAdapter {
       const invalid = new Set<string>();
       for (const id of ids) {
         const taskId = /^task-(.+)-integrate$/.exec(id.slice(prefix.length))?.[1];
-        if (taskId && !valid.has(taskId) && !this.store.isTaskQuarantined(taskId)) invalid.add(id);
+        if (taskId && !valid.has(taskId)) invalid.add(id);
       }
       if (invalid.size) {
         // Keep start and independently proven integrations. An old post-task gate

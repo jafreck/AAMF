@@ -125,15 +125,14 @@ Migration units are derived deterministically from Lore's indexed symbol graph b
 
 **Every migration run uses native Git on the target repository.** Workers start in detached linked worktrees. Saving a worker's output makes generation resumable; it does not release a dependent. After ownership and parity checks, integration advances a private Git ref and releases dependents. After the whole epoch passes its gates, one commit advances the local `migration/<project>-<run-id>` branch. The operator's checkout and index are not scratch space, and AAMF never pushes. `aamf status` reports the branch and the open integration tip. See [running and backing up a Git-native migration](docs/configuration.md#git-native-ready-dag-runs).
 
-Phase 4 groups consecutive topological levels into epochs (`pipeline.migration.epochs.levelsPerSync`), optionally expanding boundaries to keep compilation units intact (`preferCompilationUnitClosure`). Inside each epoch:
+Phase 4 groups consecutive topological levels into epochs (`pipeline.migration.epochs.levelsPerSync`), always scheduling bottom-up by compilation-unit DAG layer and expanding boundaries to preserve compilation-unit closure when dependency order allows. Inside each epoch:
 
 1. Pin the verified baseline from the native Git delivery branch.
 2. Execute ready tasks concurrently via Cadre `concurrentNodes: true` (up to `execution.maxParallelAgents`) as soon as their in-epoch predecessors integrate. Workers prepare and validate private worktrees concurrently; one writer promotes each checked candidate and records its receipt before releasing dependents. If another worker advanced the epoch, the candidate is recomposed and rechecked on the new base.
-3. At the exclusive quiescent barrier, run minor parity repasses, formatting, build/lint, and tests (every `testEveryNEpochs` epochs and on the final epoch).
-4. On validation failure, run bounded recovery iterations up to `pipeline.migration.epochs.maxConvergenceIterations` (`0` = unlimited).
+3. At the exclusive quiescent barrier, run formatting, build/lint convergence, chained per-task `test-writer` steps, and tests (every `testEveryNEpochs` epochs and on the final epoch).
+4. On validation failure, run bounded recovery iterations up to `pipeline.migration.epochs.maxConvergenceIterations` (`0` = unlimited), halting on exhaustion.
 5. Durably accept the validated tree, update `kb-target.db`, publish one verified Git commit on the local `migration/<project>-<run-id>` branch, and checkpoint completion.
-- Set `levelsPerSync: 1`, `testEveryNEpochs: 1`, and `preferCompilationUnitClosure: false` for strict single-level barrier validation.
-- Earlier epochs stay accepted. An edit to a historical implementation, facade, or known input rechecks the affected contracts, not every earlier task. See [ready-DAG validation and recovery](docs/configuration.md#change-scheduling-for-an-existing-phase-4-run) for handling unknown inputs.
+- Earlier epochs stay accepted. An edit to a historical implementation, facade, or known input rechecks the affected contracts, not every earlier task. See [ready-DAG validation and recovery](docs/configuration.md#ready-dag-validation-and-recovery) for handling unknown inputs.
 
 ---
 
@@ -155,18 +154,18 @@ Execution order is 0→1→2→3→4→5→6→7→8. Phase 7 requires `pipeline
 
 ### Execution Details by Phase
 
-- **Phase 0 — KB Indexing:** Derives a host-owned SCIP scope from `source.languages`, `source.includePatterns`, and `source.excludePatterns`; builds a migration-grade structural index with explicit execution grants (`kb.execution`); validates required facts and v3 content/config/toolchain identity before reuse (rebuilding in a candidate database to preserve the last valid KB); optionally initializes embeddings; and starts an in-process `LoreHttpServer` (`aamf-kb`) for the duration of the run.
+- **Phase 0 — KB Indexing:** Derives a host-owned SCIP scope from `source.languages`, `source.includePatterns`, and `source.excludePatterns`; builds a migration-grade structural index with explicit execution grants (`kb.execution`); validates migration-grade quality and v3 content/config/toolchain identity before reuse (rebuilding in a candidate database to preserve the last valid KB); and starts an in-process `LoreHttpServer` (`aamf-kb`) for the duration of the run.
 - **Phase 1 — Task Graph Construction:** Builds `dependency-summary.json`, `tasks-merged.json`, `sccs.json`, and initial `compilation-units.json` from `kb.db`. When `oracle.captureCommand` is configured, executes it in `source.path` to capture golden reference fixtures.
-- **Phase 2 — Knowledge Base Construction:** Invokes `knowledge-builder` to author concise, decision-oriented documentation under `knowledge-base/`. Small or single-component repositories (≤12 files and ≤2,000 lines, or 1 connected component) run in a single invocation; larger multi-component codebases run balanced parallel chunk workers followed by a synthesis pass.
+- **Phase 2 — Knowledge Base Construction:** Deterministically generates per-module documentation (`knowledge-base/modules/*.md`) from `dependency-summary.json`, then invokes `knowledge-builder` once for high-level architecture synthesis (`index.md`, `architecture.md`, `patterns.md`, `data-models.md`, `integrations.md`).
 - **Phase 3 — Migration Strategy:** Runs five native steps:
   1. `phase-3-strategy`: `migration-planner` reads `dependency-summary.json` and `knowledge-base/index.md` and writes `strategy.md`, `compilation-units.json`, and optionally `competing-strategies.md`.
   2. `phase-3-adjudication` *(conditional)*: When `competing-strategies.md` exists, the read-only `adjudicator` returns a structured `decision` in `aamf-json`, and AAMF persists `artifacts/adjudication/adjudication-result.md`.
   3. `phase-3-reproject`: Re-projects the Lore task graph with compilation-unit assignments and target paths.
   4. `phase-3-scaffold`: Generates target directories and build manifests via the declarative Language Pack registry (built-in Rust, C#, Go, TypeScript/JavaScript, Python, generic directories, or a config-defined `languages.<id>.scaffoldCommand`) inside a bounded native Git transaction and runs optional build verification.
   5. `phase-3-contracts` *(conditional)*: When `pipeline.interfaceContracts.enabled` is `true`, sibling units with disjoint target directories can run `interface-contract-designer` in parallel, up to `execution.maxParallelAgents`. Each group shares one native Git transaction. Build verification runs after all writers finish, before contracts are persisted and indexed for downstream units. These Phase 3.5 groups are separate from Phase 4 migration epochs.
-- **Phase 4 — Iterative Migration:** Executes the task graph as ready-DAG epochs with isolated Git worktrees, single-writer integration, deterministic checks (`formatCommand`, `buildCommand`/`unitBuildCommand`, `lintCommand`, `testCommand`/`unitTestCommand`), `parity-verifier` checks (skipped on `[stubs]` tasks), `test-writer` unit tests, `parity-failure-resolver` escalation on exhausted retries, and optional difficulty-based model routing (`normal`, `heavy`, `critical` tiers capped by `maxEscalatedTasks` and `maxEscalationCostUsd`).
-- **Phase 5 — Final Parity Verification:** Loops up to 3 iterations (`requireConvergence: true`) running `final-parity-checker` (whole-repo or parallel per compilation unit) followed by bounded `code-migrator` fix batches until zero fixes remain. When `oracle.verifyCommand` or `oracle.differentialCommand` is configured, executes the oracle checks after parity convergence with `parity-failure-resolver` recovery on mismatch.
-- **Phase 6 — E2E Testing & Documentation:** Runs sequentially: `e2e-test-crafter` emits a validated suite plan (`e2e-test-plan.json`), AAMF executes non-overlapping `test-writer` suite batches bounded by `execution.maxE2eSuiteConcurrency`, and `documentation-writer` produces target repository guides and inline docs.
+- **Phase 4 — Iterative Migration:** Executes the task graph as ready-DAG epochs with isolated Git worktrees, single-writer integration, strict parity gates (`parity-verifier`, non-executing, skipped on `[stubs]` tasks), deterministic checks (`formatCommand`, `buildCommand`/`unitBuildCommand`, `lintCommand`, `testCommand`/`unitTestCommand`), per-task `test-writer` unit tests, `parity-failure-resolver` escalation on exhausted retries, and unified agent profile resolution (`retryEscalation` → `byAgent` → global baseline).
+- **Phase 5 — Final Parity Verification:** Loops up to `pipeline.finalParity.maxIterations` iterations (`0` = unlimited) running `final-parity-checker` (whole-repo or parallel per compilation unit) followed by bounded fix batches until zero fixes remain. When `oracle.verifyCommand` or `oracle.differentialCommand` is configured, executes the oracle checks after parity convergence with `parity-failure-resolver` recovery on mismatch.
+- **Phase 6 — E2E Testing & Documentation:** Runs sequentially: `e2e-test-crafter` emits a validated suite plan (`e2e-test-plan.json`), AAMF executes non-overlapping `test-writer` suite batches bounded by `execution.maxParallelAgents`, and `documentation-writer` produces target repository guides and inline docs.
 - **Phase 7 — Idiomatic Refactor *(optional)*:** Runs up to `idiomaticRefactor.maxIterations` cycles (`0` = unlimited): chunked read-only `idiomatic-reviewer` per compilation unit → `idiomatic-planner` dependency-ordered refactoring DAG → bounded `idiomatic-refactorer` batches with verification and commits.
 - **Phase 8 — Completion:** Writes the final progress summary and generates the observability report.
 
@@ -185,7 +184,7 @@ AAMF defines 14 self-contained scenarios in `AGENT_REGISTRY` (`src/agents/scenar
 | `adjudicator` | 3 | Read-only | Evaluates competing strategies and returns a structured `decision` |
 | `interface-contract-designer` | 3 | Write + Exec | Compiles per-unit public target API contracts (types, errors, traits/interfaces, module paths) before Phase 4 fan-out |
 | `code-migrator` | 4, 5 | Write + Exec | Translates source tasks and applies Phase 5 parity fixes |
-| `parity-verifier` | 4 | Read-only + Exec | Evaluates behavioral equivalence and reports structured parity issues |
+| `parity-verifier` | 4 | Read-only | Evaluates behavioral equivalence and reports structured parity issues |
 | `test-writer` | 4, 6 | Write + Exec | Writes unit tests (Phase 4) and planned E2E suites (Phase 6) |
 | `parity-failure-resolver` | 4, 5 | Write + Exec | Diagnoses exhausted task/epoch/oracle failures and applies targeted fixes |
 | `final-parity-checker` | 5 | Read-only + Exec | Audits the full migrated codebase (or per compilation unit) for remaining gaps |
@@ -209,7 +208,7 @@ AAMF compiles and validates every active scenario once into memory with SHA-256 
 ### Invocation Lifecycle & Structured Output
 
 1. **Context assembly:** `ContextBuilder` validates and writes a minimal JSON context file containing file paths (never raw file contents), project `guidance`, phase/work-item metadata, and scoped payload.
-2. **Launch & streaming:** `AgentLauncher` spawns the selected CLI in a clean environment (with VS Code env vars stripped and login/`extraPath` resolved), attaches authorized Lore MCP servers (`aamf-kb` and/or `aamf-kb-target`), streams output to `.live.log`, and enforces per-phase timeouts and global rate-limit backoff.
+2. **Launch & streaming:** `AgentLauncher` spawns the selected CLI in a clean environment (with VS Code env vars stripped and login/`extraPath` resolved), attaches authorized Lore MCP servers (`aamf-kb` and/or `aamf-kb-target`), streams output to `.live.log`, and enforces invocation timeouts and global rate-limit backoff.
 3. **Structured `aamf-json` validation:** Every scenario response must end with a fenced `aamf-json` block matching the scenario's canonical Zod schema (automatically appended to its compiled prompt). Missing, malformed, or schema-invalid output fails the invocation.
 4. **Metrics & tracking:** Token usage (including cached input and cache-write tokens), premium requests, timing, and prompt hashes are persisted to `metrics/invocations.jsonl`.
 
@@ -217,7 +216,7 @@ AAMF compiles and validates every active scenario once into memory with SHA-256 
 
 AAMF runs up to two in-process `LoreHttpServer` instances on random local ports:
 
-- **`aamf-kb`** (source codebase, `kb.db`): Available from Phase 0 onward for symbol lookup, call/type graphs, architecture summaries, snippets, complexity metrics, and optional vector search.
+- **`aamf-kb`** (source codebase, `kb.db`): Available from Phase 0 onward for symbol lookup, call/type graphs, architecture summaries, snippets, and complexity metrics.
 - **`aamf-kb-target`** (migrated target codebase, `kb-target.db`): Updated incrementally as Phase 4–7 changes are accepted so agents inspect how prior dependencies were ported.
 
 Both servers shut down cleanly in a `finally` block when the run finishes or aborts.
@@ -232,17 +231,16 @@ Both servers shut down cleanly in a `finally` block when the run finishes or abo
 - **Ready-DAG intra-epoch scheduler:** Phase 4 executes tasks via Cadre `concurrentNodes: true` as soon as their in-epoch predecessors integrate (using isolated native Git worktrees and deterministic single-writer integration) without crossing epoch or compilation-unit gates.
 - **Two resume points:** `--resume` / `--resume=integrated` (default) retains proven integrated tasks and matching saved generations. `--resume=epoch` abandons only the open epoch, not the verified branch. Already accepted final transactions finish publication and checkpointing before either choice. A dry run only inspects checkpoints; it never resets them or finishes pending recovery.
 - **Isolated integration:** Promotion checks the durable base again after private verification and advances private Git refs without touching the operator's checkout or index. A later worker cannot replace a prior task’s verified implementation merely by retrying on a fresh tree. Private trees reject unproven symlink referents; canonical snapshots retain the links themselves. Broad repair records a tree, not task completion, and invalidates prior open-epoch proofs for revalidation.
-- **Ready-DAG recovery:** Retries and fallback resolvers use the same private workspace and confinement policy as the original worker. Dependency dispatch requires a durable predecessor receipt; a quarantined root and its blocked descendants are saved before returning to Cadre. Independent integrated workers are not replayed. Post-task retries preserve the epoch’s original publication baseline.
+- **Ready-DAG recovery:** Retries and fallback resolvers use the same private workspace and confinement policy as the original worker. Dependency dispatch requires a durable predecessor receipt; independent integrated workers are not replayed. Post-task retries preserve the epoch’s original publication baseline, and task/epoch exhaustion halts fail-fast.
 - The final ready-DAG journal records the exact validated task set and candidate tree. An orphaned task with a nonempty delta requires `--resume=epoch`, rather than publishing its bytes under another task’s receipt. Changes during post-task tests or repair trigger private revalidation on the exact seal candidate, including historical completed tasks whose reads are unbounded. A failed final parity check leaves the WAL active and gives the integrated tree ID for safe operator recovery; no commit is published.
 - Ready-DAG integration wires one immutable candidate for both validation and promotion. A build or verifier that changes managed files blocks integration; excluded caches are fine. Writes that touch previously verified epochs require parity evidence for those tasks on the new tree before dependents can start. Valid shared-file changes can therefore proceed, but conservatively rechecking historical tasks may cost more.
 - A historical `[stubs]` task has unbounded compiler inputs. If its **whole verified tree** changes, ready-DAG requires a pinned external compiler/consumer witness for the original exported signatures (`oracle.stubContractWitnesses`); unchanged owned paths or build success alone do not release a dependent. See [configuration](docs/configuration.md).
-- **Changing a frozen plan:** `migrate --resume=epoch --stop-at-boundary` recovers or rewinds under both locks without dispatching the suffix. `cutover-epochs` compares the proposed suffix read-only; `--apply` changes only that suffix after verifying checkpoint, target and Git identity. [Operator sequence](docs/configuration.md#change-scheduling-for-an-existing-phase-4-run).
 - **Run & target locks:** AAMF acquires both a project lock (`state/run.lock.json`) and a canonical target-directory lock to prevent concurrent runs from corrupting the same workspace.
 - **Graceful shutdown:** On `SIGINT`/`SIGTERM`, active child processes are terminated, the checkpoint is saved, and MCP servers and locks are released cleanly.
 
 ### Retries & Failure Recovery
 
-- **Agent retries:** Task failures retry up to `execution.maxRetriesPerTask` (default: `3`), escalating model tier when configured and invoking `parity-failure-resolver` on exhaustion.
+- **Agent retries:** Task failures retry up to `execution.maxRetriesPerTask` (default: `3`), applying `agent.retryEscalation` once `retryAttempt >= onAttempt` when configured and invoking `parity-failure-resolver` on exhaustion.
 - **Infrastructure & rate-limit retries:** Transport/rate-limit errors (`agent.rateLimitBackoff`, default up to 10 retries with exponential backoff and `Retry-After` handling) and command infrastructure errors (`execution.commandInfraRetries`, default: `3` for file locks, OOM, disk-full, network, timeout, permissions) retry independently without consuming `maxRetriesPerTask`.
 
 ### Token Budget & Cost Estimation

@@ -202,7 +202,7 @@ export async function runCommandWithRecovery(
       },
     );
     const recoveryReason: InvocationReason = retryScope === 'wave' ? 'epoch-convergence' : 'task-retry';
-    const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, phase, task.id, task);
+    const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, phase, task.id, { retryAttempt: attempt });
     recoveryInv.extensions = {
       ...recoveryInv.extensions,
       attemptNumber: attempt,
@@ -270,7 +270,7 @@ export async function runCommandWithRecovery(
         remediationContext: toAgentRemediationContext(reMigrateRemediation),
       },
     );
-    const reMigrateInv = buildInvocation(ctx, 'code-migrator', reMigrateCtx, phase, task.id, task);
+    const reMigrateInv = buildInvocation(ctx, 'code-migrator', reMigrateCtx, phase, task.id, { retryAttempt: attempt });
     reMigrateInv.extensions = {
       ...reMigrateInv.extensions,
       attemptNumber: attempt,

@@ -248,8 +248,6 @@ describe('Phase 3.5 -> Schedule Report -> Phase 4 symbol-scope ownership flow', 
           epochs: {
             levelsPerSync: 2,
             testEveryNEpochs: 1,
-            preferCompilationUnitClosure: false,
-            respectCompilationUnitOrder: true,
             maxConvergenceIterations: 1,
           },
         },
@@ -277,8 +275,6 @@ describe('Phase 3.5 -> Schedule Report -> Phase 4 symbol-scope ownership flow', 
       epochControl: {
         levelsPerSync: 2,
         testEveryNEpochs: 1,
-        preferCompilationUnitClosure: false,
-        respectCompilationUnitOrder: true,
       },
     });
     expect(beforeReport.schedule.stageCount).toBe(3);

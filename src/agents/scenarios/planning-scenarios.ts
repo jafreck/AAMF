@@ -169,19 +169,6 @@ export const knowledgeBuilderScenario = defineScenario({
   description: 'Investigates a legacy codebase and builds a structured knowledge base documenting its architecture, patterns, and behaviors.',
   payloadSchema: z.object({
     dependencySummaryPath: z.string().min(1),
-    moduleGroups: z.array(LooseObjectSchema).optional(),
-    chunkScope: z.object({
-      chunkId: z.string().min(1),
-      moduleIds: StringArraySchema,
-      files: StringArraySchema,
-      crossChunkDependencies: z.array(z.object({
-        moduleId: z.string().min(1),
-        dependsOn: z.array(z.object({
-          moduleId: z.string().min(1),
-          chunkId: z.string().min(1),
-        })),
-      })).optional(),
-    }).passthrough().optional(),
     synthesisOnly: z.boolean().optional(),
     architectureOnly: z.boolean().optional(),
     moduleDocs: StringArraySchema.optional(),
@@ -192,28 +179,9 @@ export const knowledgeBuilderScenario = defineScenario({
   capabilities: capabilities('read', 'search', 'write', 'source-kb'),
   buildContext: ({ payload, helpers }) => {
     const kbDir = helpers.paths.knowledgeBaseDir;
-    const chunkScope = helpers.isRecord(payload?.chunkScope) ? payload.chunkScope : undefined;
-    const chunkFiles = helpers.getStringArray(chunkScope?.files).filter(file => file.length > 0);
-    if (payload?.synthesisOnly === true) {
-      const moduleDocs = helpers.getStringArray(payload?.moduleDocs).filter(file => file.length > 0);
-      return {
-        inputFiles: [...moduleDocs, helpers.paths.dependencySummaryFile],
-        outputPath: kbDir,
-        agentPayload: { dependencySummaryPath: helpers.paths.dependencySummaryFile },
-      };
-    }
-    if (chunkFiles.length > 0) {
-      return {
-        inputFiles: [
-          ...chunkFiles.map(file => helpers.resolveSourcePath(file)),
-          helpers.paths.dependencySummaryFile,
-        ],
-        outputPath: kbDir,
-        agentPayload: { dependencySummaryPath: helpers.paths.dependencySummaryFile },
-      };
-    }
+    const moduleDocs = helpers.getStringArray(payload?.moduleDocs).filter(file => file.length > 0);
     return {
-      inputFiles: [helpers.config.source.path],
+      inputFiles: [...moduleDocs, helpers.paths.dependencySummaryFile],
       outputPath: kbDir,
       agentPayload: { dependencySummaryPath: helpers.paths.dependencySummaryFile },
     };

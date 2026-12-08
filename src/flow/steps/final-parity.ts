@@ -43,11 +43,12 @@ import { resolveMigrationPolicy } from '../../config/schema.js';
 import { ensureDir, fileExists, isPathInsideRoot, readJson, writeJson } from '../../util/fs.js';
 import {
   assertBudgetAvailable,
+  applyRetryEscalation,
   buildInvocation, launchAgentWithEvents, launchAgentWithInfraRetry, loadCompilationUnits,
   finalizePhaseTransaction, buildRemediationContext, rollbackPhaseCandidate,
   runCommand, runCommandWithRecovery, runPhaseVerificationGates, assertPhaseSuccess, updateTargetIndex,
-  resolveIndexedTargetFiles, rebuildTargetIndexWithScip, getFailureRecoveryModel,
-  isTransientModelFailure, recordRetryTarget, resolverReducedScope,
+  resolveIndexedTargetFiles, rebuildTargetIndexWithScip,
+  recordRetryTarget, resolverReducedScope,
 } from './shared.js';
 import { resolveLoopMaxIterations } from '../iteration-policy.js';
 import { PHASE } from '../phases.js';
@@ -691,7 +692,6 @@ async function launchFinalParityFixWithRetry(
   signal: AbortSignal,
 ): Promise<AgentResult> {
   const backoff = ctx.config.agent.rateLimitBackoff;
-  const fallbackModel = getFailureRecoveryModel(ctx);
   const priorAttempts: PriorRecoveryAttempt[] = [];
 
   const buildFixContext = async (attemptNumber: number) => {
@@ -759,12 +759,6 @@ async function launchFinalParityFixWithRetry(
     initialDelayMs: backoff.initialDelayMs === 0 ? 0 : undefined,
     maxDelayMs: backoff.maxDelayMs,
     signal,
-    onInfraRetry: async (_infraAttempt, error, failedResult) => {
-      if (fallbackModel && isTransientModelFailure(error, failedResult) && invocation.modelOverride !== fallbackModel) {
-        invocation.modelOverride = fallbackModel;
-        ctx.logger.warn(`Switching Phase 5 ${fixTaskId} parity-failure-resolver to fallback model: ${fallbackModel}`);
-      }
-    },
     onRetry: async (attempt, error) => {
       assertBudgetAvailable(
         ctx,
@@ -792,10 +786,7 @@ async function launchFinalParityFixWithRetry(
         ...invocation.extensions,
         attemptNumber: attempt + 1,
       };
-      if (fallbackModel && isTransientModelFailure(error) && invocation.modelOverride !== fallbackModel) {
-        invocation.modelOverride = fallbackModel;
-        ctx.logger.warn(`Switching Phase 5 ${fixTaskId} parity-failure-resolver to fallback model: ${fallbackModel}`);
-      }
+      applyRetryEscalation(ctx, invocation, attempt + 1);
     },
   });
 }

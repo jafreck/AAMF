@@ -78,27 +78,20 @@ async function createFixture(): Promise<{ root: string; configPath: string; targ
       cliCommand: 'must-not-run',
       model: 'scripted',
       timeout: 5_000,
-      invocationDelayMs: 0,
     },
     kb: {
       reuse: false,
-      logLevel: 'error',
-      embeddings: { enabled: false },
       execution: { allowSubprocessExecution: true },
     },
     execution: {
       maxParallelAgents: 2,
       maxRetriesPerTask: 1,
-      buildConcurrency: 1,
     },
     pipeline: {
       maxLinesPerTask: 500,
-      migration: {
-        qualityPolicy: 'strict',
-      },
       idiomaticRefactor: { enabled: false },
     },
-    environment: { inheritShellPath: false, extraPath: [] },
+    environment: { extraPath: [] },
   }, null, 2), 'utf-8');
 
   return { root, configPath, targetDir };
@@ -133,26 +126,22 @@ describe('deterministic no-network full flow', () => {
     expect(git(fixture.targetDir, 'rev-parse', 'HEAD')).toBe(base);
   });
 
-  it('saves corrected output on the same integration base and seals per-unit tests for earlier work after quarantine', { timeout: 90_000 }, async () => {
+  it('saves corrected output on the same integration base and enforces task graph digest on resume', { timeout: 90_000 }, async () => {
     const fixture = await createFixture();
     await initializeTargetRepository(fixture.targetDir);
     const config = structuredClone(await loadConfig(fixture.configPath));
     config.execution.maxRetriesPerTask = 2;
-    config.pipeline.migration.onTaskExhaustion = 'quarantine';
-    config.pipeline.migration.testWriterScope = 'per-unit';
-    Object.assign(config.pipeline.migration.epochs, { levelsPerSync: 2, preferCompilationUnitClosure: false });
+    Object.assign(config.pipeline.migration.epochs, { levelsPerSync: 2 });
     await writeFile(fixture.configPath, JSON.stringify(config));
     const paths = buildRuntimePaths(fixture.root, config.projectName);
-    const launcher = new ScriptedAgentLauncher({
-      fail: inv => inv.workItemId === 'C' && ['code-migrator', 'parity-failure-resolver'].includes(inv.agent) ? 'fixture failure' : undefined,
-    });
+    const launcher = new ScriptedAgentLauncher();
     const run = async (phase: number, resume = false) => {
       const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
       await runtime.initialize({ configPath: fixture.configPath, phase, resume, silentConsole: true });
       return runtime.run();
     };
     expect((await run(3)).success).toBe(true);
-    const tasks: MigrationTask[] = ['A', 'B', 'C'].map((id, i, all) => ({
+    const tasks: MigrationTask[] = ['A', 'B'].map((id, i, all) => ({
       id, name: id, compilationUnit: 'core', sourceFiles: ['calculator.py'], targetFiles: [`${id}.ts`], dependencies: i ? [all[i - 1]!] : [],
       ...(id === 'A' ? { facadeFiles: ['B.ts'] } : {}),
       complexity: 'simple', description: id, knowledgeBaseRef: 'index.md', acceptanceCriteria: [], parityChecks: [],
@@ -163,7 +152,7 @@ describe('deterministic no-network full flow', () => {
     const launch = launcher.launchAgent.bind(launcher);
     vi.spyOn(launcher, 'launchAgent').mockImplementation(async inv => {
       const result = await launch(inv);
-      if (inv.agent === 'test-writer' && inv.workItemId === 'epoch-1-unit-core') {
+      if (inv.agent === 'test-writer' && inv.workItemId === 'B') {
         stop.mockRejectedValueOnce(new Error('test interruption: accepted final gate before public CAS'));
       }
       if (inv.agent === 'code-migrator' && inv.workItemId === 'B' && ++bGenerated === 1) {
@@ -196,12 +185,10 @@ describe('deterministic no-network full flow', () => {
     const migration = await run(4, true);
     const checkpoint = JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState;
     expect(checkpoint.completedTasks, JSON.stringify(migration.phases)).toEqual(['A', 'B']);
-    expect(checkpoint.quarantinedTasks?.map(q => q.taskId)).toEqual(['C']);
     expect(bGenerated).toBe(2);
     expect(rejected).toBe(1);
     const seals = (await native.verifiedHistory()).filter(r => r.epochSeal);
-    expect(seals.map(r => r.taskIds)).toEqual([['A', 'B'], []]);
-    expect(seals[1]!.changedPaths).toContain('tests/epoch-1-unit-core.test.ts');
+    expect(seals.map(r => r.taskIds)).toEqual([['A', 'B']]);
     expect(await native.currentEpoch()).toBeUndefined();
     expect(git(fixture.targetDir, 'show', `${native.verifiedRef}:B.ts`)).toContain('export const B');
     expect(await fileExists(join(fixture.targetDir, 'B.ts'))).toBe(false);
@@ -272,9 +259,9 @@ describe('deterministic no-network full flow', () => {
     await writeFile(fixture.configPath, JSON.stringify(config));
     const paths = buildRuntimePaths(fixture.root, config.projectName);
     const opts = { targetRoot: fixture.targetDir, stateDir: paths.stateDir, projectName: config.projectName, ...config.target.git };
-    const run = async (phase: number | undefined, agent: ScriptedAgentLauncher, resume?: 'integrated' | 'epoch', stopAtEpochBoundary = false) => {
+    const run = async (phase: number | undefined, agent: ScriptedAgentLauncher, resume?: 'integrated' | 'epoch') => {
       const runtime = new MigrationRuntime({ createAgentLauncher: () => agent });
-      await runtime.initialize({ configPath: fixture.configPath, silentConsole: true, phase, resume, stopAtEpochBoundary });
+      await runtime.initialize({ configPath: fixture.configPath, silentConsole: true, phase, resume });
       return runtime.run();
     };
     const planning = await run(3, new ScriptedAgentLauncher());
@@ -344,17 +331,12 @@ describe('deterministic no-network full flow', () => {
     });
     try { expect((await run(4, launcher(), 'integrated')).success).toBe(false); } finally { stopAfterSave.mockRestore(); }
     expect(migrated).toEqual(['A', 'B']);
-    if (resumeMode === 'epoch') {
-      expect((await run(undefined, launcher(), 'epoch', true)).status).toBe('paused-at-boundary');
-      expect(await native.currentEpoch()).toBeUndefined();
-      expect(await native.verified()).toEqual(baseline);
-    }
     const stopAfterSeal = vi.spyOn(NativeGitRun.prototype, 'publishVerified').mockImplementationOnce(async function (this: NativeGitRun, entry) {
       stopAfterSeal.mockRestore();
       await this.publishVerified(entry);
       throw new Error('test interruption: V advanced before acknowledgement');
     });
-    try { expect((await run(4, launcher(), 'integrated')).success).toBe(false); } finally { stopAfterSeal.mockRestore(); }
+    try { expect((await run(4, launcher(), resumeMode)).success).toBe(false); } finally { stopAfterSeal.mockRestore(); }
     const verified = await native.verified();
     expect(verified.commit).not.toBe(baseline.commit);
     expect((await run(4, launcher(), 'integrated')).success).toBe(true);

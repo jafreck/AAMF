@@ -28,17 +28,9 @@
     "model": "claude-sonnet-5.5",
     "effort": "high",
     "timeout": 1800000,
-    "routing": {
-      "enabled": true,
-      "heavy": { "model": "claude-opus-5.5" },
-      "critical": { "model": "claude-opus-5.5" },
-      "heavyThreshold": 30,
-      "criticalThreshold": 55
-    }
-  },
-  "kb": {
-    "embeddings": {
-      "enabled": true
+    "retryEscalation": {
+      "model": "claude-opus-5.5",
+      "onAttempt": 2
     }
   },
   "execution": {
@@ -49,11 +41,9 @@
   "pipeline": {
     "maxLinesPerTask": 500,
     "migration": {
-      "qualityPolicy": "strict",
       "epochs": {
         "levelsPerSync": 1,
         "testEveryNEpochs": 1,
-        "preferCompilationUnitClosure": false,
         "maxConvergenceIterations": 3
       }
     },

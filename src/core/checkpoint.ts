@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../util/fs.js';
 import { Logger } from '../logging/logger.js';
 import { invalidateFlowSnapshot, type FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
-import type { QuarantinedTaskRecord, TerminalReasonCode } from '../agents/types.js';
+import type { TerminalReasonCode } from '../agents/types.js';
 import type { OwnershipBlocker } from '../agents/scenarios/common.js';
 import {
   MAX_PHASE,
@@ -92,15 +92,12 @@ export interface CheckpointFailedTask {
   recoveryAttempted: boolean;
 }
 
-/** Versioned metadata for `frozenEpochPlan` (tracks semantic settings and suffix cutovers). */
+/** Versioned metadata for `frozenEpochPlan` (tracks semantic settings). */
 export interface FrozenEpochPlanMetadata {
   version: number;
   planFingerprint: string;
   semanticSettings: EpochPlanSemanticSettings;
-  /** Serialized once for the joined plan; prefix registrations cannot be changed by a suffix cutover. */
   stubVerifierRegistrationsV1: Record<string, string>;
-  prefixSettings?: EpochPlanSemanticSettings[];
-  cutoverFromEpoch?: number;
   updatedAt: string;
 }
 
@@ -175,7 +172,6 @@ export interface OpenEpochRecoveryState {
   rewindPending?: boolean;
   rewindOperationId?: string;
   eligibilityAtStart?: {
-    quarantined: QuarantinedTaskRecord[];
     blocked: string[];
     failed: CheckpointFailedTask[];
   };
@@ -225,8 +221,6 @@ export interface CheckpointState {
   completedTasks: string[];
   failedTasks: CheckpointFailedTask[];
   blockedTasks: string[];
-  /** Tasks quarantined under `pipeline.migration.onTaskExhaustion = 'quarantine'`. */
-  quarantinedTasks?: QuarantinedTaskRecord[];
   phaseOutputs: Record<number, string>;
   tokenUsage: {
     total: number;
@@ -447,9 +441,6 @@ function toPersistedState(state: CheckpointState): CheckpointState {
   if (state.phase0Fingerprint !== undefined) persisted.phase0Fingerprint = state.phase0Fingerprint;
   if (state.migrationIdentity !== undefined) persisted.migrationIdentity = state.migrationIdentity;
   if (state.terminalExhaustion !== undefined) persisted.terminalExhaustion = state.terminalExhaustion;
-  if (state.quarantinedTasks && state.quarantinedTasks.length > 0) {
-    persisted.quarantinedTasks = state.quarantinedTasks;
-  }
   if (state.parityResults !== undefined && Object.keys(state.parityResults).length > 0) {
     persisted.parityResults = state.parityResults;
   }
@@ -583,15 +574,6 @@ export class CheckpointManager {
     return this.readStoredState();
   }
 
-  /** Cutover must not silently authorize against an older backup or log to disk on inspection failure. */
-  async inspectPrimary(): Promise<CheckpointState | undefined> {
-    try { return this.hydrateLoadedState(await readJson<CheckpointState>(this.checkpointPath)); }
-    catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw err;
-    }
-  }
-
   getState(): CheckpointState {
     if (!this.state) throw new Error('Checkpoint not loaded. Call load() first.');
     return this.state;
@@ -692,15 +674,9 @@ export class CheckpointManager {
       }
       state.failedTasks = state.failedTasks.filter(f => f.taskId !== taskId);
       state.blockedTasks = state.blockedTasks.filter(id => id !== taskId);
-      if (state.quarantinedTasks) {
-        state.quarantinedTasks = state.quarantinedTasks.filter(q => q.taskId !== taskId);
-      }
       if (state.parityResults) {
         delete state.parityResults[taskId];
       }
-    }
-    if (state.quarantinedTasks && state.quarantinedTasks.length === 0) {
-      state.quarantinedTasks = undefined;
     }
     if (state.parityResults && Object.keys(state.parityResults).length === 0) {
       state.parityResults = undefined;
@@ -736,54 +712,6 @@ export class CheckpointManager {
     if (!state.blockedTasks.includes(taskId)) {
       state.blockedTasks.push(taskId);
     }
-    await this.save(state);
-  }
-
-  /** Return all quarantined task records persisted in the checkpoint. */
-  getQuarantinedTasks(): QuarantinedTaskRecord[] {
-    return [...(this.state?.quarantinedTasks ?? [])];
-  }
-
-  /** Return whether the specified task has been quarantined. */
-  isTaskQuarantined(taskId: string): boolean {
-    return this.state?.quarantinedTasks?.some(q => q.taskId === taskId) ?? false;
-  }
-
-  /**
-   * Persist one or more quarantined tasks, mirror them into `blockedTasks`,
-   * remove any stale completed/failed/parity entries for them, and clear
-   * `terminalExhaustion` since quarantine absorbed the failure.
-   */
-  async quarantineTasks(records: readonly QuarantinedTaskRecord[]): Promise<void> {
-    if (records.length === 0) return;
-    const state = this.getState();
-    state.quarantinedTasks ??= [];
-
-    for (const record of records) {
-      const existingIdx = state.quarantinedTasks.findIndex(q => q.taskId === record.taskId);
-      if (existingIdx >= 0) {
-        // Never downgrade a root-cause 'exhausted' record to 'upstream-quarantined'.
-        if (state.quarantinedTasks[existingIdx]!.reason !== 'exhausted' || record.reason === 'exhausted') {
-          state.quarantinedTasks[existingIdx] = { ...record };
-        }
-      } else {
-        state.quarantinedTasks.push({ ...record });
-      }
-      if (!state.blockedTasks.includes(record.taskId)) {
-        state.blockedTasks.push(record.taskId);
-      }
-      state.completedTasks = state.completedTasks.filter(id => id !== record.taskId);
-      state.failedTasks = state.failedTasks.filter(f => f.taskId !== record.taskId);
-      if (state.parityResults) {
-        delete state.parityResults[record.taskId];
-      }
-    }
-
-    if (state.parityResults && Object.keys(state.parityResults).length === 0) {
-      state.parityResults = undefined;
-    }
-    state.terminalExhaustion = undefined;
-    state.currentTask = null;
     await this.save(state);
   }
 
@@ -1174,7 +1102,6 @@ export class CheckpointManager {
       integratedTreeOid: params.epochBaselineTreeOid,
       ...(params.gitGeneration ? { gitGeneration: params.gitGeneration, gitIntegratedCommit: params.gitIntegratedCommit } : {}),
       eligibilityAtStart: {
-        quarantined: structuredClone(state.quarantinedTasks ?? []),
         blocked: [...state.blockedTasks],
         failed: structuredClone(state.failedTasks),
       },
@@ -1370,16 +1297,8 @@ export class CheckpointManager {
     const state = this.getState();
     const eligibility = state.openEpochRecovery?.eligibilityAtStart;
     if (eligibility) {
-      state.quarantinedTasks = eligibility.quarantined;
       state.failedTasks = eligibility.failed;
       state.blockedTasks = eligibility.blocked;
-    } else {
-      const roots = new Set(options.taskIds);
-      const affected = new Set(state.quarantinedTasks?.filter(q => roots.has(q.rootCauseTaskId)).map(q => q.taskId));
-      state.quarantinedTasks = state.quarantinedTasks?.filter(q => !affected.has(q.taskId));
-      state.failedTasks = state.failedTasks.filter(f => !affected.has(f.taskId));
-      state.blockedTasks = [...new Set([...state.blockedTasks.filter(id => !affected.has(id)),
-        ...(state.quarantinedTasks ?? []).map(q => q.taskId)])];
     }
     state.openEpochRecovery = undefined;
     state.currentTask = null;
@@ -1428,7 +1347,6 @@ export class CheckpointManager {
       state.completedTasks = [];
       state.failedTasks = [];
       state.blockedTasks = [];
-      state.quarantinedTasks = undefined;
       state.completedTaskDurationsMs = [];
       state.parityResults = undefined;
       state.parityWaivers = undefined;
@@ -1557,12 +1475,8 @@ export class CheckpointManager {
       state.failedTasks = [];
     }
     if (state.blockedTasks.length > 0) {
-      const quarantinedIds = new Set((state.quarantinedTasks ?? []).map(q => q.taskId));
-      const unblockedCount = state.blockedTasks.filter(id => !quarantinedIds.has(id)).length;
-      if (unblockedCount > 0) {
-        this.logger.info(`Unblocking ${unblockedCount} blocked task(s)`);
-      }
-      state.blockedTasks = state.blockedTasks.filter(id => quarantinedIds.has(id));
+      this.logger.info(`Unblocking ${state.blockedTasks.length} blocked task(s)`);
+      state.blockedTasks = [];
     }
     if (state.__flowCheckpoint?.status === 'failed') {
       state.__flowCheckpoint.status = 'running';
@@ -1596,9 +1510,6 @@ export class CheckpointManager {
     }
     if (state.frozenEpochPlan && !Array.isArray(state.frozenEpochPlan)) {
       state.frozenEpochPlan = undefined;
-    }
-    if (state.quarantinedTasks && !Array.isArray(state.quarantinedTasks)) {
-      state.quarantinedTasks = undefined;
     }
     return state;
   }

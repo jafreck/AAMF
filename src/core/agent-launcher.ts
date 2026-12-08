@@ -96,9 +96,7 @@ export function buildBackendRuntimeConfig(config: MigrationConfig): BackendRunti
         excludedToolsFormat: 'csv',
         structuredUsageOnly: true,
         effort: config.agent.effort as NonNullable<BackendRuntimeConfig['agent']['copilot']>['effort'],
-        context: config.agent.longContextLineThreshold !== undefined
-          ? undefined
-          : config.agent.context,
+        context: config.agent.context,
       },
       claude: {
         cliCommand: backendName === 'claude' ? config.agent.cliCommand : undefined,
@@ -276,7 +274,6 @@ export class AgentLauncher {
     this.frameworkLauncher = new FrameworkAgentLauncher(runtimeConfig, adaptedLogger, {
       backend,
       rateLimitGate: this.rateLimitGate,
-      invocationDelayMs: config.agent.invocationDelayMs,
       now,
       sleep,
     });

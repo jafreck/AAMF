@@ -35,11 +35,9 @@ export interface CompiledFixtureOptions {
   withCoreUnitOracle?: boolean;
   /** Convenience flag to attach a real executable policy check script as `oracle.policyCommand`. */
   withPolicyCommand?: boolean;
-  onTaskExhaustion?: 'halt' | 'quarantine';
   epochControl?: {
     levelsPerSync?: number;
     testEveryNEpochs?: number;
-    preferCompilationUnitClosure?: boolean;
     maxConvergenceIterations?: number;
   };
 }
@@ -535,7 +533,6 @@ export async function createCompiledSimulationFixture(
               : {}),
             ...(resolvedPolicyCommand ? { policyCommand: resolvedPolicyCommand } : {}),
             ...(resolvedUnitVerifyCommands ? { unitVerifyCommands: resolvedUnitVerifyCommands } : {}),
-            timeout: 30_000,
           },
         }
       : {}),
@@ -546,27 +543,21 @@ export async function createCompiledSimulationFixture(
       cliCommand: process.execPath,
       model: 'claude-sonnet-4',
       timeout: 30_000,
-      invocationDelayMs: 0,
       rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0 },
     },
     kb: {
       reuse: false,
-      logLevel: 'error',
-      embeddings: { enabled: false },
       execution: { allowSubprocessExecution: true },
     },
     execution: {
       maxParallelAgents: options.maxParallelAgents ?? 2,
       maxRetriesPerTask: options.maxRetriesPerTask ?? 1,
-      buildConcurrency: 1,
     },
     pipeline: {
       maxLinesPerTask: 500,
       ...(options.interfaceContracts ? { interfaceContracts: { enabled: true } } : {}),
       migration: {
-        qualityPolicy: 'strict',
         ...(options.epochControl ? { epochs: options.epochControl } : {}),
-        ...(options.onTaskExhaustion ? { onTaskExhaustion: options.onTaskExhaustion } : {}),
       },
       idiomaticRefactor: {
         enabled: options.idiomaticRefactor ?? true,
@@ -574,7 +565,6 @@ export async function createCompiledSimulationFixture(
       },
     },
     environment: {
-      inheritShellPath: false,
       extraPath: [
         scriptsDir,
         resolve(REPO_ROOT, 'node_modules', '.bin'),

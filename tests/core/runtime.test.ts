@@ -1099,13 +1099,12 @@ describe('MigrationRuntime', () => {
       runtime.flowContext = {
         targetKbServer: { stop: async () => { order.push('target-server'); } },
         kbServer: { stop: async () => { order.push('source-server'); } },
-        embedder: { dispose: async () => { order.push('embedder'); } },
       };
 
       await runtime.cleanupRuntimeResources();
       await runtime.cleanupRuntimeResources();
 
-      expect(order).toEqual(['processes', 'target-server', 'source-server', 'embedder']);
+      expect(order).toEqual(['processes', 'target-server', 'source-server']);
       expect(runtime.flowContext.targetKbServer).toBeUndefined();
       expect(runtime.flowContext.kbServer).toBeUndefined();
       expect(runtime.flowContext.embedder).toBeUndefined();
@@ -1289,89 +1288,6 @@ describe('MigrationRuntime', () => {
 
         await logger.flush();
       } finally {
-        flowRunnerRunSpy.mockRestore();
-        await rm(root, { recursive: true, force: true });
-      }
-    });
-
-    it('enforces the safety invariant: quarantined tasks ALWAYS produce status partial, success false, and populate the human-handoff report', async () => {
-      const root = await realpath(await mkdtemp(join(tmpdir(), 'aamf-quarantine-invariant-')));
-      const sourceDir = join(root, 'source');
-      const targetDir = join(root, 'target');
-      await mkdir(sourceDir, { recursive: true });
-      await mkdir(targetDir, { recursive: true });
-      await writeFile(join(sourceDir, 'main.py'), 'print("hello")\n', 'utf-8');
-
-      const configPath = join(root, 'migration.config.json');
-      await writeFile(configPath, JSON.stringify({
-        projectName: 'quarantine-invariant',
-        source: { path: sourceDir, language: 'python' },
-        target: { language: 'typescript', outputPath: targetDir },
-        agent: { runtime: 'copilot', cliCommand: 'copilot' },
-        pipeline: { migration: { onTaskExhaustion: 'quarantine' } },
-        environment: { inheritShellPath: false },
-      }));
-
-      const { FlowRunner } = await import('@cadre-dev/framework/flow');
-      const quarantinedRecords = [
-        {
-          taskId: 'task-001',
-          reason: 'exhausted' as const,
-          rootCauseTaskId: 'task-001',
-          summary: 'code-migrator failed after 3 retries',
-          quarantinedAt: '2026-02-27T06:00:00.000Z',
-        },
-        {
-          taskId: 'task-002',
-          reason: 'upstream-quarantined' as const,
-          rootCauseTaskId: 'task-001',
-          summary: 'Skipped because upstream dependency task-001 was quarantined',
-          quarantinedAt: '2026-02-27T06:00:00.000Z',
-        },
-      ];
-
-      // Simulate a flow that runs to completion after quarantining task-001 + task-002
-      const flowRunnerRunSpy = vi.spyOn(FlowRunner.prototype, 'run').mockImplementation(async (_flow, context: any) => {
-        await context.checkpoint.completeTasks([{ taskId: 'task-003' }]);
-        await context.checkpoint.quarantineTasks(quarantinedRecords);
-        return makeCompletedFlowResult();
-      });
-
-      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-      try {
-        const runtime = new MigrationRuntime({
-          createAgentLauncher: () => ({
-            init: vi.fn().mockResolvedValue(undefined),
-            launchAgent: vi.fn(),
-            getResolvedPath: vi.fn().mockReturnValue(undefined),
-          }),
-        });
-        await runtime.initialize({ configPath, logLevel: 'error', silentConsole: true });
-        const result = await runtime.run();
-
-        // CRITICAL SAFETY INVARIANT: never status 'completed' or success true when any task was quarantined
-        expect(result.status).toBe('partial');
-        expect(result.success).toBe(false);
-        expect(result.blockedTasks).toEqual(['task-001', 'task-002']);
-        expect(result.quarantinedTasks).toEqual(quarantinedRecords);
-
-        // Generated observability report includes the Quarantined Tasks / Human Handoff section
-        const paths = buildRuntimePaths(root, 'quarantine-invariant');
-        const reportMd = await readFile(join(paths.reportsObservabilityDir, 'index.md'), 'utf-8');
-        expect(reportMd).toContain('## Quarantined Tasks / Human Handoff');
-        expect(reportMd).toContain('task-001');
-        expect(reportMd).toContain('code-migrator failed after 3 retries');
-        expect(reportMd).toContain('task-002');
-
-        const reportJson = JSON.parse(await readFile(join(paths.reportsObservabilityDir, 'metrics.json'), 'utf-8'));
-        expect(reportJson.quarantinedTasks).toEqual(quarantinedRecords);
-
-        // Summary clearly indicates partial status
-        const summaryText = logSpy.mock.calls.map(c => c.join(' ')).join('\n');
-        expect(summaryText).toContain('Migration Partial');
-        expect(summaryText).toContain('Quarantined Tasks: 2 (1 root-cause, 1 upstream-skipped)');
-      } finally {
-        logSpy.mockRestore();
         flowRunnerRunSpy.mockRestore();
         await rm(root, { recursive: true, force: true });
       }

@@ -113,7 +113,6 @@ export const ExecutionStrategySchema = z.object({
   epochControl: z.object({
     levelsPerSync: z.number().int().min(1),
     testEveryNEpochs: z.number().int().min(1),
-    preferCompilationUnitClosure: z.boolean(),
     maxConvergenceIterations: z.number().int().min(0),
   }),
   maxRetriesPerTask: z.number().int().min(1),
@@ -358,7 +357,6 @@ export function createScenarioContextHelpers(
       epochControl: {
         levelsPerSync: epochControl.levelsPerSync,
         testEveryNEpochs: epochControl.testEveryNEpochs,
-        preferCompilationUnitClosure: epochControl.preferCompilationUnitClosure,
         maxConvergenceIterations: epochControl.maxConvergenceIterations,
       },
       maxRetriesPerTask: config.execution.maxRetriesPerTask,

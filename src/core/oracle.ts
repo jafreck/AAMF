@@ -96,8 +96,6 @@ function getOraclePaths(ctx: MigrationFlowContext): { oracleDir: string; oracleL
 }
 
 function resolveOracleTimeout(ctx: MigrationFlowContext): number {
-  const oracleTimeout = ctx.config.oracle?.timeout;
-  if (oracleTimeout !== undefined && oracleTimeout > 0) return oracleTimeout;
   const commandTimeout = ctx.config.execution.commandTimeout;
   return commandTimeout > 0 ? commandTimeout : getRuntimeTimeout(ctx);
 }
@@ -551,6 +549,7 @@ export async function runUnitOracleVerifyWithRecovery(
       recoveryCtx,
       PHASE.MIGRATION,
       unitTaskId,
+      { retryAttempt: attempt },
     );
     recoveryInv.extensions = {
       ...recoveryInv.extensions,
@@ -742,6 +741,7 @@ export async function runOracleVerifyWithRecovery(
         recoveryCtx,
         phase,
         taskId,
+        { retryAttempt: attempt },
       );
       recoveryInv.extensions = {
         ...recoveryInv.extensions,

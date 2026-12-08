@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import { join } from 'node:path';
 import { loadConfig } from '../../../src/config/loader.js';
 import { AGENT_NAMES } from '../../../src/agents/registry.js';
-import { selectEffortForInvocation } from '../../../src/flow/steps/model-routing.js';
 import {
   classifyError,
   MigrationError,
@@ -11,12 +10,8 @@ import {
   isTransientModelFailure,
   getConfiguredRuntimeModel,
   getRuntimeTimeout,
-  getPhaseTimeout,
-  getQualityGateMode,
-  getFailureRecoveryModel,
-  getDefaultRoutingModel,
-  selectModelForInvocation,
-  applyRoutingCaps,
+  resolveAgentProfile,
+  applyRetryEscalation,
   checkBudget,
   taskScopePayload,
   buildRemediationContext,
@@ -28,7 +23,6 @@ import {
   buildInvocation,
   AVG_TOKENS_PER_TASK,
   RETRY_OVERHEAD_MULTIPLIER,
-  RoutingBudgetTracker,
 } from '../../../src/flow/steps/shared.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
 import type { MigrationTask } from '../../../src/agents/types.js';
@@ -44,15 +38,14 @@ function mockContext(overrides: Record<string, unknown> = {}): MigrationFlowCont
         language: 'typescript',
         outputPath: '/out',
         framework: 'node',
-        git: { enabled: false },
+        git: { autoInit: true, authorName: 'AAMF Migration Bot', authorEmail: 'aamf@local.invalid' },
       },
-      agent: { runtime: 'copilot', model: 'claude-sonnet-5.5', timeout: 300_000, routing: { enabled: false } },
+      agent: { runtime: 'copilot', model: 'claude-sonnet-5.5', timeout: 300_000 },
       kb: { reuse: false, execution: {} },
       execution: {},
       pipeline: {
         migration: {
-          mode: 'sync-epoch',
-          qualityPolicy: 'strict',
+          epochs: { levelsPerSync: 2, testEveryNEpochs: 2, maxConvergenceIterations: 3 },
         },
       },
     },
@@ -74,7 +67,6 @@ function mockContext(overrides: Record<string, unknown> = {}): MigrationFlowCont
     costEstimator: {
       projectCost: (_model: string, _tokens: number) => ({ total: 0.01 }),
     },
-    routingBudget: new RoutingBudgetTracker(),
     parityResults: new Map(),
     checkpoint: { getState: () => ({}), save: async () => {} },
     paths: { root: '/tmp/test', kbDbFile: '/tmp/test/kb.db' },
@@ -112,120 +104,61 @@ function mockTask(overrides: Partial<MigrationTask> = {}): MigrationTask {
 }
 
 describe('CoreCLR fixture invocation policy', () => {
-  it('uses Gemini 4 Neon for every scenario and task complexity', async () => {
+  it('uses Gemini 4 Neon for every scenario and preserves per-agent effort pins', async () => {
     const config = await loadConfig(join(
       import.meta.dirname, '..', '..', 'fixtures', 'coreclr-cpp-project', 'migration.config.json',
     ));
     const ctx = mockContext({ config });
 
     for (const agent of AGENT_NAMES) {
-      expect(selectModelForInvocation(ctx, undefined, agent).selectedModel).toBe('gemini-4-neon');
-      for (const complexity of ['simple', 'moderate', 'complex'] as const) {
-        const task = mockTask({
-          complexity,
-          lineRange: { start: 1, end: config.pipeline.maxLinesPerTask },
-          dependencies: Array.from({ length: 10 }, (_, index) => `dependency-${index}`),
-        });
-        expect(selectModelForInvocation(ctx, task, agent).selectedModel).toBe('gemini-4-neon');
-      }
+      expect(resolveAgentProfile(ctx, agent).model).toBe('gemini-4-neon');
     }
-    expect(getFailureRecoveryModel(ctx)).toBe('gemini-4-neon');
-  });
-
-  it('keeps planning and boundary recovery at max effort without slowing routine implementation', async () => {
-    const config = await loadConfig(join(
-      import.meta.dirname, '..', '..', 'fixtures', 'coreclr-cpp-project', 'migration.config.json',
-    ));
-    const ctx = mockContext({ config });
-    const task = mockTask({
-      complexity: 'complex',
-      lineRange: { start: 1, end: config.pipeline.maxLinesPerTask },
-    });
 
     for (const agent of [
       'knowledge-builder', 'migration-planner', 'adjudicator', 'interface-contract-designer',
       'parity-verifier', 'parity-failure-resolver', 'final-parity-checker', 'e2e-test-crafter',
       'idiomatic-reviewer', 'idiomatic-planner',
     ] as const) {
-      expect(selectEffortForInvocation(ctx, task, agent)).toBe('max');
+      expect(resolveAgentProfile(ctx, agent).effort).toBe('max');
     }
     for (const agent of ['code-migrator', 'test-writer', 'idiomatic-refactorer'] as const) {
-      expect(selectEffortForInvocation(ctx, task, agent)).toBe('medium');
-      expect(selectEffortForInvocation(ctx, task, agent, { isFailureRecovery: true })).toBe('max');
+      expect(resolveAgentProfile(ctx, agent).effort).toBe('medium');
     }
-    expect(selectEffortForInvocation(ctx, task, 'documentation-writer')).toBe('low');
+    expect(resolveAgentProfile(ctx, 'documentation-writer').effort).toBe('low');
   });
 });
 
 describe('SQLite-to-Rust fixture invocation policy', () => {
-  it('routes planning steps to frontier gpt-6.2-astra at max effort and scales gpt-6.2-sol reasoning across high/xhigh/max with 1M context', async () => {
+  it('routes planning steps to frontier gpt-6.2-astra at max effort and escalates retries to xhigh with 1M context', async () => {
     const config = await loadConfig(join(
       import.meta.dirname, '..', '..', 'fixtures', 'sqlite-rust-project', 'migration.config.json',
     ));
     const ctx = mockContext({ config });
 
-    // Every planning agent uses frontier gpt-6.2-astra at max effort + 1M context.
     for (const agent of [
       'knowledge-builder', 'migration-planner', 'adjudicator',
       'interface-contract-designer', 'idiomatic-planner',
     ] as const) {
-      const decision = selectModelForInvocation(ctx, undefined, agent);
-      expect(decision.selectedModel).toBe('gpt-6.2-astra');
-      expect(selectEffortForInvocation(ctx, undefined, agent, decision.tier)).toBe('max');
-      expect(ctx.config.agent.context).toBe('long_context');
+      const profile = resolveAgentProfile(ctx, agent);
+      expect(profile.model).toBe('gpt-6.2-astra');
+      expect(profile.effort).toBe('max');
+      expect(profile.context).toBe('long_context');
     }
 
-    // Execution scales reasoning with task difficulty on gpt-6.2-sol across high -> xhigh -> max.
-    const smallTask = mockTask({
-      complexity: 'simple',
-      totalLines: 700,
-      sourceFiles: ['src/bitvec.c'],
-      targetFiles: ['crates/sqlite-util/src/bitvec.rs'],
-      dependencies: ['task-0'],
+    expect(resolveAgentProfile(ctx, 'code-migrator')).toEqual({
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      context: 'long_context',
+      escalated: false,
     });
-    const mediumTask = mockTask({
-      complexity: 'complex',
-      totalLines: 2_200,
-      sourceFiles: ['src/pager.c', 'src/pager.h', 'src/pcache.c'],
-      targetFiles: ['crates/sqlite-pager/src/pager.rs', 'crates/sqlite-pager/src/pcache.rs'],
-      dependencies: ['t1', 't2', 't3', 't4'],
+    expect(resolveAgentProfile(ctx, 'code-migrator', { retryAttempt: 2 })).toEqual({
+      model: 'gpt-6.2-sol',
+      effort: 'xhigh',
+      context: 'long_context',
+      escalated: true,
     });
-    const hardTask = mockTask({
-      complexity: 'complex',
-      totalLines: 2_950,
-      sourceFiles: ['src/vdbe.c', 'src/vdbeaux.c', 'src/vdbeapi.c', 'src/vdbemem.c', 'src/vdbesort.c'],
-      targetFiles: ['crates/sqlite-vdbe/src/vdbe.rs', 'crates/sqlite-vdbe/src/vdbeaux.rs', 'crates/sqlite-vdbe/src/vdbeapi.rs', 'crates/sqlite-vdbe/src/vdbemem.rs', 'crates/sqlite-vdbe/src/vdbesort.rs'],
-      dependencies: ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10'],
-    });
-
-    const dSmall = selectModelForInvocation(ctx, smallTask, 'code-migrator');
-    const dMedium = selectModelForInvocation(ctx, mediumTask, 'code-migrator');
-    const dHard = selectModelForInvocation(ctx, hardTask, 'code-migrator');
-
-    expect(dSmall.selectedModel).toBe('gpt-6.2-sol');
-    expect(dMedium.selectedModel).toBe('gpt-6.2-sol');
-    expect(dHard.selectedModel).toBe('gpt-6.2-sol');
-    expect(dSmall.tier).toBe('normal');
-    expect(dMedium.tier).toBe('heavy');
-    expect(dHard.tier).toBe('critical');
-    expect(selectEffortForInvocation(ctx, smallTask, 'code-migrator', dSmall.tier)).toBe('high');
-    expect(selectEffortForInvocation(ctx, mediumTask, 'code-migrator', dMedium.tier)).toBe('xhigh');
-    expect(selectEffortForInvocation(ctx, hardTask, 'code-migrator', dHard.tier)).toBe('max');
-
-    // Per-task parity verification follows the same routing tiers.
-    expect(selectEffortForInvocation(ctx, smallTask, 'parity-verifier', dSmall.tier)).toBe('high');
-    expect(selectEffortForInvocation(ctx, mediumTask, 'parity-verifier', dMedium.tier)).toBe('xhigh');
-    expect(selectEffortForInvocation(ctx, hardTask, 'parity-verifier', dHard.tier)).toBe('max');
-    expect(selectEffortForInvocation(ctx, hardTask, 'code-migrator')).toBe('xhigh');
-    expect(selectEffortForInvocation(ctx, smallTask, 'code-migrator', {
-      routingTier: 'heavy', isFailureRecovery: true,
-    })).toBe('xhigh');
-    expect(selectEffortForInvocation(ctx, mediumTask, 'code-migrator', {
-      routingTier: 'critical', isFailureRecovery: true,
-    })).toBe('max');
-    expect(selectEffortForInvocation(ctx, smallTask, 'parity-failure-resolver')).toBe('xhigh');
-    expect(selectEffortForInvocation(ctx, undefined, 'final-parity-checker')).toBe('max');
-    expect(getFailureRecoveryModel(ctx)).toBe('gpt-6.2-sol');
+    expect(resolveAgentProfile(ctx, 'parity-failure-resolver').effort).toBe('xhigh');
+    expect(resolveAgentProfile(ctx, 'final-parity-checker').effort).toBe('max');
   });
 });
 
@@ -389,131 +322,79 @@ describe('getRuntimeTimeout', () => {
   });
 });
 
-describe('getPhaseTimeout', () => {
-  it('should return runtime timeout when no phase-specific timeout', () => {
-    const ctx = mockContext();
-    expect(getPhaseTimeout(ctx, 3)).toBe(300_000);
+// ─── Unified Agent Profile Resolution & Retry Escalation ─────────────────────
+
+describe('resolveAgentProfile & applyRetryEscalation', () => {
+  it('resolves global baseline, byAgent override, and retryEscalation in one pass', () => {
+    const ctx = mockContext({
+      agent: {
+        runtime: 'copilot',
+        timeout: 300_000,
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        context: 'long_context',
+        byAgent: {
+          'test-writer': { model: 'gpt-6-luna', effort: 'low', context: null },
+          'parity-verifier': { effort: 'high' },
+        },
+        retryEscalation: {
+          model: 'claude-opus-5.5',
+          effort: 'xhigh',
+          onAttempt: 2,
+        },
+      },
+    });
+
+    expect(resolveAgentProfile(ctx, 'code-migrator')).toEqual({
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+      context: 'long_context',
+      escalated: false,
+    });
+    expect(resolveAgentProfile(ctx, 'test-writer')).toEqual({
+      model: 'gpt-6-luna',
+      effort: 'low',
+      context: null,
+      escalated: false,
+    });
+    expect(resolveAgentProfile(ctx, 'parity-verifier')).toEqual({
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      context: 'long_context',
+      escalated: false,
+    });
+    // Retry attempt 2 triggers retryEscalation while preserving byAgent context: null
+    expect(resolveAgentProfile(ctx, 'test-writer', { retryAttempt: 2 })).toEqual({
+      model: 'claude-opus-5.5',
+      effort: 'xhigh',
+      context: null,
+      escalated: true,
+    });
   });
 
-  it('should return phase-specific timeout when configured', () => {
-    const ctx = mockContext({ agent: { runtime: 'copilot', timeout: 300_000, phaseTimeouts: { 5: 600_000 } } });
-    expect(getPhaseTimeout(ctx, 5)).toBe(600_000);
-    expect(getPhaseTimeout(ctx, 3)).toBe(300_000);
-  });
-});
+  it('applyRetryEscalation mutates invocation overrides only once retryAttempt >= onAttempt', () => {
+    const ctx = mockContext({
+      agent: {
+        runtime: 'copilot',
+        timeout: 300_000,
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        byAgent: { 'code-migrator': { model: 'gpt-6-luna', effort: 'low' } },
+        retryEscalation: { model: 'gpt-6.2-sol', effort: 'max', context: 'long_context', onAttempt: 3 },
+      },
+    });
+    const inv = buildInvocation(ctx, 'code-migrator', { contextPath: '/tmp/ctx.json', outputPath: '/tmp/out' }, 4, 'task-001');
+    expect(inv.modelOverride).toBe('gpt-6-luna');
+    expect(inv.effortOverride).toBe('low');
 
-describe('getQualityGateMode', () => {
-  it('should return enforce for strict policy', () => {
-    const ctx = mockContext({ pipeline: { migration: { qualityPolicy: 'strict' } } });
-    expect(getQualityGateMode(ctx)).toBe('enforce');
-  });
+    expect(applyRetryEscalation(ctx, inv, 2)).toBe(false);
+    expect(inv.modelOverride).toBe('gpt-6-luna');
 
-  it('should return advisory for advisory policy', () => {
-    const ctx = mockContext({ pipeline: { migration: { qualityPolicy: 'advisory' } } });
-    expect(getQualityGateMode(ctx)).toBe('advisory');
-  });
-});
-
-describe('getFailureRecoveryModel', () => {
-  it('should return undefined when not configured', () => {
-    const ctx = mockContext();
-    expect(getFailureRecoveryModel(ctx)).toBeUndefined();
-  });
-
-  it('should return the configured model', () => {
-    const ctx = mockContext({ agent: { model: 'claude-sonnet-5.5', failureRecovery: { model: 'claude-opus-5.5' } } });
-    expect(getFailureRecoveryModel(ctx)).toBe('claude-opus-5.5');
-  });
-});
-
-describe('getDefaultRoutingModel', () => {
-  it('should use agent.model when routing is configured', () => {
-    const ctx = mockContext({ agent: { model: 'gpt-6.2-sol', routing: { enabled: true } } });
-    expect(getDefaultRoutingModel(ctx)).toBe('gpt-6.2-sol');
-  });
-
-  it('should fall back to agent.model', () => {
-    const ctx = mockContext();
-    expect(getDefaultRoutingModel(ctx)).toBe('claude-sonnet-5.5');
-  });
-});
-
-// ─── Model Routing ───────────────────────────────────────────────────────────
-
-describe('selectModelForInvocation', () => {
-  it('should return normal when routing is disabled', () => {
-    const ctx = mockContext();
-    const result = selectModelForInvocation(ctx, undefined, 'code-migrator');
-    expect(result.tier).toBe('normal');
-    expect(result.reason).toBe('routing-disabled');
-  });
-
-  it('should score based on task complexity', () => {
-    const routing = {
-      enabled: true, critical: { model: 'critical' },
-      heavy: { model: 'heavy' }, criticalThreshold: 60, heavyThreshold: 30,
-      criticalTaskPatterns: [], criticalAgents: [],
-      maxEscalatedTasks: 10, maxEscalationCostUsd: 100,
-    };
-    const ctx = mockContext({ agent: { model: 'base', routing } });
-    const simple = mockTask({ complexity: 'simple', sourceFiles: ['a.py'], targetFiles: ['a.ts'], dependencies: [] });
-    const complex = mockTask({ complexity: 'complex', sourceFiles: Array(10).fill('a.py'), targetFiles: Array(10).fill('a.ts'), dependencies: Array(10).fill('dep') });
-
-    const simpleResult = selectModelForInvocation(ctx, simple, 'code-migrator');
-    const complexResult = selectModelForInvocation(ctx, complex, 'code-migrator');
-
-    expect(complexResult.score).toBeGreaterThan(simpleResult.score);
-  });
-
-  it('should route to critical for task matching criticalTaskPatterns', () => {
-    const routing = {
-      enabled: true, critical: { model: 'opus' },
-      heavy: { model: 'heavy' }, criticalThreshold: 60, heavyThreshold: 30,
-      criticalTaskPatterns: ['task-auth-*'], criticalAgents: [],
-      maxEscalatedTasks: 10, maxEscalationCostUsd: 100,
-    };
-    const ctx = mockContext({ agent: { model: 'base', routing } });
-    const task = mockTask({ id: 'task-auth-001' });
-    const result = selectModelForInvocation(ctx, task, 'code-migrator');
-    expect(result.tier).toBe('critical');
-    expect(result.reason).toBe('critical-task-pattern');
-  });
-
-  it('should route to critical for agents in criticalAgents list', () => {
-    const routing = {
-      enabled: true, critical: { model: 'opus' },
-      heavy: { model: 'heavy' }, criticalThreshold: 60, heavyThreshold: 30,
-      criticalTaskPatterns: [], criticalAgents: ['adjudicator'],
-      maxEscalatedTasks: 10, maxEscalationCostUsd: 100,
-    };
-    const ctx = mockContext({ agent: { model: 'base', routing } });
-    const result = selectModelForInvocation(ctx, undefined, 'adjudicator');
-    expect(result.tier).toBe('critical');
-    expect(result.reason).toBe('critical-agent');
-  });
-});
-
-describe('applyRoutingCaps', () => {
-  it('should pass through normal tier decisions', () => {
-    const ctx = mockContext();
-    const decision = { tier: 'normal' as const, selectedModel: 'base', reason: 'score-normal', score: 10, escalated: false };
-    expect(applyRoutingCaps(ctx, decision)).toBe(decision);
-  });
-
-  it('should cap when maxEscalatedTasks is exceeded', () => {
-    const routing = {
-      enabled: true, critical: { model: 'opus' },
-      heavy: { model: 'heavy' }, criticalThreshold: 60, heavyThreshold: 30,
-      criticalTaskPatterns: [], criticalAgents: [],
-      maxEscalatedTasks: 1, maxEscalationCostUsd: 100,
-    };
-    const ctx = mockContext({ agent: { model: 'base', routing } });
-    // Already have one routed task
-    ctx.routingBudget.recordEscalation(0.01, 'task-existing');
-    const decision = { tier: 'critical' as const, selectedModel: 'opus', reason: 'score-critical', score: 70, escalated: false };
-    const result = applyRoutingCaps(ctx, decision, 'task-new');
-    expect(result.tier).toBe('normal');
-    expect(result.reason).toContain('capped-max-tasks');
+    expect(applyRetryEscalation(ctx, inv, 3)).toBe(true);
+    // Escalation back to global model clears modelOverride rather than leaving byAgent model
+    expect(inv.modelOverride).toBeUndefined();
+    expect(inv.effortOverride).toBe('max');
+    expect(inv.contextOverride).toBe('long_context');
   });
 });
 
@@ -724,118 +605,52 @@ describe('buildInvocation', () => {
     expect(inv.workItemId).toBe('task-001');
   });
 
-  it('should use phase-specific timeout', () => {
-    const ctx = mockContext({ agent: { runtime: 'copilot', timeout: 300_000, phaseTimeouts: { 4: 600_000 } } });
-    const inv = buildInvocation(ctx, 'code-migrator', { contextPath: '/tmp/ctx.json', outputPath: '/tmp/out' }, 4);
-    expect(inv.timeout).toBe(600_000);
-  });
-
-  it('should apply failureRecovery model for parity-failure-resolver', () => {
-    const ctx = mockContext({ agent: { model: 'claude-sonnet-5.5', failureRecovery: { model: 'gpt-6.2-astra' } } });
-    const inv = buildInvocation(ctx, 'parity-failure-resolver', { contextPath: '/tmp/ctx.json', outputPath: '/tmp/out' }, 4);
-    expect(inv.modelOverride).toBe('gpt-6.2-astra');
-  });
-
   it('should not set mcpConfig when kbServer is undefined', () => {
     const ctx = mockContext();
     const inv = buildInvocation(ctx, 'knowledge-builder', { contextPath: '/tmp/ctx.json', outputPath: '/tmp/out' }, 2);
     expect(inv.extensions?.mcpConfig).toBeUndefined();
   });
 
-  it('resolves model and effort by task complexity, agent role, routing tier, and failure recovery by precedence', () => {
+  it('resolves model, effort, and context uniformly across global, byAgent, and retryEscalation', () => {
     const ctx = mockContext({
       agent: {
         runtime: 'copilot',
         timeout: 300_000,
         model: 'gpt-6.2-sol',
         effort: 'medium',
-        failureRecovery: { model: 'gpt-6.2-sol', effort: 'high' },
-        byComplexity: {
-          simple: { model: 'gpt-6-luna', effort: 'low' },
-          moderate: { model: 'gpt-6.2-sol', effort: 'medium' },
-          complex: { model: 'gpt-6.2-sol', effort: 'high' },
-        },
-        byAgent: {
-          'test-writer': { effort: 'minimal' },
-          'parity-verifier': { effort: 'medium' },
-        },
-        routing: {
-          enabled: true,
-          heavy: { model: 'gpt-6.2-sol', effort: 'high' },
-          critical: { model: 'gpt-6.2-sol', effort: 'xhigh' },
-          heavyThreshold: 40,
-          criticalThreshold: 70,
-          maxEscalatedTasks: 0,
-          maxEscalationCostUsd: 0,
-          escalateOnRetryAttempt: 2,
-        },
-      },
-    });
-    const baseTask = {
-      id: 'task-simple',
-      name: 'Simple',
-      sourceFiles: ['a.c'],
-      targetFiles: ['a.rs'],
-      knowledgeBaseRef: 'kb/a',
-      dependencies: [],
-      complexity: 'simple' as const,
-      description: 'simple',
-      acceptanceCriteria: [],
-      parityChecks: [],
-    };
-    const info = { contextPath: '/tmp/ctx.json', outputPath: '/tmp/out' };
-
-    // Complexity simple -> byComplexity model (gpt-6-luna) + effortByComplexity (low)
-    const simpleInv = buildInvocation(ctx, 'code-migrator', info, 4, 'task-simple', baseTask);
-    expect(simpleInv.modelOverride).toBe('gpt-6-luna');
-    expect(simpleInv.effortOverride).toBe('low');
-
-    // Per-agent effort override beats complexity effort
-    expect(buildInvocation(ctx, 'test-writer', info, 4, 'task-simple', baseTask).effortOverride).toBe('minimal');
-
-    // Routing heavy tier (complex + many deps -> score >= 40) -> heavy model & heavyEffort
-    const heavyTask = { ...baseTask, id: 'task-heavy', complexity: 'complex' as const, dependencies: ['d1', 'd2', 'd3', 'd4'] };
-    const heavyInv = buildInvocation(ctx, 'code-migrator', info, 4, 'task-heavy', heavyTask);
-    expect(heavyInv.modelOverride).toBe('gpt-6.2-sol');
-    expect(heavyInv.effortOverride).toBe('high');
-
-    // Failure recovery agent -> failureRecovery model & effort
-    const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', info, 4, 'task-simple', baseTask);
-    expect(recoveryInv.modelOverride).toBe('gpt-6.2-sol');
-    expect(recoveryInv.effortOverride).toBe('high');
-  });
-
-  it('resolves context uniformly across failureRecovery, byAgent, routing tier, byComplexity, and default', () => {
-    const ctx = mockContext({
-      agent: {
-        runtime: 'copilot',
-        timeout: 300_000,
-        model: 'gpt-6.2-sol',
         context: 'default_ctx',
-        failureRecovery: { context: 'recovery_ctx' },
-        byAgent: { 'test-writer': { context: null } },
-        byComplexity: { simple: { context: 'simple_ctx' } },
-        routing: {
-          enabled: true,
-          heavy: { model: 'gpt-6.2-sol', context: 'heavy_ctx' },
-          critical: { model: 'gpt-6.2-sol', context: 'critical_ctx' },
-          heavyThreshold: 40,
-          criticalThreshold: 70,
-          maxEscalatedTasks: 0,
-          maxEscalationCostUsd: 0,
-          escalateOnRetryAttempt: 2,
+        byAgent: {
+          'test-writer': { model: 'gpt-6-luna', effort: 'minimal', context: null },
+          'parity-failure-resolver': { model: 'gpt-6.2-astra', effort: 'xhigh', context: 'recovery_ctx' },
+        },
+        retryEscalation: {
+          model: 'claude-opus-5.5',
+          effort: 'max',
+          context: 'long_context',
+          onAttempt: 2,
         },
       },
     });
     const info = { contextPath: '/tmp/ctx.json', outputPath: '/tmp/out' };
-    const simpleTask = mockTask({ id: 't-simple', complexity: 'simple', sourceFiles: ['a.c'], targetFiles: ['a.rs'], dependencies: [] });
-    const moderateTask = mockTask({ id: 't-mod', complexity: 'moderate', sourceFiles: ['a.c'], targetFiles: ['a.rs'], dependencies: [] });
-    const heavyTask = mockTask({ id: 't-heavy', complexity: 'complex', dependencies: ['d1', 'd2', 'd3', 'd4'] });
 
-    expect(buildInvocation(ctx, 'parity-failure-resolver', info, 4, 't-simple', simpleTask).contextOverride).toBe('recovery_ctx');
-    expect(buildInvocation(ctx, 'test-writer', info, 4, 't-heavy', heavyTask).contextOverride).toBeNull();
-    expect(buildInvocation(ctx, 'code-migrator', info, 4, 't-heavy', heavyTask).contextOverride).toBe('heavy_ctx');
-    expect(buildInvocation(ctx, 'code-migrator', info, 4, 't-simple', simpleTask).contextOverride).toBe('simple_ctx');
-    expect(buildInvocation(ctx, 'code-migrator', info, 4, 't-mod', moderateTask).contextOverride).toBe('default_ctx');
+    const defaultInv = buildInvocation(ctx, 'code-migrator', info, 4, 't-1');
+    expect(defaultInv.modelOverride).toBeUndefined();
+    expect(defaultInv.effortOverride).toBe('medium');
+    expect(defaultInv.contextOverride).toBe('default_ctx');
+
+    const twInv = buildInvocation(ctx, 'test-writer', info, 4, 't-1');
+    expect(twInv.modelOverride).toBe('gpt-6-luna');
+    expect(twInv.effortOverride).toBe('minimal');
+    expect(twInv.contextOverride).toBeNull();
+
+    const resolverInv = buildInvocation(ctx, 'parity-failure-resolver', info, 4, 't-1');
+    expect(resolverInv.modelOverride).toBe('gpt-6.2-astra');
+    expect(resolverInv.effortOverride).toBe('xhigh');
+    expect(resolverInv.contextOverride).toBe('recovery_ctx');
+
+    const escalatedInv = buildInvocation(ctx, 'code-migrator', info, 4, 't-1', { retryAttempt: 2 });
+    expect(escalatedInv.modelOverride).toBe('claude-opus-5.5');
+    expect(escalatedInv.effortOverride).toBe('max');
+    expect(escalatedInv.contextOverride).toBe('long_context');
   });
 });

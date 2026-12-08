@@ -54,15 +54,7 @@
     "cliCommand": "copilot",
     "model": "gpt-6.2-astra",
     "effort": "max",
-    "timeout": 3600000,
-    "failureRecovery": {
-      "model": "gpt-6.2-astra"
-    }
-  },
-  "kb": {
-    "embeddings": {
-      "enabled": false
-    }
+    "timeout": 3600000
   },
   "execution": {
     "maxParallelAgents": 12,
@@ -72,11 +64,9 @@
   "pipeline": {
     "maxLinesPerTask": 2000,
     "migration": {
-      "qualityPolicy": "strict",
       "epochs": {
         "levelsPerSync": 1,
         "testEveryNEpochs": 1,
-        "preferCompilationUnitClosure": false,
         "maxConvergenceIterations": 0
       }
     },

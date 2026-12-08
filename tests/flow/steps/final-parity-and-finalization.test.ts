@@ -666,7 +666,7 @@ describe('runFinalParityIteration', () => {
 
     env = await setupFlowTestWithTasks(launcherFn, undefined, {
       agent: {
-        failureRecovery: { model: 'claude-opus-5.5' },
+        retryEscalation: { model: 'claude-opus-5.5', onAttempt: 2 },
         rateLimitBackoff: {
           initialDelayMs: 0,
           maxDelayMs: 0,
@@ -686,7 +686,7 @@ describe('runFinalParityIteration', () => {
 
     const fixInvs = env.mockLauncher.invocations.filter(i => i.agent === 'parity-failure-resolver' && i.phase === 5);
     expect(fixInvs).toHaveLength(3);
-    expect(fixInvs[1]?.modelOverride).toBe('claude-opus-5.5');
+    expect(fixInvs[2]?.modelOverride).toBe('claude-opus-5.5');
   });
 
   it('recovers post-fix verification gate failures via runCommandWithRecovery before committing the Phase 5 batch', async () => {
@@ -2550,7 +2550,7 @@ describe('launchE2eSuiteWriters', () => {
   it('should skip completed suite batches via native subflow checkpoint on resume', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      execution: { maxE2eSuiteConcurrency: 1 },
+      execution: { maxParallelAgents: 1 },
       target: { language: 'typescript', outputPath: env?.tempDir ?? '/tmp/target' },
     });
 

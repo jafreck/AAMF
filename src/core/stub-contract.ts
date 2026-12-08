@@ -46,7 +46,7 @@ export async function captureStubContract(
     const executable = join(dir, 'verifier.mjs');
     await writeFile(executable, source, { flag: 'wx', mode: 0o600 });
     const result = await ctx.buildLimiter(() => runTargetCommand(ctx.nativeConfinement, workspace.targetDir, process.execPath, [executable], {
-      cwd: workspace.targetDir, signal, timeout: ctx.config.oracle?.timeout ?? (ctx.config.execution.commandTimeout || ctx.config.agent.timeout),
+      cwd: workspace.targetDir, signal, timeout: ctx.config.execution.commandTimeout || ctx.config.agent.timeout,
       env: { ...process.env, AAMF_TARGET_PATH: workspace.targetDir, AAMF_STUB_TASK_ID: task.id, AAMF_STUB_MODULES: JSON.stringify(files) },
     }, [dir]));
     if (!await workspace.matchesTree(tree)) throw new RecoveryAnchorIntegrityError(`Stub witness modified managed files for ${task.id}; refusing validation.`);

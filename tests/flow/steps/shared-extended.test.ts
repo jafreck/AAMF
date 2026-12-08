@@ -140,7 +140,6 @@ describe('runCommand', () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
       environment: {
-        inheritShellPath: false,
         extraPath: ['~/aamf-test-bin', '/opt/custom-toolchain'],
       },
     });
@@ -253,7 +252,6 @@ describe('runCommandWithRecovery', () => {
   it('should retry on infrastructure errors with backoff', async () => {
     const launcherFn = createMockLauncher();
     env = await setupFlowTest(launcherFn, {
-      agent: { invocationDelayMs: 0 },
       execution: { maxRetriesPerTask: 2, commandInfraRetries: 2 },
     });
 

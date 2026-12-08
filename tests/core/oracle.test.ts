@@ -129,11 +129,11 @@ describe('runOracleCapture', () => {
     expect(log).toContain('capture boom');
   });
 
-  it('kills and throws MigrationError when captureCommand exceeds oracle.timeout', async () => {
+  it('kills and throws MigrationError when captureCommand exceeds execution.commandTimeout', async () => {
     const { env: testEnv } = await createOracleEnv({
       captureCommand: 'sleep 5',
-      timeout: 80,
     });
+    testEnv.ctx.config.execution.commandTimeout = 80;
 
     await expect(runOracleCapture(testEnv.ctx)).rejects.toMatchObject({
       name: 'MigrationError',
@@ -650,11 +650,11 @@ describe('runUnitOracleVerify and runUnitOracleVerifyWithRecovery', () => {
     const summary = summarizeOracleDiff(longOutput, '', 5, 120);
     expect(summary).toContain('... (truncated)');
 
-    // Timeout / killed branch in executeOracleCommand via short oracle.timeout
+    // Timeout / killed branch in executeOracleCommand via short execution.commandTimeout
     const { env: timeoutEnv } = await createOracleEnv({
       verifyCommand: 'sleep 5',
-      timeout: 50,
     });
+    timeoutEnv.ctx.config.execution.commandTimeout = 50;
     const timeoutRes = await runOracleVerify(timeoutEnv.ctx, timeoutEnv.ctx.signal);
     expect(timeoutRes.passed).toBe(false);
     expect(timeoutRes.error).toMatch(/hung|timed out/i);

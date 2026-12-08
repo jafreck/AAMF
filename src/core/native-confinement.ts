@@ -372,14 +372,10 @@ async function agentGrants(policy: ValidatedPolicy, request: AgentRequest): Prom
   await assertGrantLocation(policy, output);
   if (!isolation && request.agent === 'knowledge-builder') {
     const modules = join(kb, 'modules');
-    const chunk = /^kb-chunk-\d+$/.test(request.workItemId);
-    requireSafe(output === kb || (chunk && output === modules), `unexpected knowledge output ${output}`);
+    requireSafe(output === kb, `unexpected knowledge output ${output}`);
     await existingAncestor(modules);
     await mkdir(modules, { recursive: true, mode: 0o700 });
-    if (request.workItemId !== 'kb-synthesis') grants.writeDirs.push(modules);
-    if (!chunk) {
-      grants.writeFiles.push(...['index', 'architecture', 'patterns', 'data-models', 'integrations'].map(name => join(kb, `${name}.md`)));
-    }
+    grants.writeFiles.push(...['index', 'architecture', 'patterns', 'data-models', 'integrations'].map(name => join(kb, `${name}.md`)));
   } else if (!isolation && request.agent === 'migration-planner' && output === planning) {
     await mkdir(planning, { recursive: true, mode: 0o700 });
     for (const name of ['strategy.md', 'compilation-units.json', 'competing-strategies.md']) {

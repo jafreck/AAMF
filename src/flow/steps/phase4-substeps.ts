@@ -1,6 +1,6 @@
 /**
  * Phase 4 per-task substep execution: migrate, format/build/lint, parity verification,
- * parity gate & recovery, minor re-pass, unit test generation & execution,
+ * parity gate & recovery, unit test generation & execution,
  * target indexing, candidate rollback, and wave/epoch validation failure recovery.
  */
 
@@ -17,7 +17,6 @@ import type {
   InvocationReason,
   MigrationTask,
   PriorRecoveryAttempt,
-  QuarantinedTaskRecord,
   RemediationContext,
 } from '../../agents/types.js';
 import { toAgentRemediationContext } from '../../agents/types.js';
@@ -37,12 +36,8 @@ import {
   buildResolverInlineContextSections,
 } from './parity-context-bundler.js';
 import {
-  BudgetExceededError,
-  MigrationError,
-  TerminalExhaustionError,
+  applyRetryEscalation,
   assertBudgetAvailable,
-  checkBudget,
-  computeEscalationIncrementalCost,
   buildInvocation,
   launchAgentWithEvents,
   launchAgentWithInfraRetry,
@@ -54,12 +49,6 @@ import {
   taskScopePayload,
   recordRetryTarget,
   raiseTerminalExhaustion,
-  getQualityGateMode,
-  getFailureRecoveryModel,
-  isTransientModelFailure,
-  selectModelForInvocation,
-  selectEffortForInvocation,
-  applyRoutingCaps,
   storeParityResult,
   recordScopeReducedWaiver,
   resolveParityResult,
@@ -74,163 +63,6 @@ import {
 import type { Phase4TaskSubstep } from '../phase4-substeps.js';
 import { nodeIdToPhase } from '../phase-registry.js';
 import { PHASE } from '../phases.js';
-
-// ─── Quarantine Helpers ────────────────────────────────────────────────
-
-/**
- * Compute all downstream transitive dependents of `seedTasks` in `allTasks`,
- * preserving deterministic task order and attributing each dependent to the
- * root-cause task ID that first reached it.
- */
-export function computeTransitiveDependents(
-  allTasks: readonly MigrationTask[],
-  seedTasks: ReadonlyArray<{ taskId: string; rootCauseTaskId: string }>,
-): Array<{ taskId: string; rootCauseTaskId: string }> {
-  const dependentsByDep = new Map<string, string[]>();
-  for (const task of allTasks) {
-    for (const dep of task.dependencies) {
-      const list = dependentsByDep.get(dep) ?? [];
-      list.push(task.id);
-      dependentsByDep.set(dep, list);
-    }
-  }
-
-  const visited = new Set<string>(seedTasks.map(s => s.taskId));
-  const queue: Array<{ taskId: string; rootCauseTaskId: string }> = [...seedTasks];
-  const downstreamRootByTask = new Map<string, string>();
-
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    for (const dependentId of dependentsByDep.get(current.taskId) ?? []) {
-      if (visited.has(dependentId)) continue;
-      visited.add(dependentId);
-      downstreamRootByTask.set(dependentId, current.rootCauseTaskId);
-      queue.push({ taskId: dependentId, rootCauseTaskId: current.rootCauseTaskId });
-    }
-  }
-
-  const ordered: Array<{ taskId: string; rootCauseTaskId: string }> = [];
-  for (const task of allTasks) {
-    const rootCauseTaskId = downstreamRootByTask.get(task.id);
-    if (rootCauseTaskId !== undefined) {
-      ordered.push({ taskId: task.id, rootCauseTaskId });
-    }
-  }
-  return ordered;
-}
-
-/**
- * Determine whether a Phase 4 failure should be absorbed via task quarantine
- * instead of halting the pipeline. Cancellation and token-budget errors are
- * never quarantined.
- */
-export function isQuarantinablePhase4Error(
-  ctx: MigrationFlowContext,
-  error: unknown,
-  signal?: AbortSignal,
-): boolean {
-  if (ctx.config.pipeline.migration.onTaskExhaustion !== 'quarantine') return false;
-  if (signal?.aborted || ctx.signal.aborted) return false;
-  if (error instanceof BudgetExceededError) return false;
-  if (!checkBudget(ctx)) return false;
-  return error instanceof TerminalExhaustionError || error instanceof MigrationError;
-}
-
-export function extractPhase4FailureSummary(error: unknown): string {
-  if (error instanceof TerminalExhaustionError) {
-    return normalizeFailureSummary(error.details.summary);
-  }
-  if (error instanceof MigrationError) {
-    return normalizeFailureSummary(error.result.error ?? error.message);
-  }
-  if (error instanceof Error) {
-    return normalizeFailureSummary(error.message);
-  }
-  return normalizeFailureSummary(String(error));
-}
-
-/**
- * Quarantine one or more root-cause failing Phase 4 tasks plus any rolled-back
- * sibling tasks and all transitive dependents across `allTasks`.
- */
-export async function quarantinePhase4Tasks(
-  ctx: MigrationFlowContext,
-  allTasks: readonly MigrationTask[],
-  rootFailures: ReadonlyArray<{ taskId: string; summary: string }>,
-  extraUpstreamRecords: ReadonlyArray<{ taskId: string; rootCauseTaskId: string; summary: string }> = [],
-): Promise<QuarantinedTaskRecord[]> {
-  if (rootFailures.length === 0 && extraUpstreamRecords.length === 0) return [];
-  const quarantinedAt = new Date().toISOString();
-  const taskById = new Map(allTasks.map(t => [t.id, t]));
-  const records: QuarantinedTaskRecord[] = [];
-  const seen = new Set<string>();
-
-  for (const failure of rootFailures) {
-    if (seen.has(failure.taskId)) continue;
-    seen.add(failure.taskId);
-    records.push({
-      taskId: failure.taskId,
-      reason: 'exhausted',
-      rootCauseTaskId: failure.taskId,
-      summary: normalizeFailureSummary(failure.summary),
-      quarantinedAt,
-    });
-  }
-
-  for (const extra of extraUpstreamRecords) {
-    if (seen.has(extra.taskId)) continue;
-    seen.add(extra.taskId);
-    records.push({
-      taskId: extra.taskId,
-      reason: 'upstream-quarantined',
-      rootCauseTaskId: extra.rootCauseTaskId,
-      summary: normalizeFailureSummary(extra.summary),
-      quarantinedAt,
-    });
-  }
-
-  const seeds = records.map(r => ({ taskId: r.taskId, rootCauseTaskId: r.rootCauseTaskId }));
-  const dependents = computeTransitiveDependents(allTasks, seeds);
-  for (const dep of dependents) {
-    if (seen.has(dep.taskId)) continue;
-    seen.add(dep.taskId);
-    records.push({
-      taskId: dep.taskId,
-      reason: 'upstream-quarantined',
-      rootCauseTaskId: dep.rootCauseTaskId,
-      summary: `Skipped because upstream dependency ${dep.rootCauseTaskId} was quarantined`,
-      quarantinedAt,
-    });
-  }
-
-  for (const rec of records) {
-    ctx.parityResults.delete(rec.taskId);
-  }
-  await ctx.checkpoint.quarantineTasks(records);
-  await ctx.progress.setTerminalExhaustion(undefined);
-
-  for (const rec of records) {
-    const taskName = taskById.get(rec.taskId)?.name ?? rec.taskId;
-    ctx.logger.warn(
-      `Quarantined Phase 4 task ${rec.taskId} (${rec.reason}, rootCause=${rec.rootCauseTaskId}): ${rec.summary}`,
-    );
-    ctx.logger.event({
-      type: 'task-blocked',
-      taskId: rec.taskId,
-      name: taskName,
-      reason: rec.summary,
-    });
-    await ctx.progress.updateTask(rec.taskId, 'blocked', { error: rec.summary });
-  }
-
-  const rootIds = records.filter(r => r.reason === 'exhausted').map(r => r.taskId);
-  const skippedIds = records.filter(r => r.reason === 'upstream-quarantined').map(r => r.taskId);
-  await ctx.progress.appendEvent(
-    `Quarantined task(s) [${rootIds.join(', ')}]` +
-    (skippedIds.length > 0 ? ` and skipped dependent(s) [${skippedIds.join(', ')}]` : ''),
-  );
-  return records;
-}
 
 // ─── Rollback & Task Completion Helpers ────────────────────────────────
 
@@ -287,14 +119,8 @@ export async function completePhase4Tasks(
 }
 
 export interface TrackedPhase4SubstepOptions {
-  /** Full Phase 4 task graph for computing transitive dependents on quarantine. */
-  allTasks?: readonly MigrationTask[];
-  /** Optional predicate to skip execution (e.g. task already failed/quarantined in current epoch). */
+  /** Optional predicate to skip execution. */
   shouldSkip?: () => boolean;
-  /** Callback invoked when a shared-scope (epoch) task hits a quarantinable error. */
-  onQuarantinedFailure?: (taskId: string, summary: string) => void | Promise<void>;
-  /** True when the caller (sync-epoch stage) owns transaction begin/rollback/quarantine. */
-  managedByEpoch?: boolean;
 }
 
 export async function runTrackedPhase4TaskSubstep<T>(
@@ -304,25 +130,11 @@ export async function runTrackedPhase4TaskSubstep<T>(
   action: () => Promise<T>,
   options?: TrackedPhase4SubstepOptions,
 ): Promise<T> {
-  if (flowCtx.context.checkpoint.isTaskQuarantined(task.id) || options?.shouldSkip?.()) {
+  if (options?.shouldSkip?.()) {
     return undefined as T;
   }
   if (substep === 'migrate') recordPhase4TaskStart(flowCtx.context, task.id);
-  try {
-    return await action();
-  } catch (error) {
-    if (options?.managedByEpoch) {
-      throw error;
-    }
-    if (isQuarantinablePhase4Error(flowCtx.context, error, flowCtx.signal)) {
-      const summary = extractPhase4FailureSummary(error);
-      if (options?.onQuarantinedFailure) {
-        await options.onQuarantinedFailure(task.id, summary);
-        return undefined as T;
-      }
-    }
-    throw error;
-  }
+  return action();
 }
 
 export function isStubsTask(task: MigrationTask): boolean {
@@ -401,11 +213,7 @@ export async function runMigrateSubstep(
     ...taskScopePayload(task, ctx.config.source.path, ctx),
     ...(remediationContext ? { remediationContext: toAgentRemediationContext(remediationContext) } : {}),
   });
-  const migratorInv = buildInvocation(ctx, 'code-migrator', migratorCtx, PHASE.MIGRATION, task.id, task);
-  const fallbackModel = getFailureRecoveryModel(ctx);
-  const routing = ctx.config.agent.routing;
-  const initialRoutingDecision = routing?.enabled
-    ? selectModelForInvocation(ctx, task, 'code-migrator') : undefined;
+  const migratorInv = buildInvocation(ctx, 'code-migrator', migratorCtx, PHASE.MIGRATION, task.id);
 
   const backoff = ctx.config.agent.rateLimitBackoff;
   const retryExec = new RetryExecutor(
@@ -416,7 +224,7 @@ export async function runMigrateSubstep(
 
   const retryPriorAttempts: PriorRecoveryAttempt[] = [...(remediationContext?.priorAttempts ?? [])];
   const handoff = (result: AgentResult): OwnershipBlocker | undefined => {
-    if (isStubsTask(task) || getQualityGateMode(ctx) !== 'enforce' || !task.facadeFiles?.length ||
+    if (isStubsTask(task) || !task.facadeFiles?.length ||
         result.agent !== 'code-migrator' || !result.extensions.outputParsed || result.exitCode !== 0 || result.timedOut ||
         !result.extensions.outputFiles?.length || result.extensions.structuredStatus !== 'needs-review' ||
         result.extensions.failureKind !== 'review-required' ||
@@ -434,12 +242,6 @@ export async function runMigrateSubstep(
     maxDelayMs: backoff.maxDelayMs,
     signal,
     deferFailure: result => !!handoff(result),
-    onInfraRetry: async (_infraAttempt, error, failedResult) => {
-      if (fallbackModel && isTransientModelFailure(error, failedResult) && migratorInv.modelOverride !== fallbackModel) {
-        migratorInv.modelOverride = fallbackModel;
-        ctx.logger.warn(`Switching ${task.id} code-migrator to fallback model: ${fallbackModel}`);
-      }
-    },
     onRetry: async (attempt, error) => {
       await recordRetryTarget(ctx, {
         scope: remediationContext?.failureKind === 'wave-convergence' ? 'wave' : 'task',
@@ -484,54 +286,7 @@ export async function runMigrateSubstep(
       });
       migratorInv.contextPath = retryContext.contextPath;
       migratorInv.outputPath = retryContext.outputPath;
-      if (fallbackModel && isTransientModelFailure(error) && migratorInv.modelOverride !== fallbackModel) {
-        migratorInv.modelOverride = fallbackModel;
-        ctx.logger.warn(`Switching ${task.id} code-migrator to fallback model: ${fallbackModel}`);
-      } else if (initialRoutingDecision) {
-        const currentRouting = ctx.config.agent.routing;
-        if (currentRouting) {
-          const escalateAt = currentRouting.escalateOnRetryAttempt ?? 2;
-          if (attempt >= escalateAt) {
-            const targetTier = initialRoutingDecision.tier === 'normal'
-              ? 'heavy' as const : initialRoutingDecision.tier === 'heavy' ? 'critical' as const : 'critical' as const;
-            const targetTierProfile = targetTier === 'critical'
-              ? (currentRouting.critical ?? currentRouting.heavy)
-              : currentRouting.heavy;
-            const escalatedModel = targetTierProfile?.model
-              ?? (targetTierProfile?.effort ? initialRoutingDecision.selectedModel : undefined);
-            if (escalatedModel) {
-              const retryDecision = applyRoutingCaps(ctx, {
-                ...initialRoutingDecision, tier: targetTier, selectedModel: escalatedModel,
-                reason: `${initialRoutingDecision.reason}:retry-escalation`, escalated: true,
-              }, task.id);
-              if (retryDecision.tier !== 'normal') {
-                migratorInv.modelOverride = retryDecision.selectedModel;
-                const escalatedEffort = selectEffortForInvocation(ctx, task, 'code-migrator', {
-                  taskId: task.id,
-                  routingTier: retryDecision.tier,
-                  isFailureRecovery: true,
-                });
-                if (escalatedEffort) {
-                  migratorInv.effortOverride = escalatedEffort;
-                }
-                migratorInv.extensions = {
-                  ...migratorInv.extensions,
-                  routingTier: retryDecision.tier,
-                  routingReason: retryDecision.reason,
-                };
-                ctx.routingBudget.recordEscalation(
-                  computeEscalationIncrementalCost(ctx, retryDecision.selectedModel),
-                  task.id,
-                );
-                ctx.logger.warn(
-                  `Escalating ${task.id} to ${retryDecision.selectedModel}` +
-                  `${escalatedEffort ? ` (effort=${escalatedEffort})` : ''} after ${attempt} retries`,
-                );
-              }
-            }
-          }
-        }
-      }
+      applyRetryEscalation(ctx, migratorInv, attempt + 1);
       await ctx.checkpoint.failTask(task.id, error, attempt, false);
     },
     onExhausted: async (taskId, lastError) => {
@@ -564,7 +319,9 @@ export async function runMigrateSubstep(
         attemptNumber: ctx.config.execution.maxRetriesPerTask,
         ...taskScopePayload(task, ctx.config.source.path, ctx), remediationContext: toAgentRemediationContext(retryExhaustionRemediation),
       });
-      const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, task);
+      const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, taskId, {
+        retryAttempt: ctx.config.execution.maxRetriesPerTask,
+      });
       recoveryInv.extensions = {
         ...recoveryInv.extensions,
         attemptNumber: 1,
@@ -684,7 +441,9 @@ async function invokeParityVerifier(
   const effectiveParityCtx = options?.isolated
     ? await options.isolated.workspace.rebaseContextFile(parityCtx.contextPath, parityCtx.outputPath)
     : parityCtx;
-  const parityInv = buildInvocation(ctx, 'parity-verifier', effectiveParityCtx, PHASE.MIGRATION, task.id, task);
+  const parityInv = buildInvocation(ctx, 'parity-verifier', effectiveParityCtx, PHASE.MIGRATION, task.id, {
+    retryAttempt: options?.attemptNumber,
+  });
   if (options?.isolated) {
     const policy = options.isolated.workspace.createIsolationPolicy({
       requiresShellExecution: false,
@@ -861,7 +620,7 @@ export async function verifyPrivateParityDetailed(
   }
   const output = ParityVerifierSchema.parse(result.extensions.structuredOutput);
   return {
-    passed: getQualityGateMode(ctx) !== 'enforce' || passesTaskParity(output),
+    passed: passesTaskParity(output),
     issues: output.issues,
     ...(output.notes ? { notes: output.notes } : {}),
   };
@@ -958,7 +717,9 @@ export async function runSealParityRecoveryAttempt(
     remediationContext: toAgentRemediationContext(remediation),
     inlineContextSections: resolverInlineSections,
   });
-  const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, task);
+  const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', recoveryCtx, PHASE.MIGRATION, task.id, {
+    retryAttempt: attempt,
+  });
   recoveryInv.extensions = {
     ...recoveryInv.extensions,
     attemptNumber: attempt,
@@ -1027,7 +788,7 @@ export async function runTestWriterSubstep(
     ...(resolvedTestCommand ? { testCommand: resolvedTestCommand } : {}),
     ...taskScopePayload(task, ctx.config.source.path, ctx),
   });
-  const testInv = buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id, task);
+  const testInv = buildInvocation(ctx, 'test-writer', testCtx, PHASE.MIGRATION, task.id);
   const backoff = ctx.config.agent.rateLimitBackoff;
   const maxTestWriterAttempts = Math.max(1, Math.min(2, ctx.config.execution.maxRetriesPerTask));
   const retryExec = new RetryExecutor(
@@ -1050,6 +811,7 @@ export async function runTestWriterSubstep(
         check: 'test-writer',
         summary: error,
       });
+      applyRetryEscalation(ctx, testInv, attempt + 1);
     },
   });
   if (!testResult.success) {
@@ -1206,7 +968,9 @@ export async function runParityResolveAttempt(
   const effectiveRecoveryCtx = options.isolated
     ? await options.isolated.workspace.rebaseContextFile(recoveryCtx.contextPath, recoveryCtx.outputPath)
     : recoveryCtx;
-  const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', effectiveRecoveryCtx, PHASE.MIGRATION, task.id, task);
+  const recoveryInv = buildInvocation(ctx, 'parity-failure-resolver', effectiveRecoveryCtx, PHASE.MIGRATION, task.id, {
+    retryAttempt: attempt,
+  });
   recoveryInv.extensions = {
     ...recoveryInv.extensions,
     attemptNumber: attempt,
@@ -1497,78 +1261,6 @@ export async function enforceParityGateOutcome(
     });
   }
   ctx.logger.info(`Parity for ${task.id} has only minor issues after retries, proceeding`);
-}
-
-export async function runMinorRepassSubstep(
-  ctx: MigrationFlowContext,
-  task: MigrationTask,
-  signal: AbortSignal,
-): Promise<void> {
-  if (ctx.config.pipeline.migration.minorRepass !== true) return;
-  const currentResult = ctx.parityResults.get(task.id);
-  if (currentResult && currentResult.status !== 'needs-review' &&
-    currentResult.issues.length > 0 && currentResult.issues.every(i => i.severity === 'minor')) {
-    ctx.logger.info(`${task.id} has ${currentResult.issues.length} minor parity issue(s) — running code-migrator once more`);
-    const minorDescriptions = currentResult.issues.map(i => i.description).join('; ');
-    const minorRemediation = buildRemediationContext({
-      failureKind: 'parity-minor', failureSummary: `Minor parity issues: ${minorDescriptions}`,
-      taskId: task.id, check: 'parity-verifier',
-      artifactPaths: [...task.sourceFiles, ...task.targetFiles],
-      expectedSuccessCondition: `All minor parity issues resolved for ${task.id}`,
-    });
-    const repassCtx = await ctx.contextBuilder.buildContext('code-migrator', PHASE.MIGRATION, task.id, {
-      sourceFiles: task.sourceFiles, targetFiles: task.targetFiles,
-      ...(task.facadeFiles && task.facadeFiles.length > 0 ? { readOnlyContextFiles: task.facadeFiles } : {}),
-      ...taskScopePayload(task, ctx.config.source.path, ctx),
-      remediationContext: toAgentRemediationContext(minorRemediation),
-    });
-    const preRepassTree = await ctx.targetChanges.captureSnapshotTree();
-    const repassInv = buildInvocation(ctx, 'code-migrator', repassCtx, PHASE.MIGRATION, task.id, task);
-    repassInv.extensions = {
-      ...repassInv.extensions,
-      attemptNumber: 1,
-      maxAttempts: 1,
-      invocationReason: 'minor-repass',
-    };
-    const repassResult = await launchAgentWithInfraRetry(
-      ctx,
-      repassInv,
-      signal,
-    );
-    if (repassResult.success) {
-      const repassModifiedFiles = repassResult.extensions.outputFiles ?? [];
-      const reParityResult = await invokeParityVerifier(ctx, task, signal, {
-        priorIssues: currentResult.issues.map(issue => ({ ...issue })),
-        ...(repassModifiedFiles.length > 0 ? { modifiedFiles: repassModifiedFiles } : {}),
-        attemptNumber: 1,
-        maxAttempts: 1,
-        invocationReason: 'minor-repass',
-      });
-      if (!isUsableParityResult(reParityResult)) {
-        await ctx.targetChanges.restoreSnapshotTree(preRepassTree);
-        assertPhaseSuccess({
-          phase: 4, name: 'Iterative Migration', success: false, duration: 0,
-          error: reParityResult.error ?? `Minor re-pass verification failed for ${task.id}`,
-          exitCode: reParityResult.exitCode ?? undefined,
-          stderr: reParityResult.stderr,
-        });
-      }
-      await storeParityResult(ctx, reParityResult, task.id);
-      const repassParity = ctx.parityResults.get(task.id);
-      if (reParityResult.success && (repassParity?.parity === 'pass' || (repassParity && repassParity.issues.length === 0))) {
-        ctx.logger.info(`Minor parity issues fully resolved for ${task.id}`);
-      } else if (reParityResult.success && repassParity && repassParity.issues.every(i => i.severity === 'minor')) {
-        ctx.logger.info(`${task.id} still has ${repassParity.issues.length} minor issue(s) — accepting`);
-      } else {
-        ctx.logger.warn(`${task.id} re-pass left unresolved parity issues - reverting`);
-        await ctx.targetChanges.restoreSnapshotTree(preRepassTree);
-        ctx.parityResults.set(task.id, currentResult);
-      }
-    } else {
-      await ctx.targetChanges.restoreSnapshotTree(preRepassTree);
-      ctx.logger.warn(`Code-migrator re-pass failed for ${task.id} — proceeding with existing minor issues`);
-    }
-  }
 }
 
 // ─── Shared Wave / Epoch Validation Failure Recovery ───────────────────

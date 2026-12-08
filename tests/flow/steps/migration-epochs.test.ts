@@ -6,7 +6,6 @@
  * build/test at epoch boundaries, and convergence recovery.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { TargetIndexer } from '../../../src/core/target-indexer.js';
@@ -17,7 +16,7 @@ import {
   computeEpochs,
 } from '../../../src/flow/steps/migration.js';
 import { buildWaveRecoveryTask } from '../../../src/flow/steps/phase4-substeps.js';
-import { MigrationError, ensureGitRepositoryReady } from '../../../src/flow/steps/shared.js';
+import { MigrationError } from '../../../src/flow/steps/shared.js';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { Phase4CheckpointAdapter } from '../../../src/flow/checkpoint-adapter.js';
 import type { MigrationFlowContext } from '../../../src/flow/context.js';
@@ -60,7 +59,7 @@ describe('computeEpochs', () => {
       makeTask('d', ['a']),        // level 1
       makeTask('e', ['c', 'd']),   // level 2
     ];
-    const epochs = computeEpochs(tasks, 2, false);
+    const epochs = computeEpochs(tasks, 2);
 
     // levels 0+1 → epoch 0, level 2 → epoch 1
     expect(epochs).toHaveLength(2);
@@ -76,7 +75,7 @@ describe('computeEpochs', () => {
       makeTask('b', ['a']),
       makeTask('c', ['b']),
     ];
-    const epochs = computeEpochs(tasks, 1, false);
+    const epochs = computeEpochs(tasks, 1);
 
     expect(epochs).toHaveLength(3);
     expect(epochs[0]!.tasks.map(t => t.id)).toEqual(['a']);
@@ -91,7 +90,7 @@ describe('computeEpochs', () => {
       makeTask('c', ['b']),
       makeTask('d', ['c']),
     ];
-    const epochs = computeEpochs(tasks, 3, false);
+    const epochs = computeEpochs(tasks, 3);
 
     // levels 0+1+2 → epoch 0, level 3 → epoch 1
     expect(epochs).toHaveLength(2);
@@ -100,12 +99,12 @@ describe('computeEpochs', () => {
   });
 
   it('should return empty array for empty task list', () => {
-    expect(computeEpochs([], 2, false)).toEqual([]);
+    expect(computeEpochs([], 2)).toEqual([]);
   });
 
   it('should handle all tasks in a single level', () => {
     const tasks = [makeTask('a'), makeTask('b'), makeTask('c')];
-    const epochs = computeEpochs(tasks, 2, false);
+    const epochs = computeEpochs(tasks, 2);
 
     expect(epochs).toHaveLength(1);
     expect(epochs[0]!.tasks.map(t => t.id).sort()).toEqual(['a', 'b', 'c']);
@@ -113,7 +112,7 @@ describe('computeEpochs', () => {
 
   it('should expand epoch for compilation-unit closure', () => {
     // task-a and task-c are in the same compilation unit.
-    // task-c is at level 2, but should be pulled into epoch 0 (levels 0+1)
+    // task-c is at level 1, and should be pulled into epoch 0
     // because task-a at level 0 shares a compilation unit with it.
     const tasks: MigrationTask[] = [
       { ...makeTask('a'), compilationUnit: 'crate-core' },           // level 0
@@ -121,11 +120,7 @@ describe('computeEpochs', () => {
       { ...makeTask('c', ['a']), compilationUnit: 'crate-core' },    // level 1 (same unit as a)
       { ...makeTask('d', ['b', 'c']), compilationUnit: 'crate-api' }, // level 2
     ];
-    // levels: [a] → [b,c] → [d]
-    // levelsPerSync=1 without closure: 3 epochs
-    // with closure on unit 'crate-core': a (level 0) → expand to pull c (level 1) → epoch 0 contains a, c
-    // but wait, c depends on a (which is in this epoch), so dependency closure is met.
-    const epochs = computeEpochs(tasks, 1, true);
+    const epochs = computeEpochs(tasks, 1);
 
     // epoch 0: level 0 (a), expanded to pull c from level 1 (same unit, deps met)
     // epoch 0 is a partial pull from level 1, so b stays for the next epoch
@@ -146,7 +141,7 @@ describe('computeEpochs', () => {
       { ...makeTask('b', ['a']), compilationUnit: 'crate-util' },        // level 1
       { ...makeTask('c', ['b']), compilationUnit: 'crate-core' },        // level 2
     ];
-    const epochs = computeEpochs(tasks, 1, true);
+    const epochs = computeEpochs(tasks, 1);
 
     // c depends on b (level 1), b is not in epoch 0, so c cannot be pulled in
     expect(epochs).toHaveLength(3);
@@ -162,7 +157,7 @@ describe('computeEpochs', () => {
       makeTask('c', ['b']),
       makeTask('d', ['c']),
     ];
-    const epochs = computeEpochs(tasks, 2, false);
+    const epochs = computeEpochs(tasks, 2);
 
     for (let i = 0; i < epochs.length; i++) {
       expect(epochs[i]!.index).toBe(i);
@@ -235,7 +230,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       }, [owner, task], {
         target: { unitTestCommand: outcome === 'test fails' ? 'exit 1' : 'true' },
         execution: { maxRetriesPerTask: 3 },
-        pipeline: { migration: { qualityPolicy: 'strict', epochs: { levelsPerSync: 2 } } },
+        pipeline: { migration: { epochs: { levelsPerSync: 2 } } },
       });
       const root = env.ctx.config.target.outputPath;
       await mkdir(join(root, 'src'), { recursive: true });
@@ -278,7 +273,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
-          qualityPolicy: 'advisory',
         },
       },
     });
@@ -310,7 +304,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
         },
       },
     });
@@ -337,7 +330,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
         },
       },
     });
@@ -372,7 +364,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
         },
       },
     });
@@ -394,7 +385,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
         },
       },
     });
@@ -404,13 +394,13 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     expect(await env.ctx.targetChanges.has('phase-4-epoch-0')).toBe(false);
   });
 
-  it('should represent per-level barrier behavior via sync-epoch (levelsPerSync=1, testEveryNEpochs=1, preferCompilationUnitClosure=false)', () => {
+  it('should represent per-level barrier behavior via sync-epoch (levelsPerSync=1, testEveryNEpochs=1)', () => {
     const tasks = [
       makeTask('t1', []),
       makeTask('t2', ['t1']),
       makeTask('t3', ['t2']),
     ];
-    const epochs = computeEpochs(tasks, 1, false);
+    const epochs = computeEpochs(tasks, 1);
     expect(epochs).toHaveLength(3);
     expect(epochs.map(e => e.tasks.map(t => t.id))).toEqual([['t1'], ['t2'], ['t3']]);
     expect(epochs.map(e => e.levels)).toEqual([[0], [1], [2]]);
@@ -449,7 +439,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 1, testEveryNEpochs: 2, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
         },
       },
     });
@@ -490,7 +479,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 3 },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -527,7 +515,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 3 },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -595,7 +582,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
         },
       },
     });
@@ -620,7 +606,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -663,7 +648,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
         },
       },
     });
@@ -699,12 +683,14 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
   });
 
   it('invokes rebuildWithScip() at compilation-unit completion boundary when allowSubprocessExecution is true', async () => {
-    // unit-a spans two epochs (levelsPerSync=1, closure disabled):
+    // unit-a spans across an intermediate unassigned task (closure cannot cross it):
     // Epoch 0 completes task-1 (unit-a still has task-2 pending) -> no SCIP rebuild yet
-    // Epoch 1 completes task-2 (last task in unit-a) -> triggers rebuildWithScip()
+    // Epoch 1 completes task-mid (no unit) -> no SCIP rebuild yet
+    // Epoch 2 completes task-2 (last task in unit-a) -> triggers rebuildWithScip()
     const tasks: MigrationTask[] = [
       { ...makeTask('task-1'), compilationUnit: 'unit-a', targetFiles: ['src/u1.rs'] },
-      { ...makeTask('task-2', ['task-1']), compilationUnit: 'unit-a', targetFiles: ['src/u2.rs'] },
+      { ...makeTask('task-mid', ['task-1']), targetFiles: ['src/mid.rs'] },
+      { ...makeTask('task-2', ['task-mid']), compilationUnit: 'unit-a', targetFiles: ['src/u2.rs'] },
     ];
 
     const scipCallsAtEpoch: number[] = [];
@@ -712,8 +698,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       kb: { execution: { allowSubprocessExecution: true } },
       pipeline: {
         migration: {
-          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
         },
       },
     });
@@ -736,9 +721,9 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
 
     const result = await runPhase4(env);
     expect(result.status).toBe('completed');
-    // Before task-2 finished (after epoch 0), rebuildWithScip had NOT run yet
-    expect(scipCallsAtEpoch).toEqual([0, 0]);
-    // Once task-2 completed unit-a in epoch 1, rebuildWithScip ran exactly once
+    // Before task-2 finished (epochs 0 and 1), rebuildWithScip had NOT run yet
+    expect(scipCallsAtEpoch).toEqual([0, 0, 0]);
+    // Once task-2 completed unit-a in epoch 2, rebuildWithScip ran exactly once
     expect(rebuildSpy).toHaveBeenCalledTimes(1);
     expect(indexer.isScipFresh).toBe(true);
   });
@@ -753,7 +738,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
         },
       },
     });
@@ -787,7 +771,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -827,7 +810,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -868,7 +850,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -941,7 +922,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -1056,7 +1036,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 2, testEveryNEpochs: 1, maxConvergenceIterations: 2 },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -1103,8 +1082,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          epochs: { levelsPerSync: 1, testEveryNEpochs: 2, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          qualityPolicy: 'strict',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 2, maxConvergenceIterations: 1 },
         },
       },
     });
@@ -1150,8 +1128,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          qualityPolicy: 'strict',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
         },
       },
     });
@@ -1192,8 +1169,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
       pipeline: {
         migration: {
-          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          qualityPolicy: 'strict',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
         },
       },
     });
@@ -1248,8 +1224,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { tokenBudget: 1500 },
       pipeline: {
         migration: {
-          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
         },
       },
     });
@@ -1293,8 +1268,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       execution: { maxRetriesPerTask: 2 },
       pipeline: {
         migration: {
-          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
         },
       },
     });
@@ -1336,165 +1310,12 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       pipeline: {
         migration: {
           epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
         },
       },
     });
 
     await expect(runPhase4(env)).rejects.toThrow(/Unit oracle verification for "fse" failed/);
     expect(env.checkpoint.getState().completedTasks).toEqual([]);
-  });
-
-  // ─── Task Quarantine / Graceful Degradation Mode (sync-epoch) ─────────
-
-  it('quarantines a single failing task inside an epoch, rolls back cleanly, replays unaffected sibling, and skips transitive dependents in later epochs', async () => {
-    const tasks: MigrationTask[] = [
-      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },                       // level 0 (epoch 0) — fails
-      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },                       // level 0 (epoch 0) — succeeds
-      { ...makeTask('task-c', ['task-a']), targetFiles: ['src/c.ts'] },           // level 1 (epoch 1) — depends on task-a -> quarantined
-      { ...makeTask('task-d', ['task-b']), targetFiles: ['src/d.ts'] },           // level 1 (epoch 1) — depends on task-b -> completes
-      { ...makeTask('task-e', ['task-c']), targetFiles: ['src/e.ts'] },           // level 2 (epoch 2) — transitive dep of task-a -> quarantined
-    ];
-
-    const baseLauncher = createMockLauncher((inv) => {
-      if (inv.workItemId === 'task-a' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
-        return { exitCode: 1, success: false, error: 'task-a unrecoverable error' };
-      }
-      return {};
-    });
-    const launcherFn = async (inv: AgentInvocation) => {
-      const outDir = env.ctx.config.target.outputPath;
-      await mkdir(join(outDir, 'src'), { recursive: true });
-      if (inv.agent === 'code-migrator') {
-        const workDir = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
-        await mkdir(join(workDir, 'src'), { recursive: true });
-        const fileName = inv.workItemId.replace('task-', '');
-        await writeFile(join(workDir, 'src', `${fileName}.ts`), `export const ${fileName} = true;\n`);
-      }
-      return baseLauncher(inv);
-    };
-
-    env = await setupFlowTestWithTasks(launcherFn, tasks, {
-      agent: {
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxRetries: 0 },
-      },
-      execution: { maxRetriesPerTask: 1 },
-      pipeline: {
-        migration: {
-          onTaskExhaustion: 'quarantine',
-          epochs: {
-            levelsPerSync: 1,
-            testEveryNEpochs: 1,
-            preferCompilationUnitClosure: false,
-            maxConvergenceIterations: 1,
-          },
-          qualityPolicy: 'strict',
-        },
-      },
-    });
-
-    const result = await runPhase4(env);
-    expect(result.status).toBe('completed');
-
-    // task-b (replayed sibling in epoch 0) and task-d (downstream of task-b in epoch 1) completed cleanly!
-    expect(env.checkpoint.getState().completedTasks).toEqual(['task-b', 'task-d']);
-
-    // task-a's partial file was rolled back; task-b and task-d files persisted on disk!
-    const { fileExists } = await import('../../../src/util/fs.js');
-    expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/a.ts'))).toBe(false);
-    expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/b.ts'))).toBe(true);
-    expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/d.ts'))).toBe(true);
-
-    // task-a + transitive dependents task-c and task-e quarantined; task-c and task-e never ran!
-    expect(env.checkpoint.getQuarantinedTasks()).toEqual([
-      expect.objectContaining({ taskId: 'task-a', reason: 'exhausted', rootCauseTaskId: 'task-a' }),
-      expect.objectContaining({ taskId: 'task-c', reason: 'upstream-quarantined', rootCauseTaskId: 'task-a' }),
-      expect.objectContaining({ taskId: 'task-e', reason: 'upstream-quarantined', rootCauseTaskId: 'task-a' }),
-    ]);
-    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-c')).toBe(false);
-    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-e')).toBe(false);
-  });
-
-  it('quarantines failing epoch tasks on convergence exhaustion in sync-epoch mode and completes unaffected downstream epochs', { timeout: 25_000 }, async () => {
-    // With levelsPerSync=1 + compilationUnitClosure=true:
-    //   Epoch 0: [task-a, task-b] (unit u1) — passes
-    //   Epoch 1: [task-c] (unit u2) — fails build convergence, rolled back & quarantined with task-c-child
-    //   Epoch 2: [task-c-child (skipped), task-d (unaffected, completes!)]
-    const multiEpochTasks: MigrationTask[] = [
-      { ...makeTask('task-a'), compilationUnit: 'u1', targetFiles: ['src/a.ts'] },
-      { ...makeTask('task-b', ['task-a']), compilationUnit: 'u1', targetFiles: ['src/b.ts'] },
-      { ...makeTask('task-c', ['task-a']), compilationUnit: 'u2', targetFiles: ['src/c.ts'] },
-      { ...makeTask('task-c-child', ['task-c']), compilationUnit: 'u2-ext', targetFiles: ['src/c-child.ts'] },
-      { ...makeTask('task-d', ['task-b']), compilationUnit: 'u3', targetFiles: ['src/d.ts'] },
-    ];
-
-    const baseLauncher = createMockLauncher();
-    const launcherFn = async (inv: AgentInvocation) => {
-      const outDir = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
-      if (inv.agent === 'code-migrator' && inv.workItemId === 'task-c') {
-        await mkdir(join(outDir, 'src'), { recursive: true });
-        await writeFile(join(outDir, 'src/c.ts'), 'broken convergence code\n');
-      }
-      if (inv.agent === 'code-migrator' && inv.workItemId === 'task-d') {
-        await mkdir(join(outDir, 'src'), { recursive: true });
-        await writeFile(join(outDir, 'src/d.ts'), 'export const d = true;\n');
-      }
-      return baseLauncher(inv);
-    };
-
-    env = await setupFlowTestWithTasks(launcherFn, multiEpochTasks, {
-      target: {
-        language: 'typescript',
-        outputPath: '/tmp/target',
-        buildCommand: 'npm run build',
-      },
-      agent: {
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 2, maxRetries: 0 },
-      },
-      execution: { maxRetriesPerTask: 1 },
-      pipeline: {
-        migration: {
-          onTaskExhaustion: 'quarantine',
-          epochs: {
-            levelsPerSync: 1,
-            testEveryNEpochs: 1,
-            preferCompilationUnitClosure: true,
-            maxConvergenceIterations: 1,
-          },
-          qualityPolicy: 'strict',
-        },
-      },
-    });
-
-    const { fileExists } = await import('../../../src/util/fs.js');
-    const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, _args, opts) => {
-      // Fail build whenever Epoch 1's broken src/c.ts is present in target working tree
-      if (await fileExists(join(opts?.cwd ?? env.ctx.config.target.outputPath, 'src/c.ts'))) {
-        return { exitCode: 1, stdout: '', stderr: 'compile error in src/c.ts', killed: false, duration: 0 };
-      }
-      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
-    });
-
-    try {
-      const result = await runPhase4(env);
-      expect(result.status).toBe('completed');
-
-      // Epoch 0 (task-a, task-b) and unaffected Epoch 2 task (task-d) completed!
-      expect(env.checkpoint.getState().completedTasks).toEqual(['task-a', 'task-b', 'task-d']);
-      // Epoch 1 (task-c) was rolled back cleanly so src/c.ts is gone and Epoch 2 build passed!
-      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/c.ts'))).toBe(false);
-      expect(await fileExists(join(env.ctx.config.target.outputPath, 'src/d.ts'))).toBe(true);
-
-      // task-c and its downstream dependent task-c-child were quarantined; task-c-child never ran!
-      expect(env.checkpoint.getQuarantinedTasks()).toEqual([
-        expect.objectContaining({ taskId: 'task-c', reason: 'exhausted', rootCauseTaskId: 'task-c' }),
-        expect.objectContaining({ taskId: 'task-c-child', reason: 'upstream-quarantined', rootCauseTaskId: 'task-c' }),
-      ]);
-      expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-c-child')).toBe(false);
-    } finally {
-      spawnSpy.mockRestore();
-    }
   });
 
   it('synchronizes Rust pub mod declarations at the quiescent barrier before epoch build validation', async () => {
@@ -1526,7 +1347,6 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 1,
-            preferCompilationUnitClosure: false,
             maxConvergenceIterations: 1,
           },
         },
@@ -1562,270 +1382,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     }
   });
 
-  it('skips validation and commit on resume when all tasks in an epoch are already quarantined in checkpoint', async () => {
-    const tasks: MigrationTask[] = [
-      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
-    ];
-    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
-      target: {
-        language: 'typescript',
-        outputPath: '/tmp/target',
-        buildCommand: 'false',
-      },
-      pipeline: {
-        migration: {
-          onTaskExhaustion: 'quarantine',
-          epochs: {
-            levelsPerSync: 1,
-            testEveryNEpochs: 1,
-            preferCompilationUnitClosure: false,
-            maxConvergenceIterations: 1,
-          },
-        },
-      },
-    });
 
-    // Simulate crash right after epoch-0 minor-repass quarantined task-a:
-    // skippedEpochs in memory is empty on fresh buildPhase4Subflow, and
-    // earlier nodes of epoch-0 are already completed in the subflow checkpoint.
-    await env.checkpoint.quarantineTasks([{
-      taskId: 'task-a',
-      reason: 'exhausted',
-      rootCauseTaskId: 'task-a',
-      summary: 'exhausted before crash',
-      quarantinedAt: new Date().toISOString(),
-    }]);
-    await env.checkpoint.recordCompletedExecution({
-      executionId: 'phase-4-sync-epoch/epoch-0-start',
-      flowId: 'phase-4-sync-epoch',
-      ownerPhase: 4,
-      subflowKey: 'phase-4',
-    });
-    await env.checkpoint.recordCompletedExecution({
-      executionId: 'phase-4-sync-epoch/epoch-0-tasks',
-      flowId: 'phase-4-sync-epoch',
-      ownerPhase: 4,
-      subflowKey: 'phase-4',
-    });
-    await env.checkpoint.recordCompletedExecution({
-      executionId: 'phase-4-sync-epoch/epoch-0-minor-repass',
-      flowId: 'phase-4-sync-epoch',
-      ownerPhase: 4,
-      subflowKey: 'phase-4',
-    });
 
-    const result = await runPhase4(env);
-    expect(result.status).toBe('completed');
-    expect(env.checkpoint.getState().completedTasks).toEqual([]);
-    expect(env.mockLauncher.invocations).toHaveLength(0);
-  });
-
-  it('handles sync-epoch quarantine across minor-repass, test-writer, test convergence, and unit oracle failures', { timeout: 25_000 }, async () => {
-    // 1. Quarantine during test-writer stage rolls back siblings cleanly and skips downstream dependents
-    const twTasks: MigrationTask[] = [
-      { ...makeTask('task-a'), targetFiles: ['src/a.ts'] },
-      { ...makeTask('task-b'), targetFiles: ['src/b.ts'] },
-      { ...makeTask('task-c', ['task-a']), targetFiles: ['src/c.ts'] },
-    ];
-    env = await setupFlowTestWithTasks(
-      createMockLauncher((inv) => {
-        if (inv.agent === 'test-writer' && inv.workItemId === 'task-a') {
-          return { exitCode: 1, success: false, error: 'test-writer crashed on task-a' };
-        }
-        return {};
-      }),
-      twTasks,
-      {
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxRetriesPerTask: 1 },
-        pipeline: {
-          migration: {
-            onTaskExhaustion: 'quarantine',
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-    expect((await runPhase4(env)).status).toBe('completed');
-    expect(env.checkpoint.getQuarantinedTasks()).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ taskId: 'task-a', reason: 'exhausted' }),
-        expect.objectContaining({ taskId: 'task-b', reason: 'upstream-quarantined', rootCauseTaskId: 'task-a' }),
-        expect.objectContaining({ taskId: 'task-c', reason: 'upstream-quarantined', rootCauseTaskId: 'task-a' }),
-      ]),
-    );
-
-    // 2. Quarantine during minor-repass stage rolls back siblings cleanly
-    await env.cleanup();
-    const repassTasks: MigrationTask[] = [
-      { ...makeTask('task-r1'), targetFiles: ['src/r1.ts'] },
-      { ...makeTask('task-r2'), targetFiles: ['src/r2.ts'] },
-    ];
-    let r1ParityCalls = 0;
-    env = await setupFlowTestWithTasks(
-      createMockLauncher((inv) => {
-        if (inv.agent === 'parity-verifier' && inv.workItemId === 'task-r1') {
-          r1ParityCalls++;
-          if (r1ParityCalls === 1) {
-            return {
-              extensions: {
-                outputParsed: true,
-                structuredOutput: {
-                  status: 'completed',
-                  parity: 'partial',
-                  issues: [{
-                    severity: 'minor',
-                    description: 'minor nit',
-                    details: 'nit',
-                    sourceLocation: 'src/r1.c:1',
-                  }],
-                },
-              },
-            };
-          }
-          // Unusable parity result during minor-repass triggers MigrationError -> quarantined
-          return { exitCode: 1, success: false, error: 'minor repass verifier failed' };
-        }
-        return {};
-      }),
-      repassTasks,
-      {
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxRetriesPerTask: 1 },
-        pipeline: {
-          migration: {
-            onTaskExhaustion: 'quarantine',
-            minorRepass: true,
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-    expect((await runPhase4(env)).status).toBe('completed');
-    expect(env.checkpoint.getQuarantinedTasks()).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ taskId: 'task-r1', reason: 'exhausted' }),
-        expect.objectContaining({ taskId: 'task-r2', reason: 'upstream-quarantined', rootCauseTaskId: 'task-r1' }),
-      ]),
-    );
-
-    // 3. Quarantine during test-convergence exhaustion & unit-oracle exhaustion + format warning + {unitPath} resolution
-    await env.cleanup();
-    const testFailTasks: MigrationTask[] = [
-      { ...makeTask('task-t1'), compilationUnit: 'u1', targetFiles: ['crates/u1/src/t1.rs'] },
-      { ...makeTask('task-t2', ['task-t1']), compilationUnit: 'u2', targetFiles: ['crates/u2/src/t2.rs'] },
-    ];
-    env = await setupFlowTestWithTasks(createMockLauncher(), testFailTasks, {
-      target: {
-        language: 'rust',
-        outputPath: '/tmp/target',
-        formatCommand: 'rustfmt --check',
-        buildCommand: 'cargo build',
-        testCommand: 'cargo test',
-        unitBuildCommand: 'cargo build --manifest-path {unitPath}/Cargo.toml',
-        unitTestCommand: 'cargo test --manifest-path {unitPath}/Cargo.toml',
-      },
-      agent: {
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-      },
-      execution: { maxRetriesPerTask: 1 },
-      pipeline: {
-        migration: {
-          onTaskExhaustion: 'quarantine',
-          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-        },
-      },
-    });
-    const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
-      const cmdStr = (args ?? []).join(' ');
-      if (cmdStr.includes('rustfmt')) return { exitCode: 1, stdout: '', stderr: 'fmt diff', killed: false, duration: 0 };
-      if (cmdStr.includes('test')) return { exitCode: 1, stdout: '', stderr: 'test failed', killed: false, duration: 0 };
-      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
-    });
-    try {
-      expect((await runPhase4(env)).status).toBe('completed');
-      expect(env.checkpoint.getQuarantinedTasks()).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ taskId: 'task-t1', reason: 'exhausted' }),
-          expect.objectContaining({ taskId: 'task-t2', reason: 'upstream-quarantined', rootCauseTaskId: 'task-t1' }),
-        ]),
-      );
-    } finally {
-      spawnSpy.mockRestore();
-    }
-
-    // 4. Unit-oracle exhaustion under quarantine mode + in-epoch transitive failed dependency skip (levelsPerSync=2)
-    await env.cleanup();
-    const unitOracleTasks: MigrationTask[] = [
-      { ...makeTask('task-u1'), compilationUnit: 'core', targetFiles: ['src/u1.ts'] },
-      { ...makeTask('task-u2', ['task-u1']), compilationUnit: 'core', targetFiles: ['src/u2.ts'] },
-    ];
-    env = await setupFlowTestWithTasks(createMockLauncher(), unitOracleTasks, {
-      oracle: {
-        unitVerifyCommands: { core: 'echo "oracle fail" >&2; exit 1' },
-      },
-      agent: {
-        rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-      },
-      execution: { maxRetriesPerTask: 1 },
-      pipeline: {
-        migration: {
-          onTaskExhaustion: 'quarantine',
-          epochs: { levelsPerSync: 2, testEveryNEpochs: 1, preferCompilationUnitClosure: true, maxConvergenceIterations: 1 },
-          qualityPolicy: 'advisory',
-        },
-      },
-    });
-    expect((await runPhase4(env)).status).toBe('completed');
-    expect(env.checkpoint.getQuarantinedTasks().map(q => q.taskId).sort()).toEqual(['task-u1', 'task-u2']);
-    expect(env.checkpoint.getState().completedTasks).toEqual([]);
-  });
-
-  it('skips in-epoch dependent task when upstream task in the same multi-level epoch fails under quarantine', async () => {
-    const tasks: MigrationTask[] = [
-      { ...makeTask('task-root'), targetFiles: ['src/root.ts'] },
-      { ...makeTask('task-child', ['task-root']), targetFiles: ['src/child.ts'] },
-      { ...makeTask('task-grandchild', ['task-child']), targetFiles: ['src/grandchild.ts'] },
-      { ...makeTask('task-sibling'), targetFiles: ['src/sibling.ts'] },
-    ];
-    env = await setupFlowTestWithTasks(
-      createMockLauncher((inv) => {
-        if (inv.workItemId === 'task-root' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
-          return { exitCode: 1, success: false, error: 'root failed' };
-        }
-        return {};
-      }),
-      tasks,
-      {
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxRetriesPerTask: 1 },
-        pipeline: {
-          migration: {
-            onTaskExhaustion: 'quarantine',
-            epochs: { levelsPerSync: 3, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-
-    const result = await runPhase4(env);
-    expect(result.status).toBe('completed');
-    expect(env.checkpoint.getState().completedTasks).toEqual(['task-sibling']);
-    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-child')).toBe(false);
-    expect(env.mockLauncher.invocations.some(i => i.workItemId === 'task-grandchild')).toBe(false);
-    expect(env.checkpoint.getQuarantinedTasks().map(q => q.taskId).sort()).toEqual([
-      'task-child',
-      'task-grandchild',
-      'task-root',
-    ]);
-  });
 
   it('runs target module-tree sync after parallel migrate and before parity-verifier in sync-epoch mode', async () => {
     const tasks: MigrationTask[] = [
@@ -1862,7 +1420,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         },
         pipeline: {
           migration: {
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           },
         },
       },
@@ -1899,20 +1457,15 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       { ...makeTask('cli-header'), compilationUnit: 'cli' },
     ];
 
-    const layered = computeEpochs(tasks, 1, false, units, true);
-    // Layer 0 (core): epoch 0 = [core-1], epoch 1 = [core-2]
-    // Layer 1 (legacy + extra in parallel): epoch 2 = [legacy-1, extra-root]
-    // Layer 2 (cli): epoch 3 = [cli-header]
+    const layered = computeEpochs(tasks, 1, units);
+    // Layer 0 (core): epoch 0 = [core-1, core-2] (closure expands within layer 0)
+    // Layer 1 (legacy + extra in parallel): epoch 1 = [legacy-1, extra-root]
+    // Layer 2 (cli): epoch 2 = [cli-header]
     expect(layered.map(ep => ep.tasks.map(t => t.id))).toEqual([
-      ['core-1'],
-      ['core-2'],
+      ['core-1', 'core-2'],
       ['legacy-1', 'extra-root'],
       ['cli-header'],
     ]);
-
-    // When disabled, all 0-dep tasks land together in Epoch 0 regardless of unit layer
-    const unlayered = computeEpochs(tasks, 1, false, units, false);
-    expect(unlayered[0]!.tasks.map(t => t.id)).toEqual(['core-1', 'extra-root', 'cli-header']);
   });
 
   it('re-verifies parity when parity-failure-resolver modifies files and returns needs-review, passing if only minor issues remain', async () => {
@@ -1995,8 +1548,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 3 },
         pipeline: {
           migration: {
-            minorRepass: true,
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           },
         },
       },
@@ -2005,8 +1557,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     const result = await runPhase4(env);
     expect(result.status).toBe('completed');
     expect(resolverCalls).toBe(1);
-    // 1 initial parity check + 1 re-verification after resolver's needs-review edits + 1 post-minor-repass check
-    expect(parityCalls).toBe(3);
+    // 1 initial parity check + 1 re-verification after resolver's needs-review edits
+    expect(parityCalls).toBe(2);
     expect(env.checkpoint.getState().completedTasks).toEqual(['task-debug']);
   });
 
@@ -2019,7 +1571,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
       pipeline: {
         migration: {
-          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
         },
       },
     });
@@ -2086,7 +1638,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxRetriesPerTask: 3 },
         pipeline: {
           migration: {
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           },
         },
       },
@@ -2126,7 +1678,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         },
         pipeline: {
           migration: {
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           },
         },
       },
@@ -2156,7 +1708,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
         pipeline: {
           migration: {
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           },
         },
       },
@@ -2193,17 +1745,17 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     const tasks: MigrationTask[] = [
       {
         ...makeTask('task-core'),
-        sourceFiles: ['src/core.c'],
+        sourceFiles: ['src/codec.c'],
         targetFiles: ['packages/core/src/core.ts'],
         compilationUnit: 'core',
-        symbols: [{ name: 'coreInit', kind: 'function', file: 'src/core.c', startLine: 1, endLine: 10 }],
+        symbols: [{ name: 'coreInit', kind: 'function', file: 'src/codec.c', startLine: 1, endLine: 10 }],
       },
       {
         ...makeTask('task-split-a', ['task-core']),
         sourceFiles: ['src/codec.c'],
         targetFiles: ['packages/codec/src/codec.ts'],
         compilationUnit: 'codec',
-        symbols: [{ name: 'decodeHeader', kind: 'function', file: 'src/codec.c', startLine: 1, endLine: 40 }],
+        symbols: [{ name: 'decodeHeader', kind: 'function', file: 'src/codec.c', startLine: 11, endLine: 40 }],
       },
       {
         ...makeTask('task-split-b', ['task-split-a']),
@@ -2214,7 +1766,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       },
     ];
     const units = [
-      { id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      { id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: ['src/codec.c'], dependsOn: [] },
       { id: 'codec', name: 'Codec', targetPath: 'packages/codec', sourceFiles: ['src/codec.c'], dependsOn: ['core'] },
     ];
 
@@ -2223,7 +1775,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
       pipeline: {
         migration: {
-          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
         },
       },
     });
@@ -2249,6 +1801,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       targetPath: 'packages/codec',
       upstreamUnits: ['core'],
       sameFileTasks: [
+        { taskId: 'task-core', status: 'completed', symbolsPreview: ['coreInit'] },
         { taskId: 'task-split-b', status: 'pending', symbolsPreview: ['decodeBlock'] },
       ],
     });
@@ -2257,553 +1810,10 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       targetPath: 'packages/codec',
       upstreamUnits: ['core'],
       sameFileTasks: [
-        { taskId: 'task-split-a', status: 'completed', symbolsPreview: ['decodeHeader'] },
+        { taskId: 'task-core', status: 'completed', symbolsPreview: ['coreInit'] },
+        { taskId: 'task-split-a', status: 'pending', symbolsPreview: ['decodeHeader'] },
       ],
     });
-  });
-
-  // ─── Issue #342: Parallel parity-recheck & per-unit test-writer ───────
-
-  it('runs test-writer once per completed compilation unit at its final epoch boundary when testWriterScope is per-unit', async () => {
-    // Unit DAG: core (spans epochs 0 & 1) and util (epoch 0 only) -> api (epoch 2)
-    const tasks: MigrationTask[] = [
-      {
-        ...makeTask('core-stubs'),
-        name: '[stubs] core types',
-        sourceFiles: ['src/core_types.h'],
-        targetFiles: ['crates/core/src/types.rs'],
-        compilationUnit: 'core',
-      },
-      {
-        ...makeTask('core-1'),
-        sourceFiles: ['src/core1.c'],
-        targetFiles: ['crates/core/src/core1.rs'],
-        compilationUnit: 'core',
-      },
-      {
-        ...makeTask('util-1'),
-        sourceFiles: ['src/util1.c'],
-        targetFiles: ['crates/util/src/util1.rs'],
-        compilationUnit: 'util',
-      },
-      {
-        ...makeTask('core-2', ['core-1']),
-        sourceFiles: ['src/core2.c'],
-        targetFiles: ['crates/core/src/core2.rs'],
-        compilationUnit: 'core',
-      },
-      {
-        ...makeTask('api-1', ['core-2', 'util-1']),
-        sourceFiles: ['src/api1.c'],
-        targetFiles: ['crates/api/src/api1.rs'],
-        compilationUnit: 'api',
-      },
-    ];
-    const units = [
-      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core_types.h', 'src/core1.c', 'src/core2.c'], dependsOn: [] },
-      { id: 'util', name: 'Util', targetPath: 'crates/util', sourceFiles: ['src/util1.c'], dependsOn: [] },
-      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['src/api1.c'], dependsOn: ['core', 'util'] },
-    ];
-
-    const timeline: string[] = [];
-    const testWriterPayloads: Array<{ workItemId: string; payload: Record<string, unknown> }> = [];
-    const executedCommands: string[] = [];
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        if (inv.agent === 'code-migrator') {
-          timeline.push(`migrate:${inv.workItemId}`);
-        }
-        if (inv.agent === 'test-writer') {
-          timeline.push(`test-writer:${inv.workItemId}`);
-          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-            payload?: Record<string, unknown>;
-          };
-          testWriterPayloads.push({ workItemId: inv.workItemId, payload: ctxJson.payload ?? {} });
-        }
-        return createMockLauncher()(inv);
-      },
-      tasks,
-      {
-        target: {
-          language: 'rust',
-          buildCommand: 'cargo build',
-          testCommand: 'cargo test',
-          unitBuildCommand: 'cargo check -p {unit}',
-          unitTestCommand: 'cargo test -p {unit}',
-        },
-        pipeline: {
-          migration: {
-            testWriterScope: 'per-unit',
-            epochs: {
-              levelsPerSync: 1,
-              testEveryNEpochs: 1,
-              preferCompilationUnitClosure: false,
-              respectCompilationUnitOrder: true,
-              maxConvergenceIterations: 1,
-            },
-          },
-        },
-      },
-    );
-    await writeFile(
-      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
-      JSON.stringify(units, null, 2),
-    );
-
-    const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args) => {
-      executedCommands.push(`${cmd} ${(args ?? []).join(' ')}`.trim());
-      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
-    });
-
-    try {
-      const result = await runPhase4(env);
-      expect(result.status).toBe('completed');
-
-      // Exactly 3 test-writer invocations: 1 for util (epoch 0), 1 for core (epoch 1), 1 for api (epoch 2)
-      expect(testWriterPayloads).toHaveLength(3);
-
-      // Epoch 0 ran test-writer for util only (core deferred until epoch 1)
-      expect(testWriterPayloads[0]!.workItemId).toBe('util-1');
-      expect(testWriterPayloads[0]!.payload).toMatchObject({
-        sourceFiles: ['src/util1.c'],
-        targetFiles: ['crates/util/src/util1.rs'],
-        testCommand: 'cargo test -p util',
-      });
-
-      // Epoch 1 ran test-writer once for core covering both core-1 and core-2 (excluding core-stubs)
-      expect(testWriterPayloads[1]!.workItemId).toBe('epoch-1-unit-core');
-      expect(testWriterPayloads[1]!.payload).toMatchObject({
-        sourceFiles: ['src/core1.c', 'src/core2.c'],
-        targetFiles: ['crates/core/src/core1.rs', 'crates/core/src/core2.rs'],
-        testCommand: 'cargo test -p core',
-      });
-
-      // Core test-writer ran BEFORE downstream api migration started
-      const coreTestWriterIdx = timeline.indexOf('test-writer:epoch-1-unit-core');
-      const apiMigrateIdx = timeline.indexOf('migrate:api-1');
-      expect(coreTestWriterIdx).toBeGreaterThan(-1);
-      expect(apiMigrateIdx).toBeGreaterThan(coreTestWriterIdx);
-
-      // Epoch 2 ran test-writer once for api
-      expect(testWriterPayloads[2]!.workItemId).toBe('api-1');
-      expect(testWriterPayloads[2]!.payload).toMatchObject({
-        sourceFiles: ['src/api1.c'],
-        targetFiles: ['crates/api/src/api1.rs'],
-        testCommand: 'cargo test -p api',
-      });
-
-      // Build/test validation commands still ran across all 3 epoch boundaries
-      expect(executedCommands.some(c => c.includes('cargo check -p core'))).toBe(true);
-      expect(executedCommands.some(c => c.includes('cargo test -p core'))).toBe(true);
-      expect(executedCommands.some(c => c.includes('cargo build'))).toBe(true);
-      expect(executedCommands.some(c => c.includes('cargo test'))).toBe(true);
-    } finally {
-      spawnSpy.mockRestore();
-    }
-  });
-
-  it('falls back to final epoch for unassigned tasks and excludes quarantined tasks in testWriterScope per-unit', async () => {
-    const tasks: MigrationTask[] = [
-      { ...makeTask('u-1'), sourceFiles: ['src/u1.c'], targetFiles: ['src/u1.ts'] },
-      { ...makeTask('u-bad'), sourceFiles: ['src/bad.c'], targetFiles: ['src/bad.ts'] },
-      { ...makeTask('u-2', ['u-1']), sourceFiles: ['src/u2.c'], targetFiles: ['src/u2.ts'] },
-    ];
-    const testWriterPayloads: Array<{ workItemId: string; payload: Record<string, unknown> }> = [];
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        if (inv.workItemId === 'u-bad' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
-          const base = await createMockLauncher()(inv);
-          return { ...base, success: false, exitCode: 1, error: 'u-bad failed' };
-        }
-        if (inv.agent === 'test-writer') {
-          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-            payload?: Record<string, unknown>;
-          };
-          testWriterPayloads.push({ workItemId: inv.workItemId, payload: ctxJson.payload ?? {} });
-        }
-        return createMockLauncher()(inv);
-      },
-      tasks,
-      {
-        target: { language: 'typescript', buildCommand: undefined, testCommand: undefined },
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxRetriesPerTask: 1 },
-        pipeline: {
-          migration: {
-            onTaskExhaustion: 'quarantine',
-            testWriterScope: 'per-unit',
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-
-    const result = await runPhase4(env);
-    expect(result.status).toBe('completed');
-    expect(env.checkpoint.isTaskQuarantined('u-bad')).toBe(true);
-    // Ran once at final epoch (epoch 1) covering u-1 + u-2, excluding quarantined u-bad
-    expect(testWriterPayloads).toHaveLength(1);
-    expect(testWriterPayloads[0]!.workItemId).toBe('epoch-1-unit-default');
-    expect(testWriterPayloads[0]!.payload).toMatchObject({
-      sourceFiles: ['src/u1.c', 'src/u2.c'],
-      targetFiles: ['src/u1.ts', 'src/u2.ts'],
-    });
-  });
-
-  it('still runs per-unit test-writer, validates, and commits earlier-epoch unit tests when all tasks in the unit final epoch are quarantined', async () => {
-    const tasks: MigrationTask[] = [
-      {
-        ...makeTask('core-1'),
-        sourceFiles: ['src/core1.c'],
-        targetFiles: ['crates/core/src/core1.rs'],
-        compilationUnit: 'core',
-      },
-      {
-        ...makeTask('core-2', ['core-1']),
-        sourceFiles: ['src/core2.c'],
-        targetFiles: ['crates/core/src/core2.rs'],
-        compilationUnit: 'core',
-      },
-    ];
-    const testWriterPayloads: Array<{ workItemId: string; payload: Record<string, unknown> }> = [];
-    const executedCommands: string[] = [];
-
-    const baseLauncher = createMockLauncher();
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        if (inv.workItemId === 'core-2' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
-          const base = await baseLauncher(inv);
-          return { ...base, success: false, exitCode: 1, error: 'core-2 failed migration' };
-        }
-        if (inv.agent === 'code-migrator' && inv.workItemId === 'core-1') {
-          await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'core', 'src'), { recursive: true });
-          await writeFile(join(env.ctx.config.target.outputPath, 'crates/core/src/core1.rs'), 'pub fn core1() {}\n');
-        }
-        if (inv.agent === 'test-writer') {
-          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-            payload?: Record<string, unknown>;
-          };
-          testWriterPayloads.push({ workItemId: inv.workItemId, payload: ctxJson.payload ?? {} });
-          await mkdir(join(env.ctx.config.target.outputPath, 'crates', 'core', 'tests'), { recursive: true });
-          await writeFile(
-            join(env.ctx.config.target.outputPath, 'crates/core/tests/core1_test.rs'),
-            '#[test] fn test_core1() {}\n',
-          );
-        }
-        return baseLauncher(inv);
-      },
-      tasks,
-      {
-        target: {
-          language: 'rust',
-          buildCommand: 'cargo build',
-          testCommand: 'cargo test',
-          git: {
-            autoInit: true,
-            authorName: 'AAMF Test',
-            authorEmail: 'test@local.invalid',
-          },
-        },
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxRetriesPerTask: 1 },
-        pipeline: {
-          migration: {
-            onTaskExhaustion: 'quarantine',
-            testWriterScope: 'per-unit',
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
-          },
-        },
-      },
-    );
-    await ensureGitRepositoryReady(env.ctx);
-
-    const spawnMod = await import('../../../src/util/process.js');
-    const realSpawn = spawnMod.spawnWithTimeout;
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args, opts) => {
-      if (cmd === 'git') {
-        return realSpawn(cmd, args, opts);
-      }
-      executedCommands.push(`${cmd} ${(args ?? []).join(' ')}`.trim());
-      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
-    });
-
-    try {
-      const result = await runPhase4(env);
-      expect(result.status).toBe('completed');
-      expect(env.checkpoint.getState().completedTasks).toEqual(['core-1']);
-      expect(env.checkpoint.isTaskQuarantined('core-2')).toBe(true);
-
-      // Even though Epoch 1's only task (core-2) was quarantined, per-unit test-writer still ran for core-1
-      expect(testWriterPayloads).toHaveLength(1);
-      expect(testWriterPayloads[0]!.workItemId).toBe('core-1');
-      expect(testWriterPayloads[0]!.payload).toMatchObject({
-        sourceFiles: ['src/core1.c'],
-        targetFiles: ['crates/core/src/core1.rs'],
-      });
-      // Build + test validation ran in Epoch 1 for the newly written unit tests
-      expect(executedCommands.filter(c => c.includes('cargo test')).length).toBeGreaterThanOrEqual(2);
-
-      // The unit test file was cleanly committed in Epoch 1's shadow-Git transaction
-      const gitStatus = execFileSync('git', ['status', '--porcelain'], {
-        cwd: env.ctx.config.target.outputPath,
-        encoding: 'utf-8',
-      });
-      expect(gitStatus.trim()).toBe('');
-      const committedFiles = execFileSync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], {
-        cwd: env.ctx.config.target.outputPath,
-        encoding: 'utf-8',
-      }).split('\n').filter(Boolean);
-      expect(committedFiles).toContain('crates/core/tests/core1_test.rs');
-    } finally {
-      spawnSpy.mockRestore();
-    }
-  });
-
-  it('runs unit-scoped test validation on non-multiple unit-completion epochs when testWriterScope is per-unit and testEveryNEpochs is 2', async () => {
-    const tasks: MigrationTask[] = [
-      { ...makeTask('core-1'), sourceFiles: ['src/core1.c'], targetFiles: ['crates/core/src/core1.rs'], compilationUnit: 'core' },
-      { ...makeTask('util-1'), sourceFiles: ['src/util1.c'], targetFiles: ['crates/util/src/util1.rs'], compilationUnit: 'util' },
-      { ...makeTask('core-2', ['core-1']), sourceFiles: ['src/core2.c'], targetFiles: ['crates/core/src/core2.rs'], compilationUnit: 'core' },
-      { ...makeTask('api-1', ['core-2', 'util-1']), sourceFiles: ['src/api1.c'], targetFiles: ['crates/api/src/api1.rs'], compilationUnit: 'api' },
-    ];
-    const units = [
-      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core1.c', 'src/core2.c'], dependsOn: [] },
-      { id: 'util', name: 'Util', targetPath: 'crates/util', sourceFiles: ['src/util1.c'], dependsOn: [] },
-      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['src/api1.c'], dependsOn: ['core', 'util'] },
-    ];
-    const timeline: string[] = [];
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        if (inv.agent === 'test-writer') {
-          timeline.push(`test-writer:${inv.workItemId}`);
-        }
-        return createMockLauncher()(inv);
-      },
-      tasks,
-      {
-        target: {
-          language: 'rust',
-          buildCommand: 'cargo build',
-          testCommand: 'cargo test',
-          unitBuildCommand: 'cargo check -p {unit}',
-          unitTestCommand: 'cargo test -p {unit}',
-        },
-        pipeline: {
-          migration: {
-            testWriterScope: 'per-unit',
-            epochs: {
-              levelsPerSync: 1,
-              testEveryNEpochs: 2,
-              preferCompilationUnitClosure: false,
-              respectCompilationUnitOrder: true,
-              maxConvergenceIterations: 1,
-            },
-          },
-        },
-      },
-    );
-    await writeFile(
-      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
-      JSON.stringify(units, null, 2),
-    );
-    const origEvent = env.logger.event.bind(env.logger);
-    vi.spyOn(env.logger, 'event').mockImplementation((ev) => {
-      if (ev.type === 'epoch-sync-released') {
-        timeline.push(`epoch-released:${ev.epoch}`);
-      }
-      origEvent(ev);
-    });
-
-    const spawnMod = await import('../../../src/util/process.js');
-    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args) => {
-      const fullCmd = `${cmd} ${(args ?? []).join(' ')}`.trim();
-      timeline.push(`cmd:${fullCmd}`);
-      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
-    });
-
-    try {
-      const result = await runPhase4(env);
-      expect(result.status).toBe('completed');
-
-      const epoch0ReleaseIdx = timeline.indexOf('epoch-released:0');
-      const epoch0Events = timeline.slice(0, epoch0ReleaseIdx);
-      const utilTestWriterIdx = epoch0Events.indexOf('test-writer:util-1');
-      const utilUnitTestIdx = epoch0Events.findIndex(e => e.includes('cargo test -p util'));
-      // Epoch 0 is a non-multiple of testEveryNEpochs=2, yet util's unit-scoped tests ran after test-writer and BEFORE commit
-      expect(utilTestWriterIdx).toBeGreaterThan(-1);
-      expect(utilUnitTestIdx).toBeGreaterThan(utilTestWriterIdx);
-      // Full-workspace cargo test did NOT run on non-periodic Epoch 0 (stayed unit-scoped)
-      expect(epoch0Events.some(e => e.endsWith('cargo test'))).toBe(false);
-
-      // Periodic Epoch 1 and final Epoch 2 ran full-workspace cargo test
-      const postEpoch0Events = timeline.slice(epoch0ReleaseIdx + 1);
-      expect(postEpoch0Events.filter(e => e.endsWith('cargo test')).length).toBeGreaterThanOrEqual(2);
-    } finally {
-      spawnSpy.mockRestore();
-    }
-  });
-
-  it('includes earlier-epoch completing unit tasks in test-validate, test-recovery context, and quarantine attribution without blaming sibling units', { timeout: 25_000 }, async () => {
-    const units = [
-      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core1.c', 'src/core2.c'], dependsOn: [] },
-      { id: 'util', name: 'Util', targetPath: 'crates/util', sourceFiles: ['src/util1.c'], dependsOn: [] },
-      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['src/api1.c'], dependsOn: ['util'] },
-    ];
-    const buildTasks = (): MigrationTask[] => [
-      { ...makeTask('core-1'), sourceFiles: ['src/core1.c'], targetFiles: ['crates/core/src/core1.rs'], compilationUnit: 'core' },
-      { ...makeTask('core-2', ['core-1']), sourceFiles: ['src/core2.c'], targetFiles: ['crates/core/src/core2.rs'], compilationUnit: 'core' },
-      { ...makeTask('util-1', ['core-1']), sourceFiles: ['src/util1.c'], targetFiles: ['crates/util/src/util1.rs'], compilationUnit: 'util' },
-      { ...makeTask('api-1', ['util-1']), sourceFiles: ['src/api1.c'], targetFiles: ['crates/api/src/api1.rs'], compilationUnit: 'api' },
-    ];
-
-    // Part A: Epoch 1 has core-2 (quarantined) + util-1 (active). Unit `core` completes via earlier-epoch core-1.
-    // Unit-scoped test-validate MUST test `core`, and test-recovery MUST include core-1's source/target files.
-    const executedCommands: string[] = [];
-    let coreTestWriterRan = false;
-    let coreTestFailuresRemaining = 1;
-    let testRecoveryPayload: Record<string, unknown> | undefined;
-
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.workItemId === 'core-2' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
-          return { ...base, success: false, exitCode: 1, error: 'core-2 failed migration' };
-        }
-        if (inv.agent === 'test-writer' && inv.workItemId === 'core-1') {
-          coreTestWriterRan = true;
-        }
-        if (inv.agent === 'parity-failure-resolver' && inv.workItemId === 'wave-1') {
-          const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf-8')) as {
-            payload?: Record<string, unknown>;
-          };
-          testRecoveryPayload = ctxJson.payload;
-        }
-        return base;
-      },
-      buildTasks(),
-      {
-        target: {
-          language: 'rust',
-          buildCommand: 'cargo build',
-          testCommand: 'cargo test',
-          unitBuildCommand: 'cargo check -p {unit}',
-          unitTestCommand: 'cargo test -p {unit}',
-        },
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxRetriesPerTask: 1 },
-        pipeline: {
-          migration: {
-            onTaskExhaustion: 'quarantine',
-            testWriterScope: 'per-unit',
-            epochs: {
-              levelsPerSync: 1,
-              testEveryNEpochs: 1,
-              preferCompilationUnitClosure: false,
-              respectCompilationUnitOrder: false,
-              maxConvergenceIterations: 2,
-            },
-          },
-        },
-      },
-    );
-    await writeFile(
-      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
-      JSON.stringify(units, null, 2),
-    );
-
-    const spawnMod = await import('../../../src/util/process.js');
-    let spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (cmd, args) => {
-      const fullCmd = `${cmd} ${(args ?? []).join(' ')}`.trim();
-      executedCommands.push(fullCmd);
-      if (coreTestWriterRan && fullCmd.includes('cargo test -p core') && coreTestFailuresRemaining > 0) {
-        coreTestFailuresRemaining--;
-        return { exitCode: 1, stdout: '', stderr: 'test core1_test failed', killed: false, duration: 0 };
-      }
-      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
-    });
-
-    try {
-      const resA = await runPhase4(env);
-      expect(resA.status).toBe('completed');
-      expect(env.checkpoint.isTaskQuarantined('core-2')).toBe(true);
-      // Unit-scoped test validation in Epoch 1 executed for BOTH util and completing unit core
-      expect(executedCommands.filter(c => c.includes('cargo test -p core')).length).toBeGreaterThanOrEqual(2);
-      expect(executedCommands.some(c => c.includes('cargo test -p util'))).toBe(true);
-      // Test recovery context included earlier-epoch core-1 files
-      expect(testRecoveryPayload?.sourceFiles).toContain('src/core1.c');
-      expect(testRecoveryPayload?.targetFiles).toContain('crates/core/src/core1.rs');
-    } finally {
-      spawnSpy.mockRestore();
-      await env.cleanup();
-    }
-
-    // Part B: Same multi-unit Epoch 1, but per-unit test-writer for `core` fails fatally under quarantine.
-    // Quarantine rootCauseTaskId MUST be attributed to `core-1` (from unit `core`), NOT innocent sibling `util-1`.
-    env = await setupFlowTestWithTasks(
-      async (inv) => {
-        const base = await createMockLauncher()(inv);
-        if (inv.workItemId === 'core-2' && (inv.agent === 'code-migrator' || inv.agent === 'parity-failure-resolver')) {
-          return { ...base, success: false, exitCode: 1, error: 'core-2 failed migration' };
-        }
-        if (inv.agent === 'test-writer' && inv.workItemId === 'core-1') {
-          return { ...base, success: false, exitCode: 1, error: 'core test-writer exhausted' };
-        }
-        return base;
-      },
-      buildTasks(),
-      {
-        target: { language: 'rust', buildCommand: undefined, testCommand: undefined },
-        agent: {
-          rateLimitBackoff: { initialDelayMs: 0, maxDelayMs: 0, backoffMultiplier: 1, maxRetries: 0 },
-        },
-        execution: { maxRetriesPerTask: 1 },
-        pipeline: {
-          migration: {
-            onTaskExhaustion: 'quarantine',
-            testWriterScope: 'per-unit',
-            epochs: {
-              levelsPerSync: 1,
-              testEveryNEpochs: 1,
-              preferCompilationUnitClosure: false,
-              respectCompilationUnitOrder: false,
-              maxConvergenceIterations: 1,
-            },
-          },
-        },
-      },
-    );
-    await writeFile(
-      join(env.ctx.paths.artifactsPlanningDir, 'compilation-units.json'),
-      JSON.stringify(units, null, 2),
-    );
-    spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockResolvedValue({
-      exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0,
-    });
-
-    try {
-      const resB = await runPhase4(env);
-      expect(resB.status).toBe('completed');
-      const quarantined = env.checkpoint.getState().quarantinedTasks ?? [];
-      expect(quarantined).toContainEqual(
-        expect.objectContaining({ taskId: 'core-1', reason: 'exhausted', rootCauseTaskId: 'core-1' }),
-      );
-      expect(quarantined).toContainEqual(
-        expect.objectContaining({ taskId: 'util-1', reason: 'upstream-quarantined', rootCauseTaskId: 'core-1' }),
-      );
-      expect(quarantined.some(q => q.taskId === 'util-1' && q.reason === 'exhausted')).toBe(false);
-    } finally {
-      spawnSpy.mockRestore();
-    }
   });
 
   it('bundles cited source/target excerpts for resolver and unified diff + source excerpts for parity-recheck while preserving readOnlyContextFiles and unit contracts', async () => {
@@ -2982,8 +1992,7 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
         execution: { maxParallelAgents: 2, maxRetriesPerTask: 2 },
         pipeline: {
           migration: {
-            onTaskExhaustion: 'halt',
-            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, preferCompilationUnitClosure: false, maxConvergenceIterations: 1 },
+            epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
           },
         },
       },
@@ -3046,11 +2055,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 4,
-            preferCompilationUnitClosure: false,
-            respectCompilationUnitOrder: true,
             maxConvergenceIterations: 1,
           },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -3078,14 +2084,10 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
       expect(result.status).toBe('completed');
       const lintCommands = executedCommands.filter(c => c.startsWith('cargo clippy'));
       expect(lintCommands).toEqual([
-        // Epoch 0 (sqlite-core incomplete, sqlite-engine incomplete): relaxed workspace lint
-        'cargo clippy --workspace --all-targets -- -D warnings -A dead_code',
-        // Epoch 1 (sqlite-core completes while sqlite-engine incomplete): strict unit lint + relaxed workspace lint
+        // Epoch 0 (sqlite-core completes via unit closure while sqlite-engine incomplete): strict unit lint + relaxed workspace lint
         'cargo clippy -p core-pkg --all-targets -- -D warnings',
         'cargo clippy --workspace --all-targets -- -D warnings -A dead_code',
-        // Epoch 2 (sqlite-engine incomplete): relaxed workspace lint
-        'cargo clippy --workspace --all-targets -- -D warnings -A dead_code',
-        // Epoch 3 (final epoch, all units complete): unmodified strict workspace lint
+        // Epoch 1 (final epoch, all units complete): unmodified strict workspace lint
         'cargo clippy --workspace --all-targets -- -D warnings',
       ]);
     } finally {
@@ -3111,11 +2113,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 2,
-            preferCompilationUnitClosure: false,
-            respectCompilationUnitOrder: true,
             maxConvergenceIterations: 1,
           },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -3153,11 +2152,8 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
           epochs: {
             levelsPerSync: 1,
             testEveryNEpochs: 2,
-            preferCompilationUnitClosure: false,
-            respectCompilationUnitOrder: false,
             maxConvergenceIterations: 1,
           },
-          qualityPolicy: 'strict',
         },
       },
     });
@@ -3175,5 +2171,296 @@ describe('buildPhase4Subflow — sync-epoch mode', () => {
     } finally {
       spawnSpy.mockRestore();
     }
+  });
+
+  it('falls back to flat level slicing in computeEpochs when multiple compilation units are independent (single layer)', () => {
+    const units = [
+      { id: 'unit-a', name: 'A', targetPath: 'crates/a', sourceFiles: ['a.c'], dependsOn: [] },
+      { id: 'unit-b', name: 'B', targetPath: 'crates/b', sourceFiles: ['b.c'], dependsOn: [] },
+    ];
+    const tasks: MigrationTask[] = [
+      { ...makeTask('t1'), compilationUnit: 'unit-a' },
+      { ...makeTask('t2'), compilationUnit: 'unit-b' },
+    ];
+    const epochs = computeEpochs(tasks, 1, units);
+    expect(epochs).toHaveLength(1);
+    expect(epochs[0]!.tasks.map(t => t.id).sort()).toEqual(['t1', 't2']);
+  });
+
+  it('warns and continues on formatCommand failure and runs unitLintCommand when lintCommand is omitted', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('t1'), compilationUnit: 'unit-a' },
+    ];
+    env = await setupFlowTestWithTasks(createMockLauncher(), tasks, {
+      target: {
+        language: 'rust',
+        formatCommand: 'cargo fmt --check',
+        buildCommand: 'cargo build',
+        unitLintCommand: 'cargo clippy -p {unit}',
+      },
+      pipeline: {
+        migration: {
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        },
+      },
+    });
+    const executed: string[] = [];
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmd = (args ?? [])[1] ?? '';
+      executed.push(cmd);
+      if (cmd === 'cargo fmt --check') {
+        return { exitCode: 1, stdout: '', stderr: 'formatting drift', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(executed).toEqual(['cargo fmt --check', 'cargo build', 'cargo clippy -p unit-a']);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('halts and rolls back when post-test-writer epoch test convergence exhausts maxConvergenceIterations', async () => {
+    const tasks: MigrationTask[] = [makeTask('t1')];
+    let testWriterRan = false;
+    const baseLauncher = createMockLauncher();
+    env = await setupFlowTestWithTasks(async (inv) => {
+      if (inv.agent === 'test-writer') testWriterRan = true;
+      return baseLauncher(inv);
+    }, tasks, {
+      target: {
+        language: 'typescript',
+        buildCommand: 'npm run build',
+        testCommand: 'npm test',
+      },
+      pipeline: {
+        migration: {
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        },
+      },
+    });
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args) => {
+      const cmd = (args ?? [])[1] ?? '';
+      if (cmd === 'npm test' && testWriterRan) {
+        return { exitCode: 1, stdout: '', stderr: 'unit test failed after test-writer', killed: false, duration: 0 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+    try {
+      await expect(runPhase4(env)).rejects.toThrow(/failed to converge after 1 iteration/);
+      expect(testWriterRan).toBe(true);
+      expect(env.checkpoint.getState().completedTasks).toEqual([]);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('retries seal parity recovery when revalidation fails on attempt 1 and succeeds on attempt 2 without testCommand', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-seal'), targetFiles: ['src/mod.ts'] },
+    ];
+    let sealRecoveryCount = 0;
+    let parityCalls = 0;
+    const baseLauncher = createMockLauncher();
+    env = await setupFlowTestWithTasks(async (inv) => {
+      const workRoot = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
+      if (inv.agent === 'code-migrator' && inv.workItemId === 'task-seal') {
+        await mkdir(join(workRoot, 'src'), { recursive: true });
+        await writeFile(join(workRoot, 'src', 'mod.ts'), 'export const v = 1;\n', 'utf-8');
+        return baseLauncher(inv);
+      }
+      if (inv.agent === 'test-writer') {
+        // Trigger a post-integration semantic production edit so commitId must re-verify parity at seal.
+        await writeFile(join(workRoot, 'src', 'mod.ts'), 'export const v = 2;\n', 'utf-8');
+        return baseLauncher(inv);
+      }
+      if (inv.agent === 'parity-verifier') {
+        parityCalls++;
+        if (parityCalls === 2) {
+          // Seal parity check fails on the post-test-writer edit -> triggers seal parity recovery
+          const base = await baseLauncher(inv);
+          return {
+            ...base,
+            extensions: {
+              ...base.extensions,
+              outputParsed: true,
+              structuredOutput: {
+                agent: 'parity-verifier',
+                status: 'completed',
+                taskId: inv.workItemId,
+                parity: 'fail',
+                issues: [{
+                  severity: 'major',
+                  description: 'semantic regression introduced by test-writer',
+                  details: 'Expected value 1',
+                  sourceLocation: 'src/mod.py:1',
+                  targetLocation: 'src/mod.ts:1',
+                }],
+              },
+            },
+          };
+        }
+        return baseLauncher(inv);
+      }
+      if (inv.agent === 'parity-failure-resolver') {
+        sealRecoveryCount++;
+        await writeFile(join(workRoot, 'src', 'mod.ts'), `export const v = ${sealRecoveryCount === 1 ? 'broken' : '1'};\n`, 'utf-8');
+        return baseLauncher(inv);
+      }
+      return baseLauncher(inv);
+    }, tasks, {
+      target: {
+        language: 'typescript',
+        buildCommand: 'npm run build',
+      },
+      execution: { maxRetriesPerTask: 3 },
+      pipeline: {
+        migration: {
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        },
+      },
+    });
+    const spawnMod = await import('../../../src/util/process.js');
+    const spawnSpy = vi.spyOn(spawnMod, 'spawnWithTimeout').mockImplementation(async (_cmd, args, opts) => {
+      const cmd = (args ?? [])[1] ?? '';
+      if (cmd === 'npm run build') {
+        const modPath = join(opts?.cwd ?? env.ctx.config.target.outputPath, 'src', 'mod.ts');
+        const content = await readFile(modPath, 'utf-8').catch(() => '');
+        if (content.includes('broken')) {
+          return { exitCode: 1, stdout: '', stderr: 'compile error on attempt 1', killed: false, duration: 0 };
+        }
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', killed: false, duration: 0 };
+    });
+    try {
+      const result = await runPhase4(env);
+      expect(result.status).toBe('completed');
+      expect(sealRecoveryCount).toBe(2);
+      expect(env.checkpoint.getState().completedTasks).toEqual(['task-seal']);
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('continues parity resolution via retry-next when parity-failure-resolver fails attempt 1 and succeeds on attempt 2', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-retry-next'), targetFiles: ['src/r.ts'] },
+    ];
+    let parityCalls = 0;
+    let resolverCalls = 0;
+    const baseLauncher = createMockLauncher();
+    env = await setupFlowTestWithTasks(async (inv) => {
+      const workRoot = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
+      if (inv.agent === 'code-migrator') {
+        await mkdir(join(workRoot, 'src'), { recursive: true });
+        await writeFile(join(workRoot, 'src', 'r.ts'), 'export const r = 0;\n', 'utf-8');
+        return baseLauncher(inv);
+      }
+      if (inv.agent === 'parity-verifier') {
+        parityCalls++;
+        if (parityCalls === 1) {
+          const base = await baseLauncher(inv);
+          return {
+            ...base,
+            extensions: {
+              ...base.extensions,
+              outputParsed: true,
+              structuredOutput: {
+                agent: 'parity-verifier',
+                status: 'completed',
+                taskId: inv.workItemId,
+                parity: 'fail',
+                issues: [{
+                  severity: 'major',
+                  description: 'initial parity failure',
+                  details: 'Expected r = 1',
+                  sourceLocation: 'src/r.py:1',
+                  targetLocation: 'src/r.ts:1',
+                }],
+              },
+            },
+          };
+        }
+        return baseLauncher(inv);
+      }
+      if (inv.agent === 'parity-failure-resolver') {
+        resolverCalls++;
+        if (resolverCalls === 1) {
+          // Partial edit before failing triggers `retry-next` rather than no-op halt
+          await writeFile(join(workRoot, 'src', 'r.ts'), 'export const r = 0.5;\n', 'utf-8');
+          const base = await baseLauncher(inv);
+          return {
+            ...base,
+            success: false,
+            exitCode: 1,
+            error: 'transient resolver failure',
+            extensions: { ...base.extensions, outputFiles: ['src/r.ts'] },
+          };
+        }
+        await writeFile(join(workRoot, 'src', 'r.ts'), 'export const r = 1;\n', 'utf-8');
+        const base = await baseLauncher(inv);
+        return {
+          ...base,
+          extensions: { ...base.extensions, outputFiles: ['src/r.ts'] },
+        };
+      }
+      return baseLauncher(inv);
+    }, tasks, {
+      target: { language: 'typescript' },
+      execution: { maxRetriesPerTask: 3 },
+      pipeline: {
+        migration: {
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        },
+      },
+    });
+
+    const result = await runPhase4(env);
+    expect(result.status).toBe('completed');
+    expect(resolverCalls).toBe(2);
+    expect(env.checkpoint.getState().completedTasks).toEqual(['task-retry-next']);
+  });
+
+  it('rejects seal revalidation when private parity-verifier mutates managed files', async () => {
+    const tasks: MigrationTask[] = [
+      { ...makeTask('task-tamper'), targetFiles: ['src/t.ts'] },
+    ];
+    let parityCalls = 0;
+    const baseLauncher = createMockLauncher();
+    env = await setupFlowTestWithTasks(async (inv) => {
+      const workRoot = inv.extensions?.workingDirectory ?? env.ctx.config.target.outputPath;
+      if (inv.agent === 'code-migrator') {
+        await mkdir(join(workRoot, 'src'), { recursive: true });
+        await writeFile(join(workRoot, 'src', 't.ts'), 'export const t = 1;\n', 'utf-8');
+        return baseLauncher(inv);
+      }
+      if (inv.agent === 'test-writer') {
+        await writeFile(join(workRoot, 'src', 't.ts'), 'export const t = 2;\n', 'utf-8');
+        return baseLauncher(inv);
+      }
+      if (inv.agent === 'parity-verifier') {
+        parityCalls++;
+        if (parityCalls === 2) {
+          // Mutate a managed file inside the verifier's private workspace
+          await writeFile(join(workRoot, 'src', 't.ts'), 'export const t = 999;\n', 'utf-8');
+        }
+        return baseLauncher(inv);
+      }
+      return baseLauncher(inv);
+    }, tasks, {
+      target: { language: 'typescript' },
+      execution: { maxRetriesPerTask: 1 },
+      pipeline: {
+        migration: {
+          epochs: { levelsPerSync: 1, testEveryNEpochs: 1, maxConvergenceIterations: 1 },
+        },
+      },
+    });
+
+    await expect(runPhase4(env)).rejects.toThrow(/Private parity verifier changed managed files/);
   });
 });

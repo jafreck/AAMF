@@ -119,7 +119,7 @@ export const parityVerifierScenario = defineScenario({
   requireTaskId: true,
   readOnly: true,
   phases: [4],
-  capabilities: capabilities('read', 'search', 'execute', 'source-kb', 'target-kb'),
+  capabilities: capabilities('read', 'search', 'source-kb', 'target-kb'),
   buildContext: ({ taskId, payload, helpers }) => {
     const priorIssues = Array.isArray(payload?.priorIssues) ? payload.priorIssues : undefined;
     const priorAttempts = Array.isArray(payload?.priorAttempts) ? payload.priorAttempts : undefined;

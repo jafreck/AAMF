@@ -30,7 +30,7 @@ import { ContextBuilder } from '../agents/context-builder.js';
 import { MetricsCollector } from '../observability/metrics-collector.js';
 import { ReportGenerator } from '../observability/report-generator.js';
 import { TargetIndexer } from './target-indexer.js';
-import { assertFrozenExecutionSettings, validateEpochMetadata } from './epoch-plan-settings.js';
+import { assertFrozenExecutionSettings } from './epoch-plan-settings.js';
 import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
 import { validateRecoveredEpoch } from './epoch-seal.js';
 import { FlowRunner, type FlowLifecycleEvent, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
@@ -43,7 +43,7 @@ import {
   PHASE_NAMES,
   MAX_PHASE,
 } from '../flow/index.js';
-import { MigrationError, RoutingBudgetTracker } from '../flow/steps/shared.js';
+import { MigrationError } from '../flow/steps/shared.js';
 import { SYNC_EPOCH_FLOW_ID } from '../flow/steps/phase4-sync-epoch.js';
 import type { MigrationFlowContext } from '../flow/index.js';
 import { ACTIVE_AGENT_NAMES } from '../agents/registry.js';
@@ -55,12 +55,6 @@ import {
   type TransactionJournalEntry,
 } from './target-change-set.js';
 import { runPreflight, validateSourceAvailability, type PreflightReport } from './preflight.js';
-import {
-  applyEpochCutover,
-  previewEpochCutover,
-  type EpochCutoverAppliedResult,
-  type EpochCutoverPreview,
-} from './epoch-cutover.js';
 import { resolveLoreExecutionOptions } from '../flow/steps/kb-fingerprint.js';
 
 export { validateSourceAvailability };
@@ -98,7 +92,6 @@ export interface RuntimeOptions {
   configPath: string;
   resume?: boolean | ResumeMode;
   resumeMode?: ResumeMode;
-  stopAtEpochBoundary?: boolean;
   dryRun?: boolean;
   phase?: number;      // run up to and including this phase
   fromPhase?: number;  // restart from this phase, preserving earlier phases
@@ -185,7 +178,6 @@ export class MigrationRuntime {
   private paths!: ReturnType<typeof buildRuntimePaths>;
   private projectRoot!: string;
   private dryRun = false;
-  private stopAtEpochBoundary = false;
   private resume = false;
   private resumeMode: ResumeMode = 'integrated';
   private phase?: number;
@@ -218,11 +210,6 @@ export class MigrationRuntime {
     this.resumeMode = parsedResume.resumeMode;
     this.phase = options.phase;
     this.fromPhase = options.fromPhase;
-    this.stopAtEpochBoundary = Boolean(options.stopAtEpochBoundary);
-    if (this.stopAtEpochBoundary && (!this.resume || this.resumeMode !== 'epoch' || this.dryRun ||
-        this.phase !== undefined || this.fromPhase !== undefined)) {
-      throw new Error('--stop-at-boundary requires --resume=epoch without --phase, --from-phase or --dry-run.');
-    }
 
     for (const [name, phase] of [['--phase', this.phase], ['--from-phase', this.fromPhase]] as const) {
       if (phase !== undefined && (!Number.isInteger(phase) || phase < 0 || phase > MAX_PHASE)) {
@@ -315,7 +302,7 @@ export class MigrationRuntime {
       this.logger,
       this.promptCatalog,
     ) ?? new AgentLauncher(this.config, this.projectRoot, this.logger, this.promptCatalog, { nativeConfinement: this.confinement() });
-    if (!this.stopAtEpochBoundary) await this.launcher.init();
+    await this.launcher.init();
   }
 
   private changes(native = this.nativeGit!): TargetChangeSetManager {
@@ -340,12 +327,6 @@ export class MigrationRuntime {
     //   --from-phase implies resume for earlier phases (load existing checkpoint).
     //   resume=false (without --from-phase) forces a fresh start.
     const impliedResume = this.fromPhase !== undefined;
-    if (this.stopAtEpochBoundary) {
-      const before = await this.checkpoint.inspectPrimary();
-      if (!before?.verifiedEpochAnchor || !before.migrationIdentity || !before.frozenEpochPlan?.length) {
-        throw new RecoveryAnchorIntegrityError('Stopping at a boundary requires an existing verified epoch anchor, migration identity and frozen plan.');
-      }
-    }
     let startupTargetChanges: TargetChangeSetManager | undefined;
     let recoveredBeforeLoad: import('./target-change-set.js').TargetChangeRecovery | undefined;
     if (!this.dryRun) {
@@ -365,7 +346,7 @@ export class MigrationRuntime {
         // open(resume) can finish an authorized ref update and reclaim private checkouts.
         // Prove the configured migration identity before either operation.
         await this.checkpoint.load(this.config.projectName, { readOnly: true, expectedIdentity: await this.configuredIdentity(inspected.runId) });
-        if (this.resume && !this.stopAtEpochBoundary && prior.frozenEpochPlan?.length) assertFrozenExecutionSettings(this.config, prior);
+        if (this.resume && prior.frozenEpochPlan?.length) assertFrozenExecutionSettings(this.config, prior);
       }
       this.nativeGit = await NativeGitRun.open(this.nativeOptions(), this.resume);
       if (!prior && this.resume && ((await this.nativeGit.verifiedHistory()).length || await this.nativeGit.currentEpoch())) {
@@ -413,7 +394,7 @@ export class MigrationRuntime {
       ...(this.dryRun ? { readOnly: true } : { fresh: !this.resume && !impliedResume, reuseKb: this.config.kb.reuse }),
       ...(expectedIdentity ? { expectedIdentity } : {}),
     });
-    if (this.resume && !this.stopAtEpochBoundary) {
+    if (this.resume) {
       const stored = this.checkpoint.getState();
       if (stored.frozenEpochPlanMetadata || stored.frozenEpochPlan?.length) {
         assertFrozenExecutionSettings(this.config, stored);
@@ -505,8 +486,7 @@ export class MigrationRuntime {
     const costEstimator = new CostEstimator();
     const reportGenerator = new ReportGenerator();
     const contextBuilder = new ContextBuilder(this.config, this.progressDir, this.paths);
-    const bc = this.config.execution.buildConcurrency ?? 1;
-    const buildLimiter = pLimit(bc === 0 ? this.config.execution.maxParallelAgents : bc);
+    const buildLimiter = pLimit(1);
     const gitLimiter = pLimit(1);
     this.abortController = new AbortController();
     const terminateActiveProcesses = () => this.terminateActiveProcesses();
@@ -567,7 +547,6 @@ export class MigrationRuntime {
       targetIndexer,
       peakConcurrency: 0,
       parityResults: new Map(),
-      routingBudget: new RoutingBudgetTracker(),
     };
     this.flowContext = flowContext;
 
@@ -604,7 +583,6 @@ export class MigrationRuntime {
         await assertNativeRecoveryGraph(flowContext);
         const stored = this.checkpoint.getState();
         const epoch = Number(fullPhase4EpochMatch[1]);
-        if (this.stopAtEpochBoundary && stored.frozenEpochPlanMetadata) validateEpochMetadata(stored);
         const tasksFile = join(this.paths.artifactsPlanningDir, 'tasks-merged.json');
         await validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, epoch, {
           tasksFile, targetRoot: this.config.target.outputPath, targetChanges, customPacks: this.config.languages,
@@ -705,21 +683,6 @@ export class MigrationRuntime {
     // AFTER finishing any accepted/published transaction idempotently and BEFORE flow execution.
     if ((this.resume || impliedResume) && (this.fromPhase === undefined || this.fromPhase > 4)) {
       await this.reconcileGitRun(flowContext);
-    }
-
-    if (this.stopAtEpochBoundary) {
-      const stopped = this.checkpoint.getState();
-      const anchor = stopped.verifiedEpochAnchor;
-      if (!anchor?.gitFingerprint || (anchor.publishedCommitSha && anchor.publishedCommitSha !== anchor.gitFingerprint.headSha) ||
-          stopped.openEpochRecovery || await targetChanges.inspectPending() || !await targetChanges.matchesSnapshotTree(anchor.treeOid)) {
-        throw new RecoveryAnchorIntegrityError('Could not prove a released epoch boundary; no suffix was dispatched.');
-      }
-      await targetChanges.assertGitMetadataUnchanged('stopped epoch boundary', anchor.gitFingerprint);
-      this.logger.info(`Stopped at verified epoch boundary ${anchor.epochIndex}; no suffix tasks were dispatched.`);
-      return {
-        status: 'paused-at-boundary', success: false, projectName: this.config.projectName, phases: [],
-        totalDuration: 0, tokenUsage: stopped.tokenUsage, failedTasks: stopped.failedTasks.map(f => f.taskId), blockedTasks: stopped.blockedTasks,
-      };
     }
 
     // Ensure native Git repository is ready before flow execution
@@ -878,24 +841,17 @@ export class MigrationRuntime {
     // Filter stale entries
     const completedSet = new Set(finalState.completedTasks);
     const filteredFailed = finalState.failedTasks.filter(f => !completedSet.has(f.taskId));
-    const filteredQuarantined = (finalState.quarantinedTasks ?? []).filter(q => !completedSet.has(q.taskId));
-    const filteredBlocked = Array.from(new Set([
-      ...finalState.blockedTasks.filter(id => !completedSet.has(id)),
-      ...filteredQuarantined.map(q => q.taskId),
-    ]));
+    const filteredBlocked = finalState.blockedTasks.filter(id => !completedSet.has(id));
 
-    // Critical safety invariant: a run with any quarantined or blocked task
-    // MUST NEVER report status: 'completed' or success: true.
-    const hasIncompleteOrQuarantined = filteredQuarantined.length > 0 || filteredBlocked.length > 0;
     const allPhasesSucceeded = !aborted && [...phaseResultsByPhase.values()].every(r => r.success);
     const finalStatus: NonNullable<MigrationResult['status']> = !allPhasesSucceeded
       ? flowTerminalStatus
-      : hasIncompleteOrQuarantined
-        ? 'partial'
+      : filteredBlocked.length > 0
+        ? 'failed'
         : flowTerminalStatus;
 
     const migrationResult: MigrationResult = {
-      success: allPhasesSucceeded && !hasIncompleteOrQuarantined,
+      success: allPhasesSucceeded && filteredBlocked.length === 0,
       status: finalStatus,
       projectName: this.config.projectName,
       phases: [...phaseResultsByPhase.values()].sort((left, right) => left.phase - right.phase),
@@ -904,7 +860,6 @@ export class MigrationRuntime {
       tokenUsage: tokenTracker.toCheckpointData(),
       failedTasks: filteredFailed.map(f => f.taskId),
       blockedTasks: filteredBlocked,
-      ...(filteredQuarantined.length > 0 ? { quarantinedTasks: filteredQuarantined } : {}),
     };
 
     this.logger.event({ type: 'migration-completed', projectName: this.config.projectName, success: migrationResult.success, duration: totalDuration });
@@ -924,7 +879,6 @@ export class MigrationRuntime {
       await reportGenerator.generate(
         this.paths.metricsDir, this.paths.reportsObservabilityDir,
         metricsCollector.getMetrics(), finalAggregates,
-        { quarantinedTasks: filteredQuarantined },
       );
     } catch (err) {
       this.logger.warn(`Failed to write observability report: ${err instanceof Error ? err.message : String(err)}`);
@@ -1021,9 +975,6 @@ export class MigrationRuntime {
     status += `Completed Tasks: ${state.completedTasks.length}\n`;
     status += `Failed Tasks: ${state.failedTasks.length}\n`;
     status += `Blocked Tasks: ${state.blockedTasks.length}\n`;
-    if (state.quarantinedTasks && state.quarantinedTasks.length > 0) {
-      status += `Quarantined Tasks: ${state.quarantinedTasks.length}\n`;
-    }
     if (aggregates) {
       const cachePct = (aggregates.cacheHitRate * 100).toFixed(1);
       status += `Token Usage: ${state.tokenUsage.total.toLocaleString()} (Cost: ${CostEstimator.formatCost(aggregates.totalCost)}, Cache Hit: ${cachePct}%)\n`;
@@ -1066,45 +1017,6 @@ export class MigrationRuntime {
     status += `Last Checkpoint: ${state.lastCheckpoint}\n`;
     status += `Resume Count: ${state.resumeCount}\n`;
     return status;
-  }
-
-  /** Read-only preview of a safe Phase 4 suffix cutover/replan. Never mutates state. */
-  async previewEpochCutover(): Promise<EpochCutoverPreview> {
-    const native = await this.inspectGitRun();
-    if (!native) {
-      throw new RecoveryAnchorIntegrityError('No bound native Git run found for epoch cutover preview.');
-    }
-    const targetChanges = this.changes(native);
-    return previewEpochCutover({
-      config: this.config,
-      paths: this.paths,
-      checkpoint: this.checkpoint,
-      targetChanges,
-    });
-  }
-
-  /**
-   * Explicitly apply a validated Phase 4 suffix cutover/replan under run + target locks.
-   * Refuses unsafe mid-epoch or pending-journal states.
-   */
-  async applyEpochCutover(): Promise<EpochCutoverAppliedResult> {
-    if (this.dryRun) throw new Error('Cannot apply an epoch cutover in dry-run mode. Preview instead, or apply with both run and target locks.');
-    await this.acquireRunLock();
-    try {
-      const native = await this.inspectGitRun();
-      if (!native) {
-        throw new RecoveryAnchorIntegrityError('No bound native Git run found for epoch cutover.');
-      }
-      const targetChanges = this.changes(native);
-      return await applyEpochCutover({
-        config: this.config,
-        paths: this.paths,
-        checkpoint: this.checkpoint,
-        targetChanges,
-      });
-    } finally {
-      await this.releaseRunLock();
-    }
   }
 
   async reset(fromPhase?: number): Promise<void> {
@@ -1172,7 +1084,7 @@ export class MigrationRuntime {
     }
     const snapshot = state.subflowCheckpoints?.['phase-4']?.snapshot;
     for (const epoch of state.frozenEpochPlan ?? []) for (const id of epoch.taskIds) {
-      if (verifiedTasks.has(id) || this.checkpoint.isTaskQuarantined(id)) continue;
+      if (verifiedTasks.has(id)) continue;
       if (done || (snapshot?.completedExecutionIds.includes(`${snapshot.flowId}/epoch-${epoch.index}-task-${id}-integrate`) &&
           !state.openEpochRecovery?.integratedTaskIds.includes(id))) {
         throw new RecoveryAnchorIntegrityError(`Cadre claims completion for ${id} without the matching Git receipt.`);
@@ -1249,9 +1161,7 @@ export class MigrationRuntime {
     console.log(
       result.success
         ? '✅ Migration Complete'
-        : result.status === 'partial'
-          ? '⚠️  Migration Partial (Quarantined Tasks Require Handoff)'
-          : '❌ Migration Failed',
+        : '❌ Migration Failed',
     );
     console.log('='.repeat(60));
     console.log(`Project: ${result.projectName}`);
@@ -1285,13 +1195,6 @@ export class MigrationRuntime {
     }
     if (result.blockedTasks.length > 0) {
       console.log(`Blocked Tasks: ${result.blockedTasks.join(', ')}`);
-    }
-    if (result.quarantinedTasks && result.quarantinedTasks.length > 0) {
-      const rootCount = result.quarantinedTasks.filter(q => q.reason === 'exhausted').length;
-      const upstreamCount = result.quarantinedTasks.length - rootCount;
-      console.log(
-        `Quarantined Tasks: ${result.quarantinedTasks.length} (${rootCount} root-cause, ${upstreamCount} upstream-skipped)`,
-      );
     }
     console.log('='.repeat(60) + '\n');
   }
@@ -1392,10 +1295,6 @@ export class MigrationRuntime {
     const sourceServer = context.kbServer;
     context.kbServer = undefined;
     if (sourceServer) await settle(() => sourceServer.stop());
-
-    const embedder = context.embedder;
-    context.embedder = undefined;
-    if (embedder) await settle(() => embedder.dispose());
 
     const recoveredChangeSet = await context.targetChanges?.recoverPending().catch(() => undefined);
     if (recoveredChangeSet?.outcome === 'rolled-back') {

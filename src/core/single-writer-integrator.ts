@@ -361,7 +361,6 @@ export class SingleWriterIntegrator {
         if (current.integratedTreeOid !== snapshot.open.integratedTreeOid || current.gitIntegratedCommit !== snapshot.open.gitIntegratedCommit ||
             this.revision !== snapshot.revision) return undefined;
         if (prepared.status !== 'prepared') return prepared;
-        if (this.checkpoint.isTaskQuarantined(candidate.taskId)) throw new RecoveryAnchorIntegrityError(`Cannot promote quarantined task ${candidate.taskId}.`);
         const base = snapshot.open.integratedTreeOid;
         const receipt = await this.promote(`phase-4-epoch-${candidate.epochIndex}-task-${candidate.taskId}`, base, [candidate.taskId], prepared.intent);
         return {

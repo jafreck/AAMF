@@ -63,7 +63,7 @@ migration.config.json → MigrationRuntime (run locks + preflight)
 |-------|------|------------------|-------|
 | 0 | KB Indexing | *(runtime — Lore)* | SCIP-only (LSP disabled), v3 fingerprint, starts `aamf-kb` MCP server |
 | 1 | Task Graph Construction | *(runtime — Lore)* | Deterministic DAG + dependency summary; optional `oracle.captureCommand` |
-| 2 | Knowledge Base Construction | `knowledge-builder` | Single run for small repos; chunked parallel workers + synthesis for large repos |
+| 2 | Knowledge Base Construction | `knowledge-builder` | Deterministic `modules/*.md` + single `knowledge-builder` architecture synthesis pass |
 | 3 | Migration Strategy | `migration-planner`, `adjudicator`, `interface-contract-designer` | Strategy + `compilation-units.json`, optional adjudication, task-graph re-projection, target scaffolding, optional compiled per-unit interface contracts |
 | 4 | Iterative Migration | `code-migrator`, `parity-verifier`, `test-writer`, `parity-failure-resolver` | Ready-DAG epochs (`sync-epoch`); native Git transactions & worktrees; incremental `aamf-kb-target` |
 | 5 | Final Parity Verification | `final-parity-checker`, `code-migrator`, `parity-failure-resolver` | Convergence loop (max 3 iterations) + optional `oracle.verifyCommand` / `oracle.differentialCommand` |

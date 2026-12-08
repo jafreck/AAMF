@@ -101,41 +101,35 @@ Do NOT flag idiomatic target-language patterns as parity issues when the same su
    - No stubs, TODOs, or placeholder implementations
    - No commented-out code that should be active
 
-{{#if parityExecuteEnabled}}
-5. **Static Analysis** (where possible)
-   - Run the target language's type checker / compiler if available
-   - Run linter on the target code
-   - Check for unused imports or dead code in the target
-
-{{/if}}6. **Execution-Path Reachability** (severity guidance: `major`)
+5. **Execution-Path Reachability** (severity guidance: `major`)
    - For public API entry points **owned by this task** (within `payload.targetFiles`), verify that the internal functions/methods the source code calls are also called (directly or transitively) in the target
    - Flag any internal function within this task that is unreachable from a public entry point **that this task implements** — especially when the equivalent source function IS reachable
    - This detects intra-task "dead dispatch" where strategy selection, codec dispatch, or algorithm routing functions are defined alongside their dispatcher but never wired into the call chain
    - **Bottom-up migration rule:** Phase 4 migrates tasks bottom-up. Do **NOT** flag helper functions, hooks, or internal utilities in a lower-layer task as "unreachable" merely because their downstream callers belong to later tasks or upper compilation units that have not been migrated yet (cross-task end-to-end reachability is verified in Phase 5)
 
-7. **Semantic Effectiveness** (severity guidance: `critical`)
+6. **Semantic Effectiveness** (severity guidance: `critical`)
    - For modules performing data transformation (compression, encryption, encoding, hashing, serialization, format conversion, etc.), verify that the transformation is non-trivial
    - The output should differ structurally from the input (not just a header/footer wrapper around the original data)
    - If the source implementation achieves a measurable property (size reduction for compression, fixed-size output for hashing, format compliance for serialization), the target should achieve the same property
    - Flag any path where the "transformation" is effectively a pass-through (copy with framing) when the source performs actual computation
 
 {{#if ffiForbid}}
-8. **FFI Delegation Detection** (severity guidance: `critical`)
+7. **FFI Delegation Detection** (severity guidance: `critical`)
    - Check whether the target function implements the algorithm natively or delegates to an external binding/wrapper of the source library
    - If the target calls into a package that wraps or binds to the source library via FFI, flag as `critical` — the migration has not actually re-implemented the logic
    - If the target imports or links against the source library's compiled artifacts, flag as `critical`
    - Compare the target function's implementation depth against the source: a source function with substantial algorithm logic should not map to a short target function that delegates to a library call
 {{/if}}{{#if ffiAllowInternal}}
-8. **Safe-Bindings FFI Boundary Check** (`policy.ffi: "allow-internal"`, severity guidance: `critical`)
+7. **Safe-Bindings FFI Boundary Check** (`policy.ffi: "allow-internal"`, severity guidance: `critical`)
    - Internal FFI calls into the source library are permitted inside isolated binding/wrapper internals, provided ownership, lifetimes, null checks, and error translation are handled safely
    - Flag as `critical` if raw unsafe FFI types/pointers leak across the public consumer API without justification, if memory-safety invariants at the FFI boundary are violated, or if any dependency in `policy.prohibitedDependencies` is used
 {{/if}}{{#if ffiAllow}}
-8. **Dependency & Policy Compliance Check** (`policy.ffi: "allow"`, severity guidance: `critical`)
+7. **Dependency & Policy Compliance Check** (`policy.ffi: "allow"`, severity guidance: `critical`)
    - FFI or incremental bridge delegation to the legacy codebase is permitted by policy; do NOT flag authorized FFI delegation as a parity failure
    - Flag as `critical` any use of dependencies listed in `policy.prohibitedDependencies`, violations of `policy.allowedDependencies` (when set), or unmet `policy.nonFunctionalRequirements`
 {{/if}}
 
-9. **Hollow Implementation Detection** (severity guidance: `critical`)
+8. **Hollow Implementation Detection** (severity guidance: `critical`)
    - Detect functions that have a syntactically complete body but produce semantically empty or default output. Indicators:
      - Output buffers/arrays/collections initialized to zeros/defaults and never populated with computed values
      - Return values that are always trivial (e.g., success-with-no-data, zero, null, empty string, empty collection) regardless of input
