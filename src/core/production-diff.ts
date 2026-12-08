@@ -15,7 +15,7 @@
  */
 
 import { extname } from 'node:path';
-import { hasLanguageProductionCodeChange } from '../languages/production-diff.js';
+import { hasLanguageProductionCodeChange, isLanguageDedicatedTestPath } from '../languages/production-diff.js';
 import type { TargetChangeSetManager } from './target-change-set.js';
 
 /**
@@ -39,16 +39,11 @@ export function hasProductionCodeChange(
 
 /**
  * Returns `true` when `relPath` unambiguously identifies a dedicated test file
- * (outside production source modules), such as `tests/...`, `__tests__/...`,
- * `*_test.<ext>`, `*.test.<ext>`, or `*.spec.<ext>`.
+ * (outside production source modules), delegating language-specific rules to
+ * `src/languages/production-diff.ts`.
  */
 export function isDedicatedTestPath(relPath: string): boolean {
-  const norm = relPath.replaceAll('\\', '/').replace(/^\.\//, '');
-  if (/(?:^|\/)(?:tests|__tests__)\//.test(norm)) return true;
-  const base = norm.slice(norm.lastIndexOf('/') + 1);
-  if (/(?:_test|\.(?:test|spec))\.[^./]+$/i.test(base)) return true;
-  if (/^test_[^/]+\.py$/i.test(base)) return true;
-  return false;
+  return isLanguageDedicatedTestPath(relPath);
 }
 
 /**

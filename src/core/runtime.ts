@@ -1537,6 +1537,7 @@ export class MigrationRuntime {
       // Post-batch validation/repair/test-writer transaction rolled back to the
       // last integrated batch tree. Retain proven integrated receipts under
       // --resume=integrated and invalidate only the post-batch execution nodes.
+      await this.checkpoint.clearSealWorkspaceTestAttestation();
       await this.checkpoint.invalidatePhase4Tasks(
         [],
         nodeIdToPhase,
@@ -1558,12 +1559,16 @@ export class MigrationRuntime {
             !snapshot?.completedExecutionIds.some(id => id.startsWith(prefix) && /^tasks-batch-\d+-accept$/.test(id.slice(prefix.length)))) {
           throw new RecoveryAnchorIntegrityError(`Cannot prove accepted legacy batches for ${scopeId}; restore a matching checkpoint and journal.`);
         }
+        await this.checkpoint.clearSealWorkspaceTestAttestation();
         await this.checkpoint.invalidatePhase4Tasks([], nodeIdToPhase, undefined,
           ['tasks', 'quarantine-reconcile', 'minor-repass', 'minor-repass-', 'sync-enter', 'convergence', 'check', 'test-', 'commit'].map(id => prefix + id));
         return;
       }
     }
     if (scopeId.startsWith('phase-4-') || recovery.taskIds.length > 0) {
+      if (recovery.outcome === 'rolled-back') {
+        await this.checkpoint.clearSealWorkspaceTestAttestation();
+      }
       await this.checkpoint.invalidatePhase4Tasks(
         recovery.taskIds,
         nodeIdToPhase,

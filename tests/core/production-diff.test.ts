@@ -440,6 +440,92 @@ pub mod nested {
         '#[allow(dead_code, reason = "ok")]\npub fn f() -> i32 { 2 }\n',
       )).toBe(true);
     });
+
+    it('restricts strippable Rust lint names to an explicit benign allowlist (both outer and inner attributes)', () => {
+      // Non-allowlisted / soundness / correctness / catch-all / unknown lints MUST fail closed (true)
+      const disallowedOuter = [
+        '#[allow(unsafe_code)]',
+        '#[expect(unsafe_code)]',
+        '#[allow(unsafe_op_in_unsafe_fn)]',
+        '#[allow(warnings)]',
+        '#[allow(unused)]',
+        '#[allow(unused_must_use)]',
+        '#[allow(improper_ctypes)]',
+        '#[allow(improper_ctypes_definitions)]',
+        '#[allow(arithmetic_overflow)]',
+        '#[allow(unconditional_panic)]',
+        '#[allow(unknown_lints)]',
+        '#[allow(clippy::all)]',
+        '#[allow(clippy::correctness)]',
+        '#[allow(clippy::suspicious)]',
+        '#[allow(clippy::perf)]',
+        '#[allow(clippy::pedantic)]',
+        '#[allow(clippy::restriction)]',
+        '#[allow(clippy::nursery)]',
+        '#[allow(my_custom_lint)]',
+        '#[allow(dead_code, unsafe_code)]',
+        '#[allow(dead_code, clippy::all, reason = "mixed")]',
+      ];
+      for (const attr of disallowedOuter) {
+        expect(
+          hasProductionCodeChange('src/a.rs', 'pub fn f() {}\n', `${attr}\npub fn f() {}\n`),
+          attr,
+        ).toBe(true);
+      }
+
+      const disallowedInner = [
+        '#![allow(warnings)]',
+        '#![allow(unsafe_code)]',
+        '#![expect(unsafe_code)]',
+        '#![allow(unused_must_use)]',
+        '#![allow(clippy::all)]',
+        '#![allow(clippy::correctness)]',
+        '#![allow(my_custom_lint)]',
+      ];
+      for (const attr of disallowedInner) {
+        expect(
+          hasProductionCodeChange('src/lib.rs', 'pub fn f() {}\n', `${attr}\npub fn f() {}\n`),
+          attr,
+        ).toBe(true);
+      }
+
+      // Allowlisted benign diagnostic/scaffolding lints (with optional reason = "...") return false
+      const allowedCases = [
+        '#[allow(dead_code, reason = "epoch 2")]\npub fn f() {}\n',
+        '#[expect(unused_variables, unused_mut, reason = r#"scaffolding"#)]\npub fn f() {}\n',
+        '#[allow(clippy::too_many_arguments, clippy::needless_return)]\npub fn f() {}\n',
+        '#![allow(dead_code, unused_imports, reason = "scaffolding")]\npub fn f() {}\n',
+      ];
+      for (const after of allowedCases) {
+        expect(
+          hasProductionCodeChange('src/a.rs', 'pub fn f() {}\n', after),
+          after,
+        ).toBe(false);
+      }
+    });
+
+    it('fails closed on weak-keyword union! macro invocations while still handling genuine union items', () => {
+      expect(hasProductionCodeChange(
+        'src/u.rs',
+        'union!(foo);\n',
+        '#[allow(dead_code)]\nunion!(foo);\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/u.rs',
+        'union! { a: i32 }\n',
+        '#[allow(dead_code)]\nunion! { #[allow(dead_code)] a: i32 }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/u.rs',
+        'union! { a: i32 }\n',
+        'union! { #[allow(dead_code)] a: i32 }\n',
+      )).toBe(true);
+      expect(hasProductionCodeChange(
+        'src/u.rs',
+        'pub union MyUnion { pub a: i32, pub b: f32 }\n',
+        '#[allow(dead_code)]\npub union MyUnion { #[allow(dead_code)] pub a: i32, pub b: f32 }\n',
+      )).toBe(false);
+    });
   });
 
   describe('brace-delimited and fail-closed file classification', () => {
@@ -490,12 +576,18 @@ pub mod nested {
 
     it('distinguishes dedicated test paths from unowned production files', () => {
       expect(isDedicatedTestPath('crates/core/tests/unit_tests.rs')).toBe(true);
+      expect(isDedicatedTestPath('crates/engine/tests/epoch_1_contracts.rs')).toBe(true);
       expect(isDedicatedTestPath('tests/integration.rs')).toBe(true);
       expect(isDedicatedTestPath('src/foo_test.go')).toBe(true);
       expect(isDedicatedTestPath('src/foo.test.ts')).toBe(true);
       expect(isDedicatedTestPath('src/__tests__/bar.ts')).toBe(true);
       expect(isDedicatedTestPath('src/lib.rs')).toBe(false);
       expect(isDedicatedTestPath('crates/engine/src/helper.rs')).toBe(false);
+      // Rust compiles .rs files under src/ into production code, so NEVER classify them as dedicated test paths
+      expect(isDedicatedTestPath('crates/engine/src/tests/helper.rs')).toBe(false);
+      expect(isDedicatedTestPath('crates/engine/src/foo_test.rs')).toBe(false);
+      expect(isDedicatedTestPath('src/tests/helper.rs')).toBe(false);
+      expect(isDedicatedTestPath('src/foo_test.rs')).toBe(false);
       expect(isDedicatedTestPath('Cargo.toml')).toBe(false);
     });
 

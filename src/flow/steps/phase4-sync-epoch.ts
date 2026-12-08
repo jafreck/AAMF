@@ -33,6 +33,7 @@ import {
   authoredChangedPaths,
   EpochContractScope,
   historicalProof,
+  isExcludableUnownedTestPath,
   openEpochScopedInputs,
   reusableHistoricalInputs,
   touchesValidationInput,
@@ -2958,7 +2959,7 @@ export function buildSyncEpochFlow(
               ? await filterSemanticChangedPaths(integratedTreeOid, candidateTreeOid, postIntegrationDelta, c.context.targetChanges)
               : [];
             const semanticProductionPostDelta = semanticPostIntegrationDelta.filter(
-              p => !(isDedicatedTestPath(p) && contractScope!.hasUnownedPath([p])),
+              p => !isExcludableUnownedTestPath(p, contractScope!, open, cpBeforeCommit.verifiedEpochAnchor),
             );
             const hasUnownedProductionPostDelta = semanticProductionPostDelta.some(
               p => contractScope!.hasUnownedPath([p]),
@@ -3010,7 +3011,7 @@ export function buildSyncEpochFlow(
                 );
               if (hasUnownedProductionPostDelta || semanticallyTouchedPost) {
                 toCheck.add(taskId);
-                if (!preSealAffected) {
+                if (!preSealAffected && (workspaceTestAttested || receipt.validatedTreeOid === integratedTreeOid)) {
                   postIntegrationOnlyCheck.add(taskId);
                 }
                 continue;
@@ -3151,6 +3152,7 @@ export function buildSyncEpochFlow(
                       await c.context.checkpoint.recordSealWorkspaceTestAttestation(e, updatedCandidateTree);
                     } else {
                       sealWorkspaceTestTreeOid = undefined;
+                      await c.context.checkpoint.recordSealWorkspaceTestAttestation(e, undefined);
                     }
                     for (const [cachedId, cachedEntry] of historicalParity.entries()) {
                       if (cachedEntry.tree !== updatedCandidateTree) {

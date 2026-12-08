@@ -10,7 +10,10 @@ import { MigrationConfigSchema } from '../../../src/config/schema.js';
 import { CheckpointManager, computeEpochPlanFingerprint } from '../../../src/core/checkpoint.js';
 import { epochPlanSettings, stubVerifierRegistrations } from '../../../src/core/epoch-plan-settings.js';
 import { TargetChangeSetManager, type TransactionJournalEntry } from '../../../src/core/target-change-set.js';
+import { EpochContractScope, isExcludableUnownedTestPath } from '../../../src/core/epoch-history.js';
 import { validateRecoveredEpoch } from '../../../src/core/epoch-seal.js';
+import { replayGitEpoch } from '../../../src/core/native-epoch-recovery.js';
+import { rollbackScopeCandidate, runSealParityRecoveryAttempt } from '../../../src/flow/steps/phase4-substeps.js';
 import { buildRuntimePaths } from '../../../src/core/runtime-paths.js';
 import { ProgressWriter } from '../../../src/core/progress.js';
 import { Logger } from '../../../src/logging/logger.js';
@@ -3212,5 +3215,255 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(fx.checkpoint.getState().completedTasks).toEqual([]);
     expect((await fx.targetChanges.inspectPending())?.status).toBe('active');
     expect(gitCommitCount(fx.targetDir)).toBe(1);
+  });
+
+  it('never excludes Rust src/ test-named files or paths in facadeFiles, receipt.validationPaths, or anchor.validationInputs from semanticProductionPostDelta', () => {
+    const taskA: MigrationTask = {
+      ...makeTask('task-a', 'crates/engine/src/mod_a.rs', []),
+      facadeFiles: ['crates/engine/tests/facade_contract.rs'],
+    };
+    const scope = new EpochContractScope([taskA], '/workspace/target');
+    const open = {
+      epochIndex: 0,
+      planFingerprint: 'fp',
+      epochBaselineTreeOid: 't0',
+      integratedTreeOid: 't1',
+      receipts: [{
+        receiptId: 'r1',
+        kind: 'task' as const,
+        epochIndex: 0,
+        planFingerprint: 'fp',
+        baseTreeOid: 't0',
+        integratedTreeOid: 't1',
+        validatedTreeOid: 't1',
+        changedPaths: ['crates/engine/src/mod_a.rs'],
+        validationPaths: ['crates/engine/tests/receipt_checked.rs'],
+        taskIds: ['task-a'],
+        executionRefs: [],
+        recordedAt: '2026-01-01T00:00:00Z',
+      }],
+      integratedTaskIds: ['task-a'],
+      updatedAt: '2026-01-01T00:00:00Z',
+    };
+    const anchor = {
+      epochIndex: -1,
+      treeOid: 't0',
+      planFingerprint: 'fp',
+      validationInputs: {
+        'task-prev': { treeOid: 't0', paths: ['crates/engine/tests/anchor_checked.rs'] },
+      },
+      recordedAt: '2026-01-01T00:00:00Z',
+    };
+
+    // Unowned Cargo integration test outside src/ and unreferenced by contracts IS excludable
+    expect(isExcludableUnownedTestPath('crates/engine/tests/epoch_1_contracts.rs', scope, open, anchor)).toBe(true);
+    // Rust files under src/ are compiled into production code and MUST NEVER be excluded
+    expect(isExcludableUnownedTestPath('crates/engine/src/tests/helper.rs', scope, open, anchor)).toBe(false);
+    expect(isExcludableUnownedTestPath('crates/engine/src/foo_test.rs', scope, open, anchor)).toBe(false);
+    // Dedicated test paths appearing in facadeFiles, receipt.validationPaths, or anchor.validationInputs MUST NOT be excluded
+    expect(isExcludableUnownedTestPath('crates/engine/tests/facade_contract.rs', scope, open, anchor)).toBe(false);
+    expect(isExcludableUnownedTestPath('crates/engine/tests/receipt_checked.rs', scope, open, anchor)).toBe(false);
+    expect(isExcludableUnownedTestPath('crates/engine/tests/anchor_checked.rs', scope, open, anchor)).toBe(false);
+  });
+
+  it('clears openEpochRecovery.sealWorkspaceTestTreeOid on unattested retry, new receipt, invalidation, rollback, and replayGitEpoch', { timeout: 25_000 }, async () => {
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' }),
+    });
+    const plan = [{ index: 0, levels: [0], taskIds: ['task-a'] }];
+    const fp = computeEpochPlanFingerprint(plan);
+    fx.checkpoint.getState().frozenEpochPlan = plan;
+    await fx.checkpoint.save(fx.checkpoint.getState());
+    const t0 = await fx.targetChanges.captureSnapshotTree();
+    await fx.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: -1,
+      treeOid: t0,
+      planFingerprint: fp,
+      recordedAt: new Date().toISOString(),
+    });
+    await fx.checkpoint.initializeOpenEpoch({ epochIndex: 0, planFingerprint: fp, epochBaselineTreeOid: t0 });
+
+    // 1. Unattested retry clears sealWorkspaceTestTreeOid via recordSealWorkspaceTestAttestation(epoch, undefined)
+    await fx.checkpoint.recordSealWorkspaceTestAttestation(0, 'tree-attested-1');
+    expect(fx.checkpoint.getState().openEpochRecovery?.sealWorkspaceTestTreeOid).toBe('tree-attested-1');
+    await fx.checkpoint.recordSealWorkspaceTestAttestation(0, undefined);
+    expect(fx.checkpoint.getState().openEpochRecovery?.sealWorkspaceTestTreeOid).toBeUndefined();
+
+    // 2. recordIntegratedReceipt clears sealWorkspaceTestTreeOid
+    await fx.checkpoint.recordSealWorkspaceTestAttestation(0, 'tree-attested-2');
+    await fx.checkpoint.recordIntegratedReceipt({
+      receiptId: 'phase-4-epoch-0-task-task-a',
+      kind: 'task',
+      epochIndex: 0,
+      planFingerprint: fp,
+      baseTreeOid: t0,
+      integratedTreeOid: 't1',
+      validatedTreeOid: 't1',
+      changedPaths: ['src/mod_a.rs'],
+      taskIds: ['task-a'],
+      executionRefs: [],
+      recordedAt: new Date().toISOString(),
+    });
+    expect(fx.checkpoint.getState().openEpochRecovery?.sealWorkspaceTestTreeOid).toBeUndefined();
+
+    // 3. invalidateIntegratedReceipts clears sealWorkspaceTestTreeOid
+    await fx.checkpoint.recordSealWorkspaceTestAttestation(0, 'tree-attested-3');
+    await fx.checkpoint.invalidateIntegratedReceipts(['phase-4-epoch-0-task-task-a'], 'repair-1');
+    expect(fx.checkpoint.getState().openEpochRecovery?.sealWorkspaceTestTreeOid).toBeUndefined();
+
+    // 4. rollbackScopeCandidate clears sealWorkspaceTestTreeOid even with preserveFlowCheckpoint: true
+    await fx.checkpoint.recordSealWorkspaceTestAttestation(0, 'tree-attested-4');
+    await fx.targetChanges.begin('phase-4-epoch-0', { taskIds: ['task-a'] });
+    await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn dirty() {}\n', 'utf8');
+    await rollbackScopeCandidate(fx.ctx, 'phase-4-epoch-0', ['task-a'], undefined, { preserveFlowCheckpoint: true });
+    expect(fx.checkpoint.getState().openEpochRecovery?.sealWorkspaceTestTreeOid).toBeUndefined();
+
+    // 5. replayGitEpoch clears sealWorkspaceTestTreeOid on native Git replay
+    const native = await NativeGitRun.open({
+      targetRoot: fx.targetDir,
+      stateDir: fx.ctx.paths.stateDir,
+      projectName: fx.config.projectName,
+      ...fx.config.target.git,
+    }, false);
+    const nativeChanges = new TargetChangeSetManager(native.controlDir, fx.ctx.paths.stateDir, fx.ctx.logger, undefined, native);
+    const verified = await native.verified();
+    await fx.checkpoint.recordVerifiedEpochAnchor({
+      epochIndex: -1,
+      treeOid: verified.tree,
+      planFingerprint: fp,
+      gitFingerprint: { isGitRepo: true, headFile: 'HEAD', headSha: verified.commit, refsSha256: null, indexSha256: null },
+      recordedAt: new Date().toISOString(),
+    });
+    const tip = await native.beginEpoch(0, fp);
+    await fx.checkpoint.initializeOpenEpoch({
+      epochIndex: 0,
+      planFingerprint: fp,
+      epochBaselineTreeOid: verified.tree,
+      gitGeneration: tip.generation,
+      gitIntegratedCommit: tip.commit,
+    });
+    await fx.checkpoint.recordSealWorkspaceTestAttestation(0, 'tree-stale-git');
+    expect(fx.checkpoint.getState().openEpochRecovery?.sealWorkspaceTestTreeOid).toBe('tree-stale-git');
+    await replayGitEpoch(fx.checkpoint, nativeChanges, tip);
+    expect(fx.checkpoint.getState().openEpochRecovery?.sealWorkspaceTestTreeOid).toBeUndefined();
+
+    // 6. invalidateRecoveredChangeSet clears sealWorkspaceTestTreeOid on rolled-back post-integration epoch recovery
+    await fx.checkpoint.recordSealWorkspaceTestAttestation(0, 'tree-stale-post-rollback');
+    expect(fx.checkpoint.getState().openEpochRecovery?.sealWorkspaceTestTreeOid).toBe('tree-stale-post-rollback');
+    const runtime = new MigrationRuntime() as unknown as {
+      checkpoint: CheckpointManager;
+      invalidateRecoveredChangeSet: (recovery: unknown) => Promise<void>;
+    };
+    runtime.checkpoint = fx.checkpoint;
+    await runtime.invalidateRecoveredChangeSet({
+      scopeId: 'phase-4-epoch-0',
+      outcome: 'rolled-back',
+      taskIds: ['task-a'],
+      executionScopePrefixes: ['sync-epoch/epoch-0-commit'],
+      entry: { baselineTree: fx.checkpoint.getState().acceptedWorkingTreeOid ?? verified.tree },
+    });
+    expect(fx.checkpoint.getState().openEpochRecovery?.sealWorkspaceTestTreeOid).toBeUndefined();
+  });
+
+  it('restores preRecoveryTree when runSealParityRecoveryAttempt fails after making partial target edits', { timeout: 25_000 }, async () => {
+    const taskA = makeTask('task-a', 'src/mod_a.rs', []);
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        // Simulate a failed parity-failure-resolver that partially mutates target files before crashing/failing
+        await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn half_written_corrupt() {}\n', 'utf8');
+        await writeFile(join(fx.targetDir, 'src/leftover_junk.rs'), 'pub fn junk() {}\n', 'utf8');
+        return {
+          agent: inv.agent,
+          workItemId: inv.workItemId,
+          invocationId: inv.invocationId,
+          exitCode: 1,
+          success: false,
+          timedOut: false,
+          duration: 5,
+          stdout: '',
+          stderr: 'resolver crashed mid-edit',
+          error: 'resolver crashed mid-edit',
+          tokenUsage: { input: 10, output: 10 },
+          outputPath: inv.outputPath,
+          outputExists: false,
+          extensions: { outputParsed: false },
+        };
+      },
+    });
+    await mkdir(join(fx.targetDir, 'src'), { recursive: true });
+    await writeFile(join(fx.targetDir, 'src/mod_a.rs'), 'pub fn pre_recovery() -> i32 { 1 }\n', 'utf8');
+    const preTree = await fx.targetChanges.captureSnapshotTree();
+
+    const result = await runSealParityRecoveryAttempt(fx.ctx, taskA, new AbortController().signal, {
+      epoch: 0,
+      attempt: 1,
+      maxAttempts: 2,
+      parityResult: { passed: false, issues: [], error: 'parity failed' },
+    });
+
+    expect(result.recovered).toBe(false);
+    expect(await fx.targetChanges.captureSnapshotTree()).toBe(preTree);
+    expect(await readFile(join(fx.targetDir, 'src/mod_a.rs'), 'utf8')).toBe('pub fn pre_recovery() -> i32 { 1 }\n');
+    expect(await fileExists(join(fx.targetDir, 'src/leftover_junk.rs'))).toBe(false);
+  });
+
+  it('passes the full receipt.validatedTreeOid->candidateTreeOid diff during seal revalidation when !workspaceTestAttested and receipt.validatedTreeOid !== integratedTreeOid', { timeout: 25_000 }, async () => {
+    const taskEarly = makeTask('task-early', 'crates/engine/src/early.rs', []);
+    const taskLater = makeTask('task-later', 'crates/engine/src/later.rs', ['task-early']);
+    const parityCalls = new Map<string, number>();
+    const sealScopeSections: string[] = [];
+
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      maxParallelAgents: 1,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          await mkdir(join(dir, 'crates/engine/src'), { recursive: true });
+          if (inv.workItemId === 'task-early') {
+            await writeFile(join(dir, 'crates/engine/src/early.rs'), 'pub fn early() -> i32 { 1 }\n', 'utf8');
+            return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['crates/engine/src/early.rs'], summary: 'ok' });
+          }
+          await writeFile(join(dir, 'crates/engine/src/later.rs'), 'pub fn later() -> i32 { 10 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', filesModified: ['crates/engine/src/later.rs'], summary: 'ok' });
+        }
+        if (inv.agent === 'parity-verifier') {
+          const count = (parityCalls.get(inv.workItemId) ?? 0) + 1;
+          parityCalls.set(inv.workItemId, count);
+          if (inv.workItemId === 'task-early' && count > 1) {
+            const ctxJson = JSON.parse(await readFile(inv.contextPath, 'utf8')) as {
+              payload?: { inlineContextSections?: Array<{ title: string; content: string }> };
+            };
+            const scopeSection = ctxJson.payload?.inlineContextSections?.find(
+              s => s.title === 'Targeted Regression Revalidation Scope',
+            );
+            if (scopeSection) sealScopeSections.push(scopeSection.content);
+          }
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        }
+        if (inv.agent === 'test-writer' && inv.workItemId === 'task-early') {
+          // Semantic post-integration edit to early.rs so task-early is revalidated at seal
+          await writeFile(join(fx.targetDir, 'crates/engine/src/early.rs'), 'pub fn early() -> i32 { 2 }\n', 'utf8');
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: [], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
+    // Explicitly unset testCommand so workspaceTestAttested === false!
+    fx.config.target.testCommand = undefined;
+
+    const flow = await planWithParent(fx, [taskEarly, taskLater]);
+    expect((await new FlowRunner<MigrationFlowContext>().run(flow, fx.ctx, computePhase4RunnerOptions(fx.ctx))).status).toBe('completed');
+    expect(sealScopeSections).toHaveLength(1);
+    const scopeContent = sealScopeSections[0]!;
+    // Because !workspaceTestAttested and task-early's validatedTreeOid !== integratedTreeOid,
+    // seal revalidation MUST NOT narrow to post-integration-only and MUST include later.rs from validatedTreeOid->integratedTreeOid!
+    expect(scopeContent).toContain('across changes since last verified tree');
+    expect(scopeContent).toContain('crates/engine/src/early.rs');
+    expect(scopeContent).toContain('crates/engine/src/later.rs');
   });
 });

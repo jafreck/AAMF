@@ -10,6 +10,7 @@ import {
   type VerifiedEpochAnchor,
 } from './checkpoint.js';
 import { RecoveryAnchorIntegrityError, type TargetChangeSetManager } from './target-change-set.js';
+import { isDedicatedTestPath } from './production-diff.js';
 
 export function historicalTaskIds(state: CheckpointState, epochIndex: number): string[] {
   if (!state.completedTasks.length) return [];
@@ -231,6 +232,17 @@ export class EpochContractScope {
     return changed.some(path => !this.ownedPaths.has(path.replaceAll('\\', '/').replace(/^\.\//, '')));
   }
 
+  /** True when `rawPath` is declared in any task's `targetFiles` or `facadeFiles`, or is a protected manifest. */
+  isTrackedPath(rawPath: string): boolean {
+    const norm = rawPath.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (isProtectedManifestFilename(basename(norm), this.customPacks)) return true;
+    if (this.paths.has(norm)) return true;
+    for (const tracked of this.paths.keys()) {
+      if (norm.startsWith(`${tracked}/`) || tracked.startsWith(`${norm}/`)) return true;
+    }
+    return false;
+  }
+
   /** True when `changed` directly touches a declared targetFile or facadeFile of `taskId`, or a protected manifest. */
   ownsOrUsesFacade(taskId: string, changed: readonly string[]): boolean {
     if (changed.some(path => isProtectedManifestFilename(basename(path), this.customPacks))) return true;
@@ -281,4 +293,29 @@ export class EpochContractScope {
     values.add(value);
     map.set(key, values);
   }
+}
+
+/**
+ * Returns `true` ONLY when `relPath` is a dedicated test path outside production
+ * source AND is not tracked in any task's `targetFiles`/`facadeFiles`, any
+ * active open-epoch receipt's authored or validation paths, or any historical
+ * `anchor.validationInputs`.
+ */
+export function isExcludableUnownedTestPath(
+  relPath: string,
+  scope: EpochContractScope,
+  open: OpenEpochRecoveryState | undefined,
+  anchor: VerifiedEpochAnchor | undefined,
+): boolean {
+  if (!isDedicatedTestPath(relPath)) return false;
+  if (!scope.hasUnownedPath([relPath]) || scope.isTrackedPath(relPath)) return false;
+  for (const proof of Object.values(anchor?.validationInputs ?? {})) {
+    if (touchesValidationInput(proof.paths, [relPath])) return false;
+  }
+  for (const receipt of open?.receipts ?? []) {
+    if (receipt.stale || receipt.kind !== 'task') continue;
+    if (touchesValidationInput(authoredChangedPaths(receipt), [relPath])) return false;
+    if (receipt.validationPaths && touchesValidationInput(receipt.validationPaths, [relPath])) return false;
+  }
+  return true;
 }

@@ -10,6 +10,8 @@
  * @module languages/production-diff
  */
 
+import { extname } from 'node:path';
+
 const BRACE_DELIMITED_EXTENSIONS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
   '.go', '.java', '.cs', '.c', '.h', '.cpp', '.hpp', '.cc', '.hh',
@@ -42,6 +44,102 @@ const C_FAMILY_EXTENSIONS = new Set(['.c', '.h', '.cpp', '.hpp', '.cc', '.hh', '
 
 /** Diagnostic-only Rust lint attributes safe to strip at verified item/member boundaries. */
 const STRIPPABLE_LINT_ATTRS = new Set(['allow', 'expect']);
+
+/**
+ * Explicit allowlist of provably benign diagnostic/scaffolding Rust lints
+ * permitted inside strippable `#[allow(...)]` / `#[expect(...)]` /
+ * `#![allow(...)]` / `#![expect(...)]` attributes.
+ *
+ * Security-, soundness-, correctness-, and catch-all lints (`warnings`,
+ * `unsafe_code`, `unsafe_op_in_unsafe_fn`, `unused`, `unused_must_use`,
+ * `improper_ctypes`, `improper_ctypes_definitions`, `arithmetic_overflow`,
+ * `unconditional_panic`, `invalid_*`, `unknown_lints`, `clippy::all`,
+ * `clippy::correctness`, `clippy::suspicious`, `clippy::perf`,
+ * `clippy::pedantic`, `clippy::restriction`, `clippy::nursery`, and any
+ * unknown/custom lint) are intentionally excluded so they always fail closed.
+ */
+const STRIPPABLE_BENIGN_LINTS = new Set([
+  // Benign rustc diagnostic/scaffolding lints
+  'dead_code',
+  'unused_imports',
+  'unused_variables',
+  'unused_mut',
+  'unused_assignments',
+  'unused_parens',
+  'unused_braces',
+  'unused_macros',
+  'unused_labels',
+  'unused_qualifications',
+  'unused_doc_comments',
+  'unreachable_code',
+  'unreachable_patterns',
+  'non_snake_case',
+  'non_camel_case_types',
+  'non_upper_case_globals',
+  'non_shorthand_field_patterns',
+  'redundant_semicolons',
+  'elided_lifetimes_in_paths',
+  'single_use_lifetimes',
+  'missing_docs',
+  'missing_debug_implementations',
+  // Benign clippy style/complexity/documentation lints
+  'clippy::doc_markdown',
+  'clippy::too_many_arguments',
+  'clippy::type_complexity',
+  'clippy::large_enum_variant',
+  'clippy::module_inception',
+  'clippy::new_without_default',
+  'clippy::should_implement_trait',
+  'clippy::wrong_self_convention',
+  'clippy::needless_return',
+  'clippy::collapsible_if',
+  'clippy::collapsible_else_if',
+  'clippy::manual_range_contains',
+  'clippy::redundant_field_names',
+  'clippy::len_without_is_empty',
+  'clippy::single_match',
+  'clippy::match_like_matches_macro',
+  'clippy::upper_case_acronyms',
+  'clippy::enum_variant_names',
+  'clippy::field_reassign_with_default',
+  'clippy::derivable_impls',
+  'clippy::needless_borrow',
+  'clippy::explicit_auto_deref',
+  'clippy::let_and_return',
+  'clippy::doc_lazy_continuation',
+  'clippy::missing_safety_doc',
+  'clippy::unnecessary_cast',
+  'clippy::identity_op',
+  'clippy::zero_prefixed_literal',
+  'clippy::bool_comparison',
+  'clippy::question_mark',
+  'clippy::unnecessary_unwrap',
+  'clippy::needless_lifetimes',
+  'clippy::extra_unused_lifetimes',
+  'clippy::vec_init_then_push',
+  'clippy::from_over_into',
+  'clippy::inherent_to_string',
+  'clippy::box_default',
+  'clippy::redundant_closure',
+  'clippy::map_identity',
+  'clippy::unnecessary_map_or',
+  'clippy::unnecessary_lazy_evaluations',
+  'clippy::op_ref',
+  'clippy::needless_range_loop',
+  'clippy::manual_strip',
+  'clippy::manual_clamp',
+  'clippy::manual_map',
+  'clippy::manual_flatten',
+  'clippy::ptr_arg',
+  'clippy::too_long_first_doc_paragraph',
+  'clippy::items_after_test_module',
+  'clippy::useless_conversion',
+  'clippy::clone_on_copy',
+  'clippy::redundant_clone',
+  'clippy::unnecessary_to_owned',
+  'clippy::match_single_binding',
+  'clippy::cognitive_complexity',
+]);
 
 /** All built-in Rust lint attributes (do not behave as proc-macros). */
 const ALL_BUILTIN_LINT_ATTRS = new Set(['allow', 'expect', 'warn', 'deny', 'forbid']);
@@ -90,7 +188,12 @@ function isRustStringLiteral(value: string): boolean {
  * Requires at least one lint path and rejects any nested delimiters, macros,
  * expressions, or unrecognized key-value entries.
  */
-function isValidLintArgs(tokens: readonly RustToken[], start: number, end: number): boolean {
+function isValidLintArgs(
+  tokens: readonly RustToken[],
+  start: number,
+  end: number,
+  allowedLintNames?: ReadonlySet<string>,
+): boolean {
   if (start >= end) return false;
   let lintCount = 0;
   let reasonCount = 0;
@@ -111,12 +214,15 @@ function isValidLintArgs(tokens: readonly RustToken[], start: number, end: numbe
       pos += 3;
     } else {
       if (!isPlainIdent(tokens[pos])) return false;
+      let lintPath = tokens[pos]!.value;
       pos++;
       while (pos < end && tokens[pos]?.kind === 'punct' && tokens[pos]?.value === '::') {
         pos++;
         if (pos >= end || !isPlainIdent(tokens[pos])) return false;
+        lintPath += `::${tokens[pos]!.value}`;
         pos++;
       }
+      if (allowedLintNames && !allowedLintNames.has(lintPath)) return false;
       lintCount++;
     }
 
@@ -135,6 +241,7 @@ function isLintAttrOfNames(
   attrEnd: number,
   isInner: boolean,
   allowedNames: ReadonlySet<string>,
+  allowedLintNames?: ReadonlySet<string>,
 ): boolean {
   const nameIdx = isInner ? attrStart + 3 : attrStart + 2;
   if (attrEnd < nameIdx + 3) return false;
@@ -150,7 +257,7 @@ function isLintAttrOfNames(
   if (!isPlainIdent(nameTok) || !allowedNames.has(nameTok.value)) return false;
   if (tokens[nameIdx + 1]?.kind !== 'punct' || tokens[nameIdx + 1]?.value !== '(') return false;
   if (tokens[attrEnd - 1]?.kind !== 'punct' || tokens[attrEnd - 1]?.value !== ')') return false;
-  return isValidLintArgs(tokens, nameIdx + 2, attrEnd - 1);
+  return isValidLintArgs(tokens, nameIdx + 2, attrEnd - 1, allowedLintNames);
 }
 
 function isStrippableLintAttr(
@@ -159,7 +266,14 @@ function isStrippableLintAttr(
   attrEnd: number,
   isInner: boolean,
 ): boolean {
-  return isLintAttrOfNames(tokens, attrStart, attrEnd, isInner, STRIPPABLE_LINT_ATTRS);
+  return isLintAttrOfNames(
+    tokens,
+    attrStart,
+    attrEnd,
+    isInner,
+    STRIPPABLE_LINT_ATTRS,
+    STRIPPABLE_BENIGN_LINTS,
+  );
 }
 
 function isSafeBuiltinDeriveAttr(
@@ -951,9 +1065,11 @@ function stripRustNonSemanticTokens(tokens: readonly RustToken[]): RustToken[] |
       const header = skipVisibilityAndModifiers(j, rangeEnd);
       if (!header) return undefined;
       const { nextIdx: k, sawConst } = header;
-      const kw = tokens[k]?.kind === 'ident' ? tokens[k]!.value : undefined;
+      const nextTok = tokens[k + 1];
+      const nextIsBang = nextTok?.kind === 'punct' && nextTok.value === '!';
+      const kw = !nextIsBang && tokens[k]?.kind === 'ident' ? tokens[k]!.value : undefined;
 
-      if (kw === 'fn') {
+      if (kw === 'fn' && isPlainIdent(nextTok)) {
         const term = scanToBodyOrSemi(k + 1, rangeEnd);
         if (!term) return undefined;
         const memberEnd = term.kind === 'block' ? term.blockEnd + 1 : term.pos + 1;
@@ -963,7 +1079,7 @@ function stripRustNonSemanticTokens(tokens: readonly RustToken[]): RustToken[] |
         continue;
       }
 
-      if (kw === 'type' || (sawConst && kw !== 'fn')) {
+      if ((kw === 'type' && isPlainIdent(nextTok)) || (sawConst && kw !== 'fn' && !nextIsBang)) {
         const semiPos = scanToSemiSkippingBlocks(k, rangeEnd);
         if (semiPos < 0) return undefined;
         const memberEnd = semiPos + 1;
@@ -1025,11 +1141,18 @@ function stripRustNonSemanticTokens(tokens: readonly RustToken[]): RustToken[] |
       if (!header) return undefined;
       const { nextIdx: k, sawConst } = header;
 
-      const kw = tokens[k]?.kind === 'ident' ? tokens[k]!.value : undefined;
+      const nextTok = tokens[k + 1];
+      const nextIsBang = nextTok?.kind === 'punct' && nextTok.value === '!';
+      const rawKw = tokens[k]?.kind === 'ident' ? tokens[k]!.value : undefined;
+      const isNamedItemKw =
+        rawKw === 'mod' || rawKw === 'fn' || rawKw === 'struct' || rawKw === 'enum' || rawKw === 'trait' || rawKw === 'union';
+      const kw = isNamedItemKw
+        ? (!nextIsBang && isPlainIdent(nextTok) ? rawKw : undefined)
+        : (!nextIsBang ? rawKw : undefined);
       const isFnOrBlockItem =
         kw === 'mod' || kw === 'fn' || kw === 'impl' || kw === 'struct' || kw === 'enum' || kw === 'trait' || kw === 'union';
       const isSemiOnlyItem =
-        kw === 'use' || kw === 'static' || kw === 'type' || (sawConst && !isFnOrBlockItem);
+        kw === 'use' || kw === 'static' || kw === 'type' || (sawConst && !isFnOrBlockItem && !nextIsBang);
 
       if (collected.firstOuterAttrIsCfgTest) {
         if (!isFnOrBlockItem && !isSemiOnlyItem) return undefined;
@@ -1316,6 +1439,32 @@ function lexBraceLanguage(source: string, ext: string): string[] | undefined {
   }
 
   return tokens;
+}
+
+/**
+ * Language-specific dedicated test path classifier.
+ *
+ * Returns `true` when `relPath` unambiguously identifies a dedicated test file
+ * that is NOT compiled as production source.
+ *
+ * For Rust (`.rs`): Cargo compiles `.rs` files under any `src/` tree into the
+ * production crate (and `syncRustModuleTree` emits `pub mod` without
+ * `#[cfg(test)]`), so `.rs` files under `src/` are NEVER classified as
+ * dedicated test paths — only Cargo integration test files outside `src/`
+ * (e.g., `tests/...` or `crates/<pkg>/tests/...`).
+ */
+export function isLanguageDedicatedTestPath(relPath: string): boolean {
+  const norm = relPath.replaceAll('\\', '/').replace(/^\.\//, '');
+  const ext = extname(norm).toLowerCase();
+  if (ext === '.rs') {
+    if (/(?:^|\/)src\//.test(norm)) return false;
+    return /(?:^|\/)tests\//.test(norm);
+  }
+  if (/(?:^|\/)(?:tests|__tests__)\//.test(norm)) return true;
+  const base = norm.slice(norm.lastIndexOf('/') + 1);
+  if (/(?:_test|\.(?:test|spec))\.[^./]+$/i.test(base)) return true;
+  if (/^test_[^/]+\.py$/i.test(base)) return true;
+  return false;
 }
 
 /**

@@ -10,6 +10,7 @@ import {
   authoredChangedPaths,
   EpochContractScope,
   historicalProof,
+  isExcludableUnownedTestPath,
   openEpochScopedInputs,
   reusableHistoricalInputs,
   touchesValidationInput,
@@ -105,7 +106,7 @@ export async function validateRecoveredEpoch(
     ? await (async () => {
         const { scope } = await ensureScope();
         return semanticPostIntegrationDelta.filter(
-          p => !(isDedicatedTestPath(p) && scope.hasUnownedPath([p])),
+          p => !isExcludableUnownedTestPath(p, scope, open, state.verifiedEpochAnchor),
         );
       })()
     : [];

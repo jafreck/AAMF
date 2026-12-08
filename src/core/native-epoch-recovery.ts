@@ -71,6 +71,7 @@ export async function replayGitEpoch(checkpoint: CheckpointManager, changes: Tar
   open.gitIntegratedCommit = tip.commit;
   open.integratedTreeOid = tip.tree;
   open.historicalValidation = history;
+  delete open.sealWorkspaceTestTreeOid;
   state.acceptedWorkingTreeOid = entries.length ? tip.tree : undefined;
   await checkpoint.save(state);
   for (const receipt of open.receipts) {

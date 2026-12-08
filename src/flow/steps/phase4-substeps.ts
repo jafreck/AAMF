@@ -276,6 +276,7 @@ export async function rollbackScopeCandidate(
   if (!entry || entry.status !== 'active') return;
   await ctx.targetChanges.rollback(scopeId);
   await invalidateRolledBackTarget(ctx);
+  await ctx.checkpoint.clearSealWorkspaceTestAttestation();
   if (!options?.preserveFlowCheckpoint) {
     await ctx.checkpoint.invalidatePhase4Tasks(
       options?.preserveTaskAccounting ? [] : taskIds.length > 0 ? taskIds : entry.taskIds,
@@ -1120,6 +1121,9 @@ export async function runSealParityRecoveryAttempt(
   const treeChanged = postRecoveryTree !== preRecoveryTree;
   const reviewable = recoveryResult.extensions.structuredStatus === 'needs-review' && treeChanged;
   if ((!recoveryResult.success && !reviewable) || !treeChanged) {
+    if (treeChanged) {
+      await ctx.targetChanges.restoreSnapshotTree(preRecoveryTree);
+    }
     ctx.logger.warn(
       `Epoch ${epoch} seal parity recovery attempt ${attempt}/${maxAttempts} failed or made no target edits for ${task.id}: ${recoveryResult.error ?? 'no target tree changes'}`,
     );
