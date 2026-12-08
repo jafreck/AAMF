@@ -618,4 +618,31 @@ describe('isolated native Git migration', () => {
     expect(entries[0]?.entry.provisional?.wiringPaths).toBeUndefined();
     expect(entries[1]?.entry.provisional?.wiringPaths).toEqual(['lib.rs']);
   });
+
+  it('tolerates legacy stubContract and stubContractChecks fields on existing Git commit frames', async () => {
+    const { options, targetRoot } = await fixture();
+    const run = await NativeGitRun.open(options, false);
+    const base = await run.beginEpoch(0, 'plan');
+    const t1 = tree(targetRoot, { 'stub.rs': 'pub fn stub() {}' });
+    const legacyEntry = integration(run, base, 'stub-a', t1);
+    (legacyEntry.provisional as Record<string, unknown>).stubContract = {
+      taskId: 'stub-a',
+      originTreeOid: t1,
+    };
+    await run.integrate(base, legacyEntry);
+    const tip = (await run.currentEpoch())!;
+    const seal = await publication(run, 'phase-4-epoch-0', t1, tip);
+    (seal.epochSeal as unknown as Record<string, unknown>).stubContractChecks = {
+      'stub-a': { originTreeOid: t1 },
+    };
+    await run.publishVerified(seal);
+
+    const inspected = await NativeGitRun.inspect(options);
+    expect(inspected).toBeDefined();
+    const history = await inspected!.verifiedHistory();
+    expect(history).toHaveLength(1);
+    expect((history[0]!.epochSeal as unknown as Record<string, unknown>).stubContractChecks).toEqual({
+      'stub-a': { originTreeOid: t1 },
+    });
+  });
 });

@@ -528,6 +528,10 @@ describe('MigrationConfigSchema', () => {
       expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { captureCommand: '' } }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { timeout: 0 } }).success).toBe(false);
       expect(MigrationConfigSchema.safeParse({ ...validConfig, oracle: { unknownOption: true } }).success).toBe(false);
+      expect(MigrationConfigSchema.safeParse({
+        ...validConfig,
+        oracle: { stubContractWitnesses: { A: { program: 'verify.mjs', sha256: 'a'.repeat(64) } } },
+      }).success).toBe(false);
     });
   });
 

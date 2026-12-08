@@ -529,11 +529,6 @@ export const MigrationConfigSchema = z.object({
     differentialCommand: z.string().min(1).optional(),
     /** Optional map from compilation-unit ID to a verification command executed in target.outputPath when all tasks in that unit complete in Phase 4. */
     unitVerifyCommands: z.record(z.string().min(1), z.string().min(1)).optional(),
-    /** Trusted external compiler/consumer witnesses, keyed by [stubs] task ID. */
-    stubContractWitnesses: z.record(z.string().min(1), z.object({
-      program: z.string().min(1),
-      sha256: z.string().regex(/^[0-9a-f]{64}$/),
-    }).strict()).optional(),
     /** Timeout in ms for oracle commands (defaults to execution.commandTimeout). */
     timeout: z.number().int().min(1).optional(),
   }).strict().optional(),

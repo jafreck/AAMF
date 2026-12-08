@@ -225,25 +225,21 @@ output.outputFiles = [${JSON.stringify(unitsFile)}, ${JSON.stringify(fx.paths.st
     expect(JSON.parse(await readFile(unitsFile, 'utf8'))).toHaveLength(1);
   });
 
-  it.runIf(runProcesses)('narrows oracle and witness output grants while preserving a read-only external cwd', async () => {
+  it.runIf(runProcesses)('narrows oracle output grants while preserving a read-only external cwd', async () => {
     const fx = await fixture();
     const oracle = join(fx.paths.artifactsDir, 'oracle');
-    const checks = join(fx.paths.stateDir, 'stub-contract-verifiers');
-    const check = join(checks, 'check-unique'), witness = join(check, 'verifier.mjs');
-    for (const dir of [oracle, check]) await mkdir(dir, { recursive: true });
-    await writeFile(witness, 'pinned');
+    const otherDir = join(fx.paths.stateDir, 'other-dir');
+    for (const dir of [oracle, otherDir]) await mkdir(dir, { recursive: true });
     await writeFile(join(fx.root, 'compare.txt'), 'project');
-    await symlink(fx.policy.sourceRoot, join(checks, 'check-alias'));
-    for (const rejected of [fx.root, fx.paths.stateDir, fx.paths.artifactsDir, checks, fx.policy.gitDir, fx.policy.operatorRoot, join(checks, 'check-alias')]) {
+    for (const rejected of [fx.root, fx.paths.stateDir, fx.paths.artifactsDir, otherDir, fx.policy.gitDir, fx.policy.operatorRoot]) {
       await expect(protectNativeCommand(fx.policy, process.execPath, ['-v'], fx.worker, [rejected])).rejects.toThrow();
     }
     const code = `const fs=require('node:fs'); if(fs.readFileSync('compare.txt','utf8')!=='project')process.exit(3);
-for(const p of ${JSON.stringify([join(oracle, 'vector'), join(check, 'scratch')])}) fs.writeFileSync(p,'result');
-for(const p of ${JSON.stringify(['compare.txt', witness, fx.paths.checkpointFile, join(checks, 'sibling')])}){
+fs.writeFileSync(${JSON.stringify(join(oracle, 'vector'))},'result');
+for(const p of ${JSON.stringify(['compare.txt', fx.paths.checkpointFile, join(otherDir, 'scratch')])}){
 try{fs.openSync(p,'a');process.exit(2)}catch{} }`;
-    const cmd = await protectNativeCommand(fx.policy, process.execPath, ['-e', code], fx.worker, [oracle, check]);
+    const cmd = await protectNativeCommand(fx.policy, process.execPath, ['-e', code], fx.worker, [oracle]);
     try { await execute(cmd.command, cmd.args, { cwd: fx.root, env: cmd.env }); } finally { await cmd.cleanup(); }
-    expect(await readFile(witness, 'utf8')).toBe('pinned');
     expect(await readFile(join(oracle, 'vector'), 'utf8')).toBe('result');
   });
 

@@ -19,7 +19,6 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { isPathInsideRoot } from '../util/fs.js';
 import { getBuildOutputMarkers, getTargetExcludedDirs } from '../languages/metadata.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
-import type { StubContract } from './stub-contract.js';
 import type { NativeGitRun } from './native-git-run.js';
 import { preflightFileTransition, transitionFiles, TransitionSetupError } from './checked-tree-transition.js';
 
@@ -146,7 +145,6 @@ export interface TransactionCompletionRef {
 export interface TransactionJournalEntry {
   epochSeal?: EpochSeal;
   provisional?: {
-    stubContract?: StubContract;
     operationId?: string;
     validationPaths?: string[];
     /** Managed paths modified solely by deterministic runtime module wiring (not worker-authored). */
@@ -189,7 +187,6 @@ export interface TransactionAcceptResult {
 export interface EpochSeal {
   /** Exact managed tree on which the configured whole-workspace test suite passed. */
   workspaceRegression?: { treeOid: string; taskIds: string[] };
-  stubContractChecks?: Record<string, { originTreeOid: string; verifierSha256?: string }>;
   epochIndex: number;
   planFingerprint: string;
   integratedTreeOid: string;

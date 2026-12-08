@@ -33,7 +33,7 @@ import { TargetIndexer } from './target-indexer.js';
 import { assertFrozenExecutionSettings, confirmLegacyEpochSettings, validateEpochMetadata } from './epoch-plan-settings.js';
 import { TransitionSetupError } from './checked-tree-transition.js';
 import { checkpointProvisionalAcceptance } from './single-writer-integrator.js';
-import { checkLegacyStubSeal, validateRecoveredEpoch } from './epoch-seal.js';
+import { validateRecoveredEpoch } from './epoch-seal.js';
 import { FlowRunner, type FlowLifecycleEvent, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
 import {
   createMigrationFlow,
@@ -668,7 +668,6 @@ export class MigrationRuntime {
         const readyDag = (settings?.scheduler ?? this.config.pipeline.migration.epochs.scheduler) === 'ready-dag';
         if (this.stopAtEpochBoundary && readyDag && metadata) validateEpochMetadata(stored);
         const tasksFile = join(this.paths.artifactsPlanningDir, 'tasks-merged.json');
-        await checkLegacyStubSeal(stored, recoveredBeforeLoad.entry, tasksFile);
         await validateRecoveredEpoch(stored, recoveredBeforeLoad.entry, epoch, readyDag, {
           tasksFile, targetRoot: this.config.target.outputPath, targetChanges, customPacks: this.config.languages,
           loadUnits: () => loadCompilationUnits(flowContext),

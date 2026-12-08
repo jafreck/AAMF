@@ -28,7 +28,9 @@ const completion = z.strictObject({
   executionId: text, flowId: text, ownerPhase: index.max(8), subflowKey: text.optional(),
 }).refine(ref => ref.executionId.startsWith(`${ref.flowId}/`), 'foreign execution reference');
 const blocker = z.strictObject({ entryPoint: text, reason: text, facadeFile: text, relatedFiles: z.array(text).optional() });
-const stub = z.strictObject({
+// Legacy optional schemas retained so already-committed Git frames in paused runs
+// recorded before oracle.stubContractWitnesses was removed still validate on read.
+const legacyStubContract = z.strictObject({
   taskId: text, originTreeOid: oid, witness: z.strictObject({
     sha256, modules: z.record(text, z.record(text, text)),
   }).optional(),
@@ -47,7 +49,10 @@ const accepted = z.strictObject({
   }).optional(),
   provisional: z.strictObject({
     kind: z.enum(['task', 'repair']), epochIndex: index, planFingerprint: text, intendedTree: oid,
-    executionRefs: z.array(completion), stubContract: stub.optional(), operationId: text.optional(), repairId: text.optional(),
+    executionRefs: z.array(completion),
+    // Legacy optional field tolerated on existing Git commit frames; never written on new receipts.
+    stubContract: legacyStubContract.optional(),
+    operationId: text.optional(), repairId: text.optional(),
     validationPaths: ids.optional(), wiringPaths: ids.optional(), revalidatedReceiptIds: ids.optional(),
     historicalTaskIds: ids.optional(), deferredHistoricalTaskIds: ids.optional(),
   }).optional(),
@@ -55,6 +60,7 @@ const accepted = z.strictObject({
     epochIndex: index, planFingerprint: text, integratedTreeOid: oid, candidateTreeOid: oid,
     receipts: z.array(z.strictObject({ taskId: text, receiptId: text })), reverifiedTaskIds: ids,
     workspaceRegression: z.strictObject({ treeOid: oid, taskIds: ids }).optional(),
+    // Legacy optional field tolerated on existing Git commit frames; never written on new seals.
     stubContractChecks: z.record(text, z.strictObject({ originTreeOid: oid, verifierSha256: sha256.optional() })).optional(),
   }).optional(),
 });

@@ -1,6 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { fileExists } from '../../../src/util/fs.js';
 import { join } from 'node:path';
@@ -8,7 +7,7 @@ import pLimit from 'p-limit';
 import { FlowRunner } from '@cadre-dev/framework/flow';
 import { MigrationConfigSchema } from '../../../src/config/schema.js';
 import { CheckpointManager, computeEpochPlanFingerprint } from '../../../src/core/checkpoint.js';
-import { epochPlanSettings, stubVerifierRegistrations } from '../../../src/core/epoch-plan-settings.js';
+import { epochPlanSettings } from '../../../src/core/epoch-plan-settings.js';
 import { TargetChangeSetManager, type TransactionJournalEntry } from '../../../src/core/target-change-set.js';
 import { EpochContractScope, isExcludableUnownedTestPath } from '../../../src/core/epoch-history.js';
 import { validateRecoveredEpoch } from '../../../src/core/epoch-seal.js';
@@ -218,7 +217,6 @@ async function saveFixturePlan(ctx: MigrationFlowContext) {
   const state = ctx.checkpoint.getState();
   state.frozenEpochPlanMetadata ??= {
     version: 1, planFingerprint: computeEpochPlanFingerprint(state.frozenEpochPlan!),
-    stubVerifierRegistrationsV1: stubVerifierRegistrations(ctx.config),
     semanticSettings: epochPlanSettings(ctx.config), updatedAt: new Date().toISOString(),
   };
   await ctx.checkpoint.save(state);
@@ -238,7 +236,7 @@ type Fixture = Awaited<ReturnType<typeof createFlowContext>>;
 const apiA = 'import type { T } from "./types"; export function a(value: T): T { return value; }\n';
 const apiB = 'export const b = 2;\n';
 const typeT = 'export interface T { value: string }\n';
-async function configureStubCompiler(fx: Fixture, witnessed = true) {
+async function configureStubCompiler(fx: Fixture) {
   const tsc = join(process.cwd(), 'node_modules/typescript/bin/tsc');
   fx.config.target.language = 'typescript';
   fx.config.target.buildCommand = `"${process.execPath}" "${tsc}" -p tsconfig.json --pretty false`;
@@ -249,30 +247,6 @@ async function configureStubCompiler(fx: Fixture, witnessed = true) {
     execFileSync('git', ['add', 'tsconfig.json', 'src/types.ts'], { cwd: fx.targetDir });
     execFileSync('git', ['commit', '-qm', 'fixture compiler inputs'], { cwd: fx.targetDir });
   }
-  if (!witnessed) return;
-  // A frozen external consumer checks the actual required value export and its
-  // full structural type. Neither API names nor types are scraped from source.
-  const program = `
-    import { execFileSync } from 'node:child_process';
-    import { writeFileSync } from 'node:fs';
-    import { dirname, join } from 'node:path';
-    import { fileURLToPath } from 'node:url';
-    const dir = dirname(fileURLToPath(import.meta.url));
-    const signature = '(value: {value:string}) => {value:string}';
-    const api = join(process.cwd(), 'src/api.ts');
-    writeFileSync(join(dir, 'consumer.ts'), 'import { a } from ' + JSON.stringify(api) + ';\\n' +
-      'type Equal<X,Y> = (<T>()=>T extends X?1:2) extends (<T>()=>T extends Y?1:2) ? true : false;\\n' +
-      'import type { T as Native } from ' + JSON.stringify(join(process.cwd(), 'src/types.ts')) + ';\\n' +
-      'type Assert<T extends true> = T; type CheckSignature = Assert<Equal<typeof a, (value: Native)=>Native>>;\\n' +
-      'type CheckTransitiveType = Assert<Equal<Native,{value:string}>>;\\n');
-    writeFileSync(join(dir,'tsconfig.json'), JSON.stringify({compilerOptions:${JSON.stringify(options)},files:['consumer.ts']}));
-    try { execFileSync(process.execPath, [${JSON.stringify(tsc)}, '-p', join(dir, 'tsconfig.json'), '--pretty', 'false'], {stdio:'pipe'}); }
-    catch (err) { process.stderr.write(err.stdout || String(err)); process.exit(2); }
-    console.log(JSON.stringify({version:1,taskId:process.env.AAMF_STUB_TASK_ID,modules:{'src/api.ts':{'value:a':signature}}}));
-  `;
-  const path = join(fx.root, 'verify-A.mjs');
-  await writeFile(path, program);
-  fx.config.oracle = { stubContractWitnesses: { A: { program: path, sha256: createHash('sha256').update(program).digest('hex') } } };
 }
 
 async function planWithParent(fx: Fixture, tasks: MigrationTask[]) {
@@ -757,12 +731,12 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     expect(await readFile(join(fx.targetDir, 'src/binding.ts'), 'utf8')).toBe('old binding');
   });
 
-  it.each(['parity', 'compiled-stub-consumer'])('revalidates a prior epoch (%s) before releasing a shared-file successor, including accepted-WAL resume', { timeout: 35_000 }, async gate => {
+  it('revalidates a prior epoch (parity) before releasing a shared-file successor, including accepted-WAL resume', { timeout: 35_000 }, async () => {
     const tasks = [{ ...makeTask('A', 'src/api.ts'), compilationUnit: 'prior' },
       { ...makeTask('B', 'src/api.ts', ['A']), compilationUnit: 'next' },
       { ...makeTask('D', 'src/d.ts', ['A', 'B']), compilationUnit: 'next' }];
     let preserve = false;
-    const originalApi = gate === 'parity' ? 'A' : apiA, badApi = gate === 'parity' ? 'B' : apiB, bothApi = gate === 'parity' ? 'A+B' : apiA + apiB;
+    const originalApi = 'A', badApi = 'B', bothApi = 'A+B';
     const dispatched: string[] = [], historicalChecks: string[] = [];
     const fx = await createFlowContext({ scheduler: 'ready-dag', onLaunch: async inv => {
       if (inv.agent === 'code-migrator') {
@@ -770,7 +744,7 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
         dispatched.push(inv.workItemId);
         if (inv.workItemId === 'D') {
           expect(await readFile(join(dir, 'src/api.ts'), 'utf8')).toBe(bothApi);
-          await writeFile(join(dir, 'src/d.ts'), gate === 'parity' ? 'D' : 'import { a, b } from "./api"; export const d = a({value:String(b)});\n');
+          await writeFile(join(dir, 'src/d.ts'), 'D');
         } else await writeFile(join(dir, 'src/api.ts'), inv.workItemId === 'A' ? originalApi : preserve ? bothApi : badApi);
       } else if (inv.agent === 'parity-verifier') {
         const bytes = await readFile(join(privateDir(inv, fx.targetDir), 'src/api.ts'), 'utf8');
@@ -780,12 +754,8 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
       return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
     } });
     fx.config.pipeline.migration.epochs.levelsPerSync = 1;
-    if (gate === 'compiled-stub-consumer') {
-      tasks[0]!.name = '[stubs] A';
-      await configureStubCompiler(fx);
-    }
     const run = async () => new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
-    await expect(run()).rejects.toThrow(gate === 'parity' ? /Historical task A failed validation/ : /Compiler\/consumer witness failed for A:[\s\S]*TS2305/);
+    await expect(run()).rejects.toThrow(/Historical task A failed validation/);
     expect(fx.checkpoint.getState().frozenEpochPlan?.map(ep => ep.taskIds)).toEqual([['A'], ['B', 'D']]);
     expect(fx.checkpoint.getState().completedTasks).toEqual(['A']);
     expect(await readFile(join(fx.targetDir, 'src/api.ts'), 'utf8')).toBe(originalApi);
@@ -803,64 +773,89 @@ describe('Phase 4 opt-in ready-dag scheduler', () => {
     await resumeThroughStartup(fx, 'integrated');
     await fx.checkpoint.load(fx.config.projectName);
     expect(fx.checkpoint.getState().openEpochRecovery?.historicalValidation).toEqual({ treeOid: pending.candidateTree, taskIds: ['A'] });
-    if (gate === 'compiled-stub-consumer') {
-      const witness = fx.config.oracle!.stubContractWitnesses!.A!;
-      const saved = await readFile(witness.program);
-      await writeFile(witness.program, '// unpinned replacement');
-      await expect(run()).rejects.toThrow(/witness digest mismatch/);
-      expect(dispatched).not.toContain('D');
-      await writeFile(witness.program, saved);
-      await fx.checkpoint.load(fx.config.projectName);
-      const stopAtSeal = vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (...args) => {
-        const result = await accept(...args);
-        if (args[0] === 'phase-4-epoch-1') throw new Error('crash after witnessed final seal');
-        return result;
-      });
-      try { await expect(run()).rejects.toThrow('crash after witnessed final seal'); } finally { stopAtSeal.mockRestore(); }
-      const seal = (await fx.targetChanges.inspectPending())!;
-      const dir = join(fx.ctx.paths.stateDir, 'transaction-journal'), path = join(dir, (await readdir(dir))[0]!);
-      expect(seal.epochSeal?.stubContractChecks?.A?.verifierSha256).toBe(witness.sha256);
-      await writeFile(path, JSON.stringify({ ...seal, epochSeal: { ...seal.epochSeal, stubContractChecks: undefined } }));
-      await expect(resumeThroughStartup(fx, 'integrated')).rejects.toThrow(/Legacy seal has no compiler\/consumer proof/);
-      expect(gitCommitCount(fx.targetDir)).toBe(3);
-      await writeFile(path, JSON.stringify(seal));
-      expect((await resumeThroughStartup(fx, 'integrated')).status).toBe('completed');
-    } else expect((await run()).status).toBe('completed');
+    expect((await run()).status).toBe('completed');
     expect(dispatched).toEqual(['A', 'B', 'B', 'D']);
-    if (gate === 'parity') {
-      expect(historicalChecks).toContain('B');
-      expect(historicalChecks).toContain('A+B');
-    } else expect(historicalChecks).toEqual([]);
-    expect(gitCommitCount(fx.targetDir)).toBe(gate === 'parity' ? 3 : 4);
+    expect(historicalChecks).toContain('B');
+    expect(historicalChecks).toContain('A+B');
+    expect(gitCommitCount(fx.targetDir)).toBe(3);
   });
 
-  it.each(['missing-import', 'changed-dependency-type', 'unwitnessed', 'unchanged'] as const)('protects historical stub compile inputs and signatures: %s', { timeout: 25_000 }, async variant => {
-    const tasks = [{ ...makeTask('A', 'src/api.ts'), name: '[stubs] A', compilationUnit: 'prior' },
-      { ...makeTask('B', 'src/types.ts', ['A']), compilationUnit: 'next' },
-      { ...makeTask('D', 'src/d.ts', ['A', 'B']), compilationUnit: 'next' }];
+  it('verifies [stubs] tasks across changed trees, post-integration test edits, and subsequent epochs via buildCommand without parity-verifier', { timeout: 30_000 }, async () => {
+    const tasks = [
+      { ...makeTask('A', 'src/api.ts'), name: '[stubs] A', compilationUnit: 'prior' },
+      { ...makeTask('B', 'src/api.ts', ['A']), compilationUnit: 'next' },
+      { ...makeTask('D', 'src/d.ts', ['A', 'B']), compilationUnit: 'next' },
+    ];
     const dispatched: string[] = [];
-    const fx = await createFlowContext({ scheduler: 'ready-dag', gitEnabled: false, onLaunch: async inv => {
-      if (inv.agent === 'code-migrator') {
-        const dir = privateDir(inv, fx.targetDir); dispatched.push(inv.workItemId);
-        if (inv.workItemId === 'A') await writeFile(join(dir, 'src/api.ts'), apiA);
-        if (inv.workItemId === 'B' && variant !== 'unchanged') await writeFile(join(dir, 'src/types.ts'),
-          variant === 'changed-dependency-type' ? 'export interface T { value: number }' : 'export interface U { value: string }');
-      }
-      return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
-    } });
+    const parityChecked: string[] = [];
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          dispatched.push(inv.workItemId);
+          if (inv.workItemId === 'A') await writeFile(join(dir, 'src/api.ts'), apiA);
+          else if (inv.workItemId === 'B') await writeFile(join(dir, 'src/api.ts'), apiA + apiB);
+          else if (inv.workItemId === 'D') await writeFile(join(dir, 'src/d.ts'), 'import { a, b } from "./api"; export const d = a({ value: String(b) });\n');
+        } else if (inv.agent === 'parity-verifier') {
+          parityChecked.push(inv.workItemId);
+          return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+        } else if (inv.agent === 'test-writer') {
+          // Simulate post-integration test edits changing candidateTreeOid before epoch seal.
+          await writeFile(join(fx.targetDir, 'src/api.test.ts'), 'import { a } from "./api"; export const ok = a({ value: "hi" });\n');
+          return makeSuccessAgentResult(inv, { status: 'completed', testsWritten: ['src/api.test.ts'], summary: 'ok' });
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', summary: 'ok' });
+      },
+    });
     fx.config.pipeline.migration.epochs.levelsPerSync = 1;
-    await configureStubCompiler(fx, variant === 'missing-import' || variant === 'changed-dependency-type');
-    const run = new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
-    if (variant === 'unchanged') {
-      expect((await run).status).toBe('completed');
-      expect(dispatched).toEqual(['A', 'B', 'D']);
-    } else {
-      await expect(run).rejects.toThrow(variant === 'unwitnessed' ? /No matching pinned signature witness.*historical stub A/ :
-        variant === 'missing-import' ? /Historical task A failed validation:[\s\S]*TS2305/ : /Compiler\/consumer witness failed for A:[\s\S]*TS2344/);
-      expect(dispatched).toEqual(['A', 'B']);
-      expect(fx.checkpoint.getState().completedTasks).toEqual(['A']);
-      expect(await readFile(join(fx.targetDir, 'src/types.ts'), 'utf8')).toBe(typeT);
+    await configureStubCompiler(fx);
+    const accept = fx.targetChanges.accept.bind(fx.targetChanges);
+    const stopAtSeal = vi.spyOn(fx.targetChanges, 'accept').mockImplementation(async (...args) => {
+      const result = await accept(...args);
+      if (args[0] === 'phase-4-epoch-1') throw new Error('crash after epoch-1 seal');
+      return result;
+    });
+    const run = async () => new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
+    try {
+      await expect(run()).rejects.toThrow('crash after epoch-1 seal');
+    } finally {
+      stopAtSeal.mockRestore();
     }
+    expect((await resumeThroughStartup(fx, 'integrated')).status).toBe('completed');
+    await fx.checkpoint.load(fx.config.projectName);
+    expect(dispatched).toEqual(['A', 'B', 'D']);
+    expect(parityChecked).not.toContain('A');
+    expect(fx.checkpoint.getState().completedTasks).toEqual(['A', 'B', 'D']);
+  });
+
+  it('fails closed for a [stubs] task when buildCommand fails on a changed tree', { timeout: 25_000 }, async () => {
+    const tasks = [
+      { ...makeTask('A', 'src/api.ts'), name: '[stubs] A', compilationUnit: 'prior' },
+      { ...makeTask('B', 'src/types.ts', ['A']), compilationUnit: 'next' },
+      { ...makeTask('D', 'src/d.ts', ['A', 'B']), compilationUnit: 'next' },
+    ];
+    const dispatched: string[] = [];
+    const fx = await createFlowContext({
+      scheduler: 'ready-dag',
+      gitEnabled: false,
+      onLaunch: async inv => {
+        if (inv.agent === 'code-migrator') {
+          const dir = privateDir(inv, fx.targetDir);
+          dispatched.push(inv.workItemId);
+          if (inv.workItemId === 'A') await writeFile(join(dir, 'src/api.ts'), apiA);
+          if (inv.workItemId === 'B') await writeFile(join(dir, 'src/types.ts'), 'export interface U { value: string }\n');
+        }
+        return makeSuccessAgentResult(inv, { status: 'completed', parity: 'pass', issues: [], summary: 'ok' });
+      },
+    });
+    fx.config.pipeline.migration.epochs.levelsPerSync = 1;
+    await configureStubCompiler(fx);
+    const run = new FlowRunner<MigrationFlowContext>().run(await planWithParent(fx, tasks), fx.ctx, computePhase4RunnerOptions(fx.ctx));
+    await expect(run).rejects.toThrow(/Historical task A failed validation|build failed/i);
+    expect(dispatched).toEqual(['A', 'B']);
+    expect(fx.checkpoint.getState().completedTasks).toEqual(['A']);
+    expect(await readFile(join(fx.targetDir, 'src/types.ts'), 'utf8')).toBe(typeT);
   });
 
   it('recovers only the validated closure set after planner binding, quarantine and a crash following final WAL acceptance', { timeout: 20_000 }, async () => {

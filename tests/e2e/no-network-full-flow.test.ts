@@ -460,7 +460,7 @@ describe('deterministic no-network full flow', () => {
     expect(resumed.invocations).toEqual([]);
     const adopted = JSON.parse(await readFile(paths.checkpointFile, 'utf8')) as CheckpointState;
     expect(adopted.frozenEpochPlanMetadata?.semanticSettings).toEqual(original.frozenEpochPlanMetadata?.semanticSettings);
-    expect(adopted.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toEqual({});
+    expect(adopted.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toBeUndefined();
     expect(adopted.subflowCheckpoints!['phase-4']!.snapshot.completedExecutionIds).toEqual(ids);
     expect(adopted.completedTasks).toEqual(taskIds);
     expect(adopted.verifiedEpochAnchor).toEqual(original.verifiedEpochAnchor);
@@ -468,26 +468,15 @@ describe('deterministic no-network full flow', () => {
     expect(resumed.invocations).toEqual([]);
   });
 
-  it('freezes stub witnesses before the first receipt and enforces them on ordinary resume', { timeout: 60_000 }, async () => {
+  it('runs ready-DAG [stubs] tasks without stubContractWitnesses and resumes cleanly from legacy checkpoint metadata', { timeout: 60_000 }, async () => {
     const fixture = await createFixture({ executionMode: 'sync-epoch' });
     const config = structuredClone(await loadConfig(fixture.configPath));
     config.pipeline.migration.epochs.scheduler = 'ready-dag';
     config.pipeline.migration.epochs.levelsPerSync = 3;
-    const source = `
-      import { resolve } from 'node:path';
-      import { pathToFileURL } from 'node:url';
-      const id = process.env.AAMF_STUB_TASK_ID, [file] = JSON.parse(process.env.AAMF_STUB_MODULES);
-      if ((await import(pathToFileURL(resolve(file)).href))[id] !== true) throw Error('missing required export ' + id);
-      console.log(JSON.stringify({version:1,taskId:id,modules:{[file]:{[id]:'true'}}}));
-    `;
-    const program = join(fixture.root, 'verify.mjs');
-    await writeFile(program, source);
-    const registration = { program, sha256: createHash('sha256').update(source).digest('hex') };
-    config.oracle = { stubContractWitnesses: { A: registration, D: registration } };
     const configure = () => writeFile(fixture.configPath, JSON.stringify(config));
-    const run = async (launcher: ScriptedAgentLauncher, phase: number, resume = true, confirmLegacySettings = false) => {
+    const run = async (launcher: ScriptedAgentLauncher, phase: number, resume = true) => {
       const runtime = new MigrationRuntime({ createAgentLauncher: () => launcher });
-      await runtime.initialize({ configPath: fixture.configPath, phase, resume, confirmLegacySettings, silentConsole: true });
+      await runtime.initialize({ configPath: fixture.configPath, phase, resume, silentConsole: true });
       return runtime.run();
     };
     await configure();
@@ -504,55 +493,24 @@ describe('deterministic no-network full flow', () => {
     expect(first.invocations).toEqual([]);
     const frozen = readCheckpoint();
     expect(frozen.verifiedEpochAnchor?.epochIndex).toBe(-1);
-    expect(frozen.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toEqual({ A: registration.sha256, D: registration.sha256 });
-    expect(frozen.openEpochRecovery).toBeUndefined();
+    expect(frozen.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toBeUndefined();
 
-    for (const replacement of [undefined, { ...registration, sha256: '1'.repeat(64) }]) {
-      config.oracle.stubContractWitnesses = { D: registration, ...(replacement ? { A: replacement } : {}) };
-      await configure();
-      const refused = new ScriptedAgentLauncher();
-      await expect(run(refused, 4)).rejects.toThrow(/stubVerifierFingerprintV1/);
-      expect(refused.invocations).toEqual([]);
-      expect(readCheckpoint().completedTasks).toEqual([]);
-      expect(readCheckpoint().openEpochRecovery).toBeUndefined();
-    }
+    // Simulate a persisted checkpoint from an earlier version carrying legacy stub verifier fields.
+    const legacyStubDigest = createHash('sha256').update(JSON.stringify(['aamf-stub-verifiers-v1', []])).digest('hex');
+    const legacyCheckpoint = structuredClone(frozen);
+    legacyCheckpoint.frozenEpochPlanMetadata!.stubVerifierRegistrationsV1 = {};
+    (legacyCheckpoint.frozenEpochPlanMetadata!.semanticSettings as Record<string, unknown>).stubVerifierFingerprintV1 = legacyStubDigest;
+    await writeFile(paths.checkpointFile, JSON.stringify(legacyCheckpoint));
 
-    // A legacy frozen plan recorded command settings but not the witness map.
-    // The operator's current registration cannot authenticate that missing history.
-    const primary = await readFile(paths.checkpointFile);
-    const legacy = readCheckpoint().frozenEpochPlanMetadata!;
-    Reflect.deleteProperty(legacy, 'stubVerifierRegistrationsV1');
-    Reflect.deleteProperty(legacy.semanticSettings, 'stubVerifierFingerprintV1');
-    legacy.semanticSettings.validationFingerprint = createHash('sha256').update(JSON.stringify([null, null, null, null, null, null, []])).digest('hex');
-    await writeFile(paths.checkpointFile, JSON.stringify({ ...frozen, frozenEpochPlanMetadata: legacy }));
-    const unproven = new ScriptedAgentLauncher();
-    await expect(run(unproven, 4)).rejects.toThrow(/lacks a proven stub verifier registration/);
-    await expect(run(unproven, 4, true, true)).rejects.toThrow(/Cannot attest missing ready-DAG/);
-    expect(unproven.invocations).toEqual([]);
-    const legacyCutover = new MigrationRuntime();
-    await legacyCutover.initialize({ configPath: fixture.configPath, stateOnly: true, silentConsole: true });
-    expect(await legacyCutover.previewEpochCutover()).toMatchObject({ safe: true, cutoverFromEpoch: 0, preservedPrefix: [] });
-    await writeFile(paths.checkpointFile, primary);
-
-    const moved = join(fixture.root, 'same-verifier.mjs');
-    await writeFile(moved, source);
-    config.oracle.stubContractWitnesses = { D: registration, A: { ...registration, program: moved } };
-    await configure();
     const dispatched: string[] = [];
     const resumed = new ScriptedAgentLauncher({ fail: inv => {
-      if (inv.agent === 'code-migrator') {
-        dispatched.push(inv.workItemId);
-        if (inv.workItemId === 'D') {
-          const receipt = readCheckpoint().openEpochRecovery?.receipts.find(r => r.taskIds.includes('A'));
-          expect(receipt?.stubContract?.witness).toMatchObject({ sha256: registration.sha256, modules: { 'A.ts': { A: 'true' } } });
-        }
-      }
+      if (inv.agent === 'code-migrator') dispatched.push(inv.workItemId);
       return undefined;
     } });
     const result = await run(resumed, 4);
     expect(result.success, JSON.stringify(result.phases)).toBe(true);
     expect(dispatched).toEqual(['A', 'D']);
-    expect(readCheckpoint().verifiedEpochAnchor?.stubContracts?.D?.witness?.sha256).toBe(registration.sha256);
+    expect(readCheckpoint().completedTasks).toEqual(['A', 'D']);
   });
 
   it.each(['per-task', 'sync-epoch'] as const)(

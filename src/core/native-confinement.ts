@@ -687,13 +687,7 @@ export async function protectNativeCommand(
   for (const dir of new Set(extraOutputDirs)) {
     requireSafe(dir === await canonicalDir(dir), `symlinked output directory: ${dir}`);
     await assertGrantLocation(validated, dir);
-    if (dir !== oracle) {
-      requireSafe(dirname(dir) === join(validated.stateDir, 'stub-contract-verifiers') &&
-        /^check-[A-Za-z0-9_-]+$/.test(basename(dir)) && !grants.readOnlyFiles.length, `unexpected command output directory: ${dir}`);
-      const witness = join(dir, 'verifier.mjs');
-      requireSafe((await lstat(witness)).isFile(), `missing pinned verifier: ${witness}`);
-      grants.readOnlyFiles.push(witness);
-    }
+    requireSafe(dir === oracle, `unexpected command output directory: ${dir}`);
     grants.writeDirs.push(dir);
   }
   // Operator commands may use project-relative comparison scripts. Never turn
@@ -712,8 +706,8 @@ export async function protectNativeCommand(
   try {
     // Drop ambient credentials even if the calling process API merges env.
     // Only public runtime paths/IDs are transferred; provider tokens never enter command children.
-    const inputs = ['AAMF_SOURCE_PATH', 'AAMF_TARGET_PATH', 'AAMF_ORACLE_DIR', 'AAMF_UNIT_ID', 'AAMF_STUB_TASK_ID',
-      'AAMF_STUB_MODULES', 'AAMF_PROJECT_NAME', 'AAMF_TARGET_LANGUAGE', 'AAMF_COMPILATION_UNITS_FILE'];
+    const inputs = ['AAMF_SOURCE_PATH', 'AAMF_TARGET_PATH', 'AAMF_ORACLE_DIR', 'AAMF_UNIT_ID',
+      'AAMF_PROJECT_NAME', 'AAMF_TARGET_LANGUAGE', 'AAMF_COMPILATION_UNITS_FILE'];
     const base = Object.entries(wrapped.env).map(([k, v]) => quote(`${k}=${v!}`)).join(' ');
     const script = ['#!/bin/sh -p', `set -- ${[wrapped.command, ...wrapped.args].map(quote).join(' ')} "$@"`,
       ...inputs.map(k => `if [ "\${${k}+x}" = x ]; then set -- "${k}=$${k}" "$@"; fi`),

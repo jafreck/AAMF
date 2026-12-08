@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { MigrationRuntime } from '../../src/core/runtime.js';
 import { loadConfig } from '../../src/config/loader.js';
 import { MigrationPolicySchema } from '../../src/config/schema.js';
-import { assertFrozenExecutionSettings, epochPlanSettings, stubVerifierRegistrations } from '../../src/core/epoch-plan-settings.js';
+import { assertFrozenExecutionSettings, epochPlanSettings } from '../../src/core/epoch-plan-settings.js';
 import {
   CheckpointManager,
   computeEpochPlanFingerprint,
@@ -180,7 +180,6 @@ async function setupCutoverFixture(options: {
     st.frozenEpochPlanMetadata = {
       version: 1,
       planFingerprint: initialFp,
-      stubVerifierRegistrationsV1: {},
       semanticSettings: {
         ...epochPlanSettings(await loadConfig(configPath)),
         scheduler: 'staged',
@@ -423,39 +422,29 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
     expect(() => assertFrozenExecutionSettings({ ...config, languages: { rust: { excludedDirs: ['artifacts'] } } }, state)).toThrow(/validationFingerprint/);
   });
 
-  it('changes verifier registrations only for untouched tasks, preserving historical contract evidence', async () => {
+  it('tolerates legacy stubVerifierRegistrationsV1 and stubVerifierFingerprintV1 in already-persisted checkpoints', async () => {
     const fx = await setupCutoverFixture({});
     const config = structuredClone(await loadConfig(fx.configPath));
-    const prior = { program: 'prior.mjs', sha256: '1'.repeat(64) }, next = { program: 'next.mjs', sha256: '2'.repeat(64) };
-    config.oracle = { stubContractWitnesses: { t0: prior, t1: prior } };
-    const st = fx.checkpoint.getState(), meta = st.frozenEpochPlanMetadata!;
-    meta.semanticSettings = epochPlanSettings(config);
-    meta.stubVerifierRegistrationsV1 = stubVerifierRegistrations(config);
-    const historical = { taskId: 't0', originTreeOid: fx.verifiedTreeOid, witness: { sha256: prior.sha256, modules: { 'src/t0.rs': { f: 'fn()' } } } };
-    st.verifiedEpochAnchor!.stubContracts = { t0: historical };
-    await fx.checkpoint.save(st);
-    const rt = new MigrationRuntime();
-    const preview = async () => {
-      await writeFile(fx.configPath, JSON.stringify(config));
-      await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
-      return rt.previewEpochCutover();
+    const st = fx.checkpoint.getState();
+    const meta = st.frozenEpochPlanMetadata!;
+    const legacyStubDigest = createHash('sha256').update(JSON.stringify(['aamf-stub-verifiers-v1', []])).digest('hex');
+    meta.semanticSettings = {
+      ...epochPlanSettings(config),
+      ...({ stubVerifierFingerprintV1: legacyStubDigest } as Record<string, unknown>),
     };
-    for (const changedPrefix of [undefined, next]) {
-      config.oracle.stubContractWitnesses = { ...(changedPrefix ? { t0: changedPrefix } : {}), t1: next };
-      expect((await preview()).blockingReasons.join()).toMatch(/t0 outside the untouched suffix/);
-      await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
-    }
-    config.oracle.stubContractWitnesses = { t1: next, t0: prior };
-    expect((await preview()).safe).toBe(true);
+    meta.stubVerifierRegistrationsV1 = {};
+    await fx.checkpoint.save(st);
+
+    expect(() => assertFrozenExecutionSettings(config, st)).not.toThrow();
+
+    const rt = new MigrationRuntime();
+    await writeFile(fx.configPath, JSON.stringify(config));
+    await rt.initialize({ configPath: fx.configPath, stateOnly: true, silentConsole: true });
+    expect((await rt.previewEpochCutover()).safe).toBe(true);
     expect((await rt.applyEpochCutover()).applied).toBe(true);
     const joined = (await fx.checkpoint.inspectPrimary())!;
-    expect(joined.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toEqual({ t0: prior.sha256, t1: next.sha256 });
+    expect(joined.frozenEpochPlanMetadata?.stubVerifierRegistrationsV1).toBeUndefined();
     expect(joined.frozenEpochPlanMetadata?.prefixSettings?.[0]).toEqual(meta.semanticSettings);
-    expect(joined.verifiedEpochAnchor?.stubContracts?.t0).toEqual(historical);
-    delete joined.verifiedEpochAnchor!.stubContracts!.t0!.witness;
-    await fx.checkpoint.save(joined);
-    expect((await rt.previewEpochCutover()).blockingReasons.join()).toMatch(/Recorded verifier for t0 differs from its historical contract/);
-    await expect(rt.applyEpochCutover()).rejects.toThrow(UnsafeEpochCutoverError);
   });
 
   it.each(['anchor fingerprint', 'metadata fingerprint', 'target identity', 'branch', 'HEAD', 'missing commit proof'])(
@@ -630,11 +619,14 @@ describe('Phase 4 explicit safe suffix epoch cutover', () => {
         [],
       ]))
       .digest('hex');
+    const expectedEmptyStubDigest = createHash('sha256')
+      .update(JSON.stringify(['aamf-stub-verifiers-v1', []]))
+      .digest('hex');
     const expectedValidationFp = createHash('sha256')
       .update(JSON.stringify([
         'aamf-epoch-validation-v2',
         expectedLegacyCommandFp,
-        baseSettings.stubVerifierFingerprintV1,
+        expectedEmptyStubDigest,
       ]))
       .digest('hex');
     expect(baseSettings.validationFingerprint).toBe(expectedValidationFp);

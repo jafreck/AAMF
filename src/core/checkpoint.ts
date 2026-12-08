@@ -12,7 +12,6 @@ import {
   nodeIdToPhase as defaultNodeIdToPhase,
 } from '../flow/phase-registry.js';
 import type { TargetGitFingerprint, TransactionCompletionRef } from './target-change-set.js';
-import type { StubContract } from './stub-contract.js';
 import type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
 export type { EpochPlanSemanticSettings } from './epoch-plan-settings.js';
 
@@ -97,8 +96,8 @@ export interface FrozenEpochPlanMetadata {
   version: number;
   planFingerprint: string;
   semanticSettings: EpochPlanSemanticSettings;
-  /** Serialized once for the joined plan; prefix registrations cannot be changed by a suffix cutover. */
-  stubVerifierRegistrationsV1: Record<string, string>;
+  /** Legacy optional field tolerated when loading already-persisted checkpoints. */
+  stubVerifierRegistrationsV1?: Record<string, string>;
   prefixSettings?: EpochPlanSemanticSettings[];
   cutoverFromEpoch?: number;
   updatedAt: string;
@@ -116,7 +115,6 @@ export type ResumeMode = 'integrated' | 'epoch';
 export interface IntegratedReceipt {
   /** Authoritative private integration commit when using the target Git object store. */
   gitCommit?: string;
-  stubContract?: StubContract;
   /** Unique receipt ID (e.g. batch scopeId or task integration ID). */
   receiptId: string;
   /** Kind of integrated unit ('batch' in staged mode; 'task' in isolated/ready-dag mode). */
@@ -153,7 +151,6 @@ export interface IntegratedReceipt {
 
 /** Pinned verified epoch baseline anchor (Phase 4 entry = epochIndex -1, or last verified epoch >= 0). */
 export interface VerifiedEpochAnchor {
-  stubContracts?: Record<string, StubContract>;
   /** Complete, observed validation inputs only; absent entries have unknown reads. */
   validationInputs?: Record<string, { treeOid: string; paths: string[] }>;
   /** -1 = Phase 4 entry before epoch 0; >= 0 = last fully verified and finalized epoch index. */
@@ -1134,12 +1131,9 @@ export class CheckpointManager {
   /** Record or advance the pinned verified Phase 4 epoch baseline and clear open-epoch recovery state. */
   async recordVerifiedEpochAnchor(anchor: VerifiedEpochAnchor): Promise<void> {
     const state = this.getState();
-    const stubs = anchor.epochIndex < 0 ? {} : { ...state.verifiedEpochAnchor?.stubContracts, ...anchor.stubContracts };
     const inputs = new Map(Object.entries(anchor.epochIndex < 0 ? {} : state.verifiedEpochAnchor?.validationInputs ?? {}));
     if (state.openEpochRecovery?.epochIndex === anchor.epochIndex) {
       for (const receipt of state.openEpochRecovery.receipts) {
-        const proof = receipt.stubContract;
-        if (proof && !receipt.stale && receipt.taskIds.includes(proof.taskId) && state.completedTasks.includes(proof.taskId)) stubs[proof.taskId] = proof;
         if (receipt.kind === 'task' && !receipt.stale && receipt.validationPaths && receipt.validatedTreeOid) {
           for (const id of receipt.taskIds) if (state.completedTasks.includes(id)) {
             inputs.set(id, { treeOid: receipt.validatedTreeOid, paths: [...receipt.validationPaths] });
@@ -1149,7 +1143,6 @@ export class CheckpointManager {
     }
     state.verifiedEpochAnchor = {
       ...anchor,
-      ...(Object.keys(stubs).length ? { stubContracts: stubs } : {}),
       ...(inputs.size ? { validationInputs: Object.fromEntries(inputs) } : {}),
       ...(anchor.gitFingerprint ? { gitFingerprint: { ...anchor.gitFingerprint } } : {}),
     };

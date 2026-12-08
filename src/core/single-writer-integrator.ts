@@ -14,7 +14,6 @@ import {
   touchesValidationInput,
   type EpochContractScope,
 } from './epoch-history.js';
-import type { StubContract } from './stub-contract.js';
 import {
   RecoveryAnchorIntegrityError,
   isPathInsideRoot,
@@ -62,7 +61,6 @@ export interface PriorRevalidationContext {
 
 export interface IntegrationCandidate {
   signal?: AbortSignal;
-  stubContract?: StubContract;
   taskId: string;
   epochIndex: number;
   planFingerprint: string;
@@ -197,7 +195,6 @@ export function provisionalReceipt(entry: TransactionJournalEntry, intent: NonNu
     taskIds: intent.kind === 'task' ? entry.taskIds : [], executionRefs: intent.kind === 'task' ? intent.executionRefs : [],
     recordedAt: entry.createdAt,
     ...(gitCommit ? { gitCommit } : {}),
-    ...(intent.stubContract ? { stubContract: intent.stubContract } : {}),
     ...(intent.kind === 'task' ? { validationPaths: intent.validationPaths, validatedTreeOid: intent.intendedTree } : {}),
   };
 }
@@ -748,7 +745,6 @@ export class SingleWriterIntegrator {
       ...(wiringPaths.length ? { wiringPaths } : {}),
       revalidatedReceiptIds: prior.map(r => r.receiptId),
       historicalTaskIds: proven, ...(deferred.length ? { deferredHistoricalTaskIds: deferred } : {}),
-      ...(candidate.stubContract ? { stubContract: candidate.stubContract } : {}),
     };
     return { status: 'prepared', intent, revalidated };
   }

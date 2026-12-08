@@ -38,7 +38,6 @@ import {
   reusableHistoricalInputs,
   touchesValidationInput,
 } from '../../core/epoch-history.js';
-import { captureStubContract, preservesStubContract, type StubContract } from '../../core/stub-contract.js';
 import { RecoveryAnchorIntegrityError, type EpochSeal } from '../../core/target-change-set.js';
 import { runUnitOracleVerifyWithRecovery } from '../../core/oracle.js';
 import { resolveTargetLanguagePack, syncTargetModuleTree } from '../../languages/index.js';
@@ -1041,56 +1040,52 @@ export function buildSyncEpochFlow(
       return t.ok;
     } finally { await ws.cleanup(); }
   };
-  const checkedContracts = new Map<string, Promise<boolean>>();
   const historicalParity = new Map<string, { tree: string; result: Promise<boolean> }>();
-  const stubOrigin = (flow: MigrationFlowContext, task: MigrationTask): StubContract | undefined => {
+  const stubOriginTree = (flow: MigrationFlowContext, task: MigrationTask): string | undefined => {
     const state = flow.checkpoint.getState();
     const receipt = state.openEpochRecovery?.receipts.find(r => r.kind === 'task' && !r.stale && r.taskIds.includes(task.id));
-    if (receipt) return receipt.stubContract ?? { taskId: task.id, originTreeOid: receipt.integratedTreeOid };
+    if (receipt) return receipt.validatedTreeOid ?? receipt.integratedTreeOid;
     const anchor = state.verifiedEpochAnchor;
-    if (anchor?.stubContracts?.[task.id]) return anchor.stubContracts[task.id];
-    // A legacy anchor certifies its actual boundary only; never infer a
-    // historical interface from a subsequent successful whole-project build.
-    if (anchor && state.frozenEpochPlan?.find(e => e.taskIds.includes(task.id))?.index === anchor.epochIndex) {
-      return { taskId: task.id, originTreeOid: anchor.treeOid };
-    }
+    if (anchor && state.completedTasks.includes(task.id)) return anchor.treeOid;
     return undefined;
+  };
+  const verifyStubTaskOnTree = async (
+    flow: MigrationFlowContext,
+    task: MigrationTask,
+    tree: string,
+    signal: AbortSignal,
+    originTree?: string,
+    checkDir?: string,
+  ): Promise<boolean> => {
+    if ((originTree ?? stubOriginTree(flow, task)) === tree) return true;
+    const kind: 'build' | 'test' | undefined = flow.config.target.buildCommand
+      ? 'build'
+      : flow.config.target.testCommand
+        ? 'test'
+        : undefined;
+    if (!kind) return true;
+    const command = kind === 'build' ? flow.config.target.buildCommand! : flow.config.target.testCommand!;
+    const cached = verifiedTreeCommands.get(`${tree}\0${kind}\0${command}`);
+    if (cached) return (await cached).ok;
+    if (checkDir) {
+      return (await verifyPinnedCommandMemoized(flow, tree, checkDir, task.id, signal, kind)).ok;
+    }
+    const ws = await workspaceManager!.createWorkspace(task.id, tree);
+    try {
+      return (await verifyPinnedCommandMemoized(flow, tree, ws.targetDir, task.id, signal, kind)).ok;
+    } finally {
+      await ws.cleanup();
+    }
   };
   const verifyTaskOnTree = async (
     flow: MigrationFlowContext,
     task: MigrationTask,
     tree: string,
     signal: AbortSignal,
-    initialStub?: StubContract,
     regressionScope?: PrivateParityRegressionScope,
   ) => {
     if (isStubsTask(task)) {
-      const origin = initialStub ?? stubOrigin(flow, task);
-      const registered = flow.config.oracle?.stubContractWitnesses?.[task.id]?.sha256;
-      if (origin && origin.witness?.sha256 !== registered) {
-        throw new RecoveryAnchorIntegrityError(`Historical stub ${task.id} has no matching proof for its frozen verifier registration; restore its original witnessed checkpoint.`);
-      }
-      if (origin?.originTreeOid === tree) return true;
-      if (!origin?.witness) {
-        throw new RecoveryAnchorIntegrityError(`No matching pinned signature witness for historical stub ${task.id} on a changed tree. ` +
-          'Preserve the original verified tree, configure oracle.stubContractWitnesses before verifying the stub, or use staged scheduling at a verified boundary.');
-      }
-      const key = JSON.stringify([task.id, origin.originTreeOid, origin.witness.sha256, tree]);
-      let proof = checkedContracts.get(key);
-      if (!proof) {
-        proof = (async () => {
-          const ws = await workspaceManager!.createWorkspace(task.id, tree);
-          try {
-            if (flow.config.target.buildCommand) {
-              const build = await verifyPinnedCommandMemoized(flow, tree, ws.targetDir, task.id, signal, 'build');
-              if (!build.ok) throw new RecoveryAnchorIntegrityError(`Historical task ${task.id} failed validation: ${build.error}`);
-            }
-            return preservesStubContract(origin, await captureStubContract(flow, task, ws, tree, signal));
-          } finally { await ws.cleanup(); }
-        })();
-        checkedContracts.set(key, proof);
-      }
-      return proof;
+      return verifyStubTaskOnTree(flow, task, tree, signal);
     }
     const workspace = await workspaceManager!.createWorkspace(task.id, tree);
     try {
@@ -1139,7 +1134,7 @@ export function buildSyncEpochFlow(
     const cached = historicalParity.get(task.id);
     if (cached?.tree === tree) return cached.result;
     assertBudgetAvailable(flow, PHASE.MIGRATION, 'Iterative Migration', `revalidating ${task.id}`);
-    const result = verifyTaskOnTree(flow, task, tree, signal, undefined, regressionScope);
+    const result = verifyTaskOnTree(flow, task, tree, signal, regressionScope);
     historicalParity.set(task.id, { tree, result });
     const forget = () => { if (historicalParity.get(task.id)?.result === result) historicalParity.delete(task.id); };
     void result.then(passed => { if (!passed) forget(); }, forget);
@@ -1494,7 +1489,7 @@ export function buildSyncEpochFlow(
           );
           if (!receipt || receipt.validatedTreeOid === tree) continue;
           if (isStubsTask(dep)) {
-            if (!await verifyTaskOnTree(flow, dep, tree, flow.signal, receipt.stubContract)) {
+            if (!await verifyStubTaskOnTree(flow, dep, tree, flow.signal, receipt.validatedTreeOid ?? receipt.integratedTreeOid)) {
               throw new RecoveryAnchorIntegrityError(`Cannot release ${task.id}: prerequisite ${id} failed validation on its worker base.`);
             }
             continue;
@@ -1838,7 +1833,6 @@ export function buildSyncEpochFlow(
                   await native.saveTask(tip, task.id, workerOnlyCandidateTreeOid, verifiedContextHash, migration?.ownershipBlocker);
                 }
 
-                const stubContract = isStubsTask(task) ? await captureStubContract(c.context, task, ws, verifiedWorkerTreeOid, c.signal) : undefined;
                 const deterministicBuildFailureIds = new Set<string>();
                 const outcome = await singleWriter!.integrate({
                   signal: c.signal,
@@ -1850,7 +1844,6 @@ export function buildSyncEpochFlow(
                   rebasedGeneration: Boolean(restored && saved?.baseTree !== baseTreeOid),
                   candidateTreeOid: workerOnlyCandidateTreeOid,
                   verifiedWorkerTreeOid,
-                  stubContract,
                   // Never pass a pretend read set: any concurrent sibling drift from baseTreeOid
                   // MUST trigger real combined-tree revalidation below.
                   ownership: {
@@ -1863,7 +1856,12 @@ export function buildSyncEpochFlow(
                   revalidateHistoricalTask: async (id, tree, priorTreeOid, priorCtx?: PriorRevalidationContext) => {
                     const historical = taskById.get(id);
                     if (!historical) throw new Error(`Historical task ${id} has no frozen task definition; restore the matching plan.`);
-                    if (!isStubsTask(historical) && priorCtx?.kind === 'transitive-dependent') {
+                    if (isStubsTask(historical)) {
+                      const ok = await verifyStubTaskOnTree(c.context, historical, tree, c.signal);
+                      if (!ok) deterministicBuildFailureIds.add(id);
+                      return ok;
+                    }
+                    if (priorCtx?.kind === 'transitive-dependent') {
                       const det = await verifyTransitiveDeterministically(c.context, tree, undefined, `${task.id}-reval-${id}`, c.signal);
                       if (det !== undefined) {
                         if (!det) deterministicBuildFailureIds.add(id);
@@ -1885,7 +1883,14 @@ export function buildSyncEpochFlow(
                     for (const id of receipt.taskIds) {
                       const previous = taskById.get(id);
                       if (!previous) return false;
-                      if (!isStubsTask(previous) && priorCtx?.kind === 'transitive-dependent') {
+                      if (isStubsTask(previous)) {
+                        if (!await verifyStubTaskOnTree(c.context, previous, tree, c.signal, receipt.validatedTreeOid ?? receipt.integratedTreeOid, dir)) {
+                          deterministicBuildFailureIds.add(id);
+                          return false;
+                        }
+                        continue;
+                      }
+                      if (priorCtx?.kind === 'transitive-dependent') {
                         const det = await verifyTransitiveDeterministically(c.context, tree, dir, `${task.id}-reval-${id}`, c.signal);
                         if (det !== undefined) {
                           if (!det) {
@@ -1904,7 +1909,7 @@ export function buildSyncEpochFlow(
                             candidateTaskId: priorCtx.candidateTaskId,
                           }
                         : undefined;
-                      if (!await verifyTaskOnTree(c.context, previous, tree, c.signal, receipt.stubContract, regressionScope)) return false;
+                      if (!await verifyTaskOnTree(c.context, previous, tree, c.signal, regressionScope)) return false;
                     }
                     return true;
                   },
@@ -1954,7 +1959,7 @@ export function buildSyncEpochFlow(
                                 changedPaths: treeDelta,
                               }
                             : undefined;
-                        if (!await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal, undefined, combinedRegressionScope)) {
+                        if (!await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal, combinedRegressionScope)) {
                           return { ok: false, error: `Combined-tree parity revalidation failed for ${task.id}` };
                         }
                       } catch (err) {
@@ -1967,15 +1972,10 @@ export function buildSyncEpochFlow(
                       return { ok: true };
                     }
 
-                    // A new worker can retry on the exact fresh base. A plain
-                    // build is never a signature witness for an older image.
-                    if (stubContract?.originTreeOid !== combinedTreeOid && !stubContract?.witness) {
-                      return {
-                        ok: false,
-                        error: `Stale verified tree for stubs task ${task.id}; retry on fresh snapshot or configure a pinned contract witness`,
-                      };
-                    }
-                    return { ok: await verifyTaskOnTree(c.context, task, combinedTreeOid, c.signal, stubContract) };
+                    const ok = await verifyStubTaskOnTree(c.context, task, combinedTreeOid, c.signal, verifiedWorkerTreeOid, checkDir);
+                    return ok
+                      ? { ok: true }
+                      : { ok: false, error: `Combined-tree build verification failed for stubs task ${task.id}` };
                   },
                   syncModuleWiring: async (dir) => {
                     await syncTargetModuleTree(
@@ -3288,17 +3288,7 @@ export function buildSyncEpochFlow(
             if (restartSealCertification) {
               continue;
             }
-            const stubContractChecks: NonNullable<EpochSeal['stubContractChecks']> = {};
-            for (const id of new Set([...activeTaskIds, ...cpBeforeCommit.completedTasks])) {
-              const stub = taskById.get(id);
-              if (!stub || !isStubsTask(stub)) continue;
-              const origin = stubOrigin(c.context, stub);
-              if (!origin || !await verifyTaskOnTree(c.context, stub, candidateTreeOid, c.signal)) {
-                throw new RecoveryAnchorIntegrityError(`Cannot certify ${label}: missing stub signature proof for ${id}.`);
-              }
-              stubContractChecks[id] = { originTreeOid: origin.originTreeOid, verifierSha256: origin.witness?.sha256 };
-            }
-            epochSeal = { epochIndex: e, planFingerprint: resolvePlanFingerprint(c.context), integratedTreeOid, candidateTreeOid, stubContractChecks,
+            epochSeal = { epochIndex: e, planFingerprint: resolvePlanFingerprint(c.context), integratedTreeOid, candidateTreeOid,
               ...(workspaceCovered.length ? { workspaceRegression: { treeOid: candidateTreeOid, taskIds: workspaceCovered } } : {}),
               receipts: activeTaskIds.map(taskId => {
                 const receipt = open?.receipts.find(r => !r.stale && r.kind === 'task' && r.taskIds.includes(taskId));

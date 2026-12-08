@@ -26,7 +26,7 @@ import {
 } from '../../execution/task-graph.js';
 import { CostEstimator } from '../../budget/cost-estimator.js';
 import { computeEpochPlanFingerprint } from '../../core/checkpoint.js';
-import { assertFrozenExecutionSettings, epochPlanSettings, stubVerifierRegistrations } from '../../core/epoch-plan-settings.js';
+import { assertFrozenExecutionSettings, epochPlanSettings } from '../../core/epoch-plan-settings.js';
 import { RecoveryAnchorIntegrityError } from '../../core/target-change-set.js';
 import { Phase4CheckpointAdapter } from '../checkpoint-adapter.js';
 import { fileExists, readJson, countFileLines } from '../../util/fs.js';
@@ -272,7 +272,6 @@ export async function buildPhase4Subflow(
         version: 1,
         planFingerprint: computeEpochPlanFingerprint(state.frozenEpochPlan),
         semanticSettings: epochPlanSettings(ctx.config),
-        stubVerifierRegistrationsV1: stubVerifierRegistrations(ctx.config),
         updatedAt: new Date().toISOString(),
       };
       await ctx.checkpoint.save(state);
