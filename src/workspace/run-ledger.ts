@@ -1076,6 +1076,19 @@ export class RunLedger {
     return rows.map((row) => this.mapAttempt(row));
   }
 
+  getLatestAttempt(taskId: string, generation: number): AttemptRow | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT attempt_id, task_id, generation, base_commit, authored_tree, status, diagnostic_json, created_at
+         FROM attempts
+         WHERE task_id = ? AND generation = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(taskId, generation) as RawRow | undefined;
+    return row ? this.mapAttempt(row) : undefined;
+  }
+
   listObligations(filter?: { readonly status?: ObligationStatus; readonly unitId?: string }): ObligationRecord[] {
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];

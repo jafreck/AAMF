@@ -69,13 +69,21 @@ export {
 
 export {
   DEFAULT_CONTEXT_MAX_BYTES,
+  DEFAULT_UNIT_BOUNDARY_MAX_BYTES,
   sliceTaskContext,
+  sliceUnitBoundaryContext,
+  type BoundaryUnitLike,
   type ContextNeighborRef,
   type ContextSlicerOptions,
   type ContextSourceSpan,
+  type InboundBoundarySymbol,
+  type OutboundBoundarySymbol,
   type PreprocessorProfileHint,
   type SkeletonInterfaceRef,
   type TaskContextPacket,
+  type UnitBoundaryContextOptions,
+  type UnitBoundaryContextPacket,
+  type UpstreamSkeletonExcerpt,
 } from './context-slicer.js';
 
 export {

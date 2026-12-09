@@ -78,6 +78,7 @@ export interface TargetIndexServiceOptions {
   readonly logger?: Logger;
   readonly builderFactory?: TargetIndexBuilderFactory;
   readonly serverFactory?: TargetIndexServerFactory;
+  readonly onServerStarted?: (url: string) => void;
 }
 
 interface PendingBatch {
@@ -128,6 +129,7 @@ export class TargetIndexService {
   private readonly logger?: Logger;
   private readonly builderFactory: TargetIndexBuilderFactory;
   private readonly serverFactory: TargetIndexServerFactory;
+  private readonly onServerStarted?: (url: string) => void;
 
   private readonly limit = pLimit(1);
   private pendingBatch: PendingBatch | null = null;
@@ -156,9 +158,39 @@ export class TargetIndexService {
     this.builderFactory = options.builderFactory ?? defaultBuilderFactory;
     this.serverFactory = options.serverFactory
       ?? ((dbPath) => new LoreHttpServer(dbPath, undefined, undefined, undefined, { port: options.mcpPort ?? 0 }));
+    this.onServerStarted = options.onServerStarted;
   }
 
   get mcpUrl(): string | null {
+    return this.serverUrl;
+  }
+
+  /**
+   * Ensure the advisory target index DB exists and its HTTP MCP server is
+   * running, returning the bound MCP URL (or `null` when closed or MCP is disabled).
+   */
+  async start(options?: {
+    readonly generation?: number;
+    readonly commitOid?: string;
+  }): Promise<string | null> {
+    if (this.closed || !this.startMcpServer) {
+      return this.serverUrl;
+    }
+    if (this.server) {
+      return this.serverUrl;
+    }
+    if (this.hasLiveDb && (await pathExists(this.dbPath))) {
+      await this.limit(async () => {
+        await this.ensureServerStarted();
+      });
+      return this.serverUrl;
+    }
+    await this.scheduleUpdate({
+      generation: options?.generation ?? this.getCurrentGeneration(),
+      commitOid: options?.commitOid ?? 'initial',
+      changedFiles: [],
+      forceRebuild: true,
+    });
     return this.serverUrl;
   }
 
@@ -337,6 +369,7 @@ export class TargetIndexService {
     await server.start();
     this.server = server;
     this.serverUrl = server.url;
+    this.onServerStarted?.(server.url);
   }
 
   private async stopServer(): Promise<void> {

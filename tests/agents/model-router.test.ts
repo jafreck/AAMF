@@ -218,4 +218,124 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
       context: 'default',
     });
   });
+
+  it('routes localized-fix attempt 2 of frontier implementer tasks to balanced with escalated effort, escalating back to frontier on attempt >= 3', () => {
+    const spec = makeSpec({
+      tiers: {
+        fast: { model: 'fast-model', effort: 'low' },
+        balanced: { model: 'balanced-model', effort: 'medium', context: 'default' },
+        frontier: { model: 'frontier-model', effort: 'high' },
+      },
+      retryEscalation: {
+        onAttempt: 2,
+        tier: 'frontier',
+        effort: 'max',
+      },
+    });
+
+    // Attempt 1 (greenfield): frontier
+    expect(
+      resolveAgentModel(spec, 'implementer', { difficulty: 'high', attempt: 1, retryKind: 'localized-fix' }),
+    ).toEqual({
+      tier: 'frontier',
+      model: 'frontier-model',
+      effort: 'high',
+    });
+
+    // Attempt 2 with retryKind='localized-fix': routes to balanced with maxEffort(balanced.effort, retryEscalation.effort)
+    expect(
+      resolveAgentModel(spec, 'implementer', { difficulty: 'high', attempt: 2, retryKind: 'localized-fix' }),
+    ).toEqual({
+      tier: 'balanced',
+      model: 'balanced-model',
+      effort: 'max',
+      context: 'default',
+    });
+
+    // Attempt 2 with retryKind='full' or omitted: stays on frontier with monotonic escalation
+    expect(
+      resolveAgentModel(spec, 'implementer', { difficulty: 'high', attempt: 2, retryKind: 'full' }),
+    ).toEqual({
+      tier: 'frontier',
+      model: 'frontier-model',
+      effort: 'max',
+    });
+    expect(
+      resolveAgentModel(spec, 'implementer', { difficulty: 'high', attempt: 2 }),
+    ).toEqual({
+      tier: 'frontier',
+      model: 'frontier-model',
+      effort: 'max',
+    });
+
+    // Attempt 3+: always escalates back up to frontier even if retryKind='localized-fix'
+    expect(
+      resolveAgentModel(spec, 'implementer', { difficulty: 'high', attempt: 3, retryKind: 'localized-fix' }),
+    ).toEqual({
+      tier: 'frontier',
+      model: 'frontier-model',
+      effort: 'max',
+    });
+
+    // When retryEscalation has no effort, falls back to maxEffort(balanced.effort, 'xhigh')
+    const specNoEscEffort = makeSpec({
+      tiers: {
+        fast: { model: 'fast-model', effort: 'low' },
+        balanced: { model: 'balanced-model', effort: 'medium' },
+        frontier: { model: 'frontier-model', effort: 'high' },
+      },
+      retryEscalation: {
+        onAttempt: 2,
+        tier: 'frontier',
+      },
+    });
+    expect(
+      resolveAgentModel(specNoEscEffort, 'implementer', {
+        difficulty: 'high',
+        attempt: 2,
+        retryKind: 'localized-fix',
+      }),
+    ).toEqual({
+      tier: 'balanced',
+      model: 'balanced-model',
+      effort: 'xhigh',
+    });
+
+    // Explicit byRole.implementer.model pin is respected and NOT downgraded to balanced
+    const specPinned = makeSpec({
+      tiers: {
+        fast: { model: 'fast-model', effort: 'low' },
+        balanced: { model: 'balanced-model', effort: 'medium' },
+        frontier: { model: 'frontier-model', effort: 'high' },
+      },
+      byRole: {
+        implementer: { model: 'pinned-frontier-model' },
+      },
+      retryEscalation: {
+        onAttempt: 2,
+        tier: 'frontier',
+        effort: 'max',
+      },
+    });
+    expect(
+      resolveAgentModel(specPinned, 'implementer', {
+        difficulty: 'high',
+        attempt: 2,
+        retryKind: 'localized-fix',
+      }),
+    ).toEqual({
+      tier: 'frontier',
+      model: 'pinned-frontier-model',
+      effort: 'max',
+    });
+
+    // Non-implementer roles are unaffected by retryKind='localized-fix'
+    expect(
+      resolveAgentModel(spec, 'architect', { attempt: 2, retryKind: 'localized-fix' }),
+    ).toEqual({
+      tier: 'frontier',
+      model: 'frontier-model',
+      effort: 'max',
+    });
+  });
 });

@@ -164,6 +164,14 @@ function toPosixPath(p: string): string {
   return p.split(sep).join('/');
 }
 
+function sanitizeRefSegment(raw: string): string {
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  return cleaned.length > 0 ? cleaned : 'attempt';
+}
+
 function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) => {
     if (v && typeof v === 'object' && !Array.isArray(v)) {
@@ -243,6 +251,10 @@ export class GitWorkspaceRepo {
 
   baselineRef(name: string): string {
     return `refs/aamf/runs/${this.runId}/baselines/${name}`;
+  }
+
+  attemptRef(taskId: string): string {
+    return `refs/aamf/runs/${this.runId}/attempts/${sanitizeRefSegment(taskId)}`;
   }
 
   /**
@@ -640,6 +652,45 @@ export class GitWorkspaceRepo {
   }
 
   /**
+   * Pin a failed task attempt's authored tree under a GC-safe run-scoped ref
+   * (`refs/aamf/runs/<runId>/attempts/<sanitizedTaskId>`) so it survives
+   * crashes, resumes, and Git garbage collection.
+   */
+  async pinAttemptTree(taskId: string, treeOid: string): Promise<string> {
+    await this.ensureRepository();
+    const commitOid = await this.commitTree(
+      treeOid,
+      [],
+      `aamf: attempt ${taskId}\n`,
+      new Date().toISOString(),
+    );
+    await this.runGit(['update-ref', this.attemptRef(taskId), commitOid]);
+    return commitOid;
+  }
+
+  /** Delete the run-scoped pinned attempt ref for `taskId`, if present. */
+  async clearAttemptRef(taskId: string): Promise<void> {
+    await this.ensureRepository();
+    const ref = this.attemptRef(taskId);
+    const existing = await this.getRef(ref);
+    if (!existing) return;
+    await this.runGit(['update-ref', '-d', ref, existing]);
+  }
+
+  /** Delete all run-scoped pinned attempt refs (e.g., on safe-point rewind). */
+  async clearAllAttemptRefs(): Promise<void> {
+    await this.ensureRepository();
+    const prefix = `refs/aamf/runs/${this.runId}/attempts`;
+    const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
+    if (!raw) return;
+    for (const ref of raw.split('\n')) {
+      const trimmed = ref.trim();
+      if (!trimmed) continue;
+      await this.runGit(['update-ref', '-d', trimmed]).catch(() => undefined);
+    }
+  }
+
+  /**
    * Rewind the integration line to a recorded safe point:
    * 1. Validates safe point exists in both SQLite and Git refs.
    * 2. Bumps SQLite generation FIRST so any delayed workers from the previous
@@ -692,6 +743,8 @@ export class GitWorkspaceRepo {
       prerequisiteReceipts: [safePoint.commitOid],
       subject: `aamf: rewind to ${safePointName}`,
     });
+
+    await this.clearAllAttemptRefs();
 
     return {
       generation: nextGeneration,

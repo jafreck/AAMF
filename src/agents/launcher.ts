@@ -25,7 +25,7 @@ import { CostEstimator, type CostOverride } from '../budget/cost-estimator.js';
 import { getRoleDefinition } from './roles.js';
 import { parseRoleOutput, type RoleOutputMap } from './role-schemas.js';
 import type { AssembledPrompt } from './prompt-assembler.js';
-import { resolveAgentModel, type ResolvedModel } from './model-router.js';
+import { resolveAgentModel, type ResolvedModel, type RetryKind } from './model-router.js';
 import {
   createBackendAdapter,
   type AgentBackendAdapter,
@@ -68,6 +68,8 @@ export interface LaunchAgentRequest<R extends AgentRole = AgentRole> {
   readonly difficulty?: TaskDifficulty;
   /** Caller-owned 1-based semantic attempt number (never incremented by transport retries). */
   readonly attempt?: number;
+  /** Optional retry classification forwarded to `resolveAgentModel`. */
+  readonly retryKind?: RetryKind;
   readonly mcpServers?: Readonly<Record<string, McpServerConfig>>;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -204,6 +206,7 @@ export class V2AgentLauncher {
     const model = resolveAgentModel(this.spec, req.role, {
       difficulty: req.difficulty,
       attempt: semanticAttempt,
+      ...(req.retryKind !== undefined ? { retryKind: req.retryKind } : {}),
     });
 
     const cmdSpec = this.backend.buildCommand({

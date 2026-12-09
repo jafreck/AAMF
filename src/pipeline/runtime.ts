@@ -1208,8 +1208,23 @@ export class AamfV2Runtime {
       initialRecords: ledger.listObligations(),
     });
 
+    const registerLoopbackPort = (url: string | null | undefined): void => {
+      if (!url || !(sandbox instanceof SandboxService)) return;
+      try {
+        const parsed = new URL(url);
+        if (parsed.port) {
+          sandbox.addAllowedLoopbackPort(Number(parsed.port));
+        }
+      } catch {
+        // Ignore non-URL MCP strings
+      }
+    };
+
+    const enableTargetIndex =
+      this.options.enableTargetIndex ?? (spec.agents.runtime !== 'replay');
     let targetIndex: TargetIndexService | undefined;
-    if (this.options.enableTargetIndex) {
+    if (enableTargetIndex) {
+      const userOnServerStarted = this.options.targetIndexOptions?.onServerStarted;
       targetIndex = new TargetIndexService({
         dbPath: join(this.stateDir, 'kb-target.db'),
         targetRoot: spec.target.outputPath,
@@ -1218,6 +1233,10 @@ export class AamfV2Runtime {
         customPacks: spec.languages,
         logger: this.logger,
         ...this.options.targetIndexOptions,
+        onServerStarted: (url) => {
+          registerLoopbackPort(url);
+          userOnServerStarted?.(url);
+        },
       });
     }
 

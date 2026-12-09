@@ -413,6 +413,38 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(failures.failedTasks).toHaveLength(1);
       expect(failures.failedAttempts).toHaveLength(1);
       expect(failures.failedGates).toHaveLength(1);
+
+      // getLatestAttempt returns undefined when no attempt exists for a task/generation
+      expect(ledger.getLatestAttempt('unknown-task', 0)).toBeUndefined();
+      expect(ledger.getLatestAttempt('T1', 1)).toBeUndefined();
+
+      // Record two attempts in gen 0 with the same future timestamp to verify deterministic latest ordering
+      const sameTs = '2099-01-01T00:00:05.000Z';
+      ledger.recordAttempt(0, {
+        attemptId: 'att-2',
+        taskId: 'T1',
+        baseCommit: c0,
+        authoredTree: t1,
+        status: 'failed',
+        diagnostic: { reason: 'test failed', ownedPaths: ['src/u1/a.ts'] },
+        createdAt: sameTs,
+      });
+      ledger.recordAttempt(0, {
+        attemptId: 'att-3',
+        taskId: 'T1',
+        baseCommit: c0,
+        authoredTree: '9'.repeat(40),
+        status: 'failed',
+        diagnostic: { reason: 'audit failed', priorAuditSummary: '- missing check' },
+        createdAt: sameTs,
+      });
+      const latest = ledger.getLatestAttempt('T1', 0);
+      expect(latest?.attemptId).toBe('att-3');
+      expect(latest?.authoredTree).toBe('9'.repeat(40));
+      expect(latest?.diagnostic).toEqual({
+        reason: 'audit failed',
+        priorAuditSummary: '- missing check',
+      });
     } finally {
       ledger.close();
     }

@@ -371,4 +371,58 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       ledger.close();
     }
   });
+
+  it('pins and clears run-scoped attempt trees and removes stale attempt refs on rewindToSafePoint', async () => {
+    const root = await makeTempDir('attempt-refs');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    const workDir = join(root, 'work');
+    await mkdir(workDir, { recursive: true });
+
+    const repo = new GitWorkspaceRepo({
+      targetRoot: targetDir,
+      stateDir,
+      runId: 'run-attempts',
+    });
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const init = await repo.initIntegration({ planHash: 'plan-att' });
+      ledger.initRun({ runId: 'run-attempts', planHash: 'plan-att', activeCommit: init.commitOid });
+      await repo.recordSafePoint(ledger, {
+        generation: 0,
+        name: 'sp-init',
+        kind: 'stage',
+        commitOid: init.commitOid,
+        treeOid: init.treeOid,
+        unitCerts: [],
+      });
+
+      await writeFile(join(workDir, 'part.rs'), 'pub fn part() -> i32 { 7 }\n');
+      const attemptTree = await repo.writeTreeFromDir(workDir);
+
+      // Pin attempt tree with task ID containing characters requiring ref sanitization
+      const taskId = 'unit/a:task..1';
+      const pinnedCommit = await repo.pinAttemptTree(taskId, attemptTree);
+      expect(repo.attemptRef(taskId)).toMatch(/^refs\/aamf\/runs\/run-attempts\/attempts\/[A-Za-z0-9._-]+$/);
+      expect(await repo.getRef(repo.attemptRef(taskId))).toBe(pinnedCommit);
+      expect(await repo.getCommitTree(pinnedCommit)).toBe(attemptTree);
+
+      // Clear single attempt ref (and verify idempotent second call)
+      await repo.clearAttemptRef(taskId);
+      expect(await repo.getRef(repo.attemptRef(taskId))).toBeUndefined();
+      await repo.clearAttemptRef(taskId);
+
+      // Re-pin two tasks and verify rewindToSafePoint cleans up stale attempt refs
+      await repo.pinAttemptTree('task-1', attemptTree);
+      await repo.pinAttemptTree('task-2', attemptTree);
+      expect(await repo.getRef(repo.attemptRef('task-1'))).toBeDefined();
+      expect(await repo.getRef(repo.attemptRef('task-2'))).toBeDefined();
+
+      await repo.rewindToSafePoint(ledger, 'sp-init');
+      expect(await repo.getRef(repo.attemptRef('task-1'))).toBeUndefined();
+      expect(await repo.getRef(repo.attemptRef('task-2'))).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+  });
 });

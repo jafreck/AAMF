@@ -18,6 +18,7 @@ import {
   computeOversizedUnitSccs,
   freezeExecutablePlan,
   normalizeSourcePath,
+  sliceUnitBoundaryContext,
   type ArchitectureProposal,
   type OversizedSccCut,
   type ProposedUnit,
@@ -357,9 +358,32 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
 
             const unitSccCuts = oversizedSccs.cutsByUnit.get(unit.id);
             const unitSplits = collectUnitSubmoduleSplits(unit, ctx.proposal?.submoduleSplits);
+            const upstreamSkeletons: Record<string, string> = {};
+            for (const depId of unit.dependsOn) {
+              for (const relPath of unitFiles[depId] ?? []) {
+                try {
+                  upstreamSkeletons[relPath] = await readFile(join(unitLease.path, relPath), 'utf-8');
+                } catch {
+                  // Optional prerequisite skeleton file not present on disk
+                }
+              }
+            }
+            const boundaryPacket = sliceUnitBoundaryContext(
+              unit,
+              ctx.proposal!.units,
+              ctx.sourceIndex!.graph,
+              { upstreamSkeletons },
+            );
+            const hasBoundaryContext =
+              Object.keys(boundaryPacket.outboundByUnit).length > 0
+              || boundaryPacket.inboundSurface.length > 0
+              || boundaryPacket.upstreamSkeletonExcerpts.length > 0;
             const contractExtraSections: Record<string, string> = {
               'Unit Specification': JSON.stringify(unit, null, 2),
               'Concurrency Boundary': `Write ONLY inside \`${unit.targetPath}\`. Do not modify sibling unit crates or root workspace manifests; prerequisite crates are already present read-only in the workspace.`,
+              ...(hasBoundaryContext
+                ? { 'Pre-Sliced Cross-Unit Boundary Context ($0 Lore)': JSON.stringify(boundaryPacket, null, 2) }
+                : {}),
               ...(unitSccCuts && unitSccCuts.length > 0
                 ? { 'Intra-Unit SCC Seam Contracts': formatSccSeamContractsSection(unitSccCuts) }
                 : {}),

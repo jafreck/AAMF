@@ -20,11 +20,21 @@ import type {
 } from '../spec/schema.js';
 import { ROLE_REGISTRY } from './roles.js';
 
+export type RetryKind = 'localized-fix' | 'full';
+
 export interface ResolveModelOptions {
   /** Task difficulty used to route `implementer` across `fast` / `balanced` / `frontier`. */
   readonly difficulty?: TaskDifficulty;
   /** Caller-owned 1-based semantic attempt number (never incremented by transport retries). */
   readonly attempt?: number;
+  /**
+   * Optional retry classification for `implementer` retries:
+   * - `'localized-fix'`: allows attempt 2 of a frontier-difficulty task to use the
+   *   faster `balanced` coding tier with escalated effort for localized build/test
+   *   or 1–2 finding fixes before escalating back to `frontier` on attempt >= 3.
+   * - `'full'` (or omitted): keeps standard strictly monotonic retry escalation.
+   */
+  readonly retryKind?: RetryKind;
 }
 
 export interface ResolvedModel {
@@ -164,8 +174,34 @@ export function resolveAgentModel(
     resolved = applyOverride(spec, resolved, roleOverride);
   }
 
-  // Step 1 (highest priority): monotonic retry escalation when `attempt >= onAttempt`
+  // Localized attempt-2 fix optimization for frontier-routed implementer tasks:
+  // when attempt === 2, retryKind === 'localized-fix', base difficulty routed to
+  // frontier, and byRole.implementer did not explicitly pin a model, route to the
+  // faster `balanced` coding tier with escalated effort; attempt >= 3 escalates
+  // monotonically back up to `frontier`.
   const escalation = spec.agents.retryEscalation;
+  if (
+    role === 'implementer'
+    && attempt === 2
+    && opts.retryKind === 'localized-fix'
+    && baseTier === 'frontier'
+    && resolved.tier === 'frontier'
+    && roleOverride?.model === undefined
+  ) {
+    const balancedProfile = spec.agents.tiers.balanced;
+    const escalatedEffort = maxEffort(
+      balancedProfile.effort,
+      escalation?.effort ?? 'xhigh',
+    );
+    return {
+      tier: 'balanced',
+      model: balancedProfile.model,
+      ...(escalatedEffort !== undefined ? { effort: escalatedEffort } : {}),
+      ...(balancedProfile.context !== undefined ? { context: balancedProfile.context } : {}),
+    };
+  }
+
+  // Step 1 (highest priority): monotonic retry escalation when `attempt >= onAttempt`
   if (escalation !== undefined && attempt >= escalation.onAttempt) {
     resolved = applyMonotonicEscalation(spec, resolved, escalation);
   }

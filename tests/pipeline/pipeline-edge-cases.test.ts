@@ -12,7 +12,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -27,6 +27,7 @@ import type {
   BackendParsedOutput,
 } from '../../src/agents/index.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { Logger } from '../../src/logging/logger.js';
 import {
   parseMigrationSpec,
   type AgentRole,
@@ -44,6 +45,7 @@ import {
   resolveUnitPackageName,
   shouldSkipContracts,
 } from '../../src/pipeline/index.js';
+import { GitWorkspaceRepo, RunLedger, SandboxService } from '../../src/workspace/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'edge-cases');
 const createdDirs: string[] = [];
@@ -937,5 +939,582 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     // Live progress.md snapshot written during Stage 3
     const progressMd = await readFile(join(stateDir, 'progress.md'), 'utf-8');
     expect(progressMd).toContain('engine');
+  });
+
+  it('persists failed attempt trees across simulated crash/resume, restores only owned files & diagnostics, and clears ref on merge', async () => {
+    const root = await makeTempDir('attempt-tree-resume');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_calc(int x) { return x + 1; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'attempt-resume',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      verification: { maxTaskRetries: 0, auditMode: 'risk-gated', sampleRate: 0 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/core.c', symbol: 'core_calc' },
+    ]);
+
+    // Run 1: fail test on attempt 1 (maxTaskRetries: 0 -> simulates crash/abort after attempt 1 fails)
+    let failTest = true;
+    const rt1 = new AamfV2Runtime(spec, {
+      runId: 'run-att-resume',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              json: {
+                status: 'completed',
+                summary: 'single unit',
+                outputFiles: [],
+                units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              },
+            };
+          }
+          if (req.role === 'implementer') {
+            const outRel = 'crates/core/src/core.rs';
+            await writeTargetFile(
+              req.cwd,
+              outRel,
+              'pub fn core_calc(x: i32) -> i32 { x + 999 /* partial attempt 1 */ }\n#[test] fn t() { assert_eq!(core_calc(1), 2); }\n',
+            );
+            return {
+              json: {
+                status: 'completed',
+                taskId: req.taskId ?? 'core-t01',
+                summary: 'partial impl',
+                outputFiles: [outRel],
+                implementedFiles: [outRel],
+                testFiles: [outRel],
+                dischargedPlaceholders: [],
+              },
+            };
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+        },
+        async (req) => {
+          const isMockTest =
+            req.command.includes('mock-test') || (req.args ?? []).some((a) => a.includes('mock-test'));
+          if (isMockTest && failTest) {
+            return {
+              exitCode: 1,
+              stdout: 'test t ... FAILED\nassertion left == right failed: left: 1000, right: 2\n',
+              stderr: '',
+              durationMs: 1,
+              timedOut: false,
+            };
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/failed after 1 attempt/);
+
+    // Verify failed attempt tree was pinned in Git and recorded in SQLite
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-att-resume', autoInit: false });
+    const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
+    let persistedTaskId = '';
+    let persistedTree = '';
+    try {
+      const tasks = ledgerCheck.listTasks();
+      expect(tasks).toHaveLength(1);
+      persistedTaskId = tasks[0]!.taskId;
+      const latest = ledgerCheck.getLatestAttempt(persistedTaskId, 0);
+      expect(latest?.status).toBe('failed');
+      expect(latest?.authoredTree).toBeDefined();
+      persistedTree = latest!.authoredTree!;
+      expect(latest?.diagnostic?.['ownedPaths']).toContain('crates/core/src/core.rs');
+    } finally {
+      ledgerCheck.close();
+    }
+    expect(await gitRepo.getRef(gitRepo.attemptRef(persistedTaskId))).toBeDefined();
+
+    // Run 2 (resume): verify owned file from persisted tree is materialized on disk BEFORE implementer writes,
+    // INFO log reports resuming from persisted failed attempt tree, and pinned ref is cleared on merge!
+    failTest = false;
+    const infoLogs: string[] = [];
+    const logger = new Logger({ logDir: join(stateDir, 'logs'), level: 'info', console: false });
+    const origInfo = logger.info.bind(logger);
+    logger.info = (msg: string, data?: Record<string, unknown>) => {
+      infoLogs.push(msg);
+      origInfo(msg, data);
+    };
+
+    let restoredContentOnDisk = '';
+    let resumeImplementerPrompt = '';
+    const rt2 = new AamfV2Runtime(spec, {
+      runId: 'run-att-resume',
+      logger,
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'implementer') {
+          const outRel = 'crates/core/src/core.rs';
+          restoredContentOnDisk = await readFile(join(req.cwd, outRel), 'utf-8');
+          resumeImplementerPrompt = req.prompt;
+          await writeTargetFile(
+            req.cwd,
+            outRel,
+            'pub fn core_calc(x: i32) -> i32 { x + 1 }\n#[test] fn t() { assert_eq!(core_calc(1), 2); }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              taskId: req.taskId ?? persistedTaskId,
+              summary: 'fixed impl',
+              outputFiles: [outRel],
+              implementedFiles: [outRel],
+              testFiles: [outRel],
+              dischargedPlaceholders: [],
+            },
+          };
+        }
+        if (req.role === 'auditor') {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'audit ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_calc'] },
+              findings: [],
+            },
+          };
+        }
+        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+      }),
+    });
+
+    const resumed = await rt2.resume({ until: 'unit:core' });
+    expect(resumed.status).toBe('completed');
+    expect(restoredContentOnDisk).toContain('partial attempt 1');
+    expect(resumeImplementerPrompt).toContain('Prior Attempt Materialized');
+    expect(infoLogs.some((m) => m.includes(`Resuming task "${persistedTaskId}" from persisted failed attempt tree (${persistedTree.slice(0, 12)})`))).toBe(true);
+    expect(await gitRepo.getRef(gitRepo.attemptRef(persistedTaskId))).toBeUndefined();
+  });
+
+  it('routes localized attempt-2 fix to balanced model, escalates attempt-3 back to frontier, and injects Stage 2 pre-sliced Lore boundary context', async () => {
+    const root = await makeTempDir('localized-retry-and-boundary');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/base.c'), 'int base_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/heavy.c'), 'int heavy_fn(int x) { return base_fn(x) + 1; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'localized-boundary',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      agents: {
+        runtime: 'replay',
+        concurrency: 1,
+        tiers: {
+          fast: { model: 'fast-m', effort: 'low' },
+          balanced: { model: 'balanced-m', effort: 'medium' },
+          frontier: { model: 'frontier-m', effort: 'high' },
+        },
+        retryEscalation: { onAttempt: 2, tier: 'frontier', effort: 'max' },
+      },
+      pipeline: { stateDir, skipContractsForTrivial: false, maxLinesPerTask: 300, confinement: { enabled: false } },
+      verification: { maxTaskRetries: 2, auditMode: 'every-task', sampleRate: 0 },
+    });
+
+    // Source index with cross-unit call edge heavy_fn -> base_fn and high complexity on heavy_fn so difficulty === 'high'
+    const sourceIndexService: Pick<SourceIndexService, 'index'> = {
+      async index(s: MigrationSpec): Promise<SourceIndexResult> {
+        const dbPath = join(s.pipeline.stateDir, 'kb.db');
+        await mkdir(dirname(dbPath), { recursive: true });
+        const wdb = openDb(dbPath);
+        try {
+          wdb.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run(s.source.branch, 0);
+          wdb.prepare('DELETE FROM symbol_refs').run();
+          wdb.prepare('DELETE FROM symbols').run();
+          wdb.prepare('DELETE FROM files').run();
+          const insFile = wdb.prepare(
+            `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, ?, 'c', 500, 'baseline', 0)`,
+          );
+          const fBase = Number(insFile.run('src/base.c', s.source.branch).lastInsertRowid);
+          const fHeavy = Number(insFile.run('src/heavy.c', s.source.branch).lastInsertRowid);
+          const insSym = wdb.prepare(
+            `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation)
+             VALUES (?, ?, 'function', ?, ?, ?, 1, 'baseline', 0)`,
+          );
+          const sBase = Number(insSym.run(fBase, 'base_fn', 0, 15, 'int base_fn(int x)').lastInsertRowid);
+          // 290 lines + cyclomatic=200 + max_nesting=8 + public boundary -> classified as difficulty='high' (frontier)
+          const sHeavy = Number(insSym.run(fHeavy, 'heavy_fn', 0, 289, 'int heavy_fn(int x)').lastInsertRowid);
+          wdb.prepare(
+            `INSERT INTO symbol_metrics (symbol_id, line_count, param_count, cyclomatic, max_nesting, layer, generation)
+             VALUES (?, 290, 1, 200, 8, 'baseline', 0)`,
+          ).run(sHeavy);
+          wdb.prepare(
+            `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
+             VALUES (?, ?, ?, 'base_fn', 5, 'direct', 'scip_definition', 'baseline', 0)`,
+          ).run(sHeavy, fHeavy, sBase);
+        } finally {
+          wdb.close();
+        }
+        const rdb = openReadOnly(dbPath, { consumer: 'localized-test' });
+        const summary = buildCodebaseSummary(rdb, { branch: s.source.branch });
+        const graph = extractSourceGraphSnapshot(rdb, { branch: s.source.branch, rootDir: sourceDir });
+        rdb.close();
+        return {
+          dbPath,
+          fingerprint: 'fp-localized',
+          summary,
+          graph,
+          fileSccs: graph.fileSccs,
+          obligations: buildInitialObligations(s, graph),
+          moduleDocsDir: join(s.pipeline.stateDir, 'analysis', 'module-docs'),
+          mcpUrl: '',
+          close: async () => undefined,
+        };
+      },
+    };
+
+    const recordedModels: Array<{ role: AgentRole; unitId?: string; attempt: number; model: string; effort?: string }> = [];
+    const contractPrompts = new Map<string, string>();
+    let heavyImplCalls = 0;
+    let heavyAuditCalls = 0;
+
+    class RecordingAdapter extends MockAdapter {
+      override buildCommand(req: BackendCommandRequest): BackendCommandSpec {
+        recordedModels.push({
+          role: req.role,
+          ...(req.unitId ? { unitId: req.unitId } : {}),
+          attempt: req.attempt ?? 1,
+          model: req.model.model,
+          ...(req.model.effort ? { effort: req.model.effort } : {}),
+        });
+        return super.buildCommand(req);
+      }
+    }
+
+    const rt = new AamfV2Runtime(spec, {
+      runId: 'run-loc-bnd',
+      backend: new RecordingAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              json: {
+                status: 'completed',
+                summary: '2-unit DAG',
+                outputFiles: [],
+                units: [
+                  { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: ['src/base.c'], dependsOn: [] },
+                  { id: 'heavy', name: 'Heavy', targetPath: 'crates/heavy', sourceFiles: ['src/heavy.c'], dependsOn: ['base'], isPublicBoundary: true },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              },
+            };
+          }
+          if (req.role === 'contract-designer') {
+            const uid = req.unitId ?? 'base';
+            contractPrompts.set(uid, req.prompt);
+            const outRel = `crates/${uid}/src/${uid}.rs`;
+            await writeTargetFile(req.cwd, outRel, `pub fn ${uid}_fn(x: i32) -> i32 { todo!() }\n`);
+            return {
+              json: {
+                status: 'completed',
+                unitId: uid,
+                summary: `skeleton ${uid}`,
+                outputFiles: [outRel],
+                skeletonFiles: [outRel],
+                placeholders: [],
+              },
+            };
+          }
+          if (req.role === 'implementer') {
+            const uid = req.unitId ?? 'base';
+            if (uid === 'heavy') heavyImplCalls += 1;
+            const outRel = `crates/${uid}/src/${uid}.rs`;
+            await writeTargetFile(
+              req.cwd,
+              outRel,
+              `pub fn ${uid}_fn(x: i32) -> i32 { x + 1 }\n#[test] fn t() { assert_eq!(${uid}_fn(1), 2); }\n`,
+            );
+            return {
+              json: {
+                status: 'completed',
+                taskId: req.taskId ?? `${uid}-t01`,
+                summary: `impl ${uid}`,
+                outputFiles: [outRel],
+                implementedFiles: [outRel],
+                testFiles: [outRel],
+                dischargedPlaceholders: [],
+              },
+            };
+          }
+          if (req.role === 'auditor') {
+            if (req.unitId === 'heavy' && req.taskId) {
+              heavyAuditCalls += 1;
+              // On attempt 2, fail audit with 3 findings -> attempt 3 must escalate back to frontier
+              if (heavyAuditCalls === 1) {
+                return {
+                  json: {
+                    status: 'completed',
+                    summary: '3 audit findings',
+                    outputFiles: [],
+                    passed: false,
+                    coverage: { checkedFiles: ['crates/heavy/src/heavy.rs'], checkedSymbols: ['heavy_fn'] },
+                    findings: [
+                      { id: 'f1', severity: 'critical', category: 'parity', message: 'issue 1' },
+                      { id: 'f2', severity: 'major', category: 'parity', message: 'issue 2' },
+                      { id: 'f3', severity: 'major', category: 'parity', message: 'issue 3' },
+                    ],
+                  },
+                };
+              }
+            }
+            const uid = req.unitId ?? 'base';
+            return {
+              json: {
+                status: 'completed',
+                summary: 'audit ok',
+                outputFiles: [],
+                passed: true,
+                coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] },
+                findings: [],
+              },
+            };
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+        },
+        async (req) => {
+          // Fail mock-test ONLY on heavy's attempt 1 -> localized command failure!
+          const isMockTest =
+            req.command.includes('mock-test') || (req.args ?? []).some((a) => a.includes('mock-test'));
+          if (isMockTest && heavyImplCalls === 1) {
+            return {
+              exitCode: 1,
+              stdout: 'test t ... FAILED\n',
+              stderr: '',
+              durationMs: 1,
+              timedOut: false,
+            };
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:heavy' });
+    expect(res.status).toBe('completed');
+
+    // Stage 2 injected Pre-Sliced Cross-Unit Boundary Context ($0 Lore) for both base (inbound) and heavy (outbound + upstream skeleton)
+    expect(contractPrompts.get('base')).toContain('Pre-Sliced Cross-Unit Boundary Context ($0 Lore)');
+    expect(contractPrompts.get('base')).toContain('base_fn');
+    expect(contractPrompts.get('heavy')).toContain('Pre-Sliced Cross-Unit Boundary Context ($0 Lore)');
+    expect(contractPrompts.get('heavy')).toContain('crates/base/src/base.rs');
+    expect(contractPrompts.get('heavy')).toContain('int base_fn(int x)');
+
+    // Stage 3 model routing for frontier-difficulty `heavy` task:
+    // attempt 1 -> frontier-m (high), attempt 2 (localized test failure) -> balanced-m (max), attempt 3 -> frontier-m (max)
+    const heavyImplModels = recordedModels.filter((m) => m.role === 'implementer' && m.unitId === 'heavy');
+    expect(heavyImplModels.map((m) => [m.attempt, m.model, m.effort])).toEqual([
+      [1, 'frontier-m', 'high'],
+      [2, 'balanced-m', 'max'],
+      [3, 'frontier-m', 'max'],
+    ]);
+  });
+
+  it('enables TargetIndexService by default for non-replay runtimes, registers loopback port on SandboxService, and degrades gracefully on start error', async () => {
+    const root = await makeTempDir('target-index-default');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int a(int x) { return x; }\n');
+
+    class SpySandboxService extends SandboxService {
+      readonly delegate: SandboxExecutor;
+      constructor(delegate: SandboxExecutor) {
+        super({
+          confinementEnabled: false,
+          protectedRoots: {
+            operatorRoot: targetDir,
+            gitDir: join(targetDir, '.git'),
+            stateDir,
+            sourceRoot: sourceDir,
+          },
+          scratchBaseDir: join(stateDir, 'sandbox-scratch'),
+        });
+        this.delegate = delegate;
+      }
+      override exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
+        return this.delegate.exec(req);
+      }
+    }
+
+    const makeRuntimeSpec = (runtime: 'copilot' | 'replay', subStateDir: string) =>
+      parseMigrationSpec({
+        projectName: 'tidx-default',
+        source: { path: sourceDir, language: 'c' },
+        target: { outputPath: targetDir, language: 'rust', commands: {} },
+        agents: { runtime, concurrency: 1 },
+        pipeline: { stateDir: subStateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+        verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      });
+
+    const makeAgentDelegate = (): SandboxExecutor =>
+      createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            json: {
+              status: 'completed',
+              summary: '1 unit',
+              outputFiles: [],
+              units: [{ id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/a.c'], dependsOn: [] }],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            },
+          };
+        }
+        if (req.role === 'implementer') {
+          await writeTargetFile(req.cwd, 'crates/u1/src/a.rs', 'pub fn a(x: i32) -> i32 { x }\n#[test] fn t() { assert_eq!(a(1), 1); }\n');
+          return {
+            json: {
+              status: 'completed',
+              taskId: req.taskId ?? 'u1-t01',
+              summary: 'done',
+              outputFiles: ['crates/u1/src/a.rs'],
+              implementedFiles: ['crates/u1/src/a.rs'],
+              testFiles: ['crates/u1/src/a.rs'],
+              dischargedPlaceholders: [],
+            },
+          };
+        }
+        if (req.role === 'auditor') {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/a.rs'], checkedSymbols: ['a'] },
+              findings: [],
+            },
+          };
+        }
+        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+      });
+
+    // 1. Non-replay runtime ('copilot') enables TargetIndexService by default, registers loopback port, and closes cleanly
+    let serverStarts = 0;
+    let serverStops = 0;
+    const seenMcpTargetUrls: Array<string | undefined> = [];
+    class McpCapturingAdapter extends MockAdapter {
+      override buildCommand(req: BackendCommandRequest): BackendCommandSpec {
+        if (req.role === 'implementer') {
+          seenMcpTargetUrls.push(req.mcpServers?.['aamf-kb-target']?.url);
+        }
+        return super.buildCommand(req);
+      }
+    }
+
+    const spySandbox = new SpySandboxService(makeAgentDelegate());
+    const addPortSpy = vi.spyOn(spySandbox, 'addAllowedLoopbackPort');
+    const rtCopilot = new AamfV2Runtime(makeRuntimeSpec('copilot', stateDir), {
+      runId: 'run-tidx-copilot',
+      sandbox: spySandbox,
+      backend: new McpCapturingAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/a.c', symbol: 'a' }]),
+      targetIndexOptions: {
+        builderFactory: async (stagingPath) => ({
+          async build() {
+            await writeFile(stagingPath, 'db', 'utf-8');
+          },
+          async update() {
+            await writeFile(stagingPath, 'db-updated', 'utf-8');
+          },
+        }),
+        serverFactory: () => ({
+          url: 'http://127.0.0.1:41234/mcp',
+          async start() {
+            serverStarts += 1;
+          },
+          async stop() {
+            serverStops += 1;
+          },
+        }),
+      },
+    });
+
+    const copilotRes = await rtCopilot.run({ until: 'unit:u1' });
+    expect(copilotRes.status).toBe('completed');
+    expect(serverStarts).toBeGreaterThanOrEqual(1);
+    expect(serverStops).toBeGreaterThanOrEqual(1);
+    expect(addPortSpy).toHaveBeenCalledWith(41234);
+    expect(seenMcpTargetUrls).toContain('http://127.0.0.1:41234/mcp');
+
+    // 2. When targetIndex.start() throws, Stage 3 logs a warning and still succeeds
+    const stateDir2 = join(root, 'state-fail-start');
+    const rtWarn = new AamfV2Runtime(makeRuntimeSpec('copilot', stateDir2), {
+      runId: 'run-tidx-warn',
+      sandbox: makeAgentDelegate(),
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/a.c', symbol: 'a' }]),
+      targetIndexOptions: {
+        builderFactory: async () => ({
+          async build() {
+            throw new Error('simulated port bind failure');
+          },
+          async update() {},
+        }),
+      },
+    });
+    const warnRes = await rtWarn.run({ until: 'unit:u1' });
+    expect(warnRes.status).toBe('completed');
+
+    // 3. Replay runtime keeps TargetIndexService disabled by default unless explicitly opted in
+    let replayServerStarts = 0;
+    const stateDir3 = join(root, 'state-replay-default');
+    const rtReplay = new AamfV2Runtime(makeRuntimeSpec('replay', stateDir3), {
+      runId: 'run-tidx-replay',
+      sandbox: makeAgentDelegate(),
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/a.c', symbol: 'a' }]),
+      targetIndexOptions: {
+        serverFactory: () => ({
+          url: 'http://127.0.0.1:41235/mcp',
+          async start() {
+            replayServerStarts += 1;
+          },
+          async stop() {},
+        }),
+      },
+    });
+    const replayRes = await rtReplay.run({ until: 'unit:u1' });
+    expect(replayRes.status).toBe('completed');
+    expect(replayServerStarts).toBe(0);
   });
 });

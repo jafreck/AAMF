@@ -260,4 +260,45 @@ describe('analysis/target-index', () => {
     expect(svc.getStatus().lastIndexedGeneration).toBeNull();
     await svc.close();
   });
+
+  it('start() initializes the DB, starts the MCP server, fires onServerStarted, and is idempotent', async () => {
+    const dbPath = join(workDir, 'kb-target-start.db');
+    let serverStarts = 0;
+    const startedUrls: string[] = [];
+
+    const svc = new TargetIndexService({
+      dbPath,
+      targetRoot: workDir,
+      getCurrentGeneration: () => 1,
+      builderFactory: async (stagingPath) => ({
+        async build() {
+          await writeFile(stagingPath, 'initial-db', 'utf-8');
+        },
+        async update() {},
+      }),
+      serverFactory: () => ({
+        url: 'http://127.0.0.1:45123/mcp',
+        async start() {
+          serverStarts += 1;
+        },
+        async stop() {},
+      }),
+      onServerStarted: (url) => {
+        startedUrls.push(url);
+      },
+    });
+
+    const url1 = await svc.start({ generation: 1, commitOid: 'c-init' });
+    expect(url1).toBe('http://127.0.0.1:45123/mcp');
+    expect(serverStarts).toBe(1);
+    expect(startedUrls).toEqual(['http://127.0.0.1:45123/mcp']);
+
+    // Idempotent second call does not restart server
+    const url2 = await svc.start({ generation: 1, commitOid: 'c-init' });
+    expect(url2).toBe('http://127.0.0.1:45123/mcp');
+    expect(serverStarts).toBe(1);
+
+    await svc.close();
+    expect(await svc.start()).toBeNull();
+  });
 });
