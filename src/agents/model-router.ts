@@ -1,0 +1,108 @@
+/**
+ * Single-pass model tier and profile router for AAMF v2.
+ *
+ * Resolution priority (highest to lowest):
+ * 1. `spec.agents.retryEscalation` when `attempt >= onAttempt`
+ * 2. `spec.agents.byRole[role]`
+ * 3. Difficulty-routed tier for `implementer` (`low` → `fast`, `medium` → `balanced`,
+ *    `high` → `frontier`) or the role's `defaultTier` in `ROLE_REGISTRY`, resolved
+ *    against `spec.agents.tiers[tier]`.
+ *
+ * @module agents/model-router
+ */
+
+import type { AgentRole, ModelTier, TaskDifficulty } from '../spec/contracts.js';
+import type {
+  EffortLevel,
+  MigrationSpec,
+  ModelProfile,
+  RoleModelOverride,
+} from '../spec/schema.js';
+import { ROLE_REGISTRY } from './roles.js';
+
+export interface ResolveModelOptions {
+  /** Task difficulty used to route `implementer` across `fast` / `balanced` / `frontier`. */
+  readonly difficulty?: TaskDifficulty;
+  /** Caller-owned 1-based semantic attempt number (never incremented by transport retries). */
+  readonly attempt?: number;
+}
+
+export interface ResolvedModel {
+  readonly model: string;
+  readonly effort?: EffortLevel;
+  readonly context?: string | null;
+  readonly tier: ModelTier;
+}
+
+const DIFFICULTY_TO_TIER: Readonly<Record<TaskDifficulty, ModelTier>> = Object.freeze({
+  low: 'fast',
+  medium: 'balanced',
+  high: 'frontier',
+});
+
+function applyOverride(
+  spec: MigrationSpec,
+  base: ResolvedModel,
+  override: RoleModelOverride,
+): ResolvedModel {
+  const tier: ModelTier = override.tier ?? base.tier;
+  const tierProfile: ModelProfile = spec.agents.tiers[tier];
+  const fallback: ResolvedModel = override.tier !== undefined
+    ? {
+        tier,
+        model: tierProfile.model,
+        ...(tierProfile.effort !== undefined ? { effort: tierProfile.effort } : {}),
+        ...(tierProfile.context !== undefined ? { context: tierProfile.context } : {}),
+      }
+    : base;
+
+  const model = override.model ?? fallback.model;
+  const effort = override.effort ?? fallback.effort;
+  const context = override.context !== undefined ? override.context : fallback.context;
+
+  return {
+    tier,
+    model,
+    ...(effort !== undefined ? { effort } : {}),
+    ...(context !== undefined ? { context } : {}),
+  };
+}
+
+/**
+ * Resolve the effective `{ model, effort?, context?, tier }` for an agent role
+ * invocation in a single deterministic pass.
+ */
+export function resolveAgentModel(
+  spec: MigrationSpec,
+  role: AgentRole,
+  opts: ResolveModelOptions = {},
+): ResolvedModel {
+  const attempt = opts.attempt ?? 1;
+
+  // Step 3 (baseline): difficulty-routed tier for implementer, else role defaultTier
+  const baseTier: ModelTier = role === 'implementer' && opts.difficulty !== undefined
+    ? DIFFICULTY_TO_TIER[opts.difficulty]
+    : ROLE_REGISTRY[role].defaultTier;
+  const baseProfile = spec.agents.tiers[baseTier];
+
+  let resolved: ResolvedModel = {
+    tier: baseTier,
+    model: baseProfile.model,
+    ...(baseProfile.effort !== undefined ? { effort: baseProfile.effort } : {}),
+    ...(baseProfile.context !== undefined ? { context: baseProfile.context } : {}),
+  };
+
+  // Step 2: per-role override (`spec.agents.byRole[role]`)
+  const roleOverride = spec.agents.byRole?.[role];
+  if (roleOverride !== undefined) {
+    resolved = applyOverride(spec, resolved, roleOverride);
+  }
+
+  // Step 1 (highest priority): retry escalation when `attempt >= onAttempt`
+  const escalation = spec.agents.retryEscalation;
+  if (escalation !== undefined && attempt >= escalation.onAttempt) {
+    resolved = applyOverride(spec, resolved, escalation);
+  }
+
+  return resolved;
+}

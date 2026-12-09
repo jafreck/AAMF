@@ -1,0 +1,1506 @@
+/**
+ * Stage 3: Continuous Ready-DAG Build, Optimistic Merge Queue, Unit Gates &
+ * Global Verified Safe Cuts.
+ *
+ * Executes the frozen plan via Cadre's `runStage3Flow` (`concurrentNodes: true`)
+ * with `LedgerCheckpointAdapter` (Git-receipt-derived completion authority).
+ *
+ * @module pipeline/stage3
+ */
+
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { basename, extname, join } from 'node:path';
+import pLimit from 'p-limit';
+import {
+  computeEffectiveParallelWidth,
+  runStage3Flow,
+  sliceTaskContext,
+} from '../analysis/index.js';
+import type { DiagnosticPack as PromptDiagnosticPack } from '../agents/index.js';
+import {
+  resolvePolicySpec,
+  type AuthoredDelta,
+  type CompilationUnitSpec,
+  type FrozenPlan,
+  type GateResult,
+  type TaskSpec,
+  type UnitCertificate,
+} from '../spec/index.js';
+import {
+  GateRunner,
+  bindGate,
+  buildDiagnosticPack,
+  createCommandGate,
+  createContractWitnessGate,
+  evaluateTaskRisk,
+  ownedPathGuardGate,
+  prohibitedDepsGate,
+  stubAndFfiPolicyGate,
+  symbolCoverageGate,
+  type AuthoredFileContent,
+  type ManifestFileContent,
+} from '../verification/index.js';
+import {
+  OwnershipViolationError,
+  type PostWireVerifyContext,
+  type PostWireVerifyResult,
+  type TreeEntry,
+} from '../workspace/index.js';
+import {
+  LedgerCheckpointAdapter,
+  STAGE3_FLOW_ID,
+  collectActiveLineReceipts,
+} from './checkpoint-adapter.js';
+import {
+  applyDeclarativeWiring,
+  auditorOutputToGateResult,
+  expandUnitCommand,
+  parseStopBoundary,
+  resolveUnitPackageName,
+  type PipelineContext,
+  type Stage3Output,
+  type TaskExecutionOutput,
+} from './types.js';
+
+// ─── Global Verified Safe Cut Coordinator ────────────────────────────────────
+
+export interface CutCoordinatorOptions {
+  readonly ctx: PipelineContext;
+  readonly plan: FrozenPlan;
+  readonly baselineCommit: string;
+  readonly baselineTree: string;
+}
+
+/**
+ * Separates per-unit `UnitCertificate`s from Global Safe Cuts (`safe/cut-<N>`).
+ *
+ * Guarantees every `safe/cut-<N>` contains ONLY a dependency-closed set of
+ * certified units and ZERO uncertified bytes — either directly when
+ * `integrationTip` is clean, or by deterministically replaying only certified
+ * units' committed deltas onto the baseline tree and verifying that clean tree.
+ */
+export class CutCoordinator {
+  private readonly ctx: PipelineContext;
+  private readonly plan: FrozenPlan;
+  private readonly baselineCommit: string;
+  private readonly baselineTree: string;
+  private readonly cutLock = pLimit(1);
+
+  private readonly certifiedUnits = new Map<string, UnitCertificate>();
+  private readonly startedUnits = new Set<string>();
+  private readonly integratedTaskUnits = new Map<string, string>();
+  private readonly cutUnitIds = new Set<string>();
+  private readonly safeCuts: string[] = [];
+  private readonly leadWaiters: Array<() => void> = [];
+  private cutIndex = 0;
+
+  constructor(options: CutCoordinatorOptions) {
+    this.ctx = options.ctx;
+    this.plan = options.plan;
+    this.baselineCommit = options.baselineCommit;
+    this.baselineTree = options.baselineTree;
+
+    // Seed from existing safe cuts / certified units on resume
+    for (const sp of this.ctx.ledger.listSafePoints()) {
+      if (sp.kind === 'cut' && sp.name.startsWith('cut-')) {
+        const idx = Number.parseInt(sp.name.slice('cut-'.length), 10);
+        if (Number.isFinite(idx) && idx > this.cutIndex) this.cutIndex = idx;
+        this.safeCuts.push(sp.name);
+        for (const c of sp.unitCerts) {
+          this.certifiedUnits.set(c.unitId, c);
+          this.cutUnitIds.add(c.unitId);
+        }
+      }
+    }
+    for (const unit of this.ctx.ledger.listUnits()) {
+      if (unit.cert) {
+        this.certifiedUnits.set(unit.unitId, unit.cert);
+      }
+    }
+  }
+
+  getSafeCuts(): readonly string[] {
+    return [...this.safeCuts];
+  }
+
+  getCertifiedUnits(): UnitCertificate[] {
+    return [...this.certifiedUnits.values()].sort((a, b) => a.unitId.localeCompare(b.unitId));
+  }
+
+  /**
+   * Enforce bounded speculative lead (`spec.verification.maxSpeculativeLead`)
+   * without introducing static `levelsPerSync` straggler stalls. Tasks for
+   * already-started units are never blocked so active units can always close.
+   */
+  async acquireSpeculativeSlot(unitId: string, signal?: AbortSignal): Promise<void> {
+    const maxLead = this.ctx.spec.verification.maxSpeculativeLead;
+    if (this.startedUnits.has(unitId)) return;
+
+    while (this.countUncertifiedIntegratedTasks() >= maxLead) {
+      if (signal?.aborted) {
+        throw new Error('Aborted while waiting for speculative lead window');
+      }
+      await new Promise<void>((resolveWait) => {
+        const onWake = (): void => {
+          signal?.removeEventListener('abort', onAbort);
+          resolveWait();
+        };
+        const onAbort = (): void => {
+          const idx = this.leadWaiters.indexOf(onWake);
+          if (idx >= 0) this.leadWaiters.splice(idx, 1);
+          resolveWait();
+        };
+        this.leadWaiters.push(onWake);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    this.startedUnits.add(unitId);
+  }
+
+  onTaskIntegrated(taskId: string, unitId: string): void {
+    this.startedUnits.add(unitId);
+    this.integratedTaskUnits.set(taskId, unitId);
+  }
+
+  async onUnitCertified(cert: UnitCertificate): Promise<string | undefined> {
+    return this.cutLock(async () => {
+      this.certifiedUnits.set(cert.unitId, cert);
+      const closedSet = this.computeDependencyClosedCertifiedUnits();
+      const hasNewCertified = [...closedSet].some((id) => !this.cutUnitIds.has(id));
+      if (!hasNewCertified) {
+        return undefined;
+      }
+
+      const generation = this.ctx.getGeneration();
+      const { receipts } = await collectActiveLineReceipts(this.ctx.gitRepo);
+
+      // Filter receipts after baselineCommit
+      const baselineIdx = receipts.findIndex((r) => r.commitOid === this.baselineCommit);
+      const postBaselineReceipts = baselineIdx >= 0 ? receipts.slice(baselineIdx + 1) : receipts;
+
+      // Determine whether integrationTip has zero uncertified bytes
+      const hasUncertifiedBytes = postBaselineReceipts.some(
+        (r) =>
+          (r.receipt.kind === 'task' || r.receipt.kind === 'repair')
+          && (!r.receipt.unitId || !closedSet.has(r.receipt.unitId)),
+      );
+
+      let cutCommitOid: string;
+      let cutTreeOid: string;
+
+      if (!hasUncertifiedBytes) {
+        cutCommitOid = await this.ctx.gitRepo.getTipCommit();
+        cutTreeOid = await this.ctx.gitRepo.getCommitTree(cutCommitOid);
+      } else {
+        // Deterministically replay ONLY certified-unit commits onto baselineTree
+        const certifiedCommits = postBaselineReceipts.filter(
+          (r) =>
+            (r.receipt.kind === 'task' || r.receipt.kind === 'repair')
+            && r.receipt.unitId !== undefined
+            && closedSet.has(r.receipt.unitId),
+        );
+        cutTreeOid = await this.replayCertifiedCommitsOntoBaseline(certifiedCommits);
+
+        // Verify constructed clean cut tree in an isolated worktree if build/test configured
+        await this.verifyConstructedCutTree(cutTreeOid, closedSet);
+
+        cutCommitOid = await this.ctx.gitRepo.storeBaseline(
+          `safe-cut-${this.cutIndex + 1}`,
+          cutTreeOid,
+        );
+      }
+
+      this.cutIndex += 1;
+      const cutName = `cut-${this.cutIndex}`;
+      const unitCerts = [...closedSet]
+        .sort()
+        .map((id) => this.certifiedUnits.get(id)!);
+
+      const safePoint = await this.ctx.gitRepo.recordSafePoint(this.ctx.ledger, {
+        generation,
+        name: cutName,
+        kind: 'cut',
+        commitOid: cutCommitOid,
+        treeOid: cutTreeOid,
+        unitCerts,
+      });
+
+      for (const id of closedSet) {
+        this.cutUnitIds.add(id);
+      }
+      this.safeCuts.push(safePoint.name);
+      this.ctx.progress.onSafePointRecorded(safePoint.name, safePoint.kind);
+      this.ctx.logger.info(
+        `Recorded global safe cut "${safePoint.name}" (${unitCerts.length} certified unit(s), replayed=${hasUncertifiedBytes})`,
+      );
+
+      // Wake any workers waiting on bounded speculative lead
+      while (this.leadWaiters.length > 0) {
+        const wake = this.leadWaiters.shift();
+        wake?.();
+      }
+      return safePoint.name;
+    });
+  }
+
+  private countUncertifiedIntegratedTasks(): number {
+    let count = 0;
+    for (const unitId of this.integratedTaskUnits.values()) {
+      if (!this.cutUnitIds.has(unitId)) count += 1;
+    }
+    return count;
+  }
+
+  private computeDependencyClosedCertifiedUnits(): Set<string> {
+    const unitById = new Map<string, CompilationUnitSpec>(
+      this.plan.units.map((u) => [u.id, u]),
+    );
+    const closed = new Set<string>();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const unitId of this.certifiedUnits.keys()) {
+        if (closed.has(unitId)) continue;
+        const unit = unitById.get(unitId);
+        if (!unit) continue;
+        if (unit.dependsOn.every((dep) => closed.has(dep))) {
+          closed.add(unitId);
+          changed = true;
+        }
+      }
+    }
+    return closed;
+  }
+
+  private async replayCertifiedCommitsOntoBaseline(
+    certifiedCommits: readonly { readonly commitOid: string }[],
+  ): Promise<string> {
+    const entries = new Map<string, TreeEntry>(
+      await this.ctx.gitRepo.readTreeEntries(this.baselineTree),
+    );
+
+    for (const item of certifiedCommits) {
+      const parents = await this.ctx.gitRepo.getCommitParents(item.commitOid);
+      const parentTree = parents[0]
+        ? await this.ctx.gitRepo.getCommitTree(parents[0])
+        : await this.ctx.gitRepo.getEmptyTreeOid();
+      const commitTree = await this.ctx.gitRepo.getCommitTree(item.commitOid);
+      const diffs = await this.ctx.gitRepo.diffTrees(parentTree, commitTree);
+
+      for (const d of diffs) {
+        if (d.status === 'D') {
+          entries.delete(d.path);
+        } else {
+          entries.set(d.path, { mode: d.newMode, oid: d.newOid });
+        }
+      }
+    }
+
+    return this.ctx.gitRepo.buildTreeFromEntries(entries);
+  }
+
+  private async verifyConstructedCutTree(
+    cutTreeOid: string,
+    closedUnits: ReadonlySet<string>,
+  ): Promise<void> {
+    const buildCmd = this.ctx.spec.target.commands.build;
+    const testCmd = this.ctx.spec.target.commands.test;
+    if (!buildCmd && !testCmd) return;
+
+    const lease = await this.ctx.worktreePool.acquire(this.baselineCommit, {
+      leaseId: `cut-verify-${Date.now()}-${randomUUID().slice(0, 6)}`,
+      cacheSeed: this.ctx.languagePack.cacheSeed,
+      cacheKey: this.ctx.cacheKey,
+    });
+    try {
+      await this.ctx.gitRepo.materializeTreeToDir(cutTreeOid, lease.path);
+      const steps = [];
+      if (buildCmd) {
+        steps.push(
+          bindGate(
+            createCommandGate({
+              name: `cut-build:${[...closedUnits].sort().join('+')}`,
+              tier: 2,
+              kind: 'build',
+              command: buildCmd,
+              cwd: lease.path,
+              sandbox: this.ctx.sandbox,
+              env: lease.env,
+              writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
+              timeoutMs: this.ctx.spec.verification.commandTimeoutMs,
+              signal: this.ctx.signal,
+            }),
+            { treeOid: cutTreeOid },
+            { gateKind: 'build' },
+          ),
+        );
+      }
+      if (testCmd) {
+        steps.push(
+          bindGate(
+            createCommandGate({
+              name: `cut-test:${[...closedUnits].sort().join('+')}`,
+              tier: 2,
+              kind: 'test',
+              command: testCmd,
+              cwd: lease.path,
+              sandbox: this.ctx.sandbox,
+              env: lease.env,
+              writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
+              timeoutMs: this.ctx.spec.verification.commandTimeoutMs,
+              signal: this.ctx.signal,
+            }),
+            { treeOid: cutTreeOid },
+            { gateKind: 'test' },
+          ),
+        );
+      }
+      const runner = new GateRunner({ waivers: this.ctx.spec.policy.waivers });
+      const summary = await runner.runAll(cutTreeOid, steps);
+      if (!summary.passed) {
+        const msg = summary.failedResults
+          .flatMap((r) => r.findings.map((f) => f.message))
+          .join('; ');
+        throw new Error(`Constructed safe cut tree failed verification: ${msg}`);
+      }
+    } finally {
+      await lease.release();
+    }
+  }
+}
+
+// ─── Helper Functions ────────────────────────────────────────────────────────
+
+async function readChangedFiles(
+  worktreePath: string,
+  authoredDelta: AuthoredDelta,
+): Promise<AuthoredFileContent[]> {
+  const paths = [...authoredDelta.added, ...authoredDelta.modified];
+  const files: AuthoredFileContent[] = [];
+  for (const relPath of paths) {
+    try {
+      const content = await readFile(join(worktreePath, relPath), 'utf-8');
+      files.push({ path: relPath, content });
+    } catch {
+      // Binary or removed file; skip
+    }
+  }
+  return files;
+}
+
+async function readManifestFiles(
+  ctx: PipelineContext,
+  worktreePath: string,
+  treeOid: string,
+): Promise<ManifestFileContent[]> {
+  const entries = await ctx.gitRepo.readTreeEntries(treeOid);
+  const manifests: ManifestFileContent[] = [];
+  for (const relPath of entries.keys()) {
+    const base = basename(relPath);
+    const ext = extname(base);
+    if (
+      ctx.languagePack.manifestNames.includes(base)
+      || (ext.length > 0 && ctx.languagePack.manifestExtensions.includes(ext))
+    ) {
+      try {
+        const content = await readFile(join(worktreePath, relPath), 'utf-8');
+        manifests.push({ path: relPath, content });
+      } catch {
+        // Unreadable manifest; skip
+      }
+    }
+  }
+  return manifests;
+}
+
+function buildSyntheticUnifiedDiff(files: readonly AuthoredFileContent[]): string {
+  if (files.length === 0) return '';
+  return files
+    .map((f) => {
+      const lines = f.content.split(/\r?\n/).map((l) => `+${l}`).join('\n');
+      return `diff --git a/${f.path} b/${f.path}\n+++ b/${f.path}\n@@ -0,0 +1,${f.content.split(/\r?\n/).length} @@\n${lines}`;
+    })
+    .join('\n');
+}
+
+async function computeWiringDiff(
+  ctx: PipelineContext,
+  baseCommit: string,
+  worktreePath: string,
+  wiringPaths: readonly string[],
+): Promise<string | undefined> {
+  if (wiringPaths.length === 0) return undefined;
+  const baseTree = await ctx.gitRepo.getCommitTree(baseCommit);
+  const baseEntries = await ctx.gitRepo.readTreeEntries(baseTree);
+  const diffLines: string[] = [];
+
+  for (const relPath of wiringPaths) {
+    const oldEntry = baseEntries.get(relPath);
+    const oldText = oldEntry ? await ctx.gitRepo.readBlob(oldEntry.oid).catch(() => '') : '';
+    const newText = await readFile(join(worktreePath, relPath), 'utf-8').catch(() => '');
+    const oldSet = new Set(oldText.split(/\r?\n/));
+    const newSet = new Set(newText.split(/\r?\n/));
+    for (const line of newText.split(/\r?\n/)) {
+      if (line.trim() && !oldSet.has(line)) diffLines.push(`+${line}`);
+    }
+    for (const line of oldText.split(/\r?\n/)) {
+      if (line.trim() && !newSet.has(line)) diffLines.push(`-${line}`);
+    }
+  }
+
+  return diffLines.length > 0 ? diffLines.join('\n') : undefined;
+}
+
+function recordGateResultsToLedger(
+  ctx: PipelineContext,
+  generation: number,
+  scopeKind: string,
+  scopeId: string,
+  results: readonly GateResult[],
+): void {
+  for (const r of results) {
+    ctx.ledger.recordGateResult(generation, {
+      id: `${scopeKind}:${scopeId}:${r.gateName}:${randomUUID().slice(0, 8)}`,
+      scopeKind,
+      scopeId,
+      gateName: r.gateName,
+      treeOid: r.treeOid,
+      passed: r.passed,
+      findings: r.findings,
+      evidence: r.evidence,
+      deferred: r.deferred,
+      deferralReason: r.deferralReason,
+    });
+  }
+}
+
+function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): FrozenPlan {
+  const unitById = new Map(plan.units.map((u) => [u.id, u]));
+  if (!unitById.has(targetUnitId)) {
+    throw new Error(`Stop boundary unit "${targetUnitId}" does not exist in frozen plan`);
+  }
+
+  const neededUnits = new Set<string>();
+  const visit = (id: string): void => {
+    if (neededUnits.has(id)) return;
+    neededUnits.add(id);
+    const u = unitById.get(id);
+    for (const dep of u?.dependsOn ?? []) visit(dep);
+  };
+  visit(targetUnitId);
+
+  const units = plan.units.filter((u) => neededUnits.has(u.id));
+  const tasks = plan.tasks.filter((t) => neededUnits.has(t.unitId));
+  const width = computeEffectiveParallelWidth(tasks);
+  return {
+    ...plan,
+    units,
+    tasks,
+    effectiveParallelWidth: width.effectiveParallelWidth,
+    serializationRatio: width.serializationRatio,
+  };
+}
+
+// ─── Task Worker ─────────────────────────────────────────────────────────────
+
+export async function executeTask(
+  ctx: PipelineContext,
+  plan: FrozenPlan,
+  task: TaskSpec,
+  unit: CompilationUnitSpec,
+  cutCoordinator: CutCoordinator,
+): Promise<TaskExecutionOutput> {
+  const generation = ctx.getGeneration();
+  const runPlanHash = ctx.getRunPlanHash();
+  const policy = resolvePolicySpec(ctx.spec.policy);
+  const maxAttempts = 1 + ctx.spec.verification.maxTaskRetries;
+
+  await cutCoordinator.acquireSpeculativeSlot(task.unitId, ctx.signal);
+  ctx.progress.onTaskStarted(task.id, task.unitId);
+
+  let diagnosticPack: PromptDiagnosticPack | undefined;
+  let lastError = `Task ${task.id} failed`;
+  let usedOwnershipRepair = false;
+
+  const operatorGuidance = ctx.taskGuidanceOverrides?.[task.id];
+
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const attemptId = `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`;
+      const baseCommit = await ctx.gitRepo.getTipCommit();
+      const lease = await ctx.worktreePool.acquire(baseCommit, {
+        leaseId: `task-${task.id.replace(/[^A-Za-z0-9._-]+/g, '_')}-a${attempt}-${randomUUID().slice(0, 6)}`,
+        cacheSeed: ctx.languagePack.cacheSeed,
+        cacheKey: ctx.cacheKey,
+      });
+
+      let audited = false;
+
+      try {
+        // 1. $0 deterministic 1-hop context slice
+        const sliced = ctx.sourceIndex
+          ? sliceTaskContext(task, ctx.sourceIndex.graph, {
+              sourceRoot: ctx.spec.source.path,
+              spec: ctx.spec,
+              skeletonFiles: ctx.skeletonInventory?.unitFiles?.[task.unitId],
+            })
+          : undefined;
+
+        const sourceFiles = (sliced?.sourceSpans ?? [])
+          .filter((sp) => sp.snippet !== undefined)
+          .map((sp) => ({ filePath: sp.filePath, content: sp.snippet! }));
+        const symbolSignatures = [
+          ...(sliced?.sourceSpans.flatMap((sp) => sp.signatures) ?? []),
+          ...(sliced?.oneHopCallees.map((c) => `${c.symbolName}: ${c.signature ?? c.kind}`) ?? []),
+          ...(sliced?.referencedTypes.map((t) => `${t.symbolName}: ${t.signature ?? t.kind}`) ?? []),
+        ];
+
+        const extraSections: Record<string, string> = {};
+        if (operatorGuidance) {
+          extraSections['Operator Retry Guidance'] = operatorGuidance;
+        }
+
+        // 2. Assemble 3-layer prefix-cached prompt
+        const prompt = await ctx.promptAssembler.assemble({
+          role: 'implementer',
+          unitId: task.unitId,
+          taskContext: {
+            task,
+            sourceFiles,
+            symbolSignatures,
+            targetFiles: task.ownedPaths,
+            obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
+            ...(Object.keys(extraSections).length > 0 ? { extraSections } : {}),
+          },
+          diagnosticPack,
+        });
+
+        // 3. Invoke implementer (code + focused unit tests in 1 hot session)
+        const launched = await ctx.launcher.launch({
+          role: 'implementer',
+          stage: 'stage3',
+          generation,
+          prompt,
+          cwd: lease.path,
+          writableDirs: [lease.path],
+          readOnlyDirs: [ctx.spec.source.path],
+          taskId: task.id,
+          unitId: task.unitId,
+          difficulty: task.difficulty,
+          attempt,
+          mcpServers: ctx.getMcpServers(),
+          signal: ctx.signal,
+          extraEnv: lease.env,
+        });
+
+        if (!launched.ok) {
+          lastError = launched.error;
+          ctx.ledger.recordAttempt(generation, {
+            attemptId,
+            taskId: task.id,
+            baseCommit,
+            status: 'failed',
+            diagnostic: { errorKind: launched.errorKind, error: launched.error },
+          });
+          diagnosticPack = {
+            attempt,
+            reason: `Implementer invocation failed (${launched.errorKind}): ${launched.error}`,
+          };
+          continue;
+        }
+
+        const authoredTreeOid = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
+
+        // 4. Submit candidate to optimistic MergeQueue
+        const submission = await ctx.mergeQueue.submit({
+          generation,
+          planHash: runPlanHash,
+          taskId: task.id,
+          unitId: task.unitId,
+          baseCommit,
+          authoredTreeOid,
+          ownedPaths: task.ownedPaths,
+          dependsOn: task.dependsOn,
+          sequentialAfter: task.sequentialAfter,
+          wiringDelta: launched.output.wiringDelta,
+          cacheKey: ctx.cacheKey,
+          applyWiring: async (worktreeDir, delta, authoredDelta) => {
+            await applyDeclarativeWiring(
+              worktreeDir,
+              delta,
+              authoredDelta,
+              ctx.languagePack,
+              unit.targetPath,
+            );
+          },
+          verifyPostWire: async (verifyCtx: PostWireVerifyContext): Promise<PostWireVerifyResult> => {
+            const changedFiles = await readChangedFiles(
+              verifyCtx.worktreePath,
+              verifyCtx.authoredDelta,
+            );
+            const manifests = await readManifestFiles(
+              ctx,
+              verifyCtx.worktreePath,
+              verifyCtx.treeOid,
+            );
+            const unifiedDiff = buildSyntheticUnifiedDiff(changedFiles);
+            const unitPkg = await resolveUnitPackageName(
+              ctx.languagePack,
+              verifyCtx.worktreePath,
+              unit,
+            );
+
+            // Tier 0 static gates + Tier 1 incremental build/test
+            const mappedSymbols = new Set<string>(task.symbolNames);
+            const steps = [
+              bindGate(
+                ownedPathGuardGate,
+                {
+                  treeOid: verifyCtx.treeOid,
+                  task,
+                  authoredDelta: verifyCtx.authoredDelta,
+                  languagePack: ctx.languagePack,
+                  unifiedDiff,
+                  strictLintPolicy: policy.strictDeadCodeLint,
+                },
+                { gateKind: 'static' },
+              ),
+              bindGate(
+                prohibitedDepsGate,
+                {
+                  treeOid: verifyCtx.treeOid,
+                  manifests,
+                  prohibitedDependencies: policy.prohibitedDependencies,
+                  languagePack: ctx.languagePack,
+                  waivers: policy.waivers,
+                },
+                { gateKind: 'static' },
+              ),
+              bindGate(
+                stubAndFfiPolicyGate,
+                {
+                  treeOid: verifyCtx.treeOid,
+                  files: changedFiles,
+                  languagePack: ctx.languagePack,
+                  policy,
+                },
+                { gateKind: 'static' },
+              ),
+              bindGate(
+                symbolCoverageGate,
+                {
+                  treeOid: verifyCtx.treeOid,
+                  assignedSymbols: task.symbolNames,
+                  mappedSymbols,
+                  waivers: policy.waivers,
+                  allowEmptyAssigned: task.symbolNames.length === 0,
+                },
+                { gateKind: 'static' },
+              ),
+            ];
+
+            const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
+            if (buildTpl) {
+              steps.push(
+                bindGate(
+                  createCommandGate({
+                    name: `task-build:${task.id}`,
+                    tier: 1,
+                    kind: 'build',
+                    command: expandUnitCommand(buildTpl, unitPkg),
+                    cwd: verifyCtx.worktreePath,
+                    sandbox: ctx.sandbox,
+                    env: verifyCtx.env,
+                    writableRoots: [
+                      verifyCtx.worktreePath,
+                      ...(verifyCtx.cacheDir ? [verifyCtx.cacheDir] : []),
+                    ],
+                    timeoutMs: ctx.spec.verification.commandTimeoutMs,
+                    signal: ctx.signal,
+                    targetLanguage: ctx.spec.target.language,
+                    customPacks: ctx.spec.languages,
+                  }),
+                  { treeOid: verifyCtx.treeOid },
+                  { gateKind: 'build' },
+                ),
+              );
+            }
+
+            const testTpl = ctx.spec.target.commands.unitTest ?? ctx.spec.target.commands.test;
+            if (testTpl) {
+              steps.push(
+                bindGate(
+                  createCommandGate({
+                    name: `task-test:${task.id}`,
+                    tier: 1,
+                    kind: 'test',
+                    command: expandUnitCommand(testTpl, unitPkg),
+                    cwd: verifyCtx.worktreePath,
+                    sandbox: ctx.sandbox,
+                    env: verifyCtx.env,
+                    writableRoots: [
+                      verifyCtx.worktreePath,
+                      ...(verifyCtx.cacheDir ? [verifyCtx.cacheDir] : []),
+                    ],
+                    timeoutMs: ctx.spec.verification.commandTimeoutMs,
+                    signal: ctx.signal,
+                    targetLanguage: ctx.spec.target.language,
+                    customPacks: ctx.spec.languages,
+                  }),
+                  { treeOid: verifyCtx.treeOid },
+                  { gateKind: 'test', waiverScope: task.id },
+                ),
+              );
+            }
+
+            const gateRunner = new GateRunner({ waivers: policy.waivers });
+            const summary = await gateRunner.runAll(verifyCtx.treeOid, steps);
+            const allResults: GateResult[] = [...summary.results];
+
+            if (!summary.passed) {
+              recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
+              return {
+                passed: false,
+                gateResults: allResults,
+                summary: buildDiagnosticPack(summary.failedResults, { unifiedDiff }).summary,
+              };
+            }
+
+            // Host-deterministic risk evaluation -> immediate read-only auditor if high-risk or sampled
+            const testResult = allResults.find((r) => r.evidence?.['gateKind'] === 'test');
+            const independentTestsPassed =
+              typeof testResult?.evidence?.['testsPassed'] === 'number'
+                ? (testResult.evidence['testsPassed'] as number)
+                : 0;
+
+            const wiringDiff = await computeWiringDiff(
+              ctx,
+              verifyCtx.baseCommit,
+              verifyCtx.worktreePath,
+              verifyCtx.wiringPaths,
+            );
+
+            const risk = evaluateTaskRisk({
+              planHash: plan.planHash,
+              treeOid: verifyCtx.treeOid,
+              task,
+              auditMode: ctx.spec.verification.auditMode,
+              sampleRate: ctx.spec.verification.sampleRate,
+              authoredDelta: verifyCtx.authoredDelta,
+              unifiedDiff,
+              wiringPaths: verifyCtx.wiringPaths,
+              ...(wiringDiff !== undefined ? { wiringDiff } : {}),
+              independentTestsPassed,
+              usedOwnershipRepair,
+              languagePack: ctx.languagePack,
+            });
+
+            if (risk.requiresImmediateAudit) {
+              audited = true;
+              const auditStart = Date.now();
+              const auditPrompt = await ctx.promptAssembler.assemble({
+                role: 'auditor',
+                unitId: task.unitId,
+                taskContext: {
+                  task,
+                  targetFiles: [
+                    ...verifyCtx.authoredDelta.added,
+                    ...verifyCtx.authoredDelta.modified,
+                  ],
+                  extraSections: {
+                    'Audit Risk Triggers': risk.reasons.join(', '),
+                    'Post-Wire Tree OID': verifyCtx.treeOid,
+                  },
+                },
+              });
+
+              const auditRes = await ctx.launcher.launch({
+                role: 'auditor',
+                stage: 'stage3',
+                generation,
+                prompt: auditPrompt,
+                cwd: verifyCtx.worktreePath,
+                readOnlyDirs: [verifyCtx.worktreePath, ctx.spec.source.path],
+                taskId: task.id,
+                unitId: task.unitId,
+                attempt,
+                mcpServers: ctx.getMcpServers(),
+                signal: ctx.signal,
+              });
+
+              const auditGateResult: GateResult = auditRes.ok
+                ? auditorOutputToGateResult(
+                    `task-audit:${task.id}`,
+                    1,
+                    verifyCtx.treeOid,
+                    Date.now() - auditStart,
+                    auditRes.output,
+                  )
+                : {
+                    gateName: `task-audit:${task.id}`,
+                    tier: 1,
+                    passed: false,
+                    treeOid: verifyCtx.treeOid,
+                    durationMs: Date.now() - auditStart,
+                    findings: [
+                      {
+                        id: `task-audit:${task.id}:error`,
+                        severity: 'critical',
+                        category: 'audit-error',
+                        message: auditRes.error,
+                      },
+                    ],
+                    evidence: { gateKind: 'semantic-audit', status: 'failed' },
+                  };
+
+              const auditRunner = new GateRunner({ waivers: policy.waivers });
+              const enforcedAudit = await auditRunner.runAll(verifyCtx.treeOid, [
+                {
+                  name: auditGateResult.gateName,
+                  tier: 1,
+                  gateKind: 'semantic-audit',
+                  run: async () => auditGateResult,
+                },
+              ]);
+              allResults.push(...enforcedAudit.results);
+              recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
+
+              if (!enforcedAudit.passed) {
+                return {
+                  passed: false,
+                  gateResults: allResults,
+                  summary: buildDiagnosticPack(enforcedAudit.failedResults, { unifiedDiff }).summary,
+                };
+              }
+            } else {
+              allResults.push({
+                gateName: `task-audit:${task.id}`,
+                tier: 1,
+                passed: true,
+                treeOid: verifyCtx.treeOid,
+                durationMs: 0,
+                findings: [],
+                deferred: true,
+                ...(risk.deferralReason ? { deferralReason: risk.deferralReason } : {}),
+                evidence: {
+                  gateKind: 'semantic-audit',
+                  status: 'deferred',
+                  riskScore: risk.riskScore,
+                  sampleHashValue: risk.sampleHashValue,
+                  sampledForBenchmark: risk.sampledForBenchmark,
+                },
+              });
+              recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
+            }
+
+            return { passed: true, gateResults: allResults };
+          },
+        });
+
+        ctx.progress.updateMergeMetrics(ctx.mergeQueue.getMetrics());
+
+        if (submission.status === 'merged') {
+          ctx.ledger.recordAttempt(generation, {
+            attemptId,
+            taskId: task.id,
+            baseCommit,
+            authoredTree: authoredTreeOid,
+            status: 'succeeded',
+          });
+
+          // Discharge task-owned placeholder obligations reported by implementer
+          for (const placeholder of launched.output.dischargedPlaceholders) {
+            const matching = ctx.obligationLedger
+              .list({ kind: 'skeleton-placeholder', status: 'open' })
+              .find((ob) => ob.id === placeholder || ob.subject === placeholder || ob.subject.endsWith(`:${placeholder}`));
+            if (matching) {
+              const updated = ctx.obligationLedger.discharge(
+                matching.id,
+                submission.treeOid,
+                `Discharged by task ${task.id}`,
+              );
+              ctx.ledger.upsertObligation(generation, updated);
+            }
+          }
+
+          // Trigger async generation-pinned advisory target index update (non-blocking)
+          if (ctx.targetIndex) {
+            const changed = [
+              ...submission.receipt.authoredDelta.added,
+              ...submission.receipt.authoredDelta.modified,
+              ...submission.wiringPaths,
+            ];
+            void ctx.targetIndex
+              .scheduleUpdate({
+                generation,
+                commitOid: submission.commitOid,
+                changedFiles: changed,
+              })
+              .catch(() => undefined);
+          }
+
+          cutCoordinator.onTaskIntegrated(task.id, task.unitId);
+          ctx.progress.onTaskCompleted(task.id, task.unitId);
+
+          return {
+            taskId: task.id,
+            unitId: task.unitId,
+            commitOid: submission.commitOid,
+            treeOid: submission.treeOid,
+            receipt: submission.receipt,
+            attempts: attempt,
+            audited,
+          };
+        }
+
+        // Rejected candidate -> build compact DiagnosticPack for next attempt
+        lastError = submission.reason;
+        const pack = buildDiagnosticPack(submission.gateResults);
+        ctx.ledger.recordAttempt(generation, {
+          attemptId,
+          taskId: task.id,
+          baseCommit,
+          authoredTree: authoredTreeOid,
+          status: 'failed',
+          diagnostic: { reason: submission.reason, summary: pack.summary },
+        });
+        diagnosticPack = {
+          attempt,
+          reason: submission.reason,
+          commandOutput: pack.summary,
+          findings: pack.findings.map((f) => ({
+            id: f.id,
+            severity: f.severity,
+            category: f.category,
+            message: f.message,
+            ...(f.filePath ? { filePath: f.filePath } : {}),
+            ...(f.line !== undefined ? { line: f.line } : {}),
+            ...(f.suggestedFix ? { suggestedFix: f.suggestedFix } : {}),
+          })),
+        };
+      } catch (err) {
+        if (err instanceof OwnershipViolationError && attempt < maxAttempts) {
+          // Attempt narrow exclusive facade repair via resolver (zero self-waiver!)
+          const allowedFacadePaths = err.violatedPaths.filter((p) => !p.includes('(symlink)'));
+          if (allowedFacadePaths.length > 0) {
+            const repairRes = await attemptFacadeRepair(
+              ctx,
+              unit,
+              task,
+              allowedFacadePaths,
+              err.message,
+              attempt,
+            );
+            if (repairRes) {
+              usedOwnershipRepair = true;
+              ctx.logger.info(`Facade repair succeeded for ${task.id}; retrying task`);
+            }
+          }
+          lastError = err.message;
+          diagnosticPack = {
+            attempt,
+            reason: `Ownership violation: ${err.message}. Keep edits strictly inside ownedPaths (${task.ownedPaths.join(', ')}) and use wiringDelta for barrels/manifests.`,
+          };
+          continue;
+        }
+        lastError = err instanceof Error ? err.message : String(err);
+        if (attempt >= maxAttempts) throw err;
+        diagnosticPack = { attempt, reason: lastError };
+      } finally {
+        await lease.release();
+      }
+    }
+
+    ctx.progress.onTaskFailed(task.id, task.unitId, lastError);
+    throw new Error(`Task "${task.id}" failed after ${maxAttempts} attempt(s): ${lastError}`);
+  } catch (err) {
+    ctx.progress.onTaskFailed(task.id, task.unitId, err instanceof Error ? err.message : String(err));
+    throw err;
+  }
+}
+
+async function attemptFacadeRepair(
+  ctx: PipelineContext,
+  unit: CompilationUnitSpec,
+  task: TaskSpec,
+  allowedFacadePaths: readonly string[],
+  reason: string,
+  attempt: number,
+): Promise<boolean> {
+  const generation = ctx.getGeneration();
+  const runPlanHash = ctx.getRunPlanHash();
+
+  const res = await ctx.mergeQueue.submitFacadeRepair({
+    generation,
+    planHash: runPlanHash,
+    unitId: unit.id,
+    repairId: `facade:${task.id}:a${attempt}`,
+    allowedFacadePaths,
+    cacheKey: ctx.cacheKey,
+    applyRepair: async ({ worktreePath }) => {
+      const prompt = await ctx.promptAssembler.assemble({
+        role: 'resolver',
+        unitId: unit.id,
+        taskContext: {
+          task,
+          targetFiles: allowedFacadePaths,
+          extraSections: {
+            'Facade Repair Scope': `Only edit within: ${allowedFacadePaths.join(', ')}`,
+          },
+        },
+        diagnosticPack: { attempt, reason },
+      });
+      const launched = await ctx.launcher.launch({
+        role: 'resolver',
+        stage: 'stage3',
+        generation,
+        prompt,
+        cwd: worktreePath,
+        writableDirs: [worktreePath],
+        readOnlyDirs: [ctx.spec.source.path],
+        taskId: task.id,
+        unitId: unit.id,
+        attempt,
+        mcpServers: ctx.getMcpServers(),
+        signal: ctx.signal,
+      });
+      if (!launched.ok) {
+        throw new Error(`Resolver facade repair failed: ${launched.error}`);
+      }
+    },
+    recheck: async ({ worktreePath, treeOid }) => {
+      const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
+      const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
+      const steps = [];
+      if (buildTpl) {
+        steps.push(
+          bindGate(
+            createCommandGate({
+              name: `facade-recheck-build:${task.id}`,
+              tier: 1,
+              kind: 'build',
+              command: expandUnitCommand(buildTpl, unitPkg),
+              cwd: worktreePath,
+              sandbox: ctx.sandbox,
+              writableRoots: [worktreePath],
+              timeoutMs: ctx.spec.verification.commandTimeoutMs,
+              signal: ctx.signal,
+            }),
+            { treeOid },
+            { gateKind: 'build' },
+          ),
+        );
+      }
+      const runner = new GateRunner({ waivers: ctx.spec.policy.waivers });
+      const summary = await runner.runAll(treeOid, steps);
+      return { passed: summary.passed, gateResults: summary.results };
+    },
+  });
+
+  return res.status === 'merged';
+}
+
+// ─── Unit Gate ───────────────────────────────────────────────────────────────
+
+export async function executeUnitGate(
+  ctx: PipelineContext,
+  plan: FrozenPlan,
+  unit: CompilationUnitSpec,
+  cutCoordinator: CutCoordinator,
+): Promise<UnitCertificate> {
+  const generation = ctx.getGeneration();
+  const runPlanHash = ctx.getRunPlanHash();
+  const maxAttempts = 1 + ctx.spec.verification.maxUnitRetries;
+
+  let lastError = `Unit gate failed for ${unit.id}`;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const tipCommit = await ctx.gitRepo.getTipCommit();
+    const treeOid = await ctx.gitRepo.getCommitTree(tipCommit);
+
+    const lease = await ctx.worktreePool.acquire(tipCommit, {
+      leaseId: `unit-gate-${unit.id.replace(/[^A-Za-z0-9._-]+/g, '_')}-a${attempt}-${randomUUID().slice(0, 6)}`,
+      cacheSeed: ctx.languagePack.cacheSeed,
+      cacheKey: ctx.cacheKey,
+    });
+
+    try {
+      const unitPkg = await resolveUnitPackageName(ctx.languagePack, lease.path, unit);
+      const steps = [];
+
+      // 1. Manifest-resolved strict lint (dead-code enabled)
+      const lintCmd = ctx.spec.target.commands.lint;
+      if (lintCmd) {
+        steps.push(
+          bindGate(
+            createCommandGate({
+              name: `unit-lint:${unit.id}`,
+              tier: 2,
+              kind: 'lint',
+              command: lintCmd,
+              cwd: lease.path,
+              sandbox: ctx.sandbox,
+              env: lease.env,
+              writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
+              timeoutMs: ctx.spec.verification.commandTimeoutMs,
+              signal: ctx.signal,
+              targetLanguage: ctx.spec.target.language,
+              customPacks: ctx.spec.languages,
+              unitPackageName: unitPkg,
+              relaxDeadCode: false,
+            }),
+            { treeOid },
+            { gateKind: 'lint' },
+          ),
+        );
+      }
+
+      // 2. Full unit tests
+      const testTpl = ctx.spec.target.commands.unitTest ?? ctx.spec.target.commands.test;
+      if (testTpl) {
+        steps.push(
+          bindGate(
+            createCommandGate({
+              name: `unit-test:${unit.id}`,
+              tier: 2,
+              kind: 'test',
+              command: expandUnitCommand(testTpl, unitPkg),
+              cwd: lease.path,
+              sandbox: ctx.sandbox,
+              env: lease.env,
+              writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
+              timeoutMs: ctx.spec.verification.commandTimeoutMs,
+              signal: ctx.signal,
+              targetLanguage: ctx.spec.target.language,
+              customPacks: ctx.spec.languages,
+            }),
+            { treeOid },
+            { gateKind: 'test', waiverScope: unit.id },
+          ),
+        );
+      }
+
+      // 3. Optional unit oracle
+      if (ctx.spec.oracle.unitCommand && ctx.oracleBaselineDir) {
+        const baselineDir = ctx.oracleBaselineDir;
+        steps.push({
+          name: `oracle-unit:${unit.id}`,
+          tier: 2 as const,
+          gateKind: 'oracle' as const,
+          run: () =>
+            ctx.oracleRunner.verifyTarget(lease.path, baselineDir, {
+              treeOid,
+              mode: 'unit',
+              unitId: unit.id,
+              sourceRoot: ctx.spec.source.path,
+              requireBaselineManifest: ctx.hasCapturedBaseline ?? false,
+              env: lease.env,
+              signal: ctx.signal,
+            }),
+        });
+      }
+
+      // 4. Public contract/ABI witness check
+      if (unit.externalContract || unit.isPublicBoundary) {
+        const witnessCmd =
+          (ctx.spec.target.commands.unitBuild
+            ? expandUnitCommand(ctx.spec.target.commands.unitBuild, unitPkg)
+            : undefined)
+          ?? ctx.spec.target.commands.build;
+        if (witnessCmd) {
+          steps.push(
+            bindGate(
+              createContractWitnessGate({
+                boundaryId: unit.id,
+                cwd: lease.path,
+                witnessCommand: witnessCmd,
+                sandbox: ctx.sandbox,
+                env: lease.env,
+                writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
+                timeoutMs: ctx.spec.verification.commandTimeoutMs,
+                signal: ctx.signal,
+              }),
+              { treeOid },
+              { gateKind: 'contract-witness' },
+            ),
+          );
+        }
+      }
+
+      // 5. Sharded read-only unit auditor
+      steps.push({
+        name: `unit-audit:${unit.id}`,
+        tier: 2 as const,
+        gateKind: 'semantic-audit' as const,
+        run: async (): Promise<GateResult> => {
+          const auditStart = Date.now();
+          const unitTasks = plan.tasks.filter((t) => t.unitId === unit.id);
+          const unitTargetFiles = [...new Set(unitTasks.flatMap((t) => t.ownedPaths))].sort();
+          const auditPrompt = await ctx.promptAssembler.assemble({
+            role: 'auditor',
+            unitId: unit.id,
+            taskContext: {
+              targetFiles: unitTargetFiles,
+              obligations: ctx.obligationLedger.list({ unitId: unit.id, status: 'open' }),
+              extraSections: {
+                'Unit Gate Scope': `Audit compilation unit "${unit.id}" (${unit.name}) on pinned tree ${treeOid}`,
+              },
+            },
+          });
+          const auditRes = await ctx.launcher.launch({
+            role: 'auditor',
+            stage: 'stage3',
+            generation,
+            prompt: auditPrompt,
+            cwd: lease.path,
+            readOnlyDirs: [lease.path, ctx.spec.source.path],
+            unitId: unit.id,
+            attempt,
+            mcpServers: ctx.getMcpServers(),
+            signal: ctx.signal,
+          });
+          if (!auditRes.ok) {
+            return {
+              gateName: `unit-audit:${unit.id}`,
+              tier: 2,
+              passed: false,
+              treeOid,
+              durationMs: Date.now() - auditStart,
+              findings: [
+                {
+                  id: `unit-audit:${unit.id}:error`,
+                  severity: 'critical',
+                  category: 'audit-error',
+                  message: auditRes.error,
+                },
+              ],
+              evidence: { gateKind: 'semantic-audit', status: 'failed' },
+            };
+          }
+          return auditorOutputToGateResult(
+            `unit-audit:${unit.id}`,
+            2,
+            treeOid,
+            Date.now() - auditStart,
+            auditRes.output,
+          );
+        },
+      });
+
+      const runner = new GateRunner({ waivers: ctx.spec.policy.waivers });
+      const summary = await runner.runAll(treeOid, steps);
+      recordGateResultsToLedger(ctx, generation, 'unit', unit.id, summary.results);
+
+      if (summary.passed) {
+        const prereqContracts: Record<string, string> = {};
+        for (const depId of unit.dependsOn) {
+          const depRow = ctx.ledger.getUnit(depId);
+          if (depRow?.certTree) prereqContracts[depId] = depRow.certTree;
+        }
+
+        const cert: UnitCertificate = {
+          unitId: unit.id,
+          generation,
+          planHash: plan.planHash,
+          treeOid,
+          commitOid: tipCommit,
+          prerequisiteContracts: prereqContracts,
+          checks: [...summary.results],
+          certifiedAt: new Date().toISOString(),
+        };
+
+        await ctx.gitRepo.recordUnitCertificate(ctx.ledger, { generation, cert });
+
+        // Promote warm CoW cache seed after unit certification
+        if (ctx.languagePack.cacheSeed && ctx.cacheKey && lease.cacheDir) {
+          await ctx.worktreePool.promoteSeed(
+            lease.cacheDir,
+            ctx.cacheKey,
+            ctx.languagePack.cacheSeed,
+          );
+        }
+
+        // Discharge unit's source-file and skeleton-placeholder obligations
+        const unitSourceSet = new Set(unit.sourceFiles);
+        for (const ob of ctx.obligationLedger.list({ status: 'open' })) {
+          const belongsToUnit =
+            ob.unitId === unit.id
+            || (ob.kind === 'source-file' && unitSourceSet.has(ob.subject));
+          if (belongsToUnit) {
+            const updated = ctx.obligationLedger.discharge(
+              ob.id,
+              treeOid,
+              `Certified by unit gate ${unit.id}`,
+            );
+            ctx.ledger.upsertObligation(generation, updated);
+          }
+        }
+
+        ctx.progress.onUnitCertified(unit.id);
+        await cutCoordinator.onUnitCertified(cert);
+        await ctx.progress.writeSnapshot(ctx.stateDir);
+        return cert;
+      }
+
+      // Bounded resolver recovery on failure -> re-runs ALL unit gates on next iteration
+      const pack = buildDiagnosticPack(summary.failedResults);
+      lastError = pack.summary;
+      if (attempt >= maxAttempts) break;
+
+      ctx.logger.warn(`Unit gate "${unit.id}" failed (attempt ${attempt}); invoking resolver`);
+      const resolverPrompt = await ctx.promptAssembler.assemble({
+        role: 'resolver',
+        unitId: unit.id,
+        taskContext: {
+          targetFiles: [unit.targetPath],
+        },
+        diagnosticPack: {
+          attempt,
+          reason: `Unit gate "${unit.id}" failed`,
+          commandOutput: pack.summary,
+          findings: pack.findings.map((f) => ({
+            id: f.id,
+            severity: f.severity,
+            category: f.category,
+            message: f.message,
+            ...(f.filePath ? { filePath: f.filePath } : {}),
+            ...(f.line !== undefined ? { line: f.line } : {}),
+          })),
+        },
+      });
+
+      const resolved = await ctx.launcher.launch({
+        role: 'resolver',
+        stage: 'stage3',
+        generation,
+        prompt: resolverPrompt,
+        cwd: lease.path,
+        writableDirs: [lease.path],
+        readOnlyDirs: [ctx.spec.source.path],
+        unitId: unit.id,
+        attempt,
+        mcpServers: ctx.getMcpServers(),
+        signal: ctx.signal,
+        extraEnv: lease.env,
+      });
+
+      if (!resolved.ok) {
+        lastError = `Unit resolver failed: ${resolved.error}`;
+        continue;
+      }
+
+      const repairedTree = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
+      if (repairedTree !== treeOid) {
+        const diffs = await ctx.gitRepo.diffTrees(treeOid, repairedTree);
+        await ctx.gitRepo.promote(ctx.ledger, {
+          generation,
+          planHash: runPlanHash,
+          kind: 'repair',
+          unitId: unit.id,
+          expectedParentCommit: tipCommit,
+          resultTreeOid: repairedTree,
+          authoredDelta: {
+            added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
+            modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
+            deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
+          },
+          subject: `aamf: unit repair ${unit.id} attempt ${attempt}`,
+        });
+      }
+    } finally {
+      await lease.release();
+    }
+  }
+
+  ctx.progress.onUnitFailed(unit.id);
+  throw new Error(`Unit gate "${unit.id}" failed after ${maxAttempts} attempt(s): ${lastError}`);
+}
+
+// ─── Stage 3 Orchestrator ────────────────────────────────────────────────────
+
+/**
+ * Execute Stage 3 via Cadre `runStage3Flow` (`concurrentNodes: true`) +
+ * `LedgerCheckpointAdapter` (Git-receipt-derived completion authority).
+ */
+export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
+  if (!ctx.frozenPlan) {
+    throw new Error('Stage 3 requires Stage 2 frozenPlan');
+  }
+
+  ctx.progress.setStage(3, 'Stage 3: Continuous Ready-DAG Build');
+  ctx.logger.info('Starting Stage 3: Ready-DAG concurrent build & unit certification');
+
+  const boundary = parseStopBoundary(ctx.until);
+  const effectivePlan =
+    boundary.kind === 'unit' && boundary.unitId
+      ? filterPlanForTargetUnit(ctx.frozenPlan, boundary.unitId)
+      : ctx.frozenPlan;
+
+  const skeletonSp = ctx.ledger.getSafePoint('skeleton');
+  const baselineCommit = skeletonSp?.commitOid ?? (await ctx.gitRepo.getTipCommit());
+  const baselineTree = skeletonSp?.treeOid ?? (await ctx.gitRepo.getCommitTree(baselineCommit));
+
+  const cutCoordinator = new CutCoordinator({
+    ctx,
+    plan: effectivePlan,
+    baselineCommit,
+    baselineTree,
+  });
+
+  const unitById = new Map(effectivePlan.units.map((u) => [u.id, u]));
+  const integratedTasks = new Set<string>();
+
+  const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
+    ledger: ctx.ledger,
+    gitRepo: ctx.gitRepo,
+    getExpectedGeneration: () => ctx.getGeneration(),
+    stage3FlowId: STAGE3_FLOW_ID,
+  });
+
+  const result = await runStage3Flow(
+    effectivePlan,
+    ctx,
+    {
+      runTask: async (task) => {
+        const unit = unitById.get(task.unitId)!;
+        const out = await executeTask(ctx, effectivePlan, task, unit, cutCoordinator);
+        integratedTasks.add(task.id);
+        return out;
+      },
+      runUnitGate: async (unit) => {
+        return executeUnitGate(ctx, effectivePlan, unit, cutCoordinator);
+      },
+    },
+    {
+      concurrency: ctx.spec.agents.concurrency,
+      checkpoint,
+      signal: ctx.signal,
+    },
+    {
+      flowId: STAGE3_FLOW_ID,
+    },
+  );
+
+  if (result.status !== 'completed') {
+    throw new Error(
+      `Stage 3 Ready-DAG flow ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
+    );
+  }
+
+  // Include tasks that were already completed via Git receipt recovery
+  for (const task of effectivePlan.tasks) {
+    const row = ctx.ledger.getTask(task.id);
+    if (row?.status === 'integrated') integratedTasks.add(task.id);
+  }
+
+  const output: Stage3Output = {
+    integratedTasks: [...integratedTasks].sort(),
+    certifiedUnits: cutCoordinator.getCertifiedUnits(),
+    safeCuts: cutCoordinator.getSafeCuts(),
+    ...(boundary.kind === 'unit' && boundary.unitId ? { stoppedAtUnit: boundary.unitId } : {}),
+  };
+  ctx.stage3 = output;
+  await ctx.progress.writeSnapshot(ctx.stateDir);
+  return output;
+}

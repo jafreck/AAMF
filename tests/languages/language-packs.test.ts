@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import {
   COMMON_GITIGNORE,
   formatTargetLanguagePromptHints,
@@ -11,37 +11,36 @@ import {
   getTargetExcludedDirs,
   getTargetIndexExcludeGlobs,
   getUnitRootBarrelRelPaths,
+  isExcludedManagedDir,
   isProtectedManifestFilename,
   listBuiltInLanguageIds,
   normalizeLanguageId,
   renderGitignoreForLanguage,
   resolveLanguageMetadata,
   resolveTargetLanguagePack,
+  scaffoldGeneric,
   syncTargetModuleTree,
   syncTransactionAddedTargetModules,
   type LanguagePackOverrides,
+  type ScaffoldResult,
 } from '../../src/languages/index.js';
-import { generateScaffold } from '../../src/core/scaffold.js';
-import { estimateLinesPerStub } from '../../src/core/scc-splitter.js';
-import { NativeGitRun } from '../../src/core/native-git-run.js';
-import {
-  mapSourceToTargetForUnit,
-  remapTasksFromInterfaceContracts,
-} from '../../src/core/task-projector.js';
-import { isExcludedManagedDir, TargetChangeSetManager } from '../../src/core/target-change-set.js';
-import type { CompilationUnit, MigrationTask } from '../../src/agents/types.js';
-import { createSilentLogger } from '../helpers/mocks.js';
+import type { CompilationUnitSpec } from '../../src/spec/contracts.js';
+import { Logger } from '../../src/logging/logger.js';
+
+const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'languages-tests', 'language-packs');
 
 describe('Declarative Language Pack Registry', () => {
   let tempDir: string;
-  let logger: ReturnType<typeof createSilentLogger>;
+  let logger: Logger;
 
   beforeEach(async () => {
-    tempDir = await mkdtemp(join(tmpdir(), 'aamf-lang-pack-'));
-    logger = createSilentLogger(tempDir);
+    tempDir = join(SCRATCH_ROOT, randomUUID().slice(0, 8));
+    await mkdir(tempDir, { recursive: true });
+    logger = new Logger({ logDir: join(tempDir, 'logs'), level: 'error', console: false });
   });
 
   afterEach(async () => {
+    await logger.flush();
     await rm(tempDir, { recursive: true, force: true });
   });
 
@@ -92,7 +91,6 @@ describe('Declarative Language Pack Registry', () => {
     expect(pack.sourceExtension).toBe('.nim');
     expect(pack.usesSrcSubdir).toBe(true);
     expect(pack.estimatedLinesPerStub).toBe(3);
-    expect(estimateLinesPerStub('nim', customPacks)).toBe(3);
 
     expect(isProtectedManifestFilename('project.nimble', customPacks)).toBe(true);
     expect(isProtectedManifestFilename('custom.nimble', customPacks)).toBe(true);
@@ -119,88 +117,6 @@ describe('Declarative Language Pack Registry', () => {
     expect(hints).toContain('packages/core (Nimble package)');
     expect(hints).toContain('test_*.nim');
     expect(hints).toContain('Nim ref/value types');
-
-    // Task projector respects custom sourceExtension, usesSrcSubdir, protected manifests, and root barrels
-    const unit: CompilationUnit = {
-      id: 'core',
-      name: 'Core',
-      targetPath: 'packages/core',
-      sourceFiles: ['src/codec.c'],
-      dependsOn: [],
-    };
-    const projected = mapSourceToTargetForUnit(
-      'src/codec.c',
-      'nim',
-      '/out',
-      '/src',
-      unit,
-      customPacks,
-    );
-    expect(projected).toBe('/out/packages/core/src/codec.nim');
-
-    const task: MigrationTask = {
-      id: 'task-0-0',
-      name: 'codec',
-      sourceFiles: ['src/codec.c'],
-      targetFiles: [projected],
-      knowledgeBaseRef: 'kb/codec',
-      dependencies: [],
-      complexity: 'simple',
-      description: 'Migrate codec',
-      acceptanceCriteria: [],
-      parityChecks: [],
-      compilationUnit: 'core',
-    };
-    const remapped = remapTasksFromInterfaceContracts({
-      tasks: [task],
-      contracts: [{
-        unitId: 'core',
-        targetPath: 'packages/core',
-        sourceFileMappings: { 'src/codec.c': 'packages/core/project.nimble' }, // protected manifest -> ignored
-        symbolTargetMappings: [{
-          taskId: 'task-0-0',
-          sourceFile: 'src/codec.c',
-          targetFile: 'packages/core/src/lib.nim', // unit root barrel -> rejected
-        }],
-      }],
-      units: [unit],
-      targetLanguage: 'nim',
-      sourceRoot: '/src',
-      outputPath: '/out',
-      customPacks,
-    });
-    expect(remapped.remappedTaskCount).toBe(0);
-    expect(remapped.tasks[0]!.targetFiles).toEqual([projected]);
-  });
-
-  it('uses the same pack exclusions for worker capture, promotion, and resume checks', async () => {
-    const repo = join(await realpath(tempDir), 'target'), state = join(await realpath(tempDir), 'state');
-    const worker = join(state, 'workspaces', 'task1');
-    const nativeGit = await NativeGitRun.open({
-      targetRoot: repo,
-      stateDir: state,
-      projectName: 'nim-pack-test',
-      authorName: 'AAMF Migration Bot',
-      authorEmail: 'aamf@local.invalid',
-      autoInit: true,
-    }, false);
-    const target = nativeGit.controlDir;
-    const manager = new TargetChangeSetManager(target, state, logger, { nim: { excludedDirs: ['nimcache'] } }, nativeGit);
-    const verified = await nativeGit.verified();
-    await manager.materializeTreeToDirectory(verified.tree, target, verified.commit);
-    await mkdir(join(target, 'nimcache'), { recursive: true });
-    await writeFile(join(target, 'nimcache', 'cache'), 'canonical cache');
-    await writeFile(join(target, 'code.nim'), 'before');
-    const before = await manager.captureSnapshotTree();
-    await manager.materializeTreeToDirectory(before, worker);
-    await mkdir(join(worker, 'nimcache'));
-    await writeFile(join(worker, 'nimcache', 'cache'), 'worker cache');
-    await writeFile(join(worker, 'code.nim'), 'after');
-    const after = await manager.captureSnapshotTreeFrom(worker);
-    expect((await manager.diffTrees(before, after)).allChanged).toEqual(['code.nim']);
-    await manager.materializeTreeToDirectory(after, target);
-    expect(await manager.matchesSnapshotTree(after)).toBe(true);
-    expect(await readFile(join(target, 'code.nim'), 'utf8')).toBe('after');
   });
 
   it('merges partial overrides onto built-in packs and handles empty/unknown inputs gracefully', () => {
@@ -226,58 +142,109 @@ describe('Declarative Language Pack Registry', () => {
     expect(renderGitignoreForLanguage('brainfuck')).toBe(COMMON_GITIGNORE);
   });
 
-  it('scaffolds Python packages idiomatically via the built-in python pack', async () => {
-    const units: CompilationUnit[] = [
-      { id: 'core', name: 'Core Package', targetPath: 'mylib/core', sourceFiles: ['a.c'], dependsOn: [] },
-      { id: 'cli', name: 'CLI Package', targetPath: 'mylib/cli', sourceFiles: ['b.c'], dependsOn: ['core'] },
+  it('scaffolds Rust, TypeScript, Go, C#, Python, and generic targets idempotently', async () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'core', name: 'Core Package', targetPath: 'packages/core', sourceFiles: ['a.c'], dependsOn: [] },
+      { id: 'cli', name: 'CLI Package', targetPath: 'packages/cli', sourceFiles: ['b.c'], dependsOn: ['core'] },
     ];
-    const result = await generateScaffold({
-      outputPath: tempDir,
-      targetLanguage: 'py',
-      projectName: 'sample-py',
-      compilationUnits: units,
-    }, logger);
-
-    expect(result.filesCreated).toBe(3);
-    const pyproject = await readFile(join(tempDir, 'pyproject.toml'), 'utf-8');
-    expect(pyproject).toContain('name = "sample-py"');
-    expect(await readFile(join(tempDir, 'mylib/core/__init__.py'), 'utf-8')).toBe('"""Core Package."""\n');
-    expect(await readFile(join(tempDir, 'mylib/cli/__init__.py'), 'utf-8')).toBe('"""CLI Package."""\n');
-    expect((await stat(join(tempDir, 'tests'))).isDirectory()).toBe(true);
-  });
-
-  it('executes custom languages.<id>.scaffoldCommand with AAMF env vars and propagates failures', async () => {
-    const units: CompilationUnit[] = [
-      { id: 'core', name: 'Core', targetPath: 'src/core', sourceFiles: ['a.c'], dependsOn: [] },
+    const singleRoot: CompilationUnitSpec[] = [
+      { id: 'root', name: 'Root Unit', targetPath: '.', sourceFiles: ['a.c'], dependsOn: [] },
     ];
-    const unitsFile = join(tempDir, 'compilation-units.json');
-    await writeFile(unitsFile, JSON.stringify(units), 'utf-8');
 
-    const customPacks: LanguagePackOverrides = {
-      zig: {
-        scaffoldCommand: 'node -e "const fs=require(\'fs\'); fs.writeFileSync(\'build.zig\', process.env.AAMF_PROJECT_NAME + \':\' + process.env.AAMF_TARGET_LANGUAGE + \':\' + process.env.AAMF_COMPILATION_UNITS_FILE)"',
-      },
-    };
-    await generateScaffold({
-      outputPath: tempDir,
-      targetLanguage: 'zig',
-      projectName: 'zig-demo',
-      compilationUnits: units,
-      customPacks,
-      compilationUnitsFile: unitsFile,
-    }, logger);
+    // Python
+    const pyDir = join(tempDir, 'py');
+    await mkdir(pyDir, { recursive: true });
+    const pyRes: ScaffoldResult = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
+    await resolveTargetLanguagePack('py').scaffold!(
+      { outputPath: pyDir, targetLanguage: 'py', projectName: 'sample-py', compilationUnits: units },
+      pyRes,
+      logger,
+    );
+    expect(pyRes.filesCreated).toBe(3);
+    expect(await readFile(join(pyDir, 'pyproject.toml'), 'utf-8')).toContain('name = "sample-py"');
+    expect(await readFile(join(pyDir, 'packages/core/__init__.py'), 'utf-8')).toBe('"""Core Package."""\n');
+    expect((await stat(join(pyDir, 'tests'))).isDirectory()).toBe(true);
 
-    const generated = await readFile(join(tempDir, 'build.zig'), 'utf-8');
-    expect(generated).toBe(`zig-demo:zig:${unitsFile}`);
+    // Rust workspace + single-root
+    const rsDir = join(tempDir, 'rs');
+    await mkdir(rsDir, { recursive: true });
+    const rsRes: ScaffoldResult = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
+    await resolveTargetLanguagePack('rust').scaffold!(
+      { outputPath: rsDir, targetLanguage: 'rust', projectName: 'sample-rs', compilationUnits: units },
+      rsRes,
+      logger,
+    );
+    expect(await readFile(join(rsDir, 'Cargo.toml'), 'utf-8')).toContain('[workspace]');
+    expect(await readFile(join(rsDir, 'packages/cli/Cargo.toml'), 'utf-8')).toContain('core = { path = "../core" }');
+    // Re-running is idempotent
+    const rsRes2: ScaffoldResult = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
+    await resolveTargetLanguagePack('rust').scaffold!(
+      { outputPath: rsDir, targetLanguage: 'rust', projectName: 'sample-rs', compilationUnits: units },
+      rsRes2,
+      logger,
+    );
+    expect(rsRes2.filesCreated).toBe(0);
+    expect(rsRes2.filesSkipped).toBeGreaterThan(0);
 
-    // Failing custom scaffoldCommand throws with exit code and detail
-    await expect(generateScaffold({
-      outputPath: tempDir,
-      targetLanguage: 'zig',
-      projectName: 'zig-demo',
-      compilationUnits: units,
-      customPacks: { zig: { scaffoldCommand: 'node -e "console.error(\'boom\'); process.exit(2)"' } },
-    }, logger)).rejects.toThrow(/Custom scaffoldCommand for "zig" failed.*exit 2.*boom/);
+    const rsSingleDir = join(tempDir, 'rs-single');
+    await mkdir(rsSingleDir, { recursive: true });
+    await resolveTargetLanguagePack('rust').scaffold!(
+      { outputPath: rsSingleDir, targetLanguage: 'rust', projectName: 'single-rs', compilationUnits: singleRoot },
+      { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
+      logger,
+    );
+    expect(await readFile(join(rsSingleDir, 'Cargo.toml'), 'utf-8')).toContain('name = "single-rs"');
+
+    // TypeScript workspace + single-root
+    const tsDir = join(tempDir, 'ts');
+    await mkdir(tsDir, { recursive: true });
+    await resolveTargetLanguagePack('typescript').scaffold!(
+      { outputPath: tsDir, targetLanguage: 'typescript', projectName: 'sample-ts', compilationUnits: units },
+      { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
+      logger,
+    );
+    expect(await readFile(join(tsDir, 'package.json'), 'utf-8')).toContain('"workspaces"');
+    expect(await readFile(join(tsDir, 'packages/cli/package.json'), 'utf-8')).toContain('"@sample-ts/core": "workspace:*"');
+
+    const tsSingleDir = join(tempDir, 'ts-single');
+    await mkdir(tsSingleDir, { recursive: true });
+    await resolveTargetLanguagePack('typescript').scaffold!(
+      { outputPath: tsSingleDir, targetLanguage: 'typescript', projectName: 'single-ts', compilationUnits: singleRoot },
+      { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
+      logger,
+    );
+    expect(await readFile(join(tsSingleDir, 'package.json'), 'utf-8')).toContain('"single-ts"');
+
+    // Go
+    const goDir = join(tempDir, 'go');
+    await mkdir(goDir, { recursive: true });
+    await resolveTargetLanguagePack('go').scaffold!(
+      { outputPath: goDir, targetLanguage: 'go', projectName: 'sample-go', compilationUnits: units },
+      { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
+      logger,
+    );
+    expect(await readFile(join(goDir, 'go.mod'), 'utf-8')).toContain('module sample-go');
+
+    // C#
+    const csDir = join(tempDir, 'cs');
+    await mkdir(csDir, { recursive: true });
+    await resolveTargetLanguagePack('csharp').scaffold!(
+      { outputPath: csDir, targetLanguage: 'csharp', projectName: 'SampleCs', compilationUnits: units },
+      { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
+      logger,
+    );
+    expect(await readFile(join(csDir, 'SampleCs.sln'), 'utf-8')).toContain('cli.csproj');
+    expect(await readFile(join(csDir, 'packages/cli/cli.csproj'), 'utf-8')).toContain('ProjectReference');
+
+    // Generic
+    const genDir = join(tempDir, 'generic');
+    await mkdir(genDir, { recursive: true });
+    await scaffoldGeneric(
+      { outputPath: genDir, targetLanguage: 'zig', projectName: 'sample-zig', compilationUnits: units },
+      { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
+      logger,
+    );
+    expect(await readFile(join(genDir, 'packages/cli/README.md'), 'utf-8')).toContain('- core');
   });
 
   it('dispatches syncTargetModuleTree and syncTransactionAddedTargetModules through the Language Pack hook', async () => {
@@ -313,5 +280,63 @@ describe('Declarative Language Pack Registry', () => {
     );
     expect(synced.declarationsAdded).toBe(1);
     expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toContain('pub mod codec;');
+  });
+
+  it('provides v2 defaultCommands, cacheSeed, and valid policyPatterns across built-in packs', () => {
+    const rust = resolveTargetLanguagePack('rs');
+    expect(rust.defaultCommands).toEqual({
+      build: 'cargo build --workspace',
+      test: 'cargo test --workspace',
+      unitBuild: 'cargo build -p {unit}',
+      unitTest: 'cargo test -p {unit}',
+      lint: 'cargo clippy --workspace --all-targets -- -D warnings',
+      format: 'cargo fmt --all',
+    });
+    expect(rust.cacheSeed).toEqual({
+      envVar: 'CARGO_TARGET_DIR',
+      seedSubdir: 'cargo-target-seed',
+      lockfiles: ['Cargo.lock', 'Cargo.toml'],
+      stripPaths: ['.cargo-lock'],
+    });
+    expect(rust.policyPatterns?.prohibitedDepsManifestKey).toBe('dependencies');
+    expect(rust.policyPatterns?.stubPatterns?.some(p => new RegExp(p).test('todo!("pending")'))).toBe(true);
+    expect(rust.policyPatterns?.ffiPatterns?.some(p => new RegExp(p).test('extern "C" fn foo()'))).toBe(true);
+
+    // Verify all primary built-in packs expose unit-templated defaultCommands and compilable regexes
+    for (const id of ['rust', 'typescript', 'javascript', 'python', 'go', 'csharp', 'java', 'kotlin']) {
+      const pack = resolveLanguageMetadata(id);
+      expect(pack.defaultCommands?.build).toBeTruthy();
+      expect(pack.defaultCommands?.test).toBeTruthy();
+      expect(pack.defaultCommands?.unitBuild).toContain('{unit}');
+      expect(pack.defaultCommands?.unitTest).toContain('{unit}');
+
+      for (const pat of pack.policyPatterns?.stubPatterns ?? []) {
+        expect(() => new RegExp(pat)).not.toThrow();
+      }
+      for (const pat of pack.policyPatterns?.ffiPatterns ?? []) {
+        expect(() => new RegExp(pat)).not.toThrow();
+      }
+    }
+
+    expect(resolveLanguageMetadata('go').cacheSeed?.envVar).toBe('GOCACHE');
+    expect(resolveLanguageMetadata('typescript').cacheSeed?.envVar).toBe('NPM_CONFIG_CACHE');
+    expect(resolveLanguageMetadata('python').cacheSeed?.envVar).toBe('PIP_CACHE_DIR');
+    expect(resolveLanguageMetadata('csharp').cacheSeed?.envVar).toBe('NUGET_PACKAGES');
+    expect(resolveLanguageMetadata('zig').cacheSeed?.envVar).toBe('ZIG_GLOBAL_CACHE_DIR');
+
+    // Partial override merges defaultCommands and policyPatterns onto built-in pack
+    const mergedRust = resolveLanguageMetadata('rust', {
+      rust: {
+        defaultCommands: { test: 'cargo nextest run --workspace' },
+        policyPatterns: { prohibitedDepsManifestKey: 'workspace.dependencies' },
+      },
+    });
+    expect(mergedRust.defaultCommands?.build).toBe('cargo build --workspace');
+    expect(mergedRust.defaultCommands?.test).toBe('cargo nextest run --workspace');
+    expect(mergedRust.policyPatterns?.prohibitedDepsManifestKey).toBe('workspace.dependencies');
+    expect(mergedRust.policyPatterns?.stubPatterns).toEqual(rust.policyPatterns?.stubPatterns);
+
+    expect(isExcludedManagedDir('target', new Set(['Cargo.toml']))).toBe(true);
+    expect(isExcludedManagedDir('target', new Set(['README.md']))).toBe(false);
   });
 });

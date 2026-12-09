@@ -1,0 +1,118 @@
+/**
+ * Stage 0: SCIP-Only Source Indexing, Obligation Seeding & Frozen Golden Baseline.
+ *
+ * Produces restart safe point `init` (`refs/aamf/runs/<id>/safe/init`).
+ *
+ * @module pipeline/stage0
+ */
+
+import { join } from 'node:path';
+import { SourceIndexService } from '../analysis/index.js';
+import { ensureDir, writeJson } from '../util/fs.js';
+import type { PipelineContext, Stage0Output } from './types.js';
+
+/**
+ * Execute Stage 0:
+ * 1. Runs strict SCIP-only `SourceIndexService` (or uses injected service).
+ * 2. Seeds Stage 0 `ObligationLedger` (source files, build profiles, assets,
+ *    entry points) into both in-memory `ObligationLedger` and SQLite `RunLedger`.
+ * 3. Captures and freezes golden baseline outside agent write grants when
+ *    `spec.oracle.captureCommand` is configured, pinning baseline ref in Git.
+ * 4. Records restart safe point `init` (`refs/aamf/runs/<id>/safe/init`).
+ */
+export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
+  ctx.progress.setStage(0, 'Stage 0: Index & Baseline');
+  ctx.logger.info('Starting Stage 0: SCIP source indexing and baseline capture');
+
+  await ctx.gitRepo.ensureRepository();
+  const generation = ctx.getGeneration();
+
+  const indexService =
+    ctx.sourceIndexService
+    ?? new SourceIndexService({
+      stateDir: ctx.stateDir,
+      logger: ctx.logger,
+    });
+
+  const sourceIndex = await indexService.index(ctx.spec);
+  ctx.sourceIndex = sourceIndex;
+
+  // Persist deterministic Stage 0 analysis artifacts
+  const analysisDir = join(ctx.stateDir, 'analysis');
+  await ensureDir(analysisDir);
+  await Promise.all([
+    writeJson(join(analysisDir, 'source-summary.json'), sourceIndex.summary),
+    writeJson(join(analysisDir, 'file-sccs.json'), sourceIndex.fileSccs),
+  ]);
+
+  // Seed Stage 0 obligations into ObligationLedger + SQLite RunLedger
+  let seededCount = 0;
+  for (const ob of sourceIndex.obligations) {
+    if (!ctx.obligationLedger.get(ob.id)) {
+      ctx.obligationLedger.seed([
+        {
+          id: ob.id,
+          kind: ob.kind,
+          subject: ob.subject,
+          ...(ob.ownerTaskId ? { ownerTaskId: ob.ownerTaskId } : {}),
+          ...(ob.unitId ? { unitId: ob.unitId } : {}),
+        },
+      ]);
+      seededCount += 1;
+    }
+    const existingRow = ctx.ledger.listObligations().find((r) => r.id === ob.id);
+    if (!existingRow) {
+      ctx.ledger.upsertObligation(generation, ob);
+    }
+  }
+
+  // Optional golden baseline capture strictly outside agent write grants
+  let oracleBaselineDir: string | undefined;
+  let oracleBaselineRef: string | undefined;
+  if (ctx.spec.oracle.captureCommand) {
+    oracleBaselineDir = join(ctx.stateDir, 'oracle-baseline');
+    const capture = await ctx.oracleRunner.captureGoldenBaseline(
+      ctx.spec.source.path,
+      oracleBaselineDir,
+      {
+        agentWritableRoots: [ctx.worktreePool.runWorktreesDir],
+        signal: ctx.signal,
+      },
+    );
+    if (!capture.passed) {
+      throw new Error(
+        `Stage 0 golden baseline capture failed: ${capture.error ?? 'unknown error'}`,
+      );
+    }
+    const baselineTreeOid = await ctx.gitRepo.writeTreeFromDir(oracleBaselineDir);
+    oracleBaselineRef = await ctx.gitRepo.storeBaseline('oracle-golden', baselineTreeOid);
+    ctx.oracleBaselineDir = oracleBaselineDir;
+    ctx.hasCapturedBaseline = true;
+    ctx.logger.info(`Captured and froze golden baseline (${oracleBaselineRef.slice(0, 12)})`);
+  }
+
+  const tipCommit = await ctx.gitRepo.getTipCommit();
+  const tipTreeOid = await ctx.gitRepo.getCommitTree(tipCommit);
+
+  const safePoint = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
+    generation,
+    name: 'init',
+    kind: 'stage',
+    commitOid: tipCommit,
+    treeOid: tipTreeOid,
+    unitCerts: [],
+  });
+  ctx.progress.onSafePointRecorded(safePoint.name, safePoint.kind);
+
+  const output: Stage0Output = {
+    safePointCommit: safePoint.commitOid,
+    safePointTree: safePoint.treeOid,
+    fingerprint: sourceIndex.fingerprint,
+    obligationsSeeded: seededCount,
+    ...(oracleBaselineDir !== undefined ? { oracleBaselineDir } : {}),
+    ...(oracleBaselineRef !== undefined ? { oracleBaselineRef } : {}),
+  };
+  ctx.stage0 = output;
+  await ctx.progress.writeSnapshot(ctx.stateDir);
+  return output;
+}

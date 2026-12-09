@@ -1,4 +1,8 @@
-import type { TerminalReasonCode } from '../agents/types.js';
+export type TerminalReasonCode =
+  | 'wave-convergence-exhausted'
+  | 'task-retries-exhausted'
+  | 'parity-non-minor-exhausted'
+  | 'command-recovery-exhausted';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 

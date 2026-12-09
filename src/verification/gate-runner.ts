@@ -1,0 +1,380 @@
+/**
+ * Composable Tier 0–3 Verification Gate engine (`GateRunner`), positive-evidence
+ * enforcement, sandboxed command-gate factory, and public boundary witness gate.
+ * @module verification/gate-runner
+ */
+
+import { access } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
+import { relaxDeadCodeLintCommand, scopeUnitLintCommand } from '../languages/registry.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
+import type { GateFinding, GateResult, GateTier, SandboxExecutor, VerificationGate } from '../spec/contracts.js';
+import type { OperatorWaiver } from '../spec/schema.js';
+
+export type VerificationGateKind = 'static' | 'build' | 'lint' | 'test' | 'semantic-audit' | 'oracle' | 'contract-witness';
+
+export interface PositiveEvidencePolicy {
+  readonly expectedTreeOid: string;
+  readonly gateKind?: VerificationGateKind;
+  readonly waivers?: readonly OperatorWaiver[];
+  readonly waiverScope?: string;
+}
+
+function hasZeroTestWaiver(waivers: readonly OperatorWaiver[] | undefined, gateName: string, scope?: string): boolean {
+  if (!waivers || waivers.length === 0) return false;
+  const accepted = new Set<string>(['*', 'zero-tests:*', `zero-tests:${gateName}`, ...(scope ? [scope, `zero-tests:${scope}`] : [])]);
+  return waivers.some((w) => accepted.has(w.scope));
+}
+
+const isNonEmptyStrings = (v: unknown): boolean =>
+  Array.isArray(v) && v.some((item) => typeof item === 'string' && item.trim().length > 0);
+
+/** Reject passing `GateResult`s lacking tree binding, positive test counts, or non-empty audit coverage. */
+export function enforcePositiveEvidence(result: GateResult, policy: PositiveEvidencePolicy): GateResult {
+  const added: GateFinding[] = [];
+  const ev = result.evidence ?? {};
+  const kind = policy.gateKind ?? (ev['gateKind'] as VerificationGateKind | undefined);
+
+  if (!result.treeOid || result.treeOid !== policy.expectedTreeOid) {
+    added.push({ id: `positive-evidence:tree-mismatch:${result.gateName}`, severity: 'critical', category: 'tree-oid-mismatch', message: `Gate '${result.gateName}' reported treeOid '${result.treeOid}', expected '${policy.expectedTreeOid}'` });
+  }
+  if (result.passed && kind === 'test' && !hasZeroTestWaiver(policy.waivers, result.gateName, policy.waiverScope)) {
+    const discovered = ev['testsDiscovered'];
+    const passed = ev['testsPassed'];
+    if (typeof discovered !== 'number' || !Number.isFinite(discovered) || discovered <= 0) {
+      added.push({ id: `positive-evidence:zero-tests-discovered:${result.gateName}`, severity: 'critical', category: 'zero-tests-discovered', message: `Executable test gate '${result.gateName}' claimed pass with testsDiscovered=${String(discovered)}` });
+    }
+    if (typeof passed !== 'number' || !Number.isFinite(passed) || passed <= 0) {
+      added.push({ id: `positive-evidence:zero-tests-passed:${result.gateName}`, severity: 'critical', category: 'zero-tests-passed', message: `Executable test gate '${result.gateName}' claimed pass with testsPassed=${String(passed)}` });
+    }
+  }
+  if (result.passed && kind === 'semantic-audit' && !result.deferred) {
+    if (ev['status'] === 'not-checked') {
+      added.push({ id: `positive-evidence:audit-not-checked:${result.gateName}`, severity: 'critical', category: 'semantic-audit-not-checked', message: `Semantic audit gate '${result.gateName}' claimed pass with status 'not-checked'` });
+    } else if (!isNonEmptyStrings(ev['checkedFiles']) && !isNonEmptyStrings(ev['checkedSymbols'])) {
+      added.push({ id: `positive-evidence:audit-empty-coverage:${result.gateName}`, severity: 'critical', category: 'semantic-audit-empty-coverage', message: `Semantic audit gate '${result.gateName}' claimed pass with empty checkedFiles and checkedSymbols` });
+    }
+  }
+
+  const findings = [...result.findings, ...added];
+  if (added.length === 0 && (!result.passed || !findings.some((f) => f.severity === 'critical'))) {
+    return result;
+  }
+  return { ...result, passed: false, findings };
+}
+
+// ─── Composable Gate Runner ──────────────────────────────────────────────────
+
+export interface BoundGateStep {
+  readonly name: string;
+  readonly tier: GateTier;
+  readonly gateKind?: VerificationGateKind;
+  readonly waiverScope?: string;
+  run(): Promise<GateResult>;
+}
+
+export interface BindGateOptions {
+  readonly gateKind?: VerificationGateKind;
+  readonly waiverScope?: string;
+}
+
+export function bindGate<TInput>(gate: VerificationGate<TInput>, input: TInput, options?: BindGateOptions): BoundGateStep {
+  return {
+    name: gate.name,
+    tier: gate.tier,
+    ...(options?.gateKind ? { gateKind: options.gateKind } : {}),
+    ...(options?.waiverScope ? { waiverScope: options.waiverScope } : {}),
+    run: () => gate.run(input),
+  };
+}
+
+export interface GateRunnerOptions {
+  readonly onGateResult?: (result: GateResult) => void | Promise<void>;
+  readonly failFast?: boolean;
+  readonly waivers?: readonly OperatorWaiver[];
+}
+
+export interface GateRunSummary {
+  readonly passed: boolean;
+  readonly treeOid: string;
+  readonly results: readonly GateResult[];
+  readonly failedResults: readonly GateResult[];
+  readonly totalDurationMs: number;
+}
+
+export class GateRunner {
+  private readonly options: GateRunnerOptions;
+
+  constructor(options?: GateRunnerOptions) {
+    this.options = options ?? {};
+  }
+
+  async runAll(expectedTreeOid: string, steps: readonly BoundGateStep[]): Promise<GateRunSummary> {
+    const startAll = Date.now();
+    const failFast = this.options.failFast ?? true;
+    const ordered = steps.map((step, index) => ({ step, index })).sort((a, b) => a.step.tier - b.step.tier || a.index - b.index);
+    const results: GateResult[] = [];
+    const failedResults: GateResult[] = [];
+
+    for (const { step } of ordered) {
+      const stepStart = Date.now();
+      let raw: GateResult;
+      try {
+        raw = await step.run();
+      } catch (err) {
+        raw = {
+          gateName: step.name,
+          tier: step.tier,
+          passed: false,
+          treeOid: expectedTreeOid,
+          durationMs: Date.now() - stepStart,
+          findings: [{ id: `gate-error:${step.name}`, severity: 'critical', category: 'gate-exception', message: `Gate '${step.name}' threw an unhandled error: ${err instanceof Error ? err.message : String(err)}` }],
+          ...(step.gateKind ? { evidence: { gateKind: step.gateKind } } : {}),
+        };
+      }
+      const enforced = enforcePositiveEvidence(raw, { expectedTreeOid, gateKind: step.gateKind, waivers: this.options.waivers, waiverScope: step.waiverScope });
+      results.push(enforced);
+      if (this.options.onGateResult) await this.options.onGateResult(enforced);
+      if (!enforced.passed) {
+        failedResults.push(enforced);
+        if (failFast) break;
+      }
+    }
+    return { passed: failedResults.length === 0, treeOid: expectedTreeOid, results, failedResults, totalDurationMs: Date.now() - startAll };
+  }
+}
+
+// ─── Test Runner Output Parsing ──────────────────────────────────────────────
+
+export type TestRunnerKind = 'auto' | 'cargo' | 'vitest' | 'jest' | 'pytest' | 'go' | 'dotnet';
+
+export interface ParsedTestCounts {
+  readonly runner: Exclude<TestRunnerKind, 'auto'> | 'unknown';
+  readonly testsDiscovered: number;
+  readonly testsPassed: number;
+  readonly testsFailed: number;
+  readonly testsSkipped: number;
+}
+
+const makeCounts = (runner: ParsedTestCounts['runner'], passed: number, failed: number, skipped: number, discovered = passed + failed + skipped): ParsedTestCounts => ({
+  runner,
+  testsDiscovered: discovered,
+  testsPassed: passed,
+  testsFailed: failed,
+  testsSkipped: skipped,
+});
+
+const TEST_PARSERS: Readonly<Record<Exclude<TestRunnerKind, 'auto'>, (out: string) => ParsedTestCounts | undefined>> = {
+  cargo(out) {
+    let matched = false;
+    let passed = 0, failed = 0, skipped = 0;
+    for (const m of out.matchAll(/test result:\s*(?:ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored;/gi)) {
+      matched = true;
+      passed += Number(m[1]);
+      failed += Number(m[2]);
+      skipped += Number(m[3]);
+    }
+    return matched ? makeCounts('cargo', passed, failed, skipped) : undefined;
+  },
+  dotnet(out) {
+    let matched = false;
+    let passed = 0, failed = 0, skipped = 0, total = 0;
+    for (const m of out.matchAll(/(?:Passed!|Failed!)\s*-\s*Failed:\s*(\d+),\s*Passed:\s*(\d+),\s*Skipped:\s*(\d+),\s*Total:\s*(\d+)/gi)) {
+      matched = true;
+      failed += Number(m[1]);
+      passed += Number(m[2]);
+      skipped += Number(m[3]);
+      total += Number(m[4]);
+    }
+    if (matched) return makeCounts('dotnet', passed, failed, skipped, total);
+    const totalMatch = /Total tests:\s*(\d+)/i.exec(out);
+    if (!totalMatch) return undefined;
+    return makeCounts('dotnet', Number(/^\s*Passed:\s*(\d+)/im.exec(out)?.[1] ?? 0), Number(/^\s*Failed:\s*(\d+)/im.exec(out)?.[1] ?? 0), Number(/^\s*Skipped:\s*(\d+)/im.exec(out)?.[1] ?? 0), Number(totalMatch[1]));
+  },
+  vitest(out) {
+    let last: string | undefined;
+    for (const m of out.matchAll(/^\s*Tests\s+(.+)$/gm)) {
+      if (/\(\d+\)/.test(m[1]!) && /(?:passed|failed|skipped|todo)/.test(m[1]!)) last = m[1];
+    }
+    if (!last) return undefined;
+    const passed = Number(/(\d+)\s+passed/.exec(last)?.[1] ?? 0);
+    const failed = Number(/(\d+)\s+failed/.exec(last)?.[1] ?? 0);
+    const skipped = Number(/(\d+)\s+(?:skipped|todo)/.exec(last)?.[1] ?? 0);
+    return makeCounts('vitest', passed, failed, skipped, Number(/\((\d+)\)/.exec(last)?.[1] ?? passed + failed + skipped));
+  },
+  jest(out) {
+    let last: RegExpExecArray | undefined;
+    for (const m of out.matchAll(/^\s*Tests:\s+(.+?,\s*(\d+)\s+total)\s*$/gm)) last = m;
+    if (!last) return undefined;
+    const s = last[1]!;
+    return makeCounts('jest', Number(/(\d+)\s+passed/.exec(s)?.[1] ?? 0), Number(/(\d+)\s+failed/.exec(s)?.[1] ?? 0), Number(/(\d+)\s+(?:skipped|pending|todo)/.exec(s)?.[1] ?? 0), Number(last[2]));
+  },
+  pytest(out) {
+    if (/\bno tests ran\b/i.test(out) || /\bcollected\s+0\s+items\b/i.test(out)) return makeCounts('pytest', 0, 0, 0, 0);
+    let last: string | undefined;
+    for (const m of out.matchAll(/=+\s*([^=\n]+?\b(?:passed|failed|error|skipped|xfailed|xpassed)\b[^=\n]*?)\s+in\s+[0-9.]+s\s*=+/gi)) last = m[1];
+    if (!last) return undefined;
+    return makeCounts('pytest', Number(/(\d+)\s+passed/.exec(last)?.[1] ?? 0), Number(/(\d+)\s+failed/.exec(last)?.[1] ?? 0) + Number(/(\d+)\s+errors?/.exec(last)?.[1] ?? 0), Number(/(\d+)\s+skipped/.exec(last)?.[1] ?? 0));
+  },
+  go(out) {
+    const pass = out.match(/^---\s+PASS:\s+/gm)?.length ?? 0;
+    const fail = out.match(/^---\s+FAIL:\s+/gm)?.length ?? 0;
+    const skip = out.match(/^---\s+SKIP:\s+/gm)?.length ?? 0;
+    if (pass + fail + skip > 0) return makeCounts('go', pass, fail, skip);
+    let okPkgs = 0, failPkgs = 0, saw = false;
+    for (const line of out.split(/\r?\n/)) {
+      if (/^\?\s+\S+\s+\[no test files\]/.test(line)) saw = true;
+      else if (/^ok\s+\S+\s+/.test(line)) { saw = true; if (!/\[no tests to run\]/.test(line)) okPkgs++; }
+      else if (/^FAIL\s+\S+/.test(line)) { saw = true; failPkgs++; }
+    }
+    return saw ? makeCounts('go', okPkgs, failPkgs, 0) : undefined;
+  },
+};
+
+export function parseTestCounts(stdout: string, stderr: string, runner: TestRunnerKind = 'auto'): ParsedTestCounts {
+  const combined = stripVTControlCharacters(`${stdout}\n${stderr}`);
+  if (runner !== 'auto') return TEST_PARSERS[runner](combined) ?? makeCounts(runner, 0, 0, 0, 0);
+  for (const key of ['cargo', 'dotnet', 'vitest', 'jest', 'pytest', 'go'] as const) {
+    const parsed = TEST_PARSERS[key](combined);
+    if (parsed) return parsed;
+  }
+  return makeCounts('unknown', 0, 0, 0, 0);
+}
+
+// ─── Command-Based Executable Gate & Contract Witness Gate ───────────────────
+
+export interface CommandGateConfig {
+  readonly name: string;
+  readonly tier: GateTier;
+  readonly kind: 'build' | 'lint' | 'test';
+  readonly command: string;
+  readonly cwd: string;
+  readonly sandbox: SandboxExecutor;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly writableRoots?: readonly string[];
+  readonly readableRoots?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+  readonly targetLanguage?: string;
+  readonly customPacks?: LanguagePackOverrides;
+  readonly unitPackageName?: string;
+  readonly relaxDeadCode?: boolean;
+  readonly testRunner?: TestRunnerKind;
+}
+
+export interface CommandGateInput {
+  readonly treeOid: string;
+}
+
+function buildExcerpt(stdout: string, stderr: string, maxChars = 1500): string {
+  const text = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n') || '(no output)';
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n... (truncated)` : text;
+}
+
+/** Create a build/lint/test gate executing exclusively through `SandboxExecutor` (`offline-verify`). */
+export function createCommandGate(config: CommandGateConfig): VerificationGate<CommandGateInput> {
+  return {
+    name: config.name,
+    tier: config.tier,
+    async run(input: CommandGateInput): Promise<GateResult> {
+      let effectiveCommand = config.command;
+      if (config.kind === 'lint' && config.targetLanguage) {
+        if (config.unitPackageName) {
+          effectiveCommand = scopeUnitLintCommand(config.targetLanguage, effectiveCommand, config.unitPackageName, config.customPacks) ?? effectiveCommand;
+        }
+        if (config.relaxDeadCode) {
+          effectiveCommand = relaxDeadCodeLintCommand(config.targetLanguage, effectiveCommand, config.customPacks) ?? effectiveCommand;
+        }
+      }
+
+      const res = await config.sandbox.exec({
+        command: effectiveCommand,
+        shell: true,
+        cwd: config.cwd,
+        profile: 'offline-verify',
+        env: config.env,
+        writableRoots: config.writableRoots,
+        readableRoots: config.readableRoots,
+        timeoutMs: config.timeoutMs,
+        signal: config.signal,
+      });
+
+      const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled;
+      const findings: GateFinding[] = ok ? [] : [{
+        id: `${config.name}:command-failed`,
+        severity: 'critical',
+        category: `${config.kind}-failure`,
+        message: `${res.timedOut ? `${config.kind} timed out (${res.durationMs}ms)` : res.cancelled ? `${config.kind} cancelled` : `${config.kind} exited ${res.exitCode}`}: ${buildExcerpt(res.stdout, res.stderr)}`,
+      }];
+
+      const evidence: Record<string, unknown> = { gateKind: config.kind, effectiveCommand, exitCode: res.exitCode, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr };
+      if (config.kind === 'test') {
+        const counts = parseTestCounts(res.stdout, res.stderr, config.testRunner ?? 'auto');
+        Object.assign(evidence, { testRunner: counts.runner, testsDiscovered: counts.testsDiscovered, testsPassed: counts.testsPassed, testsFailed: counts.testsFailed, testsSkipped: counts.testsSkipped });
+      }
+      return { gateName: config.name, tier: config.tier, passed: ok, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence };
+    },
+  };
+}
+
+export interface ContractWitnessGateConfig {
+  readonly name?: string;
+  readonly tier?: GateTier;
+  readonly boundaryId: string;
+  readonly cwd: string;
+  readonly witnessCommand: string;
+  readonly sandbox: SandboxExecutor;
+  readonly contractPaths?: readonly string[];
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly writableRoots?: readonly string[];
+  readonly readableRoots?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** Verify a public boundary contract via downstream consumer / compiler witness inside `SandboxExecutor`. */
+export function createContractWitnessGate(config: ContractWitnessGateConfig): VerificationGate<CommandGateInput> {
+  const gateName = config.name ?? `contract-witness:${config.boundaryId}`;
+  const tier = config.tier ?? 2;
+
+  return {
+    name: gateName,
+    tier,
+    async run(input: CommandGateInput): Promise<GateResult> {
+      const start = Date.now();
+      const missing: GateFinding[] = [];
+      for (const rel of config.contractPaths ?? []) {
+        try {
+          await access(resolve(config.cwd, rel));
+        } catch {
+          missing.push({ id: `${gateName}:missing-contract:${rel}`, severity: 'critical', category: 'missing-boundary-contract', message: `Declared public boundary contract file '${rel}' does not exist`, filePath: rel });
+        }
+      }
+      if (missing.length > 0) {
+        return { gateName, tier, passed: false, treeOid: input.treeOid, durationMs: Date.now() - start, findings: missing, evidence: { gateKind: 'contract-witness', boundaryId: config.boundaryId, witnessCommand: config.witnessCommand, checkedContracts: config.contractPaths ?? [] } };
+      }
+
+      const res = await config.sandbox.exec({
+        command: config.witnessCommand,
+        shell: true,
+        cwd: config.cwd,
+        profile: 'offline-verify',
+        env: config.env,
+        writableRoots: config.writableRoots,
+        readableRoots: config.readableRoots,
+        timeoutMs: config.timeoutMs,
+        signal: config.signal,
+      });
+
+      const passed = res.exitCode === 0 && !res.timedOut && !res.cancelled;
+      const findings: GateFinding[] = passed ? [] : [{
+        id: `${gateName}:witness-failed`,
+        severity: 'critical',
+        category: 'contract-witness-failure',
+        message: `Public boundary witness '${config.boundaryId}' failed (exit ${res.exitCode}): ${buildExcerpt(res.stdout, res.stderr)}`,
+      }];
+      return { gateName, tier, passed, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence: { gateKind: 'contract-witness', boundaryId: config.boundaryId, witnessCommand: config.witnessCommand, exitCode: res.exitCode, timedOut: res.timedOut, checkedContracts: config.contractPaths ?? [], stdout: res.stdout, stderr: res.stderr } };
+    },
+  };
+}

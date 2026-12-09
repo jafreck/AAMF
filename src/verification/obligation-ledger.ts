@@ -1,0 +1,181 @@
+/**
+ * Obligation Ledger managing Stage 0 and Stage 2 migration obligations through
+ * discharge, explicit unverified marking, operator-only waiver, and closure.
+ * @module verification/obligation-ledger
+ */
+
+import type { ObligationKind, ObligationRecord, ObligationStatus } from '../spec/contracts.js';
+import type { OperatorWaiver } from '../spec/schema.js';
+
+export interface SeedObligationInput {
+  readonly id: string;
+  readonly kind: ObligationKind;
+  readonly subject: string;
+  readonly ownerTaskId?: string;
+  readonly unitId?: string;
+}
+
+export interface PlaceholderObligationInput {
+  readonly id: string;
+  readonly subject: string;
+  readonly ownerTaskId?: string;
+  readonly unitId?: string;
+}
+
+export interface ObligationFilter {
+  readonly status?: ObligationStatus;
+  readonly kind?: ObligationKind;
+  readonly unitId?: string;
+  readonly ownerTaskId?: string;
+}
+
+export interface ClosureReport {
+  readonly total: number;
+  readonly discharged: number;
+  readonly waived: number;
+  readonly unverified: number;
+  readonly open: number;
+  readonly closed: boolean;
+  readonly openIds: readonly string[];
+  readonly unverifiedIds: readonly string[];
+  readonly mismatchedTreeIds: readonly string[];
+}
+
+export interface ObligationLedgerOptions {
+  readonly waivers?: readonly OperatorWaiver[];
+  readonly initialRecords?: readonly ObligationRecord[];
+}
+
+function matchesWaiverScope(waiver: OperatorWaiver, rec: ObligationRecord): boolean {
+  const s = waiver.scope.trim();
+  return s === '*' || s === rec.id || s === rec.subject || s === `${rec.kind}:${rec.subject}` || s === `${rec.kind}:${rec.id}` || s === `${rec.kind}:*`;
+}
+
+/** Authoritative lifecycle manager for `ObligationRecord` entries. */
+export class ObligationLedger {
+  private readonly records = new Map<string, ObligationRecord>();
+  private readonly policyWaivers: readonly OperatorWaiver[];
+
+  constructor(options?: ObligationLedgerOptions) {
+    this.policyWaivers = options?.waivers ? [...options.waivers] : [];
+    for (const record of options?.initialRecords ?? []) {
+      this.records.set(record.id, { ...record });
+    }
+  }
+
+  seed(entries: readonly SeedObligationInput[]): ObligationRecord[] {
+    const created: ObligationRecord[] = [];
+    for (const e of entries) {
+      if (!e.id.trim() || !e.subject.trim()) throw new Error('Obligation id and subject must be non-empty');
+      if (this.records.has(e.id)) throw new Error(`Obligation '${e.id}' already exists in ledger`);
+      const rec: ObligationRecord = {
+        id: e.id,
+        kind: e.kind,
+        subject: e.subject,
+        ...(e.ownerTaskId ? { ownerTaskId: e.ownerTaskId } : {}),
+        ...(e.unitId ? { unitId: e.unitId } : {}),
+        status: 'open',
+      };
+      this.records.set(rec.id, rec);
+      created.push({ ...rec });
+    }
+    return created;
+  }
+
+  seedPlaceholders(placeholders: readonly PlaceholderObligationInput[]): ObligationRecord[] {
+    return this.seed(placeholders.map((p) => ({ ...p, kind: 'skeleton-placeholder' as const })));
+  }
+
+  get(id: string): ObligationRecord | undefined {
+    const rec = this.records.get(id);
+    return rec ? { ...rec } : undefined;
+  }
+
+  list(filter?: ObligationFilter): ObligationRecord[] {
+    return Array.from(this.records.values())
+      .filter((r) => (!filter?.status || r.status === filter.status) && (!filter?.kind || r.kind === filter.kind) && (!filter?.unitId || r.unitId === filter.unitId) && (!filter?.ownerTaskId || r.ownerTaskId === filter.ownerTaskId))
+      .map((r) => ({ ...r }));
+  }
+
+  /** Discharge an obligation with concrete `evidenceTreeOid` (throws if missing). */
+  discharge(id: string, evidenceTreeOid: string, evidence?: string): ObligationRecord {
+    const existing = this.requireRecord(id);
+    const trimmed = evidenceTreeOid.trim();
+    if (!trimmed) throw new Error(`Cannot discharge obligation '${id}': concrete evidenceTreeOid is required`);
+    return this.put({ ...this.baseFields(existing), status: 'discharged', evidenceTreeOid: trimmed, ...(evidence !== undefined ? { evidence } : {}) });
+  }
+
+  /** Explicitly mark unavailable build profiles/platforms as `'unverified'` (never silently passed). */
+  markUnverified(id: string, reason: string): ObligationRecord {
+    const existing = this.requireRecord(id);
+    const trimmed = reason.trim();
+    if (!trimmed) throw new Error(`Cannot mark obligation '${id}' as unverified without a concrete reason`);
+    return this.put({ ...this.baseFields(existing), status: 'unverified', evidence: trimmed });
+  }
+
+  /** Waive an obligation ONLY against an explicit operator waiver in `spec.policy.waivers`. */
+  waive(id: string, waiver: string | OperatorWaiver): ObligationRecord {
+    const existing = this.requireRecord(id);
+    const waiverId = (typeof waiver === 'string' ? waiver : waiver.id).trim();
+    if (!waiverId) throw new Error(`Cannot waive obligation '${id}': waiver id must be non-empty`);
+    const approved = this.policyWaivers.find((w) => w.id === waiverId);
+    if (!approved) {
+      throw new Error(`Rejected unapproved waiver '${waiverId}' for obligation '${id}': waivers must match an explicit operator waiver in spec.policy.waivers`);
+    }
+    if (typeof waiver !== 'string' && (waiver.scope !== approved.scope || waiver.reason !== approved.reason)) {
+      throw new Error(`Waiver '${waiverId}' does not match operator-configured spec.policy.waivers definition`);
+    }
+    if (!matchesWaiverScope(approved, existing)) {
+      throw new Error(`Operator waiver '${waiverId}' with scope '${approved.scope}' does not cover obligation '${id}' (${existing.kind}:${existing.subject})`);
+    }
+    return this.put({ ...this.baseFields(existing), status: 'waived', waiverReason: `${approved.id}: ${approved.reason}` });
+  }
+
+  /** Verify zero `'open'` obligations remain before `safe/verified` certification. */
+  assertClosed(expectedTreeOid?: string): ClosureReport {
+    let discharged = 0, waived = 0, unverified = 0, open = 0;
+    const openIds: string[] = [];
+    const unverifiedIds: string[] = [];
+    const mismatchedTreeIds: string[] = [];
+
+    for (const rec of this.records.values()) {
+      if (rec.status === 'discharged') {
+        discharged++;
+        if (!rec.evidenceTreeOid || (expectedTreeOid !== undefined && rec.evidenceTreeOid !== expectedTreeOid)) {
+          mismatchedTreeIds.push(rec.id);
+        }
+      } else if (rec.status === 'waived') {
+        waived++;
+      } else if (rec.status === 'unverified') {
+        unverified++;
+        unverifiedIds.push(rec.id);
+      } else {
+        open++;
+        openIds.push(rec.id);
+      }
+    }
+
+    return { total: this.records.size, discharged, waived, unverified, open, closed: open === 0 && mismatchedTreeIds.length === 0, openIds, unverifiedIds, mismatchedTreeIds };
+  }
+
+  private baseFields(rec: ObligationRecord): Pick<ObligationRecord, 'id' | 'kind' | 'subject' | 'ownerTaskId' | 'unitId'> {
+    return {
+      id: rec.id,
+      kind: rec.kind,
+      subject: rec.subject,
+      ...(rec.ownerTaskId ? { ownerTaskId: rec.ownerTaskId } : {}),
+      ...(rec.unitId ? { unitId: rec.unitId } : {}),
+    };
+  }
+
+  private put(rec: ObligationRecord): ObligationRecord {
+    this.records.set(rec.id, rec);
+    return { ...rec };
+  }
+
+  private requireRecord(id: string): ObligationRecord {
+    const existing = this.records.get(id);
+    if (!existing) throw new Error(`Obligation '${id}' not found in ledger`);
+    return existing;
+  }
+}

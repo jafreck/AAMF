@@ -1,0 +1,263 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import {
+  TargetIndexService,
+  type TargetIndexBuilderFactory,
+  type TargetIndexBuilderFactoryOptions,
+  type TargetIndexServerFactory,
+} from '../../src/analysis/index.js';
+
+function deferred<T = void>() {
+  let resolve!: (val: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('analysis/target-index', () => {
+  let workDir: string;
+
+  beforeEach(async () => {
+    workDir = join(import.meta.dirname, `.tmp-target-index-${randomUUID()}`);
+    await mkdir(workDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  it('enforces advisoryOnly=true and non-executing Lore options', async () => {
+    const dbPath = join(workDir, 'kb-target.db');
+    let capturedOpts: TargetIndexBuilderFactoryOptions | undefined;
+    let serverStarts = 0;
+
+    const builderFactory: TargetIndexBuilderFactory = async (stagingPath, _root, opts) => {
+      capturedOpts = opts;
+      return {
+        async build() {
+          await writeFile(stagingPath, 'db-gen-1', 'utf-8');
+        },
+        async update() {
+          await writeFile(stagingPath, 'db-gen-1-updated', 'utf-8');
+        },
+      };
+    };
+    const serverFactory: TargetIndexServerFactory = () => ({
+      url: 'http://127.0.0.1:9999/mcp',
+      async start() { serverStarts += 1; },
+      async stop() {},
+    });
+
+    const svc = new TargetIndexService({
+      dbPath,
+      targetRoot: workDir,
+      targetLanguage: 'rust',
+      getCurrentGeneration: () => 1,
+      builderFactory,
+      serverFactory,
+    });
+
+    expect(svc.advisoryOnly).toBe(true);
+
+    const res = await svc.scheduleUpdate({
+      generation: 1,
+      commitOid: 'commit-1',
+      changedFiles: ['crates/core/src/lib.rs'],
+    });
+
+    expect(res.status).toBe('applied');
+    expect(res.advisoryOnly).toBe(true);
+    expect(capturedOpts?.execution.allowSubprocessExecution).toBe(false);
+    expect(capturedOpts?.execution.allowBuildExecution).toBe(false);
+    expect(capturedOpts?.execution.allowCustomIndexerCommands).toBe(false);
+    expect(capturedOpts?.execution.allowCustomLspCommands).toBe(false);
+    expect(capturedOpts?.execution.allowAutoInstall).toBe(false);
+    expect(capturedOpts?.excludeGlobs).toContain('target/**');
+    expect(serverStarts).toBe(1);
+    expect(svc.mcpUrl).toBe('http://127.0.0.1:9999/mcp');
+    expect(svc.getStatus()).toMatchObject({
+      advisoryOnly: true,
+      lastIndexedGeneration: 1,
+      lastCommitOid: 'commit-1',
+      appliedUpdateCount: 1,
+      discardedStaleCount: 0,
+    });
+
+    await svc.close();
+    expect(svc.mcpUrl).toBeNull();
+  });
+
+  it('silently discards stale jobs when generation bumps mid-flight without touching live DB or MCP state', async () => {
+    const dbPath = join(workDir, 'kb-target.db');
+    let currentGeneration = 1;
+    const gate = deferred();
+    const buildStarted = deferred();
+    let serverStarts = 0;
+
+    const builderFactory: TargetIndexBuilderFactory = async (stagingPath) => ({
+      async build() {
+        await writeFile(stagingPath, 'stale-gen-1-data', 'utf-8');
+        buildStarted.resolve();
+        await gate.promise;
+      },
+      async update() {},
+    });
+    const serverFactory: TargetIndexServerFactory = () => ({
+      url: 'http://127.0.0.1:8888/mcp',
+      async start() { serverStarts += 1; },
+      async stop() {},
+    });
+
+    const svc = new TargetIndexService({
+      dbPath,
+      targetRoot: workDir,
+      getCurrentGeneration: () => currentGeneration,
+      builderFactory,
+      serverFactory,
+    });
+
+    // Immediate discard for already-stale generation.
+    const alreadyStale = await svc.scheduleUpdate({
+      generation: 0,
+      commitOid: 'c0',
+      changedFiles: ['a.rs'],
+    });
+    expect(alreadyStale.status).toBe('discarded-stale');
+
+    // Kick off gen 1, then bump generation to 2 mid-flight before swap.
+    const inFlight = svc.scheduleUpdate({
+      generation: 1,
+      commitOid: 'c1',
+      changedFiles: ['a.rs'],
+    });
+    await buildStarted.promise;
+    currentGeneration = 2;
+    gate.resolve();
+
+    const midFlightRes = await inFlight;
+    expect(midFlightRes.status).toBe('discarded-stale');
+    expect(midFlightRes.advisoryOnly).toBe(true);
+
+    // Live DB must not exist and MCP server must never have started.
+    const liveExists = await access(dbPath).then(() => true, () => false);
+    expect(liveExists).toBe(false);
+    expect(serverStarts).toBe(0);
+    expect(svc.mcpUrl).toBeNull();
+    expect(svc.getStatus().lastIndexedGeneration).toBeNull();
+    expect(svc.getStatus().discardedStaleCount).toBe(2);
+
+    await svc.close();
+  });
+
+  it('coalesces rapid dirty paths within the active generation into a single serialized update', async () => {
+    const dbPath = join(workDir, 'kb-target.db');
+    const firstGate = deferred();
+    const firstStarted = deferred();
+    const calls: Array<{ op: 'build' | 'update'; files: string[] }> = [];
+
+    const builderFactory: TargetIndexBuilderFactory = async (stagingPath) => ({
+      async build() {
+        calls.push({ op: 'build', files: [] });
+        await writeFile(stagingPath, 'v1', 'utf-8');
+        firstStarted.resolve();
+        await firstGate.promise;
+      },
+      async update(files) {
+        calls.push({ op: 'update', files: [...files] });
+        await writeFile(stagingPath, `v2:${files.join(',')}`, 'utf-8');
+      },
+    });
+
+    const svc = new TargetIndexService({
+      dbPath,
+      targetRoot: workDir,
+      getCurrentGeneration: () => 5,
+      startMcpServer: false,
+      builderFactory,
+    });
+
+    const p1 = svc.scheduleUpdate({ generation: 5, commitOid: 'c1', changedFiles: ['a.rs'] });
+    await firstStarted.promise;
+
+    // Queue three rapid promotions while build #1 is still running.
+    const p2 = svc.scheduleUpdate({ generation: 5, commitOid: 'c2', changedFiles: ['b.rs', 'c.rs'] });
+    const p3 = svc.scheduleUpdate({ generation: 5, commitOid: 'c3', changedFiles: ['a.rs', 'd.rs'] });
+    const p4 = svc.scheduleUpdate({ generation: 5, commitOid: 'c4', changedFiles: ['b.rs'] });
+
+    firstGate.resolve();
+    const [r1, r2, r3, r4] = await Promise.all([p1, p2, p3, p4]);
+
+    expect(r1.status).toBe('applied');
+    expect([r2.status, r3.status, r4.status]).toEqual(['applied', 'applied', 'applied']);
+    // Only 2 total builder invocations: initial build + 1 coalesced update.
+    expect(calls).toEqual([
+      { op: 'build', files: [] },
+      { op: 'update', files: ['a.rs', 'b.rs', 'c.rs', 'd.rs'] },
+    ]);
+    expect(r4.commitOid).toBe('c4');
+    expect(await readFile(dbPath, 'utf-8')).toBe('v2:a.rs,b.rs,c.rs,d.rs');
+    expect(svc.getStatus().appliedUpdateCount).toBe(2);
+
+    await svc.close();
+  });
+
+  it('handles skipped-empty, generation switch in pending queue, and builder error cleanup', async () => {
+    const dbPath = join(workDir, 'kb-target.db');
+    let gen = 1;
+    const gate = deferred();
+    const started = deferred();
+    let failNext = false;
+
+    const svc = new TargetIndexService({
+      dbPath,
+      targetRoot: workDir,
+      getCurrentGeneration: () => gen,
+      startMcpServer: false,
+      builderFactory: async (stagingPath) => ({
+        async build() {
+          if (failNext) throw new Error('boom');
+          await writeFile(stagingPath, `gen-${gen}`, 'utf-8');
+          started.resolve();
+          await gate.promise;
+        },
+        async update() {
+          if (failNext) throw new Error('boom');
+          await writeFile(stagingPath, `upd-${gen}`, 'utf-8');
+        },
+      }),
+    });
+
+    const empty = await svc.scheduleUpdate({ generation: 1, commitOid: 'c0', changedFiles: [] });
+    expect(empty.status).toBe('skipped-empty');
+
+    const p1 = svc.scheduleUpdate({ generation: 1, commitOid: 'c1', changedFiles: ['a.rs'] });
+    await started.promise;
+
+    // Enqueue pending gen 1, then bump to gen 2 and enqueue gen 2 -> pending gen 1 is discarded
+    const p1Queued = svc.scheduleUpdate({ generation: 1, commitOid: 'c2', changedFiles: ['b.rs'] });
+    gen = 2;
+    const p2Queued = svc.scheduleUpdate({ generation: 2, commitOid: 'c3', changedFiles: ['c.rs'] });
+    gate.resolve();
+
+    const [r1, r1q, r2q] = await Promise.all([p1, p1Queued, p2Queued]);
+    expect(r1.status).toBe('discarded-stale');
+    expect(r1q.status).toBe('discarded-stale');
+    expect(r2q.status).toBe('applied');
+    expect(svc.getStatus().lastIndexedGeneration).toBe(2);
+
+    // Builder failure propagates to caller and cleans up staging file
+    failNext = true;
+    await expect(
+      svc.scheduleUpdate({ generation: 2, commitOid: 'c4', changedFiles: ['d.rs'] }),
+    ).rejects.toThrow('boom');
+
+    await svc.invalidate();
+    expect(svc.getStatus().lastIndexedGeneration).toBeNull();
+    await svc.close();
+  });
+});

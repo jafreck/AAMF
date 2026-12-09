@@ -1,0 +1,349 @@
+/**
+ * Async, generation-pinned, non-executing target indexer (`kb-target.db`).
+ *
+ * Strictly advisory (`advisoryOnly: true`) — never accepted as verification or
+ * certification evidence. Serializes updates via `p-limit(1)`, coalesces rapid
+ * dirty file sets within the active generation, stages writes off the live DB,
+ * and silently discards any job whose generation becomes stale before swap.
+ *
+ * @module analysis/target-index
+ */
+
+import { access, copyFile, mkdir, rename, rm } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import pLimit from 'p-limit';
+import { IndexBuilder, LoreHttpServer, type IndexExecutionOptions } from '@jafreck/lore';
+import { getTargetIndexExcludeGlobs } from '../languages/metadata.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
+import type { Logger } from '../logging/logger.js';
+
+export interface TargetIndexBuilder {
+  build(): Promise<void>;
+  update(changedFiles: string[]): Promise<void>;
+}
+
+export interface TargetIndexServer {
+  readonly url: string;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+export interface TargetIndexBuilderFactoryOptions {
+  readonly excludeGlobs: readonly string[];
+  readonly execution: IndexExecutionOptions;
+}
+
+export type TargetIndexBuilderFactory = (
+  dbPath: string,
+  rootDir: string,
+  options: TargetIndexBuilderFactoryOptions,
+) => Promise<TargetIndexBuilder>;
+
+export type TargetIndexServerFactory = (dbPath: string) => TargetIndexServer;
+
+export interface TargetIndexUpdateRequest {
+  readonly generation: number;
+  readonly commitOid: string;
+  readonly changedFiles: readonly string[];
+  readonly forceRebuild?: boolean;
+}
+
+export interface TargetIndexUpdateResult {
+  readonly status: 'applied' | 'discarded-stale' | 'skipped-empty';
+  readonly generation: number;
+  readonly commitOid: string;
+  readonly filesIndexed: readonly string[];
+  readonly advisoryOnly: true;
+}
+
+export interface TargetIndexStatus {
+  readonly advisoryOnly: true;
+  readonly dbPath: string;
+  readonly lastIndexedGeneration: number | null;
+  readonly lastCommitOid: string | null;
+  readonly mcpUrl: string | null;
+  readonly discardedStaleCount: number;
+  readonly appliedUpdateCount: number;
+}
+
+export interface TargetIndexServiceOptions {
+  readonly dbPath: string;
+  readonly targetRoot: string;
+  readonly getCurrentGeneration: () => number;
+  readonly targetLanguage?: string;
+  readonly customPacks?: LanguagePackOverrides;
+  readonly excludeGlobs?: readonly string[];
+  readonly startMcpServer?: boolean;
+  readonly mcpPort?: number;
+  readonly logger?: Logger;
+  readonly builderFactory?: TargetIndexBuilderFactory;
+  readonly serverFactory?: TargetIndexServerFactory;
+}
+
+interface PendingBatch {
+  generation: number;
+  commitOid: string;
+  files: Set<string>;
+  forceRebuild: boolean;
+  waiters: Array<{ resolve: (r: TargetIndexUpdateResult) => void; reject: (err: unknown) => void }>;
+}
+
+const NON_EXECUTING_LORE_OPTIONS: Readonly<IndexExecutionOptions> = Object.freeze({
+  allowSubprocessExecution: false,
+  allowBuildExecution: false,
+  allowCustomIndexerCommands: false,
+  allowCustomLspCommands: false,
+  allowAutoInstall: false,
+  allowedCwdRoots: [],
+});
+
+const pathExists = (p: string): Promise<boolean> => access(p).then(() => true, () => false);
+const removeTriplet = (p: string): Promise<unknown> =>
+  Promise.all([rm(p, { force: true }), rm(`${p}-wal`, { force: true }), rm(`${p}-shm`, { force: true })]);
+
+const staleResult = (generation: number, commitOid: string): TargetIndexUpdateResult => ({
+  status: 'discarded-stale',
+  generation,
+  commitOid,
+  filesIndexed: [],
+  advisoryOnly: true,
+});
+
+const defaultBuilderFactory: TargetIndexBuilderFactory = async (dbPath, rootDir, options) =>
+  new IndexBuilder(dbPath, { rootDir, excludeGlobs: [...options.excludeGlobs] }, undefined, {
+    scip: false,
+    lsp: false,
+    embeddings: false,
+    execution: options.execution,
+  });
+
+export class TargetIndexService {
+  readonly advisoryOnly = true as const;
+
+  private readonly dbPath: string;
+  private readonly targetRoot: string;
+  private readonly getCurrentGeneration: () => number;
+  private readonly excludeGlobs: readonly string[];
+  private readonly startMcpServer: boolean;
+  private readonly logger?: Logger;
+  private readonly builderFactory: TargetIndexBuilderFactory;
+  private readonly serverFactory: TargetIndexServerFactory;
+
+  private readonly limit = pLimit(1);
+  private pendingBatch: PendingBatch | null = null;
+  private drainScheduled = false;
+  private stagingCounter = 0;
+
+  private server?: TargetIndexServer;
+  private serverUrl: string | null = null;
+  private hasLiveDb = false;
+  private lastIndexedGeneration: number | null = null;
+  private lastCommitOid: string | null = null;
+  private discardedStaleCount = 0;
+  private appliedUpdateCount = 0;
+  private closed = false;
+
+  constructor(options: TargetIndexServiceOptions) {
+    this.dbPath = options.dbPath;
+    this.targetRoot = options.targetRoot;
+    this.getCurrentGeneration = options.getCurrentGeneration;
+    this.excludeGlobs = [...new Set([
+      ...getTargetIndexExcludeGlobs(options.targetLanguage, options.customPacks),
+      ...(options.excludeGlobs ?? []),
+    ])].sort();
+    this.startMcpServer = options.startMcpServer ?? true;
+    this.logger = options.logger;
+    this.builderFactory = options.builderFactory ?? defaultBuilderFactory;
+    this.serverFactory = options.serverFactory
+      ?? ((dbPath) => new LoreHttpServer(dbPath, undefined, undefined, undefined, { port: options.mcpPort ?? 0 }));
+  }
+
+  get mcpUrl(): string | null {
+    return this.serverUrl;
+  }
+
+  getStatus(): TargetIndexStatus {
+    return {
+      advisoryOnly: true,
+      dbPath: this.dbPath,
+      lastIndexedGeneration: this.lastIndexedGeneration,
+      lastCommitOid: this.lastCommitOid,
+      mcpUrl: this.serverUrl,
+      discardedStaleCount: this.discardedStaleCount,
+      appliedUpdateCount: this.appliedUpdateCount,
+    };
+  }
+
+  /**
+   * Queue a generation-pinned non-executing target index update.
+   * Coalesces queued dirty paths within the active generation and discards
+   * stale generations silently without touching DB or MCP state.
+   */
+  scheduleUpdate(request: TargetIndexUpdateRequest): Promise<TargetIndexUpdateResult> {
+    if (this.closed || request.generation !== this.getCurrentGeneration()) {
+      this.discardedStaleCount += 1;
+      return Promise.resolve(staleResult(request.generation, request.commitOid));
+    }
+    if (!request.forceRebuild && request.changedFiles.length === 0) {
+      return Promise.resolve({
+        status: 'skipped-empty',
+        generation: request.generation,
+        commitOid: request.commitOid,
+        filesIndexed: [],
+        advisoryOnly: true,
+      });
+    }
+
+    return new Promise<TargetIndexUpdateResult>((resolve, reject) => {
+      if (this.pendingBatch && this.pendingBatch.generation !== request.generation) {
+        this.discardPendingBatch();
+      }
+      if (!this.pendingBatch) {
+        this.pendingBatch = {
+          generation: request.generation,
+          commitOid: request.commitOid,
+          files: new Set(request.changedFiles),
+          forceRebuild: request.forceRebuild === true,
+          waiters: [{ resolve, reject }],
+        };
+      } else {
+        this.pendingBatch.commitOid = request.commitOid;
+        for (const f of request.changedFiles) this.pendingBatch.files.add(f);
+        if (request.forceRebuild) this.pendingBatch.forceRebuild = true;
+        this.pendingBatch.waiters.push({ resolve, reject });
+      }
+      this.scheduleDrain();
+    });
+  }
+
+  /** Stop the MCP server and remove the advisory DB after rewind/invalidation. */
+  async invalidate(): Promise<void> {
+    this.discardPendingBatch();
+    await this.limit(async () => {
+      await this.stopServer();
+      await removeTriplet(this.dbPath);
+      this.hasLiveDb = false;
+      this.lastIndexedGeneration = null;
+      this.lastCommitOid = null;
+    });
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    await this.invalidate();
+  }
+
+  private discardPendingBatch(): void {
+    if (!this.pendingBatch) return;
+    const stale = this.pendingBatch;
+    this.pendingBatch = null;
+    this.discardedStaleCount += stale.waiters.length;
+    const res = staleResult(stale.generation, stale.commitOid);
+    for (const w of stale.waiters) w.resolve(res);
+  }
+
+  private scheduleDrain(): void {
+    if (this.drainScheduled) return;
+    this.drainScheduled = true;
+    void this.limit(async () => {
+      this.drainScheduled = false;
+      while (this.pendingBatch) {
+        const batch = this.pendingBatch;
+        this.pendingBatch = null;
+        try {
+          const result = await this.executeBatch(batch);
+          for (const w of batch.waiters) w.resolve(result);
+        } catch (err) {
+          for (const w of batch.waiters) w.reject(err);
+        }
+      }
+    });
+  }
+
+  private async executeBatch(batch: PendingBatch): Promise<TargetIndexUpdateResult> {
+    const files = [...batch.files].sort();
+    const isCurrent = () => !this.closed && batch.generation === this.getCurrentGeneration();
+
+    if (!isCurrent()) {
+      this.discardedStaleCount += 1;
+      return staleResult(batch.generation, batch.commitOid);
+    }
+
+    await mkdir(dirname(this.dbPath), { recursive: true });
+    const stagingPath = `${this.dbPath}.gen-${batch.generation}-${++this.stagingCounter}.tmp`;
+    await removeTriplet(stagingPath);
+
+    const canIncremental = !batch.forceRebuild && this.hasLiveDb && (await pathExists(this.dbPath));
+    if (canIncremental) await copyFile(this.dbPath, stagingPath);
+
+    try {
+      const builder = await this.builderFactory(stagingPath, this.targetRoot, {
+        excludeGlobs: this.excludeGlobs,
+        execution: { ...NON_EXECUTING_LORE_OPTIONS },
+      });
+      if (!isCurrent()) {
+        await removeTriplet(stagingPath);
+        this.discardedStaleCount += 1;
+        return staleResult(batch.generation, batch.commitOid);
+      }
+
+      if (canIncremental) await builder.update(files);
+      else await builder.build();
+
+      // Re-verify generation before touching live DB or MCP state.
+      if (!isCurrent()) {
+        await removeTriplet(stagingPath);
+        this.discardedStaleCount += 1;
+        this.logger?.debug(`Discarded stale target index update for generation ${batch.generation}`);
+        return staleResult(batch.generation, batch.commitOid);
+      }
+
+      const stagingExists = await pathExists(stagingPath);
+      if (stagingExists) {
+        await this.stopServer();
+        await rename(stagingPath, this.dbPath);
+        await Promise.all([
+          rm(`${this.dbPath}-wal`, { force: true }), rm(`${this.dbPath}-shm`, { force: true }),
+          rm(`${stagingPath}-wal`, { force: true }), rm(`${stagingPath}-shm`, { force: true }),
+        ]);
+      }
+
+      this.hasLiveDb = true;
+      this.lastIndexedGeneration = batch.generation;
+      this.lastCommitOid = batch.commitOid;
+      this.appliedUpdateCount += 1;
+
+      if (this.startMcpServer && (stagingExists || !this.server)) {
+        await this.ensureServerStarted();
+      }
+
+      return {
+        status: 'applied',
+        generation: batch.generation,
+        commitOid: batch.commitOid,
+        filesIndexed: files,
+        advisoryOnly: true,
+      };
+    } catch (error) {
+      await removeTriplet(stagingPath);
+      this.logger?.warn(`Advisory target index update failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    }
+  }
+
+  private async ensureServerStarted(): Promise<void> {
+    if (this.closed || this.server) return;
+    const server = this.serverFactory(this.dbPath);
+    await server.start();
+    this.server = server;
+    this.serverUrl = server.url;
+  }
+
+  private async stopServer(): Promise<void> {
+    if (!this.server) return;
+    const active = this.server;
+    this.server = undefined;
+    this.serverUrl = null;
+    await active.stop();
+  }
+}
