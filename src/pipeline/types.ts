@@ -234,6 +234,42 @@ export function expandUnitCommand(template: string, packageName: string): string
   return template.replaceAll('{unit}', packageName);
 }
 
+function normalizeRustModuleName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+/, '')
+    .replace(/;+$/, '')
+    .trim();
+}
+
+function normalizeRustExportStmt(raw: string): string {
+  const trimmed = raw.trim().replace(/;+$/, '').trim();
+  if (/^(?:pub(?:\s*\([^)]*\))?\s+)?use\s+/.test(trimmed)) {
+    return `${trimmed};`;
+  }
+  return `pub use ${trimmed};`;
+}
+
+async function resolveUnitBarrelRelPath(unitRoot: string, pack: LanguagePack): Promise<string | undefined> {
+  if (pack.unitRootBarrels.length === 0) return undefined;
+  const candidates = pack.usesSrcSubdir
+    ? [
+        ...pack.unitRootBarrels.filter((b) => b.startsWith('src/')),
+        ...pack.unitRootBarrels.filter((b) => !b.startsWith('src/')),
+      ]
+    : [...pack.unitRootBarrels];
+
+  for (const rel of candidates) {
+    try {
+      await readFile(join(unitRoot, rel), 'utf-8');
+      return rel;
+    } catch {
+      // Try next barrel candidate
+    }
+  }
+  return candidates[0];
+}
+
 /**
  * Apply declarative `wiringDelta` inside a verification worktree (outside the
  * writer lock). Handles Rust/TypeScript/generic module exports and manifest
@@ -249,8 +285,8 @@ export async function applyDeclarativeWiring(
 ): Promise<void> {
   const unitRoot = unitTargetPath ? join(worktreeDir, unitTargetPath) : worktreeDir;
 
-  // 1. Barrel exports / module declarations
-  const barrelRel = pack.unitRootBarrels[0];
+  // 1. Barrel exports / module declarations (prefer active existing barrel on disk)
+  const barrelRel = await resolveUnitBarrelRelPath(unitRoot, pack);
   if (barrelRel && ((delta.modules && delta.modules.length > 0) || (delta.exports && delta.exports.length > 0))) {
     const barrelPath = join(unitRoot, barrelRel);
     let existing = '';
@@ -261,21 +297,29 @@ export async function applyDeclarativeWiring(
     }
 
     const linesToAppend: string[] = [];
-    for (const modName of delta.modules ?? []) {
-      const stmt = pack.id === 'rust'
-        ? `pub mod ${modName};`
-        : pack.id === 'typescript' || pack.id === 'javascript'
-          ? `export * from './${modName}.js';`
-          : `// module: ${modName}`;
-      if (!existing.includes(stmt)) linesToAppend.push(stmt);
+    for (const rawModName of delta.modules ?? []) {
+      if (pack.id === 'rust') {
+        const modName = normalizeRustModuleName(rawModName);
+        if (!modName) continue;
+        const alreadyDeclared = new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${modName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*;`, 'm');
+        const stmt = `pub mod ${modName};`;
+        if (!alreadyDeclared.test(existing) && !linesToAppend.includes(stmt)) {
+          linesToAppend.push(stmt);
+        }
+      } else {
+        const stmt = pack.id === 'typescript' || pack.id === 'javascript'
+          ? `export * from './${rawModName}.js';`
+          : `// module: ${rawModName}`;
+        if (!existing.includes(stmt) && !linesToAppend.includes(stmt)) linesToAppend.push(stmt);
+      }
     }
     for (const exp of delta.exports ?? []) {
       const stmt = pack.id === 'rust'
-        ? (exp.endsWith(';') ? exp : `pub use ${exp};`)
+        ? normalizeRustExportStmt(exp)
         : pack.id === 'typescript' || pack.id === 'javascript'
           ? (exp.startsWith('export ') ? exp : `export { ${exp} };`)
           : exp;
-      if (!existing.includes(stmt)) linesToAppend.push(stmt);
+      if (!existing.includes(stmt) && !linesToAppend.includes(stmt)) linesToAppend.push(stmt);
     }
 
     if (linesToAppend.length > 0) {

@@ -244,13 +244,14 @@ describe('pipeline/types & stage2 pure helpers', () => {
     const dir = await makeTempDir('wiring');
     const emptyDelta = { added: [], modified: [], deleted: [] };
 
-    // 1. Rust pack: creates src/lib.rs, deduplicates existing lines, updates Cargo.toml (adding [dependencies] if missing)
+    // 1. Rust pack: writes to active src/lib.rs (not root lib.rs), normalizes `pub mod ...;` input, deduplicates, updates Cargo.toml
     const rustPack = resolveTargetLanguagePack('rust');
     await writeTargetFile(dir, 'crates/r1/Cargo.toml', '[package]\nname = "r1"\nversion = "0.1.0"\n');
+    await writeTargetFile(dir, 'crates/r1/src/lib.rs', '// crate root\n');
     await applyDeclarativeWiring(
       dir,
       {
-        modules: ['alpha', 'beta'],
+        modules: ['alpha', 'pub mod beta;'],
         exports: ['alpha::run', 'pub use beta::stop;'],
         manifestDeps: { serde: '1.0', thiserror: '2.0' },
       },
@@ -258,20 +259,22 @@ describe('pipeline/types & stage2 pure helpers', () => {
       rustPack,
       'crates/r1',
     );
-    // Re-applying same delta is idempotent (deduplicated)
+    // Re-applying same delta (including prefixed syntax) is idempotent
     await applyDeclarativeWiring(
       dir,
-      { modules: ['alpha'], exports: ['alpha::run'], manifestDeps: { serde: '1.0' } },
+      { modules: ['pub mod alpha;', 'beta'], exports: ['alpha::run'], manifestDeps: { serde: '1.0' } },
       emptyDelta,
       rustPack,
       'crates/r1',
     );
-    const libRs = await readFile(join(dir, 'crates/r1', rustPack.unitRootBarrels[0]!), 'utf-8');
+    const libRs = await readFile(join(dir, 'crates/r1/src/lib.rs'), 'utf-8');
     expect(libRs).toContain('pub mod alpha;');
     expect(libRs).toContain('pub mod beta;');
+    expect(libRs).not.toContain('pub mod pub mod');
     expect(libRs).toContain('pub use alpha::run;');
     expect(libRs).toContain('pub use beta::stop;');
     expect(libRs.match(/pub mod alpha;/g)?.length).toBe(1);
+    expect(libRs.match(/pub mod beta;/g)?.length).toBe(1);
 
     const cargoToml = await readFile(join(dir, 'crates/r1/Cargo.toml'), 'utf-8');
     expect(cargoToml).toContain('[dependencies]');

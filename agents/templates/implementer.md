@@ -19,7 +19,8 @@ You are the **Implementer**. In a single focused session, you implement the assi
 2. **Write Focused Unit Tests in the Same Session**: Author deterministic unit tests covering normal paths, boundary values, error cases, and regression scenarios from your acceptance criteria.
    - Follow the Language Pack's test placement convention and stay inside your owned/task-dedicated test paths.
 3. **Emit Declarative Wiring Deltas**: Never edit protected root barrel files or shared build manifests directly.
-   - Whenever your new modules require root exports, module declarations, or manifest dependencies/entries, report them in `wiringDelta` (`exports`, `modules`, `manifestDeps`, `manifestEntries`) so the host integrator applies them deterministically.
+   - Whenever your new modules require root exports, module declarations, or manifest dependencies/entries, report them in `wiringDelta` (`modules` as bare identifiers like `"fault"`, `exports` like `"fault::*"`, `manifestDeps`, `manifestEntries`) so the host integrator applies them deterministically to the active crate root (`src/lib.rs`).
+   - If a contracted placeholder for one of your assigned symbols lives in a non-owned facade file outside `ownedPaths`, report an `ownershipBlocker` (`entryPoint`, `facadeFile`, `reason`) so the host runs a narrow facade repair.
 4. **Verify Locally When Permitted**: Run targeted build/unit-test checks for your module if execution is available, and fix any issues before finishing.
 5. **Report Discharged Placeholders**: List every placeholder symbol you replaced in `dischargedPlaceholders`, along with `implementedFiles`, `testFiles`, and `outputFiles`.
 
