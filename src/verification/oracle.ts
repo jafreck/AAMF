@@ -119,6 +119,21 @@ export async function verifyBaselineIntegrity(baselineDir: string): Promise<Base
   return { valid: reasons.length === 0, manifestHash: manifest.manifestHash, fileCount: Object.keys(manifest.files).length, reasons };
 }
 
+const SCRIPT_TOKEN_RE = /(?:^|\s)(?:"([^"]+)"|'([^']+)'|([^\s"']+))/g;
+
+function extractOracleReadablePaths(command: string, cwd: string, env: Readonly<Record<string, string | undefined>>): string[] {
+  const expanded = command.replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (match, name: string) => env[name] ?? match);
+  const paths = new Set<string>();
+  for (const m of expanded.matchAll(SCRIPT_TOKEN_RE)) {
+    const token = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (!token || token.startsWith('-') || !token.includes('/')) continue;
+    if (/\.(?:m?js|cjs|ts|sh|py|rb|pl|tcl)$/i.test(token)) {
+      paths.add(resolve(cwd, token));
+    }
+  }
+  return [...paths];
+}
+
 /** Sandboxed golden & differential oracle runner (`profile: 'offline-verify'`). */
 export class OracleRunner {
   private readonly sandbox: SandboxExecutor;
@@ -148,14 +163,16 @@ export class OracleRunner {
     }
 
     await ensureDir(resolvedBaseline);
+    const captureEnv = { ...opts?.env, AAMF_SOURCE_PATH: resolvedSource, AAMF_ORACLE_DIR: resolvedBaseline };
+    const scriptReads = extractOracleReadablePaths(this.oracle.captureCommand, resolvedSource, captureEnv);
     const res = await this.sandbox.exec({
       command: this.oracle.captureCommand,
       shell: true,
       cwd: resolvedSource,
       profile: 'offline-verify',
       writableRoots: [resolvedBaseline],
-      readableRoots: [resolvedSource],
-      env: { ...opts?.env, AAMF_SOURCE_PATH: resolvedSource, AAMF_ORACLE_DIR: resolvedBaseline },
+      readableRoots: [resolvedSource, ...scriptReads],
+      env: captureEnv,
       timeoutMs: opts?.timeoutMs ?? this.defaultTimeoutMs,
       signal: opts?.signal,
     });
@@ -221,14 +238,22 @@ export class OracleRunner {
     const readableRoots = [resolvedBaseline, resolvedTarget, ...(opts.sourceRoot ? [resolve(opts.sourceRoot)] : [])];
 
     for (const item of commands) {
+      const cmdEnv = {
+        ...opts.env,
+        ...(opts.sourceRoot ? { AAMF_SOURCE_PATH: resolve(opts.sourceRoot) } : {}),
+        AAMF_TARGET_PATH: resolvedTarget,
+        AAMF_ORACLE_DIR: resolvedBaseline,
+        ...(opts.unitId ? { AAMF_UNIT_ID: opts.unitId } : {}),
+      };
+      const scriptReads = extractOracleReadablePaths(item.command, resolvedTarget, cmdEnv);
       const res = await this.sandbox.exec({
         command: item.command,
         shell: true,
         cwd: resolvedTarget,
         profile: 'offline-verify',
         writableRoots: [resolvedTarget],
-        readableRoots,
-        env: { ...opts.env, ...(opts.sourceRoot ? { AAMF_SOURCE_PATH: resolve(opts.sourceRoot) } : {}), AAMF_TARGET_PATH: resolvedTarget, AAMF_ORACLE_DIR: resolvedBaseline, ...(opts.unitId ? { AAMF_UNIT_ID: opts.unitId } : {}) },
+        readableRoots: [...readableRoots, ...scriptReads],
+        env: cmdEnv,
         timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
         signal: opts.signal,
       });

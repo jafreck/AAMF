@@ -12,8 +12,10 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { collectHoistedBinDirs } from '@jafreck/lore';
 import { resolveTargetLanguagePack } from '../languages/registry.js';
 import type { MigrationSpec } from '../spec/schema.js';
 import { SandboxService } from '../workspace/sandbox.js';
@@ -75,13 +77,18 @@ async function isExecutable(filePath: string): Promise<boolean> {
   }
 }
 
-async function defaultWhich(binary: string): Promise<string | undefined> {
+async function defaultWhich(binary: string, extraDirs: readonly string[] = []): Promise<string | undefined> {
   if (!binary.trim()) return undefined;
   if (isAbsolute(binary)) {
     return (await isExecutable(binary)) ? binary : undefined;
   }
-  const pathDirs = (process.env['PATH'] ?? '').split(delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
+  const pathDirs = [
+    ...extraDirs,
+    ...(process.env['PATH'] ?? '').split(delimiter),
+    join(homedir(), '.cargo', 'bin'),
+    '/opt/homebrew/bin',
+  ].filter(Boolean);
+  for (const dir of new Set(pathDirs)) {
     const candidate = join(dir, binary);
     if (await isExecutable(candidate)) {
       return candidate;
@@ -259,8 +266,9 @@ export async function runV2Preflight(
         continue;
       }
       let resolvedBin: string | undefined;
+      const scipDirs = options.whichFn ? [] : [...collectHoistedBinDirs(), join(homedir(), '.lore', 'bin')];
       for (const bin of candidates) {
-        resolvedBin = await which(bin);
+        resolvedBin = options.whichFn ? await which(bin) : await defaultWhich(bin, scipDirs);
         if (resolvedBin) break;
       }
       if (resolvedBin) {

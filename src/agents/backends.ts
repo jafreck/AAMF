@@ -280,6 +280,8 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     const args: string[] = [
       '-p',
       req.prompt.combinedPrompt,
+      '--allow-all-tools',
+      '--allow-all-paths',
       '--no-ask-user',
       '--output-format',
       'json',
@@ -290,7 +292,7 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     ];
 
     if (req.model.effort) {
-      args.push('--effort', req.model.effort);
+      args.push('--reasoning-effort', req.model.effort);
     }
     if (typeof req.model.context === 'string' && req.model.context.trim().length > 0) {
       args.push('--context', req.model.context.trim());

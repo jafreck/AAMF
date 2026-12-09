@@ -201,6 +201,21 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
         writableRoots: [stateDir],
       }),
     ).rejects.toThrow(SandboxPolicyError);
+
+    // Dynamic oracle baseline freezing and loopback port registration
+    const baselineDir = join(stateDir, 'oracle-baseline');
+    await mkdir(baselineDir, { recursive: true });
+    sandbox.addAllowedLoopbackPort(41234);
+    sandbox.freezeOracleBaseline(baselineDir);
+    await expect(
+      sandbox.exec({
+        command: process.execPath,
+        args: ['-e', 'process.exit(0)'],
+        cwd: baselineDir,
+        profile: 'offline-verify',
+        writableRoots: [baselineDir],
+      }),
+    ).rejects.toThrow(SandboxPolicyError);
   });
 
   it('supports explicit opt-out (confinementEnabled: false) and profile generators', async () => {

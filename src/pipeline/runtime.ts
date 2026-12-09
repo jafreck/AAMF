@@ -1134,6 +1134,8 @@ export class AamfV2Runtime {
       runId,
     });
 
+    const existingBaselineDir = join(this.stateDir, 'oracle-baseline');
+    const baselineAlreadyFrozen = await fileExists(join(existingBaselineDir, '.aamf-baseline-manifest.json'));
     const sandbox: SandboxExecutor =
       this.options.sandbox
       ?? new SandboxService({
@@ -1143,7 +1145,7 @@ export class AamfV2Runtime {
           gitDir,
           stateDir: this.stateDir,
           sourceRoot: resolve(spec.source.path),
-          oracleBaselineDir: join(this.stateDir, 'oracle-baseline'),
+          ...(baselineAlreadyFrozen ? { oracleBaselineDir: existingBaselineDir } : {}),
         },
         scratchBaseDir: join(this.stateDir, 'sandbox-scratch'),
       });
@@ -1303,6 +1305,14 @@ export class AamfV2Runtime {
         ?? new SourceIndexService({ stateDir: this.stateDir, logger: this.logger });
       const sourceIndex: SourceIndexResult = await idxService.index(ctx.spec);
       ctx.sourceIndex = sourceIndex;
+      if (sourceIndex.mcpUrl && ctx.sandbox instanceof SandboxService) {
+        try {
+          const parsed = new URL(sourceIndex.mcpUrl);
+          if (parsed.port) ctx.sandbox.addAllowedLoopbackPort(Number(parsed.port));
+        } catch {
+          // Ignore non-URL MCP strings
+        }
+      }
     }
   }
 

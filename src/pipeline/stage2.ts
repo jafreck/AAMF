@@ -12,6 +12,8 @@
 
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { defineFlow, FlowRunner, step } from '@cadre-dev/framework/flow';
+import pLimit from 'p-limit';
 import {
   freezeExecutablePlan,
   type ArchitectureProposal,
@@ -21,12 +23,29 @@ import {
 } from '../analysis/index.js';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { ScaffoldResult } from '../languages/types.js';
-import { createCommandGate, GateRunner, bindGate } from '../verification/index.js';
+import { buildDiagnosticPack, createCommandGate, GateRunner, bindGate } from '../verification/index.js';
 import { computeCacheSeedKey, hashLockfiles } from '../workspace/index.js';
 import { ensureDir, writeJson } from '../util/fs.js';
 import type { PipelineContext, Stage2Output } from './types.js';
 
 const TRIVIAL_MAX_SOURCE_FILES = 5;
+const STAGE2_MAX_BUILD_REPAIR_ROUNDS = 2;
+const SHARED_LOCKFILE_BASENAMES = new Set([
+  'Cargo.lock',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'go.sum',
+  'poetry.lock',
+  'uv.lock',
+]);
+
+function isPathWithinUnit(relPath: string, unitTargetPath: string): boolean {
+  const normPath = relPath.replaceAll('\\', '/').replace(/^\.\//, '');
+  const normUnit = unitTargetPath.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!normUnit || normUnit === '.') return true;
+  return normPath === normUnit || normPath.startsWith(`${normUnit}/`);
+}
 
 function toCompilationUnitSpecs(units: readonly ProposedUnit[]): CompilationUnitSpec[] {
   return units.map((u) => ({
@@ -118,20 +137,20 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
   const baseCommit = await ctx.gitRepo.getTipCommit();
   const baseTreeOid = await ctx.gitRepo.getCommitTree(baseCommit);
 
-  const lease = await ctx.worktreePool.acquire(baseCommit, {
-    leaseId: `stage2-${generation}-${Date.now()}`,
-    cacheSeed: ctx.languagePack.cacheSeed,
-  });
-
   const unitFiles: Record<string, string[]> = {};
   const placeholders: SkeletonPlaceholder[] = [];
+  let currentTreeOid = baseTreeOid;
   let skeletonTreeOid: string;
   let cacheKey: string | undefined;
   let cacheSeedPromoted = false;
   let skippedContracts = false;
 
+  // 1. Scaffold manifests and buildable baseline in an isolated worktree
+  const scaffoldLease = await ctx.worktreePool.acquire(baseCommit, {
+    leaseId: `stage2-scaffold-${generation}-${Date.now()}`,
+    cacheSeed: ctx.languagePack.cacheSeed,
+  });
   try {
-    // 1. Scaffold manifests and buildable baseline
     const scaffoldResult: ScaffoldResult = {
       filesCreated: 0,
       dirsCreated: 0,
@@ -140,7 +159,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     if (ctx.languagePack.scaffold) {
       await ctx.languagePack.scaffold(
         {
-          outputPath: lease.path,
+          outputPath: scaffoldLease.path,
           targetLanguage: ctx.spec.target.language,
           targetFramework: ctx.spec.target.framework,
           projectName: ctx.spec.projectName,
@@ -154,129 +173,292 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
         ctx.logger,
       );
     }
+    currentTreeOid = await ctx.gitRepo.writeTreeFromDir(scaffoldLease.path, ctx.excludeMatcher);
+  } finally {
+    await scaffoldLease.release();
+  }
 
-    // 2. Contract-designer (or explicit trivial auto-skip)
-    skippedContracts = shouldSkipContracts(
-      ctx.proposal,
-      ctx.sourceIndex.graph.files.length,
-      ctx.sourceIndex.fileSccs.length,
-      ctx.spec.pipeline.skipContractsForTrivial,
+  // 2. Contract-designer DAG (parallel across independent units, up to spec.agents.concurrency)
+  skippedContracts = shouldSkipContracts(
+    ctx.proposal,
+    ctx.sourceIndex.graph.files.length,
+    ctx.sourceIndex.fileSccs.length,
+    ctx.spec.pipeline.skipContractsForTrivial,
+  );
+
+  if (skippedContracts) {
+    ctx.logger.info('Stage 2 auto-skipping contract-designer for trivial single-unit acyclic plan');
+  } else {
+    const orderedUnits = orderUnitsTopologically(ctx.proposal.units);
+    const unitIdSet = new Set(orderedUnits.map((u) => u.id));
+    const mergeLock = pLimit(1);
+    let completedUnits = 0;
+
+    ctx.logger.info(
+      `Stage 2 launching contract-designer DAG for ${orderedUnits.length} unit(s) (concurrency=${ctx.spec.agents.concurrency})`,
     );
 
-    if (skippedContracts) {
-      ctx.logger.info('Stage 2 auto-skipping contract-designer for trivial single-unit acyclic plan');
-    } else {
-      const orderedUnits = orderUnitsTopologically(ctx.proposal.units);
-      for (const unit of orderedUnits) {
-        const prompt = await ctx.promptAssembler.assemble({
-          role: 'contract-designer',
-          unitId: unit.id,
-          unit: {
-            architecture: `Unit \`${unit.id}\` (${unit.name}) -> \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}\nSource files: ${unit.sourceFiles.join(', ')}`,
-            patternsMd: ctx.patternsMd,
-          },
-          taskContext: {
-            extraSections: {
-              'Unit Specification': JSON.stringify(unit, null, 2),
-            },
-          },
-        });
+    const nodes = orderedUnits.map((unit) => {
+      const deps = unit.dependsOn
+        .filter((d) => unitIdSet.has(d))
+        .map((d) => `contract:${d}`)
+        .sort();
 
-        const res = await ctx.launcher.launch({
-          role: 'contract-designer',
-          stage: 'stage2',
-          generation,
-          prompt,
-          cwd: lease.path,
-          writableDirs: [lease.path],
-          readOnlyDirs: [ctx.spec.source.path],
-          unitId: unit.id,
-          attempt: 1,
-          mcpServers: ctx.getMcpServers(),
-          signal: ctx.signal,
-        });
-
-        if (!res.ok) {
-          throw new Error(
-            `Stage 2 contract-designer failed for unit "${unit.id}": ${res.error}`,
-          );
-        }
-
-        unitFiles[unit.id] = [...res.output.skeletonFiles];
-        for (const p of res.output.placeholders) {
-          placeholders.push({
-            unitId: unit.id,
-            filePath: p.filePath,
-            symbolName: p.symbol,
-            description: p.description,
+      return step<PipelineContext, void>({
+        id: `contract:${unit.id}`,
+        name: `Contract Skeleton: ${unit.name}`,
+        dependsOn: deps,
+        run: async () => {
+          const unitBaseTreeOid = currentTreeOid;
+          const unitLease = await ctx.worktreePool.acquire(baseCommit, {
+            leaseId: `stage2-${unit.id}-${generation}-${Date.now()}`,
+            cacheSeed: ctx.languagePack.cacheSeed,
           });
-        }
-      }
+          try {
+            await ctx.gitRepo.materializeTreeToDir(unitBaseTreeOid, unitLease.path);
 
-      if (ctx.languagePack.syncModuleTree) {
-        await ctx.languagePack.syncModuleTree(lease.path, ctx.logger);
-      }
-    }
+            const prompt = await ctx.promptAssembler.assemble({
+              role: 'contract-designer',
+              unitId: unit.id,
+              unit: {
+                architecture: `Unit \`${unit.id}\` (${unit.name}) -> \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}\nSource files: ${unit.sourceFiles.join(', ')}`,
+                patternsMd: ctx.patternsMd,
+              },
+              taskContext: {
+                targetFiles: [unit.targetPath],
+                extraSections: {
+                  'Unit Specification': JSON.stringify(unit, null, 2),
+                  'Concurrency Boundary': `Write ONLY inside \`${unit.targetPath}\`. Do not modify sibling unit crates or root workspace manifests; prerequisite crates are already present read-only in the workspace.`,
+                },
+              },
+            });
 
-    // Snapshot candidate tree before build check
-    skeletonTreeOid = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
+            const res = await ctx.launcher.launch({
+              role: 'contract-designer',
+              stage: 'stage2',
+              generation,
+              prompt,
+              cwd: unitLease.path,
+              writableDirs: [unitLease.path, ...(unitLease.cacheDir ? [unitLease.cacheDir] : [])],
+              readOnlyDirs: [ctx.spec.source.path],
+              unitId: unit.id,
+              attempt: 1,
+              mcpServers: ctx.getMcpServers(),
+              signal: ctx.signal,
+              extraEnv: unitLease.env,
+            });
 
-    // 3. Verify buildable baseline under offline-verify confinement
-    const buildCmd = ctx.spec.target.commands.build;
-    if (buildCmd) {
-      const gateRunner = new GateRunner({
-        waivers: ctx.spec.policy.waivers,
-        onGateResult: (r) => {
-          ctx.ledger.recordGateResult(generation, {
-            id: `stage2:${r.gateName}:${Date.now()}`,
-            scopeKind: 'stage',
-            scopeId: 'stage2',
-            gateName: r.gateName,
-            treeOid: r.treeOid,
-            passed: r.passed,
-            findings: r.findings,
-            evidence: r.evidence,
-            deferred: r.deferred,
-            deferralReason: r.deferralReason,
-          });
+            if (!res.ok) {
+              throw new Error(
+                `Stage 2 contract-designer failed for unit "${unit.id}": ${res.error}`,
+              );
+            }
+
+            const unitResultTreeOid = await ctx.gitRepo.writeTreeFromDir(
+              unitLease.path,
+              ctx.excludeMatcher,
+            );
+            const unitDiffs = await ctx.gitRepo.diffTrees(unitBaseTreeOid, unitResultTreeOid);
+
+            await mergeLock(async () => {
+              const [baseEntries, latestEntries, unitEntries] = await Promise.all([
+                ctx.gitRepo.readTreeEntries(unitBaseTreeOid),
+                ctx.gitRepo.readTreeEntries(currentTreeOid),
+                ctx.gitRepo.readTreeEntries(unitResultTreeOid),
+              ]);
+
+              for (const diff of unitDiffs) {
+                const inOwnedUnit = isPathWithinUnit(diff.path, unit.targetPath);
+                const baseEntry = baseEntries.get(diff.path);
+                const latestEntry = latestEntries.get(diff.path);
+                const unchangedSinceBase = baseEntry?.oid === latestEntry?.oid && baseEntry?.mode === latestEntry?.mode;
+                const basenameOnly = diff.path.split('/').pop() ?? '';
+
+                if (!inOwnedUnit && !unchangedSinceBase) {
+                  if (SHARED_LOCKFILE_BASENAMES.has(basenameOnly)) {
+                    continue;
+                  }
+                  ctx.logger.warn(
+                    `Stage 2 unit "${unit.id}" touched non-owned path "${diff.path}" concurrently; ignoring out-of-unit overwrite`,
+                  );
+                  continue;
+                }
+
+                if (diff.status === 'D') {
+                  latestEntries.delete(diff.path);
+                } else {
+                  const entry = unitEntries.get(diff.path);
+                  if (entry) latestEntries.set(diff.path, entry);
+                }
+              }
+
+              currentTreeOid = await ctx.gitRepo.buildTreeFromEntries(latestEntries);
+              unitFiles[unit.id] = [...res.output.skeletonFiles];
+              for (const p of res.output.placeholders) {
+                placeholders.push({
+                  unitId: unit.id,
+                  filePath: p.filePath,
+                  symbolName: p.symbol,
+                  description: p.description,
+                });
+              }
+              completedUnits += 1;
+              ctx.logger.info(
+                `Stage 2 contract-designer completed unit "${unit.id}" (${completedUnits}/${orderedUnits.length})`,
+              );
+            });
+          } finally {
+            await unitLease.release();
+          }
         },
       });
-      const buildGate = createCommandGate({
-        name: 'stage2-skeleton-build',
-        tier: 1,
-        kind: 'build',
-        command: buildCmd,
-        cwd: lease.path,
-        sandbox: ctx.sandbox,
-        env: lease.env,
-        writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-        timeoutMs: ctx.spec.verification.commandTimeoutMs,
-        signal: ctx.signal,
-        targetLanguage: ctx.spec.target.language,
-        customPacks: ctx.spec.languages,
-      });
+    });
 
-      const summary = await gateRunner.runAll(skeletonTreeOid, [
-        bindGate(buildGate, { treeOid: skeletonTreeOid }, { gateKind: 'build' }),
-      ]);
-      if (!summary.passed) {
-        const detail = summary.failedResults
+    const stage2Flow = defineFlow<PipelineContext>(
+      `stage2-contracts:${runPlanHash.slice(0, 12)}`,
+      nodes,
+      'Stage 2 parallel contract-designer unit DAG',
+    );
+    const stage2Result = await new FlowRunner<PipelineContext>().run(stage2Flow, ctx, {
+      concurrentNodes: true,
+      concurrency: ctx.spec.agents.concurrency,
+      signal: ctx.signal,
+    });
+    if (stage2Result.status !== 'completed') {
+      throw new Error(
+        `Stage 2 contract-designer DAG ended with status "${stage2Result.status}": ${stage2Result.error?.message ?? 'unknown error'}`,
+      );
+    }
+  }
+
+  // 3. Materialize composed skeleton tree, sync modules, verify build, and promote CoW seed
+  const verifyLease = await ctx.worktreePool.acquire(baseCommit, {
+    leaseId: `stage2-verify-${generation}-${Date.now()}`,
+    cacheSeed: ctx.languagePack.cacheSeed,
+  });
+
+  try {
+    await ctx.gitRepo.materializeTreeToDir(currentTreeOid, verifyLease.path);
+
+    if (!skippedContracts && ctx.languagePack.syncModuleTree) {
+      await ctx.languagePack.syncModuleTree(verifyLease.path, ctx.logger);
+    }
+
+    skeletonTreeOid = await ctx.gitRepo.writeTreeFromDir(verifyLease.path, ctx.excludeMatcher);
+
+    // Verify buildable baseline under offline-verify confinement (with bounded resolver repair)
+    const buildCmd = ctx.spec.target.commands.build;
+    if (buildCmd) {
+      const maxAttempts = skippedContracts ? 1 : 1 + STAGE2_MAX_BUILD_REPAIR_ROUNDS;
+      let lastBuildError = 'unknown error';
+      let buildPassed = false;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const gateRunner = new GateRunner({
+          waivers: ctx.spec.policy.waivers,
+          onGateResult: (r) => {
+            ctx.ledger.recordGateResult(generation, {
+              id: `stage2:${r.gateName}:${attempt}:${Date.now()}`,
+              scopeKind: 'stage',
+              scopeId: 'stage2',
+              gateName: r.gateName,
+              treeOid: r.treeOid,
+              passed: r.passed,
+              findings: r.findings,
+              evidence: r.evidence,
+              deferred: r.deferred,
+              deferralReason: r.deferralReason,
+            });
+          },
+        });
+        const buildGate = createCommandGate({
+          name: 'stage2-skeleton-build',
+          tier: 1,
+          kind: 'build',
+          command: buildCmd,
+          cwd: verifyLease.path,
+          sandbox: ctx.sandbox,
+          env: verifyLease.env,
+          writableRoots: [verifyLease.path, ...(verifyLease.cacheDir ? [verifyLease.cacheDir] : [])],
+          timeoutMs: ctx.spec.verification.commandTimeoutMs,
+          signal: ctx.signal,
+          targetLanguage: ctx.spec.target.language,
+          customPacks: ctx.spec.languages,
+        });
+
+        const summary = await gateRunner.runAll(skeletonTreeOid, [
+          bindGate(buildGate, { treeOid: skeletonTreeOid }, { gateKind: 'build' }),
+        ]);
+        if (summary.passed) {
+          buildPassed = true;
+          break;
+        }
+
+        const pack = buildDiagnosticPack(summary.failedResults);
+        lastBuildError = summary.failedResults
           .flatMap((r) => r.findings.map((f) => f.message))
           .join('; ');
-        throw new Error(`Stage 2 skeleton build verification failed: ${detail}`);
+        if (attempt >= maxAttempts) break;
+
+        ctx.logger.warn(`Stage 2 skeleton build failed (attempt ${attempt}); invoking resolver`);
+        const repairPrompt = await ctx.promptAssembler.assemble({
+          role: 'resolver',
+          taskContext: {
+            targetFiles: ctx.proposal.units.map((u) => u.targetPath),
+          },
+          diagnosticPack: {
+            attempt,
+            reason: 'Stage 2 composed workspace skeleton failed to compile. Fix cross-crate signature/manifest mismatches so the skeleton workspace compiles cleanly.',
+            commandOutput: pack.summary,
+            findings: pack.findings.map((f) => ({
+              id: f.id,
+              severity: f.severity,
+              category: f.category,
+              message: f.message,
+              ...(f.filePath ? { filePath: f.filePath } : {}),
+              ...(f.line !== undefined ? { line: f.line } : {}),
+            })),
+          },
+        });
+
+        const repaired = await ctx.launcher.launch({
+          role: 'resolver',
+          stage: 'stage2',
+          generation,
+          prompt: repairPrompt,
+          cwd: verifyLease.path,
+          writableDirs: [verifyLease.path, ...(verifyLease.cacheDir ? [verifyLease.cacheDir] : [])],
+          readOnlyDirs: [ctx.spec.source.path],
+          attempt,
+          mcpServers: ctx.getMcpServers(),
+          signal: ctx.signal,
+          extraEnv: verifyLease.env,
+        });
+        if (!repaired.ok) {
+          lastBuildError = `Stage 2 skeleton resolver failed: ${repaired.error}`;
+          break;
+        }
+        if (ctx.languagePack.syncModuleTree) {
+          await ctx.languagePack.syncModuleTree(verifyLease.path, ctx.logger);
+        }
+        skeletonTreeOid = await ctx.gitRepo.writeTreeFromDir(verifyLease.path, ctx.excludeMatcher);
+      }
+
+      if (!buildPassed) {
+        throw new Error(`Stage 2 skeleton build verification failed: ${lastBuildError}`);
       }
     }
 
     // 4. Promote verified CoW build-cache seed if language pack declares cacheSeed
-    if (ctx.languagePack.cacheSeed && lease.cacheDir) {
-      const lockfileHashes = await hashLockfiles(lease.path, ctx.languagePack.cacheSeed.lockfiles);
+    if (ctx.languagePack.cacheSeed && verifyLease.cacheDir) {
+      const lockfileHashes = await hashLockfiles(verifyLease.path, ctx.languagePack.cacheSeed.lockfiles);
       cacheKey = computeCacheSeedKey({
         toolchainVersion: ctx.languagePack.id,
         lockfileHashes,
         buildProfile: 'default',
       });
       cacheSeedPromoted = await ctx.worktreePool.promoteSeed(
-        lease.cacheDir,
+        verifyLease.cacheDir,
         cacheKey,
         ctx.languagePack.cacheSeed,
       );
@@ -288,7 +470,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
       const boundarySkeletons: Record<string, string> = {};
       for (const relPath of skelFiles) {
         try {
-          boundarySkeletons[relPath] = await readFile(join(lease.path, relPath), 'utf-8');
+          boundarySkeletons[relPath] = await readFile(join(verifyLease.path, relPath), 'utf-8');
         } catch {
           // Optional file missing on disk; omit from prefix
         }
@@ -300,7 +482,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
       });
     }
   } finally {
-    await lease.release();
+    await verifyLease.release();
   }
 
   // 5. Freeze executable plan ONCE against real target skeleton layout

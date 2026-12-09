@@ -9,18 +9,133 @@
  * @module workspace/sandbox
  */
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, chmod, lstat, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, readdir, realpath, rm, stat, symlink } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import type {
   SandboxExecRequest,
   SandboxExecResult,
   SandboxExecutor,
   SandboxProfile,
 } from '../spec/contracts.js';
+
+const execFileAsync = promisify(execFile);
+let cachedGhTokenPromise: Promise<string | undefined> | undefined;
+
+async function resolveCopilotAuthToken(): Promise<string | undefined> {
+  if (process.env['COPILOT_GITHUB_TOKEN']) return process.env['COPILOT_GITHUB_TOKEN'];
+  if (!cachedGhTokenPromise) {
+    cachedGhTokenPromise = (async () => {
+      try {
+        const res = await execFileAsync('gh', ['auth', 'token'], { timeout: 5_000, encoding: 'utf-8' });
+        return res.stdout.trim() || undefined;
+      } catch {
+        return undefined;
+      }
+    })();
+  }
+  return cachedGhTokenPromise;
+}
+
+async function resolveExecutableRealpath(command: string, pathDirs: readonly string[]): Promise<string | undefined> {
+  if (!command || command.includes(' ')) return undefined;
+  const candidates = isAbsolute(command)
+    ? [command]
+    : pathDirs.filter(isAbsolute).map((d) => join(d, command));
+  for (const candidate of candidates) {
+    try {
+      await access(candidate, constants.X_OK);
+      if ((await stat(candidate)).isFile()) {
+        return await realpath(candidate);
+      }
+    } catch {
+      // Try next PATH entry
+    }
+  }
+  return undefined;
+}
+
+async function configureConfinedToolchain(
+  env: NodeJS.ProcessEnv,
+  cargoHomeDir: string,
+  extraReads: string[],
+): Promise<void> {
+  if (process.platform === 'darwin') {
+    let active = '/Library/Developer/CommandLineTools';
+    try {
+      active = await realpath('/private/var/db/xcode_select_link');
+    } catch {
+      // Fall back to CommandLineTools when xcode_select_link is absent
+    }
+    const isClt = active === '/Library/Developer/CommandLineTools';
+    if (isClt || active === '/Applications/Xcode.app/Contents/Developer') {
+      const bin = isClt
+        ? join(active, 'usr', 'bin')
+        : join(active, 'Toolchains', 'XcodeDefault.xctoolchain', 'usr', 'bin');
+      const sdk = join(
+        active,
+        ...(isClt ? [] : ['Platforms', 'MacOSX.platform', 'Developer']),
+        'SDKs',
+        'MacOSX.sdk',
+      );
+      let sdkIsDir = false;
+      try {
+        sdkIsDir = (await stat(sdk)).isDirectory();
+      } catch {
+        sdkIsDir = false;
+      }
+      if (sdkIsDir) {
+        env['DEVELOPER_DIR'] = active;
+        env['SDKROOT'] = sdk;
+        env['PATH'] = [bin, env['PATH'] ?? ''].filter(Boolean).join(delimiter);
+      }
+    }
+  }
+
+  const hostHome = homedir();
+  for (const rustRead of [
+    join(hostHome, '.cargo', 'bin'),
+    join(hostHome, '.rustup', 'toolchains'),
+    join(hostHome, '.rustup', 'settings.toml'),
+  ]) {
+    try {
+      if ((await realpath(rustRead)) === rustRead) {
+        extraReads.push(rustRead);
+      }
+    } catch {
+      // Optional toolchain path absent
+    }
+  }
+
+  // Symlink only public crates.io registry cache/index read-only into private CARGO_HOME.
+  for (const kind of ['cache', 'index'] as const) {
+    const source = join(hostHome, '.cargo', 'registry', kind);
+    let items: import('node:fs').Dirent[] = [];
+    try {
+      items = await readdir(source, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const item of items) {
+      if (!item.isDirectory() || !/^index\.crates\.io-[0-9a-f]{16}$/.test(item.name)) continue;
+      const cache = join(source, item.name);
+      try {
+        if ((await realpath(cache)) !== cache) continue;
+        const dest = join(cargoHomeDir, 'registry', kind);
+        await mkdir(dest, { recursive: true, mode: 0o700 });
+        await symlink(cache, join(dest, item.name));
+        extraReads.push(cache);
+      } catch {
+        // Ignore inaccessible or pre-existing symlink
+      }
+    }
+  }
+}
 
 export class SandboxUnavailableError extends Error {
   constructor(message: string) {
@@ -273,18 +388,32 @@ export function buildLinuxBwrapArgs(input: {
 export class SandboxService implements SandboxExecutor {
   readonly confined: boolean;
   private readonly protectedRoots: ProtectedRoots;
+  private oracleBaselineDir?: string;
   private readonly scratchBaseDir: string;
-  private readonly allowedLoopbackPorts: readonly number[];
+  private readonly allowedLoopbackPorts: Set<number>;
   private readonly extraReadRoots: readonly string[];
   private readonly extraPath: readonly string[];
 
   constructor(options: SandboxServiceOptions) {
     this.confined = options.confinementEnabled ?? true;
     this.protectedRoots = options.protectedRoots;
+    this.oracleBaselineDir = options.protectedRoots.oracleBaselineDir;
     this.scratchBaseDir = resolve(options.scratchBaseDir);
-    this.allowedLoopbackPorts = [...(options.allowedLoopbackPorts ?? [])];
+    this.allowedLoopbackPorts = new Set(options.allowedLoopbackPorts ?? []);
     this.extraReadRoots = [...(options.extraReadRoots ?? [])];
-    this.extraPath = [...(options.extraPath ?? [])];
+    this.extraPath = [...(options.extraPath ?? [])].map((p) => p.replace(/^~(?=\/|$)/, homedir()));
+  }
+
+  /** Dynamically register a loopback TCP port (e.g. Lore HTTP MCP server) for `online-agent`. */
+  addAllowedLoopbackPort(port: number): void {
+    if (Number.isInteger(port) && port > 0 && port <= 65535) {
+      this.allowedLoopbackPorts.add(port);
+    }
+  }
+
+  /** Mark the frozen golden oracle baseline directory as strictly non-writable. */
+  freezeOracleBaseline(dir: string): void {
+    this.oracleBaselineDir = resolve(dir);
   }
 
   /**
@@ -414,8 +543,13 @@ export class SandboxService implements SandboxExecutor {
     const cacheDir = join(scratchDir, 'cache');
     const configDir = join(scratchDir, 'config');
     const dataDir = join(scratchDir, 'data');
+    const cargoHomeDir = join(scratchDir, 'cargo');
 
-    await Promise.all([homeDir, tmpDir, cacheDir, configDir, dataDir].map((d) => mkdir(d, { recursive: true, mode: 0o700 })));
+    await Promise.all(
+      [homeDir, tmpDir, cacheDir, configDir, dataDir, cargoHomeDir].map((d) =>
+        mkdir(d, { recursive: true, mode: 0o700 }),
+      ),
+    );
 
     try {
       const writableDirs = await this.expandCanonicalDirs([...requestedWritable, scratchDir]);
@@ -427,13 +561,47 @@ export class SandboxService implements SandboxExecutor {
         }
       }
 
+      const env = this.buildConfinedEnv(request.env, {
+        HOME: homeDir,
+        TMPDIR: tmpDir,
+        XDG_CACHE_HOME: cacheDir,
+        XDG_CONFIG_HOME: configDir,
+        XDG_DATA_HOME: dataDir,
+        CARGO_HOME: cargoHomeDir,
+        RUSTUP_HOME: join(homedir(), '.rustup'),
+        RUSTUP_AUTO_INSTALL: '0',
+      });
+
+      const toolchainReadRoots: string[] = [];
+      await configureConfinedToolchain(env, cargoHomeDir, toolchainReadRoots);
+
+      // Forward explicit provider credentials ONLY for online-agent (never offline-verify).
+      if (request.profile === 'online-agent') {
+        const authKeys = ['COPILOT_GITHUB_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'] as const;
+        for (const key of authKeys) {
+          if (!env[key] && process.env[key]) {
+            env[key] = process.env[key];
+          }
+        }
+        if (!env['COPILOT_GITHUB_TOKEN'] && !request.shell && /(?:^|\/)copilot$/.test(request.command)) {
+          const token = await resolveCopilotAuthToken();
+          if (token) env['COPILOT_GITHUB_TOKEN'] = token;
+        }
+      }
+
+      const resolvedCmd = !request.shell
+        ? await resolveExecutableRealpath(request.command, (env['PATH'] ?? '').split(delimiter))
+        : undefined;
+
       const nodePrefix = dirname(dirname(await realpath(process.execPath)));
       const readCandidates: string[] = [
         ...SYSTEM_READ_ROOTS,
         nodePrefix,
         process.execPath,
+        ...(resolvedCmd ? [resolvedCmd, dirname(resolvedCmd)] : []),
+        ...toolchainReadRoots,
         this.protectedRoots.sourceRoot,
-        ...(this.protectedRoots.oracleBaselineDir ? [this.protectedRoots.oracleBaselineDir] : []),
+        ...(this.oracleBaselineDir ? [this.oracleBaselineDir] : []),
         ...this.extraReadRoots,
         ...requestedReadable,
         ...requestedWritable,
@@ -445,21 +613,13 @@ export class SandboxService implements SandboxExecutor {
         this.protectedRoots.operatorRoot,
         this.protectedRoots.gitDir,
         this.protectedRoots.sourceRoot,
-        ...(this.protectedRoots.oracleBaselineDir ? [this.protectedRoots.oracleBaselineDir] : []),
+        ...(this.oracleBaselineDir ? [this.oracleBaselineDir] : []),
       ];
       const strictDenyWriteRoots: string[] = [];
       for (const p of strictProtected) {
         strictDenyWriteRoots.push(...(await resolveCanonicalMaybeMissing(p)));
       }
       const stateDirVariants = await resolveCanonicalMaybeMissing(this.protectedRoots.stateDir);
-
-      const env = this.buildConfinedEnv(request.env, {
-        HOME: homeDir,
-        TMPDIR: tmpDir,
-        XDG_CACHE_HOME: cacheDir,
-        XDG_CONFIG_HOME: configDir,
-        XDG_DATA_HOME: dataDir,
-      });
 
       const targetCmd = request.shell ? '/bin/sh' : request.command;
       const targetArgs = request.shell ? ['-c', request.command] : [...(request.args ?? [])];
@@ -472,7 +632,7 @@ export class SandboxService implements SandboxExecutor {
           strictDenyWriteRoots,
           stateDirVariants,
           readOnlyPaths,
-          allowedLoopbackPorts: this.allowedLoopbackPorts,
+          allowedLoopbackPorts: [...this.allowedLoopbackPorts],
         });
         return await this.spawnProcess(
           '/usr/bin/sandbox-exec',
@@ -529,7 +689,7 @@ export class SandboxService implements SandboxExecutor {
       this.protectedRoots.operatorRoot,
       this.protectedRoots.gitDir,
       this.protectedRoots.sourceRoot,
-      ...(this.protectedRoots.oracleBaselineDir ? [this.protectedRoots.oracleBaselineDir] : []),
+      ...(this.oracleBaselineDir ? [this.oracleBaselineDir] : []),
     ];
     const strictVariants = (await Promise.all(strictProtected.map(resolveCanonicalMaybeMissing))).flat();
     const stateVariants = await resolveCanonicalMaybeMissing(this.protectedRoots.stateDir);
@@ -573,6 +733,8 @@ export class SandboxService implements SandboxExecutor {
   ): NodeJS.ProcessEnv {
     const pathEntries = [
       ...this.extraPath,
+      join(homedir(), '.cargo', 'bin'),
+      '/opt/homebrew/bin',
       ...(process.env['PATH'] ?? '').split(delimiter),
       '/usr/bin',
       '/bin',

@@ -9,7 +9,20 @@
 import { join } from 'node:path';
 import { SourceIndexService } from '../analysis/index.js';
 import { ensureDir, writeJson } from '../util/fs.js';
+import { SandboxService } from '../workspace/sandbox.js';
 import type { PipelineContext, Stage0Output } from './types.js';
+
+function registerLoopbackMcpPort(sandbox: PipelineContext['sandbox'], mcpUrl: string | undefined): void {
+  if (!mcpUrl || !(sandbox instanceof SandboxService)) return;
+  try {
+    const parsed = new URL(mcpUrl);
+    if (parsed.port) {
+      sandbox.addAllowedLoopbackPort(Number(parsed.port));
+    }
+  } catch {
+    // Ignore non-URL MCP strings
+  }
+}
 
 /**
  * Execute Stage 0:
@@ -36,6 +49,7 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
 
   const sourceIndex = await indexService.index(ctx.spec);
   ctx.sourceIndex = sourceIndex;
+  registerLoopbackMcpPort(ctx.sandbox, sourceIndex.mcpUrl);
 
   // Persist deterministic Stage 0 analysis artifacts
   const analysisDir = join(ctx.stateDir, 'analysis');
@@ -86,6 +100,9 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
     }
     const baselineTreeOid = await ctx.gitRepo.writeTreeFromDir(oracleBaselineDir);
     oracleBaselineRef = await ctx.gitRepo.storeBaseline('oracle-golden', baselineTreeOid);
+    if (ctx.sandbox instanceof SandboxService) {
+      ctx.sandbox.freezeOracleBaseline(oracleBaselineDir);
+    }
     ctx.oracleBaselineDir = oracleBaselineDir;
     ctx.hasCapturedBaseline = true;
     ctx.logger.info(`Captured and froze golden baseline (${oracleBaselineRef.slice(0, 12)})`);

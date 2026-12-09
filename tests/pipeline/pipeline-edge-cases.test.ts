@@ -614,4 +614,125 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       expect(retryUnitRes.invalidatedTaskIds.length).toBeGreaterThan(0);
     }
   });
+
+  it('executes Stage 2 contract-designer concurrently across independent DAG units and repairs skeleton build errors', async () => {
+    const root = await makeTempDir('stage2-parallel-dag');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/left.c'), 'int left_fn(int x) { return x + 1; }\n');
+    await writeFile(join(sourceDir, 'src/right.c'), 'int right_fn(int x) { return x + 2; }\n');
+    await writeFile(join(sourceDir, 'src/top.c'), 'int top_fn(int x) { return x + 3; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage2-par',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test' },
+      },
+      agents: { runtime: 'replay', concurrency: 8 },
+      pipeline: { stateDir, skipContractsForTrivial: false, confinement: { enabled: false } },
+    });
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const completedOrder: string[] = [];
+    let buildAttempts = 0;
+
+    const rt = new AamfV2Runtime(spec, {
+      runId: 'run-s2-par',
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              json: {
+                status: 'completed',
+                summary: '4-unit diamond DAG',
+                outputFiles: [],
+                units: [
+                  { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+                  { id: 'left', name: 'Left', targetPath: 'crates/left', sourceFiles: ['src/left.c'], dependsOn: ['core'] },
+                  { id: 'right', name: 'Right', targetPath: 'crates/right', sourceFiles: ['src/right.c'], dependsOn: ['core'] },
+                  { id: 'top', name: 'Top', targetPath: 'crates/top', sourceFiles: ['src/top.c'], dependsOn: ['left', 'right'] },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              },
+            };
+          }
+          if (req.role === 'contract-designer') {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            const uid = req.unitId ?? 'unknown';
+            // Give peer units time to overlap concurrently
+            await new Promise((r) => setTimeout(r, 40));
+            const outRel = `crates/${uid}/src/skeleton.rs`;
+            await mkdir(join(req.cwd, `crates/${uid}/src`), { recursive: true });
+            await writeFile(join(req.cwd, outRel), `pub fn ${uid}_fn(x: i32) -> i32 { todo!() }\n`);
+            completedOrder.push(uid);
+            inFlight -= 1;
+            return {
+              json: {
+                status: 'completed',
+                unitId: uid,
+                summary: `skeleton ${uid}`,
+                outputFiles: [outRel],
+                skeletonFiles: [outRel],
+                placeholders: [{ filePath: outRel, symbol: `${uid}_fn`, description: `impl ${uid}_fn` }],
+              },
+            };
+          }
+          if (req.role === 'resolver') {
+            return {
+              json: {
+                status: 'completed',
+                summary: 'fixed skeleton',
+                outputFiles: [],
+                resolvedFindingIds: [],
+                unresolvedFindingIds: [],
+                modifiedFiles: [],
+              },
+            };
+          }
+          return { json: { status: 'completed', summary: 'ok' } };
+        },
+        async (req) => {
+          if (req.command === 'mock-build') {
+            buildAttempts += 1;
+            if (buildAttempts === 1) {
+              return { exitCode: 1, stdout: '', stderr: 'transient cross-crate typo', durationMs: 1, timedOut: false };
+            }
+            return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1, timedOut: false };
+          }
+          return undefined;
+        },
+      ),
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/core.c', symbol: 'core_fn' },
+        { path: 'src/left.c', symbol: 'left_fn' },
+        { path: 'src/right.c', symbol: 'right_fn' },
+        { path: 'src/top.c', symbol: 'top_fn' },
+      ]),
+    });
+
+    const res = await rt.run({ until: 'skeleton' });
+    expect(res.status).toBe('completed');
+    expect(maxInFlight).toBeGreaterThanOrEqual(2);
+    expect(completedOrder[0]).toBe('core');
+    expect(completedOrder[completedOrder.length - 1]).toBe('top');
+    expect(buildAttempts).toBe(2);
+    expect(Object.keys(res.stage2?.skeletonInventory.unitFiles ?? {}).sort()).toEqual([
+      'core',
+      'left',
+      'right',
+      'top',
+    ]);
+  });
 });

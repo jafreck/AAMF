@@ -74,7 +74,9 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(roCmd.args).toContain('-p');
     expect(roCmd.args[roCmd.args.indexOf('-p') + 1]).toBe(auditorPrompt.combinedPrompt);
     expect(roCmd.args).toContain('--model');
-    expect(roCmd.args).toContain('--effort');
+    expect(roCmd.args).toContain('--allow-all-tools');
+    expect(roCmd.args).toContain('--allow-all-paths');
+    expect(roCmd.args).toContain('--reasoning-effort');
     expect(roCmd.args).toContain('--deny-tool=write');
     expect(roCmd.args).toContain('--deny-tool=shell');
     const excludedFlag = roCmd.args.find((a) => a.startsWith('--excluded-tools='));
