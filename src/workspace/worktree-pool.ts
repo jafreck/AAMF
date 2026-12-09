@@ -197,6 +197,7 @@ export class WorktreePool {
   readonly cacheSeedsDir: string;
   private readonly activeLeases = new Set<string>();
   private readonly seedLocks = new Map<string, ReturnType<typeof pLimit>>();
+  private readonly gitWorktreeLock = pLimit(1);
 
   constructor(options: WorktreePoolOptions) {
     this.gitDir = resolve(options.gitDir);
@@ -218,12 +219,14 @@ export class WorktreePool {
 
     await mkdir(this.runWorktreesDir, { recursive: true, mode: 0o700 });
     const leaseRoot = join(this.runWorktreesDir, leaseId);
-    const checkoutPath = join(leaseRoot, 'tree');
+    const checkoutPath = join(leaseRoot, `wt-${leaseId}`);
     await mkdir(leaseRoot, { recursive: true, mode: 0o700 });
 
     this.activeLeases.add(leaseId);
     try {
-      await this.runGit(['worktree', 'add', '--detach', '--force', checkoutPath, baseCommit]);
+      await this.gitWorktreeLock(() =>
+        this.runGit(['worktree', 'add', '--detach', '--force', checkoutPath, baseCommit]),
+      );
 
       const env: Record<string, string> = {};
       let cacheDir: string | undefined;
@@ -338,31 +341,35 @@ export class WorktreePool {
     for (const leaseId of await safeReaddir(this.runWorktreesDir)) {
       if (this.activeLeases.has(leaseId)) continue;
       const leaseRoot = join(this.runWorktreesDir, leaseId);
-      await this.removeSingleWorktree(leaseRoot, join(leaseRoot, 'tree'));
+      const uniquePath = join(leaseRoot, `wt-${leaseId}`);
+      const checkoutPath = (await safeLstat(uniquePath)) ? uniquePath : join(leaseRoot, 'tree');
+      await this.removeSingleWorktree(leaseRoot, checkoutPath);
       removed += 1;
     }
 
     // 2. Clean up stale `<gitDir>/worktrees/<name>` admin dirs pointing strictly
     //    into `<stateDir>/worktrees/<runId>/` for non-active leases.
-    const realRunDir = (await safeRealpath(this.runWorktreesDir)) ?? this.runWorktreesDir;
-    const adminRoot = join(this.gitDir, 'worktrees');
-    for (const name of await safeReaddir(adminRoot)) {
-      const adminDir = join(adminRoot, name);
-      const rawPointer = await readFile(join(adminDir, 'gitdir'), 'utf-8').catch(ignore);
-      if (!rawPointer) continue;
-      const target = resolve(adminDir, rawPointer.trim());
-      if (!isInside(this.runWorktreesDir, target) && !isInside(realRunDir, target)) {
-        continue; // Belongs to operator or another run — NEVER touch.
+    await this.gitWorktreeLock(async () => {
+      const realRunDir = (await safeRealpath(this.runWorktreesDir)) ?? this.runWorktreesDir;
+      const adminRoot = join(this.gitDir, 'worktrees');
+      for (const name of await safeReaddir(adminRoot)) {
+        const adminDir = join(adminRoot, name);
+        const rawPointer = await readFile(join(adminDir, 'gitdir'), 'utf-8').catch(ignore);
+        if (!rawPointer) continue;
+        const target = resolve(adminDir, rawPointer.trim());
+        if (!isInside(this.runWorktreesDir, target) && !isInside(realRunDir, target)) {
+          continue; // Belongs to operator or another run — NEVER touch.
+        }
+        const rel = isInside(realRunDir, target)
+          ? relative(realRunDir, target)
+          : relative(this.runWorktreesDir, target);
+        const leaseId = rel.split(sep)[0];
+        if (leaseId && this.activeLeases.has(leaseId)) continue;
+        await makeTreeRemovable(adminDir);
+        await safeRm(adminDir);
+        removed += 1;
       }
-      const rel = isInside(realRunDir, target)
-        ? relative(realRunDir, target)
-        : relative(this.runWorktreesDir, target);
-      const leaseId = rel.split(sep)[0];
-      if (leaseId && this.activeLeases.has(leaseId)) continue;
-      await makeTreeRemovable(adminDir);
-      await safeRm(adminDir);
-      removed += 1;
-    }
+    });
 
     return removed;
   }
@@ -409,20 +416,22 @@ export class WorktreePool {
     if (!isInside(this.runWorktreesDir, leaseRoot)) {
       throw new Error(`Refusing to remove worktree outside run pool: ${leaseRoot}`);
     }
-    await this.runGit(['worktree', 'remove', '--force', checkoutPath]).catch(ignore);
+    await this.gitWorktreeLock(async () => {
+      await this.runGit(['worktree', 'remove', '--force', checkoutPath]).catch(ignore);
 
-    const realLeaseRoot = (await safeRealpath(leaseRoot)) ?? leaseRoot;
-    const adminRoot = join(this.gitDir, 'worktrees');
-    for (const name of await safeReaddir(adminRoot)) {
-      const adminDir = join(adminRoot, name);
-      const pointer = await readFile(join(adminDir, 'gitdir'), 'utf-8').catch(ignore);
-      if (!pointer) continue;
-      const target = resolve(adminDir, pointer.trim());
-      if (isInside(leaseRoot, target) || isInside(realLeaseRoot, target)) {
-        await makeTreeRemovable(adminDir);
-        await safeRm(adminDir);
+      const realLeaseRoot = (await safeRealpath(leaseRoot)) ?? leaseRoot;
+      const adminRoot = join(this.gitDir, 'worktrees');
+      for (const name of await safeReaddir(adminRoot)) {
+        const adminDir = join(adminRoot, name);
+        const pointer = await readFile(join(adminDir, 'gitdir'), 'utf-8').catch(ignore);
+        if (!pointer) continue;
+        const target = resolve(adminDir, pointer.trim());
+        if (isInside(leaseRoot, target) || isInside(realLeaseRoot, target)) {
+          await makeTreeRemovable(adminDir);
+          await safeRm(adminDir);
+        }
       }
-    }
+    });
 
     await makeTreeRemovable(leaseRoot);
     await safeRm(leaseRoot);

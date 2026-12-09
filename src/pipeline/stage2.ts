@@ -25,8 +25,21 @@ import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { ScaffoldResult } from '../languages/types.js';
 import { buildDiagnosticPack, createCommandGate, GateRunner, bindGate } from '../verification/index.js';
 import { computeCacheSeedKey, hashLockfiles } from '../workspace/index.js';
-import { ensureDir, writeJson } from '../util/fs.js';
+import { ensureDir, fileExists, readJson, writeJson } from '../util/fs.js';
 import type { PipelineContext, Stage2Output } from './types.js';
+
+interface Stage2ProgressSnapshot {
+  readonly generation: number;
+  readonly runPlanHash: string;
+  readonly currentTreeOid: string;
+  readonly units: Record<
+    string,
+    {
+      readonly skeletonFiles: readonly string[];
+      readonly placeholders: readonly SkeletonPlaceholder[];
+    }
+  >;
+}
 
 const TRIVIAL_MAX_SOURCE_FILES = 5;
 const STAGE2_MAX_BUILD_REPAIR_ROUNDS = 2;
@@ -139,43 +152,79 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
 
   const unitFiles: Record<string, string[]> = {};
   const placeholders: SkeletonPlaceholder[] = [];
+  const completedUnitIds = new Set<string>();
   let currentTreeOid = baseTreeOid;
   let skeletonTreeOid: string;
   let cacheKey: string | undefined;
   let cacheSeedPromoted = false;
   let skippedContracts = false;
 
-  // 1. Scaffold manifests and buildable baseline in an isolated worktree
-  const scaffoldLease = await ctx.worktreePool.acquire(baseCommit, {
-    leaseId: `stage2-scaffold-${generation}-${Date.now()}`,
-    cacheSeed: ctx.languagePack.cacheSeed,
-  });
-  try {
-    const scaffoldResult: ScaffoldResult = {
-      filesCreated: 0,
-      dirsCreated: 0,
-      filesSkipped: 0,
-    };
-    if (ctx.languagePack.scaffold) {
-      await ctx.languagePack.scaffold(
-        {
-          outputPath: scaffoldLease.path,
-          targetLanguage: ctx.spec.target.language,
-          targetFramework: ctx.spec.target.framework,
-          projectName: ctx.spec.projectName,
-          compilationUnits: toCompilationUnitSpecs(ctx.proposal.units),
-          buildCommand: ctx.spec.target.commands.build,
-          customPacks: ctx.spec.languages,
-          commandTimeoutMs: ctx.spec.verification.commandTimeoutMs,
-          signal: ctx.signal,
-        },
-        scaffoldResult,
-        ctx.logger,
-      );
+  const planDir = join(ctx.stateDir, 'plan');
+  const stage2ProgressPath = join(planDir, 'stage2-progress.json');
+  await ensureDir(planDir);
+
+  let resumedFromStage2Progress = false;
+  if (await fileExists(stage2ProgressPath)) {
+    try {
+      const saved = await readJson<Stage2ProgressSnapshot>(stage2ProgressPath);
+      if (
+        saved.generation === generation
+        && saved.runPlanHash === runPlanHash
+        && saved.currentTreeOid
+      ) {
+        // Verify saved Git tree is still readable before trusting it
+        await ctx.gitRepo.readTreeEntries(saved.currentTreeOid);
+        currentTreeOid = saved.currentTreeOid;
+        for (const [uid, entry] of Object.entries(saved.units)) {
+          unitFiles[uid] = [...entry.skeletonFiles];
+          for (const p of entry.placeholders) {
+            placeholders.push(p);
+          }
+          completedUnitIds.add(uid);
+        }
+        resumedFromStage2Progress = true;
+        ctx.logger.info(
+          `Stage 2 resumed durable progress (${completedUnitIds.size} completed unit(s))`,
+        );
+      }
+    } catch {
+      // Ignore corrupt/stale Stage 2 progress and start cleanly from scaffold
     }
-    currentTreeOid = await ctx.gitRepo.writeTreeFromDir(scaffoldLease.path, ctx.excludeMatcher);
-  } finally {
-    await scaffoldLease.release();
+  }
+
+  // 1. Scaffold manifests and buildable baseline in an isolated worktree (unless already resumed)
+  if (!resumedFromStage2Progress) {
+    const scaffoldLease = await ctx.worktreePool.acquire(baseCommit, {
+      leaseId: `stage2-scaffold-${generation}-${Date.now()}`,
+      cacheSeed: ctx.languagePack.cacheSeed,
+    });
+    try {
+      const scaffoldResult: ScaffoldResult = {
+        filesCreated: 0,
+        dirsCreated: 0,
+        filesSkipped: 0,
+      };
+      if (ctx.languagePack.scaffold) {
+        await ctx.languagePack.scaffold(
+          {
+            outputPath: scaffoldLease.path,
+            targetLanguage: ctx.spec.target.language,
+            targetFramework: ctx.spec.target.framework,
+            projectName: ctx.spec.projectName,
+            compilationUnits: toCompilationUnitSpecs(ctx.proposal.units),
+            buildCommand: ctx.spec.target.commands.build,
+            customPacks: ctx.spec.languages,
+            commandTimeoutMs: ctx.spec.verification.commandTimeoutMs,
+            signal: ctx.signal,
+          },
+          scaffoldResult,
+          ctx.logger,
+        );
+      }
+      currentTreeOid = await ctx.gitRepo.writeTreeFromDir(scaffoldLease.path, ctx.excludeMatcher);
+    } finally {
+      await scaffoldLease.release();
+    }
   }
 
   // 2. Contract-designer DAG (parallel across independent units, up to spec.agents.concurrency)
@@ -192,10 +241,18 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     const orderedUnits = orderUnitsTopologically(ctx.proposal.units);
     const unitIdSet = new Set(orderedUnits.map((u) => u.id));
     const mergeLock = pLimit(1);
-    let completedUnits = 0;
+    const maxUnitAttempts = Math.max(2, 1 + ctx.spec.verification.maxUnitRetries);
+    let completedUnits = completedUnitIds.size;
+    const progressUnits: Stage2ProgressSnapshot['units'] = {};
+    for (const uid of completedUnitIds) {
+      progressUnits[uid] = {
+        skeletonFiles: [...(unitFiles[uid] ?? [])],
+        placeholders: placeholders.filter((p) => p.unitId === uid),
+      };
+    }
 
     ctx.logger.info(
-      `Stage 2 launching contract-designer DAG for ${orderedUnits.length} unit(s) (concurrency=${ctx.spec.agents.concurrency})`,
+      `Stage 2 launching contract-designer DAG for ${orderedUnits.length} unit(s) (${completedUnits} already done, concurrency=${ctx.spec.agents.concurrency})`,
     );
 
     const nodes = orderedUnits.map((unit) => {
@@ -209,6 +266,10 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
         name: `Contract Skeleton: ${unit.name}`,
         dependsOn: deps,
         run: async () => {
+          if (completedUnitIds.has(unit.id)) {
+            return;
+          }
+
           const unitBaseTreeOid = currentTreeOid;
           const unitLease = await ctx.worktreePool.acquire(baseCommit, {
             leaseId: `stage2-${unit.id}-${generation}-${Date.now()}`,
@@ -217,40 +278,81 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
           try {
             await ctx.gitRepo.materializeTreeToDir(unitBaseTreeOid, unitLease.path);
 
-            const prompt = await ctx.promptAssembler.assemble({
-              role: 'contract-designer',
-              unitId: unit.id,
-              unit: {
-                architecture: `Unit \`${unit.id}\` (${unit.name}) -> \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}\nSource files: ${unit.sourceFiles.join(', ')}`,
-                patternsMd: ctx.patternsMd,
-              },
-              taskContext: {
-                targetFiles: [unit.targetPath],
-                extraSections: {
-                  'Unit Specification': JSON.stringify(unit, null, 2),
-                  'Concurrency Boundary': `Write ONLY inside \`${unit.targetPath}\`. Do not modify sibling unit crates or root workspace manifests; prerequisite crates are already present read-only in the workspace.`,
+            let lastError = 'unknown error';
+            let successOutput:
+              | {
+                  readonly skeletonFiles: readonly string[];
+                  readonly placeholders: readonly {
+                    readonly filePath: string;
+                    readonly symbol: string;
+                    readonly description: string;
+                  }[];
+                }
+              | undefined;
+
+            for (let attempt = 1; attempt <= maxUnitAttempts; attempt++) {
+              const prompt = await ctx.promptAssembler.assemble({
+                role: 'contract-designer',
+                unitId: unit.id,
+                unit: {
+                  architecture: `Unit \`${unit.id}\` (${unit.name}) -> \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}\nSource files: ${unit.sourceFiles.join(', ')}`,
+                  patternsMd: ctx.patternsMd,
                 },
-              },
-            });
+                taskContext: {
+                  targetFiles: [unit.targetPath],
+                  extraSections: {
+                    'Unit Specification': JSON.stringify(unit, null, 2),
+                    'Concurrency Boundary': `Write ONLY inside \`${unit.targetPath}\`. Do not modify sibling unit crates or root workspace manifests; prerequisite crates are already present read-only in the workspace.`,
+                  },
+                },
+                ...(attempt > 1
+                  ? {
+                      diagnosticPack: {
+                        attempt: attempt - 1,
+                        reason: `Previous contract-designer attempt failed (${lastError}). Inspect any files already created in \`${unit.targetPath}\`, finish any missing skeleton files, and end your response with a valid fenced \`aamf-json\` block.`,
+                        findings: [
+                          {
+                            id: `stage2:${unit.id}:retry:${attempt}`,
+                            severity: 'critical' as const,
+                            category: 'contract-designer-output',
+                            message: lastError,
+                          },
+                        ],
+                      },
+                    }
+                  : {}),
+              });
 
-            const res = await ctx.launcher.launch({
-              role: 'contract-designer',
-              stage: 'stage2',
-              generation,
-              prompt,
-              cwd: unitLease.path,
-              writableDirs: [unitLease.path, ...(unitLease.cacheDir ? [unitLease.cacheDir] : [])],
-              readOnlyDirs: [ctx.spec.source.path],
-              unitId: unit.id,
-              attempt: 1,
-              mcpServers: ctx.getMcpServers(),
-              signal: ctx.signal,
-              extraEnv: unitLease.env,
-            });
+              const res = await ctx.launcher.launch({
+                role: 'contract-designer',
+                stage: 'stage2',
+                generation,
+                prompt,
+                cwd: unitLease.path,
+                writableDirs: [unitLease.path, ...(unitLease.cacheDir ? [unitLease.cacheDir] : [])],
+                readOnlyDirs: [ctx.spec.source.path],
+                unitId: unit.id,
+                attempt,
+                mcpServers: ctx.getMcpServers(),
+                signal: ctx.signal,
+                extraEnv: unitLease.env,
+              });
 
-            if (!res.ok) {
+              if (res.ok) {
+                successOutput = res.output;
+                break;
+              }
+              lastError = res.error;
+              if (attempt < maxUnitAttempts) {
+                ctx.logger.warn(
+                  `Stage 2 contract-designer unit "${unit.id}" failed attempt ${attempt}/${maxUnitAttempts} (${lastError}); retrying in same worktree`,
+                );
+              }
+            }
+
+            if (!successOutput) {
               throw new Error(
-                `Stage 2 contract-designer failed for unit "${unit.id}": ${res.error}`,
+                `Stage 2 contract-designer failed for unit "${unit.id}" after ${maxUnitAttempts} attempt(s): ${lastError}`,
               );
             }
 
@@ -293,16 +395,30 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
               }
 
               currentTreeOid = await ctx.gitRepo.buildTreeFromEntries(latestEntries);
-              unitFiles[unit.id] = [...res.output.skeletonFiles];
-              for (const p of res.output.placeholders) {
-                placeholders.push({
-                  unitId: unit.id,
-                  filePath: p.filePath,
-                  symbolName: p.symbol,
-                  description: p.description,
-                });
-              }
+              const unitPlaceholders: SkeletonPlaceholder[] = successOutput.placeholders.map((p) => ({
+                unitId: unit.id,
+                filePath: p.filePath,
+                symbolName: p.symbol,
+                description: p.description,
+              }));
+              unitFiles[unit.id] = [...successOutput.skeletonFiles];
+              placeholders.push(...unitPlaceholders);
+              progressUnits[unit.id] = {
+                skeletonFiles: [...successOutput.skeletonFiles],
+                placeholders: unitPlaceholders,
+              };
+              completedUnitIds.add(unit.id);
               completedUnits += 1;
+
+              await ctx.gitRepo.storeBaseline('stage2-progress', currentTreeOid);
+              const snapshot: Stage2ProgressSnapshot = {
+                generation,
+                runPlanHash,
+                currentTreeOid,
+                units: progressUnits,
+              };
+              await writeJson(stage2ProgressPath, snapshot);
+
               ctx.logger.info(
                 `Stage 2 contract-designer completed unit "${unit.id}" (${completedUnits}/${orderedUnits.length})`,
               );
@@ -530,8 +646,6 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
   }
 
   // Write frozen plan artifacts & pin plan baseline ref
-  const planDir = join(ctx.stateDir, 'plan');
-  await ensureDir(planDir);
   await Promise.all([
     writeJson(join(planDir, 'frozen-plan.json'), frozen.plan),
     writeJson(join(planDir, 'skeleton-inventory.json'), skeletonInventory),

@@ -642,6 +642,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let maxInFlight = 0;
     const completedOrder: string[] = [];
     let buildAttempts = 0;
+    let rightAttempts = 0;
 
     const rt = new AamfV2Runtime(spec, {
       runId: 'run-s2-par',
@@ -675,6 +676,13 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             const outRel = `crates/${uid}/src/skeleton.rs`;
             await mkdir(join(req.cwd, `crates/${uid}/src`), { recursive: true });
             await writeFile(join(req.cwd, outRel), `pub fn ${uid}_fn(x: i32) -> i32 { todo!() }\n`);
+            if (uid === 'right') {
+              rightAttempts += 1;
+              if (rightAttempts === 1) {
+                inFlight -= 1;
+                return { fail: 'missing aamf-json block' };
+              }
+            }
             completedOrder.push(uid);
             inFlight -= 1;
             return {
@@ -725,6 +733,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     const res = await rt.run({ until: 'skeleton' });
     expect(res.status).toBe('completed');
     expect(maxInFlight).toBeGreaterThanOrEqual(2);
+    expect(rightAttempts).toBe(2);
     expect(completedOrder[0]).toBe('core');
     expect(completedOrder[completedOrder.length - 1]).toBe('top');
     expect(buildAttempts).toBe(2);
