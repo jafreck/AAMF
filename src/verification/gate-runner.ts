@@ -267,9 +267,14 @@ export interface CommandGateInput {
   readonly treeOid: string;
 }
 
-function buildExcerpt(stdout: string, stderr: string, maxChars = 1500): string {
+function buildExcerpt(stdout: string, stderr: string, maxChars = 3000): string {
   const text = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n') || '(no output)';
-  return text.length > maxChars ? `${text.slice(0, maxChars)}\n... (truncated)` : text;
+  if (text.length <= maxChars) return text;
+  // Preserve both leading compiler context and trailing test failure / panic details
+  // (e.g. Cargo's `failures:` summary sits at the end of stdout after `test ... ok` lines).
+  const headLen = Math.floor(maxChars * 0.25);
+  const tailLen = maxChars - headLen;
+  return `${text.slice(0, headLen)}\n... (truncated ${text.length - maxChars} chars) ...\n${text.slice(-tailLen)}`;
 }
 
 /** Create a build/lint/test gate executing exclusively through `SandboxExecutor` (`offline-verify`). */

@@ -1161,7 +1161,10 @@ export async function executeTask(
         lastError = submission.reason;
         const pack = buildDiagnosticPack(submission.gateResults);
         if (submission.gateResults.some((r) => r.evidence?.['gateKind'] === 'semantic-audit' && !r.passed)) {
-          priorAuditSummary = pack.summary;
+          const auditFindings = pack.findings
+            .map((f) => `- [${f.severity}/${f.category}] ${f.id}${f.filePath ? ` (${f.filePath}${f.line !== undefined ? `:${f.line}` : ''})` : ''}: ${f.message}`)
+            .join('\n');
+          priorAuditSummary = auditFindings || pack.summary;
         }
         ctx.ledger.recordAttempt(generation, {
           attemptId,
