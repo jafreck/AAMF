@@ -663,7 +663,7 @@ export async function executeTask(
         });
 
         // 3. Invoke implementer (code + focused unit tests in 1 hot session)
-        const launched = await ctx.launcher.launch({
+        let launched = await ctx.launcher.launch({
           role: 'implementer',
           stage: 'stage3',
           generation,
@@ -680,7 +680,62 @@ export async function executeTask(
           extraEnv: lease.env,
         });
 
+        // 1-shot in-worktree format recovery when implementer already wrote code but omitted/malformed aamf-json
+        if (!launched.ok && launched.errorKind === 'schema') {
+          ctx.logger.warn(
+            `Stage 3 implementer schema/format error on ${task.id} (${launched.error}); retrying once in same worktree`,
+          );
+          const formatRetryPrompt = await ctx.promptAssembler.assemble({
+            role: 'implementer',
+            unitId: task.unitId,
+            taskContext: {
+              task,
+              sourceFiles,
+              symbolSignatures,
+              targetFiles: task.ownedPaths,
+              obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
+              extraSections: {
+                ...extraSections,
+                'Format Recovery':
+                  `Your file edits from the previous turn are already present in this worktree. Do NOT rewrite everything — verify your edits inside ownedPaths and end your response with a single valid fenced \`aamf-json\` block.`,
+              },
+            },
+            diagnosticPack: {
+              attempt,
+              reason: `Previous implementer response failed output parsing (${launched.error}). Emit a valid fenced \`aamf-json\` block.`,
+            },
+          });
+          launched = await ctx.launcher.launch({
+            role: 'implementer',
+            stage: 'stage3',
+            generation,
+            prompt: formatRetryPrompt,
+            cwd: lease.path,
+            writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
+            readOnlyDirs: [ctx.spec.source.path],
+            taskId: task.id,
+            unitId: task.unitId,
+            difficulty: task.difficulty,
+            attempt,
+            mcpServers: ctx.getMcpServers(),
+            signal: ctx.signal,
+            extraEnv: lease.env,
+          });
+        }
+
         if (!launched.ok) {
+          // Preserve any owned files already written on disk before failing this attempt
+          const preservedOnLaunchErr = new Map<string, string>();
+          for (const relPath of task.ownedPaths) {
+            try {
+              preservedOnLaunchErr.set(relPath, await readFile(join(lease.path, relPath), 'utf-8'));
+            } catch {
+              // File not yet created on disk; skip
+            }
+          }
+          if (preservedOnLaunchErr.size > 0) {
+            previousOwnedContents = preservedOnLaunchErr;
+          }
           lastError = launched.error;
           ctx.ledger.recordAttempt(generation, {
             attemptId,
