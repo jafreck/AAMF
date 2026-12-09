@@ -24,6 +24,7 @@ export {
   type SourceIndexBuilderLike,
   type SourceIndexResult,
   type SourceIndexServiceOptions,
+  type SymbolMetricsRow,
 } from './source-index.js';
 
 export {
@@ -44,12 +45,19 @@ export {
   CycleBreakSchema,
   ProposedUnitSchema,
   SubmoduleSplitSchema,
+  computeOversizedUnitSccs,
   freezeExecutablePlan,
   validateArchitectureProposal,
   type ArchitectureProposal,
   type CycleBreak,
   type FreezePlanOptions,
   type FreezePlanResult,
+  type OversizedSccBrokenEdge,
+  type OversizedSccCluster,
+  type OversizedSccCut,
+  type OversizedSccCutResult,
+  type OversizedSccKeptEdge,
+  type OversizedSccSeam,
   type ProposalValidationResult,
   type ProposalViolation,
   type ProposalViolationCode,

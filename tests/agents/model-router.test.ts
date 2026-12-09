@@ -135,4 +135,87 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
       effort: 'max',
     });
   });
+
+  it('enforces strictly monotonic retryEscalation (never downgrading tier, effort, or frontier model)', () => {
+    const spec = makeSpec({
+      tiers: {
+        fast: { model: 'fast-model', effort: 'low' },
+        balanced: { model: 'balanced-model', effort: 'medium' },
+        frontier: { model: 'frontier-model', effort: 'max' },
+      },
+      retryEscalation: {
+        onAttempt: 2,
+        tier: 'balanced',
+        model: 'balanced-retry-model',
+        effort: 'xhigh',
+      },
+    });
+
+    // Frontier task with effort 'max' MUST NOT downgrade tier, model, or effort ('max' > 'xhigh')
+    expect(resolveAgentModel(spec, 'implementer', { difficulty: 'high', attempt: 2 })).toEqual({
+      tier: 'frontier',
+      model: 'frontier-model',
+      effort: 'max',
+    });
+
+    // Fast task upgrades tier to balanced and effort to xhigh
+    expect(resolveAgentModel(spec, 'implementer', { difficulty: 'low', attempt: 2 })).toEqual({
+      tier: 'balanced',
+      model: 'balanced-retry-model',
+      effort: 'xhigh',
+    });
+
+    // Explicit model without tier does not overwrite an already-frontier model
+    const specModelOnly = makeSpec({
+      tiers: {
+        fast: { model: 'fast-model', effort: 'low' },
+        balanced: { model: 'balanced-model', effort: 'medium' },
+        frontier: { model: 'frontier-model', effort: 'high' },
+      },
+      retryEscalation: {
+        onAttempt: 2,
+        model: 'alt-model',
+        effort: 'max',
+      },
+    });
+    expect(resolveAgentModel(specModelOnly, 'architect', { attempt: 2 })).toEqual({
+      tier: 'frontier',
+      model: 'frontier-model',
+      effort: 'max',
+    });
+    expect(resolveAgentModel(specModelOnly, 'implementer', { difficulty: 'medium', attempt: 2 })).toEqual({
+      tier: 'balanced',
+      model: 'alt-model',
+      effort: 'max',
+    });
+
+    // Explicit tier='frontier' + model + context overrides frontier model when tier matches frontier
+    const specFrontierUpgrade = makeSpec({
+      tiers: {
+        fast: { model: 'fast-model' },
+        balanced: { model: 'balanced-model', effort: 'medium' },
+        frontier: { model: 'frontier-model', effort: 'high', context: 'long_context' },
+      },
+      retryEscalation: {
+        onAttempt: 2,
+        tier: 'frontier',
+        model: 'frontier-v2',
+        effort: 'max',
+        context: 'default',
+      },
+    });
+    expect(resolveAgentModel(specFrontierUpgrade, 'architect', { attempt: 2 })).toEqual({
+      tier: 'frontier',
+      model: 'frontier-v2',
+      effort: 'max',
+      context: 'default',
+    });
+    // Undefined current effort upgrades to escalation effort when tier upgrades
+    expect(resolveAgentModel(specFrontierUpgrade, 'doc-writer', { attempt: 2 })).toEqual({
+      tier: 'frontier',
+      model: 'frontier-v2',
+      effort: 'max',
+      context: 'default',
+    });
+  });
 });

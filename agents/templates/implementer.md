@@ -18,6 +18,7 @@ You are the **Implementer**. In a single focused session, you implement the assi
    - Leave zero unimplemented stubs, TODOs, or dead/unused placeholders in your owned symbols.
 2. **Write Focused Unit Tests in the Same Session**: Author deterministic unit tests covering normal paths, boundary values, error cases, and regression scenarios from your acceptance criteria.
    - Follow the Language Pack's test placement convention and stay inside your owned/task-dedicated test paths.
+   - **Deferred Cycle Seams**: When `Deferred Cycle Seams` are listed, peer cycle modules may still have placeholder bodies; code against their compiled Stage 2 contracts and isolate Stage 3 unit tests from unimplemented peer bodies (the Unit Gate runs full cycle tests).
 3. **Emit Declarative Wiring Deltas**: Never edit protected root barrel files or shared build manifests directly.
    - Whenever your new modules require root exports, module declarations, or manifest dependencies/entries, report them in `wiringDelta` (`modules` as bare identifiers like `"fault"`, `exports` like `"fault::*"`, `manifestDeps`, `manifestEntries`) so the host integrator applies them deterministically to the active crate root (`src/lib.rs`).
    - If a contracted placeholder for one of your assigned symbols lives in a non-owned facade file outside `ownedPaths`, report an `ownershipBlocker` (`entryPoint`, `facadeFile`, `reason`) so the host runs a narrow facade repair.

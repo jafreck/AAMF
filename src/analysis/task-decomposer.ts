@@ -138,14 +138,60 @@ export interface FreezePlanResult {
   readonly widthReport: ParallelWidthReport;
 }
 
+export interface OversizedSccSeam {
+  readonly fromFile: string;
+  readonly toFile: string;
+  readonly calleeName: string;
+  readonly signature?: string;
+}
+
+export interface OversizedSccCluster {
+  readonly index: number;
+  readonly files: readonly string[];
+  readonly estimatedLines: number;
+}
+
+export interface OversizedSccBrokenEdge {
+  readonly fromClusterIndex: number;
+  readonly toClusterIndex: number;
+  readonly weight: number;
+  readonly kind: 'back-edge' | 'weak-forward';
+}
+
+export interface OversizedSccKeptEdge {
+  readonly fromClusterIndex: number;
+  readonly toClusterIndex: number;
+  readonly weight: number;
+}
+
+export interface OversizedSccCut {
+  readonly unitId: string;
+  readonly sccFiles: readonly string[];
+  readonly totalLines: number;
+  readonly clusters: readonly OversizedSccCluster[];
+  readonly keptEdges: readonly OversizedSccKeptEdge[];
+  readonly brokenEdges: readonly OversizedSccBrokenEdge[];
+  readonly seams: readonly OversizedSccSeam[];
+}
+
+export interface OversizedSccCutResult {
+  readonly cutsByUnit: ReadonlyMap<string, readonly OversizedSccCut[]>;
+  readonly allCuts: readonly OversizedSccCut[];
+}
+
 const DEFAULT_MAX_LINES = 1500;
 const DEFAULT_MIN_LINES = 30;
 const DEFAULT_MAX_FILES_PER_TASK = 8;
+const SCC_STRONG_EDGE_MIN_WEIGHT = 15;
+const SCC_STRONG_EDGE_MIN_SHARE = 0.20;
+const SCC_SMALL_CLUSTER_MERGE_FLOOR = 400;
 const WEAK_REF_KINDS = new Set(['macro', 'forward_declaration', 'forward_decl', 'comment', 'doc']);
 const WEAK_SYMBOL_KINDS = new Set(['macro', 'preprocessor']);
 const WEAK_METHODS = new Set(['unresolved', 'heuristic', 'fuzzy']);
 const CONCURRENCY_UNSAFE_RE =
   /(?:^|[^a-z0-9]|_)(?:mutex|rwlock|spinlock|condvar|atomic|pthread|thread|semaphore|futex|channel|mpsc|async|await|spawn|unsafe|extern|asm|volatile|transmute|raw_ptr|mmap|ioctl|syscall|sigaction|lock_guard)(?:$|[^a-z0-9]|_)/i;
+const WIRE_FORMAT_RE =
+  /(?:^|[^a-z0-9]|_)(?:varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|get2byte|put2byte|get4byte|put4byte|checksum|cksum|crc\d*|serializ|deserializ|marshal|unmarshal|wire_?format|pack|unpack|bitstream|huffman|codec|frame_?hdr|page_?hdr|wal_?frame)(?:$|[^a-z0-9]|_)/i;
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const norm = (p: string): string => normalizeSourcePath(p);
@@ -360,6 +406,9 @@ interface DraftChunk {
   readonly ownedPaths: readonly string[];
   readonly estimatedLines: number;
   readonly explicitSplit?: boolean;
+  readonly fromBrokenScc?: boolean;
+  readonly sccCutKey?: string;
+  readonly sccClusterIndex?: number;
 }
 
 const estimateLines = (symbols: readonly SymbolRow[]): number =>
@@ -371,6 +420,349 @@ const stemOf = (filePath: string): string => {
   const clean = posix.basename(filePath, posix.extname(filePath)).replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '').toLowerCase();
   return clean || 'module';
 };
+
+// ─── Oversized Multi-File SCC Breaking (Shared by Stage 2 & Task Freezer) ────
+
+function buildFileCallWeights(graph: SourceGraphSnapshot): Map<string, Map<string, number>> {
+  const weights = new Map<string, Map<string, number>>();
+  for (const e of graph.callEdges) {
+    if (e.callee_id === null || !e.callee_file_path || e.caller_file_path === e.callee_file_path) continue;
+    let inner = weights.get(e.caller_file_path);
+    if (!inner) {
+      inner = new Map<string, number>();
+      weights.set(e.caller_file_path, inner);
+    }
+    inner.set(e.callee_file_path, (inner.get(e.callee_file_path) ?? 0) + 1);
+  }
+  return weights;
+}
+
+function clusterPairWeight(
+  fromFiles: readonly string[],
+  toFiles: readonly string[],
+  fileWeights: ReadonlyMap<string, ReadonlyMap<string, number>>,
+): number {
+  let sum = 0;
+  for (const f of fromFiles) {
+    const out = fileWeights.get(f);
+    if (!out) continue;
+    for (const t of toFiles) {
+      sum += out.get(t) ?? 0;
+    }
+  }
+  return sum;
+}
+
+function computeMfasOrder(
+  clusters: readonly { readonly files: readonly string[]; readonly lines: number }[],
+  weightMatrix: readonly (readonly number[])[],
+): number[] {
+  const k = clusters.length;
+  if (k <= 1) return k === 1 ? [0] : [];
+
+  const remaining = new Set<number>(Array.from({ length: k }, (_, i) => i));
+  const s1: number[] = [];
+  const s2: number[] = [];
+  const firstFile = (idx: number): string => clusters[idx]!.files[0] ?? '';
+
+  while (remaining.size > 0) {
+    const remArr = [...remaining].sort((a, b) => cmp(firstFile(a), firstFile(b)));
+    const inW = new Map<number, number>();
+    const outW = new Map<number, number>();
+    for (const u of remArr) {
+      let iSum = 0;
+      let oSum = 0;
+      for (const v of remArr) {
+        if (v === u) continue;
+        iSum += weightMatrix[v]![u]!;
+        oSum += weightMatrix[u]![v]!;
+      }
+      inW.set(u, iSum);
+      outW.set(u, oSum);
+    }
+
+    // Drain pure foundations (outW === 0) to left (s1)
+    let drained = false;
+    for (const u of remArr) {
+      if (outW.get(u) === 0) {
+        s1.push(u);
+        remaining.delete(u);
+        drained = true;
+      }
+    }
+    if (drained) continue;
+
+    // Drain pure top-level callers (inW === 0) to right (s2)
+    for (const u of remArr) {
+      if (inW.get(u) === 0) {
+        s2.unshift(u);
+        remaining.delete(u);
+        drained = true;
+      }
+    }
+    if (drained) continue;
+
+    // Weighted Eades-Lin-Smyth pivot: maximize |inWeight - outWeight|
+    let bestU = remArr[0]!;
+    let bestAbs = -1;
+    let bestDelta = -Infinity;
+    for (const u of remArr) {
+      const delta = inW.get(u)! - outW.get(u)!;
+      const absDelta = Math.abs(delta);
+      if (
+        absDelta > bestAbs
+        || (absDelta === bestAbs && delta > bestDelta)
+        || (absDelta === bestAbs && delta === bestDelta && cmp(firstFile(u), firstFile(bestU)) < 0)
+      ) {
+        bestAbs = absDelta;
+        bestDelta = delta;
+        bestU = u;
+      }
+    }
+    if (bestDelta >= 0) s1.push(bestU);
+    else s2.unshift(bestU);
+    remaining.delete(bestU);
+  }
+
+  let order = [...s1, ...s2];
+
+  // Deterministic local insertion refinement for k <= 30 minimizing total back-edge weight
+  if (k <= 30) {
+    const backEdgeCost = (ord: readonly number[]): number => {
+      let cost = 0;
+      for (let i = 0; i < ord.length; i++) {
+        const u = ord[i]!;
+        const row = weightMatrix[u]!;
+        for (let j = i + 1; j < ord.length; j++) {
+          cost += row[ord[j]!]!;
+        }
+      }
+      return cost;
+    };
+
+    let curCost = backEdgeCost(order);
+    const maxPasses = k * 4;
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let improved = false;
+      for (let i = 0; i < k; i++) {
+        const node = order[i]!;
+        const without = [...order.slice(0, i), ...order.slice(i + 1)];
+        let bestPos = i;
+        let bestCost = curCost;
+        for (let pos = 0; pos < k; pos++) {
+          if (pos === i) continue;
+          const cand = [...without.slice(0, pos), node, ...without.slice(pos)];
+          const candCost = backEdgeCost(cand);
+          if (candCost < bestCost) {
+            bestCost = candCost;
+            bestPos = pos;
+          }
+        }
+        if (bestPos !== i) {
+          order = [...without.slice(0, bestPos), node, ...without.slice(bestPos)];
+          curCost = bestCost;
+          improved = true;
+        }
+      }
+      if (!improved) break;
+    }
+  }
+
+  return order;
+}
+
+/**
+ * Deterministically break oversized multi-file intra-unit call SCCs (`> maxLines`)
+ * into cohesion-clustered, MFAS-ordered, strong-edge-pruned sub-clusters and
+ * concrete cut seam symbols for Stage 2 `contract-designer` and Stage 3 task freezing.
+ */
+export function computeOversizedUnitSccs(
+  units: readonly ProposedUnit[],
+  graph: SourceGraphSnapshot,
+  maxLines: number,
+  maxFilesPerTask: number = DEFAULT_MAX_FILES_PER_TASK,
+  excludedFiles?: ReadonlySet<string>,
+): OversizedSccCutResult {
+  const fileWeights = buildFileCallWeights(graph);
+  const cutsByUnit = new Map<string, OversizedSccCut[]>();
+  const allCuts: OversizedSccCut[] = [];
+  const softTargetLines = Math.floor(maxLines * 0.55);
+
+  for (const unit of units) {
+    const nonSplitFiles = [...new Set(unit.sourceFiles.map(norm))]
+      .filter((sf) => {
+        if (excludedFiles?.has(sf)) return false;
+        const syms = graph.symbolsByFile.get(sf) ?? [];
+        if (estimateLines(syms) > maxLines && syms.length > 1) return false;
+        return true;
+      })
+      .sort(cmp);
+
+    if (nonSplitFiles.length <= 1) continue;
+    const fileSet = new Set(nonSplitFiles);
+    const adj = new Map<string, string[]>(
+      nonSplitFiles.map((f) => [f, (graph.fileCallAdjacency.get(f) ?? []).filter((n) => fileSet.has(n))]),
+    );
+
+    const sccs = findStronglyConnectedComponents(nonSplitFiles, adj, { includeSelfLoops: false })
+      .map((scc) => [...scc].sort(cmp))
+      .filter((scc) => scc.length > 1)
+      .sort((a, b) => cmp(a[0] ?? '', b[0] ?? ''));
+
+    const unitCuts: OversizedSccCut[] = [];
+    for (const scc of sccs) {
+      const sccSymbols = scc.flatMap((f) => graph.symbolsByFile.get(f) ?? []);
+      const totalLines = estimateLines(sccSymbols);
+      if (totalLines <= maxLines) continue;
+
+      // 1. Cohesion-first bounded sub-clustering
+      const subClusters = scc.map((f) => ({
+        files: [f],
+        lines: estimateLines(graph.symbolsByFile.get(f) ?? []),
+      }));
+
+      for (;;) {
+        let bestI = -1;
+        let bestJ = -1;
+        let bestBidir = -1;
+        let bestTotal = -1;
+        let bestIFirst = '';
+        let bestJFirst = '';
+
+        for (let i = 0; i < subClusters.length; i++) {
+          const ci = subClusters[i]!;
+          for (let j = i + 1; j < subClusters.length; j++) {
+            const cj = subClusters[j]!;
+            const combinedFiles = ci.files.length + cj.files.length;
+            const combinedLines = ci.lines + cj.lines;
+            if (combinedFiles > maxFilesPerTask || combinedLines > maxLines) continue;
+            if (
+              combinedLines > softTargetLines
+              && Math.min(ci.lines, cj.lines) >= SCC_SMALL_CLUSTER_MERGE_FLOOR
+            ) {
+              continue;
+            }
+            const wij = clusterPairWeight(ci.files, cj.files, fileWeights);
+            const wji = clusterPairWeight(cj.files, ci.files, fileWeights);
+            const totalW = wij + wji;
+            if (totalW === 0) continue;
+            const bidir = Math.min(wij, wji);
+            const iFirst = ci.files[0] ?? '';
+            const jFirst = cj.files[0] ?? '';
+
+            const isBetter =
+              bidir > bestBidir
+              || (bidir === bestBidir && totalW > bestTotal)
+              || (bidir === bestBidir && totalW === bestTotal && (cmp(iFirst, bestIFirst) < 0 || (iFirst === bestIFirst && cmp(jFirst, bestJFirst) < 0)));
+
+            if (isBetter) {
+              bestI = i;
+              bestJ = j;
+              bestBidir = bidir;
+              bestTotal = totalW;
+              bestIFirst = iFirst;
+              bestJFirst = jFirst;
+            }
+          }
+        }
+
+        if (bestI < 0 || bestJ < 0) break;
+        const target = subClusters[bestI]!;
+        const source = subClusters[bestJ]!;
+        target.files = [...target.files, ...source.files].sort(cmp);
+        target.lines += source.lines;
+        subClusters.splice(bestJ, 1);
+      }
+
+      subClusters.sort((a, b) => cmp(a.files[0] ?? '', b.files[0] ?? ''));
+
+      // 2. Weighted Eades-Lin-Smyth MFAS ordering + local insertion refinement
+      const k = subClusters.length;
+      const weightMatrix: number[][] = Array.from({ length: k }, (_, i) =>
+        Array.from({ length: k }, (_, j) =>
+          i === j ? 0 : clusterPairWeight(subClusters[i]!.files, subClusters[j]!.files, fileWeights),
+        ),
+      );
+      const order = computeMfasOrder(subClusters, weightMatrix);
+      const orderedClusters: OversizedSccCluster[] = order.map((origIdx, pos) => ({
+        index: pos,
+        files: [...subClusters[origIdx]!.files],
+        estimatedLines: Math.max(1, subClusters[origIdx]!.lines),
+      }));
+
+      // 3. Strong-edge pruning
+      const keptEdges: OversizedSccKeptEdge[] = [];
+      const brokenEdges: OversizedSccBrokenEdge[] = [];
+      for (let a = 0; a < k; a++) {
+        const origA = order[a]!;
+        let sccOut = 0;
+        for (let b = 0; b < k; b++) {
+          if (b !== a) sccOut += weightMatrix[origA]![order[b]!]!;
+        }
+        for (let b = 0; b < k; b++) {
+          if (b === a) continue;
+          const w = weightMatrix[origA]![order[b]!]!;
+          if (w === 0) continue;
+          if (b > a) {
+            brokenEdges.push({ fromClusterIndex: a, toClusterIndex: b, weight: w, kind: 'back-edge' });
+          } else if (
+            w >= SCC_STRONG_EDGE_MIN_WEIGHT
+            || (sccOut > 0 && w / sccOut >= SCC_STRONG_EDGE_MIN_SHARE)
+          ) {
+            keptEdges.push({ fromClusterIndex: a, toClusterIndex: b, weight: w });
+          } else {
+            brokenEdges.push({ fromClusterIndex: a, toClusterIndex: b, weight: w, kind: 'weak-forward' });
+          }
+        }
+      }
+
+      // 4. Collect concrete cut seam symbols/signatures across broken edges
+      const brokenFilePairs = new Set<string>();
+      for (const be of brokenEdges) {
+        for (const ff of orderedClusters[be.fromClusterIndex]!.files) {
+          for (const tf of orderedClusters[be.toClusterIndex]!.files) {
+            brokenFilePairs.add(`${ff}\0${tf}`);
+          }
+        }
+      }
+      const seenSeams = new Set<string>();
+      const seams: OversizedSccSeam[] = [];
+      for (const e of graph.callEdges) {
+        if (e.callee_id === null || !e.callee_file_path) continue;
+        if (!brokenFilePairs.has(`${e.caller_file_path}\0${e.callee_file_path}`)) continue;
+        const seamKey = `${e.caller_file_path}\0${e.callee_file_path}\0${e.callee_name}`;
+        if (seenSeams.has(seamKey)) continue;
+        seenSeams.add(seamKey);
+        const sig = graph.symbolById.get(e.callee_id)?.signature ?? undefined;
+        seams.push({
+          fromFile: e.caller_file_path,
+          toFile: e.callee_file_path,
+          calleeName: e.callee_name,
+          ...(sig ? { signature: sig } : {}),
+        });
+      }
+      seams.sort((a, b) => cmp(a.fromFile, b.fromFile) || cmp(a.toFile, b.toFile) || cmp(a.calleeName, b.calleeName));
+
+      const cut: OversizedSccCut = {
+        unitId: unit.id,
+        sccFiles: scc,
+        totalLines,
+        clusters: orderedClusters,
+        keptEdges,
+        brokenEdges,
+        seams,
+      };
+      unitCuts.push(cut);
+      allCuts.push(cut);
+    }
+
+    if (unitCuts.length > 0) {
+      cutsByUnit.set(unit.id, unitCuts);
+    }
+  }
+
+  return { cutsByUnit, allCuts };
+}
 
 function defaultTargetPath(
   unit: ProposedUnit, sourceFile: string, ext: string, usesSrc: boolean,
@@ -483,12 +875,72 @@ function canReach(start: string, target: string, deps: ReadonlyMap<string, Set<s
   return false;
 }
 
-function classifyDifficulty(
-  lines: number, fanOut: number, publicApi: boolean, concUnsafe: boolean, facadeOrShared: boolean,
-): TaskDifficulty {
-  if (lines >= 250 || concUnsafe || fanOut >= 10 || (publicApi && lines >= 120)) return 'high';
-  if (lines >= 100 || fanOut >= 4 || publicApi || facadeOrShared) return 'medium';
-  return 'low';
+interface DifficultyMetricsInput {
+  readonly estimatedLines: number;
+  readonly execLines: number;
+  readonly maxLines: number;
+  readonly maxCyclomatic: number;
+  readonly scoreMaxCyclomatic: number;
+  readonly branchPoints: number;
+  readonly maxNesting: number;
+  readonly crossUnitFanIn: number;
+  readonly crossUnitFanOut: number;
+  readonly touchesConcurrencyOrUnsafe: boolean;
+  readonly heavyConcurrency: boolean;
+  readonly wireFns: number;
+  readonly touchesPublicApi: boolean;
+  readonly isTerminalPublic: boolean;
+  readonly execFnCount: number;
+  readonly sourceFileCount: number;
+  readonly deferredCycleDepCount: number;
+}
+
+function classifyDifficulty(input: DifficultyMetricsInput): {
+  readonly difficulty: TaskDifficulty;
+  readonly difficultyScore: number;
+} {
+  const effLines = input.execLines > 0
+    ? input.execLines + 0.45 * Math.max(0, input.estimatedLines - input.execLines)
+    : input.estimatedLines;
+  const sizeRatio = effLines / Math.max(1, input.maxLines);
+
+  const complexityScore =
+    Math.min(22, (22 * Math.log1p(Math.max(0, input.scoreMaxCyclomatic - 1))) / Math.log1p(200))
+    + Math.min(13, (13 * Math.log1p(Math.max(0, input.branchPoints))) / Math.log1p(800));
+
+  const sizeScore = Math.min(22, 20 * Math.min(1, sizeRatio) + (sizeRatio > 1 ? 2 : 0));
+
+  const couplingScore =
+    Math.min(9, (9 * Math.log1p(input.crossUnitFanOut)) / Math.log1p(250))
+    + Math.min(9, (9 * Math.log1p(input.crossUnitFanIn)) / Math.log1p(300));
+
+  const hazardScore = Math.min(
+    25,
+    (input.heavyConcurrency ? 13 : input.touchesConcurrencyOrUnsafe ? 10 : 0)
+    + (input.wireFns >= 2 ? 5 : 0)
+    + (input.isTerminalPublic ? 12 : input.touchesPublicApi ? 4 : 0)
+    + (input.maxNesting >= 7 ? 4 : 0)
+    + (input.sourceFileCount >= 3 && input.deferredCycleDepCount > 0 ? 4 : 0),
+  );
+
+  const difficultyScore = Math.min(
+    100,
+    Math.max(0, Math.round((complexityScore + sizeScore + couplingScore + hazardScore) * 10) / 10),
+  );
+
+  const difficulty: TaskDifficulty =
+    difficultyScore >= 65
+    || input.maxCyclomatic >= 150
+    || sizeRatio > 1.25
+    || input.isTerminalPublic
+    || (input.heavyConcurrency && sizeRatio >= 0.3)
+      ? 'high'
+      : difficultyScore >= 30
+        || (input.touchesConcurrencyOrUnsafe && input.execFnCount <= 2 && difficultyScore >= 15)
+        ? 'medium'
+        : 'low';
+
+  return { difficulty, difficultyScore };
 }
 
 interface WorkingTask {
@@ -498,6 +950,7 @@ interface WorkingTask {
   symbolIds: Set<number>;
   deps: Set<string>;
   sequentialAfter: Set<string>;
+  deferredCycleDeps: Set<string>;
 }
 
 /**
@@ -554,6 +1007,7 @@ function mergeWorkingTasks(
     symbols: mergedSymbols,
     ownedPaths: mergedOwned,
     estimatedLines: Math.max(1, mergedLines),
+    ...(keep.chunk.fromBrokenScc || absorb.chunk.fromBrokenScc ? { fromBrokenScc: true } : {}),
   };
   for (const sid of absorb.symbolIds) keep.symbolIds.add(sid);
 
@@ -564,11 +1018,21 @@ function mergeWorkingTasks(
   keep.deps.delete(absorb.id);
   keep.deps.delete(keep.id);
 
+  // Merge deferred cycle dependencies (removing self-edges)
+  for (const d of absorb.deferredCycleDeps) {
+    if (d !== keep.id && d !== absorb.id) keep.deferredCycleDeps.add(d);
+  }
+  keep.deferredCycleDeps.delete(absorb.id);
+  keep.deferredCycleDeps.delete(keep.id);
+
   // Redirect all incoming edges pointing to `absorb.id` -> `keep.id`
   for (const node of working) {
     if (node.id === absorb.id) continue;
     if (node.deps.delete(absorb.id) && node.id !== keep.id) {
       node.deps.add(keep.id);
+    }
+    if (node.deferredCycleDeps.delete(absorb.id) && node.id !== keep.id) {
+      node.deferredCycleDeps.add(keep.id);
     }
   }
 
@@ -580,7 +1044,7 @@ function mergeWorkingTasks(
 /**
  * Deterministic, DAG-safe same-unit small-task coalescing fixed-point pass.
  * Preserves unit boundaries, explicit `submoduleSplits`, DAG acyclicity,
- * and `maxLinesPerTask` / `maxFilesPerTask` bounds.
+ * broken-SCC bounds, and `maxLinesPerTask` / `maxFilesPerTask` bounds.
  */
 function coalesceUnitTasks(
   working: WorkingTask[],
@@ -592,11 +1056,15 @@ function coalesceUnitTasks(
   parallelFloorCap: number,
 ): void {
   const smallThreshold = Math.max(minLines, Math.floor(maxLines * 0.5));
+  const brokenSccMaxLines = Math.floor(maxLines * 0.65);
 
   const canPair = (a: WorkingTask, b: WorkingTask): boolean => {
     if (a.id === b.id || a.unitId !== b.unitId) return false;
     if (a.chunk.explicitSplit || b.chunk.explicitSplit) return false;
-    if (a.chunk.estimatedLines + b.chunk.estimatedLines > maxLines) return false;
+    const pairMaxLines = (a.chunk.fromBrokenScc || b.chunk.fromBrokenScc)
+      ? brokenSccMaxLines
+      : maxLines;
+    if (a.chunk.estimatedLines + b.chunk.estimatedLines > pairMaxLines) return false;
     if (combinedUniqueCount(a.chunk.sourceFiles, b.chunk.sourceFiles) > maxFilesPerTask) return false;
     return canMergeAcyclically(a.id, b.id, depsView);
   };
@@ -665,6 +1133,12 @@ function coalesceUnitTasks(
       if (mapped && mapped !== w.id) remapped.add(mapped);
     }
     w.deps = remapped;
+    const remappedDeferred = new Set<string>();
+    for (const d of w.deferredCycleDeps) {
+      const mapped = oldToNew.get(d);
+      if (mapped && mapped !== w.id && !remapped.has(mapped)) remappedDeferred.add(mapped);
+    }
+    w.deferredCycleDeps = remappedDeferred;
     depsView.set(w.id, w.deps);
   }
 }
@@ -697,12 +1171,24 @@ export function freezeExecutablePlan(
   }
 
   const unitById = new Map<string, ProposedUnit>(proposal.units.map((u) => [u.id, u]));
+  const unitDepsMap = new Map<string, readonly string[]>(
+    proposal.units.map((u) => [u.id, [...new Set(u.dependsOn)].sort(cmp)]),
+  );
   const unitTopo = topologicalOrderOrThrow(
     proposal.units.map((u) => u.id),
-    new Map(proposal.units.map((u) => [u.id, [...new Set(u.dependsOn)].sort(cmp)])),
+    unitDepsMap,
     'Unit DAG',
   );
   const unitRank = new Map<string, number>(unitTopo.map((id, i) => [id, i]));
+  const unitReachable = transitiveReachability(unitTopo, unitDepsMap);
+  const downstreamUnitCountById = new Map<string, number>();
+  for (const id of unitTopo) {
+    let count = 0;
+    for (const other of unitTopo) {
+      if (other !== id && unitReachable.get(other)?.has(id)) count += 1;
+    }
+    downstreamUnitCountById.set(id, count);
+  }
 
   const units: CompilationUnitSpec[] = unitTopo.map((id) => {
     const u = unitById.get(id)!;
@@ -717,6 +1203,16 @@ export function freezeExecutablePlan(
       ...(u.isPublicBoundary !== undefined ? { isPublicBoundary: u.isPublicBoundary } : {}),
     };
   });
+
+  const excludedForScc = new Set<string>(splitsByFile.keys());
+  const oversizedSccs = computeOversizedUnitSccs(
+    units,
+    graph,
+    maxLines,
+    maxFilesPerTask,
+    excludedForScc,
+  );
+  const cutByKey = new Map<string, OversizedSccCut>();
 
   const chunks: DraftChunk[] = [];
   for (const unit of units) {
@@ -748,11 +1244,38 @@ export function freezeExecutablePlan(
         remaining.push(sf);
       }
     }
-    chunks.push(...clusterRemainingFiles(proposed, remaining, graph, maxLines, minLines, pack.sourceExtension, pack.usesSrcSubdir, fileMappings, skelFiles, options.db));
+
+    const unitCuts = oversizedSccs.cutsByUnit.get(unit.id) ?? [];
+    const cutFileSet = new Set<string>();
+    unitCuts.forEach((cut, cutIdx) => {
+      const sccCutKey = `${unit.id}:scc:${cutIdx}`;
+      cutByKey.set(sccCutKey, cut);
+      for (const f of cut.sccFiles) cutFileSet.add(f);
+      for (const cluster of cut.clusters) {
+        const sorted = [...cluster.files].sort(cmp);
+        const symbols = sorted.flatMap((f) => graph.symbolsByFile.get(f) ?? []);
+        const ownedPaths = [...new Set(sorted.map((f) => defaultTargetPath(proposed, f, pack.sourceExtension, pack.usesSrcSubdir, fileMappings, skelFiles)))].sort(cmp);
+        const label = sorted.length === 1 ? stemOf(sorted[0]!) : `${stemOf(sorted[0]!)} (+${sorted.length - 1})`;
+        chunks.push({
+          unitId: unit.id,
+          name: `${unit.name}: ${label}`,
+          sourceFiles: sorted,
+          symbols,
+          ownedPaths,
+          estimatedLines: Math.max(1, cluster.estimatedLines),
+          fromBrokenScc: true,
+          sccCutKey,
+          sccClusterIndex: cluster.index,
+        });
+      }
+    });
+
+    const nonCutRemaining = remaining.filter((f) => !cutFileSet.has(f));
+    chunks.push(...clusterRemainingFiles(proposed, nonCutRemaining, graph, maxLines, minLines, pack.sourceExtension, pack.usesSrcSubdir, fileMappings, skelFiles, options.db));
   }
 
   const counters = new Map<string, number>();
-  const working = chunks.map((chunk) => {
+  const working: WorkingTask[] = chunks.map((chunk) => {
     const idx = (counters.get(chunk.unitId) ?? 0) + 1;
     counters.set(chunk.unitId, idx);
     return {
@@ -762,6 +1285,7 @@ export function freezeExecutablePlan(
       symbolIds: new Set(chunk.symbols.map((s) => s.id)),
       deps: new Set<string>(),
       sequentialAfter: new Set<string>(),
+      deferredCycleDeps: new Set<string>(),
     };
   });
 
@@ -772,26 +1296,65 @@ export function freezeExecutablePlan(
 
   const addAcyclicDep = (from: string, to: string): boolean => {
     if (from === to || canReach(to, from, depsView)) return false;
-    if ((unitRank.get(workingById.get(to)!.unitId) ?? 0) > (unitRank.get(workingById.get(from)!.unitId) ?? 0)) return false;
+    const fromU = workingById.get(from)!.unitId;
+    const toU = workingById.get(to)!.unitId;
+    if (fromU !== toU && !unitReachable.get(fromU)?.has(toU)) return false;
     depsView.get(from)!.add(to);
     return true;
   };
+
+  // Apply MFAS strong-edge policy & deferredCycleDeps for broken intra-unit SCC cuts
+  const sccClusterTaskMap = new Map<string, Map<number, string>>();
+  for (const w of working) {
+    if (w.chunk.sccCutKey !== undefined && w.chunk.sccClusterIndex !== undefined) {
+      let inner = sccClusterTaskMap.get(w.chunk.sccCutKey);
+      if (!inner) {
+        inner = new Map<number, string>();
+        sccClusterTaskMap.set(w.chunk.sccCutKey, inner);
+      }
+      inner.set(w.chunk.sccClusterIndex, w.id);
+    }
+  }
+  for (const [sccCutKey, cut] of cutByKey) {
+    const clusterToTask = sccClusterTaskMap.get(sccCutKey);
+    if (!clusterToTask) continue;
+    for (const ke of cut.keptEdges) {
+      const fromTask = clusterToTask.get(ke.fromClusterIndex);
+      const toTask = clusterToTask.get(ke.toClusterIndex);
+      if (fromTask && toTask) addAcyclicDep(fromTask, toTask);
+    }
+    for (const be of cut.brokenEdges) {
+      const fromTask = clusterToTask.get(be.fromClusterIndex);
+      const toTask = clusterToTask.get(be.toClusterIndex);
+      if (fromTask && toTask && fromTask !== toTask) {
+        workingById.get(fromTask)!.deferredCycleDeps.add(toTask);
+      }
+    }
+  }
 
   for (const e of graph.callEdges) {
     if (e.callee_id === null) continue;
     const a = taskBySym.get(e.caller_id);
     const b = taskBySym.get(e.callee_id);
-    if (a && b && a !== b) addAcyclicDep(a, b);
+    if (!a || !b || a === b) continue;
+    const aCut = workingById.get(a)!.chunk.sccCutKey;
+    const bCut = workingById.get(b)!.chunk.sccCutKey;
+    if (aCut !== undefined && aCut === bCut) continue;
+    addAcyclicDep(a, b);
   }
   for (const r of graph.typeRefs) {
     if (r.symbol_id === null || r.type_id === null || WEAK_REF_KINDS.has(r.ref_kind.toLowerCase())) continue;
     const a = taskBySym.get(r.symbol_id);
     const b = taskBySym.get(r.type_id);
-    if (a && b && a !== b) addAcyclicDep(a, b);
+    if (!a || !b || a === b) continue;
+    const aCut = workingById.get(a)!.chunk.sccCutKey;
+    const bCut = workingById.get(b)!.chunk.sccCutKey;
+    if (aCut !== undefined && aCut === bCut) continue;
+    addAcyclicDep(a, b);
   }
 
   // Coalesce fragmented small tasks within each compilation unit while preserving
-  // DAG acyclicity, unit boundaries, explicit splits, and maxLinesPerTask bounds.
+  // DAG acyclicity, unit boundaries, explicit splits, broken SCC bounds, and maxLinesPerTask bounds.
   if (shouldCoalesce) {
     const parallelFloorCap = Math.max(1, spec.agents.concurrency);
     coalesceUnitTasks(working, depsView, unitById, maxLines, minLines, maxFilesPerTask, parallelFloorCap);
@@ -800,7 +1363,9 @@ export function freezeExecutablePlan(
   const postCoalesceById = new Map(working.map((w) => [w.id, w]));
   const addPostCoalesceAcyclicDep = (from: string, to: string): boolean => {
     if (from === to || canReach(to, from, depsView)) return false;
-    if ((unitRank.get(postCoalesceById.get(to)!.unitId) ?? 0) > (unitRank.get(postCoalesceById.get(from)!.unitId) ?? 0)) return false;
+    const fromU = postCoalesceById.get(from)!.unitId;
+    const toU = postCoalesceById.get(to)!.unitId;
+    if (fromU !== toU && !unitReachable.get(fromU)?.has(toU)) return false;
     depsView.get(from)!.add(to);
     return true;
   };
@@ -824,30 +1389,185 @@ export function freezeExecutablePlan(
     }
   }
 
+  // Precompute per-task outgoing/incoming graph metrics in a single O(E) pass
+  const finalTaskBySym = new Map<number, WorkingTask>();
+  for (const w of working) {
+    for (const sid of w.symbolIds) {
+      if (!finalTaskBySym.has(sid)) finalTaskBySym.set(sid, w);
+    }
+  }
+  const ownerUnitByFile = new Map<string, string>();
+  for (const u of units) {
+    for (const sf of u.sourceFiles) ownerUnitByFile.set(sf, u.id);
+  }
+  const skeletonPathsByUnit = new Map<string, Set<string>>();
+  for (const u of units) {
+    const s = new Set<string>((skeletonInventory.unitFiles?.[u.id] ?? []).map(norm));
+    for (const ph of skeletonInventory.placeholders) {
+      if (ph.unitId === u.id) s.add(norm(ph.filePath));
+    }
+    skeletonPathsByUnit.set(u.id, s);
+  }
+
+  const outboundByTask = new Map<string, Set<string>>(working.map((w) => [w.id, new Set()]));
+  const crossUnitFanInByTask = new Map<string, Set<string>>(working.map((w) => [w.id, new Set()]));
+  const crossUnitFanOutByTask = new Map<string, Set<string>>(working.map((w) => [w.id, new Set()]));
+  const crossUnitExportedSymsByTask = new Map<string, Set<number>>(working.map((w) => [w.id, new Set()]));
+  const outgoingCallsByTask = new Map<string, { callerId: number; targetText: string }[]>(
+    working.map((w) => [w.id, []]),
+  );
+
+  for (const e of graph.callEdges) {
+    const callerTask = finalTaskBySym.get(e.caller_id);
+    const calleeTask = e.callee_id !== null ? finalTaskBySym.get(e.callee_id) : undefined;
+    const callerUnit = callerTask?.unitId ?? ownerUnitByFile.get(e.caller_file_path);
+    const calleeUnit = calleeTask?.unitId ?? (e.callee_file_path ? ownerUnitByFile.get(e.callee_file_path) : undefined);
+
+    if (callerTask && (e.callee_id === null || !callerTask.symbolIds.has(e.callee_id))) {
+      outboundByTask.get(callerTask.id)!.add(
+        e.callee_id !== null ? `sym:${e.callee_id}` : `name:${e.callee_name}`,
+      );
+      const calleeSym = e.callee_id !== null ? graph.symbolById.get(e.callee_id) : undefined;
+      outgoingCallsByTask.get(callerTask.id)!.push({
+        callerId: e.caller_id,
+        targetText: calleeSym ? `${calleeSym.name} ${calleeSym.signature ?? ''}` : e.callee_name,
+      });
+    }
+
+    if (callerUnit && calleeUnit && callerUnit !== calleeUnit && e.callee_id !== null) {
+      const edgeKey = `call:${e.caller_id}->${e.callee_id}`;
+      if (callerTask) crossUnitFanOutByTask.get(callerTask.id)!.add(edgeKey);
+      if (calleeTask) {
+        crossUnitFanInByTask.get(calleeTask.id)!.add(edgeKey);
+        const calleeSym = graph.symbolById.get(e.callee_id);
+        if (calleeSym?.is_exported === 1) {
+          crossUnitExportedSymsByTask.get(calleeTask.id)!.add(e.callee_id);
+        }
+      }
+    }
+  }
+
+  for (const r of graph.typeRefs) {
+    if (r.symbol_id === null) continue;
+    const srcTask = finalTaskBySym.get(r.symbol_id);
+    const dstTask = r.type_id !== null ? finalTaskBySym.get(r.type_id) : undefined;
+    const srcUnit = srcTask?.unitId ?? (r.symbol_file_path ? ownerUnitByFile.get(r.symbol_file_path) : undefined);
+    const dstUnit = dstTask?.unitId ?? (r.type_file_path ? ownerUnitByFile.get(r.type_file_path) : undefined);
+
+    if (srcTask && (r.type_id === null || !srcTask.symbolIds.has(r.type_id))) {
+      outboundByTask.get(srcTask.id)!.add(
+        r.type_id !== null ? `type:${r.type_id}` : `typeName:${r.type_name}`,
+      );
+    }
+
+    if (srcUnit && dstUnit && srcUnit !== dstUnit && r.type_id !== null) {
+      const edgeKey = `type:${r.symbol_id}->${r.type_id}`;
+      if (srcTask) crossUnitFanOutByTask.get(srcTask.id)!.add(edgeKey);
+      if (dstTask) {
+        crossUnitFanInByTask.get(dstTask.id)!.add(edgeKey);
+        const dstSym = graph.symbolById.get(r.type_id);
+        if (dstSym?.is_exported === 1) {
+          crossUnitExportedSymsByTask.get(dstTask.id)!.add(r.type_id);
+        }
+      }
+    }
+  }
+
+  const hasSymbolMetrics = graph.symbolMetricsById.size > 0;
+
   const tasks: TaskSpec[] = working.map((w) => {
     const unit = unitById.get(w.unitId)!;
-    const outbound = new Set<string>();
-    for (const e of graph.callEdges) {
-      if (w.symbolIds.has(e.caller_id) && (e.callee_id === null || !w.symbolIds.has(e.callee_id))) {
-        outbound.add(e.callee_id !== null ? `sym:${e.callee_id}` : `name:${e.callee_name}`);
-      }
-    }
-    for (const r of graph.typeRefs) {
-      if (r.symbol_id !== null && w.symbolIds.has(r.symbol_id) && (r.type_id === null || !w.symbolIds.has(r.type_id))) {
-        outbound.add(r.type_id !== null ? `type:${r.type_id}` : `typeName:${r.type_name}`);
-      }
-    }
-    const fanOut = outbound.size;
+    const fanOut = outboundByTask.get(w.id)!.size;
+    const crossUnitFanIn = crossUnitFanInByTask.get(w.id)!.size;
+    const crossUnitFanOut = crossUnitFanOutByTask.get(w.id)!.size;
+    const crossUnitExportedRefs = crossUnitExportedSymsByTask.get(w.id)!.size;
+
     const isBarrel = w.chunk.ownedPaths.some((p) => {
       const b = posix.basename(p);
       return barrels.has(b) || barrels.has(`src/${b}`) || b === 'mod.rs' || b === 'index.ts' || b === '__init__.py';
     });
-    const touchesPublicApi = unit.isPublicBoundary === true || unit.externalContract !== undefined || isBarrel || w.chunk.symbols.some((s) => s.is_exported === 1);
+    const downstreamUnitCount = downstreamUnitCountById.get(w.unitId) ?? 0;
+    const isTerminalPublic = unit.isPublicBoundary === true && downstreamUnitCount === 0;
+    const unitSkelPaths = skeletonPathsByUnit.get(w.unitId);
+    const intersectsSkeleton = unitSkelPaths !== undefined
+      && w.chunk.ownedPaths.some((p) => unitSkelPaths.has(p));
+    const touchesPublicApi =
+      isBarrel
+      || isTerminalPublic
+      || (unit.isPublicBoundary === true && (intersectsSkeleton || crossUnitExportedRefs >= 10));
+
+    // Executable functions: kind === 'function' || 'method' with >= 3 lines
+    const execFns = w.chunk.symbols.filter((s) => {
+      if (s.kind !== 'function' && s.kind !== 'method') return false;
+      const metrics = graph.symbolMetricsById.get(s.id);
+      const lineCount = metrics?.line_count ?? (s.end_line - s.start_line + 1);
+      return lineCount >= 3;
+    });
+    const execFnIds = new Set(execFns.map((s) => s.id));
+    const concFns = execFns.filter((s) =>
+      CONCURRENCY_UNSAFE_RE.test(`${s.name} ${s.signature ?? ''}`),
+    ).length;
+    let concCalls = 0;
+    for (const call of outgoingCallsByTask.get(w.id)!) {
+      if (execFnIds.has(call.callerId) && CONCURRENCY_UNSAFE_RE.test(call.targetText)) {
+        concCalls += 1;
+      }
+    }
     const touchesConcurrencyOrUnsafe =
-      w.chunk.symbols.some((s) => CONCURRENCY_UNSAFE_RE.test(`${s.name} ${s.signature ?? ''} ${s.doc_comment ?? ''}`))
-      || [...outbound].some((t) => CONCURRENCY_UNSAFE_RE.test(t));
+      concFns >= 2
+      || (execFns.length > 0 && concFns >= 1 && concFns / execFns.length >= 0.25)
+      || concCalls >= 3;
+    const heavyConcurrency = concFns >= 6 || concCalls >= 5;
+    const wireFns = execFns.filter((s) =>
+      WIRE_FORMAT_RE.test(`${s.name} ${s.signature ?? ''}`),
+    ).length;
+
+    let maxCyclomatic = 0;
+    let scoreMaxCyclomatic = 0;
+    let branchPoints = 0;
+    let maxNesting = 0;
+    if (hasSymbolMetrics) {
+      for (const s of execFns) {
+        const m = graph.symbolMetricsById.get(s.id);
+        const cyc = m?.cyclomatic ?? 1;
+        if (cyc > maxCyclomatic) maxCyclomatic = cyc;
+        branchPoints += Math.max(0, cyc - 1);
+        if ((m?.max_nesting ?? 0) > maxNesting) maxNesting = m!.max_nesting;
+      }
+      scoreMaxCyclomatic = maxCyclomatic;
+    } else if (execFns.length > 0) {
+      for (const s of execFns) {
+        const spanLines = Math.max(1, s.end_line - s.start_line + 1);
+        const estCyc = Math.max(1, Math.round(1 + spanLines / 15));
+        if (estCyc > scoreMaxCyclomatic) scoreMaxCyclomatic = estCyc;
+        branchPoints += Math.max(0, estCyc - 1);
+      }
+    }
+
+    const execLines = estimateLines(execFns);
     const isFacadeOrShared = isBarrel || w.sequentialAfter.size > 0 || w.chunk.ownedPaths.some((p) => sharedPaths.has(p));
     const seqAfter = [...w.sequentialAfter].sort(cmp);
+    const deferredCycleDeps = [...w.deferredCycleDeps].filter((d) => !w.deps.has(d) && d !== w.id).sort(cmp);
+
+    const { difficulty, difficultyScore } = classifyDifficulty({
+      estimatedLines: w.chunk.estimatedLines,
+      execLines,
+      maxLines,
+      maxCyclomatic,
+      scoreMaxCyclomatic,
+      branchPoints,
+      maxNesting,
+      crossUnitFanIn,
+      crossUnitFanOut,
+      touchesConcurrencyOrUnsafe,
+      heavyConcurrency,
+      wireFns,
+      touchesPublicApi,
+      isTerminalPublic,
+      execFnCount: execFns.length,
+      sourceFileCount: w.chunk.sourceFiles.length,
+      deferredCycleDepCount: deferredCycleDeps.length,
+    });
 
     return {
       id: w.id,
@@ -859,7 +1579,12 @@ export function freezeExecutablePlan(
       ownedPaths: [...w.chunk.ownedPaths],
       dependsOn: [...w.deps].sort(cmp),
       ...(seqAfter.length > 0 ? { sequentialAfter: seqAfter } : {}),
-      difficulty: classifyDifficulty(w.chunk.estimatedLines, fanOut, touchesPublicApi, touchesConcurrencyOrUnsafe, isFacadeOrShared),
+      difficulty,
+      difficultyScore,
+      maxCyclomatic,
+      crossUnitFanIn,
+      crossUnitFanOut,
+      ...(deferredCycleDeps.length > 0 ? { deferredCycleDeps } : {}),
       estimatedLines: w.chunk.estimatedLines,
       acceptanceCriteria: [
         `Implement assigned symbols in ${w.chunk.ownedPaths.join(', ')} without leaving placeholder stubs.`,

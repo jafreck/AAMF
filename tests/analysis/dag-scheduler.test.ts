@@ -71,6 +71,26 @@ describe('analysis/dag-scheduler', () => {
     expect(priorities[5]!.taskId).toBe('big-3');
   });
 
+  it('weights criticalPath by task difficulty (low=1, medium=2, high=4) so heavy chains launch earliest', () => {
+    const plan = makePlan(
+      [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['a.c', 'b.c', 'c.c', 'd.c'], dependsOn: [] }],
+      [
+        makeTask({ id: 'low-root', unitId: 'core', difficulty: 'low' }),
+        makeTask({ id: 'low-child', unitId: 'core', difficulty: 'low', dependsOn: ['low-root'] }),
+        makeTask({ id: 'med-root', unitId: 'core', difficulty: 'medium' }),
+        makeTask({ id: 'high-root', unitId: 'core', difficulty: 'high' }),
+        makeTask({ id: 'high-child', unitId: 'core', difficulty: 'medium', dependsOn: ['high-root'] }),
+      ],
+    );
+
+    const priorities = computeTaskPriorities(plan);
+    const byId = new Map(priorities.map((p) => [p.taskId, p]));
+    expect(byId.get('high-root')!.criticalPath).toBe(6); // 4 + 2
+    expect(byId.get('low-root')!.criticalPath).toBe(2); // 1 + 1
+    expect(byId.get('med-root')!.criticalPath).toBe(2); // 2
+    expect(priorities[0]!.taskId).toBe('high-root');
+  });
+
   it('computes effective parallel width and rejects cyclic DAGs upfront', () => {
     const parallelTasks = [
       makeTask({ id: 't1', unitId: 'u' }),

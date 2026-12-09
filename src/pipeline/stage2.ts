@@ -15,11 +15,15 @@ import { join } from 'node:path';
 import { defineFlow, FlowRunner, step } from '@cadre-dev/framework/flow';
 import pLimit from 'p-limit';
 import {
+  computeOversizedUnitSccs,
   freezeExecutablePlan,
+  normalizeSourcePath,
   type ArchitectureProposal,
+  type OversizedSccCut,
   type ProposedUnit,
   type SkeletonInventory,
   type SkeletonPlaceholder,
+  type SubmoduleSplit,
 } from '../analysis/index.js';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { ScaffoldResult } from '../languages/types.js';
@@ -124,6 +128,57 @@ export function shouldSkipContracts(
   if (sole.externalContract || sole.isPublicBoundary) return false;
   if ((proposal.cycleBreaks?.length ?? 0) > 0) return false;
   return true;
+}
+
+function formatSccSeamContractsSection(cuts: readonly OversizedSccCut[]): string {
+  const MAX_SEAMS = 150;
+  const lines: string[] = [
+    'This unit contains oversized intra-unit call SCC(s) that Stage 3 splits into bounded sub-clusters. Compile internal traits/signatures and shared-state facades for these broken seam calls so sibling tasks can implement in parallel against compiling stubs:',
+    '',
+  ];
+  let renderedSeams = 0;
+  let totalSeams = 0;
+  for (let i = 0; i < cuts.length; i++) {
+    const cut = cuts[i]!;
+    totalSeams += cut.seams.length;
+    lines.push(
+      `### SCC ${i + 1} (${cut.sccFiles.length} files, ~${cut.totalLines} lines -> ${cut.clusters.length} clusters)`,
+    );
+    for (const c of cut.clusters) {
+      lines.push(`- Cluster ${c.index + 1} (~${c.estimatedLines} lines): ${c.files.map((f) => `\`${f}\``).join(', ')}`);
+    }
+    if (cut.seams.length > 0) {
+      lines.push('Cut seam calls:');
+      for (const seam of cut.seams) {
+        if (renderedSeams >= MAX_SEAMS) break;
+        lines.push(
+          `- \`${seam.fromFile}\` -> \`${seam.toFile}\`: \`${seam.calleeName}\`${seam.signature ? ` — \`${seam.signature}\`` : ''}`,
+        );
+        renderedSeams += 1;
+      }
+    }
+    lines.push('');
+  }
+  if (totalSeams > renderedSeams) {
+    lines.push(`*(and ${totalSeams - renderedSeams} additional seam call(s) across the same cluster boundaries)*`);
+  }
+  return lines.join('\n').trim();
+}
+
+function collectUnitSubmoduleSplits(
+  unit: ProposedUnit,
+  allSplits: Readonly<Record<string, readonly SubmoduleSplit[]>> | undefined,
+): Record<string, readonly SubmoduleSplit[]> | undefined {
+  if (!allSplits) return undefined;
+  const unitFileSet = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
+  const matched: Record<string, readonly SubmoduleSplit[]> = {};
+  for (const [rawFile, splits] of Object.entries(allSplits)) {
+    const normFile = normalizeSourcePath(rawFile);
+    if (unitFileSet.has(normFile) && splits.length > 0) {
+      matched[normFile] = splits;
+    }
+  }
+  return Object.keys(matched).length > 0 ? matched : undefined;
 }
 
 /**
@@ -240,6 +295,16 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
   } else {
     const orderedUnits = orderUnitsTopologically(ctx.proposal.units);
     const unitIdSet = new Set(orderedUnits.map((u) => u.id));
+    const splitFiles = new Set(
+      Object.keys(ctx.proposal.submoduleSplits ?? {}).map((f) => normalizeSourcePath(f)),
+    );
+    const oversizedSccs = computeOversizedUnitSccs(
+      ctx.proposal.units,
+      ctx.sourceIndex.graph,
+      ctx.spec.pipeline.maxLinesPerTask,
+      undefined,
+      splitFiles,
+    );
     const mergeLock = pLimit(1);
     const maxUnitAttempts = Math.max(2, 1 + ctx.spec.verification.maxUnitRetries);
     let completedUnits = completedUnitIds.size;
@@ -290,6 +355,19 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
                 }
               | undefined;
 
+            const unitSccCuts = oversizedSccs.cutsByUnit.get(unit.id);
+            const unitSplits = collectUnitSubmoduleSplits(unit, ctx.proposal?.submoduleSplits);
+            const contractExtraSections: Record<string, string> = {
+              'Unit Specification': JSON.stringify(unit, null, 2),
+              'Concurrency Boundary': `Write ONLY inside \`${unit.targetPath}\`. Do not modify sibling unit crates or root workspace manifests; prerequisite crates are already present read-only in the workspace.`,
+              ...(unitSccCuts && unitSccCuts.length > 0
+                ? { 'Intra-Unit SCC Seam Contracts': formatSccSeamContractsSection(unitSccCuts) }
+                : {}),
+              ...(unitSplits
+                ? { 'Requested Submodule Splits': JSON.stringify(unitSplits, null, 2) }
+                : {}),
+            };
+
             for (let attempt = 1; attempt <= maxUnitAttempts; attempt++) {
               const prompt = await ctx.promptAssembler.assemble({
                 role: 'contract-designer',
@@ -300,10 +378,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
                 },
                 taskContext: {
                   targetFiles: [unit.targetPath],
-                  extraSections: {
-                    'Unit Specification': JSON.stringify(unit, null, 2),
-                    'Concurrency Boundary': `Write ONLY inside \`${unit.targetPath}\`. Do not modify sibling unit crates or root workspace manifests; prerequisite crates are already present read-only in the workspace.`,
-                  },
+                  extraSections: contractExtraSections,
                 },
                 ...(attempt > 1
                   ? {

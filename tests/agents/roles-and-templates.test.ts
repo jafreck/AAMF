@@ -2,6 +2,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import {
   AGENT_ROLES,
+  ArchitectOutputSchema,
   AuditorOutputSchema,
   ContractDesignerOutputSchema,
   ImplementerOutputSchema,
@@ -184,6 +185,23 @@ describe('v2 roles, templates, and schemas', () => {
       ],
     });
     expect(contractParsed.success).toBe(true);
+
+    const archWithSplits = ArchitectOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Architecture with submodule splits for giant interpreter',
+      outputFiles: [],
+      units: [
+        { id: 'vm', name: 'VM', targetPath: 'crates/vm', sourceFiles: ['src/vdbe.c'], dependsOn: [] },
+      ],
+      patterns: '# Patterns',
+      submoduleSplits: {
+        'src/vdbe.c': [
+          { name: 'dispatch', targetPath: 'crates/vm/src/vdbe_dispatch.rs', startLine: 1, endLine: 2500, symbols: ['sqlite3VdbeExec'] },
+          { targetPath: 'crates/vm/src/vdbe_tail.rs', startLine: 2501, endLine: 5000 },
+        ],
+      },
+    });
+    expect(archWithSplits.success).toBe(true);
   });
 
   it('enforces positive coverage evidence and finding severity invariants on AuditorOutputSchema', () => {

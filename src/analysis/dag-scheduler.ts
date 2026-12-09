@@ -13,7 +13,13 @@ import {
   type FlowDefinition, type FlowExecutionContext, type FlowNode,
   type FlowRunResult, type FlowRunnerOptions, type MaybePromise,
 } from '@cadre-dev/framework/flow';
-import type { CompilationUnitSpec, FrozenPlan, TaskSpec } from '../spec/index.js';
+import type { CompilationUnitSpec, FrozenPlan, TaskDifficulty, TaskSpec } from '../spec/index.js';
+
+const DIFFICULTY_WEIGHT: Readonly<Record<TaskDifficulty, number>> = Object.freeze({
+  low: 1,
+  medium: 2,
+  high: 4,
+});
 
 export interface ParallelWidthReport {
   readonly totalTasks: number;
@@ -168,6 +174,7 @@ export function computeTaskPriorities(plan: FrozenPlan): TaskPriorityInfo[] {
   for (const t of plan.tasks) unitTaskCount.set(t.unitId, (unitTaskCount.get(t.unitId) ?? 0) + 1);
 
   const taskIds = plan.tasks.map((t) => t.id);
+  const taskById = new Map<string, TaskSpec>(plan.tasks.map((t) => [t.id, t]));
   const taskDeps = new Map<string, readonly string[]>();
   const taskRev = new Map<string, string[]>(taskIds.map((id) => [id, []]));
   for (const t of plan.tasks) {
@@ -179,9 +186,11 @@ export function computeTaskPriorities(plan: FrozenPlan): TaskPriorityInfo[] {
   const criticalPathByTask = new Map<string, number>();
   for (let i = taskTopo.length - 1; i >= 0; i--) {
     const id = taskTopo[i]!;
+    const task = taskById.get(id)!;
+    const weight = DIFFICULTY_WEIGHT[task.difficulty];
     let tail = 0;
     for (const child of taskRev.get(id) ?? []) tail = Math.max(tail, criticalPathByTask.get(child) ?? 0);
-    criticalPathByTask.set(id, 1 + tail);
+    criticalPathByTask.set(id, weight + tail);
   }
 
   return plan.tasks

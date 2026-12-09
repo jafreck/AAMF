@@ -125,8 +125,51 @@ describe('analysis/source-index', () => {
       expect(snapshot.fileCallAdjacency.get('src/app/main.c')).toEqual(['src/core/a.c']);
       expect(snapshot.fileCallAdjacency.get('src/core/a.c')).toEqual(['src/core/b.c']);
       expect(snapshot.fileCallAdjacency.get('src/core/b.c')).toEqual(['src/core/a.c']);
+      expect(snapshot.symbolMetricsById.size).toBe(0);
     } finally {
       db.close();
+    }
+  });
+
+  it('extracts symbolMetricsById from effective_symbol_metrics and falls back gracefully when view is absent', () => {
+    const sourceRoot = join(workDir, 'repo-metrics');
+    const dbPath = join(workDir, 'kb-metrics.db');
+    seedLoreDb(dbPath, sourceRoot);
+
+    const wdb = openDb(dbPath);
+    try {
+      const alpha = wdb.prepare("SELECT id FROM symbols WHERE name = 'alpha'").get() as { id: number };
+      wdb.prepare(
+        `INSERT INTO symbol_metrics (symbol_id, line_count, param_count, cyclomatic, max_nesting, layer, generation)
+         VALUES (?, 20, 2, 17, 4, 'baseline', 0)`,
+      ).run(alpha.id);
+    } finally {
+      wdb.close();
+    }
+
+    const rdb = openReadOnly(dbPath, { consumer: 'metrics-test' });
+    try {
+      const snapshot = extractSourceGraphSnapshot(rdb, { branch: 'main', rootDir: sourceRoot });
+      const alpha = snapshot.symbols.find((s) => s.name === 'alpha')!;
+      expect(snapshot.symbolMetricsById.get(alpha.id)).toEqual({
+        symbol_id: alpha.id,
+        line_count: 20,
+        param_count: 2,
+        cyclomatic: 17,
+        max_nesting: 4,
+      });
+    } finally {
+      rdb.close();
+    }
+
+    // Drop effective_symbol_metrics view on an open DB handle to verify graceful empty-map fallback
+    const wdb2 = openDb(dbPath);
+    try {
+      wdb2.exec('DROP VIEW IF EXISTS effective_symbol_metrics');
+      const snapshot = extractSourceGraphSnapshot(wdb2, { branch: 'main', rootDir: sourceRoot });
+      expect(snapshot.symbolMetricsById.size).toBe(0);
+    } finally {
+      wdb2.close();
     }
   });
 

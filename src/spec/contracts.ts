@@ -131,6 +131,11 @@ export const TaskSpecSchema = z.object({
   touchesPublicApi: z.boolean().optional(),
   touchesConcurrencyOrUnsafe: z.boolean().optional(),
   fanOut: z.number().int().nonnegative().optional(),
+  difficultyScore: z.number().min(0).max(100).optional(),
+  maxCyclomatic: z.number().int().nonnegative().optional(),
+  crossUnitFanIn: z.number().int().nonnegative().optional(),
+  crossUnitFanOut: z.number().int().nonnegative().optional(),
+  deferredCycleDeps: z.array(z.string().min(1)).optional(),
 }).strict();
 
 export type TaskSpec = z.infer<typeof TaskSpecSchema>;

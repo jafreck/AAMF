@@ -41,6 +41,14 @@ export const MIGRATION_GRADE_VALIDATION_POLICY: Readonly<IndexValidationPolicy &
     requireExecutedCompilerDiagnostics: true,
   });
 
+export interface SymbolMetricsRow {
+  readonly symbol_id: number;
+  readonly line_count: number;
+  readonly param_count: number;
+  readonly cyclomatic: number;
+  readonly max_nesting: number;
+}
+
 export interface SourceGraphSnapshot {
   readonly branch: string;
   readonly rootDir: string;
@@ -53,6 +61,7 @@ export interface SourceGraphSnapshot {
   readonly pathByFileId: ReadonlyMap<number, string>;
   readonly symbolsByFile: ReadonlyMap<string, readonly SymbolRow[]>;
   readonly symbolById: ReadonlyMap<number, SymbolRow>;
+  readonly symbolMetricsById: ReadonlyMap<number, SymbolMetricsRow>;
   readonly fileCallAdjacency: ReadonlyMap<string, readonly string[]>;
   readonly fileSccs: readonly (readonly string[])[];
 }
@@ -282,6 +291,26 @@ export function extractSourceGraphSnapshot(
     .map((scc) => [...scc].sort(cmp))
     .sort((a, b) => cmp(a[0] ?? '', b[0] ?? ''));
 
+  const symbolMetricsById = new Map<number, SymbolMetricsRow>();
+  try {
+    const rawMetrics = db
+      .prepare('SELECT symbol_id, line_count, param_count, cyclomatic, max_nesting FROM effective_symbol_metrics')
+      .all() as SymbolMetricsRow[];
+    for (const row of rawMetrics) {
+      if (symbolById.has(row.symbol_id)) {
+        symbolMetricsById.set(row.symbol_id, {
+          symbol_id: row.symbol_id,
+          line_count: row.line_count,
+          param_count: row.param_count,
+          cyclomatic: row.cyclomatic,
+          max_nesting: row.max_nesting,
+        });
+      }
+    }
+  } catch {
+    // Minimal test DBs may lack effective_symbol_metrics; fall back to empty map.
+  }
+
   return {
     branch: branch ?? files[0]?.branch ?? '',
     rootDir,
@@ -294,6 +323,7 @@ export function extractSourceGraphSnapshot(
     pathByFileId,
     symbolsByFile,
     symbolById,
+    symbolMetricsById,
     fileCallAdjacency,
     fileSccs,
   };

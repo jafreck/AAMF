@@ -38,6 +38,14 @@ export const BoundaryContractSpecSchema = z.object({
 
 export type BoundaryContractSpec = z.infer<typeof BoundaryContractSpecSchema>;
 
+export const ArchitectSubmoduleSplitSchema = z.object({
+  name: z.string().min(1).optional(),
+  targetPath: z.string().min(1),
+  startLine: z.number().int().min(1),
+  endLine: z.number().int().min(1),
+  symbols: z.array(z.string().min(1)).optional(),
+}).strict();
+
 export const ArchitectOutputSchema = z.object({
   ...BaseRoleOutputFields,
   outputFiles: z.array(z.string().min(1)).max(0).default([]),
@@ -45,6 +53,7 @@ export const ArchitectOutputSchema = z.object({
   patterns: z.string().min(1),
   boundaryContracts: z.array(BoundaryContractSpecSchema).default([]),
   ownershipSketch: z.record(z.string().min(1), z.array(z.string().min(1))).default({}),
+  submoduleSplits: z.record(z.string().min(1), z.array(ArchitectSubmoduleSplitSchema)).optional(),
   risks: z.array(z.string().min(1)).default([]),
 }).strict();
 

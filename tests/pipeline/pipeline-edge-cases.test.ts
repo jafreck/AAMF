@@ -747,4 +747,195 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       'top',
     ]);
   });
+
+  it('wires Stage 1 giant-symbol submoduleSplits, Stage 2 SCC seam contracts, and Stage 3 deferredCycleDeps prompts', async () => {
+    const baseDir = await makeTempDir('scc-and-splits');
+    const sourceDir = join(baseDir, 'src-repo');
+    const outputDir = join(baseDir, 'target');
+    const stateDir = join(baseDir, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/mega.c'), 'int mega_exec(void) { return 0; }\n');
+    await writeFile(join(sourceDir, 'src/scc_a.c'), 'int scc_a_fn(void) { return 0; }\n');
+    await writeFile(join(sourceDir, 'src/scc_b.c'), 'int scc_b_fn(void) { return 0; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'scc-splits-e2e',
+      source: { path: sourceDir, language: 'c' },
+      target: { outputPath: outputDir, language: 'rust', commands: {} },
+      agents: { concurrency: 2 },
+      pipeline: {
+        stateDir,
+        skipContractsForTrivial: false,
+        maxLinesPerTask: 250,
+        coalesceSmallTasks: false,
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+    });
+
+    const sourceIndexService: Pick<SourceIndexService, 'index'> = {
+      async index(s: MigrationSpec): Promise<SourceIndexResult> {
+        const dbPath = join(s.pipeline.stateDir, 'kb.db');
+        await mkdir(dirname(dbPath), { recursive: true });
+        const wdb = openDb(dbPath);
+        try {
+          wdb.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run(s.source.branch, 0);
+          wdb.prepare('DELETE FROM symbol_refs').run();
+          wdb.prepare('DELETE FROM symbols').run();
+          wdb.prepare('DELETE FROM files').run();
+          const insFile = wdb.prepare(
+            `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, ?, ?, 500, 'baseline', 0)`,
+          );
+          const fMega = Number(insFile.run('src/mega.c', s.source.branch, 'c').lastInsertRowid);
+          const fSccA = Number(insFile.run('src/scc_a.c', s.source.branch, 'c').lastInsertRowid);
+          const fSccB = Number(insFile.run('src/scc_b.c', s.source.branch, 'c').lastInsertRowid);
+          const insSym = wdb.prepare(
+            `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation)
+             VALUES (?, ?, 'function', ?, ?, ?, 1, 'baseline', 0)`,
+          );
+          // Giant monolithic symbol: 400 lines (0..399 -> 1..400) > maxLinesPerTask (250)
+          const sMega = Number(insSym.run(fMega, 'mega_exec', 0, 399, 'int mega_exec(void)').lastInsertRowid);
+          // Oversized 2-file SCC: 200 + 200 = 400 lines > maxLinesPerTask (250)
+          const sSccA = Number(insSym.run(fSccA, 'scc_a_fn', 0, 199, 'int scc_a_fn(void)').lastInsertRowid);
+          const sSccB = Number(insSym.run(fSccB, 'scc_b_fn', 0, 199, 'int scc_b_fn(void)').lastInsertRowid);
+          wdb.prepare(
+            `INSERT INTO symbol_metrics (symbol_id, line_count, param_count, cyclomatic, max_nesting, layer, generation)
+             VALUES (?, 400, 0, 95, 5, 'baseline', 0)`,
+          ).run(sMega);
+          const insCall = wdb.prepare(
+            `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
+             VALUES (?, ?, ?, ?, ?, 'direct', 'scip_definition', 'baseline', 0)`,
+          );
+          for (let i = 0; i < 16; i++) {
+            insCall.run(sSccB, fSccB, sSccA, 'scc_a_fn', 10 + i);
+          }
+          insCall.run(sSccA, fSccA, sSccB, 'scc_b_fn', 12);
+        } finally {
+          wdb.close();
+        }
+        const rdb = openReadOnly(dbPath, { consumer: 'scc-splits-test' });
+        const summary = buildCodebaseSummary(rdb, { branch: s.source.branch });
+        const graph = extractSourceGraphSnapshot(rdb, { branch: s.source.branch, rootDir: sourceDir });
+        rdb.close();
+        return {
+          dbPath,
+          fingerprint: 'fp-scc-splits',
+          summary,
+          graph,
+          fileSccs: graph.fileSccs,
+          obligations: buildInitialObligations(s, graph),
+          moduleDocsDir: join(s.pipeline.stateDir, 'analysis', 'module-docs'),
+          mcpUrl: '',
+          close: async () => undefined,
+        };
+      },
+    };
+
+    const capturedPrompts: { role: AgentRole; prompt: string; taskId?: string }[] = [];
+    const rt = new AamfV2Runtime(spec, {
+      runId: 'run-scc-splits',
+      sandbox: createMockSandbox(async (req) => {
+        capturedPrompts.push({ role: req.role, prompt: req.prompt, taskId: req.taskId });
+        if (req.role === 'architect') {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Single engine unit with submoduleSplits',
+              outputFiles: [],
+              units: [
+                {
+                  id: 'engine',
+                  name: 'Engine',
+                  targetPath: 'crates/engine',
+                  sourceFiles: ['src/mega.c', 'src/scc_a.c', 'src/scc_b.c'],
+                  dependsOn: [],
+                },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              submoduleSplits: {
+                'src/mega.c': [
+                  { name: 'mega part 1', targetPath: 'crates/engine/src/mega_p1.rs', startLine: 1, endLine: 200, symbols: ['mega_exec'] },
+                  { name: 'mega part 2', targetPath: 'crates/engine/src/mega_p2.rs', startLine: 201, endLine: 400 },
+                ],
+              },
+              risks: [],
+            },
+          };
+        }
+        if (req.role === 'contract-designer') {
+          await writeTargetFile(req.cwd, 'crates/engine/src/scc_a.rs', 'pub fn scc_a_fn() -> i32 { todo!() }\n');
+          await writeTargetFile(req.cwd, 'crates/engine/src/scc_b.rs', 'pub fn scc_b_fn() -> i32 { todo!() }\n');
+          return {
+            json: {
+              status: 'completed',
+              unitId: 'engine',
+              summary: 'Compiled SCC seams',
+              outputFiles: ['crates/engine/src/scc_a.rs', 'crates/engine/src/scc_b.rs'],
+              skeletonFiles: ['crates/engine/src/scc_a.rs', 'crates/engine/src/scc_b.rs'],
+              placeholders: [],
+            },
+          };
+        }
+        if (req.role === 'implementer') {
+          const targetSectionIdx = req.prompt.lastIndexOf('Owned Target Paths');
+          const searchSlice = targetSectionIdx >= 0 ? req.prompt.slice(targetSectionIdx) : req.prompt;
+          const targetMatch = searchSlice.match(/crates\/engine\/src\/[a-z0-9_]+\.rs/);
+          const outFile = targetMatch?.[0] ?? 'crates/engine/src/scc_a.rs';
+          await writeTargetFile(req.cwd, outFile, 'pub fn impl_fn() -> i32 { 1 }\n#[test] fn t() { assert_eq!(impl_fn(), 1); }\n');
+          return {
+            json: {
+              status: 'completed',
+              taskId: req.taskId ?? 'engine-t01',
+              summary: 'Implemented',
+              outputFiles: [outFile],
+              implementedFiles: [outFile],
+              testFiles: [outFile],
+              dischargedPlaceholders: [],
+            },
+          };
+        }
+        if (req.role === 'auditor') {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Passed audit',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/engine/src/scc_a.rs'], checkedSymbols: ['scc_a_fn'] },
+              findings: [],
+            },
+          };
+        }
+        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+      }),
+      backend: new MockAdapter(),
+      sourceIndexService,
+    });
+
+    const res = await rt.run({ until: 'unit:engine' });
+    expect(res.status).toBe('completed');
+
+    // Stage 1 saw giant symbol & forwarded submoduleSplits
+    const archPrompt = capturedPrompts.find((p) => p.role === 'architect')!.prompt;
+    expect(archPrompt).toContain('Giant Monolithic Symbols (Consider submoduleSplits)');
+    expect(archPrompt).toContain('mega_exec');
+    expect(archPrompt).toContain('cyclomatic=95');
+    expect(res.stage1?.proposal.submoduleSplits?.['src/mega.c']).toHaveLength(2);
+
+    // Stage 2 saw both Intra-Unit SCC Seam Contracts and Requested Submodule Splits
+    const cdPrompt = capturedPrompts.find((p) => p.role === 'contract-designer')!.prompt;
+    expect(cdPrompt).toContain('Intra-Unit SCC Seam Contracts');
+    expect(cdPrompt).toContain('scc_b_fn');
+    expect(cdPrompt).toContain('Requested Submodule Splits');
+    expect(cdPrompt).toContain('mega_p1.rs');
+
+    // Stage 3 injected Deferred Cycle Seams into at least one implementer prompt
+    const implPrompts = capturedPrompts.filter((p) => p.role === 'implementer');
+    expect(implPrompts.some((p) => p.prompt.includes('Deferred Cycle Seams'))).toBe(true);
+
+    // Live progress.md snapshot written during Stage 3
+    const progressMd = await readFile(join(stateDir, 'progress.md'), 'utf-8');
+    expect(progressMd).toContain('engine');
+  });
 });

@@ -40,6 +40,31 @@ const DIFFICULTY_TO_TIER: Readonly<Record<TaskDifficulty, ModelTier>> = Object.f
   high: 'frontier',
 });
 
+const TIER_RANK: Readonly<Record<ModelTier, number>> = Object.freeze({
+  fast: 0,
+  balanced: 1,
+  frontier: 2,
+});
+
+const EFFORT_RANK: Readonly<Record<EffortLevel, number>> = Object.freeze({
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+});
+
+function maxEffort(
+  a: EffortLevel | undefined,
+  b: EffortLevel | undefined,
+): EffortLevel | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return EFFORT_RANK[b] > EFFORT_RANK[a] ? b : a;
+}
+
 function applyOverride(
   spec: MigrationSpec,
   base: ResolvedModel,
@@ -62,6 +87,47 @@ function applyOverride(
 
   return {
     tier,
+    model,
+    ...(effort !== undefined ? { effort } : {}),
+    ...(context !== undefined ? { context } : {}),
+  };
+}
+
+function applyMonotonicEscalation(
+  spec: MigrationSpec,
+  current: ResolvedModel,
+  escalation: RoleModelOverride,
+): ResolvedModel {
+  const escalateTier =
+    escalation.tier !== undefined && TIER_RANK[escalation.tier] > TIER_RANK[current.tier];
+  const nextTier: ModelTier = escalateTier ? escalation.tier! : current.tier;
+  const tierProfile: ModelProfile = spec.agents.tiers[nextTier];
+
+  const canOverrideModel =
+    escalation.model !== undefined
+    && (
+      escalateTier
+      || (current.tier !== 'frontier' && (escalation.tier === undefined || TIER_RANK[escalation.tier] >= TIER_RANK[current.tier]))
+      || (current.tier === 'frontier' && escalation.tier === 'frontier')
+    );
+
+  const model = canOverrideModel
+    ? escalation.model!
+    : escalateTier
+      ? tierProfile.model
+      : current.model;
+
+  const tierEffort = escalateTier ? maxEffort(current.effort, tierProfile.effort) : current.effort;
+  const effort = maxEffort(tierEffort, escalation.effort);
+
+  const context = escalation.context !== undefined
+    ? escalation.context
+    : escalateTier && tierProfile.context !== undefined
+      ? tierProfile.context
+      : current.context;
+
+  return {
+    tier: nextTier,
     model,
     ...(effort !== undefined ? { effort } : {}),
     ...(context !== undefined ? { context } : {}),
@@ -98,10 +164,10 @@ export function resolveAgentModel(
     resolved = applyOverride(spec, resolved, roleOverride);
   }
 
-  // Step 1 (highest priority): retry escalation when `attempt >= onAttempt`
+  // Step 1 (highest priority): monotonic retry escalation when `attempt >= onAttempt`
   const escalation = spec.agents.retryEscalation;
   if (escalation !== undefined && attempt >= escalation.onAttempt) {
-    resolved = applyOverride(spec, resolved, escalation);
+    resolved = applyMonotonicEscalation(spec, resolved, escalation);
   }
 
   return resolved;

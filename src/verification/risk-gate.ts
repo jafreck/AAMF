@@ -12,11 +12,25 @@ import type { AuditMode } from '../spec/schema.js';
 import { classifyUnifiedDiff } from './static-gates.js';
 
 export const DEFAULT_HIGH_FAN_OUT_THRESHOLD = 5;
+export const DEFAULT_CROSS_UNIT_FAN_IN_THRESHOLD = 50;
+export const DEFAULT_MAX_LINES_PER_TASK = 1500;
+export const RISK_SCORE_IMMEDIATE_AUDIT_THRESHOLD = 30;
 
 export interface RiskEvaluationInput {
   readonly planHash: string;
   readonly treeOid?: string;
-  readonly task: Pick<TaskSpec, 'id' | 'unitId' | 'ownedPaths' | 'isFacadeOrShared' | 'touchesPublicApi' | 'touchesConcurrencyOrUnsafe' | 'fanOut'>;
+  readonly task: Pick<
+    TaskSpec,
+    | 'id'
+    | 'unitId'
+    | 'ownedPaths'
+    | 'isFacadeOrShared'
+    | 'touchesPublicApi'
+    | 'touchesConcurrencyOrUnsafe'
+    | 'fanOut'
+    | 'crossUnitFanIn'
+    | 'maxCyclomatic'
+  > & { readonly estimatedLines?: number };
   readonly auditMode: AuditMode;
   readonly sampleRate: number;
   readonly authoredDelta: AuthoredDelta;
@@ -31,6 +45,8 @@ export interface RiskEvaluationInput {
   readonly graphFanOut?: number;
   readonly languagePack?: Pick<LanguagePackMetadata, 'unitRootBarrels' | 'policyPatterns'>;
   readonly highFanOutThreshold?: number;
+  readonly crossUnitFanInThreshold?: number;
+  readonly maxLinesPerTask?: number;
 }
 
 export interface RiskDecision {
@@ -51,8 +67,32 @@ const PURE_MODULE_DECL_LINE_RE =
 
 const normalizePath = (p: string): string => posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, ''));
 
-function extractAddedLines(diff: string): string[] {
-  return diff.split(/\r?\n/).filter((l) => l.startsWith('+') && !l.startsWith('+++ ')).map((l) => l.slice(1));
+function extractProductionAddedLines(diff: string, testFilePaths: ReadonlySet<string>): string[] {
+  const lines = diff.split(/\r?\n/);
+  const hasFileHeaders = lines.some((l) => l.startsWith('diff --git ') || l.startsWith('+++ '));
+  if (!hasFileHeaders) {
+    return lines.filter((l) => l.startsWith('+') && !l.startsWith('+++ ')).map((l) => l.slice(1));
+  }
+  const result: string[] = [];
+  let inTestFile = false;
+  for (const line of lines) {
+    if (line.startsWith('+++ ')) {
+      const rawPath = line.slice(4).trim().replace(/^b\//, '');
+      inTestFile = testFilePaths.has(normalizePath(rawPath));
+      continue;
+    }
+    if (line.startsWith('diff --git ')) {
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      if (m?.[2]) {
+        inTestFile = testFilePaths.has(normalizePath(m[2]));
+      }
+      continue;
+    }
+    if (!inTestFile && line.startsWith('+')) {
+      result.push(line.slice(1));
+    }
+  }
+  return result;
 }
 
 function isPureModuleDeclDiff(wiringDiff: string): boolean {
@@ -80,16 +120,27 @@ export function computeDeterministicSampleValue(planHash: string, taskId: string
 export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   const reasons: string[] = [];
   let riskScore = 0;
+  let hasHardTrigger = false;
 
   const changedPaths = [...input.authoredDelta.added, ...input.authoredDelta.modified, ...input.authoredDelta.deleted].map(normalizePath);
-  const addedLines = extractAddedLines(input.unifiedDiff);
   const diffClass = classifyUnifiedDiff(input.unifiedDiff);
+  const testFilePaths = new Set(
+    diffClass.files.filter((f) => f.isTestFile).map((f) => normalizePath(f.path)),
+  );
+  const prodAddedLines = extractProductionAddedLines(input.unifiedDiff, testFilePaths);
   const threshold = input.highFanOutThreshold ?? DEFAULT_HIGH_FAN_OUT_THRESHOLD;
-  const effectiveFanOut = Math.max(input.task.fanOut ?? 0, input.graphFanOut ?? 0);
+  const crossUnitFanInThreshold = input.crossUnitFanInThreshold ?? DEFAULT_CROSS_UNIT_FAN_IN_THRESHOLD;
+  const maxLinesPerTask = input.maxLinesPerTask ?? DEFAULT_MAX_LINES_PER_TASK;
 
   if (input.auditMode === 'every-task') reasons.push('audit-mode:every-task');
 
-  if (input.task.touchesPublicApi || matchesAnyPath(changedPaths, input.publicBoundaryPaths ?? []) || addedLines.some((l) => PUBLIC_API_OR_WIRE_RE.test(l))) {
+  const diffHasPublicOrWire = prodAddedLines.some((l) => PUBLIC_API_OR_WIRE_RE.test(l));
+  if (diffHasPublicOrWire) hasHardTrigger = true;
+  if (
+    input.task.touchesPublicApi
+    || matchesAnyPath(changedPaths, input.publicBoundaryPaths ?? [])
+    || diffHasPublicOrWire
+  ) {
     reasons.push('public-api-or-wire-format');
     riskScore += 30;
   }
@@ -97,48 +148,104 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   const packFfiRegexes = (input.languagePack?.policyPatterns?.ffiPatterns ?? []).flatMap((raw) => {
     try { return [new RegExp(raw)]; } catch { return []; }
   });
-  if (input.task.touchesConcurrencyOrUnsafe || addedLines.some((l) => CONCURRENCY_UNSAFE_PLATFORM_RE.test(l) || packFfiRegexes.some((re) => re.test(l)))) {
+  const diffHasUnsafeOrPlatform = prodAddedLines.some(
+    (l) => CONCURRENCY_UNSAFE_PLATFORM_RE.test(l) || packFfiRegexes.some((re) => re.test(l)),
+  );
+  if (diffHasUnsafeOrPlatform) hasHardTrigger = true;
+  if (input.task.touchesConcurrencyOrUnsafe || diffHasUnsafeOrPlatform) {
     reasons.push('concurrency-unsafe-or-platform');
     riskScore += 35;
   }
 
-  if (effectiveFanOut >= threshold) {
-    reasons.push(`high-fan-out:${effectiveFanOut}>=${threshold}`);
+  // Cross-unit blast radius: prefer crossUnitFanIn when populated; fallback to raw fanOut otherwise.
+  if (input.task.crossUnitFanIn !== undefined) {
+    if (input.task.crossUnitFanIn >= crossUnitFanInThreshold) {
+      reasons.push(`high-cross-unit-fan-in:${input.task.crossUnitFanIn}>=${crossUnitFanInThreshold}`);
+      riskScore += 25;
+    }
+  } else {
+    const effectiveFanOut = Math.max(input.task.fanOut ?? 0, input.graphFanOut ?? 0);
+    if (effectiveFanOut >= threshold) {
+      reasons.push(`high-fan-out:${effectiveFanOut}>=${threshold}`);
+      riskScore += 25;
+    }
+  }
+
+  // Extreme complexity or oversized task
+  const isExtremeComplexity = (input.task.maxCyclomatic ?? 0) >= 150;
+  const isOversized =
+    maxLinesPerTask > 0 && (input.task.estimatedLines ?? 0) / maxLinesPerTask > 1.2;
+  if (isExtremeComplexity || isOversized) {
+    reasons.push(isExtremeComplexity ? 'extreme-complexity' : 'oversized-task');
+    riskScore += 30;
+  }
+
+  if (input.task.isFacadeOrShared || matchesAnyPath(changedPaths, input.languagePack?.unitRootBarrels ?? [])) {
+    reasons.push('facade-or-shared');
     riskScore += 20;
   }
 
   const wiringPaths = input.wiringPaths ?? [];
-  const hasNonTrivialWiring = wiringPaths.length > 0 && !input.isPureModuleDeclarationWiring && !(input.wiringDiff !== undefined && isPureModuleDeclDiff(input.wiringDiff));
-  if (input.task.isFacadeOrShared || matchesAnyPath(changedPaths, input.languagePack?.unitRootBarrels ?? []) || hasNonTrivialWiring) {
-    reasons.push('facade-shared-or-wiring');
-    riskScore += 20;
+  const hasNonTrivialWiring =
+    wiringPaths.length > 0
+    && !input.isPureModuleDeclarationWiring
+    && !(input.wiringDiff !== undefined && isPureModuleDeclDiff(input.wiringDiff));
+  if (hasNonTrivialWiring) {
+    reasons.push('non-declaration-wiring');
+    riskScore += 25;
   }
 
-  if (input.usedOwnershipRepair) { reasons.push('ownership-repair-used'); riskScore += 25; }
-  if (input.usedWaiver) { reasons.push('operator-waiver-used'); riskScore += 20; }
+  if (input.usedOwnershipRepair) {
+    hasHardTrigger = true;
+    reasons.push('ownership-repair-used');
+    riskScore += 25;
+  }
+  if (input.usedWaiver) {
+    hasHardTrigger = true;
+    reasons.push('operator-waiver-used');
+    riskScore += 20;
+  }
   if (diffClass.hasProductionChanges && !diffClass.hasTestChanges && (input.independentTestsPassed ?? 0) <= 0) {
+    hasHardTrigger = true;
     reasons.push('missing-independent-test-evidence');
     riskScore += 25;
   }
 
   const cappedScore = Math.min(100, riskScore);
   const sampleHashValue = computeDeterministicSampleValue(input.planHash, input.task.id);
-  if (reasons.length > 0) {
-    return { requiresImmediateAudit: true, reasons, sampledForBenchmark: false, riskScore: cappedScore, sampleHashValue };
+  const highRisk =
+    input.auditMode === 'every-task'
+    || hasHardTrigger
+    || cappedScore >= RISK_SCORE_IMMEDIATE_AUDIT_THRESHOLD;
+
+  if (highRisk) {
+    return {
+      requiresImmediateAudit: true,
+      reasons,
+      sampledForBenchmark: false,
+      riskScore: cappedScore,
+      sampleHashValue,
+    };
   }
 
   const clampedRate = Math.max(0, Math.min(1, input.sampleRate));
   const sampledForBenchmark = clampedRate > 0 && (clampedRate >= 1 || sampleHashValue < clampedRate);
   if (sampledForBenchmark) {
-    return { requiresImmediateAudit: true, reasons: ['benchmark-sample'], sampledForBenchmark: true, riskScore: cappedScore, sampleHashValue };
+    return {
+      requiresImmediateAudit: true,
+      reasons: [...reasons, 'benchmark-sample'],
+      sampledForBenchmark: true,
+      riskScore: cappedScore,
+      sampleHashValue,
+    };
   }
 
   return {
     requiresImmediateAudit: false,
-    reasons: [],
+    reasons,
     sampledForBenchmark: false,
     riskScore: cappedScore,
-    deferralReason: `low-risk task '${input.task.id}' deferred to unit gate (auditMode=risk-gated, sampleHash=${sampleHashValue.toFixed(4)} >= sampleRate=${clampedRate})`,
+    deferralReason: `low-risk task '${input.task.id}' deferred to unit gate (auditMode=risk-gated, riskScore=${cappedScore}, sampleHash=${sampleHashValue.toFixed(4)} >= sampleRate=${clampedRate})`,
     sampleHashValue,
   };
 }

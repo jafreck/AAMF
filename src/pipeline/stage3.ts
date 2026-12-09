@@ -588,6 +588,9 @@ export async function executeTask(
 
   await cutCoordinator.acquireSpeculativeSlot(task.unitId, ctx.signal);
   ctx.progress.onTaskStarted(task.id, task.unitId);
+  ctx.logger.info(
+    `Stage 3 starting task "${task.id}" (unit=${task.unitId}, difficulty=${task.difficulty}, lines=${task.estimatedLines})`,
+  );
 
   let diagnosticPack: PromptDiagnosticPack | undefined;
   let lastError = `Task ${task.id} failed`;
@@ -641,6 +644,12 @@ export async function executeTask(
         const extraSections: Record<string, string> = {};
         if (operatorGuidance) {
           extraSections['Operator Retry Guidance'] = operatorGuidance;
+        }
+        if (task.deferredCycleDeps && task.deferredCycleDeps.length > 0) {
+          extraSections['Deferred Cycle Seams'] = [
+            `This task is part of a broken intra-unit call cycle. The following peer task(s) are NOT prerequisites and may still contain Stage 2 placeholder bodies: ${task.deferredCycleDeps.join(', ')}.`,
+            'Program against their compiled Stage 2 seam contracts/signatures and isolate your Stage 3 unit tests from unimplemented peer bodies; the Unit Gate runs full cycle integration tests once all sibling tasks land.',
+          ].join('\n');
         }
         if (previousOwnedContents && previousOwnedContents.size > 0) {
           extraSections['Prior Attempt Materialized'] =
@@ -946,6 +955,7 @@ export async function executeTask(
               independentTestsPassed,
               usedOwnershipRepair,
               languagePack: ctx.languagePack,
+              maxLinesPerTask: ctx.spec.pipeline.maxLinesPerTask,
             });
 
             if (risk.requiresImmediateAudit) {
@@ -1133,6 +1143,10 @@ export async function executeTask(
 
           cutCoordinator.onTaskIntegrated(task.id, task.unitId);
           ctx.progress.onTaskCompleted(task.id, task.unitId);
+          ctx.logger.info(
+            `Stage 3 integrated task "${task.id}" (unit=${task.unitId}, attempt=${attempt}, audited=${audited}, commit=${submission.commitOid.slice(0, 8)})`,
+          );
+          await ctx.progress.writeSnapshot(ctx.stateDir);
 
           return {
             taskId: task.id,
@@ -1694,7 +1708,7 @@ export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
     },
     {
       flowId: STAGE3_FLOW_ID,
-      gateUnitTasksOnPrerequisiteGates: true,
+      gateUnitTasksOnPrerequisiteGates: ctx.stage2?.skippedContracts ?? false,
     },
   );
 

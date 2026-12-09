@@ -36,7 +36,12 @@ function architectOutputToProposal(output: ArchitectOutput): ArchitectureProposa
     };
   });
 
-  return { units };
+  const hasSplits =
+    output.submoduleSplits !== undefined && Object.keys(output.submoduleSplits).length > 0;
+  return {
+    units,
+    ...(hasSplits ? { submoduleSplits: output.submoduleSplits } : {}),
+  };
 }
 
 function buildArchitectInputSections(ctx: PipelineContext): Record<string, string> {
@@ -70,11 +75,39 @@ function buildArchitectInputSections(ctx: PipelineContext): Record<string, strin
           .join('\n')
       : '*(none — source file call graph is acyclic)*';
 
-  return {
+  const maxLines = ctx.spec.pipeline.maxLinesPerTask;
+  const giantSymbols = sourceIndex.graph.symbols
+    .filter((s) => (s.end_line - s.start_line + 1) > maxLines)
+    .map((s) => {
+      const lines = s.end_line - s.start_line + 1;
+      const metrics = sourceIndex.graph.symbolMetricsById.get(s.id);
+      return {
+        file: s.file_path ?? '',
+        name: s.name,
+        startLine: s.start_line,
+        endLine: s.end_line,
+        lines,
+        cyclomatic: metrics?.cyclomatic,
+      };
+    })
+    .sort((a, b) => (b.lines - a.lines) || a.file.localeCompare(b.file) || (a.startLine - b.startLine));
+
+  const sections: Record<string, string> = {
     'Codebase Summary': `\`\`\`json\n${summaryJson}\n\`\`\``,
     'In-Scope Source Files (100% Ownership Required)': fileList || '*(none)*',
     'File-Level Call SCCs': sccSection,
   };
+
+  if (giantSymbols.length > 0) {
+    sections['Giant Monolithic Symbols (Consider submoduleSplits)'] = giantSymbols
+      .map(
+        (g) =>
+          `- \`${g.file}\` \`${g.name}\` (lines ${g.startLine}..${g.endLine}, ${g.lines} lines${g.cyclomatic !== undefined ? `, cyclomatic=${g.cyclomatic}` : ''})`,
+      )
+      .join('\n');
+  }
+
+  return sections;
 }
 
 function renderArchitectureMarkdown(

@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { openDb, openReadOnly } from '@jafreck/lore';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 import {
+  computeOversizedUnitSccs,
   extractSourceGraphSnapshot,
   freezeExecutablePlan,
   validateArchitectureProposal,
@@ -232,7 +233,8 @@ describe('analysis/task-decomposer', () => {
         // Concurrency/unsafe detection on engine_lock_step (pthread_mutex_t)
         const lockTask = engineTasks.find((t) => t.symbolNames.includes('engine_lock_step'))!;
         expect(lockTask.touchesConcurrencyOrUnsafe).toBe(true);
-        expect(lockTask.difficulty).toBe('high');
+        expect(lockTask.difficulty).toBe('medium');
+        expect(lockTask.difficultyScore).toBeGreaterThanOrEqual(30);
 
         // Placeholders registered as open obligations assigned to their owning task
         expect(res1.placeholderObligations).toHaveLength(2);
@@ -326,6 +328,254 @@ describe('analysis/task-decomposer', () => {
       // Every source file across all units is still covered exactly once
       const covered = coalesced.plan.tasks.flatMap((t) => t.sourceFiles).sort();
       expect(covered).toEqual(['src/big_engine.c', 'src/cli.c', 'src/core_a.c', 'src/core_b.c', 'src/types.h']);
+    });
+
+    it('eliminates spurious cross-unit edges between unrelated sibling units', () => {
+      const siblingDbPath = join(workDir, 'sibling.db');
+      const db = openDb(siblingDbPath);
+      try {
+        db.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run('main', 0);
+        const insFile = db.prepare(
+          `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, 'main', 'c', 200, 'baseline', 0)`,
+        );
+        const fBase = Number(insFile.run('src/base.c').lastInsertRowid);
+        const fAlpha = Number(insFile.run('src/alpha.c').lastInsertRowid);
+        const fBeta = Number(insFile.run('src/beta.c').lastInsertRowid);
+
+        const insSym = db.prepare(
+          `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation)
+           VALUES (?, ?, 'function', 0, 29, ?, 1, 'baseline', 0)`,
+        );
+        const sBase = Number(insSym.run(fBase, 'base_fn', 'int base_fn(void)').lastInsertRowid);
+        const sAlpha = Number(insSym.run(fAlpha, 'alpha_fn', 'int alpha_fn(void)').lastInsertRowid);
+        const sBeta = Number(insSym.run(fBeta, 'beta_fn', 'int beta_fn(void)').lastInsertRowid);
+
+        const insCall = db.prepare(
+          `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
+           VALUES (?, ?, ?, ?, 5, 'direct', 'scip_definition', 'baseline', 0)`,
+        );
+        insCall.run(sAlpha, fAlpha, sBase, 'base_fn');
+        insCall.run(sBeta, fBeta, sBase, 'base_fn');
+        // Unrelated sibling call beta -> alpha (beta does NOT depend on alpha in unit DAG)
+        insCall.run(sBeta, fBeta, sAlpha, 'alpha_fn');
+      } finally {
+        db.close();
+      }
+
+      const rdb = openReadOnly(siblingDbPath, { consumer: 'sibling-test' });
+      const siblingGraph = extractSourceGraphSnapshot(rdb, { branch: 'main' });
+      rdb.close();
+
+      const proposal: ArchitectureProposal = {
+        units: [
+          { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: ['src/base.c'], dependsOn: [] },
+          { id: 'alpha', name: 'Alpha', targetPath: 'crates/alpha', sourceFiles: ['src/alpha.c'], dependsOn: ['base'] },
+          { id: 'beta', name: 'Beta', targetPath: 'crates/beta', sourceFiles: ['src/beta.c'], dependsOn: ['base'] },
+        ],
+      };
+      const res = freezeExecutablePlan(proposal, siblingGraph, createSpec(), { placeholders: [] }, {
+        coalesceSmallTasks: false,
+      });
+      const baseTask = res.plan.tasks.find((t) => t.unitId === 'base')!;
+      const alphaTask = res.plan.tasks.find((t) => t.unitId === 'alpha')!;
+      const betaTask = res.plan.tasks.find((t) => t.unitId === 'beta')!;
+
+      expect(alphaTask.dependsOn).toContain(baseTask.id);
+      expect(betaTask.dependsOn).toContain(baseTask.id);
+      // Spurious sibling edge beta -> alpha MUST NOT be added
+      expect(betaTask.dependsOn).not.toContain(alphaTask.id);
+    });
+
+    it('breaks oversized multi-file SCCs with cohesion clustering, MFAS ordering, strong-edge pruning, and deferredCycleDeps', () => {
+      const sccDbPath = join(workDir, 'oversized-scc.db');
+      const db = openDb(sccDbPath);
+      try {
+        db.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run('main', 0);
+        const insFile = db.prepare(
+          `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, 'main', 'c', 800, 'baseline', 0)`,
+        );
+        const fFound = Number(insFile.run('src/found.c').lastInsertRowid);
+        const fMidA = Number(insFile.run('src/mid_a.c').lastInsertRowid);
+        const fMidB = Number(insFile.run('src/mid_b.c').lastInsertRowid);
+        const fTop = Number(insFile.run('src/top.c').lastInsertRowid);
+
+        const insSym = db.prepare(
+          `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation)
+           VALUES (?, ?, 'function', 0, ?, ?, 1, 'baseline', 0)`,
+        );
+        // 4 files x 450 lines + 2 cohesive small files (100 lines each) > maxLinesPerTask (600)
+        const fSmallA = Number(insFile.run('src/small_a.c').lastInsertRowid);
+        const fSmallB = Number(insFile.run('src/small_b.c').lastInsertRowid);
+        const sFound = Number(insSym.run(fFound, 'found_core', 449, 'int found_core(void)').lastInsertRowid);
+        const sMidA = Number(insSym.run(fMidA, 'mid_a_step', 449, 'int mid_a_step(void)').lastInsertRowid);
+        const sMidB = Number(insSym.run(fMidB, 'mid_b_step', 449, 'int mid_b_step(void)').lastInsertRowid);
+        const sTop = Number(insSym.run(fTop, 'top_driver', 449, 'int top_driver(void)').lastInsertRowid);
+        const sSmallA = Number(insSym.run(fSmallA, 'small_a_hlp', 99, 'int small_a_hlp(void)').lastInsertRowid);
+        const sSmallB = Number(insSym.run(fSmallB, 'small_b_hlp', 99, 'int small_b_hlp(void)').lastInsertRowid);
+
+        const insCall = db.prepare(
+          `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
+           VALUES (?, ?, ?, ?, ?, 'direct', 'scip_definition', 'baseline', 0)`,
+        );
+        // Strong forward edges toward found.c (weight 20 each), weak back-edge found -> top (weight 1) forming SCC
+        for (let i = 0; i < 20; i++) {
+          insCall.run(sMidA, fMidA, sFound, 'found_core', 10 + i);
+          insCall.run(sMidB, fMidB, sFound, 'found_core', 10 + i);
+          insCall.run(sTop, fTop, sMidA, 'mid_a_step', 10 + i);
+          insCall.run(sTop, fTop, sMidB, 'mid_b_step', 50 + i);
+        }
+        // Tight bidirectional pair small_a <-> small_b so Step 1 cohesion merges them into one cluster
+        for (let i = 0; i < 5; i++) {
+          insCall.run(sSmallA, fSmallA, sSmallB, 'small_b_hlp', 10 + i);
+          insCall.run(sSmallB, fSmallB, sSmallA, 'small_a_hlp', 10 + i);
+        }
+        insCall.run(sSmallA, fSmallA, sFound, 'found_core', 30);
+        insCall.run(sTop, fTop, sSmallA, 'small_a_hlp', 90);
+        // Weak forward peer edge top -> found (weight 1 < 15 and 1/42 < 0.20)
+        insCall.run(sTop, fTop, sFound, 'found_core', 100);
+        // Back-edges closing the SCC
+        insCall.run(sFound, fFound, sTop, 'top_driver', 20);
+        insCall.run(sMidA, fMidA, sMidB, 'mid_b_step', 20);
+        insCall.run(sMidB, fMidB, sMidA, 'mid_a_step', 20);
+      } finally {
+        db.close();
+      }
+
+      const rdb = openReadOnly(sccDbPath, { consumer: 'scc-test' });
+      const sccGraph = extractSourceGraphSnapshot(rdb, { branch: 'main' });
+      rdb.close();
+
+      const proposal: ArchitectureProposal = {
+        units: [
+          {
+            id: 'engine',
+            name: 'Engine',
+            targetPath: 'crates/engine',
+            sourceFiles: ['src/found.c', 'src/mid_a.c', 'src/mid_b.c', 'src/top.c', 'src/small_a.c', 'src/small_b.c'],
+            dependsOn: [],
+          },
+        ],
+      };
+
+      const cuts = computeOversizedUnitSccs(proposal.units, sccGraph, 600);
+      expect(cuts.allCuts).toHaveLength(1);
+      const cut = cuts.allCuts[0]!;
+      expect(cut.clusters.length).toBeGreaterThanOrEqual(4);
+      // Cohesive small pair merged into a single cluster
+      expect(cut.clusters.some((c) => c.files.includes('src/small_a.c') && c.files.includes('src/small_b.c'))).toBe(true);
+      // Foundation cluster (found.c) should be ordered first (index 0)
+      expect(cut.clusters[0]!.files).toContain('src/found.c');
+      // Strong forward edges kept, back-edges & weak forward peer edges broken with concrete seams
+      expect(cut.keptEdges.length).toBeGreaterThan(0);
+      expect(cut.brokenEdges.some((e) => e.kind === 'back-edge')).toBe(true);
+      expect(cut.seams.some((s) => s.fromFile === 'src/found.c' && s.toFile === 'src/top.c' && s.calleeName === 'top_driver')).toBe(true);
+
+      const frozen = freezeExecutablePlan(proposal, sccGraph, createSpec(), { placeholders: [] }, {
+        maxLinesPerTask: 600,
+        coalesceSmallTasks: true,
+      });
+      expect(frozen.plan.tasks.length).toBeGreaterThanOrEqual(3);
+      for (const t of frozen.plan.tasks) {
+        expect(t.estimatedLines).toBeLessThanOrEqual(600);
+      }
+      // At least one task carries deferredCycleDeps from the broken cycle seams
+      const tasksWithDeferred = frozen.plan.tasks.filter((t) => (t.deferredCycleDeps?.length ?? 0) > 0);
+      expect(tasksWithDeferred.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('classifies difficulty using symbol_metrics, scale-invariant touchesPublicApi, and executable-only concurrency checks', () => {
+      const metricsDbPath = join(workDir, 'metrics-diff.db');
+      const db = openDb(metricsDbPath);
+      try {
+        db.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run('main', 0);
+        const insFile = db.prepare(
+          `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, 'main', 'c', 400, 'baseline', 0)`,
+        );
+        const fSmall = Number(insFile.run('src/small.c').lastInsertRowid);
+        const fComplex = Number(insFile.run('src/complex.c').lastInsertRowid);
+        const fApi = Number(insFile.run('src/api.c').lastInsertRowid);
+
+        const insSym = db.prepare(
+          `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, doc_comment, is_exported, layer, generation)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'baseline', 0)`,
+        );
+        // Small helper with doc_comment mentioning "mutex" and a macro mentioning "atomic" -> MUST NOT trip touchesConcurrencyOrUnsafe
+        const sSmall = Number(insSym.run(fSmall, 'add_nums', 'function', 0, 14, 'int add_nums(int a, int b)', 'does not need mutex or unsafe', 1).lastInsertRowid);
+        insSym.run(fSmall, 'ATOMIC_FLAG_DOC', 'macro', 16, 16, '#define ATOMIC_FLAG_DOC 1', null, 0);
+        // Extremely complex function (cyclomatic = 180)
+        const sComplex = Number(insSym.run(fComplex, 'eval_vm', 'function', 0, 299, 'int eval_vm(void *ctx)', null, 0).lastInsertRowid);
+        // Terminal public API function
+        const sApi = Number(insSym.run(fApi, 'public_entry', 'function', 0, 19, 'int public_entry(void)', null, 1).lastInsertRowid);
+        // Wire-format + heavy concurrency file
+        const fWire = Number(insFile.run('src/wire_lock.c').lastInsertRowid);
+        const sWire1 = Number(insSym.run(fWire, 'encode_varint', 'function', 0, 99, 'int encode_varint(void *p)', null, 1).lastInsertRowid);
+        const sWire2 = Number(insSym.run(fWire, 'decode_varint', 'function', 100, 199, 'int decode_varint(void *p)', null, 1).lastInsertRowid);
+        const sLock1 = Number(insSym.run(fWire, 'mutex_enter_1', 'function', 200, 249, 'void mutex_enter_1(pthread_mutex_t *m)', null, 0).lastInsertRowid);
+        const sLock2 = Number(insSym.run(fWire, 'mutex_enter_2', 'function', 250, 299, 'void mutex_enter_2(pthread_mutex_t *m)', null, 0).lastInsertRowid);
+        const sLock3 = Number(insSym.run(fWire, 'mutex_enter_3', 'function', 300, 349, 'void mutex_enter_3(pthread_mutex_t *m)', null, 0).lastInsertRowid);
+        const sLock4 = Number(insSym.run(fWire, 'mutex_enter_4', 'function', 350, 399, 'void mutex_enter_4(pthread_mutex_t *m)', null, 0).lastInsertRowid);
+        const sLock5 = Number(insSym.run(fWire, 'mutex_enter_5', 'function', 400, 449, 'void mutex_enter_5(pthread_mutex_t *m)', null, 0).lastInsertRowid);
+        const sLock6 = Number(insSym.run(fWire, 'mutex_enter_6', 'function', 450, 499, 'void mutex_enter_6(pthread_mutex_t *m)', null, 0).lastInsertRowid);
+
+        const insMetric = db.prepare(
+          `INSERT INTO symbol_metrics (symbol_id, line_count, param_count, cyclomatic, max_nesting, layer, generation)
+           VALUES (?, ?, ?, ?, ?, 'baseline', 0)`,
+        );
+        insMetric.run(sSmall, 15, 2, 2, 1);
+        insMetric.run(sComplex, 300, 1, 180, 8);
+        insMetric.run(sApi, 20, 0, 3, 1);
+        for (const sid of [sWire1, sWire2, sLock1, sLock2, sLock3, sLock4, sLock5, sLock6]) {
+          insMetric.run(sid, 50, 1, 4, 2);
+        }
+        // Cross-unit call from public-api -> wire_lock so crossUnitFanIn/Out are populated
+        db.prepare(
+          `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
+           VALUES (?, ?, ?, 'encode_varint', 5, 'direct', 'scip_definition', 'baseline', 0)`,
+        ).run(sApi, fApi, sWire1);
+      } finally {
+        db.close();
+      }
+
+      const rdb = openReadOnly(metricsDbPath, { consumer: 'metrics-diff-test' });
+      const metricsGraph = extractSourceGraphSnapshot(rdb, { branch: 'main' });
+      rdb.close();
+
+      const proposal: ArchitectureProposal = {
+        units: [
+          { id: 'internal', name: 'Internal', targetPath: 'crates/internal', sourceFiles: ['src/small.c', 'src/complex.c', 'src/wire_lock.c'], dependsOn: [], externalContract: 'InternalContract' },
+          { id: 'public-api', name: 'PublicAPI', targetPath: 'crates/public-api', sourceFiles: ['src/api.c'], dependsOn: ['internal'], isPublicBoundary: true },
+        ],
+      };
+      const frozen = freezeExecutablePlan(proposal, metricsGraph, createSpec(), { placeholders: [] }, {
+        maxLinesPerTask: 1500,
+        coalesceSmallTasks: false,
+      });
+
+      const smallTask = frozen.plan.tasks.find((t) => t.sourceFiles.includes('src/small.c'))!;
+      const complexTask = frozen.plan.tasks.find((t) => t.sourceFiles.includes('src/complex.c'))!;
+      const wireTask = frozen.plan.tasks.find((t) => t.sourceFiles.includes('src/wire_lock.c'))!;
+      const apiTask = frozen.plan.tasks.find((t) => t.sourceFiles.includes('src/api.c'))!;
+
+      // External contract alone & exported symbols in non-public unit do NOT trigger touchesPublicApi
+      expect(smallTask.touchesPublicApi).toBe(false);
+      // Doc comments & macros do NOT trigger touchesConcurrencyOrUnsafe
+      expect(smallTask.touchesConcurrencyOrUnsafe).toBe(false);
+      expect(smallTask.difficulty).toBe('low');
+      expect(smallTask.maxCyclomatic).toBe(2);
+
+      // Cyclomatic >= 150 forces high difficulty
+      expect(complexTask.difficulty).toBe('high');
+      expect(complexTask.maxCyclomatic).toBe(180);
+
+      // Heavy concurrency (>= 6 conc fns) with sizeRatio >= 0.3 triggers high difficulty & crossUnitFanIn
+      expect(wireTask.touchesConcurrencyOrUnsafe).toBe(true);
+      expect(wireTask.difficulty).toBe('high');
+      expect(wireTask.crossUnitFanIn).toBe(1);
+
+      // Terminal public boundary (isPublicBoundary && 0 downstream units) -> touchesPublicApi & high difficulty
+      expect(apiTask.touchesPublicApi).toBe(true);
+      expect(apiTask.difficulty).toBe('high');
+      expect(apiTask.crossUnitFanOut).toBe(1);
     });
   });
 });
