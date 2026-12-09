@@ -502,6 +502,34 @@ function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): Frozen
   };
 }
 
+function computeEffectiveOwnedPaths(
+  task: TaskSpec,
+  unit: CompilationUnitSpec,
+  plan: FrozenPlan,
+  declaredTestFiles: readonly string[],
+): string[] {
+  const effective = new Set<string>(task.ownedPaths);
+  const unitPrefix = unit.targetPath.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  const testDirPrefix = unitPrefix ? `${unitPrefix}/tests/` : 'tests/';
+
+  const otherOwned = new Set<string>();
+  for (const other of plan.tasks) {
+    if (other.id === task.id) continue;
+    for (const p of other.ownedPaths) {
+      otherOwned.add(p.replaceAll('\\', '/').replace(/^\.\//, ''));
+    }
+  }
+
+  for (const raw of declaredTestFiles) {
+    const norm = raw.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (!norm || norm.includes('..')) continue;
+    if (!norm.startsWith(testDirPrefix)) continue;
+    if (otherOwned.has(norm)) continue;
+    effective.add(norm);
+  }
+  return [...effective];
+}
+
 // ─── Task Worker ─────────────────────────────────────────────────────────────
 
 export async function executeTask(
@@ -583,7 +611,7 @@ export async function executeTask(
           generation,
           prompt,
           cwd: lease.path,
-          writableDirs: [lease.path],
+          writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
           readOnlyDirs: [ctx.spec.source.path],
           taskId: task.id,
           unitId: task.unitId,
@@ -611,6 +639,16 @@ export async function executeTask(
         }
 
         const authoredTreeOid = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
+        const effectiveOwnedPaths = computeEffectiveOwnedPaths(
+          task,
+          unit,
+          plan,
+          launched.output.testFiles,
+        );
+        const effectiveTask: TaskSpec =
+          effectiveOwnedPaths.length === task.ownedPaths.length
+            ? task
+            : { ...task, ownedPaths: effectiveOwnedPaths };
 
         // 4. Submit candidate to optimistic MergeQueue
         const submission = await ctx.mergeQueue.submit({
@@ -620,7 +658,7 @@ export async function executeTask(
           unitId: task.unitId,
           baseCommit,
           authoredTreeOid,
-          ownedPaths: task.ownedPaths,
+          ownedPaths: effectiveOwnedPaths,
           dependsOn: task.dependsOn,
           sequentialAfter: task.sequentialAfter,
           wiringDelta: launched.output.wiringDelta,
@@ -658,7 +696,7 @@ export async function executeTask(
                 ownedPathGuardGate,
                 {
                   treeOid: verifyCtx.treeOid,
-                  task,
+                  task: effectiveTask,
                   authoredDelta: verifyCtx.authoredDelta,
                   languagePack: ctx.languagePack,
                   unifiedDiff,
@@ -815,7 +853,7 @@ export async function executeTask(
                 },
               });
 
-              const auditRes = await ctx.launcher.launch({
+              let auditRes = await ctx.launcher.launch({
                 role: 'auditor',
                 stage: 'stage3',
                 generation,
@@ -828,6 +866,44 @@ export async function executeTask(
                 mcpServers: ctx.getMcpServers(),
                 signal: ctx.signal,
               });
+
+              if (!auditRes.ok && auditRes.errorKind === 'schema') {
+                ctx.logger.warn(
+                  `Stage 3 auditor schema/format error on ${task.id} (${auditRes.error}); retrying auditor once`,
+                );
+                const retryAuditPrompt = await ctx.promptAssembler.assemble({
+                  role: 'auditor',
+                  unitId: task.unitId,
+                  taskContext: {
+                    task,
+                    targetFiles: [
+                      ...verifyCtx.authoredDelta.added,
+                      ...verifyCtx.authoredDelta.modified,
+                    ],
+                    extraSections: {
+                      'Audit Risk Triggers': risk.reasons.join(', '),
+                      'Post-Wire Tree OID': verifyCtx.treeOid,
+                    },
+                  },
+                  diagnosticPack: {
+                    attempt,
+                    reason: `Previous auditor response failed output parsing (${auditRes.error}). End your response with a valid fenced \`aamf-json\` block.`,
+                  },
+                });
+                auditRes = await ctx.launcher.launch({
+                  role: 'auditor',
+                  stage: 'stage3',
+                  generation,
+                  prompt: retryAuditPrompt,
+                  cwd: verifyCtx.worktreePath,
+                  readOnlyDirs: [verifyCtx.worktreePath, ctx.spec.source.path],
+                  taskId: task.id,
+                  unitId: task.unitId,
+                  attempt,
+                  mcpServers: ctx.getMcpServers(),
+                  signal: ctx.signal,
+                });
+              }
 
               const auditGateResult: GateResult = auditRes.ok
                 ? auditorOutputToGateResult(
@@ -984,23 +1060,29 @@ export async function executeTask(
           // Attempt narrow exclusive facade repair via resolver (zero self-waiver!)
           const allowedFacadePaths = err.violatedPaths.filter((p) => !p.includes('(symlink)'));
           if (allowedFacadePaths.length > 0) {
-            const repairRes = await attemptFacadeRepair(
-              ctx,
-              unit,
-              task,
-              allowedFacadePaths,
-              err.message,
-              attempt,
-            );
-            if (repairRes) {
-              usedOwnershipRepair = true;
-              ctx.logger.info(`Facade repair succeeded for ${task.id}; retrying task`);
+            try {
+              const repairRes = await attemptFacadeRepair(
+                ctx,
+                unit,
+                task,
+                allowedFacadePaths,
+                err.message,
+                attempt,
+              );
+              if (repairRes) {
+                usedOwnershipRepair = true;
+                ctx.logger.info(`Facade repair succeeded for ${task.id}; retrying task`);
+              }
+            } catch (repairErr) {
+              ctx.logger.warn(
+                `Facade repair attempt failed for ${task.id} (${repairErr instanceof Error ? repairErr.message : String(repairErr)}); retrying implementer`,
+              );
             }
           }
           lastError = err.message;
           diagnosticPack = {
             attempt,
-            reason: `Ownership violation: ${err.message}. Keep edits strictly inside ownedPaths (${task.ownedPaths.join(', ')}) and use wiringDelta for barrels/manifests.`,
+            reason: `Ownership violation: ${err.message}. Keep edits strictly inside ownedPaths (${task.ownedPaths.join(', ')}) or inline #[cfg(test)] / task-dedicated tests/ files declared in testFiles, and use wiringDelta for barrels/manifests.`,
           };
           continue;
         }
@@ -1376,7 +1458,7 @@ export async function executeUnitGate(
         generation,
         prompt: resolverPrompt,
         cwd: lease.path,
-        writableDirs: [lease.path],
+        writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
         readOnlyDirs: [ctx.spec.source.path],
         unitId: unit.id,
         attempt,
