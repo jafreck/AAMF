@@ -119,6 +119,12 @@ export class CutCoordinator {
         this.certifiedUnits.set(unit.unitId, unit.cert);
       }
     }
+    for (const task of this.ctx.ledger.listTasks()) {
+      if (task.status === 'integrated') {
+        this.startedUnits.add(task.unitId);
+        this.integratedTaskUnits.set(task.taskId, task.unitId);
+      }
+    }
   }
 
   getSafeCuts(): readonly string[] {
@@ -1630,6 +1636,7 @@ export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
     },
     {
       flowId: STAGE3_FLOW_ID,
+      gateUnitTasksOnPrerequisiteGates: true,
     },
   );
 
