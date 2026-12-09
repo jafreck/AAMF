@@ -1002,6 +1002,14 @@ export class RunLedger {
     return row ? this.mapSafePoint(row) : undefined;
   }
 
+  /** Clear stale unit/task rows from prior generations before persisting a newly frozen plan. */
+  clearPlanProjections(expectedGeneration: number): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db.prepare('DELETE FROM tasks').run();
+      this.db.prepare('DELETE FROM units').run();
+    });
+  }
+
   listUnits(): UnitRow[] {
     const rows = this.db
       .prepare('SELECT unit_id, generation, package_name, target_path, status, cert_commit, cert_tree, cert_json FROM units ORDER BY unit_id ASC')

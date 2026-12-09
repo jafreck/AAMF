@@ -618,6 +618,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
   );
 
   // Persist frozen units, tasks, and placeholder obligations into SQLite + ObligationLedger
+  ctx.ledger.clearPlanProjections(generation);
   for (const unit of frozen.plan.units) {
     ctx.ledger.upsertUnit(generation, {
       unitId: unit.id,
