@@ -9,9 +9,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { basename, extname, join } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, join } from 'node:path';
 import pLimit from 'p-limit';
+import { ensureDir } from '../util/fs.js';
 import {
   computeEffectiveParallelWidth,
   runStage3Flow,
@@ -550,6 +551,8 @@ export async function executeTask(
   let diagnosticPack: PromptDiagnosticPack | undefined;
   let lastError = `Task ${task.id} failed`;
   let usedOwnershipRepair = false;
+  let previousOwnedContents: Map<string, string> | undefined;
+  let priorAuditSummary: string | undefined;
 
   const operatorGuidance = ctx.taskGuidanceOverrides?.[task.id];
 
@@ -566,6 +569,16 @@ export async function executeTask(
       let audited = false;
 
       try {
+        // Carry forward the task's own authored files from the previous failed
+        // attempt onto the latest integration tip so retries edit incrementally
+        // instead of rewriting from an empty skeleton and oscillating.
+        if (previousOwnedContents && previousOwnedContents.size > 0) {
+          for (const [relPath, content] of previousOwnedContents) {
+            const absPath = join(lease.path, relPath);
+            await ensureDir(dirname(absPath));
+            await writeFile(absPath, content, 'utf-8');
+          }
+        }
         // 1. $0 deterministic 1-hop context slice
         const sliced = ctx.sourceIndex
           ? sliceTaskContext(task, ctx.sourceIndex.graph, {
@@ -587,6 +600,10 @@ export async function executeTask(
         const extraSections: Record<string, string> = {};
         if (operatorGuidance) {
           extraSections['Operator Retry Guidance'] = operatorGuidance;
+        }
+        if (previousOwnedContents && previousOwnedContents.size > 0) {
+          extraSections['Prior Attempt Materialized'] =
+            `Your previous attempt's files (${[...previousOwnedContents.keys()].join(', ')}) are already present in the worktree. Edit them directly to resolve ONLY the findings in the DiagnosticPack rather than rewriting from scratch.`;
         }
 
         // 2. Assemble 3-layer prefix-cached prompt
@@ -849,6 +866,7 @@ export async function executeTask(
                   extraSections: {
                     'Audit Risk Triggers': risk.reasons.join(', '),
                     'Post-Wire Tree OID': verifyCtx.treeOid,
+                    ...(priorAuditSummary ? { 'Prior Audit Findings (Verify Resolution & Regressions Only)': priorAuditSummary } : {}),
                   },
                 },
               });
@@ -1030,9 +1048,24 @@ export async function executeTask(
           };
         }
 
-        // Rejected candidate -> build compact DiagnosticPack for next attempt
+        // Rejected candidate -> preserve task-owned files for incremental retry & build DiagnosticPack
+        const preserved = new Map<string, string>();
+        for (const relPath of effectiveOwnedPaths) {
+          try {
+            preserved.set(relPath, await readFile(join(lease.path, relPath), 'utf-8'));
+          } catch {
+            // File not yet created on disk; skip
+          }
+        }
+        if (preserved.size > 0) {
+          previousOwnedContents = preserved;
+        }
+
         lastError = submission.reason;
         const pack = buildDiagnosticPack(submission.gateResults);
+        if (submission.gateResults.some((r) => r.evidence?.['gateKind'] === 'semantic-audit' && !r.passed)) {
+          priorAuditSummary = pack.summary;
+        }
         ctx.ledger.recordAttempt(generation, {
           attemptId,
           taskId: task.id,
