@@ -611,6 +611,10 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     ctx.sourceIndex.graph,
     ctx.spec,
     skeletonInventory,
+    {
+      maxLinesPerTask: ctx.spec.pipeline.maxLinesPerTask,
+      coalesceSmallTasks: ctx.spec.pipeline.coalesceSmallTasks,
+    },
   );
 
   // Persist frozen units, tasks, and placeholder obligations into SQLite + ObligationLedger

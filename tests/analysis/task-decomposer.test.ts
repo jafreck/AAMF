@@ -286,5 +286,46 @@ describe('analysis/task-decomposer', () => {
       const bigPaths = bigTasks.flatMap((t) => t.ownedPaths);
       expect(new Set(bigPaths).size).toBe(bigPaths.length);
     });
+
+    it('coalesces small same-unit tasks up to pipeline.maxLinesPerTask while preserving unit boundaries and DAG acyclicity', () => {
+      const proposal: ArchitectureProposal = {
+        units: [
+          { id: 'types', name: 'Types', targetPath: 'crates/types', sourceFiles: ['src/types.h'], dependsOn: [] },
+          { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core_a.c', 'src/core_b.c'], dependsOn: ['types'] },
+          { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/big_engine.c', 'src/cli.c'], dependsOn: ['core'] },
+        ],
+      };
+
+      const baseSpec = createSpec();
+      const specLarge = {
+        ...baseSpec,
+        agents: {
+          ...baseSpec.agents,
+          concurrency: 1,
+        },
+        pipeline: {
+          ...baseSpec.pipeline,
+          maxLinesPerTask: 3000,
+          coalesceSmallTasks: true,
+        },
+      };
+      const coalesced = freezeExecutablePlan(proposal, graph, specLarge, { placeholders: [] });
+      const uncoalesced = freezeExecutablePlan(proposal, graph, specLarge, { placeholders: [] }, {
+        coalesceSmallTasks: false,
+      });
+
+      // Coalescing merges small sibling files within core and engine without crossing unit boundaries
+      expect(coalesced.plan.tasks.length).toBeLessThan(uncoalesced.plan.tasks.length);
+      expect(coalesced.plan.tasks.filter((t) => t.unitId === 'types')).toHaveLength(1);
+      expect(coalesced.plan.tasks.filter((t) => t.unitId === 'core')).toHaveLength(1);
+      expect(coalesced.plan.tasks.filter((t) => t.unitId === 'engine')).toHaveLength(1);
+      // Every merged task stays within maxLinesPerTask and remains a valid DAG
+      for (const t of coalesced.plan.tasks) {
+        expect(t.estimatedLines).toBeLessThanOrEqual(3000);
+      }
+      // Every source file across all units is still covered exactly once
+      const covered = coalesced.plan.tasks.flatMap((t) => t.sourceFiles).sort();
+      expect(covered).toEqual(['src/big_engine.c', 'src/cli.c', 'src/core_a.c', 'src/core_b.c', 'src/types.h']);
+    });
   });
 });

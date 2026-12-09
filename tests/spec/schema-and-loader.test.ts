@@ -94,6 +94,8 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
     expect(spec.pipeline).toEqual({
       stateDir: resolve(workDir, '.aamf'),
       skipContractsForTrivial: true,
+      maxLinesPerTask: 1500,
+      coalesceSmallTasks: true,
       polish: { enabled: false },
       confinement: { enabled: true },
     });

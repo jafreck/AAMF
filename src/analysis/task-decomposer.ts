@@ -126,6 +126,8 @@ export interface SkeletonInventory {
 export interface FreezePlanOptions {
   readonly maxLinesPerTask?: number;
   readonly minLinesPerTask?: number;
+  readonly coalesceSmallTasks?: boolean;
+  readonly maxFilesPerTask?: number;
   readonly db?: LoreDatabase;
   readonly createdAt?: string;
 }
@@ -136,8 +138,9 @@ export interface FreezePlanResult {
   readonly widthReport: ParallelWidthReport;
 }
 
-const DEFAULT_MAX_LINES = 400;
+const DEFAULT_MAX_LINES = 1500;
 const DEFAULT_MIN_LINES = 30;
+const DEFAULT_MAX_FILES_PER_TASK = 8;
 const WEAK_REF_KINDS = new Set(['macro', 'forward_declaration', 'forward_decl', 'comment', 'doc']);
 const WEAK_SYMBOL_KINDS = new Set(['macro', 'preprocessor']);
 const WEAK_METHODS = new Set(['unresolved', 'heuristic', 'fuzzy']);
@@ -356,6 +359,7 @@ interface DraftChunk {
   readonly symbols: readonly SymbolRow[];
   readonly ownedPaths: readonly string[];
   readonly estimatedLines: number;
+  readonly explicitSplit?: boolean;
 }
 
 const estimateLines = (symbols: readonly SymbolRow[]): number =>
@@ -487,6 +491,184 @@ function classifyDifficulty(
   return 'low';
 }
 
+interface WorkingTask {
+  id: string;
+  readonly unitId: string;
+  chunk: DraftChunk;
+  symbolIds: Set<number>;
+  deps: Set<string>;
+  sequentialAfter: Set<string>;
+}
+
+/**
+ * Merging `a` and `b` in a DAG preserves acyclicity iff there is no indirect
+ * path `a -> x ->* b` (with `x !== b`) and no indirect path `b -> y ->* a`
+ * (with `y !== a`).
+ */
+function canMergeAcyclically(
+  aId: string,
+  bId: string,
+  depsView: ReadonlyMap<string, Set<string>>,
+): boolean {
+  for (const dep of depsView.get(aId) ?? []) {
+    if (dep !== bId && canReach(dep, bId, depsView)) return false;
+  }
+  for (const dep of depsView.get(bId) ?? []) {
+    if (dep !== aId && canReach(dep, aId, depsView)) return false;
+  }
+  return true;
+}
+
+function combinedUniqueCount(a: readonly string[], b: readonly string[]): number {
+  const s = new Set<string>(a);
+  for (const x of b) s.add(x);
+  return s.size;
+}
+
+function mergeWorkingTasks(
+  keep: WorkingTask,
+  absorb: WorkingTask,
+  working: WorkingTask[],
+  depsView: Map<string, Set<string>>,
+  unitName: string,
+): void {
+  const mergedFiles = [...new Set([...keep.chunk.sourceFiles, ...absorb.chunk.sourceFiles])].sort(cmp);
+  const symById = new Map<number, SymbolRow>();
+  for (const s of keep.chunk.symbols) symById.set(s.id, s);
+  for (const s of absorb.chunk.symbols) symById.set(s.id, s);
+  const mergedSymbols = [...symById.values()].sort(
+    (a, b) => (a.file_id - b.file_id) || (a.start_line - b.start_line) || (a.id - b.id),
+  );
+  const mergedOwned = [...new Set([...keep.chunk.ownedPaths, ...absorb.chunk.ownedPaths])].sort(cmp);
+  const mergedLines = mergedSymbols.length > 0
+    ? estimateLines(mergedSymbols)
+    : keep.chunk.estimatedLines + absorb.chunk.estimatedLines;
+  const label = mergedFiles.length === 1
+    ? stemOf(mergedFiles[0]!)
+    : `${stemOf(mergedFiles[0]!)} (+${mergedFiles.length - 1})`;
+
+  keep.chunk = {
+    unitId: keep.unitId,
+    name: `${unitName}: ${label}`,
+    sourceFiles: mergedFiles,
+    symbols: mergedSymbols,
+    ownedPaths: mergedOwned,
+    estimatedLines: Math.max(1, mergedLines),
+  };
+  for (const sid of absorb.symbolIds) keep.symbolIds.add(sid);
+
+  // Merge outgoing dependencies (removing self-edges)
+  for (const d of absorb.deps) {
+    if (d !== keep.id && d !== absorb.id) keep.deps.add(d);
+  }
+  keep.deps.delete(absorb.id);
+  keep.deps.delete(keep.id);
+
+  // Redirect all incoming edges pointing to `absorb.id` -> `keep.id`
+  for (const node of working) {
+    if (node.id === absorb.id) continue;
+    if (node.deps.delete(absorb.id) && node.id !== keep.id) {
+      node.deps.add(keep.id);
+    }
+  }
+
+  depsView.delete(absorb.id);
+  const idx = working.indexOf(absorb);
+  if (idx >= 0) working.splice(idx, 1);
+}
+
+/**
+ * Deterministic, DAG-safe same-unit small-task coalescing fixed-point pass.
+ * Preserves unit boundaries, explicit `submoduleSplits`, DAG acyclicity,
+ * and `maxLinesPerTask` / `maxFilesPerTask` bounds.
+ */
+function coalesceUnitTasks(
+  working: WorkingTask[],
+  depsView: Map<string, Set<string>>,
+  unitById: ReadonlyMap<string, ProposedUnit>,
+  maxLines: number,
+  minLines: number,
+  maxFilesPerTask: number,
+  parallelFloorCap: number,
+): void {
+  const smallThreshold = Math.max(minLines, Math.floor(maxLines * 0.5));
+
+  const canPair = (a: WorkingTask, b: WorkingTask): boolean => {
+    if (a.id === b.id || a.unitId !== b.unitId) return false;
+    if (a.chunk.explicitSplit || b.chunk.explicitSplit) return false;
+    if (a.chunk.estimatedLines + b.chunk.estimatedLines > maxLines) return false;
+    if (combinedUniqueCount(a.chunk.sourceFiles, b.chunk.sourceFiles) > maxFilesPerTask) return false;
+    return canMergeAcyclically(a.id, b.id, depsView);
+  };
+
+  const sharesPathOrSource = (a: WorkingTask, b: WorkingTask): boolean =>
+    a.chunk.ownedPaths.some((p) => b.chunk.ownedPaths.includes(p))
+    || a.chunk.sourceFiles.some((f) => b.chunk.sourceFiles.includes(f));
+
+  const directlyLinked = (a: WorkingTask, b: WorkingTask): boolean =>
+    a.deps.has(b.id) || b.deps.has(a.id);
+
+  const unitIds = [...new Set(working.map((w) => w.unitId))];
+  for (const unitId of unitIds) {
+    const unitName = unitById.get(unitId)?.name ?? unitId;
+
+    // Pass 1: same target path or same source file shards (never hurts parallelism)
+    // Pass 2: directly dependent serial sibling tasks in the same unit (shortens critical path)
+    // Pass 3: pack remaining independent small tasks ONLY while unit task count exceeds parallelFloor
+    for (const pass of [1, 2, 3] as const) {
+      let mergedAny = true;
+      while (mergedAny) {
+        mergedAny = false;
+        const unitTasks = working
+          .filter((w) => w.unitId === unitId)
+          .sort((a, b) => (a.chunk.estimatedLines - b.chunk.estimatedLines) || cmp(a.id, b.id));
+
+        if (pass === 3 && unitTasks.length <= parallelFloorCap) {
+          break;
+        }
+
+        for (let i = 0; i < unitTasks.length && !mergedAny; i++) {
+          const a = unitTasks[i]!;
+          if (pass === 3 && a.chunk.estimatedLines >= smallThreshold) continue;
+
+          for (let j = i + 1; j < unitTasks.length; j++) {
+            const b = unitTasks[j]!;
+            if (pass === 1 && !sharesPathOrSource(a, b)) continue;
+            if (pass === 2 && !directlyLinked(a, b)) continue;
+            if (!canPair(a, b)) continue;
+
+            // Keep deterministic earlier ID
+            const [keep, absorb] = cmp(a.id, b.id) <= 0 ? [a, b] : [b, a];
+            mergeWorkingTasks(keep, absorb, working, depsView, unitName);
+            mergedAny = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Re-number surviving task IDs cleanly per unit and remap deps
+  const oldToNew = new Map<string, string>();
+  const counters = new Map<string, number>();
+  for (const w of working) {
+    const idx = (counters.get(w.unitId) ?? 0) + 1;
+    counters.set(w.unitId, idx);
+    oldToNew.set(w.id, `${w.unitId}-t${String(idx).padStart(2, '0')}`);
+  }
+  depsView.clear();
+  for (const w of working) {
+    w.id = oldToNew.get(w.id)!;
+    const remapped = new Set<string>();
+    for (const d of w.deps) {
+      const mapped = oldToNew.get(d);
+      if (mapped && mapped !== w.id) remapped.add(mapped);
+    }
+    w.deps = remapped;
+    depsView.set(w.id, w.deps);
+  }
+}
+
 /**
  * Stage 2 post-skeleton task freezer.
  * Projects tasks onto real target paths, guarantees disjoint `ownedPaths[]` or
@@ -500,8 +682,10 @@ export function freezeExecutablePlan(
   skeletonInventory: SkeletonInventory,
   options: FreezePlanOptions = {},
 ): FreezePlanResult {
-  const maxLines = options.maxLinesPerTask ?? DEFAULT_MAX_LINES;
+  const maxLines = options.maxLinesPerTask ?? spec.pipeline.maxLinesPerTask ?? DEFAULT_MAX_LINES;
   const minLines = options.minLinesPerTask ?? DEFAULT_MIN_LINES;
+  const shouldCoalesce = options.coalesceSmallTasks ?? spec.pipeline.coalesceSmallTasks ?? true;
+  const maxFilesPerTask = options.maxFilesPerTask ?? DEFAULT_MAX_FILES_PER_TASK;
   const pack = resolveLanguageMetadata(spec.target.language, spec.languages);
   const barrels = new Set(pack.unitRootBarrels.map(norm));
 
@@ -555,6 +739,7 @@ export function freezeExecutablePlan(
             symbols: spSyms,
             ownedPaths: [norm(sp.targetPath)],
             estimatedLines: Math.max(sp.endLine - sp.startLine + 1, estimateLines(spSyms)),
+            explicitSplit: true,
           });
         });
       } else if (estimateLines(syms) > maxLines && syms.length > 1) {
@@ -605,8 +790,23 @@ export function freezeExecutablePlan(
     if (a && b && a !== b) addAcyclicDep(a, b);
   }
 
-  // Serialize any tasks sharing an owned target path.
-  const ownersByTarget = new Map<string, typeof working>();
+  // Coalesce fragmented small tasks within each compilation unit while preserving
+  // DAG acyclicity, unit boundaries, explicit splits, and maxLinesPerTask bounds.
+  if (shouldCoalesce) {
+    const parallelFloorCap = Math.max(1, spec.agents.concurrency);
+    coalesceUnitTasks(working, depsView, unitById, maxLines, minLines, maxFilesPerTask, parallelFloorCap);
+  }
+
+  const postCoalesceById = new Map(working.map((w) => [w.id, w]));
+  const addPostCoalesceAcyclicDep = (from: string, to: string): boolean => {
+    if (from === to || canReach(to, from, depsView)) return false;
+    if ((unitRank.get(postCoalesceById.get(to)!.unitId) ?? 0) > (unitRank.get(postCoalesceById.get(from)!.unitId) ?? 0)) return false;
+    depsView.get(from)!.add(to);
+    return true;
+  };
+
+  // Serialize any remaining tasks sharing an owned target path.
+  const ownersByTarget = new Map<string, WorkingTask[]>();
   for (const w of working) for (const p of w.chunk.ownedPaths) pushMap(ownersByTarget, p, w);
   const sharedPaths = new Set<string>();
   for (const [p, owners] of ownersByTarget) {
@@ -618,7 +818,7 @@ export function freezeExecutablePlan(
       return ((unitRank.get(a.unitId) ?? 0) - (unitRank.get(b.unitId) ?? 0)) || cmp(a.id, b.id);
     });
     for (let i = 1; i < ordered.length; i++) {
-      if (addAcyclicDep(ordered[i]!.id, ordered[i - 1]!.id)) {
+      if (addPostCoalesceAcyclicDep(ordered[i]!.id, ordered[i - 1]!.id)) {
         ordered[i]!.sequentialAfter.add(ordered[i - 1]!.id);
       }
     }

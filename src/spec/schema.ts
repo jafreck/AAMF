@@ -285,6 +285,8 @@ export type AgentsSpec = z.infer<typeof AgentsSpecSchema>;
 export const PipelineSpecSchema = z.object({
   stateDir: z.string().min(1).default('.aamf'),
   skipContractsForTrivial: z.boolean().default(true),
+  maxLinesPerTask: z.number().int().min(50).default(1500),
+  coalesceSmallTasks: z.boolean().default(true),
   polish: z.object({
     enabled: z.boolean().default(false),
   }).strict().prefault({}),
