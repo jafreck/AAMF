@@ -281,6 +281,8 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
       readOnlyPaths: [],
     });
     expect(linuxOffline).toContain('--unshare-all');
+    expect(linuxOffline).toContain('--unshare-user');
+    expect(linuxOffline).toContain('--disable-userns');
     expect(linuxOffline).not.toContain('--share-net');
 
     const linuxOnline = buildLinuxBwrapArgs({

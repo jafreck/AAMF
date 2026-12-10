@@ -360,6 +360,7 @@ export function buildLinuxBwrapArgs(input: {
 }): string[] {
   const args: string[] = [
     '--unshare-all',
+    '--unshare-user',
     '--disable-userns',
     '--die-with-parent',
     '--new-session',

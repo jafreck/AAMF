@@ -178,7 +178,7 @@ async function cloneDirCow(src: string, dest: string): Promise<boolean> {
     if (process.platform === 'linux') {
       await execFileAsync(
         '/bin/cp',
-        ['--reflink=always', '-RP', '--preserve=timestamps', `${src}/.`, dest],
+        ['--reflink=auto', '-RP', '--preserve=timestamps', `${src}/.`, dest],
         { timeout: 30_000 },
       );
       return true;
