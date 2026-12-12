@@ -11,6 +11,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import pLimit from 'p-limit';
 import { RateLimitGate } from '@cadre-dev/framework/runtime';
 import {
   InvocationRecordSchema,
@@ -198,6 +199,7 @@ export class AgentLauncher {
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly nowFn: () => number;
   private readonly idGenerator: () => string;
+  private readonly concurrencyLimit: ReturnType<typeof pLimit>;
 
   constructor(options: AgentLauncherOptions) {
     this.spec = options.spec;
@@ -217,12 +219,92 @@ export class AgentLauncher {
     this.baseTransportBackoffMs = options.baseTransportBackoffMs ?? 1_000;
     this.maxTransportBackoffMs = options.maxTransportBackoffMs ?? 30_000;
     this.idGenerator = options.idGenerator ?? (() => randomUUID());
+    this.concurrencyLimit = pLimit(Math.max(1, options.spec.agents.concurrency));
+  }
+
+  private async emitInvocationRecord<R extends AgentRole>(
+    req: LaunchAgentRequest<R>,
+    model: ResolvedModel,
+    semanticAttempt: number,
+    metrics: {
+      readonly inputTokens: number;
+      readonly cachedTokens: number;
+      readonly cacheWriteTokens: number;
+      readonly outputTokens: number;
+      readonly durationMs: number;
+      readonly transportRetries: number;
+    },
+    status: InvocationStatus,
+    error?: string,
+  ): Promise<InvocationRecord> {
+    const cost = this.costEstimator.estimate(
+      model.model,
+      metrics.inputTokens,
+      metrics.outputTokens,
+      metrics.cachedTokens,
+      metrics.cacheWriteTokens > 0 ? metrics.cacheWriteTokens : undefined,
+    );
+    const record: InvocationRecord = InvocationRecordSchema.parse({
+      id: this.idGenerator(),
+      generation: req.generation,
+      stage: req.stage,
+      role: req.role,
+      ...(req.taskId !== undefined ? { taskId: req.taskId } : {}),
+      ...(req.unitId !== undefined ? { unitId: req.unitId } : {}),
+      model: model.model,
+      attempt: semanticAttempt,
+      inputTokens: metrics.inputTokens,
+      cachedTokens: metrics.cachedTokens,
+      outputTokens: metrics.outputTokens,
+      costUsd: cost.total,
+      durationMs: metrics.durationMs,
+      transportRetries: metrics.transportRetries,
+      status,
+      ...(error !== undefined ? { error } : {}),
+      createdAt: new Date(this.nowFn()).toISOString(),
+    });
+    await this.onInvocation?.(record);
+    return record;
+  }
+
+  private async emitCancelledResult<R extends AgentRole>(
+    req: LaunchAgentRequest<R>,
+    model: ResolvedModel,
+    semanticAttempt: number,
+  ): Promise<LaunchAgentResult<R>> {
+    const error = 'Agent invocation cancelled';
+    const invocation = await this.emitInvocationRecord(
+      req,
+      model,
+      semanticAttempt,
+      {
+        inputTokens: 0,
+        cachedTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        durationMs: 0,
+        transportRetries: 0,
+      },
+      'cancelled',
+      error,
+    );
+    return {
+      ok: false,
+      role: req.role,
+      errorKind: 'cancelled',
+      error,
+      rawText: '',
+      model,
+      invocation,
+      transportRetries: 0,
+    };
   }
 
   /**
    * Execute a single role invocation inside `sandbox.exec` (`online-agent`),
-   * handling transient transport/rate-limit retries transparently without
-   * mutating the caller's semantic `attempt` count.
+   * bounded by the global `agents.concurrency` semaphore and handling transient
+   * transport/rate-limit retries transparently without mutating the caller's
+   * semantic `attempt` count.
    */
   async launch<R extends AgentRole>(
     req: LaunchAgentRequest<R>,
@@ -235,6 +317,24 @@ export class AgentLauncher {
       ...(req.retryKind !== undefined ? { retryKind: req.retryKind } : {}),
     });
 
+    if (req.signal?.aborted) {
+      return this.emitCancelledResult(req, model, semanticAttempt);
+    }
+
+    return this.concurrencyLimit(async () => {
+      if (req.signal?.aborted) {
+        return this.emitCancelledResult(req, model, semanticAttempt);
+      }
+      return this.executeLaunch(req, roleDef, model, semanticAttempt);
+    });
+  }
+
+  private async executeLaunch<R extends AgentRole>(
+    req: LaunchAgentRequest<R>,
+    roleDef: ReturnType<typeof getRoleDefinition>,
+    model: ResolvedModel,
+    semanticAttempt: number,
+  ): Promise<LaunchAgentResult<R>> {
     let activePrompt = req.prompt;
     let cmdSpec = this.backend.buildCommand({
       role: req.role,
@@ -409,39 +509,25 @@ export class AgentLauncher {
       break;
     }
 
-    const emitRecord = async (
+    const emitRecord = (
       status: InvocationStatus,
       error?: string,
-    ): Promise<InvocationRecord> => {
-      const cost = this.costEstimator.estimate(
-        model.model,
-        totalInputTokens,
-        totalOutputTokens,
-        totalCachedTokens,
-        totalCacheWriteTokens > 0 ? totalCacheWriteTokens : undefined,
-      );
-      const record: InvocationRecord = InvocationRecordSchema.parse({
-        id: this.idGenerator(),
-        generation: req.generation,
-        stage: req.stage,
-        role: req.role,
-        ...(req.taskId !== undefined ? { taskId: req.taskId } : {}),
-        ...(req.unitId !== undefined ? { unitId: req.unitId } : {}),
-        model: model.model,
-        attempt: semanticAttempt,
-        inputTokens: totalInputTokens,
-        cachedTokens: totalCachedTokens,
-        outputTokens: totalOutputTokens,
-        costUsd: cost.total,
-        durationMs: totalDurationMs,
-        transportRetries,
+    ): Promise<InvocationRecord> =>
+      this.emitInvocationRecord(
+        req,
+        model,
+        semanticAttempt,
+        {
+          inputTokens: totalInputTokens,
+          cachedTokens: totalCachedTokens,
+          cacheWriteTokens: totalCacheWriteTokens,
+          outputTokens: totalOutputTokens,
+          durationMs: totalDurationMs,
+          transportRetries,
+        },
         status,
-        ...(error !== undefined ? { error } : {}),
-        createdAt: new Date(this.nowFn()).toISOString(),
-      });
-      await this.onInvocation?.(record);
-      return record;
-    };
+        error,
+      );
 
     if (failureKind !== undefined) {
       const status: InvocationStatus = failureKind === 'cancelled' ? 'cancelled' : 'failed';

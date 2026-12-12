@@ -790,4 +790,409 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       ledger.close();
     }
   });
+
+  it('runs multi-shard Unit Gate audits concurrently (bounded by agents.concurrency) with deterministic ascending shard fan-in', async () => {
+    const root = await makeTempDir('parallel-audit-shards');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'parallel-shards-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+    });
+
+    let activeAuditors = 0;
+    let maxConcurrentAuditors = 0;
+    let enteredShards = 0;
+    const completionOrder: number[] = [];
+
+    let releaseAllEntered!: () => void;
+    const allEntered = new Promise<void>((r) => {
+      releaseAllEntered = r;
+    });
+    let markShard3Done!: () => void;
+    const shard3Done = new Promise<void>((r) => {
+      markShard3Done = r;
+    });
+    let markShard2Done!: () => void;
+    const shard2Done = new Promise<void>((r) => {
+      markShard2Done = r;
+    });
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-parallel-shards',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'single large unit',
+            outputFiles: [],
+            units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          // Author 14 files in crates/core/src/ (plus lib.rs = 15 files -> 3 shards at DEFAULT_MAX_FILES_PER_SHARD = 6)
+          const implementedFiles: string[] = [];
+          for (let i = 1; i <= 14; i++) {
+            const rel = `crates/core/src/mod_${String(i).padStart(2, '0')}.rs`;
+            await writeTargetFile(req.cwd, rel, `pub fn f_${i}(x: i32) -> i32 { x + ${i} }\n`);
+            implementedFiles.push(rel);
+          }
+          await writeTargetFile(req.cwd, 'crates/core/src/lib.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+          implementedFiles.push('crates/core/src/lib.rs');
+          return {
+            status: 'completed',
+            summary: 'authored 15 files',
+            taskId: req.taskId,
+            implementedFiles,
+            testFiles: ['crates/core/src/lib.rs'],
+            dischargedPlaceholders: [],
+          };
+        }
+        if (req.role === 'auditor') {
+          const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
+          const shardNum = match ? Number(match[1]) : 1;
+
+          activeAuditors += 1;
+          maxConcurrentAuditors = Math.max(maxConcurrentAuditors, activeAuditors);
+          enteredShards += 1;
+          if (enteredShards === 3) releaseAllEntered();
+          await Promise.race([allEntered, new Promise((r) => setTimeout(r, 500))]);
+
+          // Force reverse completion order: shard 3 -> shard 2 -> shard 1
+          if (shardNum === 2) {
+            await Promise.race([shard3Done, new Promise((r) => setTimeout(r, 500))]);
+          } else if (shardNum === 1) {
+            await Promise.race([shard2Done, new Promise((r) => setTimeout(r, 500))]);
+          }
+
+          completionOrder.push(shardNum);
+          activeAuditors -= 1;
+          if (shardNum === 3) markShard3Done();
+          if (shardNum === 2) markShard2Done();
+
+          const fileForShard =
+            shardNum === 1
+              ? 'crates/core/src/mod_01.rs'
+              : shardNum === 2
+                ? 'crates/core/src/mod_07.rs'
+                : 'crates/core/src/mod_14.rs';
+          return {
+            status: 'completed',
+            summary: `shard ${shardNum} verified`,
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: [fileForShard], checkedSymbols: ['core_fn'] },
+            findings: [
+              {
+                id: `note:shard-${shardNum}`,
+                severity: 'minor',
+                category: 'style',
+                message: `minor observation from shard ${shardNum}`,
+                filePath: fileForShard,
+              },
+            ],
+          };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }),
+    });
+
+    const res = await rt.run({ until: 'unit:core' });
+    expect(res.status).toBe('completed');
+    expect(maxConcurrentAuditors).toBeGreaterThanOrEqual(2);
+    expect(maxConcurrentAuditors).toBeLessThanOrEqual(spec.agents.concurrency);
+    expect(completionOrder).toEqual([3, 2, 1]);
+
+    const cert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
+    expect(cert?.status).toBe('certified');
+    const shardChecks = (cert?.checks ?? []).filter((c) => c.gateName.startsWith('unit-audit:core:shard-'));
+    expect(shardChecks.map((c) => c.gateName)).toEqual([
+      'unit-audit:core:shard-1',
+      'unit-audit:core:shard-2',
+      'unit-audit:core:shard-3',
+    ]);
+    expect(shardChecks.flatMap((c) => c.findings.map((f) => f.id))).toEqual([
+      'note:shard-1',
+      'note:shard-2',
+      'note:shard-3',
+    ]);
+  });
+
+  it('preserves deterministic order, causal re-audit filtering, and !launched.ok frozenQueue handling across concurrent audit shards', async () => {
+    const root = await makeTempDir('parallel-audit-reaudit-err');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'parallel-reaudit-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+    });
+
+    let resolverPromptSeen = '';
+    let activeReauditShards = 0;
+    let maxConcurrentReauditShards = 0;
+    let reauditEntered = 0;
+    let releaseReaudit!: () => void;
+    const bothReauditEntered = new Promise<void>((r) => {
+      releaseReaudit = r;
+    });
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-parallel-reaudit',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      sandbox: {
+        confined: true,
+        async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
+          if (req.profile === 'online-agent' && req.command === 'mock-agent') {
+            const [role, taskId, , attemptStr] = req.args ?? [];
+            const attempt = Number(attemptStr ?? '1');
+            const prompt = req.stdin ?? '';
+
+            if (role === 'architect') {
+              return {
+                exitCode: 0,
+                stdout: `\`\`\`aamf-json\n${JSON.stringify({
+                  status: 'completed',
+                  summary: 'single large unit',
+                  outputFiles: [],
+                  units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+                  patterns: '# Patterns',
+                  boundaryContracts: [],
+                  ownershipSketch: {},
+                  risks: [],
+                })}\n\`\`\``,
+                stderr: '',
+                durationMs: 5,
+                timedOut: false,
+              };
+            }
+
+            if (role === 'implementer') {
+              const implementedFiles: string[] = [];
+              for (let i = 1; i <= 14; i++) {
+                const rel = `crates/core/src/mod_${String(i).padStart(2, '0')}.rs`;
+                await writeTargetFile(req.cwd, rel, `pub fn f_${i}(x: i32) -> i32 { x + ${i} }\n`);
+                implementedFiles.push(rel);
+              }
+              await writeTargetFile(req.cwd, 'crates/core/src/lib.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              implementedFiles.push('crates/core/src/lib.rs');
+              return {
+                exitCode: 0,
+                stdout: `\`\`\`aamf-json\n${JSON.stringify({
+                  status: 'completed',
+                  summary: 'authored 15 files',
+                  taskId,
+                  implementedFiles,
+                  testFiles: ['crates/core/src/lib.rs'],
+                  dischargedPlaceholders: [],
+                })}\n\`\`\``,
+                stderr: '',
+                durationMs: 5,
+                timedOut: false,
+              };
+            }
+
+            if (role === 'resolver') {
+              resolverPromptSeen = prompt;
+              await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', '// fixed shard 1\npub fn f_1(x: i32) -> i32 { x + 1 }\n');
+              await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', '// fixed shard 3\npub fn f_14(x: i32) -> i32 { x + 14 }\n');
+              return {
+                exitCode: 0,
+                stdout: `\`\`\`aamf-json\n${JSON.stringify({
+                  status: 'completed',
+                  summary: 'fixed shard 1 and shard 3',
+                  resolvedFindingIds: ['parity:shard1:bug', 'parity:shard3:bug'],
+                  unresolvedFindingIds: [],
+                  modifiedFiles: ['crates/core/src/mod_01.rs', 'crates/core/src/mod_14.rs'],
+                })}\n\`\`\``,
+                stderr: '',
+                durationMs: 5,
+                timedOut: false,
+              };
+            }
+
+            if (role === 'auditor') {
+              const match = prompt.match(/\((\d+)\/(\d+)\)/);
+              const shardNum = match ? Number(match[1]) : 1;
+
+              // Sweep 1: shard 3 finishes faster than shard 1; both report major bugs, shard 2 passes
+              if (attempt === 1) {
+                if (shardNum === 1) {
+                  await new Promise((r) => setTimeout(r, 30));
+                  return {
+                    exitCode: 0,
+                    stdout: `\`\`\`aamf-json\n${JSON.stringify({
+                      status: 'completed',
+                      summary: 'shard 1 bug',
+                      outputFiles: [],
+                      passed: false,
+                      coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
+                      findings: [
+                        {
+                          id: 'parity:shard1:bug',
+                          severity: 'major',
+                          category: 'parity',
+                          message: 'bug in shard 1',
+                          filePath: 'crates/core/src/mod_01.rs',
+                        },
+                      ],
+                    })}\n\`\`\``,
+                    stderr: '',
+                    durationMs: 30,
+                    timedOut: false,
+                  };
+                }
+                if (shardNum === 3) {
+                  return {
+                    exitCode: 0,
+                    stdout: `\`\`\`aamf-json\n${JSON.stringify({
+                      status: 'completed',
+                      summary: 'shard 3 bug',
+                      outputFiles: [],
+                      passed: false,
+                      coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
+                      findings: [
+                        {
+                          id: 'parity:shard3:bug',
+                          severity: 'major',
+                          category: 'parity',
+                          message: 'bug in shard 3',
+                          filePath: 'crates/core/src/mod_14.rs',
+                        },
+                      ],
+                    })}\n\`\`\``,
+                    stderr: '',
+                    durationMs: 5,
+                    timedOut: false,
+                  };
+                }
+                return {
+                  exitCode: 0,
+                  stdout: `\`\`\`aamf-json\n${JSON.stringify({
+                    status: 'completed',
+                    summary: 'shard 2 ok',
+                    outputFiles: [],
+                    passed: true,
+                    coverage: { checkedFiles: ['crates/core/src/mod_07.rs'], checkedSymbols: ['f_7'] },
+                    findings: [],
+                  })}\n\`\`\``,
+                  stderr: '',
+                  durationMs: 5,
+                  timedOut: false,
+                };
+              }
+
+              // Re-audit (attempt === 2): shards 1 and 3 run concurrently.
+              // Shard 1 fails to launch (!launched.ok); Shard 3 passes + emits unlinked noise dropped by causal filter.
+              activeReauditShards += 1;
+              maxConcurrentReauditShards = Math.max(maxConcurrentReauditShards, activeReauditShards);
+              reauditEntered += 1;
+              if (reauditEntered === 2) releaseReaudit();
+              await Promise.race([bothReauditEntered, new Promise((r) => setTimeout(r, 500))]);
+              activeReauditShards -= 1;
+
+              if (shardNum === 1) {
+                return {
+                  exitCode: 1,
+                  stdout: '',
+                  stderr: 'CLI crashed during concurrent shard-1 re-audit',
+                  durationMs: 10,
+                  timedOut: false,
+                };
+              }
+              return {
+                exitCode: 0,
+                stdout: `\`\`\`aamf-json\n${JSON.stringify({
+                  status: 'completed',
+                  summary: 'shard 3 re-audit resolved',
+                  outputFiles: [],
+                  passed: false,
+                  coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
+                  findings: [
+                    {
+                      id: 'unlinked:preexisting:noise',
+                      severity: 'major',
+                      category: 'style',
+                      message: 'unlinked pre-existing finding without causedByChange',
+                      filePath: 'crates/core/src/mod_13.rs',
+                    },
+                  ],
+                })}\n\`\`\``,
+                stderr: '',
+                durationMs: 5,
+                timedOut: false,
+              };
+            }
+          }
+
+          if (req.command.includes('test')) {
+            return {
+              exitCode: 0,
+              stdout: 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n',
+              stderr: '',
+              durationMs: 2,
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 2, timedOut: false };
+        },
+      },
+    });
+
+    const res = await rt.run({ until: 'unit:core' });
+    expect(res.status).toBe('completed');
+    // Resolver received Sweep 1 findings in deterministic ascending shard order (shard 1 before shard 3)
+    const idx1 = resolverPromptSeen.indexOf('parity:shard1:bug');
+    const idx3 = resolverPromptSeen.indexOf('parity:shard3:bug');
+    expect(idx1).toBeGreaterThan(-1);
+    expect(idx3).toBeGreaterThan(idx1);
+
+    // Re-audit ran matching shards (1 & 3) concurrently
+    expect(maxConcurrentReauditShards).toBe(2);
+
+    const cert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
+    // Shard 1 !launched.ok preserved frozenQueue -> provisional (never falsely certified)
+    expect(cert?.status).toBe('provisional');
+    expect(cert?.openAuditDebt?.map((f) => f.id)).toEqual(['parity:shard1:bug', 'parity:shard3:bug']);
+
+    // Re-audit gate results appear in deterministic ascending shard order; unlinked noise was filtered out of shard 3
+    const reauditChecks = (cert?.checks ?? []).filter((c) => c.gateName.startsWith('unit-audit:core:shard-'));
+    expect(reauditChecks.map((c) => c.gateName)).toEqual([
+      'unit-audit:core:shard-1',
+      'unit-audit:core:shard-3',
+    ]);
+    expect(reauditChecks[0]?.passed).toBe(false);
+    expect(reauditChecks[1]?.passed).toBe(true);
+    expect(reauditChecks[1]?.findings).toEqual([]);
+  });
 });

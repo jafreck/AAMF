@@ -1310,63 +1310,111 @@ async function runShardedUnitAuditSweep(
     }
   }
 
-  for (const shard of shardsToRun) {
-    const auditStart = Date.now();
-    const extraSections: Record<string, string> = {
-      'Unit Gate Scope': [
-        `Audit compilation unit "${unit.id}" (${unit.name}) at \`${unit.targetPath}\` — shard ${shard.label} on pinned tree ${treeOid}.`,
-        `Inspect ONLY files inside \`${unit.targetPath}\` (assigned shard files: ${shard.files.join(', ') || unit.targetPath}).`,
-        isReaudit
-          ? 'Re-audit ONLY the frozen finding queue F_0 below. Report a new finding ONLY if you provide a concrete `causedByChange` referencing a file/symbol modified by the resolver.'
-          : 'Sweep 1: report EVERY genuine critical/major defect in this shard together in one complete batch.',
-      ].join('\n'),
-    };
-    if (isReaudit) {
-      extraSections['Prior Unit Gate Audit Findings (Frozen Queue F_0)'] = (options.frozenQueue ?? [])
-        .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
-        .join('\n');
-    }
+  if (shardsToRun.length > 1) {
+    ctx.logger.info(
+      `Stage 3 unit "${unit.id}" running ${shardsToRun.length} audit shard(s) concurrently`,
+    );
+  }
 
-    const prompt = await ctx.promptAssembler.assemble({
-      role: 'auditor',
-      unitId: unit.id,
-      taskContext: {
-        targetFiles: shard.files.length > 0 ? [...shard.files] : [unit.targetPath],
-        obligations: ctx.obligationLedger.list({ unitId: unit.id, status: 'open' }),
-        extraSections,
-      },
-    });
+  // Snapshot open obligations once before parallel fan-out so every shard sees
+  // an identical read-only obligation view during the sweep.
+  const openUnitObligations = ctx.obligationLedger.list({ unitId: unit.id, status: 'open' });
 
-    const launched = await ctx.launcher.launch({
-      role: 'auditor',
-      stage: 'stage3',
-      generation,
-      prompt,
-      cwd: worktreePath,
-      readOnlyDirs: [worktreePath, ctx.spec.source.path],
-      unitId: unit.id,
-      attempt,
-      mcpServers: ctx.getMcpServers(),
-      signal: ctx.signal,
-    });
+  // Phase 1: Parallel read-only fan-out across shards on the shared pinned worktree.
+  // Concurrency is bounded globally by AgentLauncher's deadlock-free semaphore.
+  const shardOutcomes = await Promise.all(
+    shardsToRun.map(async (shard) => {
+      const gateName = shards.length === 1
+        ? `unit-audit:${unit.id}`
+        : `unit-audit:${unit.id}:shard-${shard.shardIndex + 1}`;
+      const auditStart = Date.now();
 
-    const gateName = shards.length === 1 ? `unit-audit:${unit.id}` : `unit-audit:${unit.id}:shard-${shard.shardIndex + 1}`;
+      if (ctx.signal?.aborted) {
+        return {
+          shard,
+          gateName,
+          launched: undefined,
+          abortedError: 'Audit shard cancelled',
+          durationMs: Date.now() - auditStart,
+        };
+      }
 
+      const extraSections: Record<string, string> = {
+        'Unit Gate Scope': [
+          `Audit compilation unit "${unit.id}" (${unit.name}) at \`${unit.targetPath}\` — shard ${shard.label} on pinned tree ${treeOid}.`,
+          `Inspect ONLY files inside \`${unit.targetPath}\` (assigned shard files: ${shard.files.join(', ') || unit.targetPath}).`,
+          isReaudit
+            ? 'Re-audit ONLY the frozen finding queue F_0 below. Report a new finding ONLY if you provide a concrete `causedByChange` referencing a file/symbol modified by the resolver.'
+            : 'Sweep 1: report EVERY genuine critical/major defect in this shard together in one complete batch.',
+        ].join('\n'),
+      };
+      if (isReaudit) {
+        extraSections['Prior Unit Gate Audit Findings (Frozen Queue F_0)'] = (options.frozenQueue ?? [])
+          .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
+          .join('\n');
+      }
+
+      const prompt = await ctx.promptAssembler.assemble({
+        role: 'auditor',
+        unitId: unit.id,
+        taskContext: {
+          targetFiles: shard.files.length > 0 ? [...shard.files] : [unit.targetPath],
+          obligations: openUnitObligations,
+          extraSections,
+        },
+      });
+
+      if (ctx.signal?.aborted) {
+        return {
+          shard,
+          gateName,
+          launched: undefined,
+          abortedError: 'Audit shard cancelled',
+          durationMs: Date.now() - auditStart,
+        };
+      }
+
+      const launched = await ctx.launcher.launch({
+        role: 'auditor',
+        stage: 'stage3',
+        generation,
+        prompt,
+        cwd: worktreePath,
+        readOnlyDirs: [worktreePath, ctx.spec.source.path],
+        unitId: unit.id,
+        attempt,
+        mcpServers: ctx.getMcpServers(),
+        signal: ctx.signal,
+      });
+
+      return {
+        shard,
+        gateName,
+        launched,
+        abortedError: undefined,
+        durationMs: Date.now() - auditStart,
+      };
+    }),
+  );
+
+  // Phase 2: Sequential deterministic fan-in in ascending shardIndex order.
+  for (const { gateName, launched, abortedError, durationMs } of shardOutcomes) {
     // Issue 1: Never pass !launched.ok audit-error through filterCausalReauditFindings;
-    // treat launch failure as a hard audit failure preserving frozenQueue as unresolved!
-    if (!launched.ok) {
+    // treat launch failure or cancellation as a hard audit failure preserving frozenQueue as unresolved!
+    if (!launched || !launched.ok) {
+      const errMessage = launched ? launched.error : (abortedError ?? 'Audit shard cancelled');
       const errFinding: GateFinding = {
         id: `${gateName}:error`,
         severity: 'critical',
         category: 'audit-error',
-        message: launched.error,
+        message: errMessage,
       };
       const failedResult: GateResult = {
         gateName,
         tier: 2,
         passed: false,
         treeOid,
-        durationMs: Date.now() - auditStart,
+        durationMs,
         findings: [errFinding],
         evidence: { gateKind: 'semantic-audit', status: 'failed' },
       };
@@ -1391,7 +1439,7 @@ async function runShardedUnitAuditSweep(
       gateName,
       2,
       treeOid,
-      Date.now() - auditStart,
+      durationMs,
       launched.output,
     );
 
@@ -1581,7 +1629,8 @@ async function runUnitGateOnBranch(input: {
   let sweep1 = await runShardedUnitAuditSweep(ctx, plan, unit, worktreePath, activeTreeOid, 1);
   // Skip resolver and retry sweep once on transient non-code audit-error (e.g. provider refusal)
   if (
-    sweep1.inUnitBlockingFindings.length > 0
+    !ctx.signal?.aborted
+    && sweep1.inUnitBlockingFindings.length > 0
     && sweep1.inUnitBlockingFindings.every((f) => f.category === 'audit-error')
   ) {
     ctx.logger.warn(
