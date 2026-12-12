@@ -815,4 +815,176 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       textContent: 'raw markdown output',
     });
   });
+
+  it('enforces global agents.concurrency cap across concurrent launch() calls and cancels pre-aborted or queued-aborted signals without spawning', async () => {
+    const spec = makeSpec({ runtime: 'copilot', concurrency: 2 });
+    const prompt = await makePrompt('auditor');
+
+    let inFlight = 0;
+    let maxConcurrentInFlight = 0;
+    let execCalls = 0;
+    const invocations: InvocationRecord[] = [];
+
+    const makeOkStdout = (idx: number): string =>
+      [
+        JSON.stringify({
+          type: 'assistant.message',
+          data: {
+            messageId: `msg-${idx}`,
+            content: [
+              '```aamf-json',
+              JSON.stringify({
+                status: 'completed',
+                summary: `shard ${idx} ok`,
+                passed: true,
+                coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['run'] },
+                findings: [],
+              }),
+              '```',
+            ].join('\n'),
+          },
+        }),
+        JSON.stringify({
+          type: 'result',
+          exitCode: 0,
+          usage: { inputTokens: 100, cachedInputTokens: 50, outputTokens: 20 },
+        }),
+      ].join('\n');
+
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      exec: vi.fn(async (): Promise<SandboxExecResult> => {
+        execCalls += 1;
+        const callIdx = execCalls;
+        inFlight += 1;
+        maxConcurrentInFlight = Math.max(maxConcurrentInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        inFlight -= 1;
+        return {
+          exitCode: 0,
+          stdout: makeOkStdout(callIdx),
+          stderr: '',
+          durationMs: 25,
+          timedOut: false,
+        };
+      }),
+    };
+
+    const launcher = new AgentLauncher({
+      spec,
+      sandbox,
+      onInvocation: (rec) => {
+        invocations.push(rec);
+      },
+    });
+
+    // 1. Fire 6 concurrent launches under concurrency=2: peak in-flight must equal 2
+    const results = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        launcher.launch({
+          role: 'auditor',
+          stage: 'stage3',
+          generation: 1,
+          prompt,
+          cwd: '/work/target',
+          unitId: `unit-${i}`,
+          attempt: 1,
+        }),
+      ),
+    );
+
+    expect(results.every((r) => r.ok)).toBe(true);
+    expect(execCalls).toBe(6);
+    expect(maxConcurrentInFlight).toBe(2);
+    expect(invocations).toHaveLength(6);
+
+    // 2. Pre-aborted signal returns cancelled without invoking sandbox.exec
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preAbortRes = await launcher.launch({
+      role: 'auditor',
+      stage: 'stage3',
+      generation: 1,
+      prompt,
+      cwd: '/work/target',
+      unitId: 'pre-aborted',
+      signal: preAborted.signal,
+    });
+    expect(preAbortRes.ok).toBe(false);
+    if (!preAbortRes.ok) {
+      expect(preAbortRes.errorKind).toBe('cancelled');
+      expect(preAbortRes.invocation.status).toBe('cancelled');
+    }
+    expect(execCalls).toBe(6);
+    expect(invocations).toHaveLength(7);
+
+    // 3. Signal aborted while queued behind occupied semaphore slots skips sandbox.exec
+    let releaseHold!: () => void;
+    const hold = new Promise<void>((r) => {
+      releaseHold = r;
+    });
+    let heldCount = 0;
+    let bothHeld!: () => void;
+    const bothHeldPromise = new Promise<void>((r) => {
+      bothHeld = r;
+    });
+
+    const queuedSandboxExec = vi.fn(async (): Promise<SandboxExecResult> => {
+      heldCount += 1;
+      if (heldCount === 2) bothHeld();
+      await hold;
+      return {
+        exitCode: 0,
+        stdout: makeOkStdout(heldCount),
+        stderr: '',
+        durationMs: 10,
+        timedOut: false,
+      };
+    });
+    const queuedLauncher = new AgentLauncher({
+      spec,
+      sandbox: { confined: true, exec: queuedSandboxExec },
+    });
+
+    const slot1 = queuedLauncher.launch({
+      role: 'auditor',
+      stage: 'stage3',
+      generation: 1,
+      prompt,
+      cwd: '/work/target',
+      unitId: 'slot-1',
+    });
+    const slot2 = queuedLauncher.launch({
+      role: 'auditor',
+      stage: 'stage3',
+      generation: 1,
+      prompt,
+      cwd: '/work/target',
+      unitId: 'slot-2',
+    });
+    await bothHeldPromise;
+
+    const queuedAbort = new AbortController();
+    const slot3 = queuedLauncher.launch({
+      role: 'auditor',
+      stage: 'stage3',
+      generation: 1,
+      prompt,
+      cwd: '/work/target',
+      unitId: 'queued-aborted',
+      signal: queuedAbort.signal,
+    });
+    queuedAbort.abort();
+    releaseHold();
+
+    const [r1, r2, r3] = await Promise.all([slot1, slot2, slot3]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(r3.ok).toBe(false);
+    if (!r3.ok) {
+      expect(r3.errorKind).toBe('cancelled');
+      expect(r3.invocation.status).toBe('cancelled');
+    }
+    expect(queuedSandboxExec).toHaveBeenCalledTimes(2);
+  });
 });
