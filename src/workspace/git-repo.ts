@@ -9,12 +9,13 @@
  */
 
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readlink, realpath, rm } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import {
   PromotionReceiptSchema,
+  UnitWipStateSchema,
   type AuthoredDelta,
   type GateResult,
   type PromotionKind,
@@ -23,6 +24,7 @@ import {
   type SafePointKind,
   type SafePointRecord,
   type UnitCertificate,
+  type UnitWipState,
 } from '../spec/contracts.js';
 import { ensureDir } from '../util/fs.js';
 import type { RunLedger } from './run-ledger.js';
@@ -31,6 +33,8 @@ const execFileAsync = promisify(execFile);
 
 const RECEIPT_BEGIN = '---AAMF-RECEIPT-BEGIN---';
 const RECEIPT_END = '---AAMF-RECEIPT-END---';
+const UNIT_WIP_BEGIN = '---AAMF-UNIT-WIP-BEGIN---';
+const UNIT_WIP_END = '---AAMF-UNIT-WIP-END---';
 const ZERO_OID_SHA1 = '0'.repeat(40);
 const MAX_GIT_BUFFER = 64 * 1024 * 1024;
 
@@ -174,6 +178,16 @@ function sanitizeRefSegment(raw: string): string {
   return cleaned.length > 0 ? cleaned : 'attempt';
 }
 
+/**
+ * Injective ref-safe encoding so distinct unit IDs that sanitize identically
+ * (e.g., `a/b` vs `a_b`) never collide under `unit-wip/`.
+ */
+function encodeRefSegment(raw: string): string {
+  const prefix = sanitizeRefSegment(raw).slice(0, 48);
+  const digest = createHash('sha256').update(raw).digest('hex').slice(0, 12);
+  return `${prefix}-${digest}`;
+}
+
 function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) => {
     if (v && typeof v === 'object' && !Array.isArray(v)) {
@@ -208,6 +222,35 @@ function extractReceiptFromMessage(commitOid: string, message: string): Promotio
     throw new ReceiptValidationError(commitOid, `malformed JSON: ${(err as Error).message}`);
   }
   const checked = PromotionReceiptSchema.safeParse(parsed);
+  if (!checked.success) {
+    throw new ReceiptValidationError(commitOid, checked.error.message);
+  }
+  return checked.data;
+}
+
+function formatUnitWipCommitMessage(subject: string, state: UnitWipState): string {
+  const firstLine = subject.replace(/[\r\n]+/g, ' ').trim() || `aamf: unit-wip ${state.unitId}`;
+  return `${firstLine}\n\n${UNIT_WIP_BEGIN}\n${canonicalJson(state)}\n${UNIT_WIP_END}\n`;
+}
+
+function extractUnitWipFromMessage(commitOid: string, message: string): UnitWipState {
+  const startIdx = message.indexOf(UNIT_WIP_BEGIN);
+  if (startIdx === -1) {
+    throw new ReceiptValidationError(commitOid, 'missing AAMF unit WIP begin marker');
+  }
+  const afterBegin = startIdx + UNIT_WIP_BEGIN.length;
+  const endIdx = message.indexOf(UNIT_WIP_END, afterBegin);
+  if (endIdx === -1) {
+    throw new ReceiptValidationError(commitOid, 'missing AAMF unit WIP end marker');
+  }
+  const jsonText = message.slice(afterBegin, endIdx).trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch (err) {
+    throw new ReceiptValidationError(commitOid, `malformed unit WIP JSON: ${(err as Error).message}`);
+  }
+  const checked = UnitWipStateSchema.safeParse(parsed);
   if (!checked.success) {
     throw new ReceiptValidationError(commitOid, checked.error.message);
   }
@@ -267,6 +310,11 @@ export class GitWorkspaceRepo {
 
   attemptRef(taskId: string): string {
     return `refs/aamf/runs/${this.runId}/attempts/${sanitizeRefSegment(taskId)}`;
+  }
+
+  /** Generation-scoped, collision-free GC-safe ref for an in-flight unit WIP branch. */
+  unitWipRef(unitId: string, generation: number): string {
+    return `refs/aamf/runs/${this.runId}/gen-${generation}/unit-wip/${encodeRefSegment(unitId)}`;
   }
 
   /**
@@ -760,6 +808,108 @@ export class GitWorkspaceRepo {
   }
 
   /**
+   * Atomically persist a unit's WIP checkpoint tree and validated state under
+   * its generation-scoped ref (`refs/aamf/runs/<runId>/gen-<G>/unit-wip/<encoded>`).
+   * Uses Git CAS against `expectedOldCommit` (`''` for initial creation) so
+   * concurrent or out-of-order writers fail closed.
+   */
+  async saveUnitWip(input: {
+    readonly state: UnitWipState;
+    readonly treeOid: string;
+    readonly expectedOldCommit?: string;
+    readonly parentCommits?: readonly string[];
+    readonly subject?: string;
+  }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }> {
+    await this.ensureRepository();
+    const validated = UnitWipStateSchema.parse(input.state);
+    if (validated.runId !== this.runId) {
+      throw new Error(`Unit WIP runId mismatch: expected ${this.runId}, got ${validated.runId}`);
+    }
+    const ref = this.unitWipRef(validated.unitId, validated.generation);
+    const parents = input.parentCommits !== undefined
+      ? [...input.parentCommits]
+      : input.expectedOldCommit && input.expectedOldCommit.length > 0
+        ? [input.expectedOldCommit]
+        : [validated.forkCommit];
+    const message = formatUnitWipCommitMessage(
+      input.subject ?? `aamf: unit-wip ${validated.unitId} (${validated.completedTaskIds.length} verified)`,
+      validated,
+    );
+    const commitOid = await this.commitTree(input.treeOid, parents, message, validated.updatedAt);
+    if (input.expectedOldCommit !== undefined) {
+      await this.updateRefCas(ref, commitOid, input.expectedOldCommit);
+    } else {
+      await this.runGit(['update-ref', ref, commitOid]);
+    }
+    return { commitOid, treeOid: input.treeOid, state: validated };
+  }
+
+  /**
+   * Load and validate a unit's generation-scoped WIP checkpoint from Git.
+   * Returns `undefined` when absent or when validation fails (fail-safe fallback).
+   */
+  async loadUnitWip(
+    unitId: string,
+    expected: { readonly generation: number; readonly planHash: string },
+  ): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState } | undefined> {
+    await this.ensureRepository();
+    const ref = this.unitWipRef(unitId, expected.generation);
+    const commitOid = await this.getRef(ref);
+    if (!commitOid) return undefined;
+    try {
+      const message = await this.runGit(['show', '-s', '--format=%B', commitOid]);
+      const state = extractUnitWipFromMessage(commitOid, message);
+      if (
+        state.runId !== this.runId
+        || state.generation !== expected.generation
+        || state.planHash !== expected.planHash
+        || state.unitId !== unitId
+      ) {
+        return undefined;
+      }
+      const forkTree = await this.getCommitTree(state.forkCommit);
+      if (forkTree !== state.forkTreeOid) {
+        return undefined;
+      }
+      const integrationTip = await this.getRef(this.integrationRef);
+      if (integrationTip && !(await this.isAncestor(state.forkCommit, integrationTip))) {
+        return undefined;
+      }
+      const treeOid = await this.getCommitTree(commitOid);
+      return { commitOid, treeOid, state };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Delete a unit's generation-scoped WIP ref, if present (optionally CAS-fenced). */
+  async clearUnitWip(unitId: string, generation: number, expectedOldCommit?: string): Promise<void> {
+    await this.ensureRepository();
+    const ref = this.unitWipRef(unitId, generation);
+    if (expectedOldCommit !== undefined) {
+      if (expectedOldCommit.length === 0) return;
+      await this.runGit(['update-ref', '-d', ref, expectedOldCommit]).catch(() => undefined);
+      return;
+    }
+    const existing = await this.getRef(ref);
+    if (!existing) return;
+    await this.runGit(['update-ref', '-d', ref, existing]).catch(() => undefined);
+  }
+
+  /** Delete all generation-scoped unit WIP refs for this run (e.g., on rewind). */
+  async clearAllUnitWipRefs(): Promise<void> {
+    await this.ensureRepository();
+    const prefix = `refs/aamf/runs/${this.runId}`;
+    const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
+    if (!raw) return;
+    for (const ref of raw.split('\n')) {
+      const trimmed = ref.trim();
+      if (!trimmed || !/\/gen-\d+\/unit-wip\//.test(trimmed)) continue;
+      await this.runGit(['update-ref', '-d', trimmed]).catch(() => undefined);
+    }
+  }
+
+  /**
    * Rewind the integration line to a recorded safe point:
    * 1. Validates safe point exists in both SQLite and Git refs.
    * 2. Bumps SQLite generation FIRST so any delayed workers from the previous
@@ -814,6 +964,7 @@ export class GitWorkspaceRepo {
     });
 
     await this.clearAllAttemptRefs();
+    await this.clearAllUnitWipRefs();
     await this.resetUnitAndCertRefsForSafePoint(safePoint.unitCerts);
 
     return {
