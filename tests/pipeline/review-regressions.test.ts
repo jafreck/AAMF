@@ -1647,4 +1647,128 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(m1Attempt2SawCleanLib).toBe(true);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'wide')?.status).toBe('certified');
   });
+
+  it('Resumed task hydration snapshots onto fresh checkpointTreeOid so retry rollback never deletes newer sibling units', async () => {
+    const root = await makeTempDir('hydrate-fresh-checkpoint');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int a_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int b_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'hydrate-fresh-base-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/a.c', symbol: 'a_fn' },
+      { path: 'src/b.c', symbol: 'b_fn' },
+    ]);
+
+    // Run 1: unit `b` fails and pins its authoredTree BEFORE unit `a` finishes certifying onto integration
+    let bShouldFailBuild = true;
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-hydrate-fresh-base',
+      sourceIndexService,
+      backend: new MockAdapter(),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              json: {
+                status: 'completed',
+                summary: '2 parallel units',
+                outputFiles: [],
+                units: [
+                  { id: 'ua', name: 'Unit A', targetPath: 'crates/ua', sourceFiles: ['src/a.c'], dependsOn: [] },
+                  { id: 'ub', name: 'Unit B', targetPath: 'crates/ub', sourceFiles: ['src/b.c'], dependsOn: [] },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              },
+            };
+          }
+          if (req.role === 'implementer') {
+            const uid = req.unitId!;
+            const stem = uid === 'ua' ? 'a' : 'b';
+            if (uid === 'ua') {
+              await new Promise((r) => setTimeout(r, 80));
+            }
+            await writeTargetFile(req.cwd, `crates/${uid}/src/${stem}.rs`, `// ${uid.toUpperCase()}_RUN1\npub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+            return { json: { status: 'completed', summary: uid, taskId: req.taskId, implementedFiles: [`crates/${uid}/src/${stem}.rs`], testFiles: [`crates/${uid}/src/${stem}.rs`], dischargedPlaceholders: [] } };
+          }
+          if (req.role === 'auditor') {
+            const uid = req.unitId!;
+            const stem = uid === 'ua' ? 'a' : 'b';
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${stem}.rs`], checkedSymbols: [`${stem}_fn`] }, findings: [] } };
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+        },
+        async (execReq) => {
+          if (bShouldFailBuild && execReq.command.includes('mock-build -p ub')) {
+            return { exitCode: 1, stdout: '', stderr: 'simulated ub build failure', durationMs: 2, timedOut: false };
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    await expect(rt1.run({ until: 'verified' })).rejects.toThrow();
+
+    // Run 2 (resume): `ua` is already certified on integration; `ub` hydrates its stale pre-ua attempt tree.
+    // On attempt 1, `ub` submits a rejected apiChangeRequest triggering rollback to lastValidAttemptTreeOid.
+    // Attempt 2 MUST still see `crates/ua/src/a.rs` intact and succeed without pathViolation!
+    bShouldFailBuild = false;
+    let ubResumeAttempts = 0;
+    let ubAttempt2SawUaFile = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-hydrate-fresh-base',
+      sourceIndexService,
+      backend: new MockAdapter(),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'implementer' && req.unitId === 'ub') {
+          ubResumeAttempts += 1;
+          if (ubResumeAttempts === 1) {
+            return {
+              json: {
+                status: 'needs-review',
+                summary: 'invalid downstream api change request',
+                taskId: req.taskId,
+                implementedFiles: [],
+                testFiles: [],
+                dischargedPlaceholders: [],
+                apiChangeRequest: { targetUnit: 'ua', kind: 'additive', reason: 'not an ancestor', proposedApi: 'pub fn x()' },
+              },
+            };
+          }
+          ubAttempt2SawUaFile = await readFile(join(req.cwd, 'crates/ua/src/a.rs'), 'utf-8').then(() => true, () => false);
+          await writeTargetFile(req.cwd, 'crates/ub/src/b.rs', '// UB_FIXED\npub fn b_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+          return { json: { status: 'completed', summary: 'ub fixed', taskId: req.taskId, implementedFiles: ['crates/ub/src/b.rs'], testFiles: ['crates/ub/src/b.rs'], dischargedPlaceholders: [] } };
+        }
+        if (req.role === 'auditor') {
+          const uid = req.unitId!;
+          const stem = uid === 'ua' ? 'a' : 'b';
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${stem}.rs`], checkedSymbols: [`${stem}_fn`] }, findings: [] } };
+        }
+        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+      }),
+    });
+
+    const resumed = await rt2.resume({ until: 'verified' });
+    expect(resumed.status).toBe('completed');
+    expect(ubResumeAttempts).toBe(2);
+    expect(ubAttempt2SawUaFile).toBe(true);
+  });
 });

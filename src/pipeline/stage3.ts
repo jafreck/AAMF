@@ -375,7 +375,14 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         priorAttemptFiles.push(relPath);
       }
       if (priorAttemptFiles.length > 0) {
-        lastValidAttemptTreeOid = latestAttempt.authoredTree;
+        // Snapshot the hydrated worktree onto the current checkpointTreeOid so
+        // retry rollbacks and re-audit diffs preserve newer sibling/upstream
+        // unit files merged after the failed attempt was originally pinned.
+        const hydratedTreeOid = await ctx.gitRepo.writeTreeFromDir(
+          worktreePath,
+          ctx.excludeMatcher,
+        );
+        lastValidAttemptTreeOid = hydratedTreeOid;
         const diag = latestAttempt.diagnostic;
         const reason =
           typeof diag?.['reason'] === 'string' && diag['reason'].length > 0
@@ -399,13 +406,13 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           : [];
         if (rawFrozen.length > 0) {
           frozenTaskAuditQueue = rawFrozen;
-          lastAuditedTreeOid = latestAttempt.authoredTree;
+          lastAuditedTreeOid = hydratedTreeOid;
         } else if (reason.includes(`task-audit:${task.id}`) && rawFindings.length > 0) {
           frozenTaskAuditQueue = rawFindings.filter(
             (f) => f.severity === 'critical' || f.severity === 'major',
           );
           if (frozenTaskAuditQueue.length === 0) frozenTaskAuditQueue = rawFindings;
-          lastAuditedTreeOid = latestAttempt.authoredTree;
+          lastAuditedTreeOid = hydratedTreeOid;
         }
         diagnosticPack = {
           attempt: 1,
