@@ -371,6 +371,45 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(finalLedgerSnap!.tasksFailed).toBe(1);
     expect(finalLedgerSnap!.units.find((u) => u.unitId === 'app')?.status).toBe('failed');
 
+    // When progress.json exists alongside run.db with empty safePoints, ledger enriches safePoints + provisional cert
+    const provCert: UnitCertificate = {
+      unitId: 'core',
+      generation: 0,
+      planHash: plan.planHash,
+      treeOid: 'b'.repeat(40),
+      commitOid: 'a'.repeat(40),
+      status: 'provisional',
+      unitVersion: 1,
+      dependencyVersions: {},
+      evidenceClass: 'unit-tests-only',
+      prerequisiteContracts: {},
+      checks: [],
+      certifiedAt: '2026-12-12T10:05:00.000Z',
+    };
+    const ledger3 = new RunLedger(join(ledgerDir, 'run.db'));
+    try {
+      ledger3.upsertUnit(0, {
+        unitId: 'core',
+        targetPath: 'crates/core',
+        status: 'provisional',
+        certCommit: provCert.commitOid,
+        certTree: provCert.treeOid,
+        cert: provCert,
+      });
+    } finally {
+      ledger3.close();
+    }
+    await writeJson(join(ledgerDir, 'progress.json'), {
+      ...createWaitingSnapshot('ledger-proj'),
+      units: [{ unitId: 'core', name: 'Core Library', dependsOn: [], status: 'certified', totalTasks: 1, completedTasks: 1 }],
+      unitsTotal: 1,
+      unitsCertified: 1,
+    });
+    const enriched = await loadSnapshotFromStateDir(ledgerDir, 'ledger-proj');
+    expect(enriched!.safePoints.length).toBeGreaterThanOrEqual(2);
+    expect(enriched!.unitsProvisional).toBe(1);
+    expect(enriched!.unitsCertified).toBe(0);
+
     // Stage inference for Stage 0 (init), Stage 1 (plan), Stage 2 (skeleton)
     const earlyDir = await makeTempDir('ledger-early-stages');
     const earlyLedger = new RunLedger(join(earlyDir, 'run.db'));

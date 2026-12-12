@@ -339,6 +339,49 @@ function synthesizeSnapshotFromLedger(
   }
 }
 
+function enrichSnapshotFromLedger(
+  snapshot: ProgressSnapshot,
+  dbPath: string,
+): ProgressSnapshot {
+  const ledger = new RunLedger(dbPath);
+  try {
+    const safePoints =
+      snapshot.safePoints.length > 0
+        ? snapshot.safePoints
+        : ledger.listSafePoints().map((sp) => ({
+          name: sp.name,
+          kind: sp.kind,
+          recordedAt: sp.createdAt,
+        }));
+
+    const ledgerUnits = new Map(ledger.listUnits().map((u) => [u.unitId, u]));
+    let unitsCertified = 0;
+    let unitsProvisional = 0;
+    const units: UnitProgressEntry[] = snapshot.units.map((u) => {
+      const row = ledgerUnits.get(u.unitId);
+      const status: UnitProgressStatus =
+        u.status === 'certified' && row?.cert?.status === 'provisional'
+          ? 'provisional'
+          : u.status;
+      if (status === 'certified') unitsCertified += 1;
+      else if (status === 'provisional') unitsProvisional += 1;
+      return status === u.status ? u : { ...u, status };
+    });
+
+    return {
+      ...snapshot,
+      safePoints,
+      units,
+      unitsCertified,
+      unitsProvisional,
+    };
+  } catch {
+    return snapshot;
+  } finally {
+    ledger.close();
+  }
+}
+
 /**
  * Load the latest `ProgressSnapshot` from an AAMF state directory, preferring
  * `<stateDir>/progress.json` (kept in sync with `progress.md` and
@@ -351,17 +394,21 @@ export async function loadSnapshotFromStateDir(
   const resolvedDir = resolve(stateDir);
   const plan = await readOptionalFrozenPlan(resolvedDir);
   const progressJsonPath = join(resolvedDir, 'progress.json');
+  const dbPath = join(resolvedDir, 'run.db');
 
   if (await fileExists(progressJsonPath)) {
     try {
       const raw = await readJson<ProgressSnapshot>(progressJsonPath);
-      return normalizeSnapshotWithPlan(raw, plan);
+      const normalized = normalizeSnapshotWithPlan(raw, plan);
+      if (await fileExists(dbPath)) {
+        return enrichSnapshotFromLedger(normalized, dbPath);
+      }
+      return normalized;
     } catch {
       // Transient partial read during atomic rename — fall through to retry/ledger
     }
   }
 
-  const dbPath = join(resolvedDir, 'run.db');
   if (await fileExists(dbPath)) {
     try {
       return synthesizeSnapshotFromLedger(dbPath, fallbackProjectName, plan);

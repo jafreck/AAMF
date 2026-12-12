@@ -245,6 +245,7 @@ export interface GraphEdge {
   readonly from: string;
   readonly to: string;
   readonly state: EdgeVisualState;
+  readonly transitive?: boolean;
   readonly x1: number;
   readonly y1: number;
   readonly x2: number;
@@ -568,6 +569,50 @@ function layoutLayeredDag(
   };
 }
 
+function computeTransitiveEdges(
+  positioned: ReadonlyMap<string, PositionedItem>,
+): ReadonlySet<string> {
+  // Compute full reachability (ancestors) per node via memoized DFS
+  const ancestors = new Map<string, Set<string>>();
+  const visiting = new Set<string>();
+  const getAncestors = (id: string): Set<string> => {
+    const cached = ancestors.get(id);
+    if (cached) return cached;
+    if (visiting.has(id)) return new Set();
+    visiting.add(id);
+    const set = new Set<string>();
+    const node = positioned.get(id);
+    for (const dep of node?.dependsOn ?? []) {
+      set.add(dep);
+      for (const anc of getAncestors(dep)) {
+        set.add(anc);
+      }
+    }
+    visiting.delete(id);
+    ancestors.set(id, set);
+    return set;
+  };
+
+  for (const id of positioned.keys()) {
+    getAncestors(id);
+  }
+
+  const transitive = new Set<string>();
+  for (const node of positioned.values()) {
+    for (const depId of node.dependsOn) {
+      // Edge depId -> node.id is transitive iff another direct dep of node.id
+      // already has depId as an ancestor.
+      const redundant = node.dependsOn.some(
+        (other) => other !== depId && (ancestors.get(other)?.has(depId) ?? false),
+      );
+      if (redundant) {
+        transitive.add(`${depId}->${node.id}`);
+      }
+    }
+  }
+  return transitive;
+}
+
 function resolveTaskEdgeState(fromState: TaskVisualState, toState: TaskVisualState): EdgeVisualState {
   if (fromState === 'failed' || fromState === 'blocked' || toState === 'blocked') return 'blocked';
   if (toState === 'running') return 'active';
@@ -636,6 +681,7 @@ export function computeTaskGraphLayout(
     });
   }
 
+  const transitiveEdges = computeTransitiveEdges(laidOut.positioned);
   const edges: GraphEdge[] = [];
   for (const node of nodes) {
     const toPos = laidOut.positioned.get(node.id)!;
@@ -644,11 +690,13 @@ export function computeTaskGraphLayout(
       if (!fromPos) continue;
       const fromState = effectiveStates.get(depId) ?? 'pending';
       const geom = buildEdgePath(fromPos, toPos, fromPos.row + toPos.row);
+      const id = `${depId}->${node.id}`;
       edges.push({
-        id: `${depId}->${node.id}`,
+        id,
         from: depId,
         to: node.id,
         state: resolveTaskEdgeState(fromState, node.state),
+        ...(transitiveEdges.has(id) ? { transitive: true } : {}),
         ...geom,
       });
     }
@@ -709,6 +757,7 @@ export function computeUnitGraphLayout(
     });
   }
 
+  const transitiveUnitEdges = computeTransitiveEdges(laidOut.positioned);
   const edges: GraphEdge[] = [];
   for (const node of nodes) {
     const toPos = laidOut.positioned.get(node.id)!;
@@ -717,11 +766,13 @@ export function computeUnitGraphLayout(
       const fromUnit = unitById.get(depId);
       if (!fromPos || !fromUnit) continue;
       const geom = buildEdgePath(fromPos, toPos, fromPos.row + toPos.row);
+      const id = `${depId}->${node.id}`;
       edges.push({
-        id: `${depId}->${node.id}`,
+        id,
         from: depId,
         to: node.id,
         state: resolveUnitEdgeState(fromUnit.status, node.state),
+        ...(transitiveUnitEdges.has(id) ? { transitive: true } : {}),
         ...geom,
       });
     }

@@ -128,14 +128,16 @@ describe('observability/graph-layout', () => {
       expect(edge.x2).toBe(dst.x);
     }
 
-    // Long skip edge core-types -> cli-main spans 3 columns
+    // Long skip edge core-types -> cli-main spans 3 columns and is flagged transitive
     const skipEdge = layout.edges.find((e) => e.from === 'core-types' && e.to === 'cli-main');
     expect(skipEdge).toBeDefined();
     expect(skipEdge!.state).toBe('blocked');
+    expect(skipEdge!.transitive).toBe(true);
     expect(skipEdge!.path).toMatch(/^M \d+/);
 
     const activeEdge = layout.edges.find((e) => e.from === 'core-io' && e.to === 'codec-enc');
     expect(activeEdge?.state).toBe('active');
+    expect(activeEdge?.transitive).toBeUndefined();
     const satisfiedEdge = layout.edges.find((e) => e.from === 'core-types' && e.to === 'core-io');
     expect(satisfiedEdge?.state).toBe('satisfied');
   });

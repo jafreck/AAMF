@@ -488,21 +488,22 @@ export function renderMigrationVisualizerHtml(
     }
     .canvas-wrap {
       position: relative;
+      min-width: 0;
       overflow: hidden;
       background-color: #09101f;
       background-image: radial-gradient(#1e293b 1px, transparent 1px);
       background-size: 22px 22px;
       cursor: grab;
-      min-height: 460px;
+      min-height: 520px;
     }
     .canvas-wrap.dragging { cursor: grabbing; }
     .canvas-stage {
-      transform-origin: 0 0;
-      display: inline-block;
-      min-width: 100%;
-      min-height: 100%;
+      width: 100%;
+      height: 100%;
+      position: relative;
     }
-    .dag-svg { display: block; user-select: none; }
+    .dag-svg { display: block; width: 100%; height: 100%; user-select: none; }
+    .dag-edge-hidden { display: none; }
     .dag-node { cursor: pointer; transition: opacity 0.15s ease; }
     .dag-node:hover .dag-node-bg { filter: brightness(1.18); stroke-width: 2.3; }
     .dag-node.selected .dag-node-bg { stroke: #f8fafc; stroke-width: 2.6; filter: drop-shadow(0 0 8px rgba(248,250,252,0.28)); }
@@ -636,11 +637,13 @@ export function renderMigrationVisualizerHtml(
       <input class="ctrl-input" id="search-input" type="search" placeholder="Search task or unit…" aria-label="Search tasks or units" />
     </div>
     <div class="controls-group">
+      <button type="button" class="ctrl-btn active" id="toggle-transitive" title="Hide redundant transitive dependency edges for readability">Direct edges</button>
+      <button type="button" class="ctrl-btn" id="zoom-active" title="Center on running, ready, or failed nodes">Focus Active</button>
       <button type="button" class="ctrl-btn" id="zoom-out" title="Zoom out">−</button>
       <span class="pill pill-mono" id="zoom-readout">100%</span>
       <button type="button" class="ctrl-btn" id="zoom-in" title="Zoom in">+</button>
-      <button type="button" class="ctrl-btn" id="zoom-fit">Fit</button>
-      <button type="button" class="ctrl-btn" id="zoom-reset">Reset</button>
+      <button type="button" class="ctrl-btn" id="zoom-fit" title="Fit entire graph in view">Fit All</button>
+      <button type="button" class="ctrl-btn" id="zoom-reset">100%</button>
     </div>
   </section>
 
@@ -669,6 +672,7 @@ export function renderMigrationVisualizerHtml(
     let unitFilter = '';
     let searchQuery = '';
     let selectedId = null;
+    let hideTransitive = true;
     let scale = 1;
     let panX = 0;
     let panY = 0;
@@ -715,20 +719,76 @@ export function renderMigrationVisualizerHtml(
     }
 
     function applyTransform() {
-      canvasStage.style.transform = 'translate(' + panX + 'px,' + panY + 'px) scale(' + scale + ')';
+      const vp = $('dag-viewport');
+      if (vp) {
+        vp.setAttribute('transform', 'translate(' + panX + ',' + panY + ') scale(' + scale + ')');
+      }
       $('zoom-readout').textContent = Math.round(scale * 100) + '%';
+    }
+
+    function fitNodes(nodes, minScale, maxScale) {
+      if (!nodes || nodes.length === 0) return;
+      const rect = canvasWrap.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const n of nodes) {
+        if (n.x < minX) minX = n.x;
+        if (n.y < minY) minY = n.y;
+        if (n.x + n.width > maxX) maxX = n.x + n.width;
+        if (n.y + n.height > maxY) maxY = n.y + n.height;
+      }
+      const bw = Math.max(1, maxX - minX);
+      const bh = Math.max(1, maxY - minY);
+      const pad = 32;
+      const s = Math.min(maxScale, (rect.width - pad * 2) / bw, (rect.height - pad * 2) / bh);
+      scale = Math.max(minScale, Math.min(maxScale, s));
+      panX = Math.round((rect.width - bw * scale) / 2 - minX * scale);
+      panY = Math.round((rect.height - bh * scale) / 2 - minY * scale);
+      applyTransform();
     }
 
     function fitToView() {
       const layout = activeLayout();
       if (!layout || layout.nodes.length === 0) return;
+      fitNodes(layout.nodes, 0.03, 1.1);
+    }
+
+    function focusActive() {
+      const layout = activeLayout();
+      if (!layout || layout.nodes.length === 0) return;
+      const activeStates = new Set(['running', 'in-progress', 'failed', 'ready']);
+      let targets = layout.nodes.filter((n) => activeStates.has(n.state));
+      if (targets.length === 0) {
+        targets = layout.nodes.filter((n) => n.column <= 2);
+      }
+      if (targets.length === 0) targets = layout.nodes;
+      // Include immediate neighbors of active targets for left-to-right context
+      const byId = new Map(layout.nodes.map((n) => [n.id, n]));
+      const expanded = new Map(targets.map((n) => [n.id, n]));
+      for (const n of targets) {
+        for (const d of n.dependsOn) {
+          const dep = byId.get(d);
+          if (dep && n.column - dep.column <= 2) expanded.set(dep.id, dep);
+        }
+        for (const d of n.dependents) {
+          const dep = byId.get(d);
+          if (dep && dep.column - n.column <= 2) expanded.set(dep.id, dep);
+        }
+      }
+      fitNodes(Array.from(expanded.values()), 0.32, 1.0);
+    }
+
+    function initialFit() {
+      const layout = activeLayout();
+      if (!layout || layout.nodes.length === 0) return;
       const rect = canvasWrap.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const s = Math.min(1.1, (rect.width - 24) / layout.width, (rect.height - 24) / layout.height);
-      scale = Math.max(0.2, Math.min(1.5, s));
-      panX = Math.max(12, Math.round((rect.width - layout.width * scale) / 2));
-      panY = Math.max(12, Math.round((rect.height - layout.height * scale) / 2));
-      applyTransform();
+      const fullScale = Math.min((rect.width - 48) / layout.width, (rect.height - 48) / layout.height);
+      if (fullScale < 0.25) {
+        focusActive();
+      } else {
+        fitToView();
+      }
     }
 
     function collectChain(layout, rootId) {
@@ -764,8 +824,9 @@ export function renderMigrationVisualizerHtml(
       const edges = layout.edges.map((e) => {
         const col = CONFIG.edgeColors[e.state] || '#475569';
         const dash = e.state === 'active' ? ' stroke-dasharray="6 4"' : e.state === 'blocked' ? ' stroke-dasharray="4 4"' : '';
-        const cls = e.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge';
-        return '<path class="' + cls + '" data-edge-from="' + esc(e.from) + '" data-edge-to="' + esc(e.to) + '" data-edge-state="' + e.state + '" d="' + e.path + '" fill="none" stroke="' + col + '" stroke-width="' + (e.state === 'active' ? '2.2' : '1.75') + '"' + dash + ' marker-end="url(#' + prefix + '-arrow-' + e.state + ')" />';
+        const hiddenCls = hideTransitive && e.transitive ? ' dag-edge-hidden' : '';
+        const cls = (e.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge') + hiddenCls;
+        return '<path class="' + cls + '" data-edge-from="' + esc(e.from) + '" data-edge-to="' + esc(e.to) + '" data-edge-state="' + e.state + '" data-transitive="' + (e.transitive ? '1' : '0') + '" d="' + e.path + '" fill="none" stroke="' + col + '" stroke-width="' + (e.state === 'active' ? '2.2' : '1.75') + '"' + dash + ' marker-end="url(#' + prefix + '-arrow-' + e.state + ')" />';
       }).join('');
       const styles = activeStyles();
       const nodes = layout.nodes.map((n) => {
@@ -802,10 +863,12 @@ export function renderMigrationVisualizerHtml(
           + '<text x="15" y="74" font-size="10.5" fill="#cbd5e1">' + n.completedTasks + '/' + n.totalTasks + ' tasks (' + pct + '%)</text>'
           + '</g>';
       }).join('');
-      return '<svg class="dag-svg" id="dag-svg" xmlns="http://www.w3.org/2000/svg" width="' + layout.width + '" height="' + layout.height + '" viewBox="0 0 ' + layout.width + ' ' + layout.height + '">'
+      return '<svg class="dag-svg" id="dag-svg" xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">'
         + '<defs>' + markers + '</defs>'
+        + '<g id="dag-viewport" transform="translate(' + panX + ',' + panY + ') scale(' + scale + ')">'
         + '<g class="dag-edges">' + edges + '</g>'
         + '<g class="dag-nodes">' + nodes + '</g>'
+        + '</g>'
         + '</svg>';
     }
 
@@ -834,7 +897,10 @@ export function renderMigrationVisualizerHtml(
       canvasStage.querySelectorAll('.dag-edge').forEach((el) => {
         const from = el.getAttribute('data-edge-from');
         const to = el.getAttribute('data-edge-to');
+        const isTrans = el.getAttribute('data-transitive') === '1';
         const both = visible.has(from) && visible.has(to);
+        const directSelected = selectedId && (from === selectedId || to === selectedId);
+        el.classList.toggle('dag-edge-hidden', hideTransitive && isTrans && !directSelected);
         el.classList.toggle('dimmed', filtering && !both);
         el.classList.toggle('highlighted', Boolean(chain && both));
       });
@@ -973,11 +1039,21 @@ export function renderMigrationVisualizerHtml(
       uf.style.display = mode === 'tasks' ? '' : 'none';
 
       renderLegend();
+      const transBtn = $('toggle-transitive');
+      if (transBtn) {
+        const transCount = activeLayout().edges.filter((e) => e.transitive).length;
+        transBtn.style.display = transCount > 0 ? '' : 'none';
+        transBtn.classList.toggle('tab-btn', true);
+        transBtn.classList.toggle('active', hideTransitive);
+        transBtn.textContent = hideTransitive
+          ? 'Direct edges (' + (activeLayout().edges.length - transCount) + ')'
+          : 'All edges (' + activeLayout().edges.length + ')';
+      }
       canvasStage.innerHTML = renderSvgClient(activeLayout());
       bindNodeEvents();
       if (isFirst || (!hasFittedOnce && activeLayout().nodes.length > 0)) {
         hasFittedOnce = activeLayout().nodes.length > 0;
-        fitToView();
+        initialFit();
       } else {
         applyTransform();
       }
@@ -1008,12 +1084,21 @@ export function renderMigrationVisualizerHtml(
       if (mode === 'units') return;
       mode = 'units'; stateFilter = null; selectedId = null; hasFittedOnce = false; renderAll(true);
     });
-    $('unit-filter').addEventListener('change', (ev) => { unitFilter = ev.target.value; applyHighlights(); });
+    $('unit-filter').addEventListener('change', (ev) => {
+      unitFilter = ev.target.value;
+      applyHighlights();
+      if (unitFilter) {
+        const matching = activeLayout().nodes.filter((n) => n.unitId === unitFilter);
+        if (matching.length > 0) fitNodes(matching, 0.25, 1.0);
+      }
+    });
     $('search-input').addEventListener('input', (ev) => { searchQuery = ev.target.value; applyHighlights(); });
-    $('zoom-in').addEventListener('click', () => { scale = Math.min(2.5, scale * 1.18); applyTransform(); });
-    $('zoom-out').addEventListener('click', () => { scale = Math.max(0.2, scale / 1.18); applyTransform(); });
+    $('toggle-transitive').addEventListener('click', () => { hideTransitive = !hideTransitive; renderAll(false); });
+    $('zoom-active').addEventListener('click', () => { focusActive(); });
+    $('zoom-in').addEventListener('click', () => { scale = Math.min(2.5, scale * 1.22); applyTransform(); });
+    $('zoom-out').addEventListener('click', () => { scale = Math.max(0.03, scale / 1.22); applyTransform(); });
     $('zoom-fit').addEventListener('click', () => { fitToView(); });
-    $('zoom-reset').addEventListener('click', () => { scale = 1; panX = 0; panY = 0; applyTransform(); });
+    $('zoom-reset').addEventListener('click', () => { scale = 1; panX = 16; panY = 16; applyTransform(); });
 
     let dragging = false;
     let startX = 0;
@@ -1043,8 +1128,8 @@ export function renderMigrationVisualizerHtml(
     });
     canvasWrap.addEventListener('wheel', (ev) => {
       ev.preventDefault();
-      const factor = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
-      const next = Math.max(0.2, Math.min(2.5, scale * factor));
+      const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const next = Math.max(0.03, Math.min(2.5, scale * factor));
       const rect = canvasWrap.getBoundingClientRect();
       const mx = ev.clientX - rect.left;
       const my = ev.clientY - rect.top;
