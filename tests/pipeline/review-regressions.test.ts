@@ -37,7 +37,8 @@ import {
   WorktreePool,
 } from '../../src/workspace/index.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
-import { AamfRuntime, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
+import { syncRustModuleTree } from '../../src/languages/rust-module-sync.js';
+import { AamfRuntime, applyDeclarativeWiring, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'v31-review-regressions');
 const createdDirs: string[] = [];
@@ -1353,5 +1354,297 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(matcher('Desktop.ini', false)).toBe(true);
     expect(matcher('crates/core/src/lib.rs', false)).toBe(false);
     expect(matcher('.gitignore', false)).toBe(false);
+  });
+
+  it('applyDeclarativeWiring normalizes nested Rust module paths and syncRustModuleTree skips pub use ... as aliases', async () => {
+    const root = await makeTempDir('rust-nested-wiring-and-alias');
+    await writeTargetFile(root, 'crates/syntax/Cargo.toml', '[package]\nname = "syntax"\nversion = "0.1.0"\nedition = "2021"\n');
+    await writeTargetFile(root, 'crates/syntax/src/lib.rs', 'pub mod existing;\n');
+    await writeTargetFile(root, 'crates/syntax/src/parse/part_01.rs', 'pub fn parse() {}\n');
+    await writeTargetFile(root, 'crates/syntax/src/fts3/mod.rs', 'pub use crate::fts3_eval as part_02;\n');
+    await writeTargetFile(root, 'crates/syntax/src/fts3/part_02.rs', 'pub fn unused() {}\n');
+    await writeTargetFile(root, 'crates/syntax/src/fts3_eval.rs', 'pub fn eval() {}\n');
+
+    await applyDeclarativeWiring(
+      root,
+      { modules: ['parse::part_01', 'fts3/part_02.rs', 'crate::fts3_eval', 'lib'] },
+      { added: [], modified: [], deleted: [] },
+      resolveTargetLanguagePack('rust'),
+      'crates/syntax',
+    );
+    const libAfterWiring = await readFile(join(root, 'crates/syntax/src/lib.rs'), 'utf-8');
+    expect(libAfterWiring).toContain('pub mod parse;');
+    expect(libAfterWiring).toContain('pub mod fts3;');
+    expect(libAfterWiring).toContain('pub mod fts3_eval;');
+    expect(libAfterWiring).not.toContain('::');
+    expect(libAfterWiring).not.toContain('pub mod lib;');
+
+    await syncRustModuleTree(root);
+    const fts3Mod = await readFile(join(root, 'crates/syntax/src/fts3/mod.rs'), 'utf-8');
+    expect(fts3Mod).not.toContain('pub mod part_02;');
+    const parseMod = await readFile(join(root, 'crates/syntax/src/parse/mod.rs'), 'utf-8');
+    expect(parseMod).toContain('pub mod part_01;');
+
+    // Empty and invalid module names are safely ignored
+    await applyDeclarativeWiring(
+      root,
+      { modules: ['', '   ', 'invalid module name', 'crate::'] },
+      { added: [], modified: [], deleted: [] },
+      resolveTargetLanguagePack('rust'),
+      'crates/syntax',
+    );
+    const libUnchanged = await readFile(join(root, 'crates/syntax/src/lib.rs'), 'utf-8');
+    expect(libUnchanged).toBe(libAfterWiring);
+  });
+
+  it('API evolution restores auto-generated Cargo.lock during both maintainer and co-evolution paths', async () => {
+    const root = await makeTempDir('api-evo-cargo-lock');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/dep.c'), 'int dep_fn(int x) { return core_fn(x); }\n');
+    await writeFile(join(sourceDir, 'src/app.c'), 'int app_fn(int x) { return core_fn(x); }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'api-evo-lockfile-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+    });
+
+    let appAttempts = 0;
+    let depCoEvolved = false;
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-api-evo-lockfile',
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/core.c', symbol: 'core_fn' },
+        { path: 'src/dep.c', symbol: 'dep_fn', calls: ['core_fn'] },
+        { path: 'src/app.c', symbol: 'app_fn', calls: ['core_fn'] },
+      ]),
+      backend: new MockAdapter(),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              json: {
+                status: 'completed',
+                summary: '3 units',
+                outputFiles: [],
+                units: [
+                  { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+                  { id: 'dep', name: 'Dep', targetPath: 'crates/dep', sourceFiles: ['src/dep.c'], dependsOn: ['core'] },
+                  { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core', 'dep'] },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              },
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.unitId === 'core') {
+              await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+            }
+            if (req.unitId === 'dep') {
+              await writeTargetFile(req.cwd, 'crates/dep/src/dep.rs', '// DEP_V1\npub fn dep_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'dep', taskId: req.taskId, implementedFiles: ['crates/dep/src/dep.rs'], testFiles: ['crates/dep/src/dep.rs'], dischargedPlaceholders: [] } };
+            }
+            appAttempts += 1;
+            if (appAttempts === 1) {
+              return {
+                json: {
+                  status: 'needs-review',
+                  summary: 'need v2 core_fn',
+                  taskId: req.taskId,
+                  implementedFiles: [],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                  apiChangeRequest: { targetUnit: 'core', kind: 'breaking', reason: 'update core_fn signature', proposedApi: 'pub fn core_fn(x: i32, y: i32) -> i32' },
+                },
+              };
+            }
+            await writeTargetFile(req.cwd, 'crates/app/src/app.rs', 'pub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { json: { status: 'completed', summary: 'app', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
+          }
+          if (req.role === 'resolver' && req.unitId === 'core') {
+            await writeTargetFile(req.cwd, 'Cargo.lock', '# auto-generated by cargo\nversion = 4\n');
+            if (req.prompt.includes('Co-Evolution') || req.prompt.includes('broken')) {
+              depCoEvolved = true;
+              await writeTargetFile(req.cwd, 'crates/dep/src/dep.rs', '// DEP_V2\npub fn dep_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'co-evolved dep', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/dep/src/dep.rs'] } };
+            }
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V2\npub fn core_fn(x: i32, _y: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { json: { status: 'completed', summary: 'updated core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] } };
+          }
+          if (req.role === 'auditor') {
+            const uid = req.unitId!;
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] } };
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+        },
+        async (execReq) => {
+          if (execReq.command.includes('mock-build -p dep') || execReq.command.includes('mock-test -p dep')) {
+            const coreTxt = await readFile(join(execReq.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+            const depTxt = await readFile(join(execReq.cwd, 'crates/dep/src/dep.rs'), 'utf-8').catch(() => '');
+            if (coreTxt.includes('CORE_V2') && depTxt.includes('DEP_V1')) {
+              return { exitCode: 1, stdout: '', stderr: 'error[E0061]: core_fn takes 2 arguments', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:app' });
+    expect(res.status).toBe('completed');
+    expect(depCoEvolved).toBe(true);
+    expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.unitVersion).toBe(2);
+    expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'dep')?.unitVersion).toBe(2);
+    expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'app')?.status).toBe('certified');
+  });
+
+  it('Wide-Unit Step B temporarily wires leaf modules for build/test/audit and restores pure leaf tree before retries and merge', async () => {
+    const root = await makeTempDir('wide-unit-temp-leaf-wiring');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    for (const f of ['m1', 'm2', 'm3']) {
+      await writeFile(join(sourceDir, `src/${f}.c`), `int ${f}_fn(int x) { return x; }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'wide-leaf-temp-wiring-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 2 },
+    });
+
+    let m1AuditCalls = 0;
+    let m1BuildSawWiredLib = false;
+    let m1AuditSawTempWiringAndNotice = false;
+    let m1Attempt2SawCleanLib = false;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-wide-temp-wiring',
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/m1.c', symbol: 'm1_fn', lines: 500 },
+        { path: 'src/m2.c', symbol: 'm2_fn', lines: 500 },
+        { path: 'src/m3.c', symbol: 'm3_fn', lines: 500 },
+      ]),
+      backend: new MockAdapter(),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              json: {
+                status: 'completed',
+                summary: '1 wide unit',
+                outputFiles: [],
+                units: [
+                  { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/m1.c', 'src/m2.c', 'src/m3.c'], dependsOn: [] },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              },
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.taskId?.startsWith('spine:')) {
+              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
+              await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub mod spine;\n');
+              return { json: { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/spine.rs', 'crates/wide/src/lib.rs'], testFiles: [], dischargedPlaceholders: [] } };
+            }
+            if (req.taskId?.startsWith('integrate:')) {
+              return { json: { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] } };
+            }
+            const idx = Number(req.taskId?.slice(-2) ?? '1');
+            const stem = `m${idx}`;
+            const rel = `crates/wide/src/${stem}.rs`;
+            if (stem === 'm1' && req.attempt === 2) {
+              const lib = await readFile(join(req.cwd, 'crates/wide/src/lib.rs'), 'utf-8');
+              m1Attempt2SawCleanLib = !lib.includes('pub mod m1;');
+            }
+            await writeTargetFile(req.cwd, rel, `pub fn ${stem}_fn(x: i32) -> i32 { x + ${req.attempt} }\n#[test] fn t() {}\n`);
+            return {
+              json: {
+                status: 'completed',
+                summary: stem,
+                taskId: req.taskId,
+                implementedFiles: [rel],
+                testFiles: [rel],
+                dischargedPlaceholders: [],
+                wiringDelta: { modules: [stem] },
+              },
+            };
+          }
+          if (req.role === 'auditor') {
+            if (req.taskId?.endsWith('t01')) {
+              m1AuditCalls += 1;
+              const lib = await readFile(join(req.cwd, 'crates/wide/src/lib.rs'), 'utf-8');
+              if (lib.includes('pub mod m1;') && req.prompt.includes('Wide-Unit Leaf Wiring')) {
+                m1AuditSawTempWiringAndNotice = true;
+              }
+              if (m1AuditCalls === 1) {
+                return {
+                  json: {
+                    status: 'completed',
+                    summary: 'retry once',
+                    outputFiles: [],
+                    passed: false,
+                    coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] },
+                    findings: [{ id: 'parity:crates/wide/src/m1.rs:m1_fn', severity: 'major', category: 'parity', message: 'fix m1', filePath: 'crates/wide/src/m1.rs' }],
+                  },
+                };
+              }
+            }
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] }, findings: [] } };
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+        },
+        async (execReq) => {
+          if (execReq.command.includes('mock-build')) {
+            const m1Exists = await readFile(join(execReq.cwd, 'crates/wide/src/m1.rs'), 'utf-8').then(() => true, () => false);
+            if (m1Exists) {
+              const lib = await readFile(join(execReq.cwd, 'crates/wide/src/lib.rs'), 'utf-8').catch(() => '');
+              if (lib.includes('pub mod m1;')) {
+                m1BuildSawWiredLib = true;
+              }
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:wide' });
+    expect(res.status).toBe('completed');
+    expect(m1BuildSawWiredLib).toBe(true);
+    expect(m1AuditSawTempWiringAndNotice).toBe(true);
+    expect(m1Attempt2SawCleanLib).toBe(true);
+    expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'wide')?.status).toBe('certified');
   });
 });

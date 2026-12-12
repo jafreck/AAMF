@@ -119,8 +119,11 @@ function escapeRegExp(value: string): string {
 function hasModuleDeclaration(source: string, ident: string): boolean {
   const bare = ident.startsWith('r#') ? ident.slice(2) : ident;
   const cleaned = stripRustCommentsAndStrings(source);
-  const re = new RegExp(`\\bmod\\s+(?:r#)?${escapeRegExp(bare)}\\s*[;{]`);
-  return re.test(cleaned);
+  const escaped = escapeRegExp(bare);
+  const modRe = new RegExp(`\\bmod\\s+(?:r#)?${escaped}\\s*[;{]`);
+  if (modRe.test(cleaned)) return true;
+  const aliasRe = new RegExp(`\\buse\\b[^;]*\\bas\\s+(?:r#)?${escaped}\\s*[;},]`);
+  return aliasRe.test(cleaned);
 }
 
 async function discoverRustCrateSrcDirs(rootDir: string, out: string[] = []): Promise<string[]> {
