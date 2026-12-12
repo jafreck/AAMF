@@ -2279,7 +2279,10 @@ async function executeUnitBranch(
         .catch(() => undefined);
     }
 
-    ctx.progress.onUnitCertified(unit.id);
+    ctx.progress.onUnitCertified(
+      unit.id,
+      cert.status === 'provisional' ? 'provisional' : 'certified',
+    );
     ctx.logger.info(
       `Stage 3 published unit "${unit.id}@v${unitVersion}" (${cert.status}, evidence=${cert.evidenceClass}, commit=${publish.commitOid.slice(0, 8)})`,
     );
@@ -2393,7 +2396,10 @@ export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
         }
         preCompletedUnitIds.add(unit.id);
         certifiedUnitsMap.set(unit.id, row.cert);
-        ctx.progress.onUnitCertified(unit.id);
+        ctx.progress.onUnitCertified(
+          unit.id,
+          row.cert.status === 'provisional' ? 'provisional' : 'certified',
+        );
       }
     }
   }

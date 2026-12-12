@@ -4,5 +4,8 @@
  * @module observability
  */
 
+export * from './graph-layout.js';
 export * from './progress.js';
 export * from './report.js';
+export * from './visualizer-html.js';
+export * from './visualizer-server.js';

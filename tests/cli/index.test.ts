@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -7,7 +9,10 @@ import {
   formatInspectResult,
   formatPreflightReport,
   isMainModule,
+  parsePort,
+  waitForProcessSignal,
   type CliRuntimeHandle,
+  type CliVisualizerHandle,
 } from '../../src/index.js';
 import type {
   AdoptResult,
@@ -32,6 +37,9 @@ function makeHarness(overrides: {
   runtime?: Partial<CliRuntimeHandle>;
   loadSpec?: (configPath: string) => Promise<MigrationSpec>;
   runPreflight?: (spec: MigrationSpec, options?: { skipIndex?: boolean }) => Promise<PreflightReport>;
+  visualizer?: Partial<CliVisualizerHandle>;
+  openBrowser?: (url: string) => boolean;
+  waitForShutdown?: () => Promise<void>;
 } = {}) {
   const stdoutLines: string[] = [];
   const stderrLines: string[] = [];
@@ -111,11 +119,26 @@ function makeHarness(overrides: {
     }));
 
   const createRuntime = vi.fn(() => runtime);
+  const visualizer: CliVisualizerHandle = {
+    start: vi.fn<CliVisualizerHandle['start']>().mockResolvedValue({
+      host: '127.0.0.1',
+      port: 4173,
+      url: 'http://127.0.0.1:4173',
+    }),
+    close: vi.fn<CliVisualizerHandle['close']>().mockResolvedValue(undefined),
+    ...overrides.visualizer,
+  };
+  const createVisualizer = vi.fn(() => visualizer);
+  const openBrowser = overrides.openBrowser ?? vi.fn(() => true);
+  const waitForShutdown = overrides.waitForShutdown ?? vi.fn(async () => undefined);
 
   const cli = createCli({
     loadSpec,
     runPreflight,
     createRuntime,
+    createVisualizer,
+    openBrowser,
+    waitForShutdown,
     stdout: (line) => stdoutLines.push(line),
     stderr: (line) => stderrLines.push(line),
     exit: (code) => exitCodes.push(code),
@@ -133,14 +156,27 @@ function makeHarness(overrides: {
     });
   }
 
-  return { cli, runtime, loadSpec, runPreflight, createRuntime, stdoutLines, stderrLines, exitCodes };
+  return {
+    cli,
+    runtime,
+    visualizer,
+    loadSpec,
+    runPreflight,
+    createRuntime,
+    createVisualizer,
+    openBrowser,
+    waitForShutdown,
+    stdoutLines,
+    stderrLines,
+    exitCodes,
+  };
 }
 
 describe('AAMF v2 CLI (src/index.ts)', () => {
-  it('lists all 6 v2 commands in help output', () => {
+  it('lists all 7 commands in help output', () => {
     const { cli } = makeHarness();
     const help = cli.helpInformation();
-    for (const cmd of ['preflight', 'run', 'resume', 'retry', 'adopt', 'inspect']) {
+    for (const cmd of ['preflight', 'run', 'resume', 'retry', 'adopt', 'inspect', 'visualize']) {
       expect(help).toContain(cmd);
     }
   });
@@ -237,6 +273,105 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     );
     expect(h2.runtime.resume).toHaveBeenCalledWith({ fromSafePoint: 'skeleton', until: 'verified' });
     expect(h2.exitCodes).toEqual([]);
+  });
+
+  it('dispatches --visualize on run and resume and supports standalone visualize live server and --output export', async () => {
+    const runVis = makeHarness({
+      runtime: {
+        run: vi.fn<CliRuntimeHandle['run']>(async (opts): Promise<RuntimeRunResult> => {
+          opts?.onVisualizerStarted?.('http://127.0.0.1:4901');
+          return { runId: 'vis-1', generation: 0, status: 'completed' };
+        }),
+      },
+    });
+    await runVis.cli.parseAsync(
+      ['run', '-c', 'cfg.json', '--visualize', '--visualize-port', '4901'],
+      { from: 'user' },
+    );
+    expect(runVis.runtime.run).toHaveBeenCalledWith(expect.objectContaining({
+      visualize: true,
+      visualizePort: 4901,
+    }));
+    expect(runVis.stdoutLines.join('\n')).toContain('Migration visualizer live at http://127.0.0.1:4901');
+
+    const resumeVis = makeHarness({
+      runtime: {
+        resume: vi.fn<CliRuntimeHandle['resume']>(async (opts): Promise<RuntimeRunResult> => {
+          opts?.onVisualizerStarted?.('http://127.0.0.1:4902');
+          return { runId: 'vis-1', generation: 1, status: 'completed' };
+        }),
+      },
+    });
+    await resumeVis.cli.parseAsync(
+      ['resume', '-c', 'cfg.json', '--visualize', '--visualize-port', '4902'],
+      { from: 'user' },
+    );
+    expect(resumeVis.runtime.resume).toHaveBeenCalledWith(expect.objectContaining({
+      visualize: true,
+      visualizePort: 4902,
+    }));
+    expect(resumeVis.stdoutLines.join('\n')).toContain('Migration visualizer live at http://127.0.0.1:4902');
+
+    // Standalone `aamf visualize` live server + --open
+    const vis = makeHarness();
+    await vis.cli.parseAsync(
+      ['visualize', '-c', 'cfg.json', '--port', '4321', '--host', '127.0.0.1', '--open'],
+      { from: 'user' },
+    );
+    expect(vis.createVisualizer).toHaveBeenCalledWith(expect.objectContaining({
+      projectName: 'cli-demo',
+      host: '127.0.0.1',
+      port: 4321,
+    }));
+    expect(vis.visualizer.start).toHaveBeenCalled();
+    expect(vis.openBrowser).toHaveBeenCalledWith('http://127.0.0.1:4173');
+    expect(vis.waitForShutdown).toHaveBeenCalled();
+    expect(vis.visualizer.close).toHaveBeenCalled();
+    expect(vis.stdoutLines.join('\n')).toContain('Migration visualizer live at http://127.0.0.1:4173');
+
+    // Standalone `aamf visualize --output <path>` static export
+    const exportDir = join(process.cwd(), 'tmp', 'cli-vis-tests', randomUUID().slice(0, 8));
+    const exportFile = join(exportDir, 'dashboard.html');
+    await mkdir(exportDir, { recursive: true });
+    try {
+      const exp = makeHarness({
+        loadSpec: vi.fn(async () => parseMigrationSpec({
+          projectName: 'cli-demo',
+          source: { path: './src', language: 'c' },
+          target: { outputPath: './out', language: 'rust' },
+          pipeline: { stateDir: join(exportDir, 'state') },
+        })),
+      });
+      await exp.cli.parseAsync(['visualize', '-c', 'cfg.json', '--output', exportFile], { from: 'user' });
+      const html = await readFile(exportFile, 'utf-8');
+      expect(html).toContain('cli-demo');
+      expect(html).toContain('State Legend');
+      expect(exp.stdoutLines.join('\n')).toContain('Exported migration visualization');
+      expect(exp.exitCodes).toEqual([]);
+
+      // Default visualizer factory with real ephemeral server + immediate shutdown
+      const realOut: string[] = [];
+      const realCli = createCli({
+        loadSpec: vi.fn(async () => parseMigrationSpec({
+          projectName: 'cli-demo',
+          source: { path: './src', language: 'c' },
+          target: { outputPath: './out', language: 'rust' },
+          pipeline: { stateDir: join(exportDir, 'state') },
+        })),
+        waitForShutdown: async () => undefined,
+        stdout: (line) => realOut.push(line),
+      });
+      realCli.exitOverride();
+      await realCli.parseAsync(['visualize', '-c', 'cfg.json', '--port', '0'], { from: 'user' });
+      expect(realOut.join('\n')).toContain('Migration visualizer live at http://127.0.0.1:');
+
+      // waitForProcessSignal resolves cleanly on SIGINT
+      const sigPromise = waitForProcessSignal();
+      process.emit('SIGINT', 'SIGINT');
+      await expect(sigPromise).resolves.toBeUndefined();
+    } finally {
+      await rm(exportDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 
   it('dispatches retry with --guidance and --model and handles requires-rewind with exit code 1', async () => {
@@ -432,6 +567,17 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     await badLevel.cli.parseAsync(['run', '-c', 'cfg.json', '--log-level', 'trace'], { from: 'user' });
     expect(badLevel.exitCodes).toEqual([1]);
     expect(badLevel.stderrLines.join('\n')).toContain('Invalid log level');
+
+    expect(parsePort('0')).toBe(0);
+    expect(parsePort('8080')).toBe(8080);
+    expect(() => parsePort('-1')).toThrow(/Invalid port/);
+    expect(() => parsePort('70000')).toThrow(/Invalid port/);
+    expect(() => parsePort('abc')).toThrow(/Invalid port/);
+
+    const badPort = makeHarness();
+    await badPort.cli.parseAsync(['visualize', '-c', 'cfg.json', '--port', '99999'], { from: 'user' });
+    expect(badPort.exitCodes).toEqual([1]);
+    expect(badPort.stderrLines.join('\n')).toContain('Invalid port');
 
     // Real loadMigrationSpec error on missing config file
     const stderrLines: string[] = [];

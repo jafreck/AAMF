@@ -1,0 +1,656 @@
+/**
+ * Live HTTP + Server-Sent Events (SSE) visualization server for AAMF
+ * migrations.
+ *
+ * Operates in two synchronized modes:
+ * - **Embedded mode** (`aamf run --visualize` / `aamf resume --visualize`):
+ *   subscribes directly to `ProgressReporter` for zero-latency live streaming.
+ * - **Standalone watch mode** (`aamf visualize -c <config>`): watches
+ *   `<stateDir>/progress.json` (with `run.db` + `plan/frozen-plan.json`
+ *   fallback) so the live browser view always stays in sync with the progress
+ *   documents on disk.
+ *
+ * @module observability/visualizer-server
+ */
+
+import { spawn } from 'node:child_process';
+import { existsSync, watch, type FSWatcher } from 'node:fs';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
+import { join, resolve } from 'node:path';
+import type { FrozenPlan } from '../spec/contracts.js';
+import { fileExists, readJson } from '../util/fs.js';
+import { RunLedger } from '../workspace/run-ledger.js';
+import type {
+  ProgressReporter,
+  ProgressSnapshot,
+  TaskProgressEntry,
+  TaskProgressStatus,
+  UnitProgressEntry,
+  UnitProgressStatus,
+} from './progress.js';
+import {
+  buildVisualizerPayload,
+  renderMigrationVisualizerHtml,
+} from './visualizer-html.js';
+
+export const DEFAULT_VISUALIZER_HOST = '127.0.0.1';
+export const DEFAULT_VISUALIZER_PORT = 4173;
+
+export interface VisualizerServerAddress {
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+}
+
+export interface MigrationVisualizerServerOptions {
+  /** In-process reporter for zero-latency embedded live streaming. */
+  readonly reporter?: ProgressReporter;
+  /** Migration state directory containing `progress.json`, `run.db`, and `plan/frozen-plan.json`. */
+  readonly stateDir?: string;
+  /** Project display name used before any snapshot exists on disk. */
+  readonly projectName?: string;
+  /** Bind host (defaults to loopback `127.0.0.1`). */
+  readonly host?: string;
+  /** Bind port (`0` selects an available OS port; defaults to `4173`). */
+  readonly port?: number;
+  /** Poll fallback interval (ms) in watch mode (defaults to `500`). */
+  readonly pollIntervalMs?: number;
+  /** SSE keep-alive heartbeat interval (ms) (defaults to `15000`). */
+  readonly heartbeatIntervalMs?: number;
+}
+
+/**
+ * Create a clean placeholder snapshot when the visualizer starts before the
+ * migration has written its first progress snapshot.
+ */
+export function createWaitingSnapshot(
+  projectName = 'migration',
+  now: () => number = () => Date.now(),
+): ProgressSnapshot {
+  const iso = new Date(now()).toISOString();
+  return {
+    projectName,
+    runId: 'waiting',
+    currentStage: 0,
+    stageLabel: 'Waiting for migration run to start',
+    startedAt: iso,
+    updatedAt: iso,
+    wallTimeMs: 0,
+    activeWorkers: 0,
+    tasksTotal: 0,
+    tasksCompleted: 0,
+    tasksFailed: 0,
+    tasksRunning: 0,
+    unitsTotal: 0,
+    unitsCertified: 0,
+    unitsProvisional: 0,
+    effectiveParallelWidth: 0,
+    serializationRatio: 0,
+    invocations: 0,
+    inputTokens: 0,
+    cachedTokens: 0,
+    outputTokens: 0,
+    cacheHitRate: 0,
+    costUsd: 0,
+    mergeQueueWaitMs: 0,
+    rebaseRetries: 0,
+    discardedCandidates: 0,
+    safePoints: [],
+    units: [],
+    tasks: [],
+  };
+}
+
+function mapLedgerTaskStatus(status: string): TaskProgressStatus {
+  if (status === 'integrated') return 'integrated';
+  if (status === 'running' || status === 'in-progress') return 'running';
+  if (status === 'failed') return 'failed';
+  return 'pending';
+}
+
+function mapLedgerUnitStatus(status: string, certStatus?: string): UnitProgressStatus {
+  if (certStatus === 'provisional' || status === 'provisional') return 'provisional';
+  if (certStatus === 'certified' || status === 'certified') return 'certified';
+  if (status === 'failed' || status === 'blocked' || certStatus === 'blocked') return 'failed';
+  if (status === 'running' || status === 'in-progress') return 'in-progress';
+  return 'pending';
+}
+
+function inferStageFromLedger(
+  safePointNames: ReadonlySet<string>,
+  hasPlan: boolean,
+  hasTaskProgress: boolean,
+): { readonly stage: number; readonly label: string } {
+  if (safePointNames.has('final') || safePointNames.has('verified')) {
+    return { stage: 4, label: 'Stage 4: Finalize & Certify' };
+  }
+  if (hasTaskProgress || [...safePointNames].some((n) => n.startsWith('cut-'))) {
+    return { stage: 3, label: 'Stage 3: Unit-Scoped DAG Build & Certification' };
+  }
+  if (safePointNames.has('skeleton') || hasPlan) {
+    return { stage: 2, label: 'Stage 2: Scaffold & Freeze DAG' };
+  }
+  if (safePointNames.has('plan')) {
+    return { stage: 1, label: 'Stage 1: Architect & Propose' };
+  }
+  return { stage: 0, label: 'Stage 0: Index & Baseline' };
+}
+
+/**
+ * Normalize a `ProgressSnapshot` loaded from disk, filling in any missing
+ * dependency or metadata fields from `FrozenPlan` when available.
+ */
+export function normalizeSnapshotWithPlan(
+  raw: ProgressSnapshot,
+  plan?: FrozenPlan,
+): ProgressSnapshot {
+  const planUnits = new Map(plan?.units.map((u) => [u.id, u]) ?? []);
+  const planTasks = new Map(plan?.tasks.map((t) => [t.id, t]) ?? []);
+
+  const units: UnitProgressEntry[] = (raw.units ?? []).map((u) => {
+    const pu = planUnits.get(u.unitId);
+    const targetPath = u.targetPath ?? pu?.targetPath;
+    return {
+      unitId: u.unitId,
+      name: u.name || pu?.name || u.unitId,
+      ...(targetPath !== undefined ? { targetPath } : {}),
+      dependsOn: Array.isArray(u.dependsOn) && u.dependsOn.length > 0
+        ? [...u.dependsOn]
+        : [...(pu?.dependsOn ?? [])],
+      status: u.status,
+      totalTasks: u.totalTasks,
+      completedTasks: u.completedTasks,
+    };
+  });
+
+  const tasks: TaskProgressEntry[] = (raw.tasks ?? []).map((t) => {
+    const pt = planTasks.get(t.taskId);
+    const difficulty = t.difficulty ?? pt?.difficulty;
+    const estimatedLines = t.estimatedLines ?? pt?.estimatedLines;
+    return {
+      taskId: t.taskId,
+      unitId: t.unitId,
+      name: t.name || pt?.name || t.taskId,
+      dependsOn: Array.isArray(t.dependsOn) && t.dependsOn.length > 0
+        ? [...t.dependsOn]
+        : [...(pt?.dependsOn ?? [])],
+      ...(difficulty !== undefined ? { difficulty } : {}),
+      ...(estimatedLines !== undefined ? { estimatedLines } : {}),
+      status: t.status,
+      ...(t.lastError !== undefined ? { lastError: t.lastError } : {}),
+    };
+  });
+
+  const unitsProvisional =
+    raw.unitsProvisional ?? units.filter((u) => u.status === 'provisional').length;
+
+  return {
+    ...raw,
+    unitsProvisional,
+    units,
+    tasks,
+  };
+}
+
+async function readOptionalFrozenPlan(stateDir: string): Promise<FrozenPlan | undefined> {
+  const planPath = join(stateDir, 'plan', 'frozen-plan.json');
+  if (!(await fileExists(planPath))) return undefined;
+  try {
+    return await readJson<FrozenPlan>(planPath);
+  } catch {
+    return undefined;
+  }
+}
+
+function synthesizeSnapshotFromLedger(
+  dbPath: string,
+  projectName: string,
+  plan?: FrozenPlan,
+): ProgressSnapshot | undefined {
+  const ledger = new RunLedger(dbPath);
+  try {
+    const meta = ledger.getRunMeta();
+    if (!meta) return undefined;
+
+    const unitRows = ledger.listUnits();
+    const taskRows = ledger.listTasks();
+    const safePoints = ledger.listSafePoints();
+    const cost = ledger.getCostSummary();
+
+    const unitRowById = new Map(unitRows.map((u) => [u.unitId, u]));
+    const taskRowById = new Map(taskRows.map((t) => [t.taskId, t]));
+
+    const allTaskIds = new Set<string>([
+      ...(plan?.tasks.map((t) => t.id) ?? []),
+      ...taskRows.map((t) => t.taskId),
+    ]);
+    const planTaskById = new Map(plan?.tasks.map((t) => [t.id, t]) ?? []);
+    const planUnitById = new Map(plan?.units.map((u) => [u.id, u]) ?? []);
+
+    const tasks: TaskProgressEntry[] = [...allTaskIds]
+      .sort((a, b) => a.localeCompare(b))
+      .map((taskId) => {
+        const pt = planTaskById.get(taskId);
+        const row = taskRowById.get(taskId);
+        const status = row ? mapLedgerTaskStatus(row.status) : 'pending';
+        return {
+          taskId,
+          unitId: row?.unitId ?? pt?.unitId ?? 'unknown',
+          name: pt?.name ?? taskId,
+          dependsOn: [...(pt?.dependsOn ?? row?.dependsOn ?? [])],
+          ...(pt?.difficulty !== undefined ? { difficulty: pt.difficulty } : {}),
+          ...(pt?.estimatedLines !== undefined ? { estimatedLines: pt.estimatedLines } : {}),
+          status,
+        };
+      });
+
+    const unitTotals = new Map<string, number>();
+    const unitCompleted = new Map<string, number>();
+    for (const t of tasks) {
+      unitTotals.set(t.unitId, (unitTotals.get(t.unitId) ?? 0) + 1);
+      if (t.status === 'integrated') {
+        unitCompleted.set(t.unitId, (unitCompleted.get(t.unitId) ?? 0) + 1);
+      }
+    }
+
+    const allUnitIds = new Set<string>([
+      ...(plan?.units.map((u) => u.id) ?? []),
+      ...unitRows.map((u) => u.unitId),
+    ]);
+    const units: UnitProgressEntry[] = [...allUnitIds]
+      .sort((a, b) => a.localeCompare(b))
+      .map((unitId) => {
+        const pu = planUnitById.get(unitId);
+        const row = unitRowById.get(unitId);
+        const status = row ? mapLedgerUnitStatus(row.status, row.cert?.status) : 'pending';
+        const targetPath = row?.targetPath ?? pu?.targetPath;
+        return {
+          unitId,
+          name: pu?.name ?? unitId,
+          ...(targetPath !== undefined ? { targetPath } : {}),
+          dependsOn: [...(pu?.dependsOn ?? [])],
+          status,
+          totalTasks: unitTotals.get(unitId) ?? 0,
+          completedTasks: unitCompleted.get(unitId) ?? 0,
+        };
+      });
+
+    const tasksCompleted = tasks.filter((t) => t.status === 'integrated').length;
+    const tasksFailed = tasks.filter((t) => t.status === 'failed').length;
+    const tasksRunning = tasks.filter((t) => t.status === 'running').length;
+    const unitsCertified = units.filter((u) => u.status === 'certified').length;
+    const unitsProvisional = units.filter((u) => u.status === 'provisional').length;
+
+    const spNames = new Set(safePoints.map((sp) => sp.name));
+    const inferred = inferStageFromLedger(
+      spNames,
+      plan !== undefined || tasks.length > 0,
+      tasksCompleted > 0 || tasksRunning > 0 || tasksFailed > 0,
+    );
+
+    const wallTimeMs = Math.max(0, Date.parse(meta.updatedAt) - Date.parse(meta.createdAt));
+    const cacheHitRate =
+      cost.inputTokens > 0
+        ? Math.round((cost.cachedTokens / cost.inputTokens) * 10_000) / 10_000
+        : 0;
+
+    return {
+      projectName,
+      runId: meta.runId,
+      currentStage: inferred.stage,
+      stageLabel: inferred.label,
+      startedAt: meta.createdAt,
+      updatedAt: meta.updatedAt,
+      wallTimeMs,
+      activeWorkers: tasksRunning,
+      tasksTotal: tasks.length,
+      tasksCompleted,
+      tasksFailed,
+      tasksRunning,
+      unitsTotal: units.length,
+      unitsCertified,
+      unitsProvisional,
+      effectiveParallelWidth: plan?.effectiveParallelWidth ?? 0,
+      serializationRatio: plan?.serializationRatio ?? 0,
+      invocations: cost.invocations,
+      inputTokens: cost.inputTokens,
+      cachedTokens: cost.cachedTokens,
+      outputTokens: cost.outputTokens,
+      cacheHitRate,
+      costUsd: Math.round(cost.costUsd * 1_000_000) / 1_000_000,
+      mergeQueueWaitMs: 0,
+      rebaseRetries: 0,
+      discardedCandidates: 0,
+      safePoints: safePoints.map((sp) => ({
+        name: sp.name,
+        kind: sp.kind,
+        recordedAt: sp.createdAt,
+      })),
+      units,
+      tasks,
+    };
+  } finally {
+    ledger.close();
+  }
+}
+
+/**
+ * Load the latest `ProgressSnapshot` from an AAMF state directory, preferring
+ * `<stateDir>/progress.json` (kept in sync with `progress.md` and
+ * `progress.html`) and falling back to `<stateDir>/run.db` + `frozen-plan.json`.
+ */
+export async function loadSnapshotFromStateDir(
+  stateDir: string,
+  fallbackProjectName = 'migration',
+): Promise<ProgressSnapshot | undefined> {
+  const resolvedDir = resolve(stateDir);
+  const plan = await readOptionalFrozenPlan(resolvedDir);
+  const progressJsonPath = join(resolvedDir, 'progress.json');
+
+  if (await fileExists(progressJsonPath)) {
+    try {
+      const raw = await readJson<ProgressSnapshot>(progressJsonPath);
+      return normalizeSnapshotWithPlan(raw, plan);
+    } catch {
+      // Transient partial read during atomic rename — fall through to retry/ledger
+    }
+  }
+
+  const dbPath = join(resolvedDir, 'run.db');
+  if (await fileExists(dbPath)) {
+    try {
+      return synthesizeSnapshotFromLedger(dbPath, fallbackProjectName, plan);
+    } catch {
+      return undefined;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Best-effort cross-platform browser launcher for `aamf visualize --open`.
+ */
+export function openVisualizerInBrowser(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+  spawnFn: typeof spawn = spawn,
+): boolean {
+  try {
+    const [cmd, args]: [string, string[]] =
+      platform === 'darwin'
+        ? ['open', [url]]
+        : platform === 'win32'
+          ? ['cmd', ['/c', 'start', '', url]]
+          : ['xdg-open', [url]];
+    const child = spawnFn(cmd, args, {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export class MigrationVisualizerServer {
+  private readonly reporter?: ProgressReporter;
+  private readonly stateDir?: string;
+  private readonly projectName: string;
+  private readonly host: string;
+  private readonly port: number;
+  private readonly pollIntervalMs: number;
+  private readonly heartbeatIntervalMs: number;
+
+  private server?: Server;
+  private address?: VisualizerServerAddress;
+  private unsubscribe?: () => void;
+  private fsWatcher?: FSWatcher;
+  private pollTimer?: ReturnType<typeof setInterval>;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private refreshInFlight = false;
+
+  private readonly clients = new Set<ServerResponse>();
+  private currentSnapshot: ProgressSnapshot;
+  private lastPayloadJson = '';
+
+  constructor(options: MigrationVisualizerServerOptions = {}) {
+    this.reporter = options.reporter;
+    this.stateDir = options.stateDir ? resolve(options.stateDir) : undefined;
+    this.projectName = options.projectName ?? 'migration';
+    this.host = options.host ?? DEFAULT_VISUALIZER_HOST;
+    this.port = options.port ?? DEFAULT_VISUALIZER_PORT;
+    this.pollIntervalMs = options.pollIntervalMs ?? 500;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
+    this.currentSnapshot = options.reporter
+      ? options.reporter.getSnapshot()
+      : createWaitingSnapshot(this.projectName);
+    this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
+  }
+
+  getAddress(): VisualizerServerAddress | undefined {
+    return this.address;
+  }
+
+  getCurrentSnapshot(): ProgressSnapshot {
+    return this.currentSnapshot;
+  }
+
+  /**
+   * Push a new snapshot to all connected SSE clients (deduplicating identical
+   * payloads).
+   */
+  broadcast(snapshot: ProgressSnapshot): void {
+    const payloadJson = JSON.stringify(buildVisualizerPayload(snapshot));
+    if (payloadJson === this.lastPayloadJson) return;
+    this.currentSnapshot = snapshot;
+    this.lastPayloadJson = payloadJson;
+
+    const frame = `event: snapshot\ndata: ${payloadJson}\n\n`;
+    for (const res of [...this.clients]) {
+      if (res.writableEnded || res.destroyed) {
+        this.clients.delete(res);
+        continue;
+      }
+      res.write(frame);
+    }
+  }
+
+  /**
+   * Start listening for HTTP + SSE connections and attach live telemetry hooks.
+   */
+  async start(): Promise<VisualizerServerAddress> {
+    if (this.address) return this.address;
+
+    if (this.reporter) {
+      this.currentSnapshot = this.reporter.getSnapshot();
+      this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
+      this.unsubscribe = this.reporter.subscribe((snap) => this.broadcast(snap));
+    } else if (this.stateDir) {
+      const initial = await loadSnapshotFromStateDir(this.stateDir, this.projectName);
+      if (initial) {
+        this.currentSnapshot = initial;
+        this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(initial));
+      }
+      this.attachStateDirWatch();
+    }
+
+    const server = createServer((req, res) => {
+      this.handleRequest(req, res);
+    });
+    this.server = server;
+
+    await new Promise<void>((resolvePromise, rejectPromise) => {
+      server.once('error', rejectPromise);
+      server.listen(this.port, this.host, () => {
+        server.off('error', rejectPromise);
+        resolvePromise();
+      });
+    });
+
+    const bound = server.address();
+    const actualPort = typeof bound === 'object' && bound ? bound.port : this.port;
+    const hostForUrl = this.host.includes(':') ? `[${this.host}]` : this.host;
+    this.address = {
+      host: this.host,
+      port: actualPort,
+      url: `http://${hostForUrl}:${actualPort}`,
+    };
+
+    this.heartbeatTimer = setInterval(() => {
+      for (const res of [...this.clients]) {
+        if (res.writableEnded || res.destroyed) {
+          this.clients.delete(res);
+        } else {
+          res.write(': ping\n\n');
+        }
+      }
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref();
+
+    return this.address;
+  }
+
+  /**
+   * Stop watching, disconnect all SSE clients, and close the HTTP server.
+   */
+  async close(): Promise<void> {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+
+    this.fsWatcher?.close();
+    this.fsWatcher = undefined;
+
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+
+    for (const res of [...this.clients]) {
+      res.end();
+    }
+    this.clients.clear();
+
+    const server = this.server;
+    this.server = undefined;
+    this.address = undefined;
+    if (server) {
+      await new Promise<void>((resolvePromise) => {
+        server.close(() => resolvePromise());
+      });
+    }
+  }
+
+  private attachStateDirWatch(): void {
+    const dir = this.stateDir;
+    if (!dir) return;
+
+    const tryWatch = (): void => {
+      if (this.fsWatcher || !existsSync(dir)) return;
+      try {
+        this.fsWatcher = watch(dir, (_eventType, filename) => {
+          if (!filename || filename === 'progress.json' || filename === 'run.db' || filename === 'run.db-wal') {
+            void this.refreshFromDisk();
+          }
+        });
+        this.fsWatcher.on('error', () => {
+          this.fsWatcher?.close();
+          this.fsWatcher = undefined;
+        });
+      } catch {
+        // Fallback polling continues cleanly if OS watchers are unavailable
+      }
+    };
+
+    tryWatch();
+    this.pollTimer = setInterval(() => {
+      tryWatch();
+      void this.refreshFromDisk();
+    }, this.pollIntervalMs);
+    this.pollTimer.unref();
+  }
+
+  private async refreshFromDisk(): Promise<void> {
+    if (!this.stateDir || this.refreshInFlight) return;
+    this.refreshInFlight = true;
+    try {
+      const next = await loadSnapshotFromStateDir(this.stateDir, this.projectName);
+      if (next) {
+        this.broadcast(next);
+      }
+    } finally {
+      this.refreshInFlight = false;
+    }
+  }
+
+  private handleRequest(req: IncomingMessage, res: ServerResponse): void {
+    const method = req.method ?? 'GET';
+    const rawUrl = req.url ?? '/';
+    const path = rawUrl.split('?')[0] ?? '/';
+
+    if (method !== 'GET') {
+      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      return;
+    }
+
+    if (path === '/' || path === '/index.html') {
+      const html = renderMigrationVisualizerHtml(this.currentSnapshot, {
+        liveEndpoint: '/api/events',
+        pollEndpoint: '/api/snapshot',
+      });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(html);
+      return;
+    }
+
+    if (path === '/api/snapshot') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(this.lastPayloadJson);
+      return;
+    }
+
+    if (path === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      });
+      res.flushHeaders();
+      res.write(`event: snapshot\ndata: ${this.lastPayloadJson}\n\n`);
+      this.clients.add(res);
+      req.on('close', () => {
+        this.clients.delete(res);
+      });
+      return;
+    }
+
+    if (path === '/health') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({ ok: true, clients: this.clients.size }));
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+  }
+}

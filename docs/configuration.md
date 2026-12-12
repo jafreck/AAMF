@@ -137,11 +137,12 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | Command | Description |
 |---------|-------------|
 | `aamf preflight -c <config> [--json] [--skip-index] [--log-level <level>]` | Run deterministic `$0` checks (source dir, Git health, OS confinement fail-closed check, SCIP indexers, agent backend CLI, target toolchain). |
-| `aamf run -c <config> [--until <boundary>] [--dry-run] [--log-level <level>]` | Execute Stages 0–4 up to `--until` (`plan`, `skeleton`, `unit:<id>`, `verified`, `final`) or run a `$0` preflight preview with `--dry-run`. |
-| `aamf resume -c <config> [--from-safe-point <name>] [--until <boundary>] [--log-level <level>]` | Reconcile Git + SQLite ledger and resume Ready-DAG, or bump generation and rewind cleanly to a named safe point (`init`, `plan`, `skeleton`, `cut-N`, `verified`). |
+| `aamf run -c <config> [--until <boundary>] [--dry-run] [--visualize] [--visualize-port <port>] [--log-level <level>]` | Execute Stages 0–4 up to `--until` (`plan`, `skeleton`, `unit:<id>`, `verified`, `final`), preview with `--dry-run`, or serve a live task-graph dashboard with `--visualize`. |
+| `aamf resume -c <config> [--from-safe-point <name>] [--until <boundary>] [--visualize] [--visualize-port <port>] [--log-level <level>]` | Reconcile Git + SQLite ledger and resume Ready-DAG, or bump generation and rewind cleanly to a named safe point (`init`, `plan`, `skeleton`, `cut-N`, `verified`). |
 | `aamf retry <target-id> -c <config> [--guidance <text>] [--model <model>] [--log-level <level>]` | Surgically retry a task or unit with transitive invalidation and preimage-checked delta replay, or report the nearest safe point if rewind is required. |
 | `aamf adopt <ref-or-patch> -c <config> [--message <msg>] [--log-level <level>]` | Apply an explicit operator Git commit ref, patch file, or unified diff in an isolated verification worktree, run Tier 0–2 gates, and promote as an `adopted` safe point. |
 | `aamf inspect [view] -c <config> [--json]` | Pure read-only ledger + Git inspection. Views: `overview` (default), `safe-points`, `units`, `tasks`, `obligations`, `cost`, `failures`. |
+| `aamf visualize -c <config> [--port <port>] [--host <host>] [--open] [--output <path>]` | Serve a live SSE-updated left-to-right task & unit dependency graph synchronized with `<stateDir>/progress.json` (falling back to `run.db`), or export a self-contained static HTML snapshot via `--output`. |
 
 ---
 

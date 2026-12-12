@@ -9,12 +9,23 @@
  */
 
 import { realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
 import { Command } from 'commander';
 import type { LogLevel } from './logging/events.js';
 import { Logger } from './logging/logger.js';
+import {
+  DEFAULT_VISUALIZER_HOST,
+  DEFAULT_VISUALIZER_PORT,
+  MigrationVisualizerServer,
+  createWaitingSnapshot,
+  loadSnapshotFromStateDir,
+  openVisualizerInBrowser,
+  renderMigrationVisualizerHtml,
+  type MigrationVisualizerServerOptions,
+  type VisualizerServerAddress,
+} from './observability/index.js';
 import {
   AamfRuntime,
   parseStopBoundary,
@@ -40,6 +51,7 @@ import {
   type ObligationRecord,
   type SafePointRecord,
 } from './spec/index.js';
+import { atomicWrite, ensureDir } from './util/fs.js';
 import type { CostSummary, FailureSummary, TaskRow, UnitRow } from './workspace/index.js';
 
 export const VALID_INSPECT_VIEWS: readonly InspectView[] = Object.freeze([
@@ -67,6 +79,11 @@ export interface CliRuntimeHandle {
   readonly inspect: (view: InspectView) => Promise<InspectResult>;
 }
 
+export interface CliVisualizerHandle {
+  readonly start: () => Promise<VisualizerServerAddress>;
+  readonly close: () => Promise<void>;
+}
+
 export interface CliDependencies {
   readonly loadSpec?: (configPath: string) => Promise<MigrationSpec>;
   readonly runPreflight?: (
@@ -77,9 +94,25 @@ export interface CliDependencies {
     spec: MigrationSpec,
     options?: AamfRuntimeOptions,
   ) => CliRuntimeHandle;
+  readonly createVisualizer?: (
+    options: MigrationVisualizerServerOptions,
+  ) => CliVisualizerHandle;
+  readonly openBrowser?: (url: string) => boolean;
+  readonly waitForShutdown?: () => Promise<void>;
   readonly stdout?: (line: string) => void;
   readonly stderr?: (line: string) => void;
   readonly exit?: (code: number) => void;
+}
+
+export function parsePort(raw: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid port "${raw}". Expected an integer between 0 and 65535.`);
+  }
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid port "${raw}". Expected an integer between 0 and 65535.`);
+  }
+  return port;
 }
 
 export function parseLogLevel(raw: string): LogLevel {
@@ -244,11 +277,27 @@ function buildLogger(spec: MigrationSpec, level: LogLevel, silentConsole = false
   });
 }
 
+export function waitForProcessSignal(): Promise<void> {
+  return new Promise<void>((resolvePromise) => {
+    const onSignal = (): void => {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      resolvePromise();
+    };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+  });
+}
+
 export function createCli(deps: CliDependencies = {}): Command {
   const loadSpec = deps.loadSpec ?? loadMigrationSpec;
   const runPreflight = deps.runPreflight ?? defaultRunPreflight;
   const createRuntime =
     deps.createRuntime ?? ((spec, options) => new AamfRuntime(spec, options));
+  const createVisualizer =
+    deps.createVisualizer ?? ((options) => new MigrationVisualizerServer(options));
+  const openBrowser = deps.openBrowser ?? openVisualizerInBrowser;
+  const waitForShutdown = deps.waitForShutdown ?? waitForProcessSignal;
   const stdout = deps.stdout ?? ((line: string) => console.log(line));
   const stderr = deps.stderr ?? ((line: string) => console.error(line));
   const exit = deps.exit ?? ((code: number) => {
@@ -298,18 +347,37 @@ export function createCli(deps: CliDependencies = {}): Command {
     .requiredOption('-c, --config <path>', 'Path to migration.config.json')
     .option('--until <boundary>', 'Stop cleanly at plan|skeleton|unit:<id>|verified|final')
     .option('--dry-run', 'Validate config and run $0 preflight preview only')
+    .option('--visualize', 'Serve a live left-to-right task graph dashboard during the run')
+    .option('--visualize-port <port>', 'Port for the live visualization server', String(DEFAULT_VISUALIZER_PORT))
     .option('--log-level <level>', 'Log level (debug|info|warn|error)', 'info')
-    .action((opts: { config: string; until?: string; dryRun?: boolean; logLevel: string }) =>
+    .action((opts: {
+      config: string;
+      until?: string;
+      dryRun?: boolean;
+      visualize?: boolean;
+      visualizePort: string;
+      logLevel: string;
+    }) =>
       runAction(async () => {
         const level = parseLogLevel(opts.logLevel);
         if (opts.until !== undefined) {
           parseStopBoundary(opts.until as StopBoundary);
         }
+        const visualizePort = opts.visualize ? parsePort(opts.visualizePort) : undefined;
         const spec = await loadSpec(opts.config);
         const runtime = createRuntime(spec, { logger: buildLogger(spec, level) });
         const result = await runtime.run({
           until: opts.until as StopBoundary | undefined,
           dryRun: Boolean(opts.dryRun),
+          ...(opts.visualize
+            ? {
+              visualize: true,
+              visualizePort,
+              onVisualizerStarted: (url: string) => {
+                stdout(chalk.cyan(`Migration visualizer live at ${url}`));
+              },
+            }
+            : {}),
         });
         stdout(formatRunResult(result));
         if (result.status === 'dry-run' && result.preflight && !result.preflight.ok) {
@@ -324,18 +392,37 @@ export function createCli(deps: CliDependencies = {}): Command {
     .requiredOption('-c, --config <path>', 'Path to migration.config.json')
     .option('--from-safe-point <name>', 'Rewind to a named safe point (e.g. init|plan|skeleton|cut-N|verified)')
     .option('--until <boundary>', 'Stop cleanly at plan|skeleton|unit:<id>|verified|final')
+    .option('--visualize', 'Serve a live left-to-right task graph dashboard during the run')
+    .option('--visualize-port <port>', 'Port for the live visualization server', String(DEFAULT_VISUALIZER_PORT))
     .option('--log-level <level>', 'Log level (debug|info|warn|error)', 'info')
-    .action((opts: { config: string; fromSafePoint?: string; until?: string; logLevel: string }) =>
+    .action((opts: {
+      config: string;
+      fromSafePoint?: string;
+      until?: string;
+      visualize?: boolean;
+      visualizePort: string;
+      logLevel: string;
+    }) =>
       runAction(async () => {
         const level = parseLogLevel(opts.logLevel);
         if (opts.until !== undefined) {
           parseStopBoundary(opts.until as StopBoundary);
         }
+        const visualizePort = opts.visualize ? parsePort(opts.visualizePort) : undefined;
         const spec = await loadSpec(opts.config);
         const runtime = createRuntime(spec, { logger: buildLogger(spec, level) });
         const result = await runtime.resume({
           fromSafePoint: opts.fromSafePoint,
           until: opts.until as StopBoundary | undefined,
+          ...(opts.visualize
+            ? {
+              visualize: true,
+              visualizePort,
+              onVisualizerStarted: (url: string) => {
+                stdout(chalk.cyan(`Migration visualizer live at ${url}`));
+              },
+            }
+            : {}),
         });
         stdout(formatRunResult(result));
         return 0;
@@ -395,6 +482,49 @@ export function createCli(deps: CliDependencies = {}): Command {
           stdout(JSON.stringify(result, null, 2));
         } else {
           stdout(formatInspectResult(view, result));
+        }
+        return 0;
+      }));
+
+  program
+    .command('visualize')
+    .description('Launch a live left-to-right migration task graph visualizer or export a static HTML snapshot')
+    .requiredOption('-c, --config <path>', 'Path to migration.config.json')
+    .option('-p, --port <port>', 'Port for the live visualization server', String(DEFAULT_VISUALIZER_PORT))
+    .option('--host <host>', 'Bind host for the live visualization server', DEFAULT_VISUALIZER_HOST)
+    .option('--open', 'Open the live visualizer URL in the default browser')
+    .option('-o, --output <path>', 'Export a self-contained static HTML snapshot and exit')
+    .action((opts: { config: string; port: string; host: string; open?: boolean; output?: string }) =>
+      runAction(async () => {
+        const spec = await loadSpec(opts.config);
+        const stateDir = resolve(spec.pipeline.stateDir);
+        if (opts.output) {
+          const outPath = resolve(opts.output);
+          const snapshot =
+            (await loadSnapshotFromStateDir(stateDir, spec.projectName))
+            ?? createWaitingSnapshot(spec.projectName);
+          await ensureDir(dirname(outPath));
+          await atomicWrite(outPath, renderMigrationVisualizerHtml(snapshot));
+          stdout(chalk.green(`Exported migration visualization to ${outPath}`));
+          return 0;
+        }
+        const port = parsePort(opts.port);
+        const server = createVisualizer({
+          stateDir,
+          projectName: spec.projectName,
+          host: opts.host,
+          port,
+        });
+        const addr = await server.start();
+        stdout(chalk.cyan(`Migration visualizer live at ${addr.url} (watching ${stateDir})`));
+        stdout(chalk.dim('Press Ctrl+C to stop.'));
+        if (opts.open) {
+          openBrowser(addr.url);
+        }
+        try {
+          await waitForShutdown();
+        } finally {
+          await server.close();
         }
         return 0;
       }));

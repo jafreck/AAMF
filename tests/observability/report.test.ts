@@ -190,6 +190,13 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       createdAt: new Date(clock).toISOString(),
     });
 
+    const seenSnapshots: number[] = [];
+    const unsubscribe = progress.subscribe((s) => seenSnapshots.push(s.tasksCompleted));
+    // Throwing subscriber must never break progress updates
+    const unsubscribeBad = progress.subscribe(() => {
+      throw new Error('listener boom');
+    });
+
     progress.onTaskStarted('t1', 'u1');
     progress.recordInvocation({ inputTokens: 1000, cachedTokens: 750, outputTokens: 200, costUsd: 0.012 });
     clock += 4500;
@@ -197,23 +204,41 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
     progress.onUnitCertified('u1');
     progress.onSafePointRecorded('cut-1', 'cut');
     progress.updateMergeMetrics({ mergeQueueWaitMs: 42, rebaseRetries: 1, discardedCandidates: 2 });
+    unsubscribe();
+    unsubscribeBad();
+    expect(seenSnapshots.length).toBeGreaterThanOrEqual(6);
+    expect(seenSnapshots[seenSnapshots.length - 1]).toBe(1);
 
     const snap = progress.getSnapshot();
     expect(snap.tasksCompleted).toBe(1);
     expect(snap.unitsCertified).toBe(1);
+    expect(snap.unitsProvisional).toBe(0);
     expect(snap.activeWorkers).toBe(0);
     expect(snap.cacheHitRate).toBe(0.75);
     expect(snap.wallTimeMs).toBe(4500);
     expect(snap.mergeQueueWaitMs).toBe(42);
     expect(snap.effectiveParallelWidth).toBe(2.5);
+    expect(snap.tasks[0]?.name).toBe('T1');
+    expect(snap.tasks[0]?.dependsOn).toEqual([]);
+    expect(snap.units[0]?.targetPath).toBe('crates/u1');
 
     expect(progress.formatSummary()).toContain('Cache hit: 75.0%');
     const written = await progress.writeSnapshot(dir);
     const md = await readFile(written.markdownPath, 'utf-8');
     const json = JSON.parse(await readFile(written.jsonPath, 'utf-8')) as Record<string, unknown>;
+    const html = await readFile(written.htmlPath, 'utf-8');
     expect(md).toContain('Migration Progress — demo-proj');
     expect(md).toContain('`cut-1`');
+    expect(md).toContain('progress.html');
     expect(json['cacheHitRate']).toBe(0.75);
+    expect(html).toContain('demo-proj');
+    expect(html).toContain('State Legend');
+    expect(html).toContain('data-node-id="t1"');
+
+    // Provisional unit certification increments unitsProvisional
+    progress.onUnitCertified('u1', 'provisional');
+    expect(progress.getSnapshot().unitsProvisional).toBe(1);
+    expect(progress.getSnapshot().unitsCertified).toBe(0);
 
     // Replacing the plan summary prunes stale units/tasks from an earlier generation
     progress.setPlanSummary({

@@ -81,11 +81,11 @@ npm install && npm run build
 # 1. Run deterministic $0 pre-flight checks
 npx aamf preflight -c migration.config.json [--json] [--skip-index]
 
-# 2. Run a migration (optionally stopping at a clean boundary or previewing with --dry-run)
-npx aamf run -c migration.config.json [--until plan|skeleton|unit:<id>|verified|final] [--dry-run] [--log-level info]
+# 2. Run a migration (optionally stopping at a clean boundary, previewing with --dry-run, or serving the live task graph with --visualize)
+npx aamf run -c migration.config.json [--until plan|skeleton|unit:<id>|verified|final] [--dry-run] [--visualize] [--visualize-port 4173] [--log-level info]
 
 # 3. Resume an interrupted run or rewind cleanly to a named safe point
-npx aamf resume -c migration.config.json [--from-safe-point <name>] [--until <boundary>]
+npx aamf resume -c migration.config.json [--from-safe-point <name>] [--until <boundary>] [--visualize] [--visualize-port 4173]
 
 # 4. Surgically retry a specific task or compilation unit with transitive invalidation
 npx aamf retry <target-id> -c migration.config.json [--guidance "<text>"] [--model <model>]
@@ -95,6 +95,11 @@ npx aamf adopt <ref-or-patch> -c migration.config.json [--message "<msg>"]
 
 # 6. Read-only inspection of the ledger and Git state
 npx aamf inspect [overview|safe-points|units|tasks|obligations|cost|failures] -c migration.config.json [--json]
+
+# 7. Live left-to-right migration task graph visualizer (or one-shot static HTML export)
+npx aamf visualize -c migration.config.json [--port 4173] [--host 127.0.0.1] [--open] [--output dashboard.html]
 ```
+
+Every progress snapshot also writes `<stateDir>/progress.html` atomically alongside `progress.json` and `progress.md` so an offline, color-coded left-to-right task graph is always in sync on disk.
 
 For full configuration options, policy controls, language pack overrides, and coverage thresholds, see [docs/configuration.md](docs/configuration.md).
