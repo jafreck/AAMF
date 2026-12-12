@@ -6,6 +6,7 @@ import {
   UNIT_STATE_STYLES,
   computeTaskGraphLayout,
   computeUnitGraphLayout,
+  inferUnitExecutionModes,
   resolveEffectiveTaskStates,
   type ProgressSnapshot,
   type TaskProgressEntry,
@@ -112,13 +113,16 @@ describe('observability/graph-layout', () => {
     expect(layout.stateCounts).toEqual({
       integrated: 2,
       running: 1,
-      ready: 1,
-      pending: 0,
+      ready: 0,
+      pending: 1,
       blocked: 1,
       failed: 1,
     });
 
     const byId = new Map(layout.nodes.map((n) => [n.id, n]));
+    // codec-dec waits on sequential unit branch codec while codec-enc is running
+    expect(byId.get('codec-dec')?.state).toBe('pending');
+    expect(byId.get('codec-dec')?.waitReason).toContain('sequential unit branch (codec)');
     for (const edge of layout.edges) {
       const src = byId.get(edge.from)!;
       const dst = byId.get(edge.to)!;
@@ -184,5 +188,64 @@ describe('observability/graph-layout', () => {
       expect(UNIT_STATE_STYLES[st].label).toBeTruthy();
       expect(UNIT_STATE_STYLES[st].accent).toMatch(/^#/);
     }
+  });
+
+  it('enforces unit-DAG publication gates, column floors, failed-unit blocking, and wide-unit parallel readiness', () => {
+    const snapshot = makeSnapshot({
+      units: [
+        { unitId: 'vfs', name: 'VFS', dependsOn: [], status: 'in-progress', totalTasks: 2, completedTasks: 0 },
+        { unitId: 'storage', name: 'Storage', dependsOn: ['vfs'], status: 'pending', totalTasks: 1, completedTasks: 0 },
+        { unitId: 'vm', name: 'VM', dependsOn: ['storage'], status: 'pending', totalTasks: 1, completedTasks: 0 },
+        { unitId: 'wide', name: 'Wide Engine', dependsOn: [], status: 'in-progress', totalTasks: 3, completedTasks: 0 },
+        { unitId: 'bad', name: 'Bad Base', dependsOn: [], status: 'failed', totalTasks: 1, completedTasks: 0 },
+        { unitId: 'after-bad', name: 'After Bad', dependsOn: ['bad'], status: 'pending', totalTasks: 1, completedTasks: 0 },
+      ],
+      tasks: [
+        { taskId: 'vfs-1', unitId: 'vfs', name: 'VFS 1', dependsOn: [], estimatedLines: 500, status: 'running' },
+        { taskId: 'vfs-2', unitId: 'vfs', name: 'VFS 2', dependsOn: [], estimatedLines: 500, status: 'pending' },
+        { taskId: 'storage-1', unitId: 'storage', name: 'Storage 1', dependsOn: [], estimatedLines: 800, status: 'pending' },
+        { taskId: 'vm-1', unitId: 'vm', name: 'VM 1', dependsOn: [], estimatedLines: 900, status: 'pending' },
+        { taskId: 'wide-1', unitId: 'wide', name: 'Wide 1', dependsOn: [], estimatedLines: 4000, status: 'running' },
+        { taskId: 'wide-2', unitId: 'wide', name: 'Wide 2', dependsOn: [], estimatedLines: 4000, status: 'pending' },
+        { taskId: 'wide-3', unitId: 'wide', name: 'Wide 3', dependsOn: [], estimatedLines: 4000, status: 'pending' },
+        { taskId: 'bad-1', unitId: 'bad', name: 'Bad 1', dependsOn: [], estimatedLines: 200, status: 'pending' },
+        { taskId: 'after-bad-1', unitId: 'after-bad', name: 'After Bad 1', dependsOn: [], estimatedLines: 200, status: 'pending' },
+      ],
+      tasksTotal: 9,
+      tasksRunning: 2,
+      unitsTotal: 6,
+    });
+
+    const modes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
+    expect(modes.get('vfs')).toBe('stateful-unit-branch');
+    expect(modes.get('wide')).toBe('wide-unit');
+
+    const taskLayout = computeTaskGraphLayout(snapshot);
+    const byId = new Map(taskLayout.nodes.map((n) => [n.id, n]));
+
+    // Sequential unit branch serializes vfs-2 behind vfs-1
+    expect(byId.get('vfs-2')?.state).toBe('pending');
+    expect(byId.get('vfs-2')?.waitReason).toContain('sequential unit branch (vfs)');
+
+    // Unit-gated tasks with dependsOn: [] are NOT ready and sit strictly right of upstream units
+    expect(byId.get('storage-1')?.state).toBe('pending');
+    expect(byId.get('storage-1')?.waitReason).toContain('Waiting on upstream unit(s): vfs');
+    expect(byId.get('vm-1')?.state).toBe('pending');
+    expect(byId.get('vm-1')?.waitReason).toContain('Waiting on upstream unit(s): storage');
+    expect(byId.get('vfs-1')!.column).toBeLessThan(byId.get('storage-1')!.column);
+    expect(byId.get('storage-1')!.column).toBeLessThan(byId.get('vm-1')!.column);
+
+    // Wide-unit allows sibling tasks to be ready concurrently
+    expect(byId.get('wide-2')?.state).toBe('ready');
+    expect(byId.get('wide-3')?.state).toBe('ready');
+
+    // Failed unit blocks own pending tasks and downstream unit tasks
+    expect(byId.get('bad-1')?.state).toBe('blocked');
+    expect(byId.get('after-bad-1')?.state).toBe('blocked');
+    expect(byId.get('after-bad-1')?.waitReason).toContain('Blocked by failed upstream unit(s): bad');
+
+    const unitLayout = computeUnitGraphLayout(snapshot);
+    expect(unitLayout.nodes.find((u) => u.unitId === 'wide')?.executionMode).toBe('wide-unit');
+    expect(unitLayout.nodes.find((u) => u.unitId === 'vfs')?.executionMode).toBe('stateful-unit-branch');
   });
 });

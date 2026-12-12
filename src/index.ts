@@ -500,9 +500,12 @@ export function createCli(deps: CliDependencies = {}): Command {
         const stateDir = resolve(spec.pipeline.stateDir);
         if (opts.output) {
           const outPath = resolve(opts.output);
-          const snapshot =
+          const loaded =
             (await loadSnapshotFromStateDir(stateDir, spec.projectName))
             ?? createWaitingSnapshot(spec.projectName);
+          const snapshot = loaded.maxWorkers !== undefined
+            ? loaded
+            : { ...loaded, maxWorkers: spec.agents.concurrency };
           await ensureDir(dirname(outPath));
           await atomicWrite(outPath, renderMigrationVisualizerHtml(snapshot));
           stdout(chalk.green(`Exported migration visualization to ${outPath}`));
@@ -512,6 +515,7 @@ export function createCli(deps: CliDependencies = {}): Command {
         const server = createVisualizer({
           stateDir,
           projectName: spec.projectName,
+          maxWorkers: spec.agents.concurrency,
           host: opts.host,
           port,
         });

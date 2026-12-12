@@ -158,6 +158,8 @@ function renderUnitNodeSvg(node: UnitGraphNode): string {
   const fillWidth = Math.round((barWidth * pct) / 100);
   const pulseClass = node.state === 'in-progress' ? ' dag-node-running' : '';
 
+  const modeTag = node.executionMode === 'wide-unit' ? 'wide' : 'serial';
+
   return [
     `<g class="dag-node${pulseClass}" data-node-id="${escapeHtml(node.id)}" data-unit-id="${escapeHtml(node.unitId)}" data-state="${node.state}" transform="translate(${node.x},${node.y})" role="button" tabindex="0" aria-label="${escapeHtml(node.unitId)} (${style.label})">`,
     `  <rect class="dag-node-bg" x="0" y="0" width="${node.width}" height="${node.height}" rx="10" ry="10" fill="${style.fill}" stroke="${style.stroke}" stroke-width="1.6" />`,
@@ -168,7 +170,7 @@ function renderUnitNodeSvg(node: UnitGraphNode): string {
     `  <text x="15" y="42" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">${sub}</text>`,
     `  <rect x="15" y="54" width="${barWidth}" height="7" rx="3.5" fill="#0f172a" stroke="#334155" stroke-width="0.7" />`,
     `  <rect x="15" y="54" width="${fillWidth}" height="7" rx="3.5" fill="${style.accent}" />`,
-    `  <text x="15" y="74" font-size="10.5" fill="#cbd5e1">${node.completedTasks}/${node.totalTasks} tasks (${pct}%)</text>`,
+    `  <text x="15" y="74" font-size="10.5" fill="#cbd5e1">${node.completedTasks}/${node.totalTasks} tasks (${pct}%) · ${modeTag}</text>`,
     '</g>',
   ].join('\n');
 }
@@ -608,7 +610,7 @@ export function renderMigrationVisualizerHtml(
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Workers &amp; Merge Queue</div>
-      <div class="kpi-value"><span id="kpi-workers">${snapshot.activeWorkers}</span> <span class="kpi-sub">active workers</span></div>
+      <div class="kpi-value"><span id="kpi-workers">${snapshot.maxWorkers !== undefined ? `${snapshot.activeWorkers} / ${snapshot.maxWorkers}` : snapshot.activeWorkers}</span> <span class="kpi-sub">active workers</span></div>
       <div class="kpi-sub" id="kpi-merge">width: ${snapshot.effectiveParallelWidth} · wait: ${snapshot.mergeQueueWaitMs}ms · rebases: ${snapshot.rebaseRetries}</div>
     </div>
   </section>
@@ -860,7 +862,7 @@ export function renderMigrationVisualizerHtml(
           + '<text x="15" y="42" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">' + esc(trunc(n.targetPath || n.unitId, 28)) + '</text>'
           + '<rect x="15" y="54" width="' + barW + '" height="7" rx="3.5" fill="#0f172a" stroke="#334155" stroke-width="0.7" />'
           + '<rect x="15" y="54" width="' + fillW + '" height="7" rx="3.5" fill="' + st.accent + '" />'
-          + '<text x="15" y="74" font-size="10.5" fill="#cbd5e1">' + n.completedTasks + '/' + n.totalTasks + ' tasks (' + pct + '%)</text>'
+          + '<text x="15" y="74" font-size="10.5" fill="#cbd5e1">' + n.completedTasks + '/' + n.totalTasks + ' tasks (' + pct + '%) · ' + (n.executionMode === 'wide-unit' ? 'wide' : 'serial') + '</text>'
           + '</g>';
       }).join('');
       return '<svg class="dag-svg" id="dag-svg" xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">'
@@ -924,12 +926,16 @@ export function renderMigrationVisualizerHtml(
         ? node.dependents.map((d) => '<button type="button" class="dep-chip" data-jump-id="' + esc(d) + '">' + esc(d) + '</button>').join('')
         : '<span class="muted">None (leaf)</span>';
 
+      const modeLabel = (m) => m === 'wide-unit' ? 'Wide-Unit (parallel leaves)' : 'Sequential (1 worker/unit)';
       const kvRows = mode === 'tasks'
         ? '<dt>Unit</dt><dd>' + esc(node.unitName) + ' (' + esc(node.unitId) + ')</dd>'
+          + '<dt>Unit Mode</dt><dd>' + esc(modeLabel(node.unitExecutionMode)) + '</dd>'
           + '<dt>Column</dt><dd>Layer ' + (node.column + 1) + ' of ' + layout.columnCount + '</dd>'
           + (node.difficulty ? '<dt>Difficulty</dt><dd>' + esc(node.difficulty) + '</dd>' : '')
           + (node.estimatedLines !== undefined ? '<dt>Est. Lines</dt><dd>' + node.estimatedLines + '</dd>' : '')
+          + (node.waitReason ? '<dt>Schedule</dt><dd>' + esc(node.waitReason) + '</dd>' : '')
         : '<dt>Target Path</dt><dd>' + esc(node.targetPath || node.unitId) + '</dd>'
+          + '<dt>Mode</dt><dd>' + esc(modeLabel(node.executionMode)) + '</dd>'
           + '<dt>Column</dt><dd>Layer ' + (node.column + 1) + ' of ' + layout.columnCount + '</dd>'
           + '<dt>Tasks</dt><dd>' + node.completedTasks + ' / ' + node.totalTasks + '</dd>';
 
@@ -1019,7 +1025,7 @@ export function renderMigrationVisualizerHtml(
       $('kpi-cost').textContent = '$' + s.costUsd.toFixed(4);
       $('kpi-tokens').textContent = s.invocations + ' calls · ' + (s.cacheHitRate * 100).toFixed(1) + '% cache hit · ' + s.inputTokens.toLocaleString() + ' in / ' + s.outputTokens.toLocaleString() + ' out';
 
-      $('kpi-workers').textContent = String(s.activeWorkers);
+      $('kpi-workers').textContent = s.maxWorkers !== undefined ? s.activeWorkers + ' / ' + s.maxWorkers : String(s.activeWorkers);
       $('kpi-merge').textContent = 'width: ' + s.effectiveParallelWidth + ' · wait: ' + s.mergeQueueWaitMs + 'ms · rebases: ' + s.rebaseRetries;
 
       $('safepoints-list').innerHTML = s.safePoints.length > 0

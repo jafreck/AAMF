@@ -28,6 +28,8 @@ export type TaskVisualState =
 
 export type UnitVisualState = UnitProgressStatus;
 
+export type UnitExecutionModeVisual = 'stateful-unit-branch' | 'wide-unit';
+
 export type EdgeVisualState = 'satisfied' | 'active' | 'blocked' | 'pending';
 
 export interface StateVisualStyle {
@@ -223,9 +225,11 @@ export interface TaskGraphNode extends LayoutNodeBase {
   readonly taskId: string;
   readonly unitId: string;
   readonly unitName: string;
+  readonly unitExecutionMode: UnitExecutionModeVisual;
   readonly name: string;
   readonly state: TaskVisualState;
   readonly rawStatus: TaskProgressEntry['status'];
+  readonly waitReason?: string;
   readonly difficulty?: TaskDifficulty;
   readonly estimatedLines?: number;
   readonly lastError?: string;
@@ -236,6 +240,7 @@ export interface UnitGraphNode extends LayoutNodeBase {
   readonly name: string;
   readonly targetPath?: string;
   readonly state: UnitVisualState;
+  readonly executionMode: UnitExecutionModeVisual;
   readonly totalTasks: number;
   readonly completedTasks: number;
 }
@@ -275,6 +280,7 @@ interface RawDagItem {
   readonly id: string;
   readonly groupOrder: number;
   readonly dependsOn: readonly string[];
+  readonly unitId?: string;
 }
 
 interface PositionedItem {
@@ -300,72 +306,274 @@ const DEFAULT_LAYOUT: Required<DagLayoutOptions> = Object.freeze({
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
+const DEFAULT_WIDE_UNIT_MIN_WIDTH = 3;
+const DEFAULT_WIDE_UNIT_MIN_LINES = 10_000;
+
 /**
- * Derive effective visual state for each task, distinguishing `ready` (pending
- * with all known dependencies integrated) and `blocked` (pending with any
- * transitive failed dependency).
+ * Infer each compilation unit's Stage 3 execution mode (`stateful-unit-branch`
+ * vs `wide-unit`) using the same intra-unit max-parallel-width + estimated-lines
+ * rule as `classifyUnitExecutionMode`.
  */
-export function resolveEffectiveTaskStates(
+export function inferUnitExecutionModes(
   tasks: readonly TaskProgressEntry[],
-): ReadonlyMap<string, TaskVisualState> {
+  units: readonly UnitProgressEntry[],
+): ReadonlyMap<string, UnitExecutionModeVisual> {
+  const tasksByUnit = new Map<string, TaskProgressEntry[]>();
+  for (const unit of units) {
+    tasksByUnit.set(unit.unitId, []);
+  }
+  for (const task of tasks) {
+    const list = tasksByUnit.get(task.unitId);
+    if (list) list.push(task);
+    else tasksByUnit.set(task.unitId, [task]);
+  }
+
+  const modes = new Map<string, UnitExecutionModeVisual>();
+  for (const [unitId, unitTasks] of tasksByUnit.entries()) {
+    const totalLines = unitTasks.reduce((sum, t) => sum + (t.estimatedLines ?? 0), 0);
+    if (totalLines < DEFAULT_WIDE_UNIT_MIN_LINES || unitTasks.length < DEFAULT_WIDE_UNIT_MIN_WIDTH) {
+      modes.set(unitId, 'stateful-unit-branch');
+      continue;
+    }
+
+    const inUnit = new Set(unitTasks.map((t) => t.taskId));
+    const taskMap = new Map(unitTasks.map((t) => [t.taskId, t]));
+    const depth = new Map<string, number>();
+    const visiting = new Set<string>();
+    const getDepth = (id: string): number => {
+      const cached = depth.get(id);
+      if (cached !== undefined) return cached;
+      if (visiting.has(id)) return 0;
+      visiting.add(id);
+      let d = 0;
+      for (const dep of taskMap.get(id)?.dependsOn ?? []) {
+        if (inUnit.has(dep) && dep !== id) {
+          d = Math.max(d, getDepth(dep) + 1);
+        }
+      }
+      visiting.delete(id);
+      depth.set(id, d);
+      return d;
+    };
+
+    const levelCounts = new Map<number, number>();
+    let maxWidth = 0;
+    for (const t of unitTasks) {
+      const lvl = getDepth(t.taskId);
+      const count = (levelCounts.get(lvl) ?? 0) + 1;
+      levelCounts.set(lvl, count);
+      if (count > maxWidth) maxWidth = count;
+    }
+
+    modes.set(
+      unitId,
+      maxWidth >= DEFAULT_WIDE_UNIT_MIN_WIDTH ? 'wide-unit' : 'stateful-unit-branch',
+    );
+  }
+  return modes;
+}
+
+interface ResolvedTaskStateInfo {
+  readonly state: TaskVisualState;
+  readonly waitReason?: string;
+}
+
+function resolveEffectiveTaskStateDetails(
+  tasks: readonly TaskProgressEntry[],
+  units: readonly UnitProgressEntry[] = [],
+  unitModes?: ReadonlyMap<string, UnitExecutionModeVisual>,
+): ReadonlyMap<string, ResolvedTaskStateInfo> {
   const byId = new Map<string, TaskProgressEntry>(tasks.map((t) => [t.taskId, t]));
-  const resolved = new Map<string, TaskVisualState>();
+  const unitById = new Map<string, UnitProgressEntry>(units.map((u) => [u.unitId, u]));
+  const modes = unitModes ?? inferUnitExecutionModes(tasks, units);
+
+  const runningByUnit = new Map<string, string[]>();
+  for (const t of tasks) {
+    if (t.status === 'running') {
+      const list = runningByUnit.get(t.unitId) ?? [];
+      list.push(t.taskId);
+      runningByUnit.set(t.unitId, list);
+    }
+  }
+  for (const list of runningByUnit.values()) list.sort(cmp);
+
+  // Transitive upstream unit failure check (cycle-safe)
+  const failedUpstreamUnitsCache = new Map<string, string[]>();
+  const visitingUnits = new Set<string>();
+  const getFailedUpstreamUnits = (unitId: string): string[] => {
+    const cached = failedUpstreamUnitsCache.get(unitId);
+    if (cached) return cached;
+    if (visitingUnits.has(unitId)) return [];
+    visitingUnits.add(unitId);
+    const unit = unitById.get(unitId);
+    const failed: string[] = [];
+    for (const depUnitId of unit?.dependsOn ?? []) {
+      const depUnit = unitById.get(depUnitId);
+      if (!depUnit) continue;
+      if (depUnit.status === 'failed') {
+        failed.push(depUnitId);
+      } else {
+        for (const anc of getFailedUpstreamUnits(depUnitId)) {
+          if (!failed.includes(anc)) failed.push(anc);
+        }
+      }
+    }
+    visitingUnits.delete(unitId);
+    failed.sort(cmp);
+    failedUpstreamUnitsCache.set(unitId, failed);
+    return failed;
+  };
+
+  const resolved = new Map<string, ResolvedTaskStateInfo>();
   const visiting = new Set<string>();
 
-  const compute = (taskId: string): TaskVisualState => {
+  const compute = (taskId: string): ResolvedTaskStateInfo => {
     const cached = resolved.get(taskId);
     if (cached !== undefined) return cached;
 
     const entry = byId.get(taskId);
-    if (!entry) return 'pending';
+    if (!entry) return { state: 'pending' };
 
     if (entry.status === 'failed') {
-      resolved.set(taskId, 'failed');
-      return 'failed';
+      const info: ResolvedTaskStateInfo = { state: 'failed' };
+      resolved.set(taskId, info);
+      return info;
     }
     if (entry.status === 'integrated') {
-      resolved.set(taskId, 'integrated');
-      return 'integrated';
+      const info: ResolvedTaskStateInfo = { state: 'integrated' };
+      resolved.set(taskId, info);
+      return info;
     }
     if (entry.status === 'running') {
-      resolved.set(taskId, 'running');
-      return 'running';
+      const info: ResolvedTaskStateInfo = { state: 'running' };
+      resolved.set(taskId, info);
+      return info;
     }
 
     if (visiting.has(taskId)) {
-      return 'pending';
+      return { state: 'pending' };
     }
     visiting.add(taskId);
 
+    // 1. Check unit-level failure / gating (Stage 3 schedules units before tasks)
+    const owningUnit = unitById.get(entry.unitId);
+    const failedUnits = getFailedUpstreamUnits(entry.unitId);
+    if (owningUnit?.status === 'failed') {
+      visiting.delete(taskId);
+      const info: ResolvedTaskStateInfo = {
+        state: 'blocked',
+        waitReason: `Blocked: owning unit "${entry.unitId}" failed`,
+      };
+      resolved.set(taskId, info);
+      return info;
+    }
+    if (failedUnits.length > 0) {
+      visiting.delete(taskId);
+      const info: ResolvedTaskStateInfo = {
+        state: 'blocked',
+        waitReason: `Blocked by failed upstream unit(s): ${failedUnits.join(', ')}`,
+      };
+      resolved.set(taskId, info);
+      return info;
+    }
+
+    // 2. Check task-level dependencies
     const knownDeps = (entry.dependsOn ?? []).filter((depId) => byId.has(depId));
-    let hasFailedOrBlockedDep = false;
-    let allIntegrated = true;
+    const failedDeps: string[] = [];
+    const incompleteDeps: string[] = [];
 
     for (const depId of knownDeps) {
-      const depState = compute(depId);
-      if (depState === 'failed' || depState === 'blocked') {
-        hasFailedOrBlockedDep = true;
-        allIntegrated = false;
-      } else if (depState !== 'integrated') {
-        allIntegrated = false;
+      const depInfo = compute(depId);
+      if (depInfo.state === 'failed' || depInfo.state === 'blocked') {
+        failedDeps.push(depId);
+      } else if (depInfo.state !== 'integrated') {
+        incompleteDeps.push(depId);
       }
     }
 
     visiting.delete(taskId);
 
-    const state: TaskVisualState = hasFailedOrBlockedDep
-      ? 'blocked'
-      : allIntegrated
-        ? 'ready'
-        : 'pending';
-    resolved.set(taskId, state);
-    return state;
+    if (failedDeps.length > 0) {
+      const info: ResolvedTaskStateInfo = {
+        state: 'blocked',
+        waitReason: `Blocked by failed task(s): ${failedDeps.sort(cmp).join(', ')}`,
+      };
+      resolved.set(taskId, info);
+      return info;
+    }
+
+    // 3. Check upstream unit publication gate
+    const uncertifiedUpstreamUnits = (owningUnit?.dependsOn ?? [])
+      .map((depId) => unitById.get(depId))
+      .filter((u): u is UnitProgressEntry =>
+        u !== undefined && u.status !== 'certified' && u.status !== 'provisional',
+      );
+    if (uncertifiedUpstreamUnits.length > 0) {
+      const desc = uncertifiedUpstreamUnits
+        .map((u) => `${u.unitId} (${u.status})`)
+        .sort(cmp)
+        .join(', ');
+      const info: ResolvedTaskStateInfo = {
+        state: 'pending',
+        waitReason: `Waiting on upstream unit(s): ${desc}`,
+      };
+      resolved.set(taskId, info);
+      return info;
+    }
+
+    // 4. Check incomplete task dependencies
+    if (incompleteDeps.length > 0) {
+      const info: ResolvedTaskStateInfo = {
+        state: 'pending',
+        waitReason: `Waiting on task(s): ${incompleteDeps.sort(cmp).join(', ')}`,
+      };
+      resolved.set(taskId, info);
+      return info;
+    }
+
+    // 5. Check sequential stateful-unit-branch serialization (1 worker/unit)
+    if (units.length > 0) {
+      const unitMode = modes.get(entry.unitId) ?? 'stateful-unit-branch';
+      const activeInUnit = runningByUnit.get(entry.unitId) ?? [];
+      if (unitMode === 'stateful-unit-branch' && activeInUnit.length > 0) {
+        const info: ResolvedTaskStateInfo = {
+          state: 'pending',
+          waitReason: `Queued on sequential unit branch (${entry.unitId}): waiting for ${activeInUnit.join(', ')}`,
+        };
+        resolved.set(taskId, info);
+        return info;
+      }
+    }
+
+    const info: ResolvedTaskStateInfo = {
+      state: 'ready',
+      waitReason: 'Eligible to run immediately',
+    };
+    resolved.set(taskId, info);
+    return info;
   };
 
   for (const task of tasks) {
     compute(task.taskId);
   }
   return resolved;
+}
+
+/**
+ * Derive effective visual state for each task, accounting for task-level
+ * dependencies, unit-DAG publication gates, and sequential unit-branch
+ * serialization.
+ */
+export function resolveEffectiveTaskStates(
+  tasks: readonly TaskProgressEntry[],
+  units: readonly UnitProgressEntry[] = [],
+): ReadonlyMap<string, TaskVisualState> {
+  const details = resolveEffectiveTaskStateDetails(tasks, units);
+  const out = new Map<string, TaskVisualState>();
+  for (const [id, info] of details.entries()) {
+    out.set(id, info.state);
+  }
+  return out;
 }
 
 function buildEdgePath(
@@ -409,6 +617,7 @@ function buildEdgePath(
 function layoutLayeredDag(
   items: readonly RawDagItem[],
   options: DagLayoutOptions = {},
+  unitDepsByUnit?: ReadonlyMap<string, readonly string[]>,
 ): {
   readonly width: number;
   readonly height: number;
@@ -430,6 +639,7 @@ function layoutLayeredDag(
   const itemById = new Map<string, RawDagItem>(items.map((it) => [it.id, it]));
   const depsById = new Map<string, string[]>();
   const dependentsById = new Map<string, string[]>(items.map((it) => [it.id, []]));
+  const itemsByUnit = new Map<string, string[]>();
 
   for (const item of items) {
     const cleanDeps = [...new Set(item.dependsOn.filter((d) => d !== item.id && itemById.has(d)))].sort(cmp);
@@ -437,14 +647,36 @@ function layoutLayeredDag(
     for (const dep of cleanDeps) {
       dependentsById.get(dep)!.push(item.id);
     }
+    if (item.unitId !== undefined) {
+      const list = itemsByUnit.get(item.unitId) ?? [];
+      list.push(item.id);
+      itemsByUnit.set(item.unitId, list);
+    }
   }
   for (const list of dependentsById.values()) {
     list.sort(cmp);
   }
 
-  // Longest-path column assignment (cycle-safe)
+  // Longest-path column assignment honoring both task edges and unit-DAG floors (cycle-safe)
   const columnById = new Map<string, number>();
   const visiting = new Set<string>();
+  const unitMaxCol = new Map<string, number>();
+  const visitingUnit = new Set<string>();
+
+  const getUnitMaxCol = (unitId: string): number => {
+    const cached = unitMaxCol.get(unitId);
+    if (cached !== undefined) return cached;
+    if (visitingUnit.has(unitId)) return -1;
+    visitingUnit.add(unitId);
+    let maxU = -1;
+    for (const memberId of itemsByUnit.get(unitId) ?? []) {
+      maxU = Math.max(maxU, assignColumn(memberId));
+    }
+    visitingUnit.delete(unitId);
+    unitMaxCol.set(unitId, maxU);
+    return maxU;
+  };
+
   const assignColumn = (id: string): number => {
     const existing = columnById.get(id);
     if (existing !== undefined) return existing;
@@ -454,6 +686,16 @@ function layoutLayeredDag(
     let col = 0;
     for (const dep of deps) {
       col = Math.max(col, assignColumn(dep) + 1);
+    }
+    const unitId = itemById.get(id)?.unitId;
+    if (unitId !== undefined && unitDepsByUnit) {
+      for (const upUnit of unitDepsByUnit.get(unitId) ?? []) {
+        if (upUnit === unitId) continue;
+        const upMax = getUnitMaxCol(upUnit);
+        if (upMax >= 0) {
+          col = Math.max(col, upMax + 1);
+        }
+      }
     }
     visiting.delete(id);
     columnById.set(id, col);
@@ -637,21 +879,25 @@ export function computeTaskGraphLayout(
 ): TaskGraphLayout {
   const unitIndex = new Map<string, number>();
   const unitNames = new Map<string, string>();
+  const unitDepsByUnit = new Map<string, readonly string[]>();
   snapshot.units.forEach((u, idx) => {
     unitIndex.set(u.unitId, idx);
     unitNames.set(u.unitId, u.name);
+    unitDepsByUnit.set(u.unitId, u.dependsOn ?? []);
   });
 
-  const effectiveStates = resolveEffectiveTaskStates(snapshot.tasks);
+  const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
+  const stateDetails = resolveEffectiveTaskStateDetails(snapshot.tasks, snapshot.units, unitModes);
   const taskById = new Map<string, TaskProgressEntry>(snapshot.tasks.map((t) => [t.taskId, t]));
 
   const items: RawDagItem[] = snapshot.tasks.map((t) => ({
     id: t.taskId,
     groupOrder: unitIndex.get(t.unitId) ?? Number.MAX_SAFE_INTEGER,
     dependsOn: t.dependsOn ?? [],
+    unitId: t.unitId,
   }));
 
-  const laidOut = layoutLayeredDag(items, options);
+  const laidOut = layoutLayeredDag(items, options, unitDepsByUnit);
   const stateCounts: Record<TaskVisualState, number> = {
     integrated: 0,
     running: 0,
@@ -665,16 +911,18 @@ export function computeTaskGraphLayout(
   for (const id of laidOut.orderedIds) {
     const pos = laidOut.positioned.get(id)!;
     const entry = taskById.get(id)!;
-    const state = effectiveStates.get(id) ?? 'pending';
-    stateCounts[state] += 1;
+    const detail = stateDetails.get(id) ?? { state: 'pending' as const };
+    stateCounts[detail.state] += 1;
     nodes.push({
       ...pos,
       taskId: entry.taskId,
       unitId: entry.unitId,
       unitName: unitNames.get(entry.unitId) ?? entry.unitId,
+      unitExecutionMode: unitModes.get(entry.unitId) ?? 'stateful-unit-branch',
       name: entry.name || entry.taskId,
-      state,
+      state: detail.state,
       rawStatus: entry.status,
+      ...(detail.waitReason !== undefined ? { waitReason: detail.waitReason } : {}),
       ...(entry.difficulty !== undefined ? { difficulty: entry.difficulty } : {}),
       ...(entry.estimatedLines !== undefined ? { estimatedLines: entry.estimatedLines } : {}),
       ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
@@ -688,7 +936,7 @@ export function computeTaskGraphLayout(
     for (const depId of node.dependsOn) {
       const fromPos = laidOut.positioned.get(depId);
       if (!fromPos) continue;
-      const fromState = effectiveStates.get(depId) ?? 'pending';
+      const fromState = stateDetails.get(depId)?.state ?? 'pending';
       const geom = buildEdgePath(fromPos, toPos, fromPos.row + toPos.row);
       const id = `${depId}->${node.id}`;
       edges.push({
@@ -721,6 +969,7 @@ export function computeUnitGraphLayout(
   options?: DagLayoutOptions,
 ): UnitGraphLayout {
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
+  const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
   const items: RawDagItem[] = snapshot.units.map((u, idx) => ({
     id: u.unitId,
     groupOrder: idx,
@@ -752,6 +1001,7 @@ export function computeUnitGraphLayout(
       name: entry.name,
       ...(entry.targetPath !== undefined ? { targetPath: entry.targetPath } : {}),
       state: entry.status,
+      executionMode: unitModes.get(entry.unitId) ?? 'stateful-unit-branch',
       totalTasks: entry.totalTasks,
       completedTasks: entry.completedTasks,
     });

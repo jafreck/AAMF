@@ -59,6 +59,7 @@ export interface ProgressSnapshot {
   readonly updatedAt: string;
   readonly wallTimeMs: number;
   readonly activeWorkers: number;
+  readonly maxWorkers?: number;
   readonly tasksTotal: number;
   readonly tasksCompleted: number;
   readonly tasksFailed: number;
@@ -87,6 +88,7 @@ export type ProgressSnapshotListener = (snapshot: ProgressSnapshot) => void;
 export interface ProgressReporterOptions {
   readonly projectName: string;
   readonly runId: string;
+  readonly maxWorkers?: number;
   readonly now?: () => number;
 }
 
@@ -114,6 +116,7 @@ function round(value: number, decimals = 4): number {
 export class ProgressReporter {
   private readonly projectName: string;
   private readonly runId: string;
+  private readonly maxWorkers?: number;
   private readonly nowFn: () => number;
   private readonly startedAtMs: number;
   private readonly startedAtIso: string;
@@ -143,6 +146,7 @@ export class ProgressReporter {
   constructor(options: ProgressReporterOptions) {
     this.projectName = options.projectName;
     this.runId = options.runId;
+    this.maxWorkers = options.maxWorkers;
     this.nowFn = options.now ?? (() => Date.now());
     this.startedAtMs = this.nowFn();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
@@ -376,6 +380,7 @@ export class ProgressReporter {
       updatedAt: new Date(nowMs).toISOString(),
       wallTimeMs: Math.max(0, nowMs - this.startedAtMs),
       activeWorkers: this.activeWorkers,
+      ...(this.maxWorkers !== undefined ? { maxWorkers: this.maxWorkers } : {}),
       tasksTotal: tasks.length,
       tasksCompleted,
       tasksFailed,

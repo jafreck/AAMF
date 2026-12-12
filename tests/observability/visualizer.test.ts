@@ -188,9 +188,10 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(unitSvg).toContain('data-node-id="core"');
     expect(unitSvg).toContain('Provisional');
 
-    const staticHtml = renderMigrationVisualizerHtml({ ...snapshot, wallTimeMs: 3_725_000 });
+    const staticHtml = renderMigrationVisualizerHtml({ ...snapshot, wallTimeMs: 3_725_000, maxWorkers: 8 });
     expect(staticHtml).toContain('STATIC SNAPSHOT');
     expect(staticHtml).toContain('1h 2m 5s');
+    expect(staticHtml).toContain('0 / 8');
     expect(staticHtml).toContain('State Legend');
     expect(staticHtml).toContain('Flow: Left → Right');
     expect(staticHtml).toContain('safe-&lt;demo&gt;');
@@ -463,6 +464,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     const server = new MigrationVisualizerServer({
       reporter,
       projectName: 'live-proj',
+      maxWorkers: 6,
       port: 0,
       heartbeatIntervalMs: 40,
     });
@@ -473,6 +475,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(addr.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
     expect(server.getAddress()).toEqual(addr);
     expect(server.getCurrentSnapshot().projectName).toBe('live-proj');
+    expect(server.getCurrentSnapshot().maxWorkers).toBe(6);
 
     // Duplicate broadcast is deduplicated
     server.broadcast(server.getCurrentSnapshot());

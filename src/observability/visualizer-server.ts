@@ -54,6 +54,8 @@ export interface MigrationVisualizerServerOptions {
   readonly stateDir?: string;
   /** Project display name used before any snapshot exists on disk. */
   readonly projectName?: string;
+  /** Configured worker concurrency cap displayed alongside active workers. */
+  readonly maxWorkers?: number;
   /** Bind host (defaults to loopback `127.0.0.1`). */
   readonly host?: string;
   /** Bind port (`0` selects an available OS port; defaults to `4173`). */
@@ -450,6 +452,7 @@ export class MigrationVisualizerServer {
   private readonly reporter?: ProgressReporter;
   private readonly stateDir?: string;
   private readonly projectName: string;
+  private readonly maxWorkers?: number;
   private readonly host: string;
   private readonly port: number;
   private readonly pollIntervalMs: number;
@@ -471,14 +474,24 @@ export class MigrationVisualizerServer {
     this.reporter = options.reporter;
     this.stateDir = options.stateDir ? resolve(options.stateDir) : undefined;
     this.projectName = options.projectName ?? 'migration';
+    this.maxWorkers = options.maxWorkers;
     this.host = options.host ?? DEFAULT_VISUALIZER_HOST;
     this.port = options.port ?? DEFAULT_VISUALIZER_PORT;
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
-    this.currentSnapshot = options.reporter
-      ? options.reporter.getSnapshot()
-      : createWaitingSnapshot(this.projectName);
+    this.currentSnapshot = this.withMaxWorkers(
+      options.reporter
+        ? options.reporter.getSnapshot()
+        : createWaitingSnapshot(this.projectName),
+    );
     this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
+  }
+
+  private withMaxWorkers(snapshot: ProgressSnapshot): ProgressSnapshot {
+    if (this.maxWorkers === undefined || snapshot.maxWorkers !== undefined) {
+      return snapshot;
+    }
+    return { ...snapshot, maxWorkers: this.maxWorkers };
   }
 
   getAddress(): VisualizerServerAddress | undefined {
@@ -494,9 +507,10 @@ export class MigrationVisualizerServer {
    * payloads).
    */
   broadcast(snapshot: ProgressSnapshot): void {
-    const payloadJson = JSON.stringify(buildVisualizerPayload(snapshot));
+    const normalized = this.withMaxWorkers(snapshot);
+    const payloadJson = JSON.stringify(buildVisualizerPayload(normalized));
     if (payloadJson === this.lastPayloadJson) return;
-    this.currentSnapshot = snapshot;
+    this.currentSnapshot = normalized;
     this.lastPayloadJson = payloadJson;
 
     const frame = `event: snapshot\ndata: ${payloadJson}\n\n`;
@@ -516,14 +530,14 @@ export class MigrationVisualizerServer {
     if (this.address) return this.address;
 
     if (this.reporter) {
-      this.currentSnapshot = this.reporter.getSnapshot();
+      this.currentSnapshot = this.withMaxWorkers(this.reporter.getSnapshot());
       this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
       this.unsubscribe = this.reporter.subscribe((snap) => this.broadcast(snap));
     } else if (this.stateDir) {
       const initial = await loadSnapshotFromStateDir(this.stateDir, this.projectName);
       if (initial) {
-        this.currentSnapshot = initial;
-        this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(initial));
+        this.currentSnapshot = this.withMaxWorkers(initial);
+        this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
       }
       this.attachStateDirWatch();
     }

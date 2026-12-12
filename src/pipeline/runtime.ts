@@ -1272,6 +1272,7 @@ export class AamfRuntime {
     const progress = new ProgressReporter({
       projectName: spec.projectName,
       runId,
+      maxWorkers: spec.agents.concurrency,
     });
 
     const promptAssembler = new PromptAssembler(spec, {
@@ -1408,6 +1409,7 @@ export class AamfRuntime {
       reporter,
       stateDir: this.stateDir,
       projectName: this.spec.projectName,
+      maxWorkers: this.spec.agents.concurrency,
       host: opts.visualizeHost,
       port: opts.visualizePort,
     });
