@@ -306,6 +306,7 @@ export class AamfRuntime {
         status: 'running',
         generation: 0,
       });
+      resources.ctx.progress.hydrateFromLedger(resources.ledger);
 
       const flow = this.recipe.buildFlow(resources.ctx);
       const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
@@ -401,7 +402,9 @@ export class AamfRuntime {
       }
 
       // Reload persisted Stage 0/1/2 artifacts so resumed stages have full context
-      await this.hydratePersistedState(resources.ctx);
+      await this.hydratePersistedState(resources.ctx, {
+        ...(opts.fromSafePoint ? { stageOverride: stageIndexForSafePoint(opts.fromSafePoint) } : {}),
+      });
 
       // If previous run stopped early at --until unit:<id> or --until verified,
       // allow Stage 3 / Stage 4 to continue completing remaining units / finalization.
@@ -651,6 +654,7 @@ export class AamfRuntime {
             }
           }
         }
+        resources.ctx.progress.hydrateFromLedger(resources.ledger);
         await runStage3(resources.ctx);
         const tip = await resources.gitRepo.getTipCommit();
         const tree = await resources.gitRepo.getCommitTree(tip);
@@ -826,6 +830,9 @@ export class AamfRuntime {
         });
         currentParent = promotedPreserved.commitOid;
       }
+
+      // Re-sync progress projections with post-bumpGeneration ledger state before Stage 3
+      resources.ctx.progress.hydrateFromLedger(resources.ledger);
 
       // Re-execute invalidated tasks & affected unit gates
       await runStage3(resources.ctx);
@@ -1073,6 +1080,13 @@ export class AamfRuntime {
           treeOid: promoted.treeOid,
           unitCerts: existingCerts,
         });
+
+        const frozenPlanPath = join(this.stateDir, 'plan', 'frozen-plan.json');
+        if (await fileExists(frozenPlanPath)) {
+          resources.ctx.progress.setPlanSummary(await readJson<FrozenPlan>(frozenPlanPath));
+        }
+        resources.ctx.progress.hydrateFromLedger(resources.ledger);
+        await resources.ctx.progress.writeSnapshot(this.stateDir);
 
         return {
           safePoint,
@@ -1405,7 +1419,10 @@ export class AamfRuntime {
     resources.ledger.close();
   }
 
-  private async hydratePersistedState(ctx: PipelineContext): Promise<void> {
+  private async hydratePersistedState(
+    ctx: PipelineContext,
+    options?: { readonly stageOverride?: number },
+  ): Promise<void> {
     const planDir = join(this.stateDir, 'plan');
     const proposalPath = join(planDir, 'architecture-proposal.json');
     const patternsPath = join(planDir, 'patterns.md');
@@ -1432,6 +1449,37 @@ export class AamfRuntime {
         fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
       });
     }
+
+    // Hydrate cumulative spend, run start time, safe points, and active unit/task
+    // status from the authoritative SQLite ledger before any resumed stage runs.
+    ctx.progress.hydrateFromLedger(
+      ctx.ledger,
+      options?.stageOverride !== undefined ? { stage: options.stageOverride } : undefined,
+    );
+
+    // Also reflect verified WIP-checkpointed tasks for pending units immediately on resume.
+    if (ctx.frozenPlan) {
+      const generation = ctx.getGeneration();
+      const planHash = ctx.getRunPlanHash();
+      const planTaskIds = new Set(ctx.frozenPlan.tasks.map((t) => t.id));
+      for (const unit of ctx.frozenPlan.units) {
+        const unitRow = ctx.ledger.getUnit(unit.id);
+        if (unitRow?.cert && (unitRow.status === 'certified' || unitRow.status === 'provisional')) {
+          continue;
+        }
+        const wip = await ctx.gitRepo
+          .loadUnitWip(unit.id, { generation, planHash })
+          .catch(() => undefined);
+        if (!wip) continue;
+        for (const completedId of wip.state.completedTaskIds) {
+          if (planTaskIds.has(completedId)) {
+            ctx.progress.onTaskCompleted(completedId, unit.id);
+          }
+        }
+      }
+    }
+
+    await ctx.progress.writeSnapshot(ctx.stateDir);
 
     const oracleDir = join(this.stateDir, 'oracle-baseline');
     if (await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME))) {

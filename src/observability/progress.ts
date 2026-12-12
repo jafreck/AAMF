@@ -16,7 +16,21 @@ import type {
   SafePointKind,
 } from '../spec/contracts.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
+import type { RunLedger } from '../workspace/run-ledger.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
+
+export type ProgressLedgerSource = Pick<
+  RunLedger,
+  'getRunMeta' | 'getCostSummary' | 'listSafePoints' | 'listUnits' | 'listTasks'
+>;
+
+const STAGE_LABELS: Readonly<Record<number, string>> = {
+  0: 'Stage 0: Index & Baseline',
+  1: 'Stage 1: Architect & Propose',
+  2: 'Stage 2: Scaffold & Freeze DAG',
+  3: 'Stage 3: Unit-Scoped DAG Build & Certification',
+  4: 'Stage 4: Finalize & Certify',
+};
 
 export type TaskProgressStatus = 'pending' | 'running' | 'integrated' | 'failed';
 export type UnitProgressStatus = 'pending' | 'in-progress' | 'certified' | 'failed';
@@ -77,6 +91,7 @@ export interface ProgressReporterOptions {
   readonly projectName: string;
   readonly runId: string;
   readonly now?: () => number;
+  readonly startedAt?: string | number;
 }
 
 function round(value: number, decimals = 4): number {
@@ -88,8 +103,8 @@ export class ProgressReporter {
   private readonly projectName: string;
   private readonly runId: string;
   private readonly nowFn: () => number;
-  private readonly startedAtMs: number;
-  private readonly startedAtIso: string;
+  private startedAtMs: number;
+  private startedAtIso: string;
 
   private currentStage = 0;
   private stageLabel = 'Stage 0: Index & Baseline';
@@ -118,6 +133,102 @@ export class ProgressReporter {
     this.nowFn = options.now ?? (() => Date.now());
     this.startedAtMs = this.nowFn();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
+    if (options.startedAt !== undefined) {
+      this.applyStartedAt(options.startedAt);
+    }
+  }
+
+  private applyStartedAt(value: string | number): void {
+    const parsed = typeof value === 'number' ? value : Date.parse(value);
+    if (Number.isFinite(parsed)) {
+      this.startedAtMs = parsed;
+      this.startedAtIso = new Date(parsed).toISOString();
+    }
+  }
+
+  /**
+   * Hydrate cumulative spend, run start timestamp, safe points, and active
+   * unit/task projections from the authoritative SQLite `RunLedger`.
+   *
+   * Replaces counters directly (never adds) so repeated calls are idempotent
+   * and subsequent `recordInvocation` calls never double-count.
+   */
+  hydrateFromLedger(
+    ledger: ProgressLedgerSource,
+    options?: { readonly stage?: number },
+  ): void {
+    const meta = ledger.getRunMeta();
+    if (meta?.createdAt) {
+      this.applyStartedAt(meta.createdAt);
+    }
+
+    const cost = ledger.getCostSummary();
+    this.invocations = cost.invocations;
+    this.inputTokens = cost.inputTokens;
+    this.cachedTokens = cost.cachedTokens;
+    this.outputTokens = cost.outputTokens;
+    this.costUsd = cost.costUsd;
+
+    const safePoints = ledger.listSafePoints();
+    this.safePoints.length = 0;
+    for (const sp of safePoints) {
+      this.safePoints.push({
+        name: sp.name,
+        kind: sp.kind,
+        recordedAt: sp.createdAt,
+      });
+    }
+
+    this.activeWorkers = 0;
+    for (const unit of ledger.listUnits()) {
+      if (!this.unitNames.has(unit.unitId)) {
+        this.unitNames.set(unit.unitId, unit.packageName ?? unit.unitId);
+      }
+      const status: UnitProgressStatus =
+        unit.status === 'certified' || unit.status === 'provisional'
+          ? 'certified'
+          : unit.status === 'blocked' || unit.status === 'failed'
+            ? 'failed'
+            : 'pending';
+      this.unitStatuses.set(unit.unitId, status);
+    }
+
+    for (const task of ledger.listTasks()) {
+      const status: TaskProgressStatus =
+        task.status === 'integrated'
+          ? 'integrated'
+          : task.status === 'failed'
+            ? 'failed'
+            : 'pending';
+      this.taskStatuses.set(task.taskId, {
+        unitId: task.unitId,
+        status,
+      });
+      if (status === 'integrated' && this.unitStatuses.get(task.unitId) === 'pending') {
+        this.unitStatuses.set(task.unitId, 'in-progress');
+      }
+    }
+
+    if (options?.stage !== undefined) {
+      this.setStage(options.stage, STAGE_LABELS[options.stage] ?? this.stageLabel);
+      return;
+    }
+
+    const spNames = new Set(safePoints.map((sp) => sp.name));
+    const hasCut = safePoints.some((sp) => sp.kind === 'cut');
+    const hasUnitProgress = [...this.unitStatuses.values()].some((s) => s !== 'pending')
+      || [...this.taskStatuses.values()].some((t) => t.status !== 'pending');
+    if (spNames.has('final') || spNames.has('verified')) {
+      this.setStage(4, STAGE_LABELS[4]!);
+    } else if (hasCut || hasUnitProgress) {
+      this.setStage(3, STAGE_LABELS[3]!);
+    } else if (spNames.has('skeleton')) {
+      this.setStage(2, STAGE_LABELS[2]!);
+    } else if (spNames.has('plan')) {
+      this.setStage(1, STAGE_LABELS[1]!);
+    } else if (spNames.has('init')) {
+      this.setStage(0, STAGE_LABELS[0]!);
+    }
   }
 
   setStage(stage: number, label: string): void {
@@ -173,6 +284,9 @@ export class ProgressReporter {
       this.activeWorkers -= 1;
     }
     this.taskStatuses.set(taskId, { unitId, status: 'integrated' });
+    if (this.unitStatuses.get(unitId) === 'pending') {
+      this.unitStatuses.set(unitId, 'in-progress');
+    }
   }
 
   onTaskFailed(taskId: string, unitId: string, reason: string): void {
@@ -191,10 +305,10 @@ export class ProgressReporter {
     this.unitStatuses.set(unitId, 'failed');
   }
 
-  onSafePointRecorded(name: string, kind: SafePointKind): void {
-    const recordedAt = new Date(this.nowFn()).toISOString();
+  onSafePointRecorded(name: string, kind: SafePointKind, recordedAt?: string): void {
+    const timestamp = recordedAt ?? new Date(this.nowFn()).toISOString();
     const existingIdx = this.safePoints.findIndex((sp) => sp.name === name);
-    const entry: SafePointSummary = { name, kind, recordedAt };
+    const entry: SafePointSummary = { name, kind, recordedAt: timestamp };
     if (existingIdx >= 0) {
       this.safePoints[existingIdx] = entry;
     } else {
