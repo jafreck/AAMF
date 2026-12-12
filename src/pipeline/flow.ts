@@ -1,5 +1,5 @@
 /**
- * Composable 5-stage Cadre Flow recipe for AAMF v2.
+ * Composable 5-stage Cadre Flow recipe for AAMF.
  *
  * Defines the `PipelineRecipe` interface and `createDefaultMigrationFlow`,
  * cleanly supporting `--until plan|skeleton|unit:<id>|verified|final`.
@@ -15,7 +15,7 @@ import { runStage3 } from './stage3.js';
 import { runStage4 } from './stage4.js';
 import { parseStopBoundary, type PipelineContext } from './types.js';
 
-export const DEFAULT_FLOW_ID = 'aamf-v2-migration';
+export const DEFAULT_FLOW_ID = 'aamf-migration';
 
 export const STAGE_NODE_IDS = {
   stage0: 'stage0-index-baseline',
@@ -32,7 +32,7 @@ export interface PipelineRecipe {
 }
 
 /**
- * Create the default 5-stage AAMF v2 Cadre `FlowDefinition`, honoring
+ * Create the default 5-stage AAMF Cadre `FlowDefinition`, honoring
  * `ctx.until` (`plan`, `skeleton`, `unit:<id>`, `verified`, `final`).
  */
 export function createDefaultMigrationFlow(
@@ -95,12 +95,12 @@ export function createDefaultMigrationFlow(
   return defineFlow<PipelineContext>(
     flowId,
     nodes,
-    'AAMF v2 5-stage deterministic migration pipeline',
+    'AAMF 5-stage deterministic migration pipeline',
   );
 }
 
 export const DEFAULT_PIPELINE_RECIPE: PipelineRecipe = Object.freeze({
   id: DEFAULT_FLOW_ID,
-  description: 'Default 5-stage AAMF v2 migration pipeline',
+  description: 'Default 5-stage AAMF migration pipeline',
   buildFlow: (ctx: PipelineContext) => createDefaultMigrationFlow(ctx, DEFAULT_FLOW_ID),
 });

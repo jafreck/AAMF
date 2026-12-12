@@ -1,5 +1,5 @@
 /**
- * Single-pass model tier and profile router for AAMF v2.
+ * Single-pass model tier and profile router for AAMF.
  *
  * Resolution priority (highest to lowest):
  * 1. `spec.agents.retryEscalation` when `attempt >= onAttempt`

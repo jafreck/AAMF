@@ -38,7 +38,6 @@ export interface RiskEvaluationInput {
   readonly wiringPaths?: readonly string[];
   readonly wiringDiff?: string;
   readonly isPureModuleDeclarationWiring?: boolean;
-  readonly usedOwnershipRepair?: boolean;
   readonly usedWaiver?: boolean;
   readonly publicBoundaryPaths?: readonly string[];
   readonly independentTestsPassed?: number;
@@ -119,7 +118,7 @@ export function computeDeterministicSampleValue(planHash: string, taskId: string
 /**
  * Evaluate task risk purely on the host from landed diff and task metadata.
  *
- * Calibrated for v3.1: task-level immediate LLM audit triggers ONLY on genuine
+ * Task-level immediate LLM audit triggers ONLY on genuine
  * hard-risk signals (`unsafe`/FFI/platform code, wire/on-disk binary formats,
  * explicit external ABI boundary paths, `auditMode: 'every-task'`, waiver /
  * repair use, missing test evidence, or deterministic benchmark sample) — NOT
@@ -173,11 +172,6 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
     riskScore += 15;
   }
 
-  if (input.usedOwnershipRepair) {
-    hasHardTrigger = true;
-    reasons.push('ownership-repair-used');
-    riskScore += 25;
-  }
   if (input.usedWaiver) {
     hasHardTrigger = true;
     reasons.push('operator-waiver-used');

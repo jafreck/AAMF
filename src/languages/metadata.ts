@@ -63,7 +63,7 @@ nbproject/
 !.env.example
 `;
 
-/** Language-agnostic VCS/runtime directories always excluded from shadow-Git snapshots. */
+/** Language-agnostic VCS/runtime directories always excluded from workspace tree snapshots. */
 export const BASE_EXCLUDED_DIRS: readonly string[] = [
   '.git',
   '.aamf',
@@ -1342,7 +1342,7 @@ export function getUnitRootBarrelRelPaths(customPacks?: LanguagePackOverrides): 
   return barrels;
 }
 
-/** Directory names always excluded from shadow-Git snapshots across all packs. */
+/** Directory names always excluded from workspace tree snapshots across all packs. */
 export function getTargetExcludedDirs(customPacks?: LanguagePackOverrides): Set<string> {
   const dirs = new Set<string>(BASE_EXCLUDED_DIRS);
   for (const pack of collectAllPacks(customPacks)) {

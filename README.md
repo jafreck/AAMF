@@ -1,12 +1,12 @@
 <h1 align="center">AAMF</h1>
 
-<p align="center"><strong>Autonomous Agent Migration Framework (v3.1)</strong></p>
+<p align="center"><strong>Autonomous Agent Migration Framework</strong></p>
 
 <p align="center">
   <a href="https://github.com/jafreck/AAMF/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jafreck/AAMF/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Node.js 24+" src="https://img.shields.io/badge/node-24%2B-5FA04E?logo=node.js&logoColor=white">
   <img alt="TypeScript 7" src="https://img.shields.io/badge/TypeScript-7-3178C6?logo=typescript&logoColor=white">
-  <a href="docs/configuration.md#coverage"><img alt="Coverage thresholds" src="https://img.shields.io/badge/coverage-L%2FB%2FF%2FS%2087%2F70%2F88%2F85-0A7F5A"></a>
+  <a href="docs/configuration.md#coverage"><img alt="Coverage thresholds" src="https://img.shields.io/badge/coverage-L%2FB%2FF%2FS%2090%2F76%2F90%2F89-0A7F5A"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
@@ -23,12 +23,12 @@ AAMF is a TypeScript runtime that orchestrates AI agents to migrate large legacy
 
 ## Architecture Overview
 
-AAMF v3.1 is organized around five hardened architectural pillars:
+AAMF is organized around five hardened architectural pillars:
 
 1. **Light Top-Down Charter + Bottom-Up Live Contracts (Stages 0–2)**:
    - **Stage 0 — Index & Baseline** *(deterministic)*: Lore SCIP indexing (`aamf-kb`), deterministic module documentation, initial Obligation Ledger seeding, optional oracle baseline capture, and `init` safe point.
    - **Stage 1 — Architect & Propose** (`architect`): Computes a `$0` Lore Boundary Review Report (cross-unit call/type edges, inverted edges, header-owned constants, unresolved macro/callback seams) before/during proposal validation and produces a concise Cross-Cutting Contract Charter (`charter.md`, cached in Layer 2) alongside `patterns.md` and `architecture.md`, recording the `plan` safe point.
-   - **Stage 2 — Fast Deterministic Scaffold & Freeze DAG**: Scaffolds target manifests via Language Packs, materializes only `deliverable` assets (never copying `fixture`/`schema` files), skips speculative upfront multi-unit skeletons by default (`pipeline.contractMode: "minimal"` invokes `contract-designer` only for mandated external ABI boundaries or irreducible cross-unit cycles), promotes CoW build-cache seeds, freezes the executable task DAG once (tracking intra-unit cycle stubs in `ObligationLedger`), and records the `skeleton` safe point.
+   - **Stage 2 — Fast Deterministic Scaffold & Freeze DAG** (`$0`): Scaffolds target manifests via Language Packs, materializes only `deliverable` assets (never copying `fixture`/`schema` files), promotes CoW build-cache seeds, freezes the executable task DAG directly from the architecture proposal (tracking intra-unit cycle stubs in `ObligationLedger`), and records the `skeleton` safe point.
 2. **Unit-Scoped Git Branches & Two-Tier Concurrency (Stage 3)**:
    - Tracks per-unit authoritative versioned refs (`refs/aamf/runs/<runId>/units/<unitId>`, `U@v1`, `U@v2`, ...) alongside `integration`, with explicit `dependencyVersions` vectors and `profileFingerprint` pinned on every `UnitCertificate`.
    - **Default Mode (`stateful-unit-branch`)**: Tasks execute sequentially on the unit's branch with full write ownership of `unit.targetPath/**` and local per-task checkpoint commits + rollback.

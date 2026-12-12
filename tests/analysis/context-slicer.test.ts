@@ -7,8 +7,6 @@ import { parseMigrationSpec, type TaskSpec } from '../../src/spec/index.js';
 import {
   extractSourceGraphSnapshot,
   sliceTaskContext,
-  sliceUnitBoundaryContext,
-  type BoundaryUnitLike,
   type SourceGraphSnapshot,
 } from '../../src/analysis/index.js';
 
@@ -120,10 +118,6 @@ describe('analysis/context-slicer', () => {
         'src/bitstream.c': 'crates/codec/src/bitstream.rs',
         'src/frame.h': 'crates/types/src/frame.rs',
       },
-      skeletonFiles: ['crates/codec/src/lib.rs', 'crates/codec/src/codec.rs'],
-      skeletonInterfaces: [
-        { filePath: 'crates/codec/src/lib.rs', unitId: 'codec', signatures: ['pub fn encode_block(f: &Frame) -> i32'] },
-      ],
       readFileText: (p: string) => fakeFiles[p],
     };
 
@@ -134,7 +128,6 @@ describe('analysis/context-slicer', () => {
     expect(packet1.truncated).toBe(false);
     expect(packet1.actualBytes).toBeLessThanOrEqual(packet1.maxBytes);
     expect(packet1.pinnedSourcePaths).toEqual(['src/codec.c']);
-    expect(packet1.pinnedSkeletonPaths).toEqual(['crates/codec/src/codec.rs', 'crates/codec/src/lib.rs']);
 
     expect(packet1.oneHopCallers).toHaveLength(1);
     expect(packet1.oneHopCallers[0]).toMatchObject({
@@ -231,7 +224,6 @@ describe('analysis/context-slicer', () => {
 
     const packet = sliceTaskContext(task, graph, {
       maxBytes: 1_200,
-      skeletonFiles: ['crates/codec/src/codec.rs'],
       readFileText: () => hugeSource,
     });
 
@@ -239,102 +231,14 @@ describe('analysis/context-slicer', () => {
     expect(packet.actualBytes).toBeLessThanOrEqual(1_200);
     expect(Buffer.byteLength(JSON.stringify(packet), 'utf-8')).toBeLessThanOrEqual(1_200);
     expect(packet.pinnedSourcePaths).toEqual(['src/codec.c']);
-    expect(packet.pinnedSkeletonPaths).toEqual(['crates/codec/src/codec.rs']);
 
     // Extremely tight budget drops trailing queues while preserving pinned paths
     const tiny = sliceTaskContext(task, graph, {
       maxBytes: 512,
-      skeletonFiles: ['crates/codec/src/codec.rs'],
-      skeletonInterfaces: [{ filePath: 'crates/codec/src/codec.rs', signatures: ['pub fn a()', 'pub fn b()'] }],
       readFileText: () => hugeSource,
     });
     expect(tiny.truncated).toBe(true);
     expect(tiny.actualBytes).toBeLessThanOrEqual(512);
     expect(tiny.pinnedSourcePaths).toEqual(['src/codec.c']);
-    expect(tiny.pinnedSkeletonPaths).toEqual(['crates/codec/src/codec.rs']);
-  });
-
-  it('sliceUnitBoundaryContext extracts outbound prereq refs, ranked inbound API surface, upstream skeletons, and enforces maxBytes', () => {
-    const units: BoundaryUnitLike[] = [
-      { id: 'types', sourceFiles: ['src/frame.h'], dependsOn: [] },
-      { id: 'bitstream', sourceFiles: ['src/bitstream.c'], dependsOn: [] },
-      { id: 'codec', sourceFiles: ['src/codec.c'], dependsOn: ['types', 'bitstream'] },
-      { id: 'api', sourceFiles: ['src/api.c'], dependsOn: ['codec', 'types'] },
-    ];
-
-    const codecUnit = units[2]!;
-    const upstreamSkeletons = {
-      'crates/types/src/lib.rs': 'pub struct Frame { pub len: usize }\n',
-      'crates/bitstream/src/lib.rs': 'pub fn bit_write(bits: u64) { todo!() }\n',
-    };
-
-    const packet1 = sliceUnitBoundaryContext(codecUnit, units, graph, { upstreamSkeletons });
-    const packet2 = sliceUnitBoundaryContext(codecUnit, units, graph, { upstreamSkeletons });
-
-    expect(packet1).toEqual(packet2);
-    expect(packet1.unitId).toBe('codec');
-    expect(packet1.truncated).toBe(false);
-    expect(packet1.actualBytes).toBeLessThanOrEqual(packet1.maxBytes);
-
-    // Outbound calls & type refs grouped by prerequisite unit
-    expect(packet1.outboundByUnit).toEqual({
-      bitstream: [
-        {
-          name: 'bit_write',
-          kind: 'function',
-          signature: 'void bit_write(uint64_t bits)',
-          sourceFile: 'src/bitstream.c',
-        },
-      ],
-      types: [
-        {
-          name: 'Frame',
-          kind: 'struct',
-          signature: 'typedef struct Frame { size_t len; } Frame;',
-          sourceFile: 'src/frame.h',
-        },
-      ],
-    });
-
-    // Inbound API surface called by downstream `api` unit
-    expect(packet1.inboundSurface).toEqual([
-      {
-        name: 'encode_block',
-        kind: 'function',
-        signature: 'int encode_block(const Frame *f)',
-        sourceFile: 'src/codec.c',
-        refCount: 1,
-      },
-    ]);
-
-    // Compiled upstream skeleton excerpts sorted by path
-    expect(packet1.upstreamSkeletonExcerpts.map((e) => e.filePath)).toEqual([
-      'crates/bitstream/src/lib.rs',
-      'crates/types/src/lib.rs',
-    ]);
-
-    // Byte-budget cap trims huge skeleton excerpts cleanly and sets truncated=true
-    const hugeSkeleton = Array.from({ length: 200 }, (_, i) => `pub fn helper_${i}() -> i32 { todo!() }`).join('\n');
-    const bounded = sliceUnitBoundaryContext(codecUnit, units, graph, {
-      maxBytes: 1_024,
-      upstreamSkeletons: {
-        'crates/types/src/lib.rs': hugeSkeleton,
-        'crates/bitstream/src/lib.rs': hugeSkeleton,
-      },
-    });
-    expect(bounded.truncated).toBe(true);
-    expect(bounded.actualBytes).toBeLessThanOrEqual(1_024);
-    expect(Buffer.byteLength(JSON.stringify(bounded), 'utf-8')).toBeLessThanOrEqual(1_024);
-    // Outbound and inbound signatures survive excerpt truncation
-    expect(bounded.inboundSurface).toHaveLength(1);
-
-    // Ultra-tight budget drops trailing outbound/inbound entries to guarantee maxBytes
-    const tight = sliceUnitBoundaryContext(codecUnit, units, graph, {
-      maxBytes: 512,
-      upstreamSkeletons: { 'crates/types/src/lib.rs': hugeSkeleton },
-    });
-    expect(tight.truncated).toBe(true);
-    expect(tight.actualBytes).toBeLessThanOrEqual(512);
-    expect(Buffer.byteLength(JSON.stringify(tight), 'utf-8')).toBeLessThanOrEqual(512);
   });
 });

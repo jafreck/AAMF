@@ -1,5 +1,5 @@
 /**
- * Canonical AAMF v2 cross-module domain contracts and Zod schemas.
+ * Canonical AAMF cross-module domain contracts and Zod schemas.
  *
  * Shared across `workspace/`, `analysis/`, `verification/`, `agents/`, and
  * `pipeline/` without circular dependencies.
@@ -13,7 +13,6 @@ import { z } from 'zod';
 
 export const AgentRoleSchema = z.enum([
   'architect',
-  'contract-designer',
   'implementer',
   'auditor',
   'resolver',
@@ -140,9 +139,7 @@ export const TaskSpecSchema = z.object({
   })).optional(),
   symbolNames: z.array(z.string().min(1)),
   ownedPaths: z.array(z.string().min(1)),
-  facadeFiles: z.array(z.string().min(1)).optional(),
   dependsOn: z.array(z.string().min(1)),
-  sequentialAfter: z.array(z.string().min(1)).optional(),
   difficulty: TaskDifficultySchema,
   estimatedLines: z.number().int().nonnegative(),
   acceptanceCriteria: z.array(z.string()),

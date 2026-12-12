@@ -1,5 +1,5 @@
 /**
- * Live progress reporter for AAMF v2 migrations.
+ * Live progress reporter for AAMF migrations.
  *
  * Tracks stage transitions, compilation units, Ready-DAG task states,
  * active workers, merge-queue contention, prompt cache hit rate, and safe
@@ -18,31 +18,31 @@ import type {
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 
-export type V2TaskProgressStatus = 'pending' | 'running' | 'integrated' | 'failed';
-export type V2UnitProgressStatus = 'pending' | 'in-progress' | 'certified' | 'failed';
+export type TaskProgressStatus = 'pending' | 'running' | 'integrated' | 'failed';
+export type UnitProgressStatus = 'pending' | 'in-progress' | 'certified' | 'failed';
 
-export interface V2TaskProgressEntry {
+export interface TaskProgressEntry {
   readonly taskId: string;
   readonly unitId: string;
-  readonly status: V2TaskProgressStatus;
+  readonly status: TaskProgressStatus;
   readonly lastError?: string;
 }
 
-export interface V2UnitProgressEntry {
+export interface UnitProgressEntry {
   readonly unitId: string;
   readonly name: string;
-  readonly status: V2UnitProgressStatus;
+  readonly status: UnitProgressStatus;
   readonly totalTasks: number;
   readonly completedTasks: number;
 }
 
-export interface V2SafePointSummary {
+export interface SafePointSummary {
   readonly name: string;
   readonly kind: SafePointKind;
   readonly recordedAt: string;
 }
 
-export interface V2ProgressSnapshot {
+export interface ProgressSnapshot {
   readonly projectName: string;
   readonly runId: string;
   readonly currentStage: number;
@@ -68,12 +68,12 @@ export interface V2ProgressSnapshot {
   readonly mergeQueueWaitMs: number;
   readonly rebaseRetries: number;
   readonly discardedCandidates: number;
-  readonly safePoints: readonly V2SafePointSummary[];
-  readonly units: readonly V2UnitProgressEntry[];
-  readonly tasks: readonly V2TaskProgressEntry[];
+  readonly safePoints: readonly SafePointSummary[];
+  readonly units: readonly UnitProgressEntry[];
+  readonly tasks: readonly TaskProgressEntry[];
 }
 
-export interface V2ProgressReporterOptions {
+export interface ProgressReporterOptions {
   readonly projectName: string;
   readonly runId: string;
   readonly now?: () => number;
@@ -84,7 +84,7 @@ function round(value: number, decimals = 4): number {
   return Math.round(value * factor) / factor;
 }
 
-export class V2ProgressReporter {
+export class ProgressReporter {
   private readonly projectName: string;
   private readonly runId: string;
   private readonly nowFn: () => number;
@@ -108,11 +108,11 @@ export class V2ProgressReporter {
   private discardedCandidates = 0;
 
   private readonly unitNames = new Map<string, string>();
-  private readonly unitStatuses = new Map<string, V2UnitProgressStatus>();
-  private readonly taskStatuses = new Map<string, { unitId: string; status: V2TaskProgressStatus; lastError?: string }>();
-  private readonly safePoints: V2SafePointSummary[] = [];
+  private readonly unitStatuses = new Map<string, UnitProgressStatus>();
+  private readonly taskStatuses = new Map<string, { unitId: string; status: TaskProgressStatus; lastError?: string }>();
+  private readonly safePoints: SafePointSummary[] = [];
 
-  constructor(options: V2ProgressReporterOptions) {
+  constructor(options: ProgressReporterOptions) {
     this.projectName = options.projectName;
     this.runId = options.runId;
     this.nowFn = options.now ?? (() => Date.now());
@@ -194,7 +194,7 @@ export class V2ProgressReporter {
   onSafePointRecorded(name: string, kind: SafePointKind): void {
     const recordedAt = new Date(this.nowFn()).toISOString();
     const existingIdx = this.safePoints.findIndex((sp) => sp.name === name);
-    const entry: V2SafePointSummary = { name, kind, recordedAt };
+    const entry: SafePointSummary = { name, kind, recordedAt };
     if (existingIdx >= 0) {
       this.safePoints[existingIdx] = entry;
     } else {
@@ -216,9 +216,9 @@ export class V2ProgressReporter {
     this.discardedCandidates = metrics.discardedCandidates;
   }
 
-  getSnapshot(): V2ProgressSnapshot {
+  getSnapshot(): ProgressSnapshot {
     const nowMs = this.nowFn();
-    const tasks: V2TaskProgressEntry[] = [];
+    const tasks: TaskProgressEntry[] = [];
     let tasksCompleted = 0;
     let tasksFailed = 0;
     let tasksRunning = 0;
@@ -244,7 +244,7 @@ export class V2ProgressReporter {
       }
     }
 
-    const units: V2UnitProgressEntry[] = [];
+    const units: UnitProgressEntry[] = [];
     let unitsCertified = 0;
     for (const [unitId, status] of [...this.unitStatuses.entries()].sort(([a], [b]) => a.localeCompare(b))) {
       if (status === 'certified') unitsCertified += 1;

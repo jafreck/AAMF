@@ -38,12 +38,11 @@ import {
   type SandboxExecutor,
 } from '../../src/spec/index.js';
 import {
-  AamfV2Runtime,
+  AamfRuntime,
   applyDeclarativeWiring,
   auditorOutputToGateResult,
   parseStopBoundary,
   resolveUnitPackageName,
-  shouldSkipContracts,
 } from '../../src/pipeline/index.js';
 import { GitWorkspaceRepo, RunLedger, SandboxService } from '../../src/workspace/index.js';
 
@@ -356,7 +355,7 @@ describe('pipeline/types & stage2 pure helpers', () => {
     expect(pyInit).toContain('from .utils import helper');
   });
 
-  it('converts AuditorOutput to GateResult and evaluates shouldSkipContracts across all branches', () => {
+  it('converts AuditorOutput to GateResult accurately', () => {
     const res = auditorOutputToGateResult('unit-audit:u1', 2, 'a'.repeat(40), 15, {
       passed: false,
       summary: 'Found issue',
@@ -366,23 +365,6 @@ describe('pipeline/types & stage2 pure helpers', () => {
     expect(res.passed).toBe(false);
     expect(res.evidence?.['status']).toBe('failed');
     expect(res.evidence?.['checkedFiles']).toEqual(['src/a.rs']);
-
-    const baseUnit = { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['a.c'], dependsOn: [] };
-    expect(shouldSkipContracts({ units: [baseUnit] }, 2, 0, true)).toBe(true);
-    expect(shouldSkipContracts({ units: [baseUnit] }, 2, 0, false)).toBe(false);
-    expect(shouldSkipContracts({ units: [baseUnit, { ...baseUnit, id: 'u2' }] }, 2, 0, true)).toBe(false);
-    expect(shouldSkipContracts({ units: [baseUnit] }, 2, 1, true)).toBe(false);
-    expect(shouldSkipContracts({ units: [baseUnit] }, 6, 0, true)).toBe(false);
-    expect(shouldSkipContracts({ units: [{ ...baseUnit, externalContract: 'C ABI' }] }, 2, 0, true)).toBe(false);
-    expect(shouldSkipContracts({ units: [{ ...baseUnit, isPublicBoundary: true }] }, 2, 0, true)).toBe(false);
-    expect(
-      shouldSkipContracts(
-        { units: [baseUnit], cycleBreaks: [{ fromUnit: 'u1', toUnit: 'u1', contract: 'interface-extraction' }] },
-        2,
-        0,
-        true,
-      ),
-    ).toBe(false);
   });
 });
 
@@ -406,17 +388,17 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         commands: { build: 'mock-build', test: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
-    const rtDry = new AamfV2Runtime(spec, { runId: 'run-dry' });
+    const rtDry = new AamfRuntime(spec, { runId: 'run-dry' });
     await expect(rtDry.inspect('overview')).rejects.toThrow(/No AAMF run ledger/);
     const dryRes = await rtDry.run({ dryRun: true });
     expect(dryRes.status).toBe('dry-run');
     expect(dryRes.preflight).toBeDefined();
 
     // Stage 1: architect fails every repair round -> throws
-    const rtArchFail = new AamfV2Runtime(spec, {
+    const rtArchFail = new AamfRuntime(spec, {
       runId: 'run-arch-fail',
       sandbox: createMockSandbox(async () => ({ fail: 'architect crashed' })),
       backend: new MockAdapter(),
@@ -435,9 +417,9 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         commands: { build: 'mock-build', test: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir: stateDir2, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir: stateDir2, confinement: { enabled: false } },
     });
-    const rtS2Fail = new AamfV2Runtime(spec2, {
+    const rtS2Fail = new AamfRuntime(spec2, {
       runId: 'run-s2-fail',
       sandbox: createMockSandbox(
         async (req) => {
@@ -467,7 +449,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/a.c', symbol: 'a' }]),
     });
-    await expect(rtS2Fail.run()).rejects.toThrow(/Stage 2 skeleton build verification failed/);
+    await expect(rtS2Fail.run()).rejects.toThrow(/Stage 2 scaffold build verification failed/);
   });
 
   it('exercises cross-platform unverified build-profile obligation, adopt() via inline diff & patch file & failure rejection, and retry() invalid target + unit retry', async () => {
@@ -498,7 +480,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -572,7 +554,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       return { json: { status: 'completed', summary: 'ok' } };
     });
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-edge-s4',
       sandbox,
       backend: new MockAdapter(),
@@ -636,137 +618,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     }
   });
 
-  it('executes Stage 2 contract-designer concurrently across independent DAG units and repairs skeleton build errors', async () => {
-    const root = await makeTempDir('stage2-parallel-dag');
-    const sourceDir = join(root, 'source');
-    const targetDir = join(root, 'target');
-    const stateDir = join(root, 'state');
-    await mkdir(join(sourceDir, 'src'), { recursive: true });
-    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
-    await writeFile(join(sourceDir, 'src/left.c'), 'int left_fn(int x) { return x + 1; }\n');
-    await writeFile(join(sourceDir, 'src/right.c'), 'int right_fn(int x) { return x + 2; }\n');
-    await writeFile(join(sourceDir, 'src/top.c'), 'int top_fn(int x) { return x + 3; }\n');
-
-    const spec = parseMigrationSpec({
-      projectName: 'stage2-par',
-      source: { path: sourceDir, language: 'c' },
-      target: {
-        outputPath: targetDir,
-        language: 'rust',
-        commands: { build: 'mock-build', test: 'mock-test' },
-      },
-      agents: { runtime: 'replay', concurrency: 8 },
-      pipeline: { stateDir, contractMode: 'always', skipContractsForTrivial: false, confinement: { enabled: false } },
-    });
-
-    let inFlight = 0;
-    let maxInFlight = 0;
-    const completedOrder: string[] = [];
-    let buildAttempts = 0;
-    let rightAttempts = 0;
-
-    const rt = new AamfV2Runtime(spec, {
-      runId: 'run-s2-par',
-      sandbox: createMockSandbox(
-        async (req) => {
-          if (req.role === 'architect') {
-            return {
-              json: {
-                status: 'completed',
-                summary: '4-unit diamond DAG',
-                outputFiles: [],
-                units: [
-                  { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
-                  { id: 'left', name: 'Left', targetPath: 'crates/left', sourceFiles: ['src/left.c'], dependsOn: ['core'] },
-                  { id: 'right', name: 'Right', targetPath: 'crates/right', sourceFiles: ['src/right.c'], dependsOn: ['core'] },
-                  { id: 'top', name: 'Top', targetPath: 'crates/top', sourceFiles: ['src/top.c'], dependsOn: ['left', 'right'] },
-                ],
-                patterns: '# Patterns',
-                boundaryContracts: [],
-                ownershipSketch: {},
-                risks: [],
-              },
-            };
-          }
-          if (req.role === 'contract-designer') {
-            inFlight += 1;
-            maxInFlight = Math.max(maxInFlight, inFlight);
-            const uid = req.unitId ?? 'unknown';
-            // Give peer units time to overlap concurrently
-            await new Promise((r) => setTimeout(r, 40));
-            const outRel = `crates/${uid}/src/skeleton.rs`;
-            await mkdir(join(req.cwd, `crates/${uid}/src`), { recursive: true });
-            await writeFile(join(req.cwd, outRel), `pub fn ${uid}_fn(x: i32) -> i32 { todo!() }\n`);
-            if (uid === 'right') {
-              rightAttempts += 1;
-              if (rightAttempts === 1) {
-                inFlight -= 1;
-                return { fail: 'missing aamf-json block' };
-              }
-            }
-            completedOrder.push(uid);
-            inFlight -= 1;
-            return {
-              json: {
-                status: 'completed',
-                unitId: uid,
-                summary: `skeleton ${uid}`,
-                outputFiles: [outRel],
-                skeletonFiles: [outRel],
-                taskTargetMappings: [{ taskId: `${uid}-t01`, ownedPaths: [outRel] }],
-                placeholders: [{ filePath: outRel, symbol: `${uid}_fn`, description: `impl ${uid}_fn` }],
-              },
-            };
-          }
-          if (req.role === 'resolver') {
-            return {
-              json: {
-                status: 'completed',
-                summary: 'fixed skeleton',
-                outputFiles: [],
-                resolvedFindingIds: [],
-                unresolvedFindingIds: [],
-                modifiedFiles: [],
-              },
-            };
-          }
-          return { json: { status: 'completed', summary: 'ok' } };
-        },
-        async (req) => {
-          if (req.command === 'mock-build') {
-            buildAttempts += 1;
-            if (buildAttempts === 1) {
-              return { exitCode: 1, stdout: '', stderr: 'transient cross-crate typo', durationMs: 1, timedOut: false };
-            }
-            return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1, timedOut: false };
-          }
-          return undefined;
-        },
-      ),
-      backend: new MockAdapter(),
-      sourceIndexService: createFakeSourceIndex(sourceDir, [
-        { path: 'src/core.c', symbol: 'core_fn' },
-        { path: 'src/left.c', symbol: 'left_fn' },
-        { path: 'src/right.c', symbol: 'right_fn' },
-        { path: 'src/top.c', symbol: 'top_fn' },
-      ]),
-    });
-
-    const res = await rt.run({ until: 'skeleton' });
-    expect(res.status).toBe('completed');
-    expect(maxInFlight).toBeGreaterThanOrEqual(2);
-    expect(rightAttempts).toBe(2);
-    expect(completedOrder[0]).toBe('core');
-    expect(completedOrder[completedOrder.length - 1]).toBe('top');
-    expect(buildAttempts).toBe(2);
-    expect(Object.keys(res.stage2?.skeletonInventory.unitFiles ?? {}).sort()).toEqual([
-      'core',
-      'left',
-      'right',
-      'top',
-    ]);
-  });
-
   it('wires Stage 1 giant-symbol submoduleSplits, Stage 2 SCC seam contracts, and Stage 3 deferredCycleDeps prompts', async () => {
     const baseDir = await makeTempDir('scc-and-splits');
     const sourceDir = join(baseDir, 'src-repo');
@@ -784,8 +635,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       agents: { concurrency: 2 },
       pipeline: {
         stateDir,
-        contractMode: 'always',
-        skipContractsForTrivial: false,
         maxLinesPerTask: 250,
         coalesceSmallTasks: false,
       },
@@ -851,7 +700,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     };
 
     const capturedPrompts: { role: AgentRole; prompt: string; taskId?: string }[] = [];
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-scc-splits',
       sandbox: createMockSandbox(async (req) => {
         capturedPrompts.push({ role: req.role, prompt: req.prompt, taskId: req.taskId });
@@ -880,28 +729,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 ],
               },
               risks: [],
-            },
-          };
-        }
-        if (req.role === 'contract-designer') {
-          await writeTargetFile(req.cwd, 'crates/engine/src/scc_a.rs', 'pub fn scc_a_fn() -> i32 { todo!() }\n');
-          await writeTargetFile(req.cwd, 'crates/engine/src/scc_b.rs', 'pub fn scc_b_fn() -> i32 { todo!() }\n');
-          const tasksMatch = /### Provisional Unit Tasks \(Authoritative Ownership Mapping Required\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(req.prompt);
-          const provisional = tasksMatch
-            ? (JSON.parse(tasksMatch[1]!) as Array<{ taskId: string; suggestedOwnedPaths: string[] }>)
-            : [];
-          return {
-            json: {
-              status: 'completed',
-              unitId: 'engine',
-              summary: 'Compiled SCC seams',
-              outputFiles: ['crates/engine/src/scc_a.rs', 'crates/engine/src/scc_b.rs'],
-              skeletonFiles: ['crates/engine/src/scc_a.rs', 'crates/engine/src/scc_b.rs'],
-              taskTargetMappings: provisional.map((t) => ({
-                taskId: t.taskId,
-                ownedPaths: t.suggestedOwnedPaths,
-              })),
-              placeholders: [],
             },
           };
         }
@@ -951,13 +778,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     expect(archPrompt).toContain('cyclomatic=95');
     expect(res.stage1?.proposal.submoduleSplits?.['src/mega.c']).toHaveLength(2);
 
-    // Stage 2 saw both Intra-Unit SCC Seam Contracts and Requested Submodule Splits
-    const cdPrompt = capturedPrompts.find((p) => p.role === 'contract-designer')!.prompt;
-    expect(cdPrompt).toContain('Intra-Unit SCC Seam Contracts');
-    expect(cdPrompt).toContain('scc_b_fn');
-    expect(cdPrompt).toContain('Requested Submodule Splits');
-    expect(cdPrompt).toContain('mega_p1.rs');
-
     // Stage 3 injected Deferred Intra-Unit Cycle Seams into at least one implementer prompt
     const implPrompts = capturedPrompts.filter((p) => p.role === 'implementer');
     expect(implPrompts.some((p) => p.prompt.includes('Deferred Intra-Unit Cycle Seams'))).toBe(true);
@@ -984,7 +804,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { maxTaskRetries: 0, auditMode: 'risk-gated', sampleRate: 0 },
     });
 
@@ -995,7 +815,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     // Run 1: fail test on attempt 1 (maxTaskRetries: 0 -> simulates crash/abort after attempt 1 fails)
     let failTest = true;
     let sawRunningSnapshot = false;
-    const rt1 = new AamfV2Runtime(spec, {
+    const rt1 = new AamfRuntime(spec, {
       runId: 'run-att-resume',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1100,7 +920,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
 
     let restoredContentOnDisk = '';
     let resumeImplementerPrompt = '';
-    const rt2 = new AamfV2Runtime(spec, {
+    const rt2 = new AamfRuntime(spec, {
       runId: 'run-att-resume',
       logger,
       backend: new MockAdapter(),
@@ -1179,7 +999,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         },
         retryEscalation: { onAttempt: 2, tier: 'frontier', effort: 'max' },
       },
-      pipeline: { stateDir, contractMode: 'always', skipContractsForTrivial: false, maxLinesPerTask: 300, confinement: { enabled: false } },
+      pipeline: { stateDir, maxLinesPerTask: 300, confinement: { enabled: false } },
       verification: { maxTaskRetries: 2, auditMode: 'every-task', sampleRate: 0 },
     });
 
@@ -1236,7 +1056,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     };
 
     const recordedModels: Array<{ role: AgentRole; unitId?: string; attempt: number; model: string; effort?: string }> = [];
-    const contractPrompts = new Map<string, string>();
     let heavyImplCalls = 0;
     let heavyAuditCalls = 0;
     let restoredProgressOnResume = false;
@@ -1254,7 +1073,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       }
     }
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-loc-bnd',
       backend: new RecordingAdapter(),
       sourceIndexService,
@@ -1274,23 +1093,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 boundaryContracts: [],
                 ownershipSketch: {},
                 risks: [],
-              },
-            };
-          }
-          if (req.role === 'contract-designer') {
-            const uid = req.unitId ?? 'base';
-            contractPrompts.set(uid, req.prompt);
-            const outRel = `crates/${uid}/src/${uid}.rs`;
-            await writeTargetFile(req.cwd, outRel, `pub fn ${uid}_fn(x: i32) -> i32 { todo!() }\n`);
-            return {
-              json: {
-                status: 'completed',
-                unitId: uid,
-                summary: `skeleton ${uid}`,
-                outputFiles: [outRel],
-                skeletonFiles: [outRel],
-                taskTargetMappings: [{ taskId: `${uid}-t01`, ownedPaths: [outRel] }],
-                placeholders: [],
               },
             };
           }
@@ -1382,13 +1184,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     expect(res.status).toBe('completed');
     expect(restoredProgressOnResume).toBe(true);
 
-    // Stage 2 injected Pre-Sliced Cross-Unit Boundary Context ($0 Lore) for both base (inbound) and heavy (outbound + upstream skeleton)
-    expect(contractPrompts.get('base')).toContain('Pre-Sliced Cross-Unit Boundary Context ($0 Lore)');
-    expect(contractPrompts.get('base')).toContain('base_fn');
-    expect(contractPrompts.get('heavy')).toContain('Pre-Sliced Cross-Unit Boundary Context ($0 Lore)');
-    expect(contractPrompts.get('heavy')).toContain('crates/base/src/base.rs');
-    expect(contractPrompts.get('heavy')).toContain('int base_fn(int x)');
-
     // Stage 3 model routing for frontier-difficulty `heavy` task:
     // attempt 1 -> frontier-m (high), attempt 2 (localized test failure) -> balanced-m (max), attempt 3 -> frontier-m (max)
     const heavyImplModels = recordedModels.filter((m) => m.role === 'implementer' && m.unitId === 'heavy');
@@ -1397,176 +1192,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       [2, 'balanced-m', 'max'],
       [3, 'frontier-m', 'max'],
     ]);
-  });
-
-  it('retries Stage 2 contract-designer on ownership violations, forwards facadeFiles to Stage 3, and retires stale placeholder obligations on re-freeze', async () => {
-    const root = await makeTempDir('stage2-ownership-retry');
-    const sourceDir = join(root, 'source');
-    const targetDir = join(root, 'target');
-    const stateDir = join(root, 'state');
-    await mkdir(join(sourceDir, 'src'), { recursive: true });
-    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x + 1; }\n');
-
-    const spec = parseMigrationSpec({
-      projectName: 'stage2-ownership-retry',
-      source: { path: sourceDir, language: 'c' },
-      target: {
-        outputPath: targetDir,
-        language: 'rust',
-        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
-      },
-      agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, contractMode: 'always', skipContractsForTrivial: false, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
-    });
-
-    const sourceIndexService = createFakeSourceIndex(sourceDir, [
-      { path: 'src/core.c', symbol: 'core_fn' },
-    ]);
-
-    let contractAttempts = 0;
-    let retryPromptSawViolation = false;
-    let implPromptSawFacade = false;
-
-    const rt = new AamfV2Runtime(spec, {
-      runId: 'run-own-retry',
-      backend: new MockAdapter(),
-      sourceIndexService,
-      sandbox: createMockSandbox(async (req) => {
-        if (req.role === 'architect') {
-          return {
-            json: {
-              status: 'completed',
-              summary: 'single unit',
-              outputFiles: [],
-              units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
-              patterns: '# Patterns',
-              boundaryContracts: [],
-              ownershipSketch: {},
-              risks: [],
-            },
-          };
-        }
-        if (req.role === 'contract-designer') {
-          contractAttempts += 1;
-          await writeTargetFile(req.cwd, 'crates/core/src/types.rs', 'pub struct CoreCtx;\n');
-          await writeTargetFile(req.cwd, 'crates/core/src/core_impl.rs', 'pub fn core_fn(x: i32) -> i32 { todo!() }\n');
-          if (contractAttempts === 1) {
-            // Attempt 1 omits taskTargetMappings and facadeFiles -> deterministic ownership check must reject & retry!
-            return {
-              json: {
-                status: 'completed',
-                unitId: 'core',
-                summary: 'missing mappings',
-                outputFiles: ['crates/core/src/types.rs', 'crates/core/src/core_impl.rs'],
-                skeletonFiles: ['crates/core/src/types.rs', 'crates/core/src/core_impl.rs'],
-                placeholders: [{ filePath: 'crates/core/src/core_impl.rs', symbol: 'core_fn', description: 'impl core_fn' }],
-              },
-            };
-          }
-          retryPromptSawViolation =
-            req.prompt.includes('unmapped-task')
-            && req.prompt.includes('placeholder-unowned')
-            && req.prompt.includes('unowned-skeleton-file');
-          return {
-            json: {
-              status: 'completed',
-              unitId: 'core',
-              summary: 'complete ownership mappings',
-              outputFiles: ['crates/core/src/types.rs', 'crates/core/src/core_impl.rs'],
-              skeletonFiles: ['crates/core/src/types.rs', 'crates/core/src/core_impl.rs'],
-              facadeFiles: ['crates/core/src/types.rs'],
-              taskTargetMappings: [
-                {
-                  taskId: 'core-t01',
-                  ownedPaths: ['crates/core/src/core_impl.rs'],
-                  facadeFiles: ['crates/core/src/types.rs'],
-                },
-              ],
-              placeholders: [
-                {
-                  filePath: 'crates/core/src/core_impl.rs',
-                  symbol: 'core_fn',
-                  description: 'impl core_fn',
-                  ownerTaskId: 'core-t01',
-                },
-              ],
-            },
-          };
-        }
-        if (req.role === 'implementer') {
-          implPromptSawFacade = req.prompt.includes('Read-Only Facade Files') && req.prompt.includes('crates/core/src/types.rs');
-          const outRel = 'crates/core/src/core_impl.rs';
-          await writeTargetFile(
-            req.cwd,
-            outRel,
-            'pub fn core_fn(x: i32) -> i32 { x + 1 }\n#[test] fn t() { assert_eq!(core_fn(1), 2); }\n',
-          );
-          return {
-            json: {
-              status: 'completed',
-              taskId: req.taskId ?? 'core-t01',
-              summary: 'implemented',
-              outputFiles: [outRel],
-              implementedFiles: [outRel],
-              testFiles: [outRel],
-              dischargedPlaceholders: ['core_fn'],
-            },
-          };
-        }
-        if (req.role === 'auditor') {
-          return {
-            json: {
-              status: 'completed',
-              summary: 'ok',
-              outputFiles: [],
-              passed: true,
-              coverage: { checkedFiles: ['crates/core/src/core_impl.rs'], checkedSymbols: ['core_fn'] },
-              findings: [],
-            },
-          };
-        }
-        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
-      }),
-    });
-
-    // Run through skeleton first -> should retry contract-designer once and pass
-    const skelRes = await rt.run({ until: 'skeleton' });
-    expect(skelRes.status).toBe('completed');
-    expect(contractAttempts).toBe(2);
-    expect(retryPromptSawViolation).toBe(true);
-
-    // Seed a stale skeleton-placeholder obligation from a simulated older plan, rewind to plan, and re-run Stage 2
-    const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
-    try {
-      ledgerCheck.upsertObligation(0, {
-        id: 'skeleton-placeholder:core:crates/core/src/old_stale.rs:stale_fn',
-        kind: 'skeleton-placeholder',
-        subject: 'crates/core/src/old_stale.rs#stale_fn',
-        ownerTaskId: 'core-t01',
-        unitId: 'core',
-        status: 'open',
-      });
-    } finally {
-      ledgerCheck.close();
-    }
-
-    const refrozen = await rt.resume({ fromSafePoint: 'plan', until: 'unit:core' });
-    expect(refrozen.status).toBe('completed');
-    expect(implPromptSawFacade).toBe(true);
-
-    const ledgerAfter = new RunLedger(join(stateDir, 'run.db'));
-    try {
-      const allObs = ledgerAfter.listObligations();
-      const skelObs = allObs.filter((o) => o.kind === 'skeleton-placeholder');
-      expect(skelObs).toHaveLength(1);
-      expect(skelObs[0]?.subject).toBe('crates/core/src/core_impl.rs#core_fn');
-      expect(skelObs[0]?.status).toBe('discharged');
-      // Stage 0 source-file obligation is still preserved
-      expect(allObs.filter((o) => o.kind === 'source-file')).toHaveLength(1);
-    } finally {
-      ledgerAfter.close();
-    }
   });
 
   it('applies Stage 3 cross-unit apiChangeRequest via per-unit ApiEvolutionCoordinator and rejects non-ancestor requests', async () => {
@@ -1587,7 +1212,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         commands: { build: 'mock-workspace-build', test: 'mock-test', unitBuild: 'mock-unit-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
     });
 
@@ -1600,7 +1225,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let resolverCalls = 0;
     let appSawEvolvedCoreOnDisk = false;
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-api-evo',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1764,7 +1389,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let unitAuditCalls = 0;
     let sawFrozenQueuePrompt = false;
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-ug-causal',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -1892,7 +1517,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         source: { path: sourceDir, language: 'c' },
         target: { outputPath: targetDir, language: 'rust', commands: {} },
         agents: { runtime, concurrency: 1 },
-        pipeline: { stateDir: subStateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+        pipeline: { stateDir: subStateDir, confinement: { enabled: false } },
         verification: { auditMode: 'risk-gated', sampleRate: 0 },
       });
 
@@ -1956,7 +1581,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
 
     const spySandbox = new SpySandboxService(makeAgentDelegate());
     const addPortSpy = vi.spyOn(spySandbox, 'addAllowedLoopbackPort');
-    const rtCopilot = new AamfV2Runtime(makeRuntimeSpec('copilot', stateDir), {
+    const rtCopilot = new AamfRuntime(makeRuntimeSpec('copilot', stateDir), {
       runId: 'run-tidx-copilot',
       sandbox: spySandbox,
       backend: new McpCapturingAdapter(),
@@ -1991,7 +1616,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
 
     // 2. When targetIndex.start() throws, Stage 3 logs a warning and still succeeds
     const stateDir2 = join(root, 'state-fail-start');
-    const rtWarn = new AamfV2Runtime(makeRuntimeSpec('copilot', stateDir2), {
+    const rtWarn = new AamfRuntime(makeRuntimeSpec('copilot', stateDir2), {
       runId: 'run-tidx-warn',
       sandbox: makeAgentDelegate(),
       backend: new MockAdapter(),
@@ -2011,7 +1636,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     // 3. Replay runtime keeps TargetIndexService disabled by default unless explicitly opted in
     let replayServerStarts = 0;
     const stateDir3 = join(root, 'state-replay-default');
-    const rtReplay = new AamfV2Runtime(makeRuntimeSpec('replay', stateDir3), {
+    const rtReplay = new AamfRuntime(makeRuntimeSpec('replay', stateDir3), {
       runId: 'run-tidx-replay',
       sandbox: makeAgentDelegate(),
       backend: new MockAdapter(),
@@ -2031,7 +1656,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     expect(replayServerStarts).toBe(0);
   });
 
-  it('aborts parked speculative-lead waiters immediately instead of deadlocking when a unit gate fails', async () => {
+  it('fails cleanly without deadlocking or launching downstream units when an upstream unit gate fails', async () => {
     const root = await makeTempDir('stage3-lead-deadlock');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -2050,13 +1675,12 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: {
         auditMode: 'risk-gated',
         sampleRate: 0,
         maxTaskRetries: 0,
         maxUnitRetries: 0,
-        maxSpeculativeLead: 1,
       },
     });
 
@@ -2074,7 +1698,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     });
     let u3ImplInvoked = false;
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-lead-deadlock',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -2094,22 +1718,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               boundaryContracts: [],
               ownershipSketch: {},
               risks: [],
-            },
-          };
-        }
-        if (req.role === 'contract-designer') {
-          const uid = req.unitId!;
-          const rel = `crates/${uid}/src/${uid}.rs`;
-          await writeTargetFile(req.cwd, rel, `pub fn ${uid}_fn(x: i32) -> i32 { todo!() }\n`);
-          return {
-            json: {
-              status: 'completed',
-              unitId: uid,
-              summary: `skeleton ${uid}`,
-              outputFiles: [rel],
-              skeletonFiles: [rel],
-              taskTargetMappings: [{ taskId: `${uid}-t01`, ownedPaths: [rel] }],
-              placeholders: [{ filePath: rel, symbol: `${uid}_fn`, description: 'impl', ownerTaskId: `${uid}-t01` }],
             },
           };
         }
@@ -2204,7 +1812,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxUnitRetries: 3 },
     });
 
@@ -2215,7 +1823,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let sawFixtureInWorktree = false;
     let sawPartialFixOnNextAudit = false;
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-assets-partial',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),

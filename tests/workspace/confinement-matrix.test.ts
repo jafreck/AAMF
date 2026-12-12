@@ -1,5 +1,5 @@
 /**
- * Slice 5 Multi-Backend OS Confinement Matrix (`SandboxService` + `V2AgentLauncher`).
+ * Slice 5 Multi-Backend OS Confinement Matrix (`SandboxService` + `AgentLauncher`).
  *
  * Exercises real host OS confinement (macOS Seatbelt / Linux bubblewrap) across
  * all 3 AAMF v2 backend adapters:
@@ -28,8 +28,8 @@ import {
   ClaudeCodeBackendAdapter,
   CopilotBackendAdapter,
   ReplayBackendAdapter,
-  V2AgentLauncher,
-  V2PromptAssembler,
+  AgentLauncher,
+  PromptAssembler,
   writeReplayFixture,
   type AgentBackendAdapter,
 } from '../../src/agents/index.js';
@@ -359,8 +359,8 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
         });
 
         const recording = new RecordingSandbox(realSandbox);
-        const assembler = new V2PromptAssembler(spec);
-        const launcher = new V2AgentLauncher({
+        const assembler = new PromptAssembler(spec);
+        const launcher = new AgentLauncher({
           spec,
           sandbox: recording,
           backend: entry.adapter,

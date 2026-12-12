@@ -171,11 +171,7 @@ describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
     expect(pureModuleDeclWiring.riskScore).toBe(0);
   });
 
-  it('triggers immediate audit on ownership repair, operator waiver, and missing independent test evidence', () => {
-    const repair = evaluateTaskRisk(makeLowRiskInput({ usedOwnershipRepair: true }));
-    expect(repair.requiresImmediateAudit).toBe(true);
-    expect(repair.reasons).toContain('ownership-repair-used');
-
+  it('triggers immediate audit on operator waiver and missing independent test evidence', () => {
     const waiver = evaluateTaskRisk(makeLowRiskInput({ usedWaiver: true }));
     expect(waiver.requiresImmediateAudit).toBe(true);
     expect(waiver.reasons).toContain('operator-waiver-used');

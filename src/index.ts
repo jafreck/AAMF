@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * AAMF v2 CLI entry point.
+ * AAMF CLI entry point.
  *
- * Exposes the 6 v2 commands (`preflight`, `run`, `resume`, `retry`, `adopt`,
+ * Exposes the 6 commands (`preflight`, `run`, `resume`, `retry`, `adopt`,
  * `inspect`) through an exported, testable `createCli()` factory.
  *
  * @module index
@@ -16,15 +16,16 @@ import { Command } from 'commander';
 import type { LogLevel } from './logging/events.js';
 import { Logger } from './logging/logger.js';
 import {
-  AamfV2Runtime,
+  AamfRuntime,
   parseStopBoundary,
-  runV2Preflight,
-  type AamfV2RuntimeOptions,
+  runPreflight as defaultRunPreflight,
+  type AamfRuntimeOptions,
   type AdoptOptions,
   type AdoptResult,
   type InspectResult,
   type InspectView,
   type OverviewInspectResult,
+  type PreflightOptions,
   type PreflightReport,
   type ResumeOptions,
   type RetryOptions,
@@ -32,7 +33,6 @@ import {
   type RunOptions,
   type RuntimeRunResult,
   type StopBoundary,
-  type V2PreflightOptions,
 } from './pipeline/index.js';
 import {
   loadMigrationSpec,
@@ -71,11 +71,11 @@ export interface CliDependencies {
   readonly loadSpec?: (configPath: string) => Promise<MigrationSpec>;
   readonly runPreflight?: (
     spec: MigrationSpec,
-    options?: V2PreflightOptions,
+    options?: PreflightOptions,
   ) => Promise<PreflightReport>;
   readonly createRuntime?: (
     spec: MigrationSpec,
-    options?: AamfV2RuntimeOptions,
+    options?: AamfRuntimeOptions,
   ) => CliRuntimeHandle;
   readonly stdout?: (line: string) => void;
   readonly stderr?: (line: string) => void;
@@ -246,9 +246,9 @@ function buildLogger(spec: MigrationSpec, level: LogLevel, silentConsole = false
 
 export function createCli(deps: CliDependencies = {}): Command {
   const loadSpec = deps.loadSpec ?? loadMigrationSpec;
-  const runPreflight = deps.runPreflight ?? runV2Preflight;
+  const runPreflight = deps.runPreflight ?? defaultRunPreflight;
   const createRuntime =
-    deps.createRuntime ?? ((spec, options) => new AamfV2Runtime(spec, options));
+    deps.createRuntime ?? ((spec, options) => new AamfRuntime(spec, options));
   const stdout = deps.stdout ?? ((line: string) => console.log(line));
   const stderr = deps.stderr ?? ((line: string) => console.error(line));
   const exit = deps.exit ?? ((code: number) => {
@@ -269,7 +269,7 @@ export function createCli(deps: CliDependencies = {}): Command {
 
   const program = new Command()
     .name('aamf')
-    .description('Autonomous Agent Migration Framework (AAMF v2)')
+    .description('Autonomous Agent Migration Framework (AAMF)')
     .version('0.1.0');
 
   program

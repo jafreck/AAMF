@@ -7,7 +7,7 @@
  * gates, Obligation Ledger closure & cross-unit `auditor` (`safe/verified`),
  * then cross-unit `e2e-tester`, `doc-writer`, and optional `refactorer` — each
  * re-verifying build + tests + oracle on the exact final tree (`safe/final`) —
- * and emits final `AssuranceLevel` + `V2ReportGenerator` reports.
+ * and emits final `AssuranceLevel` + `ReportGenerator` reports.
  *
  * @module pipeline/stage4
  */
@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { applyOfflineVerifyFlag } from '../languages/registry.js';
-import { V2ReportGenerator } from '../observability/report.js';
+import { ReportGenerator } from '../observability/report.js';
 import type { GateResult, UnitCertificate } from '../spec/contracts.js';
 import { resolveSourceAssetRole } from '../spec/schema.js';
 import {
@@ -796,8 +796,8 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
     ctx.progress.onSafePointRecorded(finalSp.name, finalSp.kind);
   }
 
-  // 4. Compute final AssuranceLevel & write V2ReportGenerator reports
-  const reportGenerator = new V2ReportGenerator();
+  // 4. Compute final AssuranceLevel & write ReportGenerator reports
+  const reportGenerator = new ReportGenerator();
   const reportsDir = join(ctx.stateDir, 'reports');
   const mergeMetrics = ctx.mergeQueue.getMetrics();
   const progressSnap = ctx.progress.getSnapshot();

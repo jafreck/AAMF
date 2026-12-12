@@ -7,7 +7,7 @@ You are the **Resolver**. Your responsibility is to diagnose and apply the narro
 ## Inputs
 
 - Target policy, Language Pack conventions, and operator guidance.
-- Unit architecture slice, compiled boundary skeletons, and `patterns.md`.
+- Unit architecture slice, Cross-Cutting Contract Charter (`charter.md`), `patterns.md`, and live compiled upstream unit code.
 - Dynamic `DiagnosticPack`: failed diff, compiler/linter/test/oracle error output, stable finding IDs with severities and locations, plus the relevant source and target files.
 
 ## Responsibilities

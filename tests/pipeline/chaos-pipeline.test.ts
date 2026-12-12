@@ -1,7 +1,7 @@
 /**
  * Slice 5 Full-Pipeline Chaos Suite (Stages 0-4).
  *
- * Extends Slice 1's fault-injection discipline across the entire AamfV2Runtime:
+ * Extends Slice 1's fault-injection discipline across the entire AamfRuntime:
  *   1. Stage 3 crash after Git CAS before SQLite projection -> `runtime.resume()`
  *      reconciles receipts without re-running already-integrated tasks and leaves
  *      dirty/staged/untracked operator files untouched.
@@ -57,7 +57,7 @@ import {
   StaleGenerationError,
   type CostSummary,
 } from '../../src/workspace/index.js';
-import { AamfV2Runtime } from '../../src/pipeline/index.js';
+import { AamfRuntime } from '../../src/pipeline/index.js';
 
 const execFileAsync = promisify(execFile);
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'chaos-pipeline');
@@ -336,31 +336,6 @@ function makeStandardAgentHandler(
         },
       };
     }
-    if (req.role === 'contract-designer') {
-      const unitId = req.unitId!;
-      const skelPath = `crates/${unitId}/src/contract.rs`;
-      await writeTargetFile(req.cwd, skelPath, `// skeleton contract for ${unitId}\n`);
-      const tasksMatch = /### Provisional Unit Tasks \(Authoritative Ownership Mapping Required\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(req.prompt);
-      const provisional = tasksMatch
-        ? (JSON.parse(tasksMatch[1]!) as Array<{ taskId: string; suggestedOwnedPaths: string[] }>)
-        : [];
-      return {
-        json: {
-          status: 'completed',
-          summary: `Skeleton ${unitId}`,
-          unitId,
-          skeletonFiles: [skelPath],
-          facadeFiles: [skelPath],
-          taskTargetMappings: provisional.map((t) => ({
-            taskId: t.taskId,
-            ownedPaths: t.suggestedOwnedPaths,
-            facadeFiles: [skelPath],
-          })),
-          placeholders: [],
-          exportedSymbols: [],
-        },
-      };
-    }
     if (req.role === 'implementer') {
       const taskId = req.taskId!;
       const unitId = req.unitId!;
@@ -481,7 +456,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 0 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
     const sourceIndexService = createFakeSourceIndexService(sourceDir, [
@@ -522,7 +497,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       },
     });
 
-    const crashingRuntime = new AamfV2Runtime(spec, {
+    const crashingRuntime = new AamfRuntime(spec, {
       runId: 'run-chaos-cas',
       sandbox: createMockSandbox(handler),
       backend: new MockBackendAdapter(),
@@ -552,7 +527,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     }
 
     // Resume without fault injector -> reconciles Git receipt and skips re-running crashed unit!
-    const resumedRuntime = new AamfV2Runtime(spec, {
+    const resumedRuntime = new AamfRuntime(spec, {
       runId: 'run-chaos-cas',
       sandbox: createMockSandbox(handler),
       backend: new MockBackendAdapter(),
@@ -592,7 +567,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
     const sourceIndexService = createFakeSourceIndexService(sourceDir, [
@@ -628,7 +603,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       },
     });
 
-    const runtime0 = new AamfV2Runtime(spec, {
+    const runtime0 = new AamfRuntime(spec, {
       runId: 'run-chaos-rewind',
       sandbox: createMockSandbox(baseHandler),
       backend: new MockBackendAdapter(),
@@ -736,7 +711,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       },
     });
 
-    const runtime1 = new AamfV2Runtime(spec, {
+    const runtime1 = new AamfRuntime(spec, {
       runId: 'run-chaos-rewind',
       sandbox: createMockSandbox(resumeHandler),
       backend: new MockBackendAdapter(),
@@ -802,7 +777,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         maxUnitRetries: 2,
       },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
     const sourceIndexService = createFakeSourceIndexService(sourceDir, [
@@ -930,7 +905,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       return undefined;
     });
 
-    const runtime = new AamfV2Runtime(spec, {
+    const runtime = new AamfRuntime(spec, {
       runId: 'run-chaos-stage3-recovery',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -966,7 +941,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxFinalRetries: 2 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
     const sourceIndexService = createFakeSourceIndexService(sourceDir, [
@@ -1075,7 +1050,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       return undefined;
     });
 
-    const runtime = new AamfV2Runtime(spec, {
+    const runtime = new AamfRuntime(spec, {
       runId: 'run-chaos-stage4-resolver',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1123,7 +1098,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: {
           stateDir,
-          skipContractsForTrivial: true,
           polish: { enabled: true },
           confinement: { enabled: false },
         },
@@ -1158,7 +1132,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         return undefined;
       });
 
-      const runtime = new AamfV2Runtime(spec, {
+      const runtime = new AamfRuntime(spec, {
         runId: 'run-polish-diff',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -1202,7 +1176,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         },
         verification: { auditMode: 'risk-gated', sampleRate: 0 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+        pipeline: { stateDir, confinement: { enabled: false } },
       });
 
       const units: CompilationUnitSpec[] = [
@@ -1223,7 +1197,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         return undefined;
       });
 
-      const runtime = new AamfV2Runtime(spec, {
+      const runtime = new AamfRuntime(spec, {
         runId: 'run-synth-oracle',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -1260,14 +1234,14 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         },
         verification: { auditMode: 'risk-gated', sampleRate: 0 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+        pipeline: { stateDir, confinement: { enabled: false } },
       });
 
       const units: CompilationUnitSpec[] = [
         { id: 'u1', name: 'B', targetPath: 'crates/u1', sourceFiles: ['src/b.c'], dependsOn: [] },
       ];
 
-      const runtime = new AamfV2Runtime(spec, {
+      const runtime = new AamfRuntime(spec, {
         runId: 'run-built-audited',
         sandbox: createMockSandbox(makeStandardAgentHandler(units)),
         backend: new MockBackendAdapter(),
@@ -1300,7 +1274,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: {
           stateDir,
-          skipContractsForTrivial: true,
           polish: { enabled: true },
           confinement: { enabled: false },
         },
@@ -1334,7 +1307,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         return undefined;
       });
 
-      const runtime = new AamfV2Runtime(spec, {
+      const runtime = new AamfRuntime(spec, {
         runId: 'run-polish-broken',
         sandbox,
         backend: new MockBackendAdapter(),

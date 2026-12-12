@@ -1,5 +1,5 @@
 /**
- * AAMF v2 Agent Launcher.
+ * AAMF Agent Launcher.
  *
  * Orchestrates single-role invocations exclusively through the host-owned
  * `SandboxExecutor` (`profile: 'online-agent'`), separating transport /
@@ -32,7 +32,7 @@ import {
   type McpServerConfig,
 } from './backends.js';
 
-export interface V2AgentLauncherOptions {
+export interface AgentLauncherOptions {
   readonly spec: MigrationSpec;
   readonly sandbox: SandboxExecutor;
   readonly rateLimitGate?: RateLimitGate;
@@ -184,7 +184,7 @@ function buildReframedPrompt(prompt: AssembledPrompt): AssembledPrompt {
   };
 }
 
-export class V2AgentLauncher {
+export class AgentLauncher {
   private readonly spec: MigrationSpec;
   private readonly sandbox: SandboxExecutor;
   private readonly rateLimitGate: RateLimitGate;
@@ -199,7 +199,7 @@ export class V2AgentLauncher {
   private readonly nowFn: () => number;
   private readonly idGenerator: () => string;
 
-  constructor(options: V2AgentLauncherOptions) {
+  constructor(options: AgentLauncherOptions) {
     this.spec = options.spec;
     this.sandbox = options.sandbox;
     this.sleepFn = options.sleep ?? defaultSleep;

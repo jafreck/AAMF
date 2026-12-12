@@ -1,6 +1,6 @@
-# AAMF v3.1 Configuration & Operations Reference
+# AAMF Configuration & Operations Reference
 
-This document is the authoritative reference for AAMF v3.1 `migration.config.json`, CLI commands, policy controls, and local verification/coverage gates. For the architecture overview, see [README.md](../README.md).
+This document is the authoritative reference for AAMF `migration.config.json`, CLI commands, policy controls, and local verification/coverage gates. For the architecture overview, see [README.md](../README.md).
 
 ## Configuration (`MigrationSpecSchema`)
 
@@ -82,7 +82,6 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
     "maxTaskRetries": 3,
     "maxUnitRetries": 2,
     "maxFinalRetries": 3,
-    "maxSpeculativeLead": 15,
     "commandTimeoutMs": 300000
   },
   "oracle": {
@@ -111,7 +110,6 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
   },
   "pipeline": {
     "stateDir": ".aamf",
-    "skipContractsForTrivial": true,
     "polish": { "enabled": false },
     "confinement": { "enabled": true }
   }
@@ -128,7 +126,7 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `verification` | `auditMode` (`risk-gated` \| `every-task`), `sampleRate` (`0.15`), `maxTaskRetries` (`3`), `maxUnitRetries` (`2`), `maxAuditRounds` (`2`), `maxFinalRetries` (`3`), `offlineVerify` (`false`), `commandTimeoutMs` (`300000`) |
 | `oracle` | Optional `captureCommand`, `verifyCommand`, `differentialCommand`, `unitCommand`, `sliceCommands` (per-unit progressive slices), `policyCommand`, `synthesize` (`false`), `timeoutMs` |
 | `agents` | `runtime` (`copilot` \| `claude-code` \| `replay`), `cliCommand`, `concurrency` (`4`), `timeoutMs` (`600000`), optional `inactivityTimeoutMs` / `progressTimeoutMs` / `totalBudgetTimeoutMs`, `tiers.{fast,balanced,frontier}`, `byRole`, `retryEscalation`, `costOverrides`, `budgetUsd`, `replayDir` |
-| `pipeline` | `stateDir` (`".aamf"`), `contractMode` (`"minimal"` \| `"always"`), `skipContractsForTrivial` (`true`), `maxLinesPerTask` (`1500`), `coalesceSmallTasks` (`true`), `wideUnit.{minParallelWidth: 3, minEstimatedLines: 10000}`, `polish.enabled` (`false`), `confinement.enabled` (`true`) |
+| `pipeline` | `stateDir` (`".aamf"`), `maxLinesPerTask` (`1500`), `coalesceSmallTasks` (`true`), `wideUnit.{minParallelWidth: 3, minEstimatedLines: 10000}`, `polish.enabled` (`false`), `confinement.enabled` (`true`) |
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
 
@@ -158,4 +156,4 @@ npm run ci:local   # lint + build + CLI help smoke + vitest --coverage
 
 ### Coverage
 
-Vitest (`v8` provider) enforces global coverage floors (**87% lines / 70% branches / 88% functions / 85% statements**) plus per-module thresholds across `src/index.ts`, `src/spec/`, `src/workspace/`, `src/analysis/`, `src/verification/`, `src/agents/`, `src/languages/`, `src/observability/`, and `src/pipeline/` in `vitest.config.ts`.
+Vitest (`v8` provider) enforces global coverage floors (**90% lines / 76% branches / 90% functions / 89% statements**) plus per-module thresholds across `src/index.ts`, `src/spec/`, `src/workspace/`, `src/analysis/`, `src/verification/`, `src/agents/`, `src/languages/`, `src/observability/`, and `src/pipeline/` in `vitest.config.ts`.

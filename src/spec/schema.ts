@@ -1,5 +1,5 @@
 /**
- * AAMF v2 minimal-to-expressive configuration schema (`MigrationSpecSchema`).
+ * AAMF minimal-to-expressive configuration schema (`MigrationSpecSchema`).
  *
  * A valid configuration requires only `{ projectName, source: { path, language },
  * target: { outputPath, language } }`. Target Git is mandatory and Ready-DAG is
@@ -87,7 +87,7 @@ export const TargetCommandsSchema = z.object({
 
 export type TargetCommands = z.infer<typeof TargetCommandsSchema>;
 
-/** Mandatory target Git settings (no `enabled: false` toggle in v2). */
+/** Mandatory target Git settings (always enabled). */
 export const TargetGitSchema = z.object({
   authorName: z.string().min(1).default('AAMF Migration Bot'),
   authorEmail: z.string().min(1).default('aamf@local.invalid'),
@@ -209,7 +209,6 @@ export const VerificationSpecSchema = z.object({
   /** Maximum focused resolver rounds on the frozen unit audit finding queue F_0. */
   maxAuditRounds: z.number().int().min(1).max(10).default(2),
   maxFinalRetries: z.number().int().min(0).max(20).default(3),
-  maxSpeculativeLead: z.number().int().min(1).default(15),
   /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */
   offlineVerify: z.boolean().default(false),
   commandTimeoutMs: z.number().int().min(1).default(300_000),
@@ -317,10 +316,6 @@ export type AgentsSpec = z.infer<typeof AgentsSpecSchema>;
 
 // ─── Pipeline Section ────────────────────────────────────────────────────────
 
-export const ContractModeSchema = z.enum(['minimal', 'always']);
-
-export type ContractMode = z.infer<typeof ContractModeSchema>;
-
 export const WideUnitThresholdsSchema = z.object({
   minParallelWidth: z.number().int().min(2).default(3),
   minEstimatedLines: z.number().int().min(1000).default(10_000),
@@ -330,9 +325,6 @@ export type WideUnitThresholds = z.infer<typeof WideUnitThresholdsSchema>;
 
 export const PipelineSpecSchema = z.object({
   stateDir: z.string().min(1).default('.aamf'),
-  /** Stage 2 contract mode: 'minimal' (default v3.1: external ABI + irreducible cross-unit cycles only) or 'always'. */
-  contractMode: ContractModeSchema.default('minimal'),
-  skipContractsForTrivial: z.boolean().default(true),
   maxLinesPerTask: z.number().int().min(50).default(1500),
   coalesceSmallTasks: z.boolean().default(true),
   /** Thresholds for automatically selecting wide-unit JIT-spine + parallel leaf mode. */
@@ -377,7 +369,7 @@ export const LanguagePolicyPatternsSchema = z.object({
 
 /**
  * Declarative language pack override or custom language pack declared under
- * `languages.<id>` in a v2 migration spec.
+ * `languages.<id>` in a migration spec.
  */
 export const LanguagePackOverrideSchema = z.object({
   aliases: z.array(z.string().min(1)).optional(),

@@ -21,7 +21,6 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
       model: DEFAULT_MODEL_TIERS.frontier.model,
       effort: DEFAULT_MODEL_TIERS.frontier.effort,
     });
-    expect(resolveAgentModel(spec, 'contract-designer').tier).toBe('frontier');
     expect(resolveAgentModel(spec, 'implementer').tier).toBe('balanced');
     expect(resolveAgentModel(spec, 'auditor').tier).toBe('balanced');
     expect(resolveAgentModel(spec, 'resolver').tier).toBe('frontier');

@@ -2,7 +2,7 @@
  * Host-owned OS confinement and subprocess execution service (`SandboxService`).
  *
  * Implements `SandboxExecutor` from `spec/contracts.ts`, owning ALL subprocess
- * execution across AAMF v2. Enforces macOS Seatbelt (`sandbox-exec`) or Linux
+ * execution across AAMF. Enforces macOS Seatbelt (`sandbox-exec`) or Linux
  * bubblewrap (`bwrap`) isolation with separate `online-agent` and `offline-verify`
  * profiles, preserving TLS root / `xcrun` / `SecurityServer` rules from #373/#374.
  *

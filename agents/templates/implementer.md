@@ -18,7 +18,7 @@ You are the **Implementer**. In a single focused session, you implement the assi
    - Leave zero unimplemented stubs or TODOs outside explicitly tracked intra-unit cycle stubs.
    - Respect SCIP declaration/definition provenance: an assigned declaration with an out-of-line definition in another task requires a target declaration/export, not a duplicate implementation of that other task's body.
 2. **Write Focused Unit Tests in the Same Session**: Author deterministic unit tests covering normal paths, boundary values, error cases, and regression scenarios from your acceptance criteria.
-   - **Deferred Cycle Seams**: When `Deferred Cycle Seams` are listed for an intra-unit cycle without an upfront skeleton, author minimal compiling local stubs inside your unit branch; the peer task discharges them before unit certification.
+   - **Deferred Cycle Seams**: When `Deferred Cycle Seams` are listed for an intra-unit cycle, author minimal compiling local stubs inside your unit branch; the peer task discharges them before unit certification.
 3. **Request Upstream API Evolution When Needed (`apiChangeRequest`)**: Never edit files in an upstream unit or root workspace manifest directly.
    - If an already-compiled upstream unit genuinely lacks a needed method, accessor, or signature, emit `apiChangeRequest` (`{ targetUnit, kind: "additive" | "breaking", reason, proposedApi }`) so the host runs a per-unit maintainer and empirical compatibility check.
    - When working in scoped leaf mode where root barrels or manifests are protected, emit declarative `wiringDelta` (`modules`, `exports`, `manifestDeps`, `manifestEntries`).

@@ -1,5 +1,5 @@
 /**
- * AAMF v2 configuration loader.
+ * AAMF configuration loader.
  *
  * Reads a JSON migration spec, resolves relative paths against the config
  * file's directory, hydrates omitted `target.commands` from the resolved
@@ -98,7 +98,7 @@ export function parseMigrationSpec(
 }
 
 /**
- * Load, validate, hydrate, and deep-freeze a v2 `migration.config.json` file.
+ * Load, validate, hydrate, and deep-freeze a `migration.config.json` file.
  *
  * Relative paths in `source.path`, `target.outputPath`, `pipeline.stateDir`,
  * and `agents.replayDir` are resolved relative to the config file's directory.

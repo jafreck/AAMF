@@ -4,13 +4,12 @@ import {
   AGENT_ROLES,
   ArchitectOutputSchema,
   AuditorOutputSchema,
-  ContractDesignerOutputSchema,
   ImplementerOutputSchema,
   ROLE_OUTPUT_SCHEMAS,
   ROLE_REGISTRY,
   ResolverOutputSchema,
-  V2_MISSING_BLOCK_ERROR,
-  defaultV2TemplateRoot,
+  MISSING_BLOCK_ERROR,
+  defaultTemplateRoot,
   parseRoleOutput,
   renderSchemaSummary,
   resolveTemplatePath,
@@ -18,11 +17,10 @@ import {
 } from '../../src/agents/index.js';
 import type { AgentRole } from '../../src/spec/contracts.js';
 
-describe('v2 roles, templates, and schemas', () => {
-  it('registers all 8 v2 roles with expected stages, tiers, read-only flags, and sandbox profiles', () => {
+describe('roles, templates, and schemas', () => {
+  it('registers all 7 roles with expected stages, tiers, read-only flags, and sandbox profiles', () => {
     expect(AGENT_ROLES).toEqual([
       'architect',
-      'contract-designer',
       'implementer',
       'auditor',
       'resolver',
@@ -35,12 +33,6 @@ describe('v2 roles, templates, and schemas', () => {
       stage: 1,
       defaultTier: 'frontier',
       readOnly: true,
-      sandboxProfile: 'online-agent',
-    });
-    expect(ROLE_REGISTRY['contract-designer']).toMatchObject({
-      stage: 2,
-      defaultTier: 'frontier',
-      readOnly: false,
       sandboxProfile: 'online-agent',
     });
     expect(ROLE_REGISTRY.implementer).toMatchObject({
@@ -93,8 +85,8 @@ describe('v2 roles, templates, and schemas', () => {
     }
   });
 
-  it('ships exactly 8 concise templates in agents/templates/ with no front matter, manual schemas, or forbidden instructions', async () => {
-    const files = (await readdir(defaultV2TemplateRoot())).filter((f) => f.endsWith('.md')).sort();
+  it('ships exactly 7 concise templates in agents/templates/ with no front matter, manual schemas, or forbidden instructions', async () => {
+    const files = (await readdir(defaultTemplateRoot())).filter((f) => f.endsWith('.md')).sort();
     expect(files).toEqual(AGENT_ROLES.map((r) => `${r}.md`).sort());
 
     for (const role of AGENT_ROLES) {
@@ -149,7 +141,7 @@ describe('v2 roles, templates, and schemas', () => {
     expect(Object.hasOwn(parsed.properties!, 'summary')).toBe(true);
   });
 
-  it('validates wiringDelta on implementer and resolver and placeholders on contract-designer', () => {
+  it('validates wiringDelta and apiChangeRequest on implementer and resolver and submoduleSplits on architect', () => {
     const implParsed = ImplementerOutputSchema.safeParse({
       status: 'completed',
       summary: 'Implemented codec module with unit tests',
@@ -183,33 +175,6 @@ describe('v2 roles, templates, and schemas', () => {
       },
     });
     expect(resolverParsed.success).toBe(true);
-
-    const contractParsed = ContractDesignerOutputSchema.safeParse({
-      status: 'completed',
-      summary: 'Created core unit boundary skeletons',
-      unitId: 'core',
-      skeletonFiles: ['crates/core/src/codec.rs', 'crates/core/src/types.rs'],
-      outputFiles: ['crates/core/src/codec.rs', 'crates/core/src/types.rs'],
-      exportedSymbols: ['decode_frame', 'CodecError'],
-      facadeFiles: ['crates/core/src/types.rs'],
-      sourceFileMappings: { 'src/codec.c': 'crates/core/src/codec.rs' },
-      taskTargetMappings: [
-        {
-          taskId: 'core-t01',
-          ownedPaths: ['crates/core/src/codec.rs'],
-          facadeFiles: ['crates/core/src/types.rs'],
-        },
-      ],
-      placeholders: [
-        {
-          filePath: 'crates/core/src/codec.rs',
-          symbol: 'decode_frame',
-          description: 'Decode length-prefixed frame with CRC check',
-          ownerTaskId: 'core-t01',
-        },
-      ],
-    });
-    expect(contractParsed.success).toBe(true);
 
     const archWithSplits = ArchitectOutputSchema.safeParse({
       status: 'completed',
@@ -321,7 +286,7 @@ describe('v2 roles, templates, and schemas', () => {
     }
 
     const missing = parseRoleOutput('implementer', 'No fenced block here');
-    expect(missing).toEqual({ ok: false, error: V2_MISSING_BLOCK_ERROR });
+    expect(missing).toEqual({ ok: false, error: MISSING_BLOCK_ERROR });
 
     const malformed = parseRoleOutput('implementer', '```aamf-json\n{bad json\n```');
     expect(malformed.ok).toBe(false);

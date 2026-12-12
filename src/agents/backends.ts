@@ -1,5 +1,5 @@
 /**
- * Pure command-builder and output-parser backend adapters for AAMF v2.
+ * Pure command-builder and output-parser backend adapters for AAMF.
  *
  * CRITICAL (#367): None of these adapters spawn child processes directly.
  * They ONLY translate requests into `{ command, args, env, stdin? }` specs
@@ -214,7 +214,7 @@ export function classifyHttp422Failure(
   return undefined;
 }
 
-export function parseV2RetryAfterMs(input: {
+export function parseRetryAfterMs(input: {
   readonly data?: Record<string, unknown>;
   readonly text?: string;
   readonly now?: () => number;
@@ -287,14 +287,14 @@ function classifyFailure(
   let retryAfterMs = base.retryAfterMs;
 
   for (const err of sessionErrors) {
-    const candidate = parseV2RetryAfterMs({ data: err.data, text: err.message });
+    const candidate = parseRetryAfterMs({ data: err.data, text: err.message });
     if (candidate !== undefined) {
       retryAfterMs = retryAfterMs === undefined ? candidate : Math.max(retryAfterMs, candidate);
     }
   }
 
   if (retryAfterMs === undefined) {
-    retryAfterMs = parseV2RetryAfterMs({ text: [stderr, extraText].filter(Boolean).join('\n') });
+    retryAfterMs = parseRetryAfterMs({ text: [stderr, extraText].filter(Boolean).join('\n') });
   }
 
   if (failureKind === undefined && EXTRA_TRANSPORT_RE.test(combined)) {

@@ -15,7 +15,6 @@ import type { MigrationSpec, SourceBuildProfile, TaskSpec } from '../spec/index.
 import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
 
 export const DEFAULT_CONTEXT_MAX_BYTES = 24 * 1024;
-export const DEFAULT_UNIT_BOUNDARY_MAX_BYTES = 16 * 1024;
 const DEFAULT_MAX_SNIPPET_LINES = 120;
 
 export interface ContextSourceSpan {
@@ -47,12 +46,6 @@ export interface PreprocessorProfileHint {
   readonly matchedDefines: readonly string[];
 }
 
-export interface SkeletonInterfaceRef {
-  readonly filePath: string;
-  readonly unitId?: string;
-  readonly signatures?: readonly string[];
-}
-
 export interface ContextSlicerOptions {
   readonly sourceRoot?: string;
   readonly spec?: Pick<MigrationSpec, 'source'>;
@@ -60,8 +53,6 @@ export interface ContextSlicerOptions {
   readonly maxBytes?: number;
   readonly maxSnippetLinesPerSpan?: number;
   readonly fileMappings?: Readonly<Record<string, string>>;
-  readonly skeletonFiles?: readonly string[];
-  readonly skeletonInterfaces?: readonly SkeletonInterfaceRef[];
   readonly readFileText?: (relativePath: string) => string | undefined;
 }
 
@@ -72,13 +63,11 @@ export interface TaskContextPacket {
   readonly actualBytes: number;
   readonly truncated: boolean;
   readonly pinnedSourcePaths: readonly string[];
-  readonly pinnedSkeletonPaths: readonly string[];
   readonly sourceSpans: readonly ContextSourceSpan[];
   readonly oneHopCallers: readonly ContextNeighborRef[];
   readonly oneHopCallees: readonly ContextNeighborRef[];
   readonly referencedTypes: readonly ContextNeighborRef[];
   readonly buildProfileHints: readonly PreprocessorProfileHint[];
-  readonly skeletonInterfaces: readonly SkeletonInterfaceRef[];
   readonly outOfLineDeclarations?: readonly {
     readonly symbolName: string;
     readonly declarationFile: string;
@@ -237,10 +226,6 @@ export function sliceTaskContext(
   for (const [k, v] of Object.entries(options.fileMappings ?? {})) fileMappings[normalizeSourcePath(k)] = normalizeSourcePath(v);
 
   const pinnedSourcePaths = [...new Set(task.sourceFiles.map((f) => normalizeSourcePath(f)))].sort(cmp);
-  const pinnedSkeletonPaths = [...new Set([
-    ...(options.skeletonFiles ?? []),
-    ...(options.skeletonInterfaces ?? []).map((s) => s.filePath),
-  ].map((p) => normalizeSourcePath(p)))].sort(cmp);
 
   const taskSymNames = new Set(task.symbolNames);
   const rangesByFile = new Map<string, NonNullable<TaskSpec['sourceRanges']>>();
@@ -343,13 +328,6 @@ export function sliceTaskContext(
   const mutableCallees = sortNeighbors([...calleesMap.values()]);
   const mutableTypes = sortNeighbors([...typesMap.values()]);
   const mutableHints = [...buildProfileHints].sort((a, b) => cmp(a.filePath, b.filePath) || (a.line - b.line) || cmp(a.directive, b.directive));
-  const mutableSkeletons: SkeletonInterfaceRef[] = [...(options.skeletonInterfaces ?? [])]
-    .map((s) => ({
-      filePath: normalizeSourcePath(s.filePath),
-      ...(s.unitId ? { unitId: s.unitId } : {}),
-      ...(s.signatures ? { signatures: [...s.signatures].sort(cmp) } : {}),
-    }))
-    .sort((a, b) => cmp(a.filePath, b.filePath));
 
   let truncated = mutableSpans.some((s) => s.truncated === true);
   const makePacket = (actualBytes = 0): TaskContextPacket => ({
@@ -359,13 +337,11 @@ export function sliceTaskContext(
     actualBytes,
     truncated,
     pinnedSourcePaths,
-    pinnedSkeletonPaths,
     sourceSpans: mutableSpans,
     oneHopCallers: mutableCallers,
     oneHopCallees: mutableCallees,
     referencedTypes: mutableTypes,
     buildProfileHints: mutableHints,
-    skeletonInterfaces: mutableSkeletons,
     ...(declarations.length > 0 ? { outOfLineDeclarations: declarations } : {}),
   });
 
@@ -387,291 +363,11 @@ export function sliceTaskContext(
   }
 
   // Step 2: Drop trailing non-pinned items if still over budget.
-  for (const queue of [mutableCallers, mutableCallees, mutableTypes, mutableHints, mutableSkeletons, mutableSpans, declarations] as unknown[][]) {
+  for (const queue of [mutableCallers, mutableCallees, mutableTypes, mutableHints, mutableSpans, declarations] as unknown[][]) {
     while (queue.length > 0 && byteSize(makePacket(maxBytes)) > maxBytes) {
       truncated = true;
       queue.pop();
     }
-  }
-
-  const draft = makePacket(0);
-  return { ...draft, actualBytes: byteSize({ ...draft, actualBytes: byteSize(draft) }) };
-}
-
-// ─── Stage 2 Unit Boundary Context Slicer ($0 Lore) ──────────────────────────
-
-export interface BoundaryUnitLike {
-  readonly id: string;
-  readonly sourceFiles: readonly string[];
-  readonly dependsOn: readonly string[];
-}
-
-export interface OutboundBoundarySymbol {
-  readonly name: string;
-  readonly kind: string;
-  readonly signature?: string;
-  readonly sourceFile: string;
-}
-
-export interface InboundBoundarySymbol {
-  readonly name: string;
-  readonly kind: string;
-  readonly signature?: string;
-  readonly sourceFile: string;
-  readonly refCount: number;
-}
-
-export interface UpstreamSkeletonExcerpt {
-  readonly filePath: string;
-  readonly content: string;
-  readonly truncated?: boolean;
-}
-
-export interface UnitBoundaryContextOptions {
-  readonly maxBytes?: number;
-  readonly upstreamSkeletons?: Readonly<Record<string, string>>;
-}
-
-export interface UnitBoundaryContextPacket {
-  readonly unitId: string;
-  readonly maxBytes: number;
-  readonly actualBytes: number;
-  readonly truncated: boolean;
-  readonly outboundByUnit: Readonly<Record<string, readonly OutboundBoundarySymbol[]>>;
-  readonly inboundSurface: readonly InboundBoundarySymbol[];
-  readonly upstreamSkeletonExcerpts: readonly UpstreamSkeletonExcerpt[];
-}
-
-function collectPrerequisiteUnits(
-  unit: BoundaryUnitLike,
-  allUnits: readonly BoundaryUnitLike[],
-): Set<string> {
-  const byId = new Map<string, BoundaryUnitLike>(allUnits.map((u) => [u.id, u]));
-  const prereqs = new Set<string>();
-  const queue = [...unit.dependsOn];
-  while (queue.length > 0) {
-    const depId = queue.shift()!;
-    if (depId === unit.id || prereqs.has(depId)) continue;
-    prereqs.add(depId);
-    const dep = byId.get(depId);
-    if (dep) {
-      for (const parentDep of dep.dependsOn) {
-        if (!prereqs.has(parentDep)) queue.push(parentDep);
-      }
-    }
-  }
-  return prereqs;
-}
-
-/**
- * Pure `$0` deterministic cross-unit boundary context slicer for Stage 2
- * `contract-designer`.
- *
- * Extracts:
- * 1. Outbound cross-unit calls & type refs into prerequisite units (grouped by target unit).
- * 2. Inbound cross-unit API surface referenced by downstream units (ranked by refCount).
- * 3. Bounded excerpts of compiled upstream skeleton files already materialized on disk.
- */
-export function sliceUnitBoundaryContext(
-  unit: BoundaryUnitLike,
-  allUnits: readonly BoundaryUnitLike[],
-  graph: SourceGraphSnapshot,
-  options: UnitBoundaryContextOptions = {},
-): UnitBoundaryContextPacket {
-  const maxBytes = Math.max(512, options.maxBytes ?? DEFAULT_UNIT_BOUNDARY_MAX_BYTES);
-
-  const fileToUnit = new Map<string, string>();
-  for (const u of allUnits) {
-    for (const f of u.sourceFiles) {
-      fileToUnit.set(normalizeSourcePath(f), u.id);
-    }
-  }
-
-  const unitFiles = new Set<string>(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
-  const prereqUnits = collectPrerequisiteUnits(unit, allUnits);
-
-  const unitSymIds = new Set<number>();
-  for (const fp of unitFiles) {
-    for (const sym of graph.symbolsByFile.get(fp) ?? []) {
-      unitSymIds.add(sym.id);
-    }
-  }
-
-  const outboundMaps = new Map<string, Map<string, OutboundBoundarySymbol>>();
-  const recordOutbound = (
-    symId: number | null,
-    fallbackName: string,
-    fallbackKind: string,
-    fallbackFile: string,
-  ): void => {
-    const sym = symId !== null ? graph.symbolById.get(symId) : undefined;
-    const rawFile = sym?.file_path ?? fallbackFile;
-    if (!rawFile) return;
-    const targetFile = normalizeSourcePath(rawFile);
-    const targetUnit = fileToUnit.get(targetFile);
-    if (!targetUnit || targetUnit === unit.id || !prereqUnits.has(targetUnit)) return;
-
-    const name = sym?.name ?? fallbackName;
-    const kind = sym?.kind ?? fallbackKind;
-    const signature = sym?.signature ?? sym?.resolved_type_signature ?? undefined;
-    const unitMap = outboundMaps.get(targetUnit) ?? new Map<string, OutboundBoundarySymbol>();
-    const key = `${targetFile}:${name}:${kind}`;
-    if (!unitMap.has(key)) {
-      unitMap.set(key, {
-        name,
-        kind,
-        ...(signature ? { signature } : {}),
-        sourceFile: targetFile,
-      });
-    }
-    outboundMaps.set(targetUnit, unitMap);
-  };
-
-  const inboundCounts = new Map<
-    number,
-    { name: string; kind: string; signature?: string; sourceFile: string; refCount: number }
-  >();
-  const recordInbound = (symId: number, callerFileRaw: string | null | undefined): void => {
-    if (!callerFileRaw || !unitSymIds.has(symId)) return;
-    const callerFile = normalizeSourcePath(callerFileRaw);
-    const callerUnit = fileToUnit.get(callerFile);
-    if (!callerUnit || callerUnit === unit.id) return;
-
-    const existing = inboundCounts.get(symId);
-    if (existing) {
-      existing.refCount += 1;
-      return;
-    }
-    const sym = graph.symbolById.get(symId);
-    if (!sym) return;
-    const signature = sym.signature ?? sym.resolved_type_signature ?? undefined;
-    inboundCounts.set(symId, {
-      name: sym.name,
-      kind: sym.kind,
-      ...(signature ? { signature } : {}),
-      sourceFile: sym.file_path ? normalizeSourcePath(sym.file_path) : '',
-      refCount: 1,
-    });
-  };
-
-  for (const e of graph.callEdges) {
-    if (e.callee_id === null) continue;
-    const callerIn =
-      unitSymIds.has(e.caller_id) || unitFiles.has(normalizeSourcePath(e.caller_file_path));
-    const calleeIn = unitSymIds.has(e.callee_id);
-    if (callerIn && !calleeIn) {
-      recordOutbound(
-        e.callee_id,
-        e.callee_name,
-        e.callee_kind ?? 'function',
-        e.callee_file_path ?? '',
-      );
-    } else if (calleeIn && !callerIn) {
-      recordInbound(e.callee_id, e.caller_file_path);
-    }
-  }
-
-  for (const r of graph.typeRefs) {
-    if (r.type_id === null) continue;
-    const refFile =
-      r.symbol_file_path ?? (r.symbol_id !== null ? graph.symbolById.get(r.symbol_id)?.file_path : null);
-    const fromUnit =
-      (r.symbol_id !== null && unitSymIds.has(r.symbol_id))
-      || (refFile !== null && refFile !== undefined && unitFiles.has(normalizeSourcePath(refFile)));
-    const targetIn = unitSymIds.has(r.type_id);
-
-    if (fromUnit && !targetIn) {
-      recordOutbound(r.type_id, r.type_name, r.type_kind ?? 'type', r.type_file_path ?? '');
-    } else if (targetIn && !fromUnit) {
-      recordInbound(r.type_id, refFile);
-    }
-  }
-
-  for (const r of graph.relationships) {
-    if (r.source_symbol_id === null || r.target_symbol_id === null) continue;
-    const srcIn = unitSymIds.has(r.source_symbol_id);
-    const dstIn = unitSymIds.has(r.target_symbol_id);
-    if (srcIn && !dstIn) {
-      recordOutbound(
-        r.target_symbol_id,
-        r.target_symbol_name,
-        r.target_kind ?? 'type',
-        r.target_file_path ?? '',
-      );
-    } else if (dstIn && !srcIn) {
-      const srcSym = graph.symbolById.get(r.source_symbol_id);
-      recordInbound(r.target_symbol_id, srcSym?.file_path ?? r.source_file_path);
-    }
-  }
-
-  const mutableOutbound: Record<string, OutboundBoundarySymbol[]> = {};
-  for (const targetUnitId of [...outboundMaps.keys()].sort(cmp)) {
-    mutableOutbound[targetUnitId] = [...outboundMaps.get(targetUnitId)!.values()].sort(
-      (a, b) => cmp(a.sourceFile, b.sourceFile) || cmp(a.name, b.name) || cmp(a.kind, b.kind),
-    );
-  }
-
-  const mutableInbound: InboundBoundarySymbol[] = [...inboundCounts.values()].sort(
-    (a, b) =>
-      (b.refCount - a.refCount)
-      || cmp(a.sourceFile, b.sourceFile)
-      || cmp(a.name, b.name)
-      || cmp(a.kind, b.kind),
-  );
-
-  const mutableExcerpts: UpstreamSkeletonExcerpt[] = Object.entries(options.upstreamSkeletons ?? {})
-    .map(([filePath, content]) => ({
-      filePath: normalizeSourcePath(filePath),
-      content,
-    }))
-    .sort((a, b) => cmp(a.filePath, b.filePath));
-
-  let truncated = false;
-  const makePacket = (actualBytes = 0): UnitBoundaryContextPacket => ({
-    unitId: unit.id,
-    maxBytes,
-    actualBytes,
-    truncated,
-    outboundByUnit: mutableOutbound,
-    inboundSurface: mutableInbound,
-    upstreamSkeletonExcerpts: mutableExcerpts,
-  });
-
-  // Step 1: Progressively trim or drop upstream skeleton excerpts first to preserve Lore signatures.
-  if (byteSize(makePacket(maxBytes)) > maxBytes) {
-    truncated = true;
-    for (let i = mutableExcerpts.length - 1; i >= 0 && byteSize(makePacket(maxBytes)) > maxBytes; i--) {
-      const excerpt = mutableExcerpts[i]!;
-      const excess = byteSize(makePacket(maxBytes)) - maxBytes;
-      const keep = Math.max(0, excerpt.content.length - excess - 72);
-      if (keep >= 80) {
-        mutableExcerpts[i] = {
-          filePath: excerpt.filePath,
-          content: `${excerpt.content.slice(0, keep)}\n/* ... truncated to fit ${maxBytes}B budget ... */`,
-          truncated: true,
-        };
-      } else {
-        mutableExcerpts.pop();
-      }
-    }
-  }
-
-  // Step 2: If still over budget, drop trailing outbound symbols (by reverse unit key) then lowest-rank inbound symbols.
-  const unitKeysDesc = Object.keys(mutableOutbound).sort((a, b) => cmp(b, a));
-  for (const unitKey of unitKeysDesc) {
-    const list = mutableOutbound[unitKey]!;
-    while (list.length > 0 && byteSize(makePacket(maxBytes)) > maxBytes) {
-      truncated = true;
-      list.pop();
-    }
-    if (list.length === 0) {
-      delete mutableOutbound[unitKey];
-    }
-  }
-
-  while (mutableInbound.length > 0 && byteSize(makePacket(maxBytes)) > maxBytes) {
-    truncated = true;
-    mutableInbound.pop();
   }
 
   const draft = makePacket(0);

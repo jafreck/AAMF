@@ -20,7 +20,6 @@ import {
   resolveTargetLanguagePack,
   scaffoldGeneric,
   syncTargetModuleTree,
-  syncTransactionAddedTargetModules,
   type LanguagePackOverrides,
   type ScaffoldResult,
 } from '../../src/languages/index.js';
@@ -247,15 +246,10 @@ describe('Declarative Language Pack Registry', () => {
     expect(await readFile(join(genDir, 'packages/cli/README.md'), 'utf-8')).toContain('- core');
   });
 
-  it('dispatches syncTargetModuleTree and syncTransactionAddedTargetModules through the Language Pack hook', async () => {
+  it('dispatches syncTargetModuleTree through the Language Pack hook', async () => {
     // Non-Rust language has no module sync hook -> no-op
     expect(resolveTargetLanguagePack('go').syncModuleTree).toBeUndefined();
     expect(await syncTargetModuleTree('go', tempDir, logger)).toEqual({
-      cratesScanned: 0,
-      filesUpdated: [],
-      declarationsAdded: 0,
-    });
-    expect(await syncTransactionAddedTargetModules('go', tempDir, undefined, logger)).toEqual({
       cratesScanned: 0,
       filesUpdated: [],
       declarationsAdded: 0,
@@ -267,17 +261,9 @@ describe('Declarative Language Pack Registry', () => {
     await writeFile(join(tempDir, 'src', 'lib.rs'), '//! Demo\n', 'utf-8');
     await writeFile(join(tempDir, 'src', 'codec.rs'), 'pub fn encode() {}\n', 'utf-8');
 
-    // Fail-closed when no active transaction exists
-    const skipped = await syncTransactionAddedTargetModules('rs', tempDir, undefined, logger);
-    expect(skipped.declarationsAdded).toBe(0);
-
-    // Syncs newly added file inside active transaction
-    const synced = await syncTransactionAddedTargetModules(
-      'rs',
-      tempDir,
-      { listAddedFilesInActiveTransaction: async () => [join(tempDir, 'src', 'codec.rs')] },
-      logger,
-    );
+    const synced = await syncTargetModuleTree('rs', tempDir, logger, {
+      onlyFiles: [join(tempDir, 'src', 'codec.rs')],
+    });
     expect(synced.declarationsAdded).toBe(1);
     expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toContain('pub mod codec;');
   });

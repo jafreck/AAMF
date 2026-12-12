@@ -1,5 +1,5 @@
 /**
- * AAMF v2 Observability Report Generator (`V2ReportGenerator`).
+ * AAMF Observability Report Generator (`ReportGenerator`).
  *
  * Generates structured Markdown + JSON migration reports strictly from
  * authoritative SQLite `RunLedger`, `ObligationLedger`, and `GitWorkspaceRepo`
@@ -23,7 +23,7 @@ import type { ClosureReport, ObligationLedger } from '../verification/obligation
 import { explainAssuranceLevel } from '../verification/oracle.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 
-export interface V2ReportGeneratorInput {
+export interface ReportGeneratorInput {
   readonly projectName: string;
   readonly ledger: RunLedger;
   readonly obligationLedger?: ObligationLedger;
@@ -38,7 +38,7 @@ export interface V2ReportGeneratorInput {
   readonly generatedAt?: string;
 }
 
-export interface V2ObservabilityReport {
+export interface ObservabilityReport {
   readonly version: 2;
   readonly projectName: string;
   readonly runId: string;
@@ -133,10 +133,10 @@ function computeClosureFromRecords(
   };
 }
 
-export class V2ReportGenerator {
+export class ReportGenerator {
   async generate(
-    input: V2ReportGeneratorInput,
-  ): Promise<{ readonly report: V2ObservabilityReport; readonly markdown: string }> {
+    input: ReportGeneratorInput,
+  ): Promise<{ readonly report: ObservabilityReport; readonly markdown: string }> {
     const meta = input.ledger.getRunMeta();
     const runId = meta?.runId ?? 'unknown';
     const generation = meta?.generation ?? 0;
@@ -240,7 +240,7 @@ export class V2ReportGenerator {
       input.wallTimeMs
       ?? (meta ? Math.max(0, Date.parse(generatedAt) - Date.parse(meta.createdAt)) : 0);
 
-    const report: V2ObservabilityReport = {
+    const report: ObservabilityReport = {
       version: 2,
       projectName: input.projectName,
       runId,
@@ -291,10 +291,10 @@ export class V2ReportGenerator {
     return { report, markdown: this.renderMarkdown(report) };
   }
 
-  renderMarkdown(report: V2ObservabilityReport): string {
+  renderMarkdown(report: ObservabilityReport): string {
     const cachePct = (report.cost.cacheHitRate * 100).toFixed(1);
     const lines: string[] = [
-      `# AAMF v2 Migration Report — ${report.projectName}`,
+      `# AAMF Migration Report — ${report.projectName}`,
       '',
       '## Assurance & Summary',
       '',
@@ -441,9 +441,9 @@ export class V2ReportGenerator {
 
   async writeReports(
     outputDir: string,
-    input: V2ReportGeneratorInput,
+    input: ReportGeneratorInput,
   ): Promise<{
-    readonly report: V2ObservabilityReport;
+    readonly report: ObservabilityReport;
     readonly markdown: string;
     readonly jsonPath: string;
     readonly markdownPath: string;

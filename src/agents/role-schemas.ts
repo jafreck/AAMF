@@ -1,6 +1,6 @@
 /**
  * Strict Zod output schemas, deterministic JSON Schema rendering, and fenced
- * `aamf-json` output parsing for all 8 AAMF v2 agent roles.
+ * `aamf-json` output parsing for all 7 AAMF agent roles.
  *
  * @module agents/role-schemas
  */
@@ -14,7 +14,7 @@ import {
   type AgentRole,
 } from '../spec/contracts.js';
 
-export const V2_MISSING_BLOCK_ERROR = 'missing aamf-json block';
+export const MISSING_BLOCK_ERROR = 'missing aamf-json block';
 
 // ─── Shared Building Blocks ──────────────────────────────────────────────────
 
@@ -67,36 +67,6 @@ export const ArchitectOutputSchema = z.object({
 }).strict();
 
 export type ArchitectOutput = z.infer<typeof ArchitectOutputSchema>;
-
-export const SkeletonPlaceholderSchema = z.object({
-  filePath: z.string().min(1),
-  symbol: z.string().min(1),
-  description: z.string().min(1),
-  ownerTaskId: z.string().min(1).optional(),
-}).strict();
-
-export type SkeletonPlaceholder = z.infer<typeof SkeletonPlaceholderSchema>;
-
-export const TaskTargetMappingSchema = z.object({
-  taskId: z.string().min(1),
-  ownedPaths: z.array(z.string().min(1)).min(1),
-  facadeFiles: z.array(z.string().min(1)).optional(),
-}).strict();
-
-export type TaskTargetMapping = z.infer<typeof TaskTargetMappingSchema>;
-
-export const ContractDesignerOutputSchema = z.object({
-  ...BaseRoleOutputFields,
-  unitId: z.string().min(1),
-  skeletonFiles: z.array(z.string().min(1)).default([]),
-  placeholders: z.array(SkeletonPlaceholderSchema).default([]),
-  exportedSymbols: z.array(z.string().min(1)).default([]),
-  sourceFileMappings: z.record(z.string().min(1), z.string().min(1)).optional(),
-  taskTargetMappings: z.array(TaskTargetMappingSchema).default([]),
-  facadeFiles: z.array(z.string().min(1)).default([]),
-}).strict();
-
-export type ContractDesignerOutput = z.infer<typeof ContractDesignerOutputSchema>;
 
 export const ApiChangeRequestSchema = z.object({
   targetUnit: z.string().min(1),
@@ -215,7 +185,6 @@ export type RefactorerOutput = z.infer<typeof RefactorerOutputSchema>;
 
 export interface RoleOutputMap {
   architect: ArchitectOutput;
-  'contract-designer': ContractDesignerOutput;
   implementer: ImplementerOutput;
   auditor: AuditorOutput;
   resolver: ResolverOutput;
@@ -227,7 +196,6 @@ export interface RoleOutputMap {
 export const ROLE_OUTPUT_SCHEMAS: Readonly<{ [R in AgentRole]: z.ZodType<RoleOutputMap[R]> }> =
   Object.freeze({
     architect: ArchitectOutputSchema,
-    'contract-designer': ContractDesignerOutputSchema,
     implementer: ImplementerOutputSchema,
     auditor: AuditorOutputSchema,
     resolver: ResolverOutputSchema,
@@ -342,7 +310,7 @@ export function parseRoleOutput<R extends AgentRole>(
 
   if (extracted.parseError !== null) {
     if (extracted.parseError === 'No aamf-json block found') {
-      return { ok: false, error: V2_MISSING_BLOCK_ERROR };
+      return { ok: false, error: MISSING_BLOCK_ERROR };
     }
     return { ok: false, error: `malformed JSON in aamf-json block: ${extracted.parseError}` };
   }

@@ -1,5 +1,5 @@
 /**
- * `$0` Pre-Flight Readiness Checker (`runV2Preflight`).
+ * `$0` Pre-Flight Readiness Checker (`runPreflight`).
  *
  * Verifies source directory, target Git repository health, host OS confinement
  * capability (failing closed when `pipeline.confinement.enabled` is true),
@@ -36,7 +36,7 @@ export interface PreflightReport {
   readonly summary: string;
 }
 
-export interface V2PreflightOptions {
+export interface PreflightOptions {
   /** Skip SCIP indexer binary availability check. */
   readonly skipIndex?: boolean;
   /** Optional injected SandboxService (for deterministic testing). */
@@ -117,11 +117,11 @@ async function isDirectory(dirPath: string): Promise<boolean> {
 }
 
 /**
- * Execute all `$0` pre-flight readiness checks for a v2 `MigrationSpec`.
+ * Execute all `$0` pre-flight readiness checks for a `MigrationSpec`.
  */
-export async function runV2Preflight(
+export async function runPreflight(
   spec: MigrationSpec,
-  options: V2PreflightOptions = {},
+  options: PreflightOptions = {},
 ): Promise<PreflightReport> {
   const which = options.whichFn ?? defaultWhich;
   const checks: PreflightCheckResult[] = [];

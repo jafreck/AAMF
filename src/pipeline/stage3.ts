@@ -1,6 +1,6 @@
 /**
  * Stage 3: Priority-Inversion-Free Unit-Scoped Execution, Two-Tier Concurrency,
- * Versioned API Evolution, Sharded Bounded Causal Auditing & Safe Cuts (v3.1).
+ * Versioned API Evolution, Sharded Bounded Causal Auditing & Safe Cuts.
  *
  * - Schedules compilation units strictly bottom-up by weighted critical-path
  *   tail (`runUnitDagStage3`), eliminating cross-unit speculation and hub
@@ -256,7 +256,7 @@ function orderUnitTasksTopologically(tasks: readonly TaskSpec[]): TaskSpec[] {
   for (const t of tasks) {
     deps.set(
       t.id,
-      [...new Set([...t.dependsOn, ...(t.sequentialAfter ?? [])])]
+      [...new Set(t.dependsOn)]
         .filter((d) => byId.has(d))
         .sort(),
     );
@@ -417,17 +417,10 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
   }
 
   // Build $0 1-hop context slice once per task
-  const pinnedSkeletons = [
-    ...new Set([
-      ...(ctx.skeletonInventory?.unitFiles?.[unit.id] ?? []),
-      ...(task.facadeFiles ?? []),
-    ]),
-  ];
   const sliced = ctx.sourceIndex
     ? sliceTaskContext(task, ctx.sourceIndex.graph, {
         sourceRoot: ctx.spec.source.path,
         spec: ctx.spec,
-        skeletonFiles: pinnedSkeletons,
       })
     : undefined;
   const sourceFiles = (sliced?.sourceSpans ?? [])
@@ -732,13 +725,8 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       typeof testResult?.evidence?.['testsPassed'] === 'number'
         ? (testResult.evidence['testsPassed'] as number)
         : 0;
-    // Pass actual file/directory paths (never prose externalContract!) for publicBoundaryPaths
-    const publicBoundaryPaths = unit.isPublicBoundary
-      ? [
-          ...(ctx.skeletonInventory?.unitFiles?.[unit.id] ?? []),
-          unit.targetPath,
-        ]
-      : [];
+    // Pass actual unit target path (never prose externalContract!) for publicBoundaryPaths
+    const publicBoundaryPaths = unit.isPublicBoundary ? [unit.targetPath] : [];
     const risk = evaluateTaskRisk({
       planHash: plan.planHash,
       treeOid: candidateTreeOid,
@@ -1776,7 +1764,7 @@ async function executeUnitBranch(
       const collectedLeafWiringDeltas: DeclarativeWiringDelta[] = [];
 
       for (const task of unitTasks) {
-        const intraDeps = [...new Set([...task.dependsOn, ...(task.sequentialAfter ?? [])])]
+        const intraDeps = [...new Set(task.dependsOn)]
           .filter((d) => unitTaskIdSet.has(d));
         const runLeaf = (async () => {
           const depPromises = intraDeps
@@ -2135,7 +2123,7 @@ async function executeUnitBranch(
 // ─── Stage 3 Orchestrator ────────────────────────────────────────────────────
 
 /**
- * Execute Stage 3 via the v3.1 priority-inversion-free critical-path unit
+ * Execute Stage 3 via the priority-inversion-free critical-path unit
  * scheduler (`runUnitDagStage3`) with unit-scoped Git branches, two-tier
  * concurrency, per-unit API evolution, and sharded causal unit certification.
  */
@@ -2145,7 +2133,7 @@ export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
   }
 
   ctx.progress.setStage(3, 'Stage 3: Unit-Scoped DAG Build & Certification');
-  ctx.logger.info('Starting Stage 3 (v3.1): Priority-inversion-free unit-scoped build & certification');
+  ctx.logger.info('Starting Stage 3: Priority-inversion-free unit-scoped build & certification');
 
   const boundary = parseStopBoundary(ctx.until);
   const effectivePlan =

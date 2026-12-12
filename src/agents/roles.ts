@@ -1,9 +1,9 @@
 /**
- * Authoritative AAMF v2 Agent Role Registry.
+ * Authoritative AAMF Agent Role Registry.
  *
- * Defines the 8 v2 roles, their pipeline stages, backend-neutral capabilities,
- * default model tiers, template filenames, read-only enforcement flags, and
- * host sandbox profiles.
+ * Defines the 7 agent roles, their pipeline stages, backend-neutral
+ * capabilities, default model tiers, template filenames, read-only enforcement
+ * flags, and host sandbox profiles.
  *
  * @module agents/roles
  */
@@ -17,7 +17,7 @@ import type {
   SandboxProfile,
 } from '../spec/contracts.js';
 
-export type PipelineStage = 1 | 2 | 3 | 4;
+export type PipelineStage = 1 | 3 | 4;
 
 export interface RoleDefinition {
   readonly role: AgentRole;
@@ -54,16 +54,6 @@ export const ROLE_REGISTRY: Readonly<Record<AgentRole, RoleDefinition>> = Object
     defaultTier: 'frontier',
     templateFile: 'architect.md',
     readOnly: true,
-    sandboxProfile: 'online-agent',
-  }),
-  'contract-designer': defineRole({
-    role: 'contract-designer',
-    stage: 2,
-    stages: [2],
-    capabilities: ['read', 'search', 'write', 'source-kb', 'target-kb'],
-    defaultTier: 'frontier',
-    templateFile: 'contract-designer.md',
-    readOnly: false,
     sandboxProfile: 'online-agent',
   }),
   implementer: defineRole({
@@ -140,11 +130,11 @@ export function roleHasCapability(role: AgentRole, cap: AgentCapability): boolea
   return ROLE_REGISTRY[role].capabilities.includes(cap);
 }
 
-export function defaultV2TemplateRoot(): string {
+export function defaultTemplateRoot(): string {
   return fileURLToPath(new URL('../../agents/templates', import.meta.url));
 }
 
 export function resolveTemplatePath(role: AgentRole, templateRoot?: string): string {
-  const root = resolve(templateRoot ?? defaultV2TemplateRoot());
+  const root = resolve(templateRoot ?? defaultTemplateRoot());
   return join(root, ROLE_REGISTRY[role].templateFile);
 }

@@ -36,7 +36,7 @@ import {
   RunLedger,
   WorktreePool,
 } from '../../src/workspace/index.js';
-import { AamfV2Runtime } from '../../src/pipeline/index.js';
+import { AamfRuntime } from '../../src/pipeline/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'v31-review-regressions');
 const createdDirs: string[] = [];
@@ -220,12 +220,12 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
     });
 
     let auditCalls = 0;
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-issue1',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -441,12 +441,12 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
     });
 
     let stage4AuditSawRouted = false;
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-issue7',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -530,7 +530,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
     });
 
@@ -538,7 +538,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let coreEvolvedFromAudit = false;
     let sawAppFixOnReaudit = false;
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-i68',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -641,13 +641,13 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 0 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]);
     let failTest = true;
-    const rt1 = new AamfV2Runtime(spec, {
+    const rt1 = new AamfRuntime(spec, {
       runId: 'run-i10',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -688,7 +688,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
 
     failTest = false;
     let restoredNested = '';
-    const rt2 = new AamfV2Runtime(spec, {
+    const rt2 = new AamfRuntime(spec, {
       runId: 'run-i10',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -848,7 +848,6 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
       agents: { runtime: 'replay', concurrency: 3 },
       pipeline: {
         stateDir,
-        contractMode: 'minimal',
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
         confinement: { enabled: false },
@@ -861,7 +860,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let reauditRanOnMissingPath = false;
     let stepCSawWiredLib = false;
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-i1b5',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -999,12 +998,12 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
     });
 
     let appPassAudit = false;
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-i12',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [

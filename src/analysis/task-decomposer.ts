@@ -1,21 +1,20 @@
 /**
- * Two-Phase Deterministic Task Decomposer.
+ * Deterministic Task Decomposer & Architecture Proposal Validator.
  *
  * - Stage 1 Proposal Validator (`validateArchitectureProposal`): checks 100%
  *   single file ownership, call SCC integrity, unit DAG acyclicity, external
  *   type prerequisites, and gap-free non-overlapping submodule splits against
  *   the complete SCIP graph.
- * - Stage 2 Post-Skeleton Task Freezer (`freezeExecutablePlan`): projects tasks
- *   onto real target paths using Lore `clusterSymbols` and
- *   `computeNonOverlappingLines`, enforces disjoint `ownedPaths[]` or explicit
- *   `sequentialAfter` edges, registers skeleton placeholder obligations, and
- *   computes risk metadata, parallel width, and canonical SHA-256 `planHash`.
+ * - Stage 2 Task Freezer (`freezeExecutablePlan`): projects tasks onto target
+ *   paths using Lore `clusterSymbols` and `computeNonOverlappingLines`,
+ *   computes risk/complexity metadata, parallel width, and canonical SHA-256
+ *   `planHash`.
  *
  * @module analysis/task-decomposer
  */
 
 import { createHash } from 'node:crypto';
-import { basename, extname, posix } from 'node:path';
+import { posix } from 'node:path';
 import { z } from 'zod';
 import {
   clusterSymbols,
@@ -24,14 +23,13 @@ import {
   type LineSpan,
   type SymbolRow,
 } from '@jafreck/lore';
-import { GENERIC_MANIFEST_NAMES, resolveLanguageMetadata } from '../languages/metadata.js';
+import { resolveLanguageMetadata } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import {
   FrozenPlanSchema,
   type CompilationUnitSpec,
   type FrozenPlan,
   type MigrationSpec,
-  type ObligationRecord,
   type TaskDifficulty,
   type TaskSpec,
 } from '../spec/index.js';
@@ -110,114 +108,6 @@ export interface ProposalValidationResult {
   readonly repairPromptSummary: string;
 }
 
-export interface SkeletonPlaceholder {
-  readonly id?: string;
-  readonly unitId: string;
-  readonly filePath: string;
-  readonly symbolName: string;
-  readonly line?: number;
-  readonly description?: string;
-  readonly ownerTaskId?: string;
-}
-
-export interface SkeletonTaskMapping {
-  readonly taskId: string;
-  readonly ownedPaths: readonly string[];
-  readonly facadeFiles?: readonly string[];
-}
-
-export interface SkeletonInventory {
-  readonly unitFiles?: Readonly<Record<string, readonly string[]>>;
-  readonly placeholders: readonly SkeletonPlaceholder[];
-  readonly sourceFileMappings?: Readonly<Record<string, string>>;
-  readonly taskTargetMappings?: Readonly<Record<string, SkeletonTaskMapping>>;
-  readonly unitFacadeFiles?: Readonly<Record<string, readonly string[]>>;
-}
-
-export interface ProvisionalTaskSummary {
-  readonly id: string;
-  readonly unitId: string;
-  readonly name: string;
-  readonly sourceFiles: readonly string[];
-  readonly sourceRanges?: TaskSpec['sourceRanges'];
-  readonly symbolNames: readonly string[];
-  readonly suggestedOwnedPaths: readonly string[];
-  readonly estimatedLines: number;
-  readonly dependsOn: readonly string[];
-  readonly deferredCycleDeps?: readonly string[];
-  readonly sameLevelPeers: readonly string[];
-  readonly explicitSplit?: boolean;
-  readonly fromBrokenScc?: boolean;
-}
-
-export interface ProvisionalPlan {
-  readonly units: readonly CompilationUnitSpec[];
-  readonly tasks: readonly ProvisionalTaskSummary[];
-  readonly tasksByUnit: ReadonlyMap<string, readonly ProvisionalTaskSummary[]>;
-  readonly oversizedSccs: OversizedSccCutResult;
-}
-
-export type ContractOwnershipViolationCode =
-  | 'path-outside-unit'
-  | 'protected-manifest-path'
-  | 'protected-barrel-path'
-  | 'unknown-task-mapping'
-  | 'duplicate-task-mapping'
-  | 'unmapped-task'
-  | 'facade-owned-overlap'
-  | 'placeholder-in-protected-file'
-  | 'placeholder-missing-file'
-  | 'placeholder-unowned'
-  | 'placeholder-owner-mismatch'
-  | 'facade-with-placeholder'
-  | 'unowned-skeleton-file'
-  | 'missing-facade-file';
-
-export interface ContractOwnershipViolation {
-  readonly code: ContractOwnershipViolationCode;
-  readonly message: string;
-  readonly unitId?: string;
-  readonly taskId?: string;
-  readonly filePath?: string;
-}
-
-export interface ContractOwnershipValidationResult {
-  readonly valid: boolean;
-  readonly violations: readonly ContractOwnershipViolation[];
-  readonly summary: string;
-}
-
-export class ContractOwnershipValidationError extends Error {
-  readonly violations: readonly ContractOwnershipViolation[];
-
-  constructor(violations: readonly ContractOwnershipViolation[], message?: string) {
-    super(message ?? formatOwnershipViolationSummary(violations));
-    this.name = 'ContractOwnershipValidationError';
-    this.violations = violations;
-  }
-}
-
-export interface UnitContractOutputLike {
-  readonly skeletonFiles?: readonly string[];
-  readonly placeholders?: readonly {
-    readonly filePath: string;
-    readonly symbol?: string;
-    readonly symbolName?: string;
-    readonly ownerTaskId?: string;
-  }[];
-  readonly sourceFileMappings?: Readonly<Record<string, string>>;
-  readonly taskTargetMappings?: readonly SkeletonTaskMapping[];
-  readonly facadeFiles?: readonly string[];
-}
-
-export interface ValidateUnitContractInput {
-  readonly unit: Pick<CompilationUnitSpec, 'id' | 'targetPath' | 'sourceFiles'>;
-  readonly provisionalTasks: readonly ProvisionalTaskSummary[];
-  readonly contractOutput: UnitContractOutputLike;
-  readonly languagePack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions' | 'unitRootBarrels'>;
-  readonly existingFiles?: ReadonlySet<string>;
-}
-
 export interface FreezePlanOptions {
   readonly maxLinesPerTask?: number;
   readonly minLinesPerTask?: number;
@@ -225,12 +115,10 @@ export interface FreezePlanOptions {
   readonly maxFilesPerTask?: number;
   readonly db?: LoreDatabase;
   readonly createdAt?: string;
-  readonly requireExplicitContractOwnership?: boolean;
 }
 
 export interface FreezePlanResult {
   readonly plan: FrozenPlan;
-  readonly placeholderObligations: readonly ObligationRecord[];
   readonly widthReport: ParallelWidthReport;
 }
 
@@ -492,55 +380,7 @@ export function validateArchitectureProposal(
   };
 }
 
-function isSafeRelativeTargetPath(raw: string): boolean {
-  if (!raw || raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:/.test(raw)) return false;
-  return !raw.replaceAll('\\', '/').split('/').includes('..');
-}
-
-function isPathInsideUnitTarget(filePath: string, unitTargetPath: string): boolean {
-  const normFile = norm(filePath);
-  const normUnit = norm(unitTargetPath).replace(/\/+$/, '');
-  if (!normUnit || normUnit === '.') return true;
-  return normFile === normUnit || normFile.startsWith(`${normUnit}/`);
-}
-
-function isProtectedManifestFile(
-  filePath: string,
-  pack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions'>,
-): boolean {
-  const base = basename(filePath);
-  const ext = extname(base);
-  return (
-    pack.manifestNames.includes(base)
-    || GENERIC_MANIFEST_NAMES.includes(base)
-    || (ext.length > 0 && pack.manifestExtensions.includes(ext))
-  );
-}
-
-function isProtectedBarrelFile(
-  filePath: string,
-  pack: Pick<LanguagePackMetadata, 'unitRootBarrels'>,
-): boolean {
-  const normFile = norm(filePath);
-  return pack.unitRootBarrels.some((b) => {
-    const nb = norm(b);
-    return normFile === nb || normFile.endsWith(`/${nb}`);
-  });
-}
-
-function formatOwnershipViolationSummary(violations: readonly ContractOwnershipViolation[]): string {
-  if (violations.length === 0) return '';
-  const grouped = new Map<ContractOwnershipViolationCode, ContractOwnershipViolation[]>();
-  for (const v of violations) pushMap(grouped, v.code, v);
-  const lines = [`Contract ownership validation failed with ${violations.length} error(s):`, ''];
-  for (const code of [...grouped.keys()].sort(cmp)) {
-    const list = grouped.get(code)!;
-    lines.push(`### ${code} (${list.length})`, ...list.map((v) => `- ${v.message}`), '');
-  }
-  return lines.join('\n').trim();
-}
-
-// ─── Stage 2: Post-Skeleton Task Freezer ─────────────────────────────────────
+// ─── Stage 2: Deterministic Task Freezer ─────────────────────────────────────
 
 interface DraftChunk {
   readonly unitId: string;
@@ -550,7 +390,6 @@ interface DraftChunk {
   readonly symbols: readonly SymbolRow[];
   readonly extraSymbolIds?: readonly number[];
   readonly ownedPaths: readonly string[];
-  readonly facadeFiles?: readonly string[];
   readonly estimatedLines: number;
   readonly explicitSplit?: boolean;
   readonly fromBrokenScc?: boolean;
@@ -721,7 +560,7 @@ function computeMfasOrder(
 /**
  * Deterministically break oversized multi-file intra-unit call SCCs (`> maxLines`)
  * into cohesion-clustered, MFAS-ordered, strong-edge-pruned sub-clusters and
- * concrete cut seam symbols for Stage 2 `contract-designer` and Stage 3 task freezing.
+ * concrete cut seam symbols for Stage 2 executable plan freezing.
  */
 export function computeOversizedUnitSccs(
   units: readonly ProposedUnit[],
@@ -1096,7 +935,6 @@ interface WorkingTask {
   chunk: DraftChunk;
   symbolIds: Set<number>;
   deps: Set<string>;
-  sequentialAfter: Set<string>;
   deferredCycleDeps: Set<string>;
 }
 
@@ -1314,52 +1152,10 @@ interface ProvisionalWorkingGraph {
   readonly unitRank: ReadonlyMap<string, number>;
   readonly unitReachable: ReadonlyMap<string, Set<string>>;
   readonly downstreamUnitCountById: ReadonlyMap<string, number>;
-  readonly fileMappings: Readonly<Record<string, string>>;
-  readonly oversizedSccs: OversizedSccCutResult;
   readonly working: WorkingTask[];
   readonly depsView: Map<string, Set<string>>;
-  readonly sameLevelPeersByTask: ReadonlyMap<string, readonly string[]>;
   readonly pack: LanguagePackMetadata;
   readonly maxLines: number;
-}
-
-function computeUnitSameLevelPeers(
-  working: readonly WorkingTask[],
-  depsView: ReadonlyMap<string, Set<string>>,
-): Map<string, readonly string[]> {
-  const byUnit = new Map<string, WorkingTask[]>();
-  for (const w of working) pushMap(byUnit, w.unitId, w);
-
-  const peersByTask = new Map<string, readonly string[]>();
-  for (const unitTasks of byUnit.values()) {
-    const idSet = new Set(unitTasks.map((w) => w.id));
-    const depth = new Map<string, number>();
-    const visit = (id: string, stack: Set<string>): number => {
-      const hit = depth.get(id);
-      if (hit !== undefined) return hit;
-      if (stack.has(id)) return 0;
-      stack.add(id);
-      let d = 0;
-      for (const dep of depsView.get(id) ?? []) {
-        if (idSet.has(dep)) d = Math.max(d, visit(dep, stack) + 1);
-      }
-      stack.delete(id);
-      depth.set(id, d);
-      return d;
-    };
-    const byLayer = new Map<number, string[]>();
-    for (const w of unitTasks) {
-      const layer = visit(w.id, new Set());
-      pushMap(byLayer, layer, w.id);
-    }
-    for (const layerIds of byLayer.values()) {
-      layerIds.sort(cmp);
-      for (const id of layerIds) {
-        peersByTask.set(id, layerIds.filter((other) => other !== id));
-      }
-    }
-  }
-  return peersByTask;
 }
 
 function buildProvisionalWorkingGraph(
@@ -1601,7 +1397,6 @@ function buildProvisionalWorkingGraph(
       chunk,
       symbolIds: new Set([...chunk.symbols.map((s) => s.id), ...(chunk.extraSymbolIds ?? [])]),
       deps: new Set<string>(),
-      sequentialAfter: new Set<string>(),
       deferredCycleDeps: new Set<string>(),
     };
   });
@@ -1677,330 +1472,28 @@ function buildProvisionalWorkingGraph(
     coalesceUnitTasks(working, depsView, unitById, maxLines, minLines, maxFilesPerTask, parallelFloorCap);
   }
 
-  const sameLevelPeersByTask = computeUnitSameLevelPeers(working, depsView);
-
   return {
     units,
     unitById,
     unitRank,
     unitReachable,
     downstreamUnitCountById,
-    fileMappings,
-    oversizedSccs,
     working,
     depsView,
-    sameLevelPeersByTask,
     pack,
     maxLines,
   };
 }
 
 /**
- * Compute deterministic provisional tasks BEFORE Stage 2 `contract-designer` runs.
- * Task IDs produced here are 1-to-1 stable with `freezeExecutablePlan(...)` so
- * `contract-designer` can bind every provisional task directly to its compiled
- * target files and read-only facades.
- */
-export function planProvisionalTasks(
-  proposal: ArchitectureProposal,
-  graph: SourceGraphSnapshot,
-  spec: MigrationSpec,
-  options: Pick<FreezePlanOptions, 'maxLinesPerTask' | 'minLinesPerTask' | 'coalesceSmallTasks' | 'maxFilesPerTask' | 'db'> = {},
-): ProvisionalPlan {
-  const built = buildProvisionalWorkingGraph(proposal, graph, spec, options);
-  const tasksByUnitMut = new Map<string, ProvisionalTaskSummary[]>();
-  const tasks: ProvisionalTaskSummary[] = built.working.map((w) => {
-    const deferredCycleDeps = [...w.deferredCycleDeps].filter((d) => !w.deps.has(d) && d !== w.id).sort(cmp);
-    const summary: ProvisionalTaskSummary = {
-      id: w.id,
-      unitId: w.unitId,
-      name: w.chunk.name,
-      sourceFiles: [...w.chunk.sourceFiles],
-      ...(w.chunk.sourceRanges ? { sourceRanges: w.chunk.sourceRanges } : {}),
-      symbolNames: [...new Set(w.chunk.symbols.map((s) => s.name))].sort(cmp),
-      suggestedOwnedPaths: [...w.chunk.ownedPaths],
-      estimatedLines: w.chunk.estimatedLines,
-      dependsOn: [...w.deps].sort(cmp),
-      ...(deferredCycleDeps.length > 0 ? { deferredCycleDeps } : {}),
-      sameLevelPeers: [...(built.sameLevelPeersByTask.get(w.id) ?? [])],
-      ...(w.chunk.explicitSplit ? { explicitSplit: true } : {}),
-      ...(w.chunk.fromBrokenScc ? { fromBrokenScc: true } : {}),
-    };
-    pushMap(tasksByUnitMut, w.unitId, summary);
-    return summary;
-  });
-
-  const tasksByUnit = new Map<string, readonly ProvisionalTaskSummary[]>(
-    built.units.map((u) => [u.id, tasksByUnitMut.get(u.id) ?? []]),
-  );
-
-  return {
-    units: built.units,
-    tasks,
-    tasksByUnit,
-    oversizedSccs: built.oversizedSccs,
-  };
-}
-
-/**
- * Deterministically validate that a Stage 2 `contract-designer` unit output
- * provides complete, safe, and non-contradictory task ownership over all
- * compiled skeleton files and placeholders.
- */
-export function validateUnitContractOwnership(
-  input: ValidateUnitContractInput,
-): ContractOwnershipValidationResult {
-  const { unit, provisionalTasks, contractOutput, languagePack, existingFiles } = input;
-  const violations: ContractOwnershipViolation[] = [];
-  const fail = (
-    code: ContractOwnershipViolationCode,
-    message: string,
-    extra?: Pick<ContractOwnershipViolation, 'taskId' | 'filePath'>,
-  ): void => {
-    violations.push({ code, message, unitId: unit.id, ...extra });
-  };
-
-  const validateTargetPath = (
-    rawPath: string,
-    kind: 'owned' | 'facade' | 'skeleton' | 'placeholder',
-    taskId?: string,
-  ): string | undefined => {
-    if (!isSafeRelativeTargetPath(rawPath) || !isPathInsideUnitTarget(rawPath, unit.targetPath)) {
-      fail(
-        'path-outside-unit',
-        `Path "${rawPath}" (${kind}) is outside unit "${unit.id}" target directory "${unit.targetPath}".`,
-        { ...(taskId ? { taskId } : {}), filePath: rawPath },
-      );
-      return undefined;
-    }
-    const p = norm(rawPath);
-    if (kind === 'owned') {
-      if (isProtectedManifestFile(p, languagePack)) {
-        fail('protected-manifest-path', `Task "${taskId ?? unit.id}" cannot own protected manifest "${p}".`, {
-          ...(taskId ? { taskId } : {}),
-          filePath: p,
-        });
-        return undefined;
-      }
-      if (isProtectedBarrelFile(p, languagePack)) {
-        fail('protected-barrel-path', `Task "${taskId ?? unit.id}" cannot own shared unit root barrel "${p}"; use declarative wiring or a dedicated submodule.`, {
-          ...(taskId ? { taskId } : {}),
-          filePath: p,
-        });
-        return undefined;
-      }
-    } else if (kind === 'placeholder') {
-      if (isProtectedManifestFile(p, languagePack) || isProtectedBarrelFile(p, languagePack)) {
-        fail(
-          'placeholder-in-protected-file',
-          `Placeholder in protected manifest or unit root barrel "${p}" cannot be discharged by a Stage 3 task; move deferred bodies into a task-owned submodule.`,
-          { filePath: p },
-        );
-        return undefined;
-      }
-    }
-    return p;
-  };
-
-  const provisionalById = new Map(provisionalTasks.map((t) => [t.id, t]));
-  const sourceFileTaskCounts = new Map<string, number>();
-  for (const t of provisionalTasks) {
-    for (const sf of t.sourceFiles) {
-      const nsf = norm(sf);
-      sourceFileTaskCounts.set(nsf, (sourceFileTaskCounts.get(nsf) ?? 0) + 1);
-    }
-  }
-
-  // 1. Validate explicit taskTargetMappings
-  const mappingByTaskId = new Map<string, { ownedPaths: string[]; facadeFiles: string[] }>();
-  for (const mapping of contractOutput.taskTargetMappings ?? []) {
-    if (!provisionalById.has(mapping.taskId)) {
-      fail(
-        'unknown-task-mapping',
-        `taskTargetMappings references unknown taskId "${mapping.taskId}" in unit "${unit.id}".`,
-        { taskId: mapping.taskId },
-      );
-      continue;
-    }
-    if (mappingByTaskId.has(mapping.taskId)) {
-      fail(
-        'duplicate-task-mapping',
-        `taskTargetMappings contains duplicate entry for taskId "${mapping.taskId}".`,
-        { taskId: mapping.taskId },
-      );
-      continue;
-    }
-    const ownedPaths: string[] = [];
-    for (const rawOwned of mapping.ownedPaths) {
-      const p = validateTargetPath(rawOwned, 'owned', mapping.taskId);
-      if (p) ownedPaths.push(p);
-    }
-    const ownedSet = new Set(ownedPaths);
-    const facadeFiles: string[] = [];
-    for (const rawFacade of mapping.facadeFiles ?? []) {
-      const p = validateTargetPath(rawFacade, 'facade', mapping.taskId);
-      if (!p) continue;
-      if (ownedSet.has(p)) {
-        fail(
-          'facade-owned-overlap',
-          `Task "${mapping.taskId}" lists "${p}" in both ownedPaths and read-only facadeFiles.`,
-          { taskId: mapping.taskId, filePath: p },
-        );
-        continue;
-      }
-      if (existingFiles && !existingFiles.has(p)) {
-        fail(
-          'missing-facade-file',
-          `Task "${mapping.taskId}" references facade file "${p}" which does not exist in "${unit.targetPath}".`,
-          { taskId: mapping.taskId, filePath: p },
-        );
-      }
-      facadeFiles.push(p);
-    }
-    mappingByTaskId.set(mapping.taskId, {
-      ownedPaths: [...new Set(ownedPaths)].sort(cmp),
-      facadeFiles: [...new Set(facadeFiles)].sort(cmp),
-    });
-  }
-
-  // 2. Validate sourceFileMappings
-  const validatedSourceFileMappings = new Map<string, string>();
-  for (const [rawSrc, rawTarget] of Object.entries(contractOutput.sourceFileMappings ?? {})) {
-    const p = validateTargetPath(rawTarget, 'owned');
-    if (p) validatedSourceFileMappings.set(norm(rawSrc), p);
-  }
-
-  // 3. Validate unit-level read-only facadeFiles
-  const unitFacadeSet = new Set<string>();
-  for (const rawFacade of contractOutput.facadeFiles ?? []) {
-    const p = validateTargetPath(rawFacade, 'facade');
-    if (!p) continue;
-    if (existingFiles && !existingFiles.has(p)) {
-      fail(
-        'missing-facade-file',
-        `Unit "${unit.id}" lists facade file "${p}" which does not exist in "${unit.targetPath}".`,
-        { filePath: p },
-      );
-    }
-    unitFacadeSet.add(p);
-  }
-
-  // 4. Resolve ownedPaths for every provisional task
-  const resolvedOwnedByTask = new Map<string, string[]>();
-  const allOwnedPaths = new Set<string>();
-  const allDeclaredFacades = new Set<string>(unitFacadeSet);
-
-  for (const task of provisionalTasks) {
-    const explicit = mappingByTaskId.get(task.id);
-    if (explicit) {
-      if (explicit.ownedPaths.length > 0) {
-        resolvedOwnedByTask.set(task.id, explicit.ownedPaths);
-        for (const p of explicit.ownedPaths) allOwnedPaths.add(p);
-      }
-      for (const f of explicit.facadeFiles) allDeclaredFacades.add(f);
-      continue;
-    }
-    if (task.explicitSplit && task.suggestedOwnedPaths.length > 0) {
-      const validSplitPaths = task.suggestedOwnedPaths
-        .map((raw) => validateTargetPath(raw, 'owned', task.id))
-        .filter((p): p is string => p !== undefined);
-      if (validSplitPaths.length > 0) {
-        resolvedOwnedByTask.set(task.id, [...new Set(validSplitPaths)].sort(cmp));
-        for (const p of validSplitPaths) allOwnedPaths.add(p);
-      }
-      continue;
-    }
-    const allFilesUnsharedAndMapped =
-      task.sourceFiles.length > 0
-      && task.sourceFiles.every((sf) => {
-        const nsf = norm(sf);
-        return (sourceFileTaskCounts.get(nsf) ?? 0) === 1 && validatedSourceFileMappings.has(nsf);
-      });
-    if (allFilesUnsharedAndMapped) {
-      const mapped = [...new Set(task.sourceFiles.map((sf) => validatedSourceFileMappings.get(norm(sf))!))].sort(cmp);
-      resolvedOwnedByTask.set(task.id, mapped);
-      for (const p of mapped) allOwnedPaths.add(p);
-      continue;
-    }
-    fail(
-      'unmapped-task',
-      `Provisional task "${task.id}" (${task.sourceFiles.join(', ')}) has no explicit target ownership mapping in taskTargetMappings (or unambiguous sourceFileMappings).`,
-      { taskId: task.id },
-    );
-  }
-
-  // 5. Validate every placeholder is in an existing, task-owned file
-  for (const ph of contractOutput.placeholders ?? []) {
-    const symName = ph.symbol ?? ph.symbolName ?? '<unknown>';
-    const p = validateTargetPath(ph.filePath, 'placeholder');
-    if (!p) continue;
-    if (existingFiles && !existingFiles.has(p)) {
-      fail(
-        'placeholder-missing-file',
-        `Placeholder "${p}#${symName}" references file "${p}" which does not exist in "${unit.targetPath}".`,
-        { filePath: p },
-      );
-    }
-    if (unitFacadeSet.has(p)) {
-      fail(
-        'facade-with-placeholder',
-        `Unit read-only facade file "${p}" contains placeholder "${symName}"; files with deferred placeholders must be assigned to a task's ownedPaths instead of unit-level facadeFiles.`,
-        { filePath: p },
-      );
-    }
-    const owningTaskIds = [...resolvedOwnedByTask.entries()]
-      .filter(([, paths]) => paths.includes(p))
-      .map(([tid]) => tid);
-    if (owningTaskIds.length === 0) {
-      fail(
-        'placeholder-unowned',
-        `Placeholder "${p}#${symName}" lives in "${p}", which is not in any provisional task's ownedPaths in unit "${unit.id}".`,
-        { filePath: p },
-      );
-    } else if (ph.ownerTaskId !== undefined && !owningTaskIds.includes(ph.ownerTaskId)) {
-      fail(
-        'placeholder-owner-mismatch',
-        `Placeholder "${p}#${symName}" declares ownerTaskId="${ph.ownerTaskId}", which does not own "${p}" (owned by: ${owningTaskIds.join(', ')}).`,
-        { taskId: ph.ownerTaskId, filePath: p },
-      );
-    }
-  }
-
-  // 6. Validate every non-manifest, non-barrel skeleton file is owned or explicitly declared as a facade
-  for (const rawSkel of contractOutput.skeletonFiles ?? []) {
-    const p = validateTargetPath(rawSkel, 'skeleton');
-    if (!p) continue;
-    if (isProtectedManifestFile(p, languagePack) || isProtectedBarrelFile(p, languagePack)) {
-      continue;
-    }
-    if (!allOwnedPaths.has(p) && !allDeclaredFacades.has(p)) {
-      fail(
-        'unowned-skeleton-file',
-        `Compiled skeleton file "${p}" is neither assigned to any task's ownedPaths nor listed in read-only facadeFiles.`,
-        { filePath: p },
-      );
-    }
-  }
-
-  return {
-    valid: violations.length === 0,
-    violations,
-    summary: formatOwnershipViolationSummary(violations),
-  };
-}
-
-/**
- * Stage 2 post-skeleton task freezer.
- * Projects tasks onto real target paths, guarantees disjoint `ownedPaths[]` or
- * explicit `sequentialAfter` edges, validates mandatory contract & placeholder
- * ownership, registers skeleton placeholders as open obligations, and returns
- * a validated `FrozenPlan` with SHA-256 `planHash`.
+ * Deterministically freeze an executable task DAG directly from the validated
+ * Stage 1 ArchitectureProposal and Lore SourceGraphSnapshot, returning a
+ * validated FrozenPlan with canonical SHA-256 planHash and width report.
  */
 export function freezeExecutablePlan(
   proposal: ArchitectureProposal,
   graph: SourceGraphSnapshot,
   spec: MigrationSpec,
-  skeletonInventory: SkeletonInventory,
   options: FreezePlanOptions = {},
 ): FreezePlanResult {
   const built = buildProvisionalWorkingGraph(proposal, graph, spec, options);
@@ -2010,131 +1503,12 @@ export function freezeExecutablePlan(
     unitRank,
     unitReachable,
     downstreamUnitCountById,
-    fileMappings,
     working,
     depsView,
     pack,
     maxLines,
   } = built;
   const barrels = new Set(pack.unitRootBarrels.map(norm));
-
-  const normalizedSkelSourceMappings: Record<string, string> = {};
-  for (const [k, v] of Object.entries(skeletonInventory.sourceFileMappings ?? {})) {
-    normalizedSkelSourceMappings[norm(k)] = norm(v);
-  }
-  const mergedFileMappings: Record<string, string> = {
-    ...fileMappings,
-    ...normalizedSkelSourceMappings,
-  };
-
-  // Track which source files are shared across >1 task in the same unit so
-  // single-file mappings never silently collapse split tasks onto one target file.
-  const sourceFileTaskCountsByUnit = new Map<string, Map<string, number>>();
-  for (const w of working) {
-    let counts = sourceFileTaskCountsByUnit.get(w.unitId);
-    if (!counts) {
-      counts = new Map<string, number>();
-      sourceFileTaskCountsByUnit.set(w.unitId, counts);
-    }
-    for (const sf of w.chunk.sourceFiles) {
-      counts.set(sf, (counts.get(sf) ?? 0) + 1);
-    }
-  }
-
-  // Apply authoritative target-ownership resolution from Stage 2 contract-designer
-  // (taskTargetMappings > explicitSplit > unambiguous sourceFileMappings > default).
-  for (const w of working) {
-    const proposed = unitById.get(w.unitId)!;
-    const taskMapping = skeletonInventory.taskTargetMappings?.[w.id];
-    const unitSkelFiles = (skeletonInventory.unitFiles?.[w.unitId] ?? []).map(norm);
-    const unitHasExplicitMappings =
-      Object.values(skeletonInventory.taskTargetMappings ?? {}).some((m) =>
-        working.some((wt) => wt.id === m.taskId && wt.unitId === w.unitId),
-      )
-      || w.chunk.sourceFiles.some((sf) => normalizedSkelSourceMappings[sf] !== undefined);
-
-    if (taskMapping && taskMapping.ownedPaths.length > 0) {
-      const ownedPaths = [...new Set(taskMapping.ownedPaths.map(norm))].sort(cmp);
-      const ownedSet = new Set(ownedPaths);
-      const facadeFiles = [...new Set((taskMapping.facadeFiles ?? []).map(norm))]
-        .filter((f) => !ownedSet.has(f))
-        .sort(cmp);
-      w.chunk = {
-        ...w.chunk,
-        ownedPaths,
-        ...(facadeFiles.length > 0 ? { facadeFiles } : {}),
-      };
-    } else if (!w.chunk.explicitSplit) {
-      const unitCounts = sourceFileTaskCountsByUnit.get(w.unitId)!;
-      const allUnsharedAndMapped =
-        w.chunk.sourceFiles.length > 0
-        && w.chunk.sourceFiles.every((sf) => (unitCounts.get(sf) ?? 0) === 1 && mergedFileMappings[sf] !== undefined);
-      if (allUnsharedAndMapped) {
-        const ownedPaths = [...new Set(w.chunk.sourceFiles.map((sf) => mergedFileMappings[sf]!))].sort(cmp);
-        w.chunk = { ...w.chunk, ownedPaths };
-      } else if (!unitHasExplicitMappings && unitSkelFiles.length > 0 && w.chunk.sourceFiles.every((sf) => (unitCounts.get(sf) ?? 0) === 1)) {
-        // Legacy / contract-skipped stem fallback when no explicit mappings exist for the unit
-        const ownedPaths = [
-          ...new Set(
-            w.chunk.sourceFiles.map((sf) =>
-              defaultTargetPath(proposed, sf, pack.sourceExtension, pack.usesSrcSubdir, mergedFileMappings, unitSkelFiles),
-            ),
-          ),
-        ].sort(cmp);
-        w.chunk = { ...w.chunk, ownedPaths };
-      }
-    }
-  }
-
-  // Enforce mandatory contract ownership invariants when contracts were compiled.
-  if (options.requireExplicitContractOwnership) {
-    const provisionalByUnit = new Map<string, ProvisionalTaskSummary[]>();
-    for (const w of working) {
-      pushMap(provisionalByUnit, w.unitId, {
-        id: w.id,
-        unitId: w.unitId,
-        name: w.chunk.name,
-        sourceFiles: [...w.chunk.sourceFiles],
-        ...(w.chunk.sourceRanges ? { sourceRanges: w.chunk.sourceRanges } : {}),
-        symbolNames: [...new Set(w.chunk.symbols.map((s) => s.name))].sort(cmp),
-        suggestedOwnedPaths: [...w.chunk.ownedPaths],
-        estimatedLines: w.chunk.estimatedLines,
-        dependsOn: [...w.deps].sort(cmp),
-        sameLevelPeers: [...(built.sameLevelPeersByTask.get(w.id) ?? [])],
-        ...(w.chunk.explicitSplit ? { explicitSplit: true } : {}),
-        ...(w.chunk.fromBrokenScc ? { fromBrokenScc: true } : {}),
-      });
-    }
-    const allViolations: ContractOwnershipViolation[] = [];
-    for (const unit of units) {
-      const unitTasks = provisionalByUnit.get(unit.id) ?? [];
-      const unitTaskIdSet = new Set(unitTasks.map((t) => t.id));
-      const unitTaskMappings = Object.values(skeletonInventory.taskTargetMappings ?? {}).filter((m) =>
-        unitTaskIdSet.has(m.taskId),
-      );
-      const unitSourceSet = new Set(unit.sourceFiles);
-      const unitSourceMappings: Record<string, string> = {};
-      for (const [src, dst] of Object.entries(normalizedSkelSourceMappings)) {
-        if (unitSourceSet.has(src)) unitSourceMappings[src] = dst;
-      }
-      const check = validateUnitContractOwnership({
-        unit,
-        provisionalTasks: unitTasks,
-        contractOutput: {
-          skeletonFiles: skeletonInventory.unitFiles?.[unit.id] ?? [],
-          placeholders: skeletonInventory.placeholders.filter((p) => p.unitId === unit.id),
-          sourceFileMappings: unitSourceMappings,
-          taskTargetMappings: unitTaskMappings,
-          facadeFiles: skeletonInventory.unitFacadeFiles?.[unit.id] ?? [],
-        },
-        languagePack: pack,
-      });
-      if (!check.valid) allViolations.push(...check.violations);
-    }
-    if (allViolations.length > 0) {
-      throw new ContractOwnershipValidationError(allViolations);
-    }
-  }
 
   const postCoalesceById = new Map(working.map((w) => [w.id, w]));
   const addPostCoalesceAcyclicDep = (from: string, to: string): boolean => {
@@ -2146,7 +1520,7 @@ export function freezeExecutablePlan(
     return true;
   };
 
-  // Serialize any remaining tasks sharing an owned target path.
+  // Serialize any remaining tasks sharing an owned target path via dependsOn.
   const ownersByTarget = new Map<string, WorkingTask[]>();
   for (const w of working) for (const p of w.chunk.ownedPaths) pushMap(ownersByTarget, p, w);
   const sharedPaths = new Set<string>();
@@ -2159,9 +1533,7 @@ export function freezeExecutablePlan(
       return ((unitRank.get(a.unitId) ?? 0) - (unitRank.get(b.unitId) ?? 0)) || cmp(a.id, b.id);
     });
     for (let i = 1; i < ordered.length; i++) {
-      if (addPostCoalesceAcyclicDep(ordered[i]!.id, ordered[i - 1]!.id)) {
-        ordered[i]!.sequentialAfter.add(ordered[i - 1]!.id);
-      }
+      addPostCoalesceAcyclicDep(ordered[i]!.id, ordered[i - 1]!.id);
     }
   }
 
@@ -2175,14 +1547,6 @@ export function freezeExecutablePlan(
   const ownerUnitByFile = new Map<string, string>();
   for (const u of units) {
     for (const sf of u.sourceFiles) ownerUnitByFile.set(sf, u.id);
-  }
-  const skeletonPathsByUnit = new Map<string, Set<string>>();
-  for (const u of units) {
-    const s = new Set<string>((skeletonInventory.unitFiles?.[u.id] ?? []).map(norm));
-    for (const ph of skeletonInventory.placeholders) {
-      if (ph.unitId === u.id) s.add(norm(ph.filePath));
-    }
-    skeletonPathsByUnit.set(u.id, s);
   }
 
   const outboundByTask = new Map<string, Set<string>>(working.map((w) => [w.id, new Set()]));
@@ -2206,7 +1570,7 @@ export function freezeExecutablePlan(
       const calleeSym = e.callee_id !== null ? graph.symbolById.get(e.callee_id) : undefined;
       outgoingCallsByTask.get(callerTask.id)!.push({
         callerId: e.caller_id,
-        targetText: calleeSym ? `${calleeSym.name} ${calleeSym.signature ?? ''}` : e.callee_name,
+        targetText: calleeSym ? `${calleeSym.name} ${calleeSym.signature ?? ""}` : e.callee_name,
       });
     }
 
@@ -2260,28 +1624,24 @@ export function freezeExecutablePlan(
 
     const isBarrel = w.chunk.ownedPaths.some((p) => {
       const b = posix.basename(p);
-      return barrels.has(b) || barrels.has(`src/${b}`) || b === 'mod.rs' || b === 'index.ts' || b === '__init__.py';
+      return barrels.has(b) || barrels.has(`src/${b}`) || b === "mod.rs" || b === "index.ts" || b === "__init__.py";
     });
     const downstreamUnitCount = downstreamUnitCountById.get(w.unitId) ?? 0;
     const isTerminalPublic = unit.isPublicBoundary === true && downstreamUnitCount === 0;
-    const unitSkelPaths = skeletonPathsByUnit.get(w.unitId);
-    const intersectsSkeleton = unitSkelPaths !== undefined
-      && w.chunk.ownedPaths.some((p) => unitSkelPaths.has(p));
     const touchesPublicApi =
       isBarrel
       || isTerminalPublic
-      || (unit.isPublicBoundary === true && (intersectsSkeleton || crossUnitExportedRefs >= 10));
+      || (unit.isPublicBoundary === true && crossUnitExportedRefs >= 10);
 
-    // Executable functions: kind === 'function' || 'method' with >= 3 lines
     const execFns = w.chunk.symbols.filter((s) => {
-      if (s.kind !== 'function' && s.kind !== 'method') return false;
+      if (s.kind !== "function" && s.kind !== "method") return false;
       const metrics = graph.symbolMetricsById.get(s.id);
       const lineCount = metrics?.line_count ?? (s.end_line - s.start_line + 1);
       return lineCount >= 3;
     });
     const execFnIds = new Set(execFns.map((s) => s.id));
     const concFns = execFns.filter((s) =>
-      CONCURRENCY_UNSAFE_RE.test(`${s.name} ${s.signature ?? ''}`),
+      CONCURRENCY_UNSAFE_RE.test(`${s.name} ${s.signature ?? ""}`),
     ).length;
     let concCalls = 0;
     for (const call of outgoingCallsByTask.get(w.id)!) {
@@ -2295,7 +1655,7 @@ export function freezeExecutablePlan(
       || concCalls >= 3;
     const heavyConcurrency = concFns >= 6 || concCalls >= 5;
     const wireFns = execFns.filter((s) =>
-      WIRE_FORMAT_RE.test(`${s.name} ${s.signature ?? ''}`),
+      WIRE_FORMAT_RE.test(`${s.name} ${s.signature ?? ""}`),
     ).length;
 
     let maxCyclomatic = 0;
@@ -2321,8 +1681,7 @@ export function freezeExecutablePlan(
     }
 
     const execLines = estimateLines(execFns);
-    const isFacadeOrShared = isBarrel || w.sequentialAfter.size > 0 || w.chunk.ownedPaths.some((p) => sharedPaths.has(p));
-    const seqAfter = [...w.sequentialAfter].sort(cmp);
+    const isFacadeOrShared = isBarrel || w.chunk.ownedPaths.some((p) => sharedPaths.has(p));
     const deferredCycleDeps = [...w.deferredCycleDeps].filter((d) => !w.deps.has(d) && d !== w.id).sort(cmp);
 
     const { difficulty, difficultyScore } = classifyDifficulty({
@@ -2349,14 +1708,12 @@ export function freezeExecutablePlan(
       id: w.id,
       unitId: w.unitId,
       name: w.chunk.name,
-      description: `Migrate ${w.chunk.sourceFiles.join(', ')} into ${w.chunk.ownedPaths.join(', ')}`,
+      description: `Migrate ${w.chunk.sourceFiles.join(", ")} into ${w.chunk.ownedPaths.join(", ")}`,
       sourceFiles: [...w.chunk.sourceFiles],
       ...(w.chunk.sourceRanges ? { sourceRanges: w.chunk.sourceRanges } : {}),
       symbolNames: [...new Set(w.chunk.symbols.map((s) => s.name))].sort(cmp),
       ownedPaths: [...w.chunk.ownedPaths],
-      ...(w.chunk.facadeFiles && w.chunk.facadeFiles.length > 0 ? { facadeFiles: [...w.chunk.facadeFiles] } : {}),
       dependsOn: [...w.deps].sort(cmp),
-      ...(seqAfter.length > 0 ? { sequentialAfter: seqAfter } : {}),
       difficulty,
       difficultyScore,
       maxCyclomatic,
@@ -2365,7 +1722,7 @@ export function freezeExecutablePlan(
       ...(deferredCycleDeps.length > 0 ? { deferredCycleDeps } : {}),
       estimatedLines: w.chunk.estimatedLines,
       acceptanceCriteria: [
-        `Implement assigned symbols in ${w.chunk.ownedPaths.join(', ')} without leaving placeholder stubs.`,
+        `Implement assigned symbols in ${w.chunk.ownedPaths.join(", ")} without leaving placeholder stubs.`,
         `Satisfy unit compilation and tests for unit "${w.unitId}".`,
       ],
       isFacadeOrShared,
@@ -2375,60 +1732,10 @@ export function freezeExecutablePlan(
     };
   });
 
-  const tasksByUnit = new Map<string, TaskSpec[]>();
-  for (const t of tasks) pushMap(tasksByUnit, t.unitId, t);
-
-  const placeholderViolations: ContractOwnershipViolation[] = [];
-  const placeholderObligations: ObligationRecord[] = [];
-  for (const ph of skeletonInventory.placeholders) {
-    const file = norm(ph.filePath);
-    const unitTasks = tasksByUnit.get(ph.unitId) ?? [];
-    const pathMatches = unitTasks.filter((t) => t.ownedPaths.includes(file));
-    let owner: TaskSpec | undefined;
-    if (ph.ownerTaskId !== undefined) {
-      owner = pathMatches.find((t) => t.id === ph.ownerTaskId);
-      if (!owner) {
-        placeholderViolations.push({
-          code: 'placeholder-owner-mismatch',
-          unitId: ph.unitId,
-          taskId: ph.ownerTaskId,
-          filePath: file,
-          message: `Skeleton placeholder "${file}#${ph.symbolName}" in unit "${ph.unitId}" declares ownerTaskId="${ph.ownerTaskId}", which does not own "${file}".`,
-        });
-        continue;
-      }
-    } else {
-      owner =
-        pathMatches.find((t) => t.symbolNames.includes(ph.symbolName))
-        ?? pathMatches[pathMatches.length - 1];
-      if (!owner) {
-        placeholderViolations.push({
-          code: 'placeholder-unowned',
-          unitId: ph.unitId,
-          filePath: file,
-          message: `Skeleton placeholder "${file}#${ph.symbolName}" in unit "${ph.unitId}" has no owning task whose ownedPaths includes "${file}".`,
-        });
-        continue;
-      }
-    }
-    placeholderObligations.push({
-      id: ph.id ?? `skeleton-placeholder:${ph.unitId}:${file}:${ph.symbolName}`,
-      kind: 'skeleton-placeholder' as const,
-      subject: `${file}#${ph.symbolName}`,
-      ownerTaskId: owner.id,
-      unitId: ph.unitId,
-      status: 'open' as const,
-    });
-  }
-  if (placeholderViolations.length > 0) {
-    throw new ContractOwnershipValidationError(placeholderViolations);
-  }
-  placeholderObligations.sort((a, b) => cmp(a.id, b.id));
-
   const widthReport = computeEffectiveParallelWidth(tasks);
-  const planHash = createHash('sha256')
+  const planHash = createHash("sha256")
     .update(JSON.stringify({ units, tasks, effectiveParallelWidth: widthReport.effectiveParallelWidth, serializationRatio: widthReport.serializationRatio }))
-    .digest('hex');
+    .digest("hex");
 
   const plan = FrozenPlanSchema.parse({
     planHash,
@@ -2439,5 +1746,5 @@ export function freezeExecutablePlan(
     createdAt: options.createdAt ?? new Date().toISOString(),
   });
 
-  return { plan, placeholderObligations, widthReport };
+  return { plan, widthReport };
 }

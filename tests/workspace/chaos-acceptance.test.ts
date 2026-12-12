@@ -156,60 +156,48 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     let referenceFinalTreeOid = '';
     const referenceFiles = new Map<string, string>();
     try {
-      // B1
-      const refLeaseB1 = await refPool.acquire(refInit.commitOid);
-      await authorB1(refLeaseB1.path);
-      const refB1 = await refQueue.submit({
+      // Unit B (B1)
+      const refLeaseB = await refPool.acquire(refInit.commitOid);
+      await authorB1(refLeaseB.path);
+      const refTreeB = await refRepo.writeTreeFromDir(refLeaseB.path);
+      await refLeaseB.release();
+      const refB = await refQueue.submitUnitBranch({
         generation: 0,
         planHash,
-        taskId: 'B1',
         unitId: 'unit-b',
+        unitVersion: 1,
         baseCommit: refInit.commitOid,
-        worktreePath: refLeaseB1.path,
-        ownedPaths: ['src/unit_b/mod.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'verify-b1')] }),
+        authoredTreeOid: refTreeB,
+        ownedUnitPaths: ['src/unit_b'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [okGate(refTreeB, 'verify-b1')],
       });
-      await refLeaseB1.release();
-      expect(refB1.status).toBe('merged');
-      if (refB1.status !== 'merged') return;
+      expect(refB.status).toBe('merged');
+      if (refB.status !== 'merged') return;
 
-      // A1
-      const refLeaseA1 = await refPool.acquire(refB1.commitOid);
-      await authorA1(refLeaseA1.path);
-      const refA1 = await refQueue.submit({
+      // Unit A (A1 -> A2 on unit branch)
+      const refLeaseA = await refPool.acquire(refB.commitOid);
+      await authorA1(refLeaseA.path);
+      await authorA2(refLeaseA.path);
+      const refTreeA = await refRepo.writeTreeFromDir(refLeaseA.path);
+      await refLeaseA.release();
+      const refA = await refQueue.submitUnitBranch({
         generation: 0,
         planHash,
-        taskId: 'A1',
         unitId: 'unit-a',
-        baseCommit: refB1.commitOid,
-        worktreePath: refLeaseA1.path,
-        ownedPaths: ['src/unit_a/shared.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'verify-a1')] }),
+        unitVersion: 1,
+        baseCommit: refB.commitOid,
+        authoredTreeOid: refTreeA,
+        ownedUnitPaths: ['src/unit_a'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [okGate(refTreeA, 'verify-a')],
       });
-      await refLeaseA1.release();
-      expect(refA1.status).toBe('merged');
-      if (refA1.status !== 'merged') return;
+      expect(refA.status).toBe('merged');
+      if (refA.status !== 'merged') return;
 
-      // A2 (ordered shared-file edit after A1)
-      const refLeaseA2 = await refPool.acquire(refA1.commitOid);
-      await authorA2(refLeaseA2.path);
-      const refA2 = await refQueue.submit({
-        generation: 0,
-        planHash,
-        taskId: 'A2',
-        unitId: 'unit-a',
-        baseCommit: refA1.commitOid,
-        worktreePath: refLeaseA2.path,
-        ownedPaths: ['src/unit_a/shared.ts', 'src/unit_a/mod.ts'],
-        sequentialAfter: ['A1'],
-        recheckSharedFile: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'recheck-shared')] }),
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'verify-a2')] }),
-      });
-      await refLeaseA2.release();
-      expect(refA2.status).toBe('merged');
-      if (refA2.status !== 'merged') return;
-
-      referenceFinalTreeOid = refA2.treeOid;
+      referenceFinalTreeOid = refA.treeOid;
       const entries = await refRepo.readTreeEntries(referenceFinalTreeOid);
       for (const [path, entry] of entries) {
         referenceFiles.set(path, await refRepo.readBlob(entry.oid));
@@ -283,7 +271,7 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
       status: 'pending',
     });
 
-    // ─── CRASH 1: After SQLite pending intent during B1 ───
+    // ─── CRASH 1: After SQLite pending intent during Unit B ───
     const b1LeaseCrash = await stack.pool.acquire(init.commitOid);
     await authorB1(b1LeaseCrash.path);
     const b1AuthoredTree = await stack.repo.writeTreeFromDir(b1LeaseCrash.path);
@@ -295,15 +283,17 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
       },
     });
     await expect(
-      stack.queue.submit({
+      stack.queue.submitUnitBranch({
         generation: 0,
         planHash,
-        taskId: 'B1',
         unitId: 'unit-b',
+        unitVersion: 1,
         baseCommit: init.commitOid,
         authoredTreeOid: b1AuthoredTree,
-        ownedPaths: ['src/unit_b/mod.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'verify-b1')] }),
+        ownedUnitPaths: ['src/unit_b'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [okGate(b1AuthoredTree, 'verify-b1')],
       }),
     ).rejects.toThrow('INJECTED_CRASH_AFTER_INTENT');
     stack.ledger.close();
@@ -313,22 +303,42 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     const rec1 = await stack.repo.reconcile(stack.ledger);
     expect(rec1.status).toBe('clean');
     expect(rec1.abortedIntents).toHaveLength(1);
-    expect(stack.ledger.getTask('B1')?.status).toBe('pending');
+    expect(stack.ledger.getUnit('unit-b')?.status).toBe('pending');
 
-    // Execute B1 cleanly, certify Unit B, and record safe/cut-unit-b
+    // Publish Unit B cleanly, certify Unit B, and record safe/cut-unit-b
     execCounts.B1 += 1;
-    const b1Res = await stack.queue.submit({
+    const b1Res = await stack.queue.submitUnitBranch({
       generation: 0,
       planHash,
-      taskId: 'B1',
       unitId: 'unit-b',
+      unitVersion: 1,
       baseCommit: init.commitOid,
       authoredTreeOid: b1AuthoredTree,
-      ownedPaths: ['src/unit_b/mod.ts'],
-      verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'verify-b1')] }),
+      ownedUnitPaths: ['src/unit_b'],
+      pinnedDependencyVersions: {},
+      getCurrentUpstreamTips: async () => ({}),
+      initialGateResults: [okGate(b1AuthoredTree, 'verify-b1')],
+      buildUnitMeta: () => ({
+        status: 'certified',
+        unitVersion: 1,
+        dependencyVersions: {},
+        evidenceClass: 'unit-tests-only',
+        prerequisiteContracts: {},
+      }),
+      onProject: ({ commitOid, treeOid }) => {
+        stack.ledger.upsertTask(0, {
+          taskId: 'B1',
+          unitId: 'unit-b',
+          ownedPaths: ['src/unit_b/mod.ts'],
+          dependsOn: [],
+          status: 'integrated',
+          integratedCommit: commitOid,
+        });
+        stack.ledger.recordUnitCertificate(0, makeUnitCert('unit-b', 0, planHash, commitOid, treeOid));
+      },
     });
     expect(b1Res.status).toBe('merged');
-    if (b1Res.status !== 'merged') throw new Error('Expected B1 merged');
+    if (b1Res.status !== 'merged') throw new Error('Expected Unit B merged');
 
     const certB = makeUnitCert('unit-b', 0, planHash, b1Res.commitOid, b1Res.treeOid);
     await stack.repo.recordUnitCertificate(stack.ledger, { generation: 0, cert: certB });
@@ -359,88 +369,66 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
       status: 'ok',
     });
 
-    // ─── CRASH 2: After Git CAS before SQLite projection during A1 ───
-    const a1BaseCommit = await stack.repo.getTipCommit();
-    const a1Lease = await stack.pool.acquire(a1BaseCommit);
-    await authorA1(a1Lease.path);
-    const a1AuthoredTree = await stack.repo.writeTreeFromDir(a1Lease.path);
-    await a1Lease.release();
+    // ─── CRASH 2: After Git CAS before SQLite projection during Unit A ───
+    const aBaseCommit = await stack.repo.getTipCommit();
+    const aLease = await stack.pool.acquire(aBaseCommit);
+    await authorA1(aLease.path);
+    await authorA2(aLease.path);
+    const aAuthoredTree = await stack.repo.writeTreeFromDir(aLease.path);
+    await aLease.release();
 
     execCounts.A1 += 1;
+    execCounts.A2 += 1;
     stack.repo.setFaultInjector({
       afterGitCas: () => {
         throw new Error('INJECTED_CRASH_AFTER_GIT_CAS');
       },
     });
     await expect(
-      stack.queue.submit({
+      stack.queue.submitUnitBranch({
         generation: 0,
         planHash,
-        taskId: 'A1',
         unitId: 'unit-a',
-        baseCommit: a1BaseCommit,
-        authoredTreeOid: a1AuthoredTree,
-        ownedPaths: ['src/unit_a/shared.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'verify-a1')] }),
+        unitVersion: 1,
+        baseCommit: aBaseCommit,
+        authoredTreeOid: aAuthoredTree,
+        ownedUnitPaths: ['src/unit_a'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [okGate(aAuthoredTree, 'verify-a')],
+        buildUnitMeta: () => ({
+          status: 'certified',
+          unitVersion: 1,
+          dependencyVersions: {},
+          evidenceClass: 'unit-tests-only',
+          prerequisiteContracts: {},
+        }),
       }),
     ).rejects.toThrow('INJECTED_CRASH_AFTER_GIT_CAS');
     stack.ledger.close();
 
-    // Restart & reconcile Crash 2: A1 must be replayed into SQLite and NOT re-executed!
+    // Restart & reconcile Crash 2: Unit A must be replayed into SQLite with its certificate!
     stack = await openStack();
     const rec2 = await stack.repo.reconcile(stack.ledger);
     expect(rec2.status).toBe('replayed');
     expect(rec2.replayedCommits).toHaveLength(1);
-    expect(stack.ledger.getTask('A1')?.status).toBe('integrated');
-    const a1CommitAfterReplay = stack.ledger.getTask('A1')!.integratedCommit!;
-    expect(a1CommitAfterReplay).toBe(rec2.tipCommit);
-    expect(execCounts.A1).toBe(1); // A1 was NOT re-executed after replay!
+    expect(stack.ledger.getUnit('unit-a')?.status).toBe('certified');
+    expect(stack.ledger.getUnit('unit-a')?.cert?.commitOid).toBe(rec2.tipCommit);
 
-    // ─── CRASH 3: A2 merges, then crash MID-UNIT-GATE before Unit A is certified ───
-    // Only execute tasks whose ledger status !== 'integrated' (simulating resume scheduler)
-    expect(stack.ledger.getTask('B1')?.status).toBe('integrated');
-    expect(stack.ledger.getTask('A1')?.status).toBe('integrated');
-
-    const a2Lease = await stack.pool.acquire(a1CommitAfterReplay);
-    await authorA2(a2Lease.path);
-    const a2AuthoredTree = await stack.repo.writeTreeFromDir(a2Lease.path);
-    await a2Lease.release();
-
-    execCounts.A2 += 1;
-    const a2Res = await stack.queue.submit({
-      generation: 0,
-      planHash,
-      taskId: 'A2',
-      unitId: 'unit-a',
-      baseCommit: a1CommitAfterReplay,
-      authoredTreeOid: a2AuthoredTree,
-      ownedPaths: ['src/unit_a/shared.ts', 'src/unit_a/mod.ts'],
-      sequentialAfter: ['A1'],
-      recheckSharedFile: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'recheck-shared')] }),
-      verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'verify-a2')] }),
-    });
-    expect(a2Res.status).toBe('merged');
-
-    // Simulate crash mid-Unit-Gate (Unit A NOT certified!).
-    // Prepare a delayed old-generation (gen 0) worker snapshot BEFORE closing.
+    // Prepare a delayed old-generation (gen 0) worker snapshot BEFORE rewind
     const delayedStaleBase = await stack.repo.getTipCommit();
     const delayedStaleLease = await stack.pool.acquire(delayedStaleBase);
     await writeFile(join(delayedStaleLease.path, 'src', 'unit_a', 'stale.ts'), 'export const stale = true;\n');
     const delayedStaleTree = await stack.repo.writeTreeFromDir(delayedStaleLease.path);
     await delayedStaleLease.release();
-    stack.ledger.close();
 
-    // Restart after mid-Unit-Gate crash and verify zero uncertified Unit A bytes on safe/cut-unit-b!
-    stack = await openStack();
-    const rec3 = await stack.repo.reconcile(stack.ledger);
-    expect(rec3.status).toBe('clean');
+    // Verify zero Unit A bytes on safe/cut-unit-b!
     const safeCutBRef = await stack.repo.getRef(stack.repo.safePointRef('cut-unit-b'));
     expect(safeCutBRef).toBeDefined();
     const safeCutBEntries = await stack.repo.readTreeEntries(await stack.repo.getCommitTree(safeCutBRef!));
-    expect([...safeCutBEntries.keys()]).toEqual(['src/unit_b/mod.ts']); // ZERO uncertified Unit A bytes!
+    expect([...safeCutBEntries.keys()]).toEqual(['src/unit_b/mod.ts']);
 
-    // ─── CRASH 4: During `--from-safe-point cut-unit-b` rewind while delayed Gen-0 worker tries to publish ───
-    // Inject crash after rewind Git CAS before SQLite Step 3 projection!
+    // ─── CRASH 3: During `--from-safe-point cut-unit-b` rewind while delayed Gen-0 worker tries to publish ───
     stack.repo.setFaultInjector({
       afterGitCas: () => {
         throw new Error('INJECTED_CRASH_DURING_REWIND_CAS');
@@ -451,26 +439,26 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     ).rejects.toThrow('INJECTED_CRASH_DURING_REWIND_CAS');
 
     // Generation is ALREADY bumped to 1 in SQLite -> delayed Gen-0 worker MUST fail with StaleGenerationError
-    // and cannot mutate Git or SQLite!
     const gitTipBeforeStale = await stack.repo.getTipCommit();
     const activeBeforeStale = stack.ledger.getRunMeta()!.activeCommit;
     await expect(
-      stack.queue.submit({
+      stack.queue.submitUnitBranch({
         generation: 0, // stale!
         planHash,
-        taskId: 'A-stale',
         unitId: 'unit-a',
+        unitVersion: 2,
         baseCommit: delayedStaleBase,
         authoredTreeOid: delayedStaleTree,
-        ownedPaths: ['src/unit_a/stale.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'stale')] }),
+        ownedUnitPaths: ['src/unit_a'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
       }),
     ).rejects.toThrow(StaleGenerationError);
     expect(await stack.repo.getTipCommit()).toBe(gitTipBeforeStale);
     expect(stack.ledger.getRunMeta()!.activeCommit).toBe(activeBeforeStale);
     stack.ledger.close();
 
-    // Restart & reconcile Crash 4 (replays the rewind commit cleanly into SQLite!)
+    // Restart & reconcile Crash 3 (replays the rewind commit cleanly into SQLite!)
     stack = await openStack();
     const rec4 = await stack.repo.reconcile(stack.ledger);
     expect(rec4.status).toBe('replayed');
@@ -480,15 +468,16 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
 
     // Delayed Gen-0 worker STILL fails with StaleGenerationError even after reconcile!
     await expect(
-      stack.queue.submit({
+      stack.queue.submitUnitBranch({
         generation: 0,
         planHash,
-        taskId: 'A-stale-post-reconcile',
         unitId: 'unit-a',
+        unitVersion: 2,
         baseCommit: delayedStaleBase,
         authoredTreeOid: delayedStaleTree,
-        ownedPaths: ['src/unit_a/stale.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'stale')] }),
+        ownedUnitPaths: ['src/unit_a'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
       }),
     ).rejects.toThrow(StaleGenerationError);
 
@@ -496,65 +485,35 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     expect(stack.ledger.getCostSummary().invocations).toBe(1);
     expect(stack.ledger.getCostSummary().costUsd).toBeCloseTo(0.02, 6);
 
-    // ─── 3. Resume in Gen 1: B1 is ALREADY integrated/certified (NOT re-executed!), re-run A1 -> A2 ───
+    // ─── 3. Resume in Gen 1: Unit B is ALREADY certified (NOT re-executed!), re-run Unit A ───
     expect(stack.ledger.getUnit('unit-b')?.status).toBe('certified');
     expect(stack.ledger.getTask('B1')?.status).toBe('integrated');
-    expect(stack.ledger.getTask('A1')?.status).toBe('pending');
-    expect(stack.ledger.getTask('A2')?.status).toBe('pending');
+    expect(stack.ledger.getUnit('unit-a')?.status).toBe('pending');
+    expect(execCounts.B1).toBe(1); // ZERO re-execution of already-certified Unit B!
 
-    // Scheduler skips B1 because status === 'integrated'
-    const runTaskIfPending = async (
-      taskId: 'B1' | 'A1' | 'A2',
-      fn: () => Promise<void>,
-    ): Promise<void> => {
-      if (stack.ledger.getTask(taskId)?.status === 'integrated') return;
-      await fn();
-    };
+    const tipGen1 = await stack.repo.getTipCommit();
+    const aGen1Lease = await stack.pool.acquire(tipGen1);
+    await authorA1(aGen1Lease.path);
+    await authorA2(aGen1Lease.path);
+    const aGen1Tree = await stack.repo.writeTreeFromDir(aGen1Lease.path);
+    await aGen1Lease.release();
 
-    await runTaskIfPending('B1', async () => {
-      execCounts.B1 += 1;
+    const aGen1Res = await stack.queue.submitUnitBranch({
+      generation: 1,
+      planHash,
+      unitId: 'unit-a',
+      unitVersion: 1,
+      baseCommit: tipGen1,
+      authoredTreeOid: aGen1Tree,
+      ownedUnitPaths: ['src/unit_a'],
+      pinnedDependencyVersions: {},
+      getCurrentUpstreamTips: async () => ({}),
+      initialGateResults: [okGate(aGen1Tree, 'verify-a')],
+      onProject: ({ commitOid, treeOid }) => {
+        stack.ledger.recordUnitCertificate(1, makeUnitCert('unit-a', 1, planHash, commitOid, treeOid));
+      },
     });
-    expect(execCounts.B1).toBe(1); // ZERO re-execution of already-integrated B1!
-
-    // Run A1 in Gen 1 from rewound tip
-    await runTaskIfPending('A1', async () => {
-      const tip = await stack.repo.getTipCommit();
-      const lease = await stack.pool.acquire(tip);
-      await authorA1(lease.path);
-      const res = await stack.queue.submit({
-        generation: 1,
-        planHash,
-        taskId: 'A1',
-        unitId: 'unit-a',
-        baseCommit: tip,
-        worktreePath: lease.path,
-        ownedPaths: ['src/unit_a/shared.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'verify-a1')] }),
-      });
-      await lease.release();
-      expect(res.status).toBe('merged');
-    });
-
-    // Run A2 in Gen 1 from A1's integrated commit
-    await runTaskIfPending('A2', async () => {
-      const a1Commit = stack.ledger.getTask('A1')!.integratedCommit!;
-      const lease = await stack.pool.acquire(a1Commit);
-      await authorA2(lease.path);
-      const res = await stack.queue.submit({
-        generation: 1,
-        planHash,
-        taskId: 'A2',
-        unitId: 'unit-a',
-        baseCommit: a1Commit,
-        worktreePath: lease.path,
-        ownedPaths: ['src/unit_a/shared.ts', 'src/unit_a/mod.ts'],
-        sequentialAfter: ['A1'],
-        recheckSharedFile: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'recheck-shared')] }),
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [okGate(ctx.treeOid, 'verify-a2')] }),
-      });
-      await lease.release();
-      expect(res.status).toBe('merged');
-    });
+    expect(aGen1Res.status).toBe('merged');
 
     // Certify Unit A and record safe/cut-unit-a
     const finalTip = await stack.repo.getTipCommit();

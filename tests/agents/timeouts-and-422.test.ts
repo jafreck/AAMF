@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CopilotBackendAdapter,
-  V2AgentLauncher,
-  V2PromptAssembler,
+  AgentLauncher,
+  PromptAssembler,
   classifyHttp422Failure,
 } from '../../src/agents/index.js';
 import { parseMigrationSpec, type SandboxExecRequest, type SandboxExecResult, type SandboxExecutor } from '../../src/spec/index.js';
@@ -51,7 +51,7 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       target: { outputPath: './out', language: 'rust' },
       agents: { runtime: 'copilot', inactivityTimeoutMs: 30_000, totalBudgetTimeoutMs: 120_000 },
     });
-    const assembler = new V2PromptAssembler(spec);
+    const assembler = new PromptAssembler(spec);
     const prompt = await assembler.assemble({ role: 'implementer' });
 
     // 1. Safety refusal on first call -> launcher reframes neutrally and succeeds on retry!
@@ -96,7 +96,7 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       },
     };
 
-    const launcher = new V2AgentLauncher({
+    const launcher = new AgentLauncher({
       spec,
       sandbox: safetySandbox,
       backend: new CopilotBackendAdapter(),
@@ -131,7 +131,7 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
         };
       },
     };
-    const fastFailLauncher = new V2AgentLauncher({
+    const fastFailLauncher = new AgentLauncher({
       spec,
       sandbox: malformedSandbox,
       backend: new CopilotBackendAdapter(),

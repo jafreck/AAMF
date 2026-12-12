@@ -53,7 +53,7 @@ import {
 } from '../../src/spec/index.js';
 import { computeDeterministicSampleValue } from '../../src/verification/index.js';
 import { GitWorkspaceRepo, RunLedger } from '../../src/workspace/index.js';
-import { AamfV2Runtime } from '../../src/pipeline/index.js';
+import { AamfRuntime } from '../../src/pipeline/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'benchmarks-escape-rate');
 const createdDirs: string[] = [];
@@ -311,7 +311,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
     const sourceIndexService = createFakeSourceIndexService(sourceDir, [
@@ -412,7 +412,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       { testRunner: 'vitest' },
     );
 
-    const runtime = new AamfV2Runtime(spec, {
+    const runtime = new AamfRuntime(spec, {
       runId: 'bench-tiny-python',
       sandbox,
       backend,
@@ -422,7 +422,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     const totalWallMs = Date.now() - runStartMs;
 
     expect(res.status).toBe('completed');
-    expect(res.stage2?.skippedContracts).toBe(true);
+    expect(res.stage2?.plan.tasks.length).toBeGreaterThan(0);
     expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
     expect(firstVerifiedUnitMs).toBeGreaterThanOrEqual(0);
     expect(firstVerifiedUnitMs).toBeLessThanOrEqual(totalWallMs + 50);
@@ -513,7 +513,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
           maxUnitRetries: 2,
         },
         agents: { runtime: 'replay', concurrency: 4 },
-        pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+        pipeline: { stateDir, confinement: { enabled: false } },
       });
 
       const units: CompilationUnitSpec[] = [
@@ -569,32 +569,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
               ],
               ownershipSketch: {},
               risks: ['Cyclic bitstream/entropy dependency inside common'],
-            },
-          };
-        }
-
-        if (req.role === 'contract-designer') {
-          const unitId = req.unitId!;
-          const skelPath = `crates/${unitId}/src/contract.rs`;
-          await writeTargetFile(req.cwd, skelPath, `// compiled boundary contract for ${unitId}\n`);
-          const tasksMatch = /### Provisional Unit Tasks \(Authoritative Ownership Mapping Required\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(req.prompt);
-          const provisional = tasksMatch
-            ? (JSON.parse(tasksMatch[1]!) as Array<{ taskId: string; suggestedOwnedPaths: string[] }>)
-            : [];
-          return {
-            json: {
-              status: 'completed',
-              summary: `Skeleton ${unitId}`,
-              unitId,
-              skeletonFiles: [skelPath],
-              facadeFiles: [skelPath],
-              taskTargetMappings: provisional.map((t) => ({
-                taskId: t.taskId,
-                ownedPaths: t.suggestedOwnedPaths,
-                facadeFiles: [skelPath],
-              })),
-              placeholders: [],
-              exportedSymbols: [],
             },
           };
         }
@@ -787,7 +761,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
         return { json: { status: 'completed', summary: 'ok' } };
       });
 
-      const runtime = new AamfV2Runtime(spec, {
+      const runtime = new AamfRuntime(spec, {
         runId: `bench-zstd-${auditMode}`,
         sandbox,
         backend,

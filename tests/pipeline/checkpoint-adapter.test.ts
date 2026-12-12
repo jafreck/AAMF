@@ -9,8 +9,9 @@ import {
   StaleGenerationError,
 } from '../../src/workspace/index.js';
 import {
+  DEFAULT_FLOW_ID,
   LedgerCheckpointAdapter,
-  STAGE3_FLOW_ID,
+  collectActiveLineReceipts,
 } from '../../src/pipeline/index.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
 
@@ -56,18 +57,18 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
       });
 
       const snapshot: FlowCheckpointSnapshot<Record<string, unknown>> = {
-        flowId: 'aamf-v2-migration',
+        flowId: DEFAULT_FLOW_ID,
         status: 'running',
         startedAt: '2026-12-08T00:00:00.000Z',
         updatedAt: '2026-12-08T00:01:00.000Z',
-        completedExecutionIds: ['aamf-v2-migration/stage0-index-baseline'],
+        completedExecutionIds: [`${DEFAULT_FLOW_ID}/stage0-index-baseline`],
         outputs: { 'stage0-index-baseline': { ok: true } },
-        executionOutputs: { 'aamf-v2-migration/stage0-index-baseline': { ok: true } },
+        executionOutputs: { [`${DEFAULT_FLOW_ID}/stage0-index-baseline`]: { ok: true } },
       };
 
       await adapter.save(snapshot);
-      const loaded = await adapter.load('aamf-v2-migration');
-      expect(loaded?.completedExecutionIds).toEqual(['aamf-v2-migration/stage0-index-baseline']);
+      const loaded = await adapter.load(DEFAULT_FLOW_ID);
+      expect(loaded?.completedExecutionIds).toEqual([`${DEFAULT_FLOW_ID}/stage0-index-baseline`]);
 
       // Simulate a rewind bumping generation to 1 while an old worker still holds generation 0
       ledger.bumpGeneration(init.commitOid, 'test rewind');
@@ -77,14 +78,14 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
       // New generation worker saves cleanly
       workerGen = 1;
       await adapter.save(snapshot);
-      const reloaded = await adapter.load('aamf-v2-migration');
-      expect(reloaded?.completedExecutionIds).toEqual(['aamf-v2-migration/stage0-index-baseline']);
+      const reloaded = await adapter.load(DEFAULT_FLOW_ID);
+      expect(reloaded?.completedExecutionIds).toEqual([`${DEFAULT_FLOW_ID}/stage0-index-baseline`]);
     } finally {
       ledger.close();
     }
   });
 
-  it('derives Stage 3 completedExecutionIds strictly from committed Git receipts and ignores spoofed snapshot flags', async () => {
+  it('collects active-line Git receipts and clears them cleanly on safe-point rewind', async () => {
     const root = await makeTempDir('git-receipts');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -102,21 +103,18 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
     });
 
     try {
-      // Promote task t1 via 4-step Git CAS protocol
       await writeFile(join(workDir, 'a.ts'), 'export const a = 1;\n');
       const t1Tree = await gitRepo.writeTreeFromDir(workDir);
       const t1Promoted = await gitRepo.promote(ledger, {
         generation: 0,
         planHash: 'plan-h2',
-        kind: 'task',
-        taskId: 't1',
+        kind: 'unit-publish',
         unitId: 'u1',
         expectedParentCommit: init.commitOid,
         resultTreeOid: t1Tree,
         authoredDelta: { added: ['a.ts'], modified: [], deleted: [] },
       });
 
-      // Record a valid unit certificate ref for u1
       const cert: UnitCertificate = {
         unitId: 'u1',
         generation: 0,
@@ -133,34 +131,12 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
       };
       await gitRepo.recordUnitCertificate(ledger, { generation: 0, cert });
 
-      // Corrupt/spoof saved flow snapshot claiming t2 (uncommitted!) is completed while omitting t1
-      ledger.saveFlowSnapshot(0, STAGE3_FLOW_ID, {
-        flowId: STAGE3_FLOW_ID,
-        status: 'running',
-        startedAt: '2026-12-08T00:00:00.000Z',
-        updatedAt: '2026-12-08T00:01:00.000Z',
-        completedExecutionIds: [`${STAGE3_FLOW_ID}/task:t2`],
-        outputs: { 'task:t2': { spoofed: true } },
-        executionOutputs: { [`${STAGE3_FLOW_ID}/task:t2`]: { spoofed: true } },
-      });
-
-      const adapter = new LedgerCheckpointAdapter({
-        ledger,
-        gitRepo,
-        getExpectedGeneration: () => ledger.getRunMeta()!.generation,
-      });
-
-      const loaded = await adapter.load(STAGE3_FLOW_ID);
-      expect(loaded).not.toBeNull();
-      // Only Git-proven t1 and certified unit u1 are returned; spoofed t2 is excluded!
-      expect(loaded!.completedExecutionIds).toEqual([
-        `${STAGE3_FLOW_ID}/task:t1`,
-        `${STAGE3_FLOW_ID}/unit-gate:u1`,
+      const active = await collectActiveLineReceipts(gitRepo);
+      expect(active.receipts.map((r) => `${r.receipt.kind}:${r.receipt.unitId ?? 'root'}`)).toEqual([
+        'stage:root',
+        'unit-publish:u1',
       ]);
-      expect(loaded!.outputs['task:t2']).toBeUndefined();
-      expect(loaded!.executionOutputs[`${STAGE3_FLOW_ID}/task:t1`]).toBeDefined();
 
-      // Now rewind to an earlier safe point (no certs preserved) -> completedExecutionIds cleared!
       await gitRepo.recordSafePoint(ledger, {
         generation: 0,
         name: 'skeleton',
@@ -171,8 +147,8 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
       });
       await gitRepo.rewindToSafePoint(ledger, 'skeleton');
 
-      const afterRewind = await adapter.load(STAGE3_FLOW_ID);
-      expect(afterRewind).toBeNull();
+      const afterRewind = await collectActiveLineReceipts(gitRepo);
+      expect(afterRewind.receipts.some((r) => r.receipt.kind === 'unit-publish')).toBe(false);
     } finally {
       ledger.close();
     }

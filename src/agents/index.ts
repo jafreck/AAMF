@@ -1,5 +1,5 @@
 /**
- * Public barrel for the AAMF v2 agent layer.
+ * Public barrel for the AAMF agent layer.
  *
  * @module agents
  */

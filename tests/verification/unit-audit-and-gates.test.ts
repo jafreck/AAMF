@@ -14,7 +14,6 @@ import {
   runUnitDagStage3,
 } from '../../src/analysis/index.js';
 import { resolveSourceAssetRole, type FrozenPlan, type GateFinding, type TaskSpec } from '../../src/spec/index.js';
-import { selectStage2ContractUnits } from '../../src/pipeline/stage2.js';
 
 function makeTask(partial: Partial<TaskSpec> & Pick<TaskSpec, 'id' | 'unitId'>): TaskSpec {
   return {
@@ -310,22 +309,10 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     ]);
     expect(defaultDecision.mode).toBe('stateful-unit-branch');
 
-    // Stage 2 minimal contract selection + asset role resolution
+    // Asset role resolution (deliverable vs fixture/schema/reference)
     expect(resolveSourceAssetRole({ path: 'LICENSE.md', kind: 'asset', targetPath: 'LICENSE.md' })).toBe('deliverable');
     expect(resolveSourceAssetRole({ path: 'test/data.sql', kind: 'fixture', targetPath: 'test/data.sql' })).toBe('fixture');
     expect(resolveSourceAssetRole({ path: 'parse.y', kind: 'schema', targetPath: 'parse.y' })).toBe('schema');
     expect(resolveSourceAssetRole({ path: 'README.txt', kind: 'asset', role: 'reference' })).toBe('reference');
-
-    const selectedMinimal = selectStage2ContractUnits(
-      {
-        units: [
-          { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['a.c'], dependsOn: [] },
-          { id: 'abi', name: 'ABI', targetPath: 'crates/abi', sourceFiles: ['b.c'], dependsOn: ['core'], isPublicBoundary: true, externalContract: 'C ABI' },
-        ],
-      },
-      [],
-      { contractMode: 'minimal' },
-    );
-    expect(selectedMinimal.map((u) => u.id)).toEqual(['abi']);
   });
 });

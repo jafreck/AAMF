@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  V2PromptAssembler,
+  PromptAssembler,
   type DiagnosticPack,
   type UnitPrefixInput,
 } from '../../src/agents/index.js';
@@ -54,9 +54,9 @@ function makeTask(id: string, name: string, file: string): TaskSpec {
   };
 }
 
-describe('V2PromptAssembler (3-layer prefix-cache-first)', () => {
+describe('PromptAssembler (3-layer prefix-cache-first)', () => {
   it('includes exact partial-symbol implementation ranges in the task prompt', async () => {
-    const assembler = new V2PromptAssembler(makeSpec());
+    const assembler = new PromptAssembler(makeSpec());
     const prompt = await assembler.assemble({
       role: 'implementer',
       taskContext: {
@@ -72,25 +72,17 @@ describe('V2PromptAssembler (3-layer prefix-cache-first)', () => {
 
   it('produces byte-for-byte identical Layer 1 & Layer 2 prefixes and SHA-256 hashes across different tasks and retry attempts in the same unit', async () => {
     const spec = makeSpec();
-    const assembler = new V2PromptAssembler(spec);
+    const assembler = new PromptAssembler(spec);
 
     const unitInputA: UnitPrefixInput = {
       architecture: 'Core framing and checksum compilation unit.',
-      // Intentionally unsorted keys
-      boundarySkeletons: {
-        'crates/core/src/frame.rs': 'pub fn decode_frame(_: &[u8]) -> Result<(), Error> { todo!() }',
-        'crates/core/src/crc.rs': 'pub fn crc32(_: &[u8]) -> u32 { todo!() }',
-      },
+      charterMd: 'Error codes map 1:1 to `CoreError`.',
       patternsMd: 'Use `thiserror` for structured domain errors.',
     };
 
-    // Identical content with reversed key order should hash identically
     const unitInputB: UnitPrefixInput = {
       architecture: 'Core framing and checksum compilation unit.',
-      boundarySkeletons: {
-        'crates/core/src/crc.rs': 'pub fn crc32(_: &[u8]) -> u32 { todo!() }',
-        'crates/core/src/frame.rs': 'pub fn decode_frame(_: &[u8]) -> Result<(), Error> { todo!() }',
-      },
+      charterMd: 'Error codes map 1:1 to `CoreError`.',
       patternsMd: 'Use `thiserror` for structured domain errors.',
     };
 
@@ -151,23 +143,19 @@ describe('V2PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(task2RetryPrompt.dynamicSuffix).toContain('test frame::tests::empty_slice ... FAILED');
     expect(task1Prompt.dynamicSuffix).toContain('posix');
     expect(task1Prompt.estimatedTokens).toBeGreaterThan(0);
-
-    // Skeletons sorted deterministically: crc.rs before frame.rs
-    expect(task1Prompt.unitPrefix.indexOf('crates/core/src/crc.rs')).toBeLessThan(
-      task1Prompt.unitPrefix.indexOf('crates/core/src/frame.rs'),
-    );
+    expect(task1Prompt.unitPrefix).toContain('Cross-Cutting Contract Charter');
   });
 
   it('never leaks timestamps, invocation IDs, attempt numbers, or absolute worktree paths into Layers 1 and 2', async () => {
     const spec = makeSpec();
-    const assembler = new V2PromptAssembler(spec);
+    const assembler = new PromptAssembler(spec);
 
     const assembled = await assembler.assemble({
       role: 'implementer',
       unitId: 'core',
       unit: {
         architecture: 'Core unit',
-        boundarySkeletons: { 'crates/core/src/lib.rs': 'pub mod crc;' },
+        charterMd: 'Shared invariants.',
         patternsMd: 'Clean Rust idioms.',
       },
       diagnosticPack: {
@@ -197,24 +185,8 @@ describe('V2PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(assembled.systemPrefix).toContain('Prefer iterative decoding over recursion');
   });
 
-  it('rejects absolute paths in Layer 2 boundary skeletons', async () => {
-    const assembler = new V2PromptAssembler(makeSpec());
-
-    await expect(
-      assembler.assemble({
-        role: 'implementer',
-        unitId: 'core',
-        unit: {
-          boundarySkeletons: {
-            '/abs/worktree/crates/core/src/lib.rs': 'pub fn x() {}',
-          },
-        },
-      }),
-    ).rejects.toThrow(/must be a relative path/i);
-  });
-
   it('caches Layer 1 and Layer 2 by (role, unitId) and supports pre-registration, invalidation, and Layer 3 truncation', async () => {
-    const assembler = new V2PromptAssembler(makeSpec(), { maxDynamicBytes: 512 });
+    const assembler = new PromptAssembler(makeSpec(), { maxDynamicBytes: 512 });
 
     const preRegistered = assembler.registerUnitPrefix('core', {
       architecture: 'Pre-registered core architecture',
@@ -237,15 +209,15 @@ describe('V2PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(p1.dynamicSuffix).toContain('truncated to stay within Layer 3 dynamic budget');
     expect(assembler.getCacheStats()).toEqual({ layer1Entries: 1, layer2Entries: 1 });
 
-    // Re-registering updated unit boundary skeletons invalidates per-role Layer 2 cache immediately
+    // Re-registering updated unit charter invalidates per-role Layer 2 cache immediately
     const updated = assembler.registerUnitPrefix('core', {
       architecture: 'Pre-registered core architecture',
-      boundarySkeletons: { 'crates/core/src/facade.rs': 'pub fn downgrade(&self) -> Weak<Self>;' },
+      charterMd: 'Updated charter: expose weak handle accessor.',
       patternsMd: 'Shared patterns',
     });
     const p2 = await assembler.assemble({ role: 'implementer', unitId: 'core' });
     expect(p2.unitPrefix).toBe(updated.text);
-    expect(p2.unitPrefix).toContain('pub fn downgrade(&self)');
+    expect(p2.unitPrefix).toContain('expose weak handle accessor');
 
     assembler.invalidateUnit('core');
     expect(assembler.getCacheStats()).toEqual({ layer1Entries: 1, layer2Entries: 0 });

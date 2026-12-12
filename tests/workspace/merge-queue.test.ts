@@ -4,11 +4,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   GitWorkspaceRepo,
-  LineageViolationError,
+  MaxRebaseAttemptsError,
   MergeQueue,
   OwnershipViolationError,
   PreimageConflictError,
   RunLedger,
+  UnitLocalMergeQueue,
   WorktreePool,
   computeCacheSeedKey,
   hashLockfiles,
@@ -75,7 +76,11 @@ afterEach(async () => {
   }
 });
 
-async function createHarness(label: string, languagePack: LanguagePack = TEST_LANG_PACK) {
+async function createHarness(
+  label: string,
+  languagePack: LanguagePack = TEST_LANG_PACK,
+  maxRebaseAttempts?: number,
+) {
   const root = await makeTempDir(label);
   const targetDir = join(root, 'target');
   const stateDir = join(root, 'state');
@@ -91,6 +96,7 @@ async function createHarness(label: string, languagePack: LanguagePack = TEST_LA
     ledger,
     worktreePool: pool,
     languagePack,
+    ...(maxRebaseAttempts !== undefined ? { maxRebaseAttempts } : {}),
     onPublished: (receipt) => {
       published.push(receipt.opId);
     },
@@ -99,14 +105,11 @@ async function createHarness(label: string, languagePack: LanguagePack = TEST_LA
 }
 
 describe('MergeQueue & WorktreePool', () => {
-  it('merges concurrent non-overlapping tasks and retries on CAS rebase when tip advances during verification', async () => {
-    const { repo, ledger, pool, queue, init, published } = await createHarness('concurrent-rebase');
+  it('publishes concurrent disjoint unit branches via submitUnitBranch with automatic rebase and safe cuts', async () => {
+    const { repo, ledger, pool, queue, init, published } = await createHarness('concurrent-units');
     try {
-      // Seed initial repo with package.json & barrel
       const seedLease = await pool.acquire(init.commitOid);
-      await mkdir(join(seedLease.path, 'src'), { recursive: true });
       await writeFile(join(seedLease.path, 'package.json'), '{"name":"demo"}\n');
-      await writeFile(join(seedLease.path, 'src', 'index.ts'), '// barrel\n');
       const baseTree = await repo.writeTreeFromDir(seedLease.path);
       await seedLease.release();
 
@@ -118,293 +121,83 @@ describe('MergeQueue & WorktreePool', () => {
         resultTreeOid: baseTree,
       });
 
-      // Two workers start concurrently from stage.commitOid on disjoint ownedPaths
       const leaseA = await pool.acquire(stage.commitOid);
       const leaseB = await pool.acquire(stage.commitOid);
-      await writeFile(join(leaseA.path, 'src', 'a.ts'), 'export const a = 1;\n');
-      await writeFile(join(leaseB.path, 'src', 'b.ts'), 'export const b = 2;\n');
+      await mkdir(join(leaseA.path, 'packages/u-a/src'), { recursive: true });
+      await writeFile(join(leaseA.path, 'packages/u-a/src/a.ts'), 'export const a = 1;\n');
+      const treeA = await repo.writeTreeFromDir(leaseA.path);
 
-      // Force deterministic overlap: Task A enters verifyPostWire first and waits until Task B finishes publishing,
-      // forcing Task A to observe a moved tip, rebase cleanly onto Task B's commit, re-verify, and publish!
-      let releaseTaskA!: () => void;
-      const taskAGate = new Promise<void>((r) => {
-        releaseTaskA = r;
-      });
-      let taskAEnteredVerify!: () => void;
-      const taskAEntered = new Promise<void>((r) => {
-        taskAEnteredVerify = r;
-      });
-      let taskAVerifyCalls = 0;
-
-      const submitA = queue.submit({
-        generation: 0,
-        planHash: 'plan-mq',
-        taskId: 'T-A',
-        unitId: 'U1',
-        baseCommit: stage.commitOid,
-        worktreePath: leaseA.path,
-        ownedPaths: ['src/a.ts'],
-        wiringDelta: { exports: ['a'] },
-        applyWiring: async (dir) => {
-          const current = await readFile(join(dir, 'src', 'index.ts'), 'utf-8');
-          if (!current.includes("export * from './a.js';")) {
-            await writeFile(join(dir, 'src', 'index.ts'), `${current}export * from './a.js';\n`);
-          }
-        },
-        verifyPostWire: async (ctx) => {
-          taskAVerifyCalls += 1;
-          if (taskAVerifyCalls === 1) {
-            taskAEnteredVerify();
-            await taskAGate;
-          }
-          return { passed: true, gateResults: [passingGate(ctx.treeOid)] };
-        },
-      });
-
-      await taskAEntered;
-
-      const submitB = queue.submit({
-        generation: 0,
-        planHash: 'plan-mq',
-        taskId: 'T-B',
-        unitId: 'U1',
-        baseCommit: stage.commitOid,
-        worktreePath: leaseB.path,
-        ownedPaths: ['src/b.ts'],
-        wiringDelta: { exports: ['b'] },
-        applyWiring: async (dir) => {
-          const current = await readFile(join(dir, 'src', 'index.ts'), 'utf-8');
-          if (!current.includes("export * from './b.js';")) {
-            await writeFile(join(dir, 'src', 'index.ts'), `${current}export * from './b.js';\n`);
-          }
-        },
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-      });
-
-      const resB = await submitB;
-      expect(resB.status).toBe('merged');
-      // Now let Task A finish its first verification and discover the tip moved
-      releaseTaskA();
-
-      const resA = await submitA;
+      await mkdir(join(leaseB.path, 'packages/u-b/src'), { recursive: true });
+      await writeFile(join(leaseB.path, 'packages/u-b/src/b.ts'), 'export const b = 2;\n');
+      const treeB = await repo.writeTreeFromDir(leaseB.path);
       await leaseA.release();
       await leaseB.release();
 
+      let cutSeq = 0;
+      const recordedCuts: string[] = [];
+
+      const [resA, resB] = await Promise.all([
+        queue.submitUnitBranch({
+          generation: 0,
+          planHash: 'plan-mq',
+          unitId: 'u-a',
+          unitVersion: 1,
+          baseCommit: stage.commitOid,
+          authoredTreeOid: treeA,
+          ownedUnitPaths: ['packages/u-a'],
+          pinnedDependencyVersions: {},
+          getCurrentUpstreamTips: async () => ({}),
+          initialGateResults: [passingGate(treeA, 'unit-a-gate')],
+          recordSafeCut: {
+            nextCutName: () => `cut-${++cutSeq}`,
+            onRecorded: (sp) => recordedCuts.push(sp.name),
+          },
+        }),
+        queue.submitUnitBranch({
+          generation: 0,
+          planHash: 'plan-mq',
+          unitId: 'u-b',
+          unitVersion: 1,
+          baseCommit: stage.commitOid,
+          authoredTreeOid: treeB,
+          ownedUnitPaths: ['packages/u-b'],
+          pinnedDependencyVersions: {},
+          getCurrentUpstreamTips: async () => ({}),
+          initialGateResults: [passingGate(treeB, 'unit-b-gate')],
+          recordSafeCut: {
+            nextCutName: () => `cut-${++cutSeq}`,
+            onRecorded: (sp) => recordedCuts.push(sp.name),
+          },
+        }),
+      ]);
+
       expect(resA.status).toBe('merged');
-      if (resA.status === 'merged') {
-        expect(resA.rebaseAttempts).toBeGreaterThanOrEqual(1);
-        expect(resA.wiringPaths).toContain('src/index.ts');
-      }
-      expect(taskAVerifyCalls).toBe(2);
+      expect(resB.status).toBe('merged');
       expect(published).toHaveLength(2);
+      expect(recordedCuts).toEqual(['cut-1', 'cut-2']);
 
-      const metrics = queue.getMetrics();
-      expect(metrics.mergedCount).toBe(2);
-      expect(metrics.rebaseRetries).toBeGreaterThanOrEqual(1);
-      expect(metrics.discardedCandidates).toBeGreaterThanOrEqual(1);
-
-      // Final tree contains BOTH a.ts, b.ts, and deterministic exports in src/index.ts!
-      const tipTree = await repo.getCommitTree(await repo.getTipCommit());
-      const entries = await repo.readTreeEntries(tipTree);
-      expect(entries.has('src/a.ts')).toBe(true);
-      expect(entries.has('src/b.ts')).toBe(true);
-      const barrelContent = await repo.readBlob(entries.get('src/index.ts')!.oid);
-      expect(barrelContent).toContain("export * from './a.js';");
-      expect(barrelContent).toContain("export * from './b.js';");
+      const finalTip = await repo.getTipCommit();
+      const entries = await repo.readTreeEntries(await repo.getCommitTree(finalTip));
+      expect(entries.has('packages/u-a/src/a.ts')).toBe(true);
+      expect(entries.has('packages/u-b/src/b.ts')).toBe(true);
+      expect(await repo.getRef(repo.unitRef('u-a'))).toBeDefined();
+      expect(await repo.getRef(repo.unitRef('u-b'))).toBeDefined();
+      expect(queue.getMetrics().mergedCount).toBe(2);
     } finally {
       ledger.close();
     }
   });
 
-  it('rejects ownedPaths violations, direct protected manifest/barrel edits, symlinks, and preimage conflicts', async () => {
-    const { repo, ledger, pool, queue, init } = await createHarness('violations');
+  it('rejects out-of-scope paths, protected root manifests, symlinks, preimage conflicts, and non-retryable lock violations', async () => {
+    const { repo, ledger, pool, queue, init } = await createHarness('guards');
     try {
-      const seed = await pool.acquire(init.commitOid);
-      await mkdir(join(seed.path, 'src'), { recursive: true });
-      await writeFile(join(seed.path, 'package.json'), '{"name":"demo"}\n');
-      await writeFile(join(seed.path, 'src', 'index.ts'), '// barrel\n');
-      await writeFile(join(seed.path, 'src', 'shared.ts'), 'export const v = 0;\n');
-      const baseTree = await repo.writeTreeFromDir(seed.path);
-      await seed.release();
-
+      const seedLease = await pool.acquire(init.commitOid);
+      await mkdir(join(seedLease.path, 'packages/u1/src'), { recursive: true });
+      await writeFile(join(seedLease.path, 'package.json'), '{"name":"demo"}\n');
+      await writeFile(join(seedLease.path, 'packages/u1/src/file.ts'), 'export const v = 1;\n');
+      const t0 = await repo.writeTreeFromDir(seedLease.path);
+      await seedLease.release();
       const base = await repo.promote(ledger, {
-        generation: 0,
-        planHash: 'plan-mq',
-        kind: 'stage',
-        expectedParentCommit: init.commitOid,
-        resultTreeOid: baseTree,
-      });
-
-      // 1. Out-of-ownership write
-      const l1 = await pool.acquire(base.commitOid);
-      await writeFile(join(l1.path, 'src', 'other.ts'), 'nope\n');
-      await expect(
-        queue.submit({
-          generation: 0,
-          planHash: 'plan-mq',
-          taskId: 'T-bad-owner',
-          unitId: 'U1',
-          baseCommit: base.commitOid,
-          worktreePath: l1.path,
-          ownedPaths: ['src/allowed.ts'],
-          verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-        }),
-      ).rejects.toThrow(OwnershipViolationError);
-      await l1.release();
-
-      // 2. Direct edit to protected manifest (package.json) or root barrel (src/index.ts)
-      const l2 = await pool.acquire(base.commitOid);
-      await writeFile(join(l2.path, 'package.json'), '{"name":"tampered"}\n');
-      await expect(
-        queue.submit({
-          generation: 0,
-          planHash: 'plan-mq',
-          taskId: 'T-bad-manifest',
-          unitId: 'U1',
-          baseCommit: base.commitOid,
-          worktreePath: l2.path,
-          ownedPaths: ['package.json'],
-          verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-        }),
-      ).rejects.toThrow(OwnershipViolationError);
-      await l2.release();
-
-      // 3. Symlink creation rejected
-      const l3 = await pool.acquire(base.commitOid);
-      await symlink('shared.ts', join(l3.path, 'src', 'link.ts'));
-      await expect(
-        queue.submit({
-          generation: 0,
-          planHash: 'plan-mq',
-          taskId: 'T-bad-symlink',
-          unitId: 'U1',
-          baseCommit: base.commitOid,
-          worktreePath: l3.path,
-          ownedPaths: ['src/link.ts'],
-          verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-        }),
-      ).rejects.toThrow(OwnershipViolationError);
-      await l3.release();
-
-      // 4. Preimage conflict when two tasks concurrently edit the same file from the same base
-      const l4a = await pool.acquire(base.commitOid);
-      const l4b = await pool.acquire(base.commitOid);
-      await writeFile(join(l4a.path, 'src', 'shared.ts'), 'export const v = 1;\n');
-      await writeFile(join(l4b.path, 'src', 'shared.ts'), 'export const v = 2;\n');
-
-      const res4a = await queue.submit({
-        generation: 0,
-        planHash: 'plan-mq',
-        taskId: 'T-4a',
-        unitId: 'U1',
-        baseCommit: base.commitOid,
-        worktreePath: l4a.path,
-        ownedPaths: ['src/shared.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-      });
-      expect(res4a.status).toBe('merged');
-
-      await expect(
-        queue.submit({
-          generation: 0,
-          planHash: 'plan-mq',
-          taskId: 'T-4b',
-          unitId: 'U1',
-          baseCommit: base.commitOid,
-          worktreePath: l4b.path,
-          ownedPaths: ['src/shared.ts'],
-          verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-        }),
-      ).rejects.toThrow(PreimageConflictError);
-
-      await l4a.release();
-      await l4b.release();
-    } finally {
-      ledger.close();
-    }
-  });
-
-  it('enforces ordered shared-file lineage (sequentialAfter) and triggers recheckSharedFile callback', async () => {
-    const { ledger, pool, queue, init } = await createHarness('ordered-shared');
-    try {
-      const l1 = await pool.acquire(init.commitOid);
-      await mkdir(join(l1.path, 'src'), { recursive: true });
-      await writeFile(join(l1.path, 'src', 'shared.ts'), 'export const a = 1;\n');
-      const res1 = await queue.submit({
-        generation: 0,
-        planHash: 'plan-mq',
-        taskId: 'A1',
-        unitId: 'unit-a',
-        baseCommit: init.commitOid,
-        worktreePath: l1.path,
-        ownedPaths: ['src/shared.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-      });
-      await l1.release();
-      expect(res1.status).toBe('merged');
-      if (res1.status !== 'merged') return;
-
-      // Attempting A2 from stale baseCommit (init.commitOid, NOT descending from A1) MUST fail LineageViolationError!
-      const l2Stale = await pool.acquire(init.commitOid);
-      await mkdir(join(l2Stale.path, 'src'), { recursive: true });
-      await writeFile(join(l2Stale.path, 'src', 'shared.ts'), 'export const a = 1;\nexport const b = 2;\n');
-      await expect(
-        queue.submit({
-          generation: 0,
-          planHash: 'plan-mq',
-          taskId: 'A2',
-          unitId: 'unit-a',
-          baseCommit: init.commitOid,
-          worktreePath: l2Stale.path,
-          ownedPaths: ['src/shared.ts'],
-          sequentialAfter: ['A1'],
-          verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-        }),
-      ).rejects.toThrow(LineageViolationError);
-      await l2Stale.release();
-
-      // Properly descending from A1's commit succeeds and triggers recheckSharedFile!
-      const l2Fresh = await pool.acquire(res1.commitOid);
-      await writeFile(join(l2Fresh.path, 'src', 'shared.ts'), 'export const a = 1;\nexport const b = 2;\n');
-      let recheckedPaths: readonly string[] = [];
-      let recheckedPreds: readonly string[] = [];
-
-      const res2 = await queue.submit({
-        generation: 0,
-        planHash: 'plan-mq',
-        taskId: 'A2',
-        unitId: 'unit-a',
-        baseCommit: res1.commitOid,
-        worktreePath: l2Fresh.path,
-        ownedPaths: ['src/shared.ts'],
-        sequentialAfter: ['A1'],
-        recheckSharedFile: async (ctx) => {
-          recheckedPaths = ctx.sharedFilePaths;
-          recheckedPreds = ctx.predecessorTaskIds;
-          return { passed: true, gateResults: [passingGate(ctx.treeOid, 'shared-diff-recheck')] };
-        },
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-      });
-      await l2Fresh.release();
-
-      expect(res2.status).toBe('merged');
-      expect(recheckedPaths).toEqual(['src/shared.ts']);
-      expect(recheckedPreds).toEqual(['A1']);
-    } finally {
-      ledger.close();
-    }
-  });
-
-  it('enforces exclusive narrow facade repair with path restriction and mandatory independent recheck', async () => {
-    const { repo, ledger, pool, queue, init } = await createHarness('facade-repair');
-    try {
-      const seed = await pool.acquire(init.commitOid);
-      await mkdir(join(seed.path, 'src'), { recursive: true });
-      await writeFile(join(seed.path, 'src', 'facade.ts'), 'export const ok = false;\n');
-      await writeFile(join(seed.path, 'src', 'other.ts'), 'export const keep = true;\n');
-      const t0 = await repo.writeTreeFromDir(seed.path);
-      await seed.release();
-      await repo.promote(ledger, {
         generation: 0,
         planHash: 'plan-mq',
         kind: 'stage',
@@ -412,114 +205,296 @@ describe('MergeQueue & WorktreePool', () => {
         resultTreeOid: t0,
       });
 
-      // 1. Touching file outside allowedFacadePaths throws OwnershipViolationError
+      const lOut = await pool.acquire(base.commitOid);
+      await mkdir(join(lOut.path, 'packages/u2/src'), { recursive: true });
+      await writeFile(join(lOut.path, 'packages/u2/src/evil.ts'), 'export const evil = 1;\n');
+      const outTree = await repo.writeTreeFromDir(lOut.path);
+      await lOut.release();
       await expect(
-        queue.submitFacadeRepair({
+        queue.submitUnitBranch({
           generation: 0,
           planHash: 'plan-mq',
-          unitId: 'unit-a',
-          repairId: 'rep-bad-path',
-          allowedFacadePaths: ['src/facade.ts'],
-          applyRepair: async ({ worktreePath }) => {
-            await writeFile(join(worktreePath, 'src', 'other.ts'), 'tampered\n');
-          },
-          recheck: async ({ treeOid }) => ({ passed: true, gateResults: [passingGate(treeOid)] }),
+          unitId: 'u1',
+          unitVersion: 1,
+          baseCommit: base.commitOid,
+          authoredTreeOid: outTree,
+          ownedUnitPaths: ['packages/u1'],
+          pinnedDependencyVersions: {},
+          getCurrentUpstreamTips: async () => ({}),
         }),
       ).rejects.toThrow(OwnershipViolationError);
 
-      // 2. Failing independent recheck rejects (zero self-waiver) without advancing tip
-      const tipBeforeReject = await repo.getTipCommit();
-      const rejected = await queue.submitFacadeRepair({
+      const lManifest = await pool.acquire(base.commitOid);
+      await writeFile(join(lManifest.path, 'package.json'), '{"name":"hacked"}\n');
+      const manifestTree = await repo.writeTreeFromDir(lManifest.path);
+      await lManifest.release();
+      await expect(
+        queue.submitUnitBranch({
+          generation: 0,
+          planHash: 'plan-mq',
+          unitId: 'u1',
+          unitVersion: 1,
+          baseCommit: base.commitOid,
+          authoredTreeOid: manifestTree,
+          ownedUnitPaths: ['packages/u1'],
+          pinnedDependencyVersions: {},
+          getCurrentUpstreamTips: async () => ({}),
+        }),
+      ).rejects.toThrow(/root workspace manifests/i);
+
+      const lSym = await pool.acquire(base.commitOid);
+      await symlink('file.ts', join(lSym.path, 'packages/u1/src/link.ts'));
+      const symTree = await repo.writeTreeFromDir(lSym.path);
+      await lSym.release();
+      await expect(
+        queue.submitUnitBranch({
+          generation: 0,
+          planHash: 'plan-mq',
+          unitId: 'u1',
+          unitVersion: 1,
+          baseCommit: base.commitOid,
+          authoredTreeOid: symTree,
+          ownedUnitPaths: ['packages/u1'],
+          pinnedDependencyVersions: {},
+          getCurrentUpstreamTips: async () => ({}),
+        }),
+      ).rejects.toThrow(OwnershipViolationError);
+
+      const l1 = await pool.acquire(base.commitOid);
+      const l2 = await pool.acquire(base.commitOid);
+      await writeFile(join(l1.path, 'packages/u1/src/file.ts'), 'export const v = 2;\n');
+      await writeFile(join(l2.path, 'packages/u1/src/file.ts'), 'export const v = 3;\n');
+      const tree1 = await repo.writeTreeFromDir(l1.path);
+      const tree2 = await repo.writeTreeFromDir(l2.path);
+      await l1.release();
+      await l2.release();
+
+      const first = await queue.submitUnitBranch({
         generation: 0,
         planHash: 'plan-mq',
-        unitId: 'unit-a',
-        repairId: 'rep-fail-check',
-        allowedFacadePaths: ['src/facade.ts'],
-        applyRepair: async ({ worktreePath }) => {
-          await writeFile(join(worktreePath, 'src', 'facade.ts'), 'export const ok = "still-broken";\n');
+        unitId: 'u1',
+        unitVersion: 1,
+        baseCommit: base.commitOid,
+        authoredTreeOid: tree1,
+        ownedUnitPaths: ['packages/u1'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+      });
+      expect(first.status).toBe('merged');
+
+      await expect(
+        queue.submitUnitBranch({
+          generation: 0,
+          planHash: 'plan-mq',
+          unitId: 'u1',
+          unitVersion: 2,
+          baseCommit: base.commitOid,
+          authoredTreeOid: tree2,
+          ownedUnitPaths: ['packages/u1'],
+          pinnedDependencyVersions: {},
+          getCurrentUpstreamTips: async () => ({}),
+        }),
+      ).rejects.toThrow(PreimageConflictError);
+
+      const lValid = await pool.acquire(await repo.getTipCommit());
+      await writeFile(join(lValid.path, 'packages/u1/src/extra.ts'), 'export const e = 1;\n');
+      const validTree = await repo.writeTreeFromDir(lValid.path);
+      await lValid.release();
+      const rejectedLock = await queue.submitUnitBranch({
+        generation: 0,
+        planHash: 'plan-mq',
+        unitId: 'u1',
+        unitVersion: 2,
+        baseCommit: await repo.getTipCommit(),
+        authoredTreeOid: validTree,
+        ownedUnitPaths: ['packages/u1'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+        validateUnderWriterLock: () => ({ ok: false, retryable: false, reason: 'policy invariant violated' }),
+      });
+      expect(rejectedLock.status).toBe('rejected');
+      expect(queue.getMetrics().discardedCandidates).toBeGreaterThanOrEqual(1);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('re-verifies outside writerLock when upstream dependency evolved in flight and handles deletion + max rebase exhaustion', async () => {
+    const { repo, ledger, pool, queue, init } = await createHarness('dep-evolution-rebase', TEST_LANG_PACK, 2);
+    try {
+      const seed = await pool.acquire(init.commitOid);
+      await mkdir(join(seed.path, 'packages/core/src'), { recursive: true });
+      await mkdir(join(seed.path, 'packages/app/src'), { recursive: true });
+      await writeFile(join(seed.path, 'packages/core/src/api.ts'), 'export const api = 1;\n');
+      await writeFile(join(seed.path, 'packages/app/src/obsolete.ts'), 'export const old = 1;\n');
+      const t0 = await repo.writeTreeFromDir(seed.path);
+      await seed.release();
+
+      const base = await repo.promote(ledger, {
+        generation: 0,
+        planHash: 'plan-mq',
+        kind: 'stage',
+        expectedParentCommit: init.commitOid,
+        resultTreeOid: t0,
+      });
+
+      const lCore = await pool.acquire(base.commitOid);
+      await writeFile(join(lCore.path, 'packages/core/src/api.ts'), 'export const api = 2;\n');
+      const coreV2Tree = await repo.writeTreeFromDir(lCore.path);
+      await lCore.release();
+      const coreV2 = await queue.submitUnitBranch({
+        generation: 0,
+        planHash: 'plan-mq',
+        unitId: 'core',
+        unitVersion: 2,
+        baseCommit: base.commitOid,
+        authoredTreeOid: coreV2Tree,
+        ownedUnitPaths: ['packages/core'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+      });
+      expect(coreV2.status).toBe('merged');
+      if (coreV2.status !== 'merged') return;
+
+      const lApp = await pool.acquire(base.commitOid);
+      await rm(join(lApp.path, 'packages/app/src/obsolete.ts'));
+      await writeFile(join(lApp.path, 'packages/app/src/app.ts'), 'export const app = 1;\n');
+      const appTree = await repo.writeTreeFromDir(lApp.path);
+      await lApp.release();
+
+      let sawStaleUpstream: readonly string[] = [];
+      let sawChangelog = '';
+      const appRes = await queue.submitUnitBranch({
+        generation: 0,
+        planHash: 'plan-mq',
+        unitId: 'app',
+        unitVersion: 1,
+        baseCommit: base.commitOid,
+        authoredTreeOid: appTree,
+        ownedUnitPaths: ['packages/app'],
+        pinnedDependencyVersions: { core: base.commitOid },
+        getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+        reverifyAfterRebase: async (ctx) => {
+          sawStaleUpstream = ctx.staleUpstreamUnits;
+          sawChangelog = ctx.upstreamChangelogDiff;
+          return { passed: true, gateResults: [passingGate(ctx.treeOid, 'reverify')] };
         },
-        recheck: async ({ treeOid }) => ({
+      });
+      expect(appRes.status).toBe('merged');
+      if (appRes.status === 'merged') {
+        expect(appRes.rebasedOnUpstreamEvolution).toBe(true);
+        expect(appRes.dependencyVersions).toEqual({ core: coreV2.commitOid });
+        const entries = await repo.readTreeEntries(appRes.treeOid);
+        expect(entries.has('packages/app/src/obsolete.ts')).toBe(false);
+        expect(entries.has('packages/app/src/app.ts')).toBe(true);
+      }
+      expect(sawStaleUpstream).toEqual(['core']);
+      expect(sawChangelog).toContain('packages/core/src/api.ts');
+
+      const tipNow = await repo.getTipCommit();
+      const lFail = await pool.acquire(tipNow);
+      await writeFile(join(lFail.path, 'packages/app/src/fail.ts'), 'export const bad = 1;\n');
+      const failTree = await repo.writeTreeFromDir(lFail.path);
+      await lFail.release();
+      const rejected = await queue.submitUnitBranch({
+        generation: 0,
+        planHash: 'plan-mq',
+        unitId: 'app',
+        unitVersion: 2,
+        baseCommit: tipNow,
+        authoredTreeOid: failTree,
+        ownedUnitPaths: ['packages/app'],
+        pinnedDependencyVersions: { core: base.commitOid },
+        getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+        reverifyAfterRebase: async (ctx) => ({
           passed: false,
-          gateResults: [failingGate(treeOid, 'independent-recheck')],
-          summary: 'still failing contract',
+          gateResults: [failingGate(ctx.treeOid)],
+          summary: 'incompatible with core v2',
         }),
       });
       expect(rejected.status).toBe('rejected');
-      expect(await repo.getTipCommit()).toBe(tipBeforeReject);
 
-      // 3. Valid narrow facade repair with passing independent recheck publishes kind: 'repair'
-      const merged = await queue.submitFacadeRepair({
-        generation: 0,
-        planHash: 'plan-mq',
-        unitId: 'unit-a',
-        repairId: 'rep-ok',
-        allowedFacadePaths: ['src/facade.ts'],
-        applyRepair: async ({ worktreePath }) => {
-          await writeFile(join(worktreePath, 'src', 'facade.ts'), 'export const ok = true;\n');
-        },
-        recheck: async ({ treeOid }) => ({
-          passed: true,
-          gateResults: [passingGate(treeOid, 'independent-recheck')],
+      await expect(
+        queue.submitUnitBranch({
+          generation: 0,
+          planHash: 'plan-mq',
+          unitId: 'app',
+          unitVersion: 2,
+          baseCommit: tipNow,
+          authoredTreeOid: failTree,
+          ownedUnitPaths: ['packages/app'],
+          pinnedDependencyVersions: { core: coreV2.commitOid },
+          getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+          validateUnderWriterLock: () => ({ ok: false, retryable: true, reason: 'concurrent dep grew' }),
         }),
+      ).rejects.toThrow(MaxRebaseAttemptsError);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('merges parallel leaf deltas deterministically via UnitLocalMergeQueue and rejects overlaps or out-of-unit edits', async () => {
+    const { repo, ledger, pool, init } = await createHarness('unit-local-queue');
+    try {
+      const seed = await pool.acquire(init.commitOid);
+      await mkdir(join(seed.path, 'packages/wide/src'), { recursive: true });
+      await writeFile(join(seed.path, 'packages/wide/src/spine.ts'), 'export const spine = 1;\n');
+      const spineTree = await repo.writeTreeFromDir(seed.path);
+      await seed.release();
+
+      const localQueue = new UnitLocalMergeQueue({
+        gitRepo: repo,
+        unitId: 'wide',
+        unitTargetPath: 'packages/wide',
+        initialCommit: init.commitOid,
+        initialTreeOid: spineTree,
       });
-      expect(merged.status).toBe('merged');
-      if (merged.status === 'merged') {
-        expect(merged.receipt.kind).toBe('repair');
-        expect(merged.receipt.authoredDelta.modified).toEqual(['src/facade.ts']);
-      }
-      expect(queue.getMetrics().facadeRepairCount).toBe(1);
 
-      // 4. Unit repair (`kind: 'repair'`) rebases cleanly over an interleaved sibling commit without CAS failure
-      const tipBeforeRepair = await repo.getTipCommit();
-      const repairLease = await pool.acquire(tipBeforeRepair);
-      const siblingLease = await pool.acquire(tipBeforeRepair);
-      try {
-        await mkdir(join(repairLease.path, 'crates', 'core', 'src'), { recursive: true });
-        await writeFile(join(repairLease.path, 'crates', 'core', 'src', 'record.rs'), 'pub fn fixed() -> i32 { 1 }\n');
-        const repairTree = await repo.writeTreeFromDir(repairLease.path);
+      const l1 = await pool.acquire(init.commitOid);
+      const l2 = await pool.acquire(init.commitOid);
+      await repo.materializeTreeToDir(spineTree, l1.path);
+      await repo.materializeTreeToDir(spineTree, l2.path);
+      await writeFile(join(l1.path, 'packages/wide/src/leaf1.ts'), 'export const l1 = 1;\n');
+      await writeFile(join(l2.path, 'packages/wide/src/leaf2.ts'), 'export const l2 = 2;\n');
+      const t1 = await repo.writeTreeFromDir(l1.path);
+      const t2 = await repo.writeTreeFromDir(l2.path);
+      await l1.release();
+      await l2.release();
 
-        // Interleaved sibling commit lands on integration BEFORE unit repair submits
-        await mkdir(join(siblingLease.path, 'crates', 'vfs', 'src'), { recursive: true });
-        await writeFile(join(siblingLease.path, 'crates', 'vfs', 'src', 'os.rs'), 'pub fn vfs_ok() {}\n');
-        const sibRes = await queue.submit({
-          generation: 0,
-          planHash: 'plan-mq',
-          taskId: 'vfs-t01',
-          unitId: 'vfs',
-          baseCommit: tipBeforeRepair,
-          worktreePath: siblingLease.path,
-          ownedPaths: ['crates/vfs/src/os.rs'],
-          verifyPostWire: async ({ treeOid }) => ({ passed: true, gateResults: [passingGate(treeOid, 'ok')] }),
-        });
-        expect(sibRes.status).toBe('merged');
+      await Promise.all([
+        localQueue.mergeLeafDelta({
+          taskId: 'wide-t1',
+          baseTreeOid: spineTree,
+          leafTreeOid: t1,
+          ownedPaths: ['packages/wide/src/leaf1.ts'],
+        }),
+        localQueue.mergeLeafDelta({
+          taskId: 'wide-t2',
+          baseTreeOid: spineTree,
+          leafTreeOid: t2,
+          ownedPaths: ['packages/wide/src/leaf2.ts'],
+        }),
+      ]);
 
-        // Unit repair based on stale tipBeforeRepair rebases cleanly onto sibling commit and records kind: 'repair'
-        const unitRepairRes = await queue.submit({
-          generation: 0,
-          planHash: 'plan-mq',
-          kind: 'repair',
-          taskId: 'unit-repair:core:a1',
-          unitId: 'core',
-          baseCommit: tipBeforeRepair,
-          authoredTreeOid: repairTree,
-          ownedPaths: ['crates/core'],
-          allowUnitRootBarrel: true,
-          verifyPostWire: async () => ({ passed: true, gateResults: [] }),
-        });
-        expect(unitRepairRes.status).toBe('merged');
-        if (unitRepairRes.status === 'merged') {
-          expect(unitRepairRes.receipt.kind).toBe('repair');
-          expect(unitRepairRes.receipt.taskId).toBeUndefined();
-          const finalEntries = await repo.readTreeEntries(unitRepairRes.treeOid);
-          expect(finalEntries.has('crates/core/src/record.rs')).toBe(true);
-          expect(finalEntries.has('crates/vfs/src/os.rs')).toBe(true);
-        }
-        // Unit repair must not create a synthetic task row in SQLite
-        expect(ledger.getTask('unit-repair:core:a1')).toBeUndefined();
-      } finally {
-        await repairLease.release();
-        await siblingLease.release();
-      }
+      const tip = localQueue.getTip();
+      const entries = await repo.readTreeEntries(tip.treeOid);
+      expect(entries.has('packages/wide/src/spine.ts')).toBe(true);
+      expect(entries.has('packages/wide/src/leaf1.ts')).toBe(true);
+      expect(entries.has('packages/wide/src/leaf2.ts')).toBe(true);
+
+      const lBad = await pool.acquire(init.commitOid);
+      await repo.materializeTreeToDir(tip.treeOid, lBad.path);
+      await writeFile(join(lBad.path, 'packages/wide/src/spine.ts'), 'export const spine = 999;\n');
+      const badTree = await repo.writeTreeFromDir(lBad.path);
+      await lBad.release();
+      await expect(
+        localQueue.mergeLeafDelta({
+          taskId: 'wide-t3',
+          baseTreeOid: tip.treeOid,
+          leafTreeOid: badTree,
+          ownedPaths: ['packages/wide/src/leaf3.ts'],
+        }),
+      ).rejects.toThrow(OwnershipViolationError);
     } finally {
       ledger.close();
     }
@@ -581,71 +556,5 @@ describe('MergeQueue & WorktreePool', () => {
     expect(await stat(orphanDir).then(() => true, () => false)).toBe(false);
     expect(await stat(staleAdminDir).then(() => true, () => false)).toBe(false);
     expect(await readFile(join(otherRunDir, 'sentinel.txt'), 'utf-8')).toBe('keep');
-  });
-
-  it('handles file deletions, post-wire verification rejection, and LanguagePack.syncModuleTree', async () => {
-    let syncCalled = false;
-    const packWithSync: LanguagePack = {
-      ...TEST_LANG_PACK,
-      syncModuleTree: async (targetRoot) => {
-        syncCalled = true;
-        await writeFile(join(targetRoot, 'src', 'index.ts'), '// auto-synced\n');
-        return { cratesScanned: 1, filesUpdated: ['src/index.ts'], declarationsAdded: 1 };
-      },
-    };
-    const { repo, ledger, pool, queue, init } = await createHarness('delete-and-sync', packWithSync);
-    try {
-      const seed = await pool.acquire(init.commitOid);
-      await mkdir(join(seed.path, 'src'), { recursive: true });
-      await writeFile(join(seed.path, 'src', 'index.ts'), '// init\n');
-      await writeFile(join(seed.path, 'src', 'obsolete.ts'), 'export const old = 1;\n');
-      const t0 = await repo.writeTreeFromDir(seed.path);
-      await seed.release();
-      const base = await repo.promote(ledger, {
-        generation: 0,
-        planHash: 'plan-mq',
-        kind: 'stage',
-        expectedParentCommit: init.commitOid,
-        resultTreeOid: t0,
-      });
-
-      // Rejected post-wire verification does NOT advance tip
-      const lFail = await pool.acquire(base.commitOid);
-      await writeFile(join(lFail.path, 'src', 'fresh.ts'), 'export const x = 1;\n');
-      const rejected = await queue.submit({
-        generation: 0,
-        planHash: 'plan-mq',
-        taskId: 'T-reject',
-        unitId: 'U1',
-        baseCommit: base.commitOid,
-        worktreePath: lFail.path,
-        ownedPaths: ['src/fresh.ts'],
-        verifyPostWire: async (ctx) => ({ passed: false, gateResults: [failingGate(ctx.treeOid)], summary: 'failed tests' }),
-      });
-      await lFail.release();
-      expect(rejected.status).toBe('rejected');
-      expect(syncCalled).toBe(true);
-      expect(await repo.getTipCommit()).toBe(base.commitOid);
-
-      // Clean file deletion merges and removes file from tip tree
-      const lDel = await pool.acquire(base.commitOid);
-      await rm(join(lDel.path, 'src', 'obsolete.ts'));
-      const deleted = await queue.submit({
-        generation: 0,
-        planHash: 'plan-mq',
-        taskId: 'T-del',
-        unitId: 'U1',
-        baseCommit: base.commitOid,
-        worktreePath: lDel.path,
-        ownedPaths: ['src/obsolete.ts'],
-        verifyPostWire: async (ctx) => ({ passed: true, gateResults: [passingGate(ctx.treeOid)] }),
-      });
-      await lDel.release();
-      expect(deleted.status).toBe('merged');
-      const tipEntries = await repo.readTreeEntries(await repo.getCommitTree(await repo.getTipCommit()));
-      expect(tipEntries.has('src/obsolete.ts')).toBe(false);
-    } finally {
-      ledger.close();
-    }
   });
 });

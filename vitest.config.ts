@@ -8,7 +8,7 @@ export default defineConfig({
       include: ['src/**/*.ts'],
       reporter: ['text', 'lcov'],
       exclude: [],
-      // Global and per-module coverage floors for the AAMF v2 architecture.
+      // Global and per-module coverage floors for AAMF.
       thresholds: {
         lines: 90,
         branches: 76,

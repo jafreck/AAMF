@@ -1,5 +1,5 @@
 /**
- * AAMF v2 Analysis Subsystem Barrel.
+ * AAMF Analysis Subsystem Barrel.
  *
  * Exports Stage 0 SCIP source indexing, generation-pinned advisory target
  * indexing, two-phase architecture validation & post-skeleton task freezing,
@@ -42,19 +42,13 @@ export {
 
 export {
   ArchitectureProposalSchema,
-  ContractOwnershipValidationError,
   CycleBreakSchema,
   ProposedUnitSchema,
   SubmoduleSplitSchema,
   computeOversizedUnitSccs,
   freezeExecutablePlan,
-  planProvisionalTasks,
   validateArchitectureProposal,
-  validateUnitContractOwnership,
   type ArchitectureProposal,
-  type ContractOwnershipValidationResult,
-  type ContractOwnershipViolation,
-  type ContractOwnershipViolationCode,
   type CycleBreak,
   type FreezePlanOptions,
   type FreezePlanResult,
@@ -68,50 +62,26 @@ export {
   type ProposalViolation,
   type ProposalViolationCode,
   type ProposedUnit,
-  type ProvisionalPlan,
-  type ProvisionalTaskSummary,
-  type SkeletonInventory,
-  type SkeletonPlaceholder,
-  type SkeletonTaskMapping,
   type SubmoduleSplit,
-  type UnitContractOutputLike,
-  type ValidateUnitContractInput,
 } from './task-decomposer.js';
 
 export {
   DEFAULT_CONTEXT_MAX_BYTES,
-  DEFAULT_UNIT_BOUNDARY_MAX_BYTES,
   sliceTaskContext,
-  sliceUnitBoundaryContext,
-  type BoundaryUnitLike,
   type ContextNeighborRef,
   type ContextSlicerOptions,
   type ContextSourceSpan,
-  type InboundBoundarySymbol,
-  type OutboundBoundarySymbol,
   type PreprocessorProfileHint,
-  type SkeletonInterfaceRef,
   type TaskContextPacket,
-  type UnitBoundaryContextOptions,
-  type UnitBoundaryContextPacket,
-  type UpstreamSkeletonExcerpt,
 } from './context-slicer.js';
 
 export {
-  buildStage3Flow,
   classifyUnitExecutionMode,
   computeEffectiveParallelWidth,
-  computeTaskPriorities,
   computeUnitPriorities,
-  runStage3Flow,
   runUnitDagStage3,
-  taskNodeId,
   topologicalOrderOrThrow,
-  unitGateNodeId,
   type ParallelWidthReport,
-  type Stage3FlowHandlers,
-  type Stage3FlowOptions,
-  type TaskPriorityInfo,
   type UnitDagSchedulerOptions,
   type UnitExecutionMode,
   type UnitExecutionModeDecision,

@@ -29,7 +29,7 @@ import {
   RunLedger,
   WorktreePool,
 } from '../../src/workspace/index.js';
-import { AamfV2Runtime } from '../../src/pipeline/index.js';
+import { AamfRuntime } from '../../src/pipeline/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'v31-stage3');
 const createdDirs: string[] = [];
@@ -217,7 +217,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       agents: { runtime: 'replay', concurrency: 3 },
       pipeline: {
         stateDir,
-        contractMode: 'minimal',
         coalesceSmallTasks: false,
         // Configure wide-unit threshold to trigger cleanly on 3 parallel 400-line tasks (1200 total)
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
@@ -228,7 +227,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     const events: string[] = [];
     let sliceOracleRan = false;
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-wide',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -319,14 +318,14 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
     });
 
     let depBImplCalls = 0;
     let sawCoEvolutionResolverPrompt = false;
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-coevo',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -543,11 +542,11 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               },
             }),
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+        pipeline: { stateDir, confinement: { enabled: false } },
         verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
       });
 
-      const rt = new AamfV2Runtime(spec, {
+      const rt = new AamfRuntime(spec, {
         runId: `run-prov-${mode}`,
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -631,7 +630,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 4 },
-      pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
     });
 
@@ -643,7 +642,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       releaseBoth = r;
     });
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-conc-evo',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -742,11 +741,11 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, contractMode: 'minimal', confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxUnitRetries: 1 },
     });
 
-    const rt = new AamfV2Runtime(spec, {
+    const rt = new AamfRuntime(spec, {
       runId: 'run-blocked',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),

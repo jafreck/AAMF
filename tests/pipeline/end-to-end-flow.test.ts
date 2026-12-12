@@ -33,7 +33,7 @@ import {
 } from '../../src/spec/index.js';
 import { GitWorkspaceRepo, type CostSummary } from '../../src/workspace/index.js';
 import {
-  AamfV2Runtime,
+  AamfRuntime,
   type OverviewInspectResult,
 } from '../../src/pipeline/index.js';
 
@@ -332,7 +332,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       },
       pipeline: {
         stateDir,
-        skipContractsForTrivial: true,
         confinement: { enabled: false },
       },
     });
@@ -351,7 +350,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     const u1CutReady = new Promise<void>((res) => { resolveU1CutReady = res; });
 
     let architectCalls = 0;
-    let contractDesignerCalls = 0;
 
     const unitsValid: CompilationUnitSpec[] = [
       { id: 'u1', name: 'Unit Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
@@ -392,33 +390,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             boundaryContracts: [],
             ownershipSketch: {},
             risks: [],
-          },
-        };
-      }
-
-      if (req.role === 'contract-designer') {
-        contractDesignerCalls += 1;
-        const unitId = req.unitId!;
-        const skelPath = `crates/${unitId}/src/contract.rs`;
-        await writeTargetFile(req.cwd, skelPath, `// skeleton contract for ${unitId}\n`);
-        const tasksMatch = /### Provisional Unit Tasks \(Authoritative Ownership Mapping Required\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(req.prompt);
-        const provisional = tasksMatch
-          ? (JSON.parse(tasksMatch[1]!) as Array<{ taskId: string; suggestedOwnedPaths: string[] }>)
-          : [];
-        return {
-          json: {
-            status: 'completed',
-            summary: `Designed skeleton for ${unitId}`,
-            unitId,
-            skeletonFiles: [skelPath],
-            facadeFiles: [skelPath],
-            taskTargetMappings: provisional.map((t) => ({
-              taskId: t.taskId,
-              ownedPaths: t.suggestedOwnedPaths,
-              facadeFiles: [skelPath],
-            })),
-            placeholders: [],
-            exportedSymbols: [],
           },
         };
       }
@@ -506,7 +477,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       return { json: { status: 'completed', summary: 'ok' } };
     });
 
-    const runtime = new AamfV2Runtime(spec, {
+    const runtime = new AamfRuntime(spec, {
       runId: 'run-e2e-1',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -518,9 +489,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(architectCalls).toBe(2);
     expect(res.stage1?.repairRounds).toBe(1);
     expect(res.stage1?.charterMd).toBeTruthy();
-    // v3.1 default contractMode='minimal' skips speculative upfront contract-designer skeletons
-    expect(contractDesignerCalls).toBe(0);
-    expect(res.stage2?.skippedContracts).toBe(true);
+    expect(res.stage2?.plan.units.length).toBe(2);
     expect(res.stage3?.certifiedUnits.map((c) => c.unitId).sort()).toEqual(['u1', 'u2']);
     expect(res.stage3?.safeCuts).toEqual(['cut-1', 'cut-2']);
     expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
@@ -586,11 +555,12 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
         },
       },
       agents: { runtime: 'replay' },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
-    let contractCalls = 0;
+    const rolesInvoked: string[] = [];
     const sandbox = createMockSandbox(async (req) => {
+      rolesInvoked.push(req.role);
       if (req.role === 'architect') {
         return {
           json: {
@@ -605,14 +575,10 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
           },
         };
       }
-      if (req.role === 'contract-designer') {
-        contractCalls += 1;
-        return { json: { status: 'completed', summary: 'unexpected', unitId: 'core', skeletonFiles: [], placeholders: [], exportedSymbols: [] } };
-      }
       return { json: { status: 'completed', summary: 'ok' } };
     });
 
-    const runtime = new AamfV2Runtime(spec, {
+    const runtime = new AamfRuntime(spec, {
       runId: 'run-trivial-1',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -621,8 +587,8 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     const res = await runtime.run({ until: 'skeleton' });
     expect(res.status).toBe('completed');
-    expect(contractCalls).toBe(0);
-    expect(res.stage2?.skippedContracts).toBe(true);
+    expect(rolesInvoked).toEqual(['architect']);
+    expect(res.stage2?.plan.units.map((u) => u.id)).toEqual(['core']);
     expect(res.stage3).toBeUndefined();
   });
 
@@ -650,7 +616,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
       agents: { runtime: 'replay' },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
     let architectCalls = 0;
@@ -707,7 +673,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       return { json: { status: 'completed', summary: 'ok' } };
     });
 
-    const runtime = new AamfV2Runtime(spec, {
+    const runtime = new AamfRuntime(spec, {
       runId: 'run-resume-1',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -771,7 +737,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       policy: { prohibitedDependencies: ['banned-crate'] },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
+      pipeline: { stateDir, confinement: { enabled: false } },
     });
 
     const implementerPrompts: Record<string, string[]> = {};
@@ -791,26 +757,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             boundaryContracts: [],
             ownershipSketch: {},
             risks: [],
-          },
-        };
-      }
-      if (req.role === 'contract-designer') {
-        const tasksMatch = /### Provisional Unit Tasks \(Authoritative Ownership Mapping Required\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(req.prompt);
-        const provisional = tasksMatch
-          ? (JSON.parse(tasksMatch[1]!) as Array<{ taskId: string; suggestedOwnedPaths: string[] }>)
-          : [];
-        return {
-          json: {
-            status: 'completed',
-            summary: 'ok',
-            unitId: req.unitId!,
-            skeletonFiles: [],
-            taskTargetMappings: provisional.map((t) => ({
-              taskId: t.taskId,
-              ownedPaths: t.suggestedOwnedPaths,
-            })),
-            placeholders: [],
-            exportedSymbols: [],
           },
         };
       }
@@ -848,7 +794,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       return { json: { status: 'completed', summary: 'ok' } };
     });
 
-    const runtime = new AamfV2Runtime(spec, {
+    const runtime = new AamfRuntime(spec, {
       runId: 'run-retry-1',
       sandbox,
       backend: new MockBackendAdapter(),

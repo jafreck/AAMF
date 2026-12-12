@@ -5,7 +5,7 @@ import {
   type ArchitectureProposal,
   type SourceGraphSnapshot,
 } from '../../src/analysis/index.js';
-import { V2PromptAssembler } from '../../src/agents/index.js';
+import { PromptAssembler } from '../../src/agents/index.js';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 
 function makeGraph(): SourceGraphSnapshot {
@@ -125,7 +125,7 @@ describe('Pillar 1: $0 Lore Boundary Review Report & Layer 2 Charter', () => {
       source: { path: './src', language: 'c' },
       target: { outputPath: './out', language: 'rust' },
     });
-    const assembler = new V2PromptAssembler(spec);
+    const assembler = new PromptAssembler(spec);
     assembler.registerUnitPrefix('core', {
       architecture: 'Unit core',
       charterMd: '# Charter\n- Error codes live in core::ErrorCode.\n- Connection mutex owned by runtime.',

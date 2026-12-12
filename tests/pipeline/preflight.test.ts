@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 import { SandboxUnavailableError } from '../../src/workspace/index.js';
-import { runV2Preflight } from '../../src/pipeline/index.js';
+import { runPreflight } from '../../src/pipeline/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'preflight');
 const createdDirs: string[] = [];
@@ -23,7 +23,7 @@ afterEach(async () => {
   }
 });
 
-describe('pipeline/preflight (runV2Preflight)', () => {
+describe('pipeline/preflight (runPreflight)', () => {
   it('passes all checks when source, git, confinement, SCIP indexer, backend, and toolchain are available', async () => {
     const root = await makeTempDir('pass');
     const sourceDir = join(root, 'src');
@@ -41,7 +41,7 @@ describe('pipeline/preflight (runV2Preflight)', () => {
       pipeline: { stateDir, confinement: { enabled: true } },
     });
 
-    const report = await runV2Preflight(spec, {
+    const report = await runPreflight(spec, {
       sandbox: {
         confined: true,
         preflightCheck: async () => ({
@@ -81,7 +81,7 @@ describe('pipeline/preflight (runV2Preflight)', () => {
       pipeline: { stateDir, confinement: { enabled: true } },
     });
 
-    const report = await runV2Preflight(spec, {
+    const report = await runPreflight(spec, {
       skipIndex: true,
       sandbox: {
         confined: true,
@@ -114,7 +114,7 @@ describe('pipeline/preflight (runV2Preflight)', () => {
       pipeline: { stateDir, confinement: { enabled: false } },
     });
 
-    const report = await runV2Preflight(spec, {
+    const report = await runPreflight(spec, {
       whichFn: async (bin) => (bin === 'git' || bin === 'go' ? `/usr/bin/${bin}` : undefined),
     });
 
@@ -145,7 +145,7 @@ describe('pipeline/preflight (runV2Preflight)', () => {
       pipeline: { stateDir, confinement: { enabled: true } },
     });
 
-    const rep1 = await runV2Preflight(spec1, {
+    const rep1 = await runPreflight(spec1, {
       sandbox: {
         confined: false,
         preflightCheck: async () => ({
@@ -180,7 +180,7 @@ describe('pipeline/preflight (runV2Preflight)', () => {
       agents: { runtime: 'copilot', cliCommand: 'my-copilot' },
       pipeline: { stateDir, confinement: { enabled: false } },
     });
-    const rep2 = await runV2Preflight(spec2, {
+    const rep2 = await runPreflight(spec2, {
       skipIndex: true,
       whichFn: async (bin) => (bin === 'git' || bin === 'my-copilot' ? `/bin/${bin}` : undefined),
     });
@@ -200,7 +200,7 @@ describe('pipeline/preflight (runV2Preflight)', () => {
       agents: { runtime: 'copilot' },
       pipeline: { stateDir, confinement: { enabled: false } },
     });
-    const rep3 = await runV2Preflight(spec3, {
+    const rep3 = await runPreflight(spec3, {
       skipIndex: true,
       whichFn: async (bin) => (bin === 'git' ? '/usr/bin/git' : `/usr/bin/${bin}`),
     });

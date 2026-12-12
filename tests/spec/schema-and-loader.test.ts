@@ -80,7 +80,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       maxUnitRetries: 2,
       maxAuditRounds: 2,
       maxFinalRetries: 3,
-      maxSpeculativeLead: 15,
       offlineVerify: false,
       commandTimeoutMs: 300_000,
     });
@@ -96,8 +95,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
 
     expect(spec.pipeline).toEqual({
       stateDir: resolve(workDir, '.aamf'),
-      contractMode: 'minimal',
-      skipContractsForTrivial: true,
       maxLinesPerTask: 1500,
       coalesceSmallTasks: true,
       wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
@@ -181,7 +178,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
         maxTaskRetries: 4,
         maxUnitRetries: 3,
         maxFinalRetries: 2,
-        maxSpeculativeLead: 8,
         commandTimeoutMs: 120_000,
       },
       oracle: {
@@ -221,7 +217,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       },
       pipeline: {
         stateDir: './state-dir',
-        skipContractsForTrivial: false,
         polish: { enabled: true },
         confinement: { enabled: false },
       },
@@ -376,7 +371,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       { ...minimalConfig, policy: { apiCompatibility: 'loose' } },
       // Out-of-range numeric fields
       { ...minimalConfig, verification: { sampleRate: 1.5 } },
-      { ...minimalConfig, verification: { maxSpeculativeLead: 0 } },
+      { ...minimalConfig, verification: { maxAuditRounds: 0 } },
       { ...minimalConfig, agents: { concurrency: 0 } },
       { ...minimalConfig, agents: { budgetUsd: -10 } },
     ];

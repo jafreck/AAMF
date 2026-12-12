@@ -1,5 +1,5 @@
 /**
- * Public entry point for the AAMF v2 workspace substrate:
+ * Public entry point for the AAMF workspace substrate:
  * locking, SQLite operational ledger, single-authority Git state protocol,
  * OS-confined subprocess sandbox, disposable worktree/CoW-cache pool, and
  * optimistic-concurrency merge queue.

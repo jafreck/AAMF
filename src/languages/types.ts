@@ -23,11 +23,11 @@ export interface LanguageBuildMarker {
 export interface LanguagePromptHints {
   /** Concise example of idiomatic compilation-unit target paths (e.g. `crates/core`). */
   readonly compilationUnitExample?: string;
-  /** Concise test placement convention for `test-writer`. */
+  /** Concise test placement convention for `implementer` and `e2e-tester`. */
   readonly testPlacement?: string;
-  /** Concise target-language idiom hint for `code-migrator` and `idiomatic-reviewer`. */
+  /** Concise target-language idiom hint for `implementer` and `refactorer`. */
   readonly idiomsNote?: string;
-  /** Concise module layout / reserved entry-name convention for `interface-contract-designer`. */
+  /** Concise module layout / reserved entry-name convention for target units. */
   readonly moduleLayoutNote?: string;
   /** Idiomatic compiling placeholder/stub syntax (e.g. `` `todo!()` / `unimplemented!()` ``). */
   readonly stubSyntax?: string;
@@ -189,7 +189,7 @@ export interface LanguagePackMetadata {
   readonly manifestExtensions: readonly string[];
   /** Relative paths inside a compilation unit that represent shared root/barrel files. */
   readonly unitRootBarrels: readonly string[];
-  /** Heavy dependency/build/cache directory names excluded from shadow-Git snapshots. */
+  /** Heavy dependency/build/cache directory names excluded from workspace tree snapshots. */
   readonly excludedDirs: readonly string[];
   /** Conditional build output directories recognized by sibling marker files (e.g. `target/` next to `Cargo.toml`). */
   readonly buildOutputMarkers: readonly LanguageBuildMarker[];

@@ -9,11 +9,11 @@ import {
   CopilotBackendAdapter,
   ROLE_REGISTRY,
   ReplayBackendAdapter,
-  V2AgentLauncher,
-  V2PromptAssembler,
+  AgentLauncher,
+  PromptAssembler,
   createBackendAdapter,
   getReplayCandidateFilenames,
-  parseV2RetryAfterMs,
+  parseRetryAfterMs,
   writeReplayFixture,
 } from '../../src/agents/index.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
@@ -36,13 +36,13 @@ function makeSpec(agentsOverrides: Record<string, unknown> = {}) {
 }
 
 async function makePrompt(role: 'implementer' | 'auditor', unitId = 'core') {
-  const assembler = new V2PromptAssembler(makeSpec());
+  const assembler = new PromptAssembler(makeSpec());
   return assembler.assemble({
     role,
     unitId,
     unit: {
       architecture: 'Core unit',
-      boundarySkeletons: { 'crates/core/src/lib.rs': 'pub fn run() { todo!() }' },
+      charterMd: 'Core charter invariants.',
     },
     taskContext: {
       targetFiles: ['crates/core/src/lib.rs'],
@@ -286,7 +286,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       };
 
       const invocations: InvocationRecord[] = [];
-      const launcher = new V2AgentLauncher({
+      const launcher = new AgentLauncher({
         spec: makeSpec({ runtime: 'replay', replayDir }),
         sandbox: realSubprocessSandbox,
         backend: new ReplayBackendAdapter(replayDir),
@@ -327,7 +327,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
   });
 });
 
-describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting)', () => {
+describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)', () => {
   it('routes 100% through SandboxExecutor, enforces read-only writableRoots=[], retries rate limits without incrementing semantic attempt, and records exact USD cost', async () => {
     const spec = makeSpec({
       runtime: 'copilot',
@@ -424,7 +424,7 @@ describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting
     });
 
     const invocations: InvocationRecord[] = [];
-    const launcher = new V2AgentLauncher({
+    const launcher = new AgentLauncher({
       spec,
       sandbox,
       rateLimitGate,
@@ -510,7 +510,7 @@ describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting
       exec: missingBlockExec,
     };
 
-    const launcher1 = new V2AgentLauncher({
+    const launcher1 = new AgentLauncher({
       spec,
       sandbox: missingBlockSandbox,
       onInvocation: (rec) => {
@@ -564,7 +564,7 @@ describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting
       exec: semanticFailExec,
     };
 
-    const launcher2 = new V2AgentLauncher({
+    const launcher2 = new AgentLauncher({
       spec,
       sandbox: semanticFailSandbox,
       onInvocation: (rec) => {
@@ -598,7 +598,7 @@ describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting
     const prompt = await makePrompt('implementer');
 
     // 1. Timeout
-    const timeoutLauncher = new V2AgentLauncher({
+    const timeoutLauncher = new AgentLauncher({
       spec,
       sandbox: {
         confined: true,
@@ -629,7 +629,7 @@ describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting
     const controller = new AbortController();
     controller.abort();
     const cancelExec = vi.fn();
-    const cancelLauncher = new V2AgentLauncher({
+    const cancelLauncher = new AgentLauncher({
       spec,
       sandbox: { confined: true, exec: cancelExec },
     });
@@ -649,7 +649,7 @@ describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting
     expect(cancelExec).not.toHaveBeenCalled();
 
     // 3. Non-transient CLI error
-    const cliLauncher = new V2AgentLauncher({
+    const cliLauncher = new AgentLauncher({
       spec,
       sandbox: {
         confined: true,
@@ -685,7 +685,7 @@ describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting
       durationMs: 25,
       timedOut: false,
     }));
-    const transportLauncher = new V2AgentLauncher({
+    const transportLauncher = new AgentLauncher({
       spec,
       sandbox: { confined: true, exec: transportExec },
       maxTransportRetries: 2,
@@ -714,7 +714,7 @@ describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting
 
     // 5. Cooperative cancellation during defaultSleep backoff
     const abortCtrl = new AbortController();
-    const slowAbortLauncher = new V2AgentLauncher({
+    const slowAbortLauncher = new AgentLauncher({
       spec,
       sandbox: {
         confined: true,
@@ -747,16 +747,16 @@ describe('V2AgentLauncher (sandbox routing, transport retries, cost & accounting
     }
   });
 
-  it('covers createBackendAdapter, parseV2RetryAfterMs variants, Claude error envelopes, and Replay error/plain fixtures', () => {
+  it('covers createBackendAdapter, parseRetryAfterMs variants, Claude error envelopes, and Replay error/plain fixtures', () => {
     expect(createBackendAdapter('copilot').name).toBe('copilot');
     expect(createBackendAdapter('claude-code').name).toBe('claude-code');
     expect(createBackendAdapter('replay', { replayDir: './replays' }).name).toBe('replay');
 
-    expect(parseV2RetryAfterMs({ data: { retryAfterMs: 1_500 } })).toBe(1_500);
-    expect(parseV2RetryAfterMs({ data: { retry_after_ms: '750' } })).toBe(750);
-    expect(parseV2RetryAfterMs({ data: { retry_after: '3' } })).toBe(3_000);
-    expect(parseV2RetryAfterMs({ text: 'Retry-After: 4' })).toBe(4_000);
-    expect(parseV2RetryAfterMs({})).toBeUndefined();
+    expect(parseRetryAfterMs({ data: { retryAfterMs: 1_500 } })).toBe(1_500);
+    expect(parseRetryAfterMs({ data: { retry_after_ms: '750' } })).toBe(750);
+    expect(parseRetryAfterMs({ data: { retry_after: '3' } })).toBe(3_000);
+    expect(parseRetryAfterMs({ text: 'Retry-After: 4' })).toBe(4_000);
+    expect(parseRetryAfterMs({})).toBeUndefined();
 
     const claude = new ClaudeCodeBackendAdapter();
     const claudeErr = claude.parseOutput(

@@ -1,4 +1,4 @@
-# AAMF — Autonomous Agent Migration Framework (v3.1)
+# AAMF — Autonomous Agent Migration Framework
 
 AAMF is a pre-release TypeScript runtime that orchestrates AI agents to migrate large legacy codebases between languages and frameworks. It performs no LLM reasoning itself — it is deterministic execution machinery that indexes source code with Lore, derives a `$0` Boundary Review & Cross-Cutting Contract Charter, executes unit-scoped Git branches with two-tier concurrency and per-unit versioned API evolution inside OS-confined worktrees (`SandboxService`), promotes verified changes through single-authority Git refs + a `node:sqlite` run ledger, and advances through a 5-stage Cadre pipeline.
 
@@ -10,20 +10,20 @@ For user-facing pipeline overview and full configuration/CLI references, see [RE
 
 - **`@cadre-dev/framework` (Cadre)** owns flow execution (`FlowRunner`), continuous Ready-DAG scheduling (`concurrentNodes: true`), loops/gates, subprocess lifecycle, streaming/cancellation, fenced-output extraction, pricing math, and flow checkpoint contracts.
 - **`@jafreck/lore` (Lore)** owns SCIP structural indexing, fingerprinting, symbol/call/type graph queries, structural clustering (`buildCodebaseSummary`), and in-process HTTP MCP servers (`LoreHttpServer`).
-- **AAMF** owns migration policy: minimal-to-expressive `MigrationSpec`, declarative Language Packs, source-to-target decomposition & context slicing, 8-role prompt assembly & model routing, single-authority Git refs + `node:sqlite` ledger + optimistic `MergeQueue`, host-owned `SandboxService`, Verification Pyramid + Obligation Ledger, and observability reports.
+- **AAMF** owns migration policy: minimal-to-expressive `MigrationSpec`, declarative Language Packs, source-to-target decomposition & context slicing, 7-role prompt assembly & model routing, single-authority Git refs + `node:sqlite` ledger + optimistic `MergeQueue`, host-owned `SandboxService`, Verification Pyramid + Obligation Ledger, and observability reports.
 
 ## Architecture
 
 ```
-migration.config.json → AamfV2Runtime (RunLockSet + runV2Preflight)
+migration.config.json → AamfRuntime (RunLockSet + runPreflight)
                             │
                       FlowRunner (Cadre)
                             │
         ┌───────────────────┼───────────────────┐
         ▼                   ▼                   ▼
   src/analysis/        src/agents/         src/workspace/
-  (SourceIndexService, (V2PromptAssembler, (GitWorkspaceRepo,
-   TaskDecomposer,      V2AgentLauncher,    RunLedger SQLite,
+  (SourceIndexService, (PromptAssembler,   (GitWorkspaceRepo,
+   TaskDecomposer,      AgentLauncher,      RunLedger SQLite,
    ContextSlicer,       model-router,       WorktreePool,
    DagScheduler,        backends)           MergeQueue,
    TargetIndexService)                      SandboxService)
@@ -36,7 +36,7 @@ migration.config.json → AamfV2Runtime (RunLockSet + runV2Preflight)
                             │
                             ▼
                      src/observability/
-                     (V2ProgressReporter, V2ReportGenerator)
+                     (ProgressReporter, ReportGenerator)
 ```
 
 **Key modules:**
@@ -46,11 +46,11 @@ migration.config.json → AamfV2Runtime (RunLockSet + runV2Preflight)
 - `src/workspace/` — Single-authority Git ref manager (`git-repo.ts`, including per-unit versioned refs `refs/aamf/runs/<runId>/units/<unitId>`), `node:sqlite` ledger (`run-ledger.ts`), isolated worktrees & CoW build caches (`worktree-pool.ts`), zero-blocking-lock optimistic `MergeQueue` & `UnitLocalMergeQueue` (`merge-queue.ts`), OS confinement with 3-axis monotonic timeouts (`sandbox.ts`), and run/target locks (`run-lock.ts`).
 - `src/analysis/` — SCIP `SourceIndexService`, `$0` Lore Boundary Review (`boundary-review.ts`), incremental `TargetIndexService`, `TaskDecomposer` + deterministic validation, `ContextSlicer`, and priority-inversion-free critical-path unit scheduler (`dag-scheduler.ts`).
 - `src/verification/` — `GateRunner`, Tier 0 static/policy gates including pre-build `externalDepsGuardGate` (`static-gates.ts`), sharded bounded causal auditing & three-state certification (`unit-audit.ts`), `ObligationLedger`, `OracleRunner` (with progressive `sliceCommands`), calibrated hard-risk gate (`risk-gate.ts`), and `DiagnosticPack` builder (`diagnostic-pack.ts`).
-- `src/agents/` — Authoritative 8-role registry (`roles.ts`), Zod output schemas with `charter` & `apiChangeRequest` (`role-schemas.ts`), 3-layer prefix-cache-first `V2PromptAssembler` (including `charter.md` in Layer 2), single-pass `model-router.ts`, CLI/replay `backends.ts` with granular HTTP 422 classification, and `V2AgentLauncher` with neutral reframing retry & 3-axis timeouts.
+- `src/agents/` — Authoritative 7-role registry (`roles.ts`), Zod output schemas with `charter` & `apiChangeRequest` (`role-schemas.ts`), 3-layer prefix-cache-first `PromptAssembler` (including `charter.md` in Layer 2), single-pass `model-router.ts`, CLI/replay `backends.ts` with granular HTTP 422 classification, and `AgentLauncher` with neutral reframing retry & 3-axis timeouts.
 - `src/languages/` — Declarative Language Pack registry (`metadata.ts`, `registry.ts` with `--offline` verification flag support, `scaffolders.ts`, `rust-module-sync.ts`, `unit-manifest.ts`, `lint-policy.ts`).
-- `src/pipeline/` — 5-stage Cadre flow (`flow.ts`, `stage0.ts`–`stage4.ts`), per-unit `ApiEvolutionCoordinator` (`api-evolution.ts`), `LedgerCheckpointAdapter`, `$0` `runV2Preflight`, and `AamfV2Runtime` (`run`, `resume`, `retry`, `adopt`, `inspect`).
+- `src/pipeline/` — 5-stage Cadre flow (`flow.ts`, `stage0.ts`–`stage4.ts`), per-unit `ApiEvolutionCoordinator` (`api-evolution.ts`), `LedgerCheckpointAdapter`, `$0` `runPreflight`, and `AamfRuntime` (`run`, `resume`, `retry`, `adopt`, `inspect`).
 - `src/observability/`, `src/budget/`, `src/logging/`, `src/util/` — Live progress reporter, ledger-backed JSON/Markdown reports with assurance level, token/cost tracking, structured logger, and filesystem/process utilities.
-- `agents/templates/` — Bundled concise Markdown templates for all 8 roles (`architect`, `contract-designer`, `implementer`, `auditor`, `resolver`, `e2e-tester`, `doc-writer`, `refactorer`).
+- `agents/templates/` — Bundled concise Markdown templates for all 7 roles (`architect`, `implementer`, `auditor`, `resolver`, `e2e-tester`, `doc-writer`, `refactorer`).
 
 ## Pipeline Stages
 
@@ -58,7 +58,7 @@ migration.config.json → AamfV2Runtime (RunLockSet + runV2Preflight)
 |-------|------|-----------------|------------|
 | 0 | Index & Baseline | *(runtime — Lore + Oracle)* | `init` |
 | 1 | Architect & Propose | `$0` Lore Boundary Review + `architect` (`charter.md` + `patterns.md`) + bounded repair | `plan` |
-| 2 | Scaffold & Freeze DAG | Language Pack scaffold + deliverable asset materialization + minimal `contract-designer` (external ABI / cross-unit cycles only by default) | `skeleton` |
+| 2 | Scaffold & Freeze DAG | *(deterministic `$0`)* Language Pack scaffold, deliverable asset materialization, CoW build-cache seed, and executable task DAG freeze | `skeleton` |
 | 3 | Unit-Scoped DAG Build & Certification | Priority-inversion-free unit scheduler, stateful unit branches (or wide-unit JIT spine + parallel leaves), `ApiEvolutionCoordinator`, sharded causal unit audits, three-state certification (`certified`/`provisional`/`blocked`), progressive oracle slices | `cut-N` |
 | 4 | Final Verification, Polish & Reporting | Cold-cache full verification, differential oracle / audit-debt assurance gate, `auditor`, `resolver`, `e2e-tester`, `doc-writer`, optional `refactorer` (`pipeline.polish.enabled`) | `verified`, `final` |
 
@@ -116,9 +116,9 @@ npx aamf inspect [overview|safe-points|units|tasks|obligations|cost|failures] -c
 - Named exports only — no default exports.
 - Type-aware `oxlint` rules enforced via `.oxlintrc.json`: `no-unused-vars` (`_` prefix ignored), `no-floating-promises`, `no-misused-promises`, and `no-explicit-any` in `src/`.
 - Zod for all configuration and agent input/output contracts.
-- Vitest for testing (`tests/` mirrors `src/`); global coverage floors are 87% lines / 70% branches / 88% functions / 85% statements plus per-module thresholds in `vitest.config.ts`.
+- Vitest for testing (`tests/` mirrors `src/`); global coverage floors are 90% lines / 76% branches / 90% functions / 89% statements plus per-module thresholds in `vitest.config.ts`.
 - Role templates live in `agents/templates/`; templates must be concise (25–90 lines) and must not include YAML front matter, manual `## Output Schema` sections (injected from `ROLE_OUTPUT_SCHEMAS`), or instructions to invoke Git, checkpoints, or other agents. Enforced by `tests/agents/roles-and-templates.test.ts`.
-- Never call an LLM directly from runtime code — all reasoning is delegated to registered roles via `V2AgentLauncher`.
+- Never call an LLM directly from runtime code — all reasoning is delegated to registered roles via `AgentLauncher`.
 
 ## Troubleshooting
 

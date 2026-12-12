@@ -1,5 +1,5 @@
 /**
- * Public barrel for AAMF v2 observability (live progress and ledger-backed reports).
+ * Public barrel for AAMF observability (live progress and ledger-backed reports).
  *
  * @module observability
  */

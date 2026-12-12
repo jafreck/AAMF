@@ -1,5 +1,5 @@
 /**
- * Source scope normalization for AAMF v2.
+ * Source scope normalization for AAMF.
  *
  * Converts directory names, relative paths, and explicit globs into canonical
  * root-relative glob patterns for Lore indexing and source file discovery.

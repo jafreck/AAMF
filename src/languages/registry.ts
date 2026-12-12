@@ -114,9 +114,8 @@ export function scopeUnitLintCommand(
 }
 
 /**
- * Target-language module-tree synchronization hook run at exclusive quiescent
- * barriers between parallel code generation and verification. Dispatches
- * through the resolved target language pack (no-op for languages without a
+ * Target-language module-tree synchronization hook. Dispatches through the
+ * resolved target language pack (no-op for languages without a
  * `syncModuleTree` hook).
  */
 export async function syncTargetModuleTree(
@@ -131,31 +130,4 @@ export async function syncTargetModuleTree(
     return { ...EMPTY_MODULE_SYNC_RESULT, filesUpdated: [] };
   }
   return pack.syncModuleTree(targetRoot, logger, options);
-}
-
-/**
- * Synchronize module declarations ONLY for files newly added in the currently
- * active target transaction. Prevents serial recovery/fix phases from
- * re-declaring pre-existing files whose module declarations an agent
- * intentionally removed (e.g., profile-excluded legacy/platform modules).
- */
-export async function syncTransactionAddedTargetModules(
-  targetLanguage: string,
-  targetRoot: string,
-  targetChanges?: { listAddedFilesInActiveTransaction(): Promise<string[] | undefined> },
-  logger?: Logger,
-  customPacks?: LanguagePackOverrides,
-): Promise<ModuleSyncResult> {
-  const pack = resolveTargetLanguagePack(targetLanguage, customPacks);
-  if (!pack.syncModuleTree) {
-    return { ...EMPTY_MODULE_SYNC_RESULT, filesUpdated: [] };
-  }
-  const addedFiles = await targetChanges?.listAddedFilesInActiveTransaction();
-  if (addedFiles === undefined) {
-    logger?.warn(
-      `Skipping transaction-scoped ${pack.id} module sync: no active target transaction found (failing closed to preserve excluded modules)`,
-    );
-    return { ...EMPTY_MODULE_SYNC_RESULT, filesUpdated: [] };
-  }
-  return pack.syncModuleTree(targetRoot, logger, { onlyFiles: addedFiles });
 }

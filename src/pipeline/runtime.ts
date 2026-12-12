@@ -1,5 +1,5 @@
 /**
- * AAMF v2 Pipeline Runtime (`AamfV2Runtime`).
+ * AAMF Pipeline Runtime (`AamfRuntime`).
  *
  * Orchestrates full runs, crash-safe resume, generation-fenced safe-point
  * rewind, surgical task/unit retry with transitive invalidation, explicit
@@ -18,19 +18,18 @@ import {
   SourceIndexService,
   TargetIndexService,
   type ArchitectureProposal,
-  type SkeletonInventory,
   type SourceIndexResult,
   type TargetIndexServiceOptions,
 } from '../analysis/index.js';
 import {
-  V2AgentLauncher,
-  V2PromptAssembler,
+  AgentLauncher,
+  PromptAssembler,
   type AgentBackendAdapter,
   type McpServerConfig,
 } from '../agents/index.js';
 import { applyOfflineVerifyFlag, resolveTargetLanguagePack } from '../languages/registry.js';
 import { Logger } from '../logging/logger.js';
-import { V2ProgressReporter } from '../observability/progress.js';
+import { ProgressReporter } from '../observability/progress.js';
 import type {
   AuthoredDelta,
   FrozenPlan,
@@ -78,7 +77,7 @@ import {
   STAGE_NODE_IDS,
   type PipelineRecipe,
 } from './flow.js';
-import { runV2Preflight, type PreflightReport } from './preflight.js';
+import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from './stage3.js';
 import {
   createLanguageExcludeMatcher,
@@ -102,7 +101,7 @@ export type InspectView =
   | 'cost'
   | 'failures';
 
-export interface AamfV2RuntimeOptions {
+export interface AamfRuntimeOptions {
   readonly runId?: string;
   readonly logger?: Logger;
   readonly recipe?: PipelineRecipe;
@@ -246,15 +245,15 @@ function applyModelOverrideToSpec(spec: MigrationSpec, model?: string): Migratio
   };
 }
 
-export class AamfV2Runtime {
+export class AamfRuntime {
   private readonly spec: MigrationSpec;
-  private readonly options: AamfV2RuntimeOptions;
+  private readonly options: AamfRuntimeOptions;
   private readonly stateDir: string;
   private readonly dbPath: string;
   private readonly logger: Logger;
   private readonly recipe: PipelineRecipe;
 
-  constructor(spec: MigrationSpec, options: AamfV2RuntimeOptions = {}) {
+  constructor(spec: MigrationSpec, options: AamfRuntimeOptions = {}) {
     this.spec = spec;
     this.options = options;
     this.stateDir = resolve(spec.pipeline.stateDir);
@@ -278,7 +277,7 @@ export class AamfV2Runtime {
     const runId = await this.resolveOrCreateRunId();
 
     if (opts.dryRun) {
-      const preflight = await runV2Preflight(this.spec, { skipIndex: true });
+      const preflight = await runPreflight(this.spec, { skipIndex: true });
       return {
         runId,
         generation: 0,
@@ -551,11 +550,10 @@ export class AamfV2Runtime {
       while (expanded) {
         expanded = false;
 
-        // (a) Transitive semantic dependents (task dependsOn/sequentialAfter + unit dependsOn)
+        // (a) Transitive semantic dependents (task dependsOn + unit dependsOn)
         for (const t of plan.tasks) {
           if (invalidatedTasks.has(t.id)) continue;
-          const deps = [...t.dependsOn, ...(t.sequentialAfter ?? [])];
-          if (deps.some((d) => invalidatedTasks.has(d)) || invalidatedUnits.has(t.unitId)) {
+          if (t.dependsOn.some((d) => invalidatedTasks.has(d)) || invalidatedUnits.has(t.unitId)) {
             invalidatedTasks.add(t.id);
             invalidatedUnits.add(t.unitId);
             expanded = true;
@@ -1250,16 +1248,16 @@ export class AamfV2Runtime {
         scratchBaseDir: join(this.stateDir, 'sandbox-scratch'),
       });
 
-    const progress = new V2ProgressReporter({
+    const progress = new ProgressReporter({
       projectName: spec.projectName,
       runId,
     });
 
-    const promptAssembler = new V2PromptAssembler(spec, {
+    const promptAssembler = new PromptAssembler(spec, {
       templateRoot: this.options.templateRoot,
     });
 
-    const launcher = new V2AgentLauncher({
+    const launcher = new AgentLauncher({
       spec,
       sandbox,
       backend: this.options.backend,
@@ -1396,7 +1394,6 @@ export class AamfV2Runtime {
     const patternsPath = join(planDir, 'patterns.md');
     const charterPath = join(planDir, 'charter.md');
     const frozenPlanPath = join(planDir, 'frozen-plan.json');
-    const skeletonInvPath = join(planDir, 'skeleton-inventory.json');
 
     if (await fileExists(proposalPath)) {
       ctx.proposal = await readJson<ArchitectureProposal>(proposalPath);
@@ -1410,9 +1407,6 @@ export class AamfV2Runtime {
     if (await fileExists(frozenPlanPath)) {
       ctx.frozenPlan = await readJson<FrozenPlan>(frozenPlanPath);
       ctx.progress.setPlanSummary(ctx.frozenPlan);
-    }
-    if (await fileExists(skeletonInvPath)) {
-      ctx.skeletonInventory = await readJson<SkeletonInventory>(skeletonInvPath);
     }
     if (ctx.frozenPlan) {
       for (const unit of ctx.frozenPlan.units) {

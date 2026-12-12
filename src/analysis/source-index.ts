@@ -487,7 +487,7 @@ export class SourceIndexService {
     let reused = false;
     if (this.options.reuse !== false && (await pathExists(dbPath))) {
       try {
-        const db = openReadOnly(dbPath, { consumer: 'AAMF v2 SourceIndexService' });
+        const db = openReadOnly(dbPath, { consumer: 'AAMF SourceIndexService' });
         try {
           if (getLoreMeta(db, AAMF_SOURCE_INDEX_FINGERPRINT_KEY) === currentFp && validateFn(db, validateOpts).ok) {
             reused = true;
@@ -508,10 +508,10 @@ export class SourceIndexService {
         : new IndexBuilder(candidateDbPath, config.walkerConfig, undefined, config.builderOptions);
       const effective = await builder.resolveConfiguration();
       if (effective.lsp !== null) {
-        throw new Error('AAMF v2 requires strictly SCIP-only source indexing; LSP must remain disabled');
+        throw new Error('AAMF requires strictly SCIP-only source indexing; LSP must remain disabled');
       }
       if (effective.scip?.enabled !== true) {
-        throw new Error('AAMF v2 requires SCIP structural indexing to be enabled (no Tree-sitter fallback)');
+        throw new Error('AAMF requires SCIP structural indexing to be enabled (no Tree-sitter fallback)');
       }
       await builder.build();
 
@@ -535,7 +535,7 @@ export class SourceIndexService {
       ].map((p) => p.catch(() => undefined)));
     }
 
-    const readDb = openReadOnly(dbPath, { consumer: 'AAMF v2 SourceIndexService graph extraction' });
+    const readDb = openReadOnly(dbPath, { consumer: 'AAMF SourceIndexService graph extraction' });
     let summary: CodebaseSummary;
     let graph: SourceGraphSnapshot;
     try {

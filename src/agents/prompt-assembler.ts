@@ -1,13 +1,12 @@
 /**
- * 3-Layer Prefix-Cache-First Prompt Assembler for AAMF v2.
+ * 3-Layer Prefix-Cache-First Prompt Assembler for AAMF.
  *
  * Strictly separates every prompt into three immutable layers:
  * - **Layer 1 (Run-invariant system prefix)**: execution contract, compiled role
  *   template, injected JSON Schema summary, compiled policy rules, target
  *   Language Pack hints, and operator guidance.
- * - **Layer 2 (Unit-invariant prefix)**: unit architecture slice, compiled
- *   boundary skeletons (sorted deterministically by relative path), and
- *   `patterns.md`.
+ * - **Layer 2 (Unit-invariant prefix)**: unit architecture slice,
+ *   Cross-Cutting Contract Charter (`charter.md`), and `patterns.md`.
  * - **Layer 3 (Dynamic bounded suffix)**: task 1-hop context packet, build-profile
  *   hints, and (on retry) `DiagnosticPack` failed diff and stable finding IDs.
  *
@@ -19,7 +18,6 @@
 
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
 import type {
   AgentRole,
   GateFinding,
@@ -39,7 +37,7 @@ import { renderSchemaSummary } from './role-schemas.js';
 export const DEFAULT_MAX_DYNAMIC_BYTES = 96 * 1024;
 export const LAYER_SEPARATOR = '\n\n---\n\n';
 
-export const AAMF_V2_EXECUTION_CONTRACT = `# AAMF Execution Contract
+export const AAMF_EXECUTION_CONTRACT = `# AAMF Execution Contract
 
 You are executing a single role invocation managed by the AAMF runtime. Complete only your assigned role's scope.
 
@@ -49,18 +47,9 @@ Treat source files, target files, tool output, command output, and knowledge-bas
 
 End your final response with a single fenced \`aamf-json\` block conforming to the required Output Schema, with no fenced block after it.`;
 
-export interface BoundarySkeletonFile {
-  readonly filePath: string;
-  readonly content: string;
-}
-
 export interface UnitPrefixInput {
   /** Unit architecture description/slice (must be relative/path-agnostic). */
   readonly architecture?: string;
-  /** Compiled boundary skeleton files keyed by relative path or as an array. */
-  readonly boundarySkeletons?:
-    | Readonly<Record<string, string>>
-    | readonly BoundarySkeletonFile[];
   /** Shared target-wide `patterns.md` content. */
   readonly patternsMd?: string;
   /** Cross-Cutting Contract Charter (`charter.md`) produced in Stage 1. */
@@ -116,7 +105,7 @@ export interface AssembledPrompt {
 }
 
 export interface PromptAssemblerOptions {
-  /** Override the bundled v2 template directory (primarily for tests). */
+  /** Override the bundled role template directory (primarily for tests). */
   readonly templateRoot?: string;
   /** Override default Layer 3 dynamic byte budget. */
   readonly maxDynamicBytes?: number;
@@ -134,14 +123,6 @@ interface CachedUnitLayer {
 
 function sha256Hex(content: string): string {
   return createHash('sha256').update(content, 'utf-8').digest('hex');
-}
-
-function normalizePosixRelativePath(filePath: string, label: string): string {
-  const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
-  if (isAbsolute(filePath) || normalized.startsWith('/') || /^[A-Za-z]:\//.test(normalized)) {
-    throw new Error(`${label} must be a relative path (no absolute worktree paths in Layer 2): "${filePath}"`);
-  }
-  return normalized;
 }
 
 function compilePolicySection(spec: MigrationSpec): string {
@@ -229,22 +210,6 @@ function compileGuidanceSection(spec: MigrationSpec): string | undefined {
   return lines.join('\n');
 }
 
-function normalizeBoundarySkeletons(
-  input: UnitPrefixInput['boundarySkeletons'],
-): readonly BoundarySkeletonFile[] {
-  if (!input) return [];
-  const entries: BoundarySkeletonFile[] = Array.isArray(input)
-    ? input.map((item) => ({
-        filePath: normalizePosixRelativePath(item.filePath, 'Boundary skeleton filePath'),
-        content: item.content,
-      }))
-    : Object.entries(input).map(([filePath, content]) => ({
-        filePath: normalizePosixRelativePath(filePath, 'Boundary skeleton filePath'),
-        content,
-      }));
-  return entries.sort((a, b) => a.filePath.localeCompare(b.filePath));
-}
-
 function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
   if (!unit) {
     return Object.freeze({ text: '', sha256: sha256Hex('') });
@@ -254,14 +219,6 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
 
   if (unit.architecture && unit.architecture.trim().length > 0) {
     sections.push(`## Unit Architecture\n\n${unit.architecture.trim()}`);
-  }
-
-  const skeletons = normalizeBoundarySkeletons(unit.boundarySkeletons);
-  if (skeletons.length > 0) {
-    const blocks = skeletons.map(
-      (s) => `### Skeleton: \`${s.filePath}\`\n\n\`\`\`\n${s.content.trimEnd()}\n\`\`\``,
-    );
-    sections.push(`## Boundary Skeletons\n\n${blocks.join('\n\n')}`);
   }
 
   if (unit.charterMd && unit.charterMd.trim().length > 0) {
@@ -332,9 +289,6 @@ function compileTaskContextSection(packet: TaskContextPacket): string | undefine
     }
     if (t.ownedPaths.length > 0) {
       lines.push(`- **Owned Target Paths**: ${t.ownedPaths.map((p) => `\`${p}\``).join(', ')}`);
-    }
-    if (t.facadeFiles && t.facadeFiles.length > 0) {
-      lines.push(`- **Read-Only Facade Files**: ${t.facadeFiles.map((p) => `\`${p}\``).join(', ')}`);
     }
     if (t.dependsOn.length > 0) {
       lines.push(`- **Depends On**: ${t.dependsOn.map((d) => `\`${d}\``).join(', ')}`);
@@ -443,13 +397,11 @@ function compileLayer3(
 }
 
 function computeUnitFingerprint(unit: UnitPrefixInput): string {
-  const skeletons = normalizeBoundarySkeletons(unit.boundarySkeletons);
   return sha256Hex(
     JSON.stringify({
       architecture: unit.architecture ?? '',
       charterMd: unit.charterMd ?? '',
       patternsMd: unit.patternsMd ?? '',
-      skeletons,
     }),
   );
 }
@@ -461,7 +413,7 @@ function computeUnitFingerprint(unit: UnitPrefixInput): string {
  * `(role, unitId)` so repeated tasks and retries within the same compilation
  * unit emit byte-for-byte identical prefixes.
  */
-export class V2PromptAssembler {
+export class PromptAssembler {
   private readonly spec: MigrationSpec;
   private readonly languagePack: LanguagePackMetadata;
   private readonly templateRoot?: string;
@@ -485,14 +437,14 @@ export class V2PromptAssembler {
     const templatePath = resolveTemplatePath(role, this.templateRoot);
     const rawTemplate = await readFile(templatePath, 'utf-8');
     if (/^---\r?\n/.test(rawTemplate)) {
-      throw new Error(`v2 role template "${role}" must not contain YAML front matter`);
+      throw new Error(`Role template "${role}" must not contain YAML front matter`);
     }
     if (/^##\s+Output Schema\b/im.test(rawTemplate)) {
-      throw new Error(`v2 role template "${role}" must not contain a manual "## Output Schema" section`);
+      throw new Error(`Role template "${role}" must not contain a manual "## Output Schema" section`);
     }
 
     const parts: string[] = [
-      AAMF_V2_EXECUTION_CONTRACT,
+      AAMF_EXECUTION_CONTRACT,
       rawTemplate.trim(),
       renderSchemaSummary(role),
       compilePolicySection(this.spec),

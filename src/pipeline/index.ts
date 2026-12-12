@@ -1,5 +1,5 @@
 /**
- * Public entry point for the AAMF v2 5-stage pipeline runtime.
+ * Public entry point for the AAMF 5-stage pipeline runtime.
  *
  * @module pipeline
  */

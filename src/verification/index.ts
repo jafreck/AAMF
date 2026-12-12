@@ -1,5 +1,5 @@
 /**
- * Public entry point for AAMF v2 verification pyramid, risk gating,
+ * Public entry point for AAMF verification pyramid, risk gating,
  * obligation ledger, sandboxed oracle runner, and diagnostic pack builder.
  *
  * @module verification

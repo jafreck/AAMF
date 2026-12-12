@@ -1,6 +1,6 @@
 /**
  * Shared types, stop boundaries, and deterministic workspace helpers for the
- * AAMF v2 5-stage pipeline.
+ * AAMF 5-stage pipeline.
  *
  * @module pipeline/types
  */
@@ -10,20 +10,19 @@ import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'n
 import type {
   ArchitectureProposal,
   ProposalBoundaryReview,
-  SkeletonInventory,
   SourceIndexResult,
   SourceIndexService,
   TargetIndexService,
 } from '../analysis/index.js';
 import type {
+  AgentLauncher,
   ArchitectOutput,
   McpServerConfig,
-  V2AgentLauncher,
-  V2PromptAssembler,
+  PromptAssembler,
 } from '../agents/index.js';
 import type { LanguagePack } from '../languages/types.js';
 import type { Logger } from '../logging/logger.js';
-import type { V2ObservabilityReport, V2ProgressReporter } from '../observability/index.js';
+import type { ObservabilityReport, ProgressReporter } from '../observability/index.js';
 import {
   resolveSourceAssetRole,
   type AssuranceLevel,
@@ -99,9 +98,6 @@ export interface Stage2Output {
   readonly safePointCommit: string;
   readonly safePointTree: string;
   readonly plan: FrozenPlan;
-  readonly skeletonInventory: SkeletonInventory;
-  readonly skippedContracts: boolean;
-  readonly contractedUnitIds: readonly string[];
   readonly cacheKey?: string;
   readonly cacheSeedPromoted: boolean;
 }
@@ -130,7 +126,7 @@ export interface Stage4Output {
   readonly finalTree: string;
   readonly assuranceLevel: AssuranceLevel;
   readonly assuranceReasons: readonly string[];
-  readonly report: V2ObservabilityReport;
+  readonly report: ObservabilityReport;
   readonly reportJsonPath: string;
   readonly reportMarkdownPath: string;
   readonly stoppedAtVerified: boolean;
@@ -145,12 +141,12 @@ export interface PipelineContext {
   readonly sandbox: SandboxExecutor;
   readonly worktreePool: WorktreePool;
   readonly mergeQueue: MergeQueue;
-  readonly promptAssembler: V2PromptAssembler;
-  readonly launcher: V2AgentLauncher;
+  readonly promptAssembler: PromptAssembler;
+  readonly launcher: AgentLauncher;
   readonly languagePack: LanguagePack;
   readonly oracleRunner: OracleRunner;
   readonly obligationLedger: ObligationLedger;
-  readonly progress: V2ProgressReporter;
+  readonly progress: ProgressReporter;
   readonly logger: Logger;
   readonly targetIndex?: TargetIndexService;
   readonly sourceIndexService?: Pick<SourceIndexService, 'index'>;
@@ -176,7 +172,6 @@ export interface PipelineContext {
   charterMd?: string;
   boundaryReview?: ProposalBoundaryReview;
   frozenPlan?: FrozenPlan;
-  skeletonInventory?: SkeletonInventory;
   cacheKey?: string;
   stage0?: Stage0Output;
   stage1?: Stage1Output;

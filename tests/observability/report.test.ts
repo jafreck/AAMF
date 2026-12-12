@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RunLedger } from '../../src/workspace/index.js';
 import { ObligationLedger } from '../../src/verification/index.js';
-import { V2ProgressReporter, V2ReportGenerator } from '../../src/observability/index.js';
+import { ProgressReporter, ReportGenerator } from '../../src/observability/index.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'report-v2');
@@ -156,11 +156,11 @@ function seedLedgerWithGates(
   return ledger;
 }
 
-describe('observability/v2 (V2ProgressReporter & V2ReportGenerator)', () => {
+describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
   it('tracks live progress, cache hit rate, merge metrics, and writes progress.md + progress.json', async () => {
     const dir = await makeTempDir('progress');
     let clock = 1_700_000_000_000;
-    const progress = new V2ProgressReporter({
+    const progress = new ProgressReporter({
       projectName: 'demo-proj',
       runId: 'run-p1',
       now: () => clock,
@@ -248,7 +248,7 @@ describe('observability/v2 (V2ProgressReporter & V2ReportGenerator)', () => {
   it('classifies all 4 AssuranceLevels and explicitly reports unverified build profiles, cost, cache hit rate, and parallel width', async () => {
     const dir = await makeTempDir('reports');
     const treeOid = 'a'.repeat(40);
-    const generator = new V2ReportGenerator();
+    const generator = new ReportGenerator();
 
     // 1. differentially-verified
     const ledger1 = seedLedgerWithGates(join(dir, 'run1.db'), treeOid, { includeOperatorOracle: true });
@@ -391,7 +391,7 @@ describe('observability/v2 (V2ProgressReporter & V2ReportGenerator)', () => {
   it('handles ledger-only obligations, gitRepo tip fallback, empty sections, and progress failures/updates', async () => {
     const dir = await makeTempDir('edge-cases');
     let clock = 1_700_000_000_000;
-    const progress = new V2ProgressReporter({
+    const progress = new ProgressReporter({
       projectName: 'edge-proj',
       runId: 'run-edge',
       now: () => clock,
@@ -453,7 +453,7 @@ describe('observability/v2 (V2ProgressReporter & V2ReportGenerator)', () => {
       status: 'open',
     });
 
-    const generator = new V2ReportGenerator();
+    const generator = new ReportGenerator();
     try {
       const resWithGit = await generator.generate({
         projectName: 'edge-proj',

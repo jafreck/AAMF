@@ -1,5 +1,5 @@
 /**
- * Public entry point for AAMF v2 configuration, policy, source-scope, and
+ * Public entry point for AAMF configuration, policy, source-scope, and
  * cross-module domain contracts.
  *
  * @module spec
