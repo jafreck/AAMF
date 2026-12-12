@@ -1095,8 +1095,8 @@ export function renderMigrationVisualizerHtml(
     $('search-input').addEventListener('input', (ev) => { searchQuery = ev.target.value; applyHighlights(); });
     $('toggle-transitive').addEventListener('click', () => { hideTransitive = !hideTransitive; renderAll(false); });
     $('zoom-active').addEventListener('click', () => { focusActive(); });
-    $('zoom-in').addEventListener('click', () => { scale = Math.min(2.5, scale * 1.22); applyTransform(); });
-    $('zoom-out').addEventListener('click', () => { scale = Math.max(0.03, scale / 1.22); applyTransform(); });
+    $('zoom-in').addEventListener('click', () => { scale = Math.min(2.5, scale * 1.15); applyTransform(); });
+    $('zoom-out').addEventListener('click', () => { scale = Math.max(0.03, scale / 1.15); applyTransform(); });
     $('zoom-fit').addEventListener('click', () => { fitToView(); });
     $('zoom-reset').addEventListener('click', () => { scale = 1; panX = 16; panY = 16; applyTransform(); });
 
@@ -1128,7 +1128,23 @@ export function renderMigrationVisualizerHtml(
     });
     canvasWrap.addEventListener('wheel', (ev) => {
       ev.preventDefault();
-      const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 120 : 1;
+      const dx = ev.deltaX * unit;
+      const dy = ev.deltaY * unit;
+
+      if (!ev.ctrlKey && (ev.shiftKey || Math.abs(dx) > Math.abs(dy))) {
+        const panDx = ev.shiftKey && dx === 0 ? dy : dx;
+        const panDy = ev.shiftKey ? 0 : dy;
+        panX -= Math.max(-80, Math.min(80, panDx)) * 0.75;
+        panY -= Math.max(-80, Math.min(80, panDy)) * 0.75;
+        applyTransform();
+        return;
+      }
+
+      const clampedDy = Math.max(-50, Math.min(50, dy));
+      if (clampedDy === 0) return;
+      const sensitivity = ev.ctrlKey ? 0.0045 : 0.0015;
+      const factor = Math.exp(-clampedDy * sensitivity);
       const next = Math.max(0.03, Math.min(2.5, scale * factor));
       const rect = canvasWrap.getBoundingClientRect();
       const mx = ev.clientX - rect.left;
