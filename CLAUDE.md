@@ -79,7 +79,7 @@ AAMF supports three agent runtimes (`agents.runtime`):
 
 ### Prerequisites
 
-- Node.js 24 (pinned in `.nvmrc`, `engines.node: >=24.0.0`)
+- Node.js 26 (pinned in `.nvmrc`, `engines.node: >=26.0.0`)
 - Copilot CLI or Claude Code CLI on `PATH` (for live migrations; unit/integration tests run offline)
 
 ### Commands
@@ -122,6 +122,6 @@ npx aamf inspect [overview|safe-points|units|tasks|obligations|cost|failures] -c
 
 ## Troubleshooting
 
-- Native module failures after switching Node → rerun `npm install` on Node 24.
+- Native module failures after switching Node → rerun `npm install` on Node 26.
 - `npx aamf` not found → run `npm run build` first.
 - Agent invocations or confinement fail immediately → run `npx aamf preflight -c migration.config.json --skip-index` to verify confinement, Git, CLI, and toolchain readiness.

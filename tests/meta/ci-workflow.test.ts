@@ -41,15 +41,15 @@ describe('CI workflow (.github/workflows/ci.yml)', () => {
     expect(text).toMatch(/branches:\s*\[main\]/);
   });
 
-  it('should target Node.js 24.x in the build matrix', async () => {
+  it('should target Node.js 26.x in the build matrix', async () => {
     const text = await loadContent();
-    expect(text).toMatch(/node-version:\s*\[24\.x\]/);
-    expect(text).not.toMatch(/node-version:\s*\[.*(20|22)\.x/);
+    expect(text).toMatch(/node-version:\s*\[26\.x\]/);
+    expect(text).not.toMatch(/node-version:\s*\[.*(20|22|24)\.x/);
   });
 
-  it('should include Node.js 24.x in matrix', async () => {
+  it('should include Node.js 26.x in matrix', async () => {
     const text = await loadContent();
-    expect(text).toContain('24.x');
+    expect(text).toContain('26.x');
   });
 
   it('should cache node_modules', async () => {

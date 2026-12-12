@@ -35,9 +35,9 @@ describe('Release workflow (.github/workflows/release.yml)', () => {
     expect(text).not.toContain('branches:');
   });
 
-  it('should use Node.js 24.x', async () => {
+  it('should use Node.js 26.x', async () => {
     const text = await loadContent();
-    expect(text).toContain('24.x');
+    expect(text).toContain('26.x');
   });
 
   it('should cache node_modules', async () => {

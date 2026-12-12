@@ -61,7 +61,7 @@ Install the upstream platform prerequisites from the
 [runtime workflow guide](https://github.com/dotnet/runtime/blob/main/docs/workflow/README.md)
 and [CoreCLR build guide](https://github.com/dotnet/runtime/blob/main/docs/workflow/building/coreclr/README.md),
 including Clang, CMake, Ninja, and Python. Also install the Rust stable toolchain
-with rustfmt and Clippy, a Lore-compatible `scip-clang`, Node.js 24+, and an
+with rustfmt and Clippy, a Lore-compatible `scip-clang`, Node.js 26+, and an
 authenticated Copilot CLI with access to `gemini-4-neon` and long context.
 
 Generate a real native build and compilation database; do not fabricate compile
