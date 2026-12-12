@@ -128,6 +128,19 @@ export class V2ProgressReporter {
   setPlanSummary(plan: FrozenPlan): void {
     this.effectiveParallelWidth = plan.effectiveParallelWidth;
     this.serializationRatio = plan.serializationRatio;
+    const validUnitIds = new Set(plan.units.map((u) => u.id));
+    for (const id of [...this.unitNames.keys()]) {
+      if (!validUnitIds.has(id)) {
+        this.unitNames.delete(id);
+        this.unitStatuses.delete(id);
+      }
+    }
+    const validTaskIds = new Set(plan.tasks.map((t) => t.id));
+    for (const id of [...this.taskStatuses.keys()]) {
+      if (!validTaskIds.has(id)) {
+        this.taskStatuses.delete(id);
+      }
+    }
     for (const unit of plan.units) {
       this.unitNames.set(unit.id, unit.name);
       if (!this.unitStatuses.has(unit.id)) {
@@ -135,7 +148,8 @@ export class V2ProgressReporter {
       }
     }
     for (const task of plan.tasks) {
-      if (!this.taskStatuses.has(task.id)) {
+      const existing = this.taskStatuses.get(task.id);
+      if (!existing || existing.unitId !== task.unitId) {
         this.taskStatuses.set(task.id, { unitId: task.unitId, status: 'pending' });
       }
     }

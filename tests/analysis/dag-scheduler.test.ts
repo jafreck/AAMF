@@ -209,8 +209,12 @@ describe('analysis/dag-scheduler', () => {
       },
     });
 
-    // Verify expected node IDs and unit-gate dependencies
-    const u1GateNode = flow.nodes.find((n) => n.id === unitGateNodeId('u1'))!;
+    // Verify expected node IDs, unit-gate priority ordering ahead of task nodes, and dependencies
+    const u1GateIdx = flow.nodes.findIndex((n) => n.id === unitGateNodeId('u1'));
+    const firstTaskIdx = flow.nodes.findIndex((n) => n.id.startsWith('task:'));
+    expect(u1GateIdx).toBeGreaterThanOrEqual(0);
+    expect(u1GateIdx).toBeLessThan(firstTaskIdx);
+    const u1GateNode = flow.nodes[u1GateIdx]!;
     expect(u1GateNode.dependsOn).toEqual([taskNodeId('t1'), taskNodeId('t2'), taskNodeId('t3')]);
     const u2GateNode = flow.nodes.find((n) => n.id === unitGateNodeId('u2'))!;
     expect(u2GateNode.dependsOn).toEqual([taskNodeId('t4'), unitGateNodeId('u1')]);

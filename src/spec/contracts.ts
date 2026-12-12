@@ -120,8 +120,16 @@ export const TaskSpecSchema = z.object({
   name: z.string().min(1),
   description: z.string(),
   sourceFiles: z.array(z.string().min(1)),
+  sourceRanges: z.array(z.object({
+    filePath: z.string().min(1),
+    startLine: z.number().int().min(1),
+    endLine: z.number().int().min(1),
+  }).strict().refine((range) => range.endLine >= range.startLine, {
+    message: 'Source range endLine must be at least startLine',
+  })).optional(),
   symbolNames: z.array(z.string().min(1)),
   ownedPaths: z.array(z.string().min(1)),
+  facadeFiles: z.array(z.string().min(1)).optional(),
   dependsOn: z.array(z.string().min(1)),
   sequentialAfter: z.array(z.string().min(1)).optional(),
   difficulty: TaskDifficultySchema,

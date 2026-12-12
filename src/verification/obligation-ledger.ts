@@ -86,6 +86,18 @@ export class ObligationLedger {
     return this.seed(placeholders.map((p) => ({ ...p, kind: 'skeleton-placeholder' as const })));
   }
 
+  /** Remove all obligations of `kind` (e.g., retiring stale Stage 2 placeholders before re-freezing). */
+  clearByKind(kind: ObligationKind): number {
+    let removed = 0;
+    for (const [id, rec] of this.records) {
+      if (rec.kind === kind) {
+        this.records.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   get(id: string): ObligationRecord | undefined {
     const rec = this.records.get(id);
     return rec ? { ...rec } : undefined;

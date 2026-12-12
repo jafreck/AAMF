@@ -79,6 +79,11 @@ export interface TaskContextPacket {
   readonly referencedTypes: readonly ContextNeighborRef[];
   readonly buildProfileHints: readonly PreprocessorProfileHint[];
   readonly skeletonInterfaces: readonly SkeletonInterfaceRef[];
+  readonly outOfLineDeclarations?: readonly {
+    readonly symbolName: string;
+    readonly declarationFile: string;
+    readonly definitionFile: string;
+  }[];
 }
 
 interface DeclaredToken {
@@ -173,8 +178,9 @@ function sliceLines(content: string | undefined, startLine: number, endLine: num
 
 function buildSpans(
   filePath: string, symbols: readonly SymbolRow[], content: string | undefined, maxSnippetLines: number,
+  ranges?: TaskSpec['sourceRanges'],
 ): ContextSourceSpan[] {
-  if (symbols.length === 0) {
+  if (symbols.length === 0 && !ranges?.length) {
     const total = content ? content.split(/\r?\n/).length : 1;
     const sliced = sliceLines(content, 1, total, maxSnippetLines);
     return [{
@@ -184,8 +190,13 @@ function buildSpans(
     }];
   }
   const sorted = [...symbols].sort((a, b) => (a.start_line - b.start_line) || (a.end_line - b.end_line) || cmp(a.name, b.name));
-  const merged: Array<{ startLine: number; endLine: number; symbols: SymbolRow[] }> = [];
-  for (const s of sorted) {
+  const merged: Array<{ startLine: number; endLine: number; symbols: SymbolRow[] }> =
+    (ranges ?? []).map((range) => ({
+      startLine: range.startLine,
+      endLine: range.endLine,
+      symbols: sorted.filter((s) => s.start_line <= range.endLine && s.end_line >= range.startLine),
+    }));
+  for (const s of ranges?.length ? [] : sorted) {
     const endLine = Math.max(s.start_line, s.end_line);
     const prev = merged[merged.length - 1];
     if (prev && s.start_line <= prev.endLine + 1) { prev.endLine = Math.max(prev.endLine, endLine); prev.symbols.push(s); }
@@ -232,7 +243,18 @@ export function sliceTaskContext(
   ].map((p) => normalizeSourcePath(p)))].sort(cmp);
 
   const taskSymNames = new Set(task.symbolNames);
+  const rangesByFile = new Map<string, NonNullable<TaskSpec['sourceRanges']>>();
+  for (const range of task.sourceRanges ?? []) {
+    const file = normalizeSourcePath(range.filePath);
+    const ranges = rangesByFile.get(file) ?? [];
+    ranges.push(range);
+    rangesByFile.set(file, ranges);
+  }
+  const includesLine = (file: string, line: number): boolean =>
+    !rangesByFile.has(file)
+    || rangesByFile.get(file)!.some((range) => range.startLine <= line && range.endLine >= line);
   const taskSymIds = new Set<number>();
+  const declarations: NonNullable<TaskContextPacket['outOfLineDeclarations']>[number][] = [];
   const sourceSpans: ContextSourceSpan[] = [];
   const buildProfileHints: PreprocessorProfileHint[] = [];
   const declaredProfiles = extractDeclaredTokens(options.buildProfiles ?? options.spec?.source.buildProfiles);
@@ -240,11 +262,22 @@ export function sliceTaskContext(
   for (const fp of pinnedSourcePaths) {
     const fileSyms = graph.symbolsByFile.get(fp) ?? [];
     const matched = taskSymNames.size > 0 ? fileSyms.filter((s) => taskSymNames.has(s.name)) : fileSyms;
-    const assigned = matched.length > 0 ? matched : fileSyms;
+    const ranges = rangesByFile.get(fp);
+    const assigned = (matched.length > 0 ? matched : fileSyms).filter((s) =>
+      !ranges || ranges.some((range) => s.start_line <= range.endLine && s.end_line >= range.startLine),
+    );
     for (const s of assigned) taskSymIds.add(s.id);
+    for (const s of assigned) {
+      if (!s.definition_path) continue;
+      const definitionFile = normalizeSourcePath(s.definition_path, options.sourceRoot ?? graph.rootDir);
+      if (definitionFile !== fp && graph.fileByPath.has(definitionFile)
+        && !pinnedSourcePaths.includes(definitionFile)) {
+        declarations.push({ symbolName: s.name, declarationFile: fp, definitionFile });
+      }
+    }
 
     const content = readText(fp);
-    sourceSpans.push(...buildSpans(fp, assigned, content, maxSnippetLines));
+    sourceSpans.push(...buildSpans(fp, assigned, content, maxSnippetLines, ranges));
     if (content !== undefined && declaredProfiles.length > 0) {
       buildProfileHints.push(...extractPreprocessorHints(fp, content, declaredProfiles));
     }
@@ -277,7 +310,7 @@ export function sliceTaskContext(
 
   for (const e of graph.callEdges) {
     if (e.callee_id === null) continue;
-    const callerIn = taskSymIds.has(e.caller_id);
+    const callerIn = taskSymIds.has(e.caller_id) && includesLine(e.caller_file_path, e.call_line);
     const calleeIn = taskSymIds.has(e.callee_id);
     if (calleeIn && !callerIn) {
       const sym = graph.symbolById.get(e.caller_id);
@@ -293,13 +326,14 @@ export function sliceTaskContext(
     if (r.type_id === null || taskSymIds.has(r.type_id)) continue;
     const fromTask = (r.symbol_id !== null && taskSymIds.has(r.symbol_id))
       || (r.symbol_id === null && r.symbol_file_path !== null && pinnedSourceSet.has(r.symbol_file_path));
-    if (!fromTask) continue;
+    if (!fromTask || !includesLine(r.symbol_file_path ?? '', r.ref_line)) continue;
     const sym = graph.symbolById.get(r.type_id);
     addNeighbor(typesMap, 'type', r.type_name, r.type_kind ?? sym?.kind ?? 'type', r.type_file_path ?? sym?.file_path ?? '', sym?.start_line ?? r.ref_line, sym, r.ref_kind);
   }
   for (const r of graph.relationships) {
     if (r.source_symbol_id === null || r.target_symbol_id === null) continue;
     if (!taskSymIds.has(r.source_symbol_id) || taskSymIds.has(r.target_symbol_id)) continue;
+    if (r.line !== null && !includesLine(graph.symbolById.get(r.source_symbol_id)?.file_path ?? '', r.line)) continue;
     const sym = graph.symbolById.get(r.target_symbol_id);
     addNeighbor(typesMap, 'type', r.target_symbol_name, r.target_kind ?? sym?.kind ?? 'type', r.target_file_path ?? sym?.file_path ?? '', sym?.start_line ?? r.line ?? 1, sym, r.relationship_type);
   }
@@ -332,6 +366,7 @@ export function sliceTaskContext(
     referencedTypes: mutableTypes,
     buildProfileHints: mutableHints,
     skeletonInterfaces: mutableSkeletons,
+    ...(declarations.length > 0 ? { outOfLineDeclarations: declarations } : {}),
   });
 
   // Step 1: Progressively truncate or drop source snippets while keeping line ranges and signatures.
@@ -352,7 +387,7 @@ export function sliceTaskContext(
   }
 
   // Step 2: Drop trailing non-pinned items if still over budget.
-  for (const queue of [mutableCallers, mutableCallees, mutableTypes, mutableHints, mutableSkeletons, mutableSpans] as unknown[][]) {
+  for (const queue of [mutableCallers, mutableCallees, mutableTypes, mutableHints, mutableSkeletons, mutableSpans, declarations] as unknown[][]) {
     while (queue.length > 0 && byteSize(makePacket(maxBytes)) > maxBytes) {
       truncated = true;
       queue.pop();

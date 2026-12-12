@@ -577,12 +577,22 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
           const unitId = req.unitId!;
           const skelPath = `crates/${unitId}/src/contract.rs`;
           await writeTargetFile(req.cwd, skelPath, `// compiled boundary contract for ${unitId}\n`);
+          const tasksMatch = /### Provisional Unit Tasks \(Authoritative Ownership Mapping Required\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(req.prompt);
+          const provisional = tasksMatch
+            ? (JSON.parse(tasksMatch[1]!) as Array<{ taskId: string; suggestedOwnedPaths: string[] }>)
+            : [];
           return {
             json: {
               status: 'completed',
               summary: `Skeleton ${unitId}`,
               unitId,
               skeletonFiles: [skelPath],
+              facadeFiles: [skelPath],
+              taskTargetMappings: provisional.map((t) => ({
+                taskId: t.taskId,
+                ownedPaths: t.suggestedOwnedPaths,
+                facadeFiles: [skelPath],
+              })),
               placeholders: [],
               exportedSymbols: [],
             },

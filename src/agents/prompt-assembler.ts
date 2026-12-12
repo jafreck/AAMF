@@ -315,11 +315,20 @@ function compileTaskContextSection(packet: TaskContextPacket): string | undefine
     if (t.sourceFiles.length > 0) {
       lines.push(`- **Source Files**: ${t.sourceFiles.map((f) => `\`${f}\``).join(', ')}`);
     }
+    if (t.sourceRanges?.length) {
+      lines.push('- **Assigned Source Ranges** (inclusive; implement only these parts of shared symbols):');
+      for (const range of t.sourceRanges) {
+        lines.push(`  - \`${range.filePath}\`: lines ${range.startLine}..${range.endLine}`);
+      }
+    }
     if (t.symbolNames.length > 0) {
       lines.push(`- **Symbols**: ${t.symbolNames.map((s) => `\`${s}\``).join(', ')}`);
     }
     if (t.ownedPaths.length > 0) {
       lines.push(`- **Owned Target Paths**: ${t.ownedPaths.map((p) => `\`${p}\``).join(', ')}`);
+    }
+    if (t.facadeFiles && t.facadeFiles.length > 0) {
+      lines.push(`- **Read-Only Facade Files**: ${t.facadeFiles.map((p) => `\`${p}\``).join(', ')}`);
     }
     if (t.dependsOn.length > 0) {
       lines.push(`- **Depends On**: ${t.dependsOn.map((d) => `\`${d}\``).join(', ')}`);
@@ -492,7 +501,7 @@ export class V2PromptAssembler {
     return entry;
   }
 
-  /** Pre-compile and cache a Layer 2 unit prefix for `unitId`. */
+  /** Pre-compile and cache a Layer 2 unit prefix for `unitId` (invalidating stale per-role entries). */
   registerUnitPrefix(unitId: string, unit: UnitPrefixInput): CachedLayer {
     const fingerprint = computeUnitFingerprint(unit);
     const existing = this.layer2ByUnit.get(unitId);
@@ -501,6 +510,12 @@ export class V2PromptAssembler {
     }
     const layer = compileLayer2(unit);
     this.layer2ByUnit.set(unitId, { fingerprint, layer });
+    const suffix = `\0${unitId}`;
+    for (const key of [...this.layer2ByRoleUnit.keys()]) {
+      if (key.endsWith(suffix)) {
+        this.layer2ByRoleUnit.delete(key);
+      }
+    }
     return layer;
   }
 

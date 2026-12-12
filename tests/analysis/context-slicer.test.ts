@@ -179,6 +179,53 @@ describe('analysis/context-slicer', () => {
     ]);
   });
 
+  it('identifies out-of-line declarations from SCIP provenance without confusing assigned definitions', () => {
+    const symbolsByFile = new Map(graph.symbolsByFile);
+    symbolsByFile.set('src/codec.c', symbolsByFile.get('src/codec.c')!.map((s) => ({
+      ...s, definition_path: '/src/src/bitstream.c',
+    })));
+    const declarationGraph = { ...graph, symbolsByFile };
+    const packet = sliceTaskContext(task, declarationGraph, { sourceRoot: '/src' });
+    expect(packet.outOfLineDeclarations).toEqual([{
+      symbolName: 'encode_block', declarationFile: 'src/codec.c', definitionFile: 'src/bitstream.c',
+    }]);
+    expect(sliceTaskContext({
+      ...task, sourceFiles: ['src/codec.c', 'src/bitstream.c'],
+    }, declarationGraph, { sourceRoot: '/src' }).outOfLineDeclarations).toBeUndefined();
+    expect(sliceTaskContext(task, graph, { sourceRoot: '/src' }).outOfLineDeclarations).toBeUndefined();
+  });
+
+  it('pins partial-function source ranges and excludes sibling calls and type references', () => {
+    const text = Array.from({ length: 20 }, (_, i) => `source line ${i + 1}`).join('\n');
+    const early = sliceTaskContext({
+      ...task,
+      sourceRanges: [{ filePath: 'src/codec.c', startLine: 1, endLine: 10 }],
+    }, graph, { readFileText: () => text });
+    const late = sliceTaskContext({
+      ...task,
+      sourceRanges: [{ filePath: 'src/codec.c', startLine: 11, endLine: 20 }],
+    }, graph, { readFileText: () => text });
+
+    expect(early.sourceSpans).toMatchObject([{ startLine: 1, endLine: 10 }]);
+    expect(late.sourceSpans).toMatchObject([{ startLine: 11, endLine: 20 }]);
+    expect(early.sourceSpans[0]!.snippet).toBe(text.split('\n').slice(0, 10).join('\n'));
+    expect(late.sourceSpans[0]!.snippet).toBe(text.split('\n').slice(10).join('\n'));
+    expect(early.oneHopCallees).toEqual([]);
+    expect(late.oneHopCallees.map((s) => s.symbolName)).toEqual(['bit_write']);
+    expect(early.referencedTypes.map((s) => s.symbolName)).toEqual(['Frame']);
+    expect(late.referencedTypes).toEqual([]);
+
+    const declarations = sliceTaskContext({
+      ...task,
+      symbolNames: [],
+      sourceRanges: [{ filePath: 'src/codec.c', startLine: 21, endLine: 25 }],
+    }, graph, { readFileText: () => text + '\n' + Array(5).fill('declaration').join('\n') });
+    expect(declarations.sourceSpans).toMatchObject([{
+      startLine: 21, endLine: 25, symbolNames: [], snippet: Array(5).fill('declaration').join('\n'),
+    }]);
+    expect(declarations.oneHopCallees).toEqual([]);
+  });
+
   it('strictly enforces maxBytes budget with truncation markers while preserving pinned paths', () => {
     const hugeSource = Array.from({ length: 200 }, (_, i) => `  int v_${i} = ${i} * 123456789; // line ${i + 1}`).join('\n');
 

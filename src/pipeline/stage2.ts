@@ -15,35 +15,42 @@ import { join } from 'node:path';
 import { defineFlow, FlowRunner, step } from '@cadre-dev/framework/flow';
 import pLimit from 'p-limit';
 import {
-  computeOversizedUnitSccs,
   freezeExecutablePlan,
   normalizeSourcePath,
+  planProvisionalTasks,
   sliceUnitBoundaryContext,
+  validateUnitContractOwnership,
   type ArchitectureProposal,
+  type ContractOwnershipViolation,
   type OversizedSccCut,
   type ProposedUnit,
+  type ProvisionalTaskSummary,
   type SkeletonInventory,
   type SkeletonPlaceholder,
+  type SkeletonTaskMapping,
   type SubmoduleSplit,
 } from '../analysis/index.js';
+import type { ContractDesignerOutput } from '../agents/index.js';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { ScaffoldResult } from '../languages/types.js';
 import { buildDiagnosticPack, createCommandGate, GateRunner, bindGate } from '../verification/index.js';
 import { computeCacheSeedKey, hashLockfiles } from '../workspace/index.js';
 import { ensureDir, fileExists, readJson, writeJson } from '../util/fs.js';
-import type { PipelineContext, Stage2Output } from './types.js';
+import { materializeDeclaredAssets, type PipelineContext, type Stage2Output } from './types.js';
+
+interface Stage2UnitProgress {
+  readonly skeletonFiles: readonly string[];
+  readonly placeholders: readonly SkeletonPlaceholder[];
+  readonly sourceFileMappings?: Readonly<Record<string, string>>;
+  readonly taskTargetMappings?: readonly SkeletonTaskMapping[];
+  readonly facadeFiles?: readonly string[];
+}
 
 interface Stage2ProgressSnapshot {
   readonly generation: number;
   readonly runPlanHash: string;
   readonly currentTreeOid: string;
-  readonly units: Record<
-    string,
-    {
-      readonly skeletonFiles: readonly string[];
-      readonly placeholders: readonly SkeletonPlaceholder[];
-    }
-  >;
+  readonly units: Record<string, Stage2UnitProgress>;
 }
 
 const TRIVIAL_MAX_SOURCE_FILES = 5;
@@ -182,6 +189,29 @@ function collectUnitSubmoduleSplits(
   return Object.keys(matched).length > 0 ? matched : undefined;
 }
 
+function formatProvisionalUnitTasksSection(tasks: readonly ProvisionalTaskSummary[]): string {
+  const summary = tasks.map((t) => ({
+    taskId: t.id,
+    name: t.name,
+    sourceFiles: t.sourceFiles,
+    ...(t.sourceRanges ? { sourceRanges: t.sourceRanges } : {}),
+    symbolNames: t.symbolNames.slice(0, 25),
+    ...(t.symbolNames.length > 25 ? { totalSymbols: t.symbolNames.length } : {}),
+    estimatedLines: t.estimatedLines,
+    suggestedOwnedPaths: t.suggestedOwnedPaths,
+    ...(t.dependsOn.length > 0 ? { dependsOn: t.dependsOn } : {}),
+    ...(t.deferredCycleDeps && t.deferredCycleDeps.length > 0 ? { deferredCycleDeps: t.deferredCycleDeps } : {}),
+    ...(t.sameLevelPeers.length > 0 ? { sameLevelPeers: t.sameLevelPeers } : {}),
+  }));
+  return [
+    'Map EVERY provisional task below via `taskTargetMappings` (`{ taskId, ownedPaths, facadeFiles }`) inside this unit\'s target directory. Assign disjoint `ownedPaths` to `sameLevelPeers` so Stage 3 can run them concurrently. List any placeholder-free shared contract/type modules in `facadeFiles`. Never place `placeholders` in protected manifests, unit root barrels, or unit-level read-only `facadeFiles` — every placeholder must reside in a file listed in some task\'s `ownedPaths`.',
+    '',
+    '```json',
+    JSON.stringify(summary, null, 2),
+    '```',
+  ].join('\n');
+}
+
 /**
  * Execute Stage 2:
  * 1. Scaffolds target manifests & buildable baseline using `LanguagePack.scaffold`.
@@ -208,12 +238,27 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
 
   const unitFiles: Record<string, string[]> = {};
   const placeholders: SkeletonPlaceholder[] = [];
+  const sourceFileMappings: Record<string, string> = {};
+  const taskTargetMappings: Record<string, SkeletonTaskMapping> = {};
+  const unitFacadeFiles: Record<string, string[]> = {};
+  const progressUnits: Record<string, Stage2UnitProgress> = {};
   const completedUnitIds = new Set<string>();
   let currentTreeOid = baseTreeOid;
   let skeletonTreeOid: string;
   let cacheKey: string | undefined;
   let cacheSeedPromoted = false;
   let skippedContracts = false;
+
+  const provisionalPlan = planProvisionalTasks(
+    ctx.proposal,
+    ctx.sourceIndex.graph,
+    ctx.spec,
+    {
+      maxLinesPerTask: ctx.spec.pipeline.maxLinesPerTask,
+      coalesceSmallTasks: ctx.spec.pipeline.coalesceSmallTasks,
+    },
+  );
+  const provisionalUnitById = new Map(provisionalPlan.units.map((u) => [u.id, u]));
 
   const planDir = join(ctx.stateDir, 'plan');
   const stage2ProgressPath = join(planDir, 'stage2-progress.json');
@@ -229,13 +274,49 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
         && saved.currentTreeOid
       ) {
         // Verify saved Git tree is still readable before trusting it
-        await ctx.gitRepo.readTreeEntries(saved.currentTreeOid);
+        const savedTreeEntries = await ctx.gitRepo.readTreeEntries(saved.currentTreeOid);
+        const existingSavedFiles = new Set(
+          [...savedTreeEntries.keys()].map((p) => normalizeSourcePath(p)),
+        );
         currentTreeOid = saved.currentTreeOid;
         for (const [uid, entry] of Object.entries(saved.units)) {
+          const provUnit = provisionalUnitById.get(uid);
+          const provTasks = provisionalPlan.tasksByUnit.get(uid) ?? [];
+          if (provUnit) {
+            const ownershipCheck = validateUnitContractOwnership({
+              unit: provUnit,
+              provisionalTasks: provTasks,
+              contractOutput: {
+                skeletonFiles: entry.skeletonFiles,
+                placeholders: entry.placeholders,
+                sourceFileMappings: entry.sourceFileMappings,
+                taskTargetMappings: entry.taskTargetMappings,
+                facadeFiles: entry.facadeFiles,
+              },
+              languagePack: ctx.languagePack,
+              existingFiles: existingSavedFiles,
+            });
+            if (!ownershipCheck.valid) {
+              ctx.logger.warn(
+                `Stage 2 ignoring incomplete/invalid resumed progress for unit "${uid}" (${ownershipCheck.violations.length} ownership violation(s)); will re-run contract-designer`,
+              );
+              continue;
+            }
+          }
           unitFiles[uid] = [...entry.skeletonFiles];
           for (const p of entry.placeholders) {
             placeholders.push(p);
           }
+          for (const [src, dst] of Object.entries(entry.sourceFileMappings ?? {})) {
+            sourceFileMappings[normalizeSourcePath(src)] = normalizeSourcePath(dst);
+          }
+          for (const mapping of entry.taskTargetMappings ?? []) {
+            taskTargetMappings[mapping.taskId] = mapping;
+          }
+          if (entry.facadeFiles && entry.facadeFiles.length > 0) {
+            unitFacadeFiles[uid] = [...entry.facadeFiles];
+          }
+          progressUnits[uid] = entry;
           completedUnitIds.add(uid);
         }
         resumedFromStage2Progress = true;
@@ -277,6 +358,17 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
           ctx.logger,
         );
       }
+      const materializedAssets = await materializeDeclaredAssets(
+        ctx.spec.source.path,
+        ctx.spec.source.assets,
+        scaffoldLease.path,
+        ctx.logger,
+      );
+      if (materializedAssets.length > 0) {
+        ctx.logger.info(
+          `Stage 2 materialized ${materializedAssets.length} declared source asset(s): ${materializedAssets.join(', ')}`,
+        );
+      }
       currentTreeOid = await ctx.gitRepo.writeTreeFromDir(scaffoldLease.path, ctx.excludeMatcher);
     } finally {
       await scaffoldLease.release();
@@ -296,26 +388,10 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
   } else {
     const orderedUnits = orderUnitsTopologically(ctx.proposal.units);
     const unitIdSet = new Set(orderedUnits.map((u) => u.id));
-    const splitFiles = new Set(
-      Object.keys(ctx.proposal.submoduleSplits ?? {}).map((f) => normalizeSourcePath(f)),
-    );
-    const oversizedSccs = computeOversizedUnitSccs(
-      ctx.proposal.units,
-      ctx.sourceIndex.graph,
-      ctx.spec.pipeline.maxLinesPerTask,
-      undefined,
-      splitFiles,
-    );
+    const oversizedSccs = provisionalPlan.oversizedSccs;
     const mergeLock = pLimit(1);
-    const maxUnitAttempts = Math.max(2, 1 + ctx.spec.verification.maxUnitRetries);
+    const maxUnitAttempts = Math.max(3, 1 + ctx.spec.verification.maxUnitRetries);
     let completedUnits = completedUnitIds.size;
-    const progressUnits: Stage2ProgressSnapshot['units'] = {};
-    for (const uid of completedUnitIds) {
-      progressUnits[uid] = {
-        skeletonFiles: [...(unitFiles[uid] ?? [])],
-        placeholders: placeholders.filter((p) => p.unitId === uid),
-      };
-    }
 
     ctx.logger.info(
       `Stage 2 launching contract-designer DAG for ${orderedUnits.length} unit(s) (${completedUnits} already done, concurrency=${ctx.spec.agents.concurrency})`,
@@ -345,17 +421,11 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
             await ctx.gitRepo.materializeTreeToDir(unitBaseTreeOid, unitLease.path);
 
             let lastError = 'unknown error';
-            let successOutput:
-              | {
-                  readonly skeletonFiles: readonly string[];
-                  readonly placeholders: readonly {
-                    readonly filePath: string;
-                    readonly symbol: string;
-                    readonly description: string;
-                  }[];
-                }
-              | undefined;
+            let lastOwnershipViolations: readonly ContractOwnershipViolation[] = [];
+            let successOutput: ContractDesignerOutput | undefined;
+            let successTreeOid: string | undefined;
 
+            const unitProvisionalTasks = provisionalPlan.tasksByUnit.get(unit.id) ?? [];
             const unitSccCuts = oversizedSccs.cutsByUnit.get(unit.id);
             const unitSplits = collectUnitSubmoduleSplits(unit, ctx.proposal?.submoduleSplits);
             const upstreamSkeletons: Record<string, string> = {};
@@ -381,6 +451,12 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
             const contractExtraSections: Record<string, string> = {
               'Unit Specification': JSON.stringify(unit, null, 2),
               'Concurrency Boundary': `Write ONLY inside \`${unit.targetPath}\`. Do not modify sibling unit crates or root workspace manifests; prerequisite crates are already present read-only in the workspace.`,
+              ...(unitProvisionalTasks.length > 0
+                ? {
+                    'Provisional Unit Tasks (Authoritative Ownership Mapping Required)':
+                      formatProvisionalUnitTasksSection(unitProvisionalTasks),
+                  }
+                : {}),
               ...(hasBoundaryContext
                 ? { 'Pre-Sliced Cross-Unit Boundary Context ($0 Lore)': JSON.stringify(boundaryPacket, null, 2) }
                 : {}),
@@ -408,15 +484,28 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
                   ? {
                       diagnosticPack: {
                         attempt: attempt - 1,
-                        reason: `Previous contract-designer attempt failed (${lastError}). Inspect any files already created in \`${unit.targetPath}\`, finish any missing skeleton files, and end your response with a valid fenced \`aamf-json\` block.`,
-                        findings: [
-                          {
-                            id: `stage2:${unit.id}:retry:${attempt}`,
-                            severity: 'critical' as const,
-                            category: 'contract-designer-output',
-                            message: lastError,
-                          },
-                        ],
+                        reason:
+                          lastOwnershipViolations.length > 0
+                            ? `Previous contract-designer output failed deterministic task/placeholder ownership validation. Fix the ownership mappings, facadeFiles, or placeholder locations below inside \`${unit.targetPath}\` and end your response with a valid fenced \`aamf-json\` block.`
+                            : `Previous contract-designer attempt failed (${lastError}). Inspect any files already created in \`${unit.targetPath}\`, finish any missing skeleton files, and end your response with a valid fenced \`aamf-json\` block.`,
+                        ...(lastOwnershipViolations.length > 0 ? { commandOutput: lastError } : {}),
+                        findings:
+                          lastOwnershipViolations.length > 0
+                            ? lastOwnershipViolations.map((v, idx) => ({
+                                id: `stage2:${unit.id}:${v.code}:${idx}`,
+                                severity: 'critical' as const,
+                                category: v.code,
+                                message: v.message,
+                                ...(v.filePath ? { filePath: v.filePath } : {}),
+                              }))
+                            : [
+                                {
+                                  id: `stage2:${unit.id}:retry:${attempt}`,
+                                  severity: 'critical' as const,
+                                  category: 'contract-designer-output',
+                                  message: lastError,
+                                },
+                              ],
                       },
                     }
                   : {}),
@@ -438,10 +527,37 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
               });
 
               if (res.ok) {
-                successOutput = res.output;
-                break;
+                const candidateTreeOid = await ctx.gitRepo.writeTreeFromDir(
+                  unitLease.path,
+                  ctx.excludeMatcher,
+                );
+                const candidateEntries = await ctx.gitRepo.readTreeEntries(candidateTreeOid);
+                const existingFiles = new Set(
+                  [...candidateEntries.keys()].map((p) => normalizeSourcePath(p)),
+                );
+                const ownershipCheck = validateUnitContractOwnership({
+                  unit: provisionalUnitById.get(unit.id) ?? unit,
+                  provisionalTasks: unitProvisionalTasks,
+                  contractOutput: res.output,
+                  languagePack: ctx.languagePack,
+                  existingFiles,
+                });
+                if (ownershipCheck.valid) {
+                  successOutput = res.output;
+                  successTreeOid = candidateTreeOid;
+                  break;
+                }
+                lastError = ownershipCheck.summary;
+                lastOwnershipViolations = ownershipCheck.violations;
+                if (attempt < maxUnitAttempts) {
+                  ctx.logger.warn(
+                    `Stage 2 contract-designer unit "${unit.id}" failed ownership validation on attempt ${attempt}/${maxUnitAttempts} (${ownershipCheck.violations.length} violation(s)); retrying in same worktree`,
+                  );
+                }
+                continue;
               }
               lastError = res.error;
+              lastOwnershipViolations = [];
               if (attempt < maxUnitAttempts) {
                 ctx.logger.warn(
                   `Stage 2 contract-designer unit "${unit.id}" failed attempt ${attempt}/${maxUnitAttempts} (${lastError}); retrying in same worktree`,
@@ -449,16 +565,13 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
               }
             }
 
-            if (!successOutput) {
+            if (!successOutput || !successTreeOid) {
               throw new Error(
                 `Stage 2 contract-designer failed for unit "${unit.id}" after ${maxUnitAttempts} attempt(s): ${lastError}`,
               );
             }
 
-            const unitResultTreeOid = await ctx.gitRepo.writeTreeFromDir(
-              unitLease.path,
-              ctx.excludeMatcher,
-            );
+            const unitResultTreeOid = successTreeOid;
             const unitDiffs = await ctx.gitRepo.diffTrees(unitBaseTreeOid, unitResultTreeOid);
 
             await mergeLock(async () => {
@@ -496,15 +609,46 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
               currentTreeOid = await ctx.gitRepo.buildTreeFromEntries(latestEntries);
               const unitPlaceholders: SkeletonPlaceholder[] = successOutput.placeholders.map((p) => ({
                 unitId: unit.id,
-                filePath: p.filePath,
+                filePath: normalizeSourcePath(p.filePath),
                 symbolName: p.symbol,
                 description: p.description,
+                ...(p.ownerTaskId ? { ownerTaskId: p.ownerTaskId } : {}),
               }));
-              unitFiles[unit.id] = [...successOutput.skeletonFiles];
+              const normalizedSkelFiles = [...new Set(successOutput.skeletonFiles.map((f) => normalizeSourcePath(f)))];
+              const normalizedTaskMappings: SkeletonTaskMapping[] = (successOutput.taskTargetMappings ?? []).map((m) => ({
+                taskId: m.taskId,
+                ownedPaths: [...new Set(m.ownedPaths.map((p) => normalizeSourcePath(p)))],
+                ...(m.facadeFiles && m.facadeFiles.length > 0
+                  ? { facadeFiles: [...new Set(m.facadeFiles.map((f) => normalizeSourcePath(f)))] }
+                  : {}),
+              }));
+              const normalizedUnitSourceMappings: Record<string, string> = {};
+              for (const [src, dst] of Object.entries(successOutput.sourceFileMappings ?? {})) {
+                const nSrc = normalizeSourcePath(src);
+                const nDst = normalizeSourcePath(dst);
+                normalizedUnitSourceMappings[nSrc] = nDst;
+                sourceFileMappings[nSrc] = nDst;
+              }
+              const normalizedUnitFacades = [...new Set((successOutput.facadeFiles ?? []).map((f) => normalizeSourcePath(f)))];
+
+              unitFiles[unit.id] = normalizedSkelFiles;
               placeholders.push(...unitPlaceholders);
+              for (const mapping of normalizedTaskMappings) {
+                taskTargetMappings[mapping.taskId] = mapping;
+              }
+              if (normalizedUnitFacades.length > 0) {
+                unitFacadeFiles[unit.id] = normalizedUnitFacades;
+              }
               progressUnits[unit.id] = {
-                skeletonFiles: [...successOutput.skeletonFiles],
+                skeletonFiles: normalizedSkelFiles,
                 placeholders: unitPlaceholders,
+                ...(Object.keys(normalizedUnitSourceMappings).length > 0
+                  ? { sourceFileMappings: normalizedUnitSourceMappings }
+                  : {}),
+                ...(normalizedTaskMappings.length > 0
+                  ? { taskTargetMappings: normalizedTaskMappings }
+                  : {}),
+                ...(normalizedUnitFacades.length > 0 ? { facadeFiles: normalizedUnitFacades } : {}),
               };
               completedUnitIds.add(unit.id);
               completedUnits += 1;
@@ -624,7 +768,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
           diagnosticPack: {
             attempt,
             reason: 'Stage 2 composed workspace skeleton failed to compile. Fix cross-crate signature/manifest mismatches so the skeleton workspace compiles cleanly.',
-            commandOutput: pack.summary,
+            commandOutput: pack.commandOutput ?? pack.summary,
             findings: pack.findings.map((f) => ({
               id: f.id,
               severity: f.severity,
@@ -704,6 +848,9 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
   const skeletonInventory: SkeletonInventory = {
     unitFiles,
     placeholders,
+    ...(Object.keys(sourceFileMappings).length > 0 ? { sourceFileMappings } : {}),
+    ...(Object.keys(taskTargetMappings).length > 0 ? { taskTargetMappings } : {}),
+    ...(Object.keys(unitFacadeFiles).length > 0 ? { unitFacadeFiles } : {}),
   };
   const frozen = freezeExecutablePlan(
     ctx.proposal,
@@ -713,11 +860,14 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     {
       maxLinesPerTask: ctx.spec.pipeline.maxLinesPerTask,
       coalesceSmallTasks: ctx.spec.pipeline.coalesceSmallTasks,
+      requireExplicitContractOwnership: !skippedContracts,
     },
   );
 
   // Persist frozen units, tasks, and placeholder obligations into SQLite + ObligationLedger
+  // (retiring any stale skeleton-placeholder obligations from prior generations/plans).
   ctx.ledger.clearPlanProjections(generation);
+  ctx.obligationLedger.clearByKind('skeleton-placeholder');
   for (const unit of frozen.plan.units) {
     ctx.ledger.upsertUnit(generation, {
       unitId: unit.id,
@@ -736,16 +886,14 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     });
   }
   for (const ob of frozen.placeholderObligations) {
-    if (!ctx.obligationLedger.get(ob.id)) {
-      ctx.obligationLedger.seedPlaceholders([
-        {
-          id: ob.id,
-          subject: ob.subject,
-          ownerTaskId: ob.ownerTaskId,
-          unitId: ob.unitId,
-        },
-      ]);
-    }
+    ctx.obligationLedger.seedPlaceholders([
+      {
+        id: ob.id,
+        subject: ob.subject,
+        ownerTaskId: ob.ownerTaskId,
+        unitId: ob.unitId,
+      },
+    ]);
     ctx.ledger.upsertObligation(generation, ob);
   }
 

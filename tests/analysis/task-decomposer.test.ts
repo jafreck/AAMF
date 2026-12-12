@@ -5,13 +5,17 @@ import { randomUUID } from 'node:crypto';
 import { openDb, openReadOnly } from '@jafreck/lore';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 import {
+  ContractOwnershipValidationError,
   computeOversizedUnitSccs,
   extractSourceGraphSnapshot,
   freezeExecutablePlan,
+  planProvisionalTasks,
   validateArchitectureProposal,
+  validateUnitContractOwnership,
   type ArchitectureProposal,
   type SourceGraphSnapshot,
 } from '../../src/analysis/index.js';
+import { resolveLanguageMetadata } from '../../src/languages/metadata.js';
 
 function createSpec() {
   return parseMigrationSpec({
@@ -179,6 +183,56 @@ describe('analysis/task-decomposer', () => {
   });
 
   describe('Stage 2 freezeExecutablePlan', () => {
+    it.each([true, false])('keeps intra-function splits bounded and assigns outgoing calls by line (explicit symbols=%s)', (explicitSymbols) => {
+      const giant = graph.symbols.find((s) => s.name === 'engine_init')!;
+      const coreA = graph.symbols.find((s) => s.name === 'core_a')!;
+      const coreB = graph.symbols.find((s) => s.name === 'core_b')!;
+      const db = openDb(dbPath);
+      try {
+        db.prepare('UPDATE symbols SET end_line = 599 WHERE id = ?').run(giant.id);
+        const insert = db.prepare(
+          `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
+           VALUES (?, ?, ?, ?, ?, 'direct', 'scip_definition', 'baseline', 0)`,
+        );
+        insert.run(giant.id, giant.file_id, coreA.id, coreA.name, 49);
+        insert.run(giant.id, giant.file_id, coreB.id, coreB.name, 449);
+        graph = extractSourceGraphSnapshot(db, { branch: 'main' });
+      } finally {
+        db.close();
+      }
+      const proposal: ArchitectureProposal = {
+        units: [
+          { id: 'a', name: 'A', targetPath: 'crates/a', sourceFiles: ['src/core_a.c'], dependsOn: [] },
+          { id: 'b', name: 'B', targetPath: 'crates/b', sourceFiles: ['src/core_b.c'], dependsOn: [] },
+          { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/big_engine.c'], dependsOn: ['a', 'b'] },
+        ],
+        submoduleSplits: {
+          'src/big_engine.c': [0, 1, 2].map((i) => ({
+            targetPath: `crates/engine/src/family_${i}.rs`,
+            startLine: i * 200 + 1,
+            endLine: (i + 1) * 200,
+            ...(explicitSymbols ? { symbols: ['engine_init'] } : {}),
+          })),
+        },
+      };
+      const { plan } = freezeExecutablePlan(proposal, graph, createSpec(), { placeholders: [] }, {
+        maxLinesPerTask: 300,
+        coalesceSmallTasks: false,
+      });
+      const tasks = plan.tasks.filter((t) => t.unitId === 'engine');
+      expect(tasks.map((t) => t.estimatedLines)).toEqual([200, 200, 200]);
+      expect(tasks.map((t) => t.sourceRanges)).toEqual([
+        [{ filePath: 'src/big_engine.c', startLine: 1, endLine: 200 }],
+        [{ filePath: 'src/big_engine.c', startLine: 201, endLine: 400 }],
+        [{ filePath: 'src/big_engine.c', startLine: 401, endLine: 600 }],
+      ]);
+      expect(tasks.every((t) => t.symbolNames.includes('engine_init'))).toBe(true);
+      expect(tasks[0]!.dependsOn).toContain('a-t01');
+      expect(tasks[0]!.dependsOn).not.toContain('b-t01');
+      expect(tasks[2]!.dependsOn).toContain('b-t01');
+      expect(tasks[2]!.dependsOn).not.toContain('a-t01');
+    });
+
     it('projects disjoint ownedPaths for split files, registers placeholder obligations, and computes deterministic planHash', () => {
       const proposal: ArchitectureProposal = {
         units: [
@@ -576,6 +630,198 @@ describe('analysis/task-decomposer', () => {
       expect(apiTask.touchesPublicApi).toBe(true);
       expect(apiTask.difficulty).toBe('high');
       expect(apiTask.crossUnitFanOut).toBe(1);
+    });
+
+    it('folds SCIP declaration-only headers into their canonical definition chunk and keeps provisional IDs 1-to-1 with frozen IDs', () => {
+      const hdrDbPath = join(workDir, 'header-fold.db');
+      const db = openDb(hdrDbPath);
+      try {
+        db.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run('main', 0);
+        const insFile = db.prepare(
+          `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, 'main', 'c', 500, 'baseline', 0)`,
+        );
+        const fHdr = Number(insFile.run('ext/rtree/rtree.h').lastInsertRowid);
+        const fImpl = Number(insFile.run('ext/rtree/rtree.c').lastInsertRowid);
+        const fEngine = Number(insFile.run('src/engine.c').lastInsertRowid);
+
+        const insSym = db.prepare(
+          `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, definition_path, is_exported, layer, generation)
+           VALUES (?, ?, 'function', ?, ?, ?, ?, 1, 'baseline', 0)`,
+        );
+        // Header declares sqlite3RtreeInit whose canonical SCIP definition lives in ext/rtree/rtree.c
+        const sDecl = Number(insSym.run(fHdr, 'sqlite3RtreeInit', 25, 25, 'int sqlite3RtreeInit(void)', 'ext/rtree/rtree.c').lastInsertRowid);
+        // Large impl file splits across two chunks (maxLinesPerTask=300): part 1 has helpers, part 2 defines sqlite3RtreeInit
+        insSym.run(fImpl, 'rtree_helper', 1, 250, 'void rtree_helper(void)', 'ext/rtree/rtree.c');
+        insSym.run(fImpl, 'sqlite3RtreeInit', 251, 360, 'int sqlite3RtreeInit(void)', 'ext/rtree/rtree.c');
+        const sEngine = Number(insSym.run(fEngine, 'engine_boot', 1, 20, 'int engine_boot(void)', 'src/engine.c').lastInsertRowid);
+
+        // Engine calls the header declaration symbol ID directly
+        db.prepare(
+          `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
+           VALUES (?, ?, ?, 'sqlite3RtreeInit', 10, 'direct', 'scip_definition', 'baseline', 0)`,
+        ).run(sEngine, fEngine, sDecl);
+      } finally {
+        db.close();
+      }
+
+      const rdb = openReadOnly(hdrDbPath, { consumer: 'header-fold-test' });
+      const hdrGraph = extractSourceGraphSnapshot(rdb, { branch: 'main' });
+      rdb.close();
+
+      const proposal: ArchitectureProposal = {
+        units: [
+          { id: 'rtree', name: 'R-tree', targetPath: 'crates/rtree', sourceFiles: ['ext/rtree/rtree.h', 'ext/rtree/rtree.c'], dependsOn: [] },
+          { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: ['rtree'] },
+        ],
+      };
+
+      const provisional = planProvisionalTasks(proposal, hdrGraph, createSpec(), {
+        maxLinesPerTask: 300,
+        coalesceSmallTasks: false,
+      });
+      const rtreeProv = provisional.tasksByUnit.get('rtree')!;
+      // No spurious 1-line header task; rtree.h folds directly into the chunk defining sqlite3RtreeInit
+      expect(rtreeProv).toHaveLength(2);
+      const initProv = rtreeProv.find((t) => t.symbolNames.includes('sqlite3RtreeInit'))!;
+      expect(initProv.sourceFiles).toEqual(['ext/rtree/rtree.c', 'ext/rtree/rtree.h']);
+      expect(rtreeProv[0]!.sameLevelPeers).toEqual([rtreeProv[1]!.id]);
+
+      const frozen = freezeExecutablePlan(
+        proposal,
+        hdrGraph,
+        createSpec(),
+        {
+          unitFiles: {
+            rtree: ['crates/rtree/src/rtree/table.rs', 'crates/rtree/src/rtree.rs', 'crates/rtree/src/types.rs'],
+            engine: ['crates/engine/src/boot.rs'],
+          },
+          unitFacadeFiles: {
+            rtree: ['crates/rtree/src/types.rs'],
+          },
+          taskTargetMappings: {
+            [rtreeProv[0]!.id]: { taskId: rtreeProv[0]!.id, ownedPaths: ['crates/rtree/src/rtree/table.rs'], facadeFiles: ['crates/rtree/src/types.rs'] },
+            [initProv.id]: { taskId: initProv.id, ownedPaths: ['crates/rtree/src/rtree.rs'], facadeFiles: ['crates/rtree/src/types.rs'] },
+            'engine-t01': { taskId: 'engine-t01', ownedPaths: ['crates/engine/src/boot.rs'] },
+          },
+          placeholders: [
+            { unitId: 'rtree', filePath: 'crates/rtree/src/rtree.rs', symbolName: 'RtreeExtension::register', ownerTaskId: initProv.id },
+          ],
+        },
+        {
+          maxLinesPerTask: 300,
+          coalesceSmallTasks: false,
+          requireExplicitContractOwnership: true,
+        },
+      );
+
+      // Frozen IDs match provisional IDs 1-to-1 and inherit explicit ownedPaths + facadeFiles
+      expect(frozen.plan.tasks.map((t) => t.id)).toEqual(provisional.tasks.map((t) => t.id));
+      const frozenInit = frozen.plan.tasks.find((t) => t.id === initProv.id)!;
+      expect(frozenInit.ownedPaths).toEqual(['crates/rtree/src/rtree.rs']);
+      expect(frozenInit.facadeFiles).toEqual(['crates/rtree/src/types.rs']);
+      // Call edge targeting header symbol ID resolves cleanly to initProv
+      const engineTask = frozen.plan.tasks.find((t) => t.unitId === 'engine')!;
+      expect(engineTask.dependsOn).toContain(initProv.id);
+      // Placeholder obligation is assigned strictly to initProv
+      expect(frozen.placeholderObligations).toHaveLength(1);
+      expect(frozen.placeholderObligations[0]?.ownerTaskId).toBe(initProv.id);
+    });
+
+    it('rejects unmapped tasks, unowned skeleton files, barrel/facade placeholders, and impossible placeholder ownership', () => {
+      const rustPack = resolveLanguageMetadata('rust');
+      const unit = { id: 'rtree', targetPath: 'crates/rtree', sourceFiles: ['ext/rtree/rtree.c'] };
+      const provisionalTasks = [
+        {
+          id: 'rtree-t01',
+          unitId: 'rtree',
+          name: 'R-tree part 1',
+          sourceFiles: ['ext/rtree/rtree.c'],
+          symbolNames: ['rtree_helper'],
+          suggestedOwnedPaths: ['crates/rtree/src/rtree/part_01.rs'],
+          estimatedLines: 200,
+          dependsOn: [],
+          sameLevelPeers: ['rtree-t02'],
+        },
+        {
+          id: 'rtree-t02',
+          unitId: 'rtree',
+          name: 'R-tree part 2',
+          sourceFiles: ['ext/rtree/rtree.c'],
+          symbolNames: ['sqlite3RtreeInit'],
+          suggestedOwnedPaths: ['crates/rtree/src/rtree/part_02.rs'],
+          estimatedLines: 150,
+          dependsOn: [],
+          sameLevelPeers: ['rtree-t01'],
+        },
+      ];
+
+      const check = validateUnitContractOwnership({
+        unit,
+        provisionalTasks,
+        languagePack: rustPack,
+        existingFiles: new Set([
+          'crates/rtree/src/lib.rs',
+          'crates/rtree/src/types.rs',
+          'crates/rtree/src/orphan.rs',
+          'crates/rtree/src/table.rs',
+        ]),
+        contractOutput: {
+          skeletonFiles: [
+            'crates/rtree/src/lib.rs',
+            'crates/rtree/src/types.rs',
+            'crates/rtree/src/orphan.rs',
+            'crates/rtree/src/table.rs',
+          ],
+          facadeFiles: ['crates/rtree/src/types.rs', 'crates/rtree/src/missing_facade.rs'],
+          taskTargetMappings: [
+            // rtree-t01 maps to table.rs + overlaps own facade + tries to own barrel; rtree-t02 omitted!
+            {
+              taskId: 'rtree-t01',
+              ownedPaths: ['crates/rtree/src/table.rs', 'crates/rtree/src/lib.rs', 'crates/other/src/bad.rs'],
+              facadeFiles: ['crates/rtree/src/table.rs'],
+            },
+            { taskId: 'rtree-t99', ownedPaths: ['crates/rtree/src/table.rs'] },
+          ],
+          placeholders: [
+            { filePath: 'crates/rtree/src/lib.rs', symbol: 'barrel_fn' },
+            { filePath: 'crates/rtree/src/types.rs', symbol: 'facade_fn' },
+            { filePath: 'crates/rtree/src/ghost.rs', symbol: 'ghost_fn' },
+            { filePath: 'crates/rtree/src/table.rs', symbol: 'wrong_owner', ownerTaskId: 'rtree-t02' },
+          ],
+        },
+      });
+
+      expect(check.valid).toBe(false);
+      const codes = new Set(check.violations.map((v) => v.code));
+      expect(codes).toEqual(new Set([
+        'protected-barrel-path',
+        'path-outside-unit',
+        'facade-owned-overlap',
+        'unknown-task-mapping',
+        'missing-facade-file',
+        'unmapped-task',
+        'placeholder-in-protected-file',
+        'facade-with-placeholder',
+        'placeholder-unowned',
+        'placeholder-missing-file',
+        'placeholder-owner-mismatch',
+        'unowned-skeleton-file',
+      ]));
+
+      // freezeExecutablePlan NEVER silently falls back to unitTasks[0] for unowned placeholders
+      const proposal: ArchitectureProposal = {
+        units: [
+          { id: 'types', name: 'Types', targetPath: 'crates/types', sourceFiles: ['src/types.h'], dependsOn: [] },
+          { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core_a.c', 'src/core_b.c'], dependsOn: ['types'] },
+          { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/big_engine.c'], dependsOn: ['types'] },
+          { id: 'cli', name: 'CLI', targetPath: 'crates/cli', sourceFiles: ['src/cli.c'], dependsOn: ['core', 'engine'] },
+        ],
+      };
+      expect(() =>
+        freezeExecutablePlan(proposal, graph, createSpec(), {
+          placeholders: [{ unitId: 'engine', filePath: 'crates/engine/src/unowned.rs', symbolName: 'orphan_fn' }],
+        }),
+      ).toThrow(ContractOwnershipValidationError);
     });
   });
 });

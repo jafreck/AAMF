@@ -1002,11 +1002,12 @@ export class RunLedger {
     return row ? this.mapSafePoint(row) : undefined;
   }
 
-  /** Clear stale unit/task rows from prior generations before persisting a newly frozen plan. */
+  /** Clear stale unit/task/placeholder projections from prior generations before persisting a newly frozen plan. */
   clearPlanProjections(expectedGeneration: number): void {
     this.withImmediateTx(expectedGeneration, () => {
       this.db.prepare('DELETE FROM tasks').run();
       this.db.prepare('DELETE FROM units').run();
+      this.db.prepare(`DELETE FROM obligations WHERE kind = 'skeleton-placeholder'`).run();
     });
   }
 

@@ -120,7 +120,16 @@ describe('v2 roles, templates, and schemas', () => {
       );
       // Must instruct emitting aamf-json
       expect(content).toContain('aamf-json');
+      // Shared role templates must stay language-agnostic (language-specific hints belong in Language Packs)
+      expect(content, `${role}.md must remain language-agnostic`).not.toMatch(
+        /\b(?:Rust|safe-Rust|Cargo\.toml|src\/lib\.rs|src\/main\.rs|index\.ts|todo!\(\)|HashMap|Arc::|Box::|malloc|sizeof)\b/,
+      );
     }
+
+    const auditorTemplate = await readFile(resolveTemplatePath('auditor'), 'utf-8');
+    expect(auditorTemplate).toContain('close it as invalid');
+    expect(auditorTemplate).toContain('workspace-root non-code assets');
+    expect(auditorTemplate).toContain('internal buffer slack');
   });
 
   it.each(AGENT_ROLES)('renders a deterministic JSON Schema summary for %s', (role: AgentRole) => {
@@ -154,6 +163,11 @@ describe('v2 roles, templates, and schemas', () => {
         exports: ['pub use codec::decode_frame;'],
         manifestDeps: { crc32fast: '1.4' },
       },
+      contractAmendment: {
+        targetFiles: ['crates/core/src/seams.rs'],
+        reason: 'Need shared registry handle for dynamic lookup',
+        proposedChange: 'Expose weak registry accessor on Api facade',
+      },
     });
     expect(implParsed.success).toBe(true);
 
@@ -173,14 +187,24 @@ describe('v2 roles, templates, and schemas', () => {
       status: 'completed',
       summary: 'Created core unit boundary skeletons',
       unitId: 'core',
-      skeletonFiles: ['crates/core/src/codec.rs'],
-      outputFiles: ['crates/core/src/codec.rs'],
+      skeletonFiles: ['crates/core/src/codec.rs', 'crates/core/src/types.rs'],
+      outputFiles: ['crates/core/src/codec.rs', 'crates/core/src/types.rs'],
       exportedSymbols: ['decode_frame', 'CodecError'],
+      facadeFiles: ['crates/core/src/types.rs'],
+      sourceFileMappings: { 'src/codec.c': 'crates/core/src/codec.rs' },
+      taskTargetMappings: [
+        {
+          taskId: 'core-t01',
+          ownedPaths: ['crates/core/src/codec.rs'],
+          facadeFiles: ['crates/core/src/types.rs'],
+        },
+      ],
       placeholders: [
         {
           filePath: 'crates/core/src/codec.rs',
           symbol: 'decode_frame',
           description: 'Decode length-prefixed frame with CRC check',
+          ownerTaskId: 'core-t01',
         },
       ],
     });

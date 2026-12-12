@@ -15,10 +15,16 @@ import pLimit from 'p-limit';
 import { ensureDir } from '../util/fs.js';
 import {
   computeEffectiveParallelWidth,
+  normalizeSourcePath,
   runStage3Flow,
   sliceTaskContext,
 } from '../analysis/index.js';
-import type { DiagnosticPack as PromptDiagnosticPack } from '../agents/index.js';
+import {
+  ContractAmendmentRequestSchema,
+  type ContractAmendmentRequest,
+  type DiagnosticPack as PromptDiagnosticPack,
+} from '../agents/index.js';
+import { GENERIC_MANIFEST_NAMES } from '../languages/metadata.js';
 import {
   GateFindingSchema,
   resolvePolicySpec,
@@ -97,6 +103,7 @@ export class CutCoordinator {
   private readonly cutUnitIds = new Set<string>();
   private readonly safeCuts: string[] = [];
   private readonly leadWaiters: Array<() => void> = [];
+  private abortedError: Error | undefined;
   private cutIndex = 0;
 
   constructor(options: CutCoordinatorOptions) {
@@ -139,18 +146,41 @@ export class CutCoordinator {
   }
 
   /**
+   * Abort the coordinator (e.g. on fatal sibling task/unit-gate failure) and
+   * immediately wake all workers parked in `acquireSpeculativeSlot`.
+   */
+  abort(reason?: unknown): void {
+    if (this.abortedError) return;
+    this.abortedError = reason instanceof Error
+      ? reason
+      : new Error(typeof reason === 'string' && reason.length > 0 ? reason : 'Stage 3 flow aborted');
+    while (this.leadWaiters.length > 0) {
+      const wake = this.leadWaiters.shift();
+      wake?.();
+    }
+  }
+
+  /**
    * Enforce bounded speculative lead (`spec.verification.maxSpeculativeLead`)
    * without introducing static `levelsPerSync` straggler stalls. Tasks for
    * already-started units are never blocked so active units can always close.
    */
   async acquireSpeculativeSlot(unitId: string, signal?: AbortSignal): Promise<void> {
+    const assertActive = (): void => {
+      if (this.abortedError) {
+        throw this.abortedError;
+      }
+      if (signal?.aborted) {
+        throw new Error('Aborted while waiting for speculative lead window');
+      }
+    };
+
+    assertActive();
     const maxLead = this.ctx.spec.verification.maxSpeculativeLead;
     if (this.startedUnits.has(unitId)) return;
 
     while (this.countUncertifiedIntegratedTasks() >= maxLead) {
-      if (signal?.aborted) {
-        throw new Error('Aborted while waiting for speculative lead window');
-      }
+      assertActive();
       await new Promise<void>((resolveWait) => {
         const onWake = (): void => {
           signal?.removeEventListener('abort', onAbort);
@@ -165,6 +195,7 @@ export class CutCoordinator {
         signal?.addEventListener('abort', onAbort, { once: true });
       });
     }
+    assertActive();
     this.startedUnits.add(unitId);
   }
 
@@ -173,7 +204,7 @@ export class CutCoordinator {
     this.integratedTaskUnits.set(taskId, unitId);
   }
 
-  async onUnitCertified(cert: UnitCertificate): Promise<string | undefined> {
+  async onUnitCertified(cert: UnitCertificate, signal?: AbortSignal): Promise<string | undefined> {
     return this.cutLock(async () => {
       this.certifiedUnits.set(cert.unitId, cert);
       const closedSet = this.computeDependencyClosedCertifiedUnits();
@@ -213,7 +244,7 @@ export class CutCoordinator {
         cutTreeOid = await this.replayCertifiedCommitsOntoBaseline(certifiedCommits);
 
         // Verify constructed clean cut tree in an isolated worktree if build/test configured
-        await this.verifyConstructedCutTree(cutTreeOid, closedSet);
+        await this.verifyConstructedCutTree(cutTreeOid, closedSet, signal);
 
         cutCommitOid = await this.ctx.gitRepo.storeBaseline(
           `safe-cut-${this.cutIndex + 1}`,
@@ -313,10 +344,12 @@ export class CutCoordinator {
   private async verifyConstructedCutTree(
     cutTreeOid: string,
     closedUnits: ReadonlySet<string>,
+    signal?: AbortSignal,
   ): Promise<void> {
     const buildCmd = this.ctx.spec.target.commands.build;
     const testCmd = this.ctx.spec.target.commands.test;
     if (!buildCmd && !testCmd) return;
+    const effectiveSignal = signal ?? this.ctx.signal;
 
     const lease = await this.ctx.worktreePool.acquire(this.baselineCommit, {
       leaseId: `cut-verify-${Date.now()}-${randomUUID().slice(0, 6)}`,
@@ -339,7 +372,7 @@ export class CutCoordinator {
               env: lease.env,
               writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
               timeoutMs: this.ctx.spec.verification.commandTimeoutMs,
-              signal: this.ctx.signal,
+              signal: effectiveSignal,
             }),
             { treeOid: cutTreeOid },
             { gateKind: 'build' },
@@ -359,7 +392,7 @@ export class CutCoordinator {
               env: lease.env,
               writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
               timeoutMs: this.ctx.spec.verification.commandTimeoutMs,
-              signal: this.ctx.signal,
+              signal: effectiveSignal,
             }),
             { treeOid: cutTreeOid },
             { gateKind: 'test' },
@@ -598,6 +631,7 @@ export async function executeTask(
   let diagnosticPack: PromptDiagnosticPack | undefined;
   let lastError = `Task ${task.id} failed`;
   let usedOwnershipRepair = false;
+  let contractAmendmentsUsed = 0;
   let previousOwnedContents: Map<string, string> | undefined;
   let priorAuditSummary: string | undefined;
   let lastFailureWasLocalized = false;
@@ -643,8 +677,10 @@ export async function executeTask(
               ? diag['error']
               : 'Resumed from persisted failed attempt';
         const commandOutput =
-          typeof diag['summary'] === 'string' && diag['summary'].length > 0
-            ? diag['summary']
+          typeof diag['commandOutput'] === 'string' && diag['commandOutput'].length > 0
+            ? diag['commandOutput']
+            : typeof diag['summary'] === 'string' && diag['summary'].length > 0
+              ? diag['summary']
             : undefined;
         diagnosticPack = {
           attempt: 1,
@@ -664,7 +700,11 @@ export async function executeTask(
   const operatorGuidance = ctx.taskGuidanceOverrides?.[task.id];
 
   try {
+    await ctx.progress.writeSnapshot(ctx.stateDir);
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (ctx.signal?.aborted) {
+        throw new Error(`Task "${task.id}" aborted`);
+      }
       const attemptId = `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`;
       const baseCommit = await ctx.gitRepo.getTipCommit();
       const lease = await ctx.worktreePool.acquire(baseCommit, {
@@ -687,11 +727,17 @@ export async function executeTask(
           }
         }
         // 1. $0 deterministic 1-hop context slice
+        const pinnedSkeletons = [
+          ...new Set([
+            ...(ctx.skeletonInventory?.unitFiles?.[task.unitId] ?? []),
+            ...(task.facadeFiles ?? []),
+          ]),
+        ];
         const sliced = ctx.sourceIndex
           ? sliceTaskContext(task, ctx.sourceIndex.graph, {
               sourceRoot: ctx.spec.source.path,
               spec: ctx.spec,
-              skeletonFiles: ctx.skeletonInventory?.unitFiles?.[task.unitId],
+              skeletonFiles: pinnedSkeletons,
             })
           : undefined;
 
@@ -705,6 +751,17 @@ export async function executeTask(
         ];
 
         const extraSections: Record<string, string> = {};
+        const declarationContext = sliced?.outOfLineDeclarations?.length
+          ? [
+              'These are declarations, not ownership of their out-of-line implementation bodies. Preserve the target declaration/export through the compiled boundary contract; do not duplicate implementations assigned to another source file. Those implementation tasks may still have skeleton bodies until their unit gate.',
+              ...sliced.outOfLineDeclarations.map((declaration) =>
+                `- \`${declaration.symbolName}\`: declared in \`${declaration.declarationFile}\`, defined in \`${declaration.definitionFile}\`.`,
+              ),
+            ].join('\n')
+          : undefined;
+        if (declarationContext) {
+          extraSections['Out-of-Line Declarations (SCIP Definition Provenance)'] = declarationContext;
+        }
         if (operatorGuidance) {
           extraSections['Operator Retry Guidance'] = operatorGuidance;
         }
@@ -799,6 +856,9 @@ export async function executeTask(
         }
 
         if (!launched.ok) {
+          if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
+            throw new Error(`Task "${task.id}" cancelled: ${launched.error}`);
+          }
           // Preserve any owned files already written on disk before failing this attempt
           const preservedOnLaunchErr = new Map<string, string>();
           for (const relPath of task.ownedPaths) {
@@ -842,13 +902,78 @@ export async function executeTask(
         }
 
         await restoreAutoGeneratedLockfiles(ctx, baseCommit, lease.path);
-        const authoredTreeOid = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
         const effectiveOwnedPaths = computeEffectiveOwnedPaths(
           task,
           unit,
           plan,
           launched.output.testFiles,
         );
+
+        // Controlled Stage 3 contract amendment requested explicitly by implementer
+        if (launched.output.contractAmendment) {
+          const preservedBeforeAmend = new Map<string, string>();
+          for (const relPath of effectiveOwnedPaths) {
+            try {
+              preservedBeforeAmend.set(relPath, await readFile(join(lease.path, relPath), 'utf-8'));
+            } catch {
+              // File not yet created on disk; skip
+            }
+          }
+          if (preservedBeforeAmend.size > 0) {
+            previousOwnedContents = preservedBeforeAmend;
+          }
+
+          if (contractAmendmentsUsed >= MAX_CONTRACT_AMENDMENTS_PER_TASK || attempt >= maxAttempts) {
+            lastError = `Contract amendment limit reached (${MAX_CONTRACT_AMENDMENTS_PER_TASK}) for ${task.id}: ${launched.output.contractAmendment.reason}`;
+            diagnosticPack = {
+              attempt,
+              reason: `${lastError}. Implement cleanly within your ownedPaths (${effectiveOwnedPaths.join(', ')}) against the compiled contracts on disk.`,
+            };
+            continue;
+          }
+
+          contractAmendmentsUsed += 1;
+          ctx.logger.info(
+            `Stage 3 applying controlled contract amendment ${contractAmendmentsUsed}/${MAX_CONTRACT_AMENDMENTS_PER_TASK} requested by "${task.id}" (${launched.output.contractAmendment.targetFiles.join(', ')})`,
+          );
+          const amendRes = await attemptContractAmendment(
+            ctx,
+            plan,
+            unit,
+            task,
+            launched.output.contractAmendment,
+            attempt,
+          );
+          if (amendRes.merged) {
+            usedOwnershipRepair = true;
+            // Drop any owned file that the amendment updated on integration so the implementer sees the new signature
+            if (previousOwnedContents) {
+              for (const touched of amendRes.modifiedPaths) {
+                previousOwnedContents.delete(touched);
+              }
+            }
+            ctx.logger.info(
+              `Stage 3 contract amendment merged for "${task.id}" (commit=${amendRes.commitOid.slice(0, 8)}, files=${amendRes.modifiedPaths.join(', ')})`,
+            );
+            lastFailureWasLocalized = false;
+            diagnosticPack = {
+              attempt,
+              reason: `Contract amendment applied on integration (${amendRes.modifiedPaths.join(', ')}). Re-read the updated boundary contracts and finish implementing "${task.id}" inside your ownedPaths (${effectiveOwnedPaths.join(', ')}).`,
+            };
+          } else {
+            ctx.logger.warn(
+              `Stage 3 contract amendment rejected for "${task.id}": ${amendRes.error}`,
+            );
+            lastError = `Contract amendment rejected: ${amendRes.error}`;
+            diagnosticPack = {
+              attempt,
+              reason: `${lastError}. Adjust your request or implement within your ownedPaths (${effectiveOwnedPaths.join(', ')}).`,
+            };
+          }
+          continue;
+        }
+
+        const authoredTreeOid = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
         const effectiveTask: TaskSpec =
           effectiveOwnedPaths.length === task.ownedPaths.length
             ? task
@@ -1052,6 +1177,7 @@ export async function executeTask(
                     ...verifyCtx.authoredDelta.modified,
                   ],
                   extraSections: {
+                    ...(declarationContext ? { 'Out-of-Line Declarations (SCIP Definition Provenance)': declarationContext } : {}),
                     'Audit Risk Triggers': risk.reasons.join(', '),
                     'Post-Wire Tree OID': verifyCtx.treeOid,
                     ...(priorAuditSummary ? { 'Prior Audit Findings (Verify Resolution & Regressions Only)': priorAuditSummary } : {}),
@@ -1087,6 +1213,7 @@ export async function executeTask(
                       ...verifyCtx.authoredDelta.modified,
                     ],
                     extraSections: {
+                      ...(declarationContext ? { 'Out-of-Line Declarations (SCIP Definition Provenance)': declarationContext } : {}),
                       'Audit Risk Triggers': risk.reasons.join(', '),
                       'Post-Wire Tree OID': verifyCtx.treeOid,
                     },
@@ -1298,6 +1425,7 @@ export async function executeTask(
           diagnostic: {
             reason: submission.reason,
             summary: pack.summary,
+            ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
             ownedPaths: effectiveOwnedPaths,
             ...(priorAuditSummary !== undefined ? { priorAuditSummary } : {}),
             findings: mappedFindings,
@@ -1306,9 +1434,55 @@ export async function executeTask(
         diagnosticPack = {
           attempt,
           reason: submission.reason,
-          commandOutput: pack.summary,
+          commandOutput: pack.commandOutput ?? pack.summary,
           findings: mappedFindings,
         };
+
+        // If the auditor identified a genuine Stage 2 seam omission via contractAmendment,
+        // execute the serialized contract amendment before the implementer's next attempt.
+        if (hasAuditFailure && contractAmendmentsUsed < MAX_CONTRACT_AMENDMENTS_PER_TASK && attempt < maxAttempts) {
+          const rawAuditAmendment = failedGateResults
+            .find((r) => r.evidence?.['gateKind'] === 'semantic-audit' && r.evidence?.['contractAmendment'] !== undefined)
+            ?.evidence?.['contractAmendment'];
+          const parsedAmendment = rawAuditAmendment !== undefined
+            ? ContractAmendmentRequestSchema.safeParse(rawAuditAmendment)
+            : undefined;
+          if (parsedAmendment?.success) {
+            contractAmendmentsUsed += 1;
+            ctx.logger.info(
+              `Stage 3 applying auditor-requested contract amendment ${contractAmendmentsUsed}/${MAX_CONTRACT_AMENDMENTS_PER_TASK} for "${task.id}" (${parsedAmendment.data.targetFiles.join(', ')})`,
+            );
+            const amendRes = await attemptContractAmendment(
+              ctx,
+              plan,
+              unit,
+              task,
+              parsedAmendment.data,
+              attempt,
+            );
+            if (amendRes.merged) {
+              usedOwnershipRepair = true;
+              if (previousOwnedContents) {
+                for (const touched of amendRes.modifiedPaths) {
+                  previousOwnedContents.delete(touched);
+                }
+              }
+              ctx.logger.info(
+                `Stage 3 auditor contract amendment merged for "${task.id}" (commit=${amendRes.commitOid.slice(0, 8)}, files=${amendRes.modifiedPaths.join(', ')})`,
+              );
+              diagnosticPack = {
+                attempt,
+                reason: `${submission.reason}. The host applied the auditor-requested contract amendment (${amendRes.modifiedPaths.join(', ')}) on integration; update your owned files to use the amended contract and resolve the findings.`,
+                commandOutput: pack.commandOutput ?? pack.summary,
+                findings: mappedFindings,
+              };
+            } else {
+              ctx.logger.warn(
+                `Stage 3 auditor contract amendment rejected for "${task.id}": ${amendRes.error}`,
+              );
+            }
+          }
+        }
       } catch (err) {
         lastFailureWasLocalized = false;
         if (err instanceof OwnershipViolationError && attempt < maxAttempts) {
@@ -1318,6 +1492,7 @@ export async function executeTask(
             try {
               const repairRes = await attemptFacadeRepair(
                 ctx,
+                plan,
                 unit,
                 task,
                 allowedFacadePaths,
@@ -1337,7 +1512,7 @@ export async function executeTask(
           lastError = err.message;
           diagnosticPack = {
             attempt,
-            reason: `Ownership violation: ${err.message}. Keep edits strictly inside ownedPaths (${task.ownedPaths.join(', ')}) or inline #[cfg(test)] / task-dedicated tests/ files declared in testFiles, and use wiringDelta for barrels/manifests.`,
+            reason: `Ownership violation: ${err.message}. Keep edits strictly inside ownedPaths (${task.ownedPaths.join(', ')}) or task-dedicated tests declared in testFiles, use wiringDelta for barrels/manifests, or emit contractAmendment for Stage 2 contract changes.`,
           };
           continue;
         }
@@ -1353,12 +1528,281 @@ export async function executeTask(
     throw new Error(`Task "${task.id}" failed after ${maxAttempts} attempt(s): ${lastError}`);
   } catch (err) {
     ctx.progress.onTaskFailed(task.id, task.unitId, err instanceof Error ? err.message : String(err));
+    await ctx.progress.writeSnapshot(ctx.stateDir);
     throw err;
+  }
+}
+
+const MAX_CONTRACT_AMENDMENTS_PER_TASK = 2;
+
+function isPathInsideDir(filePath: string, dirPath: string): boolean {
+  const nf = normalizeSourcePath(filePath);
+  const nd = normalizeSourcePath(dirPath).replace(/\/+$/, '');
+  if (!nd || nd === '.') return true;
+  return nf === nd || nf.startsWith(`${nd}/`);
+}
+
+function isProtectedContractPath(ctx: PipelineContext, filePath: string): boolean {
+  const nf = normalizeSourcePath(filePath);
+  const base = basename(nf);
+  const ext = extname(base);
+  const pack = ctx.languagePack;
+  const isManifest =
+    pack.manifestNames.includes(base)
+    || GENERIC_MANIFEST_NAMES.includes(base)
+    || (ext.length > 0 && pack.manifestExtensions.includes(ext));
+  const isBarrel = pack.unitRootBarrels.some((b) => {
+    const nb = normalizeSourcePath(b);
+    return nf === nb || nf.endsWith(`/${nb}`);
+  });
+  return isManifest || isBarrel;
+}
+
+function resolveContractAmendmentPaths(
+  ctx: PipelineContext,
+  plan: FrozenPlan,
+  unit: CompilationUnitSpec,
+  task: TaskSpec,
+  request: ContractAmendmentRequest,
+): { readonly ok: true; readonly allowedPaths: readonly string[] } | { readonly ok: false; readonly error: string } {
+  const unitById = new Map(plan.units.map((u) => [u.id, u]));
+  const allowedUnitIds = new Set<string>([unit.id]);
+  const visitAncestors = (uid: string): void => {
+    for (const dep of unitById.get(uid)?.dependsOn ?? []) {
+      if (!allowedUnitIds.has(dep)) {
+        allowedUnitIds.add(dep);
+        visitAncestors(dep);
+      }
+    }
+  };
+  visitAncestors(unit.id);
+  const allowedUnitRoots = [...allowedUnitIds]
+    .map((id) => unitById.get(id)?.targetPath)
+    .filter((p): p is string => Boolean(p));
+
+  const validatedRequested: string[] = [];
+  for (const raw of request.targetFiles) {
+    if (!raw || raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:/.test(raw) || raw.replaceAll('\\', '/').split('/').includes('..')) {
+      return { ok: false, error: `Unsafe contractAmendment path "${raw}"` };
+    }
+    const nf = normalizeSourcePath(raw);
+    if (isProtectedContractPath(ctx, nf)) {
+      return { ok: false, error: `contractAmendment cannot edit protected manifest or unit root barrel "${nf}"` };
+    }
+    if (!allowedUnitRoots.some((root) => isPathInsideDir(nf, root))) {
+      return {
+        ok: false,
+        error: `contractAmendment path "${nf}" is outside unit "${unit.id}" and its prerequisite units`,
+      };
+    }
+    validatedRequested.push(nf);
+  }
+
+  // Include the requesting unintegrated task's own ownedPaths so resolver can keep any
+  // skeleton stub signature in sync with the amended seam during workspace compilation.
+  const combined = [...new Set([...validatedRequested, ...task.ownedPaths.map((p) => normalizeSourcePath(p))])].sort();
+  return { ok: true, allowedPaths: combined };
+}
+
+async function refreshAmendedUnitPrefixes(
+  ctx: PipelineContext,
+  plan: FrozenPlan,
+  treeOid: string,
+  modifiedPaths: readonly string[],
+): Promise<void> {
+  if (modifiedPaths.length === 0) return;
+  const affectedUnits = plan.units.filter((u) =>
+    modifiedPaths.some((p) => isPathInsideDir(p, u.targetPath)),
+  );
+  if (affectedUnits.length === 0) return;
+
+  const treeEntries = await ctx.gitRepo.readTreeEntries(treeOid);
+  for (const u of affectedUnits) {
+    const candidateFiles = new Set<string>([
+      ...(ctx.skeletonInventory?.unitFiles?.[u.id] ?? []).map((f) => normalizeSourcePath(f)),
+      ...modifiedPaths.filter((p) => isPathInsideDir(p, u.targetPath)),
+    ]);
+    const boundarySkeletons: Record<string, string> = {};
+    for (const relPath of [...candidateFiles].sort()) {
+      const entry = treeEntries.get(relPath);
+      if (!entry) continue;
+      try {
+        boundarySkeletons[relPath] = await ctx.gitRepo.readBlob(entry.oid);
+      } catch {
+        // Ignore unreadable blob
+      }
+    }
+    ctx.promptAssembler.registerUnitPrefix(u.id, {
+      architecture: `Unit \`${u.id}\` (${u.name}) at \`${u.targetPath}\`\nDepends on: ${u.dependsOn.join(', ') || 'none'}`,
+      boundarySkeletons,
+      patternsMd: ctx.patternsMd,
+    });
+  }
+}
+
+async function attemptContractAmendment(
+  ctx: PipelineContext,
+  plan: FrozenPlan,
+  unit: CompilationUnitSpec,
+  task: TaskSpec,
+  request: ContractAmendmentRequest,
+  attempt: number,
+): Promise<
+  | { readonly merged: true; readonly commitOid: string; readonly modifiedPaths: readonly string[] }
+  | { readonly merged: false; readonly error: string }
+> {
+  const scoped = resolveContractAmendmentPaths(ctx, plan, unit, task, request);
+  if (!scoped.ok) {
+    return { merged: false, error: scoped.error };
+  }
+
+  const generation = ctx.getGeneration();
+  const runPlanHash = ctx.getRunPlanHash();
+
+  try {
+    const res = await ctx.mergeQueue.submitFacadeRepair({
+      generation,
+      planHash: runPlanHash,
+      unitId: unit.id,
+      repairId: `contract-amend:${task.id}:a${attempt}`,
+      allowedFacadePaths: scoped.allowedPaths,
+      cacheKey: ctx.cacheKey,
+      subject: `aamf: contract amendment for ${task.id}`,
+      applyRepair: async ({ worktreePath, env, cacheDir }) => {
+        const prompt = await ctx.promptAssembler.assemble({
+          role: 'resolver',
+          unitId: unit.id,
+          taskContext: {
+            task,
+            targetFiles: scoped.allowedPaths,
+            extraSections: {
+              'Contract Amendment Scope': [
+                `Only edit within: ${scoped.allowedPaths.join(', ')}`,
+                `Requested by task "${task.id}" (unit "${unit.id}"):`,
+                `- **Reason**: ${request.reason}`,
+                `- **Proposed Change**: ${request.proposedChange}`,
+                'Apply the minimal sound boundary/seam amendment (prefer additive accessors/methods over breaking existing signatures where possible). Keep the full workspace compiling and preserve all external public ABI contracts and existing unit tests. Leave deferred bodies as compiling placeholders.',
+              ].join('\n'),
+            },
+          },
+          diagnosticPack: {
+            attempt,
+            reason: `Controlled Stage 3 contract amendment requested for "${task.id}": ${request.reason}`,
+          },
+        });
+        const launched = await ctx.launcher.launch({
+          role: 'resolver',
+          stage: 'stage3',
+          generation,
+          prompt,
+          cwd: worktreePath,
+          writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
+          readOnlyDirs: [ctx.spec.source.path],
+          taskId: task.id,
+          unitId: unit.id,
+          attempt,
+          mcpServers: ctx.getMcpServers(),
+          signal: ctx.signal,
+          extraEnv: env,
+        });
+        if (!launched.ok) {
+          throw new Error(`Resolver contract amendment failed: ${launched.error}`);
+        }
+      },
+      recheck: async ({ worktreePath, treeOid, authoredDelta, env, cacheDir }) => {
+        const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
+        const steps = [];
+
+        // 1. Full workspace build so downstream skeletons and sibling crates never break
+        const buildCmd = ctx.spec.target.commands.build ?? ctx.spec.target.commands.unitBuild;
+        if (buildCmd) {
+          const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
+          steps.push(
+            bindGate(
+              createCommandGate({
+                name: `contract-amend-build:${task.id}`,
+                tier: 2,
+                kind: 'build',
+                command: expandUnitCommand(buildCmd, unitPkg),
+                cwd: worktreePath,
+                sandbox: ctx.sandbox,
+                env,
+                writableRoots,
+                timeoutMs: ctx.spec.verification.commandTimeoutMs,
+                signal: ctx.signal,
+                targetLanguage: ctx.spec.target.language,
+                customPacks: ctx.spec.languages,
+              }),
+              { treeOid },
+              { gateKind: 'build' },
+            ),
+          );
+        }
+
+        // 2. Unit tests for every affected unit that already has integrated tasks
+        const unitTestTpl = ctx.spec.target.commands.unitTest;
+        if (unitTestTpl) {
+          const touched = [...authoredDelta.added, ...authoredDelta.modified, ...authoredDelta.deleted];
+          const affectedUnits = plan.units.filter((u) =>
+            touched.some((p) => isPathInsideDir(p, u.targetPath))
+            && ctx.ledger.listTasks({ unitId: u.id, status: 'integrated' }).length > 0,
+          );
+          for (const affected of affectedUnits) {
+            const pkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, affected);
+            steps.push(
+              bindGate(
+                createCommandGate({
+                  name: `contract-amend-test:${affected.id}`,
+                  tier: 1,
+                  kind: 'test',
+                  command: expandUnitCommand(unitTestTpl, pkg),
+                  cwd: worktreePath,
+                  sandbox: ctx.sandbox,
+                  env,
+                  writableRoots,
+                  timeoutMs: ctx.spec.verification.commandTimeoutMs,
+                  signal: ctx.signal,
+                  targetLanguage: ctx.spec.target.language,
+                  customPacks: ctx.spec.languages,
+                }),
+                { treeOid },
+                { gateKind: 'test' },
+              ),
+            );
+          }
+        }
+
+        const runner = new GateRunner({ waivers: ctx.spec.policy.waivers });
+        const summary = await runner.runAll(treeOid, steps);
+        const pack = summary.passed ? undefined : buildDiagnosticPack(summary.failedResults);
+        return {
+          passed: summary.passed,
+          gateResults: summary.results,
+          ...(pack ? { summary: pack.commandOutput ?? pack.summary } : {}),
+        };
+      },
+    });
+
+    if (res.status === 'merged') {
+      const modifiedPaths = [
+        ...new Set([
+          ...res.receipt.authoredDelta.added,
+          ...res.receipt.authoredDelta.modified,
+          ...res.receipt.authoredDelta.deleted,
+        ]),
+      ].sort();
+      await refreshAmendedUnitPrefixes(ctx, plan, res.treeOid, modifiedPaths);
+      return { merged: true, commitOid: res.commitOid, modifiedPaths };
+    }
+    return { merged: false, error: res.reason };
+  } catch (err) {
+    return { merged: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 async function attemptFacadeRepair(
   ctx: PipelineContext,
+  plan: FrozenPlan,
   unit: CompilationUnitSpec,
   task: TaskSpec,
   allowedFacadePaths: readonly string[],
@@ -1375,7 +1819,7 @@ async function attemptFacadeRepair(
     repairId: `facade:${task.id}:a${attempt}`,
     allowedFacadePaths,
     cacheKey: ctx.cacheKey,
-    applyRepair: async ({ worktreePath }) => {
+    applyRepair: async ({ worktreePath, env, cacheDir }) => {
       const prompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
         unitId: unit.id,
@@ -1394,19 +1838,20 @@ async function attemptFacadeRepair(
         generation,
         prompt,
         cwd: worktreePath,
-        writableDirs: [worktreePath],
+        writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
         readOnlyDirs: [ctx.spec.source.path],
         taskId: task.id,
         unitId: unit.id,
         attempt,
         mcpServers: ctx.getMcpServers(),
         signal: ctx.signal,
+        extraEnv: env,
       });
       if (!launched.ok) {
         throw new Error(`Resolver facade repair failed: ${launched.error}`);
       }
     },
-    recheck: async ({ worktreePath, treeOid }) => {
+    recheck: async ({ worktreePath, treeOid, env, cacheDir }) => {
       const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
       const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
       const steps = [];
@@ -1420,7 +1865,8 @@ async function attemptFacadeRepair(
               command: expandUnitCommand(buildTpl, unitPkg),
               cwd: worktreePath,
               sandbox: ctx.sandbox,
-              writableRoots: [worktreePath],
+              env,
+              writableRoots: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
               timeoutMs: ctx.spec.verification.commandTimeoutMs,
               signal: ctx.signal,
             }),
@@ -1435,7 +1881,16 @@ async function attemptFacadeRepair(
     },
   });
 
-  return res.status === 'merged';
+  if (res.status === 'merged') {
+    const modifiedPaths = [
+      ...res.receipt.authoredDelta.added,
+      ...res.receipt.authoredDelta.modified,
+      ...res.receipt.authoredDelta.deleted,
+    ];
+    await refreshAmendedUnitPrefixes(ctx, plan, res.treeOid, modifiedPaths);
+    return true;
+  }
+  return false;
 }
 
 // ─── Unit Gate ───────────────────────────────────────────────────────────────
@@ -1448,11 +1903,20 @@ export async function executeUnitGate(
 ): Promise<UnitCertificate> {
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
-  const maxAttempts = 1 + ctx.spec.verification.maxUnitRetries;
+  const baseMaxAttempts = 1 + ctx.spec.verification.maxUnitRetries;
+  const maxProgressExtensions = Math.min(3, ctx.spec.verification.maxUnitRetries);
+  let effectiveMaxAttempts = baseMaxAttempts;
+  let progressExtensionsUsed = 0;
 
   let lastError = `Unit gate failed for ${unit.id}`;
+  let priorAuditSummary: string | undefined;
+  let priorRawAuditFindingIds: Set<string> | undefined;
+  let priorNormAuditFindingIds: Set<string> | undefined;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
+    if (ctx.signal?.aborted) {
+      throw new Error(`Unit gate "${unit.id}" aborted`);
+    }
     const tipCommit = await ctx.gitRepo.getTipCommit();
     const treeOid = await ctx.gitRepo.getCommitTree(tipCommit);
 
@@ -1581,7 +2045,17 @@ export async function executeUnitGate(
               targetFiles: unitTargetFiles,
               obligations: ctx.obligationLedger.list({ unitId: unit.id, status: 'open' }),
               extraSections: {
-                'Unit Gate Scope': `Audit compilation unit "${unit.id}" (${unit.name}) on pinned tree ${treeOid}`,
+                'Unit Gate Scope': [
+                  `Audit compilation unit "${unit.id}" (${unit.name}) at \`${unit.targetPath}\` on pinned tree ${treeOid}.`,
+                  `Scope strictly to files inside \`${unit.targetPath}\` and unit-scoped obligations for "${unit.id}". Do NOT emit critical/major findings for workspace-root non-code assets (such as license/README/config files outside \`${unit.targetPath}\`), sibling/downstream units, or Stage 4 repo-wide deliverables; close any such prior finding as invalid/out-of-scope.`,
+                  'Perform a complete sweep of all files in this unit and report EVERY genuine critical/major defect together in one comprehensive batch rather than stopping after the first defect.',
+                ].join('\n'),
+                ...(priorAuditSummary
+                  ? {
+                      'Prior Unit Gate Audit Findings (Verify Resolution & Report Any Remaining Genuine Defects)':
+                        priorAuditSummary,
+                    }
+                  : {}),
               },
             },
           });
@@ -1675,15 +2149,78 @@ export async function executeUnitGate(
         }
 
         ctx.progress.onUnitCertified(unit.id);
-        await cutCoordinator.onUnitCertified(cert);
+        await cutCoordinator.onUnitCertified(cert, ctx.signal);
         await ctx.progress.writeSnapshot(ctx.stateDir);
         return cert;
+      }
+
+      if (ctx.signal?.aborted) {
+        throw new Error(`Unit gate "${unit.id}" aborted`);
       }
 
       // Bounded resolver recovery on failure -> re-runs ALL unit gates on next iteration
       const pack = buildDiagnosticPack(summary.failedResults);
       lastError = pack.summary;
-      if (attempt >= maxAttempts) break;
+
+      const failedAuditGates = summary.failedResults.filter(
+        (r) => r.evidence?.['gateKind'] === 'semantic-audit',
+      );
+      const onlyAuditFailed =
+        failedAuditGates.length > 0 && failedAuditGates.length === summary.failedResults.length;
+      const failedAuditFindings = failedAuditGates.flatMap((g) => g.findings);
+      const onlyTransientAuditError =
+        onlyAuditFailed
+        && failedAuditFindings.length > 0
+        && failedAuditFindings.every((f) => f.category === 'audit-error');
+
+      if (onlyTransientAuditError) {
+        if (attempt >= effectiveMaxAttempts) {
+          break;
+        }
+        ctx.logger.warn(
+          `Unit gate "${unit.id}" audit failed with non-code audit-error (attempt ${attempt}/${effectiveMaxAttempts}); skipping resolver and retrying unit gate`,
+        );
+        continue;
+      }
+
+      const currentRawAuditIds = new Set(
+        failedAuditGates.flatMap((g) => g.findings.map((f) => f.id)),
+      );
+      const currentNormAuditIds = new Set(
+        pack.findings.filter((f) => f.gateName === `unit-audit:${unit.id}`).map((f) => f.id),
+      );
+      const allPriorAuditResolved =
+        onlyAuditFailed
+        && priorRawAuditFindingIds !== undefined
+        && priorRawAuditFindingIds.size > 0
+        && currentRawAuditIds.size > 0
+        && [...priorRawAuditFindingIds].every((id) => !currentRawAuditIds.has(id))
+        && [...(priorNormAuditFindingIds ?? [])].every((id) => !currentNormAuditIds.has(id));
+
+      if (failedAuditGates.length > 0) {
+        const formattedFindings = pack.findings
+          .filter((f) => f.gateName === `unit-audit:${unit.id}`)
+          .map(
+            (f) =>
+              `- [${f.severity}/${f.category}] ${f.id}${f.filePath ? ` (${f.filePath}${f.line !== undefined ? `:${f.line}` : ''})` : ''}: ${f.message}`,
+          )
+          .join('\n');
+        priorAuditSummary = formattedFindings || pack.summary;
+        priorRawAuditFindingIds = currentRawAuditIds;
+        priorNormAuditFindingIds = currentNormAuditIds;
+      }
+
+      if (attempt >= effectiveMaxAttempts) {
+        if (allPriorAuditResolved && progressExtensionsUsed < maxProgressExtensions) {
+          progressExtensionsUsed += 1;
+          effectiveMaxAttempts += 1;
+          ctx.logger.info(
+            `Unit gate "${unit.id}" resolved all prior audit findings (new defect(s) surfaced); granting progress refinement round ${progressExtensionsUsed}/${maxProgressExtensions}`,
+          );
+        } else {
+          break;
+        }
+      }
 
       ctx.logger.warn(`Unit gate "${unit.id}" failed (attempt ${attempt}); invoking resolver`);
       const resolverPrompt = await ctx.promptAssembler.assemble({
@@ -1695,7 +2232,7 @@ export async function executeUnitGate(
         diagnosticPack: {
           attempt,
           reason: `Unit gate "${unit.id}" failed`,
-          commandOutput: pack.summary,
+          commandOutput: pack.commandOutput ?? pack.summary,
           findings: pack.findings.map((f) => ({
             id: f.id,
             severity: f.severity,
@@ -1722,28 +2259,99 @@ export async function executeUnitGate(
         extraEnv: lease.env,
       });
 
-      if (!resolved.ok) {
+      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
+        throw new Error(`Unit gate "${unit.id}" resolver cancelled: ${resolved.error}`);
+      }
+
+      const canPreservePartialRepair =
+        !resolved.ok
+        && resolved.errorKind === 'semantic'
+        && resolved.output !== undefined
+        && resolved.output.resolvedFindingIds.length > 0;
+
+      if (!resolved.ok && !canPreservePartialRepair) {
         lastError = `Unit resolver failed: ${resolved.error}`;
         continue;
       }
 
+      if (!resolved.ok) {
+        lastError = `Unit resolver left unresolved findings: ${resolved.error}`;
+        ctx.logger.warn(
+          `Unit gate "${unit.id}" resolver reported status="failed" after resolving ${resolved.output!.resolvedFindingIds.length} finding(s); preserving compiling in-unit edits`,
+        );
+      }
+
+      await restoreAutoGeneratedLockfiles(ctx, tipCommit, lease.path);
       const repairedTree = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
       if (repairedTree !== treeOid) {
-        const diffs = await ctx.gitRepo.diffTrees(treeOid, repairedTree);
-        await ctx.gitRepo.promote(ctx.ledger, {
-          generation,
-          planHash: runPlanHash,
-          kind: 'repair',
-          unitId: unit.id,
-          expectedParentCommit: tipCommit,
-          resultTreeOid: repairedTree,
-          authoredDelta: {
-            added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-            modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-            deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-          },
-          subject: `aamf: unit repair ${unit.id} attempt ${attempt}`,
-        });
+        const resolverOutput = resolved.ok ? resolved.output : resolved.output!;
+        const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
+        try {
+          const repairSub = await ctx.mergeQueue.submit({
+            generation,
+            planHash: runPlanHash,
+            kind: 'repair',
+            taskId: `unit-repair:${unit.id}:a${attempt}`,
+            unitId: unit.id,
+            baseCommit: tipCommit,
+            authoredTreeOid: repairedTree,
+            ownedPaths: [unit.targetPath],
+            allowUnitRootBarrel: true,
+            wiringDelta: resolverOutput.wiringDelta,
+            cacheKey: ctx.cacheKey,
+            subject: `aamf: unit repair ${unit.id} attempt ${attempt}`,
+            applyWiring: async (worktreeDir, delta, authoredDelta) => {
+              await applyDeclarativeWiring(
+                worktreeDir,
+                delta,
+                authoredDelta,
+                ctx.languagePack,
+                unit.targetPath,
+              );
+            },
+            verifyPostWire: canPreservePartialRepair && buildTpl
+              ? async (verifyCtx) => {
+                  const postRunner = new GateRunner({ waivers: ctx.spec.policy.waivers });
+                  const postSummary = await postRunner.runAll(verifyCtx.treeOid, [
+                    bindGate(
+                      createCommandGate({
+                        name: `unit-repair-build:${unit.id}`,
+                        tier: 2,
+                        kind: 'build',
+                        command: expandUnitCommand(buildTpl, unitPkg),
+                        cwd: verifyCtx.worktreePath,
+                        sandbox: ctx.sandbox,
+                        env: verifyCtx.env,
+                        writableRoots: [
+                          verifyCtx.worktreePath,
+                          ...(verifyCtx.cacheDir ? [verifyCtx.cacheDir] : []),
+                        ],
+                        timeoutMs: ctx.spec.verification.commandTimeoutMs,
+                        signal: ctx.signal,
+                        targetLanguage: ctx.spec.target.language,
+                        customPacks: ctx.spec.languages,
+                      }),
+                      { treeOid: verifyCtx.treeOid },
+                      { gateKind: 'build' },
+                    ),
+                  ]);
+                  return {
+                    passed: postSummary.passed,
+                    gateResults: postSummary.results,
+                    ...(postSummary.passed
+                      ? {}
+                      : { summary: buildDiagnosticPack(postSummary.failedResults).summary }),
+                  };
+                }
+              : async () => ({ passed: true, gateResults: [] }),
+          });
+          if (repairSub.status !== 'merged') {
+            lastError = `Unit repair publication rejected for ${unit.id}: ${repairSub.reason}`;
+          }
+        } catch (err) {
+          lastError = `Unit repair publication failed for ${unit.id}: ${err instanceof Error ? err.message : String(err)}`;
+          ctx.logger.warn(lastError);
+        }
       }
     } finally {
       await lease.release();
@@ -1751,7 +2359,7 @@ export async function executeUnitGate(
   }
 
   ctx.progress.onUnitFailed(unit.id);
-  throw new Error(`Unit gate "${unit.id}" failed after ${maxAttempts} attempt(s): ${lastError}`);
+  throw new Error(`Unit gate "${unit.id}" failed after ${effectiveMaxAttempts} attempt(s): ${lastError}`);
 }
 
 // ─── Stage 3 Orchestrator ────────────────────────────────────────────────────
@@ -1773,6 +2381,18 @@ export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
     boundary.kind === 'unit' && boundary.unitId
       ? filterPlanForTargetUnit(ctx.frozenPlan, boundary.unitId)
       : ctx.frozenPlan;
+
+  for (const task of ctx.frozenPlan.tasks) {
+    if (ctx.ledger.getTask(task.id)?.status === 'integrated') {
+      ctx.progress.onTaskCompleted(task.id, task.unitId);
+    }
+  }
+  for (const unit of ctx.frozenPlan.units) {
+    if (ctx.ledger.getUnit(unit.id)?.cert) {
+      ctx.progress.onUnitCertified(unit.id);
+    }
+  }
+  await ctx.progress.writeSnapshot(ctx.stateDir);
 
   const skeletonSp = ctx.ledger.getSafePoint('skeleton');
   const baselineCommit = skeletonSp?.commitOid ?? (await ctx.gitRepo.getTipCommit());
@@ -1818,30 +2438,47 @@ export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
     stage3FlowId: STAGE3_FLOW_ID,
   });
 
-  const result = await runStage3Flow(
-    effectivePlan,
-    ctx,
-    {
-      runTask: async (task) => {
-        const unit = unitById.get(task.unitId)!;
-        const out = await executeTask(ctx, effectivePlan, task, unit, cutCoordinator);
-        integratedTasks.add(task.id);
-        return out;
+  let result: Awaited<ReturnType<typeof runStage3Flow>>;
+  try {
+    result = await runStage3Flow(
+      effectivePlan,
+      ctx,
+      {
+        runTask: async (task, flowCtx) => {
+          const unit = unitById.get(task.unitId)!;
+          const nodeCtx: PipelineContext = { ...ctx, signal: flowCtx.signal };
+          try {
+            const out = await executeTask(nodeCtx, effectivePlan, task, unit, cutCoordinator);
+            integratedTasks.add(task.id);
+            return out;
+          } catch (err) {
+            cutCoordinator.abort(err);
+            throw err;
+          }
+        },
+        runUnitGate: async (unit, flowCtx) => {
+          const nodeCtx: PipelineContext = { ...ctx, signal: flowCtx.signal };
+          try {
+            return await executeUnitGate(nodeCtx, effectivePlan, unit, cutCoordinator);
+          } catch (err) {
+            cutCoordinator.abort(err);
+            throw err;
+          }
+        },
       },
-      runUnitGate: async (unit) => {
-        return executeUnitGate(ctx, effectivePlan, unit, cutCoordinator);
+      {
+        concurrency: ctx.spec.agents.concurrency,
+        checkpoint,
+        signal: ctx.signal,
       },
-    },
-    {
-      concurrency: ctx.spec.agents.concurrency,
-      checkpoint,
-      signal: ctx.signal,
-    },
-    {
-      flowId: STAGE3_FLOW_ID,
-      gateUnitTasksOnPrerequisiteGates: ctx.stage2?.skippedContracts ?? false,
-    },
-  );
+      {
+        flowId: STAGE3_FLOW_ID,
+        gateUnitTasksOnPrerequisiteGates: ctx.stage2?.skippedContracts ?? false,
+      },
+    );
+  } finally {
+    cutCoordinator.abort(new Error('Stage 3 flow terminated'));
+  }
 
   if (result.status !== 'completed') {
     throw new Error(

@@ -14,6 +14,7 @@ export interface DiagnosticPackOptions {
   readonly maxExcerptChars?: number;
   readonly maxTotalExcerptChars?: number;
   readonly maxFallbackLines?: number;
+  readonly maxCommandOutputChars?: number;
 }
 
 export interface NormalizedDiagnosticFinding {
@@ -43,6 +44,7 @@ export interface DiagnosticPack {
   readonly truncatedFindings: number;
   readonly diffExcerpts: readonly DiagnosticDiffExcerpt[];
   readonly summary: string;
+  readonly commandOutput?: string;
 }
 
 const SEVERITY_RANK: Readonly<Record<GateFindingSeverity, number>> = { critical: 0, major: 1, minor: 2 };
@@ -93,6 +95,7 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
   const maxExcerptChars = opts?.maxExcerptChars ?? 1200;
   const maxTotalExcerptChars = opts?.maxTotalExcerptChars ?? 4000;
   const maxFallbackLines = opts?.maxFallbackLines ?? 15;
+  const maxCommandOutputChars = Math.max(0, opts?.maxCommandOutputChars ?? 8000);
 
   const onlyFailed = failedGateResults.filter((g) => !g.passed);
   const failedGates = Array.from(new Set(onlyFailed.map((g) => g.gateName)));
@@ -153,5 +156,26 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
     ? 'No failed gates.'
     : `${failedGates.length} failed gate(s) [${failedGates.join(', ')}]: ${sorted.length} unique finding(s) (${totalRawFindings} total${truncatedFindings > 0 ? `, ${truncatedFindings} omitted` : ''})`;
 
-  return { failedGates, findings: boundedFindings, totalRawFindings, deduplicatedCount: sorted.length, truncatedFindings, diffExcerpts, summary };
+  const rawCommandOutput = onlyFailed.flatMap((gate) => {
+    const output = ['stderr', 'stdout']
+      .map((key) => gate.evidence?.[key])
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      .map((value) => stripVTControlCharacters(value).trim());
+    return output.length > 0 ? [`[${gate.gateName}]\n${output.join('\n')}`] : [];
+  }).join('\n\n');
+  let commandOutput = rawCommandOutput.slice(0, maxCommandOutputChars);
+  if (rawCommandOutput.length > maxCommandOutputChars) {
+    const marker = '\n... (command output truncated) ...\n';
+    const available = Math.max(0, maxCommandOutputChars - marker.length);
+    const head = Math.floor(available / 2);
+    commandOutput = available > 0
+      ? rawCommandOutput.slice(0, head) + marker + rawCommandOutput.slice(-(available - head))
+      : marker.slice(0, maxCommandOutputChars);
+  }
+
+  return {
+    failedGates, findings: boundedFindings, totalRawFindings, deduplicatedCount: sorted.length,
+    truncatedFindings, diffExcerpts, summary,
+    ...(commandOutput ? { commandOutput } : {}),
+  };
 }

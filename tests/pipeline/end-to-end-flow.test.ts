@@ -401,12 +401,22 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
         const unitId = req.unitId!;
         const skelPath = `crates/${unitId}/src/contract.rs`;
         await writeTargetFile(req.cwd, skelPath, `// skeleton contract for ${unitId}\n`);
+        const tasksMatch = /### Provisional Unit Tasks \(Authoritative Ownership Mapping Required\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(req.prompt);
+        const provisional = tasksMatch
+          ? (JSON.parse(tasksMatch[1]!) as Array<{ taskId: string; suggestedOwnedPaths: string[] }>)
+          : [];
         return {
           json: {
             status: 'completed',
             summary: `Designed skeleton for ${unitId}`,
             unitId,
             skeletonFiles: [skelPath],
+            facadeFiles: [skelPath],
+            taskTargetMappings: provisional.map((t) => ({
+              taskId: t.taskId,
+              ownedPaths: t.suggestedOwnedPaths,
+              facadeFiles: [skelPath],
+            })),
             placeholders: [],
             exportedSymbols: [],
           },
@@ -783,7 +793,24 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
         };
       }
       if (req.role === 'contract-designer') {
-        return { json: { status: 'completed', summary: 'ok', unitId: req.unitId!, skeletonFiles: [], placeholders: [], exportedSymbols: [] } };
+        const tasksMatch = /### Provisional Unit Tasks \(Authoritative Ownership Mapping Required\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(req.prompt);
+        const provisional = tasksMatch
+          ? (JSON.parse(tasksMatch[1]!) as Array<{ taskId: string; suggestedOwnedPaths: string[] }>)
+          : [];
+        return {
+          json: {
+            status: 'completed',
+            summary: 'ok',
+            unitId: req.unitId!,
+            skeletonFiles: [],
+            taskTargetMappings: provisional.map((t) => ({
+              taskId: t.taskId,
+              ownedPaths: t.suggestedOwnedPaths,
+            })),
+            placeholders: [],
+            exportedSymbols: [],
+          },
+        };
       }
       if (req.role === 'implementer') {
         const taskId = req.taskId!;

@@ -468,6 +468,58 @@ describe('MergeQueue & WorktreePool', () => {
         expect(merged.receipt.authoredDelta.modified).toEqual(['src/facade.ts']);
       }
       expect(queue.getMetrics().facadeRepairCount).toBe(1);
+
+      // 4. Unit repair (`kind: 'repair'`) rebases cleanly over an interleaved sibling commit without CAS failure
+      const tipBeforeRepair = await repo.getTipCommit();
+      const repairLease = await pool.acquire(tipBeforeRepair);
+      const siblingLease = await pool.acquire(tipBeforeRepair);
+      try {
+        await mkdir(join(repairLease.path, 'crates', 'core', 'src'), { recursive: true });
+        await writeFile(join(repairLease.path, 'crates', 'core', 'src', 'record.rs'), 'pub fn fixed() -> i32 { 1 }\n');
+        const repairTree = await repo.writeTreeFromDir(repairLease.path);
+
+        // Interleaved sibling commit lands on integration BEFORE unit repair submits
+        await mkdir(join(siblingLease.path, 'crates', 'vfs', 'src'), { recursive: true });
+        await writeFile(join(siblingLease.path, 'crates', 'vfs', 'src', 'os.rs'), 'pub fn vfs_ok() {}\n');
+        const sibRes = await queue.submit({
+          generation: 0,
+          planHash: 'plan-mq',
+          taskId: 'vfs-t01',
+          unitId: 'vfs',
+          baseCommit: tipBeforeRepair,
+          worktreePath: siblingLease.path,
+          ownedPaths: ['crates/vfs/src/os.rs'],
+          verifyPostWire: async ({ treeOid }) => ({ passed: true, gateResults: [passingGate(treeOid, 'ok')] }),
+        });
+        expect(sibRes.status).toBe('merged');
+
+        // Unit repair based on stale tipBeforeRepair rebases cleanly onto sibling commit and records kind: 'repair'
+        const unitRepairRes = await queue.submit({
+          generation: 0,
+          planHash: 'plan-mq',
+          kind: 'repair',
+          taskId: 'unit-repair:core:a1',
+          unitId: 'core',
+          baseCommit: tipBeforeRepair,
+          authoredTreeOid: repairTree,
+          ownedPaths: ['crates/core'],
+          allowUnitRootBarrel: true,
+          verifyPostWire: async () => ({ passed: true, gateResults: [] }),
+        });
+        expect(unitRepairRes.status).toBe('merged');
+        if (unitRepairRes.status === 'merged') {
+          expect(unitRepairRes.receipt.kind).toBe('repair');
+          expect(unitRepairRes.receipt.taskId).toBeUndefined();
+          const finalEntries = await repo.readTreeEntries(unitRepairRes.treeOid);
+          expect(finalEntries.has('crates/core/src/record.rs')).toBe(true);
+          expect(finalEntries.has('crates/vfs/src/os.rs')).toBe(true);
+        }
+        // Unit repair must not create a synthetic task row in SQLite
+        expect(ledger.getTask('unit-repair:core:a1')).toBeUndefined();
+      } finally {
+        await repairLease.release();
+        await siblingLease.release();
+      }
     } finally {
       ledger.close();
     }

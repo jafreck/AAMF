@@ -237,6 +237,35 @@ export function buildStage3Flow<TContext = Record<string, unknown>, TTaskOut = u
   const allNodeIds: string[] = [];
   const allNodeDeps = new Map<string, readonly string[]>();
 
+  const unitTopo = topologicalOrderOrThrow(
+    plan.units.map((u) => u.id),
+    new Map(plan.units.map((u) => [u.id, u.dependsOn])),
+    'Unit DAG',
+  );
+  // Register unit-gate nodes BEFORE task nodes so Cadre's ready queue
+  // prioritizes certifying completed units over starting speculative tasks
+  // in new units (preventing maxSpeculativeLead concurrency starvation).
+  for (const unitId of unitTopo) {
+    const unit = unitById.get(unitId)!;
+    const nodeId = unitGateNodeId(unit.id);
+    const dependsOn = [
+      ...new Set([
+        ...(tasksByUnit.get(unit.id) ?? []).map(taskNodeId),
+        ...unit.dependsOn.map(unitGateNodeId),
+      ]),
+    ].sort(cmp);
+    allNodeIds.push(nodeId);
+    allNodeDeps.set(nodeId, dependsOn);
+    nodes.push(step<TContext, TGateOut>({
+      id: nodeId,
+      name: `Unit Gate: ${unit.name}`,
+      description: `Verify and certify compilation unit ${unit.id}`,
+      dependsOn,
+      metadata: { kind: 'unit-gate', unitId: unit.id, targetPath: unit.targetPath },
+      run: (ctx) => handlers.runUnitGate(unit, ctx),
+    }));
+  }
+
   for (const info of priorities) {
     const task = taskById.get(info.taskId)!;
     const unit = unitById.get(task.unitId)!;
@@ -262,32 +291,6 @@ export function buildStage3Flow<TContext = Record<string, unknown>, TTaskOut = u
         ownedPaths: task.ownedPaths,
       },
       run: (ctx) => handlers.runTask(task, ctx),
-    }));
-  }
-
-  const unitTopo = topologicalOrderOrThrow(
-    plan.units.map((u) => u.id),
-    new Map(plan.units.map((u) => [u.id, u.dependsOn])),
-    'Unit DAG',
-  );
-  for (const unitId of unitTopo) {
-    const unit = unitById.get(unitId)!;
-    const nodeId = unitGateNodeId(unit.id);
-    const dependsOn = [
-      ...new Set([
-        ...(tasksByUnit.get(unit.id) ?? []).map(taskNodeId),
-        ...unit.dependsOn.map(unitGateNodeId),
-      ]),
-    ].sort(cmp);
-    allNodeIds.push(nodeId);
-    allNodeDeps.set(nodeId, dependsOn);
-    nodes.push(step<TContext, TGateOut>({
-      id: nodeId,
-      name: `Unit Gate: ${unit.name}`,
-      description: `Verify and certify compilation unit ${unit.id}`,
-      dependsOn,
-      metadata: { kind: 'unit-gate', unitId: unit.id, targetPath: unit.targetPath },
-      run: (ctx) => handlers.runUnitGate(unit, ctx),
     }));
   }
 

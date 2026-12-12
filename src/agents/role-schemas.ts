@@ -63,9 +63,18 @@ export const SkeletonPlaceholderSchema = z.object({
   filePath: z.string().min(1),
   symbol: z.string().min(1),
   description: z.string().min(1),
+  ownerTaskId: z.string().min(1).optional(),
 }).strict();
 
 export type SkeletonPlaceholder = z.infer<typeof SkeletonPlaceholderSchema>;
+
+export const TaskTargetMappingSchema = z.object({
+  taskId: z.string().min(1),
+  ownedPaths: z.array(z.string().min(1)).min(1),
+  facadeFiles: z.array(z.string().min(1)).optional(),
+}).strict();
+
+export type TaskTargetMapping = z.infer<typeof TaskTargetMappingSchema>;
 
 export const ContractDesignerOutputSchema = z.object({
   ...BaseRoleOutputFields,
@@ -73,9 +82,20 @@ export const ContractDesignerOutputSchema = z.object({
   skeletonFiles: z.array(z.string().min(1)).default([]),
   placeholders: z.array(SkeletonPlaceholderSchema).default([]),
   exportedSymbols: z.array(z.string().min(1)).default([]),
+  sourceFileMappings: z.record(z.string().min(1), z.string().min(1)).optional(),
+  taskTargetMappings: z.array(TaskTargetMappingSchema).default([]),
+  facadeFiles: z.array(z.string().min(1)).default([]),
 }).strict();
 
 export type ContractDesignerOutput = z.infer<typeof ContractDesignerOutputSchema>;
+
+export const ContractAmendmentRequestSchema = z.object({
+  targetFiles: z.array(z.string().min(1)).min(1),
+  reason: z.string().min(1),
+  proposedChange: z.string().min(1),
+}).strict();
+
+export type ContractAmendmentRequest = z.infer<typeof ContractAmendmentRequestSchema>;
 
 export const ImplementerOutputSchema = z.object({
   ...BaseRoleOutputFields,
@@ -84,6 +104,7 @@ export const ImplementerOutputSchema = z.object({
   testFiles: z.array(z.string().min(1)).default([]),
   dischargedPlaceholders: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
+  contractAmendment: ContractAmendmentRequestSchema.optional(),
 }).strict();
 
 export type ImplementerOutput = z.infer<typeof ImplementerOutputSchema>;
@@ -101,6 +122,7 @@ const AuditorBaseObjectSchema = z.object({
   passed: z.boolean(),
   coverage: AuditorCoverageSchema,
   findings: z.array(GateFindingSchema).default([]),
+  contractAmendment: ContractAmendmentRequestSchema.optional(),
 }).strict();
 
 export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ctx) => {

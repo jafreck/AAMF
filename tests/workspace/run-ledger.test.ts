@@ -414,6 +414,21 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(failures.failedAttempts).toHaveLength(1);
       expect(failures.failedGates).toHaveLength(1);
 
+      // clearPlanProjections retires stale skeleton-placeholder obligations while keeping Stage 0 obligations
+      ledger.upsertObligation(0, {
+        id: 'ob-skel-stale',
+        kind: 'skeleton-placeholder',
+        subject: 'src/u1/old.ts#old_fn',
+        ownerTaskId: 'T1',
+        unitId: 'u1',
+        status: 'open',
+      });
+      ledger.clearPlanProjections(0);
+      const remaining = ledger.listObligations();
+      expect(remaining.filter((o) => o.kind === 'skeleton-placeholder')).toEqual([]);
+      expect(remaining.filter((o) => o.kind === 'source-file')).toHaveLength(1);
+      expect(remaining.filter((o) => o.kind === 'entry-point')).toHaveLength(1);
+
       // getLatestAttempt returns undefined when no attempt exists for a task/generation
       expect(ledger.getLatestAttempt('unknown-task', 0)).toBeUndefined();
       expect(ledger.getLatestAttempt('T1', 1)).toBeUndefined();

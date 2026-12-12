@@ -111,6 +111,7 @@ export interface PostWireVerifyResult {
 export interface MergeCandidate {
   readonly generation: number;
   readonly planHash: string;
+  readonly kind?: 'task' | 'repair';
   readonly taskId: string;
   readonly unitId: string;
   readonly baseCommit: string;
@@ -118,6 +119,7 @@ export interface MergeCandidate {
   readonly authoredTreeOid?: string;
   readonly worktreePath?: string;
   readonly ownedPaths: readonly string[];
+  readonly allowUnitRootBarrel?: boolean;
   readonly dependsOn?: readonly string[];
   readonly sequentialAfter?: readonly string[];
   readonly priorWriterCommits?: Readonly<Record<string, string>>;
@@ -161,6 +163,8 @@ export interface FacadeRepairRequest {
     readonly worktreePath: string;
     readonly tipCommit: string;
     readonly tipTreeOid: string;
+    readonly env: Readonly<Record<string, string>>;
+    readonly cacheDir?: string;
   }) => Promise<void>;
   /** Independent recheck callback (zero self-waiver: must pass before publish). */
   readonly recheck: (ctx: {
@@ -168,6 +172,8 @@ export interface FacadeRepairRequest {
     readonly treeOid: string;
     readonly tipCommit: string;
     readonly authoredDelta: AuthoredDelta;
+    readonly env: Readonly<Record<string, string>>;
+    readonly cacheDir?: string;
   }) => Promise<PostWireVerifyResult>;
   readonly prerequisiteReceipts?: readonly string[];
   readonly cacheKey?: string;
@@ -208,13 +214,14 @@ function matchesOwnedPath(filePath: string, ownedPattern: string): boolean {
   return file.startsWith(`${owned}/`);
 }
 
-function isProtectedPath(filePath: string, pack?: LanguagePack): boolean {
+function isProtectedPath(filePath: string, pack?: LanguagePack, allowUnitRootBarrel = false): boolean {
   if (!pack) return false;
   const normalized = normalizeRelPath(filePath);
   const base = basename(normalized);
   if (pack.manifestNames.includes(base)) return true;
   const ext = extname(base);
   if (ext && pack.manifestExtensions.includes(ext)) return true;
+  if (allowUnitRootBarrel) return false;
   for (const barrel of pack.unitRootBarrels) {
     const cleanBarrel = normalizeRelPath(barrel);
     if (normalized === cleanBarrel || normalized.endsWith(`/${cleanBarrel}`)) {
@@ -288,7 +295,12 @@ export class MergeQueue {
     const diffs = await this.gitRepo.diffTrees(baseTreeOid, candidateTreeOid);
 
     // 2. Enforce delta invariants: no symlinks, no protected manifest/barrel edits, ownedPaths containment.
-    this.validateAuthoredDiffs(candidate.taskId, diffs, candidate.ownedPaths);
+    this.validateAuthoredDiffs(
+      candidate.taskId,
+      diffs,
+      candidate.ownedPaths,
+      candidate.allowUnitRootBarrel ?? false,
+    );
     const authoredDelta = toAuthoredDelta(diffs);
 
     // 3. Enforce ordered shared-file write lineage against sequentialAfter / overlapping dependsOn.
@@ -393,11 +405,12 @@ export class MergeQueue {
         }
 
         try {
+          const isRepair = candidate.kind === 'repair';
           const promoted = await this.gitRepo.promote(this.ledger, {
             generation: candidate.generation,
             planHash: candidate.planHash,
-            kind: 'task',
-            taskId: candidate.taskId,
+            kind: isRepair ? 'repair' : 'task',
+            ...(isRepair ? {} : { taskId: candidate.taskId }),
             unitId: candidate.unitId,
             expectedParentCommit: tipCommit,
             candidateTreeOid,
@@ -406,22 +419,26 @@ export class MergeQueue {
             authoredDelta,
             wiringPaths,
             gateEvidence: allGateResults,
-            subject: candidate.subject ?? `aamf: task ${candidate.taskId}`,
-            onProject: ({ commitOid }) => {
-              // Update task projection inside the same SQLite commit transaction.
-              // Existing row is updated in place via upsert with preserved metadata.
-              const existing = this.ledger.getTask(candidate.taskId);
-              this.ledger.upsertTask(candidate.generation, {
-                taskId: candidate.taskId,
-                unitId: candidate.unitId,
-                ownedPaths: existing?.ownedPaths ?? candidate.ownedPaths,
-                dependsOn: existing?.dependsOn ?? (candidate.dependsOn ?? []),
-                status: 'integrated',
-                integratedCommit: commitOid,
-                authoredTree: candidateTreeOid,
-                lastAttemptId: existing?.lastAttemptId,
-              });
-            },
+            subject: candidate.subject ?? (isRepair ? `aamf: repair ${candidate.taskId}` : `aamf: task ${candidate.taskId}`),
+            ...(isRepair
+              ? {}
+              : {
+                  onProject: ({ commitOid }: { readonly commitOid: string }) => {
+                    // Update task projection inside the same SQLite commit transaction.
+                    // Existing row is updated in place via upsert with preserved metadata.
+                    const existing = this.ledger.getTask(candidate.taskId);
+                    this.ledger.upsertTask(candidate.generation, {
+                      taskId: candidate.taskId,
+                      unitId: candidate.unitId,
+                      ownedPaths: existing?.ownedPaths ?? candidate.ownedPaths,
+                      dependsOn: existing?.dependsOn ?? (candidate.dependsOn ?? []),
+                      status: 'integrated',
+                      integratedCommit: commitOid,
+                      authoredTree: candidateTreeOid,
+                      lastAttemptId: existing?.lastAttemptId,
+                    });
+                  },
+                }),
           });
           this.mergedCount += 1;
           return { retry: false as const, promoted };
@@ -482,6 +499,8 @@ export class MergeQueue {
           worktreePath: lease.path,
           tipCommit,
           tipTreeOid,
+          env: lease.env,
+          ...(lease.cacheDir !== undefined ? { cacheDir: lease.cacheDir } : {}),
         });
 
         const repairedTreeOid = await this.gitRepo.writeTreeFromDir(lease.path, this.excludeMatcher);
@@ -514,6 +533,8 @@ export class MergeQueue {
           treeOid: repairedTreeOid,
           tipCommit,
           authoredDelta,
+          env: lease.env,
+          ...(lease.cacheDir !== undefined ? { cacheDir: lease.cacheDir } : {}),
         });
 
         if (!recheckResult.passed) {
@@ -584,6 +605,7 @@ export class MergeQueue {
     taskId: string,
     diffs: readonly TreeDiffEntry[],
     ownedPaths: readonly string[],
+    allowUnitRootBarrel = false,
   ): void {
     const symlinkPaths: string[] = [];
     const protectedViolations: string[] = [];
@@ -593,7 +615,7 @@ export class MergeQueue {
       if (d.newMode === '120000' || d.oldMode === '120000') {
         symlinkPaths.push(d.path);
       }
-      if (isProtectedPath(d.path, this.languagePack)) {
+      if (isProtectedPath(d.path, this.languagePack, allowUnitRootBarrel)) {
         protectedViolations.push(d.path);
       }
       if (!ownedPaths.some((owned) => matchesOwnedPath(d.path, owned))) {

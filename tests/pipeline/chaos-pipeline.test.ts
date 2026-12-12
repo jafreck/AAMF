@@ -340,12 +340,22 @@ function makeStandardAgentHandler(
       const unitId = req.unitId!;
       const skelPath = `crates/${unitId}/src/contract.rs`;
       await writeTargetFile(req.cwd, skelPath, `// skeleton contract for ${unitId}\n`);
+      const tasksMatch = /### Provisional Unit Tasks \(Authoritative Ownership Mapping Required\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(req.prompt);
+      const provisional = tasksMatch
+        ? (JSON.parse(tasksMatch[1]!) as Array<{ taskId: string; suggestedOwnedPaths: string[] }>)
+        : [];
       return {
         json: {
           status: 'completed',
           summary: `Skeleton ${unitId}`,
           unitId,
           skeletonFiles: [skelPath],
+          facadeFiles: [skelPath],
+          taskTargetMappings: provisional.map((t) => ({
+            taskId: t.taskId,
+            ownedPaths: t.suggestedOwnedPaths,
+            facadeFiles: [skelPath],
+          })),
           placeholders: [],
           exportedSymbols: [],
         },
@@ -947,7 +957,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
 
     const sandbox = createMockSandbox(handler, async (req) => {
       // Fail u2's unit-lint until the unit-gate resolver removes `// NEEDS_UNIT_REPAIR`
-      if (req.command.includes('mock-lint')) {
+      if (req.command.includes('mock-lint') && req.cwd.includes('unit-gate-u2-')) {
         const bPath = join(req.cwd, 'crates/u2/src/b.rs');
         const content = await readFile(bPath, 'utf-8').catch(() => '');
         if (content.includes('NEEDS_UNIT_REPAIR')) {

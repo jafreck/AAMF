@@ -295,6 +295,26 @@ describe('computeAssuranceLevel', () => {
 });
 
 describe('buildDiagnosticPack', () => {
+  it('retains compiler details separately from compact messages and bounds command output without losing its tail', () => {
+    const stderr = 'Compiling dependency\n'.repeat(80)
+      + 'error[E0432]: unresolved import `crate::fts::Registry`\n';
+    const gate: GateResult = {
+      gateName: 'build', tier: 1, passed: false, treeOid: FINAL_TREE, durationMs: 1,
+      findings: [{ id: 'build', severity: 'critical', category: 'build-failure', message: stderr }],
+      evidence: { stderr },
+    };
+    const pack = buildDiagnosticPack([gate]);
+    expect(pack.findings[0]!.message).not.toContain('Registry');
+    expect(pack.commandOutput).toContain('error[E0432]: unresolved import `crate::fts::Registry`');
+
+    const bounded = buildDiagnosticPack([gate], { maxCommandOutputChars: 600 });
+    expect(bounded.commandOutput!.length).toBeLessThanOrEqual(600);
+    expect(bounded.commandOutput).toContain('[build]');
+    expect(bounded.commandOutput).toContain('command output truncated');
+    expect(bounded.commandOutput).toContain('Registry');
+    expect(buildDiagnosticPack([gate], { maxCommandOutputChars: 0 }).commandOutput).toBeUndefined();
+  });
+
   it('deduplicates findings with stable deterministic 12-char IDs and attaches bounded diff excerpts', () => {
     const id1 = computeFindingId('lint', 'clippy', 'crates/core/src/a.rs', '\u001b[31munused   var\u001b[0m');
     const id2 = computeFindingId('lint', 'clippy', 'crates/core/src/a.rs', 'unused var');

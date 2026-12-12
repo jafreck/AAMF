@@ -210,6 +210,35 @@ describe('observability/v2 (V2ProgressReporter & V2ReportGenerator)', () => {
     expect(md).toContain('Migration Progress — demo-proj');
     expect(md).toContain('`cut-1`');
     expect(json['cacheHitRate']).toBe(0.75);
+
+    // Replacing the plan summary prunes stale units/tasks from an earlier generation
+    progress.setPlanSummary({
+      planHash: 'h2',
+      units: [{ id: 'u2', name: 'Unit 2', targetPath: 'crates/u2', sourceFiles: ['b.c'], dependsOn: [] }],
+      tasks: [
+        {
+          id: 't2',
+          unitId: 'u2',
+          name: 'T2',
+          description: 'T2',
+          sourceFiles: ['b.c'],
+          symbolNames: ['bar'],
+          ownedPaths: ['crates/u2/src/b.rs'],
+          dependsOn: [],
+          difficulty: 'low',
+          estimatedLines: 10,
+          acceptanceCriteria: [],
+        },
+      ],
+      effectiveParallelWidth: 1,
+      serializationRatio: 0,
+      createdAt: new Date(clock).toISOString(),
+    });
+    const replaced = progress.getSnapshot();
+    expect(replaced.unitsTotal).toBe(1);
+    expect(replaced.tasksTotal).toBe(1);
+    expect(replaced.tasksCompleted).toBe(0);
+    expect(replaced.units.map((u) => u.unitId)).toEqual(['u2']);
   });
 
   it('classifies all 4 AssuranceLevels and explicitly reports unverified build profiles, cost, cache hit rate, and parallel width', async () => {

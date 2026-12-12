@@ -55,6 +55,21 @@ function makeTask(id: string, name: string, file: string): TaskSpec {
 }
 
 describe('V2PromptAssembler (3-layer prefix-cache-first)', () => {
+  it('includes exact partial-symbol implementation ranges in the task prompt', async () => {
+    const assembler = new V2PromptAssembler(makeSpec());
+    const prompt = await assembler.assemble({
+      role: 'implementer',
+      taskContext: {
+        task: {
+          ...makeTask('vm', 'Opcode family', 'src/vdbe.c'),
+          sourceRanges: [{ filePath: 'src/vdbe.c', startLine: 3038, endLine: 4467 }],
+        },
+      },
+    });
+    expect(prompt.dynamicSuffix).toContain('implement only these parts of shared symbols');
+    expect(prompt.dynamicSuffix).toContain('`src/vdbe.c`: lines 3038..4467');
+  });
+
   it('produces byte-for-byte identical Layer 1 & Layer 2 prefixes and SHA-256 hashes across different tasks and retry attempts in the same unit', async () => {
     const spec = makeSpec();
     const assembler = new V2PromptAssembler(spec);
@@ -221,6 +236,16 @@ describe('V2PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(Buffer.byteLength(p1.dynamicSuffix, 'utf-8')).toBeLessThanOrEqual(512);
     expect(p1.dynamicSuffix).toContain('truncated to stay within Layer 3 dynamic budget');
     expect(assembler.getCacheStats()).toEqual({ layer1Entries: 1, layer2Entries: 1 });
+
+    // Re-registering updated unit boundary skeletons invalidates per-role Layer 2 cache immediately
+    const updated = assembler.registerUnitPrefix('core', {
+      architecture: 'Pre-registered core architecture',
+      boundarySkeletons: { 'crates/core/src/facade.rs': 'pub fn downgrade(&self) -> Weak<Self>;' },
+      patternsMd: 'Shared patterns',
+    });
+    const p2 = await assembler.assemble({ role: 'implementer', unitId: 'core' });
+    expect(p2.unitPrefix).toBe(updated.text);
+    expect(p2.unitPrefix).toContain('pub fn downgrade(&self)');
 
     assembler.invalidateUnit('core');
     expect(assembler.getCacheStats()).toEqual({ layer1Entries: 1, layer2Entries: 0 });

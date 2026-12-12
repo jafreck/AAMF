@@ -27,6 +27,7 @@ import {
 } from '../verification/index.js';
 import {
   auditorOutputToGateResult,
+  materializeDeclaredAssets,
   parseStopBoundary,
   type PipelineContext,
   type Stage4Output,
@@ -479,6 +480,58 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
   let verifiedTree = await ctx.gitRepo.getCommitTree(verifiedCommit);
   let verifyOutcome: FullVerifyOutcome | undefined;
 
+  // Ensure any declared kind="asset" files with targetPath are materialized
+  // (covers runs that already passed Stage 2 before asset materialization existed).
+  const targetAssets = ctx.spec.source.assets.filter(
+    (a) => a.kind === 'asset' && Boolean(a.targetPath),
+  );
+  if (targetAssets.length > 0) {
+    const existingEntries = await ctx.gitRepo.readTreeEntries(verifiedTree);
+    const hasMissingAsset = targetAssets.some((a) => {
+      const norm = a.targetPath!.replaceAll('\\', '/').replace(/^\.\//, '');
+      return !existingEntries.has(norm);
+    });
+    if (hasMissingAsset) {
+      const assetLease = await ctx.worktreePool.acquire(verifiedCommit, {
+        leaseId: `stage4-assets-${randomUUID().slice(0, 8)}`,
+      });
+      try {
+        const copied = await materializeDeclaredAssets(
+          ctx.spec.source.path,
+          targetAssets,
+          assetLease.path,
+          ctx.logger,
+        );
+        if (copied.length > 0) {
+          const nextTree = await ctx.gitRepo.writeTreeFromDir(assetLease.path, ctx.excludeMatcher);
+          if (nextTree !== verifiedTree) {
+            const diffs = await ctx.gitRepo.diffTrees(verifiedTree, nextTree);
+            const promoted = await ctx.gitRepo.promote(ctx.ledger, {
+              generation,
+              planHash: runPlanHash,
+              kind: 'stage',
+              expectedParentCommit: verifiedCommit,
+              resultTreeOid: nextTree,
+              authoredDelta: {
+                added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
+                modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
+                deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
+              },
+              subject: 'aamf: materialize declared source assets',
+            });
+            verifiedCommit = promoted.commitOid;
+            verifiedTree = promoted.treeOid;
+            ctx.logger.info(
+              `Stage 4 materialized ${copied.length} missing declared source asset(s): ${copied.join(', ')}`,
+            );
+          }
+        }
+      } finally {
+        await assetLease.release();
+      }
+    }
+  }
+
   // 1. Cold-cache full verification + bounded resolver recovery (re-running ALL gates!)
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     verifiedCommit = await ctx.gitRepo.getTipCommit();
@@ -504,7 +557,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
         diagnosticPack: {
           attempt,
           reason: 'Stage 4 full verification / oracle failed',
-          commandOutput: pack.summary,
+          commandOutput: pack.commandOutput ?? pack.summary,
           findings: pack.findings.map((f) => ({
             id: f.id,
             severity: f.severity,

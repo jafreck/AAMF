@@ -42,13 +42,19 @@ export {
 
 export {
   ArchitectureProposalSchema,
+  ContractOwnershipValidationError,
   CycleBreakSchema,
   ProposedUnitSchema,
   SubmoduleSplitSchema,
   computeOversizedUnitSccs,
   freezeExecutablePlan,
+  planProvisionalTasks,
   validateArchitectureProposal,
+  validateUnitContractOwnership,
   type ArchitectureProposal,
+  type ContractOwnershipValidationResult,
+  type ContractOwnershipViolation,
+  type ContractOwnershipViolationCode,
   type CycleBreak,
   type FreezePlanOptions,
   type FreezePlanResult,
@@ -62,9 +68,14 @@ export {
   type ProposalViolation,
   type ProposalViolationCode,
   type ProposedUnit,
+  type ProvisionalPlan,
+  type ProvisionalTaskSummary,
   type SkeletonInventory,
   type SkeletonPlaceholder,
+  type SkeletonTaskMapping,
   type SubmoduleSplit,
+  type UnitContractOutputLike,
+  type ValidateUnitContractInput,
 } from './task-decomposer.js';
 
 export {
