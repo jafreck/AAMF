@@ -46,6 +46,7 @@ export interface BaselineCaptureResult {
 export interface BaselineIntegrityResult {
   readonly valid: boolean;
   readonly manifestHash?: string;
+  readonly sourceRoot?: string;
   readonly fileCount: number;
   readonly reasons: readonly string[];
 }
@@ -116,7 +117,13 @@ export async function verifyBaselineIntegrity(baselineDir: string): Promise<Base
   for (const relPath of Object.keys(actualFiles)) {
     if (!(relPath in manifest.files)) reasons.push(`unexpected file injected into frozen baseline: '${relPath}'`);
   }
-  return { valid: reasons.length === 0, manifestHash: manifest.manifestHash, fileCount: Object.keys(manifest.files).length, reasons };
+  return {
+    valid: reasons.length === 0,
+    manifestHash: manifest.manifestHash,
+    sourceRoot: manifest.sourceRoot,
+    fileCount: Object.keys(manifest.files).length,
+    reasons,
+  };
 }
 
 const SCRIPT_TOKEN_RE = /(?:^|\s)(?:"([^"]+)"|'([^']+)'|([^\s"']+))/g;

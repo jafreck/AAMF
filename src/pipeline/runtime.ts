@@ -81,6 +81,7 @@ import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from './stage3.js';
 import {
   createLanguageExcludeMatcher,
+  registerUnitPrefixesForPlan,
   type PipelineContext,
   type Stage0Output,
   type Stage1Output,
@@ -290,6 +291,7 @@ export class AamfRuntime {
     const resources = await this.openResources(runId, this.spec, {
       until: opts.until,
       signal: opts.signal,
+      freezeExistingBaseline: false,
     });
 
     try {
@@ -1203,6 +1205,7 @@ export class AamfRuntime {
       readonly until?: StopBoundary;
       readonly signal?: AbortSignal;
       readonly taskGuidanceOverrides?: Readonly<Record<string, string>>;
+      readonly freezeExistingBaseline?: boolean;
     },
   ): Promise<{
     readonly gitRepo: GitWorkspaceRepo;
@@ -1233,7 +1236,9 @@ export class AamfRuntime {
     });
 
     const existingBaselineDir = join(this.stateDir, 'oracle-baseline');
-    const baselineAlreadyFrozen = await fileExists(join(existingBaselineDir, '.aamf-baseline-manifest.json'));
+    const baselineAlreadyFrozen =
+      (runOpts.freezeExistingBaseline ?? true)
+      && (await fileExists(join(existingBaselineDir, BASELINE_MANIFEST_FILENAME)));
     const sandbox: SandboxExecutor =
       this.options.sandbox
       ?? new SandboxService({
@@ -1409,19 +1414,20 @@ export class AamfRuntime {
       ctx.progress.setPlanSummary(ctx.frozenPlan);
     }
     if (ctx.frozenPlan) {
-      for (const unit of ctx.frozenPlan.units) {
-        ctx.promptAssembler.registerUnitPrefix(unit.id, {
-          architecture: `Unit \`${unit.id}\` (${unit.name}) at \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}`,
-          charterMd: ctx.charterMd,
-          patternsMd: ctx.patternsMd,
-        });
-      }
+      registerUnitPrefixesForPlan(ctx.promptAssembler, ctx.frozenPlan, {
+        charterMd: ctx.charterMd,
+        patternsMd: ctx.patternsMd,
+        fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
+      });
     }
 
     const oracleDir = join(this.stateDir, 'oracle-baseline');
     if (await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME))) {
       ctx.oracleBaselineDir = oracleDir;
       ctx.hasCapturedBaseline = true;
+      if (ctx.sandbox instanceof SandboxService) {
+        ctx.sandbox.freezeOracleBaseline(oracleDir);
+      }
     }
 
     // Reload source index if Stage 0 already completed so Stage 1/2/3 have full graph access

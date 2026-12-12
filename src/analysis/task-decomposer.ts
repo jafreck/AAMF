@@ -26,8 +26,12 @@ import {
 import { resolveLanguageMetadata } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import {
+  BoundaryContractSchema,
+  CycleBreakSchema,
   FrozenPlanSchema,
+  type BoundaryContract,
   type CompilationUnitSpec,
+  type CycleBreak,
   type FrozenPlan,
   type MigrationSpec,
   type TaskDifficulty,
@@ -46,6 +50,8 @@ import {
 
 // ─── Schemas & Contracts ─────────────────────────────────────────────────────
 
+export { BoundaryContractSchema, CycleBreakSchema, type BoundaryContract, type CycleBreak };
+
 export const SubmoduleSplitSchema = z.object({
   targetPath: z.string().min(1),
   startLine: z.number().int().min(1),
@@ -54,13 +60,6 @@ export const SubmoduleSplitSchema = z.object({
   name: z.string().min(1).optional(),
 }).strict();
 export type SubmoduleSplit = z.infer<typeof SubmoduleSplitSchema>;
-
-export const CycleBreakSchema = z.object({
-  fromUnit: z.string().min(1),
-  toUnit: z.string().min(1),
-  contract: z.string().min(1),
-}).strict();
-export type CycleBreak = z.infer<typeof CycleBreakSchema>;
 
 export const ProposedUnitSchema = z.object({
   id: z.string().min(1),
@@ -79,6 +78,7 @@ export const ArchitectureProposalSchema = z.object({
   fileMappings: z.record(z.string().min(1), z.string().min(1)).optional(),
   submoduleSplits: z.record(z.string().min(1), z.array(SubmoduleSplitSchema)).optional(),
   cycleBreaks: z.array(CycleBreakSchema).optional(),
+  boundaryContracts: z.array(BoundaryContractSchema).optional(),
 }).strict();
 export type ArchitectureProposal = z.infer<typeof ArchitectureProposalSchema>;
 
@@ -217,7 +217,10 @@ function hasBoundaryContract(
 ): boolean {
   if (unitById.get(a)?.externalContract || unitById.get(b)?.externalContract) return true;
   return cycleBreaks.some(
-    (cb) => (cb.fromUnit === a && cb.toUnit === b) || (cb.fromUnit === b && cb.toUnit === a),
+    (cb) =>
+      (cb.fromUnit === a && cb.toUnit === b)
+      || (cb.fromUnit === b && cb.toUnit === a)
+      || Boolean(cb.units?.includes(a) && cb.units?.includes(b)),
   );
 }
 
@@ -440,19 +443,19 @@ function clusterPairWeight(
 }
 
 function computeMfasOrder(
-  clusters: readonly { readonly files: readonly string[]; readonly lines: number }[],
+  nodeKeys: readonly string[],
   weightMatrix: readonly (readonly number[])[],
 ): number[] {
-  const k = clusters.length;
+  const k = nodeKeys.length;
   if (k <= 1) return k === 1 ? [0] : [];
 
   const remaining = new Set<number>(Array.from({ length: k }, (_, i) => i));
   const s1: number[] = [];
   const s2: number[] = [];
-  const firstFile = (idx: number): string => clusters[idx]!.files[0] ?? '';
+  const keyOf = (idx: number): string => nodeKeys[idx] ?? '';
 
   while (remaining.size > 0) {
-    const remArr = [...remaining].sort((a, b) => cmp(firstFile(a), firstFile(b)));
+    const remArr = [...remaining].sort((a, b) => cmp(keyOf(a), keyOf(b)));
     const inW = new Map<number, number>();
     const outW = new Map<number, number>();
     for (const u of remArr) {
@@ -498,7 +501,7 @@ function computeMfasOrder(
       if (
         absDelta > bestAbs
         || (absDelta === bestAbs && delta > bestDelta)
-        || (absDelta === bestAbs && delta === bestDelta && cmp(firstFile(u), firstFile(bestU)) < 0)
+        || (absDelta === bestAbs && delta === bestDelta && cmp(keyOf(u), keyOf(bestU)) < 0)
       ) {
         bestAbs = absDelta;
         bestDelta = delta;
@@ -512,41 +515,39 @@ function computeMfasOrder(
 
   let order = [...s1, ...s2];
 
-  // Deterministic local insertion refinement for k <= 30 minimizing total back-edge weight
-  if (k <= 30) {
-    const backEdgeCost = (ord: readonly number[]): number => {
-      let cost = 0;
-      for (let i = 0; i < ord.length; i++) {
-        const u = ord[i]!;
-        const row = weightMatrix[u]!;
-        for (let j = i + 1; j < ord.length; j++) {
-          cost += row[ord[j]!]!;
-        }
-      }
-      return cost;
-    };
-
-    let curCost = backEdgeCost(order);
+  // Deterministic local insertion refinement for k <= 64 minimizing total back-edge weight.
+  // Evaluating all k insertion positions for a node takes O(k) via incremental delta updates.
+  if (k <= 64) {
     const maxPasses = k * 4;
     for (let pass = 0; pass < maxPasses; pass++) {
       let improved = false;
       for (let i = 0; i < k; i++) {
         const node = order[i]!;
+        const nodeRow = weightMatrix[node]!;
         const without = [...order.slice(0, i), ...order.slice(i + 1)];
+
+        let curNodeCost = 0;
+        let origNodeCost = 0;
+        for (let p = 0; p < without.length; p++) {
+          const elem = without[p]!;
+          curNodeCost += nodeRow[elem]!;
+          origNodeCost += p < i ? weightMatrix[elem]![node]! : nodeRow[elem]!;
+        }
+
         let bestPos = i;
-        let bestCost = curCost;
+        let bestNodeCost = origNodeCost;
         for (let pos = 0; pos < k; pos++) {
-          if (pos === i) continue;
-          const cand = [...without.slice(0, pos), node, ...without.slice(pos)];
-          const candCost = backEdgeCost(cand);
-          if (candCost < bestCost) {
-            bestCost = candCost;
+          if (pos !== i && curNodeCost < bestNodeCost) {
+            bestNodeCost = curNodeCost;
             bestPos = pos;
+          }
+          if (pos < without.length) {
+            const elem = without[pos]!;
+            curNodeCost += weightMatrix[elem]![node]! - nodeRow[elem]!;
           }
         }
         if (bestPos !== i) {
           order = [...without.slice(0, bestPos), node, ...without.slice(bestPos)];
-          curCost = bestCost;
           improved = true;
         }
       }
@@ -669,7 +670,10 @@ export function computeOversizedUnitSccs(
           i === j ? 0 : clusterPairWeight(subClusters[i]!.files, subClusters[j]!.files, fileWeights),
         ),
       );
-      const order = computeMfasOrder(subClusters, weightMatrix);
+      const order = computeMfasOrder(
+        subClusters.map((c) => c.files[0] ?? ''),
+        weightMatrix,
+      );
       const orderedClusters: OversizedSccCluster[] = order.map((origIdx, pos) => ({
         index: pos,
         files: [...subClusters[origIdx]!.files],
@@ -1427,13 +1431,36 @@ function buildProvisionalWorkingGraph(
       inner.set(w.chunk.sccClusterIndex, w.id);
     }
   }
+  const keptCutWeightsByUnit = new Map<string, Map<string, Map<string, number>>>();
+  const addWeightedEdge = (
+    byUnit: Map<string, Map<string, Map<string, number>>>,
+    unitId: string,
+    fromId: string,
+    toId: string,
+    delta: number,
+  ): void => {
+    let unitMap = byUnit.get(unitId);
+    if (!unitMap) {
+      unitMap = new Map<string, Map<string, number>>();
+      byUnit.set(unitId, unitMap);
+    }
+    let inner = unitMap.get(fromId);
+    if (!inner) {
+      inner = new Map<string, number>();
+      unitMap.set(fromId, inner);
+    }
+    inner.set(toId, (inner.get(toId) ?? 0) + delta);
+  };
+
   for (const [sccCutKey, cut] of cutByKey) {
     const clusterToTask = sccClusterTaskMap.get(sccCutKey);
     if (!clusterToTask) continue;
     for (const ke of cut.keptEdges) {
       const fromTask = clusterToTask.get(ke.fromClusterIndex);
       const toTask = clusterToTask.get(ke.toClusterIndex);
-      if (fromTask && toTask) addAcyclicDep(fromTask, toTask);
+      if (fromTask && toTask && addAcyclicDep(fromTask, toTask)) {
+        addWeightedEdge(keptCutWeightsByUnit, cut.unitId, fromTask, toTask, ke.weight);
+      }
     }
     for (const be of cut.brokenEdges) {
       const fromTask = clusterToTask.get(be.fromClusterIndex);
@@ -1444,25 +1471,159 @@ function buildProvisionalWorkingGraph(
     }
   }
 
+  // Aggregate directed call + non-weak type edges into cross-unit vs intra-unit maps
+  // so intra-unit chunk cliques (including submoduleSplits and split-vs-non-split cycles)
+  // are ordered deterministically by weighted MFAS instead of raw SQLite iteration order.
+  const crossUnitEdges = new Set<string>();
+  const intraWeightsByUnit = new Map<string, Map<string, Map<string, number>>>();
+  const recordDirectedEdge = (a: string | undefined, b: string | undefined): void => {
+    if (!a || !b || a === b) return;
+    const taskA = workingById.get(a)!;
+    const taskB = workingById.get(b)!;
+    if (taskA.unitId !== taskB.unitId) {
+      if (unitReachable.get(taskA.unitId)?.has(taskB.unitId)) {
+        crossUnitEdges.add(`${a}\0${b}`);
+      }
+      return;
+    }
+    const aCut = taskA.chunk.sccCutKey;
+    const bCut = taskB.chunk.sccCutKey;
+    if (aCut !== undefined && aCut === bCut) return;
+    addWeightedEdge(intraWeightsByUnit, taskA.unitId, a, b, 1);
+  };
+
   for (const e of graph.callEdges) {
     if (e.callee_id === null) continue;
-    const a = findSymbolTask(taskBySym, e.caller_id, e.call_line)?.id;
-    const b = findSymbolTask(taskBySym, e.callee_id)?.id;
-    if (!a || !b || a === b) continue;
-    const aCut = workingById.get(a)!.chunk.sccCutKey;
-    const bCut = workingById.get(b)!.chunk.sccCutKey;
-    if (aCut !== undefined && aCut === bCut) continue;
-    addAcyclicDep(a, b);
+    recordDirectedEdge(
+      findSymbolTask(taskBySym, e.caller_id, e.call_line)?.id,
+      findSymbolTask(taskBySym, e.callee_id)?.id,
+    );
   }
   for (const r of graph.typeRefs) {
     if (r.symbol_id === null || r.type_id === null || WEAK_REF_KINDS.has(r.ref_kind.toLowerCase())) continue;
-    const a = findSymbolTask(taskBySym, r.symbol_id, r.ref_line)?.id;
-    const b = findSymbolTask(taskBySym, r.type_id)?.id;
-    if (!a || !b || a === b) continue;
-    const aCut = workingById.get(a)!.chunk.sccCutKey;
-    const bCut = workingById.get(b)!.chunk.sccCutKey;
-    if (aCut !== undefined && aCut === bCut) continue;
-    addAcyclicDep(a, b);
+    recordDirectedEdge(
+      findSymbolTask(taskBySym, r.symbol_id, r.ref_line)?.id,
+      findSymbolTask(taskBySym, r.type_id)?.id,
+    );
+  }
+
+  const workingIdsByUnit = new Map<string, string[]>();
+  for (const w of working) pushMap(workingIdsByUnit, w.unitId, w.id);
+
+  for (const unitId of unitTopo) {
+    const intraWeights = intraWeightsByUnit.get(unitId);
+    if (!intraWeights || intraWeights.size === 0) continue;
+    const unitTaskIds = (workingIdsByUnit.get(unitId) ?? []).slice().sort(cmp);
+    const keptCutWeights = keptCutWeightsByUnit.get(unitId);
+
+    const combinedWeight = (fromId: string, toId: string): number =>
+      (intraWeights.get(fromId)?.get(toId) ?? 0) + (keptCutWeights?.get(fromId)?.get(toId) ?? 0);
+
+    const adjSets = new Map<string, Set<string>>(unitTaskIds.map((id) => [id, new Set<string>()]));
+    for (const [fromId, targets] of intraWeights) {
+      const set = adjSets.get(fromId);
+      if (!set) continue;
+      for (const toId of targets.keys()) {
+        if (adjSets.has(toId)) set.add(toId);
+      }
+    }
+    if (keptCutWeights) {
+      for (const [fromId, targets] of keptCutWeights) {
+        const set = adjSets.get(fromId);
+        if (!set) continue;
+        for (const toId of targets.keys()) {
+          if (adjSets.has(toId)) set.add(toId);
+        }
+      }
+    }
+    const sccAdj = new Map<string, string[]>(
+      unitTaskIds.map((id) => [id, [...(adjSets.get(id) ?? [])].sort(cmp)]),
+    );
+
+    const chunkSccs = findStronglyConnectedComponents(unitTaskIds, sccAdj, { includeSelfLoops: false })
+      .map((scc) => [...scc].sort(cmp))
+      .filter((scc) => scc.length > 1)
+      .sort((a, b) => cmp(a[0] ?? '', b[0] ?? ''));
+
+    const sccIndexByTask = new Map<string, number>();
+    chunkSccs.forEach((scc, idx) => {
+      for (const id of scc) sccIndexByTask.set(id, idx);
+    });
+
+    // Order each intra-unit chunk SCC via weighted MFAS, break back-edges into
+    // deferredCycleDeps, and apply the strong-edge pruning policy to forward edges.
+    for (const members of chunkSccs) {
+      const k = members.length;
+      const weightMatrix: number[][] = Array.from({ length: k }, (_, i) =>
+        Array.from({ length: k }, (_, j) =>
+          i === j ? 0 : combinedWeight(members[i]!, members[j]!),
+        ),
+      );
+      const order = computeMfasOrder(members, weightMatrix);
+      const strongForwardEdges: { fromId: string; toId: string; weight: number }[] = [];
+
+      for (let a = 0; a < k; a++) {
+        const origA = order[a]!;
+        const fromId = members[origA]!;
+        const fromCut = workingById.get(fromId)!.chunk.sccCutKey;
+        let sccOut = 0;
+        for (let b = 0; b < k; b++) {
+          if (b !== a) sccOut += weightMatrix[origA]![order[b]!]!;
+        }
+        for (let b = 0; b < k; b++) {
+          if (b === a) continue;
+          const origB = order[b]!;
+          const toId = members[origB]!;
+          const toCut = workingById.get(toId)!.chunk.sccCutKey;
+          if (fromCut !== undefined && fromCut === toCut) continue;
+          const w = intraWeights.get(fromId)?.get(toId) ?? 0;
+          if (w === 0) continue;
+          if (b > a) {
+            workingById.get(fromId)!.deferredCycleDeps.add(toId);
+          } else if (
+            w >= SCC_STRONG_EDGE_MIN_WEIGHT
+            || (sccOut > 0 && w / sccOut >= SCC_STRONG_EDGE_MIN_SHARE)
+          ) {
+            strongForwardEdges.push({ fromId, toId, weight: w });
+          } else {
+            workingById.get(fromId)!.deferredCycleDeps.add(toId);
+          }
+        }
+      }
+
+      strongForwardEdges.sort(
+        (x, y) => (y.weight - x.weight) || cmp(x.fromId, y.fromId) || cmp(x.toId, y.toId),
+      );
+      for (const edge of strongForwardEdges) {
+        if (!addAcyclicDep(edge.fromId, edge.toId)) {
+          workingById.get(edge.fromId)!.deferredCycleDeps.add(edge.toId);
+        }
+      }
+    }
+
+    // Add non-SCC (DAG) intra-unit edges deterministically in descending weight order.
+    const nonSccEdges: { fromId: string; toId: string; weight: number }[] = [];
+    for (const [fromId, targets] of intraWeights) {
+      const fromScc = sccIndexByTask.get(fromId);
+      for (const [toId, weight] of targets) {
+        const toScc = sccIndexByTask.get(toId);
+        if (fromScc !== undefined && fromScc === toScc) continue;
+        nonSccEdges.push({ fromId, toId, weight });
+      }
+    }
+    nonSccEdges.sort(
+      (x, y) => (y.weight - x.weight) || cmp(x.fromId, y.fromId) || cmp(x.toId, y.toId),
+    );
+    for (const edge of nonSccEdges) {
+      if (!addAcyclicDep(edge.fromId, edge.toId)) {
+        workingById.get(edge.fromId)!.deferredCycleDeps.add(edge.toId);
+      }
+    }
+  }
+
+  for (const key of [...crossUnitEdges].sort(cmp)) {
+    const sep = key.indexOf('\0');
+    addAcyclicDep(key.slice(0, sep), key.slice(sep + 1));
   }
 
   // Coalesce fragmented small tasks within each compilation unit while preserving
@@ -1483,6 +1644,78 @@ function buildProvisionalWorkingGraph(
     pack,
     maxLines,
   };
+}
+
+/**
+ * Build canonical `FreezePlanOptions` from `MigrationSpec` so Stage 1 dry-run
+ * projections and Stage 2 actual DAG freezes use identical parameters.
+ */
+export function buildFreezePlanOptions(
+  spec: MigrationSpec,
+  overrides: { readonly createdAt?: string; readonly db?: LoreDatabase } = {},
+): FreezePlanOptions {
+  return {
+    maxLinesPerTask: spec.pipeline.maxLinesPerTask,
+    coalesceSmallTasks: spec.pipeline.coalesceSmallTasks,
+    ...(overrides.db !== undefined ? { db: overrides.db } : {}),
+    ...(overrides.createdAt !== undefined ? { createdAt: overrides.createdAt } : {}),
+  };
+}
+
+function normalizeCycleBreaks(cycleBreaks?: readonly CycleBreak[]): CycleBreak[] {
+  if (!cycleBreaks || cycleBreaks.length === 0) return [];
+  const seen = new Set<string>();
+  const out: CycleBreak[] = [];
+  for (const cb of cycleBreaks) {
+    const units = cb.units && cb.units.length > 0 ? [...new Set(cb.units)].sort(cmp) : undefined;
+    const key = `${cb.fromUnit}\0${cb.toUnit}\0${cb.contract}\0${units?.join(',') ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      fromUnit: cb.fromUnit,
+      toUnit: cb.toUnit,
+      contract: cb.contract,
+      ...(units ? { units } : {}),
+    });
+  }
+  return out.sort(
+    (a, b) =>
+      cmp(a.fromUnit, b.fromUnit)
+      || cmp(a.toUnit, b.toUnit)
+      || cmp(a.contract, b.contract),
+  );
+}
+
+function normalizeBoundaryContracts(
+  proposal: ArchitectureProposal,
+  units: readonly CompilationUnitSpec[],
+): BoundaryContract[] {
+  const seen = new Set<string>();
+  const out: BoundaryContract[] = [];
+  for (const bc of proposal.boundaryContracts ?? []) {
+    const sharedTypes = bc.sharedTypes && bc.sharedTypes.length > 0
+      ? [...new Set(bc.sharedTypes)].sort(cmp)
+      : undefined;
+    const key = `${bc.unitId}\0${bc.contract}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      unitId: bc.unitId,
+      contract: bc.contract,
+      ...(sharedTypes ? { sharedTypes } : {}),
+    });
+  }
+  for (const unit of units) {
+    if (!unit.externalContract) continue;
+    const key = `${unit.id}\0${unit.externalContract}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      unitId: unit.id,
+      contract: unit.externalContract,
+    });
+  }
+  return out.sort((a, b) => cmp(a.unitId, b.unitId) || cmp(a.contract, b.contract));
 }
 
 /**
@@ -1682,7 +1915,9 @@ export function freezeExecutablePlan(
 
     const execLines = estimateLines(execFns);
     const isFacadeOrShared = isBarrel || w.chunk.ownedPaths.some((p) => sharedPaths.has(p));
-    const deferredCycleDeps = [...w.deferredCycleDeps].filter((d) => !w.deps.has(d) && d !== w.id).sort(cmp);
+    const deferredCycleDeps = [...w.deferredCycleDeps]
+      .filter((d) => d !== w.id && !canReach(w.id, d, depsView))
+      .sort(cmp);
 
     const { difficulty, difficultyScore } = classifyDifficulty({
       estimatedLines: w.chunk.estimatedLines,
@@ -1733,14 +1968,27 @@ export function freezeExecutablePlan(
   });
 
   const widthReport = computeEffectiveParallelWidth(tasks);
+  const cycleBreaks = normalizeCycleBreaks(proposal.cycleBreaks);
+  const boundaryContracts = normalizeBoundaryContracts(proposal, units);
   const planHash = createHash("sha256")
-    .update(JSON.stringify({ units, tasks, effectiveParallelWidth: widthReport.effectiveParallelWidth, serializationRatio: widthReport.serializationRatio }))
+    .update(
+      JSON.stringify({
+        units,
+        tasks,
+        ...(cycleBreaks.length > 0 ? { cycleBreaks } : {}),
+        ...(boundaryContracts.length > 0 ? { boundaryContracts } : {}),
+        effectiveParallelWidth: widthReport.effectiveParallelWidth,
+        serializationRatio: widthReport.serializationRatio,
+      }),
+    )
     .digest("hex");
 
   const plan = FrozenPlanSchema.parse({
     planHash,
     units,
     tasks,
+    cycleBreaks,
+    ...(boundaryContracts.length > 0 ? { boundaryContracts } : {}),
     effectiveParallelWidth: widthReport.effectiveParallelWidth,
     serializationRatio: widthReport.serializationRatio,
     createdAt: options.createdAt ?? new Date().toISOString(),

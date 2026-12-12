@@ -3,9 +3,9 @@
  * independent architecture & code review (Issues 1–13).
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import {
@@ -36,7 +36,8 @@ import {
   RunLedger,
   WorktreePool,
 } from '../../src/workspace/index.js';
-import { AamfRuntime } from '../../src/pipeline/index.js';
+import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { AamfRuntime, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'v31-review-regressions');
 const createdDirs: string[] = [];
@@ -1075,5 +1076,282 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     } finally {
       ledger.close();
     }
+  });
+
+  it('Stage 0 reuses a pre-seeded certified oracle-baseline at $0 and cleanly re-captures a stale baseline under real SandboxService', async () => {
+    const architectPayload = JSON.stringify({
+      status: 'completed',
+      summary: '1 unit',
+      outputFiles: [],
+      units: [
+        { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ],
+      patterns: '# Patterns',
+      boundaryContracts: [],
+      ownershipSketch: {},
+      risks: [],
+    });
+
+    const nodeArchitectBackend: AgentBackendAdapter = {
+      name: 'replay',
+      buildCommand() {
+        return {
+          command: process.execPath,
+          args: ['-e', `process.stdout.write(${JSON.stringify(`\`\`\`aamf-json\n${architectPayload}\n\`\`\``)})`],
+          env: {},
+        };
+      },
+      parseOutput(stdout, stderr, exitCode) {
+        if (exitCode !== 0) {
+          return { success: false, textContent: stdout, usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, error: stderr || `exit ${exitCode}` };
+        }
+        return { success: true, textContent: stdout, usage: { inputTokens: 10, cachedTokens: 0, outputTokens: 10 } };
+      },
+    };
+
+    // Case 1: Pre-seeded valid certified baseline matching sourceRoot -> reused at $0 without running captureCommand or failing SandboxPolicyError
+    const rootReuse = await makeTempDir('stage0-baseline-reuse');
+    const sourceDir = join(rootReuse, 'source');
+    const targetDir = join(rootReuse, 'target');
+    const stateDir = join(rootReuse, 'state');
+    const baselineDir = join(stateDir, 'oracle-baseline');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    await mkdir(baselineDir, { recursive: true });
+    const goldenContent = JSON.stringify({ expected: 42 });
+    await writeFile(join(baselineDir, 'reference-baseline.json'), goldenContent, 'utf-8');
+    const fileHash = createHash('sha256').update(goldenContent).digest('hex');
+    const manifestHash = createHash('sha256').update(`reference-baseline.json:${fileHash}`).digest('hex');
+    await writeFile(
+      join(baselineDir, '.aamf-baseline-manifest.json'),
+      JSON.stringify({
+        version: 1,
+        sourceRoot: resolve(sourceDir),
+        capturedAt: new Date().toISOString(),
+        files: { 'reference-baseline.json': fileHash },
+        manifestHash,
+      }),
+      'utf-8',
+    );
+
+    const reuseSpec = parseMigrationSpec({
+      projectName: 'stage0-reuse-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: { outputPath: targetDir, language: 'rust' },
+      oracle: {
+        // Fails immediately if Stage 0 attempts re-capture instead of reusing the certified baseline
+        captureCommand: 'exit 99',
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const rtReuse = new AamfRuntime(reuseSpec, {
+      runId: 'run-baseline-reuse',
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      backend: nodeArchitectBackend,
+    });
+    const reuseRes = await rtReuse.run({ until: 'plan' });
+    expect(reuseRes.status).toBe('completed');
+    expect(reuseRes.stage0?.oracleBaselineDir).toBe(baselineDir);
+    expect(reuseRes.stage0?.oracleBaselineRef).toBeTruthy();
+
+    // Case 2: Pre-seeded stale baseline from a different sourceRoot -> re-captures cleanly under real SandboxService without protected-root overlap
+    const rootStale = await makeTempDir('stage0-baseline-stale');
+    const staleSourceDir = join(rootStale, 'source');
+    const staleTargetDir = join(rootStale, 'target');
+    const staleStateDir = join(rootStale, 'state');
+    const staleBaselineDir = join(staleStateDir, 'oracle-baseline');
+    await mkdir(join(staleSourceDir, 'src'), { recursive: true });
+    await writeFile(join(staleSourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    await mkdir(staleBaselineDir, { recursive: true });
+    await writeFile(join(staleBaselineDir, 'stale.json'), '{"stale":true}', 'utf-8');
+    await writeFile(
+      join(staleBaselineDir, '.aamf-baseline-manifest.json'),
+      JSON.stringify({
+        version: 1,
+        sourceRoot: '/some/other/source/root',
+        capturedAt: new Date().toISOString(),
+        files: { 'stale.json': createHash('sha256').update('{"stale":true}').digest('hex') },
+        manifestHash: 'mismatch',
+      }),
+      'utf-8',
+    );
+
+    const staleSpec = parseMigrationSpec({
+      projectName: 'stage0-stale-demo',
+      source: { path: staleSourceDir, language: 'c' },
+      target: { outputPath: staleTargetDir, language: 'rust' },
+      oracle: {
+        captureCommand: `${JSON.stringify(process.execPath)} -e "require('node:fs').writeFileSync(require('node:path').join(process.env.AAMF_ORACLE_DIR, 'fresh.json'), '{\\"fresh\\":true}')"`,
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir: staleStateDir, confinement: { enabled: false } },
+    });
+
+    const rtStale = new AamfRuntime(staleSpec, {
+      runId: 'run-baseline-stale',
+      sourceIndexService: createFakeSourceIndex(staleSourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      backend: nodeArchitectBackend,
+    });
+    const staleRes = await rtStale.run({ until: 'plan' });
+    expect(staleRes.status).toBe('completed');
+    const refreshedManifest = JSON.parse(await readFile(join(staleBaselineDir, '.aamf-baseline-manifest.json'), 'utf-8')) as {
+      sourceRoot: string;
+      files: Record<string, string>;
+    };
+    expect(refreshedManifest.sourceRoot).toBe(resolve(staleSourceDir));
+    expect(Object.keys(refreshedManifest.files)).toEqual(['fresh.json']);
+  });
+
+  it('Stage 3 task retries preserve candidate worktree files in-place and enforce Frozen Queue F_0 on task-audit re-audits', async () => {
+    const root = await makeTempDir('stage3-task-retry-f0');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x + 1; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage3-task-f0-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 2 },
+    });
+
+    let implAttempt = 0;
+    let attempt2SawPriorFile = false;
+    let attempt2PromptHadPriorNotice = false;
+    let taskAuditCalls = 0;
+    let reauditSawFrozenQueue = false;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-task-retry-f0',
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      backend: new MockAdapter(),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            json: {
+              status: 'completed',
+              summary: '1 unit',
+              outputFiles: [],
+              units: [
+                { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            },
+          };
+        }
+        if (req.role === 'implementer') {
+          implAttempt += 1;
+          const filePath = join(req.cwd, 'crates/core/src/core.rs');
+          if (implAttempt === 1) {
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// ATTEMPT_1_MARKER\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+          } else {
+            const existing = await readFile(filePath, 'utf-8').catch(() => '');
+            attempt2SawPriorFile = existing.includes('ATTEMPT_1_MARKER');
+            attempt2PromptHadPriorNotice = req.prompt.includes('Prior Attempt Materialized');
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', `${existing.replace('x }', 'x + 1 }')}`);
+          }
+          return {
+            json: {
+              status: 'completed',
+              summary: `impl attempt ${implAttempt}`,
+              taskId: req.taskId,
+              implementedFiles: ['crates/core/src/core.rs'],
+              testFiles: ['crates/core/src/core.rs'],
+              dischargedPlaceholders: [],
+            },
+          };
+        }
+        if (req.role === 'auditor') {
+          if (req.taskId) {
+            taskAuditCalls += 1;
+            if (taskAuditCalls === 1) {
+              return {
+                json: {
+                  status: 'completed',
+                  summary: 'initial task audit found 1 parity bug',
+                  outputFiles: [],
+                  passed: false,
+                  coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
+                  findings: [
+                    {
+                      id: 'parity:crates/core/src/core.rs:core_fn',
+                      severity: 'critical',
+                      category: 'parity',
+                      message: 'core_fn must return x + 1',
+                      filePath: 'crates/core/src/core.rs',
+                    },
+                  ],
+                },
+              };
+            }
+            reauditSawFrozenQueue = req.prompt.includes('Prior Task Audit Findings (Frozen Queue F_0)');
+            // F_0 finding is resolved, but auditor tries to move goalposts with an unlinked brand-new finding
+            return {
+              json: {
+                status: 'completed',
+                summary: 'F_0 fixed, attempting unlinked new finding',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
+                findings: [
+                  {
+                    id: 'parity:crates/core/src/core.rs:brand_new_unlinked',
+                    severity: 'critical',
+                    category: 'parity',
+                    message: 'Unlinked brand-new nitpick not in F_0 and with no causedByChange',
+                    filePath: 'crates/core/src/core.rs',
+                  },
+                ],
+              },
+            };
+          }
+          // Unit gate audit
+          return {
+            json: {
+              status: 'completed',
+              summary: 'unit audit ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
+              findings: [],
+            },
+          };
+        }
+        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+      }),
+    });
+
+    const res = await rt.run({ until: 'unit:core' });
+    expect(res.status).toBe('completed');
+    expect(implAttempt).toBe(2);
+    expect(attempt2SawPriorFile).toBe(true);
+    expect(attempt2PromptHadPriorNotice).toBe(true);
+    expect(taskAuditCalls).toBe(2);
+    expect(reauditSawFrozenQueue).toBe(true);
+    expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
+  });
+
+  it('createLanguageExcludeMatcher ignores OS metadata files (.DS_Store, Thumbs.db, ._*) without excluding normal files', () => {
+    const matcher = createLanguageExcludeMatcher(resolveTargetLanguagePack('rust'));
+    expect(matcher('.DS_Store', false)).toBe(true);
+    expect(matcher('crates/core/.DS_Store', false)).toBe(true);
+    expect(matcher('crates/core/._lib.rs', false)).toBe(true);
+    expect(matcher('Thumbs.db', false)).toBe(true);
+    expect(matcher('Desktop.ini', false)).toBe(true);
+    expect(matcher('crates/core/src/lib.rs', false)).toBe(false);
+    expect(matcher('.gitignore', false)).toBe(false);
   });
 });

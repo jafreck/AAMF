@@ -65,6 +65,8 @@ export interface InvertedBoundaryEdge {
   readonly toFile: string;
   /** True when `toUnit` transitively depends on `fromUnit` (strict DAG inversion). */
   readonly strictInversion: boolean;
+  /** True when an explicit `cycleBreak` or unit `externalContract` documents this cross-unit seam. */
+  readonly documentedByContract?: boolean;
 }
 
 export interface PreProposalBoundaryReport {
@@ -300,7 +302,8 @@ export function computePreProposalBoundarySummary(
     .slice(0, 20);
 
   const lines: string[] = [
-    'Use this $0 Lore boundary analysis to lift shared abstractions (error codes, locking/concurrency traits, ABI constants, opaque handles) into foundational upstream units and capture cross-cutting invariants in `charter`.',
+    'Use this $0 Lore boundary analysis to lift shared abstractions (e.g., error codes, concurrency traits, shared types, opaque handles) into foundational upstream units and capture cross-cutting invariants in `charter`.',
+    'Note: Static call edges exclude unresolved/indirect calls (missing static evidence = unknown, not safe); shared-definition/header groupings below are optional hints where applicable to the source language.',
     '',
   ];
 
@@ -313,7 +316,7 @@ export function computePreProposalBoundarySummary(
   }
 
   if (headerOwnedConstants.length > 0) {
-    lines.push('#### Header-Owned Constants & Shared Types');
+    lines.push('#### Shared Definition / Header-Owned Constants & Types (Optional Hint)');
     for (const hc of headerOwnedConstants.slice(0, 20)) {
       lines.push(`- \`${hc.filePath}\` \`${hc.symbolName}\` (${hc.kind}): referenced by ${hc.referencedByFiles.length} file(s)`);
     }
@@ -355,12 +358,23 @@ export function computeProposalBoundaryReview(
   graph: SourceGraphSnapshot,
 ): ProposalBoundaryReview {
   const ownerOf = new Map<string, string>();
+  const unitById = new Map(proposal.units.map((u) => [u.id, u]));
   for (const unit of proposal.units) {
     for (const f of unit.sourceFiles) {
       ownerOf.set(normalizeSourcePath(f), unit.id);
     }
   }
   const reachable = buildTransitiveDeps(proposal);
+  const cycleBreaks = proposal.cycleBreaks ?? [];
+  const isDocumentedPair = (a: string, b: string): boolean => {
+    if (unitById.get(a)?.externalContract || unitById.get(b)?.externalContract) return true;
+    return cycleBreaks.some(
+      (cb) =>
+        (cb.fromUnit === a && cb.toUnit === b)
+        || (cb.fromUnit === b && cb.toUnit === a)
+        || Boolean(cb.units?.includes(a) && cb.units?.includes(b)),
+    );
+  };
 
   // 1. Cross-unit call edges + inverted call edges
   const callAgg = new Map<string, CrossUnitCallEdgeSummary>();
@@ -396,6 +410,7 @@ export function computeProposalBoundaryReview(
       const invKey = `call:${fromUnit}->${toUnit}:${edge.callee_name}`;
       if (!invertedSeen.has(invKey)) {
         invertedSeen.add(invKey);
+        const documentedByContract = isDocumentedPair(fromUnit, toUnit);
         invertedEdges.push({
           fromUnit,
           toUnit,
@@ -404,6 +419,7 @@ export function computeProposalBoundaryReview(
           fromFile,
           toFile,
           strictInversion: Boolean(reachable.get(toUnit)?.has(fromUnit)),
+          ...(documentedByContract ? { documentedByContract: true } : {}),
         });
       }
     }
@@ -437,6 +453,7 @@ export function computeProposalBoundaryReview(
       const invKey = `type:${fromUnit}->${toUnit}:${typeName}`;
       if (!invertedSeen.has(invKey)) {
         invertedSeen.add(invKey);
+        const documentedByContract = isDocumentedPair(fromUnit, toUnit);
         invertedEdges.push({
           fromUnit,
           toUnit,
@@ -445,6 +462,7 @@ export function computeProposalBoundaryReview(
           fromFile,
           toFile,
           strictInversion: Boolean(reachable.get(toUnit)?.has(fromUnit)),
+          ...(documentedByContract ? { documentedByContract: true } : {}),
         });
       }
     }
@@ -483,22 +501,24 @@ export function computeProposalBoundaryReview(
     `- Cross-unit call edges: ${crossUnitCallEdges.length}`,
     `- Cross-unit type edges: ${crossUnitTypeEdges.length}`,
     `- Inverted/undeclared edges: ${invertedEdges.length}`,
-    `- Header-owned constants spanning units: ${headerOwnedConstants.length}`,
+    `- Shared definition / header-owned constants spanning units (optional hint): ${headerOwnedConstants.length}`,
     `- Unresolved macro/callback edges: ${unresolvedMacroOrCallbackEdges.length}`,
+    '- Note: Static call edges exclude unresolved/indirect calls (missing evidence = unknown, not safe).',
     '',
   ];
 
   if (invertedEdges.length > 0) {
     lines.push('#### Inverted / Undeclared Cross-Unit Edges (Lift Shared Abstraction or Document Decoupling)');
     for (const inv of invertedEdges.slice(0, 25)) {
-      const tag = inv.strictInversion ? '[INVERTED: upstream->downstream]' : '[UNDECLARED]';
+      const baseTag = inv.strictInversion ? 'INVERTED: upstream->downstream' : 'UNDECLARED';
+      const tag = inv.documentedByContract ? `[${baseTag}; documented via contract/cycleBreak]` : `[${baseTag}]`;
       lines.push(`- ${tag} \`${inv.fromUnit}\` (${inv.fromFile}) -> \`${inv.toUnit}\` (${inv.toFile}) via ${inv.kind} \`${inv.symbolName}\``);
     }
     lines.push('');
   }
 
   if (headerOwnedConstants.length > 0) {
-    lines.push('#### Header-Owned Constants Referenced Across Units');
+    lines.push('#### Shared Definition / Header-Owned Constants Referenced Across Units (Optional Hint)');
     for (const hc of headerOwnedConstants.slice(0, 20)) {
       const ownerLabel = hc.unitId ? `unit \`${hc.unitId}\`` : 'unassigned';
       const consumers = hc.referencedByUnits?.join(', ') || `${hc.referencedByFiles.length} file(s)`;

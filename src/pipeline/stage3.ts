@@ -82,6 +82,7 @@ import {
   auditorOutputToGateResult,
   expandUnitCommand,
   parseStopBoundary,
+  registerUnitPrefixesForPlan,
   resolveUnitPackageName,
   type PipelineContext,
   type Stage3Output,
@@ -371,14 +372,20 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
 
   ctx.progress.onTaskStarted(task.id, unit.id);
   await ctx.progress.writeSnapshot(ctx.stateDir);
+  ctx.logger.info(
+    `Stage 3 starting task "${task.id}" in unit "${unit.id}" (~${task.estimatedLines} lines, ${task.sourceFiles.length} source file(s))`,
+  );
   let checkpointTreeOid = input.checkpointTreeOid;
+  let lastValidAttemptTreeOid: string | undefined;
+  let lastAuditedTreeOid: string | undefined;
+  let frozenTaskAuditQueue: GateFinding[] | undefined;
   let diagnosticPack: PromptDiagnosticPack | undefined;
   let lastError = `Task "${task.id}" failed`;
   let apiEvolutionsUsed = 0;
   let lastFailureWasLocalized = false;
 
   // Hydrate persisted failed attempt tree from same generation on crash/resume
-  const restoredPaths: string[] = [];
+  const priorAttemptFiles: string[] = [];
   const latestAttempt = ctx.ledger.getLatestAttempt(task.id, generation);
   if (latestAttempt && latestAttempt.status === 'failed' && latestAttempt.authoredTree) {
     try {
@@ -388,9 +395,10 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         const absPath = join(worktreePath, relPath);
         await ensureDir(dirname(absPath));
         await writeFile(absPath, await ctx.gitRepo.readBlob(entry.oid), 'utf-8');
-        restoredPaths.push(relPath);
+        priorAttemptFiles.push(relPath);
       }
-      if (restoredPaths.length > 0) {
+      if (priorAttemptFiles.length > 0) {
+        lastValidAttemptTreeOid = latestAttempt.authoredTree;
         const diag = latestAttempt.diagnostic;
         const reason =
           typeof diag?.['reason'] === 'string' && diag['reason'].length > 0
@@ -400,18 +408,45 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           typeof diag?.['commandOutput'] === 'string' && diag['commandOutput'].length > 0
             ? diag['commandOutput']
             : undefined;
+        const rawFindings = Array.isArray(diag?.['findings'])
+          ? (diag['findings'] as GateFinding[]).filter(
+              (f): f is GateFinding =>
+                typeof f === 'object' && f !== null && typeof f.id === 'string' && typeof f.message === 'string',
+            )
+          : [];
+        const rawFrozen = Array.isArray(diag?.['frozenTaskAuditQueue'])
+          ? (diag['frozenTaskAuditQueue'] as GateFinding[]).filter(
+              (f): f is GateFinding =>
+                typeof f === 'object' && f !== null && typeof f.id === 'string' && typeof f.message === 'string',
+            )
+          : [];
+        if (rawFrozen.length > 0) {
+          frozenTaskAuditQueue = rawFrozen;
+          lastAuditedTreeOid = latestAttempt.authoredTree;
+        } else if (reason.includes(`task-audit:${task.id}`) && rawFindings.length > 0) {
+          frozenTaskAuditQueue = rawFindings.filter(
+            (f) => f.severity === 'critical' || f.severity === 'major',
+          );
+          if (frozenTaskAuditQueue.length === 0) frozenTaskAuditQueue = rawFindings;
+          lastAuditedTreeOid = latestAttempt.authoredTree;
+        }
         diagnosticPack = {
           attempt: 1,
           reason,
           ...(commandOutput !== undefined ? { commandOutput } : {}),
+          ...(rawFindings.length > 0 ? { findings: rawFindings } : {}),
         };
         ctx.logger.info(
-          `Resuming task "${task.id}" from persisted failed attempt tree (${latestAttempt.authoredTree.slice(0, 12)})`,
+          `Resuming task "${task.id}" from persisted failed attempt tree (${latestAttempt.authoredTree.slice(0, 12)})`
+          + (frozenTaskAuditQueue ? ` with ${frozenTaskAuditQueue.length} frozen task-audit finding(s)` : ''),
         );
       }
     } catch {
       // Cleanly restore checkpoint tree so partial writes never leak on hydration error
-      restoredPaths.length = 0;
+      priorAttemptFiles.length = 0;
+      lastValidAttemptTreeOid = undefined;
+      lastAuditedTreeOid = undefined;
+      frozenTaskAuditQueue = undefined;
       await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath).catch(() => undefined);
     }
   }
@@ -452,14 +487,15 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       'Author minimal compiling local stubs inside your unit branch for not-yet-implemented peer functions; the peer task discharges them before unit certification.',
     ].join('\n');
   }
-  if (restoredPaths.length > 0) {
-    baseExtraSections['Prior Attempt Materialized'] =
-      `Your previous failed attempt's files (${restoredPaths.join(', ')}) are already materialized in the worktree. Edit them directly to resolve the DiagnosticPack findings.`;
-  }
-
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (ctx.signal?.aborted) {
       throw new Error(`Task "${task.id}" aborted`);
+    }
+
+    const attemptExtraSections: Record<string, string> = { ...baseExtraSections };
+    if (priorAttemptFiles.length > 0) {
+      attemptExtraSections['Prior Attempt Materialized'] =
+        `Your previous failed attempt's files (${priorAttemptFiles.join(', ')}) are already materialized in the worktree. Edit them directly in-place to resolve the DiagnosticPack findings instead of rewriting from scratch.`;
     }
 
     const prompt = await ctx.promptAssembler.assemble({
@@ -471,7 +507,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         symbolSignatures,
         targetFiles: [...allowedWritePaths],
         obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
-        extraSections: baseExtraSections,
+        extraSections: attemptExtraSections,
       },
       diagnosticPack,
     });
@@ -500,8 +536,11 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         throw new Error(`Task "${task.id}" cancelled: ${launched.error}`);
       }
       lastError = launched.error;
-      // Roll back worktree cleanly to last passed task checkpoint on failure
-      await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
+      ctx.logger.warn(
+        `Task "${task.id}" attempt ${attempt}/${maxAttempts} implementer failed (${launched.errorKind}): ${launched.error}`,
+      );
+      // Roll back worktree cleanly to last valid candidate tree (or task checkpoint)
+      await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
       diagnosticPack = {
         attempt,
         reason: `Implementer invocation failed (${launched.errorKind}): ${launched.error}`,
@@ -514,7 +553,8 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       const req = launched.output.apiChangeRequest;
       if (apiEvolutionsUsed >= MAX_API_EVOLUTIONS_PER_UNIT || attempt >= maxAttempts) {
         lastError = `API evolution limit reached for unit "${unit.id}" (${req.targetUnit})`;
-        await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
+        ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts}: ${lastError}`);
+        await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
         diagnosticPack = { attempt, reason: lastError };
         continue;
       }
@@ -525,14 +565,19 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           const rebased = await input.onUnitRebased(checkpointTreeOid);
           checkpointTreeOid = rebased.rebasedTreeOid;
         }
+        lastValidAttemptTreeOid = undefined;
+        lastAuditedTreeOid = undefined;
+        frozenTaskAuditQueue = undefined;
+        priorAttemptFiles.length = 0;
         diagnosticPack = {
           attempt,
           reason: `Upstream unit "${evo.targetUnit}" evolved to v${evo.newVersion} (${evo.path}). Continue implementing "${task.id}" against the updated upstream API.`,
           ...(evo.changelogDiff ? { failedDiff: evo.changelogDiff } : {}),
         };
       } else {
-        await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
+        await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
         lastError = `API change request for "${req.targetUnit}" rejected: ${evo.error ?? 'unknown error'}`;
+        ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts}: ${lastError}`);
         diagnosticPack = { attempt, reason: lastError };
       }
       continue;
@@ -563,7 +608,8 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     const pathViolation = validateUnitScopedDiffs(unit, diffs, allowedWritePaths);
     if (pathViolation) {
       lastError = pathViolation;
-      await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
+      ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts} path violation: ${pathViolation}`);
+      await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
       diagnosticPack = { attempt, reason: pathViolation };
       continue;
     }
@@ -690,6 +736,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
       const pack = buildDiagnosticPack(summary.failedResults, { unifiedDiff });
       lastError = pack.summary;
+      ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts} failed gates: ${pack.summary}`);
       const failedBuildOrTestOnly = summary.failedResults.every(
         (r) => r.evidence?.['gateKind'] === 'build' || r.evidence?.['gateKind'] === 'test',
       );
@@ -707,9 +754,13 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
           ownedPaths: task.ownedPaths,
           findings: pack.findings,
+          ...(frozenTaskAuditQueue ? { frozenTaskAuditQueue } : {}),
         },
       });
-      await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
+      // Keep the unit-scoped candidate tree materialized in worktreePath so the next
+      // attempt patches files in-place instead of rewriting from scratch.
+      lastValidAttemptTreeOid = candidateTreeOid;
+      priorAttemptFiles.splice(0, priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
       diagnosticPack = {
         attempt,
         reason: pack.summary,
@@ -745,16 +796,25 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     if (risk.requiresImmediateAudit) {
       audited = true;
       const auditStart = Date.now();
+      const isTaskReaudit = frozenTaskAuditQueue !== undefined && frozenTaskAuditQueue.length > 0;
+      const auditExtraSections: Record<string, string> = {
+        'Audit Risk Triggers': risk.reasons.join(', '),
+        'Tree OID': candidateTreeOid,
+      };
+      if (isTaskReaudit) {
+        auditExtraSections['Task Re-Audit Scope'] =
+          'Re-audit ONLY the frozen finding queue F_0 below. Verify whether each finding in F_0 has been resolved. Report a new finding ONLY if you provide a concrete `causedByChange` referencing a file/symbol modified in the implementer retry diff — unlinked pre-existing findings are dropped by the host.';
+        auditExtraSections['Prior Task Audit Findings (Frozen Queue F_0)'] = frozenTaskAuditQueue!
+          .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
+          .join('\n');
+      }
       const auditPrompt = await ctx.promptAssembler.assemble({
         role: 'auditor',
         unitId: unit.id,
         taskContext: {
           task,
           targetFiles: [...authoredDelta.added, ...authoredDelta.modified],
-          extraSections: {
-            'Audit Risk Triggers': risk.reasons.join(', '),
-            'Tree OID': candidateTreeOid,
-          },
+          extraSections: auditExtraSections,
         },
       });
       const auditRes = await ctx.launcher.launch({
@@ -771,7 +831,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         signal: ctx.signal,
       });
 
-      const rawAudit: GateResult = auditRes.ok
+      let rawAudit: GateResult = auditRes.ok
         ? auditorOutputToGateResult(`task-audit:${task.id}`, 1, candidateTreeOid, Date.now() - auditStart, auditRes.output)
         : {
             gateName: `task-audit:${task.id}`,
@@ -782,6 +842,28 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
             findings: [{ id: `task-audit:${task.id}:error`, severity: 'critical', category: 'audit-error', message: auditRes.error }],
             evidence: { gateKind: 'semantic-audit', status: 'failed' },
           };
+
+      if (auditRes.ok && isTaskReaudit) {
+        const retryDiffs = lastAuditedTreeOid
+          ? await ctx.gitRepo.diffTrees(lastAuditedTreeOid, candidateTreeOid)
+          : diffs;
+        const retryChangedFiles = new Set<string>(
+          retryDiffs.length > 0
+            ? retryDiffs.map((d) => d.path)
+            : [...authoredDelta.added, ...authoredDelta.modified],
+        );
+        const frozenIds = new Set(frozenTaskAuditQueue!.map((f) => f.id));
+        const causal = filterCausalReauditFindings(rawAudit.findings, frozenIds, retryChangedFiles);
+        const blockingRetained = causal.retainedFindings.filter(
+          (f) => f.severity === 'critical' || f.severity === 'major',
+        );
+        rawAudit = {
+          ...rawAudit,
+          passed: blockingRetained.length === 0,
+          findings: [...causal.retainedFindings],
+        };
+      }
+
       const auditRunner = new GateRunner({ waivers: policy.waivers });
       const enforcedAudit = await auditRunner.runAll(candidateTreeOid, [
         { name: rawAudit.gateName, tier: 1, gateKind: 'semantic-audit', run: async () => rawAudit },
@@ -793,19 +875,31 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         // Dispatch auditor-requested cross-unit ApiChangeRequest (Issue 8) before retrying task
         const auditorApiReq = auditRes.ok ? auditRes.output.apiChangeRequest : undefined;
         let apiEvoNote = '';
+        let rebasedOnAuditorRequest = false;
         if (auditorApiReq && apiEvolutionsUsed < MAX_API_EVOLUTIONS_PER_UNIT && attempt < maxAttempts) {
           apiEvolutionsUsed += 1;
           const evo = await input.apiEvolution.evolve(unit.id, auditorApiReq, attempt);
           if (evo.merged && input.onUnitRebased) {
             const rebased = await input.onUnitRebased(checkpointTreeOid);
             checkpointTreeOid = rebased.rebasedTreeOid;
+            rebasedOnAuditorRequest = true;
             apiEvoNote = ` Upstream unit "${evo.targetUnit}" evolved to v${evo.newVersion} per auditor request.`;
           }
         }
         const pack = buildDiagnosticPack(enforcedAudit.failedResults, { unifiedDiff });
         lastError = pack.summary;
+        ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts} failed task-audit: ${pack.summary}`);
         const findingCount = enforcedAudit.failedResults.reduce((s, r) => s + r.findings.length, 0);
         lastFailureWasLocalized = findingCount > 0 && findingCount <= 2;
+        if (auditRes.ok) {
+          const blocking = enforcedAudit.failedResults
+            .flatMap((r) => r.findings)
+            .filter((f) => f.severity === 'critical' || f.severity === 'major');
+          if (blocking.length > 0) {
+            frozenTaskAuditQueue = blocking;
+          }
+          lastAuditedTreeOid = candidateTreeOid;
+        }
         await ctx.gitRepo.pinAttemptTree(task.id, candidateTreeOid).catch(() => undefined);
         ctx.ledger.recordAttempt(generation, {
           attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
@@ -819,9 +913,18 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
             ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
             ownedPaths: task.ownedPaths,
             findings: pack.findings,
+            ...(frozenTaskAuditQueue ? { frozenTaskAuditQueue } : {}),
           },
         });
-        await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
+        if (rebasedOnAuditorRequest) {
+          lastValidAttemptTreeOid = undefined;
+          priorAttemptFiles.length = 0;
+        } else {
+          // Keep candidate files materialized in worktreePath so the next attempt patches
+          // the frozen F_0 audit findings directly instead of rewriting from scratch.
+          lastValidAttemptTreeOid = candidateTreeOid;
+          priorAttemptFiles.splice(0, priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
+        }
         diagnosticPack = {
           attempt,
           reason: `${pack.summary}${apiEvoNote}`,
@@ -865,6 +968,9 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     await ctx.gitRepo.clearAttemptRef(task.id).catch(() => undefined);
     ctx.progress.onTaskCompleted(task.id, unit.id);
     await ctx.progress.writeSnapshot(ctx.stateDir);
+    ctx.logger.info(
+      `Stage 3 completed task "${task.id}" in unit "${unit.id}" in ${attempt} attempt(s)${audited ? ' (audited)' : ' (audit deferred)'}`,
+    );
     return {
       treeOid: candidateTreeOid,
       authoredDelta,
@@ -874,6 +980,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     };
   }
 
+  await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath).catch(() => undefined);
   ctx.progress.onTaskFailed(task.id, unit.id, lastError);
   await ctx.progress.writeSnapshot(ctx.stateDir);
   throw new Error(`Task "${task.id}" in unit "${unit.id}" failed after ${maxAttempts} attempt(s): ${lastError}`);
@@ -2140,6 +2247,15 @@ export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
     boundary.kind === 'unit' && boundary.unitId
       ? filterPlanForTargetUnit(ctx.frozenPlan, boundary.unitId)
       : ctx.frozenPlan;
+
+  // Ensure every unit's Layer 2 prefix carries relevant cross-unit cycleBreaks
+  // and seam contracts (idempotent via fingerprint check when already registered
+  // in Stage 2 or hydratePersistedState).
+  registerUnitPrefixesForPlan(ctx.promptAssembler, ctx.frozenPlan, {
+    charterMd: ctx.charterMd,
+    patternsMd: ctx.patternsMd,
+    fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
+  });
 
   const skeletonSp = ctx.ledger.getSafePoint('skeleton');
   const baselineCommit = skeletonSp?.commitOid ?? (await ctx.gitRepo.getTipCommit());

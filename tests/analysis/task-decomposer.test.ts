@@ -665,5 +665,128 @@ describe('analysis/task-decomposer', () => {
       const engineTask = frozen.plan.tasks.find((t) => t.unitId === 'engine')!;
       expect(engineTask.dependsOn).toContain(initTask.id);
     });
+
+    it('orders intra-unit submoduleSplit and non-split chunk cliques deterministically via weighted MFAS and prunes weak edges', () => {
+      const splitCliqueDbPath = join(workDir, 'split-clique.db');
+      const db = openDb(splitCliqueDbPath);
+      try {
+        db.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run('main', 0);
+        const insFile = db.prepare(
+          `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, 'main', 'c', 800, 'baseline', 0)`,
+        );
+        const fEngine = Number(insFile.run('src/engine.c').lastInsertRowid);
+        const fHelper = Number(insFile.run('src/helper.c').lastInsertRowid);
+
+        const insSym = db.prepare(
+          `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation)
+           VALUES (?, ?, 'function', ?, ?, ?, 1, 'baseline', 0)`,
+        );
+        // 4 submoduleSplit chunks of src/engine.c + 1 non-split sibling file src/helper.c
+        const sFound = Number(insSym.run(fEngine, 'engine_found', 1, 200, 'int engine_found(void)').lastInsertRowid);
+        const sMidA = Number(insSym.run(fEngine, 'engine_mid_a', 201, 400, 'int engine_mid_a(void)').lastInsertRowid);
+        const sMidB = Number(insSym.run(fEngine, 'engine_mid_b', 401, 600, 'int engine_mid_b(void)').lastInsertRowid);
+        const sTop = Number(insSym.run(fEngine, 'engine_top', 601, 800, 'int engine_top(void)').lastInsertRowid);
+        const sHelper = Number(insSym.run(fHelper, 'helper_fn', 1, 180, 'int helper_fn(void)').lastInsertRowid);
+
+        const insCall = db.prepare(
+          `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
+           VALUES (?, ?, ?, ?, ?, 'direct', 'scip_definition', 'baseline', 0)`,
+        );
+        // Strong structural edges (weight 20 each): mid_a/mid_b/helper -> found, top -> mid_a/mid_b/helper
+        for (let i = 0; i < 20; i++) {
+          insCall.run(sMidA, fEngine, sFound, 'engine_found', 210 + i);
+          insCall.run(sMidB, fEngine, sFound, 'engine_found', 410 + i);
+          insCall.run(sHelper, fHelper, sFound, 'engine_found', 10 + i);
+          insCall.run(sTop, fEngine, sMidA, 'engine_mid_a', 610 + i);
+          insCall.run(sTop, fEngine, sMidB, 'engine_mid_b', 640 + i);
+          insCall.run(sTop, fEngine, sHelper, 'helper_fn', 670 + i);
+        }
+        // Weak mutual peer edges among mid_a, mid_b, helper (weight 1 each: < 15 and 1/22 < 0.20)
+        insCall.run(sMidA, fEngine, sMidB, 'engine_mid_b', 250);
+        insCall.run(sMidB, fEngine, sMidA, 'engine_mid_a', 450);
+        insCall.run(sMidA, fEngine, sHelper, 'helper_fn', 260);
+        insCall.run(sHelper, fHelper, sMidA, 'engine_mid_a', 60);
+        // Weak forward shortcut top -> found (transitively already covered via mid_a/mid_b/helper)
+        insCall.run(sTop, fEngine, sFound, 'engine_found', 710);
+        // Weak back-edge closing the 5-chunk SCC: found -> top (weight 1)
+        insCall.run(sFound, fEngine, sTop, 'engine_top', 50);
+      } finally {
+        db.close();
+      }
+
+      const rdb = openReadOnly(splitCliqueDbPath, { consumer: 'split-clique-test' });
+      const cliqueGraph = extractSourceGraphSnapshot(rdb, { branch: 'main' });
+      rdb.close();
+
+      const proposal: ArchitectureProposal = {
+        units: [
+          {
+            id: 'engine',
+            name: 'Engine',
+            targetPath: 'crates/engine',
+            sourceFiles: ['src/engine.c', 'src/helper.c'],
+            dependsOn: [],
+          },
+        ],
+        submoduleSplits: {
+          'src/engine.c': [
+            { targetPath: 'crates/engine/src/found.rs', startLine: 1, endLine: 200, name: 'engine_found' },
+            { targetPath: 'crates/engine/src/mid_a.rs', startLine: 201, endLine: 400, name: 'engine_mid_a' },
+            { targetPath: 'crates/engine/src/mid_b.rs', startLine: 401, endLine: 600, name: 'engine_mid_b' },
+            { targetPath: 'crates/engine/src/top.rs', startLine: 601, endLine: 800, name: 'engine_top' },
+          ],
+        },
+      };
+
+      const fixedTime = '2026-12-11T00:00:00.000Z';
+      const normal = freezeExecutablePlan(proposal, cliqueGraph, createSpec(), {
+        maxLinesPerTask: 300,
+        coalesceSmallTasks: false,
+        createdAt: fixedTime,
+      });
+      const reversedGraph: SourceGraphSnapshot = {
+        ...cliqueGraph,
+        callEdges: [...cliqueGraph.callEdges].reverse(),
+        typeRefs: [...cliqueGraph.typeRefs].reverse(),
+      };
+      const reversed = freezeExecutablePlan(proposal, reversedGraph, createSpec(), {
+        maxLinesPerTask: 300,
+        coalesceSmallTasks: false,
+        createdAt: fixedTime,
+      });
+
+      // Deterministic and completely independent of SQLite callEdges iteration order
+      expect(normal.plan.planHash).toBe(reversed.plan.planHash);
+      expect(normal.plan.tasks).toEqual(reversed.plan.tasks);
+
+      const bySym = (sym: string) => normal.plan.tasks.find((t) => t.symbolNames.includes(sym))!;
+      const tFound = bySym('engine_found');
+      const tMidA = bySym('engine_mid_a');
+      const tMidB = bySym('engine_mid_b');
+      const tTop = bySym('engine_top');
+      const tHelper = bySym('helper_fn');
+
+      // Foundation ordered first, back-edge found -> top broken into deferredCycleDeps
+      expect(tFound.dependsOn).toEqual([]);
+      expect(tFound.deferredCycleDeps).toContain(tTop.id);
+
+      // Middle tier (split chunks + non-split helper) all depend ONLY on foundation and run in parallel
+      expect(tMidA.dependsOn).toEqual([tFound.id]);
+      expect(tMidB.dependsOn).toEqual([tFound.id]);
+      expect(tHelper.dependsOn).toEqual([tFound.id]);
+      expect(tMidA.deferredCycleDeps).toEqual([tMidB.id, tHelper.id].sort());
+      expect(tMidB.deferredCycleDeps).toEqual([tMidA.id]);
+      expect(tHelper.deferredCycleDeps).toEqual([tMidA.id]);
+
+      // Top depends on middle tier; weak shortcut top -> found is transitively satisfied so not deferred
+      expect(tTop.dependsOn).toEqual([tMidA.id, tMidB.id, tHelper.id].sort());
+      expect(tTop.deferredCycleDeps).toBeUndefined();
+
+      // Critical path is 3 waves (found -> {mid_a, mid_b, helper} -> top), not a 5-deep greedy chain
+      expect(normal.widthReport.totalTasks).toBe(5);
+      expect(normal.widthReport.criticalPathLength).toBe(3);
+      expect(normal.widthReport.maxConcurrentTasks).toBe(3);
+      expect(normal.widthReport.serializationRatio).toBe(0.5);
+    });
   });
 });

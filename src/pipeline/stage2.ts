@@ -14,6 +14,7 @@
 
 import { join } from 'node:path';
 import {
+  buildFreezePlanOptions,
   freezeExecutablePlan,
   type ProposedUnit,
 } from '../analysis/index.js';
@@ -23,7 +24,12 @@ import type { CompilationUnitSpec } from '../spec/contracts.js';
 import { ensureDir, writeJson } from '../util/fs.js';
 import { bindGate, createCommandGate, GateRunner } from '../verification/index.js';
 import { computeCacheSeedKey, hashLockfiles } from '../workspace/index.js';
-import { materializeDeclaredAssets, type PipelineContext, type Stage2Output } from './types.js';
+import {
+  materializeDeclaredAssets,
+  registerUnitPrefixesForPlan,
+  type PipelineContext,
+  type Stage2Output,
+} from './types.js';
 
 function toCompilationUnitSpecs(units: readonly ProposedUnit[]): CompilationUnitSpec[] {
   return units.map((u) => ({
@@ -184,25 +190,21 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     await scaffoldLease.release();
   }
 
-  // Register Layer 2 unit prefixes with unit architecture, charter.md, and patterns.md
-  for (const unit of ctx.proposal.units) {
-    ctx.promptAssembler.registerUnitPrefix(unit.id, {
-      architecture: `Unit \`${unit.id}\` (${unit.name}) at \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}`,
-      charterMd: ctx.charterMd,
-      patternsMd: ctx.patternsMd,
-    });
-  }
-
   // Freeze executable task DAG directly from ArchitectureProposal + SourceIndex
   const frozen = freezeExecutablePlan(
     ctx.proposal,
     ctx.sourceIndex.graph,
     ctx.spec,
-    {
-      maxLinesPerTask: ctx.spec.pipeline.maxLinesPerTask,
-      coalesceSmallTasks: ctx.spec.pipeline.coalesceSmallTasks,
-    },
+    buildFreezePlanOptions(ctx.spec),
   );
+
+  // Register Layer 2 unit prefixes with unit architecture, cross-unit seam/cycle-break
+  // contracts, charter.md, and patterns.md
+  registerUnitPrefixesForPlan(ctx.promptAssembler, frozen.plan, {
+    charterMd: ctx.charterMd,
+    patternsMd: ctx.patternsMd,
+    fallbackCycleBreaks: ctx.proposal.cycleBreaks,
+  });
 
   // Persist frozen units, tasks, and intra-unit cycle stub obligations
   ctx.ledger.clearPlanProjections(generation);

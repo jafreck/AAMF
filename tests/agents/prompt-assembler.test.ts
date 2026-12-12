@@ -225,4 +225,59 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
     assembler.clearCache();
     expect(assembler.getCacheStats()).toEqual({ layer1Entries: 0, layer2Entries: 0 });
   });
+
+  it('reserves UTF-8 byte budget for diagnosticPack so huge inventories never truncate diagnostics', async () => {
+    const assembler = new PromptAssembler(makeSpec(), { maxDynamicBytes: 4096 });
+    const hugeInventory = Array.from({ length: 400 }, (_, i) => `- \`src/mod_${String(i).padStart(4, '0')}.x\` (~120 lines)`).join('\n');
+    const diagnostic: DiagnosticPack = {
+      attempt: 2,
+      reason: 'CRITICAL_DIAGNOSTIC_MARKER_MUST_SURVIVE',
+      commandOutput: 'REPAIR_HINT_TOKEN_987654321: split consumer clusters',
+      findings: [
+        {
+          id: 'stage1:cross-unit-call-scc:0',
+          severity: 'critical',
+          category: 'cross-unit-call-scc',
+          message: 'SCC_FINDING_PRESERVED_INTACT',
+        },
+      ],
+    };
+
+    const assembled = await assembler.assemble({
+      role: 'architect',
+      taskContext: {
+        extraSections: {
+          'In-Scope Source Files': hugeInventory,
+        },
+      },
+      diagnosticPack: diagnostic,
+    });
+
+    expect(Buffer.byteLength(assembled.dynamicSuffix, 'utf-8')).toBeLessThanOrEqual(4096);
+    expect(assembled.dynamicSuffix).toContain('CRITICAL_DIAGNOSTIC_MARKER_MUST_SURVIVE');
+    expect(assembled.dynamicSuffix).toContain('REPAIR_HINT_TOKEN_987654321');
+    expect(assembled.dynamicSuffix).toContain('SCC_FINDING_PRESERVED_INTACT');
+  });
+
+  it('includes crossUnitContracts in Layer 2 prefix and invalidates cache when updated', async () => {
+    const assembler = new PromptAssembler(makeSpec());
+    const first = assembler.registerUnitPrefix('alpha', {
+      architecture: 'Unit alpha',
+      crossUnitContracts: '### Explicit Cross-Unit Cycle Breaks\n- `alpha` <-> `beta`: Callback trait seam',
+      patternsMd: '# Patterns',
+    });
+    const prompt1 = await assembler.assemble({ role: 'implementer', unitId: 'alpha' });
+    expect(prompt1.unitPrefix).toContain('## Cross-Unit Seam & Cycle-Break Contracts');
+    expect(prompt1.unitPrefix).toContain('Callback trait seam');
+    expect(prompt1.layer2Sha256).toBe(first.sha256);
+
+    const updated = assembler.registerUnitPrefix('alpha', {
+      architecture: 'Unit alpha',
+      crossUnitContracts: '### Explicit Cross-Unit Cycle Breaks\n- `alpha` <-> `beta`: Updated trait seam v2',
+      patternsMd: '# Patterns',
+    });
+    expect(updated.sha256).not.toBe(first.sha256);
+    const prompt2 = await assembler.assemble({ role: 'implementer', unitId: 'alpha' });
+    expect(prompt2.unitPrefix).toContain('Updated trait seam v2');
+  });
 });

@@ -6,9 +6,11 @@
  * @module pipeline/stage0
  */
 
-import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { SourceIndexService } from '../analysis/index.js';
-import { ensureDir, writeJson } from '../util/fs.js';
+import { ensureDir, fileExists, writeJson } from '../util/fs.js';
+import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../verification/index.js';
 import { SandboxService } from '../workspace/sandbox.js';
 import type { PipelineContext, Stage0Output } from './types.js';
 
@@ -85,19 +87,33 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
   let oracleBaselineRef: string | undefined;
   if (ctx.spec.oracle.captureCommand) {
     oracleBaselineDir = join(ctx.stateDir, 'oracle-baseline');
-    const capture = await ctx.oracleRunner.captureGoldenBaseline(
-      ctx.spec.source.path,
-      oracleBaselineDir,
-      {
-        agentWritableRoots: [ctx.worktreePool.runWorktreesDir],
-        signal: ctx.signal,
-      },
-    );
-    if (!capture.passed) {
-      throw new Error(
-        `Stage 0 golden baseline capture failed: ${capture.error ?? 'unknown error'}`,
+    const resolvedSourceRoot = resolve(ctx.spec.source.path);
+    const existingIntegrity = await verifyBaselineIntegrity(oracleBaselineDir);
+    const canReuseBaseline =
+      existingIntegrity.valid
+      && existingIntegrity.fileCount > 0
+      && existingIntegrity.sourceRoot !== undefined
+      && resolve(existingIntegrity.sourceRoot) === resolvedSourceRoot;
+
+    if (!canReuseBaseline) {
+      if (await fileExists(join(oracleBaselineDir, BASELINE_MANIFEST_FILENAME))) {
+        await rm(oracleBaselineDir, { recursive: true, force: true });
+      }
+      const capture = await ctx.oracleRunner.captureGoldenBaseline(
+        ctx.spec.source.path,
+        oracleBaselineDir,
+        {
+          agentWritableRoots: [ctx.worktreePool.runWorktreesDir],
+          signal: ctx.signal,
+        },
       );
+      if (!capture.passed) {
+        throw new Error(
+          `Stage 0 golden baseline capture failed: ${capture.error ?? 'unknown error'}`,
+        );
+      }
     }
+
     const baselineTreeOid = await ctx.gitRepo.writeTreeFromDir(oracleBaselineDir);
     oracleBaselineRef = await ctx.gitRepo.storeBaseline('oracle-golden', baselineTreeOid);
     if (ctx.sandbox instanceof SandboxService) {
@@ -105,7 +121,11 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
     }
     ctx.oracleBaselineDir = oracleBaselineDir;
     ctx.hasCapturedBaseline = true;
-    ctx.logger.info(`Captured and froze golden baseline (${oracleBaselineRef.slice(0, 12)})`);
+    ctx.logger.info(
+      canReuseBaseline
+        ? `Reused certified golden baseline at ${oracleBaselineDir} (${oracleBaselineRef.slice(0, 12)})`
+        : `Captured and froze golden baseline (${oracleBaselineRef.slice(0, 12)})`,
+    );
   }
 
   const tipCommit = await ctx.gitRepo.getTipCommit();

@@ -9,10 +9,12 @@ import { copyFile, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import type {
   ArchitectureProposal,
+  ConsumerClusterHint,
   ProposalBoundaryReview,
   SourceIndexResult,
   SourceIndexService,
   TargetIndexService,
+  UnitDagCriticalPathReport,
 } from '../analysis/index.js';
 import type {
   AgentLauncher,
@@ -27,7 +29,9 @@ import {
   resolveSourceAssetRole,
   type AssuranceLevel,
   type AuthoredDelta,
+  type BoundaryContract,
   type CompilationUnitSpec,
+  type CycleBreak,
   type DeclarativeWiringDelta,
   type FrozenPlan,
   type GateResult,
@@ -83,6 +87,26 @@ export interface Stage0Output {
   readonly oracleBaselineRef?: string;
 }
 
+export interface SchedulingRefinementPlanSnapshot {
+  readonly totalEstimatedCost: number;
+  readonly totalEstimatedLines: number;
+  readonly unitCount: number;
+  readonly taskCount: number;
+  readonly unitsOnAllCriticalPaths: readonly string[];
+  readonly units: UnitDagCriticalPathReport['units'];
+}
+
+export interface SchedulingRefinementRecord {
+  readonly decision: 'skipped' | 'accepted' | 'rolled-back';
+  readonly reason: string;
+  readonly flaggedUnitId?: string;
+  readonly candidateClusters?: readonly ConsumerClusterHint[];
+  readonly originalEstimate: SchedulingRefinementPlanSnapshot;
+  readonly refinedEstimate?: SchedulingRefinementPlanSnapshot;
+  readonly unresolvedCallEdgeCount: number;
+  readonly omittedOversizedSccCount: number;
+}
+
 export interface Stage1Output {
   readonly safePointCommit: string;
   readonly safePointTree: string;
@@ -90,6 +114,7 @@ export interface Stage1Output {
   readonly patternsMd: string;
   readonly charterMd: string;
   readonly boundaryReview?: ProposalBoundaryReview;
+  readonly schedulingRefinement?: SchedulingRefinementRecord;
   readonly repairRounds: number;
   readonly unitCount: number;
 }
@@ -184,9 +209,16 @@ export interface PipelineContext {
   getMcpServers(): Readonly<Record<string, McpServerConfig>> | undefined;
 }
 
+const OS_METADATA_EXCLUDES: ReadonlySet<string> = new Set([
+  '.DS_Store',
+  'Thumbs.db',
+  'Desktop.ini',
+]);
+
 /**
  * Create a deterministic `ExcludeMatcher` for `GitWorkspaceRepo.writeTreeFromDir`
- * excluding `.git`, language pack `excludedDirs`, and `buildOutputMarkers`.
+ * excluding `.git`, OS metadata junk (`.DS_Store`, `Thumbs.db`, `Desktop.ini`,
+ * AppleDouble `._*`), language pack `excludedDirs`, and `buildOutputMarkers`.
  */
 export function createLanguageExcludeMatcher(pack: LanguagePack): ExcludeMatcher {
   const excludedSet = new Set<string>([
@@ -199,7 +231,11 @@ export function createLanguageExcludeMatcher(pack: LanguagePack): ExcludeMatcher
     for (const seg of segments) {
       if (excludedSet.has(seg)) return true;
     }
-    if (isDir && excludedSet.has(basename(relPosixPath))) return true;
+    const base = basename(relPosixPath);
+    if (!isDir && (OS_METADATA_EXCLUDES.has(base) || base.startsWith('._'))) {
+      return true;
+    }
+    if (isDir && excludedSet.has(base)) return true;
     return false;
   };
 }
@@ -441,6 +477,97 @@ export async function materializeDeclaredAssets(
   }
 
   return materialized;
+}
+
+/**
+ * Format relevant cross-unit `cycleBreaks` (matching `fromUnit`, `toUnit`, or
+ * `units`) and boundary contracts for a compilation unit into a deterministic,
+ * path-agnostic Layer 2 prefix section.
+ */
+export function formatUnitCrossUnitContracts(
+  unit: CompilationUnitSpec,
+  plan: Pick<FrozenPlan, 'cycleBreaks' | 'boundaryContracts'>,
+  fallbackCycleBreaks?: readonly CycleBreak[],
+): string | undefined {
+  const allCycleBreaks =
+    plan.cycleBreaks && plan.cycleBreaks.length > 0
+      ? plan.cycleBreaks
+      : (fallbackCycleBreaks ?? []);
+  const relevantCycleBreaks = allCycleBreaks.filter(
+    (cb) =>
+      cb.fromUnit === unit.id
+      || cb.toUnit === unit.id
+      || Boolean(cb.units?.includes(unit.id)),
+  );
+
+  const depSet = new Set(unit.dependsOn);
+  const relevantBoundaries: BoundaryContract[] = [];
+  const seenBoundary = new Set<string>();
+  for (const bc of plan.boundaryContracts ?? []) {
+    if (bc.unitId !== unit.id && !depSet.has(bc.unitId)) continue;
+    const key = `${bc.unitId}\0${bc.contract}`;
+    if (seenBoundary.has(key)) continue;
+    seenBoundary.add(key);
+    relevantBoundaries.push(bc);
+  }
+  if (unit.externalContract) {
+    const key = `${unit.id}\0${unit.externalContract}`;
+    if (!seenBoundary.has(key)) {
+      seenBoundary.add(key);
+      relevantBoundaries.push({ unitId: unit.id, contract: unit.externalContract });
+    }
+  }
+
+  if (relevantCycleBreaks.length === 0 && relevantBoundaries.length === 0) {
+    return undefined;
+  }
+
+  const lines: string[] = [];
+  if (relevantCycleBreaks.length > 0) {
+    lines.push('### Explicit Cross-Unit Cycle Breaks');
+    for (const cb of relevantCycleBreaks) {
+      const extraUnits = cb.units && cb.units.length > 0 ? ` [units: ${cb.units.join(', ')}]` : '';
+      lines.push(`- \`${cb.fromUnit}\` <-> \`${cb.toUnit}\`${extraUnits}: ${cb.contract}`);
+    }
+  }
+  if (relevantBoundaries.length > 0) {
+    if (lines.length > 0) lines.push('');
+    lines.push('### Cross-Unit Boundary Contracts');
+    for (const bc of relevantBoundaries) {
+      const types = bc.sharedTypes && bc.sharedTypes.length > 0 ? ` (shared types: ${bc.sharedTypes.join(', ')})` : '';
+      lines.push(`- \`${bc.unitId}\`: ${bc.contract}${types}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Register deterministic Layer 2 unit prefixes for every unit in `plan`,
+ * propagating relevant cross-unit `cycleBreaks`, boundary contracts,
+ * `charter.md`, and `patterns.md`.
+ */
+export function registerUnitPrefixesForPlan(
+  promptAssembler: PromptAssembler,
+  plan: Pick<FrozenPlan, 'units' | 'cycleBreaks' | 'boundaryContracts'>,
+  options: {
+    readonly charterMd?: string;
+    readonly patternsMd?: string;
+    readonly fallbackCycleBreaks?: readonly CycleBreak[];
+  } = {},
+): void {
+  for (const unit of plan.units) {
+    const crossUnitContracts = formatUnitCrossUnitContracts(
+      unit,
+      plan,
+      options.fallbackCycleBreaks,
+    );
+    promptAssembler.registerUnitPrefix(unit.id, {
+      architecture: `Unit \`${unit.id}\` (${unit.name}) at \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}`,
+      ...(crossUnitContracts ? { crossUnitContracts } : {}),
+      charterMd: options.charterMd,
+      patternsMd: options.patternsMd,
+    });
+  }
 }
 
 /** Build a synthetic GateResult from a read-only AuditorOutput bound to `treeOid`. */

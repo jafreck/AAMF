@@ -156,10 +156,29 @@ export const TaskSpecSchema = z.object({
 
 export type TaskSpec = z.infer<typeof TaskSpecSchema>;
 
+export const CycleBreakSchema = z.object({
+  fromUnit: z.string().min(1),
+  toUnit: z.string().min(1),
+  contract: z.string().min(1),
+  units: z.array(z.string().min(1)).optional(),
+}).strict();
+
+export type CycleBreak = z.infer<typeof CycleBreakSchema>;
+
+export const BoundaryContractSchema = z.object({
+  unitId: z.string().min(1),
+  contract: z.string().min(1),
+  sharedTypes: z.array(z.string().min(1)).optional(),
+}).strict();
+
+export type BoundaryContract = z.infer<typeof BoundaryContractSchema>;
+
 export const FrozenPlanSchema = z.object({
   planHash: z.string().min(1),
   units: z.array(CompilationUnitSpecSchema),
   tasks: z.array(TaskSpecSchema),
+  cycleBreaks: z.array(CycleBreakSchema).optional(),
+  boundaryContracts: z.array(BoundaryContractSchema).optional(),
   effectiveParallelWidth: z.number().nonnegative(),
   serializationRatio: z.number().min(0).max(1),
   createdAt: z.string().min(1),

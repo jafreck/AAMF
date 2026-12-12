@@ -42,13 +42,16 @@ export {
 
 export {
   ArchitectureProposalSchema,
+  BoundaryContractSchema,
   CycleBreakSchema,
   ProposedUnitSchema,
   SubmoduleSplitSchema,
+  buildFreezePlanOptions,
   computeOversizedUnitSccs,
   freezeExecutablePlan,
   validateArchitectureProposal,
   type ArchitectureProposal,
+  type BoundaryContract,
   type CycleBreak,
   type FreezePlanOptions,
   type FreezePlanResult,
@@ -79,13 +82,17 @@ export {
   classifyUnitExecutionMode,
   computeEffectiveParallelWidth,
   computeUnitPriorities,
+  estimateUnitDagCriticalPath,
   runUnitDagStage3,
   topologicalOrderOrThrow,
   type ParallelWidthReport,
+  type UnitDagCriticalPathReport,
+  type UnitDagCriticalPathUnitEstimate,
   type UnitDagSchedulerOptions,
   type UnitExecutionMode,
   type UnitExecutionModeDecision,
   type UnitPriorityInfo,
+  type WideUnitModeThresholds,
 } from './dag-scheduler.js';
 
 export {
@@ -99,3 +106,16 @@ export {
   type ProposalBoundaryReview,
   type UnresolvedMacroCallbackEdge,
 } from './boundary-review.js';
+
+export {
+  analyzeConsumerClusters,
+  buildDirectedFileCallGraph,
+  renderStructuralHintsMarkdown,
+  type AnalyzeConsumerClustersOptions,
+  type ConsumerClusterHint,
+  type DirectedFileCallGraph,
+  type FileGraphNodeStats,
+  type OmittedOversizedScc,
+  type RepresentativeSeam,
+  type StructuralHintsReport,
+} from './structural-hints.js';

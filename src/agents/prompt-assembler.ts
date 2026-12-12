@@ -50,6 +50,8 @@ End your final response with a single fenced \`aamf-json\` block conforming to t
 export interface UnitPrefixInput {
   /** Unit architecture description/slice (must be relative/path-agnostic). */
   readonly architecture?: string;
+  /** Relevant cross-unit cycle-break & seam contracts for this unit (relative/path-agnostic). */
+  readonly crossUnitContracts?: string;
   /** Shared target-wide `patterns.md` content. */
   readonly patternsMd?: string;
   /** Cross-Cutting Contract Charter (`charter.md`) produced in Stage 1. */
@@ -221,6 +223,10 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
     sections.push(`## Unit Architecture\n\n${unit.architecture.trim()}`);
   }
 
+  if (unit.crossUnitContracts && unit.crossUnitContracts.trim().length > 0) {
+    sections.push(`## Cross-Unit Seam & Cycle-Break Contracts\n\n${unit.crossUnitContracts.trim()}`);
+  }
+
   if (unit.charterMd && unit.charterMd.trim().length > 0) {
     sections.push(`## Cross-Cutting Contract Charter (charter.md)\n\n${unit.charterMd.trim()}`);
   }
@@ -376,30 +382,63 @@ function compileLayer3(
   request: AssemblePromptRequest,
   defaultMaxBytes: number,
 ): string {
-  const sections: string[] = [];
+  const maxBytes = request.maxDynamicBytes ?? defaultMaxBytes;
+  const nonDiagSections: string[] = [];
 
   if (request.taskContext) {
     const taskSection = compileTaskContextSection(request.taskContext);
-    if (taskSection) sections.push(taskSection);
+    if (taskSection) nonDiagSections.push(taskSection);
   }
 
   const profiles = request.buildProfiles ?? spec.source.buildProfiles;
   const profileSection = compileBuildProfilesSection(profiles);
-  if (profileSection) sections.push(profileSection);
+  if (profileSection) nonDiagSections.push(profileSection);
 
-  if (request.diagnosticPack) {
-    sections.push(compileDiagnosticPackSection(request.diagnosticPack));
+  const diagSection = request.diagnosticPack
+    ? compileDiagnosticPackSection(request.diagnosticPack)
+    : undefined;
+
+  if (!diagSection) {
+    return truncateUtf8(nonDiagSections.join('\n\n'), maxBytes);
   }
 
-  const raw = sections.join('\n\n');
-  const maxBytes = request.maxDynamicBytes ?? defaultMaxBytes;
-  return truncateUtf8(raw, maxBytes);
+  const nonDiagRaw = nonDiagSections.join('\n\n');
+  const combinedRaw = nonDiagRaw.length > 0 ? `${nonDiagRaw}\n\n${diagSection}` : diagSection;
+  if (Buffer.byteLength(combinedRaw, 'utf-8') <= maxBytes) {
+    return combinedRaw;
+  }
+
+  // Reserve UTF-8 byte budget for diagnosticPack first so large inventories
+  // or source contexts NEVER push retry/refinement diagnostics off the end.
+  if (nonDiagRaw.length === 0) {
+    return truncateUtf8(diagSection, maxBytes);
+  }
+
+  const sepBytes = Buffer.byteLength('\n\n', 'utf-8');
+  const diagBytes = Buffer.byteLength(diagSection, 'utf-8');
+  const nonDiagBytes = Buffer.byteLength(nonDiagRaw, 'utf-8');
+  const minContextReserve = Math.min(nonDiagBytes, Math.floor(maxBytes * 0.25));
+  const maxDiagBudget = Math.max(0, maxBytes - sepBytes - minContextReserve);
+  const protectedDiag =
+    diagBytes <= maxDiagBudget
+      ? diagSection
+      : truncateUtf8(diagSection, maxDiagBudget);
+  const actualDiagBytes = Buffer.byteLength(protectedDiag, 'utf-8');
+  const remainingContextBudget = Math.max(0, maxBytes - actualDiagBytes - sepBytes);
+
+  if (remainingContextBudget <= 0) {
+    return truncateUtf8(diagSection, maxBytes);
+  }
+
+  const boundedContext = truncateUtf8(nonDiagRaw, remainingContextBudget);
+  return `${boundedContext}\n\n${protectedDiag}`;
 }
 
 function computeUnitFingerprint(unit: UnitPrefixInput): string {
   return sha256Hex(
     JSON.stringify({
       architecture: unit.architecture ?? '',
+      crossUnitContracts: unit.crossUnitContracts ?? '',
       charterMd: unit.charterMd ?? '',
       patternsMd: unit.patternsMd ?? '',
     }),

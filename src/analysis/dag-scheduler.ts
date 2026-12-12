@@ -28,6 +28,53 @@ export interface UnitExecutionModeDecision {
   readonly taskCount: number;
 }
 
+export interface WideUnitModeThresholds {
+  readonly minParallelWidth?: number;
+  readonly minEstimatedLines?: number;
+}
+
+/**
+ * Per-unit breakdown in an execution-aware unit-DAG critical-path projection.
+ *
+ * NOTE: `estimatedCost` is an execution-aware unit-cost lower-bound proxy
+ * (in task-step equivalents), NOT an elapsed wall-clock time prediction.
+ */
+export interface UnitDagCriticalPathUnitEstimate {
+  readonly unitId: string;
+  readonly mode: UnitExecutionMode;
+  /** Execution-aware unit-cost lower-bound proxy (not an elapsed-time prediction). */
+  readonly estimatedCost: number;
+  readonly estimatedLines: number;
+  readonly taskCount: number;
+  readonly intraUnitCriticalPathLength: number;
+  readonly maxParallelWidth: number;
+  /** True iff this unit lies on EVERY tied longest path in the unit DAG. */
+  readonly onAllCriticalPaths: boolean;
+  /** Ratio `estimatedCost / totalEstimatedCost` (0 when totalEstimatedCost === 0). */
+  readonly cpShare: number;
+  /** Ratio `estimatedLines / totalEstimatedLines` (0 when totalEstimatedLines === 0). */
+  readonly lineShare: number;
+}
+
+/**
+ * Deterministic execution-aware unit-DAG critical-path projection report.
+ *
+ * All cost values are lower-bound unit-step proxies (not wall-clock duration
+ * predictions) used to detect critical-path concentration across units.
+ */
+export interface UnitDagCriticalPathReport {
+  /** Longest path sum of execution-aware unit-cost proxies across the unit DAG. */
+  readonly totalEstimatedCost: number;
+  readonly totalEstimatedLines: number;
+  readonly totalTasks: number;
+  /** Exact intersection of units lying on ALL tied longest unit-DAG paths. */
+  readonly unitsOnAllCriticalPaths: readonly string[];
+  /** Deterministic sample of tied longest unit-DAG paths (capped for safety on diamond chains). */
+  readonly criticalPaths: readonly (readonly string[])[];
+  /** Per-unit breakdown sorted by `estimatedCost DESC, unitId ASC`. */
+  readonly units: readonly UnitDagCriticalPathUnitEstimate[];
+}
+
 export interface UnitPriorityInfo {
   readonly unitId: string;
   readonly unitEstimatedLines: number;
@@ -86,7 +133,15 @@ export function topologicalOrderOrThrow(
   return order;
 }
 
-/** Compute effective parallel width, max concurrent tasks, critical path length, and serialization ratio. */
+/**
+ * Compute effective parallel width, max concurrent tasks, critical path length,
+ * and normalized critical-path serialization ratio for a task DAG.
+ *
+ * - `effectiveParallelWidth = totalTasks / criticalPathLength`
+ * - `serializationRatio = totalTasks <= 1 ? 0 : (criticalPathLength - 1) / (totalTasks - 1)`
+ *   ranging cleanly from `0` (fully parallel, `criticalPathLength === 1`) to `1`
+ *   (fully serial chain, `criticalPathLength === totalTasks`).
+ */
 export function computeEffectiveParallelWidth(tasks: readonly TaskSpec[]): ParallelWidthReport {
   const totalTasks = tasks.length;
   if (totalTasks === 0) {
@@ -121,7 +176,7 @@ export function computeEffectiveParallelWidth(tasks: readonly TaskSpec[]): Paral
   const maxConcurrentTasks = Math.max(...countByLevel.values());
   const rawWidth = totalTasks / criticalPathLength;
   const effectiveParallelWidth = Math.round(rawWidth * 1000) / 1000;
-  const rawSer = totalTasks <= 1 ? 0 : 1 - rawWidth / totalTasks;
+  const rawSer = totalTasks <= 1 ? 0 : (criticalPathLength - 1) / (totalTasks - 1);
   const serializationRatio = Math.min(1, Math.max(0, Math.round(rawSer * 1000) / 1000));
 
   return { totalTasks, maxConcurrentTasks, criticalPathLength, effectiveParallelWidth, serializationRatio };
@@ -137,7 +192,7 @@ export function computeEffectiveParallelWidth(tasks: readonly TaskSpec[]): Paral
  */
 export function classifyUnitExecutionMode(
   unitTasks: readonly TaskSpec[],
-  thresholds: { readonly minParallelWidth?: number; readonly minEstimatedLines?: number } = {},
+  thresholds: WideUnitModeThresholds = {},
 ): UnitExecutionModeDecision {
   const minParallelWidth = thresholds.minParallelWidth ?? 3;
   const minEstimatedLines = thresholds.minEstimatedLines ?? 10_000;
@@ -158,6 +213,261 @@ export function classifyUnitExecutionMode(
     maxParallelWidth: width.maxConcurrentTasks,
     totalEstimatedLines,
     taskCount: unitTasks.length,
+  };
+}
+
+const MAX_ENUMERATED_CRITICAL_PATHS = 16;
+
+/**
+ * Compute an execution-aware unit-DAG critical-path projection for a frozen plan.
+ *
+ * IMPORTANT: Each unit's `estimatedCost` is a deterministic **execution-aware
+ * unit-cost lower-bound proxy** (in task-step equivalents), NOT an elapsed
+ * wall-clock time prediction:
+ * - `stateful-unit-branch`: `taskCount` (tasks execute serially on the unit branch)
+ * - `wide-unit`: `2 + Math.max(intraUnitCriticalPathLength, Math.ceil(taskCount / Math.max(1, concurrency)))`
+ *   (the `+2` accounts for Step A JIT spine and Step C final integration pass)
+ *
+ * Handles tied longest paths via exact `BigInt` forward/backward critical-DAG
+ * path counting so `onAllCriticalPaths` is true ONLY for units lying on EVERY
+ * tied longest path.
+ */
+export function estimateUnitDagCriticalPath(
+  plan: FrozenPlan,
+  concurrency: number,
+  wideUnitThresholds: WideUnitModeThresholds = {},
+): UnitDagCriticalPathReport {
+  if (plan.units.length === 0) {
+    return {
+      totalEstimatedCost: 0,
+      totalEstimatedLines: 0,
+      totalTasks: 0,
+      unitsOnAllCriticalPaths: [],
+      criticalPaths: [],
+      units: [],
+    };
+  }
+
+  const effectiveConcurrency = Math.max(1, Math.floor(concurrency));
+  const unitIds = plan.units.map((u) => u.id);
+  const unitDeps = new Map<string, readonly string[]>(
+    plan.units.map((u) => [u.id, [...new Set(u.dependsOn)].sort(cmp)]),
+  );
+  const topo = topologicalOrderOrThrow(unitIds, unitDeps, 'Unit DAG');
+
+  const tasksByUnit = new Map<string, TaskSpec[]>(unitIds.map((id) => [id, []]));
+  for (const task of plan.tasks) {
+    const list = tasksByUnit.get(task.unitId);
+    if (list) list.push(task);
+  }
+
+  const unitChildren = new Map<string, string[]>(unitIds.map((id) => [id, []]));
+  for (const id of topo) {
+    for (const dep of unitDeps.get(id) ?? []) {
+      unitChildren.get(dep)!.push(id);
+    }
+  }
+  for (const children of unitChildren.values()) {
+    children.sort(cmp);
+  }
+
+  interface UnitMetrics {
+    readonly unitId: string;
+    readonly mode: UnitExecutionMode;
+    readonly estimatedCost: number;
+    readonly estimatedLines: number;
+    readonly taskCount: number;
+    readonly intraUnitCriticalPathLength: number;
+    readonly maxParallelWidth: number;
+  }
+
+  const metricsByUnit = new Map<string, UnitMetrics>();
+  let totalEstimatedLines = 0;
+  let totalTasks = 0;
+
+  for (const unit of plan.units) {
+    const unitTasks = tasksByUnit.get(unit.id) ?? [];
+    const unitTaskIds = new Set(unitTasks.map((t) => t.id));
+    const intraUnitTasks: TaskSpec[] = unitTasks.map((t) => ({
+      ...t,
+      dependsOn: t.dependsOn.filter((d) => unitTaskIds.has(d)),
+    }));
+    const width = computeEffectiveParallelWidth(intraUnitTasks);
+    const modeDecision = classifyUnitExecutionMode(unitTasks, wideUnitThresholds);
+    const estimatedCost =
+      modeDecision.mode === 'wide-unit'
+        ? 2 + Math.max(width.criticalPathLength, Math.ceil(unitTasks.length / effectiveConcurrency))
+        : unitTasks.length;
+
+    metricsByUnit.set(unit.id, {
+      unitId: unit.id,
+      mode: modeDecision.mode,
+      estimatedCost,
+      estimatedLines: modeDecision.totalEstimatedLines,
+      taskCount: unitTasks.length,
+      intraUnitCriticalPathLength: width.criticalPathLength,
+      maxParallelWidth: modeDecision.maxParallelWidth,
+    });
+    totalEstimatedLines += modeDecision.totalEstimatedLines;
+    totalTasks += unitTasks.length;
+  }
+
+  // Forward topological DP: longest path ending at u (inclusive of cost(u))
+  const dIn = new Map<string, number>();
+  let totalEstimatedCost = 0;
+  for (const id of topo) {
+    const cost = metricsByUnit.get(id)!.estimatedCost;
+    let bestPred = 0;
+    for (const dep of unitDeps.get(id) ?? []) {
+      const cand = dIn.get(dep) ?? 0;
+      if (cand > bestPred) bestPred = cand;
+    }
+    const val = cost + bestPred;
+    dIn.set(id, val);
+    if (val > totalEstimatedCost) totalEstimatedCost = val;
+  }
+
+  // Backward topological DP: longest path starting at u (inclusive of cost(u))
+  const dOut = new Map<string, number>();
+  for (let i = topo.length - 1; i >= 0; i--) {
+    const id = topo[i]!;
+    const cost = metricsByUnit.get(id)!.estimatedCost;
+    let bestSucc = 0;
+    for (const child of unitChildren.get(id) ?? []) {
+      const cand = dOut.get(child) ?? 0;
+      if (cand > bestSucc) bestSucc = cand;
+    }
+    dOut.set(id, cost + bestSucc);
+  }
+
+  // Critical-path DAG: tight nodes and tight edges
+  const tightNodes = new Set<string>();
+  for (const id of topo) {
+    const cost = metricsByUnit.get(id)!.estimatedCost;
+    if ((dIn.get(id) ?? 0) + (dOut.get(id) ?? 0) - cost === totalEstimatedCost) {
+      tightNodes.add(id);
+    }
+  }
+
+  const tightPreds = new Map<string, string[]>(topo.map((id) => [id, []]));
+  const tightSuccs = new Map<string, string[]>(topo.map((id) => [id, []]));
+  for (const id of topo) {
+    if (!tightNodes.has(id)) continue;
+    for (const dep of unitDeps.get(id) ?? []) {
+      if (!tightNodes.has(dep)) continue;
+      if ((dIn.get(dep) ?? 0) + (dOut.get(id) ?? 0) === totalEstimatedCost) {
+        tightPreds.get(id)!.push(dep);
+        tightSuccs.get(dep)!.push(id);
+      }
+    }
+  }
+
+  // Exact BigInt path counting over the critical-path DAG (roots = DAG in-degree 0, leaves = DAG out-degree 0)
+  const waysFromSource = new Map<string, bigint>();
+  for (const id of topo) {
+    if (!tightNodes.has(id)) {
+      waysFromSource.set(id, 0n);
+      continue;
+    }
+    const deps = unitDeps.get(id) ?? [];
+    if (deps.length === 0) {
+      waysFromSource.set(id, 1n);
+    } else {
+      let sum = 0n;
+      for (const p of tightPreds.get(id) ?? []) {
+        sum += waysFromSource.get(p) ?? 0n;
+      }
+      waysFromSource.set(id, sum);
+    }
+  }
+
+  const waysToSink = new Map<string, bigint>();
+  for (let i = topo.length - 1; i >= 0; i--) {
+    const id = topo[i]!;
+    if (!tightNodes.has(id)) {
+      waysToSink.set(id, 0n);
+      continue;
+    }
+    const children = unitChildren.get(id) ?? [];
+    if (children.length === 0) {
+      waysToSink.set(id, 1n);
+    } else {
+      let sum = 0n;
+      for (const c of tightSuccs.get(id) ?? []) {
+        sum += waysToSink.get(c) ?? 0n;
+      }
+      waysToSink.set(id, sum);
+    }
+  }
+
+  let totalCriticalPathWays = 0n;
+  const tightRoots: string[] = [];
+  for (const id of topo) {
+    if ((unitDeps.get(id)?.length ?? 0) === 0 && tightNodes.has(id)) {
+      tightRoots.push(id);
+      totalCriticalPathWays += waysToSink.get(id) ?? 0n;
+    }
+  }
+  tightRoots.sort(cmp);
+
+  const onAllSet = new Set<string>();
+  if (totalCriticalPathWays > 0n) {
+    for (const id of tightNodes) {
+      const through = (waysFromSource.get(id) ?? 0n) * (waysToSink.get(id) ?? 0n);
+      if (through === totalCriticalPathWays) {
+        onAllSet.add(id);
+      }
+    }
+  }
+
+  // Deterministic capped enumeration of tied longest paths for diagnostics/inspection
+  const criticalPaths: string[][] = [];
+  const stack: string[] = [];
+  const dfsEnum = (nodeId: string): void => {
+    if (criticalPaths.length >= MAX_ENUMERATED_CRITICAL_PATHS) return;
+    stack.push(nodeId);
+    const children = unitChildren.get(nodeId) ?? [];
+    if (children.length === 0) {
+      criticalPaths.push([...stack]);
+    } else {
+      const nexts = [...(tightSuccs.get(nodeId) ?? [])].sort(cmp);
+      for (const nxt of nexts) {
+        dfsEnum(nxt);
+        if (criticalPaths.length >= MAX_ENUMERATED_CRITICAL_PATHS) break;
+      }
+    }
+    stack.pop();
+  };
+  for (const root of tightRoots) {
+    dfsEnum(root);
+    if (criticalPaths.length >= MAX_ENUMERATED_CRITICAL_PATHS) break;
+  }
+
+  const units: UnitDagCriticalPathUnitEstimate[] = topo
+    .map((id) => {
+      const m = metricsByUnit.get(id)!;
+      return {
+        unitId: m.unitId,
+        mode: m.mode,
+        estimatedCost: m.estimatedCost,
+        estimatedLines: m.estimatedLines,
+        taskCount: m.taskCount,
+        intraUnitCriticalPathLength: m.intraUnitCriticalPathLength,
+        maxParallelWidth: m.maxParallelWidth,
+        onAllCriticalPaths: onAllSet.has(id),
+        cpShare: totalEstimatedCost > 0 ? m.estimatedCost / totalEstimatedCost : 0,
+        lineShare: totalEstimatedLines > 0 ? m.estimatedLines / totalEstimatedLines : 0,
+      };
+    })
+    .sort((a, b) => (b.estimatedCost - a.estimatedCost) || cmp(a.unitId, b.unitId));
+
+  return {
+    totalEstimatedCost,
+    totalEstimatedLines,
+    totalTasks,
+    unitsOnAllCriticalPaths: [...onAllSet].sort(cmp),
+    criticalPaths,
+    units,
   };
 }
 
