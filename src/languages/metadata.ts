@@ -12,9 +12,12 @@
 
 import type {
   LanguageBuildMarker,
+  LanguageCacheSeed,
+  LanguageDefaultCommands,
   LanguagePackMetadata,
   LanguagePackOverride,
   LanguagePackOverrides,
+  LanguagePolicyPatterns,
   LanguagePromptHints,
 } from './types.js';
 
@@ -60,7 +63,7 @@ nbproject/
 !.env.example
 `;
 
-/** Language-agnostic VCS/runtime directories always excluded from shadow-Git snapshots. */
+/** Language-agnostic VCS/runtime directories always excluded from workspace tree snapshots. */
 export const BASE_EXCLUDED_DIRS: readonly string[] = [
   '.git',
   '.aamf',
@@ -117,9 +120,37 @@ target/
     promptHints: {
       compilationUnitExample: 'crates/core (one Cargo workspace crate per unit)',
       testPlacement: 'Prefer inline `#[cfg(test)] mod tests { ... }` inside the assigned target file, or a task-dedicated file under `tests/` rather than editing shared catch-all test files.',
-      idiomsNote: 'Use ownership/borrowing, `Result`/`Option`, traits, and standard collections (`Vec`, `HashMap`, `BTreeMap`) rather than raw pointer or manual lifetime emulation.',
+      idiomsNote: 'Use ownership/borrowing, `Result`/`Option`, traits, and standard collections (`Vec`, `HashMap`, `BTreeMap`) rather than raw pointer or manual lifetime emulation. On stable safe Rust, fallible allocation applies to collection capacity (`try_reserve`) and checked sizes; single-object constructors (`Box::new`, `Arc::new`, `Rc::new`) have no stable fallible API.',
       moduleLayoutNote: 'Avoid collisions with Cargo/rustc reserved entry or module paths (`src/lib/...`, `src/main/...`, `src/bin/...`, `src/mod/...`). For directory modules, place shared types/exports in `mod.rs` (or `<module>.rs`) with sibling submodule `.rs` files.',
       stubSyntax: '`todo!()` / `unimplemented!()`',
+    },
+    defaultCommands: {
+      build: 'cargo build --workspace',
+      test: 'cargo test --workspace',
+      unitBuild: 'cargo build -p {unit}',
+      unitTest: 'cargo test -p {unit}',
+      lint: 'cargo clippy --workspace --all-targets -- -D warnings',
+      format: 'cargo fmt --all',
+    },
+    cacheSeed: {
+      envVar: 'CARGO_TARGET_DIR',
+      seedSubdir: 'cargo-target-seed',
+      lockfiles: ['Cargo.lock', 'Cargo.toml'],
+      stripPaths: ['.cargo-lock'],
+    },
+    policyPatterns: {
+      stubPatterns: [
+        '\\btodo!\\s*\\(',
+        '\\bunimplemented!\\s*\\(',
+        '\\bpanic!\\s*\\(\\s*"[^"]*not\\s+implemented',
+      ],
+      ffiPatterns: [
+        '\\bextern\\s+"C"',
+        '\\b#\\[link\\s*\\(',
+        '\\blibloading\\b',
+        '\\bunsafe\\s+extern\\b',
+      ],
+      prohibitedDepsManifestKey: 'dependencies',
     },
   },
   {
@@ -173,6 +204,29 @@ publish/`,
       moduleLayoutNote: 'Organize types into namespaces matching the project directory structure and avoid conflicting assembly entry points.',
       stubSyntax: '`throw new NotImplementedException()`',
     },
+    defaultCommands: {
+      build: 'dotnet build',
+      test: 'dotnet test',
+      unitBuild: 'dotnet build {unit}',
+      unitTest: 'dotnet test {unit}',
+      format: 'dotnet format',
+    },
+    cacheSeed: {
+      envVar: 'NUGET_PACKAGES',
+      seedSubdir: 'nuget-packages',
+      lockfiles: ['packages.lock.json', 'Directory.Packages.props'],
+    },
+    policyPatterns: {
+      stubPatterns: [
+        '\\bthrow\\s+new\\s+NotImplementedException\\b',
+      ],
+      ffiPatterns: [
+        '\\[\\s*DllImport\\b',
+        '\\[\\s*LibraryImport\\b',
+        '\\bNativeLibrary\\.Load\\b',
+      ],
+      prohibitedDepsManifestKey: 'PackageReference',
+    },
   },
   {
     id: 'go',
@@ -210,6 +264,29 @@ coverage.html`,
       idiomsNote: 'Use explicit `error` return values, interfaces, slices/maps, and package-oriented composition.',
       moduleLayoutNote: 'Keep one Go package name per directory and avoid cyclic package imports.',
       stubSyntax: '`panic("unimplemented")`',
+    },
+    defaultCommands: {
+      build: 'go build ./...',
+      test: 'go test ./...',
+      unitBuild: 'go build ./{unit}/...',
+      unitTest: 'go test ./{unit}/...',
+      lint: 'go vet ./...',
+      format: 'gofmt -w .',
+    },
+    cacheSeed: {
+      envVar: 'GOCACHE',
+      seedSubdir: 'go-build-cache',
+      lockfiles: ['go.sum', 'go.mod'],
+    },
+    policyPatterns: {
+      stubPatterns: [
+        '\\bpanic\\s*\\(\\s*"[^"]*(?:unimplemented|not\\s+implemented|todo)',
+      ],
+      ffiPatterns: [
+        'import\\s+"C"',
+        '\\bC\\.',
+      ],
+      prohibitedDepsManifestKey: 'require',
     },
   },
   {
@@ -252,6 +329,31 @@ coverage/
       moduleLayoutNote: 'Expose package public APIs from `src/index.ts` and keep sibling implementation files under `src/` without circular re-exports.',
       stubSyntax: '`throw new Error("unimplemented")`',
     },
+    defaultCommands: {
+      build: 'npm run build',
+      test: 'npm test',
+      unitBuild: 'npm run build --workspace={unit}',
+      unitTest: 'npm test --workspace={unit}',
+      lint: 'npm run lint',
+      format: 'npm run format',
+    },
+    cacheSeed: {
+      envVar: 'NPM_CONFIG_CACHE',
+      seedSubdir: 'npm-cache',
+      lockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'package.json'],
+    },
+    policyPatterns: {
+      stubPatterns: [
+        'throw\\s+new\\s+Error\\s*\\(\\s*[\'"`][^\'"`]*(?:unimplemented|not\\s+implemented|todo)',
+      ],
+      ffiPatterns: [
+        '\\bffi-napi\\b',
+        '\\bkoffi\\b',
+        '\\bnode-gyp\\b',
+        '\\bprocess\\.dlopen\\b',
+      ],
+      prohibitedDepsManifestKey: 'dependencies',
+    },
   },
   {
     id: 'javascript',
@@ -286,6 +388,30 @@ coverage/
       idiomsNote: 'Use modern ESM modules, async/await, and standard JavaScript data structures.',
       moduleLayoutNote: 'Expose package public APIs from `src/index.js` and keep sibling implementation modules under `src/`.',
       stubSyntax: '`throw new Error("unimplemented")`',
+    },
+    defaultCommands: {
+      build: 'npm run build',
+      test: 'npm test',
+      unitBuild: 'npm run build --workspace={unit}',
+      unitTest: 'npm test --workspace={unit}',
+      lint: 'npm run lint',
+    },
+    cacheSeed: {
+      envVar: 'NPM_CONFIG_CACHE',
+      seedSubdir: 'npm-cache',
+      lockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'package.json'],
+    },
+    policyPatterns: {
+      stubPatterns: [
+        'throw\\s+new\\s+Error\\s*\\(\\s*[\'"`][^\'"`]*(?:unimplemented|not\\s+implemented|todo)',
+      ],
+      ffiPatterns: [
+        '\\bffi-napi\\b',
+        '\\bkoffi\\b',
+        '\\bnode-gyp\\b',
+        '\\bprocess\\.dlopen\\b',
+      ],
+      prohibitedDepsManifestKey: 'dependencies',
     },
   },
   {
@@ -340,6 +466,32 @@ htmlcov/
       idiomsNote: 'Use Pythonic type annotations, dataclasses, exceptions, context managers, and standard library modules.',
       moduleLayoutNote: 'Expose package public symbols via `__init__.py` and avoid shadowing standard library module names.',
       stubSyntax: '`raise NotImplementedError`',
+    },
+    defaultCommands: {
+      build: 'python3 -m compileall -q .',
+      test: 'pytest',
+      unitBuild: 'python3 -m compileall -q {unit}',
+      unitTest: 'pytest {unit}',
+      lint: 'ruff check .',
+      format: 'ruff format .',
+    },
+    cacheSeed: {
+      envVar: 'PIP_CACHE_DIR',
+      seedSubdir: 'pip-cache',
+      lockfiles: ['pyproject.toml', 'uv.lock', 'poetry.lock', 'requirements.txt'],
+    },
+    policyPatterns: {
+      stubPatterns: [
+        '\\braise\\s+NotImplementedError\\b',
+      ],
+      ffiPatterns: [
+        '\\bimport\\s+ctypes\\b',
+        '\\bfrom\\s+ctypes\\b',
+        '\\bimport\\s+cffi\\b',
+        '\\bfrom\\s+cffi\\b',
+        '\\bcdll\\.LoadLibrary\\b',
+      ],
+      prohibitedDepsManifestKey: 'dependencies',
     },
   },
   {
@@ -398,6 +550,24 @@ release.properties
       moduleLayoutNote: 'Match package declarations to directory paths under `src/main/java/` with one top-level public type per file.',
       stubSyntax: '`throw new UnsupportedOperationException("unimplemented")`',
     },
+    defaultCommands: {
+      build: 'mvn -B compile',
+      test: 'mvn -B test',
+      unitBuild: 'mvn -B -pl {unit} compile',
+      unitTest: 'mvn -B -pl {unit} test',
+    },
+    policyPatterns: {
+      stubPatterns: [
+        '\\bthrow\\s+new\\s+UnsupportedOperationException\\b',
+      ],
+      ffiPatterns: [
+        '\\bSystem\\.loadLibrary\\b',
+        '\\bSystem\\.load\\b',
+        '\\bcom\\.sun\\.jna\\b',
+        '\\bjava\\.lang\\.foreign\\b',
+      ],
+      prohibitedDepsManifestKey: 'dependencies',
+    },
   },
   {
     id: 'kotlin',
@@ -436,6 +606,22 @@ out/
       testPlacement: 'Create `*Test.kt` files under `src/test/kotlin/` mirroring the package path.',
       idiomsNote: 'Use Kotlin null-safety, data classes, sealed hierarchies, extension functions, and standard library collections.',
       stubSyntax: '`TODO("unimplemented")`',
+    },
+    defaultCommands: {
+      build: './gradlew compileKotlin',
+      test: './gradlew test',
+      unitBuild: './gradlew :{unit}:compileKotlin',
+      unitTest: './gradlew :{unit}:test',
+    },
+    policyPatterns: {
+      stubPatterns: [
+        '\\bTODO\\s*\\(',
+      ],
+      ffiPatterns: [
+        '\\bSystem\\.loadLibrary\\b',
+        '\\bcom\\.sun\\.jna\\b',
+      ],
+      prohibitedDepsManifestKey: 'dependencies',
     },
   },
   {
@@ -739,6 +925,26 @@ zig-cache/
       testPlacement: 'Prefer inline `test "..." { ... }` blocks inside the assigned `.zig` file or dedicated test files wired into `build.zig`.',
       stubSyntax: '`@panic("unimplemented")`',
     },
+    defaultCommands: {
+      build: 'zig build',
+      test: 'zig build test',
+      format: 'zig fmt .',
+    },
+    cacheSeed: {
+      envVar: 'ZIG_GLOBAL_CACHE_DIR',
+      seedSubdir: 'zig-global-cache',
+      lockfiles: ['build.zig.zon', 'build.zig'],
+    },
+    policyPatterns: {
+      stubPatterns: [
+        '@panic\\s*\\(\\s*"[^"]*(?:unimplemented|not\\s+implemented|todo)',
+      ],
+      ffiPatterns: [
+        '@cImport\\s*\\(',
+        '\\bextern\\s+"c"',
+      ],
+      prohibitedDepsManifestKey: 'dependencies',
+    },
   },
   {
     id: 'dart',
@@ -887,6 +1093,35 @@ function mergePromptHints(
   };
 }
 
+function mergeDefaultCommands(
+  base: LanguageDefaultCommands | undefined,
+  override: LanguageDefaultCommands | undefined,
+): LanguageDefaultCommands | undefined {
+  if (!base && !override) return undefined;
+  return {
+    ...(base ?? {}),
+    ...(override ?? {}),
+  };
+}
+
+function mergePolicyPatterns(
+  base: LanguagePolicyPatterns | undefined,
+  override: LanguagePolicyPatterns | undefined,
+): LanguagePolicyPatterns | undefined {
+  if (!base && !override) return undefined;
+  return {
+    ...(base ?? {}),
+    ...(override ?? {}),
+  };
+}
+
+function mergeCacheSeed(
+  base: LanguageCacheSeed | undefined,
+  override: LanguageCacheSeed | undefined,
+): LanguageCacheSeed | undefined {
+  return override ?? base;
+}
+
 function normalizeExtension(ext: string): string {
   const trimmed = ext.trim();
   if (!trimmed) return '.txt';
@@ -962,6 +1197,9 @@ export function resolveLanguageMetadata(
     gitignoreSection: override.gitignore ?? base.gitignoreSection,
     scaffoldCommand: override.scaffoldCommand ?? base.scaffoldCommand,
     promptHints: mergePromptHints(base.promptHints, override.promptHints),
+    defaultCommands: mergeDefaultCommands(base.defaultCommands, override.defaultCommands),
+    cacheSeed: mergeCacheSeed(base.cacheSeed, override.cacheSeed),
+    policyPatterns: mergePolicyPatterns(base.policyPatterns, override.policyPatterns),
   };
 }
 
@@ -1104,7 +1342,7 @@ export function getUnitRootBarrelRelPaths(customPacks?: LanguagePackOverrides): 
   return barrels;
 }
 
-/** Directory names always excluded from shadow-Git snapshots across all packs. */
+/** Directory names always excluded from workspace tree snapshots across all packs. */
 export function getTargetExcludedDirs(customPacks?: LanguagePackOverrides): Set<string> {
   const dirs = new Set<string>(BASE_EXCLUDED_DIRS);
   for (const pack of collectAllPacks(customPacks)) {
@@ -1127,6 +1365,29 @@ export function getBuildOutputMarkers(customPacks?: LanguagePackOverrides): read
     }
   }
   return [...byDir.entries()].map(([dir, files]) => ({ dir, markerFiles: [...files] }));
+}
+
+const DEFAULT_EXCLUDED_DIRS = getTargetExcludedDirs();
+const DEFAULT_BUILD_OUTPUT_MARKERS = getBuildOutputMarkers();
+
+/**
+ * Return true when `entryName` is an excluded VCS, dependency, cache, or
+ * conditional build-output directory based on built-in and custom Language Packs.
+ */
+export function isExcludedManagedDir(
+  entryName: string,
+  siblingNames: ReadonlySet<string>,
+  customPacks?: LanguagePackOverrides,
+): boolean {
+  const excludedDirs = customPacks ? getTargetExcludedDirs(customPacks) : DEFAULT_EXCLUDED_DIRS;
+  if (excludedDirs.has(entryName)) return true;
+  const markers = customPacks ? getBuildOutputMarkers(customPacks) : DEFAULT_BUILD_OUTPUT_MARKERS;
+  for (const marker of markers) {
+    if (entryName === marker.dir && marker.markerFiles.some(file => siblingNames.has(file))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Default globs excluded from incremental target KB indexing. */

@@ -16,6 +16,119 @@ import {
 
 export { ProcessExecutionError, assertProcessSuccess, execOrThrow };
 
+export type MonotonicTimeoutAxis = 'inactivity' | 'progress' | 'total';
+
+export interface ThreeAxisTimeoutConfig {
+  /** Resets whenever stdout/stderr emits any bytes. */
+  readonly inactivityTimeoutMs?: number;
+  /** Resets whenever a meaningful progress event occurs. */
+  readonly progressTimeoutMs?: number;
+  /** Hard total budget timeout across the entire process lifetime. */
+  readonly totalTimeoutMs?: number;
+  /** Callback invoked at most once with the axis that fired first. */
+  readonly onTimeout: (axis: MonotonicTimeoutAxis, elapsedMs: number) => void;
+  /** Optional monotonic clock override (defaults to `performance.now()`). */
+  readonly now?: () => number;
+}
+
+/**
+ * Three-axis monotonic timeout controller tracking inactivity, progress, and
+ * total budget using a monotonic clock (`performance.now()`), never affected
+ * by wall-clock jumps.
+ */
+export class ThreeAxisTimeoutController {
+  private readonly now: () => number;
+  private readonly startedAt: number;
+  private readonly inactivityMs?: number;
+  private readonly progressMs?: number;
+  private readonly totalMs?: number;
+  private readonly onTimeout: (axis: MonotonicTimeoutAxis, elapsedMs: number) => void;
+
+  private inactivityTimer?: ReturnType<typeof setTimeout>;
+  private progressTimer?: ReturnType<typeof setTimeout>;
+  private totalTimer?: ReturnType<typeof setTimeout>;
+  private firedAxis?: MonotonicTimeoutAxis;
+  private disposed = false;
+
+  constructor(config: ThreeAxisTimeoutConfig) {
+    this.now = config.now ?? (() => performance.now());
+    this.startedAt = this.now();
+    this.inactivityMs =
+      config.inactivityTimeoutMs !== undefined && config.inactivityTimeoutMs > 0
+        ? config.inactivityTimeoutMs
+        : undefined;
+    this.progressMs =
+      config.progressTimeoutMs !== undefined && config.progressTimeoutMs > 0
+        ? config.progressTimeoutMs
+        : undefined;
+    this.totalMs =
+      config.totalTimeoutMs !== undefined && config.totalTimeoutMs > 0
+        ? config.totalTimeoutMs
+        : undefined;
+    this.onTimeout = config.onTimeout;
+
+    this.armInactivity();
+    this.armProgress();
+    if (this.totalMs !== undefined) {
+      this.totalTimer = setTimeout(() => this.trigger('total'), this.totalMs);
+      this.totalTimer.unref();
+    }
+  }
+
+  get triggeredAxis(): MonotonicTimeoutAxis | undefined {
+    return this.firedAxis;
+  }
+
+  get elapsedMs(): number {
+    return Math.max(0, Math.round(this.now() - this.startedAt));
+  }
+
+  /** Reset the inactivity timer on any stdout/stderr/tool output chunk. */
+  noteActivity(): void {
+    if (this.disposed || this.firedAxis) return;
+    this.armInactivity();
+  }
+
+  /** Reset the progress timer on meaningful task/tool progress. */
+  noteProgress(): void {
+    if (this.disposed || this.firedAxis) return;
+    this.armProgress();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.inactivityTimer) clearTimeout(this.inactivityTimer);
+    if (this.progressTimer) clearTimeout(this.progressTimer);
+    if (this.totalTimer) clearTimeout(this.totalTimer);
+    this.inactivityTimer = undefined;
+    this.progressTimer = undefined;
+    this.totalTimer = undefined;
+  }
+
+  private armInactivity(): void {
+    if (this.inactivityMs === undefined) return;
+    if (this.inactivityTimer) clearTimeout(this.inactivityTimer);
+    this.inactivityTimer = setTimeout(() => this.trigger('inactivity'), this.inactivityMs);
+    this.inactivityTimer.unref();
+  }
+
+  private armProgress(): void {
+    if (this.progressMs === undefined) return;
+    if (this.progressTimer) clearTimeout(this.progressTimer);
+    this.progressTimer = setTimeout(() => this.trigger('progress'), this.progressMs);
+    this.progressTimer.unref();
+  }
+
+  private trigger(axis: MonotonicTimeoutAxis): void {
+    if (this.disposed || this.firedAxis) return;
+    this.firedAxis = axis;
+    const elapsed = this.elapsedMs;
+    this.dispose();
+    this.onTimeout(axis, elapsed);
+  }
+}
+
 const processScope = new AsyncLocalStorage<ProcessScope>();
 
 // Node publishes before spawn; capture ownership now, then track the assigned PID.
@@ -260,8 +373,6 @@ function expandHomeEntries(entries: readonly string[]): string[] {
   return entries.map(p => p.replace(/^~(?=\/|$)/, home));
 }
 export interface CommandPathEnvironment {
-  inheritShellPath?: boolean;
-  shell?: string;
   extraPath?: string[];
 }
 
@@ -287,12 +398,10 @@ function mergePathEntries(extraEntries: string[], basePath: string): string {
  * Resolve the effective PATH for build/test/format/lint and git subprocesses
  * from `config.environment`.
  *
- * - Returns `undefined` when no shell inheritance or `extraPath` is configured.
- * - Expands leading `~` in `extraPath` entries using `homedir()`.
- * - When `inheritShellPath` is true, resolves the login shell PATH once per
- *   shell binary and caches the result with a short timeout and fallback to
- *   `process.env.PATH`.
- * - Prepends deduplicated `extraPath` entries ahead of the base PATH.
+ * - Always resolves the login shell PATH via `$SHELL || /bin/sh` once per
+ *   shell binary (cached with a short timeout and fallback to `process.env.PATH`).
+ * - Expands leading `~` in `extraPath` entries using `homedir()` and prepends
+ *   deduplicated `extraPath` entries ahead of the base PATH.
  */
 export async function resolveCommandPath(
   environment?: CommandPathEnvironment,
@@ -300,25 +409,14 @@ export async function resolveCommandPath(
 ): Promise<string | undefined> {
   if (!environment) return undefined;
 
-  const inheritShellPath = environment.inheritShellPath ?? true;
   const extraPath = environment.extraPath ?? [];
-
-  if (!inheritShellPath && extraPath.length === 0) {
-    return undefined;
+  const shell = process.env.SHELL ?? '/bin/sh';
+  let pending = loginPathCache.get(shell);
+  if (!pending) {
+    pending = resolveLoginPath({ shell, timeout: options.timeout ?? 5_000 });
+    loginPathCache.set(shell, pending);
   }
-
-  let basePath: string;
-  if (inheritShellPath) {
-    const shell = environment.shell ?? process.env.SHELL ?? '/bin/sh';
-    let pending = loginPathCache.get(shell);
-    if (!pending) {
-      pending = resolveLoginPath({ shell, timeout: options.timeout ?? 5_000 });
-      loginPathCache.set(shell, pending);
-    }
-    basePath = await pending;
-  } else {
-    basePath = process.env.PATH ?? '';
-  }
+  const basePath = await pending;
 
   if (extraPath.length === 0) {
     return basePath;

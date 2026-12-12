@@ -1,0 +1,106 @@
+/**
+ * Composable 5-stage Cadre Flow recipe for AAMF.
+ *
+ * Defines the `PipelineRecipe` interface and `createDefaultMigrationFlow`,
+ * cleanly supporting `--until plan|skeleton|unit:<id>|verified|final`.
+ *
+ * @module pipeline/flow
+ */
+
+import { defineFlow, step, type FlowDefinition } from '@cadre-dev/framework/flow';
+import { runStage0 } from './stage0.js';
+import { runStage1 } from './stage1.js';
+import { runStage2 } from './stage2.js';
+import { runStage3 } from './stage3.js';
+import { runStage4 } from './stage4.js';
+import { parseStopBoundary, type PipelineContext } from './types.js';
+
+export const DEFAULT_FLOW_ID = 'aamf-migration';
+
+export const STAGE_NODE_IDS = {
+  stage0: 'stage0-index-baseline',
+  stage1: 'stage1-architect-propose',
+  stage2: 'stage2-scaffold-freeze',
+  stage3: 'stage3-ready-dag',
+  stage4: 'stage4-finalize-certify',
+} as const;
+
+export interface PipelineRecipe {
+  readonly id: string;
+  readonly description: string;
+  buildFlow(ctx: PipelineContext): FlowDefinition<PipelineContext>;
+}
+
+/**
+ * Create the default 5-stage AAMF Cadre `FlowDefinition`, honoring
+ * `ctx.until` (`plan`, `skeleton`, `unit:<id>`, `verified`, `final`).
+ */
+export function createDefaultMigrationFlow(
+  ctx?: Pick<PipelineContext, 'until'>,
+  flowId = DEFAULT_FLOW_ID,
+): FlowDefinition<PipelineContext> {
+  const boundary = parseStopBoundary(ctx?.until);
+  const nodes = [
+    step<PipelineContext>({
+      id: STAGE_NODE_IDS.stage0,
+      name: 'Stage 0: Index & Baseline',
+      description: 'SCIP-only source indexing, Stage 0 obligation inventory, and golden baseline capture',
+      run: async (execCtx) => runStage0(execCtx.context),
+    }),
+    step<PipelineContext>({
+      id: STAGE_NODE_IDS.stage1,
+      name: 'Stage 1: Architect & Propose',
+      description: 'Architecture proposal, deterministic SCIP graph validation, and bounded repair',
+      dependsOn: [STAGE_NODE_IDS.stage0],
+      run: async (execCtx) => runStage1(execCtx.context),
+    }),
+  ];
+
+  if (boundary.kind !== 'plan') {
+    nodes.push(
+      step<PipelineContext>({
+        id: STAGE_NODE_IDS.stage2,
+        name: 'Stage 2: Scaffold & Freeze DAG',
+        description: 'Target scaffolding, boundary compilation, cache seed promotion, and one-shot DAG freeze',
+        dependsOn: [STAGE_NODE_IDS.stage1],
+        run: async (execCtx) => runStage2(execCtx.context),
+      }),
+    );
+  }
+
+  if (boundary.kind !== 'plan' && boundary.kind !== 'skeleton') {
+    nodes.push(
+      step<PipelineContext>({
+        id: STAGE_NODE_IDS.stage3,
+        name: 'Stage 3: Ready-DAG Build',
+        description: 'Concurrent Ready-DAG task execution, optimistic merge queue, unit gates, and safe cuts',
+        dependsOn: [STAGE_NODE_IDS.stage2],
+        run: async (execCtx) => runStage3(execCtx.context),
+      }),
+    );
+  }
+
+  if (boundary.kind === 'verified' || boundary.kind === 'final') {
+    nodes.push(
+      step<PipelineContext>({
+        id: STAGE_NODE_IDS.stage4,
+        name: 'Stage 4: Finalize & Certify',
+        description: 'Cold-cache full verification, oracle certification, obligation closure, E2E tests, and docs',
+        dependsOn: [STAGE_NODE_IDS.stage3],
+        run: async (execCtx) => runStage4(execCtx.context),
+      }),
+    );
+  }
+
+  return defineFlow<PipelineContext>(
+    flowId,
+    nodes,
+    'AAMF 5-stage deterministic migration pipeline',
+  );
+}
+
+export const DEFAULT_PIPELINE_RECIPE: PipelineRecipe = Object.freeze({
+  id: DEFAULT_FLOW_ID,
+  description: 'Default 5-stage AAMF migration pipeline',
+  buildFlow: (ctx: PipelineContext) => createDefaultMigrationFlow(ctx, DEFAULT_FLOW_ID),
+});

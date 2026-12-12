@@ -1,0 +1,475 @@
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  VALID_INSPECT_VIEWS,
+  createCli,
+  formatInspectResult,
+  formatPreflightReport,
+  isMainModule,
+  type CliRuntimeHandle,
+} from '../../src/index.js';
+import type {
+  AdoptResult,
+  InspectResult,
+  InspectView,
+  OverviewInspectResult,
+  PreflightReport,
+  RetryResult,
+  RuntimeRunResult,
+} from '../../src/pipeline/index.js';
+import { parseMigrationSpec, type MigrationSpec } from '../../src/spec/index.js';
+
+function makeSpec(): MigrationSpec {
+  return parseMigrationSpec({
+    projectName: 'cli-demo',
+    source: { path: './src', language: 'c' },
+    target: { outputPath: './out', language: 'rust' },
+  });
+}
+
+function makeHarness(overrides: {
+  runtime?: Partial<CliRuntimeHandle>;
+  loadSpec?: (configPath: string) => Promise<MigrationSpec>;
+  runPreflight?: (spec: MigrationSpec, options?: { skipIndex?: boolean }) => Promise<PreflightReport>;
+} = {}) {
+  const stdoutLines: string[] = [];
+  const stderrLines: string[] = [];
+  const exitCodes: number[] = [];
+
+  const runtime: CliRuntimeHandle = {
+    run: vi.fn<CliRuntimeHandle['run']>().mockResolvedValue({
+      runId: 'cli-demo-1',
+      generation: 0,
+      status: 'completed',
+    }),
+    resume: vi.fn<CliRuntimeHandle['resume']>().mockResolvedValue({
+      runId: 'cli-demo-1',
+      generation: 1,
+      status: 'completed',
+    }),
+    retry: vi.fn<CliRuntimeHandle['retry']>().mockResolvedValue({
+      status: 'completed',
+      targetId: 'task-1',
+      generation: 2,
+      commitOid: 'a'.repeat(40),
+      treeOid: 'b'.repeat(40),
+      invalidatedTaskIds: ['task-1'],
+      preservedTaskIds: ['task-0'],
+    }),
+    adopt: vi.fn<CliRuntimeHandle['adopt']>().mockResolvedValue({
+      safePoint: {
+        name: 'adopted-1',
+        kind: 'adopted',
+        generation: 1,
+        commitOid: 'c'.repeat(40),
+        treeOid: 'd'.repeat(40),
+        unitCerts: [],
+        createdAt: '2026-12-08T00:00:00.000Z',
+      },
+      commitOid: 'c'.repeat(40),
+      treeOid: 'd'.repeat(40),
+      authoredDelta: { added: ['src/new.rs'], modified: ['src/lib.rs'], deleted: [] },
+      gateResults: [],
+    }),
+    inspect: vi.fn<CliRuntimeHandle['inspect']>().mockResolvedValue({
+      meta: {
+        runId: 'cli-demo-1',
+        planHash: 'p'.repeat(64),
+        activeCommit: 'e'.repeat(40),
+        status: 'completed',
+        generation: 0,
+        createdAt: '2026-12-08T00:00:00.000Z',
+        updatedAt: '2026-12-08T00:01:00.000Z',
+      },
+      integrationTip: 'e'.repeat(40),
+      safePointsCount: 3,
+      unitsCount: 2,
+      certifiedUnitsCount: 2,
+      provisionalUnitsCount: 0,
+      blockedUnitsCount: 0,
+      unitEvidenceClasses: { core: 'unit-tests-only' },
+      tasksCount: 4,
+      integratedTasksCount: 4,
+      obligationsOpen: 0,
+      obligationsUnverified: 0,
+      costUsd: 1.25,
+    } satisfies OverviewInspectResult),
+    ...overrides.runtime,
+  };
+
+  const loadSpec = overrides.loadSpec ?? vi.fn(async () => makeSpec());
+  const runPreflight =
+    overrides.runPreflight
+    ?? vi.fn(async (): Promise<PreflightReport> => ({
+      ok: true,
+      summary: 'Preflight passed (6 checks)',
+      checks: [
+        { name: 'source-path', ok: true, severity: 'info', message: 'Source exists' },
+        { name: 'sandbox-confinement', ok: true, severity: 'warning', message: 'Disabled' },
+      ],
+    }));
+
+  const createRuntime = vi.fn(() => runtime);
+
+  const cli = createCli({
+    loadSpec,
+    runPreflight,
+    createRuntime,
+    stdout: (line) => stdoutLines.push(line),
+    stderr: (line) => stderrLines.push(line),
+    exit: (code) => exitCodes.push(code),
+  });
+  cli.exitOverride();
+  cli.configureOutput({
+    writeOut: (str) => stdoutLines.push(str),
+    writeErr: (str) => stderrLines.push(str),
+  });
+  for (const sub of cli.commands) {
+    sub.exitOverride();
+    sub.configureOutput({
+      writeOut: (str) => stdoutLines.push(str),
+      writeErr: (str) => stderrLines.push(str),
+    });
+  }
+
+  return { cli, runtime, loadSpec, runPreflight, createRuntime, stdoutLines, stderrLines, exitCodes };
+}
+
+describe('AAMF v2 CLI (src/index.ts)', () => {
+  it('lists all 6 v2 commands in help output', () => {
+    const { cli } = makeHarness();
+    const help = cli.helpInformation();
+    for (const cmd of ['preflight', 'run', 'resume', 'retry', 'adopt', 'inspect']) {
+      expect(help).toContain(cmd);
+    }
+  });
+
+  it('dispatches preflight with --skip-index, --json, and non-zero exit on failure', async () => {
+    const okHarness = makeHarness();
+    await okHarness.cli.parseAsync(['preflight', '-c', 'migration.config.json', '--skip-index'], {
+      from: 'user',
+    });
+    expect(okHarness.runPreflight).toHaveBeenCalledWith(expect.anything(), { skipIndex: true });
+    expect(okHarness.stdoutLines.join('\n')).toContain('PASS: Preflight passed');
+    expect(okHarness.stdoutLines.join('\n')).toContain('WARN');
+    expect(okHarness.exitCodes).toEqual([]);
+
+    const jsonHarness = makeHarness({
+      runPreflight: vi.fn(async (): Promise<PreflightReport> => ({
+        ok: false,
+        summary: 'Preflight failed (1/2 failed): source-path',
+        checks: [
+          { name: 'source-path', ok: false, severity: 'error', message: 'Missing source dir' },
+        ],
+      })),
+    });
+    await jsonHarness.cli.parseAsync(['preflight', '-c', 'cfg.json', '--json'], { from: 'user' });
+    const parsed = JSON.parse(jsonHarness.stdoutLines[0]!) as PreflightReport;
+    expect(parsed.ok).toBe(false);
+    expect(jsonHarness.exitCodes).toEqual([1]);
+
+    // Human-readable failure formatting
+    const formattedFail = formatPreflightReport(parsed);
+    expect(formattedFail).toContain('FAIL');
+    expect(formattedFail).toContain('source-path');
+  });
+
+  it('dispatches run with --until, --dry-run, and --log-level', async () => {
+    const runResult: RuntimeRunResult = {
+      runId: 'demo-1',
+      generation: 0,
+      status: 'completed',
+      stage3: { integratedTasks: ['t1', 't2'], certifiedUnits: [], safeCuts: [] },
+      stage4: {
+        verifiedCommit: 'a'.repeat(40),
+        verifiedTree: 'b'.repeat(40),
+        finalCommit: 'c'.repeat(40),
+        finalTree: 'd'.repeat(40),
+        assuranceLevel: 'built-and-audited',
+        assuranceReasons: [],
+        report: {} as never,
+        reportJsonPath: '.aamf/reports/report.json',
+        reportMarkdownPath: '.aamf/reports/report.md',
+        stoppedAtVerified: false,
+      },
+    };
+    const h = makeHarness({
+      runtime: { run: vi.fn(async () => runResult) },
+    });
+
+    await h.cli.parseAsync(
+      ['run', '-c', 'migration.config.json', '--until', 'unit:core', '--log-level', 'debug'],
+      { from: 'user' },
+    );
+    expect(h.runtime.run).toHaveBeenCalledWith({ until: 'unit:core', dryRun: false });
+    expect(h.stdoutLines.join('\n')).toContain('Tasks integrated: 2');
+    expect(h.stdoutLines.join('\n')).toContain('Assurance level: built-and-audited');
+    expect(h.exitCodes).toEqual([]);
+
+    // Dry-run failing preflight exits 1
+    const dryFail = makeHarness({
+      runtime: {
+        run: vi.fn(async (): Promise<RuntimeRunResult> => ({
+          runId: 'demo-dry',
+          generation: 0,
+          status: 'dry-run',
+          preflight: { ok: false, summary: 'Failed', checks: [] },
+        })),
+      },
+    });
+    await dryFail.cli.parseAsync(['run', '-c', 'migration.config.json', '--dry-run'], { from: 'user' });
+    expect(dryFail.runtime.run).toHaveBeenCalledWith({ until: undefined, dryRun: true });
+    expect(dryFail.stdoutLines.join('\n')).toContain('Dry-run completed');
+    expect(dryFail.exitCodes).toEqual([1]);
+  });
+
+  it('dispatches resume (default and --from-safe-point with --until)', async () => {
+    const h = makeHarness();
+    await h.cli.parseAsync(['resume', '-c', 'cfg.json'], { from: 'user' });
+    expect(h.runtime.resume).toHaveBeenCalledWith({ fromSafePoint: undefined, until: undefined });
+    expect(h.exitCodes).toEqual([]);
+
+    const h2 = makeHarness();
+    await h2.cli.parseAsync(
+      ['resume', '-c', 'cfg.json', '--from-safe-point', 'skeleton', '--until', 'verified'],
+      { from: 'user' },
+    );
+    expect(h2.runtime.resume).toHaveBeenCalledWith({ fromSafePoint: 'skeleton', until: 'verified' });
+    expect(h2.exitCodes).toEqual([]);
+  });
+
+  it('dispatches retry with --guidance and --model and handles requires-rewind with exit code 1', async () => {
+    const ok = makeHarness();
+    await ok.cli.parseAsync(
+      ['retry', 'task-codec', '-c', 'cfg.json', '--guidance', 'Handle EOF cleanly', '--model', 'claude-opus-4.5'],
+      { from: 'user' },
+    );
+    expect(ok.runtime.retry).toHaveBeenCalledWith('task-codec', {
+      guidance: 'Handle EOF cleanly',
+      model: 'claude-opus-4.5',
+    });
+    expect(ok.stdoutLines.join('\n')).toContain('Surgical retry for "task-1" completed');
+    expect(ok.exitCodes).toEqual([]);
+
+    const rewindResult: RetryResult = {
+      status: 'requires-rewind',
+      targetId: 'task-codec',
+      invalidatedTaskIds: ['task-codec', 'task-cli'],
+      invalidatedUnitIds: ['core', 'cli'],
+      nearestSafePoint: 'cut-1',
+      reason: 'preimage conflict at src/lib.rs',
+    };
+    const rewind = makeHarness({ runtime: { retry: vi.fn(async () => rewindResult) } });
+    await rewind.cli.parseAsync(['retry', 'task-codec', '-c', 'cfg.json'], { from: 'user' });
+    expect(rewind.stdoutLines.join('\n')).toContain('requires rewind');
+    expect(rewind.stdoutLines.join('\n')).toContain('aamf resume --from-safe-point cut-1');
+    expect(rewind.exitCodes).toEqual([1]);
+  });
+
+  it('dispatches adopt with <ref-or-patch> and --message', async () => {
+    const adoptResult: AdoptResult = {
+      safePoint: {
+        name: 'adopted-42',
+        kind: 'adopted',
+        generation: 1,
+        commitOid: 'f'.repeat(40),
+        treeOid: 'e'.repeat(40),
+        unitCerts: [],
+        createdAt: '2026-12-08T00:00:00.000Z',
+      },
+      commitOid: 'f'.repeat(40),
+      treeOid: 'e'.repeat(40),
+      authoredDelta: { added: ['a.rs'], modified: ['b.rs'], deleted: ['c.rs'] },
+      gateResults: [],
+    };
+    const h = makeHarness({ runtime: { adopt: vi.fn(async () => adoptResult) } });
+    await h.cli.parseAsync(['adopt', 'fix.patch', '-c', 'cfg.json', '--message', 'Manual fix'], {
+      from: 'user',
+    });
+    expect(h.runtime.adopt).toHaveBeenCalledWith('fix.patch', { message: 'Manual fix' });
+    expect(h.stdoutLines.join('\n')).toContain('Adopted changes at safe point "adopted-42"');
+    expect(h.stdoutLines.join('\n')).toContain('Files changed: 3');
+    expect(h.exitCodes).toEqual([]);
+  });
+
+  it('dispatches inspect for all 7 views (formatted and --json) and defaults to overview', async () => {
+    const viewFixtures: Record<InspectView, InspectResult> = {
+      overview: {
+        meta: {
+          runId: 'run-1',
+          planHash: 'p'.repeat(64),
+          activeCommit: '1'.repeat(40),
+          status: 'running',
+          generation: 2,
+          createdAt: '2026-12-08T00:00:00.000Z',
+          updatedAt: '2026-12-08T00:05:00.000Z',
+        },
+        integrationTip: '1'.repeat(40),
+        safePointsCount: 2,
+        unitsCount: 2,
+        certifiedUnitsCount: 1,
+        provisionalUnitsCount: 0,
+        blockedUnitsCount: 0,
+        unitEvidenceClasses: { core: 'unit-tests-only' },
+        tasksCount: 3,
+        integratedTasksCount: 2,
+        obligationsOpen: 1,
+        obligationsUnverified: 0,
+        costUsd: 2.5,
+      },
+      'safe-points': [
+        {
+          name: 'skeleton',
+          kind: 'stage',
+          generation: 0,
+          commitOid: '2'.repeat(40),
+          treeOid: '3'.repeat(40),
+          unitCerts: [],
+          createdAt: '2026-12-08T00:00:00.000Z',
+        },
+      ],
+      units: [
+        {
+          unitId: 'core',
+          generation: 0,
+          packageName: 'core',
+          targetPath: 'crates/core',
+          status: 'certified',
+          unitVersion: 1,
+          certCommit: '4'.repeat(40),
+        },
+      ],
+      tasks: [
+        {
+          taskId: 't1',
+          unitId: 'core',
+          generation: 0,
+          ownedPaths: ['crates/core/src/a.rs'],
+          dependsOn: [],
+          status: 'integrated',
+          integratedCommit: '5'.repeat(40),
+        },
+      ],
+      obligations: [
+        {
+          id: 'ob-1',
+          kind: 'source-file',
+          subject: 'src/a.c',
+          status: 'discharged',
+        },
+      ],
+      cost: {
+        invocations: 5,
+        inputTokens: 10_000,
+        cachedTokens: 4_000,
+        outputTokens: 1_500,
+        durationMs: 12_000,
+        costUsd: 0.42,
+        byRole: {
+          implementer: {
+            invocations: 3,
+            inputTokens: 6_000,
+            cachedTokens: 2_000,
+            outputTokens: 1_000,
+            durationMs: 8_000,
+            costUsd: 0.3,
+          },
+        },
+        byModel: {},
+        byStage: {},
+      },
+      failures: {
+        failedTasks: [],
+        failedAttempts: [],
+        failedGates: [],
+        failedInvocations: [],
+      },
+    };
+
+    // Default inspect view (no [view] argument -> overview)
+    const defHarness = makeHarness({
+      runtime: { inspect: vi.fn(async (v: InspectView) => viewFixtures[v]) },
+    });
+    await defHarness.cli.parseAsync(['inspect', '-c', 'cfg.json'], { from: 'user' });
+    expect(defHarness.runtime.inspect).toHaveBeenCalledWith('overview');
+    expect(defHarness.stdoutLines.join('\n')).toContain('Run ID: run-1');
+    expect(defHarness.stdoutLines.join('\n')).toContain('Total spend: $2.5000');
+
+    // Every valid inspect view in both human and --json modes
+    for (const view of VALID_INSPECT_VIEWS) {
+      const hHuman = makeHarness({ runtime: { inspect: vi.fn(async () => viewFixtures[view]) } });
+      await hHuman.cli.parseAsync(['inspect', view, '-c', 'cfg.json'], { from: 'user' });
+      expect(hHuman.runtime.inspect).toHaveBeenCalledWith(view);
+      expect(hHuman.stdoutLines[0]!.length).toBeGreaterThan(0);
+      expect(hHuman.exitCodes).toEqual([]);
+
+      const hJson = makeHarness({ runtime: { inspect: vi.fn(async () => viewFixtures[view]) } });
+      await hJson.cli.parseAsync(['inspect', view, '-c', 'cfg.json', '--json'], { from: 'user' });
+      expect(JSON.parse(hJson.stdoutLines[0]!)).toEqual(viewFixtures[view]);
+      expect(hJson.exitCodes).toEqual([]);
+    }
+
+    // Empty collection formatting
+    expect(formatInspectResult('safe-points', [])).toContain('No safe points');
+    expect(formatInspectResult('units', [])).toContain('No compilation units');
+    expect(formatInspectResult('tasks', [])).toContain('No tasks');
+    expect(formatInspectResult('obligations', [])).toContain('No obligations');
+  });
+
+  it('exits non-zero on invalid inspect view, invalid --until, invalid --log-level, and missing config', async () => {
+    const badView = makeHarness();
+    await badView.cli.parseAsync(['inspect', 'bogus-view', '-c', 'cfg.json'], { from: 'user' });
+    expect(badView.exitCodes).toEqual([1]);
+    expect(badView.stderrLines.join('\n')).toContain('Invalid inspect view');
+
+    const badUntil = makeHarness();
+    await badUntil.cli.parseAsync(['run', '-c', 'cfg.json', '--until', 'nonsense'], { from: 'user' });
+    expect(badUntil.exitCodes).toEqual([1]);
+    expect(badUntil.stderrLines.join('\n')).toContain('Unsupported stop boundary');
+
+    const badLevel = makeHarness();
+    await badLevel.cli.parseAsync(['run', '-c', 'cfg.json', '--log-level', 'trace'], { from: 'user' });
+    expect(badLevel.exitCodes).toEqual([1]);
+    expect(badLevel.stderrLines.join('\n')).toContain('Invalid log level');
+
+    // Real loadMigrationSpec error on missing config file
+    const stderrLines: string[] = [];
+    const exitCodes: number[] = [];
+    const realCli = createCli({
+      stderr: (line) => stderrLines.push(line),
+      exit: (code) => exitCodes.push(code),
+    });
+    realCli.exitOverride();
+    await realCli.parseAsync(['preflight', '-c', join(process.cwd(), 'does-not-exist-config.json')], {
+      from: 'user',
+    });
+    expect(exitCodes).toEqual([1]);
+    expect(stderrLines.join('\n')).toContain('Configuration file not found');
+
+    // Non-Error rejection formatting
+    const stringErr = makeHarness({
+      loadSpec: vi.fn(async () => {
+        throw 'boom-string';
+      }),
+    });
+    await stringErr.cli.parseAsync(['run', '-c', 'cfg.json'], { from: 'user' });
+    expect(stringErr.exitCodes).toEqual([1]);
+    expect(stringErr.stderrLines.join('\n')).toContain('boom-string');
+
+    // Missing required -c option triggers Commander parse error
+    const missingOpt = makeHarness();
+    await expect(
+      missingOpt.cli.parseAsync(['run'], { from: 'user' }),
+    ).rejects.toThrow(/required option.*--config/i);
+  });
+
+  it('evaluates isMainModule accurately for matching, non-matching, and missing argv entries', () => {
+    expect(isMainModule(import.meta.url, undefined)).toBe(false);
+    const fakePath = join(process.cwd(), 'package.json');
+    expect(isMainModule(pathToFileURL(fakePath).href, fakePath)).toBe(true);
+    expect(isMainModule(pathToFileURL(fakePath).href, join(process.cwd(), 'tsconfig.json'))).toBe(false);
+    const nonExistent = join(process.cwd(), 'nonexistent-entry-point.js');
+    expect(isMainModule(pathToFileURL(nonExistent).href, nonExistent)).toBe(true);
+  });
+});

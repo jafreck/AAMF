@@ -1,0 +1,1136 @@
+/**
+ * Single-authority Git state protocol over run-scoped refs (`refs/aamf/runs/<runId>/*`).
+ *
+ * Never mutates operator HEAD, checked-out branches, operator index, or dirty/untracked
+ * operator files. All promotions use a 4-step write-ahead protocol with atomic Git CAS
+ * (`git update-ref <ref> <new> <expected>`) and typed JSON receipts validated by Zod.
+ *
+ * @module workspace/git-repo
+ */
+
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, readdir, readlink, realpath, rm } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import {
+  PromotionReceiptSchema,
+  type AuthoredDelta,
+  type GateResult,
+  type PromotionKind,
+  type PromotionReceipt,
+  type ReceiptUnitMetadata,
+  type SafePointKind,
+  type SafePointRecord,
+  type UnitCertificate,
+} from '../spec/contracts.js';
+import { ensureDir } from '../util/fs.js';
+import type { RunLedger } from './run-ledger.js';
+
+const execFileAsync = promisify(execFile);
+
+const RECEIPT_BEGIN = '---AAMF-RECEIPT-BEGIN---';
+const RECEIPT_END = '---AAMF-RECEIPT-END---';
+const ZERO_OID_SHA1 = '0'.repeat(40);
+const MAX_GIT_BUFFER = 64 * 1024 * 1024;
+
+export class CasConflictError extends Error {
+  readonly ref: string;
+  readonly expectedParent: string;
+  readonly actualTip?: string;
+
+  constructor(ref: string, expectedParent: string, actualTip?: string) {
+    super(
+      `Git CAS conflict on ${ref}: expected parent ${expectedParent}${actualTip ? `, actual tip is ${actualTip}` : ''}`,
+    );
+    this.name = 'CasConflictError';
+    this.ref = ref;
+    this.expectedParent = expectedParent;
+    this.actualTip = actualTip;
+  }
+}
+
+export class LedgerDivergenceError extends Error {
+  readonly gitTip: string;
+  readonly ledgerActiveCommit: string;
+
+  constructor(message: string, gitTip: string, ledgerActiveCommit: string) {
+    super(message);
+    this.name = 'LedgerDivergenceError';
+    this.gitTip = gitTip;
+    this.ledgerActiveCommit = ledgerActiveCommit;
+  }
+}
+
+export class ReceiptValidationError extends Error {
+  readonly commitOid: string;
+
+  constructor(commitOid: string, message: string) {
+    super(`Invalid AAMF receipt in commit ${commitOid}: ${message}`);
+    this.name = 'ReceiptValidationError';
+    this.commitOid = commitOid;
+  }
+}
+
+export interface FaultInjector {
+  afterIntent?: (ctx: {
+    readonly opId: string;
+    readonly generation: number;
+    readonly kind: PromotionKind;
+    readonly taskId?: string;
+    readonly unitId?: string;
+  }) => Promise<void> | void;
+  afterGitCas?: (ctx: {
+    readonly opId: string;
+    readonly generation: number;
+    readonly kind: PromotionKind;
+    readonly commitOid: string;
+    readonly treeOid: string;
+    readonly taskId?: string;
+    readonly unitId?: string;
+  }) => Promise<void> | void;
+  afterProjection?: (ctx: {
+    readonly opId: string;
+    readonly generation: number;
+    readonly kind: PromotionKind;
+    readonly commitOid: string;
+    readonly treeOid: string;
+    readonly taskId?: string;
+    readonly unitId?: string;
+  }) => Promise<void> | void;
+}
+
+export interface GitWorkspaceRepoOptions {
+  readonly targetRoot: string;
+  readonly stateDir: string;
+  readonly runId: string;
+  readonly authorName?: string;
+  readonly authorEmail?: string;
+  readonly autoInit?: boolean;
+  readonly faultInjector?: FaultInjector;
+}
+
+export interface TreeDiffEntry {
+  readonly path: string;
+  readonly status: 'A' | 'M' | 'D' | 'T';
+  readonly oldMode: string;
+  readonly newMode: string;
+  readonly oldOid: string;
+  readonly newOid: string;
+}
+
+export interface TreeEntry {
+  readonly mode: string;
+  readonly oid: string;
+}
+
+export interface PromoteRequest {
+  readonly opId?: string;
+  readonly generation: number;
+  readonly planHash: string;
+  readonly kind: PromotionKind;
+  readonly taskId?: string;
+  readonly unitId?: string;
+  readonly expectedParentCommit: string;
+  readonly candidateTreeOid?: string;
+  readonly resultTreeOid: string;
+  readonly prerequisiteReceipts?: readonly string[];
+  readonly authoredDelta?: AuthoredDelta;
+  readonly wiringPaths?: readonly string[];
+  readonly gateEvidence?: readonly GateResult[];
+  readonly unitMeta?: ReceiptUnitMetadata;
+  readonly subject?: string;
+  readonly onProject?: (ctx: {
+    readonly commitOid: string;
+    readonly treeOid: string;
+    readonly receipt: PromotionReceipt;
+  }) => void;
+}
+
+export interface PromoteResult {
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly receipt: PromotionReceipt;
+}
+
+export interface ReconcileResult {
+  readonly status: 'clean' | 'replayed';
+  readonly tipCommit: string;
+  readonly replayedCommits: string[];
+  readonly abortedIntents: string[];
+}
+
+export type ExcludeMatcher = (relPosixPath: string, isDir: boolean) => boolean;
+
+function toPosixPath(p: string): string {
+  return p.split(sep).join('/');
+}
+
+function sanitizeRefSegment(raw: string): string {
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  return cleaned.length > 0 ? cleaned : 'attempt';
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      return Object.fromEntries(
+        Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      );
+    }
+    return v;
+  });
+}
+
+function formatReceiptCommitMessage(subject: string, receipt: PromotionReceipt): string {
+  const firstLine = subject.replace(/[\r\n]+/g, ' ').trim() || `aamf: ${receipt.kind}`;
+  return `${firstLine}\n\n${RECEIPT_BEGIN}\n${canonicalJson(receipt)}\n${RECEIPT_END}\n`;
+}
+
+function extractReceiptFromMessage(commitOid: string, message: string): PromotionReceipt {
+  const startIdx = message.indexOf(RECEIPT_BEGIN);
+  if (startIdx === -1) {
+    throw new ReceiptValidationError(commitOid, 'missing AAMF receipt begin marker');
+  }
+  const afterBegin = startIdx + RECEIPT_BEGIN.length;
+  const endIdx = message.indexOf(RECEIPT_END, afterBegin);
+  if (endIdx === -1) {
+    throw new ReceiptValidationError(commitOid, 'missing AAMF receipt end marker');
+  }
+  const jsonText = message.slice(afterBegin, endIdx).trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch (err) {
+    throw new ReceiptValidationError(commitOid, `malformed JSON: ${(err as Error).message}`);
+  }
+  const checked = PromotionReceiptSchema.safeParse(parsed);
+  if (!checked.success) {
+    throw new ReceiptValidationError(commitOid, checked.error.message);
+  }
+  return checked.data;
+}
+
+export class GitWorkspaceRepo {
+  readonly targetRoot: string;
+  readonly stateDir: string;
+  readonly runId: string;
+  readonly authorName: string;
+  readonly authorEmail: string;
+  readonly autoInit: boolean;
+  private faultInjector?: FaultInjector;
+  private resolvedGitDir?: string;
+  private cachedEmptyTreeOid?: string;
+
+  constructor(options: GitWorkspaceRepoOptions) {
+    this.targetRoot = resolve(options.targetRoot);
+    this.stateDir = resolve(options.stateDir);
+    this.runId = options.runId;
+    this.authorName = options.authorName ?? 'AAMF Migration Bot';
+    this.authorEmail = options.authorEmail ?? 'aamf@local.invalid';
+    this.autoInit = options.autoInit ?? true;
+    this.faultInjector = options.faultInjector;
+  }
+
+  setFaultInjector(injector?: FaultInjector): void {
+    this.faultInjector = injector;
+  }
+
+  get integrationRef(): string {
+    return `refs/aamf/runs/${this.runId}/integration`;
+  }
+
+  safePointRef(name: string): string {
+    return `refs/aamf/runs/${this.runId}/safe/${name}`;
+  }
+
+  unitCertRef(unitId: string): string {
+    return `refs/aamf/runs/${this.runId}/certs/${unitId}`;
+  }
+
+  /** Authoritative latest ref for compilation unit `unitId` (`refs/aamf/runs/<runId>/units/<unitId>`). */
+  unitRef(unitId: string): string {
+    return `refs/aamf/runs/${this.runId}/units/${sanitizeRefSegment(unitId)}`;
+  }
+
+  /** Immutable versioned ref for compilation unit `unitId` (`U@v1`, `U@v2`, ...). */
+  unitVersionRef(unitId: string, version: number): string {
+    return `refs/aamf/runs/${this.runId}/unit-versions/${sanitizeRefSegment(unitId)}/v${version}`;
+  }
+
+  baselineRef(name: string): string {
+    return `refs/aamf/runs/${this.runId}/baselines/${name}`;
+  }
+
+  attemptRef(taskId: string): string {
+    return `refs/aamf/runs/${this.runId}/attempts/${sanitizeRefSegment(taskId)}`;
+  }
+
+  /**
+   * Ensure the target directory is a valid Git repository (auto-initializing
+   * without modifying operator files if `autoInit` is true), and resolve its
+   * canonical common `.git` directory.
+   */
+  async ensureRepository(): Promise<string> {
+    if (this.resolvedGitDir) return this.resolvedGitDir;
+
+    await ensureDir(this.targetRoot);
+    await ensureDir(join(this.stateDir, 'git-tmp'));
+
+    const dotGit = join(this.targetRoot, '.git');
+    const dotGitStat = await lstat(dotGit).catch(() => undefined);
+    if (!dotGitStat) {
+      if (!this.autoInit) {
+        throw new Error(`Target path is not a Git repository and autoInit is false: ${this.targetRoot}`);
+      }
+      // `git init` only creates `.git` metadata; it never modifies or stages existing operator files.
+      await this.runGitRaw(['init', '--quiet', '--initial-branch=main', '--', this.targetRoot]);
+    }
+
+    const commonDir = (
+      await this.runGitRaw([
+        '-C',
+        this.targetRoot,
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-common-dir',
+      ])
+    ).trim();
+
+    this.resolvedGitDir = await realpath(commonDir);
+    return this.resolvedGitDir;
+  }
+
+  async getGitDir(): Promise<string> {
+    return this.ensureRepository();
+  }
+
+  async getEmptyTreeOid(): Promise<string> {
+    if (this.cachedEmptyTreeOid) return this.cachedEmptyTreeOid;
+    const oid = (await this.runGit(['hash-object', '-t', 'tree', '--stdin'], { stdin: '' })).trim();
+    this.cachedEmptyTreeOid = oid;
+    return oid;
+  }
+
+  /**
+   * Initialize `refs/aamf/runs/<runId>/integration` if it does not yet exist.
+   * Never mutates operator HEAD, branches, index, or working directory.
+   */
+  async initIntegration(options: {
+    readonly planHash: string;
+    readonly generation?: number;
+    readonly initialTreeOid?: string;
+  }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly created: boolean }> {
+    await this.ensureRepository();
+    const existing = await this.getRef(this.integrationRef);
+    if (existing) {
+      const treeOid = await this.getCommitTree(existing);
+      return { commitOid: existing, treeOid, created: false };
+    }
+
+    const treeOid = options.initialTreeOid ?? (await this.getEmptyTreeOid());
+    const generation = options.generation ?? 0;
+    const receipt: PromotionReceipt = PromotionReceiptSchema.parse({
+      version: 1,
+      opId: `init-${this.runId}`,
+      runId: this.runId,
+      generation,
+      planHash: options.planHash,
+      kind: 'stage',
+      expectedParentCommit: ZERO_OID_SHA1,
+      resultTreeOid: treeOid,
+      prerequisiteReceipts: [],
+      authoredDelta: { added: [], modified: [], deleted: [] },
+      wiringPaths: [],
+      gateEvidence: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    const commitOid = await this.commitTree(treeOid, [], formatReceiptCommitMessage('aamf: init integration', receipt), receipt.timestamp);
+    // CAS against non-existent ref (empty old-oid)
+    await this.updateRefCas(this.integrationRef, commitOid, '');
+    return { commitOid, treeOid, created: true };
+  }
+
+  async getRef(ref: string): Promise<string | undefined> {
+    await this.ensureRepository();
+    try {
+      const out = await this.runGit(['rev-parse', '--verify', '--quiet', ref]);
+      const oid = out.trim();
+      return oid.length > 0 ? oid : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async getTipCommit(): Promise<string> {
+    const tip = await this.getRef(this.integrationRef);
+    if (!tip) {
+      throw new Error(`Integration ref does not exist: ${this.integrationRef}`);
+    }
+    return tip;
+  }
+
+  async getCommitTree(commitOid: string): Promise<string> {
+    const out = await this.runGit(['rev-parse', `${commitOid}^{tree}`]);
+    return out.trim();
+  }
+
+  async getCommitParents(commitOid: string): Promise<string[]> {
+    const out = (await this.runGit(['show', '-s', '--format=%P', commitOid])).trim();
+    return out.length === 0 ? [] : out.split(/\s+/);
+  }
+
+  async isAncestor(ancestorCommit: string, descendantCommit: string): Promise<boolean> {
+    if (ancestorCommit === descendantCommit) return true;
+    await this.ensureRepository();
+    try {
+      await this.runGit(['merge-base', '--is-ancestor', ancestorCommit, descendantCommit]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Atomic 4-step promotion protocol:
+   *   1. Record pending intent in SQLite (with generation fencing).
+   *   2. Create commit object and CAS-update `refs/aamf/runs/<runId>/integration`.
+   *   3. Commit intent & project state into SQLite idempotently.
+   *   4. Return `{ commitOid, treeOid, receipt }`.
+   */
+  async promote(ledger: RunLedger, request: PromoteRequest): Promise<PromoteResult> {
+    await this.ensureRepository();
+    const opId = request.opId ?? randomUUID();
+    const timestamp = new Date().toISOString();
+    const receipt: PromotionReceipt = PromotionReceiptSchema.parse({
+      version: 1,
+      opId,
+      runId: this.runId,
+      generation: request.generation,
+      planHash: request.planHash,
+      kind: request.kind,
+      ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
+      ...(request.unitId !== undefined ? { unitId: request.unitId } : {}),
+      expectedParentCommit: request.expectedParentCommit,
+      resultTreeOid: request.resultTreeOid,
+      prerequisiteReceipts: [...(request.prerequisiteReceipts ?? [])],
+      authoredDelta: request.authoredDelta ?? { added: [], modified: [], deleted: [] },
+      wiringPaths: [...(request.wiringPaths ?? [])],
+      gateEvidence: [...(request.gateEvidence ?? [])],
+      ...(request.unitMeta !== undefined ? { unitMeta: request.unitMeta } : {}),
+      timestamp,
+    });
+
+    // Step 1: Write pending intent to SQLite (enforces generation fencing).
+    ledger.recordPendingIntent(request.generation, {
+      opId,
+      kind: request.kind,
+      taskId: request.taskId,
+      unitId: request.unitId,
+      expectedParent: request.expectedParentCommit,
+      candidateTree: request.candidateTreeOid,
+      resultTree: request.resultTreeOid,
+      receipt,
+      createdAt: timestamp,
+    });
+
+    await this.faultInjector?.afterIntent?.({
+      opId,
+      generation: request.generation,
+      kind: request.kind,
+      taskId: request.taskId,
+      unitId: request.unitId,
+    });
+
+    // Step 2: Create Git commit and CAS-advance the integration ref.
+    const subject =
+      request.subject ??
+      (request.taskId ? `aamf: ${request.kind} ${request.taskId}` : `aamf: ${request.kind}`);
+    const message = formatReceiptCommitMessage(subject, receipt);
+    const commitOid = await this.commitTree(
+      request.resultTreeOid,
+      [request.expectedParentCommit],
+      message,
+      timestamp,
+    );
+
+    try {
+      await this.updateRefCas(this.integrationRef, commitOid, request.expectedParentCommit);
+    } catch (err) {
+      // Best-effort abort of our pending intent on CAS conflict.
+      try {
+        ledger.abortIntent(request.generation, opId);
+      } catch {
+        // Ignore if generation already advanced concurrently.
+      }
+      throw err;
+    }
+
+    await this.faultInjector?.afterGitCas?.({
+      opId,
+      generation: request.generation,
+      kind: request.kind,
+      commitOid,
+      treeOid: request.resultTreeOid,
+      taskId: request.taskId,
+      unitId: request.unitId,
+    });
+
+    // Step 3: Commit intent and project into SQLite atomically & idempotently.
+    ledger.commitIntent(request.generation, {
+      opId,
+      commitOid,
+      activeCommit: commitOid,
+      receipt,
+      project: request.onProject
+        ? () => request.onProject?.({ commitOid, treeOid: request.resultTreeOid, receipt })
+        : undefined,
+    });
+
+    await this.faultInjector?.afterProjection?.({
+      opId,
+      generation: request.generation,
+      kind: request.kind,
+      commitOid,
+      treeOid: request.resultTreeOid,
+      taskId: request.taskId,
+      unitId: request.unitId,
+    });
+
+    // Step 4: Return promotion result.
+    return { commitOid, treeOid: request.resultTreeOid, receipt };
+  }
+
+  /**
+   * Reconcile Git authority (`refs/aamf/runs/<runId>/integration`) with SQLite
+   * after a crash. Fail-closed on divergence or invalid receipts.
+   */
+  async reconcile(ledger: RunLedger): Promise<ReconcileResult> {
+    await this.ensureRepository();
+    const meta = ledger.getRunMeta();
+    if (!meta) {
+      throw new Error('Cannot reconcile uninitialized RunLedger');
+    }
+    const gitTip = await this.getTipCommit();
+
+    if (gitTip === meta.activeCommit) {
+      const pending = ledger.getPendingIntents();
+      const abortedIntents: string[] = [];
+      for (const intent of pending) {
+        if (intent.expectedParent === gitTip || intent.generation <= meta.generation) {
+          ledger.abortIntent(meta.generation, intent.opId);
+          abortedIntents.push(intent.opId);
+        }
+      }
+      return { status: 'clean', tipCommit: gitTip, replayedCommits: [], abortedIntents };
+    }
+
+    const ledgerIsAncestor = await this.isAncestor(meta.activeCommit, gitTip);
+    if (!ledgerIsAncestor) {
+      throw new LedgerDivergenceError(
+        `Git integration ref (${gitTip}) diverged from SQLite active_commit (${meta.activeCommit})`,
+        gitTip,
+        meta.activeCommit,
+      );
+    }
+
+    // Git is strictly ahead of SQLite (crash between Step 2 and Step 3).
+    // Walk every commit since meta.activeCommit and validate + replay idempotently.
+    const commitListRaw = (
+      await this.runGit(['rev-list', '--reverse', `${meta.activeCommit}..${gitTip}`])
+    ).trim();
+    const commits = commitListRaw.length === 0 ? [] : commitListRaw.split('\n');
+
+    let prevCommit = meta.activeCommit;
+    const replayedCommits: string[] = [];
+    for (const commitOid of commits) {
+      let receipt: PromotionReceipt;
+      try {
+        receipt = await this.readReceipt(commitOid);
+      } catch (err) {
+        throw new LedgerDivergenceError(
+          `Commit ${commitOid} on ${this.integrationRef} lacks a valid AAMF receipt: ${(err as Error).message}`,
+          gitTip,
+          meta.activeCommit,
+        );
+      }
+
+      if (receipt.runId !== this.runId) {
+        throw new LedgerDivergenceError(
+          `Commit ${commitOid} receipt runId=${receipt.runId} does not match expected runId=${this.runId}`,
+          gitTip,
+          meta.activeCommit,
+        );
+      }
+      if (receipt.planHash !== meta.planHash) {
+        throw new LedgerDivergenceError(
+          `Commit ${commitOid} receipt planHash=${receipt.planHash} does not match ledger planHash=${meta.planHash}`,
+          gitTip,
+          meta.activeCommit,
+        );
+      }
+
+      const parents = await this.getCommitParents(commitOid);
+      if (parents[0] !== prevCommit || receipt.expectedParentCommit !== prevCommit) {
+        throw new LedgerDivergenceError(
+          `Commit ${commitOid} parent linkage broken: expected ${prevCommit}, got git parent=${parents[0] ?? 'none'} receipt parent=${receipt.expectedParentCommit}`,
+          gitTip,
+          meta.activeCommit,
+        );
+      }
+
+      const actualTree = await this.getCommitTree(commitOid);
+      if (actualTree !== receipt.resultTreeOid) {
+        throw new LedgerDivergenceError(
+          `Commit ${commitOid} tree mismatch: git tree=${actualTree}, receipt resultTreeOid=${receipt.resultTreeOid}`,
+          gitTip,
+          meta.activeCommit,
+        );
+      }
+
+      ledger.replayCommittedReceipt(receipt, commitOid);
+
+      // Reconcile per-unit & cert Git refs from replayed unit-publish / api-evolution receipts
+      if (
+        (receipt.kind === 'unit-publish' || receipt.kind === 'api-evolution')
+        && receipt.unitId
+      ) {
+        const ver = receipt.unitMeta?.unitVersion ?? Math.max(1, ledger.getUnit(receipt.unitId)?.unitVersion ?? 1);
+        await this.updateUnitRef(receipt.unitId, commitOid, ver);
+        await this.runGit(['update-ref', this.unitCertRef(receipt.unitId), commitOid]);
+        for (const dep of receipt.unitMeta?.upgradedDependents ?? []) {
+          if (dep.coEvolved) {
+            const depVer = dep.unitVersion ?? Math.max(1, ledger.getUnit(dep.unitId)?.unitVersion ?? 1);
+            await this.updateUnitRef(dep.unitId, commitOid, depVer);
+            await this.runGit(['update-ref', this.unitCertRef(dep.unitId), commitOid]);
+          }
+        }
+      }
+
+      replayedCommits.push(commitOid);
+      prevCommit = commitOid;
+    }
+
+    // Abort any remaining pending intents that never landed in Git.
+    const refreshed = ledger.getRunMeta()!;
+    const abortedIntents: string[] = [];
+    for (const intent of ledger.getPendingIntents()) {
+      ledger.abortIntent(refreshed.generation, intent.opId);
+      abortedIntents.push(intent.opId);
+    }
+
+    return { status: 'replayed', tipCommit: gitTip, replayedCommits, abortedIntents };
+  }
+
+  // ─── Safe Points, Certificates, Baselines & Rewind ────────────────────────
+
+  async recordSafePoint(
+    ledger: RunLedger,
+    input: {
+      readonly generation: number;
+      readonly name: string;
+      readonly kind: SafePointKind;
+      readonly commitOid: string;
+      readonly treeOid: string;
+      readonly unitCerts: readonly UnitCertificate[];
+      readonly createdAt?: string;
+    },
+  ): Promise<SafePointRecord> {
+    await this.ensureRepository();
+    const actualTree = await this.getCommitTree(input.commitOid);
+    if (actualTree !== input.treeOid) {
+      throw new Error(
+        `Safe point ${input.name} tree mismatch: commit ${input.commitOid} has tree ${actualTree}, expected ${input.treeOid}`,
+      );
+    }
+    const record: SafePointRecord = {
+      name: input.name,
+      generation: input.generation,
+      kind: input.kind,
+      commitOid: input.commitOid,
+      treeOid: input.treeOid,
+      unitCerts: [...input.unitCerts],
+      createdAt: input.createdAt ?? new Date().toISOString(),
+    };
+    await this.runGit(['update-ref', this.safePointRef(input.name), input.commitOid]);
+    ledger.recordSafePoint(input.generation, record);
+    return record;
+  }
+
+  async getUnitTip(unitId: string): Promise<string | undefined> {
+    return this.getRef(this.unitRef(unitId));
+  }
+
+  /**
+   * Update authoritative unit ref (`refs/aamf/runs/<runId>/units/<unitId>`)
+   * and versioned snapshot ref (`unit-versions/<unitId>/v<version>`).
+   * When `expectedOldOid` is supplied, performs atomic Git CAS.
+   */
+  async updateUnitRef(
+    unitId: string,
+    commitOid: string,
+    version: number,
+    expectedOldOid?: string,
+  ): Promise<void> {
+    await this.ensureRepository();
+    if (expectedOldOid !== undefined) {
+      await this.updateRefCas(this.unitRef(unitId), commitOid, expectedOldOid);
+    } else {
+      await this.runGit(['update-ref', this.unitRef(unitId), commitOid]);
+    }
+    await this.runGit(['update-ref', this.unitVersionRef(unitId, version), commitOid]);
+  }
+
+  /**
+   * Create a local checkpoint commit object on a unit's isolated branch
+   * without mutating `integration` or any operator refs.
+   */
+  async createLocalCheckpointCommit(
+    parentCommit: string,
+    treeOid: string,
+    subject: string,
+  ): Promise<string> {
+    await this.ensureRepository();
+    return this.commitTree(treeOid, [parentCommit], `${subject}\n`, new Date().toISOString());
+  }
+
+  async recordUnitCertificate(
+    ledger: RunLedger,
+    input: { readonly generation: number; readonly cert: UnitCertificate },
+  ): Promise<void> {
+    await this.ensureRepository();
+    await this.runGit(['update-ref', this.unitCertRef(input.cert.unitId), input.cert.commitOid]);
+    await this.updateUnitRef(input.cert.unitId, input.cert.commitOid, input.cert.unitVersion);
+    ledger.recordUnitCertificate(input.generation, input.cert);
+  }
+
+  async storeBaseline(name: string, treeOid: string): Promise<string> {
+    await this.ensureRepository();
+    const commitOid = await this.commitTree(
+      treeOid,
+      [],
+      `aamf: baseline ${name}\n`,
+      new Date().toISOString(),
+    );
+    await this.runGit(['update-ref', this.baselineRef(name), commitOid]);
+    return commitOid;
+  }
+
+  /**
+   * Pin a failed task attempt's authored tree under a GC-safe run-scoped ref
+   * (`refs/aamf/runs/<runId>/attempts/<sanitizedTaskId>`) so it survives
+   * crashes, resumes, and Git garbage collection.
+   */
+  async pinAttemptTree(taskId: string, treeOid: string): Promise<string> {
+    await this.ensureRepository();
+    const commitOid = await this.commitTree(
+      treeOid,
+      [],
+      `aamf: attempt ${taskId}\n`,
+      new Date().toISOString(),
+    );
+    await this.runGit(['update-ref', this.attemptRef(taskId), commitOid]);
+    return commitOid;
+  }
+
+  /** Delete the run-scoped pinned attempt ref for `taskId`, if present. */
+  async clearAttemptRef(taskId: string): Promise<void> {
+    await this.ensureRepository();
+    const ref = this.attemptRef(taskId);
+    const existing = await this.getRef(ref);
+    if (!existing) return;
+    await this.runGit(['update-ref', '-d', ref, existing]);
+  }
+
+  /** Delete all run-scoped pinned attempt refs (e.g., on safe-point rewind). */
+  async clearAllAttemptRefs(): Promise<void> {
+    await this.ensureRepository();
+    const prefix = `refs/aamf/runs/${this.runId}/attempts`;
+    const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
+    if (!raw) return;
+    for (const ref of raw.split('\n')) {
+      const trimmed = ref.trim();
+      if (!trimmed) continue;
+      await this.runGit(['update-ref', '-d', trimmed]).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Rewind the integration line to a recorded safe point:
+   * 1. Validates safe point exists in both SQLite and Git refs.
+   * 2. Bumps SQLite generation FIRST so any delayed workers from the previous
+   *    generation are immediately fenced out (`StaleGenerationError`).
+   * 3. Promotes a typed `kind: 'rewind'` commit whose tree equals `safePoint.treeOid`.
+   */
+  async rewindToSafePoint(
+    ledger: RunLedger,
+    safePointName: string,
+    reason = `rewind to safe point ${safePointName}`,
+  ): Promise<{
+    readonly generation: number;
+    readonly commitOid: string;
+    readonly treeOid: string;
+    readonly safePoint: SafePointRecord;
+  }> {
+    await this.ensureRepository();
+    const safePoint = ledger.getSafePoint(safePointName);
+    if (!safePoint) {
+      throw new Error(`Safe point not found in ledger: ${safePointName}`);
+    }
+    const refCommit = await this.getRef(this.safePointRef(safePointName));
+    if (!refCommit || refCommit !== safePoint.commitOid) {
+      throw new Error(
+        `Safe point Git ref ${this.safePointRef(safePointName)} (${refCommit ?? 'missing'}) does not match ledger commit (${safePoint.commitOid})`,
+      );
+    }
+    const safeTree = await this.getCommitTree(refCommit);
+    if (safeTree !== safePoint.treeOid) {
+      throw new Error(`Safe point ${safePointName} tree mismatch in Git`);
+    }
+
+    const meta = ledger.getRunMeta();
+    if (!meta) {
+      throw new Error('Cannot rewind uninitialized RunLedger');
+    }
+    const tipCommit = await this.getTipCommit();
+
+    // Fence old generation BEFORE promoting rewind commit so stale workers cannot slip in.
+    const nextGeneration = ledger.bumpGeneration(tipCommit, reason, {
+      preservedUnitCerts: safePoint.unitCerts,
+    });
+
+    const promoted = await this.promote(ledger, {
+      generation: nextGeneration,
+      planHash: meta.planHash,
+      kind: 'rewind',
+      expectedParentCommit: tipCommit,
+      resultTreeOid: safePoint.treeOid,
+      prerequisiteReceipts: [safePoint.commitOid],
+      subject: `aamf: rewind to ${safePointName}`,
+    });
+
+    await this.clearAllAttemptRefs();
+    await this.resetUnitAndCertRefsForSafePoint(safePoint.unitCerts);
+
+    return {
+      generation: nextGeneration,
+      commitOid: promoted.commitOid,
+      treeOid: promoted.treeOid,
+      safePoint,
+    };
+  }
+
+  /**
+   * Delete all unit/unit-version/cert refs under this run and restore ONLY the
+   * refs corresponding to `preservedUnitCerts`, preventing stale unit refs from
+   * surviving a safe-point rewind.
+   */
+  private async resetUnitAndCertRefsForSafePoint(
+    preservedUnitCerts: readonly UnitCertificate[],
+  ): Promise<void> {
+    const prefixes = [
+      `refs/aamf/runs/${this.runId}/units`,
+      `refs/aamf/runs/${this.runId}/unit-versions`,
+      `refs/aamf/runs/${this.runId}/certs`,
+    ];
+    for (const prefix of prefixes) {
+      const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
+      if (!raw) continue;
+      for (const ref of raw.split('\n')) {
+        const trimmed = ref.trim();
+        if (!trimmed) continue;
+        await this.runGit(['update-ref', '-d', trimmed]).catch(() => undefined);
+      }
+    }
+    for (const cert of preservedUnitCerts) {
+      await this.runGit(['update-ref', this.unitCertRef(cert.unitId), cert.commitOid]);
+      await this.updateUnitRef(cert.unitId, cert.commitOid, cert.unitVersion);
+    }
+  }
+
+  // ─── Receipt Inspection ───────────────────────────────────────────────────
+
+  async readReceipt(commitOid: string): Promise<PromotionReceipt> {
+    const message = await this.runGit(['show', '-s', '--format=%B', commitOid]);
+    return extractReceiptFromMessage(commitOid, message);
+  }
+
+  async listReceiptsSince(
+    fromCommit: string,
+    toCommit: string,
+  ): Promise<Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }>> {
+    if (fromCommit === toCommit) return [];
+    const raw = (await this.runGit(['rev-list', '--reverse', `${fromCommit}..${toCommit}`])).trim();
+    if (raw.length === 0) return [];
+    const out: Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }> = [];
+    for (const commitOid of raw.split('\n')) {
+      out.push({ commitOid, receipt: await this.readReceipt(commitOid) });
+    }
+    return out;
+  }
+
+  // ─── Tree & Blob Operations (Isolated Temporary Index) ────────────────────
+
+  async writeTreeFromDir(dir: string, excludeMatcher?: ExcludeMatcher): Promise<string> {
+    await this.ensureRepository();
+    const absDir = resolve(dir);
+    const collected: Array<{ relPosix: string; absPath: string; mode: string; isSymlink: boolean }> = [];
+
+    const walk = async (current: string): Promise<void> => {
+      const entries = await readdir(current);
+      entries.sort();
+      for (const name of entries) {
+        if (name === '.git') continue;
+        const absPath = join(current, name);
+        const relPosix = toPosixPath(relative(absDir, absPath));
+        const st = await lstat(absPath);
+        if (st.isDirectory()) {
+          if (excludeMatcher?.(relPosix, true)) continue;
+          await walk(absPath);
+        } else if (st.isSymbolicLink()) {
+          if (excludeMatcher?.(relPosix, false)) continue;
+          collected.push({ relPosix, absPath, mode: '120000', isSymlink: true });
+        } else if (st.isFile()) {
+          if (excludeMatcher?.(relPosix, false)) continue;
+          const mode = (st.mode & 0o111) !== 0 ? '100755' : '100644';
+          collected.push({ relPosix, absPath, mode, isSymlink: false });
+        }
+      }
+    };
+
+    await walk(absDir);
+    if (collected.length === 0) {
+      return this.getEmptyTreeOid();
+    }
+
+    const entries = new Map<string, TreeEntry>();
+    const regularFiles = collected.filter((c) => !c.isSymlink);
+    const symlinks = collected.filter((c) => c.isSymlink);
+
+    // Batch-hash regular files when paths contain no newlines.
+    const canBatch = regularFiles.length > 0 && regularFiles.every((f) => !f.absPath.includes('\n'));
+    if (canBatch) {
+      const stdin = regularFiles.map((f) => f.absPath).join('\n') + '\n';
+      const hashes = (await this.runGit(['hash-object', '-w', '--stdin-paths'], { stdin }))
+        .trimEnd()
+        .split('\n');
+      for (let i = 0; i < regularFiles.length; i++) {
+        const file = regularFiles[i]!;
+        const oid = hashes[i]!.trim();
+        entries.set(file.relPosix, { mode: file.mode, oid });
+      }
+    } else {
+      for (const file of regularFiles) {
+        const oid = (await this.runGit(['hash-object', '-w', '--', file.absPath])).trim();
+        entries.set(file.relPosix, { mode: file.mode, oid });
+      }
+    }
+
+    for (const sym of symlinks) {
+      const target = await readlink(sym.absPath);
+      const oid = (await this.runGit(['hash-object', '-w', '--stdin'], { stdin: target })).trim();
+      entries.set(sym.relPosix, { mode: '120000', oid });
+    }
+
+    return this.buildTreeFromEntries(entries);
+  }
+
+  async readTreeEntries(treeOid: string): Promise<Map<string, TreeEntry>> {
+    await this.ensureRepository();
+    const out = await this.runGit(['ls-tree', '-r', '-z', treeOid]);
+    const map = new Map<string, TreeEntry>();
+    if (out.length === 0) return map;
+    for (const record of out.split('\0')) {
+      if (record.length === 0) continue;
+      const tabIdx = record.indexOf('\t');
+      if (tabIdx === -1) continue;
+      const meta = record.slice(0, tabIdx).split(' ');
+      const mode = meta[0]!;
+      const oid = meta[2]!;
+      const path = record.slice(tabIdx + 1);
+      map.set(path, { mode, oid });
+    }
+    return map;
+  }
+
+  async buildTreeFromEntries(entries: ReadonlyMap<string, TreeEntry>): Promise<string> {
+    await this.ensureRepository();
+    if (entries.size === 0) {
+      return this.getEmptyTreeOid();
+    }
+
+    const tmpIndex = join(this.stateDir, 'git-tmp', `index-${randomUUID()}`);
+    await ensureDir(dirname(tmpIndex));
+    try {
+      const lines: string[] = [];
+      const sortedPaths = [...entries.keys()].sort();
+      for (const path of sortedPaths) {
+        const entry = entries.get(path)!;
+        lines.push(`${entry.mode} ${entry.oid}\t${path}\0`);
+      }
+      await this.runGit(['update-index', '-z', '--index-info'], {
+        stdin: lines.join(''),
+        env: { GIT_INDEX_FILE: tmpIndex },
+      });
+      return (await this.runGit(['write-tree'], { env: { GIT_INDEX_FILE: tmpIndex } })).trim();
+    } finally {
+      await rm(tmpIndex, { force: true }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Materialize a Git tree into `dir`, removing any existing entries in `dir`
+   * except `.git` (so it can safely refresh an isolated worktree checkout).
+   */
+  async materializeTreeToDir(treeOid: string, dir: string): Promise<void> {
+    await this.ensureRepository();
+    const absDir = resolve(dir);
+    await mkdir(absDir, { recursive: true });
+
+    for (const entry of await readdir(absDir)) {
+      if (entry === '.git') continue;
+      await rm(join(absDir, entry), { recursive: true, force: true });
+    }
+
+    const emptyOid = await this.getEmptyTreeOid();
+    if (treeOid === emptyOid) return;
+
+    const tmpIndex = join(this.stateDir, 'git-tmp', `index-${randomUUID()}`);
+    await ensureDir(dirname(tmpIndex));
+    try {
+      const env = { GIT_INDEX_FILE: tmpIndex };
+      await this.runGit(['read-tree', treeOid], { env });
+      await this.runGit(['checkout-index', '-a', '-f', `--prefix=${absDir}${sep}`], { env });
+    } finally {
+      await rm(tmpIndex, { force: true }).catch(() => undefined);
+    }
+  }
+
+  async diffTrees(baseTree: string, targetTree: string): Promise<TreeDiffEntry[]> {
+    await this.ensureRepository();
+    if (baseTree === targetTree) return [];
+    const out = await this.runGit(['diff-tree', '-r', '-z', '--no-renames', baseTree, targetTree]);
+    if (out.length === 0) return [];
+
+    const parts = out.split('\0');
+    const results: TreeDiffEntry[] = [];
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const header = parts[i]!;
+      const path = parts[i + 1]!;
+      if (!header.startsWith(':')) continue;
+      const fields = header.slice(1).split(' ');
+      const oldMode = fields[0]!;
+      const newMode = fields[1]!;
+      const oldOid = fields[2]!;
+      const newOid = fields[3]!;
+      const status = fields[4]![0] as TreeDiffEntry['status'];
+      results.push({ path, status, oldMode, newMode, oldOid, newOid });
+    }
+    return results;
+  }
+
+  /** Produce a compact unified diff patch between two Git trees, optionally scoped to `paths`. */
+  async diffTreesPatch(
+    baseTree: string,
+    targetTree: string,
+    paths?: readonly string[],
+    maxChars = 16_000,
+  ): Promise<string> {
+    await this.ensureRepository();
+    if (baseTree === targetTree) return '';
+    const args = ['diff-tree', '-p', '--no-renames', '-U3', baseTree, targetTree];
+    if (paths && paths.length > 0) {
+      args.push('--', ...paths);
+    }
+    const out = await this.runGit(args);
+    if (out.length <= maxChars) return out;
+    return `${out.slice(0, maxChars)}\n... [truncated ${out.length - maxChars} chars]`;
+  }
+
+  async readBlob(blobOid: string): Promise<string> {
+    await this.ensureRepository();
+    return this.runGit(['cat-file', 'blob', blobOid]);
+  }
+
+  // ─── Internal Git Primitives ──────────────────────────────────────────────
+
+  private async commitTree(
+    treeOid: string,
+    parents: readonly string[],
+    message: string,
+    isoTimestamp: string,
+  ): Promise<string> {
+    const args = ['commit-tree', treeOid];
+    for (const parent of parents) {
+      args.push('-p', parent);
+    }
+    const unixSec = Math.floor(Date.parse(isoTimestamp) / 1000);
+    const gitDate = `${Number.isFinite(unixSec) ? unixSec : Math.floor(Date.now() / 1000)} +0000`;
+    const out = await this.runGit(args, {
+      stdin: message,
+      env: {
+        GIT_AUTHOR_NAME: this.authorName,
+        GIT_AUTHOR_EMAIL: this.authorEmail,
+        GIT_COMMITTER_NAME: this.authorName,
+        GIT_COMMITTER_EMAIL: this.authorEmail,
+        GIT_AUTHOR_DATE: gitDate,
+        GIT_COMMITTER_DATE: gitDate,
+      },
+    });
+    return out.trim();
+  }
+
+  private async updateRefCas(ref: string, newOid: string, expectedOldOid: string): Promise<void> {
+    try {
+      await this.runGit(['update-ref', ref, newOid, expectedOldOid]);
+    } catch (err) {
+      const actualTip = await this.getRef(ref).catch(() => undefined);
+      const stderr = (err as { stderr?: string }).stderr ?? (err as Error).message;
+      if (
+        stderr.includes('cannot lock ref') ||
+        stderr.includes('is at') ||
+        stderr.includes('expected') ||
+        actualTip !== expectedOldOid
+      ) {
+        throw new CasConflictError(ref, expectedOldOid, actualTip);
+      }
+      throw err;
+    }
+  }
+
+  private async runGit(
+    args: readonly string[],
+    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+  ): Promise<string> {
+    const gitDir = await this.ensureRepository();
+    return this.runGitRaw([`--git-dir=${gitDir}`, ...args], options);
+  }
+
+  private async runGitRaw(
+    args: readonly string[],
+    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+  ): Promise<string> {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_TERMINAL_PROMPT: '0',
+      ...options?.env,
+    };
+    const child = execFileAsync('git', [...args], {
+      env,
+      maxBuffer: MAX_GIT_BUFFER,
+      encoding: 'utf-8',
+    });
+    if (options?.stdin !== undefined) {
+      child.child.stdin?.end(options.stdin, 'utf-8');
+    }
+    const { stdout } = await child;
+    return stdout;
+  }
+}

@@ -1,6 +1,6 @@
 # AAMF — Autonomous Agent Migration Framework
 
-AAMF is a pre-release TypeScript runtime that orchestrates AI agents to migrate large legacy codebases between languages and frameworks. It performs no LLM reasoning itself — it is deterministic execution machinery that indexes source code, derives a dependency-ordered task graph, launches purpose-built scenarios with minimal file-path context, validates structured outputs and target changes inside shadow-Git transactions, and advances through a resumable pipeline.
+AAMF is a pre-release TypeScript runtime that orchestrates AI agents to migrate large legacy codebases between languages and frameworks. It performs no LLM reasoning itself — it is deterministic execution machinery that indexes source code with Lore, derives a `$0` Boundary Review & Cross-Cutting Contract Charter, executes unit-scoped Git branches with two-tier concurrency and per-unit versioned API evolution inside OS-confined worktrees (`SandboxService`), promotes verified changes through single-authority Git refs + a `node:sqlite` run ledger, and advances through a 5-stage Cadre pipeline.
 
 This is a greenfield pre-release project. There are no backwards-compatibility constraints, no legacy shims, and no deprecated code paths to preserve. Break things when it produces a better design.
 
@@ -8,83 +8,72 @@ For user-facing pipeline overview and full configuration/CLI references, see [RE
 
 ## Ownership Boundaries
 
-- **`@cadre-dev/framework` (Cadre)** owns flow execution, dependency scheduling, loops, gates, dynamic subflows, subprocess lifecycle, streaming/cancellation, fenced-output extraction, pricing math, and executable checkpoint snapshots.
-- **`@jafreck/lore` (Lore)** owns SCIP structural indexing, fingerprinting, symbol/call/type graph queries, structural clustering (`clusterSymbols`, `buildCodebaseSummary`), and the in-process HTTP MCP servers (`LoreHttpServer`).
-- **AAMF** owns migration policy: configuration, source-to-target task projection and SCC splitting, scenario contracts and prompt compilation, shadow-Git transactions and Git publication, deterministic verification/oracle gates, model routing, progress reporting, and observability.
+- **`@cadre-dev/framework` (Cadre)** owns flow execution (`FlowRunner`), continuous Ready-DAG scheduling (`concurrentNodes: true`), loops/gates, subprocess lifecycle, streaming/cancellation, fenced-output extraction, pricing math, and flow checkpoint contracts.
+- **`@jafreck/lore` (Lore)** owns SCIP structural indexing, fingerprinting, symbol/call/type graph queries, structural clustering (`buildCodebaseSummary`), and in-process HTTP MCP servers (`LoreHttpServer`).
+- **AAMF** owns migration policy: minimal-to-expressive `MigrationSpec`, declarative Language Packs, source-to-target decomposition & context slicing, 7-role prompt assembly & model routing, single-authority Git refs + `node:sqlite` ledger + optimistic `MergeQueue`, host-owned `SandboxService`, Verification Pyramid + Obligation Ledger, and observability reports.
 
 ## Architecture
 
 ```
-migration.config.json → MigrationRuntime (run locks + preflight)
+migration.config.json → AamfRuntime (RunLockSet + runPreflight)
                             │
                       FlowRunner (Cadre)
                             │
         ┌───────────────────┼───────────────────┐
         ▼                   ▼                   ▼
-  ContextBuilder       AgentLauncher      TaskGraphBuilder
-  (typed JSON files)   (prompt catalog +  (Lore clustering +
-        │               Copilot/Claude)    SCC split + project)
-        ▼                   │                   │
-   context.json             ▼                   ▼
-                     Agent CLI processes   tasks-merged.json
-                     (+ Lore HTTP MCP:     sccs.json
-                      aamf-kb &            compilation-units.json
-                      aamf-kb-target)
+  src/analysis/        src/agents/         src/workspace/
+  (SourceIndexService, (PromptAssembler,   (GitWorkspaceRepo,
+   TaskDecomposer,      AgentLauncher,      RunLedger SQLite,
+   ContextSlicer,       model-router,       WorktreePool,
+   DagScheduler,        backends)           MergeQueue,
+   TargetIndexService)                      SandboxService)
+        │                   │                   │
+        └───────────────────┼───────────────────┘
+                            ▼
+                     src/verification/
+                     (GateRunner, Tier 0-3 gates,
+                      ObligationLedger, OracleRunner)
                             │
-        ┌───────────────────┼───────────────────┐
-        ▼                   ▼                   ▼
- TargetChangeSetManager  TargetIndexer     CheckpointManager
- (shadow-Git txns)       (kb-target.db)    (Cadre snapshots)
-        │                                       │
-        ▼                                       ▼
- Git Publication      TokenTracker / CostEstimator / MetricsCollector / ReportGenerator
+                            ▼
+                     src/observability/
+                     (ProgressReporter, ReportGenerator)
 ```
 
 **Key modules:**
 
-- `src/index.ts` — CLI entry point (`migrate`, `preflight`, `status`, `reset`).
-- `src/config/` — Zod configuration schema (`schema.ts`), deep-freezing loader (`loader.ts`), and source scope normalization (`source-scope.ts`).
-- `src/flow/` — Declarative Cadre pipeline (`migration-flow.ts`), phase registry (`phase-registry.ts`), checkpoint adapters (`checkpoint-adapter.ts`), and step implementations (`src/flow/steps/`).
-- `src/agents/` — Authoritative registry (`registry.ts`) composing 14 self-contained scenario modules (`scenarios/*.ts`), Zod output parsing (`agent-output-schemas.ts`), typed context assembly (`context-builder.ts`), and immutable in-memory prompt compilation with SHA-256 metadata (`prompt-catalog.ts`).
-- `src/core/runtime.ts` — Config loading, prompt validation, run/target locking, crash-recovery rollback, Cadre `FlowRunner` execution, and graceful shutdown.
-- `src/core/agent-launcher.ts`, `copilot-backend.ts`, `claude-backend.ts`, `output-artifact-tracker.ts` — Backend adapters, capability-to-tool/MCP translation, rate-limit backoff, live `.live.log` streaming, and strict `aamf-json` validation.
-- `src/core/task-graph-builder.ts`, `graph-clustering.ts`, `scc-splitter.ts`, `task-projector.ts` — Lore-backed deterministic task graph construction, SCC splitting, and compilation-unit projection.
-- `src/core/target-change-set.ts` — Shadow-Git transaction engine separating durable acceptance and rollback from user-visible Git publication.
-- `src/core/target-indexer.ts` — Incremental Lore indexing of `target.outputPath` into `kb-target.db`.
-- `src/core/checkpoint.ts` — Persists native Cadre snapshots (`__flowCheckpoint`, `subflowCheckpoints`) as the sole execution-state authority, alongside accounting metadata.
-- `src/core/preflight.ts`, `oracle.ts`, `scaffold.ts`, `run-lock.ts`, `run-provenance.ts`, `replay-backend.ts` — `$0` pre-flight readiness checks, executable golden/differential oracle runner, target repo scaffolder, run/target locks, fresh-run provenance cleanup, and record/replay test backend.
-- `src/execution/` — Shared DAG traversal (`task-graph.ts`), `p-limit` concurrency (`parallel-executor.ts`), and retry helper (`retry.ts`).
-- `src/budget/`, `src/observability/`, `src/logging/` — Token/cost tracking (wrapping Cadre), JSONL invocation metrics, Markdown/JSON observability reports, and structured logging.
-- `agents/templates/` — Bundled Markdown templates for all 14 active scenarios and shared fragments in `_partials/`.
+- `src/index.ts` — CLI entry point (`preflight`, `run`, `resume`, `retry`, `adopt`, `inspect`) with testable `createCli()`.
+- `src/spec/` — Cross-module contracts (`contracts.ts`), source scope normalization (`source-scope.ts`), Zod `MigrationSpecSchema` & policy resolution (`schema.ts`), and Language-Pack-hydrating loader (`loader.ts`).
+- `src/workspace/` — Single-authority Git ref manager (`git-repo.ts`, including per-unit versioned refs `refs/aamf/runs/<runId>/units/<unitId>`), `node:sqlite` ledger (`run-ledger.ts`), isolated worktrees & CoW build caches (`worktree-pool.ts`), zero-blocking-lock optimistic `MergeQueue` & `UnitLocalMergeQueue` (`merge-queue.ts`), OS confinement with 3-axis monotonic timeouts (`sandbox.ts`), and run/target locks (`run-lock.ts`).
+- `src/analysis/` — SCIP `SourceIndexService`, `$0` Lore Boundary Review (`boundary-review.ts`), incremental `TargetIndexService`, `TaskDecomposer` + deterministic validation, `ContextSlicer`, and priority-inversion-free critical-path unit scheduler (`dag-scheduler.ts`).
+- `src/verification/` — `GateRunner`, Tier 0 static/policy gates including pre-build `externalDepsGuardGate` (`static-gates.ts`), sharded bounded causal auditing & three-state certification (`unit-audit.ts`), `ObligationLedger`, `OracleRunner` (with progressive `sliceCommands`), calibrated hard-risk gate (`risk-gate.ts`), and `DiagnosticPack` builder (`diagnostic-pack.ts`).
+- `src/agents/` — Authoritative 7-role registry (`roles.ts`), Zod output schemas with `charter` & `apiChangeRequest` (`role-schemas.ts`), 3-layer prefix-cache-first `PromptAssembler` (including `charter.md` in Layer 2), single-pass `model-router.ts`, CLI/replay `backends.ts` with granular HTTP 422 classification, and `AgentLauncher` with neutral reframing retry & 3-axis timeouts.
+- `src/languages/` — Declarative Language Pack registry (`metadata.ts`, `registry.ts` with `--offline` verification flag support, `scaffolders.ts`, `rust-module-sync.ts`, `unit-manifest.ts`, `lint-policy.ts`).
+- `src/pipeline/` — 5-stage Cadre flow (`flow.ts`, `stage0.ts`–`stage4.ts`), per-unit `ApiEvolutionCoordinator` (`api-evolution.ts`), `LedgerCheckpointAdapter`, `$0` `runPreflight`, and `AamfRuntime` (`run`, `resume`, `retry`, `adopt`, `inspect`).
+- `src/observability/`, `src/budget/`, `src/logging/`, `src/util/` — Live progress reporter, ledger-backed JSON/Markdown reports with assurance level, token/cost tracking, structured logger, and filesystem/process utilities.
+- `agents/templates/` — Bundled concise Markdown templates for all 7 roles (`architect`, `implementer`, `auditor`, `resolver`, `e2e-tester`, `doc-writer`, `refactorer`).
 
-## Pipeline Phases
+## Pipeline Stages
 
-| Phase | Name | Agents / Runtime | Notes |
-|-------|------|------------------|-------|
-| 0 | KB Indexing | *(runtime — Lore)* | SCIP-only (LSP disabled), v3 fingerprint, starts `aamf-kb` MCP server |
-| 1 | Task Graph Construction | *(runtime — Lore)* | Deterministic DAG + dependency summary; optional `oracle.captureCommand` |
-| 2 | Knowledge Base Construction | `knowledge-builder` | Single run for small repos; chunked parallel workers + synthesis for large repos |
-| 3 | Migration Strategy | `migration-planner`, `adjudicator`, `interface-contract-designer` | Strategy + `compilation-units.json`, optional adjudication, task-graph re-projection, target scaffolding, optional compiled per-unit interface contracts |
-| 4 | Iterative Migration | `code-migrator`, `parity-verifier`, `test-writer`, `parity-failure-resolver` | `sync-epoch` (default) or serial `per-task` mode; shadow-Git transactions; incremental `aamf-kb-target` |
-| 5 | Final Parity Verification | `final-parity-checker`, `code-migrator`, `parity-failure-resolver` | Convergence loop (max 3 iterations) + optional `oracle.verifyCommand` / `oracle.differentialCommand` |
-| 6 | E2E Testing & Documentation | `e2e-test-crafter`, `test-writer`, `documentation-writer` | Suite plan → bounded `test-writer` batches → documentation |
-| 7 | Idiomatic Refactor *(optional)* | `idiomatic-reviewer`, `idiomatic-planner`, `idiomatic-refactorer` | Enabled via `pipeline.idiomaticRefactor.enabled` |
-| 8 | Completion | *(runtime summary)* | Final progress summary & observability report |
+| Stage | Name | Roles / Runtime | Safe Point |
+|-------|------|-----------------|------------|
+| 0 | Index & Baseline | *(runtime — Lore + Oracle)* | `init` |
+| 1 | Architect & Propose | `$0` Lore Boundary Review + `architect` (`charter.md` + `patterns.md`) + bounded repair | `plan` |
+| 2 | Scaffold & Freeze DAG | *(deterministic `$0`)* Language Pack scaffold, deliverable asset materialization, CoW build-cache seed, and executable task DAG freeze | `skeleton` |
+| 3 | Unit-Scoped DAG Build & Certification | Priority-inversion-free unit scheduler, stateful unit branches (or wide-unit JIT spine + parallel leaves), `ApiEvolutionCoordinator`, sharded causal unit audits, three-state certification (`certified`/`provisional`/`blocked`), progressive oracle slices | `cut-N` |
+| 4 | Final Verification, Polish & Reporting | Cold-cache full verification, differential oracle / audit-debt assurance gate, `auditor`, `resolver`, `e2e-tester`, `doc-writer`, optional `refactorer` (`pipeline.polish.enabled`) | `verified`, `final` |
 
-Execution order: 0→1→2→3→4→5→6→7→8. All phases are critical — failure in any phase halts the flow.
+## Agent Runtimes & Role Contracts
 
-## Agent Runtimes & Scenario Contracts
+AAMF supports three agent runtimes (`agents.runtime`):
 
-AAMF supports two CLI backends (`agent.runtime`):
-
-| Runtime | Stable scenario instructions | Dynamic request | MCP flags |
-|---------|------------------------------|-----------------|-----------|
+| Runtime | Stable instructions | Dynamic request | MCP flags |
+|---------|---------------------|-----------------|-----------|
 | `copilot` (default) | Combined into `-p` | Appended in `-p` | `--additional-mcp-config` |
 | `claude-code` | `--append-system-prompt` | `-p` | `--mcp-config` + `--strict-mcp-config` |
+| `replay` | Deterministic fixture replay from `agents.replayDir` | — | — |
 
-- Scenarios run in fresh out-of-process CLI invocations with no generated custom-agent files.
-- Backend-neutral scenario capabilities (`read`, `search`, `write`, `execute`, `source-kb`, `target-kb`) translate into CLI tool/MCP policies and delegation denials at launch time.
-- Every scenario response must end with a fenced `aamf-json` block validated against the scenario's Zod schema in `AGENT_REGISTRY`.
+- Roles run in fresh out-of-process CLI invocations inside `SandboxService` (`online-agent` profile); read-only roles (`architect`, `auditor`) mount zero writable workspace paths and disallow write/execute tools.
+- Every role response must end with a fenced `aamf-json` block validated against `ROLE_OUTPUT_SCHEMAS`.
 
 ## Development
 
@@ -99,7 +88,7 @@ AAMF supports two CLI backends (`agent.runtime`):
 nvm use                   # or: nvm install && nvm use
 npm install
 npm run build             # tsc
-npm run dev -- migrate -c migration.config.json
+npm run dev -- run -c migration.config.json
 
 npm run typecheck         # typecheck:prod + typecheck:test
 npm run lint:static       # oxlint --type-aware src tests
@@ -110,18 +99,15 @@ npm run ci:local          # lint + build + CLI help smoke + vitest --coverage
 npm run hooks:install     # install .githooks/pre-push (runs npm run ci:prepush)
 ```
 
-Optional gated test suites (not run in default `npm test`):
-- `npm run test:zstd-scip` — Native `scip-clang` indexing test on the zstd C fixture
-- `npm run test:cli-compat` — Live Copilot CLI compatibility check (`AAMF_CLI_COMPAT=1`)
-- `AAMF_E2E=1` — Gates live/paid end-to-end migration suites under `tests/e2e/`
-
 ### CLI
 
 ```bash
 npx aamf preflight -c migration.config.json [--json] [--skip-index]
-npx aamf migrate -c migration.config.json [--resume] [--dry-run] [--phase N] [--from-phase N] [--log-level debug]
-npx aamf status -c migration.config.json
-npx aamf reset -c migration.config.json [--phase N]
+npx aamf run -c migration.config.json [--until plan|skeleton|unit:<id>|verified|final] [--dry-run] [--log-level debug]
+npx aamf resume -c migration.config.json [--from-safe-point <name>] [--until <boundary>]
+npx aamf retry <target-id> -c migration.config.json [--guidance "<text>"] [--model <model>]
+npx aamf adopt <ref-or-patch> -c migration.config.json [--message "<msg>"]
+npx aamf inspect [overview|safe-points|units|tasks|obligations|cost|failures] -c migration.config.json [--json]
 ```
 
 ## Code Conventions
@@ -130,12 +116,12 @@ npx aamf reset -c migration.config.json [--phase N]
 - Named exports only — no default exports.
 - Type-aware `oxlint` rules enforced via `.oxlintrc.json`: `no-unused-vars` (`_` prefix ignored), `no-floating-promises`, `no-misused-promises`, and `no-explicit-any` in `src/`.
 - Zod for all configuration and agent input/output contracts.
-- Vitest for testing (`tests/` mirrors `src/`); global coverage floors are 90% lines / 76% branches / 90% functions / 89% statements plus stricter per-directory/file thresholds in `vitest.config.ts`.
-- Scenario templates live in `agents/templates/` with shared fragments in `agents/templates/_partials/`; templates must not include YAML front matter, manual `## Output Schema` sections (injected from `AGENT_REGISTRY`), or instructions to invoke other agents/Git/checkpoints. Static consistency is enforced by `tests/agents/prompt-contract-consistency.test.ts` and `tests/agents/prompt-catalog.test.ts`.
-- Never call an LLM directly from runtime code — all reasoning is delegated to registered scenarios.
+- Vitest for testing (`tests/` mirrors `src/`); global coverage floors are 90% lines / 76% branches / 90% functions / 89% statements plus per-module thresholds in `vitest.config.ts`.
+- Role templates live in `agents/templates/`; templates must be concise (25–90 lines) and must not include YAML front matter, manual `## Output Schema` sections (injected from `ROLE_OUTPUT_SCHEMAS`), or instructions to invoke Git, checkpoints, or other agents. Enforced by `tests/agents/roles-and-templates.test.ts`.
+- Never call an LLM directly from runtime code — all reasoning is delegated to registered roles via `AgentLauncher`.
 
 ## Troubleshooting
 
 - Native module failures after switching Node → rerun `npm install` on Node 24.
 - `npx aamf` not found → run `npm run build` first.
-- Agent invocations fail immediately → run `npx aamf preflight -c migration.config.json --skip-index` to verify CLI/toolchain resolution.
+- Agent invocations or confinement fail immediately → run `npx aamf preflight -c migration.config.json --skip-index` to verify confinement, Git, CLI, and toolchain readiness.

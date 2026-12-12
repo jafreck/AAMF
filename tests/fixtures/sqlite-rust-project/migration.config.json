@@ -151,15 +151,13 @@
     "formatCommand": "cargo fmt --all",
     "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
     "git": {
-      "enabled": true,
       "autoInit": true
     }
   },
   "oracle": {
     "captureCommand": "node ../../verify-sqlite-rust.mjs --capture",
     "policyCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-sqlite-rust.mjs --policy",
-    "differentialCommand": "node verify-sqlite-rust.mjs --differential",
-    "timeout": 1800000
+    "differentialCommand": "node verify-sqlite-rust.mjs --differential"
   },
   "agent": {
     "runtime": "copilot",
@@ -180,99 +178,21 @@
       "e2e-test-crafter": { "effort": "xhigh" },
       "documentation-writer": { "effort": "high" }
     },
-    "byComplexity": {
-      "simple": { "effort": "medium" },
-      "moderate": { "effort": "high" },
-      "complex": { "effort": "xhigh" }
-    },
-    "failureRecovery": {
-      "model": "gpt-6.2-sol"
-    },
-    "routing": {
-      "enabled": true,
-      "normal": { "effort": "high" },
-      "heavy": { "model": "gpt-6.2-sol", "effort": "xhigh" },
-      "critical": { "model": "gpt-6.2-sol", "effort": "max" },
-      "heavyThreshold": 65,
-      "criticalThreshold": 85,
-      "escalateOnRetryAttempt": 2
+    "retryEscalation": {
+      "model": "gpt-6.2-sol",
+      "effort": "xhigh",
+      "onAttempt": 2
     }
   },
   "kb": {
-    "constructionMode": "architecture-only",
     "reuse": false,
     "indexTimeout": 3600000,
-    "embeddings": {
-      "enabled": false
-    },
     "execution": {
       "allowSubprocessExecution": true
-    },
-    "validation": {
-      "profile": "migration-grade",
-      "requiredGlobs": [
-        "src/main.c",
-        "src/vdbe.c",
-        "src/btree.c",
-        "src/pager.c",
-        "src/select.c",
-        "generated/parse.c"
-      ],
-      "thresholds": {
-        "minCallRefs": 1
-      },
-      "requiredSymbols": [
-        {
-          "name": "sqlite3_open",
-          "path": "src/main.c",
-          "kind": "function"
-        },
-        {
-          "name": "sqlite3_open_v2",
-          "path": "src/main.c",
-          "kind": "function"
-        },
-        {
-          "name": "sqlite3VdbeExec",
-          "path": "src/vdbe.c",
-          "kind": "function"
-        },
-        {
-          "name": "sqlite3BtreeOpen",
-          "path": "src/btree.c",
-          "kind": "function"
-        },
-        {
-          "name": "sqlite3PagerOpen",
-          "path": "src/pager.c",
-          "kind": "function"
-        },
-        {
-          "name": "sqlite3Select",
-          "path": "src/select.c",
-          "kind": "function"
-        }
-      ],
-      "requiredCalls": [
-        {
-          "caller": {
-            "name": "sqlite3_open",
-            "path": "src/main.c",
-            "kind": "function"
-          },
-          "callee": {
-            "name": "openDatabase",
-            "path": "src/main.c",
-            "kind": "function"
-          },
-          "resolutionMethod": "scip_definition"
-        }
-      ]
     }
   },
   "execution": {
     "maxParallelAgents": 12,
-    "buildConcurrency": 1,
     "maxRetriesPerTask": 4,
     "commandTimeout": 1800000,
     "tokenBudget": 2000000000
@@ -283,14 +203,9 @@
       "enabled": true
     },
     "migration": {
-      "mode": "sync-epoch",
-      "qualityPolicy": "strict",
-      "testWriterScope": "per-epoch-unit",
       "epochs": {
         "levelsPerSync": 2,
         "testEveryNEpochs": 1,
-        "preferCompilationUnitClosure": false,
-        "respectCompilationUnitOrder": true,
         "maxConvergenceIterations": 5
       }
     },
