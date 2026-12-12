@@ -57,7 +57,6 @@
     "buildCommand": "cargo build",
     "testCommand": "cargo test",
     "git": {
-      "enabled": true,
       "autoInit": true
     }
   },
@@ -67,52 +66,13 @@
     "model": "gpt-6.1-sol",
     "effort": "max",
     "context": "long_context",
-    "timeout": 3600000,
-    "failureRecovery": {
-      "model": "gpt-6.1-sol"
-    }
+    "timeout": 3600000
   },
   "kb": {
     "reuse": false,
     "indexTimeout": 1800000,
-    "embeddings": {
-      "enabled": false
-    },
     "execution": {
       "allowSubprocessExecution": true
-    },
-    "validation": {
-      "profile": "migration-grade",
-      "thresholds": {
-        "minCallRefs": 1
-      },
-      "requiredSymbols": [
-        {
-          "name": "ZSTD_createCCtx",
-          "path": "lib/compress/zstd_compress.c",
-          "kind": "function"
-        },
-        {
-          "name": "ZSTD_createCCtx_advanced",
-          "path": "lib/compress/zstd_compress.c",
-          "kind": "function"
-        }
-      ],
-      "requiredCalls": [
-        {
-          "caller": {
-            "name": "ZSTD_createCCtx",
-            "path": "lib/compress/zstd_compress.c",
-            "kind": "function"
-          },
-          "callee": {
-            "name": "ZSTD_createCCtx_advanced",
-            "path": "lib/compress/zstd_compress.c",
-            "kind": "function"
-          },
-          "resolutionMethod": "scip_definition"
-        }
-      ]
     }
   },
   "execution": {
@@ -123,12 +83,9 @@
   "pipeline": {
     "maxLinesPerTask": 2000,
     "migration": {
-      "mode": "sync-epoch",
-      "qualityPolicy": "strict",
       "epochs": {
         "levelsPerSync": 1,
         "testEveryNEpochs": 1,
-        "preferCompilationUnitClosure": false,
         "maxConvergenceIterations": 3
       }
     }

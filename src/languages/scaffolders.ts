@@ -8,7 +8,7 @@
 
 import { basename, join, posix, relative } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
-import type { CompilationUnit } from '../agents/types.js';
+import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { Logger } from '../logging/logger.js';
 import { fileExists } from '../util/fs.js';
 import type { LanguageScaffoldFn, ScaffoldOptions, ScaffoldResult } from './types.js';
@@ -124,10 +124,10 @@ ${deps ? `${deps}\n` : ''}`;
 }
 
 function formatRustDependencies(
-  unit: CompilationUnit,
+  unit: CompilationUnitSpec,
   cratePath: string,
   outputPath: string,
-  compilationUnits: CompilationUnit[],
+  compilationUnits: CompilationUnitSpec[],
   projectName: string,
   packageNames: ReadonlyMap<string, string>,
 ): string {
@@ -333,7 +333,7 @@ export async function scaffoldTypeScript(
     const pkgName = packageNames.get(unit.id) ?? resolveNpmPackageName(unit, projectName);
     const resolvedDeps = unit.dependsOn
       .map(depId => compilationUnits.find(u => u.id === depId))
-      .filter((dep): dep is CompilationUnit =>
+      .filter((dep): dep is CompilationUnitSpec =>
         dep !== undefined && dep.id !== unit.id && !isRootTargetPath(dep.targetPath),
       );
 
@@ -475,7 +475,7 @@ function sanitizeRustPackageName(raw: string): string {
   return /^[A-Za-z_]/.test(cleaned) ? cleaned : `crate-${cleaned}`;
 }
 
-function resolveRustPackageName(unit: CompilationUnit, projectName: string): string {
+function resolveRustPackageName(unit: CompilationUnitSpec, projectName: string): string {
   return isRootTargetPath(unit.targetPath)
     ? sanitizeRustPackageName(projectName)
     : sanitizeRustPackageName(unit.id);
@@ -486,7 +486,7 @@ function normalizeCargoPackageKey(name: string): string {
 }
 
 function buildRustPackageNameMap(
-  compilationUnits: readonly CompilationUnit[],
+  compilationUnits: readonly CompilationUnitSpec[],
   projectName: string,
 ): Map<string, string> {
   const used = new Set<string>();
@@ -523,7 +523,7 @@ function sanitizeNpmNameSegment(raw: string, fallback = 'pkg'): string {
   return cleaned || fallback;
 }
 
-function resolveNpmPackageName(unit: CompilationUnit, projectName: string): string {
+function resolveNpmPackageName(unit: CompilationUnitSpec, projectName: string): string {
   const scope = sanitizeNpmNameSegment(projectName, 'project');
   return isRootTargetPath(unit.targetPath)
     ? scope
@@ -531,7 +531,7 @@ function resolveNpmPackageName(unit: CompilationUnit, projectName: string): stri
 }
 
 function buildNpmPackageNameMap(
-  compilationUnits: readonly CompilationUnit[],
+  compilationUnits: readonly CompilationUnitSpec[],
   projectName: string,
 ): Map<string, string> {
   const used = new Set<string>();

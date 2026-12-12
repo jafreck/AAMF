@@ -1,0 +1,12 @@
+/**
+ * Public barrel for the AAMF v2 agent layer.
+ *
+ * @module agents
+ */
+
+export * from './roles.js';
+export * from './role-schemas.js';
+export * from './prompt-assembler.js';
+export * from './model-router.js';
+export * from './backends.js';
+export * from './launcher.js';

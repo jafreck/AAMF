@@ -1,0 +1,453 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { RunLedger } from '../../src/workspace/index.js';
+import { ObligationLedger } from '../../src/verification/index.js';
+import { V2ProgressReporter, V2ReportGenerator } from '../../src/observability/index.js';
+import type { UnitCertificate } from '../../src/spec/contracts.js';
+
+const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'report-v2');
+const createdDirs: string[] = [];
+
+async function makeTempDir(label: string): Promise<string> {
+  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
+  await mkdir(dir, { recursive: true });
+  createdDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (createdDirs.length > 0) {
+    const dir = createdDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+function seedLedgerWithGates(
+  dbPath: string,
+  treeOid: string,
+  options: {
+    readonly includeTest?: boolean;
+    readonly includeAudit?: boolean;
+    readonly includeOperatorOracle?: boolean;
+  } = {},
+): RunLedger {
+  const ledger = new RunLedger(dbPath);
+  ledger.initRun({
+    runId: 'run-obs-1',
+    planHash: 'p'.repeat(64),
+    activeCommit: 'c'.repeat(40),
+    status: 'completed',
+    generation: 0,
+  });
+
+  const cert: UnitCertificate = {
+    unitId: 'core',
+    generation: 0,
+    planHash: 'p'.repeat(64),
+    treeOid,
+    commitOid: 'c'.repeat(40),
+    prerequisiteContracts: {},
+    checks: [],
+    certifiedAt: '2026-12-08T01:00:00.000Z',
+  };
+  ledger.upsertUnit(0, {
+    unitId: 'core',
+    packageName: 'core',
+    targetPath: 'crates/core',
+    status: 'certified',
+    certCommit: cert.commitOid,
+    certTree: cert.treeOid,
+    cert,
+  });
+  ledger.upsertTask(0, {
+    taskId: 't1',
+    unitId: 'core',
+    ownedPaths: ['crates/core/src/a.rs'],
+    dependsOn: [],
+    status: 'integrated',
+    integratedCommit: 'c'.repeat(40),
+  });
+  ledger.recordSafePoint(0, {
+    name: 'final',
+    generation: 0,
+    kind: 'stage',
+    commitOid: 'c'.repeat(40),
+    treeOid,
+    unitCerts: [cert],
+    createdAt: '2026-12-08T01:05:00.000Z',
+  });
+
+  if (options.includeTest !== false) {
+    ledger.recordGateResult(0, {
+      id: 'g-test',
+      scopeKind: 'stage',
+      scopeId: 'final',
+      gateName: 'final-test',
+      treeOid,
+      passed: true,
+      findings: [],
+      evidence: { gateKind: 'test', testsDiscovered: 5, testsPassed: 5 },
+    });
+  }
+  if (options.includeAudit !== false) {
+    ledger.recordGateResult(0, {
+      id: 'g-audit',
+      scopeKind: 'stage',
+      scopeId: 'final',
+      gateName: 'final-audit',
+      treeOid,
+      passed: true,
+      findings: [],
+      evidence: { gateKind: 'semantic-audit', checkedFiles: ['crates/core/src/a.rs'] },
+    });
+  }
+  if (options.includeOperatorOracle) {
+    ledger.recordGateResult(0, {
+      id: 'g-oracle',
+      scopeKind: 'stage',
+      scopeId: 'final',
+      gateName: 'final-oracle',
+      treeOid,
+      passed: true,
+      findings: [],
+      evidence: { gateKind: 'oracle', oracleSource: 'operator' },
+    });
+  }
+
+  ledger.recordInvocation({
+    id: 'inv-1',
+    generation: 0,
+    stage: 1,
+    role: 'architect',
+    model: 'claude-opus-4.5',
+    attempt: 1,
+    inputTokens: 1000,
+    cachedTokens: 0,
+    outputTokens: 300,
+    costUsd: 0.05,
+    durationMs: 1200,
+    transportRetries: 0,
+    status: 'ok',
+  });
+  ledger.recordInvocation({
+    id: 'inv-2',
+    generation: 0,
+    stage: 3,
+    role: 'implementer',
+    taskId: 't1',
+    unitId: 'core',
+    model: 'claude-sonnet-4.5',
+    attempt: 1,
+    inputTokens: 3000,
+    cachedTokens: 2000,
+    outputTokens: 500,
+    costUsd: 0.03,
+    durationMs: 2500,
+    transportRetries: 0,
+    status: 'ok',
+  });
+
+  return ledger;
+}
+
+describe('observability/v2 (V2ProgressReporter & V2ReportGenerator)', () => {
+  it('tracks live progress, cache hit rate, merge metrics, and writes progress.md + progress.json', async () => {
+    const dir = await makeTempDir('progress');
+    let clock = 1_700_000_000_000;
+    const progress = new V2ProgressReporter({
+      projectName: 'demo-proj',
+      runId: 'run-p1',
+      now: () => clock,
+    });
+
+    progress.setStage(3, 'Stage 3: Ready-DAG');
+    progress.setPlanSummary({
+      planHash: 'h',
+      units: [{ id: 'u1', name: 'Unit 1', targetPath: 'crates/u1', sourceFiles: ['a.c'], dependsOn: [] }],
+      tasks: [
+        {
+          id: 't1',
+          unitId: 'u1',
+          name: 'T1',
+          description: 'T1',
+          sourceFiles: ['a.c'],
+          symbolNames: ['foo'],
+          ownedPaths: ['crates/u1/src/a.rs'],
+          dependsOn: [],
+          difficulty: 'low',
+          estimatedLines: 20,
+          acceptanceCriteria: [],
+        },
+      ],
+      effectiveParallelWidth: 2.5,
+      serializationRatio: 0.25,
+      createdAt: new Date(clock).toISOString(),
+    });
+
+    progress.onTaskStarted('t1', 'u1');
+    progress.recordInvocation({ inputTokens: 1000, cachedTokens: 750, outputTokens: 200, costUsd: 0.012 });
+    clock += 4500;
+    progress.onTaskCompleted('t1', 'u1');
+    progress.onUnitCertified('u1');
+    progress.onSafePointRecorded('cut-1', 'cut');
+    progress.updateMergeMetrics({ mergeQueueWaitMs: 42, rebaseRetries: 1, discardedCandidates: 2 });
+
+    const snap = progress.getSnapshot();
+    expect(snap.tasksCompleted).toBe(1);
+    expect(snap.unitsCertified).toBe(1);
+    expect(snap.activeWorkers).toBe(0);
+    expect(snap.cacheHitRate).toBe(0.75);
+    expect(snap.wallTimeMs).toBe(4500);
+    expect(snap.mergeQueueWaitMs).toBe(42);
+    expect(snap.effectiveParallelWidth).toBe(2.5);
+
+    expect(progress.formatSummary()).toContain('Cache hit: 75.0%');
+    const written = await progress.writeSnapshot(dir);
+    const md = await readFile(written.markdownPath, 'utf-8');
+    const json = JSON.parse(await readFile(written.jsonPath, 'utf-8')) as Record<string, unknown>;
+    expect(md).toContain('Migration Progress — demo-proj');
+    expect(md).toContain('`cut-1`');
+    expect(json['cacheHitRate']).toBe(0.75);
+
+    // Replacing the plan summary prunes stale units/tasks from an earlier generation
+    progress.setPlanSummary({
+      planHash: 'h2',
+      units: [{ id: 'u2', name: 'Unit 2', targetPath: 'crates/u2', sourceFiles: ['b.c'], dependsOn: [] }],
+      tasks: [
+        {
+          id: 't2',
+          unitId: 'u2',
+          name: 'T2',
+          description: 'T2',
+          sourceFiles: ['b.c'],
+          symbolNames: ['bar'],
+          ownedPaths: ['crates/u2/src/b.rs'],
+          dependsOn: [],
+          difficulty: 'low',
+          estimatedLines: 10,
+          acceptanceCriteria: [],
+        },
+      ],
+      effectiveParallelWidth: 1,
+      serializationRatio: 0,
+      createdAt: new Date(clock).toISOString(),
+    });
+    const replaced = progress.getSnapshot();
+    expect(replaced.unitsTotal).toBe(1);
+    expect(replaced.tasksTotal).toBe(1);
+    expect(replaced.tasksCompleted).toBe(0);
+    expect(replaced.units.map((u) => u.unitId)).toEqual(['u2']);
+  });
+
+  it('classifies all 4 AssuranceLevels and explicitly reports unverified build profiles, cost, cache hit rate, and parallel width', async () => {
+    const dir = await makeTempDir('reports');
+    const treeOid = 'a'.repeat(40);
+    const generator = new V2ReportGenerator();
+
+    // 1. differentially-verified
+    const ledger1 = seedLedgerWithGates(join(dir, 'run1.db'), treeOid, { includeOperatorOracle: true });
+    const ob1 = new ObligationLedger();
+    ob1.seed([{ id: 'source-file:a.c', kind: 'source-file', subject: 'a.c' }]);
+    ob1.discharge('source-file:a.c', treeOid, 'verified');
+
+    try {
+      const res1 = await generator.writeReports(join(dir, 'out1'), {
+        projectName: 'demo',
+        ledger: ledger1,
+        obligationLedger: ob1,
+        finalTreeOid: treeOid,
+        wallTimeMs: 12_345,
+        mergeQueueMetrics: { mergeQueueWaitMs: 85, rebaseRetries: 2, discardedCandidates: 1 },
+        effectiveParallelWidth: 3.2,
+        serializationRatio: 0.15,
+      });
+      expect(res1.report.assuranceLevel).toBe('differentially-verified');
+      expect(res1.report.cost.costUsd).toBe(0.08);
+      expect(res1.report.cost.totalTokens).toBe(4800);
+      expect(res1.report.cost.cachedTokens).toBe(2000);
+      expect(res1.report.cost.cacheHitRate).toBe(0.5);
+      expect(res1.report.cost.totalInvocations).toBe(2);
+      expect(res1.report.cost.byRole['architect']?.invocations).toBe(1);
+      expect(res1.report.cost.byStage[3]?.invocations).toBe(1);
+      expect(res1.report.execution.effectiveParallelWidth).toBe(3.2);
+      expect(res1.report.execution.mergeQueueWaitMs).toBe(85);
+      expect(res1.report.execution.rebaseRetries).toBe(2);
+      expect(res1.report.execution.discardedCandidates).toBe(1);
+      expect(res1.markdown).toContain('`differentially-verified`');
+      expect(res1.markdown).toContain('50.0% prompt cache hit rate');
+      expect(res1.markdown).toContain('Effective Parallel Width**: 3.2');
+    } finally {
+      ledger1.close();
+    }
+
+    // 2. synthesized-oracle-verified
+    const ledger2 = seedLedgerWithGates(join(dir, 'run2.db'), treeOid, { includeOperatorOracle: false });
+    try {
+      const res2 = await generator.generate({
+        projectName: 'demo',
+        ledger: ledger2,
+        obligationLedger: ob1,
+        finalTreeOid: treeOid,
+        synthesizedOracleVerified: true,
+      });
+      expect(res2.report.assuranceLevel).toBe('synthesized-oracle-verified');
+      expect(res2.markdown).toContain('`synthesized-oracle-verified`');
+    } finally {
+      ledger2.close();
+    }
+
+    // 3. built-and-audited
+    const ledger3 = seedLedgerWithGates(join(dir, 'run3.db'), treeOid, { includeOperatorOracle: false });
+    try {
+      const res3 = await generator.generate({
+        projectName: 'demo',
+        ledger: ledger3,
+        obligationLedger: ob1,
+        finalTreeOid: treeOid,
+      });
+      expect(res3.report.assuranceLevel).toBe('built-and-audited');
+      expect(res3.markdown).toContain('`built-and-audited`');
+    } finally {
+      ledger3.close();
+    }
+
+    // 4. unverified (explicitly listing unverified build profile & waived obligation)
+    const ledger4 = seedLedgerWithGates(join(dir, 'run4.db'), treeOid, { includeOperatorOracle: true });
+    const ob4 = new ObligationLedger({
+      waivers: [{ id: 'w-asset', scope: 'non-code-asset:docs/old.txt', reason: 'deprecated fixture' }],
+    });
+    ob4.seed([
+      { id: 'source-file:a.c', kind: 'source-file', subject: 'a.c' },
+      { id: 'build-profile:win32-avx2', kind: 'build-profile', subject: 'win32-avx2' },
+      { id: 'non-code-asset:docs/old.txt', kind: 'non-code-asset', subject: 'docs/old.txt' },
+    ]);
+    ob4.discharge('source-file:a.c', treeOid, 'verified');
+    ob4.markUnverified('build-profile:win32-avx2', 'Windows AVX2 host unavailable');
+    ob4.waive('non-code-asset:docs/old.txt', 'w-asset');
+
+    try {
+      const res4 = await generator.generate({
+        projectName: 'demo',
+        ledger: ledger4,
+        obligationLedger: ob4,
+        finalTreeOid: treeOid,
+      });
+      expect(res4.report.assuranceLevel).toBe('unverified');
+      expect(res4.report.obligations.unverifiedBuildProfiles).toHaveLength(1);
+      expect(res4.report.obligations.unverifiedBuildProfiles[0]?.subject).toBe('win32-avx2');
+      expect(res4.report.obligations.waivedObligations).toHaveLength(1);
+      expect(res4.markdown).toContain('### Unverified Build Profiles / Platforms');
+      expect(res4.markdown).toContain('`win32-avx2`');
+      expect(res4.markdown).toContain('### Operator-Waived Obligations');
+      expect(res4.markdown).toContain('deprecated fixture');
+    } finally {
+      ledger4.close();
+    }
+  });
+
+  it('handles ledger-only obligations, gitRepo tip fallback, empty sections, and progress failures/updates', async () => {
+    const dir = await makeTempDir('edge-cases');
+    let clock = 1_700_000_000_000;
+    const progress = new V2ProgressReporter({
+      projectName: 'edge-proj',
+      runId: 'run-edge',
+      now: () => clock,
+    });
+    progress.setActiveWorkers(2);
+    progress.onTaskStarted('t1', 'u1');
+    progress.onTaskFailed('t1', 'u1', 'compile error');
+    progress.onUnitFailed('u1');
+    progress.onSafePointRecorded('init', 'stage');
+    clock += 1000;
+    progress.onSafePointRecorded('init', 'stage'); // updates existing safe point
+    const snap = progress.getSnapshot();
+    expect(snap.tasksFailed).toBe(1);
+    expect(snap.safePoints).toHaveLength(1);
+    expect(snap.units.find((u) => u.unitId === 'u1')?.status).toBe('failed');
+    expect(progress.renderMarkdown()).toContain('failed: 1');
+    expect(progress.formatSummary()).toContain('Safe points: init');
+
+    // Ledger without ObligationLedger, without safe points, and with mixed obligation states
+    const ledger = new RunLedger(join(dir, 'ledger-only.db'));
+    ledger.initRun({
+      runId: 'run-ledger-only',
+      planHash: 'h'.repeat(64),
+      activeCommit: 'c'.repeat(40),
+      status: 'running',
+      generation: 0,
+    });
+    ledger.upsertObligation(0, {
+      id: 'ob-discharged',
+      kind: 'source-file',
+      subject: 'src/a.c',
+      status: 'discharged',
+      evidenceTreeOid: 't'.repeat(40),
+    });
+    ledger.upsertObligation(0, {
+      id: 'ob-discharged-missing-tree',
+      kind: 'source-file',
+      subject: 'src/b.c',
+      status: 'discharged',
+    });
+    ledger.upsertObligation(0, {
+      id: 'ob-waived',
+      kind: 'non-code-asset',
+      subject: 'docs/x.txt',
+      status: 'waived',
+      waiverReason: 'not needed',
+    });
+    ledger.upsertObligation(0, {
+      id: 'ob-unverified-other',
+      kind: 'entry-point',
+      subject: 'main',
+      status: 'unverified',
+      evidence: 'manual smoke skipped',
+    });
+    ledger.upsertObligation(0, {
+      id: 'ob-open',
+      kind: 'boundary-contract',
+      subject: 'abi-v1',
+      status: 'open',
+    });
+
+    const generator = new V2ReportGenerator();
+    try {
+      const resWithGit = await generator.generate({
+        projectName: 'edge-proj',
+        ledger,
+        gitRepo: {
+          getTipCommit: async () => 'c'.repeat(40),
+          getCommitTree: async () => 'f'.repeat(40),
+        },
+      });
+      expect(resWithGit.report.finalTreeOid).toBe('f'.repeat(40));
+      expect(resWithGit.report.cost.cacheHitRate).toBe(0);
+      expect(resWithGit.report.obligations.closure.closed).toBe(false);
+      expect(resWithGit.report.obligations.closure.mismatchedTreeIds).toContain('ob-discharged-missing-tree');
+      expect(resWithGit.report.obligations.unverifiedOther).toHaveLength(1);
+      expect(resWithGit.report.obligations.openObligations).toHaveLength(1);
+      expect(resWithGit.markdown).toContain('### Other Unverified Obligations');
+      expect(resWithGit.markdown).toContain('### Open Obligations');
+      expect(resWithGit.markdown).toContain('## Safe Points\n\n- *(none)*');
+      expect(resWithGit.markdown).toContain('## Unit Certificates\n\n- *(none)*');
+
+      // gitRepo fallback throwing leaves finalTreeOid empty -> assuranceLevel 'unverified'
+      const resGitFail = await generator.generate({
+        projectName: 'edge-proj',
+        ledger,
+        gitRepo: {
+          getTipCommit: async () => {
+            throw new Error('git broken');
+          },
+          getCommitTree: async () => '',
+        },
+      });
+      expect(resGitFail.report.finalTreeOid).toBe('');
+      expect(resGitFail.report.assuranceLevel).toBe('unverified');
+    } finally {
+      ledger.close();
+    }
+  });
+});

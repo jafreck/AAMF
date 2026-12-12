@@ -10,7 +10,7 @@
  * @module languages/types
  */
 
-import type { CompilationUnit } from '../agents/types.js';
+import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { Logger } from '../logging/logger.js';
 
 export interface LanguageBuildMarker {
@@ -33,6 +33,41 @@ export interface LanguagePromptHints {
   readonly stubSyntax?: string;
 }
 
+export interface LanguageDefaultCommands {
+  /** Workspace-wide build command. */
+  readonly build?: string;
+  /** Workspace-wide test command. */
+  readonly test?: string;
+  /** Compilation-unit-scoped build command (supports `{unit}` placeholder). */
+  readonly unitBuild?: string;
+  /** Compilation-unit-scoped test command (supports `{unit}` placeholder). */
+  readonly unitTest?: string;
+  /** Workspace-wide strict lint command. */
+  readonly lint?: string;
+  /** Workspace-wide formatting command. */
+  readonly format?: string;
+}
+
+export interface LanguageCacheSeed {
+  /** Environment variable pointing to the toolchain's build/package cache directory. */
+  readonly envVar: string;
+  /** Subdirectory name inside the AAMF cache-seed store. */
+  readonly seedSubdir: string;
+  /** Lockfile/manifest filenames whose content hashes key the immutable cache seed. */
+  readonly lockfiles: readonly string[];
+  /** Relative paths stripped from cloned CoW seeds before handing to a worker (e.g. `.cargo-lock`). */
+  readonly stripPaths?: readonly string[];
+}
+
+export interface LanguagePolicyPatterns {
+  /** Regex patterns detecting unimplemented/placeholder stubs in target code. */
+  readonly stubPatterns?: readonly string[];
+  /** Regex patterns detecting FFI or native library bindings in target code. */
+  readonly ffiPatterns?: readonly string[];
+  /** Manifest section/element key inspected when scanning for prohibited dependencies. */
+  readonly prohibitedDepsManifestKey?: string;
+}
+
 export interface ScaffoldOptions {
   /** Absolute path to the target output root. */
   outputPath: string;
@@ -43,7 +78,7 @@ export interface ScaffoldOptions {
   /** Project name for root-level manifests. */
   projectName: string;
   /** The compilation units to scaffold. */
-  compilationUnits: CompilationUnit[];
+  compilationUnits: CompilationUnitSpec[];
   /** Optional build command — if set the scaffold can be verified by running it. */
   buildCommand?: string;
   /** Optional custom or overridden language packs from `migration.config.json`. */
@@ -166,6 +201,12 @@ export interface LanguagePackMetadata {
   readonly scaffoldCommand?: string;
   /** Concise prompt hints injected for this target language when compiled into scenario prompts. */
   readonly promptHints?: LanguagePromptHints;
+  /** Default build, test, lint, and format commands hydrated when omitted from migration config. */
+  readonly defaultCommands?: LanguageDefaultCommands;
+  /** Toolchain build-cache seed descriptor for copy-on-write worker caches. */
+  readonly cacheSeed?: LanguageCacheSeed;
+  /** Declarative regex/manifest patterns used by deterministic Tier 0 policy gates. */
+  readonly policyPatterns?: LanguagePolicyPatterns;
 }
 
 /**
@@ -199,6 +240,9 @@ export interface LanguagePackOverride {
   readonly gitignore?: string;
   readonly scaffoldCommand?: string;
   readonly promptHints?: LanguagePromptHints;
+  readonly defaultCommands?: LanguageDefaultCommands;
+  readonly cacheSeed?: LanguageCacheSeed;
+  readonly policyPatterns?: LanguagePolicyPatterns;
 }
 
 export type LanguagePackOverrides = Readonly<Record<string, LanguagePackOverride>>;

@@ -1,4 +1,8 @@
-import type { ModelTier, TerminalReasonCode } from '../agents/types.js';
+export type TerminalReasonCode =
+  | 'wave-convergence-exhausted'
+  | 'task-retries-exhausted'
+  | 'parity-non-minor-exhausted'
+  | 'command-recovery-exhausted';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -46,5 +50,4 @@ export type RuntimeEvent =
   | { type: 'budget-exceeded'; usage: number; budget: number }
   | { type: 'migration-interrupted'; reason: string }
   | { type: 'metric-recorded'; invocationId: string }
-  | { type: 'model-routing-decision'; taskId: string; tier: ModelTier; selectedModel: string; reason: string; score: number }
   | { type: 'report-generated'; path: string };

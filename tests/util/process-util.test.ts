@@ -204,15 +204,12 @@ describe('spawnWithTimeout', () => {
       clearCommandPathCache();
     });
 
-    it('should return undefined when environment is omitted or has no PATH customization', async () => {
+    it('should return undefined when environment is omitted', async () => {
       expect(await resolveCommandPath(undefined)).toBeUndefined();
-      expect(await resolveCommandPath({ inheritShellPath: false, extraPath: [] })).toBeUndefined();
     });
 
-    it('should expand ~ and prepend deduplicated extraPath without spawning a login shell when inheritShellPath is false', async () => {
+    it('should expand ~ and prepend deduplicated extraPath ahead of the login PATH', async () => {
       const result = await resolveCommandPath({
-        inheritShellPath: false,
-        shell: '/definitely/not/a/shell',
         extraPath: ['~/aamf-custom-bin', '/opt/aamf-tools', '~/aamf-custom-bin'],
       });
       expect(result).toBeDefined();
@@ -224,13 +221,9 @@ describe('spawnWithTimeout', () => {
 
     it('should resolve login shell PATH, cache it, and prepend expanded extraPath', async () => {
       const first = await resolveCommandPath({
-        inheritShellPath: true,
-        shell: '/bin/sh',
         extraPath: ['~/aamf-login-bin'],
       });
       const second = await resolveCommandPath({
-        inheritShellPath: true,
-        shell: '/bin/sh',
         extraPath: ['~/aamf-login-bin'],
       });
       expect(first).toBeDefined();
@@ -238,14 +231,19 @@ describe('spawnWithTimeout', () => {
       expect(first!.startsWith(`${homedir()}/aamf-login-bin${delimiter}`)).toBe(true);
     });
 
-    it('should fall back to process PATH when inheritShellPath shell is unavailable', async () => {
-      const result = await resolveCommandPath({
-        inheritShellPath: true,
-        shell: '/definitely/not/a/shell',
-        extraPath: ['/opt/fallback-bin'],
-      });
-      expect(result).toBeDefined();
-      expect(result!.startsWith(`/opt/fallback-bin${delimiter}`)).toBe(true);
+    it('should fall back to process PATH when $SHELL is unavailable', async () => {
+      const originalShell = process.env.SHELL;
+      process.env.SHELL = '/definitely/not/a/shell';
+      try {
+        const result = await resolveCommandPath({
+          extraPath: ['/opt/fallback-bin'],
+        });
+        expect(result).toBeDefined();
+        expect(result!.startsWith(`/opt/fallback-bin${delimiter}`)).toBe(true);
+      } finally {
+        if (originalShell === undefined) delete process.env.SHELL;
+        else process.env.SHELL = originalShell;
+      }
     });
   });
 

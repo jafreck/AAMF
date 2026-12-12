@@ -7,7 +7,7 @@
  * @module languages/registry
  */
 
-import { syncRustModuleTree } from '../core/rust-module-sync.js';
+import { syncRustModuleTree } from './rust-module-sync.js';
 import type { Logger } from '../logging/logger.js';
 import {
   BUILT_IN_DEAD_CODE_LINT_RELAXERS,

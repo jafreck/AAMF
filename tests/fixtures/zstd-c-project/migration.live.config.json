@@ -76,14 +76,12 @@
     "unitBuildCommand": "cargo build -p {unit}",
     "unitTestCommand": "cargo test -p {unit}",
     "git": {
-      "enabled": true,
       "autoInit": true
     }
   },
   "oracle": {
     "policyCommand": "node ../../verify-zstd-rust.mjs --policy",
-    "differentialCommand": "node verify-zstd-rust.mjs --differential",
-    "timeout": 300000
+    "differentialCommand": "node verify-zstd-rust.mjs --differential"
   },
   "agent": {
     "runtime": "copilot",
@@ -92,71 +90,23 @@
     "effort": "high",
     "context": "long_context",
     "timeout": 3600000,
-    "byComplexity": {
-      "simple": { "effort": "medium" },
-      "moderate": { "effort": "high" },
-      "complex": { "effort": "xhigh" }
-    },
     "byAgent": {
       "parity-verifier": { "effort": "high" },
       "test-writer": { "effort": "medium" },
-      "documentation-writer": { "effort": "medium" }
+      "documentation-writer": { "effort": "medium" },
+      "parity-failure-resolver": { "effort": "xhigh" }
     },
-    "failureRecovery": {
+    "retryEscalation": {
       "model": "gpt-6.2-sol",
-      "effort": "xhigh"
-    },
-    "routing": {
-      "enabled": true,
-      "normal": { "effort": "medium" },
-      "heavy": { "model": "gpt-6.2-sol", "effort": "high" },
-      "critical": { "model": "gpt-6.2-sol", "effort": "xhigh" },
-      "heavyThreshold": 40,
-      "criticalThreshold": 70,
-      "escalateOnRetryAttempt": 2
+      "effort": "xhigh",
+      "onAttempt": 2
     }
   },
   "kb": {
     "reuse": false,
     "indexTimeout": 1800000,
-    "embeddings": {
-      "enabled": false
-    },
     "execution": {
       "allowSubprocessExecution": true
-    },
-    "validation": {
-      "profile": "migration-grade",
-      "thresholds": {
-        "minCallRefs": 1
-      },
-      "requiredSymbols": [
-        {
-          "name": "ZSTD_createCCtx",
-          "path": "lib/compress/zstd_compress.c",
-          "kind": "function"
-        },
-        {
-          "name": "ZSTD_createCCtx_advanced",
-          "path": "lib/compress/zstd_compress.c",
-          "kind": "function"
-        }
-      ],
-      "requiredCalls": [
-        {
-          "caller": {
-            "name": "ZSTD_createCCtx",
-            "path": "lib/compress/zstd_compress.c",
-            "kind": "function"
-          },
-          "callee": {
-            "name": "ZSTD_createCCtx_advanced",
-            "path": "lib/compress/zstd_compress.c",
-            "kind": "function"
-          },
-          "resolutionMethod": "scip_definition"
-        }
-      ]
     }
   },
   "execution": {
@@ -170,14 +120,9 @@
       "enabled": true
     },
     "migration": {
-      "mode": "sync-epoch",
-      "qualityPolicy": "strict",
-      "testWriterScope": "per-epoch-unit",
       "epochs": {
         "levelsPerSync": 2,
         "testEveryNEpochs": 1,
-        "preferCompilationUnitClosure": false,
-        "respectCompilationUnitOrder": true,
         "maxConvergenceIterations": 3
       }
     },
