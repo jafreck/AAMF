@@ -9,6 +9,7 @@
 
 import { syncRustModuleTree } from './rust-module-sync.js';
 import type { Logger } from '../logging/logger.js';
+import { BUILT_IN_BARREL_WIRING_MERGERS } from './barrel-wiring.js';
 import {
   BUILT_IN_DEAD_CODE_LINT_RELAXERS,
   BUILT_IN_UNIT_LINT_SCOPERS,
@@ -50,6 +51,7 @@ export function resolveTargetLanguagePack(
     resolveUnitPackageName: BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS[metadata.id],
     relaxDeadCodeLintCommand: BUILT_IN_DEAD_CODE_LINT_RELAXERS[metadata.id],
     scopeUnitLintCommand: BUILT_IN_UNIT_LINT_SCOPERS[metadata.id],
+    mergeBarrelWiring: BUILT_IN_BARREL_WIRING_MERGERS[metadata.id],
   };
 }
 
