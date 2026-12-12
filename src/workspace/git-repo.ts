@@ -574,7 +574,6 @@ export class GitWorkspaceRepo {
           abortedIntents.push(intent.opId);
         }
       }
-      await this.repairAuthoritativeUnitRefs(ledger, meta.generation);
       return { status: 'clean', tipCommit: gitTip, replayedCommits: [], abortedIntents };
     }
 
@@ -672,39 +671,7 @@ export class GitWorkspaceRepo {
       abortedIntents.push(intent.opId);
     }
 
-    await this.repairAuthoritativeUnitRefs(ledger, refreshed.generation);
-
     return { status: 'replayed', tipCommit: gitTip, replayedCommits, abortedIntents };
-  }
-
-  /**
-   * Ensure authoritative per-unit, version, and cert Git refs match SQLite
-   * certificates (recovering crashes between SQLite projection and unit-ref
-   * update), and prune obsolete WIP refs for already-published units.
-   */
-  private async repairAuthoritativeUnitRefs(ledger: RunLedger, generation: number): Promise<void> {
-    for (const unitRow of ledger.listUnits()) {
-      const cert = unitRow.cert;
-      if (!cert || (unitRow.status !== 'certified' && unitRow.status !== 'provisional')) continue;
-      // Only repair Git refs when the certificate's commit object actually exists in Git.
-      const commitExists = await this.getCommitTree(cert.commitOid).then(() => true).catch(() => false);
-      if (commitExists) {
-        const currentTip = await this.getUnitTip(unitRow.unitId);
-        if (currentTip !== cert.commitOid) {
-          await this.updateUnitRef(unitRow.unitId, cert.commitOid, cert.unitVersion);
-        } else {
-          const verTip = await this.getRef(this.unitVersionRef(unitRow.unitId, cert.unitVersion));
-          if (verTip !== cert.commitOid) {
-            await this.runGit(['update-ref', this.unitVersionRef(unitRow.unitId, cert.unitVersion), cert.commitOid]);
-          }
-        }
-        const certTip = await this.getRef(this.unitCertRef(unitRow.unitId));
-        if (certTip !== cert.commitOid) {
-          await this.runGit(['update-ref', this.unitCertRef(unitRow.unitId), cert.commitOid]);
-        }
-      }
-      await this.clearUnitWip(unitRow.unitId, generation).catch(() => undefined);
-    }
   }
 
   // ─── Safe Points, Certificates, Baselines & Rewind ────────────────────────

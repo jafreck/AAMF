@@ -430,7 +430,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     }
   });
 
-  it('persists generation-scoped unit WIP refs with injective encoding, CAS fencing, rewind cleanup, and clean-path unit-ref repair', async () => {
+  it('persists generation-scoped unit WIP refs with injective encoding, CAS fencing, and rewind cleanup', async () => {
     const dir = await makeTempDir('unit-wip-refs');
     const targetRoot = join(dir, 'target');
     const stateDir = join(dir, 'state');
@@ -474,7 +474,6 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
           mode: 'stateful-unit-branch',
           forkCommit: init.commitOid,
           forkTreeOid: init.treeOid,
-          dependencyVersions: { core: init.commitOid },
           completedTaskIds: ['t01'],
           spineDone: false,
           integrateDone: false,
@@ -502,52 +501,14 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
         }),
       ).rejects.toThrow(CasConflictError);
 
-      // Clean-path reconcile repairs missing unit/cert refs from SQLite certificate and prunes obsolete WIP ref
-      const pubPromoted = await repo.promote(ledger, {
-        generation: 0,
-        planHash: 'plan-wip',
-        kind: 'unit-publish',
-        unitId: 'a/b',
-        expectedParentCommit: init.commitOid,
-        resultTreeOid: wipTree1,
-        subject: 'aamf: unit a/b@v1',
-        onProject: ({ commitOid, treeOid, receipt }) => {
-          ledger.recordUnitCertificate(0, {
-            unitId: 'a/b',
-            generation: 0,
-            planHash: 'plan-wip',
-            treeOid,
-            commitOid,
-            status: 'certified',
-            unitVersion: 1,
-            dependencyVersions: {},
-            evidenceClass: 'unit-tests-only',
-            prerequisiteContracts: {},
-            checks: [],
-            certifiedAt: receipt.timestamp,
-          });
-        },
-      });
-      // Simulate crash right after SQLite projection before updateUnitRef / clearUnitWip
-      expect(await repo.getUnitTip('a/b')).toBeUndefined();
-      expect(await repo.getRef(repo.unitWipRef('a/b', 0))).toBe(saved1.commitOid);
-
-      const recon = await repo.reconcile(ledger);
-      expect(recon.status).toBe('clean');
-      expect(await repo.getUnitTip('a/b')).toBe(pubPromoted.commitOid);
-      expect(await repo.getRef(repo.unitCertRef('a/b'))).toBe(pubPromoted.commitOid);
+      // clearUnitWip removes single ref; rewindToSafePoint cleans all remaining WIP refs
+      await repo.clearUnitWip('a/b', 0, saved1.commitOid);
       expect(await repo.getRef(repo.unitWipRef('a/b', 0))).toBeUndefined();
 
-      // Save WIP for an unpublished unit and verify rewindToSafePoint cleans it up
       await repo.saveUnitWip({
         treeOid: wipTree1,
         expectedOldCommit: '',
-        state: {
-          ...saved1.state,
-          unitId: 'a_b',
-          forkCommit: pubPromoted.commitOid,
-          forkTreeOid: wipTree1,
-        },
+        state: { ...saved1.state, unitId: 'a_b' },
       });
       expect(await repo.getRef(repo.unitWipRef('a_b', 0))).toBeDefined();
 

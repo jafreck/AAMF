@@ -428,8 +428,6 @@ export const UnitWipStateSchema = z.object({
   mode: z.enum(['stateful-unit-branch', 'wide-unit']),
   forkCommit: z.string().min(1),
   forkTreeOid: z.string().min(1),
-  /** Transitive upstream dependency fingerprint (ancestors + cert dep vectors). */
-  dependencyVersions: z.record(z.string().min(1), z.string().min(1)),
   completedTaskIds: z.array(z.string().min(1)),
   spineDone: z.boolean(),
   integrateDone: z.boolean(),

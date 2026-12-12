@@ -260,25 +260,6 @@ export class UnitLocalMergeQueue {
   }
 
   /**
-   * Run a serialized unit-tip rebase inside the same lock that guards leaf
-   * merges so concurrent wide-unit leaves never observe a torn tip/base pair.
-   */
-  async rebaseTip<T>(
-    fn: (tip: { readonly commitOid: string; readonly treeOid: string }) => Promise<{
-      readonly commitOid: string;
-      readonly treeOid: string;
-      readonly result: T;
-    }>,
-  ): Promise<T> {
-    return this.lock(async () => {
-      const updated = await fn({ commitOid: this.currentCommit, treeOid: this.currentTreeOid });
-      this.currentCommit = updated.commitOid;
-      this.currentTreeOid = updated.treeOid;
-      return updated.result;
-    });
-  }
-
-  /**
    * Compose a leaf sub-branch's delta relative to `baseTreeOid` onto the unit's
    * local tip atomically (fast CAS lock only — verification runs outside).
    * When `onBeforeAdvance` is supplied, it runs inside the serialization lock

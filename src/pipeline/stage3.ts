@@ -20,9 +20,10 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { basename, extname, join, posix } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, join, posix } from 'node:path';
 import pLimit from 'p-limit';
+import { ensureDir } from '../util/fs.js';
 import {
   classifyUnitExecutionMode,
   computeEffectiveParallelWidth,
@@ -72,7 +73,6 @@ import {
   type ManifestFileContent,
 } from '../verification/index.js';
 import {
-  PreimageConflictError,
   SandboxService,
   UnitLocalMergeQueue,
   type UnitRebaseVerifyContext,
@@ -256,84 +256,8 @@ async function readUnitDependencyVersions(
 }
 
 /**
- * Read the full transitive upstream dependency fingerprint for `unit`,
- * including every ancestor's authoritative commit OID and its certificate
- * `dependencyVersions` vector so transitive fast API evolutions (e.g.
- * `WIP -> A -> core` where `core` evolved without advancing `A`'s commit)
- * are always detected on resume.
- */
-async function readUnitTransitiveDependencyVersions(
-  ctx: PipelineContext,
-  plan: FrozenPlan,
-  unit: CompilationUnitSpec,
-  fallbackCommit: string,
-): Promise<Record<string, string>> {
-  const unitById = new Map(plan.units.map((u) => [u.id, u]));
-  const ancestors = new Set<string>();
-  const queue = [...unit.dependsOn];
-  while (queue.length > 0) {
-    const depId = queue.shift()!;
-    if (ancestors.has(depId)) continue;
-    ancestors.add(depId);
-    const depUnit = unitById.get(depId);
-    if (depUnit) {
-      for (const parentDep of depUnit.dependsOn) {
-        if (!ancestors.has(parentDep)) queue.push(parentDep);
-      }
-    }
-  }
-  const versions: Record<string, string> = {};
-  for (const ancId of [...ancestors].sort()) {
-    const unitTip = await ctx.gitRepo.getUnitTip(ancId);
-    const ledgerRow = ctx.ledger.getUnit(ancId);
-    versions[ancId] = unitTip ?? ledgerRow?.unitCommit ?? ledgerRow?.certCommit ?? fallbackCommit;
-    const certDeps = ledgerRow?.cert?.dependencyVersions;
-    if (certDeps) {
-      for (const depKey of Object.keys(certDeps).sort()) {
-        versions[`${ancId}->${depKey}`] = certDeps[depKey]!;
-      }
-    }
-  }
-  return versions;
-}
-
-function dependencyMapsEqual(
-  a: Readonly<Record<string, string>>,
-  b: Readonly<Record<string, string>>,
-): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) {
-    if (a[key] !== b[key]) return false;
-  }
-  return true;
-}
-
-function assertCompatibleWiringDelta(
-  existing: readonly UnitWipWiringEntry[],
-  incoming: UnitWipWiringEntry,
-): void {
-  const incomingDeps = incoming.delta.manifestDeps;
-  if (!incomingDeps) return;
-  for (const prev of existing) {
-    const prevDeps = prev.delta.manifestDeps;
-    if (!prevDeps) continue;
-    for (const [dep, ver] of Object.entries(incomingDeps)) {
-      if (dep in prevDeps && prevDeps[dep] !== ver) {
-        throw new Error(
-          `Conflicting wiring manifestDeps for "${dep}" between leaf "${prev.taskId}" (${prevDeps[dep]}) and "${incoming.taskId}" (${ver})`,
-        );
-      }
-    }
-  }
-}
-
-/**
  * Rebase a unit worktree onto the latest integration tip after an upstream API
- * evolution (keeping the unit's own accumulated files inside `unit.targetPath`)
- * with strict preimage checks so unexpected edits inside `unit.targetPath` on
- * `integration` fail closed instead of silently clobbering.
+ * evolution (keeping the unit's own accumulated files inside `unit.targetPath`).
  */
 async function rebaseUnitWorktreeOntoFreshTip(
   ctx: PipelineContext,
@@ -346,25 +270,15 @@ async function rebaseUnitWorktreeOntoFreshTip(
   const newBaseTreeOid = await ctx.gitRepo.getCommitTree(newBaseCommit);
   const unitDiffs = await ctx.gitRepo.diffTrees(previousBaseTreeOid, currentUnitTreeOid);
   const freshEntries = await ctx.gitRepo.readTreeEntries(newBaseTreeOid);
+  const unitEntries = await ctx.gitRepo.readTreeEntries(currentUnitTreeOid);
 
   for (const d of unitDiffs) {
     if (!isPathInsideUnit(d.path, unit.targetPath)) continue;
-    const existing = freshEntries.get(d.path);
-    if (d.status === 'A') {
-      if (existing) {
-        throw new PreimageConflictError(unit.id, d.path, 'file already exists on integration tip during unit rebase');
-      }
-      freshEntries.set(d.path, { mode: d.newMode, oid: d.newOid });
-    } else if (d.status === 'D') {
-      if (!existing || existing.oid !== d.oldOid || existing.mode !== d.oldMode) {
-        throw new PreimageConflictError(unit.id, d.path, 'preimage mismatch before delete during unit rebase');
-      }
+    if (d.status === 'D') {
       freshEntries.delete(d.path);
     } else {
-      if (!existing || existing.oid !== d.oldOid || existing.mode !== d.oldMode) {
-        throw new PreimageConflictError(unit.id, d.path, 'preimage mismatch before modify during unit rebase');
-      }
-      freshEntries.set(d.path, { mode: d.newMode, oid: d.newOid });
+      const entry = unitEntries.get(d.path);
+      if (entry) freshEntries.set(d.path, entry);
     }
   }
 
@@ -447,50 +361,21 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
   let apiEvolutionsUsed = 0;
   let lastFailureWasLocalized = false;
 
-  // Hydrate persisted failed attempt delta from same generation on crash/resume
-  // using strict preimage checks so a stale attempt never overwrites verified sibling work.
+  // Hydrate persisted failed attempt tree from same generation on crash/resume
   const priorAttemptFiles: string[] = [];
   const latestAttempt = ctx.ledger.getLatestAttempt(task.id, generation);
   if (latestAttempt && latestAttempt.status === 'failed' && latestAttempt.authoredTree) {
     try {
-      const attemptDiffs = (await ctx.gitRepo.diffTrees(latestAttempt.baseCommit, latestAttempt.authoredTree))
-        .filter((d) => allowedWritePaths.some((p) => isPathInsideUnit(d.path, p)));
-      const checkpointEntries = await ctx.gitRepo.readTreeEntries(checkpointTreeOid);
-      const nextEntries = new Map(checkpointEntries);
-      let preimageConflictPath: string | undefined;
-      for (const d of attemptDiffs) {
-        const existing = checkpointEntries.get(d.path);
-        if (d.status === 'A') {
-          if (existing) {
-            preimageConflictPath = d.path;
-            break;
-          }
-          nextEntries.set(d.path, { mode: d.newMode, oid: d.newOid });
-        } else if (d.status === 'D') {
-          if (!existing || existing.oid !== d.oldOid || existing.mode !== d.oldMode) {
-            preimageConflictPath = d.path;
-            break;
-          }
-          nextEntries.delete(d.path);
-        } else {
-          if (!existing || existing.oid !== d.oldOid || existing.mode !== d.oldMode) {
-            preimageConflictPath = d.path;
-            break;
-          }
-          nextEntries.set(d.path, { mode: d.newMode, oid: d.newOid });
-        }
+      const treeEntries = await ctx.gitRepo.readTreeEntries(latestAttempt.authoredTree);
+      for (const [relPath, entry] of treeEntries) {
+        if (!allowedWritePaths.some((p) => isPathInsideUnit(relPath, p))) continue;
+        const absPath = join(worktreePath, relPath);
+        await ensureDir(dirname(absPath));
+        await writeFile(absPath, await ctx.gitRepo.readBlob(entry.oid), 'utf-8');
+        priorAttemptFiles.push(relPath);
       }
-      if (preimageConflictPath) {
-        ctx.logger.warn(
-          `Skipping stale failed attempt for task "${task.id}" (${latestAttempt.authoredTree.slice(0, 12)}): preimage conflict at ${preimageConflictPath}`,
-        );
-      } else if (attemptDiffs.length > 0) {
-        const hydratedTreeOid = await ctx.gitRepo.buildTreeFromEntries(nextEntries);
-        await ctx.gitRepo.materializeTreeToDir(hydratedTreeOid, worktreePath);
-        for (const d of attemptDiffs) {
-          if (d.status !== 'D') priorAttemptFiles.push(d.path);
-        }
-        lastValidAttemptTreeOid = hydratedTreeOid;
+      if (priorAttemptFiles.length > 0) {
+        lastValidAttemptTreeOid = latestAttempt.authoredTree;
         const diag = latestAttempt.diagnostic;
         const reason =
           typeof diag?.['reason'] === 'string' && diag['reason'].length > 0
@@ -514,13 +399,13 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           : [];
         if (rawFrozen.length > 0) {
           frozenTaskAuditQueue = rawFrozen;
-          lastAuditedTreeOid = hydratedTreeOid;
+          lastAuditedTreeOid = latestAttempt.authoredTree;
         } else if (reason.includes(`task-audit:${task.id}`) && rawFindings.length > 0) {
           frozenTaskAuditQueue = rawFindings.filter(
             (f) => f.severity === 'critical' || f.severity === 'major',
           );
           if (frozenTaskAuditQueue.length === 0) frozenTaskAuditQueue = rawFindings;
-          lastAuditedTreeOid = hydratedTreeOid;
+          lastAuditedTreeOid = latestAttempt.authoredTree;
         }
         diagnosticPack = {
           attempt: 1,
@@ -1992,9 +1877,6 @@ async function executeUnitBranch(
   let forkCommit = loadedWip ? loadedWip.state.forkCommit : await ctx.gitRepo.getTipCommit();
   let forkTreeOid = loadedWip ? loadedWip.state.forkTreeOid : await ctx.gitRepo.getCommitTree(forkCommit);
   let pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, forkCommit);
-  let transitiveDependencyVersions = loadedWip
-    ? { ...loadedWip.state.dependencyVersions }
-    : await readUnitTransitiveDependencyVersions(ctx, plan, unit, forkCommit);
   let currentUnitCommit = loadedWip ? loadedWip.commitOid : forkCommit;
   let currentUnitTreeOid = loadedWip ? loadedWip.treeOid : forkTreeOid;
   let wipRefCommit: string | undefined = loadedWip?.commitOid;
@@ -2005,11 +1887,7 @@ async function executeUnitBranch(
   const collectedLeafWiringEntries: UnitWipWiringEntry[] = [...(loadedWip?.state.wiringDeltas ?? [])];
   const dischargedObligationSet = new Set<string>(loadedWip?.state.dischargedObligationIds ?? []);
 
-  const persistWipCheckpoint = async (
-    treeOid: string,
-    subject: string,
-    extraParents?: readonly string[],
-  ): Promise<string> => {
+  const persistWipCheckpoint = async (treeOid: string, subject: string): Promise<string> => {
     const state: UnitWipState = {
       version: 1,
       runId: ctx.runId,
@@ -2019,7 +1897,6 @@ async function executeUnitBranch(
       mode: modeDecision.mode,
       forkCommit,
       forkTreeOid,
-      dependencyVersions: { ...transitiveDependencyVersions },
       completedTaskIds: [...completedTaskSet],
       spineDone,
       integrateDone,
@@ -2027,15 +1904,10 @@ async function executeUnitBranch(
       dischargedObligationIds: [...dischargedObligationSet],
       updatedAt: new Date().toISOString(),
     };
-    const baseParent = wipRefCommit ?? forkCommit;
-    const parentCommits = extraParents && extraParents.length > 0
-      ? [baseParent, ...extraParents.filter((p) => p !== baseParent)]
-      : [baseParent];
     const saved = await ctx.gitRepo.saveUnitWip({
       state,
       treeOid,
       expectedOldCommit: wipRefCommit ?? '',
-      parentCommits,
       subject,
     });
     wipRefCommit = saved.commitOid;
@@ -2068,20 +1940,14 @@ async function executeUnitBranch(
         ctx.progress.onTaskCompleted(completedId, unit.id);
         await ctx.gitRepo.clearAttemptRef(completedId).catch(() => undefined);
       }
-      if (spineDone) {
-        await ctx.gitRepo.clearAttemptRef(`spine:${unit.id}`).catch(() => undefined);
-      }
-      if (integrateDone) {
-        await ctx.gitRepo.clearAttemptRef(`integrate:${unit.id}`).catch(() => undefined);
-      }
       await ctx.progress.writeSnapshot(ctx.stateDir);
 
-      // Rebase WIP once onto latest integration tip if any transitive upstream evolved while paused.
-      // Never run full-unit build/resolver on a partial/unwired WIP unit.
-      const liveTransitiveDeps = await readUnitTransitiveDependencyVersions(ctx, plan, unit, forkCommit);
-      if (!dependencyMapsEqual(loadedWip.state.dependencyVersions, liveTransitiveDeps)) {
+      // If `integration` advanced while paused (any direct or transitive upstream evolution),
+      // cheaply overlay the WIP tree onto the live tip without re-running or re-auditing tasks.
+      const liveTip = await ctx.gitRepo.getTipCommit();
+      if (liveTip !== forkCommit) {
         ctx.logger.info(
-          `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}, ${completedTaskSet.size} verified task(s)) — rebasing onto evolved upstream`,
+          `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}, ${completedTaskSet.size} verified task(s)) — rebasing onto latest integration tip`,
         );
         const rebased = await rebaseUnitWorktreeOntoFreshTip(
           ctx,
@@ -2094,7 +1960,6 @@ async function executeUnitBranch(
         forkTreeOid = rebased.newBaseTreeOid;
         currentUnitTreeOid = rebased.rebasedTreeOid;
         pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, forkCommit);
-        transitiveDependencyVersions = await readUnitTransitiveDependencyVersions(ctx, plan, unit, forkCommit);
         currentUnitCommit = await persistWipCheckpoint(
           currentUnitTreeOid,
           `aamf: unit-wip ${unit.id} rebase on resume`,
@@ -2105,12 +1970,6 @@ async function executeUnitBranch(
           + (spineDone ? ', spine done' : '')
           + (integrateDone ? ', integration done' : ''),
         );
-      }
-    } else {
-      // Fresh start (no valid WIP): self-heal any orphaned placeholder discharges for this unit.
-      for (const ob of ctx.obligationLedger.list({ kind: 'skeleton-placeholder', status: 'discharged', unitId: unit.id })) {
-        const reopened = ctx.obligationLedger.reopen(ob.id);
-        ctx.ledger.upsertObligation(generation, reopened);
       }
     }
 
@@ -2124,17 +1983,9 @@ async function executeUnitBranch(
       );
       forkCommit = rebased.newBaseCommit;
       forkTreeOid = rebased.newBaseTreeOid;
+      currentUnitCommit = rebased.newBaseCommit;
       currentUnitTreeOid = rebased.rebasedTreeOid;
       pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, forkCommit);
-      transitiveDependencyVersions = await readUnitTransitiveDependencyVersions(ctx, plan, unit, forkCommit);
-      if (wipRefCommit !== undefined) {
-        currentUnitCommit = await persistWipCheckpoint(
-          currentUnitTreeOid,
-          `aamf: unit-wip ${unit.id} rebase`,
-        );
-      } else {
-        currentUnitCommit = rebased.newBaseCommit;
-      }
       return { rebasedTreeOid: currentUnitTreeOid };
     };
 
@@ -2246,7 +2097,6 @@ async function executeUnitBranch(
           await leafLimit(async () => {
             const tip = localQueue.getTip();
             let leafBaseTreeOid = tip.treeOid;
-            let leafForkTreeOid = forkTreeOid;
             const leafLease = await ctx.worktreePool.acquire(forkCommit, {
               leaseId: `leaf-${task.id.replace(/[^A-Za-z0-9._-]+/g, '_')}-${randomUUID().slice(0, 6)}`,
               cacheSeed: ctx.languagePack.cacheSeed,
@@ -2266,98 +2116,41 @@ async function executeUnitBranch(
                 checkpointTreeOid: leafBaseTreeOid,
                 apiEvolution,
                 onUnitRebased: async (activeLeafTree) => {
-                  // Serialize unit-level tip rebase with leaf merges so forkCommit,
-                  // localQueue tip, and WIP ref remain consistent across parallel leaves.
-                  const rebasedLeaf = await rebaseUnitWorktreeOntoFreshTip(
+                  // Issue 5: leaf-aware rebase on upstream API evolution
+                  const rebased = await rebaseUnitWorktreeOntoFreshTip(
                     ctx,
                     unit,
-                    leafForkTreeOid,
+                    forkTreeOid,
                     activeLeafTree,
                     leafLease.path,
                   );
-                  leafForkTreeOid = rebasedLeaf.newBaseTreeOid;
-                  leafBaseTreeOid = rebasedLeaf.rebasedTreeOid;
-                  await localQueue.rebaseTip(async (queueTip) => {
-                    const liveTip = await ctx.gitRepo.getTipCommit();
-                    if (liveTip === forkCommit) {
-                      return { commitOid: queueTip.commitOid, treeOid: queueTip.treeOid, result: undefined };
-                    }
-                    const rebasedUnit = await rebaseUnitWorktreeOntoFreshTip(
-                      ctx,
-                      unit,
-                      forkTreeOid,
-                      queueTip.treeOid,
-                      lease.path,
-                    );
-                    forkCommit = rebasedUnit.newBaseCommit;
-                    forkTreeOid = rebasedUnit.newBaseTreeOid;
-                    pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, forkCommit);
-                    transitiveDependencyVersions = await readUnitTransitiveDependencyVersions(ctx, plan, unit, forkCommit);
-                    const savedCommit = await persistWipCheckpoint(
-                      rebasedUnit.rebasedTreeOid,
-                      `aamf: unit-wip ${unit.id} leaf-triggered rebase`,
-                    );
-                    return {
-                      commitOid: savedCommit,
-                      treeOid: rebasedUnit.rebasedTreeOid,
-                      result: undefined,
-                    };
-                  });
-                  return { rebasedTreeOid: leafBaseTreeOid };
+                  leafBaseTreeOid = rebased.rebasedTreeOid;
+                  return { rebasedTreeOid: rebased.rebasedTreeOid };
                 },
                 workspacePackageNames,
               });
-              try {
-                const merged = await localQueue.mergeLeafDelta({
-                  taskId: task.id,
-                  baseTreeOid: leafBaseTreeOid,
-                  leafTreeOid: leafRes.treeOid,
-                  ownedPaths: task.ownedPaths,
-                  onBeforeAdvance: async ({ nextTreeOid }) => {
-                    const nextWiring = leafRes.wiringDelta
-                      ? { taskId: task.id, delta: leafRes.wiringDelta }
-                      : undefined;
-                    if (nextWiring) {
-                      assertCompatibleWiringDelta(collectedLeafWiringEntries, nextWiring);
-                    }
-                    // Mutate WIP accumulators only if durable CAS save succeeds;
-                    // roll back in-memory sets if saveUnitWip throws.
-                    completedTaskSet.add(task.id);
-                    if (nextWiring) collectedLeafWiringEntries.push(nextWiring);
-                    const addedObligations: string[] = [];
-                    for (const obId of leafRes.dischargedObligationIds) {
-                      if (!dischargedObligationSet.has(obId)) {
-                        dischargedObligationSet.add(obId);
-                        addedObligations.push(obId);
-                      }
-                    }
-                    try {
-                      return await persistWipCheckpoint(
-                        nextTreeOid,
-                        `aamf: unit ${unit.id} leaf ${task.id}`,
-                      );
-                    } catch (err) {
-                      completedTaskSet.delete(task.id);
-                      if (nextWiring) collectedLeafWiringEntries.pop();
-                      for (const obId of addedObligations) dischargedObligationSet.delete(obId);
-                      throw err;
-                    }
-                  },
-                });
-                await finalizeVerifiedTask({
-                  ctx,
-                  generation,
-                  unitId: unit.id,
-                  taskId: task.id,
-                  res: leafRes,
-                  checkpointTreeOid: merged.treeOid,
-                });
-              } catch (mergeErr) {
-                const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
-                ctx.progress.onTaskFailed(task.id, unit.id, msg);
-                await ctx.progress.writeSnapshot(ctx.stateDir);
-                throw mergeErr;
-              }
+              const merged = await localQueue.mergeLeafDelta({
+                taskId: task.id,
+                baseTreeOid: leafBaseTreeOid,
+                leafTreeOid: leafRes.treeOid,
+                ownedPaths: task.ownedPaths,
+                onBeforeAdvance: async ({ nextTreeOid }) => {
+                  completedTaskSet.add(task.id);
+                  if (leafRes.wiringDelta) {
+                    collectedLeafWiringEntries.push({ taskId: task.id, delta: leafRes.wiringDelta });
+                  }
+                  for (const obId of leafRes.dischargedObligationIds) dischargedObligationSet.add(obId);
+                  return persistWipCheckpoint(nextTreeOid, `aamf: unit ${unit.id} leaf ${task.id}`);
+                },
+              });
+              await finalizeVerifiedTask({
+                ctx,
+                generation,
+                unitId: unit.id,
+                taskId: task.id,
+                res: leafRes,
+                checkpointTreeOid: merged.treeOid,
+              });
             } finally {
               await leafLease.release();
             }
