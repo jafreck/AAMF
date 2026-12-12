@@ -73,11 +73,21 @@ export interface SandboxExecRequest {
   readonly readableRoots?: readonly string[];
   /** Optional standard input written to the subprocess. */
   readonly stdin?: string;
-  /** Timeout in milliseconds before terminating the subprocess. */
+  /** Total budget timeout in milliseconds before terminating the subprocess. */
   readonly timeoutMs?: number;
+  /** Monotonic inactivity timeout (ms) that resets whenever stdout/stderr emits output. */
+  readonly inactivityTimeoutMs?: number;
+  /** Monotonic progress timeout (ms) that resets on meaningful progress events. */
+  readonly progressTimeoutMs?: number;
+  /** Optional predicate identifying stdout/stderr chunks that count as meaningful progress. */
+  readonly isProgressChunk?: (chunk: string, stream: 'stdout' | 'stderr') => boolean;
+  /** Optional explicit total budget timeout (ms) superseding `timeoutMs`. */
+  readonly totalTimeoutMs?: number;
   /** Optional abort signal for cooperative cancellation. */
   readonly signal?: AbortSignal;
 }
+
+export type TimeoutAxis = 'inactivity' | 'progress' | 'total';
 
 export interface SandboxExecResult {
   readonly exitCode: number;
@@ -85,6 +95,7 @@ export interface SandboxExecResult {
   readonly stderr: string;
   readonly durationMs: number;
   readonly timedOut: boolean;
+  readonly timeoutAxis?: TimeoutAxis;
   readonly cancelled?: boolean;
   readonly signal?: string;
 }
@@ -168,6 +179,7 @@ export const ObligationKindSchema = z.enum([
   'build-profile',
   'non-code-asset',
   'entry-point',
+  'audit-debt',
 ]);
 
 export type ObligationKind = z.infer<typeof ObligationKindSchema>;
@@ -209,6 +221,8 @@ export const GateFindingSchema = z.object({
   filePath: z.string().min(1).optional(),
   line: z.number().int().positive().optional(),
   suggestedFix: z.string().optional(),
+  /** Concrete causal link (changed file/symbol in resolver diff) required for new findings on re-audit. */
+  causedByChange: z.string().min(1).optional(),
 }).strict();
 
 export type GateFinding = z.infer<typeof GateFindingSchema>;
@@ -244,12 +258,47 @@ export interface VerificationGate<TInput = unknown> {
 
 // ─── Certificates, Safe Points & Promotion Receipts ──────────────────────────
 
+export const UnitStatusSchema = z.enum([
+  'pending',
+  'running',
+  'certified',
+  'provisional',
+  'blocked',
+  'failed',
+]);
+
+export type UnitStatus = z.infer<typeof UnitStatusSchema>;
+
+export const UnitCertStatusSchema = z.enum(['certified', 'provisional', 'blocked']);
+
+export type UnitCertStatus = z.infer<typeof UnitCertStatusSchema>;
+
+export const EvidenceClassSchema = z.enum([
+  'differential-oracle',
+  'unit-oracle',
+  'unit-tests-only',
+]);
+
+export type EvidenceClass = z.infer<typeof EvidenceClassSchema>;
+
 export const UnitCertificateSchema = z.object({
   unitId: z.string().min(1),
   generation: z.number().int().nonnegative(),
   planHash: z.string().min(1),
   treeOid: z.string().min(1),
   commitOid: z.string().min(1),
+  /** Three-state unit certification status (certified | provisional | blocked). */
+  status: UnitCertStatusSchema.default('certified'),
+  /** Monotonic version counter for this unit's authoritative ref (`U@v1`, `U@v2`, ...). */
+  unitVersion: z.number().int().min(1).default(1),
+  /** Explicit Dependency Version Vector: `{ [upstreamUnitId]: commitOid }`. */
+  dependencyVersions: z.record(z.string().min(1), z.string().min(1)).default({}),
+  /** Toolchain / build-profile fingerprint pinned at certification time. */
+  profileFingerprint: z.string().min(1).optional(),
+  /** Strongest executable evidence class achieved for this unit. */
+  evidenceClass: EvidenceClassSchema.default('unit-tests-only'),
+  /** Contested static audit findings retained when status is `provisional`. */
+  openAuditDebt: z.array(GateFindingSchema).optional(),
   prerequisiteContracts: z.record(z.string().min(1), z.string().min(1)),
   checks: z.array(GateResultSchema),
   certifiedAt: z.string().min(1),
@@ -278,6 +327,8 @@ export const PromotionKindSchema = z.enum([
   'task',
   'repair',
   'unit-cert',
+  'unit-publish',
+  'api-evolution',
   'safe-cut',
   'rewind',
   'adopt',
@@ -292,6 +343,27 @@ export const AuthoredDeltaSchema = z.object({
 }).strict();
 
 export type AuthoredDelta = z.infer<typeof AuthoredDeltaSchema>;
+
+export const ReceiptUpgradedDependentSchema = z.object({
+  unitId: z.string().min(1),
+  coEvolved: z.boolean(),
+  unitVersion: z.number().int().min(1).optional(),
+}).strict();
+
+export type ReceiptUpgradedDependent = z.infer<typeof ReceiptUpgradedDependentSchema>;
+
+export const ReceiptUnitMetadataSchema = z.object({
+  status: UnitCertStatusSchema,
+  unitVersion: z.number().int().min(1),
+  dependencyVersions: z.record(z.string().min(1), z.string().min(1)).default({}),
+  profileFingerprint: z.string().min(1).optional(),
+  evidenceClass: EvidenceClassSchema.default('unit-tests-only'),
+  openAuditDebt: z.array(GateFindingSchema).optional(),
+  prerequisiteContracts: z.record(z.string().min(1), z.string().min(1)).default({}),
+  upgradedDependents: z.array(ReceiptUpgradedDependentSchema).optional(),
+}).strict();
+
+export type ReceiptUnitMetadata = z.infer<typeof ReceiptUnitMetadataSchema>;
 
 export const PromotionReceiptSchema = z.object({
   version: z.literal(1),
@@ -308,6 +380,8 @@ export const PromotionReceiptSchema = z.object({
   authoredDelta: AuthoredDeltaSchema,
   wiringPaths: z.array(z.string().min(1)),
   gateEvidence: z.array(GateResultSchema),
+  /** Crash-recovery metadata embedded on `unit-publish` and `api-evolution` receipts. */
+  unitMeta: ReceiptUnitMetadataSchema.optional(),
   timestamp: z.string().min(1),
 }).strict();
 

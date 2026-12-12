@@ -72,19 +72,21 @@ describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
     expect(decision.reasons).toContain('audit-mode:every-task');
   });
 
-  it('triggers immediate audit on public API / ABI / wire-format changes (metadata, path, or diff)', () => {
-    const byMeta = evaluateTaskRisk(makeLowRiskInput({
+  it('triggers immediate audit on wire/on-disk binary formats or explicit external ABI paths, while deferring ordinary internal touchesPublicApi', () => {
+    // Ordinary internal touchesPublicApi does NOT trigger immediate task audit in v3.1 (audited at Unit Gate)
+    const ordinaryPublic = evaluateTaskRisk(makeLowRiskInput({
       task: { ...makeLowRiskInput().task, touchesPublicApi: true },
     }));
-    expect(byMeta.requiresImmediateAudit).toBe(true);
-    expect(byMeta.reasons).toContain('public-api-or-wire-format');
+    expect(ordinaryPublic.requiresImmediateAudit).toBe(false);
 
+    // Explicit external ABI boundary path DOES trigger immediate task audit
     const byBoundaryPath = evaluateTaskRisk(makeLowRiskInput({
       publicBoundaryPaths: ['crates/core/src/math.rs'],
     }));
     expect(byBoundaryPath.requiresImmediateAudit).toBe(true);
-    expect(byBoundaryPath.reasons).toContain('public-api-or-wire-format');
+    expect(byBoundaryPath.reasons).toContain('wire-format-or-external-abi');
 
+    // Wire/binary format or #[repr(C)] ABI diff DOES trigger immediate task audit
     const abiDiff = [
       'diff --git a/crates/core/src/abi.rs b/crates/core/src/abi.rs',
       '--- a/crates/core/src/abi.rs',
@@ -95,7 +97,7 @@ describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
     ].join('\n');
     const byDiff = evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: abiDiff }));
     expect(byDiff.requiresImmediateAudit).toBe(true);
-    expect(byDiff.reasons).toContain('public-api-or-wire-format');
+    expect(byDiff.reasons).toContain('wire-format-or-external-abi');
   });
 
   it('triggers immediate audit on concurrency, unsafe, or platform-specific code', () => {
@@ -142,82 +144,24 @@ describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
     expect(testUnsafe.riskScore).toBe(0);
   });
 
-  it('scores cross-unit fan-in (with raw fan-out fallback) and requires riskScore >= 30 for immediate audit', () => {
-    // Single weak signal (+25 < 30) defers to Unit Gate
-    const fromTaskOnly = evaluateTaskRisk(makeLowRiskInput({
-      task: { ...makeLowRiskInput().task, fanOut: 5 },
+  it('defers routine fanOut, crossUnitFanIn, complexity, oversized, and facade signals to the Unit Gate', () => {
+    const highFanOut = evaluateTaskRisk(makeLowRiskInput({
+      task: { ...makeLowRiskInput().task, fanOut: 25, crossUnitFanIn: 80, isFacadeOrShared: true },
     }));
-    expect(fromTaskOnly.requiresImmediateAudit).toBe(false);
-    expect(fromTaskOnly.riskScore).toBe(25);
-    expect(fromTaskOnly.reasons.some((r) => r.startsWith('high-fan-out:5>=5'))).toBe(true);
+    expect(highFanOut.requiresImmediateAudit).toBe(false);
 
-    // Paired with isFacadeOrShared (+20) => 45 >= 30 -> immediate audit
-    const fromGraphPaired = evaluateTaskRisk(makeLowRiskInput({
-      task: { ...makeLowRiskInput().task, isFacadeOrShared: true },
-      graphFanOut: 8,
-      highFanOutThreshold: 6,
-    }));
-    expect(fromGraphPaired.requiresImmediateAudit).toBe(true);
-    expect(fromGraphPaired.riskScore).toBe(45);
-    expect(fromGraphPaired.reasons.some((r) => r.startsWith('high-fan-out:8>=6'))).toBe(true);
-
-    // When crossUnitFanIn is populated, it supersedes raw fanOut
-    const lowCrossUnit = evaluateTaskRisk(makeLowRiskInput({
-      task: { ...makeLowRiskInput().task, fanOut: 99, crossUnitFanIn: 12 },
-    }));
-    expect(lowCrossUnit.requiresImmediateAudit).toBe(false);
-    expect(lowCrossUnit.riskScore).toBe(0);
-
-    const highCrossUnitPaired = evaluateTaskRisk(makeLowRiskInput({
-      task: { ...makeLowRiskInput().task, crossUnitFanIn: 60, isFacadeOrShared: true },
-    }));
-    expect(highCrossUnitPaired.requiresImmediateAudit).toBe(true);
-    expect(highCrossUnitPaired.riskScore).toBe(45);
-    expect(highCrossUnitPaired.reasons.some((r) => r.startsWith('high-cross-unit-fan-in:60>=50'))).toBe(true);
-  });
-
-  it('triggers immediate audit for extreme complexity or oversized tasks (>= 30)', () => {
     const complex = evaluateTaskRisk(makeLowRiskInput({
-      task: { ...makeLowRiskInput().task, maxCyclomatic: 160 },
-    }));
-    expect(complex.requiresImmediateAudit).toBe(true);
-    expect(complex.riskScore).toBe(30);
-    expect(complex.reasons).toContain('extreme-complexity');
-
-    const oversized = evaluateTaskRisk(makeLowRiskInput({
-      task: { ...makeLowRiskInput().task, estimatedLines: 2000 },
+      task: { ...makeLowRiskInput().task, maxCyclomatic: 160, estimatedLines: 2500 },
       maxLinesPerTask: 1500,
     }));
-    expect(oversized.requiresImmediateAudit).toBe(true);
-    expect(oversized.riskScore).toBe(30);
-    expect(oversized.reasons).toContain('oversized-task');
-  });
+    expect(complex.requiresImmediateAudit).toBe(false);
 
-  it('defers single weak facade/wiring signals (< 30), audits paired facade + non-declaration wiring (>= 30), and allows pure module-decl wiring', () => {
-    const facadeOnly = evaluateTaskRisk(makeLowRiskInput({
-      task: { ...makeLowRiskInput().task, isFacadeOrShared: true },
-    }));
-    expect(facadeOnly.requiresImmediateAudit).toBe(false);
-    expect(facadeOnly.riskScore).toBe(20);
-    expect(facadeOnly.reasons).toContain('facade-or-shared');
-
-    const nonTrivialWiringOnly = evaluateTaskRisk(makeLowRiskInput({
+    const nonTrivialWiring = evaluateTaskRisk(makeLowRiskInput({
       wiringPaths: ['crates/core/src/lib.rs'],
       wiringDiff: '@@ -1,1 +1,2 @@\n+pub fn shared_init() {}\n',
     }));
-    expect(nonTrivialWiringOnly.requiresImmediateAudit).toBe(false);
-    expect(nonTrivialWiringOnly.riskScore).toBe(25);
-    expect(nonTrivialWiringOnly.reasons).toContain('non-declaration-wiring');
-
-    const pairedFacadeAndWiring = evaluateTaskRisk(makeLowRiskInput({
-      task: { ...makeLowRiskInput().task, isFacadeOrShared: true },
-      wiringPaths: ['crates/core/src/lib.rs'],
-      wiringDiff: '@@ -1,1 +1,2 @@\n+pub fn shared_init() {}\n',
-    }));
-    expect(pairedFacadeAndWiring.requiresImmediateAudit).toBe(true);
-    expect(pairedFacadeAndWiring.riskScore).toBe(45);
-    expect(pairedFacadeAndWiring.reasons).toContain('facade-or-shared');
-    expect(pairedFacadeAndWiring.reasons).toContain('non-declaration-wiring');
+    expect(nonTrivialWiring.requiresImmediateAudit).toBe(false);
+    expect(nonTrivialWiring.reasons).toContain('non-declaration-wiring');
 
     const pureModuleDeclWiring = evaluateTaskRisk(makeLowRiskInput({
       wiringPaths: ['crates/core/src/lib.rs'],

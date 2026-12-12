@@ -11,3 +11,4 @@ export * from './gate-runner.js';
 export * from './obligation-ledger.js';
 export * from './oracle.js';
 export * from './diagnostic-pack.js';
+export * from './unit-audit.js';

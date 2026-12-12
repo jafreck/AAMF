@@ -529,9 +529,9 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       sourceIndexService,
       faultInjector: {
         afterGitCas(ctx) {
-          if (ctx.kind === 'task' && !crashedTaskId) {
-            crashedTaskId = ctx.taskId;
-            throw new Error(`CRASH_AFTER_GIT_CAS:${ctx.taskId}`);
+          if (ctx.kind === 'unit-publish' && !crashedTaskId) {
+            crashedTaskId = ctx.unitId;
+            throw new Error(`CRASH_AFTER_GIT_CAS:${ctx.unitId}`);
           }
         },
       },
@@ -539,18 +539,19 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
 
     await expect(crashingRuntime.run()).rejects.toThrow(/CRASH_AFTER_GIT_CAS/);
     expect(crashedTaskId).toBeDefined();
-    expect(implCounts.get(crashedTaskId!)).toBe(1);
+    const crashedUnitTaskId = `${crashedTaskId!}-t01`;
+    expect(implCounts.get(crashedUnitTaskId)).toBe(1);
 
-    // Verify SQLite has NOT yet marked crashedTaskId integrated (pending intent still open)
+    // Verify SQLite has NOT yet marked crashed unit's task integrated (pending intent still open)
     const ledgerMid = new RunLedger(join(stateDir, 'run.db'));
     try {
-      expect(ledgerMid.getTask(crashedTaskId!)?.status).not.toBe('integrated');
+      expect(ledgerMid.getTask(crashedUnitTaskId)?.status).not.toBe('integrated');
       expect(ledgerMid.getPendingIntents().length).toBeGreaterThan(0);
     } finally {
       ledgerMid.close();
     }
 
-    // Resume without fault injector -> reconciles Git receipt and skips re-running crashedTaskId!
+    // Resume without fault injector -> reconciles Git receipt and skips re-running crashed unit!
     const resumedRuntime = new AamfV2Runtime(spec, {
       runId: 'run-chaos-cas',
       sandbox: createMockSandbox(handler),
@@ -561,8 +562,8 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     const resumed = await resumedRuntime.resume();
     expect(resumed.status).toBe('completed');
     expect(resumed.stage4?.assuranceLevel).toBe('differentially-verified');
-    // Crucial invariant: crashedTaskId was reconciled from Git CAS receipt and NEVER re-executed!
-    expect(implCounts.get(crashedTaskId!)).toBe(1);
+    // Crucial invariant: crashed unit was reconciled from Git CAS receipt and NEVER re-executed!
+    expect(implCounts.get(crashedUnitTaskId)).toBe(1);
 
     // Operator checkout remained 100% untouched across crash + resume
     expect(await gitIn(targetDir, ['rev-parse', 'HEAD'])).toBe(opHeadBefore);
@@ -769,7 +770,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     expect(safePoints.some((sp) => sp.name === 'final' && sp.generation === 1)).toBe(true);
   });
 
-  it('3. Stage 3 submitFacadeRepair ownership recovery + unit-gate resolver recovery + bounded maxSpeculativeLead backpressure', async () => {
+  it('3. Stage 3 stateful unit-branch full ownership + unit-gate resolver recovery + concurrent unit safe cuts', async () => {
     const root = await makeTempDir('stage3-recovery');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -799,8 +800,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         sampleRate: 0,
         maxTaskRetries: 2,
         maxUnitRetries: 2,
-        // Bounded speculative lead = 1 across 3 independent units!
-        maxSpeculativeLead: 1,
       },
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: { stateDir, skipContractsForTrivial: true, confinement: { enabled: false } },
@@ -818,19 +817,9 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       { id: 'u3', name: 'U3', targetPath: 'crates/u3', sourceFiles: ['src/c.c'], dependsOn: [] },
     ];
 
-    let facadeRepairCalls = 0;
     let unitResolverCalls = 0;
     let u1ImplAttempts = 0;
-    let u1TaskAuditedAfterFacadeRepair = false;
     let u2LintAttempts = 0;
-
-    // Track speculative lead backpressure: with concurrency=2 and maxSpeculativeLead=1,
-    // u1 and u2 start first; u1 integrates (1 uncertified task === maxSpeculativeLead) and enters
-    // its unit gate, freeing a worker slot for u3 -> u3 MUST block in acquireSpeculativeSlot
-    // until u1 certifies and records cut-1!
-    const u1Integrated = deferred();
-    let u3StartedAfterU1Certified = false;
-    let u1Certified = false;
 
     const handler = makeStandardAgentHandler(units, {
       implementer: async (req) => {
@@ -843,16 +832,14 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
             'crates/u1/src/a.rs',
             'pub fn a_fn(x: i32) -> i32 { x + 1 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::a_fn(1), 2); } }\n',
           );
-          if (u1ImplAttempts === 1) {
-            // Deliberately write an unowned facade file to trigger OwnershipViolationError -> submitFacadeRepair!
-            await writeTargetFile(req.cwd, 'crates/u1/src/shared_facade.rs', 'pub const FACADE: i32 = 1;\n');
-          }
+          // Stateful unit branch grants full write ownership of crates/u1/** directly!
+          await writeTargetFile(req.cwd, 'crates/u1/src/shared_facade.rs', 'pub const FACADE: i32 = 1;\n');
           return {
             json: {
               status: 'completed',
-              summary: 'u1 impl',
+              summary: 'u1 impl with internal shared facade',
               taskId,
-              implementedFiles: ['crates/u1/src/a.rs'],
+              implementedFiles: ['crates/u1/src/a.rs', 'crates/u1/src/shared_facade.rs'],
               testFiles: ['crates/u1/src/a.rs'],
               dischargedPlaceholders: [],
             },
@@ -860,8 +847,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         }
 
         if (unitId === 'u2') {
-          // Wait for u1 to integrate so speculative lead window is occupied first
-          await u1Integrated.promise;
           await writeTargetFile(
             req.cwd,
             'crates/u2/src/b.rs',
@@ -879,8 +864,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
           };
         }
 
-        // u3
-        u3StartedAfterU1Certified = u1Certified;
         await writeTargetFile(
           req.cwd,
           'crates/u3/src/c.rs',
@@ -898,21 +881,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         };
       },
       resolver: async (req) => {
-        if (req.prompt.includes('Facade Repair Scope')) {
-          facadeRepairCalls += 1;
-          expect(req.prompt).toContain('crates/u1/src/shared_facade.rs');
-          await writeTargetFile(req.cwd, 'crates/u1/src/shared_facade.rs', 'pub const FACADE: i32 = 1;\n');
-          return {
-            json: {
-              status: 'completed',
-              summary: 'Repaired narrow facade',
-              resolvedFindingIds: ['facade-1'],
-              unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u1/src/shared_facade.rs'],
-            },
-          };
-        }
-        // Unit gate resolver for u2
         unitResolverCalls += 1;
         await writeTargetFile(
           req.cwd,
@@ -929,35 +897,23 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
           },
         };
       },
-      auditor: async (req) => {
-        if (req.unitId === 'u1' && req.taskId && req.prompt.includes('ownership-repair-used')) {
-          u1TaskAuditedAfterFacadeRepair = true;
-          u1Integrated.resolve();
-        }
-        if (req.unitId === 'u1' && !req.taskId) {
-          // Brief pause in u1 unit gate so other workers observe maxSpeculativeLead=1 backpressure
-          await new Promise((r) => setTimeout(r, 30));
-          u1Certified = true;
-        }
-        return {
-          json: {
-            status: 'completed',
-            summary: 'Audit passed',
-            outputFiles: [],
-            passed: true,
-            coverage: {
-              checkedFiles: [req.unitId ? `crates/${req.unitId}/src/lib.rs` : 'Cargo.toml'],
-              checkedSymbols: ['fn'],
-            },
-            findings: [],
+      auditor: async (req) => ({
+        json: {
+          status: 'completed',
+          summary: 'Audit passed',
+          outputFiles: [],
+          passed: true,
+          coverage: {
+            checkedFiles: [req.unitId ? `crates/${req.unitId}/src/lib.rs` : 'Cargo.toml'],
+            checkedSymbols: ['fn'],
           },
-        };
-      },
+          findings: [],
+        },
+      }),
     });
 
     const sandbox = createMockSandbox(handler, async (req) => {
-      // Fail u2's unit-lint until the unit-gate resolver removes `// NEEDS_UNIT_REPAIR`
-      if (req.command.includes('mock-lint') && req.cwd.includes('unit-gate-u2-')) {
+      if (req.command.includes('mock-lint')) {
         const bPath = join(req.cwd, 'crates/u2/src/b.rs');
         const content = await readFile(bPath, 'utf-8').catch(() => '');
         if (content.includes('NEEDS_UNIT_REPAIR')) {
@@ -983,16 +939,12 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
 
     const res = await runtime.run();
     expect(res.status).toBe('completed');
-    expect(facadeRepairCalls).toBe(1);
-    expect(u1ImplAttempts).toBe(2);
-    expect(u1TaskAuditedAfterFacadeRepair).toBe(true);
+    // u1 authored shared_facade.rs on its stateful unit branch in 1 attempt with zero artificial ownership walls!
+    expect(u1ImplAttempts).toBe(1);
     expect(u2LintAttempts).toBeGreaterThanOrEqual(1);
     expect(unitResolverCalls).toBe(1);
     expect(res.stage3?.certifiedUnits.map((c) => c.unitId).sort()).toEqual(['u1', 'u2', 'u3']);
-    // Note: u3 may start before u1 integrates (when countUncertifiedIntegratedTasks === 0),
-    // so verify all 3 units certified cleanly and cut-1..cut-3 advanced without deadlock.
-    expect(res.stage3?.safeCuts.length).toBeGreaterThanOrEqual(1);
-    expect(u3StartedAfterU1Certified).toBe(true);
+    expect(res.stage3?.safeCuts).toHaveLength(3);
   });
 
   it('4. Stage 4 resolver recovery re-runs ALL build + lint + test + oracle gates and rejects a fix that breaks tests while passing oracle', async () => {

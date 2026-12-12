@@ -50,6 +50,10 @@ function makeCert(unitId: string, generation: number, commitOid: string, treeOid
     planHash: 'plan-hash-abc',
     treeOid,
     commitOid,
+    status: 'certified',
+    unitVersion: 1,
+    dependencyVersions: {},
+    evidenceClass: 'unit-tests-only',
     prerequisiteContracts: {},
     checks: [
       {

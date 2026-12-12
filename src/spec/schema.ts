@@ -23,14 +23,33 @@ export const SourceBuildProfileSchema = z.object({
 
 export type SourceBuildProfile = z.infer<typeof SourceBuildProfileSchema>;
 
+export const SourceAssetRoleSchema = z.enum(['deliverable', 'fixture', 'schema', 'reference']);
+
+export type SourceAssetRole = z.infer<typeof SourceAssetRoleSchema>;
+
 export const SourceAssetSchema = z.object({
   path: z.string().min(1),
   kind: z.enum(['fixture', 'corpus', 'config', 'build', 'schema', 'asset', 'other']).default('asset'),
+  /** Explicit handling role distinguishing target deliverables from read-only fixtures/schemas. */
+  role: SourceAssetRoleSchema.optional(),
   targetPath: z.string().min(1).optional(),
   notes: z.string().min(1).optional(),
 }).strict();
 
 export type SourceAsset = z.infer<typeof SourceAssetSchema>;
+
+/**
+ * Resolve effective asset role: explicit `role` takes precedence; otherwise
+ * `fixture`/`corpus` → `'fixture'`, `schema` → `'schema'`, explicit
+ * `targetPath` on non-fixture/schema kinds → `'deliverable'`, else `'reference'`.
+ */
+export function resolveSourceAssetRole(asset: SourceAsset): SourceAssetRole {
+  if (asset.role !== undefined) return asset.role;
+  if (asset.kind === 'fixture' || asset.kind === 'corpus') return 'fixture';
+  if (asset.kind === 'schema') return 'schema';
+  if (asset.targetPath !== undefined) return 'deliverable';
+  return 'reference';
+}
 
 export const SourceSpecSchema = z.object({
   path: z.string().min(1),
@@ -132,6 +151,8 @@ export const PolicySpecSchema = z.object({
   apiCompatibility: ApiCompatibilitySchema.default('idiomatic'),
   prohibitedDependencies: z.array(z.string().min(1)).default([]),
   allowedDependencies: z.array(z.string().min(1)).optional(),
+  /** When false, reject any newly added non-workspace external dependency before running builds. */
+  allowExternalDependencies: z.boolean().default(true),
   nonFunctionalRequirements: z.array(z.string().min(1)).default([]),
   waivers: z.array(OperatorWaiverSchema).default([]),
   strictDeadCodeLint: z.boolean().default(true),
@@ -145,6 +166,7 @@ export interface ResolvedPolicySpec {
   readonly apiCompatibility: ApiCompatibility;
   readonly prohibitedDependencies: readonly string[];
   readonly allowedDependencies?: readonly string[];
+  readonly allowExternalDependencies: boolean;
   readonly nonFunctionalRequirements: readonly string[];
   readonly waivers: readonly OperatorWaiver[];
   readonly strictDeadCodeLint: boolean;
@@ -166,6 +188,7 @@ export function resolvePolicySpec(policy: PolicySpec): ResolvedPolicySpec {
     apiCompatibility: policy.apiCompatibility,
     prohibitedDependencies: policy.prohibitedDependencies,
     ...(policy.allowedDependencies !== undefined ? { allowedDependencies: policy.allowedDependencies } : {}),
+    allowExternalDependencies: policy.allowExternalDependencies,
     nonFunctionalRequirements: policy.nonFunctionalRequirements,
     waivers: policy.waivers,
     strictDeadCodeLint: policy.strictDeadCodeLint,
@@ -183,8 +206,12 @@ export const VerificationSpecSchema = z.object({
   sampleRate: z.number().min(0).max(1).default(0.15),
   maxTaskRetries: z.number().int().min(0).max(20).default(3),
   maxUnitRetries: z.number().int().min(0).max(20).default(2),
+  /** Maximum focused resolver rounds on the frozen unit audit finding queue F_0. */
+  maxAuditRounds: z.number().int().min(1).max(10).default(2),
   maxFinalRetries: z.number().int().min(0).max(20).default(3),
   maxSpeculativeLead: z.number().int().min(1).default(15),
+  /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */
+  offlineVerify: z.boolean().default(false),
   commandTimeoutMs: z.number().int().min(1).default(300_000),
 }).strict();
 
@@ -195,6 +222,8 @@ export const OracleSpecSchema = z.object({
   verifyCommand: z.string().min(1).optional(),
   differentialCommand: z.string().min(1).optional(),
   unitCommand: z.string().min(1).optional(),
+  /** Optional progressive differential oracle slice commands keyed by milestone unit ID. */
+  sliceCommands: z.record(z.string().min(1), z.string().min(1)).optional(),
   policyCommand: z.string().min(1).optional(),
   synthesize: z.boolean().default(false),
   timeoutMs: z.number().int().min(1).optional(),
@@ -270,6 +299,12 @@ export const AgentsSpecSchema = z.object({
   cliCommand: z.string().min(1).optional(),
   concurrency: z.number().int().min(1).default(4),
   timeoutMs: z.number().int().min(1).default(600_000),
+  /** Monotonic inactivity timeout (ms); resets on stdout/stderr/tool streaming output. */
+  inactivityTimeoutMs: z.number().int().min(1).optional(),
+  /** Monotonic progress timeout (ms); resets on meaningful progress events. */
+  progressTimeoutMs: z.number().int().min(1).optional(),
+  /** Hard total wall-clock budget timeout (ms); defaults to `timeoutMs`. */
+  totalBudgetTimeoutMs: z.number().int().min(1).optional(),
   tiers: ModelTiersSchema.prefault({}),
   byRole: z.partialRecord(AgentRoleSchema, RoleModelOverrideSchema).optional(),
   retryEscalation: RetryEscalationSchema.optional(),
@@ -282,11 +317,26 @@ export type AgentsSpec = z.infer<typeof AgentsSpecSchema>;
 
 // ─── Pipeline Section ────────────────────────────────────────────────────────
 
+export const ContractModeSchema = z.enum(['minimal', 'always']);
+
+export type ContractMode = z.infer<typeof ContractModeSchema>;
+
+export const WideUnitThresholdsSchema = z.object({
+  minParallelWidth: z.number().int().min(2).default(3),
+  minEstimatedLines: z.number().int().min(1000).default(10_000),
+}).strict();
+
+export type WideUnitThresholds = z.infer<typeof WideUnitThresholdsSchema>;
+
 export const PipelineSpecSchema = z.object({
   stateDir: z.string().min(1).default('.aamf'),
+  /** Stage 2 contract mode: 'minimal' (default v3.1: external ABI + irreducible cross-unit cycles only) or 'always'. */
+  contractMode: ContractModeSchema.default('minimal'),
   skipContractsForTrivial: z.boolean().default(true),
   maxLinesPerTask: z.number().int().min(50).default(1500),
   coalesceSmallTasks: z.boolean().default(true),
+  /** Thresholds for automatically selecting wide-unit JIT-spine + parallel leaf mode. */
+  wideUnit: WideUnitThresholdsSchema.prefault({}),
   polish: z.object({
     enabled: z.boolean().default(false),
   }).strict().prefault({}),

@@ -141,15 +141,20 @@ export class LedgerCheckpointAdapter<TContext = Record<string, unknown>>
     const provenTaskReceipts = new Map<string, { commitOid: string; receipt: PromotionReceipt }>();
     const provenUnitCerts = new Map<string, { commitOid: string; treeOid: string }>();
 
-    // 1. Committed task and unit-cert receipts on the active Git integration line
+    // 1. Committed task, unit-publish, and unit-cert receipts on the active Git integration line
     for (const entry of receipts) {
       if (entry.receipt.kind === 'task' && entry.receipt.taskId) {
         provenTaskReceipts.set(entry.receipt.taskId, entry);
-      } else if (entry.receipt.kind === 'unit-cert' && entry.receipt.unitId) {
+      } else if ((entry.receipt.kind === 'unit-cert' || entry.receipt.kind === 'unit-publish') && entry.receipt.unitId) {
         provenUnitCerts.set(entry.receipt.unitId, {
           commitOid: entry.commitOid,
           treeOid: entry.receipt.resultTreeOid,
         });
+        for (const task of this.ledger.listTasks({ unitId: entry.receipt.unitId })) {
+          if (!provenTaskReceipts.has(task.taskId)) {
+            provenTaskReceipts.set(task.taskId, entry);
+          }
+        }
       }
     }
 

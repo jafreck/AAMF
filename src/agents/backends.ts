@@ -67,11 +67,17 @@ export interface BackendTokenUsage {
   readonly outputTokens: number;
 }
 
+export type BackendFailureKind =
+  | 'rate-limit'
+  | 'transport'
+  | 'safety-refusal'
+  | 'malformed-request';
+
 export interface BackendParsedOutput {
   readonly success: boolean;
   readonly textContent: string;
   readonly usage: BackendTokenUsage;
-  readonly failureKind?: 'rate-limit' | 'transport';
+  readonly failureKind?: BackendFailureKind;
   readonly retryAfterMs?: number;
   readonly error?: string;
   readonly model?: string;
@@ -174,9 +180,39 @@ export function filterAuthorizedMcpServers(
   return Object.keys(authorized).length > 0 ? authorized : undefined;
 }
 
-// ─── Transient Failure & Retry-After Parsing ─────────────────────────────────
+// ─── Transient Failure, HTTP 422 & Retry-After Parsing ───────────────────────
 
 const EXTRA_TRANSPORT_RE = /\bconnection_error\b|deadline exceeded/i;
+const HTTP_422_RE = /\b(?:http\s*422|status(?:\s*code)?\s*[:=]?\s*422|422\s+unprocessable)\b/i;
+const SAFETY_REFUSAL_RE =
+  /\b(?:content[_ -]?filter|responsible[_ -]?ai|safety[_ -]?(?:policy|filter|refusal|violation)|cybersecurity|policy[_ -]?violation|blocked\s+by\s+(?:safety|content|policy)|model\s+refused|refused\s+to\s+comply|cannot\s+assist\s+with|harmful\s+content|jailbreak)\b/i;
+const MALFORMED_422_RE =
+  /\b(?:unprocessable\s+entity|invalid[_ -]?request|malformed|schema\s+validation|validation[_ -]?error|context[_ -]?length|too\s+many\s+tokens|missing\s+required\s+field|bad\s+parameter)\b/i;
+
+/**
+ * Granular HTTP 422 classification:
+ * - Provider safety / cybersecurity / content-filter refusals → `'safety-refusal'`
+ *   (eligible for launcher-level neutral reframing retry; never counted as a code defect).
+ * - Malformed-request / schema / context-length 422 errors → `'malformed-request'`
+ *   (fail fast without wasting transport retries).
+ */
+export function classifyHttp422Failure(
+  text: string,
+  statusCodes: readonly (number | undefined)[] = [],
+): 'safety-refusal' | 'malformed-request' | undefined {
+  const has422 = statusCodes.some((c) => c === 422) || HTTP_422_RE.test(text);
+  const hasSafetySignal = SAFETY_REFUSAL_RE.test(text);
+  if (hasSafetySignal) {
+    return 'safety-refusal';
+  }
+  if (has422) {
+    return 'malformed-request';
+  }
+  if (MALFORMED_422_RE.test(text) && /\b(?:400|422|bad\s+request|unprocessable)\b/i.test(text)) {
+    return 'malformed-request';
+  }
+  return undefined;
+}
 
 export function parseV2RetryAfterMs(input: {
   readonly data?: Record<string, unknown>;
@@ -230,9 +266,24 @@ function classifyFailure(
     readonly data?: Record<string, unknown>;
   }[] = [],
   extraText?: string,
-): { readonly failureKind?: 'rate-limit' | 'transport'; readonly retryAfterMs?: number } {
+): { readonly failureKind?: BackendFailureKind; readonly retryAfterMs?: number } {
+  const combined = [
+    stderr,
+    extraText,
+    ...sessionErrors.map((e) => [e.errorType, e.message, e.statusCode !== undefined ? `status ${e.statusCode}` : ''].filter(Boolean).join(' ')),
+  ].filter(Boolean).join('\n');
+
+  // Check granular HTTP 422 classification BEFORE generic transport classification
+  const http422 = classifyHttp422Failure(
+    combined,
+    sessionErrors.map((e) => e.statusCode),
+  );
+  if (http422 !== undefined) {
+    return { failureKind: http422 };
+  }
+
   const base = frameworkClassifyTransientFailure(stderr, sessionErrors, extraText);
-  let failureKind = base.failureKind;
+  let failureKind: BackendFailureKind | undefined = base.failureKind;
   let retryAfterMs = base.retryAfterMs;
 
   for (const err of sessionErrors) {
@@ -243,19 +294,11 @@ function classifyFailure(
   }
 
   if (retryAfterMs === undefined) {
-    const combined = [stderr, extraText].filter(Boolean).join('\n');
-    retryAfterMs = parseV2RetryAfterMs({ text: combined });
+    retryAfterMs = parseV2RetryAfterMs({ text: [stderr, extraText].filter(Boolean).join('\n') });
   }
 
-  if (failureKind === undefined) {
-    const combined = [
-      stderr,
-      extraText,
-      ...sessionErrors.map((e) => [e.errorType, e.message].filter(Boolean).join(' ')),
-    ].filter(Boolean).join('\n');
-    if (EXTRA_TRANSPORT_RE.test(combined)) {
-      failureKind = 'transport';
-    }
+  if (failureKind === undefined && EXTRA_TRANSPORT_RE.test(combined)) {
+    failureKind = 'transport';
   }
 
   return {
@@ -355,7 +398,7 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
       };
     }
 
-    const transient = classifyFailure(stderr, jsonl.sessionErrors);
+    const transient = classifyFailure(stderr, jsonl.sessionErrors, textContent);
     const sessionErrMsg = jsonl.sessionErrors
       .map((e) => e.message)
       .filter((m): m is string => Boolean(m))
@@ -480,7 +523,7 @@ export interface ReplayFixture {
   };
   readonly exitCode?: number;
   readonly error?: string;
-  readonly failureKind?: 'rate-limit' | 'transport';
+  readonly failureKind?: BackendFailureKind;
   readonly retryAfterMs?: number;
   readonly model?: string;
 }

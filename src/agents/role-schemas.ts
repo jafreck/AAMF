@@ -46,12 +46,21 @@ export const ArchitectSubmoduleSplitSchema = z.object({
   symbols: z.array(z.string().min(1)).optional(),
 }).strict();
 
+export const ArchitectCycleBreakSchema = z.object({
+  fromUnit: z.string().min(1),
+  toUnit: z.string().min(1),
+  contract: z.string().min(1),
+}).strict();
+
 export const ArchitectOutputSchema = z.object({
   ...BaseRoleOutputFields,
   outputFiles: z.array(z.string().min(1)).max(0).default([]),
   units: z.array(CompilationUnitSpecSchema).min(1),
   patterns: z.string().min(1),
+  /** Concise Cross-Cutting Contract Charter (persisted to `state/plan/charter.md` and injected into Layer 2). */
+  charter: z.string().min(1).optional(),
   boundaryContracts: z.array(BoundaryContractSpecSchema).default([]),
+  cycleBreaks: z.array(ArchitectCycleBreakSchema).optional(),
   ownershipSketch: z.record(z.string().min(1), z.array(z.string().min(1))).default({}),
   submoduleSplits: z.record(z.string().min(1), z.array(ArchitectSubmoduleSplitSchema)).optional(),
   risks: z.array(z.string().min(1)).default([]),
@@ -89,13 +98,14 @@ export const ContractDesignerOutputSchema = z.object({
 
 export type ContractDesignerOutput = z.infer<typeof ContractDesignerOutputSchema>;
 
-export const ContractAmendmentRequestSchema = z.object({
-  targetFiles: z.array(z.string().min(1)).min(1),
+export const ApiChangeRequestSchema = z.object({
+  targetUnit: z.string().min(1),
+  kind: z.enum(['additive', 'breaking']),
   reason: z.string().min(1),
-  proposedChange: z.string().min(1),
+  proposedApi: z.string().min(1),
 }).strict();
 
-export type ContractAmendmentRequest = z.infer<typeof ContractAmendmentRequestSchema>;
+export type ApiChangeRequest = z.infer<typeof ApiChangeRequestSchema>;
 
 export const ImplementerOutputSchema = z.object({
   ...BaseRoleOutputFields,
@@ -104,7 +114,7 @@ export const ImplementerOutputSchema = z.object({
   testFiles: z.array(z.string().min(1)).default([]),
   dischargedPlaceholders: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
-  contractAmendment: ContractAmendmentRequestSchema.optional(),
+  apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 
 export type ImplementerOutput = z.infer<typeof ImplementerOutputSchema>;
@@ -122,7 +132,7 @@ const AuditorBaseObjectSchema = z.object({
   passed: z.boolean(),
   coverage: AuditorCoverageSchema,
   findings: z.array(GateFindingSchema).default([]),
-  contractAmendment: ContractAmendmentRequestSchema.optional(),
+  apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 
 export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ctx) => {
@@ -157,6 +167,7 @@ export const ResolverOutputSchema = z.object({
   unresolvedFindingIds: z.array(z.string().min(1)).default([]),
   modifiedFiles: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
+  apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 
 export type ResolverOutput = z.infer<typeof ResolverOutputSchema>;

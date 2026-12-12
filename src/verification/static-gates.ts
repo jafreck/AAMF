@@ -479,3 +479,267 @@ export const symbolCoverageGate: VerificationGate<SymbolCoverageInput> = {
     return staticResult('symbol-coverage', input.treeOid, start, findings, { assignedCount: input.assignedSymbols.length, mappedCount, waivedCount, uncoveredSymbols });
   },
 };
+
+// ─── Gate 5: Pre-Build External-Dependency Manifest Policy Guard ─────────────
+
+export interface ExternalDepsGuardInput {
+  readonly treeOid: string;
+  readonly manifests: readonly ManifestFileContent[];
+  readonly allowExternalDependencies: boolean;
+  readonly allowedDependencies?: readonly string[];
+  readonly workspacePackageNames?: readonly string[];
+  readonly waivers?: readonly OperatorWaiver[];
+}
+
+interface DetectedExternalDep {
+  readonly name: string;
+  readonly line?: number;
+  readonly detail: string;
+}
+
+interface CargoDepAccumulator {
+  readonly name: string;
+  readonly firstLine: number;
+  hasPath: boolean;
+  hasWorkspaceRef: boolean;
+  readonly details: string[];
+}
+
+function unquoteTomlKey(raw: string): string {
+  return raw.trim().replace(/^["']|["']$/g, '');
+}
+
+/**
+ * Parse Cargo.toml dependency declarations across standard tables
+ * (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
+ * `[workspace.dependencies]`, `[target.<cfg>.dependencies]`), sub-tables
+ * (`[dependencies.<crate>]`, `[target.<cfg>.dependencies.<crate>]`), and
+ * dotted keys (`my_crate.workspace = true`, `my_crate.path = "../my_crate"`).
+ */
+function scanCargoExternalDeps(content: string): DetectedExternalDep[] {
+  const lines = content.split(/\r?\n/);
+  const accumulators = new Map<string, CargoDepAccumulator>();
+  let inDepSection = false;
+  let inWorkspaceDeps = false;
+  let activeSubtableDep: string | undefined;
+
+  const ensureAcc = (key: string, name: string, lineNum: number): CargoDepAccumulator => {
+    let acc = accumulators.get(key);
+    if (!acc) {
+      acc = { name, firstLine: lineNum, hasPath: false, hasWorkspaceRef: false, details: [] };
+      accumulators.set(key, acc);
+    }
+    return acc;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    const sectionMatch = /^\[([^\]]+)\]/.exec(trimmed);
+    if (sectionMatch) {
+      const sec = sectionMatch[1]!.trim();
+      activeSubtableDep = undefined;
+      inWorkspaceDeps = false;
+      inDepSection = false;
+
+      if (sec === 'workspace.dependencies') {
+        inWorkspaceDeps = true;
+        inDepSection = true;
+      } else if (/^workspace\.dependencies\.(.+)$/.test(sec)) {
+        const sub = unquoteTomlKey(sec.slice('workspace.dependencies.'.length).split('.')[0]!);
+        inWorkspaceDeps = true;
+        inDepSection = true;
+        activeSubtableDep = sub;
+        ensureAcc(`ws:${sub}`, sub, i + 1);
+      } else if (sec === 'dependencies' || sec === 'dev-dependencies' || sec === 'build-dependencies') {
+        inDepSection = true;
+      } else {
+        const subMatch = /^(?:dev-|build-)?dependencies\.(.+)$/.exec(sec);
+        const targetMatch = /^target\.(?:'[^']*'|"[^"]*"|[^.]+)\.(?:dev-|build-)?dependencies(?:\.(.+))?$/.exec(sec);
+        if (subMatch) {
+          const sub = unquoteTomlKey(subMatch[1]!.split('.')[0]!);
+          inDepSection = true;
+          activeSubtableDep = sub;
+          ensureAcc(`dep:${sub}`, sub, i + 1);
+        } else if (targetMatch) {
+          inDepSection = true;
+          if (targetMatch[1]) {
+            const sub = unquoteTomlKey(targetMatch[1].split('.')[0]!);
+            activeSubtableDep = sub;
+            ensureAcc(`dep:${sub}`, sub, i + 1);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (!inDepSection) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const lhsRaw = trimmed.slice(0, eqIdx).trim();
+    const rhs = trimmed.slice(eqIdx + 1).trim();
+
+    if (activeSubtableDep) {
+      const fieldKey = unquoteTomlKey(lhsRaw);
+      const accKey = `${inWorkspaceDeps ? 'ws' : 'dep'}:${activeSubtableDep}`;
+      const acc = ensureAcc(accKey, activeSubtableDep, i + 1);
+      if (fieldKey === 'path' && /^["'][^"']+["']/.test(rhs)) {
+        acc.hasPath = true;
+      } else if (!inWorkspaceDeps && fieldKey === 'workspace' && /^true\b/.test(rhs)) {
+        acc.hasWorkspaceRef = true;
+      }
+      acc.details.push(`${fieldKey} = ${rhs}`);
+      continue;
+    }
+
+    // Handle both `crate = ...` and dotted keys `crate.workspace = true` / `crate.path = "..."`
+    const dotIdx = lhsRaw.indexOf('.');
+    const depName = unquoteTomlKey(dotIdx > 0 ? lhsRaw.slice(0, dotIdx) : lhsRaw);
+    const subField = dotIdx > 0 ? unquoteTomlKey(lhsRaw.slice(dotIdx + 1)) : undefined;
+    if (!depName) continue;
+
+    const accKey = `${inWorkspaceDeps ? 'ws' : 'dep'}:${depName}`;
+    const acc = ensureAcc(accKey, depName, i + 1);
+
+    if (subField !== undefined) {
+      if (subField === 'path' && /^["'][^"']+["']/.test(rhs)) {
+        acc.hasPath = true;
+      } else if (!inWorkspaceDeps && subField === 'workspace' && /^true\b/.test(rhs)) {
+        acc.hasWorkspaceRef = true;
+      }
+      acc.details.push(`${subField} = ${rhs}`);
+    } else {
+      if (/\bpath\s*=\s*["'][^"']+["']/.test(rhs)) {
+        acc.hasPath = true;
+      }
+      if (!inWorkspaceDeps && /\bworkspace\s*=\s*true\b/.test(rhs)) {
+        acc.hasWorkspaceRef = true;
+      }
+      acc.details.push(rhs);
+    }
+  }
+
+  const detected: DetectedExternalDep[] = [];
+  for (const acc of accumulators.values()) {
+    if (acc.hasPath || acc.hasWorkspaceRef) continue;
+    detected.push({
+      name: acc.name,
+      line: acc.firstLine,
+      detail: acc.details.join(', ') || '(empty dependency table)',
+    });
+  }
+  return detected;
+}
+
+function scanPackageJsonExternalDeps(content: string): DetectedExternalDep[] {
+  const detected: DetectedExternalDep[] = [];
+  try {
+    const parsed = JSON.parse(content) as Record<string, unknown>;
+    for (const sec of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+      const block = parsed[sec];
+      if (!block || typeof block !== 'object') continue;
+      for (const [depName, rawSpec] of Object.entries(block as Record<string, unknown>)) {
+        const spec = typeof rawSpec === 'string' ? rawSpec : JSON.stringify(rawSpec ?? '');
+        if (spec.startsWith('workspace:') || spec.startsWith('file:') || spec.startsWith('link:')) {
+          continue;
+        }
+        detected.push({ name: depName, detail: `${sec}: "${spec}"` });
+      }
+    }
+  } catch {
+    // Ignore malformed JSON here; build gate will surface syntax error
+  }
+  return detected;
+}
+
+function scanGoModExternalDeps(content: string): DetectedExternalDep[] {
+  const detected: DetectedExternalDep[] = [];
+  const lines = content.split(/\r?\n/);
+  let inRequireBlock = false;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed || trimmed.startsWith('//')) continue;
+    if (/^require\s*\($/.test(trimmed)) {
+      inRequireBlock = true;
+      continue;
+    }
+    if (inRequireBlock && trimmed === ')') {
+      inRequireBlock = false;
+      continue;
+    }
+    const single = /^require\s+(\S+)\s+(\S+)/.exec(trimmed);
+    const blockEntry = inRequireBlock ? /^(\S+)\s+(\S+)/.exec(trimmed) : null;
+    const m = single ?? blockEntry;
+    if (m) {
+      detected.push({ name: m[1]!, line: i + 1, detail: m[2]! });
+    }
+  }
+  return detected;
+}
+
+function scanManifestExternalDeps(manifestPath: string, content: string): DetectedExternalDep[] {
+  const base = basename(manifestPath).toLowerCase();
+  if (base === 'cargo.toml') return scanCargoExternalDeps(content);
+  if (base === 'package.json') return scanPackageJsonExternalDeps(content);
+  if (base === 'go.mod') return scanGoModExternalDeps(content);
+  return [];
+}
+
+/**
+ * Tier 0 pre-build manifest guard: when `policy.allowExternalDependencies` is
+ * `false`, rejects any non-workspace external dependency in target manifests
+ * BEFORE invoking build/test commands (preventing offline Cargo/npm failures).
+ */
+export const externalDepsGuardGate: VerificationGate<ExternalDepsGuardInput> = {
+  name: 'external-deps-guard',
+  tier: 0,
+  async run(input: ExternalDepsGuardInput): Promise<GateResult> {
+    const start = Date.now();
+    if (input.allowExternalDependencies) {
+      return staticResult('external-deps-guard', input.treeOid, start, [], {
+        enforced: false,
+        manifestsScanned: input.manifests.length,
+      });
+    }
+
+    const allowedSet = new Set(
+      [...(input.allowedDependencies ?? []), ...(input.workspacePackageNames ?? [])].map((d) =>
+        d.toLowerCase(),
+      ),
+    );
+    const findings: GateFinding[] = [];
+
+    for (const manifest of input.manifests) {
+      const normPath = normalizeRepoPath(manifest.path);
+      for (const dep of scanManifestExternalDeps(normPath, manifest.content)) {
+        if (allowedSet.has(dep.name.toLowerCase())) continue;
+        if (
+          hasMatchingWaiver(input.waivers, [
+            dep.name,
+            `dep:${dep.name}`,
+            `external-dep:${dep.name}`,
+            'external-dep:*',
+          ])
+        ) {
+          continue;
+        }
+        findings.push({
+          id: `external-dep:${normPath}:${dep.name}`,
+          severity: 'critical',
+          category: 'external-dependency-forbidden',
+          message: `External non-workspace dependency '${dep.name}' in '${normPath}' is forbidden by policy.allowExternalDependencies=false (${dep.detail})`,
+          filePath: normPath,
+          ...(dep.line !== undefined ? { line: dep.line } : {}),
+          suggestedFix: `Remove external dependency '${dep.name}' from '${normPath}' and use standard library or workspace-local path crates instead.`,
+        });
+      }
+    }
+
+    return staticResult('external-deps-guard', input.treeOid, start, findings, {
+      enforced: true,
+      manifestsScanned: input.manifests.length,
+      violations: findings.length,
+    });
+  },
+};

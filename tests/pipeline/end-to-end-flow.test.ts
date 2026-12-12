@@ -517,8 +517,10 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(res.status).toBe('completed');
     expect(architectCalls).toBe(2);
     expect(res.stage1?.repairRounds).toBe(1);
-    expect(contractDesignerCalls).toBe(2);
-    expect(res.stage2?.skippedContracts).toBe(false);
+    expect(res.stage1?.charterMd).toBeTruthy();
+    // v3.1 default contractMode='minimal' skips speculative upfront contract-designer skeletons
+    expect(contractDesignerCalls).toBe(0);
+    expect(res.stage2?.skippedContracts).toBe(true);
     expect(res.stage3?.certifiedUnits.map((c) => c.unitId).sort()).toEqual(['u1', 'u2']);
     expect(res.stage3?.safeCuts).toEqual(['cut-1', 'cut-2']);
     expect(res.stage4?.assuranceLevel).toBe('differentially-verified');

@@ -1,6 +1,6 @@
 <h1 align="center">AAMF</h1>
 
-<p align="center"><strong>Autonomous Agent Migration Framework (v2)</strong></p>
+<p align="center"><strong>Autonomous Agent Migration Framework (v3.1)</strong></p>
 
 <p align="center">
   <a href="https://github.com/jafreck/AAMF/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jafreck/AAMF/actions/workflows/ci.yml/badge.svg"></a>
@@ -23,20 +23,27 @@ AAMF is a TypeScript runtime that orchestrates AI agents to migrate large legacy
 
 ## Architecture Overview
 
-AAMF v2 is organized around five core invariants:
+AAMF v3.1 is organized around five hardened architectural pillars:
 
-1. **5-Stage Pipeline (Stages 0–4)** executed via Cadre `FlowRunner`:
+1. **Light Top-Down Charter + Bottom-Up Live Contracts (Stages 0–2)**:
    - **Stage 0 — Index & Baseline** *(deterministic)*: Lore SCIP indexing (`aamf-kb`), deterministic module documentation, initial Obligation Ledger seeding, optional oracle baseline capture, and `init` safe point.
-   - **Stage 1 — Architect & Propose** (`architect`): Proposes compilation units, boundary contracts, and `patterns.md`, validated deterministically with bounded repair rounds, recording the `plan` safe point.
-   - **Stage 2 — Scaffold, Boundaries & Freeze DAG** (`contract-designer`): Scaffolds target manifests via Language Packs, computes deterministic provisional unit tasks (folding same-unit declaration-only headers into their canonical definition tasks), passes provisional tasks + `sameLevelPeers` to `contract-designer` to compile public/SCC boundary skeletons with explicit `taskTargetMappings` and read-only `facadeFiles`, deterministically validates complete task/skeleton/placeholder ownership with bounded retry, promotes CoW build-cache seeds, freezes the executable task DAG once against verified ownership (retiring stale `skeleton-placeholder` obligations), and records the `skeleton` safe point.
-     Architect-defined submodule splits retain inclusive source ranges in frozen tasks and agent prompts. Splits within one giant function receive disjoint source snippets and range-specific outgoing dependencies, rather than duplicating the full function into every task.
-     Task context also identifies declarations whose SCIP-authoritative definitions belong to another source file, preventing duplicate implementations in declaration-only tasks. Retry diagnostics retain bounded compiler/test output, including its tail, separately from compact finding summaries.
-   - **Stage 3 — Continuous Ready-DAG Build & Certification** (`implementer`, `auditor`, `resolver`): Runs Cadre's `concurrentNodes: true` Ready-DAG across isolated Git worktrees, promotes changes through a single-writer optimistic `MergeQueue`, supports host-controlled serialized `contractAmendment` updates (verified by full workspace build + affected unit tests with Layer 2 prefix refresh) when Stage 3 discovers an internal Stage 2 seam omission, certifies each unit via Tier 0–2 gates + risk-gated semantic audit, and records `cut-N` safe points.
-   - **Stage 4 — Final Verification, Polish & Reporting** (`auditor`, `resolver`, `e2e-tester`, `doc-writer`, optional `refactorer`): Runs full-workspace verification, Obligation Ledger closure, oracle verification, E2E tests, documentation, optional polish, and writes JSON + Markdown observability reports with an explicit assurance level (`differentially-verified`, `synthesized-oracle-verified`, `built-and-audited`, or `unverified`).
-2. **7 Core Agent Roles (+1 Optional)**: `architect`, `contract-designer`, `implementer`, `auditor`, `resolver`, `e2e-tester`, `doc-writer`, plus optional `refactorer` (`pipeline.polish.enabled`). Templates live in `agents/templates/*.md` and use a 3-layer prefix-cache-first prompt layout.
-3. **Single-Authority Git + `node:sqlite` Run Ledger**: All durable target state lives under `refs/aamf/runs/<id>/integration` with structured promotion receipts and generation-fenced safe points (`refs/aamf/runs/<id>/safe/<name>`). The operator's working tree and `HEAD` are never mutated automatically. `run.db` (`node:sqlite`) indexes receipts, unit certificates, obligations, invocations, and spend history.
-4. **Host-Owned `SandboxService`**: Every subprocess — agent CLI invocations (`online-agent`) and build/test/lint/oracle verification commands (`offline-verify`) — runs under OS confinement (`sandbox-exec` on macOS, `bwrap` / unshare on Linux). Confinement fails closed when enabled.
-5. **Verification Pyramid & Obligation Ledger**: Tier 0 deterministic static/policy gates (owned paths, prohibited deps, stubs/FFI, symbol coverage, contract witnesses), Tier 1 unit build/tests, Tier 2 workspace/oracle verification, and Tier 3 risk-gated read-only semantic audit.
+   - **Stage 1 — Architect & Propose** (`architect`): Computes a `$0` Lore Boundary Review Report (cross-unit call/type edges, inverted edges, header-owned constants, unresolved macro/callback seams) before/during proposal validation and produces a concise Cross-Cutting Contract Charter (`charter.md`, cached in Layer 2) alongside `patterns.md` and `architecture.md`, recording the `plan` safe point.
+   - **Stage 2 — Fast Deterministic Scaffold & Freeze DAG**: Scaffolds target manifests via Language Packs, materializes only `deliverable` assets (never copying `fixture`/`schema` files), skips speculative upfront multi-unit skeletons by default (`pipeline.contractMode: "minimal"` invokes `contract-designer` only for mandated external ABI boundaries or irreducible cross-unit cycles), promotes CoW build-cache seeds, freezes the executable task DAG once (tracking intra-unit cycle stubs in `ObligationLedger`), and records the `skeleton` safe point.
+2. **Unit-Scoped Git Branches & Two-Tier Concurrency (Stage 3)**:
+   - Tracks per-unit authoritative versioned refs (`refs/aamf/runs/<runId>/units/<unitId>`, `U@v1`, `U@v2`, ...) alongside `integration`, with explicit `dependencyVersions` vectors and `profileFingerprint` pinned on every `UnitCertificate`.
+   - **Default Mode (`stateful-unit-branch`)**: Tasks execute sequentially on the unit's branch with full write ownership of `unit.targetPath/**` and local per-task checkpoint commits + rollback.
+   - **Wide-Unit Mode (`wide-unit`)**: Automatically selected only for genuinely wide, large units (`maxParallelWidth >= 3` and `totalEstimatedLines >= 10_000` by default): Step A JIT unit spine -> Step B concurrent parallel leaf sub-branches merged via `UnitLocalMergeQueue` -> Step C cohesive integration pass.
+3. **First-Class Versioned Cross-Unit API Evolution (`ApiChangeRequest`)**:
+   - `MergeQueue.writerLock` wraps ONLY `<50ms` Git CAS + SQLite ledger projection (never LLM calls, builds, or tests).
+   - Cross-unit `apiChangeRequest`s serialize per target upstream unit (`unitLock(U)`), verified via a language-generic Empirical Compatibility Gate (zero-LLM Fast Path upgrading dependent `UnitCertificate` dependency vectors, or single scoped Breaking Co-Evolution Path).
+   - Zero-TOCTOU in-flight rebase: units finishing after an upstream unit evolved automatically rebase onto the fresh tip and re-verify before CAS publication.
+4. **Executable-First Verification Pyramid & Sharded Bounded Causal Auditing (Stages 3–4)**:
+   - Records `evidenceClass` (`differential-oracle` | `unit-oracle` | `unit-tests-only`) and three-state certification (`certified` | `provisional` | `blocked`) on every `UnitCertificate`.
+   - Recalibrated task risk gate triggers task-level audits only on genuine hard-risk signals (`unsafe`/FFI, wire/binary formats, explicit external ABI boundaries, `auditMode: "every-task"`, waivers, missing test evidence, or benchmark sampling).
+   - Large units (> 5k LOC or > 6 files) audit in deterministic bounded shards with host-enforced out-of-unit finding routing, frozen Sweep 1 queue `F_0`, causal re-audit filtering (`causedByChange`), optional progressive `oracle.sliceCommands`, and Stage 4 final assurance gating on unresolved `openAuditDebt`.
+5. **Priority-Inversion-Free Scheduling & Operational Hardening**:
+   - Strict bottom-up critical-path-tail unit scheduler (`computeUnitPriorities`) ensures hub units are never starved.
+   - Pre-build `externalDepsGuardGate` (`policy.allowExternalDependencies: false`), Rust `--offline` verification support (`verification.offlineVerify`), 3-axis monotonic timeouts (`inactivityTimeoutMs`, `progressTimeoutMs`, `totalBudgetTimeoutMs`) with process-group termination, and granular HTTP 422 classification (safety refusal neutral reframing retry vs. malformed-request fail fast).
 
 ---
 

@@ -77,6 +77,8 @@ export interface V2ObservabilityReport {
     readonly serializationRatio: number;
     readonly totalUnits: number;
     readonly certifiedUnits: number;
+    readonly provisionalUnits: number;
+    readonly blockedUnits: number;
     readonly totalTasks: number;
     readonly integratedTasks: number;
   };
@@ -184,12 +186,38 @@ export class V2ReportGenerator {
       ...(row.deferralReason !== undefined ? { deferralReason: row.deferralReason } : {}),
     }));
 
+    const auditDebtObs = obligationRecords.filter((r) => r.kind === 'audit-debt');
+    const settledDebtUnits = new Set(
+      unitCertificates
+        .filter((c) => {
+          const unitObs = auditDebtObs.filter((o) => o.unitId === c.unitId);
+          return unitObs.length > 0 && unitObs.every((o) => o.status === 'waived' || o.status === 'discharged');
+        })
+        .map((c) => c.unitId),
+    );
+    const openAuditDebtUnits = [
+      ...new Set([
+        ...unitCertificates
+          .filter(
+            (c) =>
+              c.status === 'provisional'
+              && (c.openAuditDebt?.length ?? 0) > 0
+              && !settledDebtUnits.has(c.unitId),
+          )
+          .map((c) => c.unitId),
+        ...auditDebtObs
+          .filter((r) => r.status === 'open' && r.unitId)
+          .map((r) => r.unitId!),
+      ]),
+    ].sort();
+
     const assurance = explainAssuranceLevel({
       finalTreeOid,
       gateResults,
       obligationClosure: closure,
       operatorOraclePassed: input.operatorOraclePassed,
       synthesizedOracleVerified: input.synthesizedOracleVerified,
+      openAuditDebtUnits,
     });
 
     const unverifiedBuildProfiles = obligationRecords.filter(
@@ -250,7 +278,9 @@ export class V2ReportGenerator {
         effectiveParallelWidth: input.effectiveParallelWidth ?? 0,
         serializationRatio: input.serializationRatio ?? 0,
         totalUnits: units.length,
-        certifiedUnits: unitCertificates.length,
+        certifiedUnits: unitCertificates.filter((c) => c.status === 'certified').length,
+        provisionalUnits: unitCertificates.filter((c) => c.status === 'provisional').length,
+        blockedUnits: units.filter((u) => u.status === 'blocked' || u.cert?.status === 'blocked').length,
         totalTasks: tasks.length,
         integratedTasks: tasks.filter((t) => t.status === 'integrated').length,
       },
@@ -369,7 +399,7 @@ export class V2ReportGenerator {
       '',
       `- **Wall Time**: ${(report.execution.wallTimeMs / 1000).toFixed(2)}s (${report.execution.wallTimeMs}ms)`,
       `- **Effective Parallel Width**: ${report.execution.effectiveParallelWidth} (serialization ratio: ${report.execution.serializationRatio})`,
-      `- **Units Certified**: ${report.execution.certifiedUnits} / ${report.execution.totalUnits}`,
+      `- **Units Certified**: ${report.execution.certifiedUnits} / ${report.execution.totalUnits} (provisional: ${report.execution.provisionalUnits}, blocked: ${report.execution.blockedUnits})`,
       `- **Tasks Integrated**: ${report.execution.integratedTasks} / ${report.execution.totalTasks}`,
       `- **Merge-Queue Wait**: ${report.execution.mergeQueueWaitMs}ms`,
       `- **Rebase Retries**: ${report.execution.rebaseRetries}`,
@@ -392,10 +422,16 @@ export class V2ReportGenerator {
     if (report.unitCertificates.length === 0) {
       lines.push('- *(none)*', '');
     } else {
-      lines.push('| Unit | Generation | Commit | Tree | Checks | Certified At |', '|------|-----------:|--------|------|-------:|--------------|');
+      lines.push(
+        '| Unit | Status | Ver | Evidence Class | Open Audit Debt | Commit | Tree | Checks | Certified At |',
+        '|------|--------|----:|----------------|----------------:|--------|------|-------:|--------------|',
+      );
       for (const cert of report.unitCertificates) {
         const passed = cert.checks.filter((c) => c.passed).length;
-        lines.push(`| \`${cert.unitId}\` | ${cert.generation} | \`${cert.commitOid.slice(0, 12)}\` | \`${cert.treeOid.slice(0, 12)}\` | ${passed}/${cert.checks.length} | ${cert.certifiedAt} |`);
+        const debtCount = cert.openAuditDebt?.length ?? 0;
+        lines.push(
+          `| \`${cert.unitId}\` | ${cert.status} | v${cert.unitVersion} | \`${cert.evidenceClass}\` | ${debtCount} | \`${cert.commitOid.slice(0, 12)}\` | \`${cert.treeOid.slice(0, 12)}\` | ${passed}/${cert.checks.length} | ${cert.certifiedAt} |`,
+        );
       }
       lines.push('');
     }

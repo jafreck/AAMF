@@ -1,0 +1,331 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildUnitAuditShards,
+  determineUnitCertificationStatus,
+  explainAssuranceLevel,
+  externalDepsGuardGate,
+  filterCausalReauditFindings,
+  routeAuditFindings,
+} from '../../src/verification/index.js';
+import { applyOfflineVerifyFlag } from '../../src/languages/index.js';
+import {
+  classifyUnitExecutionMode,
+  computeUnitPriorities,
+  runUnitDagStage3,
+} from '../../src/analysis/index.js';
+import { resolveSourceAssetRole, type FrozenPlan, type GateFinding, type TaskSpec } from '../../src/spec/index.js';
+import { selectStage2ContractUnits } from '../../src/pipeline/stage2.js';
+
+function makeTask(partial: Partial<TaskSpec> & Pick<TaskSpec, 'id' | 'unitId'>): TaskSpec {
+  return {
+    name: partial.id,
+    description: `Task ${partial.id}`,
+    sourceFiles: [`src/${partial.id}.c`],
+    symbolNames: [partial.id],
+    ownedPaths: [`crates/${partial.unitId}/src/${partial.id}.rs`],
+    dependsOn: [],
+    difficulty: 'medium',
+    estimatedLines: 1000,
+    acceptanceCriteria: ['Pass'],
+    ...partial,
+  };
+}
+
+describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Flag & Critical-Path Scheduling', () => {
+  it('shards large units (> 5k LOC or > 6 files) deterministically into bounded logical submodule shards', () => {
+    const small = buildUnitAuditShards([
+      { path: 'crates/core/src/a.rs', estimatedLines: 1200 },
+      { path: 'crates/core/src/b.rs', estimatedLines: 800 },
+    ]);
+    expect(small).toHaveLength(1);
+    expect(small[0]?.files).toEqual(['crates/core/src/a.rs', 'crates/core/src/b.rs']);
+
+    // 41k-LOC unit like sql-compiler across 10 files
+    const largeFiles = Array.from({ length: 10 }, (_, i) => ({
+      path: `crates/sql-compiler/src/${i < 5 ? 'parser' : 'planner'}/mod_${String(i).padStart(2, '0')}.rs`,
+      estimatedLines: 4100,
+    }));
+    const shards = buildUnitAuditShards(largeFiles);
+    expect(shards.length).toBeGreaterThanOrEqual(5);
+    const allCovered = shards.flatMap((s) => s.files).sort();
+    expect(allCovered).toEqual(largeFiles.map((f) => f.path).sort());
+    for (const s of shards) {
+      expect(s.files.length).toBeLessThanOrEqual(6);
+    }
+  });
+
+  it('routes out-of-unit audit findings away from the unit resolver and drops unlinked nitpicks on causal re-audit', () => {
+    const allUnits = [
+      { id: 'core', targetPath: 'crates/core' },
+      { id: 'vfs', targetPath: 'crates/vfs' },
+    ];
+    const findings: GateFinding[] = [
+      { id: 'f-in', severity: 'critical', category: 'parity', message: 'bug in core', filePath: 'crates/core/src/a.rs' },
+      { id: 'f-sibling', severity: 'major', category: 'parity', message: 'bug in vfs', filePath: 'crates/vfs/src/io.rs' },
+      { id: 'f-root', severity: 'major', category: 'doc', message: 'missing license header', filePath: 'LICENSE.md' },
+    ];
+
+    const routed = routeAuditFindings(findings, 'crates/core', allUnits);
+    expect(routed.inUnitFindings.map((f) => f.id)).toEqual(['f-in']);
+    expect(routed.outOfUnitFindings).toEqual([
+      { finding: findings[1], target: 'owning-unit', owningUnitId: 'vfs' },
+      { finding: findings[2], target: 'stage4-external' },
+    ]);
+
+    // Causal re-audit: retain F_0 items + causally linked regressions, drop unlinked nitpicks
+    const frozenQueueIds = new Set(['f-in']);
+    const resolverChangedFiles = new Set(['crates/core/src/a.rs']);
+    const reauditFindings: GateFinding[] = [
+      { id: 'f-in', severity: 'critical', category: 'parity', message: 'still open', filePath: 'crates/core/src/a.rs' },
+      {
+        id: 'f-regressed',
+        severity: 'major',
+        category: 'regression',
+        message: 'introduced panic in a.rs',
+        filePath: 'crates/core/src/a.rs',
+        causedByChange: 'crates/core/src/a.rs::fix_overflow',
+      },
+      {
+        id: 'f-unlinked-nit',
+        severity: 'major',
+        category: 'style',
+        message: 'pre-existing untouched file nitpick',
+        filePath: 'crates/core/src/untouched.rs',
+      },
+    ];
+
+    const filtered = filterCausalReauditFindings(reauditFindings, frozenQueueIds, resolverChangedFiles);
+    expect(filtered.retainedFindings.map((f) => f.id)).toEqual(['f-in', 'f-regressed']);
+    expect(filtered.droppedUnlinkedFindings.map((f) => f.id)).toEqual(['f-unlinked-nit']);
+  });
+
+  it('enforces three-state unit certification and blocks Stage 4 verified assurance when provisional audit debt lacks a passing differential oracle', () => {
+    expect(
+      determineUnitCertificationStatus({ deterministicPassed: false, remainingAuditFindings: [], auditRoundsExhausted: false }),
+    ).toBe('blocked');
+    expect(
+      determineUnitCertificationStatus({ deterministicPassed: true, remainingAuditFindings: [], auditRoundsExhausted: false }),
+    ).toBe('certified');
+    expect(
+      determineUnitCertificationStatus({
+        deterministicPassed: true,
+        remainingAuditFindings: [{ id: 'f1', severity: 'major', category: 'parity', message: 'contested' }],
+        auditRoundsExhausted: true,
+      }),
+    ).toBe('provisional');
+
+    const treeOid = 'a'.repeat(40);
+    const baseGates = [
+      { gateName: 'test', tier: 3 as const, passed: true, treeOid, durationMs: 10, findings: [], evidence: { gateKind: 'test', testsDiscovered: 5, testsPassed: 5 } },
+      { gateName: 'audit', tier: 3 as const, passed: true, treeOid, durationMs: 10, findings: [], evidence: { gateKind: 'semantic-audit', checkedFiles: ['a.rs'], checkedSymbols: ['f'] } },
+    ];
+    const closedObligations = { total: 1, discharged: 1, waived: 0, unverified: 0, open: 0, closed: true, openIds: [], unverifiedIds: [], mismatchedTreeIds: [] };
+
+    // Without differential oracle, provisional unit debt forces 'unverified'
+    const blockedAssurance = explainAssuranceLevel({
+      finalTreeOid: treeOid,
+      gateResults: baseGates,
+      obligationClosure: closedObligations,
+      operatorOraclePassed: false,
+      openAuditDebtUnits: ['sql-compiler'],
+    });
+    expect(blockedAssurance.level).toBe('unverified');
+    expect(blockedAssurance.reasons.join(' ')).toContain('sql-compiler');
+
+    // With passing differential oracle, empirical verification satisfies release assurance
+    const passedAssurance = explainAssuranceLevel({
+      finalTreeOid: treeOid,
+      gateResults: baseGates,
+      obligationClosure: closedObligations,
+      operatorOraclePassed: true,
+      openAuditDebtUnits: ['sql-compiler'],
+    });
+    expect(passedAssurance.level).toBe('differentially-verified');
+  });
+
+  it('enforces pre-build externalDepsGuardGate and Rust --offline flag cleanly', async () => {
+    const cargoWithExternal = [
+      '[package]',
+      'name = "demo-app"',
+      '[dependencies]',
+      'demo-core = { path = "../core" }',
+      'serde = "1.0"',
+    ].join('\n');
+
+    const blocked = await externalDepsGuardGate.run({
+      treeOid: 'b'.repeat(40),
+      manifests: [{ path: 'crates/app/Cargo.toml', content: cargoWithExternal }],
+      allowExternalDependencies: false,
+      workspacePackageNames: ['demo-core'],
+    });
+    expect(blocked.passed).toBe(false);
+    expect(blocked.findings).toHaveLength(1);
+    expect(blocked.findings[0]?.message).toContain("External non-workspace dependency 'serde'");
+
+    const allowed = await externalDepsGuardGate.run({
+      treeOid: 'b'.repeat(40),
+      manifests: [{ path: 'crates/app/Cargo.toml', content: cargoWithExternal }],
+      allowExternalDependencies: false,
+      allowedDependencies: ['serde'],
+      workspacePackageNames: ['demo-core'],
+    });
+    expect(allowed.passed).toBe(true);
+
+    // Waived external dependency + allowExternalDependencies=true pass-through + package.json + go.mod
+    const waived = await externalDepsGuardGate.run({
+      treeOid: 'b'.repeat(40),
+      manifests: [{ path: 'crates/app/Cargo.toml', content: cargoWithExternal }],
+      allowExternalDependencies: false,
+      waivers: [{ id: 'w1', scope: 'external-dep:serde', reason: 'approved' }],
+    });
+    expect(waived.passed).toBe(true);
+
+    const noop = await externalDepsGuardGate.run({
+      treeOid: 'b'.repeat(40),
+      manifests: [{ path: 'crates/app/Cargo.toml', content: cargoWithExternal }],
+      allowExternalDependencies: true,
+    });
+    expect(noop.passed).toBe(true);
+
+    const pkgAndGoBlocked = await externalDepsGuardGate.run({
+      treeOid: 'b'.repeat(40),
+      manifests: [
+        {
+          path: 'packages/app/package.json',
+          content: JSON.stringify({
+            name: 'app',
+            dependencies: { '@ws/core': 'workspace:*', local: 'file:../local', axios: '^1.7.0' },
+          }),
+        },
+        {
+          path: 'go.mod',
+          content: 'module example.com/app\n\nrequire (\n\tgithub.com/pkg/errors v0.9.1\n)\nrequire golang.org/x/sys v0.20.0\n',
+        },
+      ],
+      allowExternalDependencies: false,
+    });
+    expect(pkgAndGoBlocked.passed).toBe(false);
+    expect(pkgAndGoBlocked.findings.map((f) => f.id)).toEqual([
+      'external-dep:packages/app/package.json:axios',
+      'external-dep:go.mod:github.com/pkg/errors',
+      'external-dep:go.mod:golang.org/x/sys',
+    ]);
+
+    // Issue 11: Cargo TOML sub-tables & dotted keys
+    const cargoSubtablesAndDotted = [
+      '[package]',
+      'name = "subtable-demo"',
+      '[dependencies]',
+      'ws_core.workspace = true',
+      'local_util.path = "../util"',
+      'ext_dotted.version = "2.0"',
+      'ext_dotted.features = ["derive"]',
+      '[dependencies.serde]',
+      'version = "1.0"',
+      '[dev-dependencies.local_test]',
+      'path = "../local-test"',
+      '[target.\'cfg(unix)\'.dependencies.libc]',
+      'version = "0.2"',
+    ].join('\n');
+    const subtableRes = await externalDepsGuardGate.run({
+      treeOid: 'b'.repeat(40),
+      manifests: [{ path: 'crates/app/Cargo.toml', content: cargoSubtablesAndDotted }],
+      allowExternalDependencies: false,
+    });
+    expect(subtableRes.passed).toBe(false);
+    expect(subtableRes.findings.map((f) => f.id).sort()).toEqual([
+      'external-dep:crates/app/Cargo.toml:ext_dotted',
+      'external-dep:crates/app/Cargo.toml:libc',
+      'external-dep:crates/app/Cargo.toml:serde',
+    ]);
+
+    // Issue 14: Offline flag helper for Rust (env-prefixed, chained, -- args) vs non-Rust
+    expect(applyOfflineVerifyFlag('rust', 'cargo test -p core', true)).toBe('cargo test -p core --offline');
+    expect(applyOfflineVerifyFlag('rust', 'cargo clippy --workspace -- -D warnings', true)).toBe(
+      'cargo clippy --workspace --offline -- -D warnings',
+    );
+    expect(
+      applyOfflineVerifyFlag(
+        'rust',
+        'RUSTFLAGS="-D warnings" cargo build --workspace && RUST_LOG=info cargo test -- --nocapture',
+        true,
+      ),
+    ).toBe(
+      'RUSTFLAGS="-D warnings" cargo build --workspace --offline && RUST_LOG=info cargo test --offline -- --nocapture',
+    );
+    expect(applyOfflineVerifyFlag('rust', 'cargo test --offline', true)).toBe('cargo test --offline');
+    expect(applyOfflineVerifyFlag('go', 'go test ./...', true)).toBe('go test ./...');
+  });
+
+  it('schedules hub units ahead of independent leaf units (zero priority inversion) and classifies wide-unit mode', async () => {
+    const plan: FrozenPlan = {
+      planHash: 'c'.repeat(64),
+      units: [
+        { id: 'big-leaf', name: 'Big Leaf', targetPath: 'crates/big-leaf', sourceFiles: ['l.c'], dependsOn: [] },
+        { id: 'hub-core', name: 'Hub Core', targetPath: 'crates/core', sourceFiles: ['c.c'], dependsOn: [] },
+        { id: 'mid-a', name: 'Mid A', targetPath: 'crates/mid-a', sourceFiles: ['a.c'], dependsOn: ['hub-core'] },
+        { id: 'mid-b', name: 'Mid B', targetPath: 'crates/mid-b', sourceFiles: ['b.c'], dependsOn: ['hub-core'] },
+        { id: 'top-app', name: 'Top App', targetPath: 'crates/app', sourceFiles: ['t.c'], dependsOn: ['mid-a', 'mid-b'] },
+      ],
+      tasks: [
+        makeTask({ id: 'leaf-1', unitId: 'big-leaf', estimatedLines: 2000 }),
+        makeTask({ id: 'core-1', unitId: 'hub-core', estimatedLines: 500 }),
+        makeTask({ id: 'mid-a-1', unitId: 'mid-a', estimatedLines: 3000 }),
+        makeTask({ id: 'mid-b-1', unitId: 'mid-b', estimatedLines: 3000 }),
+        makeTask({ id: 'app-1', unitId: 'top-app', estimatedLines: 2000 }),
+      ],
+      effectiveParallelWidth: 2,
+      serializationRatio: 0.5,
+      createdAt: '2026-12-11T00:00:00.000Z',
+    };
+
+    const priorities = computeUnitPriorities(plan);
+    expect(priorities[0]?.unitId).toBe('hub-core');
+
+    // Even with concurrency=1, hub-core MUST execute before big-leaf (no hub starvation!)
+    const startOrder: string[] = [];
+    await runUnitDagStage3(
+      plan,
+      async (unit) => {
+        startOrder.push(unit.id);
+        return unit.id;
+      },
+      { concurrency: 1 },
+    );
+    expect(startOrder[0]).toBe('hub-core');
+    expect(startOrder.indexOf('top-app')).toBeGreaterThan(startOrder.indexOf('mid-a'));
+    expect(startOrder.indexOf('top-app')).toBeGreaterThan(startOrder.indexOf('mid-b'));
+
+    // Wide-unit classification: requires maxParallelWidth >= 3 AND totalEstimatedLines >= 10_000
+    const wideDecision = classifyUnitExecutionMode([
+      makeTask({ id: 'w1', unitId: 'sql', estimatedLines: 4000 }),
+      makeTask({ id: 'w2', unitId: 'sql', estimatedLines: 4000 }),
+      makeTask({ id: 'w3', unitId: 'sql', estimatedLines: 4000 }),
+    ]);
+    expect(wideDecision.mode).toBe('wide-unit');
+
+    const defaultDecision = classifyUnitExecutionMode([
+      makeTask({ id: 's1', unitId: 'small', estimatedLines: 500 }),
+      makeTask({ id: 's2', unitId: 'small', estimatedLines: 500, dependsOn: ['s1'] }),
+    ]);
+    expect(defaultDecision.mode).toBe('stateful-unit-branch');
+
+    // Stage 2 minimal contract selection + asset role resolution
+    expect(resolveSourceAssetRole({ path: 'LICENSE.md', kind: 'asset', targetPath: 'LICENSE.md' })).toBe('deliverable');
+    expect(resolveSourceAssetRole({ path: 'test/data.sql', kind: 'fixture', targetPath: 'test/data.sql' })).toBe('fixture');
+    expect(resolveSourceAssetRole({ path: 'parse.y', kind: 'schema', targetPath: 'parse.y' })).toBe('schema');
+    expect(resolveSourceAssetRole({ path: 'README.txt', kind: 'asset', role: 'reference' })).toBe('reference');
+
+    const selectedMinimal = selectStage2ContractUnits(
+      {
+        units: [
+          { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['a.c'], dependsOn: [] },
+          { id: 'abi', name: 'ABI', targetPath: 'crates/abi', sourceFiles: ['b.c'], dependsOn: ['core'], isPublicBoundary: true, externalContract: 'C ABI' },
+        ],
+      },
+      [],
+      { contractMode: 'minimal' },
+    );
+    expect(selectedMinimal.map((u) => u.id)).toEqual(['abi']);
+  });
+});

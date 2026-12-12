@@ -31,7 +31,9 @@ import {
   type SubmoduleSplit,
 } from '../analysis/index.js';
 import type { ContractDesignerOutput } from '../agents/index.js';
+import { applyOfflineVerifyFlag } from '../languages/registry.js';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
+import type { ContractMode } from '../spec/schema.js';
 import type { ScaffoldResult } from '../languages/types.js';
 import { buildDiagnosticPack, createCommandGate, GateRunner, bindGate } from '../verification/index.js';
 import { computeCacheSeedKey, hashLockfiles } from '../workspace/index.js';
@@ -118,9 +120,72 @@ function orderUnitsTopologically(units: readonly ProposedUnit[]): ProposedUnit[]
 }
 
 /**
+ * Select the minimal subset of compilation units that genuinely require Stage 2
+ * `contract-designer` boundary skeletons.
+ *
+ * Under v3.1 default (`contractMode: 'minimal'`), speculative upfront multi-unit
+ * skeletons are eliminated: `contract-designer` is invoked ONLY for:
+ *   1. External mandated ABI units (`externalContract` + `isPublicBoundary`), OR
+ *   2. Units participating in an irreducible cross-unit cycle (`cycleBreaks` or
+ *      cross-unit file SCCs that Stage 1 could not make acyclic).
+ *
+ * Under `contractMode: 'always'`, all units run `contract-designer` unless
+ * `shouldSkipContracts` holds for a trivial single-unit acyclic plan.
+ */
+export function selectStage2ContractUnits(
+  proposal: ArchitectureProposal,
+  fileSccs: readonly (readonly string[])[],
+  options: {
+    readonly contractMode?: ContractMode;
+    readonly skipContractsForTrivial?: boolean;
+    readonly fileCount?: number;
+  } = {},
+): ProposedUnit[] {
+  const mode = options.contractMode ?? 'minimal';
+  const skipTrivial = options.skipContractsForTrivial ?? true;
+  const fileCount =
+    options.fileCount
+    ?? new Set(proposal.units.flatMap((u) => u.sourceFiles.map((f) => normalizeSourcePath(f)))).size;
+
+  if (mode === 'always') {
+    if (shouldSkipContracts(proposal, fileCount, fileSccs.length, skipTrivial)) {
+      return [];
+    }
+    return orderUnitsTopologically(proposal.units);
+  }
+
+  // Build file -> unit map to detect irreducible cross-unit SCCs
+  const ownerOf = new Map<string, string>();
+  for (const unit of proposal.units) {
+    for (const file of unit.sourceFiles) {
+      ownerOf.set(normalizeSourcePath(file), unit.id);
+    }
+  }
+
+  const crossUnitCycleIds = new Set<string>();
+  for (const cb of proposal.cycleBreaks ?? []) {
+    crossUnitCycleIds.add(cb.fromUnit);
+    crossUnitCycleIds.add(cb.toUnit);
+  }
+  for (const scc of fileSccs) {
+    const touchedUnits = new Set(
+      scc.map((f) => ownerOf.get(normalizeSourcePath(f))).filter((u): u is string => Boolean(u)),
+    );
+    if (touchedUnits.size > 1) {
+      for (const uid of touchedUnits) crossUnitCycleIds.add(uid);
+    }
+  }
+
+  const required = proposal.units.filter(
+    (u) => Boolean(u.externalContract && u.isPublicBoundary) || crossUnitCycleIds.has(u.id),
+  );
+  return orderUnitsTopologically(required);
+}
+
+/**
  * Determine whether `contract-designer` can be auto-skipped in Stage 2:
- * ONLY when `spec.pipeline.skipContractsForTrivial` is true AND plan is small,
- * single-unit, acyclic, with no external API/ABI contract.
+ * true when no units require contract skeletons (e.g. trivial single-unit
+ * acyclic plans or v3.1 minimal mode with no external ABI / cross-unit cycles).
  */
 export function shouldSkipContracts(
   proposal: ArchitectureProposal,
@@ -375,26 +440,34 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     }
   }
 
-  // 2. Contract-designer DAG (parallel across independent units, up to spec.agents.concurrency)
-  skippedContracts = shouldSkipContracts(
+  // 2. Contract-designer DAG — v3.1 default skips speculative skeletons and runs
+  //    ONLY for mandated external ABI boundaries or irreducible cross-unit cycles.
+  const contractedUnits = selectStage2ContractUnits(
     ctx.proposal,
-    ctx.sourceIndex.graph.files.length,
-    ctx.sourceIndex.fileSccs.length,
-    ctx.spec.pipeline.skipContractsForTrivial,
+    ctx.sourceIndex.fileSccs,
+    {
+      contractMode: ctx.spec.pipeline.contractMode,
+      skipContractsForTrivial: ctx.spec.pipeline.skipContractsForTrivial,
+      fileCount: ctx.sourceIndex.graph.files.length,
+    },
   );
+  const contractedUnitIds = contractedUnits.map((u) => u.id);
+  skippedContracts = contractedUnits.length === 0;
 
   if (skippedContracts) {
-    ctx.logger.info('Stage 2 auto-skipping contract-designer for trivial single-unit acyclic plan');
+    ctx.logger.info(
+      `Stage 2 skipping speculative contract-designer (contractMode=${ctx.spec.pipeline.contractMode}, 0 units require upfront boundary skeletons)`,
+    );
   } else {
-    const orderedUnits = orderUnitsTopologically(ctx.proposal.units);
+    const orderedUnits = contractedUnits;
     const unitIdSet = new Set(orderedUnits.map((u) => u.id));
     const oversizedSccs = provisionalPlan.oversizedSccs;
     const mergeLock = pLimit(1);
     const maxUnitAttempts = Math.max(3, 1 + ctx.spec.verification.maxUnitRetries);
-    let completedUnits = completedUnitIds.size;
+    let completedUnits = orderedUnits.filter((u) => completedUnitIds.has(u.id)).length;
 
     ctx.logger.info(
-      `Stage 2 launching contract-designer DAG for ${orderedUnits.length} unit(s) (${completedUnits} already done, concurrency=${ctx.spec.agents.concurrency})`,
+      `Stage 2 launching minimal contract-designer DAG for ${orderedUnits.length}/${ctx.proposal.units.length} unit(s): [${contractedUnitIds.join(', ')}] (${completedUnits} already done, concurrency=${ctx.spec.agents.concurrency})`,
     );
 
     const nodes = orderedUnits.map((unit) => {
@@ -474,6 +547,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
                 unitId: unit.id,
                 unit: {
                   architecture: `Unit \`${unit.id}\` (${unit.name}) -> \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}\nSource files: ${unit.sourceFiles.join(', ')}`,
+                  charterMd: ctx.charterMd,
                   patternsMd: ctx.patternsMd,
                 },
                 taskContext: {
@@ -706,7 +780,15 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     skeletonTreeOid = await ctx.gitRepo.writeTreeFromDir(verifyLease.path, ctx.excludeMatcher);
 
     // Verify buildable baseline under offline-verify confinement (with bounded resolver repair)
-    const buildCmd = ctx.spec.target.commands.build;
+    const rawBuildCmd = ctx.spec.target.commands.build;
+    const buildCmd = rawBuildCmd
+      ? applyOfflineVerifyFlag(
+          ctx.spec.target.language,
+          rawBuildCmd,
+          ctx.spec.verification.offlineVerify,
+          ctx.spec.languages,
+        )
+      : undefined;
     if (buildCmd) {
       const maxAttempts = skippedContracts ? 1 : 1 + STAGE2_MAX_BUILD_REPAIR_ROUNDS;
       let lastBuildError = 'unknown error';
@@ -837,6 +919,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
       ctx.promptAssembler.registerUnitPrefix(unit.id, {
         architecture: `Unit \`${unit.id}\` (${unit.name}) at \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}`,
         boundarySkeletons,
+        charterMd: ctx.charterMd,
         patternsMd: ctx.patternsMd,
       });
     }
@@ -852,6 +935,8 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     ...(Object.keys(taskTargetMappings).length > 0 ? { taskTargetMappings } : {}),
     ...(Object.keys(unitFacadeFiles).length > 0 ? { unitFacadeFiles } : {}),
   };
+  const allUnitsContracted =
+    !skippedContracts && contractedUnitIds.length === ctx.proposal.units.length;
   const frozen = freezeExecutablePlan(
     ctx.proposal,
     ctx.sourceIndex.graph,
@@ -860,7 +945,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     {
       maxLinesPerTask: ctx.spec.pipeline.maxLinesPerTask,
       coalesceSmallTasks: ctx.spec.pipeline.coalesceSmallTasks,
-      requireExplicitContractOwnership: !skippedContracts,
+      requireExplicitContractOwnership: allUnitsContracted,
     },
   );
 
@@ -895,6 +980,29 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
       },
     ]);
     ctx.ledger.upsertObligation(generation, ob);
+  }
+
+  // Track intra-unit cycle placeholder obligations when tasks carry deferredCycleDeps
+  // without an upfront Stage 2 skeleton (must be discharged before unit certification).
+  const contractedUnitSet = new Set(contractedUnitIds);
+  for (const task of frozen.plan.tasks) {
+    if (!task.deferredCycleDeps || task.deferredCycleDeps.length === 0) continue;
+    if (contractedUnitSet.has(task.unitId)) continue;
+    for (const deferredPeerId of task.deferredCycleDeps) {
+      const obId = `intra-cycle-stub:${task.unitId}:${task.id}->${deferredPeerId}`;
+      if (ctx.obligationLedger.get(obId)) continue;
+      const seeded = ctx.obligationLedger.seedPlaceholders([
+        {
+          id: obId,
+          subject: `${task.unitId}::${deferredPeerId} (intra-unit cycle stub authored for ${task.id})`,
+          ownerTaskId: deferredPeerId,
+          unitId: task.unitId,
+        },
+      ]);
+      for (const rec of seeded) {
+        ctx.ledger.upsertObligation(generation, rec);
+      }
+    }
   }
 
   // Write frozen plan artifacts & pin plan baseline ref
@@ -949,6 +1057,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     plan: frozen.plan,
     skeletonInventory,
     skippedContracts,
+    contractedUnitIds,
     ...(cacheKey !== undefined ? { cacheKey } : {}),
     cacheSeedPromoted,
   };

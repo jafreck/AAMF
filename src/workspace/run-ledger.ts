@@ -75,6 +75,8 @@ export interface UnitRow {
   readonly packageName?: string;
   readonly targetPath: string;
   readonly status: string;
+  readonly unitVersion: number;
+  readonly unitCommit?: string;
   readonly certCommit?: string;
   readonly certTree?: string;
   readonly cert?: UnitCertificate;
@@ -193,6 +195,8 @@ export interface UpsertUnitInput {
   readonly packageName?: string;
   readonly targetPath: string;
   readonly status: string;
+  readonly unitVersion?: number;
+  readonly unitCommit?: string;
   readonly certCommit?: string;
   readonly certTree?: string;
   readonly cert?: UnitCertificate;
@@ -291,6 +295,8 @@ CREATE TABLE IF NOT EXISTS units (
   package_name TEXT,
   target_path TEXT NOT NULL,
   status TEXT NOT NULL,
+  unit_version INTEGER NOT NULL DEFAULT 0,
+  unit_commit TEXT,
   cert_commit TEXT,
   cert_tree TEXT,
   cert_json TEXT
@@ -643,6 +649,183 @@ export class RunLedger {
              WHERE task_id = ?`,
           )
           .run(commitOid, parsed.generation, parsed.taskId);
+      } else if (parsed.kind === 'unit-publish' && parsed.unitId) {
+        this.db
+          .prepare(
+            `UPDATE tasks
+             SET status = 'integrated', integrated_commit = ?, generation = ?
+             WHERE unit_id = ?`,
+          )
+          .run(commitOid, parsed.generation, parsed.unitId);
+
+        const metaInfo = parsed.unitMeta;
+        if (metaInfo) {
+          const recoveredCert: UnitCertificate = UnitCertificateSchema.parse({
+            unitId: parsed.unitId,
+            generation: parsed.generation,
+            planHash: parsed.planHash,
+            treeOid: parsed.resultTreeOid,
+            commitOid,
+            status: metaInfo.status,
+            unitVersion: metaInfo.unitVersion,
+            dependencyVersions: metaInfo.dependencyVersions,
+            ...(metaInfo.profileFingerprint !== undefined ? { profileFingerprint: metaInfo.profileFingerprint } : {}),
+            evidenceClass: metaInfo.evidenceClass,
+            ...(metaInfo.openAuditDebt && metaInfo.openAuditDebt.length > 0
+              ? { openAuditDebt: metaInfo.openAuditDebt }
+              : {}),
+            prerequisiteContracts: metaInfo.prerequisiteContracts,
+            checks: parsed.gateEvidence,
+            certifiedAt: parsed.timestamp,
+          });
+          const res = this.db
+            .prepare(
+              `UPDATE units
+               SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
+               WHERE unit_id = ?`,
+            )
+            .run(
+              parsed.generation,
+              recoveredCert.status,
+              recoveredCert.unitVersion,
+              commitOid,
+              commitOid,
+              parsed.resultTreeOid,
+              JSON.stringify(recoveredCert),
+              parsed.unitId,
+            );
+          if (res.changes === 0) {
+            this.db
+              .prepare(
+                `INSERT INTO units (unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json)
+                 VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+              )
+              .run(
+                parsed.unitId,
+                parsed.generation,
+                parsed.unitId,
+                recoveredCert.status,
+                recoveredCert.unitVersion,
+                commitOid,
+                commitOid,
+                parsed.resultTreeOid,
+                JSON.stringify(recoveredCert),
+              );
+          }
+
+          for (const debt of metaInfo.openAuditDebt ?? []) {
+            const obId = `audit-debt:${parsed.unitId}:${debt.id}`;
+            this.db
+              .prepare(
+                `INSERT INTO obligations (
+                   obligation_id, kind, subject, owner_task_id, unit_id,
+                   status, evidence_tree, evidence_json, waiver_reason
+                 ) VALUES (?, 'audit-debt', ?, NULL, ?, 'open', NULL, NULL, NULL)
+                 ON CONFLICT(obligation_id) DO NOTHING`,
+              )
+              .run(obId, `${debt.filePath ?? parsed.unitId}: ${debt.message}`, parsed.unitId);
+          }
+        } else {
+          this.db
+            .prepare(
+              `UPDATE units
+               SET unit_commit = ?, generation = ?
+               WHERE unit_id = ?`,
+            )
+            .run(commitOid, parsed.generation, parsed.unitId);
+        }
+      } else if (parsed.kind === 'api-evolution' && parsed.unitId) {
+        const metaInfo = parsed.unitMeta;
+        const existingTargetRow = this.db
+          .prepare(
+            'SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?',
+          )
+          .get(parsed.unitId) as RawRow | undefined;
+        if (existingTargetRow) {
+          const existingTarget = this.mapUnit(existingTargetRow);
+          const nextVer = metaInfo?.unitVersion ?? Math.max(1, existingTarget.unitVersion + 1);
+          if (existingTarget.cert) {
+            const nextCert = UnitCertificateSchema.parse({
+              ...existingTarget.cert,
+              generation: parsed.generation,
+              unitVersion: nextVer,
+              commitOid,
+              treeOid: parsed.resultTreeOid,
+              ...(metaInfo ? { status: metaInfo.status, dependencyVersions: metaInfo.dependencyVersions } : {}),
+              checks: [...existingTarget.cert.checks, ...parsed.gateEvidence],
+              certifiedAt: parsed.timestamp,
+            });
+            this.db
+              .prepare(
+                `UPDATE units
+                 SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
+                 WHERE unit_id = ?`,
+              )
+              .run(
+                parsed.generation,
+                nextCert.status,
+                nextCert.unitVersion,
+                commitOid,
+                commitOid,
+                parsed.resultTreeOid,
+                JSON.stringify(nextCert),
+                parsed.unitId,
+              );
+          } else {
+            this.db
+              .prepare(
+                `UPDATE units SET generation = ?, unit_version = ?, unit_commit = ? WHERE unit_id = ?`,
+              )
+              .run(parsed.generation, nextVer, commitOid, parsed.unitId);
+          }
+        }
+
+        for (const dep of metaInfo?.upgradedDependents ?? []) {
+          const depRow = this.db
+            .prepare(
+              'SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?',
+            )
+            .get(dep.unitId) as RawRow | undefined;
+          if (!depRow) continue;
+          const mapped = this.mapUnit(depRow);
+          if (!mapped.cert) continue;
+          const nextDepCert = UnitCertificateSchema.parse({
+            ...mapped.cert,
+            generation: parsed.generation,
+            ...(dep.coEvolved
+              ? {
+                  unitVersion: dep.unitVersion ?? mapped.cert.unitVersion + 1,
+                  commitOid,
+                  treeOid: parsed.resultTreeOid,
+                }
+              : {}),
+            dependencyVersions: {
+              ...mapped.cert.dependencyVersions,
+              [parsed.unitId]: commitOid,
+            },
+            prerequisiteContracts: {
+              ...mapped.cert.prerequisiteContracts,
+              [parsed.unitId]: parsed.resultTreeOid,
+            },
+            certifiedAt: parsed.timestamp,
+          });
+          this.db
+            .prepare(
+              `UPDATE units
+               SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
+               WHERE unit_id = ?`,
+            )
+            .run(
+              parsed.generation,
+              nextDepCert.status,
+              nextDepCert.unitVersion,
+              nextDepCert.commitOid,
+              nextDepCert.commitOid,
+              nextDepCert.treeOid,
+              JSON.stringify(nextDepCert),
+              dep.unitId,
+            );
+        }
       }
 
       const nextGeneration = Math.max(meta.generation, parsed.generation);
@@ -655,17 +838,22 @@ export class RunLedger {
   // ─── Units, Tasks & Attempts ──────────────────────────────────────────────
 
   upsertUnit(expectedGeneration: number, input: UpsertUnitInput): void {
-    const certJson = input.cert ? JSON.stringify(UnitCertificateSchema.parse(input.cert)) : null;
+    const parsedCert = input.cert ? UnitCertificateSchema.parse(input.cert) : undefined;
+    const certJson = parsedCert ? JSON.stringify(parsedCert) : null;
+    const unitVersion = input.unitVersion ?? parsedCert?.unitVersion ?? 0;
+    const unitCommit = input.unitCommit ?? input.certCommit ?? parsedCert?.commitOid ?? null;
     this.withImmediateTx(expectedGeneration, () => {
       this.db
         .prepare(
-          `INSERT INTO units (unit_id, generation, package_name, target_path, status, cert_commit, cert_tree, cert_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO units (unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(unit_id) DO UPDATE SET
              generation = excluded.generation,
              package_name = excluded.package_name,
              target_path = excluded.target_path,
              status = excluded.status,
+             unit_version = excluded.unit_version,
+             unit_commit = excluded.unit_commit,
              cert_commit = excluded.cert_commit,
              cert_tree = excluded.cert_tree,
              cert_json = excluded.cert_json`,
@@ -676,6 +864,8 @@ export class RunLedger {
           input.packageName ?? null,
           input.targetPath,
           input.status,
+          unitVersion,
+          unitCommit,
           input.certCommit ?? null,
           input.certTree ?? null,
           certJson,
@@ -685,15 +875,19 @@ export class RunLedger {
 
   recordUnitCertificate(expectedGeneration: number, cert: UnitCertificate): void {
     const parsed = UnitCertificateSchema.parse(cert);
+    const unitStatus = parsed.status;
     this.withImmediateTx(expectedGeneration, () => {
       const res = this.db
         .prepare(
           `UPDATE units
-           SET generation = ?, status = 'certified', cert_commit = ?, cert_tree = ?, cert_json = ?
+           SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
            WHERE unit_id = ?`,
         )
         .run(
           expectedGeneration,
+          unitStatus,
+          parsed.unitVersion,
+          parsed.commitOid,
           parsed.commitOid,
           parsed.treeOid,
           JSON.stringify(parsed),
@@ -702,18 +896,60 @@ export class RunLedger {
       if (res.changes === 0) {
         this.db
           .prepare(
-            `INSERT INTO units (unit_id, generation, package_name, target_path, status, cert_commit, cert_tree, cert_json)
-             VALUES (?, ?, NULL, ?, 'certified', ?, ?, ?)`,
+            `INSERT INTO units (unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json)
+             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             parsed.unitId,
             expectedGeneration,
             parsed.unitId,
+            unitStatus,
+            parsed.unitVersion,
+            parsed.commitOid,
             parsed.commitOid,
             parsed.treeOid,
             JSON.stringify(parsed),
           );
       }
+    });
+  }
+
+  /**
+   * Atomically upgrade an existing unit's `UnitCertificate` (e.g., binding an
+   * upstream unit's evolved `U@v(N+1)` commit OID into `dependencyVersions`).
+   */
+  upgradeUnitCertificate(
+    expectedGeneration: number,
+    unitId: string,
+    updater: (existing: UnitCertificate) => UnitCertificate,
+  ): UnitCertificate | undefined {
+    return this.withImmediateTx(expectedGeneration, () => {
+      const row = this.db
+        .prepare(
+          'SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?',
+        )
+        .get(unitId) as RawRow | undefined;
+      if (!row) return undefined;
+      const existing = this.mapUnit(row);
+      if (!existing.cert) return undefined;
+      const next = UnitCertificateSchema.parse(updater(existing.cert));
+      this.db
+        .prepare(
+          `UPDATE units
+           SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
+           WHERE unit_id = ?`,
+        )
+        .run(
+          expectedGeneration,
+          next.status,
+          next.unitVersion,
+          next.commitOid,
+          next.commitOid,
+          next.treeOid,
+          JSON.stringify(next),
+          unitId,
+        );
+      return next;
     });
   }
 
@@ -836,6 +1072,12 @@ export class RunLedger {
     });
   }
 
+  deleteObligation(expectedGeneration: number, obligationId: string): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db.prepare('DELETE FROM obligations WHERE obligation_id = ?').run(obligationId);
+    });
+  }
+
   recordGateResult(expectedGeneration: number, input: RecordGateResultInput): void {
     this.withImmediateTx(expectedGeneration, () => {
       const createdAt = input.createdAt ?? new Date().toISOString();
@@ -947,19 +1189,28 @@ export class RunLedger {
       const allUnits = this.db.prepare('SELECT unit_id FROM units').all() as RawRow[];
       const resetUnitStmt = this.db.prepare(
         `UPDATE units
-         SET generation = ?, status = 'pending', cert_commit = NULL, cert_tree = NULL, cert_json = NULL
+         SET generation = ?, status = 'pending', unit_version = 0, unit_commit = NULL, cert_commit = NULL, cert_tree = NULL, cert_json = NULL
          WHERE unit_id = ?`,
       );
       const restoreUnitStmt = this.db.prepare(
         `UPDATE units
-         SET generation = ?, status = 'certified', cert_commit = ?, cert_tree = ?, cert_json = ?
+         SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
          WHERE unit_id = ?`,
       );
       for (const row of allUnits) {
         const unitId = str(row['unit_id']);
         const cert = preservedUnits.get(unitId);
         if (cert) {
-          restoreUnitStmt.run(nextGeneration, cert.commitOid, cert.treeOid, JSON.stringify(cert), unitId);
+          restoreUnitStmt.run(
+            nextGeneration,
+            cert.status,
+            cert.unitVersion,
+            cert.commitOid,
+            cert.commitOid,
+            cert.treeOid,
+            JSON.stringify(cert),
+            unitId,
+          );
         } else {
           resetUnitStmt.run(nextGeneration, unitId);
         }
@@ -1013,14 +1264,14 @@ export class RunLedger {
 
   listUnits(): UnitRow[] {
     const rows = this.db
-      .prepare('SELECT unit_id, generation, package_name, target_path, status, cert_commit, cert_tree, cert_json FROM units ORDER BY unit_id ASC')
+      .prepare('SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units ORDER BY unit_id ASC')
       .all() as RawRow[];
     return rows.map((row) => this.mapUnit(row));
   }
 
   getUnit(unitId: string): UnitRow | undefined {
     const row = this.db
-      .prepare('SELECT unit_id, generation, package_name, target_path, status, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?')
+      .prepare('SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?')
       .get(unitId) as RawRow | undefined;
     return row ? this.mapUnit(row) : undefined;
   }
@@ -1342,6 +1593,7 @@ export class RunLedger {
 
   private mapUnit(row: RawRow): UnitRow {
     const packageName = optStr(row['package_name']);
+    const unitCommit = optStr(row['unit_commit']);
     const certCommit = optStr(row['cert_commit']);
     const certTree = optStr(row['cert_tree']);
     const certRaw = optStr(row['cert_json']);
@@ -1351,6 +1603,8 @@ export class RunLedger {
       ...(packageName !== undefined ? { packageName } : {}),
       targetPath: str(row['target_path']),
       status: str(row['status']),
+      unitVersion: num(row['unit_version'] ?? 0),
+      ...(unitCommit !== undefined ? { unitCommit } : {}),
       ...(certCommit !== undefined ? { certCommit } : {}),
       ...(certTree !== undefined ? { certTree } : {}),
       ...(certRaw !== undefined ? { cert: UnitCertificateSchema.parse(parseJson<unknown>(certRaw)) } : {}),

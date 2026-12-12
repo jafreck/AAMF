@@ -52,7 +52,7 @@ export interface BaselineIntegrityResult {
 
 export interface VerifyTargetOptions {
   readonly treeOid: string;
-  readonly mode?: 'full' | 'unit';
+  readonly mode?: 'full' | 'unit' | 'slice';
   readonly unitId?: string;
   readonly sourceRoot?: string;
   readonly includePolicy?: boolean;
@@ -195,8 +195,13 @@ export class OracleRunner {
     const resolvedTarget = resolve(targetDir);
     const resolvedBaseline = resolve(baselineDir);
     const mode = opts.mode ?? 'full';
-    const tier = mode === 'unit' ? 2 : 3;
-    const gateName = mode === 'unit' ? `oracle-unit:${opts.unitId ?? 'default'}` : 'oracle-verify';
+    const tier = mode === 'unit' || mode === 'slice' ? 2 : 3;
+    const gateName =
+      mode === 'slice'
+        ? `oracle-slice:${opts.unitId ?? 'default'}`
+        : mode === 'unit'
+          ? `oracle-unit:${opts.unitId ?? 'default'}`
+          : 'oracle-verify';
 
     let baselineManifestHash: string | undefined;
     if (opts.requireBaselineManifest ?? true) {
@@ -216,7 +221,15 @@ export class OracleRunner {
     }
 
     const commands: Array<{ label: string; command: string }> = [];
-    if (mode === 'unit') {
+    if (mode === 'slice') {
+      const sliceCmd = opts.unitId ? this.oracle.sliceCommands?.[opts.unitId] : undefined;
+      if (sliceCmd) {
+        if (opts.unitId && !isShellSafePackageName(opts.unitId)) {
+          return { gateName, tier, passed: false, treeOid: opts.treeOid, durationMs: Date.now() - start, findings: [{ id: `${gateName}:unsafe-unit-id`, severity: 'critical', category: 'oracle-config-error', message: `Unsafe unitId '${opts.unitId}' for oracle slice command` }] };
+        }
+        commands.push({ label: 'slice', command: sliceCmd.replaceAll('{unit}', opts.unitId!) });
+      }
+    } else if (mode === 'unit') {
       if (this.oracle.unitCommand) {
         if (opts.unitId && !isShellSafePackageName(opts.unitId)) {
           return { gateName, tier, passed: false, treeOid: opts.treeOid, durationMs: Date.now() - start, findings: [{ id: `${gateName}:unsafe-unit-id`, severity: 'critical', category: 'oracle-config-error', message: `Unsafe unitId '${opts.unitId}' for oracle unit command` }] };
@@ -355,6 +368,8 @@ export interface AssuranceLevelInput {
   readonly obligationClosure: ClosureReport;
   readonly operatorOraclePassed?: boolean;
   readonly synthesizedOracleVerified?: boolean;
+  /** Number of provisional units with unwaived open audit debt. */
+  readonly openAuditDebtUnits?: readonly string[];
 }
 
 export interface AssuranceLevelExplanation {
@@ -369,17 +384,42 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   if (input.obligationClosure.unverified > 0) reasons.push(`${input.obligationClosure.unverified} obligation(s) remain explicitly unverified`);
 
   const finalResults = input.gateResults.filter((r) => r.treeOid === input.finalTreeOid);
-  const failedOnFinal = finalResults.filter((r) => !r.passed);
-  if (failedOnFinal.length > 0) reasons.push(`failed gate(s) on final tree: ${failedOnFinal.map((g) => g.gateName).join(', ')}`);
-
-  const hasPassingKind = (kind: string): boolean => finalResults.some((r) => r.passed && r.evidence?.['gateKind'] === kind && !r.deferred);
-  if (!hasPassingKind('test')) reasons.push('no passing executable test gate bound to finalTreeOid');
-  if (!hasPassingKind('semantic-audit')) reasons.push('no passing semantic audit gate bound to finalTreeOid');
-  if (reasons.length > 0) return { level: 'unverified', reasons };
-
+  const hasPassingKind = (kind: string): boolean =>
+    finalResults.some((r) => r.passed && r.evidence?.['gateKind'] === kind && !r.deferred);
   const operatorOracleOnFinal =
     input.operatorOraclePassed === true
     || finalResults.some((r) => r.passed && r.evidence?.['gateKind'] === 'oracle' && r.evidence?.['oracleSource'] !== 'synthesized');
+
+  const debtUnits = input.openAuditDebtUnits ?? [];
+  const debtSettled = debtUnits.length === 0 || operatorOracleOnFinal;
+
+  // Deterministic failures on finalTreeOid always fail assurance. A contested
+  // Stage 3 semantic-audit gate on a provisional unit whose audit-debt was
+  // empirically discharged by the differential oracle or explicitly waived
+  // does not poison assurance once a passing Stage 4 semantic-audit exists.
+  const failedOnFinal = finalResults.filter((r) => {
+    if (r.passed) return false;
+    if (r.evidence?.['gateKind'] === 'semantic-audit' && debtSettled && hasPassingKind('semantic-audit')) {
+      return false;
+    }
+    return true;
+  });
+  if (failedOnFinal.length > 0) reasons.push(`failed gate(s) on final tree: ${failedOnFinal.map((g) => g.gateName).join(', ')}`);
+
+  if (!hasPassingKind('test')) reasons.push('no passing executable test gate bound to finalTreeOid');
+  if (!hasPassingKind('semantic-audit')) reasons.push('no passing semantic audit gate bound to finalTreeOid');
+
+  // Three-state unit certification gating: provisional units with open unwaived
+  // audit debt prevent Stage 4 from claiming verified/built-and-audited unless
+  // the full differential oracle passes (or the operator explicitly waived debt).
+  if (debtUnits.length > 0 && !operatorOracleOnFinal) {
+    reasons.push(
+      `${debtUnits.length} provisional unit(s) carry unwaived open audit debt without a passing differential oracle: ${debtUnits.join(', ')}`,
+    );
+  }
+
+  if (reasons.length > 0) return { level: 'unverified', reasons };
+
   if (operatorOracleOnFinal) return { level: 'differentially-verified', reasons: ['operator differential/golden oracle, tests, and semantic audit passed on exact final tree'] };
   if (input.synthesizedOracleVerified === true) return { level: 'synthesized-oracle-verified', reasons: ['integrity-checked synthesized oracle, tests, and semantic audit passed on exact final tree'] };
   return { level: 'built-and-audited', reasons: ['tests and semantic audit passed on exact final tree (no differential oracle)'] };

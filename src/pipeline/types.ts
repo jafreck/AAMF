@@ -9,6 +9,7 @@ import { copyFile, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import type {
   ArchitectureProposal,
+  ProposalBoundaryReview,
   SkeletonInventory,
   SourceIndexResult,
   SourceIndexService,
@@ -23,18 +24,19 @@ import type {
 import type { LanguagePack } from '../languages/types.js';
 import type { Logger } from '../logging/logger.js';
 import type { V2ObservabilityReport, V2ProgressReporter } from '../observability/index.js';
-import type {
-  AssuranceLevel,
-  AuthoredDelta,
-  CompilationUnitSpec,
-  DeclarativeWiringDelta,
-  FrozenPlan,
-  GateResult,
-  MigrationSpec,
-  PromotionReceipt,
-  SandboxExecutor,
-  SourceAsset,
-  UnitCertificate,
+import {
+  resolveSourceAssetRole,
+  type AssuranceLevel,
+  type AuthoredDelta,
+  type CompilationUnitSpec,
+  type DeclarativeWiringDelta,
+  type FrozenPlan,
+  type GateResult,
+  type MigrationSpec,
+  type PromotionReceipt,
+  type SandboxExecutor,
+  type SourceAsset,
+  type UnitCertificate,
 } from '../spec/index.js';
 import type { ObligationLedger, OracleRunner } from '../verification/index.js';
 import type {
@@ -87,6 +89,8 @@ export interface Stage1Output {
   readonly safePointTree: string;
   readonly proposal: ArchitectureProposal;
   readonly patternsMd: string;
+  readonly charterMd: string;
+  readonly boundaryReview?: ProposalBoundaryReview;
   readonly repairRounds: number;
   readonly unitCount: number;
 }
@@ -97,6 +101,7 @@ export interface Stage2Output {
   readonly plan: FrozenPlan;
   readonly skeletonInventory: SkeletonInventory;
   readonly skippedContracts: boolean;
+  readonly contractedUnitIds: readonly string[];
   readonly cacheKey?: string;
   readonly cacheSeedPromoted: boolean;
 }
@@ -168,6 +173,8 @@ export interface PipelineContext {
   proposal?: ArchitectureProposal;
   architectOutput?: ArchitectOutput;
   patternsMd?: string;
+  charterMd?: string;
+  boundaryReview?: ProposalBoundaryReview;
   frozenPlan?: FrozenPlan;
   skeletonInventory?: SkeletonInventory;
   cacheKey?: string;
@@ -370,10 +377,11 @@ export async function applyDeclarativeWiring(
 }
 
 /**
- * Materialize declared `spec.source.assets` entries with `kind === 'asset'` and
- * an explicit safe relative `targetPath` from `sourceRoot` into `targetDir`.
- * Existing files in `targetDir` are preserved. Returns relative POSIX paths
- * copied into `targetDir`.
+ * Materialize declared `spec.source.assets` entries whose resolved asset role
+ * is `'deliverable'` and that specify a safe relative `targetPath`, copying
+ * from `sourceRoot` into `targetDir`. Never copies `fixture`, `schema`, or
+ * `reference` assets (such as `test/` or `parse.y`). Existing files in
+ * `targetDir` are preserved. Returns relative POSIX paths copied into `targetDir`.
  */
 export async function materializeDeclaredAssets(
   sourceRoot: string,
@@ -386,7 +394,7 @@ export async function materializeDeclaredAssets(
   const absTargetRoot = resolve(targetDir);
 
   for (const asset of assets) {
-    if (asset.kind !== 'asset' || !asset.targetPath) continue;
+    if (resolveSourceAssetRole(asset) !== 'deliverable' || !asset.targetPath) continue;
     const srcRel = asset.path.replaceAll('\\', '/').replace(/^\.\//, '');
     const dstRel = asset.targetPath.replaceAll('\\', '/').replace(/^\.\//, '');
     if (
@@ -451,7 +459,7 @@ export function auditorOutputToGateResult(
     readonly summary: string;
     readonly coverage: { readonly checkedFiles: readonly string[]; readonly checkedSymbols: readonly string[] };
     readonly findings: readonly GateResult['findings'][number][];
-    readonly contractAmendment?: unknown;
+    readonly apiChangeRequest?: unknown;
   },
 ): GateResult {
   return {
@@ -467,7 +475,7 @@ export function auditorOutputToGateResult(
       summary: output.summary,
       checkedFiles: [...output.coverage.checkedFiles],
       checkedSymbols: [...output.coverage.checkedSymbols],
-      ...(output.contractAmendment !== undefined ? { contractAmendment: output.contractAmendment } : {}),
+      ...(output.apiChangeRequest !== undefined ? { apiChangeRequest: output.apiChangeRequest } : {}),
     },
   };
 }

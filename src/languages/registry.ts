@@ -65,6 +65,41 @@ export function relaxDeadCodeLintCommand(
   return pack.relaxDeadCodeLintCommand?.(command);
 }
 
+function appendOfflineToCargoSegment(segment: string): string {
+  if (/(?:^|\s)--offline(?:\s|$)/.test(segment)) return segment;
+  // Match optional leading env assignments (e.g. `RUSTFLAGS="-D warnings" cargo test ...`)
+  const cargoMatch = /^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(cargo\s+(?:build|test|clippy|check)\b.*)$/.exec(segment);
+  if (!cargoMatch) return segment;
+  const prefix = cargoMatch[1]!;
+  const cargoCmd = cargoMatch[2]!;
+  const sepIdx = cargoCmd.indexOf(' -- ');
+  if (sepIdx >= 0) {
+    return `${prefix}${cargoCmd.slice(0, sepIdx)} --offline${cargoCmd.slice(sepIdx)}`;
+  }
+  return `${prefix}${cargoCmd} --offline`;
+}
+
+/**
+ * Append `--offline` to every Cargo `build|test|clippy|check` segment in a
+ * verification command (handling leading env assignments, `--` passthrough args,
+ * and `&&` / `||` / `;` chains) when offline verification is active.
+ */
+export function applyOfflineVerifyFlag(
+  targetLanguage: string,
+  command: string,
+  offlineVerify: boolean,
+  customPacks?: LanguagePackOverrides,
+): string {
+  if (!offlineVerify) return command;
+  const pack = resolveLanguageMetadata(targetLanguage, customPacks);
+  if (pack.id !== 'rust') return command;
+  // Split on shell command separators while keeping separators intact
+  const parts = command.split(/(\s*(?:&&|\|\||;)\s*)/);
+  return parts
+    .map((part, idx) => (idx % 2 === 0 ? appendOfflineToCargoSegment(part) : part))
+    .join('');
+}
+
 /**
  * Dispatch the target Language Pack's unit-scoped lint derivation hook.
  */

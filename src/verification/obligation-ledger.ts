@@ -48,7 +48,15 @@ export interface ObligationLedgerOptions {
 
 function matchesWaiverScope(waiver: OperatorWaiver, rec: ObligationRecord): boolean {
   const s = waiver.scope.trim();
-  return s === '*' || s === rec.id || s === rec.subject || s === `${rec.kind}:${rec.subject}` || s === `${rec.kind}:${rec.id}` || s === `${rec.kind}:*`;
+  return (
+    s === '*'
+    || s === rec.id
+    || s === rec.subject
+    || s === `${rec.kind}:${rec.subject}`
+    || s === `${rec.kind}:${rec.id}`
+    || (rec.unitId !== undefined && s === `${rec.kind}:${rec.unitId}`)
+    || s === `${rec.kind}:*`
+  );
 }
 
 /** Authoritative lifecycle manager for `ObligationRecord` entries. */
@@ -115,6 +123,17 @@ export class ObligationLedger {
     const trimmed = evidenceTreeOid.trim();
     if (!trimmed) throw new Error(`Cannot discharge obligation '${id}': concrete evidenceTreeOid is required`);
     return this.put({ ...this.baseFields(existing), status: 'discharged', evidenceTreeOid: trimmed, ...(evidence !== undefined ? { evidence } : {}) });
+  }
+
+  /** Reopen an obligation back to `'open'` (e.g., when a unit is invalidated during surgical retry). */
+  reopen(id: string): ObligationRecord {
+    const existing = this.requireRecord(id);
+    return this.put({ ...this.baseFields(existing), status: 'open' });
+  }
+
+  /** Remove a specific obligation by ID (e.g., retiring invalidated unit audit-debt before re-running Stage 3). */
+  remove(id: string): boolean {
+    return this.records.delete(id);
   }
 
   /** Explicitly mark unavailable build profiles/platforms as `'unverified'` (never silently passed). */

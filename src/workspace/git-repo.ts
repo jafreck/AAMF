@@ -19,6 +19,7 @@ import {
   type GateResult,
   type PromotionKind,
   type PromotionReceipt,
+  type ReceiptUnitMetadata,
   type SafePointKind,
   type SafePointRecord,
   type UnitCertificate,
@@ -137,6 +138,7 @@ export interface PromoteRequest {
   readonly authoredDelta?: AuthoredDelta;
   readonly wiringPaths?: readonly string[];
   readonly gateEvidence?: readonly GateResult[];
+  readonly unitMeta?: ReceiptUnitMetadata;
   readonly subject?: string;
   readonly onProject?: (ctx: {
     readonly commitOid: string;
@@ -247,6 +249,16 @@ export class GitWorkspaceRepo {
 
   unitCertRef(unitId: string): string {
     return `refs/aamf/runs/${this.runId}/certs/${unitId}`;
+  }
+
+  /** Authoritative latest ref for compilation unit `unitId` (`refs/aamf/runs/<runId>/units/<unitId>`). */
+  unitRef(unitId: string): string {
+    return `refs/aamf/runs/${this.runId}/units/${sanitizeRefSegment(unitId)}`;
+  }
+
+  /** Immutable versioned ref for compilation unit `unitId` (`U@v1`, `U@v2`, ...). */
+  unitVersionRef(unitId: string, version: number): string {
+    return `refs/aamf/runs/${this.runId}/unit-versions/${sanitizeRefSegment(unitId)}/v${version}`;
   }
 
   baselineRef(name: string): string {
@@ -409,6 +421,7 @@ export class GitWorkspaceRepo {
       authoredDelta: request.authoredDelta ?? { added: [], modified: [], deleted: [] },
       wiringPaths: [...(request.wiringPaths ?? [])],
       gateEvidence: [...(request.gateEvidence ?? [])],
+      ...(request.unitMeta !== undefined ? { unitMeta: request.unitMeta } : {}),
       timestamp,
     });
 
@@ -580,6 +593,24 @@ export class GitWorkspaceRepo {
       }
 
       ledger.replayCommittedReceipt(receipt, commitOid);
+
+      // Reconcile per-unit & cert Git refs from replayed unit-publish / api-evolution receipts
+      if (
+        (receipt.kind === 'unit-publish' || receipt.kind === 'api-evolution')
+        && receipt.unitId
+      ) {
+        const ver = receipt.unitMeta?.unitVersion ?? Math.max(1, ledger.getUnit(receipt.unitId)?.unitVersion ?? 1);
+        await this.updateUnitRef(receipt.unitId, commitOid, ver);
+        await this.runGit(['update-ref', this.unitCertRef(receipt.unitId), commitOid]);
+        for (const dep of receipt.unitMeta?.upgradedDependents ?? []) {
+          if (dep.coEvolved) {
+            const depVer = dep.unitVersion ?? Math.max(1, ledger.getUnit(dep.unitId)?.unitVersion ?? 1);
+            await this.updateUnitRef(dep.unitId, commitOid, depVer);
+            await this.runGit(['update-ref', this.unitCertRef(dep.unitId), commitOid]);
+          }
+        }
+      }
+
       replayedCommits.push(commitOid);
       prevCommit = commitOid;
     }
@@ -630,12 +661,50 @@ export class GitWorkspaceRepo {
     return record;
   }
 
+  async getUnitTip(unitId: string): Promise<string | undefined> {
+    return this.getRef(this.unitRef(unitId));
+  }
+
+  /**
+   * Update authoritative unit ref (`refs/aamf/runs/<runId>/units/<unitId>`)
+   * and versioned snapshot ref (`unit-versions/<unitId>/v<version>`).
+   * When `expectedOldOid` is supplied, performs atomic Git CAS.
+   */
+  async updateUnitRef(
+    unitId: string,
+    commitOid: string,
+    version: number,
+    expectedOldOid?: string,
+  ): Promise<void> {
+    await this.ensureRepository();
+    if (expectedOldOid !== undefined) {
+      await this.updateRefCas(this.unitRef(unitId), commitOid, expectedOldOid);
+    } else {
+      await this.runGit(['update-ref', this.unitRef(unitId), commitOid]);
+    }
+    await this.runGit(['update-ref', this.unitVersionRef(unitId, version), commitOid]);
+  }
+
+  /**
+   * Create a local checkpoint commit object on a unit's isolated branch
+   * without mutating `integration` or any operator refs.
+   */
+  async createLocalCheckpointCommit(
+    parentCommit: string,
+    treeOid: string,
+    subject: string,
+  ): Promise<string> {
+    await this.ensureRepository();
+    return this.commitTree(treeOid, [parentCommit], `${subject}\n`, new Date().toISOString());
+  }
+
   async recordUnitCertificate(
     ledger: RunLedger,
     input: { readonly generation: number; readonly cert: UnitCertificate },
   ): Promise<void> {
     await this.ensureRepository();
     await this.runGit(['update-ref', this.unitCertRef(input.cert.unitId), input.cert.commitOid]);
+    await this.updateUnitRef(input.cert.unitId, input.cert.commitOid, input.cert.unitVersion);
     ledger.recordUnitCertificate(input.generation, input.cert);
   }
 
@@ -745,6 +814,7 @@ export class GitWorkspaceRepo {
     });
 
     await this.clearAllAttemptRefs();
+    await this.resetUnitAndCertRefsForSafePoint(safePoint.unitCerts);
 
     return {
       generation: nextGeneration,
@@ -752,6 +822,34 @@ export class GitWorkspaceRepo {
       treeOid: promoted.treeOid,
       safePoint,
     };
+  }
+
+  /**
+   * Delete all unit/unit-version/cert refs under this run and restore ONLY the
+   * refs corresponding to `preservedUnitCerts`, preventing stale unit refs from
+   * surviving a safe-point rewind.
+   */
+  private async resetUnitAndCertRefsForSafePoint(
+    preservedUnitCerts: readonly UnitCertificate[],
+  ): Promise<void> {
+    const prefixes = [
+      `refs/aamf/runs/${this.runId}/units`,
+      `refs/aamf/runs/${this.runId}/unit-versions`,
+      `refs/aamf/runs/${this.runId}/certs`,
+    ];
+    for (const prefix of prefixes) {
+      const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
+      if (!raw) continue;
+      for (const ref of raw.split('\n')) {
+        const trimmed = ref.trim();
+        if (!trimmed) continue;
+        await this.runGit(['update-ref', '-d', trimmed]).catch(() => undefined);
+      }
+    }
+    for (const cert of preservedUnitCerts) {
+      await this.runGit(['update-ref', this.unitCertRef(cert.unitId), cert.commitOid]);
+      await this.updateUnitRef(cert.unitId, cert.commitOid, cert.unitVersion);
+    }
   }
 
   // ─── Receipt Inspection ───────────────────────────────────────────────────
@@ -933,6 +1031,24 @@ export class GitWorkspaceRepo {
       results.push({ path, status, oldMode, newMode, oldOid, newOid });
     }
     return results;
+  }
+
+  /** Produce a compact unified diff patch between two Git trees, optionally scoped to `paths`. */
+  async diffTreesPatch(
+    baseTree: string,
+    targetTree: string,
+    paths?: readonly string[],
+    maxChars = 16_000,
+  ): Promise<string> {
+    await this.ensureRepository();
+    if (baseTree === targetTree) return '';
+    const args = ['diff-tree', '-p', '--no-renames', '-U3', baseTree, targetTree];
+    if (paths && paths.length > 0) {
+      args.push('--', ...paths);
+    }
+    const out = await this.runGit(args);
+    if (out.length <= maxChars) return out;
+    return `${out.slice(0, maxChars)}\n... [truncated ${out.length - maxChars} chars]`;
   }
 
   async readBlob(blobOid: string): Promise<string> {

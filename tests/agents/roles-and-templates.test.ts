@@ -163,10 +163,11 @@ describe('v2 roles, templates, and schemas', () => {
         exports: ['pub use codec::decode_frame;'],
         manifestDeps: { crc32fast: '1.4' },
       },
-      contractAmendment: {
-        targetFiles: ['crates/core/src/seams.rs'],
+      apiChangeRequest: {
+        targetUnit: 'core',
+        kind: 'additive',
         reason: 'Need shared registry handle for dynamic lookup',
-        proposedChange: 'Expose weak registry accessor on Api facade',
+        proposedApi: 'Expose weak registry accessor on Api facade',
       },
     });
     expect(implParsed.success).toBe(true);

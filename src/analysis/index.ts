@@ -99,13 +99,33 @@ export {
 
 export {
   buildStage3Flow,
+  classifyUnitExecutionMode,
   computeEffectiveParallelWidth,
   computeTaskPriorities,
+  computeUnitPriorities,
   runStage3Flow,
+  runUnitDagStage3,
   taskNodeId,
+  topologicalOrderOrThrow,
   unitGateNodeId,
   type ParallelWidthReport,
   type Stage3FlowHandlers,
   type Stage3FlowOptions,
   type TaskPriorityInfo,
+  type UnitDagSchedulerOptions,
+  type UnitExecutionMode,
+  type UnitExecutionModeDecision,
+  type UnitPriorityInfo,
 } from './dag-scheduler.js';
+
+export {
+  computePreProposalBoundarySummary,
+  computeProposalBoundaryReview,
+  type CrossUnitCallEdgeSummary,
+  type CrossUnitTypeEdgeSummary,
+  type HeaderConstantHub,
+  type InvertedBoundaryEdge,
+  type PreProposalBoundaryReport,
+  type ProposalBoundaryReview,
+  type UnresolvedMacroCallbackEdge,
+} from './boundary-review.js';

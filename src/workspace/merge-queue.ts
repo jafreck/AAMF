@@ -15,6 +15,9 @@ import type {
   DeclarativeWiringDelta,
   GateResult,
   PromotionReceipt,
+  ReceiptUnitMetadata,
+  SafePointRecord,
+  UnitCertificate,
 } from '../spec/contracts.js';
 import type { LanguagePack } from '../languages/types.js';
 import type { Logger } from '../logging/logger.js';
@@ -194,6 +197,99 @@ export type FacadeRepairResult =
       readonly gateResults: readonly GateResult[];
     };
 
+export interface UnitRebaseVerifyContext {
+  readonly worktreePath: string;
+  readonly treeOid: string;
+  readonly baseCommit: string;
+  readonly authoredDelta: AuthoredDelta;
+  readonly staleUpstreamUnits: readonly string[];
+  readonly upstreamChangelogDiff: string;
+  readonly freshDependencyVersions: Readonly<Record<string, string>>;
+  readonly env: Readonly<Record<string, string>>;
+  readonly cacheDir?: string;
+}
+
+export interface UnitRebaseVerifyResult extends PostWireVerifyResult {
+  /** Optional updated tree OID if a bounded resolver adjusted call sites during rebase. */
+  readonly resolvedTreeOid?: string;
+}
+
+export interface UnitBranchMergeCandidate {
+  readonly generation: number;
+  readonly planHash: string;
+  readonly kind?: 'unit-publish' | 'api-evolution';
+  readonly unitId: string;
+  readonly unitVersion: number;
+  readonly baseCommit: string;
+  readonly authoredTreeOid: string;
+  /** Full write ownership paths for this unit (or `[U, ...brokenDependents]` for co-evolution). */
+  readonly ownedUnitPaths: readonly string[];
+  /** Explicit Dependency Version Vector pinned when this unit branch was forked or last verified. */
+  readonly pinnedDependencyVersions: Readonly<Record<string, string>>;
+  /** Returns the current authoritative upstream unit commit OIDs for all prerequisite units. */
+  readonly getCurrentUpstreamTips: () => Promise<Readonly<Record<string, string>>>;
+  /**
+   * Called OUTSIDE `writerLock` whenever an upstream dependency unit bumped while
+   * this unit was in flight (or when `alwaysVerifyOnRebase` is true and tip moved).
+   */
+  readonly reverifyAfterRebase?: (ctx: UnitRebaseVerifyContext) => Promise<UnitRebaseVerifyResult>;
+  /** Additional unit refs to advance atomically alongside `unitId` (used by co-evolution). */
+  readonly additionalUnitRefUpdates?: readonly { readonly unitId: string; readonly version: number }[];
+  /**
+   * Optional fast (<1ms) invariant validator run inside `writerLock` right before CAS
+   * (e.g., verifying active-dependent set has not grown since empirical verification).
+   */
+  readonly validateUnderWriterLock?: () =>
+    | { readonly ok: true }
+    | { readonly ok: false; readonly retryable?: boolean; readonly reason: string };
+  /**
+   * Optional crash-recovery metadata embedded on the Git promotion receipt so
+   * `reconcile()` replays `unit-publish` / `api-evolution` faithfully.
+   */
+  readonly buildUnitMeta?: (ctx: {
+    readonly dependencyVersions: Readonly<Record<string, string>>;
+    readonly resultTreeOid: string;
+  }) => ReceiptUnitMetadata;
+  /** Optional initial gate results to attach to the promotion receipt alongside any rebase gate results. */
+  readonly initialGateResults?: readonly GateResult[];
+  /**
+   * Optional atomic safe-cut hook executed inside `writerLock` right after promotion
+   * so `safe/cut-N` captures the exact set of certified/provisional units present in
+   * `promoted.treeOid` with zero concurrent unit-cert race.
+   */
+  readonly recordSafeCut?: {
+    readonly nextCutName: () => string;
+    readonly onRecorded?: (safePoint: SafePointRecord) => void;
+  };
+  readonly onProject?: (ctx: {
+    readonly commitOid: string;
+    readonly treeOid: string;
+    readonly receipt: PromotionReceipt;
+    readonly dependencyVersions: Readonly<Record<string, string>>;
+  }) => void;
+  readonly prerequisiteReceipts?: readonly string[];
+  readonly cacheKey?: string;
+  readonly subject?: string;
+}
+
+export type UnitBranchMergeResult =
+  | {
+      readonly status: 'merged';
+      readonly commitOid: string;
+      readonly treeOid: string;
+      readonly receipt: PromotionReceipt;
+      readonly gateResults: readonly GateResult[];
+      readonly dependencyVersions: Readonly<Record<string, string>>;
+      readonly rebasedOnUpstreamEvolution: boolean;
+      readonly rebaseAttempts: number;
+    }
+  | {
+      readonly status: 'rejected';
+      readonly reason: string;
+      readonly gateResults: readonly GateResult[];
+      readonly rebaseAttempts: number;
+    };
+
 export interface MergeQueueMetrics {
   readonly mergeQueueWaitMs: number;
   readonly rebaseRetries: number;
@@ -241,6 +337,113 @@ function toAuthoredDelta(diffs: readonly TreeDiffEntry[]): AuthoredDelta {
     else modified.push(d.path);
   }
   return { added, modified, deleted };
+}
+
+function findStaleUpstreams(
+  pinned: Readonly<Record<string, string>>,
+  current: Readonly<Record<string, string>>,
+): string[] {
+  const stale: string[] = [];
+  for (const [unitId, currentOid] of Object.entries(current)) {
+    const pinnedOid = pinned[unitId];
+    if (pinnedOid !== currentOid) {
+      stale.push(unitId);
+    }
+  }
+  return stale.sort();
+}
+
+/**
+ * Lightweight unit-local CAS merge queue used by Wide-Unit Mode Step B to
+ * merge independent parallel leaf sub-branches onto the unit's local tip
+ * without ever contending on the global integration `MergeQueue`.
+ */
+export class UnitLocalMergeQueue {
+  private readonly gitRepo: GitWorkspaceRepo;
+  private readonly unitId: string;
+  private readonly unitTargetPath: string;
+  private readonly lock = pLimit(1);
+  private currentCommit: string;
+  private currentTreeOid: string;
+
+  constructor(options: {
+    readonly gitRepo: GitWorkspaceRepo;
+    readonly unitId: string;
+    readonly unitTargetPath: string;
+    readonly initialCommit: string;
+    readonly initialTreeOid: string;
+  }) {
+    this.gitRepo = options.gitRepo;
+    this.unitId = options.unitId;
+    this.unitTargetPath = options.unitTargetPath;
+    this.currentCommit = options.initialCommit;
+    this.currentTreeOid = options.initialTreeOid;
+  }
+
+  getTip(): { readonly commitOid: string; readonly treeOid: string } {
+    return { commitOid: this.currentCommit, treeOid: this.currentTreeOid };
+  }
+
+  /**
+   * Compose a leaf sub-branch's delta relative to `baseTreeOid` onto the unit's
+   * local tip atomically (fast CAS lock only — verification runs outside).
+   */
+  async mergeLeafDelta(input: {
+    readonly taskId: string;
+    readonly baseTreeOid: string;
+    readonly leafTreeOid: string;
+    readonly ownedPaths: readonly string[];
+  }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly authoredDelta: AuthoredDelta }> {
+    const diffs = await this.gitRepo.diffTrees(input.baseTreeOid, input.leafTreeOid);
+    for (const d of diffs) {
+      if (d.newMode === '120000' || d.oldMode === '120000') {
+        throw new OwnershipViolationError(input.taskId, [d.path], 'symlinks are prohibited in leaf deltas');
+      }
+      if (!matchesOwnedPath(d.path, this.unitTargetPath)) {
+        throw new OwnershipViolationError(input.taskId, [d.path], `outside unit targetPath "${this.unitTargetPath}"`);
+      }
+      if (input.ownedPaths.length > 0 && !input.ownedPaths.some((p) => matchesOwnedPath(d.path, p))) {
+        throw new OwnershipViolationError(input.taskId, [d.path], 'outside leaf task ownedPaths');
+      }
+    }
+
+    return this.lock(async () => {
+      const tipEntries = await this.gitRepo.readTreeEntries(this.currentTreeOid);
+      const nextEntries = new Map<string, TreeEntry>(tipEntries);
+      for (const d of diffs) {
+        const existing = tipEntries.get(d.path);
+        if (d.status === 'A') {
+          if (existing) {
+            throw new PreimageConflictError(input.taskId, d.path, `file already exists at unit tip`);
+          }
+          nextEntries.set(d.path, { mode: d.newMode, oid: d.newOid });
+        } else if (d.status === 'D') {
+          if (!existing || existing.oid !== d.oldOid || existing.mode !== d.oldMode) {
+            throw new PreimageConflictError(input.taskId, d.path, `preimage mismatch before delete on unit branch`);
+          }
+          nextEntries.delete(d.path);
+        } else {
+          if (!existing || existing.oid !== d.oldOid || existing.mode !== d.oldMode) {
+            throw new PreimageConflictError(input.taskId, d.path, `preimage mismatch before modify on unit branch`);
+          }
+          nextEntries.set(d.path, { mode: d.newMode, oid: d.newOid });
+        }
+      }
+      const nextTreeOid = await this.gitRepo.buildTreeFromEntries(nextEntries);
+      const nextCommitOid = await this.gitRepo.createLocalCheckpointCommit(
+        this.currentCommit,
+        nextTreeOid,
+        `aamf: unit ${this.unitId} leaf ${input.taskId}`,
+      );
+      this.currentCommit = nextCommitOid;
+      this.currentTreeOid = nextTreeOid;
+      return {
+        commitOid: nextCommitOid,
+        treeOid: nextTreeOid,
+        authoredDelta: toAuthoredDelta(diffs),
+      };
+    });
+  }
 }
 
 export class MergeQueue {
@@ -472,18 +675,16 @@ export class MergeQueue {
   }
 
   /**
-   * Exclusive narrow facade repair: acquires the writer lock on the fresh tip,
-   * enforces writes strictly within `allowedFacadePaths`, requires independent
-   * `recheck` to pass (zero self-waiver), and publishes via 4-step CAS.
+   * Narrow facade repair: prepares, edits, and independently rechecks OUTSIDE
+   * `writerLock`, acquiring `writerLock` ONLY for the fast (<50ms) tip check
+   * and 4-step Git CAS promotion. Never blocks concurrent units on LLM/builds.
    */
   async submitFacadeRepair(request: FacadeRepairRequest): Promise<FacadeRepairResult> {
     if (request.allowedFacadePaths.length === 0) {
       throw new OwnershipViolationError(request.repairId, [], 'allowedFacadePaths must be non-empty');
     }
 
-    const waitStart = Date.now();
-    const outcome = await this.writerLock(async () => {
-      this.mergeQueueWaitMs += Date.now() - waitStart;
+    for (let attempt = 1; attempt <= this.maxRebaseAttempts; attempt++) {
       this.assertGenerationCurrent(request.generation, `facade-repair:${request.repairId}`);
 
       const tipCommit = await this.gitRepo.getTipCommit();
@@ -494,6 +695,10 @@ export class MergeQueue {
         cacheKey: request.cacheKey,
       });
 
+      let repairedTreeOid: string;
+      let authoredDelta: AuthoredDelta;
+      let recheckResult: PostWireVerifyResult;
+
       try {
         await request.applyRepair({
           worktreePath: lease.path,
@@ -503,7 +708,7 @@ export class MergeQueue {
           ...(lease.cacheDir !== undefined ? { cacheDir: lease.cacheDir } : {}),
         });
 
-        const repairedTreeOid = await this.gitRepo.writeTreeFromDir(lease.path, this.excludeMatcher);
+        repairedTreeOid = await this.gitRepo.writeTreeFromDir(lease.path, this.excludeMatcher);
         const diffs = await this.gitRepo.diffTrees(tipTreeOid, repairedTreeOid);
 
         // Enforce strict symlink prohibition and facade-path-only containment.
@@ -525,10 +730,10 @@ export class MergeQueue {
           );
         }
 
-        const authoredDelta = toAuthoredDelta(diffs);
+        authoredDelta = toAuthoredDelta(diffs);
 
-        // Mandatory independent recheck (zero self-waiver).
-        const recheckResult = await request.recheck({
+        // Mandatory independent recheck OUTSIDE writerLock (zero self-waiver).
+        recheckResult = await request.recheck({
           worktreePath: lease.path,
           treeOid: repairedTreeOid,
           tipCommit,
@@ -540,45 +745,336 @@ export class MergeQueue {
         if (!recheckResult.passed) {
           this.discardedCandidates += 1;
           return {
-            status: 'rejected' as const,
+            status: 'rejected',
             reason: recheckResult.summary ?? `Facade repair recheck failed for ${request.repairId}`,
             gateResults: recheckResult.gateResults,
           };
         }
-
-        const promoted = await this.gitRepo.promote(this.ledger, {
-          generation: request.generation,
-          planHash: request.planHash,
-          kind: 'repair',
-          taskId: request.repairId,
-          unitId: request.unitId,
-          expectedParentCommit: tipCommit,
-          candidateTreeOid: repairedTreeOid,
-          resultTreeOid: repairedTreeOid,
-          prerequisiteReceipts: request.prerequisiteReceipts,
-          authoredDelta,
-          wiringPaths: [],
-          gateEvidence: recheckResult.gateResults,
-          subject: request.subject ?? `aamf: facade repair ${request.repairId}`,
-        });
-
-        this.facadeRepairCount += 1;
-        return {
-          status: 'merged' as const,
-          commitOid: promoted.commitOid,
-          treeOid: promoted.treeOid,
-          receipt: promoted.receipt,
-          gateResults: recheckResult.gateResults,
-        };
       } finally {
         await lease.release();
       }
-    });
 
-    if (outcome.status === 'merged') {
-      await this.onPublished?.(outcome.receipt);
+      // Fast tip check + Git CAS + SQLite projection ONLY inside writerLock.
+      const waitStart = Date.now();
+      const publishOutcome = await this.writerLock(async () => {
+        this.mergeQueueWaitMs += Date.now() - waitStart;
+        const currentTip = await this.gitRepo.getTipCommit();
+        if (currentTip !== tipCommit) {
+          this.rebaseRetries += 1;
+          this.discardedCandidates += 1;
+          return { retry: true as const };
+        }
+        try {
+          const promoted = await this.gitRepo.promote(this.ledger, {
+            generation: request.generation,
+            planHash: request.planHash,
+            kind: 'repair',
+            taskId: request.repairId,
+            unitId: request.unitId,
+            expectedParentCommit: tipCommit,
+            candidateTreeOid: repairedTreeOid,
+            resultTreeOid: repairedTreeOid,
+            prerequisiteReceipts: request.prerequisiteReceipts,
+            authoredDelta,
+            wiringPaths: [],
+            gateEvidence: recheckResult.gateResults,
+            subject: request.subject ?? `aamf: facade repair ${request.repairId}`,
+          });
+          this.facadeRepairCount += 1;
+          return { retry: false as const, promoted };
+        } catch (err) {
+          if (err instanceof CasConflictError) {
+            this.rebaseRetries += 1;
+            this.discardedCandidates += 1;
+            return { retry: true as const };
+          }
+          throw err;
+        }
+      });
+
+      if (publishOutcome.retry) {
+        continue;
+      }
+
+      await this.onPublished?.(publishOutcome.promoted.receipt);
+      return {
+        status: 'merged',
+        commitOid: publishOutcome.promoted.commitOid,
+        treeOid: publishOutcome.promoted.treeOid,
+        receipt: publishOutcome.promoted.receipt,
+        gateResults: recheckResult.gateResults,
+      };
     }
-    return outcome;
+
+    throw new MaxRebaseAttemptsError(request.repairId, this.maxRebaseAttempts);
+  }
+
+  /**
+   * Publish a unit branch (or API evolution co-evolution branch) onto
+   * `integration` and authoritative unit ref(s) with ZERO TOCTOU window:
+   * - Validates full write ownership within `ownedUnitPaths` (disallowing
+   *   symlinks and root workspace manifests outside `ownedUnitPaths`).
+   * - Checks pinned `dependencyVersions` against current upstream unit tips;
+   *   if any upstream unit evolved while this unit was in flight, rebases
+   *   and runs `reverifyAfterRebase` OUTSIDE `writerLock`.
+   * - Enters `writerLock` ONLY for the <50ms tip + dependency-vector check,
+   *   4-step Git CAS promotion, and unit ref update.
+   */
+  async submitUnitBranch(candidate: UnitBranchMergeCandidate): Promise<UnitBranchMergeResult> {
+    this.assertGenerationCurrent(candidate.generation, `unit-branch:${candidate.unitId}`);
+
+    let workingBaseCommit = candidate.baseCommit;
+    let workingAuthoredTree = candidate.authoredTreeOid;
+    let verifiedDeps: Record<string, string> = { ...candidate.pinnedDependencyVersions };
+    let rebasedOnUpstreamEvolution = false;
+    let allGateResults: GateResult[] = [...(candidate.initialGateResults ?? [])];
+
+    for (let attempt = 1; attempt <= this.maxRebaseAttempts; attempt++) {
+      this.assertGenerationCurrent(candidate.generation, `unit-branch:${candidate.unitId}:a${attempt}`);
+
+      const baseTreeOid = await this.gitRepo.getCommitTree(workingBaseCommit);
+      const diffs = await this.gitRepo.diffTrees(baseTreeOid, workingAuthoredTree);
+      this.validateUnitBranchDiffs(candidate.unitId, diffs, candidate.ownedUnitPaths);
+      let authoredDelta = toAuthoredDelta(diffs);
+
+      const tipCommit = await this.gitRepo.getTipCommit();
+      const tipTreeOid = await this.gitRepo.getCommitTree(tipCommit);
+      const currentUpstreamTips = await candidate.getCurrentUpstreamTips();
+      const staleUpstreams = findStaleUpstreams(verifiedDeps, currentUpstreamTips);
+
+      // Compose unit's owned-path delta onto current integration tip (OUTSIDE writerLock).
+      let resultTreeOid = await this.composeDeltaOntoTip(candidate.unitId, tipTreeOid, diffs);
+
+      // If any upstream unit evolved while this unit was in flight, re-verify on the
+      // rebased tree OUTSIDE writerLock (passing compact upstream API changelog diff).
+      if (staleUpstreams.length > 0) {
+        rebasedOnUpstreamEvolution = true;
+        const changelogDiff = await this.gitRepo.diffTreesPatch(baseTreeOid, tipTreeOid);
+        const freshDeps: Record<string, string> = { ...verifiedDeps, ...currentUpstreamTips };
+
+        if (candidate.reverifyAfterRebase) {
+          const lease = await this.worktreePool.acquire(tipCommit, {
+            cacheSeed: this.languagePack?.cacheSeed,
+            cacheKey: candidate.cacheKey,
+          });
+          try {
+            await this.gitRepo.materializeTreeToDir(resultTreeOid, lease.path);
+            const verifyRes = await candidate.reverifyAfterRebase({
+              worktreePath: lease.path,
+              treeOid: resultTreeOid,
+              baseCommit: tipCommit,
+              authoredDelta,
+              staleUpstreamUnits: staleUpstreams,
+              upstreamChangelogDiff: changelogDiff,
+              freshDependencyVersions: freshDeps,
+              env: lease.env,
+              ...(lease.cacheDir !== undefined ? { cacheDir: lease.cacheDir } : {}),
+            });
+            allGateResults = [...allGateResults, ...verifyRes.gateResults];
+            if (!verifyRes.passed) {
+              this.discardedCandidates += 1;
+              return {
+                status: 'rejected',
+                reason:
+                  verifyRes.summary
+                  ?? `Unit "${candidate.unitId}" failed re-verification after upstream evolution (${staleUpstreams.join(', ')})`,
+                gateResults: allGateResults,
+                rebaseAttempts: attempt - 1,
+              };
+            }
+            if (verifyRes.resolvedTreeOid && verifyRes.resolvedTreeOid !== resultTreeOid) {
+              const resolvedDiffs = await this.gitRepo.diffTrees(tipTreeOid, verifyRes.resolvedTreeOid);
+              this.validateUnitBranchDiffs(candidate.unitId, resolvedDiffs, candidate.ownedUnitPaths);
+              resultTreeOid = verifyRes.resolvedTreeOid;
+              authoredDelta = toAuthoredDelta(resolvedDiffs);
+            }
+          } finally {
+            await lease.release();
+          }
+        }
+
+        workingBaseCommit = tipCommit;
+        workingAuthoredTree = resultTreeOid;
+        verifiedDeps = freshDeps;
+      }
+
+      // Fast tip + dependency-vector check + Git CAS + SQLite projection ONLY inside writerLock.
+      const waitStart = Date.now();
+      const publishOutcome = await this.writerLock(async () => {
+        this.mergeQueueWaitMs += Date.now() - waitStart;
+
+        const currentTip = await this.gitRepo.getTipCommit();
+        if (currentTip !== tipCommit) {
+          this.rebaseRetries += 1;
+          this.discardedCandidates += 1;
+          return { retry: true as const };
+        }
+        const liveUpstreams = await candidate.getCurrentUpstreamTips();
+        if (findStaleUpstreams(verifiedDeps, liveUpstreams).length > 0) {
+          this.rebaseRetries += 1;
+          this.discardedCandidates += 1;
+          return { retry: true as const };
+        }
+        if (candidate.validateUnderWriterLock) {
+          const check = candidate.validateUnderWriterLock();
+          if (!check.ok) {
+            this.discardedCandidates += 1;
+            if (check.retryable) {
+              this.rebaseRetries += 1;
+              return { retry: true as const };
+            }
+            return { retry: false as const, rejectedReason: check.reason };
+          }
+        }
+
+        try {
+          const kind = candidate.kind ?? 'unit-publish';
+          const unitMeta = candidate.buildUnitMeta?.({
+            dependencyVersions: verifiedDeps,
+            resultTreeOid,
+          });
+          const promoted = await this.gitRepo.promote(this.ledger, {
+            generation: candidate.generation,
+            planHash: candidate.planHash,
+            kind,
+            unitId: candidate.unitId,
+            expectedParentCommit: tipCommit,
+            candidateTreeOid: workingAuthoredTree,
+            resultTreeOid,
+            prerequisiteReceipts: candidate.prerequisiteReceipts,
+            authoredDelta,
+            wiringPaths: [],
+            gateEvidence: allGateResults,
+            ...(unitMeta !== undefined ? { unitMeta } : {}),
+            subject: candidate.subject ?? `aamf: ${kind} ${candidate.unitId}@v${candidate.unitVersion}`,
+            onProject: candidate.onProject
+              ? ({ commitOid, treeOid, receipt }) =>
+                  candidate.onProject?.({
+                    commitOid,
+                    treeOid,
+                    receipt,
+                    dependencyVersions: verifiedDeps,
+                  })
+              : undefined,
+          });
+
+          await this.gitRepo.updateUnitRef(
+            candidate.unitId,
+            promoted.commitOid,
+            candidate.unitVersion,
+          );
+          const updatedTargetCert = this.ledger.getUnit(candidate.unitId)?.cert;
+          if (updatedTargetCert) {
+            await this.gitRepo.recordUnitCertificate(this.ledger, {
+              generation: candidate.generation,
+              cert: updatedTargetCert,
+            });
+          }
+          for (const extra of candidate.additionalUnitRefUpdates ?? []) {
+            await this.gitRepo.updateUnitRef(extra.unitId, promoted.commitOid, extra.version);
+            const extraCert = this.ledger.getUnit(extra.unitId)?.cert;
+            if (extraCert) {
+              await this.gitRepo.recordUnitCertificate(this.ledger, {
+                generation: candidate.generation,
+                cert: extraCert,
+              });
+            }
+          }
+
+          if (candidate.recordSafeCut) {
+            const cutName = candidate.recordSafeCut.nextCutName();
+            const allCerts: UnitCertificate[] = this.ledger
+              .listUnits()
+              .map((u) => u.cert)
+              .filter((c): c is UnitCertificate => c !== undefined);
+            const sp = await this.gitRepo.recordSafePoint(this.ledger, {
+              generation: candidate.generation,
+              name: cutName,
+              kind: 'cut',
+              commitOid: promoted.commitOid,
+              treeOid: promoted.treeOid,
+              unitCerts: allCerts,
+            });
+            candidate.recordSafeCut.onRecorded?.(sp);
+          }
+
+          this.mergedCount += 1;
+          return { retry: false as const, promoted };
+        } catch (err) {
+          if (err instanceof CasConflictError) {
+            this.rebaseRetries += 1;
+            this.discardedCandidates += 1;
+            return { retry: true as const };
+          }
+          throw err;
+        }
+      });
+
+      if (publishOutcome.retry) {
+        continue;
+      }
+      if ('rejectedReason' in publishOutcome && publishOutcome.rejectedReason !== undefined) {
+        return {
+          status: 'rejected',
+          reason: publishOutcome.rejectedReason,
+          gateResults: allGateResults,
+          rebaseAttempts: attempt - 1,
+        };
+      }
+
+      await this.onPublished?.(publishOutcome.promoted.receipt);
+      return {
+        status: 'merged',
+        commitOid: publishOutcome.promoted.commitOid,
+        treeOid: publishOutcome.promoted.treeOid,
+        receipt: publishOutcome.promoted.receipt,
+        gateResults: allGateResults,
+        dependencyVersions: verifiedDeps,
+        rebasedOnUpstreamEvolution,
+        rebaseAttempts: attempt - 1,
+      };
+    }
+
+    throw new MaxRebaseAttemptsError(candidate.unitId, this.maxRebaseAttempts);
+  }
+
+  private validateUnitBranchDiffs(
+    unitId: string,
+    diffs: readonly TreeDiffEntry[],
+    ownedUnitPaths: readonly string[],
+  ): void {
+    const symlinkPaths: string[] = [];
+    const rootManifestViolations: string[] = [];
+    const unownedViolations: string[] = [];
+
+    for (const d of diffs) {
+      if (d.newMode === '120000' || d.oldMode === '120000') {
+        symlinkPaths.push(d.path);
+        continue;
+      }
+      const inOwned = ownedUnitPaths.some((owned) => matchesOwnedPath(d.path, owned));
+      if (!inOwned) {
+        if (isProtectedPath(d.path, this.languagePack, true)) {
+          rootManifestViolations.push(d.path);
+        } else {
+          unownedViolations.push(d.path);
+        }
+      }
+    }
+
+    if (symlinkPaths.length > 0) {
+      throw new OwnershipViolationError(unitId, symlinkPaths, 'symlinks are prohibited in unit branch deltas');
+    }
+    if (rootManifestViolations.length > 0) {
+      throw new OwnershipViolationError(
+        unitId,
+        rootManifestViolations,
+        'root workspace manifests outside unit.targetPath are protected',
+      );
+    }
+    if (unownedViolations.length > 0) {
+      throw new OwnershipViolationError(unitId, unownedViolations, 'outside unit owned targetPath(s)');
+    }
   }
 
   // ─── Internal Validation & Composition Helpers ────────────────────────────

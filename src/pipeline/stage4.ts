@@ -14,8 +14,10 @@
 
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { applyOfflineVerifyFlag } from '../languages/registry.js';
 import { V2ReportGenerator } from '../observability/report.js';
 import type { GateResult, UnitCertificate } from '../spec/contracts.js';
+import { resolveSourceAssetRole } from '../spec/schema.js';
 import {
   GateRunner,
   bindGate,
@@ -79,6 +81,7 @@ async function runColdFullVerification(
 
   try {
     const steps: BoundGateStep[] = [];
+    const offline = ctx.spec.verification.offlineVerify;
 
     if (ctx.spec.target.commands.build) {
       steps.push(
@@ -87,7 +90,12 @@ async function runColdFullVerification(
             name: `${scopeLabel}-build`,
             tier: 3,
             kind: 'build',
-            command: ctx.spec.target.commands.build,
+            command: applyOfflineVerifyFlag(
+              ctx.spec.target.language,
+              ctx.spec.target.commands.build,
+              offline,
+              ctx.spec.languages,
+            ),
             cwd: lease.path,
             sandbox: ctx.sandbox,
             writableRoots: [lease.path],
@@ -109,7 +117,12 @@ async function runColdFullVerification(
             name: `${scopeLabel}-lint`,
             tier: 3,
             kind: 'lint',
-            command: ctx.spec.target.commands.lint,
+            command: applyOfflineVerifyFlag(
+              ctx.spec.target.language,
+              ctx.spec.target.commands.lint,
+              offline,
+              ctx.spec.languages,
+            ),
             cwd: lease.path,
             sandbox: ctx.sandbox,
             writableRoots: [lease.path],
@@ -132,7 +145,12 @@ async function runColdFullVerification(
             name: `${scopeLabel}-test`,
             tier: 3,
             kind: 'test',
-            command: ctx.spec.target.commands.test,
+            command: applyOfflineVerifyFlag(
+              ctx.spec.target.language,
+              ctx.spec.target.commands.test,
+              offline,
+              ctx.spec.languages,
+            ),
             cwd: lease.path,
             sandbox: ctx.sandbox,
             writableRoots: [lease.path],
@@ -286,13 +304,22 @@ async function runCrossUnitAudit(
   });
   try {
     const start = Date.now();
+    const routedAuditObs = ctx.obligationLedger
+      .list({ kind: 'audit-debt', status: 'open' })
+      .filter((o) => o.id.startsWith('routed-audit:'));
+    const extraSections: Record<string, string> = {
+      'Cross-Unit Final Audit Scope': `Audit cross-unit boundaries, build profiles, assets, and end-to-end parity on exact tree ${treeOid}`,
+    };
+    if (routedAuditObs.length > 0) {
+      extraSections['Routed Out-of-Unit Findings Requiring Verification'] = routedAuditObs
+        .map((o) => `- \`${o.id}\`${o.unitId ? ` (unit: ${o.unitId})` : ''}: ${o.subject}`)
+        .join('\n');
+    }
     const prompt = await ctx.promptAssembler.assemble({
       role: 'auditor',
       taskContext: {
         obligations: ctx.obligationLedger.list(),
-        extraSections: {
-          'Cross-Unit Final Audit Scope': `Audit cross-unit boundaries, build profiles, assets, and end-to-end parity on exact tree ${treeOid}`,
-        },
+        extraSections,
       },
     });
     const launched = await ctx.launcher.launch({
@@ -348,11 +375,41 @@ async function runCrossUnitAudit(
   }
 }
 
-function settleRemainingObligations(ctx: PipelineContext, verifiedTreeOid: string): void {
+function settleRemainingObligations(
+  ctx: PipelineContext,
+  verifiedTreeOid: string,
+  operatorOraclePassed: boolean,
+): void {
   const generation = ctx.getGeneration();
   const profileByName = new Map(ctx.spec.source.buildProfiles.map((p) => [p.name, p]));
 
   for (const ob of ctx.obligationLedger.list({ status: 'open' })) {
+    if (ob.kind === 'audit-debt') {
+      if (operatorOraclePassed) {
+        const updated = ctx.obligationLedger.discharge(
+          ob.id,
+          verifiedTreeOid,
+          'Discharged empirically by passing Stage 4 differential/golden oracle',
+        );
+        ctx.ledger.upsertObligation(generation, updated);
+        continue;
+      }
+      // Attempt explicit operator waiver matching spec.policy.waivers
+      const matchingWaiver = ctx.spec.policy.waivers.find(
+        (w) =>
+          w.scope === '*'
+          || w.scope === ob.id
+          || w.scope === ob.subject
+          || w.scope === `audit-debt:${ob.unitId ?? ''}`
+          || w.scope === 'audit-debt:*',
+      );
+      if (matchingWaiver) {
+        const updated = ctx.obligationLedger.waive(ob.id, matchingWaiver);
+        ctx.ledger.upsertObligation(generation, updated);
+      }
+      continue;
+    }
+
     if (ob.kind === 'build-profile') {
       const profile = profileByName.get(ob.subject);
       if (profile?.platform && profile.platform !== process.platform) {
@@ -480,10 +537,10 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
   let verifiedTree = await ctx.gitRepo.getCommitTree(verifiedCommit);
   let verifyOutcome: FullVerifyOutcome | undefined;
 
-  // Ensure any declared kind="asset" files with targetPath are materialized
-  // (covers runs that already passed Stage 2 before asset materialization existed).
+  // Ensure any declared deliverable assets with targetPath are materialized
+  // (never materializes fixture/schema/reference assets).
   const targetAssets = ctx.spec.source.assets.filter(
-    (a) => a.kind === 'asset' && Boolean(a.targetPath),
+    (a) => resolveSourceAssetRole(a) === 'deliverable' && Boolean(a.targetPath),
   );
   if (targetAssets.length > 0) {
     const existingEntries = await ctx.gitRepo.readTreeEntries(verifiedTree);
@@ -609,8 +666,27 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
     }
   }
 
-  // 2. Obligation Ledger closure + cross-unit auditor -> safe/verified
-  settleRemainingObligations(ctx, verifiedTree);
+  // 2. Cross-unit auditor + Obligation Ledger closure -> safe/verified
+  //    Run cross-unit audit FIRST so routed out-of-unit findings (`routed-audit:*`)
+  //    are verified and discharged when Stage 4's cross-unit audit passes (Issue 7),
+  //    while provisional unit `audit-debt:<unitId>:*` remains gated on differential oracle or waiver.
+  const verifiedAudit = await runCrossUnitAudit(ctx, verifiedCommit, verifiedTree, 'verified');
+  if (!verifiedAudit.passed) {
+    const pack = buildDiagnosticPack([verifiedAudit]);
+    throw new Error(`Stage 4 cross-unit audit failed before safe/verified: ${pack.summary}`);
+  }
+
+  for (const ob of ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' })) {
+    if (!ob.id.startsWith('routed-audit:')) continue;
+    const updated = ctx.obligationLedger.discharge(
+      ob.id,
+      verifiedTree,
+      'Verified and resolved during Stage 4 cross-unit audit',
+    );
+    ctx.ledger.upsertObligation(generation, updated);
+  }
+
+  settleRemainingObligations(ctx, verifiedTree, verifyOutcome?.operatorOraclePassed ?? false);
   const closure = ctx.obligationLedger.assertClosed();
   if (!closure.closed) {
     throw new Error(
@@ -618,16 +694,41 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
     );
   }
 
-  const verifiedAudit = await runCrossUnitAudit(ctx, verifiedCommit, verifiedTree, 'verified');
-  if (!verifiedAudit.passed) {
-    const pack = buildDiagnosticPack([verifiedAudit]);
-    throw new Error(`Stage 4 cross-unit audit failed before safe/verified: ${pack.summary}`);
-  }
-
   const unitCerts: UnitCertificate[] = ctx.ledger
     .listUnits()
     .map((u) => u.cert)
     .filter((c): c is UnitCertificate => c !== undefined);
+
+  const auditDebtObligations = ctx.obligationLedger.list({ kind: 'audit-debt' });
+  const settledDebtUnits = new Set(
+    unitCerts
+      .filter((c) => {
+        const unitObs = auditDebtObligations.filter((o) => o.unitId === c.unitId);
+        return unitObs.length > 0 && unitObs.every((o) => o.status === 'waived' || o.status === 'discharged');
+      })
+      .map((c) => c.unitId),
+  );
+  const openAuditDebtUnits = [
+    ...new Set([
+      ...unitCerts
+        .filter(
+          (c) =>
+            c.status === 'provisional'
+            && (c.openAuditDebt?.length ?? 0) > 0
+            && !settledDebtUnits.has(c.unitId),
+        )
+        .map((c) => c.unitId),
+      ...auditDebtObligations
+        .filter((o) => o.status === 'open' && o.unitId)
+        .map((o) => o.unitId!),
+    ]),
+  ].sort();
+
+  if (openAuditDebtUnits.length > 0 && !(verifyOutcome?.operatorOraclePassed ?? false)) {
+    throw new Error(
+      `Stage 4 cannot certify safe/verified while provisional unit(s) carry unwaived open audit debt without a passing differential oracle: ${openAuditDebtUnits.join(', ')}`,
+    );
+  }
 
   const verifiedSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
     generation,
@@ -731,6 +832,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
     obligationClosure: ctx.obligationLedger.assertClosed(),
     operatorOraclePassed: finalVerifyOutcome.operatorOraclePassed,
     synthesizedOracleVerified: finalVerifyOutcome.synthesizedOracleVerified,
+    openAuditDebtUnits,
   });
 
   ctx.ledger.updateRunStatus(generation, 'completed');

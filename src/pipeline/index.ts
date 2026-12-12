@@ -7,6 +7,7 @@
 export * from './types.js';
 export * from './checkpoint-adapter.js';
 export * from './preflight.js';
+export * from './api-evolution.js';
 export * from './stage0.js';
 export * from './stage1.js';
 export * from './stage2.js';

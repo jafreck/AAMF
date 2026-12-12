@@ -22,7 +22,9 @@ import type {
   SandboxExecResult,
   SandboxExecutor,
   SandboxProfile,
+  TimeoutAxis,
 } from '../spec/contracts.js';
+import { ThreeAxisTimeoutController } from '../util/process.js';
 
 const execFileAsync = promisify(execFile);
 let cachedGhTokenPromise: Promise<string | undefined> | undefined;
@@ -779,56 +781,89 @@ export class SandboxService implements SandboxExecutor {
     env: NodeJS.ProcessEnv,
     request: SandboxExecRequest,
   ): Promise<SandboxExecResult> {
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     return new Promise<SandboxExecResult>((resolvePromise, rejectPromise) => {
+      const useProcessGroup = process.platform !== 'win32';
       const child = spawn(executable, [...args], {
         cwd,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
+        detached: useProcessGroup,
       });
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
       let timedOut = false;
+      let timeoutAxis: TimeoutAxis | undefined;
       let cancelled = false;
       let settled = false;
+      let hardTimer: ReturnType<typeof setTimeout> | undefined;
 
-      child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-      child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
-
-      const killChild = (): void => {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Process may have already exited.
-        }
-        const hardTimer = setTimeout(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // Ignore
+      const killChildTree = (): void => {
+        const pid = child.pid;
+        const sendSig = (sig: NodeJS.Signals): void => {
+          if (useProcessGroup && pid !== undefined && pid > 0) {
+            try {
+              process.kill(-pid, sig);
+              return;
+            } catch {
+              // Fall back to direct child kill if process group already exited
+            }
           }
+          try {
+            child.kill(sig);
+          } catch {
+            // Process may have already exited.
+          }
+        };
+
+        sendSig('SIGTERM');
+        if (hardTimer) clearTimeout(hardTimer);
+        hardTimer = setTimeout(() => {
+          sendSig('SIGKILL');
         }, 1500);
         hardTimer.unref();
       };
 
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      if (request.timeoutMs !== undefined && request.timeoutMs > 0) {
-        timer = setTimeout(() => {
+      const effectiveTotalMs = request.totalTimeoutMs ?? request.timeoutMs;
+      const timeoutController = new ThreeAxisTimeoutController({
+        inactivityTimeoutMs: request.inactivityTimeoutMs,
+        progressTimeoutMs: request.progressTimeoutMs,
+        totalTimeoutMs: effectiveTotalMs,
+        onTimeout: (axis) => {
           timedOut = true;
-          killChild();
-        }, request.timeoutMs);
-        timer.unref();
-      }
+          timeoutAxis = axis;
+          killChildTree();
+        },
+      });
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutChunks.push(chunk);
+        timeoutController.noteActivity();
+        if (request.isProgressChunk?.(chunk.toString('utf-8'), 'stdout')) {
+          timeoutController.noteProgress();
+        }
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrChunks.push(chunk);
+        timeoutController.noteActivity();
+        if (request.isProgressChunk?.(chunk.toString('utf-8'), 'stderr')) {
+          timeoutController.noteProgress();
+        }
+      });
 
       const onAbort = (): void => {
         cancelled = true;
-        killChild();
+        killChildTree();
       };
       request.signal?.addEventListener('abort', onAbort, { once: true });
 
       const cleanupListeners = (): void => {
-        if (timer) clearTimeout(timer);
+        timeoutController.dispose();
+        if (hardTimer) {
+          clearTimeout(hardTimer);
+          hardTimer = undefined;
+        }
         request.signal?.removeEventListener('abort', onAbort);
       };
 
@@ -847,8 +882,9 @@ export class SandboxService implements SandboxExecutor {
           exitCode: code ?? (timedOut ? 124 : cancelled ? 130 : 1),
           stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
           stderr: Buffer.concat(stderrChunks).toString('utf-8'),
-          durationMs: Date.now() - startedAt,
+          durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
           timedOut,
+          ...(timeoutAxis !== undefined ? { timeoutAxis } : {}),
           ...(cancelled ? { cancelled: true } : {}),
           ...(signal ? { signal } : {}),
         });

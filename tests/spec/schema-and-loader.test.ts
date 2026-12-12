@@ -66,6 +66,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       style: 'native-rewrite',
       apiCompatibility: 'idiomatic',
       prohibitedDependencies: [],
+      allowExternalDependencies: true,
       nonFunctionalRequirements: [],
       waivers: [],
       strictDeadCodeLint: true,
@@ -77,8 +78,10 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       sampleRate: 0.15,
       maxTaskRetries: 3,
       maxUnitRetries: 2,
+      maxAuditRounds: 2,
       maxFinalRetries: 3,
       maxSpeculativeLead: 15,
+      offlineVerify: false,
       commandTimeoutMs: 300_000,
     });
 
@@ -93,9 +96,11 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
 
     expect(spec.pipeline).toEqual({
       stateDir: resolve(workDir, '.aamf'),
+      contractMode: 'minimal',
       skipContractsForTrivial: true,
       maxLinesPerTask: 1500,
       coalesceSmallTasks: true,
+      wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
       polish: { enabled: false },
       confinement: { enabled: true },
     });

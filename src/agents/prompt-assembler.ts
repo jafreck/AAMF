@@ -63,6 +63,8 @@ export interface UnitPrefixInput {
     | readonly BoundarySkeletonFile[];
   /** Shared target-wide `patterns.md` content. */
   readonly patternsMd?: string;
+  /** Cross-Cutting Contract Charter (`charter.md`) produced in Stage 1. */
+  readonly charterMd?: string;
 }
 
 export interface SourceSnippet {
@@ -190,10 +192,10 @@ function compileLanguageHintsSection(spec: MigrationSpec, pack: LanguagePackMeta
   lines.push(`- **Source Extension**: \`${pack.sourceExtension}\``);
 
   if (pack.manifestNames.length > 0) {
-    lines.push(`- **Protected Build Manifests** (use \`wiringDelta\`, do not edit directly): ${pack.manifestNames.map((m) => `\`${m}\``).join(', ')}`);
+    lines.push(`- **Root Workspace Manifests** (protected outside your unit's writable path; use \`wiringDelta\` when not directly writable): ${pack.manifestNames.map((m) => `\`${m}\``).join(', ')}`);
   }
   if (pack.unitRootBarrels.length > 0) {
-    lines.push(`- **Protected Unit Root Barrels** (use \`wiringDelta\`, do not edit directly): ${pack.unitRootBarrels.map((b) => `\`${b}\``).join(', ')}`);
+    lines.push(`- **Unit Root Barrels** (writable on stateful unit branches; use \`wiringDelta\` in scoped leaf mode): ${pack.unitRootBarrels.map((b) => `\`${b}\``).join(', ')}`);
   }
 
   const hints = pack.promptHints;
@@ -260,6 +262,10 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
       (s) => `### Skeleton: \`${s.filePath}\`\n\n\`\`\`\n${s.content.trimEnd()}\n\`\`\``,
     );
     sections.push(`## Boundary Skeletons\n\n${blocks.join('\n\n')}`);
+  }
+
+  if (unit.charterMd && unit.charterMd.trim().length > 0) {
+    sections.push(`## Cross-Cutting Contract Charter (charter.md)\n\n${unit.charterMd.trim()}`);
   }
 
   if (unit.patternsMd && unit.patternsMd.trim().length > 0) {
@@ -441,6 +447,7 @@ function computeUnitFingerprint(unit: UnitPrefixInput): string {
   return sha256Hex(
     JSON.stringify({
       architecture: unit.architecture ?? '',
+      charterMd: unit.charterMd ?? '',
       patternsMd: unit.patternsMd ?? '',
       skeletons,
     }),

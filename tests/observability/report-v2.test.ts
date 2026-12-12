@@ -48,6 +48,10 @@ function seedLedgerWithGates(
     planHash: 'p'.repeat(64),
     treeOid,
     commitOid: 'c'.repeat(40),
+    status: 'certified',
+    unitVersion: 1,
+    dependencyVersions: {},
+    evidenceClass: 'unit-tests-only',
     prerequisiteContracts: {},
     checks: [],
     certifiedAt: '2026-12-08T01:00:00.000Z',
@@ -344,6 +348,43 @@ describe('observability/v2 (V2ProgressReporter & V2ReportGenerator)', () => {
       expect(res4.markdown).toContain('deprecated fixture');
     } finally {
       ledger4.close();
+    }
+
+    // 5. provisional unit with open audit debt forces 'unverified' without differential oracle
+    const ledger5 = seedLedgerWithGates(join(dir, 'run5.db'), treeOid, { includeOperatorOracle: false });
+    ledger5.recordUnitCertificate(0, {
+      unitId: 'sql-compiler',
+      generation: 0,
+      planHash: 'p'.repeat(64),
+      treeOid,
+      commitOid: 'c'.repeat(40),
+      status: 'provisional',
+      unitVersion: 2,
+      dependencyVersions: { core: 'c'.repeat(40) },
+      evidenceClass: 'unit-oracle',
+      openAuditDebt: [{ id: 'f-debt', severity: 'major', category: 'parity', message: 'contested edge case' }],
+      prerequisiteContracts: {},
+      checks: [],
+      certifiedAt: '2026-12-11T01:00:00.000Z',
+    });
+    const ob5 = new ObligationLedger();
+    ob5.seed([
+      { id: 'source-file:a.c', kind: 'source-file', subject: 'a.c' },
+      { id: 'audit-debt:sql-compiler:f-debt', kind: 'audit-debt', subject: 'contested edge case', unitId: 'sql-compiler' },
+    ]);
+    ob5.discharge('source-file:a.c', treeOid, 'verified');
+    try {
+      const res5 = await generator.generate({
+        projectName: 'demo',
+        ledger: ledger5,
+        obligationLedger: ob5,
+        finalTreeOid: treeOid,
+      });
+      expect(res5.report.assuranceLevel).toBe('unverified');
+      expect(res5.report.execution.provisionalUnits).toBe(1);
+      expect(res5.markdown).toContain('`sql-compiler` | provisional | v2 | `unit-oracle` | 1');
+    } finally {
+      ledger5.close();
     }
   });
 

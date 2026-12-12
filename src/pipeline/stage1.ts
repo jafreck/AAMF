@@ -9,8 +9,11 @@
 
 import { join } from 'node:path';
 import {
+  computePreProposalBoundarySummary,
+  computeProposalBoundaryReview,
   validateArchitectureProposal,
   type ArchitectureProposal,
+  type ProposalBoundaryReview,
   type ProposalValidationResult,
 } from '../analysis/index.js';
 import type { ArchitectOutput, DiagnosticPack as PromptDiagnosticPack } from '../agents/index.js';
@@ -38,9 +41,11 @@ function architectOutputToProposal(output: ArchitectOutput): ArchitectureProposa
 
   const hasSplits =
     output.submoduleSplits !== undefined && Object.keys(output.submoduleSplits).length > 0;
+  const hasCycleBreaks = output.cycleBreaks !== undefined && output.cycleBreaks.length > 0;
   return {
     units,
     ...(hasSplits ? { submoduleSplits: output.submoduleSplits } : {}),
+    ...(hasCycleBreaks ? { cycleBreaks: output.cycleBreaks } : {}),
   };
 }
 
@@ -92,10 +97,13 @@ function buildArchitectInputSections(ctx: PipelineContext): Record<string, strin
     })
     .sort((a, b) => (b.lines - a.lines) || a.file.localeCompare(b.file) || (a.startLine - b.startLine));
 
+  const preBoundary = computePreProposalBoundarySummary(sourceIndex.graph);
+
   const sections: Record<string, string> = {
     'Codebase Summary': `\`\`\`json\n${summaryJson}\n\`\`\``,
     'In-Scope Source Files (100% Ownership Required)': fileList || '*(none)*',
     'File-Level Call SCCs': sccSection,
+    '$0 Lore Boundary Review (Pre-Proposal)': preBoundary.summaryMarkdown,
   };
 
   if (giantSymbols.length > 0) {
@@ -158,9 +166,60 @@ function renderArchitectureMarkdown(
   return lines.join('\n');
 }
 
+function deriveCharterMarkdown(
+  projectName: string,
+  output: ArchitectOutput,
+  proposal: ArchitectureProposal,
+  boundaryReview: ProposalBoundaryReview,
+): string {
+  if (output.charter && output.charter.trim().length > 0) {
+    return `${output.charter.trimEnd()}\n`;
+  }
+  const lines: string[] = [
+    `# Cross-Cutting Contract Charter — ${projectName}`,
+    '',
+    '## Core Conventions & Patterns',
+    '',
+    output.patterns.trim(),
+    '',
+  ];
+  if (output.boundaryContracts.length > 0) {
+    lines.push('## Boundary & ABI Contracts', '');
+    for (const bc of output.boundaryContracts) {
+      const shared = bc.sharedTypes.length > 0 ? ` (shared types: ${bc.sharedTypes.join(', ')})` : '';
+      lines.push(`- **\`${bc.unitId}\`**: ${bc.contract}${shared}`);
+    }
+    lines.push('');
+  }
+  const publicUnits = proposal.units.filter((u) => u.isPublicBoundary || u.externalContract);
+  if (publicUnits.length > 0) {
+    lines.push('## External / Public Boundary Units', '');
+    for (const u of publicUnits) {
+      lines.push(`- \`${u.id}\` (\`${u.targetPath}\`): ${u.externalContract ?? 'public boundary unit'}`);
+    }
+    lines.push('');
+  }
+  if (boundaryReview.headerOwnedConstants.length > 0) {
+    lines.push('## Shared Header-Owned Constants & Abstractions', '');
+    for (const hc of boundaryReview.headerOwnedConstants.slice(0, 15)) {
+      lines.push(`- \`${hc.filePath}\` \`${hc.symbolName}\` (${hc.kind}, unit: \`${hc.unitId ?? 'unassigned'}\`)`);
+    }
+    lines.push('');
+  }
+  if (output.risks.length > 0) {
+    lines.push('## Architectural Invariants & Risks', '');
+    for (const risk of output.risks) {
+      lines.push(`- ${risk}`);
+    }
+    lines.push('');
+  }
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
 function validationToDiagnosticPack(
   attempt: number,
   validation: ProposalValidationResult,
+  boundaryReview: ProposalBoundaryReview,
 ): PromptDiagnosticPack {
   const findings: GateFinding[] = validation.violations.map((v, idx) => ({
     id: `stage1:${v.code}:${idx}`,
@@ -173,8 +232,8 @@ function validationToDiagnosticPack(
   return {
     attempt,
     reason:
-      'ArchitectureProposal failed deterministic SCIP graph validation. Repair the unit boundaries, ownership, or cycle breaks below. Do NOT emit raw task lists.',
-    commandOutput: validation.repairPromptSummary,
+      'ArchitectureProposal failed deterministic SCIP graph validation. Review the $0 Lore Boundary Review Report below to lift shared abstractions upstream, repair unit ownership, or document explicit decoupling / cycle breaks. Do NOT emit raw task lists.',
+    commandOutput: `${validation.repairPromptSummary}\n\n${boundaryReview.summaryMarkdown}`,
     findings,
   };
 }
@@ -201,6 +260,7 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
   let diagnosticPack: PromptDiagnosticPack | undefined;
   let validatedProposal: ArchitectureProposal | undefined;
   let finalArchitectOutput: ArchitectOutput | undefined;
+  let finalBoundaryReview: ProposalBoundaryReview | undefined;
   let repairRounds = 0;
 
   for (let round = 0; round <= MAX_REPAIR_ROUNDS; round++) {
@@ -238,6 +298,7 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
     }
 
     const candidate = architectOutputToProposal(launched.output);
+    const boundaryReview = computeProposalBoundaryReview(candidate, ctx.sourceIndex.graph);
     const validation = validateArchitectureProposal(
       candidate,
       ctx.sourceIndex.graph,
@@ -247,6 +308,7 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
     if (validation.valid) {
       validatedProposal = candidate;
       finalArchitectOutput = launched.output;
+      finalBoundaryReview = boundaryReview;
       break;
     }
 
@@ -260,10 +322,10 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
     }
 
     repairRounds += 1;
-    diagnosticPack = validationToDiagnosticPack(attempt, validation);
+    diagnosticPack = validationToDiagnosticPack(attempt, validation, boundaryReview);
   }
 
-  if (!validatedProposal || !finalArchitectOutput) {
+  if (!validatedProposal || !finalArchitectOutput || !finalBoundaryReview) {
     throw new Error('Stage 1 did not produce a valid ArchitectureProposal');
   }
 
@@ -275,10 +337,18 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
     validatedProposal,
   );
   const patternsMd = finalArchitectOutput.patterns;
+  const charterMd = deriveCharterMarkdown(
+    ctx.spec.projectName,
+    finalArchitectOutput,
+    validatedProposal,
+    finalBoundaryReview,
+  );
 
   await Promise.all([
     atomicWrite(join(planDir, 'architecture.md'), architectureMd),
     atomicWrite(join(planDir, 'patterns.md'), `${patternsMd.trimEnd()}\n`),
+    atomicWrite(join(planDir, 'charter.md'), charterMd),
+    writeJson(join(planDir, 'boundary-review.json'), finalBoundaryReview),
     writeJson(join(planDir, 'architecture-proposal.json'), validatedProposal),
     writeJson(join(planDir, 'architect-output.json'), finalArchitectOutput),
   ]);
@@ -302,6 +372,8 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
   ctx.proposal = validatedProposal;
   ctx.architectOutput = finalArchitectOutput;
   ctx.patternsMd = patternsMd;
+  ctx.charterMd = charterMd;
+  ctx.boundaryReview = finalBoundaryReview;
   ctx.progress.onSafePointRecorded(safePoint.name, safePoint.kind);
 
   const output: Stage1Output = {
@@ -309,6 +381,8 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
     safePointTree: safePoint.treeOid,
     proposal: validatedProposal,
     patternsMd,
+    charterMd,
+    boundaryReview: finalBoundaryReview,
     repairRounds,
     unitCount: validatedProposal.units.length,
   };

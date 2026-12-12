@@ -58,8 +58,8 @@ export interface RiskDecision {
   readonly sampleHashValue: number;
 }
 
-const PUBLIC_API_OR_WIRE_RE =
-  /#\[repr\s*\(|\bpub\s+extern\b|\bexport\s+(?:declare\s+)?(?:interface|type|class|function|enum)\b|#\w*export\b|__declspec\s*\(\s*dllexport|@Export\b|\bproto[23]\b|\bwire_format\b|\bwireType\b/;
+const WIRE_OR_ABI_FORMAT_RE =
+  /#\[repr\s*\(|\bpub\s+extern\b|#\w*export\b|__declspec\s*\(\s*dllexport|@Export\b|\bproto[23]\b|\bwire_format\b|\bwireType\b|\b(?:varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|checksum|crc\d*|page_?hdr|wal_?frame)\b/i;
 const CONCURRENCY_UNSAFE_PLATFORM_RE =
   /#\[cfg\s*\(\s*(?:target_|unix\b|windows\b|macos\b|linux\b)|\b(?:unsafe\b|extern\s+"[^"]+"|std::sync::|Atomic(?:Bool|I8|I16|I32|I64|Isize|U8|U16|U32|U64|Usize|Ptr)|Mutex\b|RwLock\b|std::thread|tokio::spawn|pthread_|libc::|syscall\b|sync\.(?:Mutex|RWMutex|WaitGroup|atomic)|go\s+func\b|DllImport\b|LibraryImport\b|Marshal\.|ctypes\b|cffi\b|process\.dlopen\b)/;
 const PURE_MODULE_DECL_LINE_RE =
@@ -116,7 +116,16 @@ export function computeDeterministicSampleValue(planHash: string, taskId: string
   return Number.parseInt(digest.slice(0, 8), 16) / 0x1_0000_0000;
 }
 
-/** Evaluate task risk purely on the host from landed diff, Lore graph, and task metadata. */
+/**
+ * Evaluate task risk purely on the host from landed diff and task metadata.
+ *
+ * Calibrated for v3.1: task-level immediate LLM audit triggers ONLY on genuine
+ * hard-risk signals (`unsafe`/FFI/platform code, wire/on-disk binary formats,
+ * explicit external ABI boundary paths, `auditMode: 'every-task'`, waiver /
+ * repair use, missing test evidence, or deterministic benchmark sample) — NOT
+ * ordinary `touchesPublicApi` or routine `fanOut` on internal modules that are
+ * audited holistically at the Unit Gate.
+ */
 export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   const reasons: string[] = [];
   let riskScore = 0;
@@ -128,63 +137,32 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
     diffClass.files.filter((f) => f.isTestFile).map((f) => normalizePath(f.path)),
   );
   const prodAddedLines = extractProductionAddedLines(input.unifiedDiff, testFilePaths);
-  const threshold = input.highFanOutThreshold ?? DEFAULT_HIGH_FAN_OUT_THRESHOLD;
-  const crossUnitFanInThreshold = input.crossUnitFanInThreshold ?? DEFAULT_CROSS_UNIT_FAN_IN_THRESHOLD;
-  const maxLinesPerTask = input.maxLinesPerTask ?? DEFAULT_MAX_LINES_PER_TASK;
 
   if (input.auditMode === 'every-task') reasons.push('audit-mode:every-task');
 
-  const diffHasPublicOrWire = prodAddedLines.some((l) => PUBLIC_API_OR_WIRE_RE.test(l));
-  if (diffHasPublicOrWire) hasHardTrigger = true;
-  if (
-    input.task.touchesPublicApi
-    || matchesAnyPath(changedPaths, input.publicBoundaryPaths ?? [])
-    || diffHasPublicOrWire
-  ) {
-    reasons.push('public-api-or-wire-format');
-    riskScore += 30;
+  // Hard trigger 1: Wire / on-disk binary format or explicit external ABI boundary path
+  const diffHasWireOrAbi = prodAddedLines.some((l) => WIRE_OR_ABI_FORMAT_RE.test(l));
+  const touchesExplicitPublicBoundary = matchesAnyPath(changedPaths, input.publicBoundaryPaths ?? []);
+  if (diffHasWireOrAbi || touchesExplicitPublicBoundary) {
+    hasHardTrigger = true;
+    reasons.push('wire-format-or-external-abi');
+    riskScore += 35;
   }
 
+  // Hard trigger 2: Unsafe / FFI / concurrency / platform-specific code
   const packFfiRegexes = (input.languagePack?.policyPatterns?.ffiPatterns ?? []).flatMap((raw) => {
     try { return [new RegExp(raw)]; } catch { return []; }
   });
   const diffHasUnsafeOrPlatform = prodAddedLines.some(
     (l) => CONCURRENCY_UNSAFE_PLATFORM_RE.test(l) || packFfiRegexes.some((re) => re.test(l)),
   );
-  if (diffHasUnsafeOrPlatform) hasHardTrigger = true;
   if (input.task.touchesConcurrencyOrUnsafe || diffHasUnsafeOrPlatform) {
+    hasHardTrigger = true;
     reasons.push('concurrency-unsafe-or-platform');
     riskScore += 35;
   }
 
-  // Cross-unit blast radius: prefer crossUnitFanIn when populated; fallback to raw fanOut otherwise.
-  if (input.task.crossUnitFanIn !== undefined) {
-    if (input.task.crossUnitFanIn >= crossUnitFanInThreshold) {
-      reasons.push(`high-cross-unit-fan-in:${input.task.crossUnitFanIn}>=${crossUnitFanInThreshold}`);
-      riskScore += 25;
-    }
-  } else {
-    const effectiveFanOut = Math.max(input.task.fanOut ?? 0, input.graphFanOut ?? 0);
-    if (effectiveFanOut >= threshold) {
-      reasons.push(`high-fan-out:${effectiveFanOut}>=${threshold}`);
-      riskScore += 25;
-    }
-  }
-
-  // Extreme complexity or oversized task
-  const isExtremeComplexity = (input.task.maxCyclomatic ?? 0) >= 150;
-  const isOversized =
-    maxLinesPerTask > 0 && (input.task.estimatedLines ?? 0) / maxLinesPerTask > 1.2;
-  if (isExtremeComplexity || isOversized) {
-    reasons.push(isExtremeComplexity ? 'extreme-complexity' : 'oversized-task');
-    riskScore += 30;
-  }
-
-  if (input.task.isFacadeOrShared || matchesAnyPath(changedPaths, input.languagePack?.unitRootBarrels ?? [])) {
-    reasons.push('facade-or-shared');
-    riskScore += 20;
-  }
-
+  // Informational (non-triggering) signals deferred to Unit Gate unless paired with a hard trigger
   const wiringPaths = input.wiringPaths ?? [];
   const hasNonTrivialWiring =
     wiringPaths.length > 0
@@ -192,7 +170,7 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
     && !(input.wiringDiff !== undefined && isPureModuleDeclDiff(input.wiringDiff));
   if (hasNonTrivialWiring) {
     reasons.push('non-declaration-wiring');
-    riskScore += 25;
+    riskScore += 15;
   }
 
   if (input.usedOwnershipRepair) {
@@ -213,10 +191,7 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
 
   const cappedScore = Math.min(100, riskScore);
   const sampleHashValue = computeDeterministicSampleValue(input.planHash, input.task.id);
-  const highRisk =
-    input.auditMode === 'every-task'
-    || hasHardTrigger
-    || cappedScore >= RISK_SCORE_IMMEDIATE_AUDIT_THRESHOLD;
+  const highRisk = input.auditMode === 'every-task' || hasHardTrigger;
 
   if (highRisk) {
     return {
