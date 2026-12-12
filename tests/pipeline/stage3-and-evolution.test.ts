@@ -1716,4 +1716,162 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(run2AppTasks).not.toContain(firstAppTask);
     expect(app2SawEvolvedCore).toBe(true);
   });
+
+  it('temporarily wires already-merged sibling leaf modules and prior wiringDeltas during Wide-Unit Step B leaf verification', async () => {
+    const root = await makeTempDir('wide-unit-sibling-wiring');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/d.c'), 'int fn_d(int x) { return fn_a(x) + fn_b(x); }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'wide-sibling-wiring',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-unit-build',
+          unitTest: 'mock-test',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    let leafDSawSiblingModulesInBuild = false;
+    let leafDSawPriorExportInBuild = false;
+    let leafDSawCleanLibOnRetry = false;
+    let leafDAttempts = 0;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-wide-sibling-wiring',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+        { path: 'src/d.c', symbol: 'fn_d', lines: 400, calls: ['fn_a', 'fn_b'] },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'wide unit with dependent leaf d',
+              outputFiles: [],
+              units: [
+                {
+                  id: 'engine',
+                  name: 'Engine',
+                  targetPath: 'crates/engine',
+                  sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c', 'src/d.c'],
+                  dependsOn: [],
+                },
+              ],
+              patterns: '# Patterns',
+              charter: '# Charter',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            const tid = req.taskId ?? 'unknown';
+            if (tid === 'spine:engine') {
+              await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct Spine;\n');
+              return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (tid === 'integrate:engine') {
+              return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/d.c')) {
+              leafDAttempts += 1;
+              if (leafDAttempts === 2) {
+                const libBeforeRetry = await readFile(join(req.cwd, 'crates/engine/src/lib.rs'), 'utf-8');
+                leafDSawCleanLibOnRetry = !libBeforeRetry.includes('pub mod d;');
+              }
+              await writeTargetFile(
+                req.cwd,
+                'crates/engine/src/d.rs',
+                'pub fn fn_d(x: i32) -> i32 { crate::a::fn_a(x) + crate::b::fn_b(x) }\n#[test] fn td() {}\n',
+              );
+              // Intentionally omit wiringDelta on leaf d to prove host temp wiring includes sibling a/b/c!
+              return {
+                status: 'completed',
+                summary: 'leaf d',
+                taskId: tid,
+                implementedFiles: ['crates/engine/src/d.rs'],
+                testFiles: ['crates/engine/src/d.rs'],
+                dischargedPlaceholders: [],
+              };
+            }
+            const stem = req.prompt.includes('src/a.c')
+              ? 'a'
+              : req.prompt.includes('src/b.c')
+                ? 'b'
+                : 'c';
+            const rel = `crates/engine/src/${stem}.rs`;
+            await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+            return {
+              status: 'completed',
+              summary: stem,
+              taskId: tid,
+              implementedFiles: [rel],
+              testFiles: [rel],
+              dischargedPlaceholders: [],
+              ...(stem === 'a' ? { wiringDelta: { exports: ['pub use a::fn_a;'] } } : {}),
+            };
+          }
+          if (req.role === 'auditor') {
+            return {
+              status: 'completed',
+              summary: 'ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/engine/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c', 'fn_d'] },
+              findings: [],
+            };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('mock-unit-build') && req.cwd.includes('leaf-')) {
+            const libRs = await readFile(join(req.cwd, 'crates/engine/src/lib.rs'), 'utf-8').catch(() => '');
+            if (libRs.includes('pub mod d;')) {
+              const hasSiblings = libRs.includes('pub mod a;') && libRs.includes('pub mod b;');
+              const hasPriorExport = libRs.includes('pub use a::fn_a;');
+              if (leafDAttempts === 1) {
+                // Simulate a transient attempt-1 failure to verify attempt-2 restores candidateTreeOid cleanly
+                // and still re-wires siblings a & b without needing wiringDelta on leaf d!
+                return { exitCode: 1, stdout: '', stderr: 'transient attempt-1 failure', durationMs: 2, timedOut: false };
+              }
+              leafDSawSiblingModulesInBuild = hasSiblings;
+              leafDSawPriorExportInBuild = hasPriorExport;
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:engine' });
+    expect(res.status).toBe('completed');
+    expect(leafDAttempts).toBe(2);
+    expect(leafDSawCleanLibOnRetry).toBe(true);
+    expect(leafDSawSiblingModulesInBuild).toBe(true);
+    expect(leafDSawPriorExportInBuild).toBe(true);
+  });
 });

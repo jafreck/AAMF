@@ -1772,106 +1772,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(ubAttempt2SawUaFile).toBe(true);
   });
 
-  it('Wide-Unit Step B temporary sync wires already-merged prerequisite leaves alongside the active leaf', async () => {
-    const root = await makeTempDir('wide-unit-prereq-leaf-sync');
-    const sourceDir = join(root, 'source');
-    const targetDir = join(root, 'target');
-    const stateDir = join(root, 'state');
-    await mkdir(join(sourceDir, 'src'), { recursive: true });
-    await writeFile(join(sourceDir, 'src/base.c'), 'int base_fn(int x) { return x; }\n');
-    await writeFile(join(sourceDir, 'src/a.c'), 'int a_fn(int x) { return base_fn(x); }\n');
-    await writeFile(join(sourceDir, 'src/b.c'), 'int b_fn(int x) { return base_fn(x); }\n');
-    await writeFile(join(sourceDir, 'src/c.c'), 'int c_fn(int x) { return base_fn(x); }\n');
-
-    const spec = parseMigrationSpec({
-      projectName: 'wide-prereq-sync-demo',
-      source: { path: sourceDir, language: 'c' },
-      target: {
-        outputPath: targetDir,
-        language: 'rust',
-        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
-      },
-      agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: {
-        stateDir,
-        coalesceSmallTasks: false,
-        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
-      },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
-    });
-
-    let dependentLeafBuildSawBaseMod = false;
-    const rt = new AamfRuntime(spec, {
-      runId: 'run-wide-prereq-sync',
-      sourceIndexService: createFakeSourceIndex(sourceDir, [
-        { path: 'src/base.c', symbol: 'base_fn', lines: 400 },
-        { path: 'src/a.c', symbol: 'a_fn', calls: ['base_fn'], lines: 400 },
-        { path: 'src/b.c', symbol: 'b_fn', calls: ['base_fn'], lines: 400 },
-        { path: 'src/c.c', symbol: 'c_fn', calls: ['base_fn'], lines: 400 },
-      ]),
-      backend: new MockAdapter(),
-      sandbox: createMockSandbox(
-        async (req) => {
-          if (req.role === 'architect') {
-            return {
-              json: {
-                status: 'completed',
-                summary: '1 wide unit',
-                outputFiles: [],
-                units: [
-                  { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/base.c', 'src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] },
-                ],
-                patterns: '# Patterns',
-                boundaryContracts: [],
-                ownershipSketch: {},
-                risks: [],
-              },
-            };
-          }
-          if (req.role === 'implementer') {
-            if (req.taskId?.startsWith('spine:')) {
-              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
-              await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub mod spine;\n');
-              return { json: { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/spine.rs', 'crates/wide/src/lib.rs'], testFiles: [], dischargedPlaceholders: [] } };
-            }
-            if (req.taskId?.startsWith('integrate:')) {
-              return { json: { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] } };
-            }
-            const names = ['a', 'b', 'base', 'c'];
-            const idx = Number(req.taskId?.slice(-2) ?? '1') - 1;
-            const stem = names[idx] ?? 'base';
-            const rel = `crates/wide/src/${stem}.rs`;
-            await writeTargetFile(req.cwd, rel, `pub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-            // Intentionally emit NO wiringDelta so syncModuleTree alone must wire BOTH merged `base` and active leaf!
-            return { json: { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] } };
-          }
-          if (req.role === 'auditor') {
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/base.rs'], checkedSymbols: ['base_fn'] }, findings: [] } };
-          }
-          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
-        },
-        async (execReq) => {
-          if (execReq.command.includes('mock-build -p wide')) {
-            const hasA = await readFile(join(execReq.cwd, 'crates/wide/src/a.rs'), 'utf-8').then(() => true, () => false);
-            if (hasA) {
-              const lib = await readFile(join(execReq.cwd, 'crates/wide/src/lib.rs'), 'utf-8').catch(() => '');
-              if (lib.includes('pub mod base;') && lib.includes('pub mod a;')) {
-                dependentLeafBuildSawBaseMod = true;
-              }
-            }
-          }
-          return undefined;
-        },
-      ),
-    });
-
-    const res = await rt.run({ until: 'unit:wide' });
-    expect(res.status).toBe('completed');
-    expect(dependentLeafBuildSawBaseMod).toBe(true);
-  });
-
-  it('Task-level audit bounds contested LLM findings at maxAuditRounds when deterministic gates pass and defers tracked audit-debt to Unit Gate', async () => {
+  it('Task-level audit bounds contested LLM findings at maxAuditRounds when deterministic gates pass and retires task-deferred debt once Unit Gate certifies', async () => {
     const root = await makeTempDir('task-audit-bound-defer');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -1961,6 +1862,8 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     try {
       const debt = ledger.listObligations({ unitId: 'core' }).filter((o) => o.kind === 'audit-debt');
       expect(debt.length).toBeGreaterThanOrEqual(1);
+      // Clean Unit Gate certification discharges the task-deferred audit-debt so Stage 4 closure stays clean
+      expect(debt.every((o) => o.status === 'discharged')).toBe(true);
     } finally {
       ledger.close();
     }

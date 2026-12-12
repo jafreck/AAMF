@@ -328,6 +328,8 @@ interface RunTaskOnBranchInput {
   readonly apiEvolution: ApiEvolutionCoordinator;
   readonly onUnitRebased?: (activeTreeOid: string) => Promise<{ readonly rebasedTreeOid: string }>;
   readonly workspacePackageNames: readonly string[];
+  /** Declarative wiring deltas collected from earlier merged Step B leaves in this unit. */
+  readonly priorLeafWiringDeltas?: readonly DeclarativeWiringDelta[];
 }
 
 interface RunTaskOnBranchResult {
@@ -618,15 +620,26 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
     const hasDeferredCycle = Boolean(task.deferredCycleDeps && task.deferredCycleDeps.length > 0);
 
-    // In Wide-Unit Step B leaf mode (!ownsFullUnit), temporarily wire the leaf's modules
-    // into the isolated worktree so `unitBuild`, `unitTest`, and `task-audit` actually
-    // compile and verify the leaf code, then restore `candidateTreeOid` afterward so
-    // UnitLocalMergeQueue and any retries see only the pure disjoint leaf delta.
+    // In Wide-Unit Step B leaf mode (!ownsFullUnit), temporarily wire the unit's merged
+    // sibling leaf modules and this leaf's modules into the isolated worktree so `unitBuild`,
+    // `unitTest`, and `task-audit` actually compile and verify the leaf code against sibling
+    // unit modules, then restore `candidateTreeOid` afterward so UnitLocalMergeQueue and any
+    // retries see only the pure disjoint leaf delta.
     let tempLeafWiringApplied = false;
     let skipTempWiringRestore = false;
     let audited = false;
     try {
       if (!ownsFullUnit) {
+        for (const priorDelta of input.priorLeafWiringDeltas ?? []) {
+          await applyDeclarativeWiring(
+            worktreePath,
+            priorDelta,
+            { added: [], modified: [], deleted: [] },
+            ctx.languagePack,
+            unit.targetPath,
+          );
+          tempLeafWiringApplied = true;
+        }
         if (launched.output.wiringDelta) {
           await applyDeclarativeWiring(
             worktreePath,
@@ -638,11 +651,16 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           tempLeafWiringApplied = true;
         }
         if (ctx.languagePack.syncModuleTree) {
-          // Sync the full unit directory (not just the current leaf's files) so
-          // already-merged prerequisite leaves in UnitLocalMergeQueue are also
-          // visible via `crate::<mod>` during Step B leaf compilation and tests.
-          await ctx.languagePack.syncModuleTree(join(worktreePath, unit.targetPath), ctx.logger);
-          tempLeafWiringApplied = true;
+          const candidateEntries = await ctx.gitRepo.readTreeEntries(candidateTreeOid);
+          const unitAbsFiles = [...candidateEntries.keys()]
+            .filter((p) => isPathInsideUnit(p, unit.targetPath))
+            .map((p) => join(worktreePath, p));
+          if (unitAbsFiles.length > 0) {
+            await ctx.languagePack.syncModuleTree(worktreePath, ctx.logger, {
+              onlyFiles: unitAbsFiles,
+            });
+            tempLeafWiringApplied = true;
+          }
         }
       }
 
@@ -2139,6 +2157,7 @@ async function executeUnitBranch(
           await leafLimit(async () => {
             const tip = localQueue.getTip();
             let leafBaseTreeOid = tip.treeOid;
+            const priorLeafWiringDeltas = collectedLeafWiringEntries.map((entry) => entry.delta);
             const leafLease = await ctx.worktreePool.acquire(forkCommit, {
               leaseId: `leaf-${task.id.replace(/[^A-Za-z0-9._-]+/g, '_')}-${randomUUID().slice(0, 6)}`,
               cacheSeed: ctx.languagePack.cacheSeed,
@@ -2170,6 +2189,7 @@ async function executeUnitBranch(
                   return { rebasedTreeOid: rebased.rebasedTreeOid };
                 },
                 workspacePackageNames,
+                priorLeafWiringDeltas,
               });
               const merged = await localQueue.mergeLeafDelta({
                 taskId: task.id,
@@ -2440,6 +2460,20 @@ async function executeUnitBranch(
         };
         publishedCert = cert;
         ctx.ledger.recordUnitCertificate(generation, cert);
+
+        // Retire task-deferred audit-debt rows now that the authoritative Unit Gate
+        // audit has completed (either certified clean or replaced by Unit Gate debt).
+        const taskDebtPrefix = `audit-debt:${unit.id}:task:`;
+        for (const ob of ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open', unitId: unit.id })) {
+          if (ob.id.startsWith(taskDebtPrefix)) {
+            const updated = ctx.obligationLedger.discharge(
+              ob.id,
+              treeOid,
+              `Superseded by Unit Gate audit (${gateOutcome.certStatus}) for unit "${unit.id}"`,
+            );
+            ctx.ledger.upsertObligation(generation, updated);
+          }
+        }
 
         for (const debt of gateOutcome.openAuditDebt) {
           const obId = `audit-debt:${unit.id}:${debt.id}`;
