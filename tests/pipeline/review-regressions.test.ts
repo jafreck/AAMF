@@ -1397,13 +1397,14 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(libUnchanged).toBe(libAfterWiring);
   });
 
-  it('API evolution restores auto-generated Cargo.lock before snapshotting upstream changes', async () => {
+  it('API evolution restores auto-generated Cargo.lock during both maintainer and co-evolution paths', async () => {
     const root = await makeTempDir('api-evo-cargo-lock');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
     await mkdir(join(sourceDir, 'src'), { recursive: true });
     await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/dep.c'), 'int dep_fn(int x) { return core_fn(x); }\n');
     await writeFile(join(sourceDir, 'src/app.c'), 'int app_fn(int x) { return core_fn(x); }\n');
 
     const spec = parseMigrationSpec({
@@ -1412,7 +1413,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
       target: {
         outputPath: targetDir,
         language: 'rust',
-        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: { stateDir, confinement: { enabled: false } },
@@ -1420,70 +1421,95 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     let appAttempts = 0;
+    let depCoEvolved = false;
     const rt = new AamfRuntime(spec, {
       runId: 'run-api-evo-lockfile',
       sourceIndexService: createFakeSourceIndex(sourceDir, [
         { path: 'src/core.c', symbol: 'core_fn' },
+        { path: 'src/dep.c', symbol: 'dep_fn', calls: ['core_fn'] },
         { path: 'src/app.c', symbol: 'app_fn', calls: ['core_fn'] },
       ]),
       backend: new MockAdapter(),
-      sandbox: createMockSandbox(async (req) => {
-        if (req.role === 'architect') {
-          return {
-            json: {
-              status: 'completed',
-              summary: '2 units',
-              outputFiles: [],
-              units: [
-                { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
-                { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core'] },
-              ],
-              patterns: '# Patterns',
-              boundaryContracts: [],
-              ownershipSketch: {},
-              risks: [],
-            },
-          };
-        }
-        if (req.role === 'implementer') {
-          if (req.unitId === 'core') {
-            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
-          }
-          appAttempts += 1;
-          if (appAttempts === 1) {
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
             return {
               json: {
-                status: 'needs-review',
-                summary: 'need helper',
-                taskId: req.taskId,
-                implementedFiles: [],
-                testFiles: [],
-                dischargedPlaceholders: [],
-                apiChangeRequest: { targetUnit: 'core', kind: 'breaking', reason: 'update core_fn signature', proposedApi: 'pub fn core_fn(x: i32, y: i32) -> i32' },
+                status: 'completed',
+                summary: '3 units',
+                outputFiles: [],
+                units: [
+                  { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+                  { id: 'dep', name: 'Dep', targetPath: 'crates/dep', sourceFiles: ['src/dep.c'], dependsOn: ['core'] },
+                  { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core', 'dep'] },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
               },
             };
           }
-          await writeTargetFile(req.cwd, 'crates/app/src/app.rs', 'pub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-          return { json: { status: 'completed', summary: 'app', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
-        }
-        if (req.role === 'resolver' && req.unitId === 'core') {
-          // Simulate Cargo generating/mutating root Cargo.lock during upstream evolution
-          await writeTargetFile(req.cwd, 'Cargo.lock', '# auto-generated by cargo\nversion = 4\n');
-          await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32, _y: i32) -> i32 { x }\npub fn helper() -> i32 { 42 }\n#[test] fn t() {}\n');
-          return { json: { status: 'completed', summary: 'updated core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] } };
-        }
-        if (req.role === 'auditor') {
-          const uid = req.unitId!;
-          return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] } };
-        }
-        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
-      }),
+          if (req.role === 'implementer') {
+            if (req.unitId === 'core') {
+              await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+            }
+            if (req.unitId === 'dep') {
+              await writeTargetFile(req.cwd, 'crates/dep/src/dep.rs', '// DEP_V1\npub fn dep_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'dep', taskId: req.taskId, implementedFiles: ['crates/dep/src/dep.rs'], testFiles: ['crates/dep/src/dep.rs'], dischargedPlaceholders: [] } };
+            }
+            appAttempts += 1;
+            if (appAttempts === 1) {
+              return {
+                json: {
+                  status: 'needs-review',
+                  summary: 'need v2 core_fn',
+                  taskId: req.taskId,
+                  implementedFiles: [],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                  apiChangeRequest: { targetUnit: 'core', kind: 'breaking', reason: 'update core_fn signature', proposedApi: 'pub fn core_fn(x: i32, y: i32) -> i32' },
+                },
+              };
+            }
+            await writeTargetFile(req.cwd, 'crates/app/src/app.rs', 'pub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { json: { status: 'completed', summary: 'app', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
+          }
+          if (req.role === 'resolver' && req.unitId === 'core') {
+            await writeTargetFile(req.cwd, 'Cargo.lock', '# auto-generated by cargo\nversion = 4\n');
+            if (req.prompt.includes('Co-Evolution') || req.prompt.includes('broken')) {
+              depCoEvolved = true;
+              await writeTargetFile(req.cwd, 'crates/dep/src/dep.rs', '// DEP_V2\npub fn dep_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'co-evolved dep', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/dep/src/dep.rs'] } };
+            }
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V2\npub fn core_fn(x: i32, _y: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { json: { status: 'completed', summary: 'updated core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] } };
+          }
+          if (req.role === 'auditor') {
+            const uid = req.unitId!;
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] } };
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+        },
+        async (execReq) => {
+          if (execReq.command.includes('mock-build -p dep') || execReq.command.includes('mock-test -p dep')) {
+            const coreTxt = await readFile(join(execReq.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+            const depTxt = await readFile(join(execReq.cwd, 'crates/dep/src/dep.rs'), 'utf-8').catch(() => '');
+            if (coreTxt.includes('CORE_V2') && depTxt.includes('DEP_V1')) {
+              return { exitCode: 1, stdout: '', stderr: 'error[E0061]: core_fn takes 2 arguments', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      ),
     });
 
     const res = await rt.run({ until: 'unit:app' });
     expect(res.status).toBe('completed');
+    expect(depCoEvolved).toBe(true);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.unitVersion).toBe(2);
+    expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'dep')?.unitVersion).toBe(2);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'app')?.status).toBe('certified');
   });
 
