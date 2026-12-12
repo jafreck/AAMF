@@ -282,6 +282,24 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       expect(res1.markdown).toContain('`differentially-verified`');
       expect(res1.markdown).toContain('50.0% prompt cache hit rate');
       expect(res1.markdown).toContain('Effective Parallel Width**: 3.2');
+
+      // Failed task attempts in the active generation are included in discardedCandidates
+      ledger1.recordAttempt(0, {
+        attemptId: 't1:g0:a1',
+        taskId: 't1',
+        baseCommit: treeOid,
+        authoredTree: treeOid,
+        status: 'failed',
+        diagnostic: { reason: 'audit failed' },
+      });
+      const resWithFailedAttempt = await generator.generate({
+        projectName: 'demo',
+        ledger: ledger1,
+        obligationLedger: ob1,
+        finalTreeOid: treeOid,
+        mergeQueueMetrics: { mergeQueueWaitMs: 85, rebaseRetries: 2, discardedCandidates: 1 },
+      });
+      expect(resWithFailedAttempt.report.execution.discardedCandidates).toBe(2);
     } finally {
       ledger1.close();
     }

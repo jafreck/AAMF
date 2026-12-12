@@ -239,6 +239,7 @@ export class ReportGenerator {
     const wallTimeMs =
       input.wallTimeMs
       ?? (meta ? Math.max(0, Date.parse(generatedAt) - Date.parse(meta.createdAt)) : 0);
+    const failedAttemptCandidates = input.ledger.getFailures(generation).failedAttempts.length;
 
     const report: ObservabilityReport = {
       version: 2,
@@ -274,7 +275,7 @@ export class ReportGenerator {
         wallTimeMs: Math.max(0, Math.round(wallTimeMs)),
         mergeQueueWaitMs: input.mergeQueueMetrics?.mergeQueueWaitMs ?? 0,
         rebaseRetries: input.mergeQueueMetrics?.rebaseRetries ?? 0,
-        discardedCandidates: input.mergeQueueMetrics?.discardedCandidates ?? 0,
+        discardedCandidates: (input.mergeQueueMetrics?.discardedCandidates ?? 0) + failedAttemptCandidates,
         effectiveParallelWidth: input.effectiveParallelWidth ?? 0,
         serializationRatio: input.serializationRatio ?? 0,
         totalUnits: units.length,
