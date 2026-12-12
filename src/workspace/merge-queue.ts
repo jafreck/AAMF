@@ -260,14 +260,40 @@ export class UnitLocalMergeQueue {
   }
 
   /**
+   * Run a serialized unit-tip rebase inside the same lock that guards leaf
+   * merges so concurrent wide-unit leaves never observe a torn tip/base pair.
+   */
+  async rebaseTip<T>(
+    fn: (tip: { readonly commitOid: string; readonly treeOid: string }) => Promise<{
+      readonly commitOid: string;
+      readonly treeOid: string;
+      readonly result: T;
+    }>,
+  ): Promise<T> {
+    return this.lock(async () => {
+      const updated = await fn({ commitOid: this.currentCommit, treeOid: this.currentTreeOid });
+      this.currentCommit = updated.commitOid;
+      this.currentTreeOid = updated.treeOid;
+      return updated.result;
+    });
+  }
+
+  /**
    * Compose a leaf sub-branch's delta relative to `baseTreeOid` onto the unit's
    * local tip atomically (fast CAS lock only — verification runs outside).
+   * When `onBeforeAdvance` is supplied, it runs inside the serialization lock
+   * before advancing the tip and may return the durable checkpoint commit OID.
    */
   async mergeLeafDelta(input: {
     readonly taskId: string;
     readonly baseTreeOid: string;
     readonly leafTreeOid: string;
     readonly ownedPaths: readonly string[];
+    readonly onBeforeAdvance?: (ctx: {
+      readonly prevCommitOid: string;
+      readonly nextTreeOid: string;
+      readonly authoredDelta: AuthoredDelta;
+    }) => Promise<string | undefined>;
   }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly authoredDelta: AuthoredDelta }> {
     const diffs = await this.gitRepo.diffTrees(input.baseTreeOid, input.leafTreeOid);
     for (const d of diffs) {
@@ -305,17 +331,27 @@ export class UnitLocalMergeQueue {
         }
       }
       const nextTreeOid = await this.gitRepo.buildTreeFromEntries(nextEntries);
-      const nextCommitOid = await this.gitRepo.createLocalCheckpointCommit(
-        this.currentCommit,
-        nextTreeOid,
-        `aamf: unit ${this.unitId} leaf ${input.taskId}`,
-      );
+      const authoredDelta = toAuthoredDelta(diffs);
+      const hookedCommitOid = input.onBeforeAdvance
+        ? await input.onBeforeAdvance({
+            prevCommitOid: this.currentCommit,
+            nextTreeOid,
+            authoredDelta,
+          })
+        : undefined;
+      const nextCommitOid =
+        hookedCommitOid
+        ?? (await this.gitRepo.createLocalCheckpointCommit(
+          this.currentCommit,
+          nextTreeOid,
+          `aamf: unit ${this.unitId} leaf ${input.taskId}`,
+        ));
       this.currentCommit = nextCommitOid;
       this.currentTreeOid = nextTreeOid;
       return {
         commitOid: nextCommitOid,
         treeOid: nextTreeOid,
-        authoredDelta: toAuthoredDelta(diffs),
+        authoredDelta,
       };
     });
   }

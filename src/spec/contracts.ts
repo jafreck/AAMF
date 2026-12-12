@@ -412,6 +412,34 @@ export const DeclarativeWiringDeltaSchema = z.object({
 
 export type DeclarativeWiringDelta = z.infer<typeof DeclarativeWiringDeltaSchema>;
 
+export const UnitWipWiringEntrySchema = z.object({
+  taskId: z.string().min(1),
+  delta: DeclarativeWiringDeltaSchema,
+}).strict();
+
+export type UnitWipWiringEntry = z.infer<typeof UnitWipWiringEntrySchema>;
+
+export const UnitWipStateSchema = z.object({
+  version: z.literal(1),
+  runId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  planHash: z.string().min(1),
+  unitId: z.string().min(1),
+  mode: z.enum(['stateful-unit-branch', 'wide-unit']),
+  forkCommit: z.string().min(1),
+  forkTreeOid: z.string().min(1),
+  /** Transitive upstream dependency fingerprint (ancestors + cert dep vectors). */
+  dependencyVersions: z.record(z.string().min(1), z.string().min(1)),
+  completedTaskIds: z.array(z.string().min(1)),
+  spineDone: z.boolean(),
+  integrateDone: z.boolean(),
+  wiringDeltas: z.array(UnitWipWiringEntrySchema),
+  dischargedObligationIds: z.array(z.string().min(1)),
+  updatedAt: z.string().min(1),
+}).strict();
+
+export type UnitWipState = z.infer<typeof UnitWipStateSchema>;
+
 // ─── Invocation Accounting ───────────────────────────────────────────────────
 
 export const InvocationStatusSchema = z.enum(['ok', 'failed', 'cancelled']);

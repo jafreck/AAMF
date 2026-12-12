@@ -1195,4 +1195,644 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(reauditChecks[1]?.passed).toBe(true);
     expect(reauditChecks[1]?.findings).toEqual([]);
   });
+
+  it('resumes an unpublished stateful unit from its Git WIP ref without re-running or re-auditing previously passed tasks', async () => {
+    const root = await makeTempDir('wip-stateful-resume');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    // Two independent source files in one unit -> 2 tasks in stateful-unit-branch mode
+    await writeFile(join(sourceDir, 'src/part_a.c'), 'int fn_a(int x) { return x + 1; }\n'.repeat(20));
+    await writeFile(join(sourceDir, 'src/part_b.c'), 'int fn_b(int x) { return x + 2; }\n'.repeat(20));
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-stateful',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
+      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 3 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/part_a.c', symbol: 'fn_a' },
+      { path: 'src/part_b.c', symbol: 'fn_b' },
+    ]);
+
+    const run1Executed: string[] = [];
+    let firstTaskId = '';
+    let firstTaskAuditFails = 1;
+    let crashSecondTask = true;
+
+    const makeAgentHandler = (executedLog: string[], onSecondTaskDisk?: (hasFirstFile: boolean) => void) =>
+      async (req: MockReq): Promise<Record<string, unknown>> => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'one unit with two tasks',
+            outputFiles: [],
+            units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/part_a.c', 'src/part_b.c'], dependsOn: [] }],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          const tid = req.taskId!;
+          executedLog.push(`impl:${tid}:a${req.attempt}`);
+          if (!firstTaskId) firstTaskId = tid;
+          if (tid === firstTaskId) {
+            await writeTargetFile(req.cwd, 'crates/core/src/part_a.rs', `pub fn fn_a(x: i32) -> i32 { x + 1 } // attempt ${req.attempt}\n#[test] fn ta() {}\n`);
+            return { status: 'completed', summary: 'a', taskId: tid, implementedFiles: ['crates/core/src/part_a.rs'], testFiles: ['crates/core/src/part_a.rs'], dischargedPlaceholders: [] };
+          }
+          // Second task: check first task's file is already materialized on disk
+          if (onSecondTaskDisk) {
+            const firstContent = await readFile(join(req.cwd, 'crates/core/src/part_a.rs'), 'utf-8').catch(() => '');
+            onSecondTaskDisk(firstContent.includes('// attempt 2'));
+          }
+          if (crashSecondTask) {
+            throw new Error('simulated crash during second task');
+          }
+          await writeTargetFile(req.cwd, 'crates/core/src/part_b.rs', 'pub fn fn_b(x: i32) -> i32 { x + 2 }\n#[test] fn tb() {}\n');
+          return { status: 'completed', summary: 'b', taskId: tid, implementedFiles: ['crates/core/src/part_b.rs'], testFiles: ['crates/core/src/part_b.rs'], dischargedPlaceholders: [] };
+        }
+        if (req.role === 'auditor') {
+          if (req.taskId) {
+            executedLog.push(`audit:${req.taskId}:a${req.attempt}`);
+            if (req.taskId === firstTaskId && firstTaskAuditFails > 0) {
+              firstTaskAuditFails -= 1;
+              return {
+                status: 'completed',
+                summary: 'audit fail attempt 1',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/core/src/part_a.rs'], checkedSymbols: ['fn_a'] },
+                findings: [{ id: 'f:a:1', severity: 'major', category: 'parity', message: 'fix part_a', filePath: 'crates/core/src/part_a.rs' }],
+              };
+            }
+          }
+          return {
+            status: 'completed',
+            summary: 'ok',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['crates/core/src/part_a.rs', 'crates/core/src/part_b.rs'], checkedSymbols: ['fn_a', 'fn_b'] },
+            findings: [],
+          };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      };
+
+    // Run 1: t01 fails audit attempt 1, passes attempt 2 (saved to WIP), then t02 crashes!
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-stateful',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeAgentHandler(run1Executed)),
+    });
+    await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/simulated crash/);
+
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-stateful' });
+    expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeDefined();
+    expect(await gitRepo.getRef(gitRepo.attemptRef(firstTaskId))).toBeUndefined();
+
+    // Run 2 (resume): t01 MUST be skipped completely (no re-impl, no re-audit, no failed attempt resurrection!)
+    crashSecondTask = false;
+    const run2Executed: string[] = [];
+    let secondTaskSawVerifiedFirstFile = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-wip-stateful',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeAgentHandler(run2Executed, (has) => { secondTaskSawVerifiedFirstFile = has; })),
+    });
+    const resumed = await rt2.resume({ until: 'unit:core' });
+    expect(resumed.status).toBe('completed');
+    expect(secondTaskSawVerifiedFirstFile).toBe(true);
+    expect(run2Executed.filter((e) => e.includes(firstTaskId))).toEqual([]);
+    // WIP ref is cleaned up after unit publication
+    expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeUndefined();
+  });
+
+  it('resumes Wide-Unit Mode from Git WIP ref skipping spine and completed leaves while preserving merge-ordered wiringDeltas', async () => {
+    const root = await makeTempDir('wip-wide-resume');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    for (const name of ['op_a', 'op_b', 'op_c']) {
+      await writeFile(join(sourceDir, `src/${name}.c`), `int ${name}(int x) { return x + 1; }\n`.repeat(15));
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-wide',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/op_a.c', symbol: 'op_a', lines: 400 },
+      { path: 'src/op_b.c', symbol: 'op_b', lines: 400 },
+      { path: 'src/op_c.c', symbol: 'op_c', lines: 400 },
+    ]);
+
+    let completedLeaf1Id = '';
+    let crashSecondLeaf = true;
+    const run2Tasks: string[] = [];
+    let integrateSawLeaf1Wiring = false;
+
+    const makeWideHandler = (recordRun2: boolean) => async (req: MockReq): Promise<Record<string, unknown>> => {
+      if (req.role === 'architect') {
+        return {
+          status: 'completed',
+          summary: 'wide unit',
+          outputFiles: [],
+          units: [{ id: 'vm', name: 'VM', targetPath: 'crates/vm', sourceFiles: ['src/op_a.c', 'src/op_b.c', 'src/op_c.c'], dependsOn: [] }],
+          patterns: '# Patterns',
+          boundaryContracts: [],
+          ownershipSketch: {},
+          risks: [],
+        };
+      }
+      if (req.role === 'implementer') {
+        const tid = req.taskId!;
+        if (recordRun2) run2Tasks.push(tid);
+        if (tid === 'spine:vm') {
+          await writeTargetFile(req.cwd, 'crates/vm/src/lib.rs', 'pub struct VmState;\n');
+          return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/vm/src/lib.rs'], testFiles: [], dischargedPlaceholders: [] };
+        }
+        if (tid === 'integrate:vm') {
+          const libRs = await readFile(join(req.cwd, 'crates/vm/src/lib.rs'), 'utf-8').catch(() => '');
+          integrateSawLeaf1Wiring = /pub mod op_[abc];/.test(libRs);
+          return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+        }
+        const stem = req.prompt.includes('src/op_a.c')
+          ? 'op_a'
+          : req.prompt.includes('src/op_b.c')
+            ? 'op_b'
+            : 'op_c';
+        const rel = `crates/vm/src/${stem}.rs`;
+        if (!completedLeaf1Id) {
+          completedLeaf1Id = tid;
+          await writeTargetFile(req.cwd, rel, `pub fn ${stem}() -> i32 { 1 }\n#[test] fn t1() {}\n`);
+          return {
+            status: 'completed',
+            summary: 'leaf 1',
+            taskId: tid,
+            implementedFiles: [rel],
+            testFiles: [rel],
+            dischargedPlaceholders: [],
+            wiringDelta: { modules: [stem] },
+          };
+        }
+        if (crashSecondLeaf) {
+          throw new Error('simulated wide-leaf crash');
+        }
+        await writeTargetFile(req.cwd, rel, `pub fn ${stem}() -> i32 { 2 }\n#[test] fn t() {}\n`);
+        return {
+          status: 'completed',
+          summary: tid,
+          taskId: tid,
+          implementedFiles: [rel],
+          testFiles: [rel],
+          dischargedPlaceholders: [],
+        };
+      }
+      if (req.role === 'auditor') {
+        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/vm/src/lib.rs'], checkedSymbols: ['VmState'] }, findings: [] };
+      }
+      return { status: 'completed', summary: 'ok', outputFiles: [] };
+    };
+
+    // Run 1: spine + leaf1 complete and checkpoint to WIP; leaf2 crashes
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-wide',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeWideHandler(false)),
+    });
+    await expect(rt1.run({ until: 'unit:vm' })).rejects.toThrow(/simulated wide-leaf crash/);
+
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-wide' });
+    const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
+    const planHash = ledgerCheck.getRunMeta()!.planHash;
+    ledgerCheck.close();
+    const loadedWip = await gitRepo.loadUnitWip('vm', { generation: 0, planHash });
+    expect(loadedWip?.state.spineDone).toBe(true);
+    expect(loadedWip?.state.completedTaskIds).toEqual([completedLeaf1Id]);
+    expect(loadedWip?.state.wiringDeltas.map((w) => w.taskId)).toEqual([completedLeaf1Id]);
+
+    // Run 2 (resume): spine & leaf1 MUST NOT re-run; leaf1's wiringDelta MUST be applied before integrate!
+    crashSecondLeaf = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-wip-wide',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeWideHandler(true)),
+    });
+    const resumed = await rt2.resume({ until: 'unit:vm' });
+    expect(resumed.status).toBe('completed');
+    expect(run2Tasks).not.toContain('spine:vm');
+    expect(run2Tasks).not.toContain(completedLeaf1Id);
+    expect(run2Tasks).toContain('integrate:vm');
+    expect(integrateSawLeaf1Wiring).toBe(true);
+    expect(await gitRepo.getRef(gitRepo.unitWipRef('vm', 0))).toBeUndefined();
+  });
+
+  it('invalidates unpublished unit WIP on retry() so operator guidance re-executes the target task', async () => {
+    const root = await makeTempDir('wip-retry-invalidation');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fa(int x) { return x; }\n'.repeat(20));
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fb(int x) { return x; }\n'.repeat(20));
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-retry',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/a.c', symbol: 'fa' },
+      { path: 'src/b.c', symbol: 'fb' },
+    ]);
+
+    let firstTaskId = '';
+    let crashSecond = true;
+    let retryGuidanceSeen = false;
+    const retryExecuted: string[] = [];
+
+    const makeHandler = (isRetry: boolean) => async (req: MockReq): Promise<Record<string, unknown>> => {
+      if (req.role === 'architect') {
+        return {
+          status: 'completed',
+          summary: 'one unit',
+          outputFiles: [],
+          units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c', 'src/b.c'], dependsOn: [] }],
+          patterns: '# Patterns',
+          boundaryContracts: [],
+          ownershipSketch: {},
+          risks: [],
+        };
+      }
+      if (req.role === 'implementer') {
+        const tid = req.taskId!;
+        if (!firstTaskId) firstTaskId = tid;
+        if (isRetry) {
+          retryExecuted.push(tid);
+          if (tid === firstTaskId && req.prompt.includes('Use checked_add here')) {
+            retryGuidanceSeen = true;
+          }
+        }
+        if (tid === firstTaskId) {
+          await writeTargetFile(req.cwd, 'crates/core/src/a.rs', 'pub fn fa(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
+          return { status: 'completed', summary: 'a', taskId: tid, implementedFiles: ['crates/core/src/a.rs'], testFiles: ['crates/core/src/a.rs'], dischargedPlaceholders: [] };
+        }
+        if (crashSecond) throw new Error('crash before publish');
+        await writeTargetFile(req.cwd, 'crates/core/src/b.rs', 'pub fn fb(x: i32) -> i32 { x }\n#[test] fn tb() {}\n');
+        return { status: 'completed', summary: 'b', taskId: tid, implementedFiles: ['crates/core/src/b.rs'], testFiles: ['crates/core/src/b.rs'], dischargedPlaceholders: [] };
+      }
+      if (req.role === 'auditor') {
+        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/a.rs', 'crates/core/src/b.rs'], checkedSymbols: ['fa', 'fb'] }, findings: [] };
+      }
+      return { status: 'completed', summary: 'ok', outputFiles: [] };
+    };
+
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-retry',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(false)),
+    });
+    await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/crash before publish/);
+
+    // Retry firstTaskId with guidance: must clear unpublished WIP and re-run firstTaskId with guidance!
+    crashSecond = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-wip-retry',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(true)),
+    });
+    const retryRes = await rt2.retry(firstTaskId, { guidance: 'Use checked_add here' });
+    expect(retryRes.status).toBe('completed');
+    expect(retryExecuted).toContain(firstTaskId);
+    expect(retryGuidanceSeen).toBe(true);
+  });
+
+  it('detects transitive upstream API evolution on WIP resume and rebases without re-running verified tasks', async () => {
+    const root = await makeTempDir('wip-transitive-evo');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_f(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/mid.c'), 'int mid_f(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/app1.c'), 'int app1_f(int x) { return x; }\n'.repeat(20));
+    await writeFile(join(sourceDir, 'src/app2.c'), 'int app2_f(int x) { return x; }\n'.repeat(20));
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-transitive',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/core.c', symbol: 'core_f' },
+      { path: 'src/mid.c', symbol: 'mid_f' },
+      { path: 'src/app1.c', symbol: 'app1_f' },
+      { path: 'src/app2.c', symbol: 'app2_f' },
+    ]);
+
+    let firstAppTask = '';
+    let crashSecondAppTask = true;
+    const run2AppTasks: string[] = [];
+    let app2SawEvolvedCore = false;
+
+    const makeHandler = (isResume: boolean) => async (req: MockReq): Promise<Record<string, unknown>> => {
+      if (req.role === 'architect') {
+        return {
+          status: 'completed',
+          summary: 'core -> mid -> app',
+          outputFiles: [],
+          units: [
+            { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+            { id: 'mid', name: 'Mid', targetPath: 'crates/mid', sourceFiles: ['src/mid.c'], dependsOn: ['core'] },
+            { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app1.c', 'src/app2.c'], dependsOn: ['mid'] },
+          ],
+          patterns: '# Patterns',
+          boundaryContracts: [],
+          ownershipSketch: {},
+          risks: [],
+        };
+      }
+      if (req.role === 'implementer') {
+        const uid = req.unitId!;
+        const tid = req.taskId!;
+        if (uid === 'core') {
+          await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_f(x: i32) -> i32 { x }\n#[test] fn tc() {}\n');
+          return { status: 'completed', summary: 'core', taskId: tid, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+        }
+        if (uid === 'mid') {
+          await writeTargetFile(req.cwd, 'crates/mid/src/mid.rs', 'pub fn mid_f(x: i32) -> i32 { x }\n#[test] fn tm() {}\n');
+          return { status: 'completed', summary: 'mid', taskId: tid, implementedFiles: ['crates/mid/src/mid.rs'], testFiles: ['crates/mid/src/mid.rs'], dischargedPlaceholders: [] };
+        }
+        if (!firstAppTask) firstAppTask = tid;
+        if (isResume) run2AppTasks.push(tid);
+        if (tid === firstAppTask) {
+          await writeTargetFile(req.cwd, 'crates/app/src/app1.rs', 'pub fn app1_f(x: i32) -> i32 { x }\n#[test] fn ta1() {}\n');
+          return { status: 'completed', summary: 'app1', taskId: tid, implementedFiles: ['crates/app/src/app1.rs'], testFiles: ['crates/app/src/app1.rs'], dischargedPlaceholders: [] };
+        }
+        if (crashSecondAppTask) throw new Error('crash mid-app');
+        const coreContent = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+        app2SawEvolvedCore = coreContent.includes('pub fn evolved_helper');
+        await writeTargetFile(req.cwd, 'crates/app/src/app2.rs', 'pub fn app2_f(x: i32) -> i32 { x }\n#[test] fn ta2() {}\n');
+        return { status: 'completed', summary: 'app2', taskId: tid, implementedFiles: ['crates/app/src/app2.rs'], testFiles: ['crates/app/src/app2.rs'], dischargedPlaceholders: [] };
+      }
+      if (req.role === 'auditor') {
+        const uid = req.unitId ?? 'core';
+        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] }, findings: [] };
+      }
+      return { status: 'completed', summary: 'ok', outputFiles: [] };
+    };
+
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-transitive',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(false)),
+    });
+    await expect(rt1.run({ until: 'verified' })).rejects.toThrow(/crash mid-app/);
+
+    // Simulate transitive fast API evolution of `core` while `app` was paused (mid's unit ref stays unchanged!)
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-transitive' });
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const tip = await gitRepo.getTipCommit();
+      const tipTree = await gitRepo.getCommitTree(tip);
+      const evoDir = join(root, 'evo-tmp');
+      await mkdir(evoDir, { recursive: true });
+      await gitRepo.materializeTreeToDir(tipTree, evoDir);
+      await writeTargetFile(
+        evoDir,
+        'crates/core/src/core.rs',
+        'pub fn core_f(x: i32) -> i32 { x }\npub fn evolved_helper() -> i32 { 42 }\n#[test] fn tc() {}\n',
+      );
+      const evolvedTree = await gitRepo.writeTreeFromDir(evoDir);
+      const planHash = ledger.getRunMeta()!.planHash;
+      const promoted = await gitRepo.promote(ledger, {
+        generation: 0,
+        planHash,
+        kind: 'api-evolution',
+        unitId: 'core',
+        expectedParentCommit: tip,
+        resultTreeOid: evolvedTree,
+        subject: 'aamf: api-evolution core@v2 (fast)',
+        onProject: ({ commitOid, treeOid, receipt }) => {
+          const prevCore = ledger.getUnit('core')!.cert!;
+          ledger.recordUnitCertificate(0, {
+            ...prevCore,
+            commitOid,
+            treeOid,
+            unitVersion: 2,
+            certifiedAt: receipt.timestamp,
+          });
+        },
+      });
+      await gitRepo.updateUnitRef('core', promoted.commitOid, 2);
+    } finally {
+      ledger.close();
+    }
+
+    // Resume: `app` detects transitive evolution of `core` (even though direct dep `mid` didn't move!),
+    // rebases WIP onto evolved `integration` tip without re-running `app1`, and completes `app2` seeing `evolved_helper`!
+    crashSecondAppTask = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-wip-transitive',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(true)),
+    });
+    const resumed = await rt2.resume({ until: 'verified' });
+    expect(resumed.status).toBe('completed');
+    expect(run2AppTasks).not.toContain(firstAppTask);
+    expect(app2SawEvolvedCore).toBe(true);
+  });
+
+  it('skips stale failed-attempt hydration on preimage conflict instead of overwriting verified work', async () => {
+    const root = await makeTempDir('wip-stale-attempt-preimage');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fa(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fb(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stale-attempt-preimage',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/a.c', symbol: 'fa' },
+      { path: 'src/b.c', symbol: 'fb' },
+    ]);
+
+    let firstTaskId = '';
+    let secondTaskId = '';
+    let crashSecond = true;
+    let secondTaskSawVerifiedShared = '';
+
+    const makeHandler = (isResume: boolean) => async (req: MockReq): Promise<Record<string, unknown>> => {
+      if (req.role === 'architect') {
+        return {
+          status: 'completed',
+          summary: 'one unit',
+          outputFiles: [],
+          units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c', 'src/b.c'], dependsOn: [] }],
+          patterns: '# Patterns',
+          boundaryContracts: [],
+          ownershipSketch: {},
+          risks: [],
+        };
+      }
+      if (req.role === 'implementer') {
+        const tid = req.taskId!;
+        if (!firstTaskId) firstTaskId = tid;
+        else if (!secondTaskId && tid !== firstTaskId) secondTaskId = tid;
+        if (tid === firstTaskId) {
+          await writeTargetFile(req.cwd, 'crates/core/src/shared.rs', 'pub fn shared() -> i32 { 200 } // verified by t01\n');
+          await writeTargetFile(req.cwd, 'crates/core/src/a.rs', 'pub fn fa(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
+          return { status: 'completed', summary: 'a', taskId: tid, implementedFiles: ['crates/core/src/shared.rs', 'crates/core/src/a.rs'], testFiles: ['crates/core/src/a.rs'], dischargedPlaceholders: [] };
+        }
+        if (isResume) {
+          secondTaskSawVerifiedShared = await readFile(join(req.cwd, 'crates/core/src/shared.rs'), 'utf-8').catch(() => '');
+        }
+        if (crashSecond) throw new Error('crash second');
+        await writeTargetFile(req.cwd, 'crates/core/src/b.rs', 'pub fn fb(x: i32) -> i32 { x }\n#[test] fn tb() {}\n');
+        return { status: 'completed', summary: 'b', taskId: tid, implementedFiles: ['crates/core/src/b.rs'], testFiles: ['crates/core/src/b.rs'], dischargedPlaceholders: [] };
+      }
+      if (req.role === 'auditor') {
+        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/a.rs', 'crates/core/src/b.rs'], checkedSymbols: ['fa', 'fb'] }, findings: [] };
+      }
+      return { status: 'completed', summary: 'ok', outputFiles: [] };
+    };
+
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-stale-preimage',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(false)),
+    });
+    await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/crash second/);
+
+    // Inject a stale failed attempt for secondTaskId based on the old skeleton tree that tries to add `shared.rs`
+    // (which t01 already added and verified on the WIP branch!)
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-stale-preimage' });
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const tip = await gitRepo.getTipCommit();
+      const baseTree = await gitRepo.getCommitTree(tip);
+      const staleDir = join(root, 'stale-attempt-tmp');
+      await mkdir(staleDir, { recursive: true });
+      await gitRepo.materializeTreeToDir(baseTree, staleDir);
+      await writeTargetFile(staleDir, 'crates/core/src/shared.rs', 'pub fn shared() -> i32 { -1 } // STALE OVERWRITE\n');
+      const staleAttemptTree = await gitRepo.writeTreeFromDir(staleDir);
+      ledger.recordAttempt(0, {
+        attemptId: `${secondTaskId}:g0:a1:stale`,
+        taskId: secondTaskId,
+        baseCommit: baseTree,
+        authoredTree: staleAttemptTree,
+        status: 'failed',
+        diagnostic: { reason: 'stale failed attempt' },
+      });
+    } finally {
+      ledger.close();
+    }
+
+    crashSecond = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-stale-preimage',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(true)),
+    });
+    const resumed = await rt2.resume({ until: 'unit:core' });
+    expect(resumed.status).toBe('completed');
+    // Stale failed attempt MUST NOT overwrite t01's verified shared.rs!
+    expect(secondTaskSawVerifiedShared).toContain('// verified by t01');
+    expect(secondTaskSawVerifiedShared).not.toContain('STALE OVERWRITE');
+  });
 });

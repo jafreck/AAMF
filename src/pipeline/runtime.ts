@@ -639,7 +639,18 @@ export class AamfRuntime {
           ?.name ?? 'skeleton';
 
       if (firstBadIdx < 0) {
-        // Target was never integrated; simply run Stage 3 with guidance
+        // Target was never integrated; clear any unpublished WIP refs & reopen
+        // placeholder obligations for invalidated units so retry + guidance always execute.
+        const currentGen = resources.ctx.getGeneration();
+        for (const uid of invalidatedUnits) {
+          await resources.gitRepo.clearUnitWip(uid, currentGen).catch(() => undefined);
+          for (const ob of resources.ctx.obligationLedger.list({ kind: 'skeleton-placeholder', unitId: uid })) {
+            if (ob.status !== 'open') {
+              const reopened = resources.ctx.obligationLedger.reopen(ob.id);
+              resources.ledger.upsertObligation(currentGen, reopened);
+            }
+          }
+        }
         await runStage3(resources.ctx);
         const tip = await resources.gitRepo.getTipCommit();
         const tree = await resources.gitRepo.getCommitTree(tip);
@@ -751,6 +762,7 @@ export class AamfRuntime {
         preservedUnitCerts,
         preservedTaskIds: preservedTasks,
       });
+      await resources.gitRepo.clearAllUnitWipRefs().catch(() => undefined);
 
       // Reopen source-file obligations and retire stale audit-debt obligations for invalidated units (Issue 12)
       const invalidatedSourceFiles = new Set<string>();

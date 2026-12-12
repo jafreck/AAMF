@@ -495,6 +495,39 @@ describe('MergeQueue & WorktreePool', () => {
           ownedPaths: ['packages/wide/src/leaf3.ts'],
         }),
       ).rejects.toThrow(OwnershipViolationError);
+
+      // onBeforeAdvance runs inside the serialization lock: throwing leaves tip unchanged,
+      // and returning a durable commit OID advances the tip to that exact commit.
+      const l3 = await pool.acquire(init.commitOid);
+      await repo.materializeTreeToDir(tip.treeOid, l3.path);
+      await writeFile(join(l3.path, 'packages/wide/src/leaf3.ts'), 'export const l3 = 3;\n');
+      const t3 = await repo.writeTreeFromDir(l3.path);
+      await l3.release();
+
+      await expect(
+        localQueue.mergeLeafDelta({
+          taskId: 'wide-t3',
+          baseTreeOid: tip.treeOid,
+          leafTreeOid: t3,
+          ownedPaths: ['packages/wide/src/leaf3.ts'],
+          onBeforeAdvance: async () => {
+            throw new Error('simulated WIP CAS failure');
+          },
+        }),
+      ).rejects.toThrow('simulated WIP CAS failure');
+      expect(localQueue.getTip()).toEqual(tip);
+
+      const merged3 = await localQueue.mergeLeafDelta({
+        taskId: 'wide-t3',
+        baseTreeOid: tip.treeOid,
+        leafTreeOid: t3,
+        ownedPaths: ['packages/wide/src/leaf3.ts'],
+        onBeforeAdvance: async ({ prevCommitOid, nextTreeOid }) =>
+          repo.createLocalCheckpointCommit(prevCommitOid, nextTreeOid, 'aamf: custom wip commit'),
+      });
+      expect(localQueue.getTip().commitOid).toBe(merged3.commitOid);
+      const entries3 = await repo.readTreeEntries(localQueue.getTip().treeOid);
+      expect(entries3.has('packages/wide/src/leaf3.ts')).toBe(true);
     } finally {
       ledger.close();
     }
