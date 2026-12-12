@@ -360,6 +360,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
   let lastError = `Task "${task.id}" failed`;
   let apiEvolutionsUsed = 0;
   let lastFailureWasLocalized = false;
+  let taskAuditFailures = 0;
 
   // Hydrate persisted failed attempt tree from same generation on crash/resume
   const priorAttemptFiles: string[] = [];
@@ -407,12 +408,14 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         if (rawFrozen.length > 0) {
           frozenTaskAuditQueue = rawFrozen;
           lastAuditedTreeOid = hydratedTreeOid;
+          taskAuditFailures = 1;
         } else if (reason.includes(`task-audit:${task.id}`) && rawFindings.length > 0) {
           frozenTaskAuditQueue = rawFindings.filter(
             (f) => f.severity === 'critical' || f.severity === 'major',
           );
           if (frozenTaskAuditQueue.length === 0) frozenTaskAuditQueue = rawFindings;
           lastAuditedTreeOid = hydratedTreeOid;
+          taskAuditFailures = 1;
         }
         diagnosticPack = {
           attempt: 1,
@@ -635,15 +638,11 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           tempLeafWiringApplied = true;
         }
         if (ctx.languagePack.syncModuleTree) {
-          const leafAbsFiles = [...authoredDelta.added, ...authoredDelta.modified].map((p) =>
-            join(worktreePath, p),
-          );
-          if (leafAbsFiles.length > 0) {
-            await ctx.languagePack.syncModuleTree(worktreePath, ctx.logger, {
-              onlyFiles: leafAbsFiles,
-            });
-            tempLeafWiringApplied = true;
-          }
+          // Sync the full unit directory (not just the current leaf's files) so
+          // already-merged prerequisite leaves in UnitLocalMergeQueue are also
+          // visible via `crate::<mod>` during Step B leaf compilation and tests.
+          await ctx.languagePack.syncModuleTree(join(worktreePath, unit.targetPath), ctx.logger);
+          tempLeafWiringApplied = true;
         }
       }
 
@@ -907,51 +906,87 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         }
         const pack = buildDiagnosticPack(enforcedAudit.failedResults, { unifiedDiff });
         lastError = pack.summary;
-        ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts} failed task-audit: ${pack.summary}`);
         const findingCount = enforcedAudit.failedResults.reduce((s, r) => s + r.findings.length, 0);
         lastFailureWasLocalized = findingCount > 0 && findingCount <= 2;
+        const blocking = auditRes.ok
+          ? enforcedAudit.failedResults
+              .flatMap((r) => r.findings)
+              .filter(
+                (f) =>
+                  (f.severity === 'critical' || f.severity === 'major')
+                  && f.category !== 'audit-error'
+                  && f.category !== 'empty-coverage',
+              )
+          : [];
         if (auditRes.ok) {
-          const blocking = enforcedAudit.failedResults
-            .flatMap((r) => r.findings)
-            .filter((f) => f.severity === 'critical' || f.severity === 'major');
+          taskAuditFailures += 1;
           if (blocking.length > 0) {
             frozenTaskAuditQueue = blocking;
           }
           lastAuditedTreeOid = candidateTreeOid;
         }
-        await ctx.gitRepo.pinAttemptTree(task.id, candidateTreeOid).catch(() => undefined);
-        ctx.ledger.recordAttempt(generation, {
-          attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
-          taskId: task.id,
-          baseCommit: checkpointTreeOid,
-          authoredTree: candidateTreeOid,
-          status: 'failed',
-          diagnostic: {
-            reason: `${pack.summary}${apiEvoNote}`,
-            summary: pack.summary,
-            ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
-            ownedPaths: task.ownedPaths,
-            findings: pack.findings,
-            ...(frozenTaskAuditQueue ? { frozenTaskAuditQueue } : {}),
-          },
-        });
-        if (rebasedOnAuditorRequest) {
-          skipTempWiringRestore = true;
-          lastValidAttemptTreeOid = undefined;
-          priorAttemptFiles.length = 0;
+        const maxTaskAuditRounds = ctx.spec.verification.maxAuditRounds;
+        const deferContestedAuditToUnitGate =
+          auditRes.ok
+          && !rebasedOnAuditorRequest
+          && blocking.length > 0
+          && (taskAuditFailures > maxTaskAuditRounds || (attempt >= maxAttempts && taskAuditFailures >= 2));
+
+        if (deferContestedAuditToUnitGate) {
+          for (const f of blocking) {
+            const obId = `audit-debt:${unit.id}:task:${task.id}:${f.id}`;
+            if (!ctx.obligationLedger.get(obId)) {
+              const seeded = ctx.obligationLedger.seed([
+                {
+                  id: obId,
+                  kind: 'audit-debt',
+                  subject: `${f.filePath ?? unit.targetPath}: ${f.message}`,
+                  ownerTaskId: task.id,
+                  unitId: unit.id,
+                },
+              ]);
+              for (const rec of seeded) ctx.ledger.upsertObligation(generation, rec);
+            }
+          }
+          ctx.logger.warn(
+            `Task "${task.id}" deterministic gates passed; deferring ${blocking.length} contested task-audit finding(s) to unit "${unit.id}" Unit Gate as tracked audit-debt after ${taskAuditFailures} audit sweep(s)`,
+          );
         } else {
-          // Keep candidate files materialized in worktreePath so the next attempt patches
-          // the frozen F_0 audit findings directly instead of rewriting from scratch.
-          lastValidAttemptTreeOid = candidateTreeOid;
-          priorAttemptFiles.splice(0, priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
+          ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts} failed task-audit: ${pack.summary}`);
+          await ctx.gitRepo.pinAttemptTree(task.id, candidateTreeOid).catch(() => undefined);
+          ctx.ledger.recordAttempt(generation, {
+            attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
+            taskId: task.id,
+            baseCommit: checkpointTreeOid,
+            authoredTree: candidateTreeOid,
+            status: 'failed',
+            diagnostic: {
+              reason: `${pack.summary}${apiEvoNote}`,
+              summary: pack.summary,
+              ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
+              ownedPaths: task.ownedPaths,
+              findings: pack.findings,
+              ...(frozenTaskAuditQueue ? { frozenTaskAuditQueue } : {}),
+            },
+          });
+          if (rebasedOnAuditorRequest) {
+            skipTempWiringRestore = true;
+            lastValidAttemptTreeOid = undefined;
+            priorAttemptFiles.length = 0;
+          } else {
+            // Keep candidate files materialized in worktreePath so the next attempt patches
+            // the frozen F_0 audit findings directly instead of rewriting from scratch.
+            lastValidAttemptTreeOid = candidateTreeOid;
+            priorAttemptFiles.splice(0, priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
+          }
+          diagnosticPack = {
+            attempt,
+            reason: `${pack.summary}${apiEvoNote}`,
+            commandOutput: pack.commandOutput ?? pack.summary,
+            findings: pack.findings,
+          };
+          continue;
         }
-        diagnosticPack = {
-          attempt,
-          reason: `${pack.summary}${apiEvoNote}`,
-          commandOutput: pack.commandOutput ?? pack.summary,
-          findings: pack.findings,
-        };
-        continue;
       }
     } else {
       allResults.push({
