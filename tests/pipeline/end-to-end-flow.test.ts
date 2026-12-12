@@ -698,8 +698,41 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(implementerCalls).toBe(1);
 
     const costBefore = (await runtime.inspect('cost')) as CostSummary;
+    const overviewBefore = (await runtime.inspect('overview')) as OverviewInspectResult;
 
-    // 4. Rewind to skeleton safe point -> generation bumps 0 -> 1, spend preserved!
+    // Verify progress.json and progress.md preserved ALL prior invocations, tokens, cost,
+    // safe points, startedAt, and certified units across the two resume() restarts!
+    const progressAfterResume = JSON.parse(
+      await readFile(join(stateDir, 'progress.json'), 'utf-8'),
+    ) as {
+      startedAt: string;
+      invocations: number;
+      inputTokens: number;
+      cachedTokens: number;
+      outputTokens: number;
+      costUsd: number;
+      safePoints: Array<{ name: string; kind: string; recordedAt: string }>;
+      unitsCertified: number;
+      tasksCompleted: number;
+    };
+    const progressMdAfterResume = await readFile(join(stateDir, 'progress.md'), 'utf-8');
+    expect(progressAfterResume.startedAt).toBe(overviewBefore.meta!.createdAt);
+    expect(progressAfterResume.invocations).toBe(costBefore.invocations);
+    expect(progressAfterResume.inputTokens).toBe(costBefore.inputTokens);
+    expect(progressAfterResume.cachedTokens).toBe(costBefore.cachedTokens);
+    expect(progressAfterResume.outputTokens).toBe(costBefore.outputTokens);
+    expect(progressAfterResume.costUsd).toBeCloseTo(costBefore.costUsd, 6);
+    expect(progressAfterResume.unitsCertified).toBe(1);
+    expect(progressAfterResume.tasksCompleted).toBeGreaterThanOrEqual(1);
+    expect(progressAfterResume.safePoints.map((sp) => sp.name)).toEqual(
+      expect.arrayContaining(['init', 'plan', 'skeleton', 'cut-1', 'verified', 'final']),
+    );
+    expect(progressMdAfterResume).toContain(`(${costBefore.invocations} invocations)`);
+    expect(progressMdAfterResume).toContain('`init`');
+    expect(progressMdAfterResume).toContain('`plan`');
+    expect(progressMdAfterResume).toContain('`skeleton`');
+
+    // 4. Rewind to skeleton safe point -> generation bumps 0 -> 1, spend preserved without double-counting!
     const rRewound = await runtime.resume({ fromSafePoint: 'skeleton' });
     expect(rRewound.generation).toBe(1);
     expect(implementerCalls).toBe(2);
@@ -708,6 +741,27 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     const costAfter = (await runtime.inspect('cost')) as CostSummary;
     expect(costAfter.invocations).toBeGreaterThan(costBefore.invocations);
     expect(costAfter.costUsd).toBeGreaterThan(costBefore.costUsd);
+
+    const progressAfterRewind = JSON.parse(
+      await readFile(join(stateDir, 'progress.json'), 'utf-8'),
+    ) as {
+      startedAt: string;
+      invocations: number;
+      inputTokens: number;
+      cachedTokens: number;
+      outputTokens: number;
+      costUsd: number;
+      safePoints: Array<{ name: string }>;
+    };
+    expect(progressAfterRewind.startedAt).toBe(overviewBefore.meta!.createdAt);
+    expect(progressAfterRewind.invocations).toBe(costAfter.invocations);
+    expect(progressAfterRewind.inputTokens).toBe(costAfter.inputTokens);
+    expect(progressAfterRewind.cachedTokens).toBe(costAfter.cachedTokens);
+    expect(progressAfterRewind.outputTokens).toBe(costAfter.outputTokens);
+    expect(progressAfterRewind.costUsd).toBeCloseTo(costAfter.costUsd, 6);
+    expect(progressAfterRewind.safePoints.map((sp) => sp.name)).toEqual(
+      expect.arrayContaining(['init', 'plan', 'skeleton', 'verified', 'final']),
+    );
   });
 
   it('surgically retries a task invalidating transitive dependents while preserving independent tasks, and adopts explicit operator commits', async () => {
@@ -843,6 +897,19 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(adopted.authoredDelta.added).toContain('HOTFIX.md');
     expect(adopted.authoredDelta.added).not.toContain('DIRTY_OPERATOR_NOTE.txt');
 
+    // Adopt also updates progress.json with the new safe point while preserving cumulative spend
+    const costAfterAdopt = (await runtime.inspect('cost')) as CostSummary;
+    const progressAfterAdopt = JSON.parse(
+      await readFile(join(stateDir, 'progress.json'), 'utf-8'),
+    ) as {
+      invocations: number;
+      costUsd: number;
+      safePoints: Array<{ name: string }>;
+    };
+    expect(progressAfterAdopt.invocations).toBe(costAfterAdopt.invocations);
+    expect(progressAfterAdopt.costUsd).toBeCloseTo(costAfterAdopt.costUsd, 6);
+    expect(progressAfterAdopt.safePoints.map((sp) => sp.name)).toContain('adopted-hotfix');
+
     // Verify dirty operator file remained untouched on disk
     expect(await readFile(join(targetDir, 'DIRTY_OPERATOR_NOTE.txt'), 'utf-8')).toBe('do not sweep me\n');
 
@@ -863,5 +930,194 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     await expect(runtime.adopt(badPatch, { safePointName: 'bad-adopt' })).rejects.toThrow(
       /Adopt rejected/i,
     );
+  });
+
+  it('preserves cumulative tokens, cost, safe points, certified units, and WIP tasks in progress.json across mid-Stage-3 crash + resume', async () => {
+    const root = await makeTempDir('stage3-crash-resume-progress');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b1.c'), 'int fn_b1(int x) { return fn_a(x) + 1; }\n');
+    await writeFile(join(sourceDir, 'src/b2.c'), 'int fn_b2(int x) { return fn_b1(x) + 2; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'e2e-stage3-progress',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          lint: 'mock-lint',
+          unitBuild: 'mock-build -p {unit}',
+          unitTest: 'mock-test -p {unit}',
+        },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    let failSecondTaskInB = true;
+    const sandbox = createMockSandbox(async (req) => {
+      if (req.role === 'architect') {
+        return {
+          json: {
+            status: 'completed',
+            summary: '2 units',
+            outputFiles: [],
+            units: [
+              { id: 'u-a', name: 'Unit A', targetPath: 'crates/u-a', sourceFiles: ['src/a.c'], dependsOn: [] },
+              { id: 'u-b', name: 'Unit B', targetPath: 'crates/u-b', sourceFiles: ['src/b1.c', 'src/b2.c'], dependsOn: ['u-a'] },
+            ],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          },
+          usage: { inputTokens: 1000, cachedTokens: 400, outputTokens: 200 },
+        };
+      }
+      if (req.role === 'implementer') {
+        if (req.unitId === 'u-b' && req.prompt.includes('src/b2.c') && failSecondTaskInB) {
+          throw new Error('simulated mid-unit crash on b2');
+        }
+        if (req.unitId === 'u-a') {
+          await writeTargetFile(req.cwd, 'crates/u-a/src/a.rs', 'pub fn fn_a(x: i32) -> i32 { x }\n');
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Implemented a',
+              taskId: req.taskId!,
+              implementedFiles: ['crates/u-a/src/a.rs'],
+              testFiles: [],
+              dischargedPlaceholders: [],
+            },
+            usage: { inputTokens: 2000, cachedTokens: 1500, outputTokens: 300 },
+          };
+        }
+        const implementedFiles: string[] = [];
+        if (req.prompt.includes('src/b1.c')) {
+          await writeTargetFile(req.cwd, 'crates/u-b/src/b1.rs', 'pub fn fn_b1(x: i32) -> i32 { x + 1 }\n');
+          implementedFiles.push('crates/u-b/src/b1.rs');
+        }
+        if (req.prompt.includes('src/b2.c')) {
+          await writeTargetFile(req.cwd, 'crates/u-b/src/b2.rs', 'pub fn fn_b2(x: i32) -> i32 { x + 2 }\n');
+          implementedFiles.push('crates/u-b/src/b2.rs');
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: `Implemented ${req.taskId}`,
+            taskId: req.taskId!,
+            implementedFiles,
+            testFiles: [],
+            dischargedPlaceholders: [],
+          },
+          usage: { inputTokens: 2000, cachedTokens: 1500, outputTokens: 300 },
+        };
+      }
+      if (req.role === 'auditor') {
+        return {
+          json: {
+            status: 'completed',
+            summary: 'ok',
+            outputFiles: [],
+            passed: true,
+            coverage: {
+              checkedFiles: ['crates/u-a/src/a.rs', 'crates/u-b/src/b1.rs', 'crates/u-b/src/b2.rs'],
+              checkedSymbols: ['fn_a', 'fn_b1', 'fn_b2'],
+            },
+            findings: [],
+          },
+          usage: { inputTokens: 800, cachedTokens: 600, outputTokens: 100 },
+        };
+      }
+      if (req.role === 'e2e-tester') {
+        return {
+          json: { status: 'completed', summary: 'ok', suites: [] },
+          usage: { inputTokens: 600, cachedTokens: 300, outputTokens: 100 },
+        };
+      }
+      if (req.role === 'doc-writer') {
+        return {
+          json: { status: 'completed', summary: 'ok', documents: [] },
+          usage: { inputTokens: 500, cachedTokens: 250, outputTokens: 100 },
+        };
+      }
+      return { json: { status: 'completed', summary: 'ok' } };
+    });
+
+    const sourceIndexService = createFakeSourceIndexService(sourceDir, [
+      { path: 'src/a.c', symbolName: 'fn_a' },
+      { path: 'src/b1.c', symbolName: 'fn_b1', calls: ['fn_a'] },
+      { path: 'src/b2.c', symbolName: 'fn_b2', calls: ['fn_b1'] },
+    ]);
+
+    const runtime1 = new AamfRuntime(spec, {
+      runId: 'run-stage3-progress-1',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService,
+    });
+
+    // Run until u-a is certified and u-b crashes after completing b1 (saved in WIP ref)
+    await expect(runtime1.run()).rejects.toThrow(/simulated mid-unit crash on b2/);
+
+    const preResumeCost = (await runtime1.inspect('cost')) as CostSummary;
+    const preResumeOverview = (await runtime1.inspect('overview')) as OverviewInspectResult;
+    expect(preResumeCost.invocations).toBeGreaterThanOrEqual(3);
+    expect(preResumeOverview.certifiedUnitsCount).toBe(1);
+
+    // Resume in a brand-new AamfRuntime instance and finish cleanly
+    failSecondTaskInB = false;
+    const runtime2 = new AamfRuntime(spec, {
+      runId: 'run-stage3-progress-1',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService,
+    });
+    const resumed = await runtime2.resume();
+    expect(resumed.status).toBe('completed');
+
+    const finalCost = (await runtime2.inspect('cost')) as CostSummary;
+    expect(finalCost.invocations).toBeGreaterThan(preResumeCost.invocations);
+
+    const progressJson = JSON.parse(
+      await readFile(join(stateDir, 'progress.json'), 'utf-8'),
+    ) as {
+      startedAt: string;
+      invocations: number;
+      inputTokens: number;
+      cachedTokens: number;
+      outputTokens: number;
+      cacheHitRate: number;
+      costUsd: number;
+      unitsCertified: number;
+      unitsTotal: number;
+      tasksCompleted: number;
+      tasksTotal: number;
+      safePoints: Array<{ name: string }>;
+    };
+    const progressMd = await readFile(join(stateDir, 'progress.md'), 'utf-8');
+
+    expect(progressJson.startedAt).toBe(preResumeOverview.meta!.createdAt);
+    expect(progressJson.invocations).toBe(finalCost.invocations);
+    expect(progressJson.inputTokens).toBe(finalCost.inputTokens);
+    expect(progressJson.cachedTokens).toBe(finalCost.cachedTokens);
+    expect(progressJson.outputTokens).toBe(finalCost.outputTokens);
+    expect(progressJson.costUsd).toBeCloseTo(finalCost.costUsd, 6);
+    expect(progressJson.cacheHitRate).toBeCloseTo(finalCost.cachedTokens / finalCost.inputTokens, 4);
+    expect(progressJson.unitsCertified).toBe(2);
+    expect(progressJson.unitsTotal).toBe(2);
+    expect(progressJson.tasksCompleted).toBe(progressJson.tasksTotal);
+    expect(progressJson.safePoints.map((sp) => sp.name)).toEqual(
+      expect.arrayContaining(['init', 'plan', 'skeleton', 'cut-1', 'cut-2', 'verified', 'final']),
+    );
+    expect(progressMd).toContain(`(${finalCost.invocations} invocations)`);
+    expect(progressMd).toContain('## Safe Points');
   });
 });
