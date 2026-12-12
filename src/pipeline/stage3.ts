@@ -37,7 +37,12 @@ import {
   type ApiChangeRequest,
   type DiagnosticPack as PromptDiagnosticPack,
 } from '../agents/index.js';
-import { applyOfflineVerifyFlag } from '../languages/registry.js';
+import {
+  applyOfflineVerifyFlag,
+  normalizeRustTopLevelModuleIdent,
+  type LanguagePack,
+} from '../languages/index.js';
+import type { Logger } from '../logging/logger.js';
 import {
   resolvePolicySpec,
   type AuthoredDelta,
@@ -92,6 +97,7 @@ import {
 } from './types.js';
 
 const MAX_API_EVOLUTIONS_PER_UNIT = 3;
+const GLOB_REEXPORT_MODULE_PACKS: ReadonlySet<string> = new Set(['typescript', 'javascript']);
 
 const normPath = (p: string): string =>
   posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
@@ -101,6 +107,145 @@ function isPathInsideUnit(filePath: string, unitTargetPath: string): boolean {
   const nu = normPath(unitTargetPath);
   if (!nu || nu === '.') return true;
   return nf === nu || nf.startsWith(`${nu}/`);
+}
+
+export interface SanitizeStepBLeafWiringInput {
+  readonly delta: DeclarativeWiringDelta | undefined;
+  readonly unitTargetPath: string;
+  readonly allowedWritePaths: readonly string[];
+  readonly existingFiles: ReadonlySet<string>;
+  readonly pack: LanguagePack;
+  readonly logger?: Logger;
+  readonly taskId?: string;
+}
+
+function hasManifestWiring(delta: DeclarativeWiringDelta): boolean {
+  return Boolean(
+    (delta.manifestDeps && Object.keys(delta.manifestDeps).length > 0)
+    || (delta.manifestEntries && Object.keys(delta.manifestEntries).length > 0),
+  );
+}
+
+function moduleMapsToOwnedExistingFile(
+  rawModule: string,
+  unitTargetPath: string,
+  allowedWritePaths: readonly string[],
+  existingFiles: ReadonlySet<string>,
+  pack: LanguagePack,
+): boolean {
+  const nu = normPath(unitTargetPath);
+  const prefixBases: string[] = [];
+  if (pack.usesSrcSubdir) {
+    prefixBases.push(nu && nu !== '.' ? `${nu}/src` : 'src');
+  }
+  prefixBases.push(nu && nu !== '.' ? nu : '');
+
+  const exactCandidates = new Set<string>();
+  const dirCandidates: string[] = [];
+
+  if (pack.id === 'rust') {
+    const modIdent = normalizeRustTopLevelModuleIdent(rawModule);
+    if (!modIdent) return false;
+    const bare = modIdent.startsWith('r#') ? modIdent.slice(2) : modIdent;
+    for (const base of prefixBases) {
+      const joinBase = (sub: string) => (base ? `${base}/${sub}` : sub);
+      exactCandidates.add(normPath(joinBase(`${bare}.rs`)));
+      exactCandidates.add(normPath(joinBase(`${bare}/mod.rs`)));
+      dirCandidates.push(normPath(joinBase(bare)));
+    }
+  } else {
+    const ext = pack.sourceExtension;
+    const extRe = new RegExp(`${ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    const cleaned = rawModule
+      .trim()
+      .replace(/^from\s+\.\s+import\s+/, '')
+      .replace(/^import\s+/, '')
+      .replaceAll('\\', '/')
+      .replace(/^\.+\/?/, '')
+      .replace(extRe, '')
+      .trim();
+    if (!cleaned) return false;
+    const relMod = cleaned.replaceAll('::', '/').replaceAll('.', '/');
+    for (const base of prefixBases) {
+      const joinBase = (sub: string) => (base ? `${base}/${sub}` : sub);
+      exactCandidates.add(normPath(joinBase(`${relMod}${ext}`)));
+      dirCandidates.push(normPath(joinBase(relMod)));
+    }
+  }
+
+  for (const rawFile of existingFiles) {
+    const file = normPath(rawFile);
+    if (!isPathInsideUnit(file, unitTargetPath)) continue;
+    if (!allowedWritePaths.some((p) => isPathInsideUnit(file, p))) continue;
+    if (exactCandidates.has(file)) return true;
+    if (dirCandidates.some((d) => file.startsWith(`${d}/`))) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure sanitizer enforcing Wide-Unit Step B leaf invariants on newly authored
+ * `wiringDelta` payloads:
+ * - Always drops `exports` (public root barrel curation belongs to Step A & Step C).
+ * - Drops `modules` for glob-reexport packs (`typescript`, `javascript`), and
+ *   otherwise retains only modules mapping to an existing file inside both
+ *   `unitTargetPath` and `allowedWritePaths`.
+ * - Retains non-empty `manifestDeps` and `manifestEntries` as-is.
+ * - Returns `undefined` when no non-empty fields remain.
+ */
+export function sanitizeStepBLeafWiringDelta(
+  input: SanitizeStepBLeafWiringInput,
+): DeclarativeWiringDelta | undefined {
+  const { delta, unitTargetPath, allowedWritePaths, existingFiles, pack, logger, taskId } = input;
+  if (!delta) return undefined;
+
+  const tag = taskId ? `task "${taskId}"` : 'Step B leaf';
+
+  if (delta.exports && delta.exports.length > 0) {
+    logger?.debug(
+      `Dropping ${delta.exports.length} Step B wiringDelta.exports entry(s) from ${tag} (public root barrel exports belong to Step A/C)`,
+    );
+  }
+
+  let keptModules: string[] | undefined;
+  if (delta.modules && delta.modules.length > 0) {
+    if (GLOB_REEXPORT_MODULE_PACKS.has(pack.id)) {
+      logger?.debug(
+        `Dropping ${delta.modules.length} Step B wiringDelta.modules entry(s) from ${tag} for glob-reexport pack "${pack.id}"`,
+      );
+    } else {
+      const filtered: string[] = [];
+      for (const mod of delta.modules) {
+        if (moduleMapsToOwnedExistingFile(mod, unitTargetPath, allowedWritePaths, existingFiles, pack)) {
+          filtered.push(mod);
+        } else {
+          logger?.debug(
+            `Dropping unowned or missing Step B wiringDelta.modules entry "${mod}" from ${tag}`,
+          );
+        }
+      }
+      if (filtered.length > 0) keptModules = filtered;
+    }
+  }
+
+  const keptManifestDeps =
+    delta.manifestDeps && Object.keys(delta.manifestDeps).length > 0
+      ? { ...delta.manifestDeps }
+      : undefined;
+  const keptManifestEntries =
+    delta.manifestEntries && Object.keys(delta.manifestEntries).length > 0
+      ? { ...delta.manifestEntries }
+      : undefined;
+
+  if (!keptModules && !keptManifestDeps && !keptManifestEntries) {
+    return undefined;
+  }
+
+  return {
+    ...(keptModules ? { modules: keptModules } : {}),
+    ...(keptManifestDeps ? { manifestDeps: keptManifestDeps } : {}),
+    ...(keptManifestEntries ? { manifestEntries: keptManifestEntries } : {}),
+  };
 }
 
 function computeProfileFingerprint(ctx: PipelineContext): string {
@@ -456,9 +601,19 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     ...(sliced?.referencedTypes.map((t) => `${t.symbolName}: ${t.signature ?? t.kind}`) ?? []),
   ];
 
+  const ownsFullUnit = allowedWritePaths.some((p) => normPath(p) === normPath(unit.targetPath));
+
   const baseExtraSections: Record<string, string> = {
     'Writable Unit Ownership': `You own \`${allowedWritePaths.join('`, `')}\` on unit \`${unit.id}\`'s branch. Keep all edits strictly inside those paths (never edit upstream/sibling units or root workspace manifests).`,
   };
+  if (!ownsFullUnit) {
+    baseExtraSections['Wide-Unit Leaf Wiring Policy'] = [
+      'You are executing as a parallel Wide-Unit Step B leaf with scoped file ownership.',
+      '- Import sibling modules inside this unit directly by module path (do not rely on root barrel re-exports).',
+      '- Do NOT emit `wiringDelta.exports` — public root barrel exports are curated exclusively in Step A (JIT spine) and Step C (final integration).',
+      '- Emit `wiringDelta.manifestDeps` only if your leaf needs a new policy-compliant manifest dependency.',
+    ].join('\n');
+  }
   if (sliced?.outOfLineDeclarations?.length) {
     baseExtraSections['Out-of-Line Declarations (SCIP Definition Provenance)'] = [
       'Preserve the target declaration/export without duplicating bodies owned by another task.',
@@ -573,8 +728,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     }
 
     // Apply declarative wiring & module-tree sync when task owns the full unit directory;
-    // in Wide-Unit Step B leaf mode, validate leaf diffs first and forward wiringDelta to Step C.
-    const ownsFullUnit = allowedWritePaths.some((p) => normPath(p) === normPath(unit.targetPath));
+    // in Wide-Unit Step B leaf mode, validate leaf diffs first and forward sanitized wiringDelta to Step C.
     if (ownsFullUnit) {
       if (launched.output.wiringDelta) {
         await applyDeclarativeWiring(
@@ -583,6 +737,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           { added: [], modified: [], deleted: [] },
           ctx.languagePack,
           unit.targetPath,
+          ctx.logger,
         );
       }
       if (ctx.languagePack.syncModuleTree) {
@@ -614,7 +769,21 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       ...authoredDelta.added,
       ...authoredDelta.modified,
     ]);
-    const manifests = await readManifestFiles(ctx, worktreePath, candidateTreeOid);
+    const candidateEntries = !ownsFullUnit
+      ? await ctx.gitRepo.readTreeEntries(candidateTreeOid)
+      : undefined;
+    const effectiveWiringDelta = ownsFullUnit
+      ? launched.output.wiringDelta
+      : sanitizeStepBLeafWiringDelta({
+          delta: launched.output.wiringDelta,
+          unitTargetPath: unit.targetPath,
+          allowedWritePaths,
+          existingFiles: new Set(candidateEntries!.keys()),
+          pack: ctx.languagePack,
+          logger: ctx.logger,
+          taskId: task.id,
+        });
+    let manifests = await readManifestFiles(ctx, worktreePath, candidateTreeOid);
     const unifiedDiff = buildSyntheticUnifiedDiff(changedFiles);
     const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
     const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
@@ -626,6 +795,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     // unit modules, then restore `candidateTreeOid` afterward so UnitLocalMergeQueue and any
     // retries see only the pure disjoint leaf delta.
     let tempLeafWiringApplied = false;
+    let tempManifestWiringApplied = false;
     let skipTempWiringRestore = false;
     let audited = false;
     try {
@@ -637,22 +807,25 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
             { added: [], modified: [], deleted: [] },
             ctx.languagePack,
             unit.targetPath,
+            ctx.logger,
           );
           tempLeafWiringApplied = true;
+          if (hasManifestWiring(priorDelta)) tempManifestWiringApplied = true;
         }
-        if (launched.output.wiringDelta) {
+        if (effectiveWiringDelta) {
           await applyDeclarativeWiring(
             worktreePath,
-            launched.output.wiringDelta,
+            effectiveWiringDelta,
             authoredDelta,
             ctx.languagePack,
             unit.targetPath,
+            ctx.logger,
           );
           tempLeafWiringApplied = true;
+          if (hasManifestWiring(effectiveWiringDelta)) tempManifestWiringApplied = true;
         }
         if (ctx.languagePack.syncModuleTree) {
-          const candidateEntries = await ctx.gitRepo.readTreeEntries(candidateTreeOid);
-          const unitAbsFiles = [...candidateEntries.keys()]
+          const unitAbsFiles = [...candidateEntries!.keys()]
             .filter((p) => isPathInsideUnit(p, unit.targetPath))
             .map((p) => join(worktreePath, p));
           if (unitAbsFiles.length > 0) {
@@ -661,6 +834,9 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
             });
             tempLeafWiringApplied = true;
           }
+        }
+        if (tempManifestWiringApplied) {
+          manifests = await readManifestFiles(ctx, worktreePath, candidateTreeOid);
         }
       }
 
@@ -766,6 +942,70 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     const allResults: GateResult[] = [...summary.results];
 
     if (!summary.passed) {
+      // Lazy, language-agnostic baseline probe: if Step B attempt 1 fails `task-build`
+      // and prior leaf wiring deltas were applied, test whether the base tree + prior
+      // wiring already fails to compile without this leaf's changes so we fail fast
+      // instead of burning retries on an innocent leaf.
+      const buildFailed = summary.failedResults.some((r) => r.gateName === `task-build:${task.id}`);
+      if (
+        !ownsFullUnit
+        && attempt === 1
+        && buildFailed
+        && buildTpl
+        && (input.priorLeafWiringDeltas?.length ?? 0) > 0
+      ) {
+        await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
+        for (const priorDelta of input.priorLeafWiringDeltas!) {
+          await applyDeclarativeWiring(
+            worktreePath,
+            priorDelta,
+            { added: [], modified: [], deleted: [] },
+            ctx.languagePack,
+            unit.targetPath,
+            ctx.logger,
+          );
+        }
+        if (ctx.languagePack.syncModuleTree) {
+          const baseEntries = await ctx.gitRepo.readTreeEntries(checkpointTreeOid);
+          const baseUnitAbsFiles = [...baseEntries.keys()]
+            .filter((p) => isPathInsideUnit(p, unit.targetPath))
+            .map((p) => join(worktreePath, p));
+          if (baseUnitAbsFiles.length > 0) {
+            await ctx.languagePack.syncModuleTree(worktreePath, ctx.logger, {
+              onlyFiles: baseUnitAbsFiles,
+            });
+          }
+        }
+        const probeGate = createCommandGate({
+          name: `base-wiring-probe:${task.id}`,
+          tier: 1,
+          kind: 'build',
+          command: applyOffline(ctx, expandUnitCommand(buildTpl, unitPkg)),
+          cwd: worktreePath,
+          sandbox: ctx.sandbox,
+          env,
+          writableRoots,
+          timeoutMs: ctx.spec.verification.commandTimeoutMs,
+          signal: ctx.signal,
+          targetLanguage: ctx.spec.target.language,
+          customPacks: ctx.spec.languages,
+        });
+        const probeResult = await probeGate.run({ treeOid: checkpointTreeOid });
+        if (!probeResult.passed) {
+          await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath).catch(() => undefined);
+          skipTempWiringRestore = true;
+          const probeDiag = buildDiagnosticPack([probeResult]);
+          const probeError =
+            `Pre-existing host/prior-leaf wiring failure in unit "${unit.id}" (baseline build without leaf "${task.id}" failed on tree ${checkpointTreeOid.slice(0, 12)}): ${probeDiag.summary}`;
+          ctx.logger.error(probeError);
+          recordGateResultsToLedger(ctx, generation, 'task', task.id, [...allResults, probeResult]);
+          ctx.progress.onTaskFailed(task.id, unit.id, probeError);
+          await ctx.progress.writeSnapshot(ctx.stateDir);
+          throw new Error(probeError);
+        }
+        await ctx.gitRepo.materializeTreeToDir(candidateTreeOid, worktreePath);
+      }
+
       recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
       const pack = buildDiagnosticPack(summary.failedResults, { unifiedDiff });
       lastError = pack.summary;
@@ -1051,7 +1291,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       attempts: attempt,
       audited,
       dischargedObligationIds,
-      ...(launched.output.wiringDelta !== undefined ? { wiringDelta: launched.output.wiringDelta } : {}),
+      ...(effectiveWiringDelta !== undefined ? { wiringDelta: effectiveWiringDelta } : {}),
     };
   }
 
@@ -1708,6 +1948,7 @@ async function runUnitGateOnBranch(input: {
         { added: [], modified: [], deleted: [] },
         ctx.languagePack,
         unit.targetPath,
+        ctx.logger,
       );
     }
     if (ctx.languagePack.syncModuleTree) {
@@ -1829,6 +2070,7 @@ async function runUnitGateOnBranch(input: {
         { added: [], modified: [], deleted: [] },
         ctx.languagePack,
         unit.targetPath,
+        ctx.logger,
       );
     }
     if (ctx.languagePack.syncModuleTree) {
@@ -1947,7 +2189,17 @@ async function executeUnitBranch(
   const collectedLeafWiringEntries: UnitWipWiringEntry[] = [...(loadedWip?.state.wiringDeltas ?? [])];
   const dischargedObligationSet = new Set<string>(loadedWip?.state.dischargedObligationIds ?? []);
 
-  const persistWipCheckpoint = async (treeOid: string, subject: string): Promise<string> => {
+  const persistWipCheckpoint = async (
+    treeOid: string,
+    subject: string,
+    overrides?: {
+      readonly completedTaskIds?: readonly string[];
+      readonly spineDone?: boolean;
+      readonly integrateDone?: boolean;
+      readonly wiringDeltas?: readonly UnitWipWiringEntry[];
+      readonly dischargedObligationIds?: readonly string[];
+    },
+  ): Promise<string> => {
     const state: UnitWipState = {
       version: 1,
       runId: ctx.runId,
@@ -1957,11 +2209,17 @@ async function executeUnitBranch(
       mode: modeDecision.mode,
       forkCommit,
       forkTreeOid,
-      completedTaskIds: [...completedTaskSet],
-      spineDone,
-      integrateDone,
-      wiringDeltas: [...collectedLeafWiringEntries],
-      dischargedObligationIds: [...dischargedObligationSet],
+      completedTaskIds: overrides?.completedTaskIds
+        ? [...overrides.completedTaskIds]
+        : [...completedTaskSet],
+      spineDone: overrides?.spineDone ?? spineDone,
+      integrateDone: overrides?.integrateDone ?? integrateDone,
+      wiringDeltas: overrides?.wiringDeltas
+        ? [...overrides.wiringDeltas]
+        : [...collectedLeafWiringEntries],
+      dischargedObligationIds: overrides?.dischargedObligationIds
+        ? [...overrides.dischargedObligationIds]
+        : [...dischargedObligationSet],
       updatedAt: new Date().toISOString(),
     };
     const saved = await ctx.gitRepo.saveUnitWip({
@@ -2067,12 +2325,19 @@ async function executeUnitBranch(
           onUnitRebased,
           workspacePackageNames,
         });
-        completedTaskSet.add(task.id);
-        for (const obId of taskRes.dischargedObligationIds) dischargedObligationSet.add(obId);
+        const candidateCompleted = [...completedTaskSet, task.id];
+        const candidateDischarged = new Set(dischargedObligationSet);
+        for (const obId of taskRes.dischargedObligationIds) candidateDischarged.add(obId);
         currentUnitCommit = await persistWipCheckpoint(
           taskRes.treeOid,
           `aamf: unit ${unit.id} task ${task.id}`,
+          {
+            completedTaskIds: candidateCompleted,
+            dischargedObligationIds: [...candidateDischarged],
+          },
         );
+        completedTaskSet.add(task.id);
+        for (const obId of taskRes.dischargedObligationIds) dischargedObligationSet.add(obId);
         currentUnitTreeOid = taskRes.treeOid;
         await finalizeVerifiedTask({
           ctx,
@@ -2114,12 +2379,18 @@ async function executeUnitBranch(
           onUnitRebased,
           workspacePackageNames,
         });
-        spineDone = true;
-        for (const obId of spineRes.dischargedObligationIds) dischargedObligationSet.add(obId);
+        const candidateDischarged = new Set(dischargedObligationSet);
+        for (const obId of spineRes.dischargedObligationIds) candidateDischarged.add(obId);
         currentUnitCommit = await persistWipCheckpoint(
           spineRes.treeOid,
           `aamf: unit ${unit.id} jit-spine`,
+          {
+            spineDone: true,
+            dischargedObligationIds: [...candidateDischarged],
+          },
         );
+        spineDone = true;
+        for (const obId of spineRes.dischargedObligationIds) dischargedObligationSet.add(obId);
         currentUnitTreeOid = spineRes.treeOid;
         await finalizeVerifiedTask({
           ctx,
@@ -2197,12 +2468,31 @@ async function executeUnitBranch(
                 leafTreeOid: leafRes.treeOid,
                 ownedPaths: task.ownedPaths,
                 onBeforeAdvance: async ({ nextTreeOid }) => {
+                  const candidateCompleted = completedTaskSet.has(task.id)
+                    ? [...completedTaskSet]
+                    : [...completedTaskSet, task.id];
+                  const candidateWiring = leafRes.wiringDelta
+                    ? [...collectedLeafWiringEntries, { taskId: task.id, delta: leafRes.wiringDelta }]
+                    : [...collectedLeafWiringEntries];
+                  const candidateDischarged = new Set(dischargedObligationSet);
+                  for (const obId of leafRes.dischargedObligationIds) candidateDischarged.add(obId);
+
+                  const commitOid = await persistWipCheckpoint(
+                    nextTreeOid,
+                    `aamf: unit ${unit.id} leaf ${task.id}`,
+                    {
+                      completedTaskIds: candidateCompleted,
+                      wiringDeltas: candidateWiring,
+                      dischargedObligationIds: [...candidateDischarged],
+                    },
+                  );
+
                   completedTaskSet.add(task.id);
                   if (leafRes.wiringDelta) {
                     collectedLeafWiringEntries.push({ taskId: task.id, delta: leafRes.wiringDelta });
                   }
                   for (const obId of leafRes.dischargedObligationIds) dischargedObligationSet.add(obId);
-                  return persistWipCheckpoint(nextTreeOid, `aamf: unit ${unit.id} leaf ${task.id}`);
+                  return commitOid;
                 },
               });
               await finalizeVerifiedTask({
@@ -2229,6 +2519,7 @@ async function executeUnitBranch(
 
       // Step C: Apply deterministic merge-ordered leaf wiring deltas + Final Unit Integration Pass
       if (!integrateDone) {
+        let stepCPreWired = false;
         if (collectedLeafWiringEntries.length > 0) {
           for (const entry of collectedLeafWiringEntries) {
             await applyDeclarativeWiring(
@@ -2237,11 +2528,18 @@ async function executeUnitBranch(
               { added: [], modified: [], deleted: [] },
               ctx.languagePack,
               unit.targetPath,
+              ctx.logger,
             );
           }
-          if (ctx.languagePack.syncModuleTree) {
-            await ctx.languagePack.syncModuleTree(lease.path, ctx.logger);
+          stepCPreWired = true;
+        }
+        if (ctx.languagePack.syncModuleTree) {
+          const syncRes = await ctx.languagePack.syncModuleTree(lease.path, ctx.logger);
+          if (syncRes.filesUpdated.length > 0) {
+            stepCPreWired = true;
           }
+        }
+        if (stepCPreWired) {
           currentUnitTreeOid = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
         }
 
@@ -2272,12 +2570,18 @@ async function executeUnitBranch(
           onUnitRebased,
           workspacePackageNames,
         });
-        integrateDone = true;
-        for (const obId of intRes.dischargedObligationIds) dischargedObligationSet.add(obId);
+        const candidateDischarged = new Set(dischargedObligationSet);
+        for (const obId of intRes.dischargedObligationIds) candidateDischarged.add(obId);
         currentUnitCommit = await persistWipCheckpoint(
           intRes.treeOid,
           `aamf: unit ${unit.id} final-integration`,
+          {
+            integrateDone: true,
+            dischargedObligationIds: [...candidateDischarged],
+          },
         );
+        integrateDone = true;
+        for (const obId of intRes.dischargedObligationIds) dischargedObligationSet.add(obId);
         currentUnitTreeOid = intRes.treeOid;
         await finalizeVerifiedTask({
           ctx,

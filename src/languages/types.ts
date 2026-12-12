@@ -169,6 +169,27 @@ export type LanguageScopeUnitLintFn = (
   packageName: string,
 ) => string | undefined;
 
+export interface BarrelWiringMergeInput {
+  readonly existingContent: string;
+  readonly barrelRelPath: string;
+  readonly modules: readonly string[];
+  readonly exports: readonly string[];
+}
+
+export interface BarrelWiringMergeResult {
+  readonly content: string;
+  readonly changed: boolean;
+  readonly warnings: readonly string[];
+}
+
+/**
+ * Language-specific idempotent root barrel merger that deduplicates incoming
+ * module declarations and re-exports against existing top-level bindings.
+ */
+export type LanguageBarrelWiringMergeFn = (
+  input: BarrelWiringMergeInput,
+) => BarrelWiringMergeResult;
+
 /**
  * Pure declarative metadata for a language pack (no runtime/core imports).
  */
@@ -220,6 +241,7 @@ export interface LanguagePack extends LanguagePackMetadata {
   readonly resolveUnitPackageName?: LanguageUnitPackageNameFn;
   readonly relaxDeadCodeLintCommand?: LanguageRelaxDeadCodeLintFn;
   readonly scopeUnitLintCommand?: LanguageScopeUnitLintFn;
+  readonly mergeBarrelWiring?: LanguageBarrelWiringMergeFn;
 }
 
 /**
