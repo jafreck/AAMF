@@ -1771,4 +1771,101 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(ubResumeAttempts).toBe(2);
     expect(ubAttempt2SawUaFile).toBe(true);
   });
+
+  it('Task-level audit bounds contested LLM findings at maxAuditRounds when deterministic gates pass and retires task-deferred debt once Unit Gate certifies', async () => {
+    const root = await makeTempDir('task-audit-bound-defer');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'task-audit-bound-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 4, maxAuditRounds: 1 },
+    });
+
+    let implCalls = 0;
+    let taskAuditCalls = 0;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-task-audit-bound',
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      backend: new MockAdapter(),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            json: {
+              status: 'completed',
+              summary: '1 unit',
+              outputFiles: [],
+              units: [
+                { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            },
+          };
+        }
+        if (req.role === 'implementer') {
+          implCalls += 1;
+          await writeTargetFile(req.cwd, 'crates/core/src/core.rs', `// att ${implCalls}\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+          return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+        }
+        if (req.role === 'auditor') {
+          if (req.taskId) {
+            taskAuditCalls += 1;
+            return {
+              json: {
+                status: 'completed',
+                summary: 'contested obscure edge case',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
+                findings: [
+                  {
+                    id: 'parity:crates/core/src/core.rs:obscure_edge',
+                    severity: 'critical',
+                    category: 'parity',
+                    message: 'Contested static edge case',
+                    filePath: 'crates/core/src/core.rs',
+                    ...(taskAuditCalls > 1 ? { causedByChange: 'crates/core/src/core.rs' } : {}),
+                  },
+                ],
+              },
+            };
+          }
+          // Unit gate passes
+          return { json: { status: 'completed', summary: 'unit ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
+        }
+        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+      }),
+    });
+
+    const res = await rt.run({ until: 'unit:core' });
+    expect(res.status).toBe('completed');
+    // Bounded at Sweep 1 + maxAuditRounds (1) = 2 attempts, NOT exhausting all 5 attempts!
+    expect(implCalls).toBe(2);
+    expect(taskAuditCalls).toBe(2);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const debt = ledger.listObligations({ unitId: 'core' }).filter((o) => o.kind === 'audit-debt');
+      expect(debt.length).toBeGreaterThanOrEqual(1);
+      // Clean Unit Gate certification discharges the task-deferred audit-debt so Stage 4 closure stays clean
+      expect(debt.every((o) => o.status === 'discharged')).toBe(true);
+    } finally {
+      ledger.close();
+    }
+  });
 });
