@@ -40,6 +40,12 @@
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },
+  "overrides": {
+    "@huggingface/transformers": {
+      "onnxruntime-node": "1.31.1",
+      "onnxruntime-web": "1.31.1"
+    }
+  },
   "engines": {
     "node": ">=26.0.0"
   }

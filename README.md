@@ -55,6 +55,9 @@ AAMF is organized around five hardened architectural pillars:
 - **Git** and a **SCIP indexer** for your source language (e.g., `scip-typescript`, `scip-python`, `scip-clang`, `scip-go`, `rust-analyzer`, `scip-dotnet`)
 - **Copilot CLI** (`copilot`) or **Claude Code CLI** (`claude`) on `PATH` (or `agents.runtime: "replay"` for deterministic offline replay)
 
+The npm overrides align Lore's transitive Transformers ONNX runtimes on stable
+1.31.1 releases instead of the upstream browser runtime's development pin.
+
 ### Minimal 10-Line Configuration
 
 ```json
