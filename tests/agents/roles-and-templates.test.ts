@@ -122,6 +122,8 @@ describe('roles, templates, and schemas', () => {
     expect(auditorTemplate).toContain('close it as invalid');
     expect(auditorTemplate).toContain('workspace-root non-code assets');
     expect(auditorTemplate).toContain('internal buffer slack');
+    expect(auditorTemplate).toContain('OS-level syscalls');
+    expect(auditorTemplate).toContain('policy-compliant target standard-library semantics');
   });
 
   it.each(AGENT_ROLES)('renders a deterministic JSON Schema summary for %s', (role: AgentRole) => {

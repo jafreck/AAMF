@@ -328,6 +328,8 @@ interface RunTaskOnBranchInput {
   readonly apiEvolution: ApiEvolutionCoordinator;
   readonly onUnitRebased?: (activeTreeOid: string) => Promise<{ readonly rebasedTreeOid: string }>;
   readonly workspacePackageNames: readonly string[];
+  /** Declarative wiring deltas collected from earlier merged Step B leaves in this unit. */
+  readonly priorLeafWiringDeltas?: readonly DeclarativeWiringDelta[];
 }
 
 interface RunTaskOnBranchResult {
@@ -615,15 +617,26 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
     const hasDeferredCycle = Boolean(task.deferredCycleDeps && task.deferredCycleDeps.length > 0);
 
-    // In Wide-Unit Step B leaf mode (!ownsFullUnit), temporarily wire the leaf's modules
-    // into the isolated worktree so `unitBuild`, `unitTest`, and `task-audit` actually
-    // compile and verify the leaf code, then restore `candidateTreeOid` afterward so
-    // UnitLocalMergeQueue and any retries see only the pure disjoint leaf delta.
+    // In Wide-Unit Step B leaf mode (!ownsFullUnit), temporarily wire the unit's merged
+    // sibling leaf modules and this leaf's modules into the isolated worktree so `unitBuild`,
+    // `unitTest`, and `task-audit` actually compile and verify the leaf code against sibling
+    // unit modules, then restore `candidateTreeOid` afterward so UnitLocalMergeQueue and any
+    // retries see only the pure disjoint leaf delta.
     let tempLeafWiringApplied = false;
     let skipTempWiringRestore = false;
     let audited = false;
     try {
       if (!ownsFullUnit) {
+        for (const priorDelta of input.priorLeafWiringDeltas ?? []) {
+          await applyDeclarativeWiring(
+            worktreePath,
+            priorDelta,
+            { added: [], modified: [], deleted: [] },
+            ctx.languagePack,
+            unit.targetPath,
+          );
+          tempLeafWiringApplied = true;
+        }
         if (launched.output.wiringDelta) {
           await applyDeclarativeWiring(
             worktreePath,
@@ -635,12 +648,13 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           tempLeafWiringApplied = true;
         }
         if (ctx.languagePack.syncModuleTree) {
-          const leafAbsFiles = [...authoredDelta.added, ...authoredDelta.modified].map((p) =>
-            join(worktreePath, p),
-          );
-          if (leafAbsFiles.length > 0) {
+          const candidateEntries = await ctx.gitRepo.readTreeEntries(candidateTreeOid);
+          const unitAbsFiles = [...candidateEntries.keys()]
+            .filter((p) => isPathInsideUnit(p, unit.targetPath))
+            .map((p) => join(worktreePath, p));
+          if (unitAbsFiles.length > 0) {
             await ctx.languagePack.syncModuleTree(worktreePath, ctx.logger, {
-              onlyFiles: leafAbsFiles,
+              onlyFiles: unitAbsFiles,
             });
             tempLeafWiringApplied = true;
           }
@@ -2135,6 +2149,7 @@ async function executeUnitBranch(
                   return { rebasedTreeOid: rebased.rebasedTreeOid };
                 },
                 workspacePackageNames,
+                priorLeafWiringDeltas: collectedLeafWiringEntries.map((entry) => entry.delta),
               });
               const merged = await localQueue.mergeLeafDelta({
                 taskId: task.id,
