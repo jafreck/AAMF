@@ -41,9 +41,11 @@ import {
   AamfRuntime,
   applyDeclarativeWiring,
   auditorOutputToGateResult,
+  buildUnitWiringDepConstraints,
   parseStopBoundary,
   resolveUnitPackageName,
 } from '../../src/pipeline/index.js';
+import { externalDepsGuardGate } from '../../src/verification/index.js';
 import { GitWorkspaceRepo, RunLedger, SandboxService } from '../../src/workspace/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'edge-cases');
@@ -354,6 +356,253 @@ describe('pipeline/types & stage2 pure helpers', () => {
     expect(pyInit).toContain('from . import utils');
     expect(pyInit).not.toContain('// module:');
     expect(pyInit).toContain('from .utils import helper');
+  });
+
+  it('safely wires Rust TOML inline tables, strips outer quotes, scopes duplicate/header matching, and enforces manifestDeps injection & DAG guards', async () => {
+    const dir = await makeTempDir('wiring-safe-manifest');
+    const emptyDelta = { added: [], modified: [], deleted: [] };
+    const rustPack = resolveTargetLanguagePack('rust');
+    const tsPack = resolveTargetLanguagePack('typescript');
+    const warnings: string[] = [];
+    const logger = new Logger({ logDir: join(dir, 'logs'), level: 'debug', console: false });
+    vi.spyOn(logger, 'warn').mockImplementation((msg: string) => {
+      warnings.push(msg);
+    });
+
+    // Cargo.toml with leading comment containing `# [dependencies]`, existing `[dev-dependencies]`,
+    // dotted key, and `[dependencies.existing_sub]` subtable
+    await writeTargetFile(
+      dir,
+      'crates/unit-b/Cargo.toml',
+      [
+        '# Note: do not edit # [dependencies] comment',
+        '[package]',
+        'name = "unit-b"',
+        'version = "0.1.0"',
+        '',
+        '[dev-dependencies]',
+        'serde = "1.0"',
+        '',
+        '[dependencies]',
+        'already_dotted.workspace = true',
+        '',
+        '[dependencies.existing_sub]',
+        'path = "../sqlite-vfs"',
+        '',
+      ].join('\n'),
+    );
+
+    const rustOptions = {
+      allowedLocalDepPaths: ['crates/sqlite-vfs'],
+      disallowedWorkspaceDepNames: ['unit-b', 'unit-c', 'unit_c_pkg'],
+    };
+
+    await applyDeclarativeWiring(
+      dir,
+      {
+        manifestDeps: {
+          'sqlite-vfs': '{ path = "../sqlite-vfs" }',
+          'sqlite-vfs-lit': "{ path = '..\\\\sqlite-vfs' }",
+          'sqlite-vfs-ver': '{ path = "../sqlite-vfs", version = "0.1.0" }',
+          'ws-helper': '{ workspace = true }',
+          serde: '{ version = "1.0", features = ["derive", ], default-features = false }',
+          'empty-feat': '{ version = "1.0", features = [] }',
+          thiserror: '"1.0"',
+          anyhow: "'2.0'",
+          already_dotted: '{ workspace = true }',
+          existing_sub: '{ path = "../sqlite-vfs" }',
+          // Unsafe / disallowed entries that must be warned & skipped:
+          'bad dep': '1.0',
+          'newline-evil': '1.0"\n[build-dependencies]\nevil = "0.1',
+          'ctrl-evil': '1.0\0',
+          'malformed-trailing': '{ path = "../sqlite-vfs" } # comment',
+          'malformed-unclosed': '{ path = "../sqlite-vfs"',
+          'malformed-array': '{ features = ["a", ',
+          'malformed-empty': '{}',
+          'malformed-num': '{ version = 123 }',
+          'malformed-dup': '{ path = "../sqlite-vfs", path = "../sqlite-vfs" }',
+          'malformed-table-comma': '{ path = "../sqlite-vfs", }',
+          'malformed-surrogate': '{ version = "1.0\\uD800" }',
+          'smuggled-nul-path': '{ path = "../sqlite-vfs\\u0000" }',
+          'bad-pkg-alias': '{ package = "bad pkg", version = "1.0" }',
+          'escape-dep': '{ path = "../../../../etc" }',
+          'escape-win-dep': "{ path = '..\\\\..\\\\..\\\\..\\\\etc' }",
+          'abs-dep': '{ path = "/etc/passwd" }',
+          'self-dep': '{ path = "." }',
+          'downstream-path': '{ path = "../unit-c" }',
+          'unit-c': '{ workspace = true }',
+          'unit_b': '{ version = "0.1.0" }',
+          'unit_c_pkg': '0.1.0',
+          'alias-downstream': '{ package = "unit-c-pkg", version = "0.1" }',
+        },
+      },
+      emptyDelta,
+      rustPack,
+      'crates/unit-b',
+      logger,
+      rustOptions,
+    );
+
+    // Re-running valid entries is completely idempotent
+    await applyDeclarativeWiring(
+      dir,
+      {
+        manifestDeps: {
+          'sqlite-vfs': '{ path = "../sqlite-vfs" }',
+          'ws-helper': '{ workspace = true }',
+          serde: '{ version = "1.0", features = ["derive"], default-features = false }',
+          thiserror: '"1.0"',
+        },
+      },
+      emptyDelta,
+      rustPack,
+      'crates/unit-b',
+      logger,
+      rustOptions,
+    );
+
+    const cargo = await readFile(join(dir, 'crates/unit-b/Cargo.toml'), 'utf-8');
+    // Comment line untouched; additions inserted under real `[dependencies]` header
+    expect(cargo).toContain('# Note: do not edit # [dependencies] comment\n[package]');
+    expect(cargo).toContain('sqlite-vfs = { path = "../sqlite-vfs" }');
+    expect(cargo).toContain("sqlite-vfs-lit = { path = '..\\\\sqlite-vfs' }");
+    expect(cargo).toContain('sqlite-vfs-ver = { path = "../sqlite-vfs", version = "0.1.0" }');
+    expect(cargo).toContain('ws-helper = { workspace = true }');
+    // [dev-dependencies] `serde` did NOT block adding `serde` under [dependencies]
+    expect(cargo).toContain('serde = { version = "1.0", features = ["derive", ], default-features = false }');
+    expect(cargo).toContain('empty-feat = { version = "1.0", features = [] }');
+    expect(cargo).toContain('thiserror = "1.0"');
+    expect(cargo).toContain('anyhow = "2.0"');
+    // Idempotency & dotted/subtable deduplication
+    expect(cargo.match(/^sqlite-vfs\s*=/gm)?.length).toBe(1);
+    expect(cargo.match(/^already_dotted\b/gm)?.length).toBe(1);
+    expect(cargo.match(/^existing_sub\s*=/gm)).toBeNull();
+    // Unsafe / disallowed entries were NOT written
+    for (const rejected of [
+      'bad dep',
+      'newline-evil',
+      'ctrl-evil',
+      'malformed-trailing',
+      'malformed-unclosed',
+      'malformed-array',
+      'malformed-empty',
+      'malformed-num',
+      'malformed-dup',
+      'malformed-table-comma',
+      'malformed-surrogate',
+      'smuggled-nul-path',
+      'bad-pkg-alias',
+      'escape-dep',
+      'escape-win-dep',
+      'abs-dep',
+      'self-dep',
+      'downstream-path',
+      'unit-c',
+      'unit_b',
+      'unit_c_pkg',
+      'alias-downstream',
+    ]) {
+      expect(cargo).not.toContain(rejected);
+    }
+    expect(warnings.length).toBeGreaterThanOrEqual(15);
+
+    // Feed resulting Cargo.toml to externalDepsGuardGate: path/workspace allowed, external versions blocked
+    const guardRes = await externalDepsGuardGate.run({
+      treeOid: 'c'.repeat(40),
+      manifests: [{ path: 'crates/unit-b/Cargo.toml', content: cargo }],
+      allowExternalDependencies: false,
+    });
+    expect(guardRes.passed).toBe(false);
+    const blockedNames = guardRes.findings.map((f) => f.id).sort();
+    expect(blockedNames).toEqual([
+      'external-dep:crates/unit-b/Cargo.toml:anyhow',
+      'external-dep:crates/unit-b/Cargo.toml:empty-feat',
+      'external-dep:crates/unit-b/Cargo.toml:serde',
+      'external-dep:crates/unit-b/Cargo.toml:thiserror',
+    ]);
+
+    // CRLF Cargo.toml must NOT append a duplicate [dependencies] header
+    await writeTargetFile(
+      dir,
+      'crates/unit-crlf/Cargo.toml',
+      '[package]\r\nname = "unit-crlf"\r\n\r\n[dependencies]\r\nexisting = "1.0"\r\n',
+    );
+    await applyDeclarativeWiring(
+      dir,
+      { manifestDeps: { 'sqlite-vfs': '{ path = "../sqlite-vfs" }' } },
+      emptyDelta,
+      rustPack,
+      'crates/unit-crlf',
+      logger,
+      rustOptions,
+    );
+    const crlfCargo = await readFile(join(dir, 'crates/unit-crlf/Cargo.toml'), 'utf-8');
+    expect(crlfCargo.match(/\[dependencies\]/g)?.length).toBe(1);
+    expect(crlfCargo).toContain('sqlite-vfs = { path = "../sqlite-vfs" }');
+
+    // TS/JS package.json guards: prototype keys, control chars, local path escape/DAG, workspace DAG
+    await writeTargetFile(dir, 'packages/pkg-b/package.json', JSON.stringify({ name: 'pkg-b' }, null, 2));
+    const tsDeps: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
+      '@ws/upstream': 'file:../pkg-a',
+      '@ws/upstream-ws-path': 'workspace:../pkg-a',
+      '@ws/downstream-file': 'file:../pkg-c',
+      '@ws/downstream-ws-path': 'workspace:../pkg-c',
+      '@ws/escape': 'file:../../../../etc',
+      '@ws/self': 'file:.',
+      'pkg-c': 'workspace:*',
+      'newline-key\n': '^1.0.0',
+      'newline-val': '^1.0.0\n',
+      constructor: '^1.0.0',
+      prototype: '^1.0.0',
+    });
+    Object.defineProperty(tsDeps, '__proto__', { value: '^1.0.0', enumerable: true });
+
+    await applyDeclarativeWiring(
+      dir,
+      { manifestDeps: tsDeps },
+      emptyDelta,
+      tsPack,
+      'packages/pkg-b',
+      logger,
+      {
+        allowedLocalDepPaths: ['packages/pkg-a'],
+        disallowedWorkspaceDepNames: ['pkg-b', 'pkg-c'],
+      },
+    );
+
+    const pkgJson = JSON.parse(await readFile(join(dir, 'packages/pkg-b/package.json'), 'utf-8')) as {
+      dependencies: Record<string, string>;
+    };
+    expect(pkgJson.dependencies).toEqual({
+      '@ws/upstream': 'file:../pkg-a',
+      '@ws/upstream-ws-path': 'workspace:../pkg-a',
+    });
+
+    // Unit DAG helper: transitive upstream paths allowed, self/sibling/downstream disallowed
+    const planUnits: CompilationUnitSpec[] = [
+      { id: 'u0', name: 'U0', packageName: 'pkg-u0', targetPath: 'crates/u0', sourceFiles: ['a.c'], dependsOn: [], isPublicBoundary: false },
+      { id: 'u1', name: 'U1', packageName: 'pkg-u1', targetPath: 'crates/u1', sourceFiles: ['b.c'], dependsOn: ['u0'], isPublicBoundary: false },
+      { id: 'u2', name: 'U2', packageName: 'pkg-u2', targetPath: 'crates/u2', sourceFiles: ['c.c'], dependsOn: ['u1'], isPublicBoundary: false },
+      { id: 'u-sib', name: 'USib', packageName: 'pkg-sib', targetPath: 'crates/sib', sourceFiles: ['d.c'], dependsOn: ['u0'], isPublicBoundary: false },
+    ];
+    const constraints = buildUnitWiringDepConstraints(
+      {
+        planHash: 'h',
+        units: planUnits,
+        tasks: [],
+        effectiveParallelWidth: 1,
+        serializationRatio: 1,
+        createdAt: new Date().toISOString(),
+      },
+      planUnits[2]!,
+    );
+    expect([...constraints.allowedLocalDepPaths!].sort()).toEqual(['crates/u0', 'crates/u1']);
+    expect(constraints.disallowedWorkspaceDepNames).toContain('u2');
+    expect(constraints.disallowedWorkspaceDepNames).toContain('pkg-u2');
+    expect(constraints.disallowedWorkspaceDepNames).toContain('u-sib');
+    expect(constraints.disallowedWorkspaceDepNames).toContain('pkg-sib');
+    expect(constraints.disallowedWorkspaceDepNames).not.toContain('u0');
+    expect(constraints.disallowedWorkspaceDepNames).not.toContain('u1');
   });
 
   it('converts AuditorOutput to GateResult accurately', () => {

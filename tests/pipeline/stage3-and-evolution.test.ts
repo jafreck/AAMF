@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
+import { Logger } from '../../src/logging/logger.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -3304,5 +3306,472 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(await gitRepo.readBlob(entries.get('crates/wide/src/a.rs')!.oid)).toContain('LEAF_A_FINAL');
     expect(await gitRepo.readBlob(entries.get('crates/wide/src/b.rs')!.oid)).toContain('LEAF_B_OK');
     expect(await gitRepo.readBlob(entries.get('crates/wide/src/c.rs')!.oid)).toContain('LEAF_C_V2');
+  });
+
+  it('Wide-Unit Step B drains in-flight leaves before releasing unit lease, preserves passing leaf work, skips queued leaves, and stops retries cleanly', async () => {
+    const root = await makeTempDir('wide-unit-stepb-drain');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    for (const f of ['a', 'b', 'c', 'd', 'e']) {
+      await writeFile(join(sourceDir, `src/${f}.c`), `int fn_${f}(int x) { return x; }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'wide-stepb-drain',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-unit-build -p {unit}',
+          unitTest: 'mock-unit-test -p {unit}',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 4 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const events: string[] = [];
+    let unitLeasePath = '';
+    let unitLeaseCacheDir: string | undefined;
+    const origAcquire = Object.getOwnPropertyDescriptor(WorktreePool.prototype, 'acquire')!
+      .value as WorktreePool['acquire'];
+    const acquireSpy = vi.spyOn(WorktreePool.prototype, 'acquire').mockImplementation(async function (
+      this: WorktreePool,
+      commitOid: string,
+      opts?: Parameters<WorktreePool['acquire']>[1],
+    ) {
+      const lease = await origAcquire.call(this, commitOid, opts);
+      if (opts?.leaseId?.startsWith('unit-wide-')) {
+        unitLeasePath = lease.path;
+        unitLeaseCacheDir = lease.cacheDir;
+        const origRelease = lease.release.bind(lease);
+        return {
+          ...lease,
+          release: async () => {
+            events.push('unit-lease-release');
+            return origRelease();
+          },
+        };
+      }
+      return lease;
+    });
+
+    let activeReady = 0;
+    let releaseActiveReady!: () => void;
+    const activeReadyPromise = new Promise<void>((r) => {
+      releaseActiveReady = r;
+    });
+    let releaseSpineEvoEntered!: () => void;
+    const spineEvoEnteredPromise = new Promise<void>((r) => {
+      releaseSpineEvoEntered = r;
+    });
+    let releaseLeaf1Failed!: () => void;
+    const leaf1FailedPromise = new Promise<void>((r) => {
+      releaseLeaf1Failed = r;
+    });
+
+    let leaf1Calls = 0;
+    let leaf2Calls = 0;
+    let leaf3Calls = 0;
+    let leaf4Calls = 0;
+    let leaf5Calls = 0;
+    let leaf2SawIntactLease = false;
+    let spineEvoSawIntactLease = false;
+    let leaf1TaskId = '';
+    let leaf2TaskId = '';
+    let leaf4TaskId = '';
+
+    try {
+      const rt = new AamfRuntime(spec, {
+        runId: 'run-wide-stepb-drain',
+        backend: new MockAdapter(),
+        sourceIndexService: createFakeSourceIndex(sourceDir, [
+          { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+          { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+          { path: 'src/c.c', symbol: 'fn_c', lines: 400, calls: ['fn_b'] },
+          { path: 'src/d.c', symbol: 'fn_d', lines: 400 },
+          { path: 'src/e.c', symbol: 'fn_e', lines: 400 },
+        ]),
+        sandbox: createMockSandbox(
+          async (req) => {
+            if (req.role === 'architect') {
+              return {
+                status: 'completed',
+                summary: '1 wide unit',
+                outputFiles: [],
+                units: [
+                  {
+                    id: 'wide',
+                    name: 'Wide',
+                    targetPath: 'crates/wide',
+                    sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c', 'src/d.c', 'src/e.c'],
+                    dependsOn: [],
+                  },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              };
+            }
+            if (req.role === 'implementer') {
+              if (req.taskId === 'spine:wide') {
+                await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub mod spine;\n');
+                await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', '// SPINE_V1\npub struct Spine;\n');
+                return {
+                  status: 'completed',
+                  summary: 'spine',
+                  taskId: req.taskId,
+                  implementedFiles: ['crates/wide/src/lib.rs', 'crates/wide/src/spine.rs'],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                };
+              }
+
+              // Leaf 1 (a.c): waits until all 4 concurrent leaves start & Leaf 5 enters evolveLocalSpine, then fails fatally
+              if (req.prompt.includes('src/a.c')) {
+                leaf1Calls += 1;
+                leaf1TaskId = req.taskId ?? '';
+                if (leaf1Calls === 1) {
+                  activeReady += 1;
+                  if (activeReady === 4) releaseActiveReady();
+                  await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 2000))]);
+                  await Promise.race([spineEvoEnteredPromise, new Promise((r) => setTimeout(r, 2000))]);
+                }
+                await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// ALWAYS_FAIL_LEAF1\npub fn fn_a() {}\n');
+                return {
+                  status: 'completed',
+                  summary: 'a fail',
+                  taskId: req.taskId,
+                  implementedFiles: ['crates/wide/src/a.rs'],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                };
+              }
+
+              // Leaf 2 (b.c): in-flight passing attempt; finishes AFTER Leaf 1 fails and persists to unit-wip
+              if (req.prompt.includes('src/b.c')) {
+                leaf2Calls += 1;
+                leaf2TaskId = req.taskId ?? '';
+                activeReady += 1;
+                if (activeReady === 4) releaseActiveReady();
+                await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 2000))]);
+                await Promise.race([leaf1FailedPromise, new Promise((r) => setTimeout(r, 2000))]);
+                await new Promise((r) => setTimeout(r, 30));
+                leaf2SawIntactLease =
+                  Boolean(unitLeasePath)
+                  && existsSync(unitLeasePath)
+                  && (unitLeaseCacheDir === undefined || existsSync(unitLeaseCacheDir));
+                await writeTargetFile(req.cwd, 'crates/wide/src/b.rs', '// LEAF_B_SAVED\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+                events.push('leaf2-returning-pass');
+                return {
+                  status: 'completed',
+                  summary: 'b ok',
+                  taskId: req.taskId,
+                  implementedFiles: ['crates/wide/src/b.rs'],
+                  testFiles: ['crates/wide/src/b.rs'],
+                  dischargedPlaceholders: [],
+                };
+              }
+
+              // Leaf 3 (c.c): depends on b.c -> must NEVER start once Leaf 1 has failed!
+              if (req.prompt.includes('src/c.c')) {
+                leaf3Calls += 1;
+                return { status: 'completed', summary: 'c', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+              }
+
+              // Leaf 4 (d.c): in-flight attempt 1 fails AFTER Leaf 1 fails -> must NOT start attempt 2!
+              if (req.prompt.includes('src/d.c')) {
+                leaf4Calls += 1;
+                leaf4TaskId = req.taskId ?? '';
+                if (leaf4Calls === 1) {
+                  activeReady += 1;
+                  if (activeReady === 4) releaseActiveReady();
+                  await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 2000))]);
+                  await Promise.race([leaf1FailedPromise, new Promise((r) => setTimeout(r, 2000))]);
+                }
+                await writeTargetFile(req.cwd, 'crates/wide/src/d.rs', '// FAIL_LEAF4_ATTEMPT1\npub fn fn_d() {}\n');
+                events.push(`leaf4-attempt-${leaf4Calls}`);
+                return {
+                  status: 'completed',
+                  summary: 'd fail 1',
+                  taskId: req.taskId,
+                  implementedFiles: ['crates/wide/src/d.rs'],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                };
+              }
+
+              // Leaf 5 (e.c): starts evolveLocalSpine BEFORE Leaf 1 fails; resolver runs on unit lease.path while Leaf 1 fails
+              leaf5Calls += 1;
+              if (leaf5Calls === 1) {
+                activeReady += 1;
+                if (activeReady === 4) releaseActiveReady();
+                await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 2000))]);
+                return {
+                  status: 'needs-review',
+                  summary: 'e requests local spine evolution',
+                  taskId: req.taskId,
+                  implementedFiles: [],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                  apiChangeRequest: {
+                    targetUnit: 'wide',
+                    kind: 'additive',
+                    reason: 'Expose shared helper on spine',
+                    proposedApi: 'pub(crate) fn drain_helper() -> i32',
+                  },
+                };
+              }
+              return { status: 'completed', summary: 'e attempt 2', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.role === 'resolver') {
+              // Inside evolveWideUnitSpine running on unit lease.path!
+              releaseSpineEvoEntered();
+              await Promise.race([leaf1FailedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              await new Promise((r) => setTimeout(r, 30));
+              spineEvoSawIntactLease =
+                existsSync(req.cwd)
+                && req.cwd === unitLeasePath
+                && (unitLeaseCacheDir === undefined || existsSync(unitLeaseCacheDir));
+              await writeTargetFile(
+                req.cwd,
+                'crates/wide/src/spine.rs',
+                '// SPINE_V2_DRAIN\npub struct Spine;\npub(crate) fn drain_helper() -> i32 { 1 }\n',
+              );
+              events.push('spine-evo-completed');
+              return {
+                status: 'completed',
+                summary: 'evolved spine during drain',
+                resolvedFindingIds: [],
+                unresolvedFindingIds: [],
+                modifiedFiles: ['crates/wide/src/spine.rs'],
+              };
+            }
+            return { status: 'completed', summary: 'ok', outputFiles: [] };
+          },
+          async (req) => {
+            if (req.command.includes('mock-unit-build -p wide')) {
+              const aRs = await readFile(join(req.cwd, 'crates/wide/src/a.rs'), 'utf-8').catch(() => '');
+              if (aRs.includes('ALWAYS_FAIL_LEAF1')) {
+                if (leaf1Calls >= 2) {
+                  // Leaf 1's final attempt is about to fail and set stepBFatalError
+                  setTimeout(() => releaseLeaf1Failed(), 5);
+                }
+                return { exitCode: 1, stdout: '', stderr: 'error[E0001]: leaf1_fatal_error', durationMs: 2, timedOut: false };
+              }
+              const dRs = await readFile(join(req.cwd, 'crates/wide/src/d.rs'), 'utf-8').catch(() => '');
+              if (dRs.includes('FAIL_LEAF4_ATTEMPT1')) {
+                return { exitCode: 1, stdout: '', stderr: 'error[E0004]: leaf4_attempt1_error', durationMs: 2, timedOut: false };
+              }
+            }
+            return undefined;
+          },
+        ),
+      });
+
+      let thrownErr: unknown;
+      try {
+        await rt.run({ until: 'unit:wide' });
+      } catch (err) {
+        thrownErr = err;
+      }
+      expect(thrownErr).toBeInstanceOf(Error);
+      expect((thrownErr as Error).message).toContain(`Task "${leaf1TaskId}"`);
+      expect((thrownErr as Error).message).not.toContain(`Task "${leaf4TaskId}"`);
+    } finally {
+      acquireSpy.mockRestore();
+    }
+
+    // (a) Unit lease.path & cacheDir remained intact while Leaf 2 and in-flight evolveLocalSpine finished
+    expect(leaf2SawIntactLease).toBe(true);
+    expect(spineEvoSawIntactLease).toBe(true);
+
+    // (b) Leaf 2's passing work and evolved spine both persisted durably to unit-wip
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-stepb-drain' });
+    try {
+      const planHash = ledger.getRunMeta()!.planHash;
+      const wip = await gitRepo.loadUnitWip('wide', { generation: 0, planHash });
+      expect(wip).toBeDefined();
+      expect(wip!.state.completedTaskIds).toContain(leaf2TaskId);
+      const wipEntries = await gitRepo.readTreeEntries(wip!.treeOid);
+      expect(await gitRepo.readBlob(wipEntries.get('crates/wide/src/b.rs')!.oid)).toContain('LEAF_B_SAVED');
+      expect(await gitRepo.readBlob(wipEntries.get('crates/wide/src/spine.rs')!.oid)).toContain('SPINE_V2_DRAIN');
+
+      // (c) Queued/dependent Leaf 3 NEVER started
+      expect(leaf3Calls).toBe(0);
+
+      // (d) In-flight Leaf 4 stopped after attempt 1 without starting attempt 2 (and Leaf 5 stopped before attempt 2)
+      expect(leaf4Calls).toBe(1);
+      expect(leaf5Calls).toBe(1);
+      const leaf4Attempt = ledger.getLatestAttempt(leaf4TaskId, 0);
+      expect(leaf4Attempt?.status).toBe('failed');
+    } finally {
+      ledger.close();
+    }
+
+    // (e) unit lease.release() ran strictly AFTER all in-flight leaves settled (and cleaned up lease.path)
+    const releaseIdx = events.indexOf('unit-lease-release');
+    expect(releaseIdx).toBeGreaterThan(-1);
+    expect(events.indexOf('spine-evo-completed')).toBeLessThan(releaseIdx);
+    expect(events.indexOf('leaf2-returning-pass')).toBeLessThan(releaseIdx);
+    expect(events.indexOf('leaf4-attempt-1')).toBeLessThan(releaseIdx);
+    expect(existsSync(unitLeasePath)).toBe(false);
+  });
+
+  it('records wip-health gate results to RunLedger and logs diagnostic command excerpts in verifyAndRepairWipUnit, runBoundedUnitResolver, and Step B stale-epoch re-verification', async () => {
+    const root = await makeTempDir('wip-health-observability');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-health-obs',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-unit-build -p {unit}',
+          unitTest: 'mock-unit-test -p {unit}',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+      { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+      { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+    ]);
+
+    let failOnB = true;
+    let resolverRound = 0;
+    const warnMessages: string[] = [];
+    const logger = new Logger({ logDir: join(stateDir, 'logs'), level: 'debug', console: false });
+    vi.spyOn(logger, 'warn').mockImplementation((msg: string) => {
+      warnMessages.push(msg);
+    });
+
+    const makeSandbox = (breakSavedWip: boolean) =>
+      createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'wide unit',
+              outputFiles: [],
+              units: [{ id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] }],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.taskId === 'spine:wide') {
+              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
+              return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.taskId === 'integrate:wide') {
+              return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/b.c') && failOnB) {
+              throw new Error('simulated crash before leaf b');
+            }
+            const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
+            const rel = `crates/wide/src/${stem}.rs`;
+            await writeTargetFile(req.cwd, rel, `// OK_${stem}\npub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+            return { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+          }
+          if (req.role === 'resolver') {
+            resolverRound += 1;
+            if (resolverRound === 1) {
+              await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// STILL_BROKEN_ROUND1\npub fn fn_a(x: i32) -> i32 { x }\n');
+              return { status: 'completed', summary: 'round 1 partial', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/a.rs'] };
+            }
+            await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// REPAIRED_ROUND2\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { status: 'completed', summary: 'round 2 fixed', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/a.rs'] };
+          }
+          if (req.role === 'auditor') {
+            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['fn_a'] }, findings: [] };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (breakSavedWip && req.command.includes('mock-unit-build -p wide')) {
+            const aRs = await readFile(join(req.cwd, 'crates/wide/src/a.rs'), 'utf-8').catch(() => '');
+            if (aRs.includes('OK_a')) {
+              return { exitCode: 1, stdout: '', stderr: 'error[E0425]: cannot find value `missing_wip_sym` in crates/wide/src/a.rs', durationMs: 2, timedOut: false };
+            }
+            if (aRs.includes('STILL_BROKEN_ROUND1')) {
+              return { exitCode: 1, stdout: '', stderr: 'error[E0308]: mismatched types in resolver_round1_repair', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      );
+
+    // Run 1: saves WIP checkpoint with spine + leaf a, then crashes before leaf b
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-health-obs',
+      logger,
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: makeSandbox(false),
+    });
+    await expect(rt1.run({ until: 'unit:wide' })).rejects.toThrow(/simulated crash/);
+
+    // Run 2 (resume): verifyAndRepairWipUnit hits initial wip-health-build:wide failure, then resolver fails round 1 and fixes round 2
+    failOnB = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-wip-health-obs',
+      logger,
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: makeSandbox(true),
+    });
+    const res2 = await rt2.resume({ until: 'unit:wide' });
+    expect(res2.status).toBe('completed');
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const wipHealthGates = ledger
+        .listGateResults({ scopeKind: 'unit', scopeId: 'wide' })
+        .filter((g) => g.gateName === 'wip-health-build:wide');
+      // Initial failed health check + resolver round 1 failed check + resolver round 2 passed check
+      expect(wipHealthGates.filter((g) => !g.passed).length).toBeGreaterThanOrEqual(2);
+      expect(wipHealthGates.some((g) => g.passed)).toBe(true);
+    } finally {
+      ledger.close();
+    }
+
+    expect(warnMessages.some((m) => m.includes('missing_wip_sym'))).toBe(true);
+    expect(warnMessages.some((m) => m.includes('resolver_round1_repair'))).toBe(true);
   });
 });

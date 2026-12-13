@@ -238,6 +238,33 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       'external-dep:crates/app/Cargo.toml:serde',
     ]);
 
+    // Cargo `package = "..."` alias bypass guard (inline table, quoted inline key, dotted key, and subtable)
+    const cargoPackageAlias = [
+      '[package]',
+      'name = "alias-demo"',
+      '[dependencies]',
+      'workspace_pkg = { package = "external-crate", version = "1.0" }',
+      'workspace_quoted = { "package" = "external-quoted", version = "1.0" }',
+      'workspace_dotted.package = "external-dotted"',
+      'workspace_dotted.version = "2.0"',
+      '[dependencies.workspace_sub]',
+      "package = 'external-sub'",
+      'version = "3.0"',
+    ].join('\n');
+    const aliasRes = await externalDepsGuardGate.run({
+      treeOid: 'b'.repeat(40),
+      manifests: [{ path: 'crates/app/Cargo.toml', content: cargoPackageAlias }],
+      allowExternalDependencies: false,
+      workspacePackageNames: ['workspace_pkg', 'workspace_quoted', 'workspace_dotted', 'workspace_sub'],
+    });
+    expect(aliasRes.passed).toBe(false);
+    expect(aliasRes.findings.map((f) => f.id).sort()).toEqual([
+      'external-dep:crates/app/Cargo.toml:external-crate',
+      'external-dep:crates/app/Cargo.toml:external-dotted',
+      'external-dep:crates/app/Cargo.toml:external-quoted',
+      'external-dep:crates/app/Cargo.toml:external-sub',
+    ]);
+
     // Issue 14: Offline flag helper for Rust (env-prefixed, chained, -- args) vs non-Rust
     expect(applyOfflineVerifyFlag('rust', 'cargo test -p core', true)).toBe('cargo test -p core --offline');
     expect(applyOfflineVerifyFlag('rust', 'cargo clippy --workspace -- -D warnings', true)).toBe(
