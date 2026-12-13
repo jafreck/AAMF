@@ -408,19 +408,53 @@ export function extractTargetApiSignatures(
   for (const file of sorted) {
     const lines = file.content.split(/\r?\n/);
     const decls: string[] = [];
-    let inCfgTest = false;
+    let cfgTestPending = false;
+    let cfgTestBraceDepth = 0;
+    const countBraces = (s: string): number => {
+      let delta = 0;
+      for (let k = 0; k < s.length; k++) {
+        if (s[k] === '{') delta += 1;
+        else if (s[k] === '}') delta -= 1;
+      }
+      return delta;
+    };
     for (let i = 0; i < lines.length; i++) {
       const raw = lines[i]!;
-      if (TEST_ATTR_RE.test(raw)) {
-        if (/cfg\s*\(\s*test\s*\)/.test(raw)) inCfgTest = true;
+      const trimmed = raw.trim();
+      if (cfgTestBraceDepth > 0) {
+        cfgTestBraceDepth = Math.max(0, cfgTestBraceDepth + countBraces(raw));
         continue;
       }
-      if (inCfgTest) continue;
+      if (TEST_ATTR_RE.test(raw)) {
+        if (/cfg\s*\(\s*test\s*\)/.test(raw)) cfgTestPending = true;
+        continue;
+      }
+      if (cfgTestPending) {
+        if (!trimmed || trimmed.startsWith('#[') || trimmed.startsWith('//')) continue;
+        const braceDelta = countBraces(raw);
+        if (raw.includes('{')) {
+          cfgTestPending = false;
+          cfgTestBraceDepth = Math.max(0, braceDelta);
+        } else if (trimmed.endsWith(';')) {
+          cfgTestPending = false;
+        }
+        continue;
+      }
       if (!PUBLIC_DECL_RE.test(raw)) continue;
       if (!includeInternal && PACKAGE_INTERNAL_RE.test(raw)) continue;
-      const cleaned = raw.trim().replace(/\s*\{\s*$/, '').replace(/\s+/g, ' ');
-      if (cleaned.length > 0 && cleaned.length <= 240) {
-        decls.push(cleaned);
+      let joined = trimmed;
+      let parenDelta = (joined.match(/\(/g)?.length ?? 0) - (joined.match(/\)/g)?.length ?? 0);
+      let extra = 0;
+      while (parenDelta > 0 && extra < 4 && i + 1 < lines.length && !joined.endsWith('{') && !joined.endsWith(';')) {
+        i += 1;
+        extra += 1;
+        const nextTrimmed = lines[i]!.trim();
+        joined = `${joined} ${nextTrimmed}`;
+        parenDelta += (nextTrimmed.match(/\(/g)?.length ?? 0) - (nextTrimmed.match(/\)/g)?.length ?? 0);
+      }
+      const cleaned = joined.replace(/\s*\{\s*$/, '').replace(/\s+/g, ' ').trim();
+      if (cleaned.length > 0) {
+        decls.push(cleaned.length <= 240 ? cleaned : `${cleaned.slice(0, 237)}...`);
       }
     }
     if (decls.length === 0) continue;

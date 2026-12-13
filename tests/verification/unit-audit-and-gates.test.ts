@@ -104,12 +104,20 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       'diff --git a/crates/core/src/a.rs b/crates/core/src/a.rs',
       '--- a/crates/core/src/a.rs',
       '+++ b/crates/core/src/a.rs',
-      '@@ -10,3 +10,4 @@ fn fix_overflow(x: i32) -> i32 {',
+      '@@ -10,3 +10,6 @@ fn fix_overflow(x: i32) -> i32 {',
+      '+// check the type of entry',
+      '+pub const fn decode_varint(x: u8) -> u8 { x }',
+      '+static mut GLOBAL_STATE: usize = 0;',
       '-    x + 1',
       '+    x.saturating_add(1)',
     ].join('\n');
     const diffInfo = extractChangedDiffInfo(diffPatch);
     expect(diffInfo.changedSymbols.has('fix_overflow')).toBe(true);
+    expect(diffInfo.changedSymbols.has('decode_varint')).toBe(true);
+    expect(diffInfo.changedSymbols.has('GLOBAL_STATE')).toBe(true);
+    expect(diffInfo.changedSymbols.has('fn')).toBe(false);
+    expect(diffInfo.changedSymbols.has('mut')).toBe(false);
+    expect(diffInfo.changedSymbols.has('of')).toBe(false);
     const strictFiltered = filterCausalReauditFindings(
       [
         {
@@ -131,6 +139,14 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
           causedByChange: 'crates/core/src/a.rs',
         },
         {
+          id: 'f-substring-filename-collision',
+          severity: 'major',
+          category: 'parity',
+          message: 'unrelated file whose name is a suffix of lib.rs',
+          filePath: 'crates/core/src/other.rs',
+          causedByChange: 'b.rs',
+        },
+        {
           id: 'f-real-symbol-regression',
           severity: 'major',
           category: 'parity',
@@ -141,12 +157,16 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
         },
       ],
       frozenQueueIds,
-      diffInfo.changedFiles,
+      new Set([...diffInfo.changedFiles, 'crates/core/src/lib.rs']),
       diffInfo.changedSymbols,
       diffInfo.changedLinesByFile,
     );
     expect(strictFiltered.retainedFindings.map((f) => f.id)).toEqual(['f-real-symbol-regression']);
-    expect(strictFiltered.droppedUnlinkedFindings.map((f) => f.id)).toEqual(['f-bare-pretext', 'f-distant-hunk']);
+    expect(strictFiltered.droppedUnlinkedFindings.map((f) => f.id)).toEqual([
+      'f-bare-pretext',
+      'f-distant-hunk',
+      'f-substring-filename-collision',
+    ]);
 
     // Small-file sharding packs up to 16 files per shard within the 5k LOC budget
     const smallHeaderFiles = Array.from({ length: 20 }, (_, i) => ({

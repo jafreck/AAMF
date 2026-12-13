@@ -74,9 +74,42 @@ const normalizePath = (p: string): string =>
   posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
 
 const DECL_SYMBOL_RE =
-  /\b(?:fn|struct|enum|trait|type|const|static|mod|function|class|interface|def|func)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
-const IMPL_SYMBOL_RE = /\bimpl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:]+?\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)\b/;
+  /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|default|export|static|extern\s+"[^"]+")\s+)*(?:fn|function|func|def|struct|enum|trait|interface|class|type|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+const CONST_OR_STATIC_SYMBOL_RE =
+  /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=)/;
+const IMPL_SYMBOL_RE = /^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+?\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)\b/;
 const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+const IGNORED_SYMBOL_KEYWORDS: ReadonlySet<string> = new Set([
+  'fn', 'mut', 'pub', 'const', 'static', 'type', 'struct', 'enum', 'trait', 'impl',
+  'mod', 'use', 'let', 'var', 'def', 'class', 'func', 'function', 'interface', 'unsafe',
+  'async', 'extern', 'return', 'if', 'else', 'for', 'while', 'match', 'self', 'Self',
+  'of', 'in', 'as', 'is', 'to', 'by', 'the', 'and', 'or', 'new',
+]);
+
+function isDiffCommentLine(body: string): boolean {
+  const trimmed = body.trim();
+  return (
+    trimmed.length === 0
+    || trimmed.startsWith('//')
+    || trimmed.startsWith('/*')
+    || trimmed === '*'
+    || trimmed.startsWith('* ')
+    || trimmed.startsWith('*\t')
+    || trimmed === '*/'
+    || (trimmed.startsWith('#') && !/^#(?:!|\[|[A-Za-z])/.test(trimmed))
+  );
+}
+
+function extractDeclarationSymbol(body: string): string | undefined {
+  if (isDiffCommentLine(body)) return undefined;
+  const match =
+    DECL_SYMBOL_RE.exec(body)
+    ?? CONST_OR_STATIC_SYMBOL_RE.exec(body)
+    ?? IMPL_SYMBOL_RE.exec(body);
+  const sym = match?.[1];
+  if (!sym || sym.length < 2 || IGNORED_SYMBOL_KEYWORDS.has(sym)) return undefined;
+  return sym;
+}
 
 /**
  * Deterministically parse a unified git diff patch into changed files,
@@ -115,16 +148,13 @@ export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
       if (list) list.push([start, end]);
       else rangesMap.set(currentFile, [[start, end]]);
       const ctx = hunk[3]?.trim() ?? '';
-      if (ctx) {
-        const decl = DECL_SYMBOL_RE.exec(ctx) ?? IMPL_SYMBOL_RE.exec(ctx);
-        if (decl?.[1] && decl[1].length >= 2) changedSymbols.add(decl[1]);
-      }
+      const sym = ctx ? extractDeclarationSymbol(ctx) : undefined;
+      if (sym) changedSymbols.add(sym);
       continue;
     }
     if ((line.startsWith('+') && !line.startsWith('+++ ')) || (line.startsWith('-') && !line.startsWith('--- '))) {
-      const body = line.slice(1);
-      const decl = DECL_SYMBOL_RE.exec(body) ?? IMPL_SYMBOL_RE.exec(body);
-      if (decl?.[1] && decl[1].length >= 2) changedSymbols.add(decl[1]);
+      const sym = extractDeclarationSymbol(line.slice(1));
+      if (sym) changedSymbols.add(sym);
     }
   }
 
@@ -330,15 +360,20 @@ export function filterCausalReauditFindings(
     }
 
     const linkNorm = normalizePath(link);
-    const linkPathPart = normalizePath(link.split('::')[0]!.split('#')[0]!.replace(/:\d+.*$/, '').trim());
+    const rawPathPart = link.split('::')[0]!.split('#')[0]!.replace(/:\d+.*$/, '').trim();
+    const linkPathPart = rawPathPart.length > 0 ? normalizePath(rawPathPart) : '';
+    const hasValidPathPart = linkPathPart.length > 0 && linkPathPart !== '.';
     const matchesSymbol = [...resolverChangedSymbols].some((sym) => linkContainsSymbol(link, sym));
     const matchesFileLink = [...normalizedChanged].some((changed) => {
       const changedBase = changed.split('/').pop() ?? changed;
       return (
         linkNorm === changed
-        || linkNorm.includes(changed)
-        || changed.endsWith(linkPathPart)
-        || (linkPathPart.length > 0 && linkPathPart === changedBase && link.includes('::'))
+        || linkNorm.startsWith(`${changed}::`)
+        || linkNorm.startsWith(`${changed}#`)
+        || linkNorm.startsWith(`${changed}:`)
+        || linkNorm.includes(`/${changed}`)
+        || (hasValidPathPart && (changed === linkPathPart || changed.endsWith(`/${linkPathPart}`)))
+        || (hasValidPathPart && linkPathPart === changedBase && link.includes('::'))
       );
     });
 

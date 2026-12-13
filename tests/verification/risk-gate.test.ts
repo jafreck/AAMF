@@ -176,6 +176,26 @@ describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
     const ffiEnum = evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: ffiEnumDiff }));
     expect(ffiEnum.requiresImmediateAudit).toBe(true);
     expect(ffiEnum.reasons).toContain('wire-format-or-external-abi');
+
+    // Pointer-deref statements starting with `*`, trailing code after `/* ... */`, and multi-arg #[repr(u8, C)] MUST still trigger
+    const derefUnsafe = evaluateTaskRisk(makeLowRiskInput({
+      unifiedDiff: '+    *ptr = unsafe { *src };',
+      preferLiveDiffForConcurrency: true,
+    }));
+    expect(derefUnsafe.requiresImmediateAudit).toBe(true);
+    expect(derefUnsafe.reasons).toContain('concurrency-unsafe-or-platform');
+
+    const inlineCommentUnsafe = evaluateTaskRisk(makeLowRiskInput({
+      unifiedDiff: '+    /* safety */ unsafe { core::ptr::read(p) }',
+      preferLiveDiffForConcurrency: true,
+    }));
+    expect(inlineCommentUnsafe.requiresImmediateAudit).toBe(true);
+
+    const multiArgRepr = evaluateTaskRisk(makeLowRiskInput({
+      unifiedDiff: '+#[repr(u8, C)]\n+pub enum Tag { A = 1 }',
+    }));
+    expect(multiArgRepr.requiresImmediateAudit).toBe(true);
+    expect(multiArgRepr.reasons).toContain('wire-format-or-external-abi');
   });
 
   it('defers routine fanOut, crossUnitFanIn, complexity, oversized, and facade signals to the Unit Gate', () => {

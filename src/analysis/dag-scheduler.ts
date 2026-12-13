@@ -8,6 +8,7 @@
  * @module analysis/dag-scheduler
  */
 
+import { posix } from 'node:path';
 import { FlowCycleError } from '@cadre-dev/framework/flow';
 import type { CompilationUnitSpec, FrozenPlan, TaskSpec } from '../spec/index.js';
 
@@ -214,22 +215,40 @@ export function classifyUnitExecutionMode(
 
   const rootCount = intraUnitTasks.filter((t) => t.dependsOn.length === 0).length;
   const intraEdgeCount = intraUnitTasks.reduce((sum, t) => sum + t.dependsOn.length, 0);
-  const seenOwned = new Set<string>();
+  const ownedByTask: Array<{ readonly taskIdx: number; readonly path: string }> = [];
   let hasDisjointOwnedPaths = unitTasks.length > 0;
-  for (const t of unitTasks) {
+  for (let i = 0; i < unitTasks.length; i++) {
+    const t = unitTasks[i]!;
     if (t.ownedPaths.length === 0) {
       hasDisjointOwnedPaths = false;
       break;
     }
     for (const p of t.ownedPaths) {
-      const normP = p.replaceAll('\\', '/').replace(/^\.\//, '');
-      if (seenOwned.has(normP)) {
+      const normP = posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
+      if (!normP || normP === '.') {
         hasDisjointOwnedPaths = false;
         break;
       }
-      seenOwned.add(normP);
+      ownedByTask.push({ taskIdx: i, path: normP });
     }
     if (!hasDisjointOwnedPaths) break;
+  }
+  if (hasDisjointOwnedPaths) {
+    for (let i = 0; i < ownedByTask.length && hasDisjointOwnedPaths; i++) {
+      const a = ownedByTask[i]!;
+      for (let j = i + 1; j < ownedByTask.length; j++) {
+        const b = ownedByTask[j]!;
+        if (a.taskIdx === b.taskIdx) continue;
+        if (
+          a.path === b.path
+          || a.path.startsWith(`${b.path}/`)
+          || b.path.startsWith(`${a.path}/`)
+        ) {
+          hasDisjointOwnedPaths = false;
+          break;
+        }
+      }
+    }
   }
 
   // Full wide-unit (Step A JIT spine + Step B parallel leaves + Step C integration):
@@ -245,7 +264,7 @@ export function classifyUnitExecutionMode(
   // paying Step A LLM overhead (and only run Step C LLM if deterministic wiring/build fails).
   const qualifiesZeroSpine =
     !qualifiesFullWide
-    && thresholds.minEstimatedLines === undefined
+    && minEstimatedLines >= zeroSpineMinLines
     && unitTasks.length >= 3
     && rootCount >= minParallelWidth
     && width.criticalPathLength < unitTasks.length
