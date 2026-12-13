@@ -324,6 +324,11 @@ function hasManifestWiring(delta: DeclarativeWiringDelta): boolean {
   );
 }
 
+export interface DeclarativeWiringOptions {
+  readonly allowedLocalDepPaths?: readonly string[];
+  readonly disallowedWorkspaceDepNames?: readonly string[];
+}
+
 /**
  * Temporarily apply declarative wiring deltas and scoped `syncModuleTree`
  * inside a verification worktree (for Wide-Unit Step B leaves or unwired WIP
@@ -340,8 +345,9 @@ export async function applyTemporaryUnitWiring(input: {
     readonly delta: DeclarativeWiringDelta;
     readonly authoredDelta: AuthoredDelta;
   };
+  readonly options?: DeclarativeWiringOptions;
 }): Promise<{ readonly applied: boolean; readonly manifestWiringApplied: boolean }> {
-  const { ctx, worktreePath, unitTargetPath, treeOid, wiringDeltas, activeWiringDelta } = input;
+  const { ctx, worktreePath, unitTargetPath, treeOid, wiringDeltas, activeWiringDelta, options } = input;
   let applied = false;
   let manifestWiringApplied = false;
 
@@ -353,6 +359,7 @@ export async function applyTemporaryUnitWiring(input: {
       ctx.languagePack,
       unitTargetPath,
       ctx.logger,
+      options,
     );
     applied = true;
     if (hasManifestWiring(delta)) manifestWiringApplied = true;
@@ -365,6 +372,7 @@ export async function applyTemporaryUnitWiring(input: {
       ctx.languagePack,
       unitTargetPath,
       ctx.logger,
+      options,
     );
     applied = true;
     if (hasManifestWiring(activeWiringDelta.delta)) manifestWiringApplied = true;
@@ -529,6 +537,235 @@ function normalizeGenericLine(line: string): string {
   return line.trim().replace(/\s+/g, ' ');
 }
 
+const CARGO_DEP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const CARGO_DEPS_HEADER_RE = /^[ \t]*\[dependencies\][ \t]*(?:#.*)?$/m;
+const FORBIDDEN_JS_DEP_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizeCargoDepName(name: string): string {
+  return name.trim().toLowerCase().replaceAll('_', '-');
+}
+
+function validateLocalManifestDepPath(
+  rawPath: string,
+  worktreeDir: string,
+  unitRoot: string,
+  allowedLocalDepPaths?: readonly string[],
+): string | undefined {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return 'empty local dependency path';
+  if (isAbsolute(trimmed) || /^[A-Za-z]:/.test(trimmed) || trimmed.startsWith('\\')) {
+    return `absolute or drive-prefixed path "${trimmed}" is forbidden`;
+  }
+  const absWorktree = resolve(worktreeDir);
+  const absUnitRoot = resolve(unitRoot);
+  const absTarget = resolve(absUnitRoot, trimmed);
+  const relToWorktree = relative(absWorktree, absTarget);
+  if (relToWorktree.startsWith('..') || isAbsolute(relToWorktree)) {
+    return `path "${trimmed}" escapes worktree root`;
+  }
+  if (absTarget === absUnitRoot) {
+    return `path "${trimmed}" references the unit itself`;
+  }
+  if (allowedLocalDepPaths !== undefined) {
+    const allowed = allowedLocalDepPaths.some((p) => resolve(absWorktree, p) === absTarget);
+    if (!allowed) {
+      return `path "${trimmed}" is not an allowed upstream prerequisite unit path`;
+    }
+  }
+  return undefined;
+}
+
+type TomlInlineValue = string | boolean | readonly string[];
+
+function parseTomlStringToken(
+  input: string,
+  start: number,
+): { readonly value: string; readonly next: number } | undefined {
+  const quote = input[start];
+  if (quote === "'") {
+    const end = input.indexOf("'", start + 1);
+    if (end === -1) return undefined;
+    return { value: input.slice(start + 1, end), next: end + 1 };
+  }
+  if (quote !== '"') return undefined;
+  let out = '';
+  let i = start + 1;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '"') return { value: out, next: i + 1 };
+    if (ch === '\\') {
+      i += 1;
+      if (i >= input.length) return undefined;
+      const esc = input[i]!;
+      switch (esc) {
+        case '"': out += '"'; i += 1; break;
+        case '\\': out += '\\'; i += 1; break;
+        case 'b': out += '\b'; i += 1; break;
+        case 't': out += '\t'; i += 1; break;
+        case 'n': out += '\n'; i += 1; break;
+        case 'f': out += '\f'; i += 1; break;
+        case 'r': out += '\r'; i += 1; break;
+        case 'u': {
+          const hex = input.slice(i + 1, i + 5);
+          if (!/^[0-9A-Fa-f]{4}$/.test(hex)) return undefined;
+          out += String.fromCodePoint(Number.parseInt(hex, 16));
+          i += 5;
+          break;
+        }
+        case 'U': {
+          const hex = input.slice(i + 1, i + 9);
+          if (!/^[0-9A-Fa-f]{8}$/.test(hex)) return undefined;
+          const cp = Number.parseInt(hex, 16);
+          if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return undefined;
+          out += String.fromCodePoint(cp);
+          i += 9;
+          break;
+        }
+        default:
+          return undefined;
+      }
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Dependency-free single-line TOML inline-table parser/validator for Cargo
+ * `manifestDeps` entries. Allows bare keys (`/^[A-Za-z0-9_-]+$/`) and values
+ * limited to valid basic/literal strings, booleans, or flat string arrays,
+ * rejecting trailing tokens/comments or malformed syntax.
+ */
+function parseTomlInlineTable(raw: string): Map<string, TomlInlineValue> | undefined {
+  if (!raw.startsWith('{')) return undefined;
+  const len = raw.length;
+  let i = 1;
+  const skipWs = (): void => {
+    while (i < len && (raw[i] === ' ' || raw[i] === '\t')) i += 1;
+  };
+  skipWs();
+  if (i >= len || raw[i] === '}') return undefined;
+
+  const fields = new Map<string, TomlInlineValue>();
+  let tableClosed = false;
+  while (i < len) {
+    skipWs();
+    const keyStart = i;
+    while (i < len && /[A-Za-z0-9_-]/.test(raw[i]!)) i += 1;
+    if (i === keyStart) return undefined;
+    const key = raw.slice(keyStart, i);
+    if (fields.has(key)) return undefined;
+
+    skipWs();
+    if (raw[i] !== '=') return undefined;
+    i += 1;
+    skipWs();
+    if (i >= len) return undefined;
+
+    let value: TomlInlineValue;
+    const ch = raw[i]!;
+    if (ch === '"' || ch === "'") {
+      const str = parseTomlStringToken(raw, i);
+      if (!str) return undefined;
+      value = str.value;
+      i = str.next;
+    } else if (raw.startsWith('true', i) && !/[A-Za-z0-9_-]/.test(raw[i + 4] ?? '')) {
+      value = true;
+      i += 4;
+    } else if (raw.startsWith('false', i) && !/[A-Za-z0-9_-]/.test(raw[i + 5] ?? '')) {
+      value = false;
+      i += 5;
+    } else if (ch === '[') {
+      i += 1;
+      skipWs();
+      const items: string[] = [];
+      let arrayClosed = false;
+      if (raw[i] === ']') {
+        i += 1;
+        arrayClosed = true;
+      } else {
+        while (i < len) {
+          const item = parseTomlStringToken(raw, i);
+          if (!item) return undefined;
+          items.push(item.value);
+          i = item.next;
+          skipWs();
+          if (raw[i] === ',') {
+            i += 1;
+            skipWs();
+            if (raw[i] === ']') {
+              i += 1;
+              arrayClosed = true;
+              break;
+            }
+            continue;
+          }
+          if (raw[i] === ']') {
+            i += 1;
+            arrayClosed = true;
+            break;
+          }
+          return undefined;
+        }
+      }
+      if (!arrayClosed) return undefined;
+      value = items;
+    } else {
+      return undefined;
+    }
+
+    fields.set(key, value);
+    skipWs();
+    if (raw[i] === ',') {
+      i += 1;
+      skipWs();
+      if (i >= len || raw[i] === '}') return undefined;
+      continue;
+    }
+    if (raw[i] === '}') {
+      i += 1;
+      tableClosed = true;
+      break;
+    }
+    return undefined;
+  }
+
+  if (!tableClosed) return undefined;
+  skipWs();
+  if (i !== len) return undefined;
+  return fields;
+}
+
+function extractCargoDependenciesSection(cargo: string): string {
+  const lines = cargo.split(/\r?\n/);
+  const sectionLines: string[] = [];
+  let inDeps = false;
+  for (const line of lines) {
+    if (/^[ \t]*\[dependencies\][ \t]*(?:#.*)?$/.test(line)) {
+      inDeps = true;
+      continue;
+    }
+    if (inDeps) {
+      if (/^[ \t]*\[/.test(line)) {
+        inDeps = false;
+        continue;
+      }
+      sectionLines.push(line);
+    }
+  }
+  return sectionLines.join('\n');
+}
+
 /**
  * Apply declarative `wiringDelta` inside a verification worktree (outside the
  * writer lock). Delegates root barrel merging to `pack.mergeBarrelWiring` when
@@ -544,6 +781,7 @@ export async function applyDeclarativeWiring(
   pack: LanguagePack,
   unitTargetPath?: string,
   logger?: Logger,
+  options?: DeclarativeWiringOptions,
 ): Promise<void> {
   const unitRoot = unitTargetPath ? join(worktreeDir, unitTargetPath) : worktreeDir;
 
@@ -609,18 +847,97 @@ export async function applyDeclarativeWiring(
       const cargoPath = join(unitRoot, 'Cargo.toml');
       try {
         let cargo = await readFile(cargoPath, 'utf-8');
-        if (!cargo.includes('[dependencies]')) {
+        if (!CARGO_DEPS_HEADER_RE.test(cargo)) {
           cargo = `${cargo.trimEnd()}\n\n[dependencies]\n`;
         }
+        const depsSection = extractCargoDependenciesSection(cargo);
+        const disallowedCargoNames = options?.disallowedWorkspaceDepNames
+          ? new Set(options.disallowedWorkspaceDepNames.map(normalizeCargoDepName))
+          : undefined;
         const additions: string[] = [];
+
         for (const [dep, ver] of Object.entries(delta.manifestDeps)) {
-          const re = new RegExp(`^\\s*${dep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=`, 'm');
-          if (!re.test(cargo)) {
-            additions.push(`${dep} = "${ver}"`);
+          if (!CARGO_DEP_NAME_RE.test(dep)) {
+            logger?.warn(`Manifest wiring (rust): skipping invalid Cargo dependency name "${dep}"`);
+            continue;
+          }
+          if (typeof ver !== 'string' || hasControlChars(ver)) {
+            logger?.warn(`Manifest wiring (rust): skipping Cargo dependency "${dep}" with control characters`);
+            continue;
+          }
+          const trimmed = ver.trim();
+          if (!trimmed) {
+            logger?.warn(`Manifest wiring (rust): skipping Cargo dependency "${dep}" with empty spec`);
+            continue;
+          }
+
+          const esc = dep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const inDepsSectionRe = new RegExp(`^\\s*["']?${esc}["']?\\s*(?:=|\\.)`, 'm');
+          const subtableRe = new RegExp(`^\\s*\\[dependencies\\.["']?${esc}["']?(?:\\]|\\.)`, 'm');
+          if (inDepsSectionRe.test(depsSection) || subtableRe.test(cargo)) {
+            continue;
+          }
+
+          if (trimmed.startsWith('{')) {
+            const parsed = parseTomlInlineTable(trimmed);
+            if (!parsed) {
+              logger?.warn(`Manifest wiring (rust): skipping malformed Cargo inline table for "${dep}": ${trimmed}`);
+              continue;
+            }
+            if (parsed.has('path')) {
+              const pathVal = parsed.get('path');
+              if (typeof pathVal !== 'string') {
+                logger?.warn(`Manifest wiring (rust): skipping Cargo dependency "${dep}" with non-string path`);
+                continue;
+              }
+              const pathErr = validateLocalManifestDepPath(
+                pathVal,
+                worktreeDir,
+                unitRoot,
+                options?.allowedLocalDepPaths,
+              );
+              if (pathErr) {
+                logger?.warn(`Manifest wiring (rust): skipping Cargo dependency "${dep}" (${pathErr})`);
+                continue;
+              }
+            }
+            const hasWorkspaceTrue = parsed.get('workspace') === true;
+            const hasPackageField = parsed.has('package');
+            if (hasPackageField && typeof parsed.get('package') !== 'string') {
+              logger?.warn(`Manifest wiring (rust): skipping Cargo dependency "${dep}" with non-string package alias`);
+              continue;
+            }
+            if ((hasWorkspaceTrue || hasPackageField) && disallowedCargoNames) {
+              const pkgAlias = typeof parsed.get('package') === 'string' ? (parsed.get('package') as string) : undefined;
+              if (
+                disallowedCargoNames.has(normalizeCargoDepName(dep))
+                || (pkgAlias !== undefined && disallowedCargoNames.has(normalizeCargoDepName(pkgAlias)))
+              ) {
+                logger?.warn(
+                  `Manifest wiring (rust): skipping Cargo dependency "${dep}" referencing non-upstream workspace unit`,
+                );
+                continue;
+              }
+            }
+            additions.push(`${dep} = ${trimmed}`);
+          } else {
+            let normalized = trimmed;
+            if (
+              normalized.length >= 2
+              && ((normalized.startsWith('"') && normalized.endsWith('"'))
+                || (normalized.startsWith("'") && normalized.endsWith("'")))
+            ) {
+              normalized = normalized.slice(1, -1);
+            }
+            if (!normalized || /["\\#{}[\]=]/.test(normalized)) {
+              logger?.warn(`Manifest wiring (rust): skipping unsafe Cargo version spec for "${dep}": ${ver}`);
+              continue;
+            }
+            additions.push(`${dep} = "${normalized}"`);
           }
         }
         if (additions.length > 0) {
-          cargo = cargo.replace('[dependencies]', `[dependencies]\n${additions.join('\n')}`);
+          cargo = cargo.replace(CARGO_DEPS_HEADER_RE, (match) => `${match}\n${additions.join('\n')}`);
           await writeFile(cargoPath, cargo, 'utf-8');
         }
       } catch {
@@ -630,12 +947,59 @@ export async function applyDeclarativeWiring(
       const pkgPath = join(unitRoot, 'package.json');
       try {
         const pkg = JSON.parse(await readFile(pkgPath, 'utf-8')) as Record<string, unknown>;
-        const deps = (pkg['dependencies'] as Record<string, string> | undefined) ?? {};
+        const rawDeps = pkg['dependencies'];
+        const deps: Record<string, string> =
+          rawDeps && typeof rawDeps === 'object' && !Array.isArray(rawDeps)
+            ? { ...(rawDeps as Record<string, string>) }
+            : {};
+        const disallowedJsNames = options?.disallowedWorkspaceDepNames
+          ? new Set(options.disallowedWorkspaceDepNames.map((n) => n.trim().toLowerCase()))
+          : undefined;
+        let changed = false;
+
         for (const [dep, ver] of Object.entries(delta.manifestDeps)) {
-          if (!(dep in deps)) deps[dep] = ver;
+          if (
+            !dep
+            || dep !== dep.trim()
+            || FORBIDDEN_JS_DEP_KEYS.has(dep)
+            || hasControlChars(dep)
+          ) {
+            logger?.warn(`Manifest wiring (${pack.id}): skipping unsafe package dependency name "${dep}"`);
+            continue;
+          }
+          if (typeof ver !== 'string' || !ver.trim() || hasControlChars(ver)) {
+            logger?.warn(`Manifest wiring (${pack.id}): skipping unsafe version spec for "${dep}"`);
+            continue;
+          }
+          if (Object.prototype.hasOwnProperty.call(deps, dep)) continue;
+
+          const trimmedVer = ver.trim();
+          if (trimmedVer.startsWith('file:') || trimmedVer.startsWith('link:')) {
+            const rawLocalPath = trimmedVer.slice(trimmedVer.indexOf(':') + 1);
+            const pathErr = validateLocalManifestDepPath(
+              rawLocalPath,
+              worktreeDir,
+              unitRoot,
+              options?.allowedLocalDepPaths,
+            );
+            if (pathErr) {
+              logger?.warn(`Manifest wiring (${pack.id}): skipping package dependency "${dep}" (${pathErr})`);
+              continue;
+            }
+          } else if (trimmedVer.startsWith('workspace:') && disallowedJsNames?.has(dep.toLowerCase())) {
+            logger?.warn(
+              `Manifest wiring (${pack.id}): skipping workspace dependency "${dep}" referencing non-upstream unit`,
+            );
+            continue;
+          }
+
+          deps[dep] = trimmedVer;
+          changed = true;
         }
-        pkg['dependencies'] = deps;
-        await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf-8');
+        if (changed) {
+          pkg['dependencies'] = deps;
+          await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf-8');
+        }
       } catch {
         // package.json absent; skip cleanly.
       }

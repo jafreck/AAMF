@@ -499,6 +499,7 @@ interface DetectedExternalDep {
 
 interface CargoDepAccumulator {
   readonly name: string;
+  packageName?: string;
   readonly firstLine: number;
   hasPath: boolean;
   hasWorkspaceRef: boolean;
@@ -588,6 +589,10 @@ function scanCargoExternalDeps(content: string): DetectedExternalDep[] {
         acc.hasPath = true;
       } else if (!inWorkspaceDeps && fieldKey === 'workspace' && /^true\b/.test(rhs)) {
         acc.hasWorkspaceRef = true;
+      } else if (fieldKey === 'package') {
+        const pkgMatch = /^(?:"([^"]+)"|'([^']+)')/.exec(rhs);
+        const pkgName = pkgMatch?.[1] ?? pkgMatch?.[2];
+        if (pkgName) acc.packageName = pkgName;
       }
       acc.details.push(`${fieldKey} = ${rhs}`);
       continue;
@@ -607,6 +612,10 @@ function scanCargoExternalDeps(content: string): DetectedExternalDep[] {
         acc.hasPath = true;
       } else if (!inWorkspaceDeps && subField === 'workspace' && /^true\b/.test(rhs)) {
         acc.hasWorkspaceRef = true;
+      } else if (subField === 'package') {
+        const pkgMatch = /^(?:"([^"]+)"|'([^']+)')/.exec(rhs);
+        const pkgName = pkgMatch?.[1] ?? pkgMatch?.[2];
+        if (pkgName) acc.packageName = pkgName;
       }
       acc.details.push(`${subField} = ${rhs}`);
     } else {
@@ -616,6 +625,11 @@ function scanCargoExternalDeps(content: string): DetectedExternalDep[] {
       if (!inWorkspaceDeps && /\bworkspace\s*=\s*true\b/.test(rhs)) {
         acc.hasWorkspaceRef = true;
       }
+      const pkgMatch = /(?:^|[\s,{])package\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(rhs);
+      const pkgName = pkgMatch?.[1] ?? pkgMatch?.[2];
+      if (pkgName) {
+        acc.packageName = pkgName;
+      }
       acc.details.push(rhs);
     }
   }
@@ -624,7 +638,7 @@ function scanCargoExternalDeps(content: string): DetectedExternalDep[] {
   for (const acc of accumulators.values()) {
     if (acc.hasPath || acc.hasWorkspaceRef) continue;
     detected.push({
-      name: acc.name,
+      name: acc.packageName ?? acc.name,
       line: acc.firstLine,
       detail: acc.details.join(', ') || '(empty dependency table)',
     });
