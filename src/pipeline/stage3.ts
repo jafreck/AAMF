@@ -948,6 +948,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       '- Emit `wiringDelta.manifestDeps` only if your leaf needs a new policy-compliant manifest dependency.',
       `- If a shared spine type, interface/trait, method, field, or package-internal visibility inside this unit is missing or private, emit \`apiChangeRequest\` with \`targetUnit: "${unit.id}"\` rather than editing files outside your \`ownedPaths\`.`,
       '- Scope any local spine `apiChangeRequest` strictly to shared spine types, interfaces, helpers, or visibility — NEVER ask the spine to import, register, or wire your own unmerged leaf files (your files do not exist in the spine checkout yet; final leaf-to-spine wiring happens automatically in Step C after all leaves merge).',
+      `- If the unit root enforces a source-level dead-code-as-error pragma/attribute that rejects unwired unit-internal Step B handlers before Step C integration, emit a local spine \`apiChangeRequest\` (\`targetUnit: "${unit.id}"\`) to defer that dead-code pragma until Step C (or expose Step-C-wired entrypoints at unit-public visibility until Step C tightens them); the host Unit Gate lint enforces strict dead-code checks after Step C.`,
     ].join('\n');
   }
   if (sliced?.outOfLineDeclarations?.length) {
@@ -3054,6 +3055,7 @@ async function executeUnitBranch(
             '1. **Package/unit-internal visibility**: Expose all shared spine types, state fields/accessors, traits/interfaces, and helper functions at package/crate-internal visibility (e.g., `pub(crate)` in Rust, exported in TypeScript/Python/Go) so Step B leaves located in ANY of the planned `ownedPaths` subdirectories can access them without visibility errors.',
             '2. **No path collisions with planned leaf files**: Do NOT pre-create conflicting sibling or directory module structures that collide with leaf `ownedPaths` (e.g., never create `<dir>/mod.rs` when a leaf owns `<dir>.rs`, and do not place stub handler implementations in a different directory than the planned leaf paths).',
             '3. **Minimal compiling spine**: Keep shared spine definitions minimal and compiling so Step B leaves can implement their owned modules concurrently.',
+            '4. **Defer source-level dead-code hard-errors to Step C / Unit Gate**: Do NOT place source-level dead-code-as-error pragmas or attributes in the unit root during Step A, because Step B leaves implement unit-internal handlers whose callers are wired in Step C; the host Unit Gate lint enforces dead-code policy on the completed unit.',
           ].join('\n'),
         };
         const spineTask: TaskSpec = {
