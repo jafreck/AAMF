@@ -736,7 +736,8 @@ async function evolveWideUnitSpine(input: {
               `Wide-Unit Step B leaf task \`${requestingTaskId}\` requested a \`${request.kind}\` local spine update inside \`${unit.targetPath}\`.`,
               `Reason: ${request.reason}`,
               `Proposed API:\n${request.proposedApi}`,
-              `Apply the requested additive/visibility spine update strictly inside \`${unit.targetPath}\` while keeping all already-merged leaf files compiling and passing tests.`,
+              `Apply ONLY the requested shared spine types, interfaces/traits, methods, fields, or package-internal visibility changes strictly inside \`${unit.targetPath}\` while keeping all already-merged leaf files compiling and passing tests.`,
+              'The requesting leaf\'s own unmerged files are intentionally absent from this Step B checkout — do NOT block or fail because those leaf files do not exist yet, and do NOT attempt to import or wire unmerged leaf modules into the spine (final leaf-to-spine wiring happens in Step C after all leaves merge).',
               'Do NOT emit `apiChangeRequest`. Root barrel declarations are temporarily wired for build/test verification; edit spine/unit source files rather than temporary barrel wiring.',
             ].join('\n'),
           },
@@ -945,7 +946,8 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       '- Import sibling modules inside this unit directly by module path (do not rely on root barrel re-exports).',
       '- Do NOT emit `wiringDelta.exports` — public root barrel exports are curated exclusively in Step A (JIT spine) and Step C (final integration).',
       '- Emit `wiringDelta.manifestDeps` only if your leaf needs a new policy-compliant manifest dependency.',
-      `- If a shared spine type, method, field, or package-internal visibility inside this unit is missing or private, emit \`apiChangeRequest\` with \`targetUnit: "${unit.id}"\` rather than editing files outside your \`ownedPaths\`.`,
+      `- If a shared spine type, interface/trait, method, field, or package-internal visibility inside this unit is missing or private, emit \`apiChangeRequest\` with \`targetUnit: "${unit.id}"\` rather than editing files outside your \`ownedPaths\`.`,
+      '- Scope any local spine `apiChangeRequest` strictly to shared spine types, interfaces, helpers, or visibility — NEVER ask the spine to import, register, or wire your own unmerged leaf files (your files do not exist in the spine checkout yet; final leaf-to-spine wiring happens automatically in Step C after all leaves merge).',
     ].join('\n');
   }
   if (sliced?.outOfLineDeclarations?.length) {
@@ -1092,7 +1094,11 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         lastError = `API evolution limit reached for unit "${unit.id}" (${req.targetUnit})`;
         ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts}: ${lastError}`);
         await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
-        diagnosticPack = { attempt, reason: lastError };
+        diagnosticPack = {
+          attempt,
+          reason:
+            `${lastError}. Do NOT emit another \`apiChangeRequest\` on subsequent attempts; implement this task directly inside your owned paths (\`${allowedWritePaths.join('`, `')}\`) using the currently available APIs, and leave cross-module or leaf-to-spine wiring to Step C.`,
+        };
         continue;
       }
       apiEvolutionsUsed += 1;
