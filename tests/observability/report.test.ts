@@ -240,6 +240,18 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
     expect(progress.getSnapshot().unitsProvisional).toBe(1);
     expect(progress.getSnapshot().unitsCertified).toBe(0);
 
+    // Stage 1 proposal preview populates units ahead of Stage 2 DAG freeze
+    const previewProgress = new ProgressReporter({ projectName: 'preview', runId: 'run-prev' });
+    previewProgress.setProposalPreview([
+      { id: 'u1', name: 'Unit 1', targetPath: 'crates/u1', dependsOn: [] },
+      { id: 'u2', name: 'Unit 2', targetPath: 'crates/u2', dependsOn: ['u1'] },
+    ]);
+    expect(previewProgress.getSnapshot().unitsTotal).toBe(2);
+    previewProgress.setProposalPreview([
+      { id: 'u2', name: 'Unit 2', targetPath: 'crates/u2', dependsOn: [] },
+    ]);
+    expect(previewProgress.getSnapshot().units.map((u) => u.unitId)).toEqual(['u2']);
+
     // Replacing the plan summary prunes stale units/tasks from an earlier generation
     progress.setPlanSummary({
       planHash: 'h2',

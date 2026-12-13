@@ -96,8 +96,8 @@ npx aamf adopt <ref-or-patch> -c migration.config.json [--message "<msg>"]
 # 6. Read-only inspection of the ledger and Git state
 npx aamf inspect [overview|safe-points|units|tasks|obligations|cost|failures] -c migration.config.json [--json]
 
-# 7. Live left-to-right migration task graph visualizer (or one-shot static HTML export)
-npx aamf visualize -c migration.config.json [--port 4173] [--host 127.0.0.1] [--open] [--output dashboard.html]
+# 7. Live left-to-right migration task graph visualizer (including pre-start plan preview & static HTML export)
+npx aamf visualize -c migration.config.json [--plan .aamf/plan/frozen-plan.json] [--port 4173] [--host 127.0.0.1] [--open] [--output dashboard.html]
 ```
 
 Every progress snapshot also writes `<stateDir>/progress.html` atomically alongside `progress.json` and `progress.md` so an offline, color-coded left-to-right task graph is always in sync on disk.

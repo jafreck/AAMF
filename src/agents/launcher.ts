@@ -11,6 +11,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { appendFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import pLimit from 'p-limit';
 import { RateLimitGate } from '@cadre-dev/framework/runtime';
 import {
@@ -23,6 +25,7 @@ import {
 } from '../spec/contracts.js';
 import type { MigrationSpec } from '../spec/schema.js';
 import { CostEstimator, type CostOverride } from '../budget/cost-estimator.js';
+import { ensureDir, writeJson } from '../util/fs.js';
 import { getRoleDefinition } from './roles.js';
 import { parseRoleOutput, type RoleOutputMap } from './role-schemas.js';
 import type { AssembledPrompt } from './prompt-assembler.js';
@@ -40,6 +43,8 @@ export interface AgentLauncherOptions {
   readonly costEstimator?: CostEstimator;
   readonly backend?: AgentBackendAdapter;
   readonly onInvocation?: (record: InvocationRecord) => void | Promise<void>;
+  /** Optional directory where live & historical per-invocation agent output logs are written. */
+  readonly agentLogDir?: string;
   /** Maximum transport/rate-limit retries per invocation (never consumes semantic attempts). */
   readonly maxTransportRetries?: number;
   /** Maximum neutral-reframing retries on provider HTTP 422 safety/cybersecurity refusals. */
@@ -192,6 +197,7 @@ export class AgentLauncher {
   private readonly costEstimator: CostEstimator;
   private readonly backend: AgentBackendAdapter;
   private readonly onInvocation?: (record: InvocationRecord) => void | Promise<void>;
+  private readonly agentLogDir?: string;
   private readonly maxTransportRetries: number;
   private readonly maxSafetyRetries: number;
   private readonly baseTransportBackoffMs: number;
@@ -214,6 +220,7 @@ export class AgentLauncher {
         replayDir: options.spec.agents.replayDir,
       });
     this.onInvocation = options.onInvocation;
+    this.agentLogDir = options.agentLogDir;
     this.maxTransportRetries = options.maxTransportRetries ?? 4;
     this.maxSafetyRetries = options.maxSafetyRetries ?? 1;
     this.baseTransportBackoffMs = options.baseTransportBackoffMs ?? 1_000;
@@ -236,6 +243,7 @@ export class AgentLauncher {
     },
     status: InvocationStatus,
     error?: string,
+    invocationId?: string,
   ): Promise<InvocationRecord> {
     const cost = this.costEstimator.estimate(
       model.model,
@@ -245,7 +253,7 @@ export class AgentLauncher {
       metrics.cacheWriteTokens > 0 ? metrics.cacheWriteTokens : undefined,
     );
     const record: InvocationRecord = InvocationRecordSchema.parse({
-      id: this.idGenerator(),
+      id: invocationId ?? this.idGenerator(),
       generation: req.generation,
       stage: req.stage,
       role: req.role,
@@ -375,6 +383,46 @@ export class AgentLauncher {
     let failureKind: LaunchFailureKind | undefined;
     let failureError: string | undefined;
 
+    const invocationId = this.idGenerator();
+    const startedAtIso = new Date(this.nowFn()).toISOString();
+    const logDir = this.agentLogDir;
+    const safeInvId = invocationId.replace(/[^A-Za-z0-9._-]+/g, '_');
+    const logFilename = `${safeInvId}.log`;
+    const logPath = logDir ? join(logDir, logFilename) : undefined;
+    const metaPath = logDir ? join(logDir, `${safeInvId}.meta.json`) : undefined;
+    let logChain: Promise<void> = Promise.resolve();
+    let streamedChunkCount = 0;
+
+    const appendLogChunk = (chunk: string, stream: 'stdout' | 'stderr'): void => {
+      if (!logPath || !chunk) return;
+      streamedChunkCount += 1;
+      const text = stream === 'stderr' ? `[stderr] ${chunk}` : chunk;
+      logChain = logChain
+        .then(() => appendFile(logPath, text, 'utf-8'))
+        .catch(() => undefined);
+    };
+
+    if (logDir && metaPath && logPath) {
+      logChain = logChain
+        .then(async () => {
+          await ensureDir(logDir);
+          await writeJson(metaPath, {
+            id: invocationId,
+            generation: req.generation,
+            stage: req.stage,
+            role: req.role,
+            ...(req.taskId !== undefined ? { taskId: req.taskId } : {}),
+            ...(req.unitId !== undefined ? { unitId: req.unitId } : {}),
+            model: model.model,
+            attempt: semanticAttempt,
+            status: 'running',
+            startedAt: startedAtIso,
+            logFile: logFilename,
+          });
+        })
+        .catch(() => undefined);
+    }
+
     while (true) {
       if (req.signal?.aborted) {
         failureKind = 'cancelled';
@@ -390,6 +438,7 @@ export class AgentLauncher {
         break;
       }
 
+      const chunksBeforeExec: number = streamedChunkCount;
       const execResult = await this.sandbox.exec({
         command: cmdSpec.command,
         args: cmdSpec.args,
@@ -406,9 +455,15 @@ export class AgentLauncher {
         ...(effectiveProgressTimeoutMs !== undefined
           ? { progressTimeoutMs: effectiveProgressTimeoutMs }
           : {}),
+        ...(logPath !== undefined ? { onOutputChunk: appendLogChunk } : {}),
         totalTimeoutMs: effectiveTotalTimeoutMs,
         ...(req.signal !== undefined ? { signal: req.signal } : {}),
       });
+
+      if (logPath && streamedChunkCount === chunksBeforeExec) {
+        if (execResult.stdout) appendLogChunk(execResult.stdout, 'stdout');
+        if (execResult.stderr) appendLogChunk(execResult.stderr, 'stderr');
+      }
 
       totalDurationMs += Math.max(0, execResult.durationMs);
 
@@ -509,11 +564,11 @@ export class AgentLauncher {
       break;
     }
 
-    const emitRecord = (
+    const emitRecord = async (
       status: InvocationStatus,
       error?: string,
-    ): Promise<InvocationRecord> =>
-      this.emitInvocationRecord(
+    ): Promise<InvocationRecord> => {
+      const record = await this.emitInvocationRecord(
         req,
         model,
         semanticAttempt,
@@ -527,7 +582,33 @@ export class AgentLauncher {
         },
         status,
         error,
+        invocationId,
       );
+      if (metaPath) {
+        await logChain;
+        await writeJson(metaPath, {
+          id: record.id,
+          generation: record.generation,
+          stage: record.stage,
+          role: record.role,
+          ...(record.taskId !== undefined ? { taskId: record.taskId } : {}),
+          ...(record.unitId !== undefined ? { unitId: record.unitId } : {}),
+          model: record.model,
+          attempt: record.attempt,
+          status: record.status,
+          startedAt: startedAtIso,
+          completedAt: record.createdAt,
+          durationMs: record.durationMs,
+          inputTokens: record.inputTokens,
+          cachedTokens: record.cachedTokens,
+          outputTokens: record.outputTokens,
+          costUsd: record.costUsd,
+          ...(record.error !== undefined ? { error: record.error } : {}),
+          logFile: logFilename,
+        }).catch(() => undefined);
+      }
+      return record;
+    };
 
     if (failureKind !== undefined) {
       const status: InvocationStatus = failureKind === 'cancelled' ? 'cancelled' : 'failed';

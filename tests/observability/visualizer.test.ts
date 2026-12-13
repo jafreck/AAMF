@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { get as httpGet, request as httpRequest } from 'node:http';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Script } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   MigrationVisualizerServer,
@@ -10,6 +11,7 @@ import {
   computeUnitGraphLayout,
   createWaitingSnapshot,
   escapeHtml,
+  loadSnapshotFromPlanFile,
   loadSnapshotFromStateDir,
   normalizeSnapshotWithPlan,
   openVisualizerInBrowser,
@@ -188,11 +190,16 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(unitSvg).toContain('data-node-id="core"');
     expect(unitSvg).toContain('Provisional');
 
-    const staticHtml = renderMigrationVisualizerHtml({ ...snapshot, wallTimeMs: 3_725_000, maxWorkers: 8 });
+    const staticHtml = renderMigrationVisualizerHtml({ ...snapshot, wallTimeMs: 3_725_000, maxWorkers: 8, costUsd: 5.4299 });
     expect(staticHtml).toContain('STATIC SNAPSHOT');
     expect(staticHtml).toContain('1h 2m 5s');
     expect(staticHtml).toContain('0 / 8');
+    expect(staticHtml).toContain('$5.42');
+    expect(staticHtml).not.toContain('$5.4299');
     expect(staticHtml).toContain('State Legend');
+    const scriptMatch = staticHtml.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch?.[1]).toBeTruthy();
+    expect(() => new Script(scriptMatch![1]!)).not.toThrow();
     expect(staticHtml).toContain('Flow: Left → Right');
     expect(staticHtml).toContain('safe-&lt;demo&gt;');
     expect(staticHtml).not.toContain('</script><script>alert(1)');
@@ -205,7 +212,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       pollEndpoint: '/api/snapshot',
     });
     expect(waitingHtml).toContain('LIVE');
-    expect(waitingHtml).toContain('Waiting for Task DAG');
+    expect(waitingHtml).toContain('Waiting for Migration Plan');
   });
 
   it('launches platform browser command cleanly and handles spawn errors', () => {
@@ -570,8 +577,67 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       const completed = await sse.waitForEvents(3);
       const parsedDone = JSON.parse(completed[2]!) as { snapshot: ProgressSnapshot };
       expect(parsedDone.snapshot.tasksCompleted).toBe(1);
+
+      // Node detail and activity log endpoints serve read-only JSON
+      const detailRes = await httpRequestText(`${addr.url}/api/node/tasks/t1`);
+      expect(detailRes.status).toBe(200);
+      expect(JSON.parse(detailRes.body)).toMatchObject({ mode: 'tasks', nodeId: 't1' });
+
+      const badEncoding = await httpRequestText(`${addr.url}/api/node/tasks/%E0%A4%A`);
+      expect(badEncoding.status).toBe(400);
+
+      const logsRes = await httpRequestText(`${addr.url}/api/logs`);
+      expect(logsRes.status).toBe(200);
+      expect(JSON.parse(logsRes.body)).toMatchObject({ logs: [] });
     } finally {
       sse.close();
     }
+  });
+
+  it('visualizes migration plans ahead of starting execution from frozen-plan.json and architecture-proposal.json', async () => {
+    const dir = await makeTempDir('plan-preview');
+    const planDir = join(dir, 'plan');
+    await mkdir(planDir, { recursive: true });
+
+    // 1. Proposal-only stateDir (before Stage 2 freezes tasks)
+    const proposalPath = join(planDir, 'architecture-proposal.json');
+    await writeJson(proposalPath, {
+      units: [
+        { id: 'core', name: 'Core', targetPath: 'crates/core', dependsOn: [] },
+        { id: 'cli', name: 'CLI', targetPath: 'crates/cli', dependsOn: ['core'] },
+      ],
+    });
+    const propSnap = await loadSnapshotFromStateDir(dir, 'pre-start-proj');
+    expect(propSnap).toBeDefined();
+    expect(propSnap!.unitsTotal).toBe(2);
+    expect(propSnap!.tasksTotal).toBe(0);
+    expect(propSnap!.stageLabel).toContain('Plan Preview');
+    const propHtml = renderMigrationVisualizerHtml(propSnap!);
+    expect(propHtml).toContain('data-node-id="core"');
+
+    // 2. Frozen plan file directly (ahead of starting Stage 3)
+    const frozenPath = join(planDir, 'frozen-plan.json');
+    await writeJson(frozenPath, makePlan());
+    const frozenSnap = await loadSnapshotFromPlanFile(frozenPath, 'pre-start-proj');
+    expect(frozenSnap.tasksTotal).toBe(2);
+    expect(frozenSnap.unitsTotal).toBe(2);
+    expect(frozenSnap.runId).toBe('plan-preview');
+
+    // 3. Server in explicit planPath preview mode
+    const srv = new MigrationVisualizerServer({
+      planPath: frozenPath,
+      projectName: 'pre-start-proj',
+      port: 0,
+      heartbeatIntervalMs: 60_000,
+    });
+    activeServers.push(srv);
+    const addr = await srv.start();
+    const snapRes = await httpRequestText(`${addr.url}/api/snapshot`);
+    expect(snapRes.status).toBe(200);
+    const payload = JSON.parse(snapRes.body) as { taskLayout: { nodes: unknown[]; edges: unknown[] } };
+    expect(payload.taskLayout.nodes).toHaveLength(2);
+    expect(payload.taskLayout.edges).toHaveLength(1);
+    const nodeRes = await httpRequestText(`${addr.url}/api/node/tasks/t1`);
+    expect(nodeRes.status).toBe(200);
   });
 });

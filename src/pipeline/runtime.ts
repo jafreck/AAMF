@@ -1309,6 +1309,7 @@ export class AamfRuntime {
       spec,
       sandbox,
       backend: this.options.backend,
+      agentLogDir: join(this.stateDir, 'logs', 'agents'),
       maxTransportRetries: this.options.maxTransportRetries,
       onInvocation: (record) => {
         progress.recordInvocation(record);

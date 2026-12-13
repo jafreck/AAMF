@@ -20,6 +20,7 @@ import {
   DEFAULT_VISUALIZER_PORT,
   MigrationVisualizerServer,
   createWaitingSnapshot,
+  loadSnapshotFromPlanFile,
   loadSnapshotFromStateDir,
   openVisualizerInBrowser,
   renderMigrationVisualizerHtml,
@@ -488,24 +489,40 @@ export function createCli(deps: CliDependencies = {}): Command {
 
   program
     .command('visualize')
-    .description('Launch a live left-to-right migration task graph visualizer or export a static HTML snapshot')
-    .requiredOption('-c, --config <path>', 'Path to migration.config.json')
+    .description('Launch a live left-to-right migration task graph visualizer, preview a plan, or export static HTML')
+    .option('-c, --config <path>', 'Path to migration.config.json')
+    .option('--plan <path>', 'Path to a frozen-plan.json or architecture-proposal.json to preview before running')
     .option('-p, --port <port>', 'Port for the live visualization server', String(DEFAULT_VISUALIZER_PORT))
     .option('--host <host>', 'Bind host for the live visualization server', DEFAULT_VISUALIZER_HOST)
     .option('--open', 'Open the live visualizer URL in the default browser')
     .option('-o, --output <path>', 'Export a self-contained static HTML snapshot and exit')
-    .action((opts: { config: string; port: string; host: string; open?: boolean; output?: string }) =>
+    .action((opts: {
+      config?: string;
+      plan?: string;
+      port: string;
+      host: string;
+      open?: boolean;
+      output?: string;
+    }) =>
       runAction(async () => {
-        const spec = await loadSpec(opts.config);
-        const stateDir = resolve(spec.pipeline.stateDir);
+        if (!opts.config && !opts.plan) {
+          throw new Error('Provide either -c/--config <path> or --plan <path>.');
+        }
+        const spec = opts.config ? await loadSpec(opts.config) : undefined;
+        const projectName = spec?.projectName ?? 'migration-plan';
+        const stateDir = spec ? resolve(spec.pipeline.stateDir) : undefined;
+        const planPath = opts.plan ? resolve(opts.plan) : undefined;
+
         if (opts.output) {
           const outPath = resolve(opts.output);
-          const loaded =
-            (await loadSnapshotFromStateDir(stateDir, spec.projectName))
-            ?? createWaitingSnapshot(spec.projectName);
-          const snapshot = loaded.maxWorkers !== undefined
-            ? loaded
-            : { ...loaded, maxWorkers: spec.agents.concurrency };
+          const loaded = planPath
+            ? await loadSnapshotFromPlanFile(planPath, projectName)
+            : (stateDir ? await loadSnapshotFromStateDir(stateDir, projectName) : undefined)
+              ?? createWaitingSnapshot(projectName);
+          const snapshot =
+            spec && loaded.maxWorkers === undefined
+              ? { ...loaded, maxWorkers: spec.agents.concurrency }
+              : loaded;
           await ensureDir(dirname(outPath));
           await atomicWrite(outPath, renderMigrationVisualizerHtml(snapshot));
           stdout(chalk.green(`Exported migration visualization to ${outPath}`));
@@ -513,14 +530,16 @@ export function createCli(deps: CliDependencies = {}): Command {
         }
         const port = parsePort(opts.port);
         const server = createVisualizer({
-          stateDir,
-          projectName: spec.projectName,
-          maxWorkers: spec.agents.concurrency,
+          ...(stateDir !== undefined ? { stateDir } : {}),
+          ...(planPath !== undefined ? { planPath } : {}),
+          projectName,
+          ...(spec ? { maxWorkers: spec.agents.concurrency } : {}),
           host: opts.host,
           port,
         });
         const addr = await server.start();
-        stdout(chalk.cyan(`Migration visualizer live at ${addr.url} (watching ${stateDir})`));
+        const sourceLabel = planPath ? `plan ${planPath}` : `watching ${stateDir}`;
+        stdout(chalk.cyan(`Migration visualizer live at ${addr.url} (${sourceLabel})`));
         stdout(chalk.dim('Press Ctrl+C to stop.'));
         if (opts.open) {
           openBrowser(addr.url);

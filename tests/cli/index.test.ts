@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -369,6 +369,24 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       const sigPromise = waitForProcessSignal();
       process.emit('SIGINT', 'SIGINT');
       await expect(sigPromise).resolves.toBeUndefined();
+
+      // `aamf visualize --plan <path>` works without -c/--config for pre-migration plan preview
+      const planFile = join(exportDir, 'frozen-plan.json');
+      const planExportHtml = join(exportDir, 'plan-preview.html');
+      await writeFile(planFile, JSON.stringify({
+        units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', dependsOn: [] }],
+        tasks: [{ id: 't1', unitId: 'core', name: 'Task 1', dependsOn: [] }],
+      }), 'utf-8');
+      const planCli = makeHarness();
+      await planCli.cli.parseAsync(['visualize', '--plan', planFile, '--output', planExportHtml], { from: 'user' });
+      expect(await readFile(planExportHtml, 'utf-8')).toContain('data-node-id="t1"');
+      expect(planCli.exitCodes).toEqual([]);
+
+      // Missing both -c and --plan fails cleanly
+      const missingArgs = makeHarness();
+      await missingArgs.cli.parseAsync(['visualize'], { from: 'user' });
+      expect(missingArgs.exitCodes).toEqual([1]);
+      expect(missingArgs.stderrLines.join('\n')).toContain('Provide either -c/--config');
     } finally {
       await rm(exportDir, { recursive: true, force: true }).catch(() => undefined);
     }

@@ -25,6 +25,10 @@ import { join, resolve } from 'node:path';
 import type { FrozenPlan } from '../spec/contracts.js';
 import { fileExists, readJson } from '../util/fs.js';
 import { RunLedger } from '../workspace/run-ledger.js';
+import {
+  loadNodeDetail,
+  loadRecentMigrationLogs,
+} from './node-inspector.js';
 import type {
   ProgressReporter,
   ProgressSnapshot,
@@ -52,6 +56,8 @@ export interface MigrationVisualizerServerOptions {
   readonly reporter?: ProgressReporter;
   /** Migration state directory containing `progress.json`, `run.db`, and `plan/frozen-plan.json`. */
   readonly stateDir?: string;
+  /** Optional explicit `frozen-plan.json` or `architecture-proposal.json` path to preview before running. */
+  readonly planPath?: string;
   /** Project display name used before any snapshot exists on disk. */
   readonly projectName?: string;
   /** Configured worker concurrency cap displayed alongside active workers. */
@@ -384,10 +390,110 @@ function enrichSnapshotFromLedger(
   }
 }
 
+interface PlanPreviewFile {
+  readonly units?: readonly {
+    readonly id: string;
+    readonly name?: string;
+    readonly targetPath?: string;
+    readonly dependsOn?: readonly string[];
+  }[];
+  readonly tasks?: readonly {
+    readonly id: string;
+    readonly unitId: string;
+    readonly name?: string;
+    readonly dependsOn?: readonly string[];
+    readonly difficulty?: TaskProgressEntry['difficulty'];
+    readonly estimatedLines?: number;
+  }[];
+  readonly effectiveParallelWidth?: number;
+  readonly serializationRatio?: number;
+  readonly createdAt?: string;
+}
+
+function buildSnapshotFromPlanObject(
+  planObj: PlanPreviewFile,
+  projectName: string,
+): ProgressSnapshot {
+  const base = createWaitingSnapshot(projectName);
+  const rawUnits = Array.isArray(planObj.units) ? planObj.units : [];
+  const rawTasks = Array.isArray(planObj.tasks) ? planObj.tasks : [];
+
+  const unitTaskCounts = new Map<string, number>();
+  const tasks: TaskProgressEntry[] = rawTasks
+    .map((t) => {
+      unitTaskCounts.set(t.unitId, (unitTaskCounts.get(t.unitId) ?? 0) + 1);
+      return {
+        taskId: t.id,
+        unitId: t.unitId,
+        name: t.name ?? t.id,
+        dependsOn: Array.isArray(t.dependsOn) ? [...t.dependsOn] : [],
+        ...(t.difficulty !== undefined ? { difficulty: t.difficulty } : {}),
+        ...(t.estimatedLines !== undefined ? { estimatedLines: t.estimatedLines } : {}),
+        status: 'pending' as const,
+      };
+    })
+    .sort((a, b) => a.taskId.localeCompare(b.taskId));
+
+  const units: UnitProgressEntry[] = rawUnits
+    .map((u) => ({
+      unitId: u.id,
+      name: u.name ?? u.id,
+      ...(u.targetPath !== undefined ? { targetPath: u.targetPath } : {}),
+      dependsOn: Array.isArray(u.dependsOn) ? [...u.dependsOn] : [],
+      status: 'pending' as const,
+      totalTasks: unitTaskCounts.get(u.id) ?? 0,
+      completedTasks: 0,
+    }))
+    .sort((a, b) => a.unitId.localeCompare(b.unitId));
+
+  const hasTasks = tasks.length > 0;
+  return {
+    ...base,
+    runId: 'plan-preview',
+    currentStage: hasTasks ? 2 : 1,
+    stageLabel: hasTasks
+      ? 'Plan Preview — Frozen Task DAG (Ready to Start)'
+      : 'Plan Preview — Architecture Proposal',
+    updatedAt: planObj.createdAt ?? base.updatedAt,
+    tasksTotal: tasks.length,
+    unitsTotal: units.length,
+    effectiveParallelWidth: planObj.effectiveParallelWidth ?? 0,
+    serializationRatio: planObj.serializationRatio ?? 0,
+    units,
+    tasks,
+  };
+}
+
+/**
+ * Load a pre-migration visualization snapshot directly from a `frozen-plan.json`
+ * or `architecture-proposal.json` file so operators can inspect the full plan
+ * before starting Stage 3 execution.
+ */
+export async function loadSnapshotFromPlanFile(
+  planPath: string,
+  projectName = 'migration',
+): Promise<ProgressSnapshot> {
+  const resolvedPath = resolve(planPath);
+  const raw = await readJson<PlanPreviewFile>(resolvedPath);
+  return buildSnapshotFromPlanObject(raw, projectName);
+}
+
+async function readOptionalProposal(stateDir: string): Promise<PlanPreviewFile | undefined> {
+  const proposalPath = join(stateDir, 'plan', 'architecture-proposal.json');
+  if (!(await fileExists(proposalPath))) return undefined;
+  try {
+    return await readJson<PlanPreviewFile>(proposalPath);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Load the latest `ProgressSnapshot` from an AAMF state directory, preferring
  * `<stateDir>/progress.json` (kept in sync with `progress.md` and
- * `progress.html`) and falling back to `<stateDir>/run.db` + `frozen-plan.json`.
+ * `progress.html`), falling back to `<stateDir>/run.db`, and finally to
+ * pre-execution plan artifacts (`plan/frozen-plan.json` or
+ * `plan/architecture-proposal.json`).
  */
 export async function loadSnapshotFromStateDir(
   stateDir: string,
@@ -401,7 +507,22 @@ export async function loadSnapshotFromStateDir(
   if (await fileExists(progressJsonPath)) {
     try {
       const raw = await readJson<ProgressSnapshot>(progressJsonPath);
-      const normalized = normalizeSnapshotWithPlan(raw, plan);
+      let normalized = normalizeSnapshotWithPlan(raw, plan);
+      if (normalized.units.length === 0 && normalized.tasks.length === 0) {
+        const previewSource = plan ?? (await readOptionalProposal(resolvedDir));
+        if (previewSource) {
+          const preview = buildSnapshotFromPlanObject(previewSource, normalized.projectName);
+          normalized = {
+            ...normalized,
+            units: preview.units,
+            tasks: preview.tasks,
+            unitsTotal: preview.unitsTotal,
+            tasksTotal: preview.tasksTotal,
+            effectiveParallelWidth: preview.effectiveParallelWidth || normalized.effectiveParallelWidth,
+            serializationRatio: preview.serializationRatio || normalized.serializationRatio,
+          };
+        }
+      }
       if (await fileExists(dbPath)) {
         return enrichSnapshotFromLedger(normalized, dbPath);
       }
@@ -413,10 +534,28 @@ export async function loadSnapshotFromStateDir(
 
   if (await fileExists(dbPath)) {
     try {
-      return synthesizeSnapshotFromLedger(dbPath, fallbackProjectName, plan);
+      const fromDb = synthesizeSnapshotFromLedger(dbPath, fallbackProjectName, plan);
+      if (fromDb) {
+        if (fromDb.units.length === 0 && fromDb.tasks.length === 0) {
+          const proposal = await readOptionalProposal(resolvedDir);
+          if (proposal) {
+            const preview = buildSnapshotFromPlanObject(proposal, fallbackProjectName);
+            return { ...fromDb, units: preview.units, unitsTotal: preview.unitsTotal };
+          }
+        }
+        return fromDb;
+      }
     } catch {
-      return undefined;
+      // Fall through to plan preview files
     }
+  }
+
+  if (plan) {
+    return buildSnapshotFromPlanObject(plan, fallbackProjectName);
+  }
+  const proposal = await readOptionalProposal(resolvedDir);
+  if (proposal) {
+    return buildSnapshotFromPlanObject(proposal, fallbackProjectName);
   }
 
   return undefined;
@@ -451,6 +590,7 @@ export function openVisualizerInBrowser(
 export class MigrationVisualizerServer {
   private readonly reporter?: ProgressReporter;
   private readonly stateDir?: string;
+  private readonly planPath?: string;
   private readonly projectName: string;
   private readonly maxWorkers?: number;
   private readonly host: string;
@@ -473,6 +613,7 @@ export class MigrationVisualizerServer {
   constructor(options: MigrationVisualizerServerOptions = {}) {
     this.reporter = options.reporter;
     this.stateDir = options.stateDir ? resolve(options.stateDir) : undefined;
+    this.planPath = options.planPath ? resolve(options.planPath) : undefined;
     this.projectName = options.projectName ?? 'migration';
     this.maxWorkers = options.maxWorkers;
     this.host = options.host ?? DEFAULT_VISUALIZER_HOST;
@@ -533,6 +674,10 @@ export class MigrationVisualizerServer {
       this.currentSnapshot = this.withMaxWorkers(this.reporter.getSnapshot());
       this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
       this.unsubscribe = this.reporter.subscribe((snap) => this.broadcast(snap));
+    } else if (this.planPath) {
+      const planSnap = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
+      this.currentSnapshot = this.withMaxWorkers(planSnap);
+      this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
     } else if (this.stateDir) {
       const initial = await loadSnapshotFromStateDir(this.stateDir, this.projectName);
       if (initial) {
@@ -711,7 +856,64 @@ export class MigrationVisualizerServer {
       return;
     }
 
+    if (path === '/api/logs') {
+      void this.handleLogsRequest(res);
+      return;
+    }
+
+    const nodeMatch = /^\/api\/node\/(tasks|units)\/(.+)$/.exec(path);
+    if (nodeMatch) {
+      const mode = nodeMatch[1] as 'tasks' | 'units';
+      let nodeId: string;
+      try {
+        nodeId = decodeURIComponent(nodeMatch[2]!);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Invalid node ID encoding' }));
+        return;
+      }
+      const query = rawUrl.includes('?') ? new URLSearchParams(rawUrl.slice(rawUrl.indexOf('?') + 1)) : undefined;
+      const invocationId = query?.get('invocation') || undefined;
+      void this.handleNodeDetailRequest(mode, nodeId, invocationId, res);
+      return;
+    }
+
     res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: 'Not found' }));
+  }
+
+  private async handleLogsRequest(res: ServerResponse): Promise<void> {
+    const logs = this.stateDir ? await loadRecentMigrationLogs(this.stateDir, 150) : [];
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({ logs }));
+  }
+
+  private async handleNodeDetailRequest(
+    mode: 'tasks' | 'units',
+    nodeId: string,
+    invocationId: string | undefined,
+    res: ServerResponse,
+  ): Promise<void> {
+    const detail = this.stateDir
+      ? await loadNodeDetail(this.stateDir, mode, nodeId, invocationId)
+      : {
+        mode,
+        nodeId,
+        invocations: [],
+        outputFormatted: '',
+        outputRaw: '',
+        outputTruncated: false,
+        attempts: [],
+        gates: [],
+        logs: [],
+      };
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify(detail));
   }
 }

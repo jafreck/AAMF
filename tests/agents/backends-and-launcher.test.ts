@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { RateLimitGate } from '@cadre-dev/framework/runtime';
@@ -986,5 +987,69 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       expect(r3.invocation.status).toBe('cancelled');
     }
     expect(queuedSandboxExec).toHaveBeenCalledTimes(2);
+  });
+
+  it('streams live stdout/stderr chunks to agentLogDir with running-to-completed metadata', async () => {
+    const logDir = await mkdtemp(join(tmpdir(), 'aamf-agent-logs-'));
+    try {
+      const spec = makeSpec({ runtime: 'copilot' });
+      const prompt = await makePrompt('implementer');
+      const okStdout = [
+        JSON.stringify({
+          type: 'assistant.message',
+          data: {
+            content: [
+              'Implementing task.',
+              '```aamf-json',
+              JSON.stringify({
+                status: 'completed',
+                summary: 'Done',
+                taskId: 't-stream',
+                implementedFiles: ['src/a.rs'],
+                testFiles: [],
+                outputFiles: ['src/a.rs'],
+              }),
+              '```',
+            ].join('\n'),
+          },
+        }),
+        JSON.stringify({ type: 'result', exitCode: 0, usage: { inputTokens: 100, cachedInputTokens: 50, outputTokens: 20 } }),
+      ].join('\n');
+
+      const launcher = new AgentLauncher({
+        spec,
+        agentLogDir: logDir,
+        idGenerator: () => 'inv-stream-1',
+        sandbox: {
+          confined: true,
+          exec: vi.fn(async (req: SandboxExecRequest): Promise<SandboxExecResult> => {
+            req.onOutputChunk?.(`${okStdout}\n`, 'stdout');
+            req.onOutputChunk?.('minor warning\n', 'stderr');
+            return { exitCode: 0, stdout: okStdout, stderr: 'minor warning\n', durationMs: 40, timedOut: false };
+          }),
+        },
+      });
+
+      const res = await launcher.launch({
+        role: 'implementer',
+        stage: 'stage3',
+        generation: 0,
+        prompt,
+        cwd: '/work/target',
+        taskId: 't-stream',
+        unitId: 'core',
+        attempt: 1,
+      });
+      expect(res.ok).toBe(true);
+      const logContent = await readFile(join(logDir, 'inv-stream-1.log'), 'utf-8');
+      expect(logContent).toContain('Implementing task.');
+      expect(logContent).toContain('[stderr] minor warning');
+      const meta = JSON.parse(await readFile(join(logDir, 'inv-stream-1.meta.json'), 'utf-8')) as Record<string, unknown>;
+      expect(meta['status']).toBe('ok');
+      expect(meta['taskId']).toBe('t-stream');
+      expect(meta['logFile']).toBe('inv-stream-1.log');
+    } finally {
+      await rm(logDir, { recursive: true, force: true });
+    }
   });
 });

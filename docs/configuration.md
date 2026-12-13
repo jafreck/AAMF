@@ -142,7 +142,7 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `aamf retry <target-id> -c <config> [--guidance <text>] [--model <model>] [--log-level <level>]` | Surgically retry a task or unit with transitive invalidation and preimage-checked delta replay, or report the nearest safe point if rewind is required. |
 | `aamf adopt <ref-or-patch> -c <config> [--message <msg>] [--log-level <level>]` | Apply an explicit operator Git commit ref, patch file, or unified diff in an isolated verification worktree, run Tier 0–2 gates, and promote as an `adopted` safe point. |
 | `aamf inspect [view] -c <config> [--json]` | Pure read-only ledger + Git inspection. Views: `overview` (default), `safe-points`, `units`, `tasks`, `obligations`, `cost`, `failures`. |
-| `aamf visualize -c <config> [--port <port>] [--host <host>] [--open] [--output <path>]` | Serve a live SSE-updated left-to-right task & unit dependency graph synchronized with `<stateDir>/progress.json` (falling back to `run.db`), or export a self-contained static HTML snapshot via `--output`. |
+| `aamf visualize [-c <config>] [--plan <path>] [--port <port>] [--host <host>] [--open] [--output <path>]` | Serve a live SSE-updated left-to-right task & unit dependency graph with live/historical agent output inspection, preview a `frozen-plan.json` or `architecture-proposal.json` ahead of starting the migration, or export a static HTML snapshot via `--output`. |
 
 ---
 

@@ -11,6 +11,7 @@
 
 import { join } from 'node:path';
 import type {
+  CompilationUnitSpec,
   FrozenPlan,
   InvocationRecord,
   SafePointKind,
@@ -19,6 +20,7 @@ import type {
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
 import type { RunLedger } from '../workspace/run-ledger.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
+import { formatCostUsd } from './node-inspector.js';
 import { renderMigrationVisualizerHtml } from './visualizer-html.js';
 
 export type ProgressLedgerSource = Pick<
@@ -304,6 +306,33 @@ export class ProgressReporter {
     this.emit();
   }
 
+  /**
+   * Populate compilation unit preview from Stage 1 architecture proposal so
+   * the unit dependency graph is visualized ahead of Stage 2/3 execution.
+   */
+  setProposalPreview(
+    units: readonly Pick<CompilationUnitSpec, 'id' | 'name' | 'targetPath' | 'dependsOn'>[],
+  ): void {
+    const validIds = new Set(units.map((u) => u.id));
+    for (const id of [...this.unitMeta.keys()]) {
+      if (!validIds.has(id)) {
+        this.unitMeta.delete(id);
+        this.unitStatuses.delete(id);
+      }
+    }
+    for (const unit of units) {
+      this.unitMeta.set(unit.id, {
+        name: unit.name,
+        targetPath: unit.targetPath,
+        dependsOn: [...unit.dependsOn],
+      });
+      if (!this.unitStatuses.has(unit.id)) {
+        this.unitStatuses.set(unit.id, 'pending');
+      }
+    }
+    this.emit();
+  }
+
   setPlanSummary(plan: FrozenPlan): void {
     this.effectiveParallelWidth = plan.effectiveParallelWidth;
     this.serializationRatio = plan.serializationRatio;
@@ -537,7 +566,7 @@ export class ProgressReporter {
     const cachePct = (s.cacheHitRate * 100).toFixed(1);
     const lines = [
       `[${s.projectName}] ${s.stageLabel} | Units: ${s.unitsCertified}/${s.unitsTotal} | Tasks: ${s.tasksCompleted}/${s.tasksTotal} (${pct}%)`,
-      `Active workers: ${s.activeWorkers} | Cost: $${s.costUsd.toFixed(4)} | Cache hit: ${cachePct}% | Merge wait: ${s.mergeQueueWaitMs}ms (rebases: ${s.rebaseRetries})`,
+      `Active workers: ${s.activeWorkers} | Cost: ${formatCostUsd(s.costUsd)} | Cache hit: ${cachePct}% | Merge wait: ${s.mergeQueueWaitMs}ms (rebases: ${s.rebaseRetries})`,
     ];
     if (s.safePoints.length > 0) {
       lines.push(`Safe points: ${s.safePoints.map((sp) => sp.name).join(', ')}`);
@@ -559,7 +588,7 @@ export class ProgressReporter {
       `- **Units Certified**: ${s.unitsCertified} / ${s.unitsTotal}`,
       `- **Tasks Integrated**: ${s.tasksCompleted} / ${s.tasksTotal} (running: ${s.tasksRunning}, failed: ${s.tasksFailed})`,
       `- **Effective Parallel Width**: ${s.effectiveParallelWidth} (serialization ratio: ${s.serializationRatio})`,
-      `- **Billed Cost**: $${s.costUsd.toFixed(4)} (${s.invocations} invocations)`,
+      `- **Billed Cost**: ${formatCostUsd(s.costUsd)} (${s.invocations} invocations)`,
       `- **Tokens**: ${s.inputTokens} input (${s.cachedTokens} cached, ${cachePct}% cache hit), ${s.outputTokens} output`,
       `- **Merge Queue**: wait ${s.mergeQueueWaitMs}ms, rebases ${s.rebaseRetries}, discarded ${s.discardedCandidates}`,
       '',
