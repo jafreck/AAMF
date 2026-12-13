@@ -6,7 +6,7 @@
  */
 
 import { copyFile, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import type {
   ArchitectureProposal,
   ConsumerClusterHint,
@@ -330,6 +330,45 @@ export interface DeclarativeWiringOptions {
 }
 
 /**
+ * Compute declarative `manifestDeps` constraints for `unit` from the frozen
+ * unit DAG: only transitive upstream prerequisite units may be referenced as
+ * local path dependencies, and all non-upstream units (including `unit` itself)
+ * are disallowed as workspace/package references.
+ */
+export function buildUnitWiringDepConstraints(
+  plan: FrozenPlan,
+  unit: CompilationUnitSpec,
+): DeclarativeWiringOptions {
+  const unitById = new Map(plan.units.map((u) => [u.id, u]));
+  const upstreamIds = new Set<string>();
+  const visit = (id: string): void => {
+    for (const depId of unitById.get(id)?.dependsOn ?? []) {
+      if (depId === unit.id || upstreamIds.has(depId)) continue;
+      upstreamIds.add(depId);
+      visit(depId);
+    }
+  };
+  visit(unit.id);
+
+  const allowedLocalDepPaths: string[] = [];
+  const disallowedWorkspaceDepNames = new Set<string>();
+  for (const candidate of plan.units) {
+    if (upstreamIds.has(candidate.id)) {
+      allowedLocalDepPaths.push(candidate.targetPath);
+    } else {
+      disallowedWorkspaceDepNames.add(candidate.id);
+      if (candidate.packageName) {
+        disallowedWorkspaceDepNames.add(candidate.packageName);
+      }
+    }
+  }
+  return {
+    allowedLocalDepPaths,
+    disallowedWorkspaceDepNames: [...disallowedWorkspaceDepNames],
+  };
+}
+
+/**
  * Temporarily apply declarative wiring deltas and scoped `syncModuleTree`
  * inside a verification worktree (for Wide-Unit Step B leaves or unwired WIP
  * verification) without mutating committed Git trees.
@@ -538,7 +577,7 @@ function normalizeGenericLine(line: string): string {
 }
 
 const CARGO_DEP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
-const CARGO_DEPS_HEADER_RE = /^[ \t]*\[dependencies\][ \t]*(?:#.*)?$/m;
+const CARGO_DEPS_HEADER_RE = /^[ \t]*\[dependencies\][ \t]*(?:#[^\r\n]*)?\r?$/m;
 const FORBIDDEN_JS_DEP_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 function hasControlChars(value: string): boolean {
@@ -561,21 +600,25 @@ function validateLocalManifestDepPath(
 ): string | undefined {
   const trimmed = rawPath.trim();
   if (!trimmed) return 'empty local dependency path';
+  if (hasControlChars(trimmed)) return 'local dependency path contains control characters';
   if (isAbsolute(trimmed) || /^[A-Za-z]:/.test(trimmed) || trimmed.startsWith('\\')) {
     return `absolute or drive-prefixed path "${trimmed}" is forbidden`;
   }
+  const normalizedRel = trimmed.replaceAll('\\', '/');
   const absWorktree = resolve(worktreeDir);
   const absUnitRoot = resolve(unitRoot);
-  const absTarget = resolve(absUnitRoot, trimmed);
+  const absTarget = resolve(absUnitRoot, normalizedRel);
   const relToWorktree = relative(absWorktree, absTarget);
-  if (relToWorktree.startsWith('..') || isAbsolute(relToWorktree)) {
+  if (relToWorktree === '..' || relToWorktree.startsWith(`..${sep}`) || isAbsolute(relToWorktree)) {
     return `path "${trimmed}" escapes worktree root`;
   }
   if (absTarget === absUnitRoot) {
     return `path "${trimmed}" references the unit itself`;
   }
   if (allowedLocalDepPaths !== undefined) {
-    const allowed = allowedLocalDepPaths.some((p) => resolve(absWorktree, p) === absTarget);
+    const allowed = allowedLocalDepPaths.some(
+      (p) => resolve(absWorktree, p.replaceAll('\\', '/')) === absTarget,
+    );
     if (!allowed) {
       return `path "${trimmed}" is not an allowed upstream prerequisite unit path`;
     }
@@ -616,7 +659,9 @@ function parseTomlStringToken(
         case 'u': {
           const hex = input.slice(i + 1, i + 5);
           if (!/^[0-9A-Fa-f]{4}$/.test(hex)) return undefined;
-          out += String.fromCodePoint(Number.parseInt(hex, 16));
+          const cp = Number.parseInt(hex, 16);
+          if (cp >= 0xd800 && cp <= 0xdfff) return undefined;
+          out += String.fromCodePoint(cp);
           i += 5;
           break;
         }
@@ -872,8 +917,8 @@ export async function applyDeclarativeWiring(
           }
 
           const esc = dep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const inDepsSectionRe = new RegExp(`^\\s*["']?${esc}["']?\\s*(?:=|\\.)`, 'm');
-          const subtableRe = new RegExp(`^\\s*\\[dependencies\\.["']?${esc}["']?(?:\\]|\\.)`, 'm');
+          const inDepsSectionRe = new RegExp(`^[ \\t]*["']?${esc}["']?[ \\t]*(?:=|\\.)`, 'm');
+          const subtableRe = new RegExp(`^[ \\t]*\\[dependencies\\.["']?${esc}["']?(?:\\]|\\.)`, 'm');
           if (inDepsSectionRe.test(depsSection) || subtableRe.test(cargo)) {
             continue;
           }
@@ -901,26 +946,33 @@ export async function applyDeclarativeWiring(
                 continue;
               }
             }
-            const hasWorkspaceTrue = parsed.get('workspace') === true;
             const hasPackageField = parsed.has('package');
-            if (hasPackageField && typeof parsed.get('package') !== 'string') {
-              logger?.warn(`Manifest wiring (rust): skipping Cargo dependency "${dep}" with non-string package alias`);
+            const pkgAlias = hasPackageField ? parsed.get('package') : undefined;
+            if (
+              hasPackageField
+              && (typeof pkgAlias !== 'string' || hasControlChars(pkgAlias) || !CARGO_DEP_NAME_RE.test(pkgAlias))
+            ) {
+              logger?.warn(`Manifest wiring (rust): skipping Cargo dependency "${dep}" with invalid package alias`);
               continue;
             }
-            if ((hasWorkspaceTrue || hasPackageField) && disallowedCargoNames) {
-              const pkgAlias = typeof parsed.get('package') === 'string' ? (parsed.get('package') as string) : undefined;
-              if (
-                disallowedCargoNames.has(normalizeCargoDepName(dep))
-                || (pkgAlias !== undefined && disallowedCargoNames.has(normalizeCargoDepName(pkgAlias)))
-              ) {
-                logger?.warn(
-                  `Manifest wiring (rust): skipping Cargo dependency "${dep}" referencing non-upstream workspace unit`,
-                );
-                continue;
-              }
+            if (
+              disallowedCargoNames
+              && (disallowedCargoNames.has(normalizeCargoDepName(dep))
+                || (typeof pkgAlias === 'string' && disallowedCargoNames.has(normalizeCargoDepName(pkgAlias))))
+            ) {
+              logger?.warn(
+                `Manifest wiring (rust): skipping Cargo dependency "${dep}" referencing non-upstream workspace unit`,
+              );
+              continue;
             }
             additions.push(`${dep} = ${trimmed}`);
           } else {
+            if (disallowedCargoNames?.has(normalizeCargoDepName(dep))) {
+              logger?.warn(
+                `Manifest wiring (rust): skipping Cargo dependency "${dep}" referencing non-upstream workspace unit`,
+              );
+              continue;
+            }
             let normalized = trimmed;
             if (
               normalized.length >= 2
@@ -929,7 +981,7 @@ export async function applyDeclarativeWiring(
             ) {
               normalized = normalized.slice(1, -1);
             }
-            if (!normalized || /["\\#{}[\]=]/.test(normalized)) {
+            if (!normalized || /["'\\#{}[\]=]/.test(normalized)) {
               logger?.warn(`Manifest wiring (rust): skipping unsafe Cargo version spec for "${dep}": ${ver}`);
               continue;
             }
@@ -974,7 +1026,8 @@ export async function applyDeclarativeWiring(
           if (Object.prototype.hasOwnProperty.call(deps, dep)) continue;
 
           const trimmedVer = ver.trim();
-          if (trimmedVer.startsWith('file:') || trimmedVer.startsWith('link:')) {
+          const lowerVer = trimmedVer.toLowerCase();
+          if (lowerVer.startsWith('file:') || lowerVer.startsWith('link:')) {
             const rawLocalPath = trimmedVer.slice(trimmedVer.indexOf(':') + 1);
             const pathErr = validateLocalManifestDepPath(
               rawLocalPath,
@@ -986,11 +1039,25 @@ export async function applyDeclarativeWiring(
               logger?.warn(`Manifest wiring (${pack.id}): skipping package dependency "${dep}" (${pathErr})`);
               continue;
             }
-          } else if (trimmedVer.startsWith('workspace:') && disallowedJsNames?.has(dep.toLowerCase())) {
-            logger?.warn(
-              `Manifest wiring (${pack.id}): skipping workspace dependency "${dep}" referencing non-upstream unit`,
-            );
-            continue;
+          } else if (lowerVer.startsWith('workspace:')) {
+            const wsSpec = trimmedVer.slice(trimmedVer.indexOf(':') + 1).trim();
+            if (wsSpec.startsWith('.') || wsSpec.includes('/') || wsSpec.includes('\\')) {
+              const pathErr = validateLocalManifestDepPath(
+                wsSpec,
+                worktreeDir,
+                unitRoot,
+                options?.allowedLocalDepPaths,
+              );
+              if (pathErr) {
+                logger?.warn(`Manifest wiring (${pack.id}): skipping workspace path dependency "${dep}" (${pathErr})`);
+                continue;
+              }
+            } else if (disallowedJsNames?.has(dep.toLowerCase())) {
+              logger?.warn(
+                `Manifest wiring (${pack.id}): skipping workspace dependency "${dep}" referencing non-upstream unit`,
+              );
+              continue;
+            }
           }
 
           deps[dep] = trimmedVer;

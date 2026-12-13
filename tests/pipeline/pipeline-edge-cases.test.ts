@@ -402,9 +402,11 @@ describe('pipeline/types & stage2 pure helpers', () => {
       {
         manifestDeps: {
           'sqlite-vfs': '{ path = "../sqlite-vfs" }',
+          'sqlite-vfs-lit': "{ path = '..\\\\sqlite-vfs' }",
           'sqlite-vfs-ver': '{ path = "../sqlite-vfs", version = "0.1.0" }',
           'ws-helper': '{ workspace = true }',
-          serde: '{ version = "1.0", features = ["derive"], default-features = false }',
+          serde: '{ version = "1.0", features = ["derive", ], default-features = false }',
+          'empty-feat': '{ version = "1.0", features = [] }',
           thiserror: '"1.0"',
           anyhow: "'2.0'",
           already_dotted: '{ workspace = true }',
@@ -418,11 +420,19 @@ describe('pipeline/types & stage2 pure helpers', () => {
           'malformed-array': '{ features = ["a", ',
           'malformed-empty': '{}',
           'malformed-num': '{ version = 123 }',
+          'malformed-dup': '{ path = "../sqlite-vfs", path = "../sqlite-vfs" }',
+          'malformed-table-comma': '{ path = "../sqlite-vfs", }',
+          'malformed-surrogate': '{ version = "1.0\\uD800" }',
+          'smuggled-nul-path': '{ path = "../sqlite-vfs\\u0000" }',
+          'bad-pkg-alias': '{ package = "bad pkg", version = "1.0" }',
           'escape-dep': '{ path = "../../../../etc" }',
+          'escape-win-dep': "{ path = '..\\\\..\\\\..\\\\..\\\\etc' }",
           'abs-dep': '{ path = "/etc/passwd" }',
           'self-dep': '{ path = "." }',
           'downstream-path': '{ path = "../unit-c" }',
           'unit-c': '{ workspace = true }',
+          'unit_b': '{ version = "0.1.0" }',
+          'unit_c_pkg': '0.1.0',
           'alias-downstream': '{ package = "unit-c-pkg", version = "0.1" }',
         },
       },
@@ -455,10 +465,12 @@ describe('pipeline/types & stage2 pure helpers', () => {
     // Comment line untouched; additions inserted under real `[dependencies]` header
     expect(cargo).toContain('# Note: do not edit # [dependencies] comment\n[package]');
     expect(cargo).toContain('sqlite-vfs = { path = "../sqlite-vfs" }');
+    expect(cargo).toContain("sqlite-vfs-lit = { path = '..\\\\sqlite-vfs' }");
     expect(cargo).toContain('sqlite-vfs-ver = { path = "../sqlite-vfs", version = "0.1.0" }');
     expect(cargo).toContain('ws-helper = { workspace = true }');
     // [dev-dependencies] `serde` did NOT block adding `serde` under [dependencies]
-    expect(cargo).toContain('serde = { version = "1.0", features = ["derive"], default-features = false }');
+    expect(cargo).toContain('serde = { version = "1.0", features = ["derive", ], default-features = false }');
+    expect(cargo).toContain('empty-feat = { version = "1.0", features = [] }');
     expect(cargo).toContain('thiserror = "1.0"');
     expect(cargo).toContain('anyhow = "2.0"');
     // Idempotency & dotted/subtable deduplication
@@ -475,16 +487,24 @@ describe('pipeline/types & stage2 pure helpers', () => {
       'malformed-array',
       'malformed-empty',
       'malformed-num',
+      'malformed-dup',
+      'malformed-table-comma',
+      'malformed-surrogate',
+      'smuggled-nul-path',
+      'bad-pkg-alias',
       'escape-dep',
+      'escape-win-dep',
       'abs-dep',
       'self-dep',
       'downstream-path',
       'unit-c',
+      'unit_b',
+      'unit_c_pkg',
       'alias-downstream',
     ]) {
       expect(cargo).not.toContain(rejected);
     }
-    expect(warnings.length).toBeGreaterThanOrEqual(10);
+    expect(warnings.length).toBeGreaterThanOrEqual(15);
 
     // Feed resulting Cargo.toml to externalDepsGuardGate: path/workspace allowed, external versions blocked
     const guardRes = await externalDepsGuardGate.run({
@@ -496,15 +516,37 @@ describe('pipeline/types & stage2 pure helpers', () => {
     const blockedNames = guardRes.findings.map((f) => f.id).sort();
     expect(blockedNames).toEqual([
       'external-dep:crates/unit-b/Cargo.toml:anyhow',
+      'external-dep:crates/unit-b/Cargo.toml:empty-feat',
       'external-dep:crates/unit-b/Cargo.toml:serde',
       'external-dep:crates/unit-b/Cargo.toml:thiserror',
     ]);
+
+    // CRLF Cargo.toml must NOT append a duplicate [dependencies] header
+    await writeTargetFile(
+      dir,
+      'crates/unit-crlf/Cargo.toml',
+      '[package]\r\nname = "unit-crlf"\r\n\r\n[dependencies]\r\nexisting = "1.0"\r\n',
+    );
+    await applyDeclarativeWiring(
+      dir,
+      { manifestDeps: { 'sqlite-vfs': '{ path = "../sqlite-vfs" }' } },
+      emptyDelta,
+      rustPack,
+      'crates/unit-crlf',
+      logger,
+      rustOptions,
+    );
+    const crlfCargo = await readFile(join(dir, 'crates/unit-crlf/Cargo.toml'), 'utf-8');
+    expect(crlfCargo.match(/\[dependencies\]/g)?.length).toBe(1);
+    expect(crlfCargo).toContain('sqlite-vfs = { path = "../sqlite-vfs" }');
 
     // TS/JS package.json guards: prototype keys, control chars, local path escape/DAG, workspace DAG
     await writeTargetFile(dir, 'packages/pkg-b/package.json', JSON.stringify({ name: 'pkg-b' }, null, 2));
     const tsDeps: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
       '@ws/upstream': 'file:../pkg-a',
+      '@ws/upstream-ws-path': 'workspace:../pkg-a',
       '@ws/downstream-file': 'file:../pkg-c',
+      '@ws/downstream-ws-path': 'workspace:../pkg-c',
       '@ws/escape': 'file:../../../../etc',
       '@ws/self': 'file:.',
       'pkg-c': 'workspace:*',
@@ -531,7 +573,10 @@ describe('pipeline/types & stage2 pure helpers', () => {
     const pkgJson = JSON.parse(await readFile(join(dir, 'packages/pkg-b/package.json'), 'utf-8')) as {
       dependencies: Record<string, string>;
     };
-    expect(pkgJson.dependencies).toEqual({ '@ws/upstream': 'file:../pkg-a' });
+    expect(pkgJson.dependencies).toEqual({
+      '@ws/upstream': 'file:../pkg-a',
+      '@ws/upstream-ws-path': 'workspace:../pkg-a',
+    });
 
     // Unit DAG helper: transitive upstream paths allowed, self/sibling/downstream disallowed
     const planUnits: CompilationUnitSpec[] = [

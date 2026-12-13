@@ -625,7 +625,7 @@ function scanCargoExternalDeps(content: string): DetectedExternalDep[] {
       if (!inWorkspaceDeps && /\bworkspace\s*=\s*true\b/.test(rhs)) {
         acc.hasWorkspaceRef = true;
       }
-      const pkgMatch = /(?:^|[\s,{])package\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(rhs);
+      const pkgMatch = /(?:^|[\s,{])(?:"package"|'package'|package)\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(rhs);
       const pkgName = pkgMatch?.[1] ?? pkgMatch?.[2];
       if (pkgName) {
         acc.packageName = pkgName;

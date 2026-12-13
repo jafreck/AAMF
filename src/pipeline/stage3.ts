@@ -90,6 +90,7 @@ import {
   applyDeclarativeWiring,
   applyTemporaryUnitWiring,
   auditorOutputToGateResult,
+  buildUnitWiringDepConstraints,
   expandUnitCommand,
   isPathInsidePrefix,
   overlayScopedDelta,
@@ -118,45 +119,6 @@ function formatDiagnosticExcerpt(pack: DiagnosticPack, maxChars = 600): string {
   if (!raw) return '';
   if (raw.length <= maxChars) return raw;
   return `${raw.slice(0, maxChars).trimEnd()}...`;
-}
-
-/**
- * Compute declarative `manifestDeps` constraints for `unit` from the frozen
- * unit DAG: only transitive upstream prerequisite units may be referenced as
- * local path dependencies, and all non-upstream units (including `unit` itself)
- * are disallowed as workspace/package references.
- */
-export function buildUnitWiringDepConstraints(
-  plan: FrozenPlan,
-  unit: CompilationUnitSpec,
-): DeclarativeWiringOptions {
-  const unitById = new Map(plan.units.map((u) => [u.id, u]));
-  const upstreamIds = new Set<string>();
-  const visit = (id: string): void => {
-    for (const depId of unitById.get(id)?.dependsOn ?? []) {
-      if (depId === unit.id || upstreamIds.has(depId)) continue;
-      upstreamIds.add(depId);
-      visit(depId);
-    }
-  };
-  visit(unit.id);
-
-  const allowedLocalDepPaths: string[] = [];
-  const disallowedWorkspaceDepNames = new Set<string>();
-  for (const candidate of plan.units) {
-    if (upstreamIds.has(candidate.id)) {
-      allowedLocalDepPaths.push(candidate.targetPath);
-    } else {
-      disallowedWorkspaceDepNames.add(candidate.id);
-      if (candidate.packageName) {
-        disallowedWorkspaceDepNames.add(candidate.packageName);
-      }
-    }
-  }
-  return {
-    allowedLocalDepPaths,
-    disallowedWorkspaceDepNames: [...disallowedWorkspaceDepNames],
-  };
 }
 
 const normPath = (p: string): string =>
@@ -3282,6 +3244,9 @@ async function executeUnitBranch(
       const firstRejected = leafResults.find((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (firstRejected) {
         throw firstRejected.reason;
+      }
+      if (ctx.signal?.aborted) {
+        throw new Error(`Unit "${unit.id}" aborted during Step B`);
       }
 
       const mergedTip = localQueue.getTip();
