@@ -14,8 +14,9 @@ import type { SymbolRow } from '@jafreck/lore';
 import type { MigrationSpec, SourceBuildProfile, TaskSpec } from '../spec/index.js';
 import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
 
-export const DEFAULT_CONTEXT_MAX_BYTES = 24 * 1024;
-const DEFAULT_MAX_SNIPPET_LINES = 120;
+export const DEFAULT_CONTEXT_MAX_BYTES = 64 * 1024;
+const DEFAULT_MAX_SNIPPET_LINES = 300;
+export const DEFAULT_TARGET_API_SIGNATURES_MAX_BYTES = 16 * 1024;
 
 export interface ContextSourceSpan {
   readonly filePath: string;
@@ -372,4 +373,70 @@ export function sliceTaskContext(
 
   const draft = makePacket(0);
   return { ...draft, actualBytes: byteSize({ ...draft, actualBytes: byteSize(draft) }) };
+}
+
+export interface TargetApiSignatureFile {
+  readonly path: string;
+  readonly content: string;
+}
+
+export interface ExtractTargetApiSignaturesOptions {
+  readonly maxBytes?: number;
+  readonly includePackageInternal?: boolean;
+}
+
+const PUBLIC_DECL_RE =
+  /^\s*(?:pub(?:\s*\(\s*(?:crate|super|in\s+[^)]+)\s*\))?\s+(?:(?:async|unsafe|const)\s+)*(?:extern\s+"[^"]+"\s+)?(?:fn|struct|enum|trait|type|const|static|mod|use)\b|export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let)\b|func\s+(?:\([^)]*\)\s+)?[A-Z][A-Za-z0-9_]*\b|type\s+[A-Z][A-Za-z0-9_]*\s+(?:struct|interface)\b|(?:public|protected)\s+(?:static\s+|abstract\s+|final\s+|sealed\s+|async\s+|readonly\s+|virtual\s+|override\s+)*(?:class|interface|struct|enum|record|void|[A-Za-z_][A-Za-z0-9_<>,?[\]\s]*\s+[A-Za-z_][A-Za-z0-9_]*\s*\()|(?:def|class)\s+[A-Za-z][A-Za-z0-9_]*\b)/;
+const PACKAGE_INTERNAL_RE = /^\s*pub\s*\(\s*(?:crate|super|in\s+[^)]+)\s*\)/;
+const TEST_ATTR_RE = /^\s*#\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]/;
+
+/**
+ * Deterministically extract compact public (and optionally package-internal)
+ * declaration signatures from compiled target files so Implementer sessions see
+ * exact live upstream/spine APIs without guessing imports or visibility.
+ */
+export function extractTargetApiSignatures(
+  files: readonly TargetApiSignatureFile[],
+  options: ExtractTargetApiSignaturesOptions = {},
+): string {
+  const maxBytes = Math.max(512, options.maxBytes ?? DEFAULT_TARGET_API_SIGNATURES_MAX_BYTES);
+  const includeInternal = options.includePackageInternal ?? false;
+  const sorted = [...files].sort((a, b) => cmp(a.path, b.path));
+  const sections: string[] = [];
+  let totalBytes = 0;
+
+  for (const file of sorted) {
+    const lines = file.content.split(/\r?\n/);
+    const decls: string[] = [];
+    let inCfgTest = false;
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i]!;
+      if (TEST_ATTR_RE.test(raw)) {
+        if (/cfg\s*\(\s*test\s*\)/.test(raw)) inCfgTest = true;
+        continue;
+      }
+      if (inCfgTest) continue;
+      if (!PUBLIC_DECL_RE.test(raw)) continue;
+      if (!includeInternal && PACKAGE_INTERNAL_RE.test(raw)) continue;
+      const cleaned = raw.trim().replace(/\s*\{\s*$/, '').replace(/\s+/g, ' ');
+      if (cleaned.length > 0 && cleaned.length <= 240) {
+        decls.push(cleaned);
+      }
+    }
+    if (decls.length === 0) continue;
+    const block = `### \`${file.path}\`\n${decls.map((d) => `- \`${d}\``).join('\n')}`;
+    const blockBytes = Buffer.byteLength(block, 'utf-8') + 2;
+    if (totalBytes + blockBytes > maxBytes) {
+      if (sections.length === 0) {
+        sections.push(`${block.slice(0, Math.max(128, maxBytes - 48))}\n... [truncated]`);
+      } else {
+        sections.push('... [additional target API signatures truncated to budget]');
+      }
+      break;
+    }
+    sections.push(block);
+    totalBytes += blockBytes;
+  }
+
+  return sections.join('\n\n');
 }

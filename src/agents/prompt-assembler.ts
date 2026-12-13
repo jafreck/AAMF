@@ -35,6 +35,7 @@ import { resolveTemplatePath } from './roles.js';
 import { renderSchemaSummary } from './role-schemas.js';
 
 export const DEFAULT_MAX_DYNAMIC_BYTES = 96 * 1024;
+export const STAGE3_MAX_DYNAMIC_BYTES = 192 * 1024;
 export const LAYER_SEPARATOR = '\n\n---\n\n';
 
 export const AAMF_EXECUTION_CONTRACT = `# AAMF Execution Contract
@@ -56,6 +57,8 @@ export interface UnitPrefixInput {
   readonly patternsMd?: string;
   /** Cross-Cutting Contract Charter (`charter.md`) produced in Stage 1. */
   readonly charterMd?: string;
+  /** Compact live public API signatures extracted from compiled upstream prerequisite units. */
+  readonly upstreamApiSignatures?: string;
 }
 
 export interface SourceSnippet {
@@ -233,6 +236,10 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
 
   if (unit.patternsMd && unit.patternsMd.trim().length > 0) {
     sections.push(`## Shared Patterns (patterns.md)\n\n${unit.patternsMd.trim()}`);
+  }
+
+  if (unit.upstreamApiSignatures && unit.upstreamApiSignatures.trim().length > 0) {
+    sections.push(`## Live Compiled Upstream Unit APIs\n\n${unit.upstreamApiSignatures.trim()}`);
   }
 
   const text = sections.join('\n\n');
@@ -441,6 +448,7 @@ function computeUnitFingerprint(unit: UnitPrefixInput): string {
       crossUnitContracts: unit.crossUnitContracts ?? '',
       charterMd: unit.charterMd ?? '',
       patternsMd: unit.patternsMd ?? '',
+      upstreamApiSignatures: unit.upstreamApiSignatures ?? '',
     }),
   );
 }

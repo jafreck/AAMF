@@ -92,6 +92,51 @@ describe('analysis/target-index', () => {
     expect(svc.mcpUrl).toBeNull();
   });
 
+  it('reuses the previously bound MCP port across DB swaps and falls back on EADDRINUSE', async () => {
+    const dbPath = join(workDir, 'kb-target.db');
+    const requestedPorts: Array<number | undefined> = [];
+    let failNextBind = false;
+
+    const builderFactory: TargetIndexBuilderFactory = async (stagingPath) => ({
+      async build() { await writeFile(stagingPath, 'v1', 'utf-8'); },
+      async update() { await writeFile(stagingPath, 'v2', 'utf-8'); },
+    });
+    const serverFactory: TargetIndexServerFactory = (_db, port) => {
+      requestedPorts.push(port);
+      const effectivePort = port && port > 0 ? port : 45123;
+      return {
+        url: `http://127.0.0.1:${effectivePort}/mcp`,
+        async start() {
+          if (failNextBind && port === 45123) {
+            failNextBind = false;
+            const err = Object.assign(new Error('in use'), { code: 'EADDRINUSE' });
+            throw err;
+          }
+        },
+        async stop() {},
+      };
+    };
+
+    const svc = new TargetIndexService({
+      dbPath,
+      targetRoot: workDir,
+      getCurrentGeneration: () => 1,
+      builderFactory,
+      serverFactory,
+    });
+
+    await svc.scheduleUpdate({ generation: 1, commitOid: 'c1', changedFiles: ['a.rs'] });
+    expect(svc.mcpUrl).toBe('http://127.0.0.1:45123/mcp');
+
+    await svc.scheduleUpdate({ generation: 1, commitOid: 'c2', changedFiles: ['b.rs'] });
+    expect(requestedPorts).toEqual([0, 45123]);
+
+    failNextBind = true;
+    await svc.scheduleUpdate({ generation: 1, commitOid: 'c3', changedFiles: ['c.rs'] });
+    expect(requestedPorts).toEqual([0, 45123, 45123, 0]);
+    await svc.close();
+  });
+
   it('silently discards stale jobs when generation bumps mid-flight without touching live DB or MCP state', async () => {
     const dbPath = join(workDir, 'kb-target.db');
     let currentGeneration = 1;

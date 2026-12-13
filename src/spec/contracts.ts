@@ -386,6 +386,8 @@ export const UnitWipStateSchema = z.object({
   integrateDone: z.boolean(),
   wiringDeltas: z.array(UnitWipWiringEntrySchema),
   dischargedObligationIds: z.array(z.string().min(1)),
+  /** Per-file Git blob OIDs that passed immediate task-audit with zero deferred audit debt. */
+  auditedFileBlobs: z.record(z.string().min(1), z.string().min(1)).optional(),
   updatedAt: z.string().min(1),
 }).strict();
 

@@ -24,9 +24,9 @@ import type {
 } from '../spec/contracts.js';
 
 export const DEFAULT_SHARD_LOC_TRIGGER = 5_000;
-export const DEFAULT_SHARD_FILE_TRIGGER = 6;
+export const DEFAULT_SHARD_FILE_TRIGGER = 16;
 export const DEFAULT_TARGET_LOC_PER_SHARD = 5_000;
-export const DEFAULT_MAX_FILES_PER_SHARD = 6;
+export const DEFAULT_MAX_FILES_PER_SHARD = 16;
 
 export interface AuditFileInfo {
   readonly path: string;
@@ -64,8 +64,86 @@ export interface CausalReauditFilterResult {
   readonly droppedUnlinkedFindings: readonly GateFinding[];
 }
 
+export interface ChangedDiffInfo {
+  readonly changedFiles: ReadonlySet<string>;
+  readonly changedSymbols: ReadonlySet<string>;
+  readonly changedLinesByFile: ReadonlyMap<string, readonly (readonly [number, number])[]>;
+}
+
 const normalizePath = (p: string): string =>
   posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
+
+const DECL_SYMBOL_RE =
+  /\b(?:fn|struct|enum|trait|type|const|static|mod|function|class|interface|def|func)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+const IMPL_SYMBOL_RE = /\bimpl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:]+?\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)\b/;
+const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+
+/**
+ * Deterministically parse a unified git diff patch into changed files,
+ * changed symbol identifiers (from hunk headers and added/removed declarations),
+ * and changed new-file line ranges `[startLine, endLine]` per file.
+ */
+export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
+  const changedFiles = new Set<string>();
+  const changedSymbols = new Set<string>();
+  const rangesMap = new Map<string, Array<readonly [number, number]>>();
+  let currentFile: string | undefined;
+
+  for (const line of patch.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      if (m?.[2]) {
+        currentFile = normalizePath(m[2]);
+        changedFiles.add(currentFile);
+      }
+      continue;
+    }
+    if (line.startsWith('+++ ')) {
+      const raw = line.slice(4).trim();
+      if (raw !== '/dev/null') {
+        currentFile = normalizePath(raw.replace(/^b\//, ''));
+        changedFiles.add(currentFile);
+      }
+      continue;
+    }
+    const hunk = HUNK_HEADER_RE.exec(line);
+    if (hunk && currentFile) {
+      const start = Number.parseInt(hunk[1]!, 10);
+      const count = hunk[2] !== undefined ? Number.parseInt(hunk[2], 10) : 1;
+      const end = count > 0 ? start + count - 1 : start;
+      const list = rangesMap.get(currentFile);
+      if (list) list.push([start, end]);
+      else rangesMap.set(currentFile, [[start, end]]);
+      const ctx = hunk[3]?.trim() ?? '';
+      if (ctx) {
+        const decl = DECL_SYMBOL_RE.exec(ctx) ?? IMPL_SYMBOL_RE.exec(ctx);
+        if (decl?.[1] && decl[1].length >= 2) changedSymbols.add(decl[1]);
+      }
+      continue;
+    }
+    if ((line.startsWith('+') && !line.startsWith('+++ ')) || (line.startsWith('-') && !line.startsWith('--- '))) {
+      const body = line.slice(1);
+      const decl = DECL_SYMBOL_RE.exec(body) ?? IMPL_SYMBOL_RE.exec(body);
+      if (decl?.[1] && decl[1].length >= 2) changedSymbols.add(decl[1]);
+    }
+  }
+
+  return { changedFiles, changedSymbols, changedLinesByFile: rangesMap };
+}
+
+function lineNearChangedHunk(
+  line: number,
+  ranges: readonly (readonly [number, number])[],
+  tolerance = 25,
+): boolean {
+  return ranges.some(([start, end]) => line >= start - tolerance && line <= end + tolerance);
+}
+
+function linkContainsSymbol(link: string, symbol: string): boolean {
+  if (symbol.length < 2) return false;
+  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^A-Za-z0-9_])${escaped}(?:$|[^A-Za-z0-9_])`).test(link);
+}
 
 function isPathInsideUnit(filePath: string, unitTargetPath: string): boolean {
   const nf = normalizePath(filePath);
@@ -223,8 +301,8 @@ export function routeAuditFindings(
  * Host-enforced causal re-audit filter:
  * - Any finding whose `id` is in the frozen Sweep 1 queue `F_0` is retained.
  * - Any NEW finding (not in `F_0`) is retained ONLY if it supplies a concrete
- *   `causedByChange` link referencing a file or symbol actually modified by
- *   the resolver's diff (and is not merely a minor nitpick).
+ *   `causedByChange` link referencing a symbol or file/hunk actually modified by
+ *   the retry/resolver diff — never via a bare non-empty string on a modified file.
  * - Unlinked pre-existing findings surfaced on re-audit are mechanically dropped.
  */
 export function filterCausalReauditFindings(
@@ -232,10 +310,12 @@ export function filterCausalReauditFindings(
   frozenQueueIds: ReadonlySet<string>,
   resolverChangedFiles: ReadonlySet<string>,
   resolverChangedSymbols: ReadonlySet<string> = new Set(),
+  changedLinesByFile?: ReadonlyMap<string, readonly (readonly [number, number])[]>,
 ): CausalReauditFilterResult {
   const normalizedChanged = new Set([...resolverChangedFiles].map(normalizePath));
   const retainedFindings: GateFinding[] = [];
   const droppedUnlinkedFindings: GateFinding[] = [];
+  const hasDiffLineEvidence = changedLinesByFile !== undefined && changedLinesByFile.size > 0;
 
   for (const finding of findings) {
     if (frozenQueueIds.has(finding.id)) {
@@ -250,18 +330,45 @@ export function filterCausalReauditFindings(
     }
 
     const linkNorm = normalizePath(link);
-    const matchesFile = [...normalizedChanged].some(
-      (changed) =>
+    const linkPathPart = normalizePath(link.split('::')[0]!.split('#')[0]!.replace(/:\d+.*$/, '').trim());
+    const matchesSymbol = [...resolverChangedSymbols].some((sym) => linkContainsSymbol(link, sym));
+    const matchesFileLink = [...normalizedChanged].some((changed) => {
+      const changedBase = changed.split('/').pop() ?? changed;
+      return (
         linkNorm === changed
         || linkNorm.includes(changed)
-        || changed.endsWith(linkNorm)
-        || (finding.filePath !== undefined && normalizedChanged.has(normalizePath(finding.filePath)) && link.length > 0),
-    );
-    const matchesSymbol = [...resolverChangedSymbols].some(
-      (sym) => sym.length > 0 && link.includes(sym),
-    );
+        || changed.endsWith(linkPathPart)
+        || (linkPathPart.length > 0 && linkPathPart === changedBase && link.includes('::'))
+      );
+    });
 
-    if (matchesFile || matchesSymbol) {
+    if (matchesSymbol) {
+      retainedFindings.push(finding);
+      continue;
+    }
+
+    if (matchesFileLink) {
+      if (hasDiffLineEvidence && finding.filePath !== undefined) {
+        const normFindingFile = normalizePath(finding.filePath);
+        const ranges = changedLinesByFile.get(normFindingFile);
+        if (ranges && ranges.length > 0) {
+          if (finding.line !== undefined) {
+            if (lineNearChangedHunk(finding.line, ranges)) {
+              retainedFindings.push(finding);
+            } else {
+              droppedUnlinkedFindings.push(finding);
+            }
+            continue;
+          }
+          // Without a finding line number, require a specific symbol/hunk qualifier in causedByChange
+          if (link.includes('::') || link.includes('#') || /:\d+/.test(link)) {
+            retainedFindings.push(finding);
+          } else {
+            droppedUnlinkedFindings.push(finding);
+          }
+          continue;
+        }
+      }
       retainedFindings.push(finding);
     } else {
       droppedUnlinkedFindings.push(finding);

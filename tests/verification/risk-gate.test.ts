@@ -142,6 +142,40 @@ describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
     const testUnsafe = evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: testOnlyUnsafeDiff }));
     expect(testUnsafe.requiresImmediateAudit).toBe(false);
     expect(testUnsafe.riskScore).toBe(0);
+
+    // Safe std::sync::Arc, plain non-FFI #[repr(u8)], comments mentioning varint, and #[cfg(test)] do NOT false-trigger
+    const safeIdiomaticDiff = [
+      'diff --git a/crates/core/src/math.rs b/crates/core/src/math.rs',
+      '--- a/crates/core/src/math.rs',
+      '+++ b/crates/core/src/math.rs',
+      '@@ -1,1 +1,6 @@',
+      '+// Note: varint encoding is handled in codec.rs',
+      '+use std::sync::Arc;',
+      '+#[repr(u8)]',
+      '+pub enum Kind { A = 0, B = 1 }',
+      '+#[cfg(test)]',
+      '+mod tests {}',
+    ].join('\n');
+    const safeIdiomatic = evaluateTaskRisk(makeLowRiskInput({
+      unifiedDiff: safeIdiomaticDiff,
+      task: { ...makeLowRiskInput().task, touchesConcurrencyOrUnsafe: true },
+      preferLiveDiffForConcurrency: true,
+    }));
+    expect(safeIdiomatic.requiresImmediateAudit).toBe(false);
+
+    // #[repr(u32)] paired with extern/FFI context STILL triggers immediate wire/ABI audit
+    const ffiEnumDiff = [
+      'diff --git a/crates/com/src/com.rs b/crates/com/src/com.rs',
+      '--- a/crates/com/src/com.rs',
+      '+++ b/crates/com/src/com.rs',
+      '@@ -1,1 +1,4 @@',
+      '+#[repr(u32)]',
+      '+pub enum ComStatus { Ok = 0 }',
+      '+pub extern "C" fn status() -> ComStatus { ComStatus::Ok }',
+    ].join('\n');
+    const ffiEnum = evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: ffiEnumDiff }));
+    expect(ffiEnum.requiresImmediateAudit).toBe(true);
+    expect(ffiEnum.reasons).toContain('wire-format-or-external-abi');
   });
 
   it('defers routine fanOut, crossUnitFanIn, complexity, oversized, and facade signals to the Unit Gate', () => {

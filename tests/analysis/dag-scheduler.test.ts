@@ -316,4 +316,25 @@ describe('analysis/dag-scheduler', () => {
     expect(disjointReport.unitsOnAllCriticalPaths).toEqual([]);
     expect(disjointReport.units.every((u) => !u.onAllCriticalPaths)).toBe(true);
   });
+
+  it('selects zero-spine parallel wide-unit mode for mid-sized disjoint parallel units and rejects net-negative deep wide units', () => {
+    // 6-task, 6k-LOC unit with 6 independent disjoint leaves -> wide-unit with zeroSpine=true
+    const midParallel = Array.from({ length: 6 }, (_, i) =>
+      makeTask({ id: `proto-${i}`, unitId: 'proto', estimatedLines: 1000 }),
+    );
+    const midDecision = classifyUnitExecutionMode(midParallel);
+    expect(midDecision.mode).toBe('wide-unit');
+    expect(midDecision.zeroSpine).toBe(true);
+
+    // 13-task, 26k-LOC nearly serial chain (depth=12, width=2 -> 2+12=14 > 13) stays stateful-unit-branch
+    const nearlySerial = Array.from({ length: 13 }, (_, i) =>
+      makeTask({
+        id: `st-${i}`,
+        unitId: 'storage',
+        estimatedLines: 2000,
+        dependsOn: i === 0 ? [] : i === 1 ? [] : [`st-${i - 1}`],
+      }),
+    );
+    expect(classifyUnitExecutionMode(nearlySerial).mode).toBe('stateful-unit-branch');
+  });
 });

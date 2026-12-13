@@ -6,6 +6,7 @@ import { openDb, openReadOnly } from '@jafreck/lore';
 import { parseMigrationSpec, type TaskSpec } from '../../src/spec/index.js';
 import {
   extractSourceGraphSnapshot,
+  extractTargetApiSignatures,
   sliceTaskContext,
   type SourceGraphSnapshot,
 } from '../../src/analysis/index.js';
@@ -240,5 +241,33 @@ describe('analysis/context-slicer', () => {
     expect(tiny.truncated).toBe(true);
     expect(tiny.actualBytes).toBeLessThanOrEqual(512);
     expect(tiny.pinnedSourcePaths).toEqual(['src/codec.c']);
+  });
+
+  it('extracts public and optional package-internal target API signatures deterministically while skipping #[cfg(test)]', () => {
+    const files = [
+      {
+        path: 'crates/core/src/lib.rs',
+        content: [
+          'pub struct Engine {',
+          '    pub id: u32,',
+          '}',
+          'pub(crate) fn internal_helper() -> bool { true }',
+          'pub fn run_engine(e: &Engine) -> usize { 0 }',
+          '#[cfg(test)]',
+          'mod tests {',
+          '    pub fn test_only_helper() {}',
+          '}',
+        ].join('\n'),
+      },
+    ];
+    const pubOnly = extractTargetApiSignatures(files);
+    expect(pubOnly).toContain('pub struct Engine');
+    expect(pubOnly).toContain('pub fn run_engine(e: &Engine) -> usize { 0 }');
+    expect(pubOnly).not.toContain('internal_helper');
+    expect(pubOnly).not.toContain('test_only_helper');
+
+    const withInternal = extractTargetApiSignatures(files, { includePackageInternal: true });
+    expect(withInternal).toContain('pub(crate) fn internal_helper() -> bool { true }');
+    expect(withInternal).not.toContain('test_only_helper');
   });
 });
