@@ -1,7 +1,7 @@
 {
   "projectName": "lz4-to-rust",
   "source": {
-    "path": "./lz4-src/lz4-1.10.0",
+    "path": "./lz4-src/lz4-1.11.1",
     "language": "c",
     "entryPoints": [
       "lib/lz4.c",

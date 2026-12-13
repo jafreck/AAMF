@@ -1,7 +1,7 @@
 # CoreCLR C++ to Rust fixture
 
 This is a manual, large-codebase migration fixture for the native implementation
-of [.NET CoreCLR](https://github.com/dotnet/runtime/tree/main/src/coreclr).
+of [.NET CoreCLR 10.0.16](https://github.com/dotnet/runtime/tree/v10.0.16/src/coreclr).
 It does not vendor upstream code, download it during unit tests, or launch paid
 agent runs automatically.
 
@@ -37,25 +37,29 @@ agent runs automatically.
 
 ## Prepare the source
 
-Run these commands from the AAMF repository root to fetch the **latest**
-upstream `dotnet/runtime` `main` commit onto the local `aamf-coreclr-fixture`
-branch (then keep that checked-out commit fixed for the duration of the
-migration and any `--resume` runs):
+Run these commands from the AAMF repository root to fetch upstream
+`dotnet/runtime` **v10.0.16**, the latest stable release verified on 2026-12-12,
+onto the local `aamf-coreclr-fixture` branch. Do not fetch the moving `main`
+branch; keep this release fixed for the duration of the migration and any
+`--resume` runs:
 
 ```bash
 mkdir -p tests/fixtures/coreclr-cpp-project/runtime-src/runtime
 git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime init -b aamf-coreclr-fixture
 git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime remote add origin https://github.com/dotnet/runtime.git
-git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime fetch --depth 1 origin main
+git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime fetch --depth 1 origin tag v10.0.16
 git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime checkout -B aamf-coreclr-fixture FETCH_HEAD
 git -C tests/fixtures/coreclr-cpp-project/runtime-src/runtime log -1 --format='%H %ci %s'
 ```
 
 These are first-time setup commands; once Phase 0 starts, reuse the same commit
 on subsequent `--resume` runs so Lore indexing and checkpoints remain consistent.
-To refresh to a newer upstream `main` before starting a fresh migration, re-run
-the `fetch` and `checkout -B` commands above and rebuild `compile_commands.json`.
-The checkout and generated migration output are ignored by Git.
+To refresh before starting a fresh migration, verify the newest stable release
+on the [upstream releases page](https://github.com/dotnet/runtime/releases/latest),
+update the tag above and the [fixture version table](../README.md), then re-run
+the `fetch` and `checkout -B` commands and rebuild `compile_commands.json`.
+Never refresh a checkout used by an ongoing migration. The checkout and
+generated migration output are ignored by Git.
 
 Install the upstream platform prerequisites from the
 [runtime workflow guide](https://github.com/dotnet/runtime/blob/main/docs/workflow/README.md)

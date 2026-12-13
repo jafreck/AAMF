@@ -9,7 +9,7 @@
     "Ensure `cargo build` produces the CLI binary named `zstd` (i.e. `[[bin]] name = \"zstd\"`, emitting `target/debug/zstd`) supporting standard flags `-1`/`-3`/`-9`, `-d`, `-c`, `-f`, `-q`, `-o`, `-D`, and `--check` so the differential oracle can execute C<->Rust interoperability checks directly."
   ],
   "source": {
-    "path": "./zstd-src/zstd-1.5.7",
+    "path": "./zstd-src/zstd-1.6.0",
     "language": "c",
     "branch": "main",
     "languages": ["c", "cpp"],
