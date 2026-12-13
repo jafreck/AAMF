@@ -534,4 +534,334 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       ledger.close();
     }
   });
+
+  it('hydrates ProgressReporter from RunLedger without resetting or double-counting spend, safe points, startedAt, or unit/task status', async () => {
+    const dir = await makeTempDir('progress-hydrate');
+    const dbPath = join(dir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    try {
+      const meta = ledger.initRun({
+        runId: 'run-hydrate-1',
+        planHash: 'p'.repeat(64),
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+
+      const certCore: UnitCertificate = {
+        unitId: 'core',
+        generation: 0,
+        planHash: 'p'.repeat(64),
+        treeOid: 'b'.repeat(40),
+        commitOid: 'c'.repeat(40),
+        status: 'certified',
+        unitVersion: 1,
+        dependencyVersions: {},
+        evidenceClass: 'unit-tests-only',
+        prerequisiteContracts: {},
+        checks: [],
+        certifiedAt: '2026-12-08T01:00:00.000Z',
+      };
+      const certSyntax: UnitCertificate = {
+        ...certCore,
+        unitId: 'syntax',
+        status: 'provisional',
+      };
+
+      ledger.upsertUnit(0, {
+        unitId: 'core',
+        packageName: 'sqlite-core',
+        targetPath: 'crates/core',
+        status: 'certified',
+        certCommit: certCore.commitOid,
+        certTree: certCore.treeOid,
+        cert: certCore,
+      });
+      ledger.upsertUnit(0, {
+        unitId: 'syntax',
+        packageName: 'sqlite-syntax',
+        targetPath: 'crates/syntax',
+        status: 'provisional',
+        certCommit: certSyntax.commitOid,
+        certTree: certSyntax.treeOid,
+        cert: certSyntax,
+      });
+      ledger.upsertUnit(0, {
+        unitId: 'fts5',
+        packageName: 'sqlite-fts5',
+        targetPath: 'crates/fts5',
+        status: 'pending',
+      });
+      ledger.upsertUnit(0, {
+        unitId: 'broken',
+        targetPath: 'crates/broken',
+        status: 'blocked',
+      });
+
+      ledger.upsertTask(0, {
+        taskId: 'core-t1',
+        unitId: 'core',
+        ownedPaths: ['crates/core/src/a.rs'],
+        dependsOn: [],
+        status: 'integrated',
+        integratedCommit: 'c'.repeat(40),
+      });
+      ledger.upsertTask(0, {
+        taskId: 'fts5-t1',
+        unitId: 'fts5',
+        ownedPaths: ['crates/fts5/src/a.rs'],
+        dependsOn: [],
+        status: 'integrated',
+        integratedCommit: 'c'.repeat(40),
+      });
+      ledger.upsertTask(0, {
+        taskId: 'fts5-t2',
+        unitId: 'fts5',
+        ownedPaths: ['crates/fts5/src/b.rs'],
+        dependsOn: [],
+        status: 'pending',
+      });
+      ledger.upsertTask(0, {
+        taskId: 'broken-t1',
+        unitId: 'broken',
+        ownedPaths: ['crates/broken/src/a.rs'],
+        dependsOn: [],
+        status: 'failed',
+      });
+
+      ledger.recordSafePoint(0, {
+        name: 'init',
+        generation: 0,
+        kind: 'stage',
+        commitOid: 'a'.repeat(40),
+        treeOid: 'b'.repeat(40),
+        unitCerts: [],
+        createdAt: '2026-12-08T00:01:00.000Z',
+      });
+      ledger.recordSafePoint(0, {
+        name: 'plan',
+        generation: 0,
+        kind: 'stage',
+        commitOid: 'a'.repeat(40),
+        treeOid: 'b'.repeat(40),
+        unitCerts: [],
+        createdAt: '2026-12-08T00:02:00.000Z',
+      });
+      ledger.recordSafePoint(0, {
+        name: 'skeleton',
+        generation: 0,
+        kind: 'stage',
+        commitOid: 'a'.repeat(40),
+        treeOid: 'b'.repeat(40),
+        unitCerts: [],
+        createdAt: '2026-12-08T00:03:00.000Z',
+      });
+      ledger.recordSafePoint(0, {
+        name: 'cut-1',
+        generation: 0,
+        kind: 'cut',
+        commitOid: 'c'.repeat(40),
+        treeOid: 'b'.repeat(40),
+        unitCerts: [certCore],
+        createdAt: '2026-12-08T01:00:00.000Z',
+      });
+
+      ledger.recordInvocation({
+        id: 'inv-gen0-1',
+        generation: 0,
+        stage: 1,
+        role: 'architect',
+        model: 'claude-opus-5.5',
+        attempt: 1,
+        inputTokens: 10_000,
+        cachedTokens: 8_000,
+        outputTokens: 2_000,
+        costUsd: 0.42,
+        durationMs: 1_500,
+        transportRetries: 0,
+        status: 'ok',
+      });
+      ledger.recordInvocation({
+        id: 'inv-gen0-2',
+        generation: 0,
+        stage: 3,
+        role: 'implementer',
+        taskId: 'core-t1',
+        unitId: 'core',
+        model: 'claude-sonnet-5.5',
+        attempt: 1,
+        inputTokens: 20_000,
+        cachedTokens: 19_000,
+        outputTokens: 3_000,
+        costUsd: 0.58,
+        durationMs: 2_500,
+        transportRetries: 0,
+        status: 'ok',
+      });
+
+      const createdAtMs = Date.parse(meta.createdAt);
+      const resumeClock = createdAtMs + 60_000;
+      const progress = new ProgressReporter({
+        projectName: 'sqlite-to-rust',
+        runId: 'run-hydrate-1',
+        now: () => resumeClock,
+        startedAt: createdAtMs - 5_000,
+      });
+
+      progress.setPlanSummary({
+        planHash: 'p'.repeat(64),
+        units: [
+          { id: 'core', name: 'Core Engine', targetPath: 'crates/core', sourceFiles: ['a.c'], dependsOn: [] },
+          { id: 'syntax', name: 'SQL Syntax', targetPath: 'crates/syntax', sourceFiles: ['s.c'], dependsOn: [] },
+          { id: 'fts5', name: 'FTS5 Engine', targetPath: 'crates/fts5', sourceFiles: ['f.c'], dependsOn: [] },
+          { id: 'broken', name: 'Broken Unit', targetPath: 'crates/broken', sourceFiles: ['x.c'], dependsOn: [] },
+        ],
+        tasks: [
+          {
+            id: 'core-t1', unitId: 'core', name: 'C1', description: 'C1', sourceFiles: ['a.c'],
+            symbolNames: [], ownedPaths: ['crates/core/src/a.rs'], dependsOn: [], difficulty: 'low', estimatedLines: 10, acceptanceCriteria: [],
+          },
+          {
+            id: 'fts5-t1', unitId: 'fts5', name: 'F1', description: 'F1', sourceFiles: ['f.c'],
+            symbolNames: [], ownedPaths: ['crates/fts5/src/a.rs'], dependsOn: [], difficulty: 'low', estimatedLines: 10, acceptanceCriteria: [],
+          },
+          {
+            id: 'fts5-t2', unitId: 'fts5', name: 'F2', description: 'F2', sourceFiles: ['f.c'],
+            symbolNames: [], ownedPaths: ['crates/fts5/src/b.rs'], dependsOn: [], difficulty: 'low', estimatedLines: 10, acceptanceCriteria: [],
+          },
+          {
+            id: 'broken-t1', unitId: 'broken', name: 'B1', description: 'B1', sourceFiles: ['x.c'],
+            symbolNames: [], ownedPaths: ['crates/broken/src/a.rs'], dependsOn: [], difficulty: 'low', estimatedLines: 10, acceptanceCriteria: [],
+          },
+        ],
+        effectiveParallelWidth: 2,
+        serializationRatio: 0.5,
+        createdAt: meta.createdAt,
+      });
+
+      // Hydrating twice must be idempotent (zero double-counting)
+      progress.hydrateFromLedger(ledger);
+      progress.hydrateFromLedger(ledger);
+
+      const hydrated = progress.getSnapshot();
+      expect(hydrated.startedAt).toBe(meta.createdAt);
+      expect(hydrated.wallTimeMs).toBe(60_000);
+      expect(hydrated.currentStage).toBe(3);
+      expect(hydrated.invocations).toBe(2);
+      expect(hydrated.inputTokens).toBe(30_000);
+      expect(hydrated.cachedTokens).toBe(27_000);
+      expect(hydrated.outputTokens).toBe(5_000);
+      expect(hydrated.cacheHitRate).toBe(0.9);
+      expect(hydrated.costUsd).toBe(1);
+      expect(hydrated.safePoints.map((sp) => sp.name)).toEqual(['init', 'plan', 'skeleton', 'cut-1']);
+      expect(hydrated.safePoints[0]?.recordedAt).toBe('2026-12-08T00:01:00.000Z');
+      expect(hydrated.unitsCertified).toBe(1);
+      expect(hydrated.unitsProvisional).toBe(1);
+      expect(hydrated.units.find((u) => u.unitId === 'core')).toMatchObject({
+        name: 'Core Engine',
+        status: 'certified',
+        completedTasks: 1,
+        totalTasks: 1,
+      });
+      expect(hydrated.units.find((u) => u.unitId === 'syntax')?.status).toBe('provisional');
+      expect(hydrated.units.find((u) => u.unitId === 'fts5')).toMatchObject({
+        status: 'in-progress',
+        completedTasks: 1,
+        totalTasks: 2,
+      });
+      expect(hydrated.units.find((u) => u.unitId === 'broken')?.status).toBe('failed');
+      expect(hydrated.tasksCompleted).toBe(2);
+      expect(hydrated.tasksFailed).toBe(1);
+
+      // Post-resume invocation adds cleanly without double-counting
+      progress.recordInvocation({
+        inputTokens: 10_000,
+        cachedTokens: 9_000,
+        outputTokens: 1_000,
+        costUsd: 0.25,
+      });
+      const afterNew = progress.getSnapshot();
+      expect(afterNew.invocations).toBe(3);
+      expect(afterNew.inputTokens).toBe(40_000);
+      expect(afterNew.cachedTokens).toBe(36_000);
+      expect(afterNew.outputTokens).toBe(6_000);
+      expect(afterNew.costUsd).toBe(1.25);
+
+      // After rewind (bumpGeneration), spend is preserved while invalidated units/tasks reset
+      ledger.bumpGeneration('a'.repeat(40), 'rewind test', { preservedUnitCerts: [certCore] });
+      progress.hydrateFromLedger(ledger, { stage: 2 });
+      const afterRewind = progress.getSnapshot();
+      expect(afterRewind.currentStage).toBe(2);
+      expect(afterRewind.invocations).toBe(2); // matches authoritative ledger rows
+      expect(afterRewind.costUsd).toBe(1);
+      expect(afterRewind.unitsCertified).toBe(1);
+      expect(afterRewind.units.find((u) => u.unitId === 'syntax')?.status).toBe('pending');
+      expect(afterRewind.units.find((u) => u.unitId === 'fts5')?.status).toBe('pending');
+      expect(afterRewind.tasksCompleted).toBe(1);
+
+      // Standalone hydration without prior setPlanSummary still populates units/tasks and infers early stages
+      const standalone = new ProgressReporter({ projectName: 'standalone', runId: 'r2', now: () => resumeClock });
+      const earlyLedger = new RunLedger(join(dir, 'early.db'));
+      try {
+        earlyLedger.initRun({
+          runId: 'r2',
+          planHash: 'h'.repeat(64),
+          activeCommit: 'a'.repeat(40),
+          status: 'running',
+          generation: 0,
+        });
+        earlyLedger.recordSafePoint(0, {
+          name: 'init',
+          generation: 0,
+          kind: 'stage',
+          commitOid: 'a'.repeat(40),
+          treeOid: 'b'.repeat(40),
+          unitCerts: [],
+          createdAt: '2026-12-08T00:01:00.000Z',
+        });
+        standalone.hydrateFromLedger(earlyLedger);
+        expect(standalone.getSnapshot().currentStage).toBe(0);
+
+        earlyLedger.recordSafePoint(0, {
+          name: 'plan',
+          generation: 0,
+          kind: 'stage',
+          commitOid: 'a'.repeat(40),
+          treeOid: 'b'.repeat(40),
+          unitCerts: [],
+          createdAt: '2026-12-08T00:02:00.000Z',
+        });
+        standalone.hydrateFromLedger(earlyLedger);
+        expect(standalone.getSnapshot().currentStage).toBe(1);
+
+        earlyLedger.recordSafePoint(0, {
+          name: 'skeleton',
+          generation: 0,
+          kind: 'stage',
+          commitOid: 'a'.repeat(40),
+          treeOid: 'b'.repeat(40),
+          unitCerts: [],
+          createdAt: '2026-12-08T00:03:00.000Z',
+        });
+        standalone.hydrateFromLedger(earlyLedger);
+        expect(standalone.getSnapshot().currentStage).toBe(2);
+
+        earlyLedger.recordSafePoint(0, {
+          name: 'verified',
+          generation: 0,
+          kind: 'stage',
+          commitOid: 'a'.repeat(40),
+          treeOid: 'b'.repeat(40),
+          unitCerts: [],
+          createdAt: '2026-12-08T00:04:00.000Z',
+        });
+        standalone.hydrateFromLedger(earlyLedger);
+        expect(standalone.getSnapshot().currentStage).toBe(4);
+      } finally {
+        earlyLedger.close();
+      }
+    } finally {
+      ledger.close();
+    }
+  });
 });

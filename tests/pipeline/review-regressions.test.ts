@@ -1647,4 +1647,750 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(m1Attempt2SawCleanLib).toBe(true);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'wide')?.status).toBe('certified');
   });
+
+  it('Resumed task hydration snapshots onto fresh checkpointTreeOid so retry rollback never deletes newer sibling units', async () => {
+    const root = await makeTempDir('hydrate-fresh-checkpoint');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int a_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int b_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'hydrate-fresh-base-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/a.c', symbol: 'a_fn' },
+      { path: 'src/b.c', symbol: 'b_fn' },
+    ]);
+
+    // Run 1: unit `b` fails and pins its authoredTree BEFORE unit `a` finishes certifying onto integration
+    let bShouldFailBuild = true;
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-hydrate-fresh-base',
+      sourceIndexService,
+      backend: new MockAdapter(),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              json: {
+                status: 'completed',
+                summary: '2 parallel units',
+                outputFiles: [],
+                units: [
+                  { id: 'ua', name: 'Unit A', targetPath: 'crates/ua', sourceFiles: ['src/a.c'], dependsOn: [] },
+                  { id: 'ub', name: 'Unit B', targetPath: 'crates/ub', sourceFiles: ['src/b.c'], dependsOn: [] },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              },
+            };
+          }
+          if (req.role === 'implementer') {
+            const uid = req.unitId!;
+            const stem = uid === 'ua' ? 'a' : 'b';
+            if (uid === 'ua') {
+              await new Promise((r) => setTimeout(r, 80));
+            }
+            await writeTargetFile(req.cwd, `crates/${uid}/src/${stem}.rs`, `// ${uid.toUpperCase()}_RUN1\npub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+            return { json: { status: 'completed', summary: uid, taskId: req.taskId, implementedFiles: [`crates/${uid}/src/${stem}.rs`], testFiles: [`crates/${uid}/src/${stem}.rs`], dischargedPlaceholders: [] } };
+          }
+          if (req.role === 'auditor') {
+            const uid = req.unitId!;
+            const stem = uid === 'ua' ? 'a' : 'b';
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${stem}.rs`], checkedSymbols: [`${stem}_fn`] }, findings: [] } };
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+        },
+        async (execReq) => {
+          if (bShouldFailBuild && execReq.command.includes('mock-build -p ub')) {
+            return { exitCode: 1, stdout: '', stderr: 'simulated ub build failure', durationMs: 2, timedOut: false };
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    await expect(rt1.run({ until: 'verified' })).rejects.toThrow();
+
+    // Run 2 (resume): `ua` is already certified on integration; `ub` hydrates its stale pre-ua attempt tree.
+    // On attempt 1, `ub` submits a rejected apiChangeRequest triggering rollback to lastValidAttemptTreeOid.
+    // Attempt 2 MUST still see `crates/ua/src/a.rs` intact and succeed without pathViolation!
+    bShouldFailBuild = false;
+    let ubResumeAttempts = 0;
+    let ubAttempt2SawUaFile = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-hydrate-fresh-base',
+      sourceIndexService,
+      backend: new MockAdapter(),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'implementer' && req.unitId === 'ub') {
+          ubResumeAttempts += 1;
+          if (ubResumeAttempts === 1) {
+            return {
+              json: {
+                status: 'needs-review',
+                summary: 'invalid downstream api change request',
+                taskId: req.taskId,
+                implementedFiles: [],
+                testFiles: [],
+                dischargedPlaceholders: [],
+                apiChangeRequest: { targetUnit: 'ua', kind: 'additive', reason: 'not an ancestor', proposedApi: 'pub fn x()' },
+              },
+            };
+          }
+          ubAttempt2SawUaFile = await readFile(join(req.cwd, 'crates/ua/src/a.rs'), 'utf-8').then(() => true, () => false);
+          await writeTargetFile(req.cwd, 'crates/ub/src/b.rs', '// UB_FIXED\npub fn b_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+          return { json: { status: 'completed', summary: 'ub fixed', taskId: req.taskId, implementedFiles: ['crates/ub/src/b.rs'], testFiles: ['crates/ub/src/b.rs'], dischargedPlaceholders: [] } };
+        }
+        if (req.role === 'auditor') {
+          const uid = req.unitId!;
+          const stem = uid === 'ua' ? 'a' : 'b';
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${stem}.rs`], checkedSymbols: [`${stem}_fn`] }, findings: [] } };
+        }
+        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+      }),
+    });
+
+    const resumed = await rt2.resume({ until: 'verified' });
+    expect(resumed.status).toBe('completed');
+    expect(ubResumeAttempts).toBe(2);
+    expect(ubAttempt2SawUaFile).toBe(true);
+  });
+
+  it('Task-level audit bounds contested LLM findings at maxAuditRounds when deterministic gates pass and retires task-deferred debt once Unit Gate certifies', async () => {
+    const root = await makeTempDir('task-audit-bound-defer');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'task-audit-bound-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 4, maxAuditRounds: 1 },
+    });
+
+    let implCalls = 0;
+    let taskAuditCalls = 0;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-task-audit-bound',
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      backend: new MockAdapter(),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            json: {
+              status: 'completed',
+              summary: '1 unit',
+              outputFiles: [],
+              units: [
+                { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            },
+          };
+        }
+        if (req.role === 'implementer') {
+          implCalls += 1;
+          await writeTargetFile(req.cwd, 'crates/core/src/core.rs', `// att ${implCalls}\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+          return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+        }
+        if (req.role === 'auditor') {
+          if (req.taskId) {
+            taskAuditCalls += 1;
+            return {
+              json: {
+                status: 'completed',
+                summary: 'contested obscure edge case',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
+                findings: [
+                  {
+                    id: 'parity:crates/core/src/core.rs:obscure_edge',
+                    severity: 'critical',
+                    category: 'parity',
+                    message: 'Contested static edge case',
+                    filePath: 'crates/core/src/core.rs',
+                    ...(taskAuditCalls > 1 ? { causedByChange: 'crates/core/src/core.rs' } : {}),
+                  },
+                ],
+              },
+            };
+          }
+          // Unit gate passes
+          return { json: { status: 'completed', summary: 'unit ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
+        }
+        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+      }),
+    });
+
+    const res = await rt.run({ until: 'unit:core' });
+    expect(res.status).toBe('completed');
+    // Bounded at Sweep 1 + maxAuditRounds (1) = 2 attempts, NOT exhausting all 5 attempts!
+    expect(implCalls).toBe(2);
+    expect(taskAuditCalls).toBe(2);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const debt = ledger.listObligations({ unitId: 'core' }).filter((o) => o.kind === 'audit-debt');
+      expect(debt.length).toBeGreaterThanOrEqual(1);
+      // Clean Unit Gate certification discharges the task-deferred audit-debt so Stage 4 closure stays clean
+      expect(debt.every((o) => o.status === 'discharged')).toBe(true);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('Resume-time WIP health-check/repair handles both liveTip !== forkCommit and already-rebased broken liveTip === forkCommit without leaking temp wiring', async () => {
+    const runResumeCase = async (opts: {
+      readonly label: string;
+      readonly advanceTipBeforeResume: boolean;
+      readonly failRepair?: boolean;
+    }) => {
+      const root = await makeTempDir(`resume-wip-${opts.label}`);
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+      for (const f of ['a', 'b', 'c']) {
+        await writeFile(join(sourceDir, `src/${f}.c`), `int fn_${f}(int x) { return core_fn(x); }\n`);
+      }
+
+      const spec = parseMigrationSpec({
+        projectName: `resume-wip-${opts.label}`,
+        source: { path: sourceDir, language: 'c' },
+        target: {
+          outputPath: targetDir,
+          language: 'rust',
+          commands: {
+            build: 'mock-build',
+            test: 'mock-test',
+            unitBuild: 'mock-unit-build -p {unit}',
+            unitTest: 'mock-unit-test -p {unit}',
+          },
+        },
+        agents: { runtime: 'replay', concurrency: 1 },
+        pipeline: {
+          stateDir,
+          coalesceSmallTasks: false,
+          wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+          confinement: { enabled: false },
+        },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      });
+
+      const sourceIndexService = createFakeSourceIndex(sourceDir, [
+        { path: 'src/core.c', symbol: 'core_fn', lines: 50 },
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400, calls: ['core_fn'] },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400, calls: ['core_fn'] },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400, calls: ['core_fn'] },
+      ]);
+
+      // Run 1: certify `core`, complete spine + leaf `a` in `wide` (saving Wide-Unit WIP), then crash on leaf `b`!
+      const rt1 = new AamfRuntime(spec, {
+        runId: `run-rw-${opts.label}`,
+        backend: new MockAdapter(),
+        sourceIndexService,
+        sandbox: createMockSandbox(async (req) => {
+          if (req.role === 'architect') {
+            return {
+              json: {
+                status: 'completed',
+                summary: '2 units',
+                outputFiles: [],
+                units: [
+                  { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+                  { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: ['core'] },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              },
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.unitId === 'core') {
+              await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V1\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+            }
+            if (req.taskId === 'spine:wide') {
+              await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', '// PURE_UNWIRED_WIDE_ROOT\npub mod spine;\n');
+              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
+              return { json: { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/lib.rs', 'crates/wide/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] } };
+            }
+            if (req.prompt.includes('src/a.c')) {
+              await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_NEEDS_REPAIR\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return {
+                json: {
+                  status: 'completed',
+                  summary: 'leaf a',
+                  taskId: req.taskId,
+                  implementedFiles: ['crates/wide/src/a.rs'],
+                  testFiles: ['crates/wide/src/a.rs'],
+                  dischargedPlaceholders: [],
+                  wiringDelta: { modules: ['a'] },
+                },
+              };
+            }
+            // Crash on leaf b so wide stops with a durable WIP ref!
+            return { fail: 'simulated crash on leaf b' };
+          }
+          if (req.role === 'auditor') {
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+        }),
+      });
+      await expect(rt1.run({ until: 'unit:wide' })).rejects.toThrow();
+
+      // Inspect saved WIP and optionally advance integration tip (core -> v2) to test liveTip !== forkCommit!
+      const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: `run-rw-${opts.label}` });
+      const ledger = new RunLedger(join(stateDir, 'run.db'));
+      const runMeta = ledger.getRunMeta()!;
+      const savedWipBefore = await gitRepo.loadUnitWip('wide', { generation: runMeta.generation, planHash: runMeta.planHash });
+      expect(savedWipBefore).toBeDefined();
+      const origForkCommit = savedWipBefore!.state.forkCommit;
+
+      let advancedTipCommit = origForkCommit;
+      if (opts.advanceTipBeforeResume) {
+        const gitDir = await gitRepo.getGitDir();
+        const pool = new WorktreePool({ gitDir, stateDir, runId: `run-rw-${opts.label}` });
+        const tip = await gitRepo.getTipCommit();
+        const l = await pool.acquire(tip);
+        await writeTargetFile(l.path, 'crates/core/src/core.rs', '// CORE_V2_ON_INTEGRATION\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+        const nextTree = await gitRepo.writeTreeFromDir(l.path, createLanguageExcludeMatcher(resolveTargetLanguagePack('rust')));
+        await l.release();
+        const promoted = await gitRepo.promote(ledger, {
+          generation: runMeta.generation,
+          planHash: runMeta.planHash,
+          kind: 'api-evolution',
+          unitId: 'core',
+          expectedParentCommit: tip,
+          resultTreeOid: nextTree,
+        });
+        await gitRepo.updateUnitRef('core', promoted.commitOid, 2);
+        advancedTipCommit = promoted.commitOid;
+      }
+      ledger.close();
+
+      // Run 2 (resume): wide WIP fails build until repaired; inspect saved WIP right after repair (before Step B leaf b runs)!
+      let repairResolverCalls = 0;
+      let repairSawTempWiring = false;
+      let repairSawChangelog = false;
+      let wipAfterRepairLib = '';
+      let wipAfterRepairLeafA = '';
+      let wipAfterRepairForkCommit = '';
+
+      const rt2 = new AamfRuntime(spec, {
+        runId: `run-rw-${opts.label}`,
+        backend: new MockAdapter(),
+        sourceIndexService,
+        sandbox: createMockSandbox(
+          async (req) => {
+            if (req.role === 'resolver') {
+              repairResolverCalls += 1;
+              const libContent = await readFile(join(req.cwd, 'crates/wide/src/lib.rs'), 'utf-8').catch(() => '');
+              if (libContent.includes('pub mod a;')) repairSawTempWiring = true;
+              if (req.prompt.includes('CORE_V2_ON_INTEGRATION')) repairSawChangelog = true;
+              if (opts.failRepair) {
+                return { json: { status: 'completed', summary: 'unfixed', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
+              }
+              await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_REPAIRED\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'repaired a', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/a.rs'] } };
+            }
+            if (req.role === 'implementer') {
+              // Capture the persisted unit-wip BEFORE leaf b merges so we prove zero temp-wiring leakage!
+              if (!wipAfterRepairLib && req.prompt.includes('src/b.c')) {
+                const wipNow = await gitRepo.loadUnitWip('wide', { generation: runMeta.generation, planHash: runMeta.planHash });
+                if (wipNow) {
+                  const entries = await gitRepo.readTreeEntries(wipNow.treeOid);
+                  wipAfterRepairLib = await gitRepo.readBlob(entries.get('crates/wide/src/lib.rs')!.oid);
+                  wipAfterRepairLeafA = await gitRepo.readBlob(entries.get('crates/wide/src/a.rs')!.oid);
+                  wipAfterRepairForkCommit = wipNow.state.forkCommit;
+                }
+              }
+              if (req.taskId === 'integrate:wide') {
+                return { json: { status: 'completed', summary: 'integrated', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] } };
+              }
+              const stem = req.prompt.includes('src/b.c') ? 'b' : 'c';
+              const rel = `crates/wide/src/${stem}.rs`;
+              await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+              return { json: { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] } };
+            }
+            if (req.role === 'auditor') {
+              return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c'] }, findings: [] } };
+            }
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+          },
+          async (req) => {
+            if (req.command.includes('mock-unit-build -p wide')) {
+              const libRs = await readFile(join(req.cwd, 'crates/wide/src/lib.rs'), 'utf-8').catch(() => '');
+              const aRs = await readFile(join(req.cwd, 'crates/wide/src/a.rs'), 'utf-8').catch(() => '');
+              if (aRs.includes('LEAF_A_NEEDS_REPAIR')) {
+                if (!libRs.includes('pub mod a;')) {
+                  return { exitCode: 1, stdout: '', stderr: 'missing temp wiring for a', durationMs: 1, timedOut: false };
+                }
+                return { exitCode: 1, stdout: '', stderr: 'error[E0308]: leaf a broken against upstream', durationMs: 1, timedOut: false };
+              }
+            }
+            return undefined;
+          },
+        ),
+      });
+
+      if (opts.failRepair) {
+        await expect(rt2.resume({ until: 'unit:wide' })).rejects.toThrow(/WIP health repair failed/);
+        const wipStillOld = await gitRepo.loadUnitWip('wide', { generation: runMeta.generation, planHash: runMeta.planHash });
+        return {
+          repairResolverCalls,
+          wipForkAfterFail: wipStillOld!.state.forkCommit,
+          origForkCommit,
+          advancedTipCommit,
+        };
+      }
+
+      const res2 = await rt2.resume({ until: 'unit:wide' });
+      expect(res2.status).toBe('completed');
+      return {
+        repairResolverCalls,
+        repairSawTempWiring,
+        repairSawChangelog,
+        wipAfterRepairLib,
+        wipAfterRepairLeafA,
+        wipAfterRepairForkCommit,
+        origForkCommit,
+        advancedTipCommit,
+      };
+    };
+
+    // Case 1: liveTip !== forkCommit (upstream evolved while paused)
+    const rebasedRepair = await runResumeCase({ label: 'tip-advanced', advanceTipBeforeResume: true });
+    expect(rebasedRepair.repairResolverCalls).toBe(1);
+    expect(rebasedRepair.repairSawTempWiring).toBe(true);
+    expect(rebasedRepair.repairSawChangelog).toBe(true);
+    expect(rebasedRepair.wipAfterRepairForkCommit).toBe(rebasedRepair.advancedTipCommit);
+    expect(rebasedRepair.wipAfterRepairLeafA).toContain('LEAF_A_REPAIRED');
+    // Zero temp-wiring leakage into persisted unit-wip!
+    expect(rebasedRepair.wipAfterRepairLib).toBe('// PURE_UNWIRED_WIDE_ROOT\npub mod spine;\n');
+
+    // Case 2: already-rebased broken WIP (liveTip === forkCommit)
+    const sameTipRepair = await runResumeCase({ label: 'same-tip', advanceTipBeforeResume: false });
+    expect(sameTipRepair.repairResolverCalls).toBe(1);
+    expect(sameTipRepair.repairSawTempWiring).toBe(true);
+    expect(sameTipRepair.wipAfterRepairLeafA).toContain('LEAF_A_REPAIRED');
+    expect(sameTipRepair.wipAfterRepairLib).toBe('// PURE_UNWIRED_WIDE_ROOT\npub mod spine;\n');
+
+    // Case 3: fail-closed when repair exhausts 2 rounds (unit-wip forkCommit is NOT advanced!)
+    const failedRepair = await runResumeCase({ label: 'fail-closed', advanceTipBeforeResume: true, failRepair: true });
+    expect(failedRepair.repairResolverCalls).toBe(2);
+    expect(failedRepair.wipForkAfterFail).toBe(failedRepair.origForkCommit);
+  });
+
+  it('rebasedOnAuditorRequest preserves multi-attempt candidate edits, keeps pre-task checkpointTreeOid, forwards changelogDiff, does not burn attempt/audit budget, and surfaces rejected auditor apiChangeRequest', async () => {
+    const root = await makeTempDir('auditor-rebase-preserve');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/app.c'), 'int app_fn(int x) { return core_fn(x); }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'auditor-rebase-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      // Tight budget (maxTaskRetries: 1 => maxAttempts = 2) so burning an attempt on auditor apiChangeRequest would fail!
+      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 1, maxAuditRounds: 1 },
+    });
+
+    let appImplCalls = 0;
+    let appTaskAuditCalls = 0;
+    let attempt3SawPriorFiles = false;
+    let attempt3SawChangelog = false;
+    let attempt3SawPriorSection = false;
+    let attempt4SawRejectedNote = false;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-auditor-preserve',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/core.c', symbol: 'core_fn', lines: 40 },
+        { path: 'src/app.c', symbol: 'app_fn', lines: 40, calls: ['core_fn'] },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              json: {
+                status: 'completed',
+                summary: '2 units',
+                outputFiles: [],
+                units: [
+                  { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+                  { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core'] },
+                ],
+                patterns: '# Patterns',
+                boundaryContracts: [],
+                ownershipSketch: {},
+                risks: [],
+              },
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.unitId === 'core') {
+              await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+            }
+            appImplCalls += 1;
+            if (appImplCalls === 1) {
+              // Attempt 1 writes helper.rs + app.rs and fails build -> establishes multi-attempt edits
+              await writeTargetFile(req.cwd, 'crates/app/src/helper.rs', '// PRESERVED_HELPER_V1\npub fn h() -> i32 { 1 }\n');
+              await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// BUILD_FAIL_ATT1\npub fn app_fn(x: i32) -> i32 { x }\n');
+              return { json: { status: 'completed', summary: 'att1', taskId: req.taskId, implementedFiles: ['crates/app/src/helper.rs', 'crates/app/src/app.rs'], testFiles: [], dischargedPlaceholders: [] } };
+            }
+            if (appImplCalls === 2) {
+              // Attempt 2 fixes build (leaves helper.rs untouched); passes build, fails audit with merged apiChangeRequest on core!
+              await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// ATT2_NEEDS_CORE_EXT\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'att2', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
+            }
+            if (appImplCalls === 3) {
+              // Attempt 3 MUST still have helper.rs + app.rs materialized, receive core's changelogDiff, and NOT be out of budget!
+              const helperTxt = await readFile(join(req.cwd, 'crates/app/src/helper.rs'), 'utf-8').catch(() => '');
+              const appTxt = await readFile(join(req.cwd, 'crates/app/src/app.rs'), 'utf-8').catch(() => '');
+              const coreTxt = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+              if (helperTxt.includes('PRESERVED_HELPER_V1') && appTxt.includes('ATT2_NEEDS_CORE_EXT') && coreTxt.includes('core_ext')) {
+                attempt3SawPriorFiles = true;
+              }
+              if (req.prompt.includes('core_ext')) attempt3SawChangelog = true;
+              if (req.prompt.includes('Prior Attempt Materialized')) attempt3SawPriorSection = true;
+              // Modify app.rs ONLY — helper.rs must STILL be in final merged tree (proves checkpointTreeOid stayed pre-task base!)
+              await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// ATT3_USES_CORE_EXT\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { json: { status: 'completed', summary: 'att3', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
+            }
+            return { json: { status: 'completed', summary: 'extra', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] } };
+          }
+          if (req.role === 'resolver' && req.unitId === 'core') {
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\npub fn core_ext() -> i32 { 42 }\n#[test] fn t() {}\n');
+            return { json: { status: 'completed', summary: 'added core_ext', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] } };
+          }
+          if (req.role === 'auditor') {
+            if (req.unitId === 'app' && req.taskId) {
+              appTaskAuditCalls += 1;
+              if (appTaskAuditCalls === 1) {
+                return {
+                  json: {
+                    status: 'completed',
+                    summary: 'needs core_ext',
+                    outputFiles: [],
+                    passed: false,
+                    coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
+                    findings: [{ id: 'parity:app:needs-core-ext', severity: 'major', category: 'parity', message: 'Use core_ext', filePath: 'crates/app/src/app.rs' }],
+                    apiChangeRequest: {
+                      targetUnit: 'core',
+                      kind: 'additive',
+                      reason: 'app needs core_ext',
+                      proposedApi: 'pub fn core_ext() -> i32',
+                    },
+                  },
+                };
+              }
+              // Second task-audit passes (proving taskAuditFailures wasn't incremented and re-audit saw clean diff!)
+              return {
+                json: {
+                  status: 'completed',
+                  summary: 'resolved',
+                  outputFiles: [],
+                  passed: true,
+                  coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
+                  findings: [],
+                },
+              };
+            }
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] } };
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+        },
+        async (req) => {
+          if (req.command.includes('mock-build -p app')) {
+            const appTxt = await readFile(join(req.cwd, 'crates/app/src/app.rs'), 'utf-8').catch(() => '');
+            if (appTxt.includes('BUILD_FAIL_ATT1')) {
+              return { exitCode: 1, stdout: '', stderr: 'compile error on attempt 1', durationMs: 1, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:app' });
+    expect(res.status).toBe('completed');
+    expect(appImplCalls).toBe(3);
+    expect(appTaskAuditCalls).toBe(2);
+    expect(attempt3SawPriorFiles).toBe(true);
+    expect(attempt3SawChangelog).toBe(true);
+    expect(attempt3SawPriorSection).toBe(true);
+    const appCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'app');
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-auditor-preserve' });
+    const appEntries = await gitRepo.readTreeEntries(appCert!.treeOid);
+    // helper.rs from attempt 1 MUST be present in the merged tree!
+    expect(appEntries.has('crates/app/src/helper.rs')).toBe(true);
+    expect(await gitRepo.readBlob(appEntries.get('crates/app/src/helper.rs')!.oid)).toContain('PRESERVED_HELPER_V1');
+    expect(await gitRepo.readBlob(appEntries.get('crates/app/src/app.rs')!.oid)).toContain('ATT3_USES_CORE_EXT');
+
+    // Now also verify rejected auditor apiChangeRequest surfaces rejection reason in implementer diagnostics!
+    const rejRoot = await makeTempDir('auditor-rebase-rejected');
+    const rejTarget = join(rejRoot, 'target');
+    const rejState = join(rejRoot, 'state');
+    const rejSpec = parseMigrationSpec({
+      ...spec,
+      target: { ...spec.target, outputPath: rejTarget },
+      pipeline: { ...spec.pipeline, stateDir: rejState },
+      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 2, maxAuditRounds: 2 },
+    });
+    let rejAppImplCalls = 0;
+    let rejAppAuditCalls = 0;
+    const rtRej = new AamfRuntime(rejSpec, {
+      runId: 'run-auditor-rejected',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/core.c', symbol: 'core_fn', lines: 40 },
+        { path: 'src/app.c', symbol: 'app_fn', lines: 40, calls: ['core_fn'] },
+      ]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            json: {
+              status: 'completed',
+              summary: '2 units',
+              outputFiles: [],
+              units: [
+                { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+                { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core'] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            },
+          };
+        }
+        if (req.role === 'implementer') {
+          if (req.unitId === 'core') {
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+          }
+          rejAppImplCalls += 1;
+          if (rejAppImplCalls === 2 && req.prompt.includes('Auditor API change request for "nonexistent" rejected')) {
+            attempt4SawRejectedNote = true;
+          }
+          await writeTargetFile(req.cwd, 'crates/app/src/app.rs', `// ATT_${rejAppImplCalls}\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+          return { json: { status: 'completed', summary: 'app', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
+        }
+        if (req.role === 'auditor') {
+          if (req.unitId === 'app' && req.taskId) {
+            rejAppAuditCalls += 1;
+            if (rejAppAuditCalls === 1) {
+              return {
+                json: {
+                  status: 'completed',
+                  summary: 'wants bogus unit',
+                  outputFiles: [],
+                  passed: false,
+                  coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
+                  findings: [{ id: 'parity:app:fix-locally', severity: 'major', category: 'parity', message: 'Fix locally', filePath: 'crates/app/src/app.rs' }],
+                  apiChangeRequest: {
+                    targetUnit: 'nonexistent',
+                    kind: 'additive',
+                    reason: 'bogus target unit',
+                    proposedApi: 'fn nope()',
+                  },
+                },
+              };
+            }
+          }
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] } };
+        }
+        return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
+      }),
+    });
+    const rejRes = await rtRej.run({ until: 'unit:app' });
+    expect(rejRes.status).toBe('completed');
+    expect(attempt4SawRejectedNote).toBe(true);
+  });
+
+  it('applyDeclarativeWiring logs idempotent duplicate-export skips at debug and genuine malformed entries at warn', async () => {
+    const dir = await makeTempDir('barrel-warn-level');
+    await mkdir(join(dir, 'crates/demo/src'), { recursive: true });
+    await writeFile(
+      join(dir, 'crates/demo/src/lib.rs'),
+      'pub mod a;\npub use a::ExistingSym;\n',
+      'utf-8',
+    );
+
+    const debugMsgs: string[] = [];
+    const warnMsgs: string[] = [];
+    const spyLogger = {
+      debug: (msg: string) => debugMsgs.push(msg),
+      info: () => undefined,
+      warn: (msg: string) => warnMsgs.push(msg),
+      error: () => undefined,
+    } as unknown as import('../../src/logging/logger.js').Logger;
+
+    await applyDeclarativeWiring(
+      dir,
+      {
+        modules: ['a'],
+        exports: [
+          'a::ExistingSym', // already bound -> debug
+          'a::self', // already declared -> debug
+          'a::{unclosed', // genuine malformed syntax -> warn
+        ],
+      },
+      { added: [], modified: [], deleted: [] },
+      resolveTargetLanguagePack('rust'),
+      'crates/demo',
+      spyLogger,
+    );
+
+    expect(debugMsgs.some((m) => m.includes('"ExistingSym"') && /already bound/i.test(m))).toBe(true);
+    expect(debugMsgs.some((m) => m.includes('"a"') && /already declared/i.test(m))).toBe(true);
+    expect(warnMsgs.some((m) => m.includes('malformed Rust use tree'))).toBe(true);
+    expect(warnMsgs.some((m) => /already (?:bound|declared|exported)/i.test(m))).toBe(false);
+  });
 });

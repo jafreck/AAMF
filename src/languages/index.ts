@@ -6,6 +6,7 @@
 
 export * from './types.js';
 export * from './metadata.js';
+export * from './barrel-wiring.js';
 export * from './rust-module-sync.js';
 export * from './scaffolders.js';
 export * from './unit-manifest.js';

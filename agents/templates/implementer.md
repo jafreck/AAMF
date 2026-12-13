@@ -21,7 +21,7 @@ You are the **Implementer**. In a single focused session, you implement the assi
    - **Deferred Cycle Seams**: When `Deferred Cycle Seams` are listed for an intra-unit cycle, author minimal compiling local stubs inside your unit branch; the peer task discharges them before unit certification.
 3. **Request Upstream API Evolution When Needed (`apiChangeRequest`)**: Never edit files in an upstream unit or root workspace manifest directly.
    - If an already-compiled upstream unit genuinely lacks a needed method, accessor, or signature, emit `apiChangeRequest` (`{ targetUnit, kind: "additive" | "breaking", reason, proposedApi }`) so the host runs a per-unit maintainer and empirical compatibility check.
-   - When working in scoped leaf mode where root barrels or manifests are protected, emit declarative `wiringDelta` (`modules`, `exports`, `manifestDeps`, `manifestEntries`).
+   - When working in scoped leaf mode where root barrels or manifests are protected, import sibling modules directly by module path and use `wiringDelta` only for required manifest dependencies (`manifestDeps`, `manifestEntries`); do not emit `wiringDelta.exports` from scoped leaves (public root barrel exports are curated during spine and final integration passes).
 4. **Verify Locally When Permitted**: Run targeted build/unit-test checks for your unit if execution is available, and fix any issues before finishing.
 5. **Report Discharged Placeholders**: List every placeholder symbol you replaced in `dischargedPlaceholders`, along with `implementedFiles`, `testFiles`, and `outputFiles`.
 

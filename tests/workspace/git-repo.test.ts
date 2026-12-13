@@ -429,4 +429,93 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       ledger.close();
     }
   });
+
+  it('persists generation-scoped unit WIP refs with injective encoding, CAS fencing, and rewind cleanup', async () => {
+    const dir = await makeTempDir('unit-wip-refs');
+    const targetRoot = join(dir, 'target');
+    const stateDir = join(dir, 'state');
+    const workDir = join(dir, 'work');
+    await mkdir(workDir, { recursive: true });
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const repo = new GitWorkspaceRepo({
+        targetRoot,
+        stateDir,
+        runId: 'run-wip',
+      });
+      const init = await repo.initIntegration({ planHash: 'plan-wip' });
+      ledger.initRun({ runId: 'run-wip', planHash: 'plan-wip', activeCommit: init.commitOid });
+      await repo.recordSafePoint(ledger, {
+        generation: 0,
+        name: 'sp-init',
+        kind: 'stage',
+        commitOid: init.commitOid,
+        treeOid: init.treeOid,
+        unitCerts: [],
+      });
+
+      // Injective ref encoding: unit IDs that sanitize identically must not collide
+      expect(repo.unitWipRef('a/b', 0)).not.toBe(repo.unitWipRef('a_b', 0));
+      expect(repo.unitWipRef('a/b', 0)).not.toBe(repo.unitWipRef('a/b', 1));
+
+      await writeFile(join(workDir, 'mod1.rs'), 'pub fn m1() -> i32 { 1 }\n');
+      const wipTree1 = await repo.writeTreeFromDir(workDir);
+
+      const saved1 = await repo.saveUnitWip({
+        treeOid: wipTree1,
+        expectedOldCommit: '',
+        state: {
+          version: 1,
+          runId: 'run-wip',
+          generation: 0,
+          planHash: 'plan-wip',
+          unitId: 'a/b',
+          mode: 'stateful-unit-branch',
+          forkCommit: init.commitOid,
+          forkTreeOid: init.treeOid,
+          completedTaskIds: ['t01'],
+          spineDone: false,
+          integrateDone: false,
+          wiringDeltas: [],
+          dischargedObligationIds: ['ob-1'],
+          updatedAt: new Date().toISOString(),
+        },
+      });
+
+      const loaded1 = await repo.loadUnitWip('a/b', { generation: 0, planHash: 'plan-wip' });
+      expect(loaded1?.commitOid).toBe(saved1.commitOid);
+      expect(loaded1?.treeOid).toBe(wipTree1);
+      expect(loaded1?.state.completedTaskIds).toEqual(['t01']);
+
+      // Wrong generation or planHash fails safe to undefined
+      expect(await repo.loadUnitWip('a/b', { generation: 1, planHash: 'plan-wip' })).toBeUndefined();
+      expect(await repo.loadUnitWip('a/b', { generation: 0, planHash: 'other-plan' })).toBeUndefined();
+
+      // Stale CAS expectedOldCommit is rejected with CasConflictError
+      await expect(
+        repo.saveUnitWip({
+          treeOid: wipTree1,
+          expectedOldCommit: '',
+          state: { ...saved1.state, completedTaskIds: ['t01', 't02'] },
+        }),
+      ).rejects.toThrow(CasConflictError);
+
+      // clearUnitWip removes single ref; rewindToSafePoint cleans all remaining WIP refs
+      await repo.clearUnitWip('a/b', 0, saved1.commitOid);
+      expect(await repo.getRef(repo.unitWipRef('a/b', 0))).toBeUndefined();
+
+      await repo.saveUnitWip({
+        treeOid: wipTree1,
+        expectedOldCommit: '',
+        state: { ...saved1.state, unitId: 'a_b' },
+      });
+      expect(await repo.getRef(repo.unitWipRef('a_b', 0))).toBeDefined();
+
+      await repo.rewindToSafePoint(ledger, 'sp-init');
+      expect(await repo.getRef(repo.unitWipRef('a_b', 0))).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+  });
 });

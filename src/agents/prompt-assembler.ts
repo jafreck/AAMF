@@ -175,10 +175,10 @@ function compileLanguageHintsSection(spec: MigrationSpec, pack: LanguagePackMeta
   lines.push(`- **Source Extension**: \`${pack.sourceExtension}\``);
 
   if (pack.manifestNames.length > 0) {
-    lines.push(`- **Root Workspace Manifests** (protected outside your unit's writable path; use \`wiringDelta\` when not directly writable): ${pack.manifestNames.map((m) => `\`${m}\``).join(', ')}`);
+    lines.push(`- **Root Workspace Manifests** (protected outside your unit's writable path; use \`wiringDelta.manifestDeps\` when not directly writable): ${pack.manifestNames.map((m) => `\`${m}\``).join(', ')}`);
   }
   if (pack.unitRootBarrels.length > 0) {
-    lines.push(`- **Unit Root Barrels** (writable on stateful unit branches; use \`wiringDelta\` in scoped leaf mode): ${pack.unitRootBarrels.map((b) => `\`${b}\``).join(', ')}`);
+    lines.push(`- **Unit Root Barrels** (writable on stateful unit branches and spine/integration passes; protected in scoped leaf mode — import sibling modules directly and do not emit \`wiringDelta.exports\` from scoped leaves): ${pack.unitRootBarrels.map((b) => `\`${b}\``).join(', ')}`);
   }
 
   const hints = pack.promptHints;

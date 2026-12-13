@@ -29,7 +29,8 @@ import {
   RunLedger,
   WorktreePool,
 } from '../../src/workspace/index.js';
-import { AamfRuntime } from '../../src/pipeline/index.js';
+import { resolveTargetLanguagePack } from '../../src/languages/index.js';
+import { AamfRuntime, sanitizeStepBLeafWiringDelta } from '../../src/pipeline/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'v31-stage3');
 const createdDirs: string[] = [];
@@ -1194,5 +1195,1865 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(reauditChecks[0]?.passed).toBe(false);
     expect(reauditChecks[1]?.passed).toBe(true);
     expect(reauditChecks[1]?.findings).toEqual([]);
+  });
+
+  it('resumes an unpublished stateful unit from its Git WIP ref without re-running or re-auditing previously passed tasks', async () => {
+    const root = await makeTempDir('wip-stateful-resume');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    // Two independent source files in one unit -> 2 tasks in stateful-unit-branch mode
+    await writeFile(join(sourceDir, 'src/part_a.c'), 'int fn_a(int x) { return x + 1; }\n'.repeat(20));
+    await writeFile(join(sourceDir, 'src/part_b.c'), 'int fn_b(int x) { return x + 2; }\n'.repeat(20));
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-stateful',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
+      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 3 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/part_a.c', symbol: 'fn_a' },
+      { path: 'src/part_b.c', symbol: 'fn_b' },
+    ]);
+
+    const run1Executed: string[] = [];
+    let firstTaskId = '';
+    let firstTaskAuditFails = 1;
+    let crashSecondTask = true;
+
+    const makeAgentHandler = (executedLog: string[], onSecondTaskDisk?: (hasFirstFile: boolean) => void) =>
+      async (req: MockReq): Promise<Record<string, unknown>> => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'one unit with two tasks',
+            outputFiles: [],
+            units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/part_a.c', 'src/part_b.c'], dependsOn: [] }],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          const tid = req.taskId!;
+          executedLog.push(`impl:${tid}:a${req.attempt}`);
+          if (!firstTaskId) firstTaskId = tid;
+          if (tid === firstTaskId) {
+            await writeTargetFile(req.cwd, 'crates/core/src/part_a.rs', `pub fn fn_a(x: i32) -> i32 { x + 1 } // attempt ${req.attempt}\n#[test] fn ta() {}\n`);
+            return { status: 'completed', summary: 'a', taskId: tid, implementedFiles: ['crates/core/src/part_a.rs'], testFiles: ['crates/core/src/part_a.rs'], dischargedPlaceholders: [] };
+          }
+          // Second task: check first task's file is already materialized on disk
+          if (onSecondTaskDisk) {
+            const firstContent = await readFile(join(req.cwd, 'crates/core/src/part_a.rs'), 'utf-8').catch(() => '');
+            onSecondTaskDisk(firstContent.includes('// attempt 2'));
+          }
+          if (crashSecondTask) {
+            throw new Error('simulated crash during second task');
+          }
+          await writeTargetFile(req.cwd, 'crates/core/src/part_b.rs', 'pub fn fn_b(x: i32) -> i32 { x + 2 }\n#[test] fn tb() {}\n');
+          return { status: 'completed', summary: 'b', taskId: tid, implementedFiles: ['crates/core/src/part_b.rs'], testFiles: ['crates/core/src/part_b.rs'], dischargedPlaceholders: [] };
+        }
+        if (req.role === 'auditor') {
+          if (req.taskId) {
+            executedLog.push(`audit:${req.taskId}:a${req.attempt}`);
+            if (req.taskId === firstTaskId && firstTaskAuditFails > 0) {
+              firstTaskAuditFails -= 1;
+              return {
+                status: 'completed',
+                summary: 'audit fail attempt 1',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/core/src/part_a.rs'], checkedSymbols: ['fn_a'] },
+                findings: [{ id: 'f:a:1', severity: 'major', category: 'parity', message: 'fix part_a', filePath: 'crates/core/src/part_a.rs' }],
+              };
+            }
+          }
+          return {
+            status: 'completed',
+            summary: 'ok',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['crates/core/src/part_a.rs', 'crates/core/src/part_b.rs'], checkedSymbols: ['fn_a', 'fn_b'] },
+            findings: [],
+          };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      };
+
+    // Run 1: t01 fails audit attempt 1, passes attempt 2 (saved to WIP), then t02 crashes!
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-stateful',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeAgentHandler(run1Executed)),
+    });
+    await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/simulated crash/);
+
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-stateful' });
+    expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeDefined();
+    expect(await gitRepo.getRef(gitRepo.attemptRef(firstTaskId))).toBeUndefined();
+
+    // Run 2 (resume): t01 MUST be skipped completely (no re-impl, no re-audit, no failed attempt resurrection!)
+    crashSecondTask = false;
+    const run2Executed: string[] = [];
+    let secondTaskSawVerifiedFirstFile = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-wip-stateful',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeAgentHandler(run2Executed, (has) => { secondTaskSawVerifiedFirstFile = has; })),
+    });
+    const resumed = await rt2.resume({ until: 'unit:core' });
+    expect(resumed.status).toBe('completed');
+    expect(secondTaskSawVerifiedFirstFile).toBe(true);
+    expect(run2Executed.filter((e) => e.includes(firstTaskId))).toEqual([]);
+    // WIP ref is cleaned up after unit publication
+    expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeUndefined();
+  });
+
+  it('resumes Wide-Unit Mode from Git WIP ref skipping spine and completed leaves while preserving merge-ordered wiringDeltas', async () => {
+    const root = await makeTempDir('wip-wide-resume');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    for (const name of ['op_a', 'op_b', 'op_c']) {
+      await writeFile(join(sourceDir, `src/${name}.c`), `int ${name}(int x) { return x + 1; }\n`.repeat(15));
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-wide',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/op_a.c', symbol: 'op_a', lines: 400 },
+      { path: 'src/op_b.c', symbol: 'op_b', lines: 400 },
+      { path: 'src/op_c.c', symbol: 'op_c', lines: 400 },
+    ]);
+
+    let completedLeaf1Id = '';
+    let crashSecondLeaf = true;
+    const run2Tasks: string[] = [];
+    let integrateSawLeaf1Wiring = false;
+
+    const makeWideHandler = (recordRun2: boolean) => async (req: MockReq): Promise<Record<string, unknown>> => {
+      if (req.role === 'architect') {
+        return {
+          status: 'completed',
+          summary: 'wide unit',
+          outputFiles: [],
+          units: [{ id: 'vm', name: 'VM', targetPath: 'crates/vm', sourceFiles: ['src/op_a.c', 'src/op_b.c', 'src/op_c.c'], dependsOn: [] }],
+          patterns: '# Patterns',
+          boundaryContracts: [],
+          ownershipSketch: {},
+          risks: [],
+        };
+      }
+      if (req.role === 'implementer') {
+        const tid = req.taskId!;
+        if (recordRun2) run2Tasks.push(tid);
+        if (tid === 'spine:vm') {
+          await writeTargetFile(req.cwd, 'crates/vm/src/lib.rs', 'pub struct VmState;\n');
+          return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/vm/src/lib.rs'], testFiles: [], dischargedPlaceholders: [] };
+        }
+        if (tid === 'integrate:vm') {
+          const libRs = await readFile(join(req.cwd, 'crates/vm/src/lib.rs'), 'utf-8').catch(() => '');
+          integrateSawLeaf1Wiring = /pub mod op_[abc];/.test(libRs);
+          return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+        }
+        const stem = req.prompt.includes('src/op_a.c')
+          ? 'op_a'
+          : req.prompt.includes('src/op_b.c')
+            ? 'op_b'
+            : 'op_c';
+        const rel = `crates/vm/src/${stem}.rs`;
+        if (!completedLeaf1Id) {
+          completedLeaf1Id = tid;
+          await writeTargetFile(req.cwd, rel, `pub fn ${stem}() -> i32 { 1 }\n#[test] fn t1() {}\n`);
+          return {
+            status: 'completed',
+            summary: 'leaf 1',
+            taskId: tid,
+            implementedFiles: [rel],
+            testFiles: [rel],
+            dischargedPlaceholders: [],
+            wiringDelta: { modules: [stem] },
+          };
+        }
+        if (crashSecondLeaf) {
+          throw new Error('simulated wide-leaf crash');
+        }
+        await writeTargetFile(req.cwd, rel, `pub fn ${stem}() -> i32 { 2 }\n#[test] fn t() {}\n`);
+        return {
+          status: 'completed',
+          summary: tid,
+          taskId: tid,
+          implementedFiles: [rel],
+          testFiles: [rel],
+          dischargedPlaceholders: [],
+        };
+      }
+      if (req.role === 'auditor') {
+        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/vm/src/lib.rs'], checkedSymbols: ['VmState'] }, findings: [] };
+      }
+      return { status: 'completed', summary: 'ok', outputFiles: [] };
+    };
+
+    // Run 1: spine + leaf1 complete and checkpoint to WIP; leaf2 crashes
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-wide',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeWideHandler(false)),
+    });
+    await expect(rt1.run({ until: 'unit:vm' })).rejects.toThrow(/simulated wide-leaf crash/);
+
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-wide' });
+    const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
+    const planHash = ledgerCheck.getRunMeta()!.planHash;
+    ledgerCheck.close();
+    const loadedWip = await gitRepo.loadUnitWip('vm', { generation: 0, planHash });
+    expect(loadedWip?.state.spineDone).toBe(true);
+    expect(loadedWip?.state.completedTaskIds).toEqual([completedLeaf1Id]);
+    expect(loadedWip?.state.wiringDeltas.map((w) => w.taskId)).toEqual([completedLeaf1Id]);
+
+    // Run 2 (resume): spine & leaf1 MUST NOT re-run; leaf1's wiringDelta MUST be applied before integrate!
+    crashSecondLeaf = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-wip-wide',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeWideHandler(true)),
+    });
+    const resumed = await rt2.resume({ until: 'unit:vm' });
+    expect(resumed.status).toBe('completed');
+    expect(run2Tasks).not.toContain('spine:vm');
+    expect(run2Tasks).not.toContain(completedLeaf1Id);
+    expect(run2Tasks).toContain('integrate:vm');
+    expect(integrateSawLeaf1Wiring).toBe(true);
+    expect(await gitRepo.getRef(gitRepo.unitWipRef('vm', 0))).toBeUndefined();
+  });
+
+  it('invalidates unpublished unit WIP on retry() so operator guidance re-executes the target task', async () => {
+    const root = await makeTempDir('wip-retry-invalidation');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fa(int x) { return x; }\n'.repeat(20));
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fb(int x) { return x; }\n'.repeat(20));
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-retry',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/a.c', symbol: 'fa' },
+      { path: 'src/b.c', symbol: 'fb' },
+    ]);
+
+    let firstTaskId = '';
+    let crashSecond = true;
+    let retryGuidanceSeen = false;
+    const retryExecuted: string[] = [];
+
+    const makeHandler = (isRetry: boolean) => async (req: MockReq): Promise<Record<string, unknown>> => {
+      if (req.role === 'architect') {
+        return {
+          status: 'completed',
+          summary: 'one unit',
+          outputFiles: [],
+          units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c', 'src/b.c'], dependsOn: [] }],
+          patterns: '# Patterns',
+          boundaryContracts: [],
+          ownershipSketch: {},
+          risks: [],
+        };
+      }
+      if (req.role === 'implementer') {
+        const tid = req.taskId!;
+        if (!firstTaskId) firstTaskId = tid;
+        if (isRetry) {
+          retryExecuted.push(tid);
+          if (tid === firstTaskId && req.prompt.includes('Use checked_add here')) {
+            retryGuidanceSeen = true;
+          }
+        }
+        if (tid === firstTaskId) {
+          await writeTargetFile(req.cwd, 'crates/core/src/a.rs', 'pub fn fa(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
+          return { status: 'completed', summary: 'a', taskId: tid, implementedFiles: ['crates/core/src/a.rs'], testFiles: ['crates/core/src/a.rs'], dischargedPlaceholders: [] };
+        }
+        if (crashSecond) throw new Error('crash before publish');
+        await writeTargetFile(req.cwd, 'crates/core/src/b.rs', 'pub fn fb(x: i32) -> i32 { x }\n#[test] fn tb() {}\n');
+        return { status: 'completed', summary: 'b', taskId: tid, implementedFiles: ['crates/core/src/b.rs'], testFiles: ['crates/core/src/b.rs'], dischargedPlaceholders: [] };
+      }
+      if (req.role === 'auditor') {
+        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/a.rs', 'crates/core/src/b.rs'], checkedSymbols: ['fa', 'fb'] }, findings: [] };
+      }
+      return { status: 'completed', summary: 'ok', outputFiles: [] };
+    };
+
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-retry',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(false)),
+    });
+    await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/crash before publish/);
+
+    // Retry firstTaskId with guidance: must clear unpublished WIP and re-run firstTaskId with guidance!
+    crashSecond = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-wip-retry',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(true)),
+    });
+    const retryRes = await rt2.retry(firstTaskId, { guidance: 'Use checked_add here' });
+    expect(retryRes.status).toBe('completed');
+    expect(retryExecuted).toContain(firstTaskId);
+    expect(retryGuidanceSeen).toBe(true);
+  });
+
+  it('detects transitive upstream API evolution on WIP resume and rebases without re-running verified tasks', async () => {
+    const root = await makeTempDir('wip-transitive-evo');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_f(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/mid.c'), 'int mid_f(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/app1.c'), 'int app1_f(int x) { return x; }\n'.repeat(20));
+    await writeFile(join(sourceDir, 'src/app2.c'), 'int app2_f(int x) { return x; }\n'.repeat(20));
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-transitive',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/core.c', symbol: 'core_f' },
+      { path: 'src/mid.c', symbol: 'mid_f' },
+      { path: 'src/app1.c', symbol: 'app1_f' },
+      { path: 'src/app2.c', symbol: 'app2_f' },
+    ]);
+
+    let firstAppTask = '';
+    let crashSecondAppTask = true;
+    const run2AppTasks: string[] = [];
+    let app2SawEvolvedCore = false;
+
+    const makeHandler = (isResume: boolean) => async (req: MockReq): Promise<Record<string, unknown>> => {
+      if (req.role === 'architect') {
+        return {
+          status: 'completed',
+          summary: 'core -> mid -> app',
+          outputFiles: [],
+          units: [
+            { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+            { id: 'mid', name: 'Mid', targetPath: 'crates/mid', sourceFiles: ['src/mid.c'], dependsOn: ['core'] },
+            { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app1.c', 'src/app2.c'], dependsOn: ['mid'] },
+          ],
+          patterns: '# Patterns',
+          boundaryContracts: [],
+          ownershipSketch: {},
+          risks: [],
+        };
+      }
+      if (req.role === 'implementer') {
+        const uid = req.unitId!;
+        const tid = req.taskId!;
+        if (uid === 'core') {
+          await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_f(x: i32) -> i32 { x }\n#[test] fn tc() {}\n');
+          return { status: 'completed', summary: 'core', taskId: tid, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+        }
+        if (uid === 'mid') {
+          await writeTargetFile(req.cwd, 'crates/mid/src/mid.rs', 'pub fn mid_f(x: i32) -> i32 { x }\n#[test] fn tm() {}\n');
+          return { status: 'completed', summary: 'mid', taskId: tid, implementedFiles: ['crates/mid/src/mid.rs'], testFiles: ['crates/mid/src/mid.rs'], dischargedPlaceholders: [] };
+        }
+        if (!firstAppTask) firstAppTask = tid;
+        if (isResume) run2AppTasks.push(tid);
+        if (tid === firstAppTask) {
+          await writeTargetFile(req.cwd, 'crates/app/src/app1.rs', 'pub fn app1_f(x: i32) -> i32 { x }\n#[test] fn ta1() {}\n');
+          return { status: 'completed', summary: 'app1', taskId: tid, implementedFiles: ['crates/app/src/app1.rs'], testFiles: ['crates/app/src/app1.rs'], dischargedPlaceholders: [] };
+        }
+        if (crashSecondAppTask) throw new Error('crash mid-app');
+        const coreContent = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+        app2SawEvolvedCore = coreContent.includes('pub fn evolved_helper');
+        await writeTargetFile(req.cwd, 'crates/app/src/app2.rs', 'pub fn app2_f(x: i32) -> i32 { x }\n#[test] fn ta2() {}\n');
+        return { status: 'completed', summary: 'app2', taskId: tid, implementedFiles: ['crates/app/src/app2.rs'], testFiles: ['crates/app/src/app2.rs'], dischargedPlaceholders: [] };
+      }
+      if (req.role === 'auditor') {
+        const uid = req.unitId ?? 'core';
+        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] }, findings: [] };
+      }
+      return { status: 'completed', summary: 'ok', outputFiles: [] };
+    };
+
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-transitive',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(false)),
+    });
+    await expect(rt1.run({ until: 'verified' })).rejects.toThrow(/crash mid-app/);
+
+    // Simulate transitive fast API evolution of `core` while `app` was paused (mid's unit ref stays unchanged!)
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-transitive' });
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const tip = await gitRepo.getTipCommit();
+      const tipTree = await gitRepo.getCommitTree(tip);
+      const evoDir = join(root, 'evo-tmp');
+      await mkdir(evoDir, { recursive: true });
+      await gitRepo.materializeTreeToDir(tipTree, evoDir);
+      await writeTargetFile(
+        evoDir,
+        'crates/core/src/core.rs',
+        'pub fn core_f(x: i32) -> i32 { x }\npub fn evolved_helper() -> i32 { 42 }\n#[test] fn tc() {}\n',
+      );
+      const evolvedTree = await gitRepo.writeTreeFromDir(evoDir);
+      const planHash = ledger.getRunMeta()!.planHash;
+      const promoted = await gitRepo.promote(ledger, {
+        generation: 0,
+        planHash,
+        kind: 'api-evolution',
+        unitId: 'core',
+        expectedParentCommit: tip,
+        resultTreeOid: evolvedTree,
+        subject: 'aamf: api-evolution core@v2 (fast)',
+        onProject: ({ commitOid, treeOid, receipt }) => {
+          const prevCore = ledger.getUnit('core')!.cert!;
+          ledger.recordUnitCertificate(0, {
+            ...prevCore,
+            commitOid,
+            treeOid,
+            unitVersion: 2,
+            certifiedAt: receipt.timestamp,
+          });
+        },
+      });
+      await gitRepo.updateUnitRef('core', promoted.commitOid, 2);
+    } finally {
+      ledger.close();
+    }
+
+    // Resume: `app` detects transitive evolution of `core` (even though direct dep `mid` didn't move!),
+    // rebases WIP onto evolved `integration` tip without re-running `app1`, and completes `app2` seeing `evolved_helper`!
+    crashSecondAppTask = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-wip-transitive',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(makeHandler(true)),
+    });
+    const resumed = await rt2.resume({ until: 'verified' });
+    expect(resumed.status).toBe('completed');
+    expect(run2AppTasks).not.toContain(firstAppTask);
+    expect(app2SawEvolvedCore).toBe(true);
+  });
+
+  it('temporarily wires already-merged sibling leaf modules and prior wiringDeltas during Wide-Unit Step B leaf verification', async () => {
+    const root = await makeTempDir('wide-unit-sibling-wiring');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/d.c'), 'int fn_d(int x) { return fn_a(x) + fn_b(x); }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'wide-sibling-wiring',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-unit-build',
+          unitTest: 'mock-test',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      policy: {
+        allowExternalDependencies: true,
+        allowedDependencies: ['memchr'],
+      },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    let leafDSawSiblingModulesInBuild = false;
+    let leafDSawPriorManifestDepInBuild = false;
+    let leafDSawStrippedExportAbsent = false;
+    let leafDSawWiringPolicyPrompt = false;
+    let leafDSawCleanLibOnRetry = false;
+    let leafDAttempts = 0;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-wide-sibling-wiring',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+        { path: 'src/d.c', symbol: 'fn_d', lines: 400, calls: ['fn_a', 'fn_b'] },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'wide unit with dependent leaf d',
+              outputFiles: [],
+              units: [
+                {
+                  id: 'engine',
+                  name: 'Engine',
+                  targetPath: 'crates/engine',
+                  sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c', 'src/d.c'],
+                  dependsOn: [],
+                },
+              ],
+              patterns: '# Patterns',
+              charter: '# Charter',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            const tid = req.taskId ?? 'unknown';
+            if (tid === 'spine:engine') {
+              await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct Spine;\n');
+              return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (tid === 'integrate:engine') {
+              return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/d.c')) {
+              leafDAttempts += 1;
+              if (req.prompt.includes('Wide-Unit Leaf Wiring Policy')) {
+                leafDSawWiringPolicyPrompt = true;
+              }
+              if (leafDAttempts === 2) {
+                const libBeforeRetry = await readFile(join(req.cwd, 'crates/engine/src/lib.rs'), 'utf-8');
+                leafDSawCleanLibOnRetry = !libBeforeRetry.includes('pub mod d;');
+              }
+              await writeTargetFile(
+                req.cwd,
+                'crates/engine/src/d.rs',
+                'pub fn fn_d(x: i32) -> i32 { crate::a::fn_a(x) + crate::b::fn_b(x) }\n#[test] fn td() {}\n',
+              );
+              // Intentionally omit wiringDelta on leaf d to prove host temp wiring includes sibling a/b/c!
+              return {
+                status: 'completed',
+                summary: 'leaf d',
+                taskId: tid,
+                implementedFiles: ['crates/engine/src/d.rs'],
+                testFiles: ['crates/engine/src/d.rs'],
+                dischargedPlaceholders: [],
+              };
+            }
+            const stem = req.prompt.includes('src/a.c')
+              ? 'a'
+              : req.prompt.includes('src/b.c')
+                ? 'b'
+                : 'c';
+            const rel = `crates/engine/src/${stem}.rs`;
+            await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+            return {
+              status: 'completed',
+              summary: stem,
+              taskId: tid,
+              implementedFiles: [rel],
+              testFiles: [rel],
+              dischargedPlaceholders: [],
+              ...(stem === 'a'
+                ? {
+                    wiringDelta: {
+                      // Step B sanitizer must strip `exports` while preserving `manifestDeps`
+                      exports: ['pub use a::fn_a;'],
+                      manifestDeps: { memchr: '2.7' },
+                    },
+                  }
+                : {}),
+            };
+          }
+          if (req.role === 'auditor') {
+            return {
+              status: 'completed',
+              summary: 'ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/engine/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c', 'fn_d'] },
+              findings: [],
+            };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('mock-unit-build') && req.cwd.includes('leaf-')) {
+            const libRs = await readFile(join(req.cwd, 'crates/engine/src/lib.rs'), 'utf-8').catch(() => '');
+            const cargoToml = await readFile(join(req.cwd, 'crates/engine/Cargo.toml'), 'utf-8').catch(() => '');
+            if (libRs.includes('pub mod d;')) {
+              const hasSiblings = libRs.includes('pub mod a;') && libRs.includes('pub mod b;');
+              const hasPriorDep = cargoToml.includes('memchr = "2.7"');
+              const strippedExportAbsent = !libRs.includes('pub use a::fn_a;');
+              if (leafDAttempts === 1) {
+                // Simulate a transient attempt-1 failure to verify attempt-2 restores candidateTreeOid cleanly
+                // and still re-wires siblings a & b without needing wiringDelta on leaf d!
+                return { exitCode: 1, stdout: '', stderr: 'transient attempt-1 failure', durationMs: 2, timedOut: false };
+              }
+              leafDSawSiblingModulesInBuild = hasSiblings;
+              leafDSawPriorManifestDepInBuild = hasPriorDep;
+              leafDSawStrippedExportAbsent = strippedExportAbsent;
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:engine' });
+    expect(res.status).toBe('completed');
+    expect(leafDAttempts).toBe(2);
+    expect(leafDSawWiringPolicyPrompt).toBe(true);
+    expect(leafDSawCleanLibOnRetry).toBe(true);
+    expect(leafDSawSiblingModulesInBuild).toBe(true);
+    expect(leafDSawPriorManifestDepInBuild).toBe(true);
+    expect(leafDSawStrippedExportAbsent).toBe(true);
+  });
+
+  it('sanitizeStepBLeafWiringDelta strips exports, scopes modules to owned existing files, skips TS/JS modules, and preserves manifestDeps', () => {
+    const rustPack = resolveTargetLanguagePack('rust');
+    const tsPack = resolveTargetLanguagePack('typescript');
+    const pyPack = resolveTargetLanguagePack('python');
+
+    expect(
+      sanitizeStepBLeafWiringDelta({
+        delta: undefined,
+        unitTargetPath: 'crates/u',
+        allowedWritePaths: ['crates/u/src/a.rs'],
+        existingFiles: new Set(['crates/u/src/a.rs']),
+        pack: rustPack,
+      }),
+    ).toBeUndefined();
+
+    // Rust: strips exports, keeps owned existing `a` and `parse::part_01`, drops sibling `b` & missing `ghost`
+    const rustSanitized = sanitizeStepBLeafWiringDelta({
+      delta: {
+        modules: ['a', 'b', 'ghost', 'parse::part_01'],
+        exports: ['a::fn_a'],
+        manifestDeps: { serde: '1.0' },
+        manifestEntries: { feature: 'std' },
+      },
+      unitTargetPath: 'crates/u',
+      allowedWritePaths: ['crates/u/src/a.rs', 'crates/u/src/parse/part_01.rs', 'crates/u/src/ghost.rs'],
+      existingFiles: new Set(['crates/u/src/a.rs', 'crates/u/src/b.rs', 'crates/u/src/parse/part_01.rs']),
+      pack: rustPack,
+      taskId: 't-a',
+    });
+    expect(rustSanitized).toEqual({
+      modules: ['a', 'parse::part_01'],
+      manifestDeps: { serde: '1.0' },
+      manifestEntries: { feature: 'std' },
+    });
+
+    // TypeScript: skips modules (glob-reexport semantics) and exports -> returns undefined when empty
+    expect(
+      sanitizeStepBLeafWiringDelta({
+        delta: { modules: ['math'], exports: ["export { add } from './math.js';"] },
+        unitTargetPath: 'packages/u',
+        allowedWritePaths: ['packages/u/src/math.ts'],
+        existingFiles: new Set(['packages/u/src/math.ts']),
+        pack: tsPack,
+      }),
+    ).toBeUndefined();
+
+    // Python: keeps owned existing module, drops unowned sibling
+    const pySanitized = sanitizeStepBLeafWiringDelta({
+      delta: { modules: ['utils', 'other'], exports: ['from .utils import run'] },
+      unitTargetPath: 'py_pkg',
+      allowedWritePaths: ['py_pkg/utils.py'],
+      existingFiles: new Set(['py_pkg/utils.py', 'py_pkg/other.py']),
+      pack: pyPack,
+    });
+    expect(pySanitized).toEqual({ modules: ['utils'] });
+  });
+
+  it('enforces Step B leaf wiring sanitization, ownership-scoped modules, and manifest policy re-read during Step B', async () => {
+    const root = await makeTempDir('wide-unit-stepb-sanitize');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stepb-sanitize',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-unit-build', unitTest: 'mock-test' },
+      },
+      policy: {
+        allowExternalDependencies: true,
+        prohibitedDependencies: ['forbidden-crate'],
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+    });
+
+    let leafAAttempts = 0;
+    let leafASawProhibitedDiag = false;
+    let stepCLibRs = '';
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-stepb-sanitize',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+      ]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'wide unit',
+            outputFiles: [],
+            units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] }],
+            patterns: '# Patterns',
+            charter: '# Charter',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          const tid = req.taskId ?? 'unknown';
+          if (tid === 'spine:core') {
+            await writeTargetFile(req.cwd, 'crates/core/src/spine.rs', 'pub struct Spine;\n');
+            return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/core/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+          }
+          if (tid === 'integrate:core') {
+            stepCLibRs = await readFile(join(req.cwd, 'crates/core/src/lib.rs'), 'utf-8');
+            return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+          }
+          const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
+          const rel = `crates/core/src/${stem}.rs`;
+          await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+          if (stem === 'a') {
+            leafAAttempts += 1;
+            if (leafAAttempts === 1) {
+              return {
+                status: 'completed',
+                summary: 'a bad dep',
+                taskId: tid,
+                implementedFiles: [rel],
+                testFiles: [rel],
+                dischargedPlaceholders: [],
+                wiringDelta: {
+                  modules: ['a', 'b', 'ghost'],
+                  exports: ['pub use a::fn_a;'],
+                  manifestDeps: { 'forbidden-crate': '1.0' },
+                },
+              };
+            }
+            if (req.prompt.includes('forbidden-crate')) leafASawProhibitedDiag = true;
+            return {
+              status: 'completed',
+              summary: 'a fixed',
+              taskId: tid,
+              implementedFiles: [rel],
+              testFiles: [rel],
+              dischargedPlaceholders: [],
+              wiringDelta: {
+                modules: ['a', 'b', 'ghost'],
+                exports: ['pub use a::fn_a;'],
+              },
+            };
+          }
+          return { status: 'completed', summary: stem, taskId: tid, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+        }
+        if (req.role === 'auditor') {
+          return {
+            status: 'completed',
+            summary: 'ok',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c'] },
+            findings: [],
+          };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }),
+    });
+
+    const res = await rt.run({ until: 'unit:core' });
+    expect(res.status).toBe('completed');
+    // Manifest re-read caught `forbidden-crate` on attempt 1!
+    expect(leafAAttempts).toBe(2);
+    expect(leafASawProhibitedDiag).toBe(true);
+    // Step B leaf `exports` and hallucinated `ghost` module were stripped before Step C
+    expect(stepCLibRs).not.toContain('pub use a::fn_a;');
+    expect(stepCLibRs).not.toContain('pub mod ghost;');
+    expect(stepCLibRs).toContain('pub mod a;');
+    expect(stepCLibRs).toContain('pub mod b;');
+    expect(stepCLibRs).toContain('pub mod c;');
+  });
+
+  it('resumes legacy #396 WIP checkpoints with overlapping fts5 varint exports cleanly via deduplicated barrel merge', async () => {
+    const root = await makeTempDir('wide-unit-legacy-fts5-resume');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/varint.c'), 'int fts5_get_varint_len(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/expr.c'), 'int fts5_expr(int x) { return fts5_get_varint_len(x); }\n');
+    await writeFile(join(sourceDir, 'src/index.c'), 'int fts5_index(int x) { return fts5_get_varint_len(x); }\n');
+    await writeFile(join(sourceDir, 'src/vocab.c'), 'int fts5_vocab(int x) { return fts5_get_varint_len(x); }\n');
+    await writeFile(join(sourceDir, 'src/driver.c'), 'int fts5_driver(int x) { return fts5_expr(x) + fts5_index(x) + fts5_vocab(x); }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'legacy-fts5-resume',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-unit-build', unitTest: 'mock-test' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [
+      { path: 'src/varint.c', symbol: 'fts5_get_varint_len', lines: 400 },
+      { path: 'src/expr.c', symbol: 'fts5_expr', lines: 400, calls: ['fts5_get_varint_len'] },
+      { path: 'src/index.c', symbol: 'fts5_index', lines: 400, calls: ['fts5_get_varint_len'] },
+      { path: 'src/vocab.c', symbol: 'fts5_vocab', lines: 400, calls: ['fts5_get_varint_len'] },
+      { path: 'src/driver.c', symbol: 'fts5_driver', lines: 400, calls: ['fts5_expr', 'fts5_index', 'fts5_vocab'] },
+    ]);
+
+    let crashOnDriver = true;
+    let leafDriverLibRs = '';
+    let stepCLibRs = '';
+
+    const makeSandbox = () =>
+      createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'fts5 wide unit',
+              outputFiles: [],
+              units: [
+                {
+                  id: 'fts5',
+                  name: 'FTS5',
+                  targetPath: 'crates/fts5',
+                  sourceFiles: ['src/varint.c', 'src/expr.c', 'src/index.c', 'src/vocab.c', 'src/driver.c'],
+                  dependsOn: [],
+                },
+              ],
+              patterns: '# Patterns',
+              charter: '# Charter',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            const tid = req.taskId ?? 'unknown';
+            if (tid === 'spine:fts5') {
+              await writeTargetFile(req.cwd, 'crates/fts5/src/spine.rs', 'pub struct Fts5Spine;\n');
+              return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/fts5/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (tid === 'integrate:fts5') {
+              stepCLibRs = await readFile(join(req.cwd, 'crates/fts5/src/lib.rs'), 'utf-8');
+              return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/driver.c')) {
+              if (crashOnDriver) {
+                throw new Error('simulated crash before driver leaf');
+              }
+              await writeTargetFile(
+                req.cwd,
+                'crates/fts5/src/driver.rs',
+                'pub fn fts5_driver(x: i32) -> i32 { crate::fts5_get_varint_len(x) }\n#[test] fn t() {}\n',
+              );
+              return { status: 'completed', summary: 'driver', taskId: tid, implementedFiles: ['crates/fts5/src/driver.rs'], testFiles: ['crates/fts5/src/driver.rs'], dischargedPlaceholders: [] };
+            }
+            const stem = req.prompt.includes('src/varint.c')
+              ? 'varint'
+              : req.prompt.includes('src/expr.c')
+                ? 'expr'
+                : req.prompt.includes('src/index.c')
+                  ? 'index'
+                  : 'vocab';
+            const rel = `crates/fts5/src/${stem}.rs`;
+            const body =
+              stem === 'varint'
+                ? 'pub fn fts5_get_varint_len(x: i32) -> i32 { x }\npub fn fts5_put_varint(x: i32) -> i32 { x }\npub fn fts5_get_varint(x: i32) -> i32 { x }\n#[test] fn t() {}\n'
+                : `pub fn fts5_${stem}(x: i32) -> i32 { crate::fts5_get_varint_len(x) }\n#[test] fn t() {}\n`;
+            await writeTargetFile(req.cwd, rel, body);
+            return { status: 'completed', summary: stem, taskId: tid, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+          }
+          if (req.role === 'auditor') {
+            return {
+              status: 'completed',
+              summary: 'ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/fts5/src/lib.rs'], checkedSymbols: ['fts5_get_varint_len', 'fts5_driver'] },
+              findings: [],
+            };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('mock-unit-build') && !crashOnDriver && req.cwd.includes('leaf-')) {
+            const lib = await readFile(join(req.cwd, 'crates/fts5/src/lib.rs'), 'utf-8').catch(() => '');
+            if (lib.includes('pub mod driver;')) {
+              leafDriverLibRs = lib;
+              // Simulate rustc E0252 failure if any varint symbol was exported twice!
+              const lenMatches = lib.match(/fts5_get_varint_len/g)?.length ?? 0;
+              if (lenMatches !== 1) {
+                return { exitCode: 1, stdout: '', stderr: `error[E0252]: duplicate fts5_get_varint_len (${lenMatches}x)`, durationMs: 2, timedOut: false };
+              }
+            }
+          }
+          return undefined;
+        },
+      );
+
+    // Run 1: crashes right before `driver` leaf; varint, expr, index, vocab are persisted in WIP
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-legacy-fts5',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: makeSandbox(),
+    });
+    await expect(rt1.run({ until: 'unit:fts5' })).rejects.toThrow(/simulated crash/);
+
+    // Inject legacy #396 overlapping `wiringDeltas` into the persisted WIP checkpoint
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-legacy-fts5' });
+    const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
+    const planHash = ledgerCheck.getRunMeta()!.planHash;
+    ledgerCheck.close();
+    const existingWip = await gitRepo.loadUnitWip('fts5', { generation: 0, planHash });
+    expect(existingWip).toBeDefined();
+    expect(existingWip!.state.mode).toBe('wide-unit');
+    await gitRepo.saveUnitWip({
+      state: {
+        ...existingWip!.state,
+        wiringDeltas: [
+          { taskId: 'legacy-t1', delta: { exports: ['pub use varint::{fts5_get_varint_len, fts5_put_varint};'] } },
+          { taskId: 'legacy-t2', delta: { exports: ['varint::fts5_get_varint_len'] } },
+          { taskId: 'legacy-t3', delta: { exports: ['pub use varint::{fts5_get_varint, fts5_get_varint_len};'] } },
+        ],
+      },
+      treeOid: existingWip!.treeOid,
+      expectedOldCommit: existingWip!.commitOid,
+      subject: 'inject legacy #396 overlapping fts5 wiringDeltas',
+    });
+
+    // Run 2: resume cleanly replays legacy exports through mergeRustBarrelWiring without duplicates!
+    crashOnDriver = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-legacy-fts5',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: makeSandbox(),
+    });
+    const resumed = await rt2.resume({ until: 'unit:fts5' });
+    expect(resumed.status).toBe('completed');
+    expect(leafDriverLibRs.match(/fts5_get_varint_len/g)?.length).toBe(1);
+    expect(leafDriverLibRs.match(/fts5_put_varint/g)?.length).toBe(1);
+    expect(leafDriverLibRs.match(/fts5_get_varint(?!_len)/g)?.length).toBe(1);
+    expect(stepCLibRs.match(/fts5_get_varint_len/g)?.length).toBe(1);
+    expect(stepCLibRs.match(/fts5_put_varint/g)?.length).toBe(1);
+    expect(stepCLibRs.match(/fts5_get_varint(?!_len)/g)?.length).toBe(1);
+  });
+
+  it('runs Step C syncModuleTree even when collectedLeafWiringEntries is empty', async () => {
+    const root = await makeTempDir('wide-unit-stepc-sync-empty-deltas');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stepc-sync-empty',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-unit-build', unitTest: 'mock-test' },
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    let libRsAtStepCEntry = '';
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-stepc-sync-empty',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+      ]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'wide unit',
+            outputFiles: [],
+            units: [{ id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] }],
+            patterns: '# Patterns',
+            charter: '# Charter',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          const tid = req.taskId ?? 'unknown';
+          if (tid === 'spine:engine') {
+            await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct Spine;\n');
+            return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+          }
+          if (tid === 'integrate:engine') {
+            libRsAtStepCEntry = await readFile(join(req.cwd, 'crates/engine/src/lib.rs'), 'utf-8');
+            return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+          }
+          const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
+          const rel = `crates/engine/src/${stem}.rs`;
+          await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+          // Zero leaves emit wiringDelta!
+          return { status: 'completed', summary: stem, taskId: tid, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+        }
+        if (req.role === 'auditor') {
+          return {
+            status: 'completed',
+            summary: 'ok',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['crates/engine/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c'] },
+            findings: [],
+          };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }),
+    });
+
+    const res = await rt.run({ until: 'unit:engine' });
+    expect(res.status).toBe('completed');
+    expect(libRsAtStepCEntry).toContain('pub mod a;');
+    expect(libRsAtStepCEntry).toContain('pub mod b;');
+    expect(libRsAtStepCEntry).toContain('pub mod c;');
+  });
+
+  it('lazy base-tree build probe fails fast in 1 attempt on poisoned prior wiring and does not false-positive on leaf-authored errors', async () => {
+    // Sub-case A: Poisoned prior wiring -> fails fast in 1 attempt (not 1 + maxTaskRetries)
+    const rootA = await makeTempDir('wide-unit-probe-poisoned');
+    const sourceDirA = join(rootA, 'source');
+    const targetDirA = join(rootA, 'target');
+    const stateDirA = join(rootA, 'state');
+    await mkdir(join(sourceDirA, 'src'), { recursive: true });
+    await writeFile(join(sourceDirA, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDirA, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDirA, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+    await writeFile(join(sourceDirA, 'src/d.c'), 'int fn_d(int x) { return fn_a(x); }\n');
+
+    const specA = parseMigrationSpec({
+      projectName: 'probe-poisoned',
+      source: { path: sourceDirA, language: 'c' },
+      target: {
+        outputPath: targetDirA,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-unit-build', unitTest: 'mock-test' },
+      },
+      policy: {
+        allowExternalDependencies: true,
+        allowedDependencies: ['poisoned-dep'],
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir: stateDirA,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+    });
+
+    let poisonedLeafDAttempts = 0;
+    let poisonArmed = false;
+
+    const rtA = new AamfRuntime(specA, {
+      runId: 'run-probe-poisoned',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDirA, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+        { path: 'src/d.c', symbol: 'fn_d', lines: 400, calls: ['fn_a'] },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'wide unit',
+              outputFiles: [],
+              units: [{ id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c', 'src/d.c'], dependsOn: [] }],
+              patterns: '# Patterns',
+              charter: '# Charter',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            const tid = req.taskId ?? 'unknown';
+            if (tid === 'spine:engine') {
+              await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct Spine;\n');
+              return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/d.c')) {
+              poisonedLeafDAttempts += 1;
+              poisonArmed = true;
+              await writeTargetFile(req.cwd, 'crates/engine/src/d.rs', 'pub fn fn_d(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { status: 'completed', summary: 'd', taskId: tid, implementedFiles: ['crates/engine/src/d.rs'], testFiles: ['crates/engine/src/d.rs'], dischargedPlaceholders: [] };
+            }
+            const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
+            const rel = `crates/engine/src/${stem}.rs`;
+            await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+            return {
+              status: 'completed',
+              summary: stem,
+              taskId: tid,
+              implementedFiles: [rel],
+              testFiles: [rel],
+              dischargedPlaceholders: [],
+              ...(stem === 'a' ? { wiringDelta: { manifestDeps: { 'poisoned-dep': '0.1' } } } : {}),
+            };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (poisonArmed && req.command.includes('mock-unit-build') && req.cwd.includes('leaf-')) {
+            const cargo = await readFile(join(req.cwd, 'crates/engine/Cargo.toml'), 'utf-8').catch(() => '');
+            if (cargo.includes('poisoned-dep')) {
+              return { exitCode: 1, stdout: '', stderr: 'error[E0252]: pre-existing host wiring failure', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    await expect(rtA.run({ until: 'unit:engine' })).rejects.toThrow(
+      /Pre-existing host\/prior-leaf wiring failure/,
+    );
+    // Must fail fast on attempt 1 instead of wasting maxTaskRetries=3!
+    expect(poisonedLeafDAttempts).toBe(1);
+
+    // Sub-case B: Baseline builds clean, leaf d fails attempt 1 with E0603, retries & succeeds on attempt 2
+    const rootB = await makeTempDir('wide-unit-probe-leaf-error');
+    const sourceDirB = join(rootB, 'source');
+    const targetDirB = join(rootB, 'target');
+    const stateDirB = join(rootB, 'state');
+    await mkdir(join(sourceDirB, 'src'), { recursive: true });
+    await writeFile(join(sourceDirB, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDirB, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDirB, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+    await writeFile(join(sourceDirB, 'src/d.c'), 'int fn_d(int x) { return fn_a(x); }\n');
+
+    const specB = parseMigrationSpec({
+      projectName: 'probe-leaf-error',
+      source: { path: sourceDirB, language: 'c' },
+      target: {
+        outputPath: targetDirB,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-unit-build', unitTest: 'mock-test' },
+      },
+      policy: {
+        allowExternalDependencies: true,
+        allowedDependencies: ['memchr'],
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir: stateDirB,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+    });
+
+    let cleanProbeLeafDAttempts = 0;
+    let baselineProbeSawNoLeafD = false;
+
+    const rtB = new AamfRuntime(specB, {
+      runId: 'run-probe-leaf-error',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDirB, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+        { path: 'src/d.c', symbol: 'fn_d', lines: 400, calls: ['fn_a'] },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'wide unit',
+              outputFiles: [],
+              units: [{ id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c', 'src/d.c'], dependsOn: [] }],
+              patterns: '# Patterns',
+              charter: '# Charter',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            const tid = req.taskId ?? 'unknown';
+            if (tid === 'spine:engine') {
+              await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct Spine;\n');
+              return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (tid === 'integrate:engine') {
+              return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/d.c')) {
+              cleanProbeLeafDAttempts += 1;
+              const code =
+                cleanProbeLeafDAttempts === 1
+                  ? 'pub fn fn_d(x: i32) -> i32 { crate::fn_a(x) }\n#[test] fn t() {}\n'
+                  : 'pub fn fn_d(x: i32) -> i32 { crate::a::fn_a(x) }\n#[test] fn t() {}\n';
+              await writeTargetFile(req.cwd, 'crates/engine/src/d.rs', code);
+              return { status: 'completed', summary: 'd', taskId: tid, implementedFiles: ['crates/engine/src/d.rs'], testFiles: ['crates/engine/src/d.rs'], dischargedPlaceholders: [] };
+            }
+            const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
+            const rel = `crates/engine/src/${stem}.rs`;
+            await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
+            return {
+              status: 'completed',
+              summary: stem,
+              taskId: tid,
+              implementedFiles: [rel],
+              testFiles: [rel],
+              dischargedPlaceholders: [],
+              ...(stem === 'a' ? { wiringDelta: { manifestDeps: { memchr: '2.7' } } } : {}),
+            };
+          }
+          if (req.role === 'auditor') {
+            return {
+              status: 'completed',
+              summary: 'ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/engine/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c', 'fn_d'] },
+              findings: [],
+            };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('mock-unit-build') && req.cwd.includes('leaf-') && cleanProbeLeafDAttempts > 0) {
+            const dRs = await readFile(join(req.cwd, 'crates/engine/src/d.rs'), 'utf-8').catch(() => undefined);
+            if (dRs === undefined) {
+              // Baseline probe materialized checkpointTreeOid without d.rs -> builds clean!
+              baselineProbeSawNoLeafD = true;
+              return { exitCode: 0, stdout: 'baseline ok', stderr: '', durationMs: 2, timedOut: false };
+            }
+            if (dRs.includes('crate::fn_a(')) {
+              return { exitCode: 1, stdout: '', stderr: 'error[E0603]: function `fn_a` is private', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const resB = await rtB.run({ until: 'unit:engine' });
+    expect(resB.status).toBe('completed');
+    expect(baselineProbeSawNoLeafD).toBe(true);
+    expect(cleanProbeLeafDAttempts).toBe(2);
+  });
+
+  it('ApiEvolutionCoordinator verifies active Wide-Unit WIP dependents in scratch worktree (refines to backwards-compatible, fails closed on exhaustion, ignores pre-existing baseline failures)', async () => {
+    const root = await makeTempDir('api-evo-wip-compat');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/fts5.c'), 'int fts5_fn(int x) { return core_fn(x); }\n');
+    await writeFile(join(sourceDir, 'src/vtab.c'), 'int vtab_fn(int x) { return core_fn(x); }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-compat-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-unit-build -p {unit}',
+          unitTest: 'mock-unit-test -p {unit}',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+    });
+
+    // Helper to build an isolated ApiEvolutionCoordinator harness with core certified and fts5 in wide-unit Step B WIP
+    const {
+      ApiEvolutionCoordinator,
+      createLanguageExcludeMatcher,
+    } = await import('../../src/pipeline/index.js');
+    const { PromptAssembler, AgentLauncher } = await import('../../src/agents/index.js');
+    const { Logger } = await import('../../src/logging/logger.js');
+    const { ProgressReporter } = await import('../../src/observability/index.js');
+    const { ObligationLedger, OracleRunner } = await import('../../src/verification/index.js');
+
+    const runScenario = async (opts: {
+      readonly label: string;
+      readonly mode: 'refine-compat' | 'exhaust-fail' | 'preexisting-broken-wip';
+    }) => {
+      const sRoot = join(root, opts.label);
+      const sTarget = join(sRoot, 'target');
+      const sState = join(sRoot, 'state');
+      const sSpec = parseMigrationSpec({
+        ...spec,
+        target: { ...spec.target, outputPath: sTarget },
+        pipeline: { ...spec.pipeline, stateDir: sState },
+      });
+      const pack = resolveTargetLanguagePack('rust');
+      const excludeMatcher = createLanguageExcludeMatcher(pack);
+      const gitRepo = new GitWorkspaceRepo({ targetRoot: sTarget, stateDir: sState, runId: `run-${opts.label}` });
+      const init = await gitRepo.initIntegration({ planHash: 'plan-wip-evo' });
+      const ledger = new RunLedger(join(sState, 'run.db'));
+      ledger.initRun({ runId: `run-${opts.label}`, planHash: 'plan-wip-evo', activeCommit: init.commitOid });
+      const gitDir = await gitRepo.getGitDir();
+      const pool = new WorktreePool({ gitDir, stateDir: sState, runId: `run-${opts.label}` });
+      const mergeQueue = new MergeQueue({ gitRepo, ledger, worktreePool: pool, languagePack: pack });
+      const logger = new Logger({ logDir: sState, level: 'debug', console: false });
+
+      try {
+        // Seed skeleton + certified `core` unit (v1 trait with `fn query(&self) -> i32`)
+        const seed = await pool.acquire(init.commitOid);
+        await writeTargetFile(seed.path, 'crates/core/Cargo.toml', '[package]\nname = "core"\nversion = "0.1.0"\n');
+        await writeTargetFile(seed.path, 'crates/core/src/lib.rs', '// CORE_V1_TRAIT\npub trait Engine { fn query(&self) -> i32; }\n');
+        await writeTargetFile(seed.path, 'crates/fts5/Cargo.toml', '[package]\nname = "fts5"\nversion = "0.1.0"\n');
+        await writeTargetFile(seed.path, 'crates/fts5/src/lib.rs', '// UNWIRED_FTS5_ROOT\n');
+        await writeTargetFile(seed.path, 'crates/vtab/Cargo.toml', '[package]\nname = "vtab"\nversion = "0.1.0"\n');
+        await writeTargetFile(seed.path, 'crates/vtab/src/lib.rs', '// VTAB_ROOT\n');
+        const baseTree = await gitRepo.writeTreeFromDir(seed.path, excludeMatcher);
+        await seed.release();
+
+        const coreBase = await gitRepo.promote(ledger, {
+          generation: 0,
+          planHash: 'plan-wip-evo',
+          kind: 'unit-publish',
+          unitId: 'core',
+          expectedParentCommit: init.commitOid,
+          resultTreeOid: baseTree,
+        });
+        await gitRepo.updateUnitRef('core', coreBase.commitOid, 1);
+        ledger.recordUnitCertificate(0, {
+          unitId: 'core',
+          generation: 0,
+          planHash: 'plan-wip-evo',
+          treeOid: coreBase.treeOid,
+          commitOid: coreBase.commitOid,
+          status: 'certified',
+          unitVersion: 1,
+          dependencyVersions: {},
+          evidenceClass: 'unit-tests-only',
+          prerequisiteContracts: {},
+          checks: [],
+          certifiedAt: new Date().toISOString(),
+        });
+
+        // Save active Wide-Unit Step B WIP for `fts5` (`integrateDone: false`, unwired lib.rs, wiringDeltas present!)
+        const wipLease = await pool.acquire(coreBase.commitOid);
+        await writeTargetFile(
+          wipLease.path,
+          'crates/fts5/src/index_mod.rs',
+          opts.mode === 'preexisting-broken-wip'
+            ? '// PREEXISTING_BROKEN_FTS5\npub fn broken_impl() {}\n'
+            : '// FTS5_IMPLS_V1_ENGINE\npub struct Fts5Idx;\n',
+        );
+        const fts5WipTree = await gitRepo.writeTreeFromDir(wipLease.path, excludeMatcher);
+        await wipLease.release();
+
+        await gitRepo.saveUnitWip({
+          state: {
+            version: 1,
+            runId: `run-${opts.label}`,
+            generation: 0,
+            planHash: 'plan-wip-evo',
+            unitId: 'fts5',
+            mode: 'wide-unit',
+            forkCommit: coreBase.commitOid,
+            forkTreeOid: coreBase.treeOid,
+            completedTaskIds: ['fts5-t1'],
+            spineDone: true,
+            integrateDone: false,
+            wiringDeltas: [{ taskId: 'fts5-t1', delta: { modules: ['index_mod'] } }],
+            dischargedObligationIds: [],
+            updatedAt: new Date().toISOString(),
+          },
+          treeOid: fts5WipTree,
+          expectedOldCommit: '',
+          subject: 'aamf: fts5 step-b wip',
+        });
+
+        let resolverCalls = 0;
+        let sawWipGuidance = false;
+        let scratchSawWiredFts5Lib = false;
+        const sandbox = createMockSandbox(
+          async (req) => {
+            resolverCalls += 1;
+            if (req.prompt.includes('Active In-Flight WIP Dependents') && req.prompt.includes('fts5')) {
+              sawWipGuidance = true;
+            }
+            if (opts.mode === 'preexisting-broken-wip') {
+              await writeTargetFile(
+                req.cwd,
+                'crates/core/src/lib.rs',
+                '// CORE_ADDITIVE\npub trait Engine { fn query(&self) -> i32; fn extra(&self) -> i32 { 0 } }\n',
+              );
+            } else if (opts.mode === 'refine-compat' && resolverCalls >= 2) {
+              // Round 2 refines to backwards-compatible default method!
+              await writeTargetFile(
+                req.cwd,
+                'crates/core/src/lib.rs',
+                '// CORE_V2_COMPAT_DEFAULT\npub trait Engine { fn query(&self) -> i32; fn query_ex(&self) -> i32 { self.query() } }\n',
+              );
+            } else {
+              // Breaking trait method without default
+              await writeTargetFile(
+                req.cwd,
+                'crates/core/src/lib.rs',
+                '// CORE_V2_BREAKING_NO_DEFAULT\npub trait Engine { fn query(&self) -> i32; fn query_ex(&self) -> i32; }\n',
+              );
+            }
+            return {
+              status: 'completed',
+              summary: `round ${resolverCalls}`,
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/core/src/lib.rs'],
+            };
+          },
+          async (req) => {
+            if (req.command.includes('-p fts5')) {
+              const coreLib = await readFile(join(req.cwd, 'crates/core/src/lib.rs'), 'utf-8').catch(() => '');
+              const fts5Lib = await readFile(join(req.cwd, 'crates/fts5/src/lib.rs'), 'utf-8').catch(() => '');
+              const fts5Mod = await readFile(join(req.cwd, 'crates/fts5/src/index_mod.rs'), 'utf-8').catch(() => '');
+              if (fts5Lib.includes('pub mod index_mod;')) {
+                scratchSawWiredFts5Lib = true;
+              }
+              if (!fts5Lib.includes('pub mod index_mod;')) {
+                return { exitCode: 1, stdout: '', stderr: 'fts5 wiring missing', durationMs: 1, timedOut: false };
+              }
+              if (fts5Mod.includes('PREEXISTING_BROKEN_FTS5')) {
+                return { exitCode: 1, stdout: '', stderr: 'preexisting broken fts5 wip', durationMs: 1, timedOut: false };
+              }
+              if (coreLib.includes('CORE_V2_BREAKING_NO_DEFAULT')) {
+                return { exitCode: 1, stdout: '', stderr: 'error[E0046]: not all trait items implemented, missing: `query_ex`', durationMs: 1, timedOut: false };
+              }
+            }
+            return undefined;
+          },
+        );
+
+        const plan = {
+          planHash: 'plan-wip-evo',
+          units: [
+            { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+            { id: 'fts5', name: 'FTS5', targetPath: 'crates/fts5', sourceFiles: ['src/fts5.c'], dependsOn: ['core'] },
+            { id: 'vtab', name: 'VTab', targetPath: 'crates/vtab', sourceFiles: ['src/vtab.c'], dependsOn: ['core'] },
+          ],
+          tasks: [],
+          boundaryContracts: [],
+          effectiveParallelWidth: 2,
+          serializationRatio: 0.5,
+          createdAt: new Date().toISOString(),
+        };
+
+        const promptAssembler = new PromptAssembler(sSpec);
+        const launcher = new AgentLauncher({
+          spec: sSpec,
+          backend: new MockAdapter(),
+          sandbox,
+        });
+        const ctx = {
+          spec: sSpec,
+          runId: `run-${opts.label}`,
+          stateDir: sState,
+          gitRepo,
+          ledger,
+          sandbox,
+          worktreePool: pool,
+          mergeQueue,
+          promptAssembler,
+          launcher,
+          languagePack: pack,
+          oracleRunner: new OracleRunner(sandbox, sSpec.oracle, sSpec.verification.commandTimeoutMs),
+          obligationLedger: new ObligationLedger(),
+          progress: new ProgressReporter({ projectName: 'wip-compat-demo', runId: `run-${opts.label}` }),
+          logger,
+          excludeMatcher,
+          getGeneration: () => 0,
+          getRunPlanHash: () => 'plan-wip-evo',
+          getMcpServers: () => undefined,
+        };
+
+        const coordinator = new ApiEvolutionCoordinator(ctx, plan, 2);
+        const result = await coordinator.evolve('vtab', {
+          targetUnit: 'core',
+          kind: 'breaking',
+          reason: 'Need query_ex on Engine trait',
+          proposedApi: 'fn query_ex(&self) -> i32',
+        });
+
+        const tipTree = await gitRepo.getCommitTree(await gitRepo.getTipCommit());
+        const tipEntries = await gitRepo.readTreeEntries(tipTree);
+        return {
+          result,
+          resolverCalls,
+          sawWipGuidance,
+          scratchSawWiredFts5Lib,
+          fts5LeakedToIntegration: tipEntries.has('crates/fts5/src/index_mod.rs'),
+          fts5RootLibInIntegration: await gitRepo.readBlob(tipEntries.get('crates/fts5/src/lib.rs')!.oid),
+          coreLibInIntegration: await gitRepo.readBlob(tipEntries.get('crates/core/src/lib.rs')!.oid),
+        };
+      } finally {
+        ledger.close();
+      }
+    };
+
+    // Case A: Breaking v1 breaks fts5 WIP in scratch worktree -> refined to backwards-compatible default method -> merges cleanly without leaking fts5!
+    const refined = await runScenario({ label: 'refine', mode: 'refine-compat' });
+    expect(refined.result.merged).toBe(true);
+    expect(refined.resolverCalls).toBe(2);
+    expect(refined.sawWipGuidance).toBe(true);
+    expect(refined.scratchSawWiredFts5Lib).toBe(true);
+    expect(refined.fts5LeakedToIntegration).toBe(false);
+    expect(refined.fts5RootLibInIntegration).toBe('// UNWIRED_FTS5_ROOT\n');
+    expect(refined.coreLibInIntegration).toContain('CORE_V2_COMPAT_DEFAULT');
+
+    // Case B: Maintainer exhausts rounds with fts5 WIP still broken -> fails closed without polluting integration!
+    const exhausted = await runScenario({ label: 'exhaust', mode: 'exhaust-fail' });
+    expect(exhausted.result.merged).toBe(false);
+    expect(exhausted.result.brokenDependents).toEqual(['fts5']);
+    expect(exhausted.resolverCalls).toBe(2);
+    expect(exhausted.fts5LeakedToIntegration).toBe(false);
+    expect(exhausted.coreLibInIntegration).toContain('CORE_V1_TRAIT');
+
+    // Case C: Lazy baseline probe — pre-existing broken WIP on baseTreeOid does NOT block an additive evolution!
+    const baselineBroken = await runScenario({ label: 'baseline', mode: 'preexisting-broken-wip' });
+    expect(baselineBroken.result.merged).toBe(true);
+    expect(baselineBroken.resolverCalls).toBe(1);
+    expect(baselineBroken.fts5LeakedToIntegration).toBe(false);
+    expect(baselineBroken.coreLibInIntegration).toContain('CORE_ADDITIVE');
+  });
+
+  it('Wide-Unit Step B handles concurrent StaleUnitEpochError via $0-LLM auto-pass AND bounded re-adaptation after unit-wide rebase', async () => {
+    const root = await makeTempDir('step-b-stale-epoch');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    for (const f of ['a', 'b', 'c']) {
+      await writeFile(join(sourceDir, `src/${f}.c`), `int fn_${f}(int x) { return core_fn(x); }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'step-b-stale-epoch-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-unit-build -p {unit}',
+          unitTest: 'mock-unit-test -p {unit}',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+    });
+
+    // Coordinate deterministic concurrency:
+    // 1. All 3 leaves (a, b, c) start on epoch 0 concurrently.
+    // 2. Leaf B and Leaf C finish authoring on epoch 0, then wait until Leaf A's API evolution + rebaseOntoFreshTip bumps epoch -> 1.
+    // 3. Leaf B's code is compatible with core@v2 -> hits StaleUnitEpochError -> $0-LLM auto-pass (impl calls = 1!).
+    // 4. Leaf C's code uses an old symbol incompatible with core@v2 -> hits StaleUnitEpochError -> fails re-verify -> runs bounded re-adaptation (impl calls = 2, sees materialized file + diagnostics) -> merges cleanly!
+    let allLeavesStarted = 0;
+    let releaseAllStarted!: () => void;
+    const allStartedPromise = new Promise<void>((r) => {
+      releaseAllStarted = r;
+    });
+    let releaseEpochBumped!: () => void;
+    const epochBumpedPromise = new Promise<void>((r) => {
+      releaseEpochBumped = r;
+    });
+
+    let leafACalls = 0;
+    let leafBCalls = 0;
+    let leafCCalls = 0;
+    let leafCReadaptSawPriorFile = false;
+    let leafCReadaptSawRebaseDiag = false;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-stale-epoch',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/core.c', symbol: 'core_fn', lines: 50 },
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400, calls: ['core_fn'] },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400, calls: ['core_fn'] },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400, calls: ['core_fn'] },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: '2 units',
+              outputFiles: [],
+              units: [
+                { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+                { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: ['core'] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.unitId === 'core') {
+              await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V1\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.taskId === 'spine:wide') {
+              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
+              return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.taskId === 'integrate:wide') {
+              return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            }
+
+            if (req.prompt.includes('src/a.c')) {
+              leafACalls += 1;
+              if (leafACalls === 1) {
+                allLeavesStarted += 1;
+                if (allLeavesStarted === 3) releaseAllStarted();
+                await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+                return {
+                  status: 'needs-review',
+                  summary: 'a needs core_v2',
+                  taskId: req.taskId,
+                  implementedFiles: [],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                  apiChangeRequest: {
+                    targetUnit: 'core',
+                    kind: 'additive',
+                    reason: 'Need core_v2 helper',
+                    proposedApi: 'pub fn core_v2(x: i32) -> i32',
+                  },
+                };
+              }
+              // After stepBOnUnitRebased bumped epoch -> 1, release B & C so they hit StaleUnitEpochError!
+              releaseEpochBumped();
+              await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', 'pub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { status: 'completed', summary: 'a', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+            }
+
+            if (req.prompt.includes('src/b.c')) {
+              leafBCalls += 1;
+              allLeavesStarted += 1;
+              if (allLeavesStarted === 3) releaseAllStarted();
+              await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+              await writeTargetFile(req.cwd, 'crates/wide/src/b.rs', '// COMPAT_LEAF_B\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              await Promise.race([epochBumpedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              return { status: 'completed', summary: 'b', taskId: req.taskId, implementedFiles: ['crates/wide/src/b.rs'], testFiles: ['crates/wide/src/b.rs'], dischargedPlaceholders: [] };
+            }
+
+            // Leaf C: first attempt incompatible with CORE_V2; re-adaptation updates it cleanly
+            leafCCalls += 1;
+            if (leafCCalls === 1) {
+              allLeavesStarted += 1;
+              if (allLeavesStarted === 3) releaseAllStarted();
+              await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+              await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// NEEDS_ADAPT_FOR_CORE_V2\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              await Promise.race([epochBumpedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              return { status: 'completed', summary: 'c v1', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+            }
+            const existingC = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
+            if (existingC.includes('NEEDS_ADAPT_FOR_CORE_V2')) leafCReadaptSawPriorFile = true;
+            if (req.prompt.includes('rebased onto evolved upstream API')) leafCReadaptSawRebaseDiag = true;
+            await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// ADAPTED_FOR_CORE_V2\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { status: 'completed', summary: 'c v2', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+          }
+          if (req.role === 'resolver') {
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V2\npub fn core_fn(x: i32) -> i32 { x }\npub fn core_v2(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { status: 'completed', summary: 'evolved core to v2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+          }
+          if (req.role === 'auditor') {
+            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('mock-unit-build -p wide')) {
+            const coreRs = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+            const cRs = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
+            if (coreRs.includes('CORE_V2') && cRs.includes('NEEDS_ADAPT_FOR_CORE_V2')) {
+              return { exitCode: 1, stdout: '', stderr: 'error[E0308]: leaf C requires adaptation for CORE_V2', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:wide' });
+    expect(res.status).toBe('completed');
+    // Leaf B hit StaleUnitEpochError and passed deterministic build+test at $0 LLM cost!
+    expect(leafBCalls).toBe(1);
+    // Leaf C hit StaleUnitEpochError, failed build against CORE_V2, and re-adapted in-place!
+    expect(leafCCalls).toBe(2);
+    expect(leafCReadaptSawPriorFile).toBe(true);
+    expect(leafCReadaptSawRebaseDiag).toBe(true);
+
+    const coreCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
+    const wideCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'wide');
+    expect(coreCert?.unitVersion).toBe(2);
+    expect(wideCert?.dependencyVersions['core']).toBe(coreCert?.commitOid);
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-stale-epoch' });
+    const entries = await gitRepo.readTreeEntries(wideCert!.treeOid);
+    expect(await gitRepo.readBlob(entries.get('crates/wide/src/c.rs')!.oid)).toContain('ADAPTED_FOR_CORE_V2');
+    expect(await gitRepo.readBlob(entries.get('crates/wide/src/b.rs')!.oid)).toContain('COMPAT_LEAF_B');
   });
 });

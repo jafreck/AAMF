@@ -341,7 +341,7 @@ describe('pipeline/types & stage2 pure helpers', () => {
       'packages/no-pkg',
     );
 
-    // 3. Python pack (generic branch)
+    // 3. Python pack (built-in Python barrel merger)
     const pyPack = resolveTargetLanguagePack('python');
     await applyDeclarativeWiring(
       dir,
@@ -351,7 +351,8 @@ describe('pipeline/types & stage2 pure helpers', () => {
       'py_pkg',
     );
     const pyInit = await readFile(join(dir, 'py_pkg', pyPack.unitRootBarrels[0]!), 'utf-8');
-    expect(pyInit).toContain('// module: utils');
+    expect(pyInit).toContain('from . import utils');
+    expect(pyInit).not.toContain('// module:');
     expect(pyInit).toContain('from .utils import helper');
   });
 
