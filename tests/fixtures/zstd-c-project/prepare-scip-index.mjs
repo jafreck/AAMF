@@ -32,7 +32,7 @@ function isWithin(root, candidate) {
 }
 
 const fixtureRoot = realpathSync(dirname(fileURLToPath(import.meta.url)));
-const sourceRoot = realpathSync(resolve(fixtureRoot, 'zstd-src', 'zstd-1.5.7'));
+const sourceRoot = realpathSync(resolve(fixtureRoot, 'zstd-src', 'zstd-1.6.0'));
 if (sourceRoot === fixtureRoot || !isWithin(fixtureRoot, sourceRoot)) {
   throw new Error(`Refusing to prepare a zstd checkout outside the fixture: ${sourceRoot}`);
 }

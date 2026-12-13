@@ -1,7 +1,7 @@
 {
   "projectName": "jq-to-csharp-net9",
   "source": {
-    "path": "./jq-src/jq-1.8.1",
+    "path": "./jq-src/jq-1.8.2",
     "language": "c",
     "entryPoints": ["src/main.c"],
     "excludePatterns": [".git", "*.o", "*.lo", "*.la", "*.pc", "*.m4", "Makefile*", "config.*", "configure*", "libtool", "stamp-*", "aclocal*", "autom4te*", "compile", "depcomp", "install-sh", "missing", "ltmain.sh", "test-driver", "docs/**", "tests/**", "m4/**"]

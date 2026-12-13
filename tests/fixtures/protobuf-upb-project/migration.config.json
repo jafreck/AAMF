@@ -1,11 +1,11 @@
 {
   "projectName": "protobuf-upb-to-rust",
   "source": {
-    "path": "./protobuf-src/protobuf-33.5/upb/upb",
+    "path": "./protobuf-src/protobuf-37.0/upb",
     "language": "c",
     "entryPoints": [
-      "decode.c",
-      "encode.c"
+      "wire/decode.c",
+      "wire/encode.c"
     ],
     "excludePatterns": [
       ".git",

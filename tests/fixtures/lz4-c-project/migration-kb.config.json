@@ -1,7 +1,7 @@
 {
   "projectName": "lz4-to-rust-kb",
   "source": {
-    "path": "./lz4-src/lz4-1.10.0/lib",
+    "path": "./lz4-src/lz4-1.11.1/lib",
     "language": "c",
     "entryPoints": ["lz4.c"],
     "excludePatterns": [

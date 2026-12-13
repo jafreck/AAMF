@@ -8,7 +8,7 @@
     "Prefer correctness and safety over micro-optimization. It is acceptable for the Rust port to be slightly slower than the C original if the alternative is unsafe code. Do not use unsafe for performance reasons."
   ],
   "source": {
-    "path": "./zstd-src/zstd-1.5.7",
+    "path": "./zstd-src/zstd-1.6.0",
     "language": "c",
     "branch": "main",
     "languages": ["c", "cpp"],
