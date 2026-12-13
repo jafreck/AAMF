@@ -452,6 +452,9 @@ export async function runUnitCommandGates(input: {
   readonly summary: string;
 }> {
   const { ctx, unit, worktreePath, treeOid, env, cacheDir, namePrefix, tier, includeLint = false } = input;
+  if (cacheDir) {
+    await ensureDir(cacheDir);
+  }
   const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
   const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
   const offline = ctx.spec.verification.offlineVerify;
@@ -1220,6 +1223,7 @@ export function registerUnitPrefixesForPlan(
     readonly charterMd?: string;
     readonly patternsMd?: string;
     readonly fallbackCycleBreaks?: readonly CycleBreak[];
+    readonly upstreamApiSignaturesByUnit?: ReadonlyMap<string, string>;
   } = {},
 ): void {
   for (const unit of plan.units) {
@@ -1228,11 +1232,13 @@ export function registerUnitPrefixesForPlan(
       plan,
       options.fallbackCycleBreaks,
     );
+    const upstreamApiSignatures = options.upstreamApiSignaturesByUnit?.get(unit.id);
     promptAssembler.registerUnitPrefix(unit.id, {
       architecture: `Unit \`${unit.id}\` (${unit.name}) at \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}`,
       ...(crossUnitContracts ? { crossUnitContracts } : {}),
       charterMd: options.charterMd,
       patternsMd: options.patternsMd,
+      ...(upstreamApiSignatures ? { upstreamApiSignatures } : {}),
     });
   }
 }

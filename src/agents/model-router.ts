@@ -201,8 +201,11 @@ export function resolveAgentModel(
     };
   }
 
-  // Step 1 (highest priority): monotonic retry escalation when `attempt >= onAttempt`
-  if (escalation !== undefined && attempt >= escalation.onAttempt) {
+  // Step 1 (highest priority): monotonic retry escalation when `attempt >= onAttempt`.
+  // Exempt `auditor` from retryEscalation: bounded re-audits verify an already-frozen
+  // queue F_0, and escalating auditor effort (e.g. high -> xhigh) makes re-audits
+  // slower and more adversarial than Sweep 1, impeding convergence.
+  if (role !== 'auditor' && escalation !== undefined && attempt >= escalation.onAttempt) {
     resolved = applyMonotonicEscalation(spec, resolved, escalation);
   }
 

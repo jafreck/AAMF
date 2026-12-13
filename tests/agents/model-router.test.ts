@@ -127,11 +127,23 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
       effort: 'max',
     });
 
-    // Attempt 3 also escalates
-    expect(resolveAgentModel(spec, 'auditor', { attempt: 3 })).toEqual({
+    // Attempt 3 also escalates for authoring/fixing roles
+    expect(resolveAgentModel(spec, 'resolver', { attempt: 3 })).toEqual({
       tier: 'frontier',
       model: 'frontier-model',
       effort: 'max',
+    });
+
+    // Auditor is exempted from retryEscalation so bounded F_0 re-audits do not escalate effort
+    expect(resolveAgentModel(spec, 'auditor', { attempt: 2 })).toEqual({
+      tier: 'balanced',
+      model: 'balanced-model',
+      effort: 'medium',
+    });
+    expect(resolveAgentModel(spec, 'auditor', { attempt: 3 })).toEqual({
+      tier: 'balanced',
+      model: 'balanced-model',
+      effort: 'medium',
     });
   });
 

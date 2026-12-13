@@ -39,7 +39,7 @@ export type TargetIndexBuilderFactory = (
   options: TargetIndexBuilderFactoryOptions,
 ) => Promise<TargetIndexBuilder>;
 
-export type TargetIndexServerFactory = (dbPath: string) => TargetIndexServer;
+export type TargetIndexServerFactory = (dbPath: string, port?: number) => TargetIndexServer;
 
 export interface TargetIndexUpdateRequest {
   readonly generation: number;
@@ -128,7 +128,8 @@ export class TargetIndexService {
   private readonly startMcpServer: boolean;
   private readonly logger?: Logger;
   private readonly builderFactory: TargetIndexBuilderFactory;
-  private readonly serverFactory: TargetIndexServerFactory;
+  private readonly customServerFactory?: TargetIndexServerFactory;
+  private readonly configuredMcpPort: number;
   private readonly onServerStarted?: (url: string) => void;
 
   private readonly limit = pLimit(1);
@@ -138,6 +139,7 @@ export class TargetIndexService {
 
   private server?: TargetIndexServer;
   private serverUrl: string | null = null;
+  private boundPort?: number;
   private hasLiveDb = false;
   private lastIndexedGeneration: number | null = null;
   private lastCommitOid: string | null = null;
@@ -156,8 +158,8 @@ export class TargetIndexService {
     this.startMcpServer = options.startMcpServer ?? true;
     this.logger = options.logger;
     this.builderFactory = options.builderFactory ?? defaultBuilderFactory;
-    this.serverFactory = options.serverFactory
-      ?? ((dbPath) => new LoreHttpServer(dbPath, undefined, undefined, undefined, { port: options.mcpPort ?? 0 }));
+    this.customServerFactory = options.serverFactory;
+    this.configuredMcpPort = options.mcpPort ?? 0;
     this.onServerStarted = options.onServerStarted;
   }
 
@@ -363,12 +365,39 @@ export class TargetIndexService {
     }
   }
 
+  private createServer(port: number): TargetIndexServer {
+    if (this.customServerFactory) {
+      return this.customServerFactory(this.dbPath, port);
+    }
+    return new LoreHttpServer(this.dbPath, undefined, undefined, undefined, { port });
+  }
+
   private async ensureServerStarted(): Promise<void> {
     if (this.closed || this.server) return;
-    const server = this.serverFactory(this.dbPath);
-    await server.start();
+    const preferredPort = this.boundPort ?? this.configuredMcpPort;
+    let server = this.createServer(preferredPort);
+    try {
+      await server.start();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (preferredPort !== 0 && this.configuredMcpPort === 0 && code === 'EADDRINUSE') {
+        this.logger?.warn(`Target index MCP port ${preferredPort} busy on restart; falling back to ephemeral port`);
+        server = this.createServer(0);
+        await server.start();
+      } else {
+        throw err;
+      }
+    }
     this.server = server;
     this.serverUrl = server.url;
+    try {
+      const parsedPort = Number(new URL(server.url).port);
+      if (Number.isInteger(parsedPort) && parsedPort > 0) {
+        this.boundPort = parsedPort;
+      }
+    } catch {
+      // Custom mock servers may return non-URL strings in tests
+    }
     this.onServerStarted?.(server.url);
   }
 

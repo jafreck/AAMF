@@ -579,9 +579,11 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
           const attempt = (implAttempts.get(taskId) ?? 0) + 1;
           implAttempts.set(taskId, attempt);
 
-          // Extract all ownedPaths assigned to this task from the prompt
+          // Extract all ownedPaths assigned to this task from the prompt (scoped to this unit)
           const ownedMatches = [...req.prompt.matchAll(/`(crates\/[^`\s]+\.rs)`/g)].map((m) => m[1]!);
-          const targetFiles = [...new Set(ownedMatches)].filter((p) => !p.endsWith('contract.rs'));
+          const targetFiles = [...new Set(ownedMatches)].filter(
+            (p) => p.startsWith(`crates/${unitId}/`) && !p.endsWith('contract.rs'),
+          );
           const filesToWrite = targetFiles.length > 0 ? targetFiles : [`crates/${unitId}/src/${taskId}.rs`];
 
           for (const tf of filesToWrite) {

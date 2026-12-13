@@ -19,6 +19,8 @@ export interface PositiveEvidencePolicy {
   readonly gateKind?: VerificationGateKind;
   readonly waivers?: readonly OperatorWaiver[];
   readonly waiverScope?: string;
+  /** Optional list of assigned shard/task files that a passing semantic audit must cover in `checkedFiles`. */
+  readonly expectedCheckedFiles?: readonly string[];
 }
 
 function hasZeroTestWaiver(waivers: readonly OperatorWaiver[] | undefined, gateName: string, scope?: string): boolean {
@@ -54,6 +56,29 @@ export function enforcePositiveEvidence(result: GateResult, policy: PositiveEvid
       added.push({ id: `positive-evidence:audit-not-checked:${result.gateName}`, severity: 'critical', category: 'semantic-audit-not-checked', message: `Semantic audit gate '${result.gateName}' claimed pass with status 'not-checked'` });
     } else if (!isNonEmptyStrings(ev['checkedFiles']) && !isNonEmptyStrings(ev['checkedSymbols'])) {
       added.push({ id: `positive-evidence:audit-empty-coverage:${result.gateName}`, severity: 'critical', category: 'semantic-audit-empty-coverage', message: `Semantic audit gate '${result.gateName}' claimed pass with empty checkedFiles and checkedSymbols` });
+    } else if (policy.expectedCheckedFiles && policy.expectedCheckedFiles.length > 0) {
+      const norm = (p: string): string => p.replaceAll('\\', '/').replace(/^\.\//, '');
+      const checked = Array.isArray(ev['checkedFiles'])
+        ? (ev['checkedFiles'] as unknown[])
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((p) => norm(p.trim()))
+        : [];
+      const missing = policy.expectedCheckedFiles
+        .map(norm)
+        .filter(
+          (exp) =>
+            !checked.some(
+              (c) => c === exp || c.endsWith(`/${exp}`) || exp.endsWith(`/${c}`),
+            ),
+        );
+      if (missing.length > 0) {
+        added.push({
+          id: `positive-evidence:audit-incomplete-shard-coverage:${result.gateName}`,
+          severity: 'critical',
+          category: 'semantic-audit-incomplete-coverage',
+          message: `Semantic audit gate '${result.gateName}' claimed pass without covering assigned shard file(s): ${missing.join(', ')}`,
+        });
+      }
     }
   }
 
@@ -71,12 +96,14 @@ export interface BoundGateStep {
   readonly tier: GateTier;
   readonly gateKind?: VerificationGateKind;
   readonly waiverScope?: string;
+  readonly expectedCheckedFiles?: readonly string[];
   run(): Promise<GateResult>;
 }
 
 export interface BindGateOptions {
   readonly gateKind?: VerificationGateKind;
   readonly waiverScope?: string;
+  readonly expectedCheckedFiles?: readonly string[];
 }
 
 export function bindGate<TInput>(gate: VerificationGate<TInput>, input: TInput, options?: BindGateOptions): BoundGateStep {
@@ -85,6 +112,7 @@ export function bindGate<TInput>(gate: VerificationGate<TInput>, input: TInput, 
     tier: gate.tier,
     ...(options?.gateKind ? { gateKind: options.gateKind } : {}),
     ...(options?.waiverScope ? { waiverScope: options.waiverScope } : {}),
+    ...(options?.expectedCheckedFiles ? { expectedCheckedFiles: options.expectedCheckedFiles } : {}),
     run: () => gate.run(input),
   };
 }
@@ -133,7 +161,13 @@ export class GateRunner {
           ...(step.gateKind ? { evidence: { gateKind: step.gateKind } } : {}),
         };
       }
-      const enforced = enforcePositiveEvidence(raw, { expectedTreeOid, gateKind: step.gateKind, waivers: this.options.waivers, waiverScope: step.waiverScope });
+      const enforced = enforcePositiveEvidence(raw, {
+        expectedTreeOid,
+        gateKind: step.gateKind,
+        waivers: this.options.waivers,
+        waiverScope: step.waiverScope,
+        ...(step.expectedCheckedFiles ? { expectedCheckedFiles: step.expectedCheckedFiles } : {}),
+      });
       results.push(enforced);
       if (this.options.onGateResult) await this.options.onGateResult(enforced);
       if (!enforced.passed) {

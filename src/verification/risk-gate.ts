@@ -7,9 +7,16 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import type { LanguagePackMetadata } from '../languages/types.js';
-import type { AuthoredDelta, GateResult, TaskSpec, VerificationGate } from '../spec/contracts.js';
+import type {
+  AuthoredDelta,
+  CompilationUnitSpec,
+  FrozenPlan,
+  GateResult,
+  TaskSpec,
+  VerificationGate,
+} from '../spec/contracts.js';
 import type { AuditMode } from '../spec/schema.js';
-import { classifyUnifiedDiff } from './static-gates.js';
+import { classifyUnifiedDiff, type ManifestFileContent } from './static-gates.js';
 
 export const DEFAULT_HIGH_FAN_OUT_THRESHOLD = 5;
 export const DEFAULT_CROSS_UNIT_FAN_IN_THRESHOLD = 50;
@@ -46,6 +53,12 @@ export interface RiskEvaluationInput {
   readonly highFanOutThreshold?: number;
   readonly crossUnitFanInThreshold?: number;
   readonly maxLinesPerTask?: number;
+  /**
+   * When true and production added lines are present in `unifiedDiff`, evaluate
+   * concurrency/unsafe risk from the actual landed target diff instead of stale
+   * Stage 2 source-symbol regex metadata (`task.touchesConcurrencyOrUnsafe`).
+   */
+  readonly preferLiveDiffForConcurrency?: boolean;
 }
 
 export interface RiskDecision {
@@ -57,12 +70,61 @@ export interface RiskDecision {
   readonly sampleHashValue: number;
 }
 
-const WIRE_OR_ABI_FORMAT_RE =
-  /#\[repr\s*\(|\bpub\s+extern\b|#\w*export\b|__declspec\s*\(\s*dllexport|@Export\b|\bproto[23]\b|\bwire_format\b|\bwireType\b|\b(?:varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|checksum|crc\d*|page_?hdr|wal_?frame)\b/i;
+const CFG_TEST_LINE_RE = /^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]/;
+const HARD_WIRE_OR_ABI_FORMAT_RE =
+  /#\[repr\s*\([^)]*\b(?:C|packed|align)\b|\bpub\s+extern\b|#\[(?:no_mangle|export_name)\b|#\w*export\b|__declspec\s*\(\s*dllexport|@Export\b|\bproto[23]\b|\bwire_format\b|\bwireType\b|\b(?:varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|checksum|crc\d*|page_?hdr|wal_?frame)\b/i;
+const PRIMITIVE_OR_TRANSPARENT_REPR_RE =
+  /#\[repr\s*\(\s*(?:u8|i8|u16|i16|u32|i32|u64|i64|usize|isize|transparent)\b/;
+const FFI_OR_EXTERN_CONTEXT_RE =
+  /(?:#\[(?:no_mangle|export_name)\b|\b(?:unsafe\b|extern\s+"[^"]+"|pub\s+extern\b|c_void\b|c_char\b|c_int\b|HRESULT\b|GUID\b|IUnknown\b))/;
 const CONCURRENCY_UNSAFE_PLATFORM_RE =
-  /#\[cfg\s*\(\s*(?:target_|unix\b|windows\b|macos\b|linux\b)|\b(?:unsafe\b|extern\s+"[^"]+"|std::sync::|Atomic(?:Bool|I8|I16|I32|I64|Isize|U8|U16|U32|U64|Usize|Ptr)|Mutex\b|RwLock\b|std::thread|tokio::spawn|pthread_|libc::|syscall\b|sync\.(?:Mutex|RWMutex|WaitGroup|atomic)|go\s+func\b|DllImport\b|LibraryImport\b|Marshal\.|ctypes\b|cffi\b|process\.dlopen\b)/;
+  /#\[cfg\s*\(\s*(?:target_|unix\b|windows\b|macos\b|linux\b)|\b(?:unsafe\b|extern\s+"[^"]+"|std::sync::(?:Mutex|RwLock|Condvar|Barrier|atomic::|mpsc::)|Atomic(?:Bool|I8|I16|I32|I64|Isize|U8|U16|U32|U64|Usize|Ptr)|Mutex\b|RwLock\b|std::thread|tokio::spawn|pthread_|libc::|syscall\b|sync\.(?:Mutex|RWMutex|WaitGroup|atomic)|go\s+func\b|DllImport\b|LibraryImport\b|Marshal\.|ctypes\b|cffi\b|process\.dlopen\b)/;
 const PURE_MODULE_DECL_LINE_RE =
   /^\s*(?:(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;|export\s+\*\s+from\s+['"][^'"]+['"]\s*;?|from\s+\.[A-Za-z0-9_.]+\s+import\s+[A-Za-z0-9_,\s*]+)$/;
+
+export function isCommentOnlyLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('//')) return true;
+  if (trimmed.startsWith('/*')) {
+    const closeIdx = trimmed.indexOf('*/', 2);
+    return closeIdx === -1 || trimmed.slice(closeIdx + 2).trim().length === 0;
+  }
+  if (trimmed === '*' || trimmed.startsWith('* ') || trimmed.startsWith('*\t')) return true;
+  if (trimmed === '*/') return true;
+  // Shell/Python/YAML comments (never Rust attributes `#[...]` or `#![...]` or C preprocessor `#define`)
+  if (trimmed.startsWith('#') && !/^#(?:!|\[|[A-Za-z])/.test(trimmed)) return true;
+  return false;
+}
+
+const EXTERNAL_BINARY_OR_FFI_MANIFEST_RE =
+  /\b(?:cdylib|staticlib)\b|\[\[\s*bin\s*\]\]|"bin"\s*:/;
+
+/**
+ * Scope `publicBoundaryPaths` for task-level risk gating to genuine external
+ * boundary units: L0 foundational hubs, leaf deliverables with no downstream
+ * workspace dependents, or units whose manifest declares `cdylib`/`staticlib`/`bin`.
+ */
+export function resolveUnitPublicBoundaryPaths(
+  plan: Pick<FrozenPlan, 'units'>,
+  unit: Pick<CompilationUnitSpec, 'id' | 'targetPath' | 'dependsOn' | 'isPublicBoundary'>,
+  manifests: readonly ManifestFileContent[],
+): string[] {
+  if (!unit.isPublicBoundary) return [];
+  const isL0Foundation = unit.dependsOn.length === 0;
+  const hasDownstreamDependents = plan.units.some(
+    (other) => other.id !== unit.id && other.dependsOn.includes(unit.id),
+  );
+  const normUnitTarget = normalizePath(unit.targetPath);
+  const unitManifestDeclaresExternalTarget = manifests.some((m) => {
+    const nm = normalizePath(m.path);
+    return (nm === normUnitTarget || nm.startsWith(`${normUnitTarget}/`))
+      && EXTERNAL_BINARY_OR_FFI_MANIFEST_RE.test(m.content);
+  });
+  return isL0Foundation || !hasDownstreamDependents || unitManifestDeclaresExternalTarget
+    ? [unit.targetPath]
+    : [];
+}
 
 const normalizePath = (p: string): string => posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, ''));
 
@@ -135,12 +197,19 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   const testFilePaths = new Set(
     diffClass.files.filter((f) => f.isTestFile).map((f) => normalizePath(f.path)),
   );
-  const prodAddedLines = extractProductionAddedLines(input.unifiedDiff, testFilePaths);
+  const prodAddedLines = extractProductionAddedLines(input.unifiedDiff, testFilePaths)
+    .filter((l) => !isCommentOnlyLine(l) && !CFG_TEST_LINE_RE.test(l));
 
   if (input.auditMode === 'every-task') reasons.push('audit-mode:every-task');
 
-  // Hard trigger 1: Wire / on-disk binary format or explicit external ABI boundary path
-  const diffHasWireOrAbi = prodAddedLines.some((l) => WIRE_OR_ABI_FORMAT_RE.test(l));
+  // Hard trigger 1: Wire / on-disk binary format or explicit external ABI boundary path.
+  // Plain #[repr(u8|i32|transparent)] enums/newtypes trigger ONLY when paired with FFI/extern/unsafe
+  // context or an explicit public boundary path (preserving COM/FFI enum safety while avoiding
+  // blanket immediate audits on safe internal Rust enums).
+  const diffHasFfiContext = prodAddedLines.some((l) => FFI_OR_EXTERN_CONTEXT_RE.test(l));
+  const diffHasWireOrAbi = prodAddedLines.some(
+    (l) => HARD_WIRE_OR_ABI_FORMAT_RE.test(l) || (diffHasFfiContext && PRIMITIVE_OR_TRANSPARENT_REPR_RE.test(l)),
+  );
   const touchesExplicitPublicBoundary = matchesAnyPath(changedPaths, input.publicBoundaryPaths ?? []);
   if (diffHasWireOrAbi || touchesExplicitPublicBoundary) {
     hasHardTrigger = true;
@@ -155,7 +224,8 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   const diffHasUnsafeOrPlatform = prodAddedLines.some(
     (l) => CONCURRENCY_UNSAFE_PLATFORM_RE.test(l) || packFfiRegexes.some((re) => re.test(l)),
   );
-  if (input.task.touchesConcurrencyOrUnsafe || diffHasUnsafeOrPlatform) {
+  const useTaskConcurrencyMeta = !(input.preferLiveDiffForConcurrency && prodAddedLines.length > 0);
+  if ((useTaskConcurrencyMeta && input.task.touchesConcurrencyOrUnsafe) || diffHasUnsafeOrPlatform) {
     hasHardTrigger = true;
     reasons.push('concurrency-unsafe-or-platform');
     riskScore += 35;

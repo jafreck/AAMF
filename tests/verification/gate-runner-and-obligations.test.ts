@@ -268,6 +268,53 @@ describe('parseTestCounts & createCommandGate', () => {
     expect(summary.passed).toBe(false);
     expect(summary.failedResults[0]?.findings[0]?.category).toBe('gate-exception');
   });
+
+  it('rejects passing sharded semantic-audit results that omit assigned expectedCheckedFiles', () => {
+    const incomplete = enforcePositiveEvidence(
+      {
+        gateName: 'unit-audit:abi:shard-1',
+        tier: 2,
+        passed: true,
+        treeOid: TREE_OID,
+        durationMs: 10,
+        findings: [],
+        evidence: {
+          gateKind: 'semantic-audit',
+          checkedFiles: ['crates/abi/src/a.rs'],
+          checkedSymbols: ['foo'],
+        },
+      },
+      {
+        expectedTreeOid: TREE_OID,
+        gateKind: 'semantic-audit',
+        expectedCheckedFiles: ['crates/abi/src/a.rs', 'crates/abi/src/b.rs'],
+      },
+    );
+    expect(incomplete.passed).toBe(false);
+    expect(incomplete.findings.some((f) => f.category === 'semantic-audit-incomplete-coverage')).toBe(true);
+
+    const complete = enforcePositiveEvidence(
+      {
+        gateName: 'unit-audit:abi:shard-1',
+        tier: 2,
+        passed: true,
+        treeOid: TREE_OID,
+        durationMs: 10,
+        findings: [],
+        evidence: {
+          gateKind: 'semantic-audit',
+          checkedFiles: ['crates/abi/src/a.rs', 'crates/abi/src/b.rs'],
+          checkedSymbols: ['foo'],
+        },
+      },
+      {
+        expectedTreeOid: TREE_OID,
+        gateKind: 'semantic-audit',
+        expectedCheckedFiles: ['crates/abi/src/a.rs', 'crates/abi/src/b.rs'],
+      },
+    );
+    expect(complete.passed).toBe(true);
+  });
 });
 
 describe('createContractWitnessGate', () => {

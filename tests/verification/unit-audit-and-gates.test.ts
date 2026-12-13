@@ -4,6 +4,7 @@ import {
   determineUnitCertificationStatus,
   explainAssuranceLevel,
   externalDepsGuardGate,
+  extractChangedDiffInfo,
   filterCausalReauditFindings,
   routeAuditFindings,
 } from '../../src/verification/index.js';
@@ -96,6 +97,91 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     const filtered = filterCausalReauditFindings(reauditFindings, frozenQueueIds, resolverChangedFiles);
     expect(filtered.retainedFindings.map((f) => f.id)).toEqual(['f-in', 'f-regressed']);
     expect(filtered.droppedUnlinkedFindings.map((f) => f.id)).toEqual(['f-unlinked-nit']);
+
+    // Hardened causal filter: bare non-empty causedByChange string on a modified file does NOT bypass,
+    // and findings far from changed hunks are dropped when diff line evidence is available.
+    const diffPatch = [
+      'diff --git a/crates/core/src/a.rs b/crates/core/src/a.rs',
+      '--- a/crates/core/src/a.rs',
+      '+++ b/crates/core/src/a.rs',
+      '@@ -10,3 +10,6 @@ fn fix_overflow(x: i32) -> i32 {',
+      '+// check the type of entry',
+      '+pub const fn decode_varint(x: u8) -> u8 { x }',
+      '+static mut GLOBAL_STATE: usize = 0;',
+      '+impl Default for crate::Engine {}',
+      '+/* doc */ pub fn inline_doc_fn() {}',
+      '-    x + 1',
+      '+    x.saturating_add(1)',
+    ].join('\n');
+    const diffInfo = extractChangedDiffInfo(diffPatch);
+    expect(diffInfo.changedSymbols.has('fix_overflow')).toBe(true);
+    expect(diffInfo.changedSymbols.has('decode_varint')).toBe(true);
+    expect(diffInfo.changedSymbols.has('GLOBAL_STATE')).toBe(true);
+    expect(diffInfo.changedSymbols.has('Engine')).toBe(true);
+    expect(diffInfo.changedSymbols.has('inline_doc_fn')).toBe(true);
+    expect(diffInfo.changedSymbols.has('crate')).toBe(false);
+    expect(diffInfo.changedSymbols.has('fn')).toBe(false);
+    expect(diffInfo.changedSymbols.has('mut')).toBe(false);
+    expect(diffInfo.changedSymbols.has('of')).toBe(false);
+    const strictFiltered = filterCausalReauditFindings(
+      [
+        {
+          id: 'f-bare-pretext',
+          severity: 'major',
+          category: 'parity',
+          message: 'unrelated pretext',
+          filePath: 'crates/core/src/a.rs',
+          line: 400,
+          causedByChange: 'modified file',
+        },
+        {
+          id: 'f-distant-hunk',
+          severity: 'major',
+          category: 'parity',
+          message: 'far away from edited hunk',
+          filePath: 'crates/core/src/a.rs',
+          line: 400,
+          causedByChange: 'crates/core/src/a.rs',
+        },
+        {
+          id: 'f-substring-filename-collision',
+          severity: 'major',
+          category: 'parity',
+          message: 'unrelated file whose name is a suffix of lib.rs',
+          filePath: 'crates/core/src/other.rs',
+          causedByChange: 'b.rs',
+        },
+        {
+          id: 'f-real-symbol-regression',
+          severity: 'major',
+          category: 'parity',
+          message: 'regression in fix_overflow',
+          filePath: 'crates/core/src/a.rs',
+          line: 12,
+          causedByChange: 'fix_overflow saturation changed error return',
+        },
+      ],
+      frozenQueueIds,
+      new Set([...diffInfo.changedFiles, 'crates/core/src/lib.rs']),
+      diffInfo.changedSymbols,
+      diffInfo.changedLinesByFile,
+    );
+    expect(strictFiltered.retainedFindings.map((f) => f.id)).toEqual(['f-real-symbol-regression']);
+    expect(strictFiltered.droppedUnlinkedFindings.map((f) => f.id)).toEqual([
+      'f-bare-pretext',
+      'f-distant-hunk',
+      'f-substring-filename-collision',
+    ]);
+
+    // Small-file sharding packs up to 16 files per shard within the 5k LOC budget
+    const smallHeaderFiles = Array.from({ length: 20 }, (_, i) => ({
+      path: `crates/abi/src/hdr_${String(i).padStart(2, '0')}.rs`,
+      estimatedLines: 200,
+    }));
+    const headerShards = buildUnitAuditShards(smallHeaderFiles);
+    expect(headerShards).toHaveLength(2);
+    expect(headerShards[0]?.files.length).toBe(16);
+    expect(headerShards[1]?.files.length).toBe(4);
   });
 
   it('enforces three-state unit certification and blocks Stage 4 verified assurance when provisional audit debt lacks a passing differential oracle', () => {

@@ -8,6 +8,7 @@
  * @module analysis/dag-scheduler
  */
 
+import { posix } from 'node:path';
 import { FlowCycleError } from '@cadre-dev/framework/flow';
 import type { CompilationUnitSpec, FrozenPlan, TaskSpec } from '../spec/index.js';
 
@@ -26,11 +27,18 @@ export interface UnitExecutionModeDecision {
   readonly maxParallelWidth: number;
   readonly totalEstimatedLines: number;
   readonly taskCount: number;
+  /**
+   * True when a `wide-unit` has independent disjoint leaves that can execute in
+   * parallel without a Step A LLM spine (and skip the Step C LLM pass when
+   * deterministic wiring + build/test pass cleanly).
+   */
+  readonly zeroSpine?: boolean;
 }
 
 export interface WideUnitModeThresholds {
   readonly minParallelWidth?: number;
   readonly minEstimatedLines?: number;
+  readonly zeroSpineMinEstimatedLines?: number;
 }
 
 /**
@@ -196,6 +204,7 @@ export function classifyUnitExecutionMode(
 ): UnitExecutionModeDecision {
   const minParallelWidth = thresholds.minParallelWidth ?? 3;
   const minEstimatedLines = thresholds.minEstimatedLines ?? 10_000;
+  const zeroSpineMinLines = thresholds.zeroSpineMinEstimatedLines ?? 3_000;
   const unitTaskIds = new Set(unitTasks.map((t) => t.id));
   const intraUnitTasks: TaskSpec[] = unitTasks.map((t) => ({
     ...t,
@@ -203,16 +212,75 @@ export function classifyUnitExecutionMode(
   }));
   const width = computeEffectiveParallelWidth(intraUnitTasks);
   const totalEstimatedLines = unitTasks.reduce((sum, t) => sum + t.estimatedLines, 0);
+
+  const rootCount = intraUnitTasks.filter((t) => t.dependsOn.length === 0).length;
+  const intraEdgeCount = intraUnitTasks.reduce((sum, t) => sum + t.dependsOn.length, 0);
+  const ownedByTask: Array<{ readonly taskIdx: number; readonly path: string }> = [];
+  let hasDisjointOwnedPaths = unitTasks.length > 0;
+  for (let i = 0; i < unitTasks.length; i++) {
+    const t = unitTasks[i]!;
+    if (t.ownedPaths.length === 0) {
+      hasDisjointOwnedPaths = false;
+      break;
+    }
+    for (const p of t.ownedPaths) {
+      const normP = posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
+      if (!normP || normP === '.') {
+        hasDisjointOwnedPaths = false;
+        break;
+      }
+      ownedByTask.push({ taskIdx: i, path: normP });
+    }
+    if (!hasDisjointOwnedPaths) break;
+  }
+  if (hasDisjointOwnedPaths) {
+    for (let i = 0; i < ownedByTask.length && hasDisjointOwnedPaths; i++) {
+      const a = ownedByTask[i]!;
+      for (let j = i + 1; j < ownedByTask.length; j++) {
+        const b = ownedByTask[j]!;
+        if (a.taskIdx === b.taskIdx) continue;
+        if (
+          a.path === b.path
+          || a.path.startsWith(`${b.path}/`)
+          || b.path.startsWith(`${a.path}/`)
+        ) {
+          hasDisjointOwnedPaths = false;
+          break;
+        }
+      }
+    }
+  }
+
+  // Full wide-unit (Step A JIT spine + Step B parallel leaves + Step C integration):
+  // require both width/size thresholds AND that Step A + Step C (+2) does not regress
+  // critical-path step count vs running serially (`2 + criticalPathLength <= taskCount`).
+  const qualifiesFullWide =
+    width.maxConcurrentTasks >= minParallelWidth
+    && totalEstimatedLines >= minEstimatedLines
+    && (2 + width.criticalPathLength <= unitTasks.length);
+
+  // Zero-Spine Parallel Leaf Mode: mid-sized units (`>= 3k LOC` below full wide threshold)
+  // with >= 3 independent disjoint roots can run Step B leaves in parallel directly without
+  // paying Step A LLM overhead (and only run Step C LLM if deterministic wiring/build fails).
+  const qualifiesZeroSpine =
+    !qualifiesFullWide
+    && minEstimatedLines >= zeroSpineMinLines
+    && unitTasks.length >= 3
+    && rootCount >= minParallelWidth
+    && width.criticalPathLength < unitTasks.length
+    && totalEstimatedLines >= zeroSpineMinLines
+    && hasDisjointOwnedPaths
+    && intraEdgeCount <= Math.floor(unitTasks.length / 2);
+
   const mode: UnitExecutionMode =
-    width.maxConcurrentTasks >= minParallelWidth && totalEstimatedLines >= minEstimatedLines
-      ? 'wide-unit'
-      : 'stateful-unit-branch';
+    qualifiesFullWide || qualifiesZeroSpine ? 'wide-unit' : 'stateful-unit-branch';
 
   return {
     mode,
     maxParallelWidth: width.maxConcurrentTasks,
     totalEstimatedLines,
     taskCount: unitTasks.length,
+    ...(qualifiesZeroSpine ? { zeroSpine: true } : {}),
   };
 }
 
@@ -296,7 +364,8 @@ export function estimateUnitDagCriticalPath(
     const modeDecision = classifyUnitExecutionMode(unitTasks, wideUnitThresholds);
     const estimatedCost =
       modeDecision.mode === 'wide-unit'
-        ? 2 + Math.max(width.criticalPathLength, Math.ceil(unitTasks.length / effectiveConcurrency))
+        ? (modeDecision.zeroSpine ? 0 : 2)
+          + Math.max(width.criticalPathLength, Math.ceil(unitTasks.length / effectiveConcurrency))
         : unitTasks.length;
 
     metricsByUnit.set(unit.id, {

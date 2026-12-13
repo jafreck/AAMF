@@ -16,17 +16,19 @@
  * @module verification/unit-audit
  */
 
-import { dirname, posix } from 'node:path';
+import { basename, dirname, posix } from 'node:path';
 import type {
   CompilationUnitSpec,
   GateFinding,
+  ObligationRecord,
   UnitCertStatus,
 } from '../spec/contracts.js';
+import { computeDeterministicSampleValue, isCommentOnlyLine } from './risk-gate.js';
 
 export const DEFAULT_SHARD_LOC_TRIGGER = 5_000;
-export const DEFAULT_SHARD_FILE_TRIGGER = 6;
+export const DEFAULT_SHARD_FILE_TRIGGER = 16;
 export const DEFAULT_TARGET_LOC_PER_SHARD = 5_000;
-export const DEFAULT_MAX_FILES_PER_SHARD = 6;
+export const DEFAULT_MAX_FILES_PER_SHARD = 16;
 
 export interface AuditFileInfo {
   readonly path: string;
@@ -64,8 +66,107 @@ export interface CausalReauditFilterResult {
   readonly droppedUnlinkedFindings: readonly GateFinding[];
 }
 
+export interface ChangedDiffInfo {
+  readonly changedFiles: ReadonlySet<string>;
+  readonly changedSymbols: ReadonlySet<string>;
+  readonly changedLinesByFile: ReadonlyMap<string, readonly (readonly [number, number])[]>;
+}
+
 const normalizePath = (p: string): string =>
   posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
+
+const DECL_SYMBOL_RE =
+  /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|default|export|static|extern\s+"[^"]+")\s+)*(?:fn|function|func|def|struct|enum|trait|interface|class|type|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+const CONST_OR_STATIC_SYMBOL_RE =
+  /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=)/;
+const IMPL_SYMBOL_RE =
+  /^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+?\s+for\s+)?(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)\b/;
+const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+const IGNORED_SYMBOL_KEYWORDS: ReadonlySet<string> = new Set([
+  'fn', 'mut', 'pub', 'const', 'static', 'type', 'struct', 'enum', 'trait', 'impl',
+  'mod', 'use', 'let', 'var', 'def', 'class', 'func', 'function', 'interface', 'unsafe',
+  'async', 'extern', 'return', 'if', 'else', 'for', 'while', 'match', 'self', 'Self',
+  'crate', 'super', 'std', 'core', 'alloc',
+  'of', 'in', 'as', 'is', 'to', 'by', 'the', 'and', 'or', 'new',
+]);
+
+function extractDeclarationSymbol(body: string): string | undefined {
+  if (isCommentOnlyLine(body)) return undefined;
+  const stripped = body.trim().startsWith('/*')
+    ? body.replace(/^\s*\/\*[\s\S]*?\*\/\s*/, '')
+    : body;
+  const match =
+    DECL_SYMBOL_RE.exec(stripped)
+    ?? CONST_OR_STATIC_SYMBOL_RE.exec(stripped)
+    ?? IMPL_SYMBOL_RE.exec(stripped);
+  const sym = match?.[1];
+  if (!sym || sym.length < 2 || IGNORED_SYMBOL_KEYWORDS.has(sym)) return undefined;
+  return sym;
+}
+
+/**
+ * Deterministically parse a unified git diff patch into changed files,
+ * changed symbol identifiers (from hunk headers and added/removed declarations),
+ * and changed new-file line ranges `[startLine, endLine]` per file.
+ */
+export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
+  const changedFiles = new Set<string>();
+  const changedSymbols = new Set<string>();
+  const rangesMap = new Map<string, Array<readonly [number, number]>>();
+  let currentFile: string | undefined;
+
+  for (const line of patch.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      if (m?.[2]) {
+        currentFile = normalizePath(m[2]);
+        changedFiles.add(currentFile);
+      }
+      continue;
+    }
+    if (line.startsWith('+++ ')) {
+      const raw = line.slice(4).trim();
+      if (raw !== '/dev/null') {
+        currentFile = normalizePath(raw.replace(/^b\//, ''));
+        changedFiles.add(currentFile);
+      }
+      continue;
+    }
+    const hunk = HUNK_HEADER_RE.exec(line);
+    if (hunk && currentFile) {
+      const start = Number.parseInt(hunk[1]!, 10);
+      const count = hunk[2] !== undefined ? Number.parseInt(hunk[2], 10) : 1;
+      const end = count > 0 ? start + count - 1 : start;
+      const list = rangesMap.get(currentFile);
+      if (list) list.push([start, end]);
+      else rangesMap.set(currentFile, [[start, end]]);
+      const ctx = hunk[3]?.trim() ?? '';
+      const sym = ctx ? extractDeclarationSymbol(ctx) : undefined;
+      if (sym) changedSymbols.add(sym);
+      continue;
+    }
+    if ((line.startsWith('+') && !line.startsWith('+++ ')) || (line.startsWith('-') && !line.startsWith('--- '))) {
+      const sym = extractDeclarationSymbol(line.slice(1));
+      if (sym) changedSymbols.add(sym);
+    }
+  }
+
+  return { changedFiles, changedSymbols, changedLinesByFile: rangesMap };
+}
+
+function lineNearChangedHunk(
+  line: number,
+  ranges: readonly (readonly [number, number])[],
+  tolerance = 25,
+): boolean {
+  return ranges.some(([start, end]) => line >= start - tolerance && line <= end + tolerance);
+}
+
+function linkContainsSymbol(link: string, symbol: string): boolean {
+  if (symbol.length < 2) return false;
+  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^A-Za-z0-9_])${escaped}(?:$|[^A-Za-z0-9_])`).test(link);
+}
 
 function isPathInsideUnit(filePath: string, unitTargetPath: string): boolean {
   const nf = normalizePath(filePath);
@@ -223,8 +324,8 @@ export function routeAuditFindings(
  * Host-enforced causal re-audit filter:
  * - Any finding whose `id` is in the frozen Sweep 1 queue `F_0` is retained.
  * - Any NEW finding (not in `F_0`) is retained ONLY if it supplies a concrete
- *   `causedByChange` link referencing a file or symbol actually modified by
- *   the resolver's diff (and is not merely a minor nitpick).
+ *   `causedByChange` link referencing a symbol or file/hunk actually modified by
+ *   the retry/resolver diff — never via a bare non-empty string on a modified file.
  * - Unlinked pre-existing findings surfaced on re-audit are mechanically dropped.
  */
 export function filterCausalReauditFindings(
@@ -232,10 +333,12 @@ export function filterCausalReauditFindings(
   frozenQueueIds: ReadonlySet<string>,
   resolverChangedFiles: ReadonlySet<string>,
   resolverChangedSymbols: ReadonlySet<string> = new Set(),
+  changedLinesByFile?: ReadonlyMap<string, readonly (readonly [number, number])[]>,
 ): CausalReauditFilterResult {
   const normalizedChanged = new Set([...resolverChangedFiles].map(normalizePath));
   const retainedFindings: GateFinding[] = [];
   const droppedUnlinkedFindings: GateFinding[] = [];
+  const hasDiffLineEvidence = changedLinesByFile !== undefined && changedLinesByFile.size > 0;
 
   for (const finding of findings) {
     if (frozenQueueIds.has(finding.id)) {
@@ -250,18 +353,58 @@ export function filterCausalReauditFindings(
     }
 
     const linkNorm = normalizePath(link);
-    const matchesFile = [...normalizedChanged].some(
-      (changed) =>
+    const rawPathPart = link.split('::')[0]!.split('#')[0]!.replace(/:\d+.*$/, '').trim();
+    const linkPathPart = rawPathPart.length > 0 ? normalizePath(rawPathPart) : '';
+    const hasValidPathPart = linkPathPart.length > 0 && linkPathPart !== '.';
+    const matchesSymbol = [...resolverChangedSymbols].some((sym) => linkContainsSymbol(link, sym));
+    const matchesFileLink = [...normalizedChanged].some((changed) => {
+      const changedBase = changed.split('/').pop() ?? changed;
+      return (
         linkNorm === changed
-        || linkNorm.includes(changed)
-        || changed.endsWith(linkNorm)
-        || (finding.filePath !== undefined && normalizedChanged.has(normalizePath(finding.filePath)) && link.length > 0),
-    );
-    const matchesSymbol = [...resolverChangedSymbols].some(
-      (sym) => sym.length > 0 && link.includes(sym),
-    );
+        || linkNorm.startsWith(`${changed}::`)
+        || linkNorm.startsWith(`${changed}#`)
+        || linkNorm.startsWith(`${changed}:`)
+        || linkNorm.includes(`/${changed}`)
+        || (hasValidPathPart && (changed === linkPathPart || changed.endsWith(`/${linkPathPart}`)))
+        || (hasValidPathPart && linkPathPart === changedBase && link.includes('::'))
+      );
+    });
 
-    if (matchesFile || matchesSymbol) {
+    if (matchesSymbol) {
+      retainedFindings.push(finding);
+      continue;
+    }
+
+    if (matchesFileLink) {
+      if (hasDiffLineEvidence) {
+        const hasLinkQualifier = link.includes('::') || link.includes('#') || /:\d+/.test(link);
+        const ranges = finding.filePath !== undefined
+          ? changedLinesByFile.get(normalizePath(finding.filePath))
+          : undefined;
+        if (ranges && ranges.length > 0) {
+          if (finding.line !== undefined) {
+            if (lineNearChangedHunk(finding.line, ranges)) {
+              retainedFindings.push(finding);
+            } else {
+              droppedUnlinkedFindings.push(finding);
+            }
+            continue;
+          }
+          if (hasLinkQualifier) {
+            retainedFindings.push(finding);
+          } else {
+            droppedUnlinkedFindings.push(finding);
+          }
+          continue;
+        }
+        // Cross-file or unlocated finding with diff evidence still requires a symbol/hunk qualifier
+        if (hasLinkQualifier) {
+          retainedFindings.push(finding);
+        } else {
+          droppedUnlinkedFindings.push(finding);
+        }
+        continue;
+      }
       retainedFindings.push(finding);
     } else {
       droppedUnlinkedFindings.push(finding);
@@ -295,4 +438,88 @@ export function determineUnitCertificationStatus(input: {
     return 'certified';
   }
   return input.auditRoundsExhausted ? 'provisional' : 'blocked';
+}
+
+/** Deterministically partition a large finding queue into file-local chunks of `<= chunkSize`. */
+export function chunkAuditFindings(
+  findings: readonly GateFinding[],
+  chunkSize = 8,
+): GateFinding[][] {
+  if (findings.length <= chunkSize) {
+    return findings.length > 0 ? [[...findings]] : [];
+  }
+  const sorted = [...findings].sort((a, b) => {
+    const fa = a.filePath ? normalizePath(a.filePath) : '\uffff';
+    const fb = b.filePath ? normalizePath(b.filePath) : '\uffff';
+    return fa.localeCompare(fb) || a.id.localeCompare(b.id);
+  });
+  const chunks: GateFinding[][] = [];
+  for (let i = 0; i < sorted.length; i += chunkSize) {
+    chunks.push(sorted.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+export interface SinglePassAuditPartition {
+  readonly fullAuditFiles: readonly AuditFileInfo[];
+  readonly skippedCleanAuditedFiles: readonly string[];
+}
+
+/**
+ * Partition Unit-Gate Sweep 1 files for non-L0, non-public-boundary units so
+ * unchanged clean task-audited files skip redundant single-file line-by-line
+ * re-reads (subject to a deterministic recall sample) and are instead covered
+ * by a dedicated Cross-Task Integration & Seam Audit shard.
+ */
+export function partitionSinglePassUnitAuditFiles(input: {
+  readonly planHash: string;
+  readonly unit: Pick<CompilationUnitSpec, 'id' | 'targetPath' | 'dependsOn' | 'isPublicBoundary'>;
+  readonly auditFiles: readonly AuditFileInfo[];
+  readonly currentBlobOids: ReadonlyMap<string, string>;
+  readonly auditedFileBlobs?: Readonly<Record<string, string>>;
+  readonly unitRootBarrels: readonly string[];
+  readonly openUnitObligations: readonly ObligationRecord[];
+  readonly recallSampleRate?: number;
+}): SinglePassAuditPartition {
+  const { planHash, unit, auditFiles, currentBlobOids, auditedFileBlobs, unitRootBarrels, openUnitObligations } = input;
+  const recallSampleRate = input.recallSampleRate ?? 0.15;
+  if (
+    unit.isPublicBoundary
+    || unit.dependsOn.length === 0
+    || !auditedFileBlobs
+    || Object.keys(auditedFileBlobs).length === 0
+  ) {
+    return { fullAuditFiles: auditFiles, skippedCleanAuditedFiles: [] };
+  }
+
+  const rootBarrels = new Set(unitRootBarrels.map(normalizePath));
+  const normTarget = normalizePath(unit.targetPath);
+  const debtSubjects = openUnitObligations
+    .filter((ob) => ob.kind === 'audit-debt')
+    .map((ob) => ob.subject);
+
+  const fullAuditFiles: AuditFileInfo[] = [];
+  const skippedCleanAuditedFiles: string[] = [];
+
+  for (const file of auditFiles) {
+    const nf = normalizePath(file.path);
+    const currentBlob = currentBlobOids.get(file.path) ?? currentBlobOids.get(nf);
+    const auditedBlob = auditedFileBlobs[nf];
+    const relInUnit = nf.startsWith(`${normTarget}/`) ? nf.slice(normTarget.length + 1) : nf;
+    const base = basename(nf);
+    const isRootOrSpine = rootBarrels.has(relInUnit) || base === 'spine.rs' || base.startsWith('spine.');
+    const hasOpenDebt = debtSubjects.some((s) => s.includes(nf) || s.includes(base));
+    const sampledForRecall =
+      computeDeterministicSampleValue(planHash, `unit-recall:${unit.id}:${nf}`) < recallSampleRate;
+
+    if (currentBlob && auditedBlob && currentBlob === auditedBlob && !isRootOrSpine && !hasOpenDebt && !sampledForRecall) {
+      skippedCleanAuditedFiles.push(nf);
+    } else {
+      fullAuditFiles.push(file);
+    }
+  }
+
+  return skippedCleanAuditedFiles.length > 0
+    ? { fullAuditFiles, skippedCleanAuditedFiles }
+    : { fullAuditFiles: auditFiles, skippedCleanAuditedFiles: [] };
 }

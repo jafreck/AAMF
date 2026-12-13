@@ -316,4 +316,33 @@ describe('analysis/dag-scheduler', () => {
     expect(disjointReport.unitsOnAllCriticalPaths).toEqual([]);
     expect(disjointReport.units.every((u) => !u.onAllCriticalPaths)).toBe(true);
   });
+
+  it('selects zero-spine parallel wide-unit mode for mid-sized disjoint parallel units (including with Zod default thresholds) and rejects nested ownedPaths or net-negative deep wide units', () => {
+    // 6-task, 6k-LOC unit with 6 independent disjoint leaves -> wide-unit with zeroSpine=true even with explicit default thresholds
+    const midParallel = Array.from({ length: 6 }, (_, i) =>
+      makeTask({ id: `proto-${i}`, unitId: 'proto', estimatedLines: 1000 }),
+    );
+    const midDecision = classifyUnitExecutionMode(midParallel, { minParallelWidth: 3, minEstimatedLines: 10_000 });
+    expect(midDecision.mode).toBe('wide-unit');
+    expect(midDecision.zeroSpine).toBe(true);
+
+    // Nested ownedPaths (ancestor directory + child file across tasks) must NOT qualify for zero-spine parallel mode
+    const nestedOwned = [
+      makeTask({ id: 'n1', unitId: 'nested', estimatedLines: 1500, ownedPaths: ['crates/nested/src/'] }),
+      makeTask({ id: 'n2', unitId: 'nested', estimatedLines: 1500, ownedPaths: ['crates/nested/src/a.rs'] }),
+      makeTask({ id: 'n3', unitId: 'nested', estimatedLines: 1500, ownedPaths: ['crates/nested/src/b.rs'] }),
+    ];
+    expect(classifyUnitExecutionMode(nestedOwned).mode).toBe('stateful-unit-branch');
+
+    // 13-task, 26k-LOC nearly serial chain (depth=12, width=2 -> 2+12=14 > 13) stays stateful-unit-branch
+    const nearlySerial = Array.from({ length: 13 }, (_, i) =>
+      makeTask({
+        id: `st-${i}`,
+        unitId: 'storage',
+        estimatedLines: 2000,
+        dependsOn: i === 0 ? [] : i === 1 ? [] : [`st-${i - 1}`],
+      }),
+    );
+    expect(classifyUnitExecutionMode(nearlySerial).mode).toBe('stateful-unit-branch');
+  });
 });
