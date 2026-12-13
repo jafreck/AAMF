@@ -79,6 +79,7 @@ import {
 } from '../verification/index.js';
 import {
   SandboxService,
+  StaleUnitEpochError,
   UnitLocalMergeQueue,
   type UnitRebaseVerifyContext,
   type UnitRebaseVerifyResult,
@@ -88,6 +89,7 @@ import {
   applyDeclarativeWiring,
   auditorOutputToGateResult,
   expandUnitCommand,
+  overlayScopedDelta,
   parseStopBoundary,
   registerUnitPrefixesForPlan,
   resolveUnitPackageName,
@@ -413,21 +415,13 @@ async function rebaseUnitWorktreeOntoFreshTip(
 ): Promise<{ readonly newBaseCommit: string; readonly newBaseTreeOid: string; readonly rebasedTreeOid: string }> {
   const newBaseCommit = await ctx.gitRepo.getTipCommit();
   const newBaseTreeOid = await ctx.gitRepo.getCommitTree(newBaseCommit);
-  const unitDiffs = await ctx.gitRepo.diffTrees(previousBaseTreeOid, currentUnitTreeOid);
-  const freshEntries = await ctx.gitRepo.readTreeEntries(newBaseTreeOid);
-  const unitEntries = await ctx.gitRepo.readTreeEntries(currentUnitTreeOid);
-
-  for (const d of unitDiffs) {
-    if (!isPathInsideUnit(d.path, unit.targetPath)) continue;
-    if (d.status === 'D') {
-      freshEntries.delete(d.path);
-    } else {
-      const entry = unitEntries.get(d.path);
-      if (entry) freshEntries.set(d.path, entry);
-    }
-  }
-
-  const rebasedTreeOid = await ctx.gitRepo.buildTreeFromEntries(freshEntries);
+  const rebasedTreeOid = await overlayScopedDelta(
+    ctx.gitRepo,
+    previousBaseTreeOid,
+    currentUnitTreeOid,
+    newBaseTreeOid,
+    [unit.targetPath],
+  );
   await ctx.gitRepo.materializeTreeToDir(rebasedTreeOid, worktreePath);
   return { newBaseCommit, newBaseTreeOid, rebasedTreeOid };
 }
@@ -458,6 +452,287 @@ function validateUnitScopedDiffs(
   return undefined;
 }
 
+/**
+ * Run ONLY `unitBuild` and `unitTest` for WIP health verification (never
+ * `unitLint`, `stubAndFfiPolicyGate`, `unit-placeholders`, or `oracle`).
+ */
+async function runWipHealthGates(
+  ctx: PipelineContext,
+  unit: CompilationUnitSpec,
+  worktreePath: string,
+  treeOid: string,
+  env: Readonly<Record<string, string>>,
+  cacheDir: string | undefined,
+): Promise<{
+  readonly passed: boolean;
+  readonly results: readonly GateResult[];
+  readonly failedResults: readonly GateResult[];
+}> {
+  const policy = resolvePolicySpec(ctx.spec.policy);
+  const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
+  const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
+  const steps: BoundGateStep[] = [];
+
+  const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
+  if (buildTpl) {
+    steps.push(
+      bindGate(
+        createCommandGate({
+          name: `wip-health-build:${unit.id}`,
+          tier: 1,
+          kind: 'build',
+          command: applyOffline(ctx, expandUnitCommand(buildTpl, unitPkg)),
+          cwd: worktreePath,
+          sandbox: ctx.sandbox,
+          env,
+          writableRoots,
+          timeoutMs: ctx.spec.verification.commandTimeoutMs,
+          signal: ctx.signal,
+          targetLanguage: ctx.spec.target.language,
+          customPacks: ctx.spec.languages,
+        }),
+        { treeOid },
+        { gateKind: 'build' },
+      ),
+    );
+  }
+
+  const testTpl = ctx.spec.target.commands.unitTest ?? ctx.spec.target.commands.test;
+  if (testTpl) {
+    steps.push(
+      bindGate(
+        createCommandGate({
+          name: `wip-health-test:${unit.id}`,
+          tier: 1,
+          kind: 'test',
+          command: applyOffline(ctx, expandUnitCommand(testTpl, unitPkg)),
+          cwd: worktreePath,
+          sandbox: ctx.sandbox,
+          env,
+          writableRoots,
+          timeoutMs: ctx.spec.verification.commandTimeoutMs,
+          signal: ctx.signal,
+          targetLanguage: ctx.spec.target.language,
+          customPacks: ctx.spec.languages,
+        }),
+        { treeOid },
+        { gateKind: 'test', waiverScope: unit.id },
+      ),
+    );
+  }
+
+  if (steps.length === 0) {
+    return { passed: true, results: [], failedResults: [] };
+  }
+
+  const runner = new GateRunner({ waivers: policy.waivers });
+  const summary = await runner.runAll(treeOid, steps);
+  return {
+    passed: summary.passed,
+    results: summary.results,
+    failedResults: summary.failedResults,
+  };
+}
+
+/**
+ * Verify a unit's WIP tree with `unitBuild` + `unitTest` (temporarily applying
+ * Wide-Unit Step B wiring when `mode === 'wide-unit' && !integrateDone`), and
+ * if broken run a bounded unit-scoped resolver (max 2 rounds, no
+ * `apiChangeRequest` dispatch). Strips all temporary wiring by overlaying ONLY
+ * `diffTrees(wiredTreeOid, repairedWiredTreeOid)` onto `pureTreeOid` before
+ * returning. Fails closed (restores `pureTreeOid` and throws) if repair fails.
+ */
+async function verifyAndRepairWipUnit(input: {
+  readonly ctx: PipelineContext;
+  readonly unit: CompilationUnitSpec;
+  readonly mode: UnitWipState['mode'];
+  readonly integrateDone: boolean;
+  readonly worktreePath: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly cacheDir?: string;
+  readonly pureTreeOid: string;
+  readonly wiringEntries: readonly UnitWipWiringEntry[];
+  readonly upstreamChangelogDiff?: string;
+}): Promise<{ readonly treeOid: string; readonly repaired: boolean }> {
+  const {
+    ctx,
+    unit,
+    mode,
+    integrateDone,
+    worktreePath,
+    env,
+    cacheDir,
+    pureTreeOid,
+    wiringEntries,
+    upstreamChangelogDiff,
+  } = input;
+  const generation = ctx.getGeneration();
+  const needsTempWiring = mode === 'wide-unit' && !integrateDone;
+
+  await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath);
+
+  let wiredTreeOid = pureTreeOid;
+  if (needsTempWiring) {
+    for (const entry of wiringEntries) {
+      await applyDeclarativeWiring(
+        worktreePath,
+        entry.delta,
+        { added: [], modified: [], deleted: [] },
+        ctx.languagePack,
+        unit.targetPath,
+        ctx.logger,
+      );
+    }
+    if (ctx.languagePack.syncModuleTree) {
+      const pureEntries = await ctx.gitRepo.readTreeEntries(pureTreeOid);
+      const unitAbsFiles = [...pureEntries.keys()]
+        .filter((p) => isPathInsideUnit(p, unit.targetPath))
+        .map((p) => join(worktreePath, p));
+      if (unitAbsFiles.length > 0) {
+        await ctx.languagePack.syncModuleTree(worktreePath, ctx.logger, {
+          onlyFiles: unitAbsFiles,
+        });
+      }
+    }
+    wiredTreeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
+  }
+
+  const initialHealth = await runWipHealthGates(
+    ctx,
+    unit,
+    worktreePath,
+    wiredTreeOid,
+    env,
+    cacheDir,
+  );
+  if (initialHealth.passed) {
+    if (needsTempWiring && wiredTreeOid !== pureTreeOid) {
+      await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath);
+    }
+    return { treeOid: pureTreeOid, repaired: false };
+  }
+
+  const maxRepairRounds = 2;
+  let currentWiredTreeOid = wiredTreeOid;
+  let lastPack = buildDiagnosticPack(initialHealth.failedResults);
+  let lastError = lastPack.summary;
+
+  ctx.logger.warn(
+    `WIP health check failed for unit "${unit.id}" (mode=${mode}); running bounded unit-scoped repair (up to ${maxRepairRounds} round(s)): ${lastError}`,
+  );
+
+  for (let round = 1; round <= maxRepairRounds; round++) {
+    const extraSections: Record<string, string> = {
+      'WIP Health Repair Policy': [
+        `Unit \`${unit.id}\` (\`${unit.targetPath}\`) failed \`unitBuild\`/\`unitTest\` health verification on its in-progress WIP tree.`,
+        `Any upstream API evolution has ALREADY been published; do NOT emit \`apiChangeRequest\`. All fixes MUST stay strictly inside \`${unit.targetPath}\`.`,
+        ...(needsTempWiring
+          ? [
+              'Root barrel declarations have been temporarily wired for build/test health verification; fix the unit source files rather than modifying temporary barrel wiring.',
+            ]
+          : []),
+      ].join('\n'),
+    };
+    if (upstreamChangelogDiff && upstreamChangelogDiff.trim().length > 0) {
+      extraSections['Upstream API Evolution Changelog'] = upstreamChangelogDiff;
+    }
+
+    const prompt = await ctx.promptAssembler.assemble({
+      role: 'resolver',
+      unitId: unit.id,
+      taskContext: {
+        targetFiles: [unit.targetPath],
+        extraSections,
+      },
+      diagnosticPack: {
+        attempt: round,
+        reason: `WIP health repair for unit "${unit.id}" (round ${round}/${maxRepairRounds}): ${lastError}`,
+        commandOutput: lastPack.commandOutput ?? lastError,
+        findings: lastPack.findings,
+      },
+    });
+
+    const resolved = await ctx.launcher.launch({
+      role: 'resolver',
+      stage: 'stage3',
+      generation,
+      prompt,
+      cwd: worktreePath,
+      writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
+      readOnlyDirs: [ctx.spec.source.path],
+      unitId: unit.id,
+      attempt: round,
+      mcpServers: ctx.getMcpServers(),
+      signal: ctx.signal,
+      extraEnv: env,
+    });
+
+    if (!resolved.ok) {
+      if (resolved.errorKind === 'cancelled' || ctx.signal?.aborted) {
+        await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath).catch(() => undefined);
+        throw new Error(`WIP health repair for unit "${unit.id}" cancelled: ${resolved.error}`);
+      }
+      lastError = resolved.error;
+      await ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath);
+      continue;
+    }
+
+    if (resolved.output.apiChangeRequest) {
+      lastError = `apiChangeRequest is disallowed during WIP health repair for unit "${unit.id}"; upstream already evolved and all fixes must stay inside "${unit.targetPath}"`;
+      ctx.logger.warn(lastError);
+      await ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath);
+      continue;
+    }
+
+    await restoreAutoGeneratedLockfiles(ctx, wiredTreeOid, worktreePath);
+    const repairedWiredTreeOid = await ctx.gitRepo.writeTreeFromDir(
+      worktreePath,
+      ctx.excludeMatcher,
+    );
+    const repairDiffs = await ctx.gitRepo.diffTrees(wiredTreeOid, repairedWiredTreeOid);
+    const violation = validateUnitScopedDiffs(unit, repairDiffs, [unit.targetPath]);
+    if (violation) {
+      lastError = violation;
+      ctx.logger.warn(`WIP health repair round ${round}/${maxRepairRounds} for unit "${unit.id}" violated path scope: ${violation}`);
+      await ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath);
+      continue;
+    }
+
+    const recheck = await runWipHealthGates(
+      ctx,
+      unit,
+      worktreePath,
+      repairedWiredTreeOid,
+      env,
+      cacheDir,
+    );
+    if (recheck.passed) {
+      // Overlay ONLY the resolver's repair diffs onto pureTreeOid (zero temp-wiring leakage!)
+      const repairedPureTreeOid = await overlayScopedDelta(
+        ctx.gitRepo,
+        wiredTreeOid,
+        repairedWiredTreeOid,
+        pureTreeOid,
+        [unit.targetPath],
+      );
+      await ctx.gitRepo.materializeTreeToDir(repairedPureTreeOid, worktreePath);
+      ctx.logger.info(
+        `WIP health repair succeeded for unit "${unit.id}" in round ${round}/${maxRepairRounds}`,
+      );
+      return { treeOid: repairedPureTreeOid, repaired: true };
+    }
+
+    currentWiredTreeOid = repairedWiredTreeOid;
+    lastPack = buildDiagnosticPack(recheck.failedResults);
+    lastError = lastPack.summary;
+  }
+
+  await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath).catch(() => undefined);
+  throw new Error(
+    `WIP health repair failed for unit "${unit.id}" after ${maxRepairRounds} round(s): ${lastError}`,
+  );
+}
+
 // ─── Single Task Execution on a Unit Branch ──────────────────────────────────
 
 interface RunTaskOnBranchInput {
@@ -475,6 +750,14 @@ interface RunTaskOnBranchInput {
   readonly workspacePackageNames: readonly string[];
   /** Declarative wiring deltas collected from earlier merged Step B leaves in this unit. */
   readonly priorLeafWiringDeltas?: readonly DeclarativeWiringDelta[];
+  /** Live getter for Step B prior leaf wiring deltas (preferred over static snapshot). */
+  readonly getPriorLeafWiringDeltas?: () => readonly DeclarativeWiringDelta[];
+  /** Optional already-materialized tree OID (e.g., rebased Step B leaf awaiting re-adaptation). */
+  readonly initialMaterializedTreeOid?: string;
+  /** File paths materialized in `initialMaterializedTreeOid`. */
+  readonly initialMaterializedFiles?: readonly string[];
+  /** Optional initial diagnostic pack for re-adaptation runs. */
+  readonly initialDiagnosticPack?: PromptDiagnosticPack;
 }
 
 interface RunTaskOnBranchResult {
@@ -500,18 +783,25 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     `Stage 3 starting task "${task.id}" in unit "${unit.id}" (~${task.estimatedLines} lines, ${task.sourceFiles.length} source file(s))`,
   );
   let checkpointTreeOid = input.checkpointTreeOid;
-  let lastValidAttemptTreeOid: string | undefined;
+  let lastValidAttemptTreeOid: string | undefined = input.initialMaterializedTreeOid;
   let lastAuditedTreeOid: string | undefined;
   let frozenTaskAuditQueue: GateFinding[] | undefined;
-  let diagnosticPack: PromptDiagnosticPack | undefined;
+  let diagnosticPack: PromptDiagnosticPack | undefined = input.initialDiagnosticPack;
   let lastError = `Task "${task.id}" failed`;
   let apiEvolutionsUsed = 0;
   let lastFailureWasLocalized = false;
   let taskAuditFailures = 0;
+  let effectiveMaxAttempts = maxAttempts;
+
+  const resolvePriorLeafWiringDeltas = (): readonly DeclarativeWiringDelta[] =>
+    input.getPriorLeafWiringDeltas?.() ?? input.priorLeafWiringDeltas ?? [];
 
   // Hydrate persisted failed attempt tree from same generation on crash/resume
-  const priorAttemptFiles: string[] = [];
-  const latestAttempt = ctx.ledger.getLatestAttempt(task.id, generation);
+  // (skipped when caller already materialized a fresh rebased tree for re-adaptation)
+  const priorAttemptFiles: string[] = [...(input.initialMaterializedFiles ?? [])];
+  const latestAttempt = input.initialMaterializedTreeOid
+    ? undefined
+    : ctx.ledger.getLatestAttempt(task.id, generation);
   if (latestAttempt && latestAttempt.status === 'failed' && latestAttempt.authoredTree) {
     try {
       const treeEntries = await ctx.gitRepo.readTreeEntries(latestAttempt.authoredTree);
@@ -631,7 +921,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       'Author minimal compiling local stubs inside your unit branch for not-yet-implemented peer functions; the peer task discharges them before unit certification.',
     ].join('\n');
   }
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
     if (ctx.signal?.aborted) {
       throw new Error(`Task "${task.id}" aborted`);
     }
@@ -681,7 +971,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       }
       lastError = launched.error;
       ctx.logger.warn(
-        `Task "${task.id}" attempt ${attempt}/${maxAttempts} implementer failed (${launched.errorKind}): ${launched.error}`,
+        `Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} implementer failed (${launched.errorKind}): ${launched.error}`,
       );
       // Roll back worktree cleanly to last valid candidate tree (or task checkpoint)
       await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
@@ -695,9 +985,9 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     // Handle first-class cross-unit ApiChangeRequest (Pillar 3)
     if (launched.output.apiChangeRequest) {
       const req = launched.output.apiChangeRequest;
-      if (apiEvolutionsUsed >= MAX_API_EVOLUTIONS_PER_UNIT || attempt >= maxAttempts) {
+      if (apiEvolutionsUsed >= MAX_API_EVOLUTIONS_PER_UNIT) {
         lastError = `API evolution limit reached for unit "${unit.id}" (${req.targetUnit})`;
-        ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts}: ${lastError}`);
+        ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts}: ${lastError}`);
         await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
         diagnosticPack = { attempt, reason: lastError };
         continue;
@@ -705,14 +995,30 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       apiEvolutionsUsed += 1;
       const evo = await input.apiEvolution.evolve(unit.id, req, attempt);
       if (evo.merged) {
+        const oldCheckpointTreeOid = checkpointTreeOid;
         if (input.onUnitRebased) {
-          const rebased = await input.onUnitRebased(checkpointTreeOid);
+          const rebased = await input.onUnitRebased(oldCheckpointTreeOid);
           checkpointTreeOid = rebased.rebasedTreeOid;
         }
-        lastValidAttemptTreeOid = undefined;
-        lastAuditedTreeOid = undefined;
-        frozenTaskAuditQueue = undefined;
-        priorAttemptFiles.length = 0;
+        if (lastValidAttemptTreeOid) {
+          const rebasedPriorTree = await overlayScopedDelta(
+            ctx.gitRepo,
+            oldCheckpointTreeOid,
+            lastValidAttemptTreeOid,
+            checkpointTreeOid,
+            allowedWritePaths,
+          );
+          await ctx.gitRepo.materializeTreeToDir(rebasedPriorTree, worktreePath);
+          lastValidAttemptTreeOid = rebasedPriorTree;
+          if (lastAuditedTreeOid) {
+            lastAuditedTreeOid = rebasedPriorTree;
+          }
+        } else {
+          lastAuditedTreeOid = undefined;
+          frozenTaskAuditQueue = undefined;
+          priorAttemptFiles.length = 0;
+        }
+        effectiveMaxAttempts += 1;
         diagnosticPack = {
           attempt,
           reason: `Upstream unit "${evo.targetUnit}" evolved to v${evo.newVersion} (${evo.path}). Continue implementing "${task.id}" against the updated upstream API.`,
@@ -721,7 +1027,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       } else {
         await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
         lastError = `API change request for "${req.targetUnit}" rejected: ${evo.error ?? 'unknown error'}`;
-        ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts}: ${lastError}`);
+        ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts}: ${lastError}`);
         diagnosticPack = { attempt, reason: lastError };
       }
       continue;
@@ -752,7 +1058,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     const pathViolation = validateUnitScopedDiffs(unit, diffs, allowedWritePaths);
     if (pathViolation) {
       lastError = pathViolation;
-      ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts} path violation: ${pathViolation}`);
+      ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} path violation: ${pathViolation}`);
       await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
       diagnosticPack = { attempt, reason: pathViolation };
       continue;
@@ -798,9 +1104,10 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     let tempManifestWiringApplied = false;
     let skipTempWiringRestore = false;
     let audited = false;
+    const livePriorLeafWiringDeltas = !ownsFullUnit ? resolvePriorLeafWiringDeltas() : [];
     try {
       if (!ownsFullUnit) {
-        for (const priorDelta of input.priorLeafWiringDeltas ?? []) {
+        for (const priorDelta of livePriorLeafWiringDeltas) {
           await applyDeclarativeWiring(
             worktreePath,
             priorDelta,
@@ -952,10 +1259,10 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         && attempt === 1
         && buildFailed
         && buildTpl
-        && (input.priorLeafWiringDeltas?.length ?? 0) > 0
+        && livePriorLeafWiringDeltas.length > 0
       ) {
         await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
-        for (const priorDelta of input.priorLeafWiringDeltas!) {
+        for (const priorDelta of livePriorLeafWiringDeltas) {
           await applyDeclarativeWiring(
             worktreePath,
             priorDelta,
@@ -1009,7 +1316,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
       const pack = buildDiagnosticPack(summary.failedResults, { unifiedDiff });
       lastError = pack.summary;
-      ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts} failed gates: ${pack.summary}`);
+      ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} failed gates: ${pack.summary}`);
       const failedBuildOrTestOnly = summary.failedResults.every(
         (r) => r.evidence?.['gateKind'] === 'build' || r.evidence?.['gateKind'] === 'test',
       );
@@ -1151,15 +1458,39 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         // Dispatch auditor-requested cross-unit ApiChangeRequest (Issue 8) before retrying task
         const auditorApiReq = auditRes.ok ? auditRes.output.apiChangeRequest : undefined;
         let apiEvoNote = '';
+        let apiEvoChangelogDiff: string | undefined;
         let rebasedOnAuditorRequest = false;
-        if (auditorApiReq && apiEvolutionsUsed < MAX_API_EVOLUTIONS_PER_UNIT && attempt < maxAttempts) {
+        let effectiveCandidateTreeOid = candidateTreeOid;
+        if (
+          auditorApiReq
+          && apiEvolutionsUsed < MAX_API_EVOLUTIONS_PER_UNIT
+          && attempt <= effectiveMaxAttempts
+        ) {
           apiEvolutionsUsed += 1;
           const evo = await input.apiEvolution.evolve(unit.id, auditorApiReq, attempt);
-          if (evo.merged && input.onUnitRebased) {
-            const rebased = await input.onUnitRebased(checkpointTreeOid);
-            checkpointTreeOid = rebased.rebasedTreeOid;
+          if (evo.merged) {
+            const oldCheckpointTreeOid = checkpointTreeOid;
+            if (input.onUnitRebased) {
+              const rebased = await input.onUnitRebased(oldCheckpointTreeOid);
+              checkpointTreeOid = rebased.rebasedTreeOid;
+            }
+            const rebasedCandidateTreeOid = await overlayScopedDelta(
+              ctx.gitRepo,
+              oldCheckpointTreeOid,
+              candidateTreeOid,
+              checkpointTreeOid,
+              allowedWritePaths,
+            );
+            await ctx.gitRepo.materializeTreeToDir(rebasedCandidateTreeOid, worktreePath);
+            effectiveCandidateTreeOid = rebasedCandidateTreeOid;
             rebasedOnAuditorRequest = true;
+            apiEvoChangelogDiff = evo.changelogDiff;
+            effectiveMaxAttempts += 1;
             apiEvoNote = ` Upstream unit "${evo.targetUnit}" evolved to v${evo.newVersion} per auditor request.`;
+          } else {
+            const rejectMsg = `Auditor API change request for "${auditorApiReq.targetUnit}" rejected: ${evo.error ?? 'unknown error'}. Resolve the audit findings strictly within your owned files.`;
+            ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts}: ${rejectMsg}`);
+            apiEvoNote = ` ${rejectMsg}`;
           }
         }
         const pack = buildDiagnosticPack(enforcedAudit.failedResults, { unifiedDiff });
@@ -1177,18 +1508,20 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
               )
           : [];
         if (auditRes.ok) {
-          taskAuditFailures += 1;
+          if (!rebasedOnAuditorRequest) {
+            taskAuditFailures += 1;
+          }
           if (blocking.length > 0) {
             frozenTaskAuditQueue = blocking;
           }
-          lastAuditedTreeOid = candidateTreeOid;
+          lastAuditedTreeOid = effectiveCandidateTreeOid;
         }
         const maxTaskAuditRounds = ctx.spec.verification.maxAuditRounds;
         const deferContestedAuditToUnitGate =
           auditRes.ok
           && !rebasedOnAuditorRequest
           && blocking.length > 0
-          && (taskAuditFailures > maxTaskAuditRounds || (attempt >= maxAttempts && taskAuditFailures >= 2));
+          && (taskAuditFailures > maxTaskAuditRounds || (attempt >= effectiveMaxAttempts && taskAuditFailures >= 2));
 
         if (deferContestedAuditToUnitGate) {
           for (const f of blocking) {
@@ -1210,13 +1543,13 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
             `Task "${task.id}" deterministic gates passed; deferring ${blocking.length} contested task-audit finding(s) to unit "${unit.id}" Unit Gate as tracked audit-debt after ${taskAuditFailures} audit sweep(s)`,
           );
         } else {
-          ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${maxAttempts} failed task-audit: ${pack.summary}`);
-          await ctx.gitRepo.pinAttemptTree(task.id, candidateTreeOid).catch(() => undefined);
+          ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} failed task-audit: ${pack.summary}`);
+          await ctx.gitRepo.pinAttemptTree(task.id, effectiveCandidateTreeOid).catch(() => undefined);
           ctx.ledger.recordAttempt(generation, {
             attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
             taskId: task.id,
             baseCommit: checkpointTreeOid,
-            authoredTree: candidateTreeOid,
+            authoredTree: effectiveCandidateTreeOid,
             status: 'failed',
             diagnostic: {
               reason: `${pack.summary}${apiEvoNote}`,
@@ -1229,8 +1562,8 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           });
           if (rebasedOnAuditorRequest) {
             skipTempWiringRestore = true;
-            lastValidAttemptTreeOid = undefined;
-            priorAttemptFiles.length = 0;
+            lastValidAttemptTreeOid = effectiveCandidateTreeOid;
+            priorAttemptFiles.splice(0, priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
           } else {
             // Keep candidate files materialized in worktreePath so the next attempt patches
             // the frozen F_0 audit findings directly instead of rewriting from scratch.
@@ -1242,6 +1575,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
             reason: `${pack.summary}${apiEvoNote}`,
             commandOutput: pack.commandOutput ?? pack.summary,
             findings: pack.findings,
+            ...(apiEvoChangelogDiff ? { failedDiff: apiEvoChangelogDiff } : {}),
           };
           continue;
         }
@@ -1298,7 +1632,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
   await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath).catch(() => undefined);
   ctx.progress.onTaskFailed(task.id, unit.id, lastError);
   await ctx.progress.writeSnapshot(ctx.stateDir);
-  throw new Error(`Task "${task.id}" in unit "${unit.id}" failed after ${maxAttempts} attempt(s): ${lastError}`);
+  throw new Error(`Task "${task.id}" in unit "${unit.id}" failed after ${effectiveMaxAttempts} attempt(s): ${lastError}`);
 }
 
 /**
@@ -2261,12 +2595,14 @@ async function executeUnitBranch(
       await ctx.progress.writeSnapshot(ctx.stateDir);
 
       // If `integration` advanced while paused (any direct or transitive upstream evolution),
-      // cheaply overlay the WIP tree onto the live tip without re-running or re-auditing tasks.
+      // overlay the WIP tree onto the live tip and run WIP health verification/repair before
+      // advancing fork state (fail closed if repair fails).
       const liveTip = await ctx.gitRepo.getTipCommit();
       if (liveTip !== forkCommit) {
         ctx.logger.info(
           `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}, ${completedTaskSet.size} verified task(s)) — rebasing onto latest integration tip`,
         );
+        const oldForkTreeOid = forkTreeOid;
         const rebased = await rebaseUnitWorktreeOntoFreshTip(
           ctx,
           unit,
@@ -2274,13 +2610,31 @@ async function executeUnitBranch(
           currentUnitTreeOid,
           lease.path,
         );
+        const upstreamChangelogDiff = await ctx.gitRepo.diffTreesPatch(
+          oldForkTreeOid,
+          rebased.newBaseTreeOid,
+        );
+        const health = await verifyAndRepairWipUnit({
+          ctx,
+          unit,
+          mode: modeDecision.mode,
+          integrateDone,
+          worktreePath: lease.path,
+          env: lease.env,
+          cacheDir: lease.cacheDir,
+          pureTreeOid: rebased.rebasedTreeOid,
+          wiringEntries: collectedLeafWiringEntries,
+          upstreamChangelogDiff,
+        });
         forkCommit = rebased.newBaseCommit;
         forkTreeOid = rebased.newBaseTreeOid;
-        currentUnitTreeOid = rebased.rebasedTreeOid;
+        currentUnitTreeOid = health.treeOid;
         pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, forkCommit);
         currentUnitCommit = await persistWipCheckpoint(
           currentUnitTreeOid,
-          `aamf: unit-wip ${unit.id} rebase on resume`,
+          health.repaired
+            ? `aamf: unit-wip ${unit.id} rebase and repair on resume`
+            : `aamf: unit-wip ${unit.id} rebase on resume`,
         );
       } else {
         ctx.logger.info(
@@ -2288,6 +2642,26 @@ async function executeUnitBranch(
           + (spineDone ? ', spine done' : '')
           + (integrateDone ? ', integration done' : ''),
         );
+        if ((completedTaskSet.size > 0 || spineDone) && !integrateDone) {
+          const health = await verifyAndRepairWipUnit({
+            ctx,
+            unit,
+            mode: modeDecision.mode,
+            integrateDone,
+            worktreePath: lease.path,
+            env: lease.env,
+            cacheDir: lease.cacheDir,
+            pureTreeOid: currentUnitTreeOid,
+            wiringEntries: collectedLeafWiringEntries,
+          });
+          if (health.repaired) {
+            currentUnitTreeOid = health.treeOid;
+            currentUnitCommit = await persistWipCheckpoint(
+              currentUnitTreeOid,
+              `aamf: unit-wip ${unit.id} repair on resume`,
+            );
+          }
+        }
       }
     }
 
@@ -2301,9 +2675,16 @@ async function executeUnitBranch(
       );
       forkCommit = rebased.newBaseCommit;
       forkTreeOid = rebased.newBaseTreeOid;
-      currentUnitCommit = rebased.newBaseCommit;
       currentUnitTreeOid = rebased.rebasedTreeOid;
       pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, forkCommit);
+      if (wipRefCommit !== undefined) {
+        currentUnitCommit = await persistWipCheckpoint(
+          currentUnitTreeOid,
+          `aamf: unit-wip ${unit.id} rebase on api evolution`,
+        );
+      } else {
+        currentUnitCommit = rebased.newBaseCommit;
+      }
       return { rebasedTreeOid: currentUnitTreeOid };
     };
 
@@ -2409,9 +2790,14 @@ async function executeUnitBranch(
         unitTargetPath: unit.targetPath,
         initialCommit: currentUnitCommit,
         initialTreeOid: currentUnitTreeOid,
+        initialForkCommit: forkCommit,
+        initialForkTreeOid: forkTreeOid,
       });
+      const getPriorLeafWiringDeltas = (): readonly DeclarativeWiringDelta[] =>
+        collectedLeafWiringEntries.map((entry) => entry.delta);
       const leafLimit = pLimit(Math.max(1, ctx.spec.agents.concurrency));
       const leafDone = new Map<string, Promise<void>>();
+      const maxEpochRetries = MAX_API_EVOLUTIONS_PER_UNIT + 2;
 
       for (const task of unitTasks) {
         if (completedTaskSet.has(task.id)) {
@@ -2427,16 +2813,73 @@ async function executeUnitBranch(
           await Promise.all(depPromises);
           await leafLimit(async () => {
             const tip = localQueue.getTip();
+            let leafEpoch = tip.epoch;
             let leafBaseTreeOid = tip.treeOid;
-            const priorLeafWiringDeltas = collectedLeafWiringEntries.map((entry) => entry.delta);
-            const leafLease = await ctx.worktreePool.acquire(forkCommit, {
+            const leafAllowedPaths = task.ownedPaths.length > 0 ? task.ownedPaths : [unit.targetPath];
+            const leafLease = await ctx.worktreePool.acquire(tip.forkCommit, {
               leaseId: `leaf-${task.id.replace(/[^A-Za-z0-9._-]+/g, '_')}-${randomUUID().slice(0, 6)}`,
               cacheSeed: ctx.languagePack.cacheSeed,
               cacheKey: ctx.cacheKey,
             });
             try {
+              const stepBOnUnitRebased = async (
+                _activeLeafTree: string,
+              ): Promise<{ readonly rebasedTreeOid: string }> => {
+                const liveTip = await ctx.gitRepo.getTipCommit();
+                const liveTipTree = await ctx.gitRepo.getCommitTree(liveTip);
+                const res = await localQueue.rebaseOntoFreshTip({
+                  newBaseCommit: liveTip,
+                  newBaseTreeOid: liveTipTree,
+                  onRebased: async ({
+                    prevForkTreeOid,
+                    newBaseCommit,
+                    newBaseTreeOid,
+                    rebasedTreeOid,
+                  }) => {
+                    const upstreamChangelogDiff = await ctx.gitRepo.diffTreesPatch(
+                      prevForkTreeOid,
+                      newBaseTreeOid,
+                    );
+                    const health = await verifyAndRepairWipUnit({
+                      ctx,
+                      unit,
+                      mode: modeDecision.mode,
+                      integrateDone,
+                      worktreePath: lease.path,
+                      env: lease.env,
+                      cacheDir: lease.cacheDir,
+                      pureTreeOid: rebasedTreeOid,
+                      wiringEntries: collectedLeafWiringEntries,
+                      upstreamChangelogDiff,
+                    });
+                    const prevForkCommitVal = forkCommit;
+                    const prevForkTreeVal = forkTreeOid;
+                    forkCommit = newBaseCommit;
+                    forkTreeOid = newBaseTreeOid;
+                    try {
+                      const savedCommit = await persistWipCheckpoint(
+                        health.treeOid,
+                        health.repaired
+                          ? `aamf: unit-wip ${unit.id} step-b rebase and repair`
+                          : `aamf: unit-wip ${unit.id} step-b rebase`,
+                      );
+                      pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, forkCommit);
+                      return { treeOid: health.treeOid, commitOid: savedCommit };
+                    } catch (err) {
+                      forkCommit = prevForkCommitVal;
+                      forkTreeOid = prevForkTreeVal;
+                      throw err;
+                    }
+                  },
+                });
+                leafBaseTreeOid = res.treeOid;
+                leafEpoch = res.epoch;
+                await ctx.gitRepo.materializeTreeToDir(leafBaseTreeOid, leafLease.path);
+                return { rebasedTreeOid: leafBaseTreeOid };
+              };
+
               await ctx.gitRepo.materializeTreeToDir(leafBaseTreeOid, leafLease.path);
-              const leafRes = await runTaskOnUnitBranch({
+              let activeLeafRes = await runTaskOnUnitBranch({
                 ctx,
                 plan,
                 unit,
@@ -2444,64 +2887,175 @@ async function executeUnitBranch(
                 worktreePath: leafLease.path,
                 env: leafLease.env,
                 cacheDir: leafLease.cacheDir,
-                allowedWritePaths: task.ownedPaths.length > 0 ? task.ownedPaths : [unit.targetPath],
+                allowedWritePaths: leafAllowedPaths,
                 checkpointTreeOid: leafBaseTreeOid,
                 apiEvolution,
-                onUnitRebased: async (activeLeafTree) => {
-                  // Issue 5: leaf-aware rebase on upstream API evolution
-                  const rebased = await rebaseUnitWorktreeOntoFreshTip(
+                onUnitRebased: stepBOnUnitRebased,
+                workspacePackageNames,
+                getPriorLeafWiringDeltas,
+              });
+
+              let merged: {
+                readonly commitOid: string;
+                readonly treeOid: string;
+                readonly authoredDelta: AuthoredDelta;
+              } | undefined;
+
+              for (let epochAttempt = 0; epochAttempt <= maxEpochRetries; epochAttempt++) {
+                try {
+                  merged = await localQueue.mergeLeafDelta({
+                    taskId: task.id,
+                    baseTreeOid: leafBaseTreeOid,
+                    leafTreeOid: activeLeafRes.treeOid,
+                    ownedPaths: task.ownedPaths,
+                    expectedEpoch: leafEpoch,
+                    onBeforeAdvance: async ({ nextTreeOid }) => {
+                      const candidateCompleted = completedTaskSet.has(task.id)
+                        ? [...completedTaskSet]
+                        : [...completedTaskSet, task.id];
+                      const candidateWiring = activeLeafRes.wiringDelta
+                        ? [...collectedLeafWiringEntries, { taskId: task.id, delta: activeLeafRes.wiringDelta }]
+                        : [...collectedLeafWiringEntries];
+                      const candidateDischarged = new Set(dischargedObligationSet);
+                      for (const obId of activeLeafRes.dischargedObligationIds) candidateDischarged.add(obId);
+
+                      const commitOid = await persistWipCheckpoint(
+                        nextTreeOid,
+                        `aamf: unit ${unit.id} leaf ${task.id}`,
+                        {
+                          completedTaskIds: candidateCompleted,
+                          wiringDeltas: candidateWiring,
+                          dischargedObligationIds: [...candidateDischarged],
+                        },
+                      );
+
+                      completedTaskSet.add(task.id);
+                      if (activeLeafRes.wiringDelta) {
+                        collectedLeafWiringEntries.push({ taskId: task.id, delta: activeLeafRes.wiringDelta });
+                      }
+                      for (const obId of activeLeafRes.dischargedObligationIds) dischargedObligationSet.add(obId);
+                      return commitOid;
+                    },
+                  });
+                  break;
+                } catch (err) {
+                  if (!(err instanceof StaleUnitEpochError) || epochAttempt >= maxEpochRetries) {
+                    throw err;
+                  }
+                  ctx.logger.info(
+                    `Step B leaf "${task.id}" in unit "${unit.id}" hit stale unit epoch (expected=${err.expectedEpoch}, actual=${err.actualEpoch}); rebasing and re-verifying against updated unit tip`,
+                  );
+                  const freshTip = err.currentTip;
+                  const rebasedLeafTreeOid = await overlayScopedDelta(
+                    ctx.gitRepo,
+                    leafBaseTreeOid,
+                    activeLeafRes.treeOid,
+                    freshTip.treeOid,
+                    leafAllowedPaths,
+                  );
+                  await ctx.gitRepo.materializeTreeToDir(rebasedLeafTreeOid, leafLease.path);
+
+                  for (const priorDelta of getPriorLeafWiringDeltas()) {
+                    await applyDeclarativeWiring(
+                      leafLease.path,
+                      priorDelta,
+                      { added: [], modified: [], deleted: [] },
+                      ctx.languagePack,
+                      unit.targetPath,
+                      ctx.logger,
+                    );
+                  }
+                  if (activeLeafRes.wiringDelta) {
+                    await applyDeclarativeWiring(
+                      leafLease.path,
+                      activeLeafRes.wiringDelta,
+                      activeLeafRes.authoredDelta,
+                      ctx.languagePack,
+                      unit.targetPath,
+                      ctx.logger,
+                    );
+                  }
+                  if (ctx.languagePack.syncModuleTree) {
+                    const rebasedEntries = await ctx.gitRepo.readTreeEntries(rebasedLeafTreeOid);
+                    const unitAbsFiles = [...rebasedEntries.keys()]
+                      .filter((p) => isPathInsideUnit(p, unit.targetPath))
+                      .map((p) => join(leafLease.path, p));
+                    if (unitAbsFiles.length > 0) {
+                      await ctx.languagePack.syncModuleTree(leafLease.path, ctx.logger, {
+                        onlyFiles: unitAbsFiles,
+                      });
+                    }
+                  }
+
+                  const health = await runWipHealthGates(
                     ctx,
                     unit,
-                    forkTreeOid,
-                    activeLeafTree,
                     leafLease.path,
+                    rebasedLeafTreeOid,
+                    leafLease.env,
+                    leafLease.cacheDir,
                   );
-                  leafBaseTreeOid = rebased.rebasedTreeOid;
-                  return { rebasedTreeOid: rebased.rebasedTreeOid };
-                },
-                workspacePackageNames,
-                priorLeafWiringDeltas,
-              });
-              const merged = await localQueue.mergeLeafDelta({
-                taskId: task.id,
-                baseTreeOid: leafBaseTreeOid,
-                leafTreeOid: leafRes.treeOid,
-                ownedPaths: task.ownedPaths,
-                onBeforeAdvance: async ({ nextTreeOid }) => {
-                  const candidateCompleted = completedTaskSet.has(task.id)
-                    ? [...completedTaskSet]
-                    : [...completedTaskSet, task.id];
-                  const candidateWiring = leafRes.wiringDelta
-                    ? [...collectedLeafWiringEntries, { taskId: task.id, delta: leafRes.wiringDelta }]
-                    : [...collectedLeafWiringEntries];
-                  const candidateDischarged = new Set(dischargedObligationSet);
-                  for (const obId of leafRes.dischargedObligationIds) candidateDischarged.add(obId);
+                  await ctx.gitRepo.materializeTreeToDir(rebasedLeafTreeOid, leafLease.path);
 
-                  const commitOid = await persistWipCheckpoint(
-                    nextTreeOid,
-                    `aamf: unit ${unit.id} leaf ${task.id}`,
-                    {
-                      completedTaskIds: candidateCompleted,
-                      wiringDeltas: candidateWiring,
-                      dischargedObligationIds: [...candidateDischarged],
-                    },
-                  );
+                  leafBaseTreeOid = freshTip.treeOid;
+                  leafEpoch = freshTip.epoch;
 
-                  completedTaskSet.add(task.id);
-                  if (leafRes.wiringDelta) {
-                    collectedLeafWiringEntries.push({ taskId: task.id, delta: leafRes.wiringDelta });
+                  if (health.passed) {
+                    const rebasedDiffs = await ctx.gitRepo.diffTrees(freshTip.treeOid, rebasedLeafTreeOid);
+                    activeLeafRes = {
+                      ...activeLeafRes,
+                      baseTreeOid: freshTip.treeOid,
+                      treeOid: rebasedLeafTreeOid,
+                      authoredDelta: {
+                        added: rebasedDiffs.filter((d) => d.status === 'A').map((d) => d.path),
+                        modified: rebasedDiffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
+                        deleted: rebasedDiffs.filter((d) => d.status === 'D').map((d) => d.path),
+                      },
+                    };
+                    continue;
                   }
-                  for (const obId of leafRes.dischargedObligationIds) dischargedObligationSet.add(obId);
-                  return commitOid;
-                },
-              });
+
+                  const failPack = buildDiagnosticPack(health.failedResults);
+                  const rebasedFiles = [
+                    ...activeLeafRes.authoredDelta.added,
+                    ...activeLeafRes.authoredDelta.modified,
+                  ];
+                  ctx.logger.info(
+                    `Step B leaf "${task.id}" failed deterministic re-verification after unit rebase; running bounded re-adaptation`,
+                  );
+                  activeLeafRes = await runTaskOnUnitBranch({
+                    ctx,
+                    plan,
+                    unit,
+                    task,
+                    worktreePath: leafLease.path,
+                    env: leafLease.env,
+                    cacheDir: leafLease.cacheDir,
+                    allowedWritePaths: leafAllowedPaths,
+                    checkpointTreeOid: leafBaseTreeOid,
+                    apiEvolution,
+                    onUnitRebased: stepBOnUnitRebased,
+                    workspacePackageNames,
+                    getPriorLeafWiringDeltas,
+                    initialMaterializedTreeOid: rebasedLeafTreeOid,
+                    initialMaterializedFiles: rebasedFiles,
+                    initialDiagnosticPack: {
+                      attempt: 1,
+                      reason: `Unit "${unit.id}" rebased onto evolved upstream API while leaf "${task.id}" was in flight; adapt your already-materialized files to pass build/test: ${failPack.summary}`,
+                      commandOutput: failPack.commandOutput ?? failPack.summary,
+                      findings: failPack.findings,
+                    },
+                  });
+                }
+              }
+
               await finalizeVerifiedTask({
                 ctx,
                 generation,
                 unitId: unit.id,
                 taskId: task.id,
-                res: leafRes,
-                checkpointTreeOid: merged.treeOid,
+                res: activeLeafRes,
+                checkpointTreeOid: merged!.treeOid,
               });
             } finally {
               await leafLease.release();
@@ -2513,8 +3067,11 @@ async function executeUnitBranch(
       await Promise.all(leafDone.values());
 
       const mergedTip = localQueue.getTip();
+      forkCommit = mergedTip.forkCommit;
+      forkTreeOid = mergedTip.forkTreeOid;
       currentUnitCommit = mergedTip.commitOid;
       currentUnitTreeOid = mergedTip.treeOid;
+      pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, forkCommit);
       await ctx.gitRepo.materializeTreeToDir(currentUnitTreeOid, lease.path);
 
       // Step C: Apply deterministic merge-ordered leaf wiring deltas + Final Unit Integration Pass

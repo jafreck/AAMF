@@ -2585,4 +2585,475 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(baselineProbeSawNoLeafD).toBe(true);
     expect(cleanProbeLeafDAttempts).toBe(2);
   });
+
+  it('ApiEvolutionCoordinator verifies active Wide-Unit WIP dependents in scratch worktree (refines to backwards-compatible, fails closed on exhaustion, ignores pre-existing baseline failures)', async () => {
+    const root = await makeTempDir('api-evo-wip-compat');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/fts5.c'), 'int fts5_fn(int x) { return core_fn(x); }\n');
+    await writeFile(join(sourceDir, 'src/vtab.c'), 'int vtab_fn(int x) { return core_fn(x); }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-compat-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-unit-build -p {unit}',
+          unitTest: 'mock-unit-test -p {unit}',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+    });
+
+    // Helper to build an isolated ApiEvolutionCoordinator harness with core certified and fts5 in wide-unit Step B WIP
+    const {
+      ApiEvolutionCoordinator,
+      createLanguageExcludeMatcher,
+    } = await import('../../src/pipeline/index.js');
+    const { PromptAssembler, AgentLauncher } = await import('../../src/agents/index.js');
+    const { Logger } = await import('../../src/logging/logger.js');
+    const { ProgressReporter } = await import('../../src/observability/index.js');
+    const { ObligationLedger, OracleRunner } = await import('../../src/verification/index.js');
+
+    const runScenario = async (opts: {
+      readonly label: string;
+      readonly mode: 'refine-compat' | 'exhaust-fail' | 'preexisting-broken-wip';
+    }) => {
+      const sRoot = join(root, opts.label);
+      const sTarget = join(sRoot, 'target');
+      const sState = join(sRoot, 'state');
+      const sSpec = parseMigrationSpec({
+        ...spec,
+        target: { ...spec.target, outputPath: sTarget },
+        pipeline: { ...spec.pipeline, stateDir: sState },
+      });
+      const pack = resolveTargetLanguagePack('rust');
+      const excludeMatcher = createLanguageExcludeMatcher(pack);
+      const gitRepo = new GitWorkspaceRepo({ targetRoot: sTarget, stateDir: sState, runId: `run-${opts.label}` });
+      const init = await gitRepo.initIntegration({ planHash: 'plan-wip-evo' });
+      const ledger = new RunLedger(join(sState, 'run.db'));
+      ledger.initRun({ runId: `run-${opts.label}`, planHash: 'plan-wip-evo', activeCommit: init.commitOid });
+      const gitDir = await gitRepo.getGitDir();
+      const pool = new WorktreePool({ gitDir, stateDir: sState, runId: `run-${opts.label}` });
+      const mergeQueue = new MergeQueue({ gitRepo, ledger, worktreePool: pool, languagePack: pack });
+      const logger = new Logger({ logDir: sState, level: 'debug', console: false });
+
+      try {
+        // Seed skeleton + certified `core` unit (v1 trait with `fn query(&self) -> i32`)
+        const seed = await pool.acquire(init.commitOid);
+        await writeTargetFile(seed.path, 'crates/core/Cargo.toml', '[package]\nname = "core"\nversion = "0.1.0"\n');
+        await writeTargetFile(seed.path, 'crates/core/src/lib.rs', '// CORE_V1_TRAIT\npub trait Engine { fn query(&self) -> i32; }\n');
+        await writeTargetFile(seed.path, 'crates/fts5/Cargo.toml', '[package]\nname = "fts5"\nversion = "0.1.0"\n');
+        await writeTargetFile(seed.path, 'crates/fts5/src/lib.rs', '// UNWIRED_FTS5_ROOT\n');
+        await writeTargetFile(seed.path, 'crates/vtab/Cargo.toml', '[package]\nname = "vtab"\nversion = "0.1.0"\n');
+        await writeTargetFile(seed.path, 'crates/vtab/src/lib.rs', '// VTAB_ROOT\n');
+        const baseTree = await gitRepo.writeTreeFromDir(seed.path, excludeMatcher);
+        await seed.release();
+
+        const coreBase = await gitRepo.promote(ledger, {
+          generation: 0,
+          planHash: 'plan-wip-evo',
+          kind: 'unit-publish',
+          unitId: 'core',
+          expectedParentCommit: init.commitOid,
+          resultTreeOid: baseTree,
+        });
+        await gitRepo.updateUnitRef('core', coreBase.commitOid, 1);
+        ledger.recordUnitCertificate(0, {
+          unitId: 'core',
+          generation: 0,
+          planHash: 'plan-wip-evo',
+          treeOid: coreBase.treeOid,
+          commitOid: coreBase.commitOid,
+          status: 'certified',
+          unitVersion: 1,
+          dependencyVersions: {},
+          evidenceClass: 'unit-tests-only',
+          prerequisiteContracts: {},
+          checks: [],
+          certifiedAt: new Date().toISOString(),
+        });
+
+        // Save active Wide-Unit Step B WIP for `fts5` (`integrateDone: false`, unwired lib.rs, wiringDeltas present!)
+        const wipLease = await pool.acquire(coreBase.commitOid);
+        await writeTargetFile(
+          wipLease.path,
+          'crates/fts5/src/index_mod.rs',
+          opts.mode === 'preexisting-broken-wip'
+            ? '// PREEXISTING_BROKEN_FTS5\npub fn broken_impl() {}\n'
+            : '// FTS5_IMPLS_V1_ENGINE\npub struct Fts5Idx;\n',
+        );
+        const fts5WipTree = await gitRepo.writeTreeFromDir(wipLease.path, excludeMatcher);
+        await wipLease.release();
+
+        await gitRepo.saveUnitWip({
+          state: {
+            version: 1,
+            runId: `run-${opts.label}`,
+            generation: 0,
+            planHash: 'plan-wip-evo',
+            unitId: 'fts5',
+            mode: 'wide-unit',
+            forkCommit: coreBase.commitOid,
+            forkTreeOid: coreBase.treeOid,
+            completedTaskIds: ['fts5-t1'],
+            spineDone: true,
+            integrateDone: false,
+            wiringDeltas: [{ taskId: 'fts5-t1', delta: { modules: ['index_mod'] } }],
+            dischargedObligationIds: [],
+            updatedAt: new Date().toISOString(),
+          },
+          treeOid: fts5WipTree,
+          expectedOldCommit: '',
+          subject: 'aamf: fts5 step-b wip',
+        });
+
+        let resolverCalls = 0;
+        let sawWipGuidance = false;
+        let scratchSawWiredFts5Lib = false;
+        const sandbox = createMockSandbox(
+          async (req) => {
+            resolverCalls += 1;
+            if (req.prompt.includes('Active In-Flight WIP Dependents') && req.prompt.includes('fts5')) {
+              sawWipGuidance = true;
+            }
+            if (opts.mode === 'preexisting-broken-wip') {
+              await writeTargetFile(
+                req.cwd,
+                'crates/core/src/lib.rs',
+                '// CORE_ADDITIVE\npub trait Engine { fn query(&self) -> i32; fn extra(&self) -> i32 { 0 } }\n',
+              );
+            } else if (opts.mode === 'refine-compat' && resolverCalls >= 2) {
+              // Round 2 refines to backwards-compatible default method!
+              await writeTargetFile(
+                req.cwd,
+                'crates/core/src/lib.rs',
+                '// CORE_V2_COMPAT_DEFAULT\npub trait Engine { fn query(&self) -> i32; fn query_ex(&self) -> i32 { self.query() } }\n',
+              );
+            } else {
+              // Breaking trait method without default
+              await writeTargetFile(
+                req.cwd,
+                'crates/core/src/lib.rs',
+                '// CORE_V2_BREAKING_NO_DEFAULT\npub trait Engine { fn query(&self) -> i32; fn query_ex(&self) -> i32; }\n',
+              );
+            }
+            return {
+              status: 'completed',
+              summary: `round ${resolverCalls}`,
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/core/src/lib.rs'],
+            };
+          },
+          async (req) => {
+            if (req.command.includes('-p fts5')) {
+              const coreLib = await readFile(join(req.cwd, 'crates/core/src/lib.rs'), 'utf-8').catch(() => '');
+              const fts5Lib = await readFile(join(req.cwd, 'crates/fts5/src/lib.rs'), 'utf-8').catch(() => '');
+              const fts5Mod = await readFile(join(req.cwd, 'crates/fts5/src/index_mod.rs'), 'utf-8').catch(() => '');
+              if (fts5Lib.includes('pub mod index_mod;')) {
+                scratchSawWiredFts5Lib = true;
+              }
+              if (!fts5Lib.includes('pub mod index_mod;')) {
+                return { exitCode: 1, stdout: '', stderr: 'fts5 wiring missing', durationMs: 1, timedOut: false };
+              }
+              if (fts5Mod.includes('PREEXISTING_BROKEN_FTS5')) {
+                return { exitCode: 1, stdout: '', stderr: 'preexisting broken fts5 wip', durationMs: 1, timedOut: false };
+              }
+              if (coreLib.includes('CORE_V2_BREAKING_NO_DEFAULT')) {
+                return { exitCode: 1, stdout: '', stderr: 'error[E0046]: not all trait items implemented, missing: `query_ex`', durationMs: 1, timedOut: false };
+              }
+            }
+            return undefined;
+          },
+        );
+
+        const plan = {
+          planHash: 'plan-wip-evo',
+          units: [
+            { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+            { id: 'fts5', name: 'FTS5', targetPath: 'crates/fts5', sourceFiles: ['src/fts5.c'], dependsOn: ['core'] },
+            { id: 'vtab', name: 'VTab', targetPath: 'crates/vtab', sourceFiles: ['src/vtab.c'], dependsOn: ['core'] },
+          ],
+          tasks: [],
+          boundaryContracts: [],
+          effectiveParallelWidth: 2,
+          serializationRatio: 0.5,
+          createdAt: new Date().toISOString(),
+        };
+
+        const promptAssembler = new PromptAssembler(sSpec);
+        const launcher = new AgentLauncher({
+          spec: sSpec,
+          backend: new MockAdapter(),
+          sandbox,
+        });
+        const ctx = {
+          spec: sSpec,
+          runId: `run-${opts.label}`,
+          stateDir: sState,
+          gitRepo,
+          ledger,
+          sandbox,
+          worktreePool: pool,
+          mergeQueue,
+          promptAssembler,
+          launcher,
+          languagePack: pack,
+          oracleRunner: new OracleRunner(sandbox, sSpec.oracle, sSpec.verification.commandTimeoutMs),
+          obligationLedger: new ObligationLedger(),
+          progress: new ProgressReporter({ projectName: 'wip-compat-demo', runId: `run-${opts.label}` }),
+          logger,
+          excludeMatcher,
+          getGeneration: () => 0,
+          getRunPlanHash: () => 'plan-wip-evo',
+          getMcpServers: () => undefined,
+        };
+
+        const coordinator = new ApiEvolutionCoordinator(ctx, plan, 2);
+        const result = await coordinator.evolve('vtab', {
+          targetUnit: 'core',
+          kind: 'breaking',
+          reason: 'Need query_ex on Engine trait',
+          proposedApi: 'fn query_ex(&self) -> i32',
+        });
+
+        const tipTree = await gitRepo.getCommitTree(await gitRepo.getTipCommit());
+        const tipEntries = await gitRepo.readTreeEntries(tipTree);
+        return {
+          result,
+          resolverCalls,
+          sawWipGuidance,
+          scratchSawWiredFts5Lib,
+          fts5LeakedToIntegration: tipEntries.has('crates/fts5/src/index_mod.rs'),
+          fts5RootLibInIntegration: await gitRepo.readBlob(tipEntries.get('crates/fts5/src/lib.rs')!.oid),
+          coreLibInIntegration: await gitRepo.readBlob(tipEntries.get('crates/core/src/lib.rs')!.oid),
+        };
+      } finally {
+        ledger.close();
+      }
+    };
+
+    // Case A: Breaking v1 breaks fts5 WIP in scratch worktree -> refined to backwards-compatible default method -> merges cleanly without leaking fts5!
+    const refined = await runScenario({ label: 'refine', mode: 'refine-compat' });
+    expect(refined.result.merged).toBe(true);
+    expect(refined.resolverCalls).toBe(2);
+    expect(refined.sawWipGuidance).toBe(true);
+    expect(refined.scratchSawWiredFts5Lib).toBe(true);
+    expect(refined.fts5LeakedToIntegration).toBe(false);
+    expect(refined.fts5RootLibInIntegration).toBe('// UNWIRED_FTS5_ROOT\n');
+    expect(refined.coreLibInIntegration).toContain('CORE_V2_COMPAT_DEFAULT');
+
+    // Case B: Maintainer exhausts rounds with fts5 WIP still broken -> fails closed without polluting integration!
+    const exhausted = await runScenario({ label: 'exhaust', mode: 'exhaust-fail' });
+    expect(exhausted.result.merged).toBe(false);
+    expect(exhausted.result.brokenDependents).toEqual(['fts5']);
+    expect(exhausted.resolverCalls).toBe(2);
+    expect(exhausted.fts5LeakedToIntegration).toBe(false);
+    expect(exhausted.coreLibInIntegration).toContain('CORE_V1_TRAIT');
+
+    // Case C: Lazy baseline probe — pre-existing broken WIP on baseTreeOid does NOT block an additive evolution!
+    const baselineBroken = await runScenario({ label: 'baseline', mode: 'preexisting-broken-wip' });
+    expect(baselineBroken.result.merged).toBe(true);
+    expect(baselineBroken.resolverCalls).toBe(1);
+    expect(baselineBroken.fts5LeakedToIntegration).toBe(false);
+    expect(baselineBroken.coreLibInIntegration).toContain('CORE_ADDITIVE');
+  });
+
+  it('Wide-Unit Step B handles concurrent StaleUnitEpochError via $0-LLM auto-pass AND bounded re-adaptation after unit-wide rebase', async () => {
+    const root = await makeTempDir('step-b-stale-epoch');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+    for (const f of ['a', 'b', 'c']) {
+      await writeFile(join(sourceDir, `src/${f}.c`), `int fn_${f}(int x) { return core_fn(x); }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'step-b-stale-epoch-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-unit-build -p {unit}',
+          unitTest: 'mock-unit-test -p {unit}',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+    });
+
+    // Coordinate deterministic concurrency:
+    // 1. All 3 leaves (a, b, c) start on epoch 0 concurrently.
+    // 2. Leaf B and Leaf C finish authoring on epoch 0, then wait until Leaf A's API evolution + rebaseOntoFreshTip bumps epoch -> 1.
+    // 3. Leaf B's code is compatible with core@v2 -> hits StaleUnitEpochError -> $0-LLM auto-pass (impl calls = 1!).
+    // 4. Leaf C's code uses an old symbol incompatible with core@v2 -> hits StaleUnitEpochError -> fails re-verify -> runs bounded re-adaptation (impl calls = 2, sees materialized file + diagnostics) -> merges cleanly!
+    let allLeavesStarted = 0;
+    let releaseAllStarted!: () => void;
+    const allStartedPromise = new Promise<void>((r) => {
+      releaseAllStarted = r;
+    });
+    let releaseEpochBumped!: () => void;
+    const epochBumpedPromise = new Promise<void>((r) => {
+      releaseEpochBumped = r;
+    });
+
+    let leafACalls = 0;
+    let leafBCalls = 0;
+    let leafCCalls = 0;
+    let leafCReadaptSawPriorFile = false;
+    let leafCReadaptSawRebaseDiag = false;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-stale-epoch',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/core.c', symbol: 'core_fn', lines: 50 },
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400, calls: ['core_fn'] },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400, calls: ['core_fn'] },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400, calls: ['core_fn'] },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: '2 units',
+              outputFiles: [],
+              units: [
+                { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+                { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: ['core'] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.unitId === 'core') {
+              await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V1\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.taskId === 'spine:wide') {
+              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
+              return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            }
+            if (req.taskId === 'integrate:wide') {
+              return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            }
+
+            if (req.prompt.includes('src/a.c')) {
+              leafACalls += 1;
+              if (leafACalls === 1) {
+                allLeavesStarted += 1;
+                if (allLeavesStarted === 3) releaseAllStarted();
+                await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+                return {
+                  status: 'needs-review',
+                  summary: 'a needs core_v2',
+                  taskId: req.taskId,
+                  implementedFiles: [],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                  apiChangeRequest: {
+                    targetUnit: 'core',
+                    kind: 'additive',
+                    reason: 'Need core_v2 helper',
+                    proposedApi: 'pub fn core_v2(x: i32) -> i32',
+                  },
+                };
+              }
+              // After stepBOnUnitRebased bumped epoch -> 1, release B & C so they hit StaleUnitEpochError!
+              releaseEpochBumped();
+              await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', 'pub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { status: 'completed', summary: 'a', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+            }
+
+            if (req.prompt.includes('src/b.c')) {
+              leafBCalls += 1;
+              allLeavesStarted += 1;
+              if (allLeavesStarted === 3) releaseAllStarted();
+              await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+              await writeTargetFile(req.cwd, 'crates/wide/src/b.rs', '// COMPAT_LEAF_B\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              await Promise.race([epochBumpedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              return { status: 'completed', summary: 'b', taskId: req.taskId, implementedFiles: ['crates/wide/src/b.rs'], testFiles: ['crates/wide/src/b.rs'], dischargedPlaceholders: [] };
+            }
+
+            // Leaf C: first attempt incompatible with CORE_V2; re-adaptation updates it cleanly
+            leafCCalls += 1;
+            if (leafCCalls === 1) {
+              allLeavesStarted += 1;
+              if (allLeavesStarted === 3) releaseAllStarted();
+              await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+              await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// NEEDS_ADAPT_FOR_CORE_V2\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              await Promise.race([epochBumpedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              return { status: 'completed', summary: 'c v1', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+            }
+            const existingC = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
+            if (existingC.includes('NEEDS_ADAPT_FOR_CORE_V2')) leafCReadaptSawPriorFile = true;
+            if (req.prompt.includes('rebased onto evolved upstream API')) leafCReadaptSawRebaseDiag = true;
+            await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// ADAPTED_FOR_CORE_V2\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { status: 'completed', summary: 'c v2', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+          }
+          if (req.role === 'resolver') {
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V2\npub fn core_fn(x: i32) -> i32 { x }\npub fn core_v2(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { status: 'completed', summary: 'evolved core to v2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+          }
+          if (req.role === 'auditor') {
+            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('mock-unit-build -p wide')) {
+            const coreRs = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+            const cRs = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
+            if (coreRs.includes('CORE_V2') && cRs.includes('NEEDS_ADAPT_FOR_CORE_V2')) {
+              return { exitCode: 1, stdout: '', stderr: 'error[E0308]: leaf C requires adaptation for CORE_V2', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:wide' });
+    expect(res.status).toBe('completed');
+    // Leaf B hit StaleUnitEpochError and passed deterministic build+test at $0 LLM cost!
+    expect(leafBCalls).toBe(1);
+    // Leaf C hit StaleUnitEpochError, failed build against CORE_V2, and re-adapted in-place!
+    expect(leafCCalls).toBe(2);
+    expect(leafCReadaptSawPriorFile).toBe(true);
+    expect(leafCReadaptSawRebaseDiag).toBe(true);
+
+    const coreCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
+    const wideCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'wide');
+    expect(coreCert?.unitVersion).toBe(2);
+    expect(wideCert?.dependencyVersions['core']).toBe(coreCert?.commitOid);
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-stale-epoch' });
+    const entries = await gitRepo.readTreeEntries(wideCert!.treeOid);
+    expect(await gitRepo.readBlob(entries.get('crates/wide/src/c.rs')!.oid)).toContain('ADAPTED_FOR_CORE_V2');
+    expect(await gitRepo.readBlob(entries.get('crates/wide/src/b.rs')!.oid)).toContain('COMPAT_LEAF_B');
+  });
 });
