@@ -7,9 +7,16 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import type { LanguagePackMetadata } from '../languages/types.js';
-import type { AuthoredDelta, GateResult, TaskSpec, VerificationGate } from '../spec/contracts.js';
+import type {
+  AuthoredDelta,
+  CompilationUnitSpec,
+  FrozenPlan,
+  GateResult,
+  TaskSpec,
+  VerificationGate,
+} from '../spec/contracts.js';
 import type { AuditMode } from '../spec/schema.js';
-import { classifyUnifiedDiff } from './static-gates.js';
+import { classifyUnifiedDiff, type ManifestFileContent } from './static-gates.js';
 
 export const DEFAULT_HIGH_FAN_OUT_THRESHOLD = 5;
 export const DEFAULT_CROSS_UNIT_FAN_IN_THRESHOLD = 50;
@@ -75,7 +82,7 @@ const CONCURRENCY_UNSAFE_PLATFORM_RE =
 const PURE_MODULE_DECL_LINE_RE =
   /^\s*(?:(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;|export\s+\*\s+from\s+['"][^'"]+['"]\s*;?|from\s+\.[A-Za-z0-9_.]+\s+import\s+[A-Za-z0-9_,\s*]+)$/;
 
-function isCommentOnlyLine(line: string): boolean {
+export function isCommentOnlyLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return true;
   if (trimmed.startsWith('//')) return true;
@@ -88,6 +95,35 @@ function isCommentOnlyLine(line: string): boolean {
   // Shell/Python/YAML comments (never Rust attributes `#[...]` or `#![...]` or C preprocessor `#define`)
   if (trimmed.startsWith('#') && !/^#(?:!|\[|[A-Za-z])/.test(trimmed)) return true;
   return false;
+}
+
+const EXTERNAL_BINARY_OR_FFI_MANIFEST_RE =
+  /\b(?:cdylib|staticlib)\b|\[\[\s*bin\s*\]\]|"bin"\s*:/;
+
+/**
+ * Scope `publicBoundaryPaths` for task-level risk gating to genuine external
+ * boundary units: L0 foundational hubs, leaf deliverables with no downstream
+ * workspace dependents, or units whose manifest declares `cdylib`/`staticlib`/`bin`.
+ */
+export function resolveUnitPublicBoundaryPaths(
+  plan: Pick<FrozenPlan, 'units'>,
+  unit: Pick<CompilationUnitSpec, 'id' | 'targetPath' | 'dependsOn' | 'isPublicBoundary'>,
+  manifests: readonly ManifestFileContent[],
+): string[] {
+  if (!unit.isPublicBoundary) return [];
+  const isL0Foundation = unit.dependsOn.length === 0;
+  const hasDownstreamDependents = plan.units.some(
+    (other) => other.id !== unit.id && other.dependsOn.includes(unit.id),
+  );
+  const normUnitTarget = normalizePath(unit.targetPath);
+  const unitManifestDeclaresExternalTarget = manifests.some((m) => {
+    const nm = normalizePath(m.path);
+    return (nm === normUnitTarget || nm.startsWith(`${normUnitTarget}/`))
+      && EXTERNAL_BINARY_OR_FFI_MANIFEST_RE.test(m.content);
+  });
+  return isL0Foundation || !hasDownstreamDependents || unitManifestDeclaresExternalTarget
+    ? [unit.targetPath]
+    : [];
 }
 
 const normalizePath = (p: string): string => posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, ''));

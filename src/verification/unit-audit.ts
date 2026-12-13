@@ -16,12 +16,14 @@
  * @module verification/unit-audit
  */
 
-import { dirname, posix } from 'node:path';
+import { basename, dirname, posix } from 'node:path';
 import type {
   CompilationUnitSpec,
   GateFinding,
+  ObligationRecord,
   UnitCertStatus,
 } from '../spec/contracts.js';
+import { computeDeterministicSampleValue, isCommentOnlyLine } from './risk-gate.js';
 
 export const DEFAULT_SHARD_LOC_TRIGGER = 5_000;
 export const DEFAULT_SHARD_FILE_TRIGGER = 16;
@@ -77,35 +79,26 @@ const DECL_SYMBOL_RE =
   /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|default|export|static|extern\s+"[^"]+")\s+)*(?:fn|function|func|def|struct|enum|trait|interface|class|type|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
 const CONST_OR_STATIC_SYMBOL_RE =
   /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=)/;
-const IMPL_SYMBOL_RE = /^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+?\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)\b/;
+const IMPL_SYMBOL_RE =
+  /^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+?\s+for\s+)?(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)\b/;
 const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
 const IGNORED_SYMBOL_KEYWORDS: ReadonlySet<string> = new Set([
   'fn', 'mut', 'pub', 'const', 'static', 'type', 'struct', 'enum', 'trait', 'impl',
   'mod', 'use', 'let', 'var', 'def', 'class', 'func', 'function', 'interface', 'unsafe',
   'async', 'extern', 'return', 'if', 'else', 'for', 'while', 'match', 'self', 'Self',
+  'crate', 'super', 'std', 'core', 'alloc',
   'of', 'in', 'as', 'is', 'to', 'by', 'the', 'and', 'or', 'new',
 ]);
 
-function isDiffCommentLine(body: string): boolean {
-  const trimmed = body.trim();
-  return (
-    trimmed.length === 0
-    || trimmed.startsWith('//')
-    || trimmed.startsWith('/*')
-    || trimmed === '*'
-    || trimmed.startsWith('* ')
-    || trimmed.startsWith('*\t')
-    || trimmed === '*/'
-    || (trimmed.startsWith('#') && !/^#(?:!|\[|[A-Za-z])/.test(trimmed))
-  );
-}
-
 function extractDeclarationSymbol(body: string): string | undefined {
-  if (isDiffCommentLine(body)) return undefined;
+  if (isCommentOnlyLine(body)) return undefined;
+  const stripped = body.trim().startsWith('/*')
+    ? body.replace(/^\s*\/\*[\s\S]*?\*\/\s*/, '')
+    : body;
   const match =
-    DECL_SYMBOL_RE.exec(body)
-    ?? CONST_OR_STATIC_SYMBOL_RE.exec(body)
-    ?? IMPL_SYMBOL_RE.exec(body);
+    DECL_SYMBOL_RE.exec(stripped)
+    ?? CONST_OR_STATIC_SYMBOL_RE.exec(stripped)
+    ?? IMPL_SYMBOL_RE.exec(stripped);
   const sym = match?.[1];
   if (!sym || sym.length < 2 || IGNORED_SYMBOL_KEYWORDS.has(sym)) return undefined;
   return sym;
@@ -383,9 +376,11 @@ export function filterCausalReauditFindings(
     }
 
     if (matchesFileLink) {
-      if (hasDiffLineEvidence && finding.filePath !== undefined) {
-        const normFindingFile = normalizePath(finding.filePath);
-        const ranges = changedLinesByFile.get(normFindingFile);
+      if (hasDiffLineEvidence) {
+        const hasLinkQualifier = link.includes('::') || link.includes('#') || /:\d+/.test(link);
+        const ranges = finding.filePath !== undefined
+          ? changedLinesByFile.get(normalizePath(finding.filePath))
+          : undefined;
         if (ranges && ranges.length > 0) {
           if (finding.line !== undefined) {
             if (lineNearChangedHunk(finding.line, ranges)) {
@@ -395,14 +390,20 @@ export function filterCausalReauditFindings(
             }
             continue;
           }
-          // Without a finding line number, require a specific symbol/hunk qualifier in causedByChange
-          if (link.includes('::') || link.includes('#') || /:\d+/.test(link)) {
+          if (hasLinkQualifier) {
             retainedFindings.push(finding);
           } else {
             droppedUnlinkedFindings.push(finding);
           }
           continue;
         }
+        // Cross-file or unlocated finding with diff evidence still requires a symbol/hunk qualifier
+        if (hasLinkQualifier) {
+          retainedFindings.push(finding);
+        } else {
+          droppedUnlinkedFindings.push(finding);
+        }
+        continue;
       }
       retainedFindings.push(finding);
     } else {
@@ -437,4 +438,88 @@ export function determineUnitCertificationStatus(input: {
     return 'certified';
   }
   return input.auditRoundsExhausted ? 'provisional' : 'blocked';
+}
+
+/** Deterministically partition a large finding queue into file-local chunks of `<= chunkSize`. */
+export function chunkAuditFindings(
+  findings: readonly GateFinding[],
+  chunkSize = 8,
+): GateFinding[][] {
+  if (findings.length <= chunkSize) {
+    return findings.length > 0 ? [[...findings]] : [];
+  }
+  const sorted = [...findings].sort((a, b) => {
+    const fa = a.filePath ? normalizePath(a.filePath) : '\uffff';
+    const fb = b.filePath ? normalizePath(b.filePath) : '\uffff';
+    return fa.localeCompare(fb) || a.id.localeCompare(b.id);
+  });
+  const chunks: GateFinding[][] = [];
+  for (let i = 0; i < sorted.length; i += chunkSize) {
+    chunks.push(sorted.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+export interface SinglePassAuditPartition {
+  readonly fullAuditFiles: readonly AuditFileInfo[];
+  readonly skippedCleanAuditedFiles: readonly string[];
+}
+
+/**
+ * Partition Unit-Gate Sweep 1 files for non-L0, non-public-boundary units so
+ * unchanged clean task-audited files skip redundant single-file line-by-line
+ * re-reads (subject to a deterministic recall sample) and are instead covered
+ * by a dedicated Cross-Task Integration & Seam Audit shard.
+ */
+export function partitionSinglePassUnitAuditFiles(input: {
+  readonly planHash: string;
+  readonly unit: Pick<CompilationUnitSpec, 'id' | 'targetPath' | 'dependsOn' | 'isPublicBoundary'>;
+  readonly auditFiles: readonly AuditFileInfo[];
+  readonly currentBlobOids: ReadonlyMap<string, string>;
+  readonly auditedFileBlobs?: Readonly<Record<string, string>>;
+  readonly unitRootBarrels: readonly string[];
+  readonly openUnitObligations: readonly ObligationRecord[];
+  readonly recallSampleRate?: number;
+}): SinglePassAuditPartition {
+  const { planHash, unit, auditFiles, currentBlobOids, auditedFileBlobs, unitRootBarrels, openUnitObligations } = input;
+  const recallSampleRate = input.recallSampleRate ?? 0.15;
+  if (
+    unit.isPublicBoundary
+    || unit.dependsOn.length === 0
+    || !auditedFileBlobs
+    || Object.keys(auditedFileBlobs).length === 0
+  ) {
+    return { fullAuditFiles: auditFiles, skippedCleanAuditedFiles: [] };
+  }
+
+  const rootBarrels = new Set(unitRootBarrels.map(normalizePath));
+  const normTarget = normalizePath(unit.targetPath);
+  const debtSubjects = openUnitObligations
+    .filter((ob) => ob.kind === 'audit-debt')
+    .map((ob) => ob.subject);
+
+  const fullAuditFiles: AuditFileInfo[] = [];
+  const skippedCleanAuditedFiles: string[] = [];
+
+  for (const file of auditFiles) {
+    const nf = normalizePath(file.path);
+    const currentBlob = currentBlobOids.get(file.path) ?? currentBlobOids.get(nf);
+    const auditedBlob = auditedFileBlobs[nf];
+    const relInUnit = nf.startsWith(`${normTarget}/`) ? nf.slice(normTarget.length + 1) : nf;
+    const base = basename(nf);
+    const isRootOrSpine = rootBarrels.has(relInUnit) || base === 'spine.rs' || base.startsWith('spine.');
+    const hasOpenDebt = debtSubjects.some((s) => s.includes(nf) || s.includes(base));
+    const sampledForRecall =
+      computeDeterministicSampleValue(planHash, `unit-recall:${unit.id}:${nf}`) < recallSampleRate;
+
+    if (currentBlob && auditedBlob && currentBlob === auditedBlob && !isRootOrSpine && !hasOpenDebt && !sampledForRecall) {
+      skippedCleanAuditedFiles.push(nf);
+    } else {
+      fullAuditFiles.push(file);
+    }
+  }
+
+  return skippedCleanAuditedFiles.length > 0
+    ? { fullAuditFiles, skippedCleanAuditedFiles }
+    : { fullAuditFiles: auditFiles, skippedCleanAuditedFiles: [] };
 }

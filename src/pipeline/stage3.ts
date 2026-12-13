@@ -25,6 +25,7 @@ import { basename, dirname, extname, join, posix } from 'node:path';
 import pLimit from 'p-limit';
 import { ensureDir } from '../util/fs.js';
 import {
+  buildScipSharedTypeInventory,
   classifyUnitExecutionMode,
   computeEffectiveParallelWidth,
   extractTargetApiSignatures,
@@ -65,15 +66,16 @@ import {
   bindGate,
   buildDiagnosticPack,
   buildUnitAuditShards,
-  computeDeterministicSampleValue,
+  chunkAuditFindings,
   createCommandGate,
-  createContractWitnessGate,
   determineUnitCertificationStatus,
   evaluateTaskRisk,
   externalDepsGuardGate,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
+  partitionSinglePassUnitAuditFiles,
   prohibitedDepsGate,
+  resolveUnitPublicBoundaryPaths,
   routeAuditFindings,
   stubAndFfiPolicyGate,
   symbolCoverageGate,
@@ -134,38 +136,38 @@ function isUnmergedLeafSelfReference(
   req: ApiChangeRequest,
   allowedWritePaths: readonly string[],
 ): string | undefined {
-  const combined = `${req.reason}\n${req.proposedApi}`;
-  const wiringIntentRe = /\b(?:mod\s+|use\s+|import\b|export\b|wire\b|wiring\b|register\b|dispatch\b|include\b)/i;
+  const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   for (const rawPath of allowedWritePaths) {
     const np = normPath(rawPath);
     const file = basename(np);
     const stem = file.slice(0, file.length - extname(file).length);
     if (!file || !stem) continue;
-    const escapedPath = np.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pathBoundaryRe = new RegExp(`(?:^|[^A-Za-z0-9_./-])${escapedPath}(?:$|[^A-Za-z0-9_./-])`);
-    const escapedFile = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const fileBoundaryRe = new RegExp(`(?:^|[^A-Za-z0-9_./-])${escapedFile}(?:$|[^A-Za-z0-9_./-])`);
 
-    // Reject if proposedApi directly references the unmerged leaf path, or if combined text
-    // mentions the leaf path/non-generic filename alongside explicit wiring/import intent.
-    if (pathBoundaryRe.test(req.proposedApi)) {
+    const pathRe = new RegExp(`(?:^|[^A-Za-z0-9_./-])${esc(np)}(?:$|[^A-Za-z0-9_./-])`);
+    if (pathRe.test(req.proposedApi)) {
       return `Step B local spine request referenced the requesting leaf's own unmerged file "${np}" in proposedApi. Leaf files do not exist in the spine checkout yet; final leaf-to-spine wiring happens in Step C.`;
     }
-    if (wiringIntentRe.test(combined)) {
-      if (
-        pathBoundaryRe.test(combined)
-        || (!GENERIC_INDEX_BASENAMES.has(file) && file.includes('.') && fileBoundaryRe.test(combined))
-      ) {
-        return `Step B local spine request asked the spine to wire/import the requesting leaf's own unmerged file "${np}". Leaf files do not exist in the spine checkout yet; final leaf-to-spine wiring happens in Step C.`;
+    const directionalWireFileRe = new RegExp(
+      `\\b(?:wire|wiring|import|re-?export|register|include|declare)\\b[^\\n]{0,40}${esc(np)}(?:$|[^A-Za-z0-9_./-])`,
+      'i',
+    );
+    if (directionalWireFileRe.test(req.reason)) {
+      return `Step B local spine request asked the spine to wire/import the requesting leaf's own unmerged file "${np}". Leaf files do not exist in the spine checkout yet; final leaf-to-spine wiring happens in Step C.`;
+    }
+    if (!GENERIC_INDEX_BASENAMES.has(file) && stem.length >= 2) {
+      const codeImportRe = new RegExp(
+        `(?:\\bmod\\s+${esc(stem)}\\b|\\buse\\s+(?:crate|self|super)::${esc(stem)}(?:::|\\b)|\\bimport\\b[^\\n]{0,40}['"\`][^'"\`]*\\b${esc(stem)}(?:\\.[A-Za-z]+)?['"\`])`,
+      );
+      if (codeImportRe.test(req.proposedApi) || codeImportRe.test(req.reason)) {
+        return `Step B local spine request asked the spine to import/wire the requesting leaf's own unmerged module "${stem}" ("${np}"). Keep spine requests strictly limited to shared spine types, traits, helpers, or visibility.`;
       }
-      if (!GENERIC_INDEX_BASENAMES.has(file) && stem.length >= 4) {
-        const escapedStem = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const stemWiringRe = new RegExp(
-          `(?:\\bmod\\s+${escapedStem}\\b|\\buse\\s+(?:crate::|self::|super::)?${escapedStem}(?:::|\\b)|\\b(?:wire|register|import|export|dispatch)\\b[^\\n]{0,80}\\b${escapedStem}\\b)`,
+      if (file.includes('.')) {
+        const directionalWireBaseRe = new RegExp(
+          `\\b(?:wire|wiring|import|re-?export|register|include|declare)\\b[^\\n]{0,40}(?:^|[^A-Za-z0-9_./-])${esc(file)}(?:$|[^A-Za-z0-9_./-])`,
           'i',
         );
-        if (stemWiringRe.test(combined)) {
-          return `Step B local spine request asked the spine to import/wire the requesting leaf's own unmerged module "${stem}" ("${np}"). Keep spine requests strictly limited to shared spine types, traits, helpers, or visibility.`;
+        if (directionalWireBaseRe.test(req.reason)) {
+          return `Step B local spine request asked the spine to wire/import the requesting leaf's own unmerged file "${np}". Leaf files do not exist in the spine checkout yet; final leaf-to-spine wiring happens in Step C.`;
         }
       }
     }
@@ -249,100 +251,39 @@ async function readTargetApiSignaturesForPrefixes(
   return rendered.length > 0 ? rendered : undefined;
 }
 
-function buildScipSharedTypeInventory(
-  ctx: PipelineContext,
-  unit: CompilationUnitSpec,
-): string | undefined {
-  const graph = ctx.sourceIndex?.graph;
-  if (!graph) return undefined;
-  const unitFileSet = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
-  const refFilesByTypeId = new Map<number, Set<string>>();
-
-  for (const ref of graph.typeRefs) {
-    if (ref.type_id === null || !ref.symbol_file_path) continue;
-    const callerFile = normalizeSourcePath(ref.symbol_file_path);
-    if (!unitFileSet.has(callerFile)) continue;
-    const sym = graph.symbolById.get(ref.type_id);
-    if (!sym) continue;
-    const rawDefFile = ref.type_file_path ?? graph.pathByFileId.get(sym.file_id);
-    if (!rawDefFile) continue;
-    const defFile = normalizeSourcePath(rawDefFile);
-    if (!unitFileSet.has(defFile)) continue;
-    let set = refFilesByTypeId.get(sym.id);
-    if (!set) {
-      set = new Set<string>();
-      refFilesByTypeId.set(sym.id, set);
-    }
-    set.add(callerFile);
-  }
-
-  const ranked: Array<{ readonly name: string; readonly kind: string; readonly file: string; readonly refFiles: number; readonly sig?: string }> = [];
-  for (const [symId, refFiles] of refFilesByTypeId) {
-    if (refFiles.size < 2) continue;
-    const sym = graph.symbolById.get(symId);
-    if (!sym) continue;
-    const symFile = graph.pathByFileId.get(sym.file_id) ?? '';
-    ranked.push({
-      name: sym.name,
-      kind: sym.kind,
-      file: normalizeSourcePath(symFile),
-      refFiles: refFiles.size,
-      ...(sym.signature ? { sig: sym.signature.replace(/\s+/g, ' ').trim().slice(0, 140) } : {}),
-    });
-  }
-  if (ranked.length === 0) return undefined;
-  ranked.sort((a, b) => (b.refFiles - a.refFiles) || a.name.localeCompare(b.name));
-
-  const lines = [
-    'High-fan-in intra-unit shared types/enums/constants referenced across multiple source files in this unit (define their crate-internal equivalents in the Step A spine so parallel Step B leaves can import them directly without spine evolution):',
-  ];
-  for (const item of ranked.slice(0, 60)) {
-    lines.push(
-      `- \`${item.name}\` (${item.kind}, ${item.refFiles} files, from \`${item.file}\`)${item.sig ? `: \`${item.sig}\`` : ''}`,
+async function finalizeScopedUnitEdit(input: {
+  readonly ctx: PipelineContext;
+  readonly unit: CompilationUnitSpec;
+  readonly worktreePath: string;
+  readonly baseTreeOid: string;
+  readonly allowedPaths: readonly string[];
+  readonly wiringDelta?: DeclarativeWiringDelta;
+  readonly wiringOptions?: DeclarativeWiringOptions;
+}): Promise<{
+  readonly treeOid: string;
+  readonly diffs: readonly { readonly path: string; readonly status: string }[];
+  readonly violation?: string;
+}> {
+  const { ctx, unit, worktreePath, baseTreeOid, allowedPaths, wiringDelta, wiringOptions } = input;
+  if (wiringDelta) {
+    await applyDeclarativeWiring(
+      worktreePath,
+      wiringDelta,
+      { added: [], modified: [], deleted: [] },
+      ctx.languagePack,
+      unit.targetPath,
+      ctx.logger,
+      wiringOptions,
     );
   }
-  return lines.join('\n');
-}
-
-const EXTERNAL_BINARY_OR_FFI_MANIFEST_RE =
-  /\b(?:cdylib|staticlib)\b|\[\[\s*bin\s*\]\]|"bin"\s*:/;
-
-function resolveUnitPublicBoundaryPaths(
-  plan: FrozenPlan,
-  unit: CompilationUnitSpec,
-  manifests: readonly ManifestFileContent[],
-): string[] {
-  if (!unit.isPublicBoundary) return [];
-  const isL0Foundation = unit.dependsOn.length === 0;
-  const hasDownstreamDependents = plan.units.some(
-    (other) => other.id !== unit.id && other.dependsOn.includes(unit.id),
-  );
-  const unitManifestDeclaresExternalTarget = manifests.some(
-    (m) => isPathInsidePrefix(m.path, unit.targetPath) && EXTERNAL_BINARY_OR_FFI_MANIFEST_RE.test(m.content),
-  );
-  if (isL0Foundation || !hasDownstreamDependents || unitManifestDeclaresExternalTarget) {
-    return [unit.targetPath];
+  if (ctx.languagePack.syncModuleTree) {
+    await ctx.languagePack.syncModuleTree(worktreePath, ctx.logger);
   }
-  return [];
-}
-
-function chunkAuditFindings(
-  findings: readonly GateFinding[],
-  chunkSize = UNIT_AUDIT_RESOLVER_CHUNK_SIZE,
-): GateFinding[][] {
-  if (findings.length <= chunkSize) {
-    return findings.length > 0 ? [[...findings]] : [];
-  }
-  const sorted = [...findings].sort((a, b) => {
-    const fa = a.filePath ? normPath(a.filePath) : '\uffff';
-    const fb = b.filePath ? normPath(b.filePath) : '\uffff';
-    return fa.localeCompare(fb) || a.id.localeCompare(b.id);
-  });
-  const chunks: GateFinding[][] = [];
-  for (let i = 0; i < sorted.length; i += chunkSize) {
-    chunks.push(sorted.slice(i, i + chunkSize));
-  }
-  return chunks;
+  await restoreAutoGeneratedLockfiles(ctx, baseTreeOid, worktreePath);
+  const treeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
+  const diffs = await ctx.gitRepo.diffTrees(baseTreeOid, treeOid);
+  const violation = validateUnitScopedDiffs(unit, diffs, allowedPaths);
+  return { treeOid, diffs, ...(violation ? { violation } : {}) };
 }
 
 function formatDiagnosticExcerpt(pack: DiagnosticPack, maxChars = 600): string {
@@ -709,9 +650,6 @@ async function runBoundedUnitResolver(input: {
   readonly requireDiff?: boolean;
 }): Promise<string> {
   const { ctx, unit, label, gatePrefix, worktreePath, env, cacheDir, pureTreeOid, wiredTreeOid } = input;
-  if (cacheDir) {
-    await ensureDir(cacheDir);
-  }
   const generation = ctx.getGeneration();
   const maxRounds = 2;
   let currentWiredTreeOid = wiredTreeOid;
@@ -1169,9 +1107,6 @@ interface RunTaskOnBranchResult {
 
 async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTaskOnBranchResult> {
   const { ctx, plan, unit, task, worktreePath, env, cacheDir, allowedWritePaths } = input;
-  if (cacheDir) {
-    await ensureDir(cacheDir);
-  }
   const generation = ctx.getGeneration();
   const policy = resolvePolicySpec(ctx.spec.policy);
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
@@ -1592,20 +1527,22 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     let audited = false;
     let taskAuditPassedCleanly = false;
     const livePriorLeafWiringDeltas = !ownsFullUnit ? (input.getPriorLeafWiringDeltas?.() ?? []) : [];
+    const applyCandidateTempWiring = () =>
+      applyTemporaryUnitWiring({
+        ctx,
+        worktreePath,
+        unitTargetPath: unit.targetPath,
+        treeOid: candidateTreeOid,
+        treeEntries: candidateEntries,
+        wiringDeltas: livePriorLeafWiringDeltas,
+        ...(effectiveWiringDelta
+          ? { activeWiringDelta: { delta: effectiveWiringDelta, authoredDelta } }
+          : {}),
+        options: wiringOptions,
+      });
     try {
       if (!ownsFullUnit) {
-        const tempWiring = await applyTemporaryUnitWiring({
-          ctx,
-          worktreePath,
-          unitTargetPath: unit.targetPath,
-          treeOid: candidateTreeOid,
-          treeEntries: candidateEntries,
-          wiringDeltas: livePriorLeafWiringDeltas,
-          ...(effectiveWiringDelta
-            ? { activeWiringDelta: { delta: effectiveWiringDelta, authoredDelta } }
-            : {}),
-          options: wiringOptions,
-        });
+        const tempWiring = await applyCandidateTempWiring();
         tempLeafWiringApplied = tempWiring.applied;
         if (tempWiring.manifestWiringApplied) {
           manifests = await readManifestFiles(ctx, worktreePath, candidateTreeOid);
@@ -1711,63 +1648,13 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
 
     // Run scoped unit lint at task time when the language pack supports unit-scoped linting
     // (e.g. `cargo clippy -p <unit>`), catching clippy debt per task instead of piling up at Unit Gate.
-    // Always relax `dead_code` on non-integration tasks (Step A spines, Step B leaves, and
-    // intermediate sequential tasks author `pub(crate)` items whose callers arrive later);
-    // strict `dead_code` enforcement runs at Unit Gate.
+    // Always relax `dead_code` on non-integration tasks; strict `dead_code` runs at Unit Gate.
     const hasScopedTaskLint =
       Boolean(ctx.spec.target.commands.lint)
       && scopeUnitLintCommand(ctx.spec.target.language, ctx.spec.target.commands.lint!, unitPkg, ctx.spec.languages) !== undefined;
-    if (hasScopedTaskLint) {
-      steps.push(
-        bindGate(
-          createCommandGate({
-            name: `task-lint:${task.id}`,
-            tier: 1,
-            kind: 'lint',
-            command: applyOffline(ctx, ctx.spec.target.commands.lint!),
-            cwd: worktreePath,
-            sandbox: ctx.sandbox,
-            env,
-            writableRoots,
-            timeoutMs: ctx.spec.verification.commandTimeoutMs,
-            signal: ctx.signal,
-            targetLanguage: ctx.spec.target.language,
-            customPacks: ctx.spec.languages,
-            unitPackageName: unitPkg,
-            relaxDeadCode: task.id !== `integrate:${unit.id}` || !policy.strictDeadCodeLint,
-          }),
-          { treeOid: candidateTreeOid },
-          { gateKind: 'lint' },
-        ),
-      );
-    }
-
-    const runner = new GateRunner({ waivers: policy.waivers });
-    const summary = await runner.runAll(candidateTreeOid, steps);
-    const allResults: GateResult[] = [...summary.results];
-
-    // If a scoped Step B leaf passed build & tests and failed ONLY `task-lint`, probe the
-    // baseline tree without this leaf; if pre-existing sibling/spine lint debt already fails
-    // clippy, defer `task-lint` to Step C / Unit Gate instead of failing an innocent leaf.
-    let effectiveSummaryPassed = summary.passed;
-    if (
-      !summary.passed
-      && !ownsFullUnit
-      && hasScopedTaskLint
-      && summary.failedResults.length === 1
-      && summary.failedResults[0]!.gateName === `task-lint:${task.id}`
-    ) {
-      await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
-      await applyTemporaryUnitWiring({
-        ctx,
-        worktreePath,
-        unitTargetPath: unit.targetPath,
-        treeOid: checkpointTreeOid,
-        wiringDeltas: livePriorLeafWiringDeltas,
-        options: wiringOptions,
-      });
-      const lintProbeGate = createCommandGate({
-        name: `base-lint-probe:${task.id}`,
+    const createScopedTaskLintGate = (name: string, relaxDeadCode: boolean) =>
+      createCommandGate({
+        name,
         tier: 1,
         kind: 'lint',
         command: applyOffline(ctx, ctx.spec.target.commands.lint!),
@@ -1780,25 +1667,54 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         targetLanguage: ctx.spec.target.language,
         customPacks: ctx.spec.languages,
         unitPackageName: unitPkg,
-        relaxDeadCode: true,
+        relaxDeadCode,
       });
-      const lintProbe = await lintProbeGate.run({ treeOid: checkpointTreeOid });
+    if (hasScopedTaskLint) {
+      steps.push(
+        bindGate(
+          createScopedTaskLintGate(
+            `task-lint:${task.id}`,
+            task.id !== `integrate:${unit.id}` || !policy.strictDeadCodeLint,
+          ),
+          { treeOid: candidateTreeOid },
+          { gateKind: 'lint' },
+        ),
+      );
+    }
+
+    const runner = new GateRunner({ waivers: policy.waivers });
+    const summary = await runner.runAll(candidateTreeOid, steps);
+    const allResults: GateResult[] = [...summary.results];
+
+    // If a scoped Step B leaf passed build & tests and failed ONLY `task-lint` (not aborted/timed out),
+    // probe the baseline tree without this leaf; defer `task-lint` if pre-existing sibling/spine lint debt fails.
+    let effectiveSummaryPassed = summary.passed;
+    const onlyFailedTaskLint =
+      !summary.passed
+      && !ownsFullUnit
+      && hasScopedTaskLint
+      && !ctx.signal?.aborted
+      && summary.failedResults.length === 1
+      && summary.failedResults[0]!.gateName === `task-lint:${task.id}`
+      && !summary.failedResults[0]!.evidence?.['timedOut'];
+    if (onlyFailedTaskLint) {
+      await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
+      await applyTemporaryUnitWiring({
+        ctx,
+        worktreePath,
+        unitTargetPath: unit.targetPath,
+        treeOid: checkpointTreeOid,
+        wiringDeltas: livePriorLeafWiringDeltas,
+        options: wiringOptions,
+      });
+      const lintProbe = await createScopedTaskLintGate(`base-lint-probe:${task.id}`, true).run({
+        treeOid: checkpointTreeOid,
+      });
       await ctx.gitRepo.materializeTreeToDir(candidateTreeOid, worktreePath);
       if (tempLeafWiringApplied) {
-        await applyTemporaryUnitWiring({
-          ctx,
-          worktreePath,
-          unitTargetPath: unit.targetPath,
-          treeOid: candidateTreeOid,
-          treeEntries: candidateEntries,
-          wiringDeltas: livePriorLeafWiringDeltas,
-          ...(effectiveWiringDelta
-            ? { activeWiringDelta: { delta: effectiveWiringDelta, authoredDelta } }
-            : {}),
-          options: wiringOptions,
-        });
+        await applyCandidateTempWiring();
       }
-      if (!lintProbe.passed) {
+      if (!lintProbe.passed && !ctx.signal?.aborted && !lintProbe.evidence?.['timedOut']) {
         ctx.logger.info(
           `Step B leaf "${task.id}" deferred task-lint to Unit Gate due to pre-existing sibling/spine lint debt on base tree ${checkpointTreeOid.slice(0, 12)}`,
         );
@@ -2315,6 +2231,9 @@ async function runAndMergeStepBLeaf(input: {
     cacheSeed: ctx.languagePack.cacheSeed,
     cacheKey: ctx.cacheKey,
   });
+  if (leafLease.cacheDir) {
+    await ensureDir(leafLease.cacheDir);
+  }
 
   try {
     const stepBOnUnitRebased = async (): Promise<{ readonly rebasedTreeOid: string }> => {
@@ -2545,9 +2464,6 @@ async function runUnitDeterministicGates(
   readonly evidenceClass: EvidenceClass;
 }> {
   const policy = resolvePolicySpec(ctx.spec.policy);
-  if (cacheDir) {
-    await ensureDir(cacheDir);
-  }
   const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
   const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
   const manifests = await readManifestFiles(ctx, worktreePath, treeOid);
@@ -2741,45 +2657,34 @@ async function runUnitDeterministicGates(
     });
   }
 
-  if (unit.externalContract || unit.isPublicBoundary) {
-    const witnessCmd = effectiveBuildCmd;
-    if (witnessCmd) {
-      const witnessGate = createContractWitnessGate({
-        boundaryId: unit.id,
-        cwd: worktreePath,
-        witnessCommand: witnessCmd,
-        sandbox: ctx.sandbox,
-        env,
-        writableRoots,
-        timeoutMs: ctx.spec.verification.commandTimeoutMs,
-        signal: ctx.signal,
-      });
-      steps.push({
-        name: `contract-witness:${unit.id}`,
+  if ((unit.externalContract || unit.isPublicBoundary) && effectiveBuildCmd) {
+    steps.push({
+      name: `contract-witness:${unit.id}`,
+      tier: 2,
+      gateKind: 'contract-witness',
+      run: async (): Promise<GateResult> => ({
+        gateName: `contract-witness:${unit.id}`,
         tier: 2,
-        gateKind: 'contract-witness',
-        run: async (): Promise<GateResult> => {
-          if (unitBuildPassed && witnessCmd === effectiveBuildCmd) {
-            return {
-              gateName: `contract-witness:${unit.id}`,
-              tier: 2,
-              passed: true,
-              treeOid,
-              durationMs: 0,
-              findings: [],
-              evidence: {
-                gateKind: 'contract-witness',
-                boundaryId: unit.id,
-                witnessCommand: witnessCmd,
-                reusedGate: `unit-build:${unit.id}`,
-                exitCode: 0,
-              },
-            };
-          }
-          return witnessGate.run({ treeOid });
+        passed: unitBuildPassed,
+        treeOid,
+        durationMs: 0,
+        findings: unitBuildPassed
+          ? []
+          : [{
+              id: `contract-witness:${unit.id}:witness-failed`,
+              severity: 'critical',
+              category: 'contract-witness-failure',
+              message: `Public boundary witness '${unit.id}' failed because unit-build did not pass`,
+            }],
+        evidence: {
+          gateKind: 'contract-witness',
+          boundaryId: unit.id,
+          witnessCommand: effectiveBuildCmd,
+          reusedGate: `unit-build:${unit.id}`,
+          exitCode: unitBuildPassed ? 0 : 1,
         },
-      });
-    }
+      }),
+    });
   }
 
   const runner = new GateRunner({ waivers: policy.waivers });
@@ -2823,56 +2728,27 @@ async function runShardedUnitAuditSweep(
   const isReaudit = options.frozenQueue !== undefined && options.frozenQueue.length > 0;
   const openUnitObligations = ctx.obligationLedger.list({ unitId: unit.id, status: 'open' });
 
-  // Single-pass audit partitioning on Sweep 1 for non-L0, non-public-boundary units:
-  // files that already passed task-audit cleanly with unchanged Git blob OID skip
-  // redundant line-by-line re-audit (subject to a 15% deterministic recall sample)
-  // and are covered instead by a dedicated Cross-Task Integration & Seam Audit shard.
-  const canUseSinglePassPartition =
-    !isReaudit
-    && !unit.isPublicBoundary
-    && unit.dependsOn.length > 0
-    && options.auditedFileBlobs !== undefined
-    && Object.keys(options.auditedFileBlobs).length > 0;
-
-  let filesForFullAudit = auditFiles;
-  let skippedCleanAuditedFiles: string[] = [];
-  if (canUseSinglePassPartition) {
+  let filesForFullAudit: readonly AuditFileInfo[] = auditFiles;
+  let skippedCleanAuditedFiles: readonly string[] = [];
+  if (!isReaudit && options.auditedFileBlobs && Object.keys(options.auditedFileBlobs).length > 0) {
     const treeEntries = await ctx.gitRepo.readTreeEntries(treeOid);
-    const unitRootBarrels = new Set(ctx.languagePack.unitRootBarrels.map(normPath));
-    const debtSubjects = openUnitObligations
-      .filter((ob) => ob.kind === 'audit-debt')
-      .map((ob) => ob.subject);
-    const fullFiles: AuditFileInfo[] = [];
-    const cleanFiles: string[] = [];
-
-    for (const file of auditFiles) {
-      const nf = normPath(file.path);
-      const currentBlob = treeEntries.get(file.path)?.oid ?? treeEntries.get(nf)?.oid;
-      const auditedBlob = options.auditedFileBlobs![nf];
-      const relInUnit = nf.startsWith(`${normPath(unit.targetPath)}/`)
-        ? nf.slice(normPath(unit.targetPath).length + 1)
-        : nf;
-      const isRootOrSpine =
-        unitRootBarrels.has(relInUnit)
-        || basename(nf) === 'spine.rs'
-        || basename(nf).startsWith('spine.');
-      const hasOpenDebt = debtSubjects.some((s) => s.includes(nf) || s.includes(basename(nf)));
-      const sampledForRecall =
-        computeDeterministicSampleValue(plan.planHash, `unit-recall:${unit.id}:${nf}`)
-        < UNIT_AUDIT_RECALL_SAMPLE_RATE;
-
-      if (currentBlob && auditedBlob && currentBlob === auditedBlob && !isRootOrSpine && !hasOpenDebt && !sampledForRecall) {
-        cleanFiles.push(nf);
-      } else {
-        fullFiles.push(file);
-      }
-    }
-
-    if (cleanFiles.length > 0) {
-      filesForFullAudit = fullFiles;
-      skippedCleanAuditedFiles = cleanFiles;
+    const blobOids = new Map<string, string>();
+    for (const [rel, entry] of treeEntries) blobOids.set(rel, entry.oid);
+    const partitioned = partitionSinglePassUnitAuditFiles({
+      planHash: plan.planHash,
+      unit,
+      auditFiles,
+      currentBlobOids: blobOids,
+      auditedFileBlobs: options.auditedFileBlobs,
+      unitRootBarrels: ctx.languagePack.unitRootBarrels,
+      openUnitObligations,
+      recallSampleRate: UNIT_AUDIT_RECALL_SAMPLE_RATE,
+    });
+    filesForFullAudit = partitioned.fullAuditFiles;
+    skippedCleanAuditedFiles = partitioned.skippedCleanAuditedFiles;
+    if (skippedCleanAuditedFiles.length > 0) {
       ctx.logger.info(
-        `Stage 3 unit "${unit.id}" Sweep 1 single-pass partition: ${fullFiles.length} file(s) in full audit, ${cleanFiles.length} unchanged task-audited file(s) covered by Seam Audit (+${Math.round(UNIT_AUDIT_RECALL_SAMPLE_RATE * 100)}% recall sample)`,
+        `Stage 3 unit "${unit.id}" Sweep 1 single-pass partition: ${filesForFullAudit.length} file(s) in full audit, ${skippedCleanAuditedFiles.length} unchanged task-audited file(s) covered by Seam Audit (+${Math.round(UNIT_AUDIT_RECALL_SAMPLE_RATE * 100)}% recall sample)`,
       );
     }
   }
@@ -3150,9 +3026,6 @@ async function runUnitGateOnBranch(input: {
   readonly auditedFileBlobs?: Readonly<Record<string, string>>;
 }): Promise<UnitGateOutcome> {
   const { ctx, plan, unit, worktreePath, env, cacheDir, workspacePackageNames, auditedFileBlobs } = input;
-  if (cacheDir) {
-    await ensureDir(cacheDir);
-  }
   const generation = ctx.getGeneration();
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
   const maxDeterministicAttempts = 1 + ctx.spec.verification.maxUnitRetries;
@@ -3232,25 +3105,17 @@ async function runUnitGateOnBranch(input: {
       continue;
     }
 
-    if (resolved.output.wiringDelta) {
-      await applyDeclarativeWiring(
-        worktreePath,
-        resolved.output.wiringDelta,
-        { added: [], modified: [], deleted: [] },
-        ctx.languagePack,
-        unit.targetPath,
-        ctx.logger,
-        wiringOptions,
-      );
-    }
-    if (ctx.languagePack.syncModuleTree) {
-      await ctx.languagePack.syncModuleTree(worktreePath, ctx.logger);
-    }
-    await restoreAutoGeneratedLockfiles(ctx, activeTreeOid, worktreePath);
-    const nextTree = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
-    const diffs = await ctx.gitRepo.diffTrees(activeTreeOid, nextTree);
-    if (validateUnitScopedDiffs(unit, diffs, [unit.targetPath]) === undefined) {
-      activeTreeOid = nextTree;
+    const finalized = await finalizeScopedUnitEdit({
+      ctx,
+      unit,
+      worktreePath,
+      baseTreeOid: activeTreeOid,
+      allowedPaths: [unit.targetPath],
+      wiringDelta: resolved.output.wiringDelta,
+      wiringOptions,
+    });
+    if (finalized.violation === undefined) {
+      activeTreeOid = finalized.treeOid;
     } else {
       await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
     }
@@ -3309,220 +3174,232 @@ async function runUnitGateOnBranch(input: {
     }
   }
 
-  let cumulativeRoundStartTreeOid = activeTreeOid;
-  const cumulativeRoundChangedFiles = new Set<string>();
-  const landedFindingIds = new Set<string>();
+  const resolveAuditFindingChunk = async (
+    chunkFindings: readonly GateFinding[],
+    round: number,
+    chunkLabel: string,
+  ): Promise<
+    | { readonly status: 'rebased'; readonly treeOid: string }
+    | { readonly status: 'skipped' }
+    | {
+        readonly status: 'landed';
+        readonly treeOid: string;
+        readonly changedPaths: readonly string[];
+        readonly patch: string;
+        readonly resolvedIds: readonly string[];
+        readonly detResults: readonly GateResult[];
+        readonly evidenceClass: EvidenceClass;
+      }
+  > => {
+    const resolverPrompt = await ctx.promptAssembler.assemble({
+      role: 'resolver',
+      unitId: unit.id,
+      taskContext: { targetFiles: [unit.targetPath] },
+      diagnosticPack: {
+        attempt: round,
+        reason: `Resolve frozen Unit Gate audit queue F_0 for unit "${unit.id}"${chunkLabel}`,
+        findings: chunkFindings,
+      },
+    });
+    const resolved = await ctx.launcher.launch({
+      role: 'resolver',
+      stage: 'stage3',
+      generation,
+      prompt: resolverPrompt,
+      cwd: worktreePath,
+      writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
+      readOnlyDirs: [ctx.spec.source.path],
+      unitId: unit.id,
+      attempt: round,
+      mcpServers: ctx.getMcpServers(),
+      signal: ctx.signal,
+      extraEnv: env,
+    });
 
-  for (let round = 1; round <= maxAuditRounds && remainingFindings.length > 0; round++) {
-    const pendingFindings = remainingFindings.filter((f) => !landedFindingIds.has(f.id));
-    const findingChunks = chunkAuditFindings(
-      pendingFindings.length > 0 ? pendingFindings : remainingFindings,
-      UNIT_AUDIT_RESOLVER_CHUNK_SIZE,
-    );
-    let triggeredApiEvoRebase = false;
-    let landedAnyChunk = cumulativeRoundChangedFiles.size > 0;
-
-    if (findingChunks.length > 1) {
-      ctx.logger.info(
-        `Stage 3 unit "${unit.id}" audit round ${round}/${maxAuditRounds}: resolving ${pendingFindings.length > 0 ? pendingFindings.length : remainingFindings.length} finding(s) in ${findingChunks.length} incremental chunk(s) of <= ${UNIT_AUDIT_RESOLVER_CHUNK_SIZE}`,
-      );
+    if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
+      throw new Error(`Unit "${unit.id}" audit resolver cancelled: ${resolved.error}`);
+    }
+    const isPartial =
+      !resolved.ok
+      && resolved.errorKind === 'semantic'
+      && resolved.output !== undefined
+      && resolved.output.resolvedFindingIds.length > 0;
+    if (!resolved.ok && !isPartial) {
+      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+      return { status: 'skipped' };
     }
 
-    for (let chunkIdx = 0; chunkIdx < findingChunks.length; chunkIdx++) {
-      const chunkFindings = findingChunks[chunkIdx]!;
-      const chunkLabel =
-        findingChunks.length > 1
-          ? ` (round ${round}/${maxAuditRounds}, chunk ${chunkIdx + 1}/${findingChunks.length})`
-          : ` (round ${round}/${maxAuditRounds})`;
+    const resolverOut = resolved.ok ? resolved.output : resolved.output!;
+    if (resolverOut.apiChangeRequest) {
+      if (auditApiEvolutionsUsed < MAX_API_EVOLUTIONS_PER_UNIT) {
+        auditApiEvolutionsUsed += 1;
+        const evo = await input.apiEvolution.evolve(unit.id, resolverOut.apiChangeRequest, round);
+        if (evo.merged) {
+          const rebased = await input.onUnitRebased(activeTreeOid);
+          return { status: 'rebased', treeOid: rebased.rebasedTreeOid };
+        }
+      }
+      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+      return { status: 'skipped' };
+    }
 
-      const resolverPrompt = await ctx.promptAssembler.assemble({
+    let finalized = await finalizeScopedUnitEdit({
+      ctx,
+      unit,
+      worktreePath,
+      baseTreeOid: activeTreeOid,
+      allowedPaths: [unit.targetPath],
+      wiringDelta: resolverOut.wiringDelta,
+      wiringOptions,
+    });
+    if (finalized.violation) {
+      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+      return { status: 'skipped' };
+    }
+
+    // Re-verify deterministic gates, always recording results and attempting bounded localized
+    // deterministic repair on `candidateTree` before rolling back semantic audit fixes.
+    let recheckDet = await runUnitDeterministicGates(
+      ctx,
+      unit,
+      worktreePath,
+      finalized.treeOid,
+      env,
+      cacheDir,
+      workspacePackageNames,
+    );
+    recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
+
+    for (
+      let repairAttempt = 1;
+      !recheckDet.passed && repairAttempt <= MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS;
+      repairAttempt++
+    ) {
+      const failPack = buildDiagnosticPack(recheckDet.failedResults);
+      ctx.logger.warn(
+        `Unit "${unit.id}" audit resolver edit${chunkLabel} failed deterministic recheck (${failPack.summary}); running localized deterministic repair ${repairAttempt}/${MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS} on candidate tree`,
+      );
+      const repairPrompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
         unitId: unit.id,
-        taskContext: { targetFiles: [unit.targetPath] },
+        taskContext: {
+          targetFiles: [unit.targetPath],
+          extraSections: {
+            'Preserve Semantic Fixes':
+              'Your semantic audit fixes are already materialized in this worktree. Keep all semantic fixes intact and make ONLY the minimal edits needed to fix the deterministic build/test/lint errors below. Do NOT emit `apiChangeRequest`.',
+          },
+        },
         diagnosticPack: {
-          attempt: round,
-          reason: `Resolve frozen Unit Gate audit queue F_0 for unit "${unit.id}"${chunkLabel}`,
-          findings: chunkFindings,
+          attempt: repairAttempt,
+          reason: `Fix deterministic build/test/lint failure after Unit Gate audit resolution for "${unit.id}"${chunkLabel}`,
+          commandOutput: failPack.commandOutput ?? failPack.summary,
+          findings: failPack.findings,
         },
       });
-      const resolved = await ctx.launcher.launch({
+      const repaired = await ctx.launcher.launch({
         role: 'resolver',
         stage: 'stage3',
         generation,
-        prompt: resolverPrompt,
+        prompt: repairPrompt,
         cwd: worktreePath,
         writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
         readOnlyDirs: [ctx.spec.source.path],
         unitId: unit.id,
-        attempt: round,
+        attempt: round + repairAttempt,
         mcpServers: ctx.getMcpServers(),
         signal: ctx.signal,
         extraEnv: env,
       });
-
-      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-        throw new Error(`Unit "${unit.id}" audit resolver cancelled: ${resolved.error}`);
-      }
-      const canPreservePartial =
-        !resolved.ok
-        && resolved.errorKind === 'semantic'
-        && resolved.output !== undefined
-        && resolved.output.resolvedFindingIds.length > 0;
-
-      if (!resolved.ok && !canPreservePartial) {
-        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
-        continue;
-      }
-
-      const resolverOut = resolved.ok ? resolved.output : resolved.output!;
-      if (resolverOut.apiChangeRequest) {
-        if (auditApiEvolutionsUsed < MAX_API_EVOLUTIONS_PER_UNIT) {
-          auditApiEvolutionsUsed += 1;
-          const evo = await input.apiEvolution.evolve(unit.id, resolverOut.apiChangeRequest, round);
-          if (evo.merged) {
-            // Issue 6: preserve latest activeTreeOid and cumulative landed chunk state across rebase
-            const rebased = await input.onUnitRebased(activeTreeOid);
-            activeTreeOid = rebased.rebasedTreeOid;
-            triggeredApiEvoRebase = true;
-            break;
-          }
+      if (!repaired.ok) {
+        if (repaired.errorKind === 'cancelled' || ctx.signal?.aborted) {
+          throw new Error(`Unit "${unit.id}" deterministic repair cancelled: ${repaired.error}`);
         }
-        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+        await ctx.gitRepo.materializeTreeToDir(finalized.treeOid, worktreePath);
         continue;
       }
-
-      if (resolverOut.wiringDelta) {
-        await applyDeclarativeWiring(
-          worktreePath,
-          resolverOut.wiringDelta,
-          { added: [], modified: [], deleted: [] },
-          ctx.languagePack,
-          unit.targetPath,
-          ctx.logger,
-          wiringOptions,
-        );
-      }
-      if (ctx.languagePack.syncModuleTree) {
-        await ctx.languagePack.syncModuleTree(worktreePath, ctx.logger);
-      }
-      await restoreAutoGeneratedLockfiles(ctx, activeTreeOid, worktreePath);
-      let candidateTree = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
-      let diffs = await ctx.gitRepo.diffTrees(activeTreeOid, candidateTree);
-      const violation = validateUnitScopedDiffs(unit, diffs, [unit.targetPath]);
-      if (violation) {
-        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
-        continue;
-      }
-
-      // Re-verify deterministic gates after audit resolver edit so it cannot break build/tests/lint!
-      // Always record gate results (even on failure) and attempt bounded localized deterministic repair
-      // on `candidateTree` before rolling back so 20+ minutes of semantic fixes aren't lost to a clippy/build error.
-      let recheckDet = await runUnitDeterministicGates(
+      const repairedFinalized = await finalizeScopedUnitEdit({
         ctx,
         unit,
         worktreePath,
-        candidateTree,
+        baseTreeOid: activeTreeOid,
+        allowedPaths: [unit.targetPath],
+        wiringDelta: repaired.output.wiringDelta,
+        wiringOptions,
+      });
+      if (repairedFinalized.violation) {
+        await ctx.gitRepo.materializeTreeToDir(finalized.treeOid, worktreePath);
+        continue;
+      }
+      finalized = repairedFinalized;
+      recheckDet = await runUnitDeterministicGates(
+        ctx,
+        unit,
+        worktreePath,
+        finalized.treeOid,
         env,
         cacheDir,
         workspacePackageNames,
       );
       recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
+    }
 
-      if (!recheckDet.passed) {
-        for (let repairAttempt = 1; repairAttempt <= MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS; repairAttempt++) {
-          const failPack = buildDiagnosticPack(recheckDet.failedResults);
-          ctx.logger.warn(
-            `Unit "${unit.id}" audit resolver edit${chunkLabel} failed deterministic recheck (${failPack.summary}); running localized deterministic repair ${repairAttempt}/${MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS} on candidate tree`,
-          );
-          const repairPrompt = await ctx.promptAssembler.assemble({
-            role: 'resolver',
-            unitId: unit.id,
-            taskContext: {
-              targetFiles: [unit.targetPath],
-              extraSections: {
-                'Preserve Semantic Fixes':
-                  'Your semantic audit fixes are already materialized in this worktree. Keep all semantic fixes intact and make ONLY the minimal edits needed to fix the deterministic build/test/lint errors below. Do NOT emit `apiChangeRequest`.',
-              },
-            },
-            diagnosticPack: {
-              attempt: repairAttempt,
-              reason: `Fix deterministic build/test/lint failure after Unit Gate audit resolution for "${unit.id}"${chunkLabel}`,
-              commandOutput: failPack.commandOutput ?? failPack.summary,
-              findings: failPack.findings,
-            },
-          });
-          const repaired = await ctx.launcher.launch({
-            role: 'resolver',
-            stage: 'stage3',
-            generation,
-            prompt: repairPrompt,
-            cwd: worktreePath,
-            writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
-            readOnlyDirs: [ctx.spec.source.path],
-            unitId: unit.id,
-            attempt: round + repairAttempt,
-            mcpServers: ctx.getMcpServers(),
-            signal: ctx.signal,
-            extraEnv: env,
-          });
-          if (!repaired.ok) {
-            if (repaired.errorKind === 'cancelled' || ctx.signal?.aborted) {
-              throw new Error(`Unit "${unit.id}" deterministic repair cancelled: ${repaired.error}`);
-            }
-            await ctx.gitRepo.materializeTreeToDir(candidateTree, worktreePath);
-            continue;
-          }
-          if (repaired.output.wiringDelta) {
-            await applyDeclarativeWiring(
-              worktreePath,
-              repaired.output.wiringDelta,
-              { added: [], modified: [], deleted: [] },
-              ctx.languagePack,
-              unit.targetPath,
-              ctx.logger,
-              wiringOptions,
-            );
-          }
-          if (ctx.languagePack.syncModuleTree) {
-            await ctx.languagePack.syncModuleTree(worktreePath, ctx.logger);
-          }
-          await restoreAutoGeneratedLockfiles(ctx, activeTreeOid, worktreePath);
-          const repairedTree = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
-          const repairedDiffs = await ctx.gitRepo.diffTrees(activeTreeOid, repairedTree);
-          if (validateUnitScopedDiffs(unit, repairedDiffs, [unit.targetPath]) !== undefined) {
-            await ctx.gitRepo.materializeTreeToDir(candidateTree, worktreePath);
-            continue;
-          }
-          candidateTree = repairedTree;
-          diffs = repairedDiffs;
-          recheckDet = await runUnitDeterministicGates(
-            ctx,
-            unit,
-            worktreePath,
-            candidateTree,
-            env,
-            cacheDir,
-            workspacePackageNames,
-          );
-          recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
-          if (recheckDet.passed) break;
-        }
+    if (!recheckDet.passed) {
+      ctx.logger.warn(
+        `Unit "${unit.id}" rolling back audit resolver chunk${chunkLabel} after deterministic repair failed`,
+      );
+      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+      return { status: 'skipped' };
+    }
+
+    const patch = await ctx.gitRepo.diffTreesPatch(activeTreeOid, finalized.treeOid).catch(() => '');
+    return {
+      status: 'landed',
+      treeOid: finalized.treeOid,
+      changedPaths: finalized.diffs.map((d) => d.path),
+      patch,
+      resolvedIds: isPartial ? resolverOut.resolvedFindingIds : chunkFindings.map((f) => f.id),
+      detResults: recheckDet.results,
+      evidenceClass: recheckDet.evidenceClass,
+    };
+  };
+
+  const cumulativeRoundChangedFiles = new Set<string>();
+  const cumulativeRoundPatches: string[] = [];
+  const landedFindingIds = new Set<string>();
+
+  for (let round = 1; round <= maxAuditRounds && remainingFindings.length > 0; round++) {
+    const pendingFindings = remainingFindings.filter((f) => !landedFindingIds.has(f.id));
+    const activeBatch = pendingFindings.length > 0 ? pendingFindings : remainingFindings;
+    const findingChunks = chunkAuditFindings(activeBatch, UNIT_AUDIT_RESOLVER_CHUNK_SIZE);
+    let triggeredApiEvoRebase = false;
+    let landedAnyChunk = cumulativeRoundChangedFiles.size > 0 || landedFindingIds.size > 0;
+
+    if (findingChunks.length > 1) {
+      ctx.logger.info(
+        `Stage 3 unit "${unit.id}" audit round ${round}/${maxAuditRounds}: resolving ${activeBatch.length} finding(s) in ${findingChunks.length} incremental chunk(s) of <= ${UNIT_AUDIT_RESOLVER_CHUNK_SIZE}`,
+      );
+    }
+
+    for (let chunkIdx = 0; chunkIdx < findingChunks.length; chunkIdx++) {
+      const chunkLabel =
+        findingChunks.length > 1
+          ? ` (round ${round}/${maxAuditRounds}, chunk ${chunkIdx + 1}/${findingChunks.length})`
+          : ` (round ${round}/${maxAuditRounds})`;
+      const outcome = await resolveAuditFindingChunk(findingChunks[chunkIdx]!, round, chunkLabel);
+      if (outcome.status === 'rebased') {
+        activeTreeOid = outcome.treeOid;
+        triggeredApiEvoRebase = true;
+        break;
       }
-
-      if (!recheckDet.passed) {
-        ctx.logger.warn(
-          `Unit "${unit.id}" rolling back audit resolver chunk${chunkLabel} after deterministic repair failed`,
-        );
-        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
-        continue;
+      if (outcome.status === 'landed') {
+        for (const p of outcome.changedPaths) cumulativeRoundChangedFiles.add(p);
+        if (outcome.patch) cumulativeRoundPatches.push(outcome.patch);
+        for (const id of outcome.resolvedIds) landedFindingIds.add(id);
+        activeTreeOid = outcome.treeOid;
+        detResults = outcome.detResults;
+        evidenceClass = outcome.evidenceClass;
+        landedAnyChunk = true;
       }
-
-      for (const d of diffs) cumulativeRoundChangedFiles.add(d.path);
-      for (const f of chunkFindings) landedFindingIds.add(f.id);
-      activeTreeOid = candidateTree;
-      detResults = recheckDet.results;
-      evidenceClass = recheckDet.evidenceClass;
-      landedAnyChunk = true;
     }
 
     if (triggeredApiEvoRebase) {
@@ -3533,10 +3410,9 @@ async function runUnitGateOnBranch(input: {
       continue;
     }
 
-    const roundPatch = await ctx.gitRepo
-      .diffTreesPatch(cumulativeRoundStartTreeOid, activeTreeOid)
-      .catch(() => '');
-    const resolverDiffInfo = roundPatch ? extractChangedDiffInfo(roundPatch) : undefined;
+    // Build causal diff strictly from unit-scoped landed chunk patches (immune to upstream/sibling rebase diffs)
+    const combinedUnitPatch = cumulativeRoundPatches.join('\n');
+    const resolverDiffInfo = combinedUnitPatch ? extractChangedDiffInfo(combinedUnitPatch) : undefined;
 
     const reaudit = await runShardedUnitAuditSweep(
       ctx,
@@ -3547,8 +3423,8 @@ async function runUnitGateOnBranch(input: {
       round + 1,
       { frozenQueue, resolverChangedFiles: new Set(cumulativeRoundChangedFiles), resolverDiffInfo },
     );
-    cumulativeRoundStartTreeOid = activeTreeOid;
     cumulativeRoundChangedFiles.clear();
+    cumulativeRoundPatches.length = 0;
     landedFindingIds.clear();
     recordGateResultsToLedger(ctx, generation, 'unit', unit.id, reaudit.gateResults);
     latestAuditResults = reaudit.gateResults;
@@ -3685,6 +3561,9 @@ async function executeUnitBranch(
     cacheSeed: ctx.languagePack.cacheSeed,
     cacheKey: ctx.cacheKey,
   });
+  if (lease.cacheDir) {
+    await ensureDir(lease.cacheDir);
+  }
 
   try {
     // Extract live compiled upstream `pub` API signatures into this unit's immutable Layer 2 prefix
@@ -3887,7 +3766,7 @@ async function executeUnitBranch(
           const paths = t.ownedPaths.length > 0 ? [...t.ownedPaths].sort() : [unit.targetPath];
           return `- \`${t.id}\`: ${paths.map((p) => `\`${p}\``).join(', ')}`;
         });
-        const scipSharedTypes = buildScipSharedTypeInventory(ctx, unit);
+        const scipSharedTypes = buildScipSharedTypeInventory(ctx.sourceIndex?.graph, unit);
         const spineExtraSections: Record<string, string> = {
           'Wide-Unit Step B Leaf Ownership & Spine Visibility Contract': [
             'Planned Step B leaf tasks and their exclusive `ownedPaths`:',
@@ -4139,10 +4018,15 @@ async function executeUnitBranch(
           currentUnitTreeOid = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
         }
 
-        // In Zero-Spine Parallel Leaf Mode, skip the Step C LLM pass when deterministic
-        // leaf wiring + syncModuleTree already compiles and passes all unit tests cleanly.
+        // In Zero-Spine Parallel Leaf Mode, skip the Step C LLM pass ONLY when the language pack
+        // provides deterministic module-tree wiring (never for TS/JS barrel re-exports) and
+        // deterministic build/tests pass cleanly.
         let deterministicStepCPassed = false;
-        if (effectiveZeroSpine) {
+        const canSkipStepCLlm =
+          effectiveZeroSpine
+          && Boolean(ctx.languagePack.syncModuleTree)
+          && !GLOB_REEXPORT_MODULE_PACKS.has(ctx.languagePack.id);
+        if (canSkipStepCLlm) {
           const detStepC = await runUnitCommandGates({
             ctx,
             unit,
@@ -4153,6 +4037,9 @@ async function executeUnitBranch(
             namePrefix: 'zero-spine-integrate',
             tier: 1,
           });
+          if (detStepC.results.length > 0) {
+            recordGateResultsToLedger(ctx, generation, 'unit', unit.id, detStepC.results);
+          }
           if (detStepC.passed) {
             ctx.logger.info(
               `Stage 3 unit "${unit.id}" Zero-Spine deterministic Step C passed build/tests; skipping LLM integration pass`,

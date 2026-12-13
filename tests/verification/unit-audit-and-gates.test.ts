@@ -108,6 +108,8 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       '+// check the type of entry',
       '+pub const fn decode_varint(x: u8) -> u8 { x }',
       '+static mut GLOBAL_STATE: usize = 0;',
+      '+impl Default for crate::Engine {}',
+      '+/* doc */ pub fn inline_doc_fn() {}',
       '-    x + 1',
       '+    x.saturating_add(1)',
     ].join('\n');
@@ -115,6 +117,9 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     expect(diffInfo.changedSymbols.has('fix_overflow')).toBe(true);
     expect(diffInfo.changedSymbols.has('decode_varint')).toBe(true);
     expect(diffInfo.changedSymbols.has('GLOBAL_STATE')).toBe(true);
+    expect(diffInfo.changedSymbols.has('Engine')).toBe(true);
+    expect(diffInfo.changedSymbols.has('inline_doc_fn')).toBe(true);
+    expect(diffInfo.changedSymbols.has('crate')).toBe(false);
     expect(diffInfo.changedSymbols.has('fn')).toBe(false);
     expect(diffInfo.changedSymbols.has('mut')).toBe(false);
     expect(diffInfo.changedSymbols.has('of')).toBe(false);

@@ -9,9 +9,9 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import type { SymbolRow } from '@jafreck/lore';
-import type { MigrationSpec, SourceBuildProfile, TaskSpec } from '../spec/index.js';
+import type { CompilationUnitSpec, MigrationSpec, SourceBuildProfile, TaskSpec } from '../spec/index.js';
 import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
 
 export const DEFAULT_CONTEXT_MAX_BYTES = 64 * 1024;
@@ -385,10 +385,84 @@ export interface ExtractTargetApiSignaturesOptions {
   readonly includePackageInternal?: boolean;
 }
 
-const PUBLIC_DECL_RE =
-  /^\s*(?:pub(?:\s*\(\s*(?:crate|super|in\s+[^)]+)\s*\))?\s+(?:(?:async|unsafe|const)\s+)*(?:extern\s+"[^"]+"\s+)?(?:fn|struct|enum|trait|type|const|static|mod|use)\b|export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let)\b|func\s+(?:\([^)]*\)\s+)?[A-Z][A-Za-z0-9_]*\b|type\s+[A-Z][A-Za-z0-9_]*\s+(?:struct|interface)\b|(?:public|protected)\s+(?:static\s+|abstract\s+|final\s+|sealed\s+|async\s+|readonly\s+|virtual\s+|override\s+)*(?:class|interface|struct|enum|record|void|[A-Za-z_][A-Za-z0-9_<>,?[\]\s]*\s+[A-Za-z_][A-Za-z0-9_]*\s*\()|(?:def|class)\s+[A-Za-z][A-Za-z0-9_]*\b)/;
+const RUST_PUBLIC_DECL_RE =
+  /^\s*pub(?:\s*\(\s*(?:crate|super|in\s+[^)]+)\s*\))?\s+(?:(?:async|unsafe|const)\s+)*(?:extern\s+"[^"]+"\s+)?(?:fn|struct|enum|trait|type|const|static|mod|use)\b/;
+const TS_JS_PUBLIC_DECL_RE =
+  /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let)\b/;
+const GO_PUBLIC_DECL_RE =
+  /^\s*(?:func\s+(?:\([^)]*\)\s+)?[A-Z][A-Za-z0-9_]*\b|type\s+[A-Z][A-Za-z0-9_]*\s+(?:struct|interface)\b)/;
+const PY_PUBLIC_DECL_RE = /^\s*(?:async\s+)?(?:def|class)\s+[A-Za-z][A-Za-z0-9_]*\b/;
+const CSHARP_JAVA_PUBLIC_DECL_RE =
+  /^\s*(?:public|protected)\s+(?:static\s+|abstract\s+|final\s+|sealed\s+|async\s+|readonly\s+|virtual\s+|override\s+)*(?:class|interface|struct|enum|record|void|[A-Za-z_][A-Za-z0-9_<>,?[\]\s]*\s+[A-Za-z_][A-Za-z0-9_]*\s*\()/;
 const PACKAGE_INTERNAL_RE = /^\s*pub\s*\(\s*(?:crate|super|in\s+[^)]+)\s*\)/;
 const TEST_ATTR_RE = /^\s*#\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]/;
+
+function selectPublicDeclRegex(filePath: string): RegExp {
+  switch (extname(filePath).toLowerCase()) {
+    case '.rs': return RUST_PUBLIC_DECL_RE;
+    case '.ts':
+    case '.tsx':
+    case '.js':
+    case '.jsx':
+    case '.mjs': return TS_JS_PUBLIC_DECL_RE;
+    case '.go': return GO_PUBLIC_DECL_RE;
+    case '.py': return PY_PUBLIC_DECL_RE;
+    case '.cs':
+    case '.java': return CSHARP_JAVA_PUBLIC_DECL_RE;
+    default: return RUST_PUBLIC_DECL_RE;
+  }
+}
+
+function stripInlineLineComment(line: string): string {
+  let quote: string | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      // Avoid treating Rust lifetime `'a` as a char literal
+      if (ch === "'" && line[i + 2] !== "'" && line[i + 1] !== '\\') continue;
+      quote = ch;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function countCodeBraces(line: string): { readonly hasOpenBrace: boolean; readonly delta: number } {
+  const code = stripInlineLineComment(line);
+  let quote: string | undefined;
+  let hasOpenBrace = false;
+  let delta = 0;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i]!;
+    if (quote) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (ch === "'" && code[i + 2] !== "'" && code[i + 1] !== '\\') continue;
+      quote = ch;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '{') { hasOpenBrace = true; delta += 1; }
+    else if (ch === '}') { delta -= 1; }
+  }
+  return { hasOpenBrace, delta };
+}
 
 /**
  * Deterministically extract compact public (and optionally package-internal)
@@ -406,23 +480,16 @@ export function extractTargetApiSignatures(
   let totalBytes = 0;
 
   for (const file of sorted) {
+    const declRe = selectPublicDeclRegex(file.path);
     const lines = file.content.split(/\r?\n/);
     const decls: string[] = [];
     let cfgTestPending = false;
     let cfgTestBraceDepth = 0;
-    const countBraces = (s: string): number => {
-      let delta = 0;
-      for (let k = 0; k < s.length; k++) {
-        if (s[k] === '{') delta += 1;
-        else if (s[k] === '}') delta -= 1;
-      }
-      return delta;
-    };
     for (let i = 0; i < lines.length; i++) {
       const raw = lines[i]!;
       const trimmed = raw.trim();
       if (cfgTestBraceDepth > 0) {
-        cfgTestBraceDepth = Math.max(0, cfgTestBraceDepth + countBraces(raw));
+        cfgTestBraceDepth = Math.max(0, cfgTestBraceDepth + countCodeBraces(raw).delta);
         continue;
       }
       if (TEST_ATTR_RE.test(raw)) {
@@ -431,26 +498,35 @@ export function extractTargetApiSignatures(
       }
       if (cfgTestPending) {
         if (!trimmed || trimmed.startsWith('#[') || trimmed.startsWith('//')) continue;
-        const braceDelta = countBraces(raw);
-        if (raw.includes('{')) {
+        const braces = countCodeBraces(raw);
+        if (braces.hasOpenBrace) {
           cfgTestPending = false;
-          cfgTestBraceDepth = Math.max(0, braceDelta);
-        } else if (trimmed.endsWith(';')) {
+          cfgTestBraceDepth = Math.max(0, braces.delta);
+        } else if (stripInlineLineComment(raw).trim().endsWith(';')) {
           cfgTestPending = false;
         }
         continue;
       }
-      if (!PUBLIC_DECL_RE.test(raw)) continue;
+      if (!declRe.test(raw)) continue;
       if (!includeInternal && PACKAGE_INTERNAL_RE.test(raw)) continue;
-      let joined = trimmed;
+      let joined = stripInlineLineComment(raw).trim();
       let parenDelta = (joined.match(/\(/g)?.length ?? 0) - (joined.match(/\)/g)?.length ?? 0);
       let extra = 0;
-      while (parenDelta > 0 && extra < 4 && i + 1 < lines.length && !joined.endsWith('{') && !joined.endsWith(';')) {
+      while (parenDelta > 0 && extra < 8 && i + 1 < lines.length && !joined.endsWith('{') && !joined.endsWith(';')) {
         i += 1;
         extra += 1;
-        const nextTrimmed = lines[i]!.trim();
-        joined = `${joined} ${nextTrimmed}`;
-        parenDelta += (nextTrimmed.match(/\(/g)?.length ?? 0) - (nextTrimmed.match(/\)/g)?.length ?? 0);
+        const nextCode = stripInlineLineComment(lines[i]!).trim();
+        if (!nextCode) continue;
+        joined = `${joined} ${nextCode}`;
+        parenDelta += (nextCode.match(/\(/g)?.length ?? 0) - (nextCode.match(/\)/g)?.length ?? 0);
+      }
+      // Join a trailing return-type line (`-> ...`) placed immediately after the closing `)`
+      if (i + 1 < lines.length && !joined.endsWith('{') && !joined.endsWith(';')) {
+        const nextCode = stripInlineLineComment(lines[i + 1]!).trim();
+        if (nextCode.startsWith('->')) {
+          i += 1;
+          joined = `${joined} ${nextCode}`;
+        }
       }
       const cleaned = joined.replace(/\s*\{\s*$/, '').replace(/\s+/g, ' ').trim();
       if (cleaned.length > 0) {
@@ -473,4 +549,61 @@ export function extractTargetApiSignatures(
   }
 
   return sections.join('\n\n');
+}
+
+/**
+ * Deterministically build a `$0` Markdown inventory of high-fan-in intra-unit
+ * shared types/enums/constants (referenced across >= 2 source files inside
+ * `unit`) so Wide-Unit Step A spines expose them upfront.
+ */
+export function buildScipSharedTypeInventory(
+  graph: SourceGraphSnapshot | undefined,
+  unit: Pick<CompilationUnitSpec, 'sourceFiles'>,
+): string | undefined {
+  if (!graph) return undefined;
+  const unitFileSet = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
+  const refFilesByTypeId = new Map<number, Set<string>>();
+
+  for (const ref of graph.typeRefs) {
+    if (ref.type_id === null || !ref.symbol_file_path) continue;
+    const callerFile = normalizeSourcePath(ref.symbol_file_path);
+    if (!unitFileSet.has(callerFile)) continue;
+    const sym = graph.symbolById.get(ref.type_id);
+    if (!sym) continue;
+    const rawDefFile = ref.type_file_path ?? graph.pathByFileId.get(sym.file_id);
+    if (!rawDefFile) continue;
+    if (!unitFileSet.has(normalizeSourcePath(rawDefFile))) continue;
+    let set = refFilesByTypeId.get(sym.id);
+    if (!set) {
+      set = new Set<string>();
+      refFilesByTypeId.set(sym.id, set);
+    }
+    set.add(callerFile);
+  }
+
+  const ranked: Array<{ readonly name: string; readonly kind: string; readonly file: string; readonly refFiles: number; readonly sig?: string }> = [];
+  for (const [symId, refFiles] of refFilesByTypeId) {
+    if (refFiles.size < 2) continue;
+    const sym = graph.symbolById.get(symId);
+    if (!sym) continue;
+    ranked.push({
+      name: sym.name,
+      kind: sym.kind,
+      file: normalizeSourcePath(graph.pathByFileId.get(sym.file_id) ?? ''),
+      refFiles: refFiles.size,
+      ...(sym.signature ? { sig: sym.signature.replace(/\s+/g, ' ').trim().slice(0, 140) } : {}),
+    });
+  }
+  if (ranked.length === 0) return undefined;
+  ranked.sort((a, b) => (b.refFiles - a.refFiles) || cmp(a.name, b.name));
+
+  const lines = [
+    'High-fan-in intra-unit shared types/enums/constants referenced across multiple source files in this unit (define their crate-internal equivalents in the Step A spine so parallel Step B leaves can import them directly without spine evolution):',
+  ];
+  for (const item of ranked.slice(0, 60)) {
+    lines.push(
+      `- \`${item.name}\` (${item.kind}, ${item.refFiles} files, from \`${item.file}\`)${item.sig ? `: \`${item.sig}\`` : ''}`,
+    );
+  }
+  return lines.join('\n');
 }
