@@ -11,10 +11,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { appendFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import pLimit from 'p-limit';
-import { RateLimitGate } from '@cadre-dev/framework/runtime';
+import { AgentLogStreamWriter, RateLimitGate } from '@cadre-dev/framework/runtime';
 import {
   InvocationRecordSchema,
   type AgentRole,
@@ -25,7 +23,6 @@ import {
 } from '../spec/contracts.js';
 import type { MigrationSpec } from '../spec/schema.js';
 import { CostEstimator, type CostOverride } from '../budget/cost-estimator.js';
-import { ensureDir, writeJson } from '../util/fs.js';
 import { getRoleDefinition } from './roles.js';
 import { parseRoleOutput, type RoleOutputMap } from './role-schemas.js';
 import type { AssembledPrompt } from './prompt-assembler.js';
@@ -385,29 +382,11 @@ export class AgentLauncher {
 
     const invocationId = this.idGenerator();
     const startedAtIso = new Date(this.nowFn()).toISOString();
-    const logDir = this.agentLogDir;
-    const safeInvId = invocationId.replace(/[^A-Za-z0-9._-]+/g, '_');
-    const logFilename = `${safeInvId}.log`;
-    const logPath = logDir ? join(logDir, logFilename) : undefined;
-    const metaPath = logDir ? join(logDir, `${safeInvId}.meta.json`) : undefined;
-    let logChain: Promise<void> = Promise.resolve();
-    let streamedChunkCount = 0;
-
-    const appendLogChunk = (chunk: string, stream: 'stdout' | 'stderr'): void => {
-      if (!logPath || !chunk) return;
-      streamedChunkCount += 1;
-      const text = stream === 'stderr' ? `[stderr] ${chunk}` : chunk;
-      logChain = logChain
-        .then(() => appendFile(logPath, text, 'utf-8'))
-        .catch(() => undefined);
-    };
-
-    if (logDir && metaPath && logPath) {
-      logChain = logChain
-        .then(async () => {
-          await ensureDir(logDir);
-          await writeJson(metaPath, {
-            id: invocationId,
+    const logWriter = this.agentLogDir
+      ? new AgentLogStreamWriter({
+          logDir: this.agentLogDir,
+          invocationId,
+          meta: {
             generation: req.generation,
             stage: req.stage,
             role: req.role,
@@ -415,257 +394,261 @@ export class AgentLauncher {
             ...(req.unitId !== undefined ? { unitId: req.unitId } : {}),
             model: model.model,
             attempt: semanticAttempt,
-            status: 'running',
             startedAt: startedAtIso,
-            logFile: logFilename,
-          });
+          },
         })
-        .catch(() => undefined);
-    }
+      : undefined;
+    void logWriter?.start();
+    let logCompleted = false;
 
-    while (true) {
-      if (req.signal?.aborted) {
-        failureKind = 'cancelled';
-        failureError = 'Agent invocation cancelled';
-        break;
-      }
-
-      try {
-        await this.rateLimitGate.waitIfPaused(req.signal);
-      } catch {
-        failureKind = 'cancelled';
-        failureError = 'Agent invocation cancelled while waiting for rate-limit backoff';
-        break;
-      }
-
-      const chunksBeforeExec: number = streamedChunkCount;
-      const execResult = await this.sandbox.exec({
-        command: cmdSpec.command,
-        args: cmdSpec.args,
-        cwd: req.cwd,
-        profile: roleDef.sandboxProfile,
-        env: cmdSpec.env,
-        writableRoots,
-        readableRoots,
-        ...(cmdSpec.stdin !== undefined ? { stdin: cmdSpec.stdin } : {}),
-        timeoutMs: effectiveTotalTimeoutMs,
-        ...(effectiveInactivityTimeoutMs !== undefined
-          ? { inactivityTimeoutMs: effectiveInactivityTimeoutMs }
-          : {}),
-        ...(effectiveProgressTimeoutMs !== undefined
-          ? { progressTimeoutMs: effectiveProgressTimeoutMs }
-          : {}),
-        ...(logPath !== undefined ? { onOutputChunk: appendLogChunk } : {}),
-        totalTimeoutMs: effectiveTotalTimeoutMs,
-        ...(req.signal !== undefined ? { signal: req.signal } : {}),
-      });
-
-      if (logPath && streamedChunkCount === chunksBeforeExec) {
-        if (execResult.stdout) appendLogChunk(execResult.stdout, 'stdout');
-        if (execResult.stderr) appendLogChunk(execResult.stderr, 'stderr');
-      }
-
-      totalDurationMs += Math.max(0, execResult.durationMs);
-
-      if (execResult.cancelled || req.signal?.aborted) {
-        failureKind = 'cancelled';
-        failureError = 'Agent invocation cancelled';
-        break;
-      }
-
-      if (execResult.timedOut) {
-        failureKind = 'timeout';
-        const axisLabel = execResult.timeoutAxis ? ` (${execResult.timeoutAxis} axis)` : '';
-        failureError = `Agent invocation timed out${axisLabel} after ${execResult.durationMs || effectiveTotalTimeoutMs}ms`;
-        break;
-      }
-
-      const parsed = this.backend.parseOutput(
-        execResult.stdout,
-        execResult.stderr,
-        execResult.exitCode,
-      );
-      totalInputTokens += parsed.usage.inputTokens;
-      totalCachedTokens += parsed.usage.cachedTokens;
-      totalCacheWriteTokens += parsed.usage.cacheWriteTokens ?? 0;
-      totalOutputTokens += parsed.usage.outputTokens;
-      finalRawText = parsed.textContent;
-
-      if (parsed.success) {
-        this.rateLimitGate.recordSuccess();
-        break;
-      }
-
-      // HTTP 422 safety/cybersecurity refusal: neutral reframing retry at launcher level
-      // (never counted as a code defect or sent to resolver).
-      if (parsed.failureKind === 'safety-refusal') {
-        if (safetyRetries < this.maxSafetyRetries) {
-          safetyRetries += 1;
-          transportRetries += 1;
-          activePrompt = buildReframedPrompt(req.prompt);
-          cmdSpec = this.backend.buildCommand({
-            role: req.role,
-            capabilities: roleDef.capabilities,
-            prompt: activePrompt,
-            model,
-            cliCommand: this.spec.agents.cliCommand,
-            mcpServers: req.mcpServers,
-            cwd: req.cwd,
-            taskId: req.taskId,
-            unitId: req.unitId,
-            attempt: semanticAttempt,
-            replayDir: this.spec.agents.replayDir,
-            extraEnv: req.extraEnv,
-          });
-          continue;
+    try {
+      while (true) {
+        if (req.signal?.aborted) {
+          failureKind = 'cancelled';
+          failureError = 'Agent invocation cancelled';
+          break;
         }
-        failureKind = 'safety-refusal';
-        failureError = parsed.error ?? 'Provider safety/policy refusal (HTTP 422)';
-        break;
-      }
 
-      // Malformed HTTP 422 request: fail fast immediately (zero retries).
-      if (parsed.failureKind === 'malformed-request') {
-        failureKind = 'malformed-request';
-        failureError = parsed.error ?? 'Malformed request rejected by provider (HTTP 422)';
-        break;
-      }
+        try {
+          await this.rateLimitGate.waitIfPaused(req.signal);
+        } catch {
+          failureKind = 'cancelled';
+          failureError = 'Agent invocation cancelled while waiting for rate-limit backoff';
+          break;
+        }
 
-      if (parsed.failureKind === 'rate-limit' || parsed.failureKind === 'transport') {
-        const appliedGateDelay = parsed.failureKind === 'rate-limit'
-          ? this.rateLimitGate.recordRateLimit(parsed.retryAfterMs)
-          : this.rateLimitGate.recordTransportFailure(parsed.retryAfterMs);
+        const chunksBeforeExec = logWriter?.getChunkCount() ?? 0;
+        const execResult = await this.sandbox.exec({
+          command: cmdSpec.command,
+          args: cmdSpec.args,
+          cwd: req.cwd,
+          profile: roleDef.sandboxProfile,
+          env: cmdSpec.env,
+          writableRoots,
+          readableRoots,
+          ...(cmdSpec.stdin !== undefined ? { stdin: cmdSpec.stdin } : {}),
+          timeoutMs: effectiveTotalTimeoutMs,
+          ...(effectiveInactivityTimeoutMs !== undefined
+            ? { inactivityTimeoutMs: effectiveInactivityTimeoutMs }
+            : {}),
+          ...(effectiveProgressTimeoutMs !== undefined
+            ? { progressTimeoutMs: effectiveProgressTimeoutMs }
+            : {}),
+          ...(logWriter !== undefined
+            ? { onOutputChunk: (chunk: string, stream: 'stdout' | 'stderr') => logWriter.append(chunk, stream) }
+            : {}),
+          totalTimeoutMs: effectiveTotalTimeoutMs,
+          ...(req.signal !== undefined ? { signal: req.signal } : {}),
+        });
 
-        if (transportRetries < this.maxTransportRetries) {
-          transportRetries++;
-          if (appliedGateDelay === 0) {
-            const localDelay = Math.min(
-              this.baseTransportBackoffMs * Math.pow(2, transportRetries - 1),
-              this.maxTransportBackoffMs,
-            );
-            try {
-              await this.sleepFn(localDelay, req.signal);
-            } catch {
-              failureKind = 'cancelled';
-              failureError = 'Agent invocation cancelled during transport retry backoff';
-              break;
-            }
+        if (logWriter && logWriter.getChunkCount() === chunksBeforeExec) {
+          if (execResult.stdout) logWriter.append(execResult.stdout, 'stdout');
+          if (execResult.stderr) logWriter.append(execResult.stderr, 'stderr');
+        }
+
+        totalDurationMs += Math.max(0, execResult.durationMs);
+
+        if (execResult.cancelled || req.signal?.aborted) {
+          failureKind = 'cancelled';
+          failureError = 'Agent invocation cancelled';
+          break;
+        }
+
+        if (execResult.timedOut) {
+          failureKind = 'timeout';
+          const axisLabel = execResult.timeoutAxis ? ` (${execResult.timeoutAxis} axis)` : '';
+          failureError = `Agent invocation timed out${axisLabel} after ${execResult.durationMs || effectiveTotalTimeoutMs}ms`;
+          break;
+        }
+
+        const parsed = this.backend.parseOutput(
+          execResult.stdout,
+          execResult.stderr,
+          execResult.exitCode,
+        );
+        totalInputTokens += parsed.usage.inputTokens;
+        totalCachedTokens += parsed.usage.cachedTokens;
+        totalCacheWriteTokens += parsed.usage.cacheWriteTokens ?? 0;
+        totalOutputTokens += parsed.usage.outputTokens;
+        finalRawText = parsed.textContent;
+
+        if (parsed.success) {
+          this.rateLimitGate.recordSuccess();
+          break;
+        }
+
+        // HTTP 422 safety/cybersecurity refusal: neutral reframing retry at launcher level
+        // (never counted as a code defect or sent to resolver).
+        if (parsed.failureKind === 'safety-refusal') {
+          if (safetyRetries < this.maxSafetyRetries) {
+            safetyRetries += 1;
+            transportRetries += 1;
+            activePrompt = buildReframedPrompt(req.prompt);
+            cmdSpec = this.backend.buildCommand({
+              role: req.role,
+              capabilities: roleDef.capabilities,
+              prompt: activePrompt,
+              model,
+              cliCommand: this.spec.agents.cliCommand,
+              mcpServers: req.mcpServers,
+              cwd: req.cwd,
+              taskId: req.taskId,
+              unitId: req.unitId,
+              attempt: semanticAttempt,
+              replayDir: this.spec.agents.replayDir,
+              extraEnv: req.extraEnv,
+            });
+            continue;
           }
-          continue;
+          failureKind = 'safety-refusal';
+          failureError = parsed.error ?? 'Provider safety/policy refusal (HTTP 422)';
+          break;
         }
 
-        failureKind = 'transport';
-        failureError = parsed.error ?? `Transient ${parsed.failureKind} failure after ${transportRetries} retries`;
+        // Malformed HTTP 422 request: fail fast immediately (zero retries).
+        if (parsed.failureKind === 'malformed-request') {
+          failureKind = 'malformed-request';
+          failureError = parsed.error ?? 'Malformed request rejected by provider (HTTP 422)';
+          break;
+        }
+
+        if (parsed.failureKind === 'rate-limit' || parsed.failureKind === 'transport') {
+          const appliedGateDelay = parsed.failureKind === 'rate-limit'
+            ? this.rateLimitGate.recordRateLimit(parsed.retryAfterMs)
+            : this.rateLimitGate.recordTransportFailure(parsed.retryAfterMs);
+
+          if (transportRetries < this.maxTransportRetries) {
+            transportRetries++;
+            if (appliedGateDelay === 0) {
+              const localDelay = Math.min(
+                this.baseTransportBackoffMs * Math.pow(2, transportRetries - 1),
+                this.maxTransportBackoffMs,
+              );
+              try {
+                await this.sleepFn(localDelay, req.signal);
+              } catch {
+                failureKind = 'cancelled';
+                failureError = 'Agent invocation cancelled during transport retry backoff';
+                break;
+              }
+            }
+            continue;
+          }
+
+          failureKind = 'transport';
+          failureError = parsed.error ?? `Transient ${parsed.failureKind} failure after ${transportRetries} retries`;
+          break;
+        }
+
+        failureKind = 'cli';
+        failureError = parsed.error ?? `Backend exited with code ${execResult.exitCode}`;
         break;
       }
 
-      failureKind = 'cli';
-      failureError = parsed.error ?? `Backend exited with code ${execResult.exitCode}`;
-      break;
-    }
+      const emitRecord = async (
+        status: InvocationStatus,
+        error?: string,
+      ): Promise<InvocationRecord> => {
+        const record = await this.emitInvocationRecord(
+          req,
+          model,
+          semanticAttempt,
+          {
+            inputTokens: totalInputTokens,
+            cachedTokens: totalCachedTokens,
+            cacheWriteTokens: totalCacheWriteTokens,
+            outputTokens: totalOutputTokens,
+            durationMs: totalDurationMs,
+            transportRetries,
+          },
+          status,
+          error,
+          invocationId,
+        );
+        if (logWriter) {
+          logCompleted = true;
+          await logWriter.complete({
+            status: record.status,
+            completedAt: record.createdAt,
+            durationMs: record.durationMs,
+            inputTokens: record.inputTokens,
+            cachedTokens: record.cachedTokens,
+            outputTokens: record.outputTokens,
+            costUsd: record.costUsd,
+            ...(record.error !== undefined ? { error: record.error } : {}),
+          });
+        }
+        return record;
+      };
 
-    const emitRecord = async (
-      status: InvocationStatus,
-      error?: string,
-    ): Promise<InvocationRecord> => {
-      const record = await this.emitInvocationRecord(
-        req,
-        model,
-        semanticAttempt,
-        {
-          inputTokens: totalInputTokens,
-          cachedTokens: totalCachedTokens,
-          cacheWriteTokens: totalCacheWriteTokens,
-          outputTokens: totalOutputTokens,
-          durationMs: totalDurationMs,
+      if (failureKind !== undefined) {
+        const status: InvocationStatus = failureKind === 'cancelled' ? 'cancelled' : 'failed';
+        const error = failureError ?? 'Agent invocation failed';
+        const invocation = await emitRecord(status, error);
+        return {
+          ok: false,
+          role: req.role,
+          errorKind: failureKind,
+          error,
+          rawText: finalRawText,
+          model,
+          invocation,
           transportRetries,
-        },
-        status,
-        error,
-        invocationId,
-      );
-      if (metaPath) {
-        await logChain;
-        await writeJson(metaPath, {
-          id: record.id,
-          generation: record.generation,
-          stage: record.stage,
-          role: record.role,
-          ...(record.taskId !== undefined ? { taskId: record.taskId } : {}),
-          ...(record.unitId !== undefined ? { unitId: record.unitId } : {}),
-          model: record.model,
-          attempt: record.attempt,
-          status: record.status,
-          startedAt: startedAtIso,
-          completedAt: record.createdAt,
-          durationMs: record.durationMs,
-          inputTokens: record.inputTokens,
-          cachedTokens: record.cachedTokens,
-          outputTokens: record.outputTokens,
-          costUsd: record.costUsd,
-          ...(record.error !== undefined ? { error: record.error } : {}),
-          logFile: logFilename,
-        }).catch(() => undefined);
+        };
       }
-      return record;
-    };
 
-    if (failureKind !== undefined) {
-      const status: InvocationStatus = failureKind === 'cancelled' ? 'cancelled' : 'failed';
-      const error = failureError ?? 'Agent invocation failed';
-      const invocation = await emitRecord(status, error);
-      return {
-        ok: false,
-        role: req.role,
-        errorKind: failureKind,
-        error,
-        rawText: finalRawText,
-        model,
-        invocation,
-        transportRetries,
-      };
-    }
+      const roleParsed = parseRoleOutput(req.role, finalRawText);
+      if (!roleParsed.ok) {
+        const invocation = await emitRecord('failed', roleParsed.error);
+        return {
+          ok: false,
+          role: req.role,
+          errorKind: 'schema',
+          error: roleParsed.error,
+          rawText: finalRawText,
+          model,
+          invocation,
+          transportRetries,
+        };
+      }
 
-    const roleParsed = parseRoleOutput(req.role, finalRawText);
-    if (!roleParsed.ok) {
-      const invocation = await emitRecord('failed', roleParsed.error);
-      return {
-        ok: false,
-        role: req.role,
-        errorKind: 'schema',
-        error: roleParsed.error,
-        rawText: finalRawText,
-        model,
-        invocation,
-        transportRetries,
-      };
-    }
+      if (roleParsed.data.status === 'failed') {
+        const error = roleParsed.data.summary;
+        const invocation = await emitRecord('failed', error);
+        return {
+          ok: false,
+          role: req.role,
+          errorKind: 'semantic',
+          error,
+          output: roleParsed.data,
+          rawText: finalRawText,
+          model,
+          invocation,
+          transportRetries,
+        };
+      }
 
-    if (roleParsed.data.status === 'failed') {
-      const error = roleParsed.data.summary;
-      const invocation = await emitRecord('failed', error);
+      const invocation = await emitRecord('ok');
       return {
-        ok: false,
+        ok: true,
         role: req.role,
-        errorKind: 'semantic',
-        error,
         output: roleParsed.data,
         rawText: finalRawText,
         model,
         invocation,
         transportRetries,
       };
+    } catch (err) {
+      if (logWriter && !logCompleted) {
+        logCompleted = true;
+        await logWriter.complete({
+          status: req.signal?.aborted ? 'cancelled' : 'failed',
+          completedAt: new Date(this.nowFn()).toISOString(),
+          durationMs: totalDurationMs,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throw err;
     }
-
-    const invocation = await emitRecord('ok');
-    return {
-      ok: true,
-      role: req.role,
-      output: roleParsed.data,
-      rawText: finalRawText,
-      model,
-      invocation,
-      transportRetries,
-    };
   }
 }

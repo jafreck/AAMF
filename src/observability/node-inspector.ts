@@ -9,11 +9,18 @@
  * @module observability/node-inspector
  */
 
-import { readdir, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  formatAgentOutputStream,
+  readAgentLogMetaFiles,
+  readAgentLogTail,
+} from '@cadre-dev/framework/runtime';
 import type { FrozenPlan, GateFinding } from '../spec/contracts.js';
 import { fileExists, readJson } from '../util/fs.js';
+
+export { formatAgentOutputStream, formatAgentOutputStream as formatAgentOutputText };
 
 export interface NodeInvocationDetail {
   readonly id: string;
@@ -83,26 +90,6 @@ export interface NodeDetailPayload {
   readonly logs: readonly MigrationLogItem[];
 }
 
-interface AgentMetaFile {
-  readonly id: string;
-  readonly stage: string;
-  readonly role: string;
-  readonly taskId?: string;
-  readonly unitId?: string;
-  readonly model: string;
-  readonly attempt: number;
-  readonly status: 'running' | 'ok' | 'failed' | 'cancelled';
-  readonly startedAt: string;
-  readonly completedAt?: string;
-  readonly durationMs?: number;
-  readonly inputTokens?: number;
-  readonly cachedTokens?: number;
-  readonly outputTokens?: number;
-  readonly costUsd?: number;
-  readonly error?: string;
-  readonly logFile: string;
-}
-
 interface ProposalFileShape {
   readonly units?: readonly {
     readonly id: string;
@@ -141,130 +128,10 @@ function tailText(
   return { text: text.slice(-maxChars), truncated: true };
 }
 
-function summarizeToolArgs(args: unknown): string {
-  if (!args || typeof args !== 'object') return '';
-  const obj = args as Record<string, unknown>;
-  for (const key of ['path', 'command', 'pattern', 'description', 'query']) {
-    const val = obj[key];
-    if (typeof val === 'string' && val.length > 0) {
-      return val.length > 100 ? `${val.slice(0, 99)}…` : val;
-    }
-  }
-  return '';
-}
-
-/**
- * Convert raw agent output (Copilot JSONL, Claude JSON envelope, or plain text)
- * into clean, human-readable lines for live & historical inspection.
- */
-export function formatAgentOutputText(raw: string): string {
-  if (!raw.trim()) return '';
-  const lines = raw.split(/\r?\n/);
-  const out: string[] = [];
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-
-    if (!trimmed.startsWith('{')) {
-      out.push(line);
-      continue;
-    }
-
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
-      out.push(line);
-      continue;
-    }
-
-    const type = typeof parsed['type'] === 'string' ? parsed['type'] : '';
-    const data =
-      parsed['data'] && typeof parsed['data'] === 'object'
-        ? (parsed['data'] as Record<string, unknown>)
-        : parsed;
-
-    if (type === 'assistant.message' || type === 'assistant.message_delta') {
-      const content =
-        typeof data['content'] === 'string'
-          ? data['content']
-          : typeof data['deltaContent'] === 'string'
-            ? data['deltaContent']
-            : '';
-      if (content.trim()) {
-        out.push(content);
-      }
-      continue;
-    }
-
-    if (type === 'tool.execution_start') {
-      const toolName = typeof data['toolName'] === 'string' ? data['toolName'] : 'tool';
-      const detail = summarizeToolArgs(data['arguments']);
-      out.push(`[tool → ${toolName}]${detail ? ` ${detail}` : ''}`);
-      continue;
-    }
-
-    if (type === 'tool.execution_complete') {
-      const toolName = typeof data['toolName'] === 'string' ? data['toolName'] : 'tool';
-      const ok = data['success'] !== false;
-      const errMsg =
-        !ok && typeof data['error'] === 'string'
-          ? `: ${data['error']}`
-          : '';
-      out.push(`[tool ${ok ? '✓' : '✕'} ${toolName}]${errMsg}`);
-      continue;
-    }
-
-    if (type === 'session.error' || type === 'error') {
-      const msg = typeof data['message'] === 'string' ? data['message'] : trimmed;
-      out.push(`[error] ${msg}`);
-      continue;
-    }
-
-    if (type === 'result' && typeof parsed['result'] === 'string') {
-      out.push(parsed['result']);
-      continue;
-    }
-
-    if (typeof parsed['result'] === 'string' && parsed['result'].trim()) {
-      out.push(parsed['result']);
-    }
-  }
-
-  return out.join('\n');
-}
-
 async function readTailUtf8(filePath: string, maxBytes: number): Promise<string> {
   const buf = await readFile(filePath);
   if (buf.length <= maxBytes) return buf.toString('utf-8');
   return buf.subarray(buf.length - maxBytes).toString('utf-8');
-}
-
-async function loadAgentMetaFiles(
-  stateDir: string,
-): Promise<readonly { readonly meta: AgentMetaFile; readonly logPath: string }[]> {
-  const agentsDir = join(stateDir, 'logs', 'agents');
-  if (!(await fileExists(agentsDir))) return [];
-  let names: string[];
-  try {
-    names = await readdir(agentsDir);
-  } catch {
-    return [];
-  }
-
-  const results: { readonly meta: AgentMetaFile; readonly logPath: string }[] = [];
-  for (const name of names) {
-    if (!name.endsWith('.meta.json')) continue;
-    try {
-      const meta = await readJson<AgentMetaFile>(join(agentsDir, name));
-      if (!meta || typeof meta.id !== 'string' || typeof meta.logFile !== 'string') continue;
-      results.push({ meta, logPath: join(agentsDir, meta.logFile) });
-    } catch {
-      // Ignore transient partial metadata writes
-    }
-  }
-  return results;
 }
 
 async function loadNodePlanMetadata(
@@ -540,7 +407,7 @@ export async function loadNodeDetail(
     ? queryLedgerDetails(dbPath, mode, nodeId, unitTaskIds)
     : { invocations: [], attempts: [], gates: [] };
 
-  const metaFiles = await loadAgentMetaFiles(resolvedDir);
+  const metaFiles = await readAgentLogMetaFiles(join(resolvedDir, 'logs', 'agents'));
   const matchingMeta = metaFiles.filter(({ meta }) =>
     mode === 'tasks' ? meta.taskId === nodeId : meta.unitId === nodeId,
   );
@@ -591,20 +458,9 @@ export async function loadNodeDetail(
     selectedId = runningWithLog?.id ?? latestWithLog?.id ?? invocations[invocations.length - 1]?.id;
   }
 
-  let outputRaw = '';
-  let outputFormatted = '';
-  let outputTruncated = false;
-  if (selectedId && logPathById.has(selectedId)) {
-    try {
-      const full = await readTailUtf8(logPathById.get(selectedId)!, MAX_AGENT_LOG_CHARS * 2);
-      const trimmed = tailText(full, MAX_AGENT_LOG_CHARS);
-      outputRaw = trimmed.text;
-      outputFormatted = formatAgentOutputText(trimmed.text);
-      outputTruncated = trimmed.truncated;
-    } catch {
-      // Ignore transient read error
-    }
-  }
+  const tail = selectedId && logPathById.has(selectedId)
+    ? await readAgentLogTail(logPathById.get(selectedId)!, MAX_AGENT_LOG_CHARS)
+    : { raw: '', formatted: '', truncated: false };
 
   const matchTokens = mode === 'tasks' ? [nodeId] : [nodeId, ...unitTaskIds];
   const logs = await loadRecentMigrationLogs(resolvedDir, 80, matchTokens);
@@ -615,9 +471,9 @@ export async function loadNodeDetail(
     ...(plan !== undefined ? { plan } : {}),
     invocations,
     ...(selectedId !== undefined ? { selectedInvocationId: selectedId } : {}),
-    outputFormatted,
-    outputRaw,
-    outputTruncated,
+    outputFormatted: tail.formatted,
+    outputRaw: tail.raw,
+    outputTruncated: tail.truncated,
     attempts: fromDb.attempts,
     gates: fromDb.gates,
     logs,

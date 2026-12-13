@@ -49,63 +49,14 @@ export type AssuranceLevel = z.infer<typeof AssuranceLevelSchema>;
 
 // ─── Host-Owned Sandbox Execution Contract ───────────────────────────────────
 
-export const SandboxProfileSchema = z.enum(['online-agent', 'offline-verify']);
-
-export type SandboxProfile = z.infer<typeof SandboxProfileSchema>;
-
-export interface SandboxExecRequest {
-  /** Executable path/name or shell command string when `shell` is true. */
-  readonly command: string;
-  /** Arguments passed directly to the executable (ignored when `shell` is true). */
-  readonly args?: readonly string[];
-  /** When true, execute `command` via the platform shell inside confinement. */
-  readonly shell?: boolean;
-  /** Working directory for the spawned process. */
-  readonly cwd: string;
-  /** Confinement profile (`online-agent` vs `offline-verify`). */
-  readonly profile: SandboxProfile;
-  /** Additional environment variables merged with the host baseline. */
-  readonly env?: Readonly<Record<string, string | undefined>>;
-  /** Explicit writable directory roots allowed inside confinement (defaults to `[cwd]`). */
-  readonly writableRoots?: readonly string[];
-  /** Explicit read-only directory roots allowed inside confinement. */
-  readonly readableRoots?: readonly string[];
-  /** Optional standard input written to the subprocess. */
-  readonly stdin?: string;
-  /** Total budget timeout in milliseconds before terminating the subprocess. */
-  readonly timeoutMs?: number;
-  /** Monotonic inactivity timeout (ms) that resets whenever stdout/stderr emits output. */
-  readonly inactivityTimeoutMs?: number;
-  /** Monotonic progress timeout (ms) that resets on meaningful progress events. */
-  readonly progressTimeoutMs?: number;
-  /** Optional predicate identifying stdout/stderr chunks that count as meaningful progress. */
-  readonly isProgressChunk?: (chunk: string, stream: 'stdout' | 'stderr') => boolean;
-  /** Optional streaming callback invoked as stdout/stderr chunks arrive from the subprocess. */
-  readonly onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
-  /** Optional explicit total budget timeout (ms) superseding `timeoutMs`. */
-  readonly totalTimeoutMs?: number;
-  /** Optional abort signal for cooperative cancellation. */
-  readonly signal?: AbortSignal;
-}
-
-export type TimeoutAxis = 'inactivity' | 'progress' | 'total';
-
-export interface SandboxExecResult {
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly durationMs: number;
-  readonly timedOut: boolean;
-  readonly timeoutAxis?: TimeoutAxis;
-  readonly cancelled?: boolean;
-  readonly signal?: string;
-}
-
-export interface SandboxExecutor {
-  /** Whether OS-level confinement is actively enforced by this executor. */
-  readonly confined: boolean;
-  exec(request: SandboxExecRequest): Promise<SandboxExecResult>;
-}
+export {
+  SandboxProfileSchema,
+  type SandboxProfile,
+  type TimeoutAxis,
+  type SandboxExecRequest,
+  type SandboxExecResult,
+  type SandboxExecutor,
+} from '@cadre-dev/framework/runtime';
 
 // ─── Plan, Compilation Units & Tasks ─────────────────────────────────────────
 
