@@ -1052,4 +1052,45 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       await rm(logDir, { recursive: true, force: true });
     }
   });
+
+  it('flushes agentLogDir metadata with failed status when sandbox.exec rejects', async () => {
+    const logDir = join(process.cwd(), 'tmp', 'agent-tests', `log-reject-${Date.now()}`);
+    try {
+      const spec = makeSpec({ runtime: 'copilot' });
+      const prompt = await makePrompt('implementer');
+      const launcher = new AgentLauncher({
+        spec,
+        agentLogDir: logDir,
+        idGenerator: () => 'inv-reject-1',
+        sandbox: {
+          confined: true,
+          exec: vi.fn(async (): Promise<SandboxExecResult> => {
+            throw new Error('Sandbox policy rejected writable root');
+          }),
+        },
+      });
+
+      await expect(
+        launcher.launch({
+          role: 'implementer',
+          stage: 'stage3',
+          generation: 0,
+          prompt,
+          cwd: '/work/target',
+          taskId: 't-reject',
+          unitId: 'core',
+          attempt: 1,
+        }),
+      ).rejects.toThrow('Sandbox policy rejected writable root');
+
+      const meta = JSON.parse(await readFile(join(logDir, 'inv-reject-1.meta.json'), 'utf-8')) as Record<string, unknown>;
+      expect(meta['status']).toBe('failed');
+      expect(meta['error']).toBe('Sandbox policy rejected writable root');
+      expect(meta['completedAt']).toEqual(expect.any(String));
+      expect(meta['taskId']).toBe('t-reject');
+      expect(meta['logFile']).toBe('inv-reject-1.log');
+    } finally {
+      await rm(logDir, { recursive: true, force: true });
+    }
+  });
 });
