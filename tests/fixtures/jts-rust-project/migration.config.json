@@ -1,0 +1,240 @@
+{
+  "projectName": "jts-to-rust",
+  "guidance": [
+    "Rewrite the JTS Topology Suite (`modules/core`) in pure native Rust under JTS's permissive BSD-3-Clause (EDL-1.0) license election. Do NOT wrap, embed, link against, or delegate to C++ GEOS, GDAL, or a JVM via JNI (no geos, geos-sys, gdal, gdal-sys, jni, j4rs, bindgen, cc, cmake, or pkg-config).",
+    "The ENTIRE Cargo workspace MUST be idiomatic safe Rust with `#![forbid(unsafe_code)]`, ZERO `unsafe` blocks, ZERO raw pointers, and ZERO `extern \"C\"` declarations. Keep all core crates `wasm32-unknown-unknown`-compatible (no OS/filesystem/JVM assumptions in core geometry crates).",
+    "Preserve exact JTS computational geometry semantics and numerical robustness: IEEE-754 extended-precision double-double (`DD`) arithmetic, exact orientation and in-circle predicates (`CGAlgorithmsDD`), fixed and floating `PrecisionModel` snap-rounding, `OverlayNG` (intersection, union, difference, symdifference, unary union, precision-reduced overlay), `RelateNG` (full DE-9IM matrix and prepared geometry predicates), `BufferOp` and `OffsetCurve`, `Polygonizer`, `LineMerger`, `IsValidOp` and `GeometryFixer`, coverage operations (`CoverageValidator`, `CoverageUnion`, `CoverageSimplifier`, `CoverageGapFinder`), `STRtree` / `Quadtree` spatial indexes, Delaunay/Voronoi triangulation, topology-preserving simplification, linear referencing, and WKT/WKB/GeoJSON I/O.",
+    "Provide first-class `geo-types` interoperability (zero-copy or idiomatic `From`/`TryFrom` conversions behind a dedicated adapter crate or `geo-types` feature) so existing Rust geospatial ecosystems (`georust/geo`, `apache/sedona-db`, `geozero`, `wkb`) can adopt JTS's missing robust operations directly without fighting incompatible geometry types.",
+    "Replace JTS's cyclic Java object-reference graphs (`QuadEdge`, `QuadEdgeSubdivision`, `PlanarGraph`, `DirectedEdge`, `OverlayGraph`, `OverlayEdge`, `EdgeGraph`) with safe arena/index-based Rust data structures (typed `u32` slot indices into `Vec` arenas) rather than `Rc<RefCell<...>>` cycles or reference leaks.",
+    "Provide a deterministic CLI XML conformance runner binary (`jts-xml-runner`) in the workspace that parses and executes JTS's unmodified `modules/tests/src/test/resources/testxml/**/*.xml` test suites (supporting `<precisionModel>`, `<case>`, `<a>`, `<b>`, `<test><op ...>`) and emits a machine-readable JSON pass/fail report so `verify-jts-rust.mjs --differential` can enforce 100% pass parity against the Java JTS reference runner.",
+    "Optimize the Cargo workspace architecture for safe migration parallelism without removing real dependencies. Layer foundational crates (`jts-math`, `jts-geom`, `jts-algorithm`, `jts-index`, `jts-noding`, `jts-graph`) underneath parallel peer operation crates (`jts-overlay`, `jts-relate`, `jts-buffer`, `jts-valid`, `jts-polygonize`, `jts-coverage`, `jts-triangulate`, `jts-simplify`, `jts-linearref`, `jts-io`) and the `jts-xml-runner` CLI.",
+    "Give independent implementation tasks distinct target-file ownership by splitting large Java classes (such as `Geometry.java`, `OverlayNG.java`, `RelateNG.java`, `BufferBuilder.java`, `OffsetCurveBuilder.java`, `IsValidOp.java`, `WKTReader.java`, `WKBReader.java`, and `QuadEdgeSubdivision.java`) into a pre-compiled facade module plus dedicated submodules via `symbolTargetMappings` in Phase 3.5 so same-level tasks execute in parallel safely.",
+    "In `strategy.md`, document serialization bottlenecks, target-file hotspots, the arena/index representation replacing cyclic Java graph references, the `geo-types` interop surface, and why each compilation-unit dependency is necessary.",
+    "Elect and retain JTS's permissive EDL-1.0 (BSD-3-Clause) license (`LICENSE_EDLv1.txt` → `LICENSE`). Never replace unimplemented predicates, overlay, buffer, polygonize, coverage, or I/O behavior with success-shaped stubs."
+  ],
+  "policy": {
+    "style": "native-rewrite",
+    "ffi": "forbid",
+    "apiCompatibility": "idiomatic",
+    "waivers": "disallow",
+    "prohibitedDependencies": [
+      "geos",
+      "geos-sys",
+      "gdal",
+      "gdal-sys",
+      "jni",
+      "j4rs",
+      "bindgen",
+      "cc",
+      "cmake",
+      "pkg-config"
+    ],
+    "nonFunctionalRequirements": [
+      "All workspace crates MUST compile with `#![forbid(unsafe_code)]` (zero `unsafe`, zero raw pointers, zero `extern \"C\"`).",
+      "Core geometry crates MUST compile cleanly for `wasm32-unknown-unknown` with deterministic IEEE-754 / double-double (`DD`) arithmetic.",
+      "Provide first-class `geo-types` conversion adapters and a `jts-xml-runner` binary capable of executing JTS's upstream `testxml/` conformance suites.",
+      "Retain upstream EDL-1.0 (BSD-3-Clause) license in `LICENSE`."
+    ]
+  },
+  "source": {
+    "path": "./jts-src/jts",
+    "language": "java",
+    "branch": "aamf-jts-fixture",
+    "languages": ["java"],
+    "includePatterns": [
+      "modules/core/src/main/java/**/*.java"
+    ],
+    "entryPoints": [
+      "modules/core/src/main/java/org/locationtech/jts/geom/Geometry.java",
+      "modules/core/src/main/java/org/locationtech/jts/geom/GeometryFactory.java",
+      "modules/core/src/main/java/org/locationtech/jts/operation/overlayng/OverlayNG.java",
+      "modules/core/src/main/java/org/locationtech/jts/operation/buffer/BufferOp.java",
+      "modules/core/src/main/java/org/locationtech/jts/io/WKTReader.java",
+      "modules/core/src/main/java/org/locationtech/jts/io/WKBReader.java"
+    ],
+    "excludePatterns": [
+      ".git",
+      "bin",
+      "build-tools",
+      "doc",
+      "target",
+      "modules/app",
+      "modules/example",
+      "modules/io",
+      "modules/lab",
+      "modules/tests",
+      "modules/core/src/test",
+      "modules/core/src/main/java/org/locationtech/jts/awt",
+      "*.class",
+      "*.jar",
+      "*.war",
+      "*.md"
+    ],
+    "buildProfiles": [
+      {
+        "name": "safe-rust-jts-core-edl",
+        "defines": [],
+        "platform": "cross-platform-wasm-ready",
+        "notes": "Target JTS `modules/core` under the EDL-1.0 (BSD-3-Clause) license election. Exclude `java.awt` GUI adapters (`org/locationtech/jts/awt/`), the Swing TestBuilder application (`modules/app`), examples, lab experiments, and external DB/SDE I/O plugins (`modules/io`). Preserve exact `DD` double-double precision predicates and `PrecisionModel` snap-rounding semantics."
+      }
+    ],
+    "nonCodeAssets": [
+      {
+        "path": "LICENSE_EDLv1.txt",
+        "kind": "asset",
+        "targetPath": "LICENSE",
+        "notes": "Elect and retain upstream EDL-1.0 (BSD-3-Clause) permissive license."
+      },
+      {
+        "path": "modules/tests/src/test/resources/testxml",
+        "kind": "fixture",
+        "notes": "Official JTS/GEOS XML conformance suites (`general/`, `validate/`, `robust/`) executed against both Java JTS and the Rust `jts-xml-runner` by the differential oracle."
+      },
+      {
+        "path": "modules/core/src/test/resources/testdata",
+        "kind": "fixture",
+        "notes": "Upstream core unit-test reference geometry fixtures."
+      }
+    ]
+  },
+  "target": {
+    "language": "rust",
+    "framework": "stable",
+    "outputPath": "./tmp/jts-rust-output",
+    "buildCommand": "cargo build --workspace",
+    "testCommand": "cargo test --workspace",
+    "unitBuildCommand": "cargo build -p {unit}",
+    "unitTestCommand": "cargo test -p {unit}",
+    "formatCommand": "cargo fmt --all",
+    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
+    "git": {
+      "enabled": true,
+      "autoInit": true
+    }
+  },
+  "oracle": {
+    "captureCommand": "node ../../verify-jts-rust.mjs --capture",
+    "policyCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-jts-rust.mjs --policy",
+    "differentialCommand": "node verify-jts-rust.mjs --differential",
+    "timeout": 1800000
+  },
+  "agent": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "context": "long_context",
+    "timeout": 3600000,
+    "byAgent": {
+      "knowledge-builder": { "model": "gpt-6.2-astra", "effort": "max" },
+      "migration-planner": { "model": "gpt-6.2-astra", "effort": "max" },
+      "adjudicator": { "model": "gpt-6.2-astra", "effort": "max" },
+      "interface-contract-designer": { "model": "gpt-6.2-astra", "effort": "max" },
+      "idiomatic-planner": { "model": "gpt-6.2-astra", "effort": "max" },
+      "parity-failure-resolver": { "effort": "xhigh" },
+      "final-parity-checker": { "effort": "max" },
+      "idiomatic-reviewer": { "effort": "max" },
+      "e2e-test-crafter": { "effort": "xhigh" },
+      "documentation-writer": { "effort": "high" }
+    },
+    "byComplexity": {
+      "simple": { "effort": "medium" },
+      "moderate": { "effort": "high" },
+      "complex": { "effort": "xhigh" }
+    },
+    "failureRecovery": {
+      "model": "gpt-6.2-sol"
+    },
+    "routing": {
+      "enabled": true,
+      "normal": { "effort": "high" },
+      "heavy": { "model": "gpt-6.2-sol", "effort": "xhigh" },
+      "critical": { "model": "gpt-6.2-sol", "effort": "max" },
+      "heavyThreshold": 65,
+      "criticalThreshold": 85,
+      "escalateOnRetryAttempt": 2
+    }
+  },
+  "kb": {
+    "constructionMode": "architecture-only",
+    "reuse": true,
+    "indexTimeout": 3600000,
+    "embeddings": {
+      "enabled": false
+    },
+    "execution": {
+      "allowSubprocessExecution": true
+    },
+    "validation": {
+      "profile": "migration-grade",
+      "requiredGlobs": [
+        "modules/core/src/main/java/org/locationtech/jts/geom/Geometry.java",
+        "modules/core/src/main/java/org/locationtech/jts/geom/GeometryFactory.java",
+        "modules/core/src/main/java/org/locationtech/jts/operation/overlayng/OverlayNG.java",
+        "modules/core/src/main/java/org/locationtech/jts/operation/buffer/BufferOp.java",
+        "modules/core/src/main/java/org/locationtech/jts/io/WKTReader.java",
+        "modules/core/src/main/java/org/locationtech/jts/io/WKBReader.java"
+      ],
+      "thresholds": {
+        "minCallRefs": 1
+      },
+      "requiredSymbols": [
+        {
+          "name": "Geometry",
+          "path": "modules/core/src/main/java/org/locationtech/jts/geom/Geometry.java"
+        },
+        {
+          "name": "OverlayNG",
+          "path": "modules/core/src/main/java/org/locationtech/jts/operation/overlayng/OverlayNG.java"
+        },
+        {
+          "name": "BufferOp",
+          "path": "modules/core/src/main/java/org/locationtech/jts/operation/buffer/BufferOp.java"
+        },
+        {
+          "name": "WKTReader",
+          "path": "modules/core/src/main/java/org/locationtech/jts/io/WKTReader.java"
+        },
+        {
+          "name": "WKBReader",
+          "path": "modules/core/src/main/java/org/locationtech/jts/io/WKBReader.java"
+        }
+      ]
+    }
+  },
+  "execution": {
+    "maxParallelAgents": 12,
+    "buildConcurrency": 1,
+    "maxRetriesPerTask": 4,
+    "commandTimeout": 1800000,
+    "tokenBudget": 2000000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 3000,
+    "interfaceContracts": {
+      "enabled": true
+    },
+    "migration": {
+      "mode": "sync-epoch",
+      "qualityPolicy": "strict",
+      "testWriterScope": "per-epoch-unit",
+      "epochs": {
+        "scheduler": "ready-dag",
+        "levelsPerSync": 6,
+        "testEveryNEpochs": 1,
+        "preferCompilationUnitClosure": false,
+        "respectCompilationUnitOrder": true,
+        "maxConvergenceIterations": 5
+      }
+    },
+    "finalParity": {
+      "maxIterations": 5
+    }
+  },
+  "environment": {
+    "extraPath": [
+      "~/.cargo/bin",
+      "/opt/homebrew/bin"
+    ]
+  }
+}

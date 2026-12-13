@@ -1,0 +1,297 @@
+{
+  "projectName": "slang-to-rust",
+  "guidance": [
+    "Rewrite the Slang IEEE 1800-2023 SystemVerilog compiler frontend (preprocessor, lexer, parser, CST/syntax trees, AST, semantic elaboration, constant evaluation, type system, lookup, constraints, dataflow analysis, JSON serializer, and `slang` CLI driver) in pure native Rust. Do NOT wrap, embed, link against, or delegate to C++ Slang or any FFI/Wasmtime wrapper crates (such as slang-rs, sv-lang, sv-lang-sys, sv-lang-wasm, bindgen, cc, cmake, or pkg-config).",
+    "The ENTIRE Cargo workspace MUST be idiomatic safe Rust with `#![forbid(unsafe_code)]`, ZERO `unsafe` blocks, ZERO raw pointers, and ZERO `extern \"C\"` declarations. Keep all core compiler crates free of OS-only dependencies so they compile cleanly for both native targets and `wasm32-unknown-unknown`.",
+    "Replace C++ `BumpAllocator` raw-pointer AST/CST graphs, `boost_unordered`/`boost_concurrent`, `BS_thread_pool`, and `mimalloc` with safe Rust arena/index handles (typed `u32` IDs into contiguous `Vec` arenas) and safe concurrency (`rayon`/`dashmap`, gated behind a default `parallel` feature so `wasm32` single-threaded builds work seamlessly).",
+    "Preserve Slang's authoritative data-driven tables (`scripts/syntax.txt`, `scripts/diagnostics.txt`, `scripts/tokenkinds.txt`, `scripts/triviakinds.txt`, `scripts/grammar.txt`, `scripts/systemnames.txt`) by generating deterministic Rust syntax node kinds, token kinds, diagnostic codes, and system subroutine tables cleanly rather than hand-diverging from the spec.",
+    "Preserve externally observable IEEE 1800-2023 SystemVerilog semantics: preprocessing (macros, includes, conditional directives, pragmas, `` `timescale ``), parsing and error recovery, hierarchical name resolution, parameter/defparam/type-parameter specialization, `generate` block elaboration, constant expression evaluation (4-state `SVInt` arithmetic with `X`/`Z` bits), interfaces/modports/virtual interfaces, classes, packages, assertions, constraints, diagnostic codes/locations, and the `slang` CLI (`--ast-json`, `--cst-json`, `-I`, `-D`, `--top`, `--std`, exit codes) so the differential oracle can compare JSON ASTs and diagnostics directly against C++ `slang`.",
+    "Optimize the Cargo workspace architecture for safe migration parallelism without removing real dependencies. Structure layered foundational crates (`slang-numeric`, `slang-text`, `slang-diagnostics`, `slang-syntax`, `slang-parsing`) feeding cleanly into `slang-ast`, `slang-analysis`, `slang-driver`, and `slang-cli`, keeping genuine AST elaboration cycles together inside `slang-ast` rather than artificial circular crate splits.",
+    "Give independent implementation tasks distinct target-file ownership by splitting monolithic C++ files (such as `Compilation.cpp`, `Parser_expressions.cpp`, `Parser_members.cpp`, `Parser_statements.cpp`, `Preprocessor.cpp`, `Expression.cpp`, `Statement.cpp`, `Symbol.cpp`, `Scope.cpp`, `EvalContext.cpp`, `Lookup.cpp`, `ASTSerializer.cpp`, and `Driver.cpp`) into a pre-compiled facade module plus dedicated submodules via `symbolTargetMappings` in Phase 3.5 so same-level tasks execute in parallel safely.",
+    "In `strategy.md`, document serialization bottlenecks, target-file hotspots, the arena/ID ownership design replacing `BumpAllocator`, how build-time generated syntax/diagnostic tables are handled, and why each compilation-unit dependency is necessary.",
+    "Retain the upstream MIT license (`LICENSE`). Never replace unimplemented SystemVerilog parsing, elaboration, constant evaluation, or diagnostic behavior with success-shaped stubs."
+  ],
+  "policy": {
+    "style": "native-rewrite",
+    "ffi": "forbid",
+    "apiCompatibility": "idiomatic",
+    "waivers": "disallow",
+    "prohibitedDependencies": [
+      "slang-rs",
+      "sv-lang",
+      "sv-lang-sys",
+      "sv-lang-wasm",
+      "bindgen",
+      "cc",
+      "cmake",
+      "pkg-config"
+    ],
+    "nonFunctionalRequirements": [
+      "All workspace crates MUST compile with `#![forbid(unsafe_code)]` (zero `unsafe`, zero raw pointers, zero `extern \"C\"`).",
+      "Core library crates (`numeric`, `text`, `diagnostics`, `syntax`, `parsing`, `ast`, `analysis`) MUST avoid native-only OS dependencies so they remain `wasm32-unknown-unknown`-compatible.",
+      "Provide a `slang` CLI binary supporting `--ast-json`, `--cst-json`, `-I`, `-D`, `--top`, and diagnostic exit codes matching C++ `slang` for automated differential oracle verification.",
+      "Retain upstream MIT license in `LICENSE`."
+    ]
+  },
+  "source": {
+    "path": "./slang-src/slang",
+    "language": "cpp",
+    "branch": "aamf-slang-fixture",
+    "languages": ["cpp", "c"],
+    "includePatterns": [
+      "source/**/*.{cpp,h}",
+      "include/slang/**/*.{h,hpp}",
+      "tools/driver/**/*.{cpp,h}",
+      "generated/**/*.{cpp,h}"
+    ],
+    "entryPoints": [
+      "tools/driver/slang_main.cpp",
+      "source/driver/Driver.cpp",
+      "source/parsing/Preprocessor.cpp",
+      "source/parsing/Parser.cpp",
+      "source/ast/Compilation.cpp",
+      "source/ast/ASTSerializer.cpp"
+    ],
+    "excludePatterns": [
+      ".git",
+      ".lore-compdb",
+      "bindings",
+      "build",
+      "cmake",
+      "docs",
+      "examples",
+      "external",
+      "pyslang",
+      "scripts",
+      "tests",
+      "tools/hier",
+      "tools/reflect",
+      "tools/rewriter",
+      "tools/slang-unifdef",
+      "tools/threadtest",
+      "tools/tidy",
+      "*.o",
+      "*.a",
+      "*.so",
+      "*.so.*",
+      "*.dylib",
+      "*.dll",
+      "*.exe",
+      "*.dSYM",
+      "*.md"
+    ],
+    "buildProfiles": [
+      {
+        "name": "safe-rust-sv2023-default",
+        "defines": [
+          "SLANG_ASSERT_ENABLED=1"
+        ],
+        "platform": "cross-platform-wasm-ready",
+        "notes": "Target the complete IEEE 1800-2023 SystemVerilog frontend (`source/` + `include/slang/` + `tools/driver/` + CMake-generated syntax/diagnostic headers published under `generated/`). Exclude `pyslang` Python bindings, external vendored Boost/fmt/mimalloc headers under `external/`, and auxiliary tools (`hier`, `reflect`, `rewriter`, `tidy`)."
+      }
+    ],
+    "nonCodeAssets": [
+      {
+        "path": "LICENSE",
+        "kind": "asset",
+        "targetPath": "LICENSE",
+        "notes": "Retain upstream MIT license."
+      },
+      {
+        "path": "scripts/syntax.txt",
+        "kind": "schema",
+        "notes": "Authoritative CST syntax node schema used to generate Slang's syntax tree definitions."
+      },
+      {
+        "path": "scripts/diagnostics.txt",
+        "kind": "schema",
+        "notes": "Authoritative diagnostic code and message template catalog."
+      },
+      {
+        "path": "scripts/tokenkinds.txt",
+        "kind": "schema",
+        "notes": "Authoritative lexer token and keyword specification."
+      },
+      {
+        "path": "scripts/triviakinds.txt",
+        "kind": "schema",
+        "notes": "Authoritative lexer trivia specification."
+      },
+      {
+        "path": "scripts/systemnames.txt",
+        "kind": "schema",
+        "notes": "Authoritative SystemVerilog system subroutine name table."
+      },
+      {
+        "path": "tests/regression",
+        "kind": "fixture",
+        "notes": "Upstream SystemVerilog regression inputs (`all.sv`, `ast/`, `cst/`, `driver/`) used by the differential oracle."
+      },
+      {
+        "path": "tests/unittests",
+        "kind": "fixture",
+        "notes": "Upstream C++ unit tests (~90k LOC) serving as behavioral reference specifications."
+      }
+    ]
+  },
+  "target": {
+    "language": "rust",
+    "framework": "stable",
+    "outputPath": "./tmp/slang-rust-output",
+    "buildCommand": "cargo build --workspace",
+    "testCommand": "cargo test --workspace",
+    "unitBuildCommand": "cargo build -p {unit}",
+    "unitTestCommand": "cargo test -p {unit}",
+    "formatCommand": "cargo fmt --all",
+    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
+    "git": {
+      "enabled": true,
+      "autoInit": true
+    }
+  },
+  "oracle": {
+    "captureCommand": "node ../../verify-slang-rust.mjs --capture",
+    "policyCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-slang-rust.mjs --policy",
+    "differentialCommand": "node verify-slang-rust.mjs --differential",
+    "timeout": 1800000
+  },
+  "agent": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "context": "long_context",
+    "timeout": 3600000,
+    "byAgent": {
+      "knowledge-builder": { "model": "gpt-6.2-astra", "effort": "max" },
+      "migration-planner": { "model": "gpt-6.2-astra", "effort": "max" },
+      "adjudicator": { "model": "gpt-6.2-astra", "effort": "max" },
+      "interface-contract-designer": { "model": "gpt-6.2-astra", "effort": "max" },
+      "idiomatic-planner": { "model": "gpt-6.2-astra", "effort": "max" },
+      "parity-failure-resolver": { "effort": "xhigh" },
+      "final-parity-checker": { "effort": "max" },
+      "idiomatic-reviewer": { "effort": "max" },
+      "e2e-test-crafter": { "effort": "xhigh" },
+      "documentation-writer": { "effort": "high" }
+    },
+    "byComplexity": {
+      "simple": { "effort": "medium" },
+      "moderate": { "effort": "high" },
+      "complex": { "effort": "xhigh" }
+    },
+    "failureRecovery": {
+      "model": "gpt-6.2-sol"
+    },
+    "routing": {
+      "enabled": true,
+      "normal": { "effort": "high" },
+      "heavy": { "model": "gpt-6.2-sol", "effort": "xhigh" },
+      "critical": { "model": "gpt-6.2-sol", "effort": "max" },
+      "heavyThreshold": 65,
+      "criticalThreshold": 85,
+      "escalateOnRetryAttempt": 2
+    }
+  },
+  "kb": {
+    "constructionMode": "architecture-only",
+    "reuse": true,
+    "indexTimeout": 3600000,
+    "embeddings": {
+      "enabled": false
+    },
+    "execution": {
+      "allowSubprocessExecution": true
+    },
+    "validation": {
+      "profile": "migration-grade",
+      "requiredGlobs": [
+        "tools/driver/slang_main.cpp",
+        "source/driver/Driver.cpp",
+        "source/parsing/Preprocessor.cpp",
+        "source/parsing/Parser.cpp",
+        "source/ast/Compilation.cpp",
+        "source/ast/ASTSerializer.cpp"
+      ],
+      "thresholds": {
+        "minCallRefs": 1
+      },
+      "requiredSymbols": [
+        {
+          "name": "runFullCompilation",
+          "path": "source/driver/Driver.cpp",
+          "kind": "method"
+        },
+        {
+          "name": "createCompilation",
+          "path": "source/driver/Driver.cpp",
+          "kind": "method"
+        },
+        {
+          "name": "parseAllSources",
+          "path": "source/driver/Driver.cpp",
+          "kind": "method"
+        },
+        {
+          "name": "elaborate",
+          "path": "source/ast/Compilation.cpp",
+          "kind": "method"
+        },
+        {
+          "name": "parseModuleHeader",
+          "path": "source/parsing/Parser.cpp",
+          "kind": "method"
+        }
+      ],
+      "requiredCalls": [
+        {
+          "caller": {
+            "name": "runFullCompilation",
+            "path": "source/driver/Driver.cpp",
+            "kind": "method"
+          },
+          "callee": {
+            "name": "createCompilation",
+            "path": "source/driver/Driver.cpp",
+            "kind": "method"
+          },
+          "resolutionMethod": "scip_definition"
+        }
+      ]
+    }
+  },
+  "execution": {
+    "maxParallelAgents": 12,
+    "buildConcurrency": 1,
+    "maxRetriesPerTask": 4,
+    "commandTimeout": 1800000,
+    "tokenBudget": 2000000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 3000,
+    "interfaceContracts": {
+      "enabled": true
+    },
+    "migration": {
+      "mode": "sync-epoch",
+      "qualityPolicy": "strict",
+      "testWriterScope": "per-epoch-unit",
+      "epochs": {
+        "scheduler": "ready-dag",
+        "levelsPerSync": 6,
+        "testEveryNEpochs": 1,
+        "preferCompilationUnitClosure": false,
+        "respectCompilationUnitOrder": true,
+        "maxConvergenceIterations": 5
+      }
+    },
+    "finalParity": {
+      "maxIterations": 5
+    }
+  },
+  "environment": {
+    "extraPath": [
+      "~/.cargo/bin",
+      "/opt/homebrew/bin"
+    ]
+  }
+}

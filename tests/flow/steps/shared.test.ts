@@ -230,6 +230,45 @@ describe('SQLite-to-Rust fixture invocation policy', () => {
   });
 });
 
+describe('Rust showcase fixture invocation policy (libarchive, Slang, JTS)', () => {
+  it.each([
+    'libarchive-rust-project',
+    'slang-rust-project',
+    'jts-rust-project',
+  ])('routes %s planning to gpt-6.2-astra/max and scales gpt-6.2-sol execution tiers', async (fixtureDir) => {
+    const config = await loadConfig(join(
+      import.meta.dirname, '..', '..', 'fixtures', fixtureDir, 'migration.config.json',
+    ));
+    const ctx = mockContext({ config });
+
+    for (const agent of [
+      'knowledge-builder', 'migration-planner', 'adjudicator',
+      'interface-contract-designer', 'idiomatic-planner',
+    ] as const) {
+      const decision = selectModelForInvocation(ctx, undefined, agent);
+      expect(decision.selectedModel).toBe('gpt-6.2-astra');
+      expect(selectEffortForInvocation(ctx, undefined, agent, decision.tier)).toBe('max');
+    }
+
+    const simpleTask = mockTask({ complexity: 'simple', totalLines: 500, dependencies: ['t0'] });
+    const criticalTask = mockTask({
+      complexity: 'complex',
+      totalLines: 2_900,
+      sourceFiles: ['a', 'b', 'c', 'd', 'e'],
+      targetFiles: ['a.rs', 'b.rs', 'c.rs', 'd.rs', 'e.rs'],
+      dependencies: ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10'],
+    });
+    const dSimple = selectModelForInvocation(ctx, simpleTask, 'code-migrator');
+    const dCritical = selectModelForInvocation(ctx, criticalTask, 'code-migrator');
+    expect(dSimple.selectedModel).toBe('gpt-6.2-sol');
+    expect(dSimple.tier).toBe('normal');
+    expect(selectEffortForInvocation(ctx, simpleTask, 'code-migrator', dSimple.tier)).toBe('high');
+    expect(dCritical.selectedModel).toBe('gpt-6.2-sol');
+    expect(dCritical.tier).toBe('critical');
+    expect(selectEffortForInvocation(ctx, criticalTask, 'code-migrator', dCritical.tier)).toBe('max');
+  });
+});
+
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 describe('Constants', () => {

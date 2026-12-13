@@ -48,6 +48,9 @@ lz4-src/
 tests/fixtures/zstd-c-project/zstd-src/
 tests/fixtures/coreclr-cpp-project/runtime-src/
 tests/fixtures/sqlite-rust-project/sqlite-src/
+tests/fixtures/libarchive-rust-project/libarchive-src/
+tests/fixtures/slang-rust-project/slang-src/
+tests/fixtures/jts-rust-project/jts-src/
 
 # Misc
 *.tgz

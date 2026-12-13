@@ -1,0 +1,305 @@
+{
+  "projectName": "libarchive-to-rust",
+  "guidance": [
+    "Rewrite libarchive and its bsdtar frontend in pure native Rust. Do NOT wrap, embed, link against, or delegate to the original C libarchive library or any libarchive/FFI wrapper crates (such as libarchive, libarchive-sys, libarchive3-sys, compress-tools, bindgen, cc, cmake, or pkg-config).",
+    "All core Rust crates (archive state machines, entry metadata/ACL/xattr/sparse/link-resolver, streaming filter pipeline, format readers and writers for tar/pax/ustar/gnutar/v7tar, cpio, zip, 7zip, ar, iso9660, mtree, rar/rar5, cab, lha, xar, warc, raw, disk read/write, frontend utilities, and bsdtar CLI) MUST be idiomatic safe Rust with `#![forbid(unsafe_code)]`, ZERO `unsafe` blocks, ZERO raw pointers, and ZERO `extern \"C\"` declarations.",
+    "Provide one dedicated, strictly isolated C-ABI boundary crate at `crates/libarchive-capi` (`crate-type = [\"cdylib\", \"staticlib\", \"rlib\"]`, lib name `archive_capi`) exporting the public `archive_*` and `archive_entry_*` C API matching `libarchive/archive.h` and `libarchive/archive_entry.h`. Only `crates/libarchive-capi` may use `unsafe` and `extern \"C\"` to marshal C pointers, callbacks, and structs onto the safe Rust engine crates so upstream's unmodified 945-file `libarchive/test/` suite and C consumers can link identically against both C reference and Rust target.",
+    "Implement built-in compression filters (gzip/deflate, bzip2, xz/lzma, zstd, lz4, compress/LZW, uuencode, base64, rpm) using pure-Rust crates (such as `flate2` with `zlib-rs`, `libbz2-rs-sys` or pure-Rust bzip2, `lzma-rust2`, `lz4_flex`, `ruzstd`/`zstd`) rather than linking C compression libraries or shelling out to external filter processes.",
+    "Preserve externally observable archive format semantics, streaming callback I/O (`archive_read_open` / `archive_write_open`), automatic format and filter bidding/detection, entry metadata fidelity, hardlink/symlink resolution, sparse files, passphrase-encrypted ZIP/7z/RAR handling, and hostile-input security invariants (path-traversal / zip-slip rejection, integer-overflow-checked bounds, decompression-bomb protection, and safe malformed-archive error returns rather than panics).",
+    "Optimize the Cargo workspace architecture for safe migration parallelism without removing real dependencies. Place independent format readers/writers and compression filters as peer crates at the same DAG layer over a clean foundational `archive-core` + `archive-entry` + `archive-filters` base, while keeping tightly coupled core state together.",
+    "Give independent implementation tasks distinct target-file ownership by splitting monolithic C files (such as `archive_read_support_format_tar.c`, `archive_read_support_format_zip.c`, `archive_read_support_format_7zip.c`, `archive_read_support_format_iso9660.c`, `archive_read_support_format_rar.c`, `archive_read_support_format_rar5.c`, `archive_read_support_format_lha.c`, `archive_write_set_format_pax.c`, `archive_write_set_format_zip.c`, `archive_write_set_format_iso9660.c`, and `archive_write_disk_posix.c`) into a pre-compiled facade module plus dedicated submodules via `symbolTargetMappings` in Phase 3.5 so same-level tasks execute in parallel safely.",
+    "In `strategy.md`, document serialization bottlenecks, target-file hotspots, the `crates/libarchive-capi` C-ABI surface required by `libarchive/test/` and downstream C consumers, the `bsdtar` CLI parity surface, and why each compilation-unit dependency is necessary.",
+    "Retain the upstream BSD-2-Clause license notice (`COPYING`). Never replace unimplemented format readers, writers, filters, disk extraction, CLI flags, or C-ABI functions with success-shaped stubs."
+  ],
+  "policy": {
+    "style": "native-rewrite",
+    "ffi": "forbid",
+    "apiCompatibility": "contract-defined",
+    "waivers": "disallow",
+    "prohibitedDependencies": [
+      "libarchive",
+      "libarchive-sys",
+      "libarchive3-sys",
+      "compress-tools",
+      "bindgen",
+      "cc",
+      "cmake",
+      "pkg-config"
+    ],
+    "nonFunctionalRequirements": [
+      "Core library and CLI crates MUST compile with `#![forbid(unsafe_code)]`; only `crates/libarchive-capi` may contain `unsafe` and `extern \"C\"` for C-ABI marshalling.",
+      "Export a C-ABI-compatible `archive_*` and `archive_entry_*` shared/static library (`crates/libarchive-capi`) plus a POSIX-compatible `bsdtar` CLI binary.",
+      "Malformed, truncated, or adversarial archives MUST return `ARCHIVE_WARN`/`ARCHIVE_FAILED`/`ARCHIVE_FATAL` error codes cleanly without panicking, integer overflow, or out-of-bounds access.",
+      "Retain upstream BSD-2-Clause license in `COPYING`."
+    ]
+  },
+  "source": {
+    "path": "./libarchive-src/libarchive",
+    "language": "c",
+    "branch": "aamf-libarchive-fixture",
+    "languages": ["c"],
+    "includePatterns": [
+      "libarchive/**/*.{c,h}",
+      "libarchive_fe/**/*.{c,h}",
+      "tar/**/*.{c,h}"
+    ],
+    "entryPoints": [
+      "libarchive/archive_read.c",
+      "libarchive/archive_write.c",
+      "libarchive/archive_entry.c",
+      "libarchive/archive_read_support_format_tar.c",
+      "libarchive/archive_read_support_format_zip.c",
+      "tar/bsdtar.c"
+    ],
+    "excludePatterns": [
+      ".git",
+      ".lore-compdb",
+      "build",
+      "cat",
+      "contrib",
+      "cpio",
+      "doc",
+      "examples",
+      "test_utils",
+      "unzip",
+      "libarchive/test",
+      "tar/test",
+      "libarchive/archive_windows.c",
+      "libarchive/archive_windows.h",
+      "libarchive/archive_entry_copy_bhfi.c",
+      "libarchive/archive_read_disk_windows.c",
+      "libarchive/archive_write_disk_windows.c",
+      "libarchive/filter_fork_windows.c",
+      "libarchive/archive_disk_acl_freebsd.c",
+      "libarchive/archive_disk_acl_sunos.c",
+      "libarchive/archive_read_support_filter_grzip.c",
+      "libarchive/archive_read_support_filter_lrzip.c",
+      "libarchive/archive_read_support_filter_lzop.c",
+      "libarchive/archive_read_support_filter_program.c",
+      "libarchive/archive_write_add_filter_grzip.c",
+      "libarchive/archive_write_add_filter_lrzip.c",
+      "libarchive/archive_write_add_filter_lzop.c",
+      "libarchive/archive_write_add_filter_program.c",
+      "libarchive/config_freebsd.h",
+      "tar/bsdtar_windows.c",
+      "tar/bsdtar_windows.h",
+      "tar/config_freebsd.h",
+      "*.o",
+      "*.lo",
+      "*.la",
+      "*.a",
+      "*.so",
+      "*.so.*",
+      "*.dylib",
+      "*.dll",
+      "*.exe",
+      "*.dSYM",
+      "*.pc",
+      "*.md"
+    ],
+    "buildProfiles": [
+      {
+        "name": "safe-rust-posix-default",
+        "defines": [
+          "HAVE_ZLIB_H",
+          "HAVE_BZLIB_H",
+          "HAVE_LZMA_H",
+          "HAVE_ZSTD_H",
+          "HAVE_LZ4_H",
+          "HAVE_LIBXML_XMLREADER_H",
+          "HAVE_ICONV_H"
+        ],
+        "platform": "unix-posix",
+        "notes": "Target POSIX (Linux/macOS) libarchive core, all built-in archive formats, pure-Rust compression filters, POSIX disk I/O, and the `bsdtar` CLI. Windows-specific reparse/BHFI code, FreeBSD/SunOS ACL shims, and external shell-out filter drivers (`lrzip`, `lzop`, `grzip`, `program`) are excluded from v1 migration scope. Public `archive_*` and `archive_entry_*` C ABI symbols are exposed exclusively via `crates/libarchive-capi`."
+      }
+    ],
+    "nonCodeAssets": [
+      {
+        "path": "COPYING",
+        "kind": "asset",
+        "targetPath": "COPYING",
+        "notes": "Retain upstream BSD-2-Clause license notice."
+      },
+      {
+        "path": "libarchive/archive.h",
+        "kind": "schema",
+        "notes": "Authoritative public libarchive C-ABI header contract for `crates/libarchive-capi`."
+      },
+      {
+        "path": "libarchive/archive_entry.h",
+        "kind": "schema",
+        "notes": "Authoritative public archive_entry C-ABI header contract for `crates/libarchive-capi`."
+      },
+      {
+        "path": "libarchive/test",
+        "kind": "fixture",
+        "notes": "Upstream 945-file libarchive reference test suite and uuencoded archive fixtures used by the C-ABI differential oracle."
+      },
+      {
+        "path": "tar/test",
+        "kind": "fixture",
+        "notes": "Upstream bsdtar CLI reference test suite used for CLI behavioral differential verification."
+      }
+    ]
+  },
+  "target": {
+    "language": "rust",
+    "framework": "stable",
+    "outputPath": "./tmp/libarchive-rust-output",
+    "buildCommand": "cargo build --workspace",
+    "testCommand": "cargo test --workspace",
+    "unitBuildCommand": "cargo build -p {unit}",
+    "unitTestCommand": "cargo test -p {unit}",
+    "formatCommand": "cargo fmt --all",
+    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
+    "git": {
+      "enabled": true,
+      "autoInit": true
+    }
+  },
+  "oracle": {
+    "captureCommand": "node ../../verify-libarchive-rust.mjs --capture",
+    "policyCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-libarchive-rust.mjs --policy",
+    "differentialCommand": "node verify-libarchive-rust.mjs --differential",
+    "timeout": 1800000
+  },
+  "agent": {
+    "runtime": "copilot",
+    "cliCommand": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "context": "long_context",
+    "timeout": 3600000,
+    "byAgent": {
+      "knowledge-builder": { "model": "gpt-6.2-astra", "effort": "max" },
+      "migration-planner": { "model": "gpt-6.2-astra", "effort": "max" },
+      "adjudicator": { "model": "gpt-6.2-astra", "effort": "max" },
+      "interface-contract-designer": { "model": "gpt-6.2-astra", "effort": "max" },
+      "idiomatic-planner": { "model": "gpt-6.2-astra", "effort": "max" },
+      "parity-failure-resolver": { "effort": "xhigh" },
+      "final-parity-checker": { "effort": "max" },
+      "idiomatic-reviewer": { "effort": "max" },
+      "e2e-test-crafter": { "effort": "xhigh" },
+      "documentation-writer": { "effort": "high" }
+    },
+    "byComplexity": {
+      "simple": { "effort": "medium" },
+      "moderate": { "effort": "high" },
+      "complex": { "effort": "xhigh" }
+    },
+    "failureRecovery": {
+      "model": "gpt-6.2-sol"
+    },
+    "routing": {
+      "enabled": true,
+      "normal": { "effort": "high" },
+      "heavy": { "model": "gpt-6.2-sol", "effort": "xhigh" },
+      "critical": { "model": "gpt-6.2-sol", "effort": "max" },
+      "heavyThreshold": 65,
+      "criticalThreshold": 85,
+      "escalateOnRetryAttempt": 2
+    }
+  },
+  "kb": {
+    "constructionMode": "architecture-only",
+    "reuse": true,
+    "indexTimeout": 3600000,
+    "embeddings": {
+      "enabled": false
+    },
+    "execution": {
+      "allowSubprocessExecution": true
+    },
+    "validation": {
+      "profile": "migration-grade",
+      "requiredGlobs": [
+        "libarchive/archive_read.c",
+        "libarchive/archive_write.c",
+        "libarchive/archive_entry.c",
+        "libarchive/archive_read_support_format_tar.c",
+        "libarchive/archive_read_support_format_zip.c",
+        "tar/bsdtar.c"
+      ],
+      "thresholds": {
+        "minCallRefs": 1
+      },
+      "requiredSymbols": [
+        {
+          "name": "archive_read_new",
+          "path": "libarchive/archive_read.c",
+          "kind": "function"
+        },
+        {
+          "name": "archive_read_open",
+          "path": "libarchive/archive_read.c",
+          "kind": "function"
+        },
+        {
+          "name": "archive_read_open1",
+          "path": "libarchive/archive_read.c",
+          "kind": "function"
+        },
+        {
+          "name": "archive_write_new",
+          "path": "libarchive/archive_write.c",
+          "kind": "function"
+        },
+        {
+          "name": "archive_entry_new",
+          "path": "libarchive/archive_entry.c",
+          "kind": "function"
+        }
+      ],
+      "requiredCalls": [
+        {
+          "caller": {
+            "name": "archive_read_open",
+            "path": "libarchive/archive_read.c",
+            "kind": "function"
+          },
+          "callee": {
+            "name": "archive_read_open1",
+            "path": "libarchive/archive_read.c",
+            "kind": "function"
+          },
+          "resolutionMethod": "scip_definition"
+        }
+      ]
+    }
+  },
+  "execution": {
+    "maxParallelAgents": 12,
+    "buildConcurrency": 1,
+    "maxRetriesPerTask": 4,
+    "commandTimeout": 1800000,
+    "tokenBudget": 2000000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 3000,
+    "interfaceContracts": {
+      "enabled": true
+    },
+    "migration": {
+      "mode": "sync-epoch",
+      "qualityPolicy": "strict",
+      "testWriterScope": "per-epoch-unit",
+      "epochs": {
+        "scheduler": "ready-dag",
+        "levelsPerSync": 6,
+        "testEveryNEpochs": 1,
+        "preferCompilationUnitClosure": false,
+        "respectCompilationUnitOrder": true,
+        "maxConvergenceIterations": 5
+      }
+    },
+    "finalParity": {
+      "maxIterations": 5
+    }
+  },
+  "environment": {
+    "extraPath": [
+      "~/.cargo/bin",
+      "/opt/homebrew/bin"
+    ]
+  }
+}

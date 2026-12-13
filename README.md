@@ -361,7 +361,7 @@ npx lore mcp --db .aamf/migration/<project>/kb.db --http
 
 See [docs/configuration.md](docs/configuration.md) for the complete configuration field reference, CLI options, troubleshooting guide, and contributor testing/coverage details.
 
-For large native migration examples, see the [CoreCLR C++ to Rust fixture](tests/fixtures/coreclr-cpp-project/README.md) (Gemini 4 Neon, 5,000-line tasks) and the [SQLite C to Rust fixture](tests/fixtures/sqlite-rust-project/README.md) (`gpt-6.2-astra` planning, `gpt-6.2-sol` difficulty-scaled `high`/`xhigh`/`max` reasoning with 1M context, 3,000-line tasks, and an executable Tcl + `sqllogictest` C-ABI reference oracle).
+For large native migration examples, see the [CoreCLR C++ to Rust fixture](tests/fixtures/coreclr-cpp-project/README.md) (Gemini 4 Neon, 5,000-line tasks), the [SQLite C to Rust fixture](tests/fixtures/sqlite-rust-project/README.md) (`gpt-6.2-astra` planning, `gpt-6.2-sol` difficulty-scaled `high`/`xhigh`/`max` reasoning with 1M context, 3,000-line tasks, and an executable Tcl + `sqllogictest` C-ABI reference oracle), and the three Rust showcase fixtures: [libarchive C to Rust](tests/fixtures/libarchive-rust-project/README.md) (BSD-2 C-ABI + `bsdtar` round-trip oracle), [Slang C++ to Rust](tests/fixtures/slang-rust-project/README.md) (MIT IEEE 1800-2023 SystemVerilog frontend with JSON AST differential oracle), and [JTS Java to Rust](tests/fixtures/jts-rust-project/README.md) (BSD-3 `EDL-1.0` computational geometry with `geo-types` interop and XML conformance oracle).
 
 ---
 

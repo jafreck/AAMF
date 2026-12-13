@@ -239,14 +239,77 @@ describe('Config Loader', () => {
     expect(joinedGuidance).toContain('symbolTargetMappings');
   });
 
+  it('loads the libarchive, Slang, and JTS Rust showcase fixtures with declarative policies, oracles, and ready-dag epochs', async () => {
+    const cases = [
+      {
+        dir: 'libarchive-rust-project',
+        projectName: 'libarchive-to-rust',
+        sourceRel: join('libarchive-src', 'libarchive'),
+        sourceLang: 'c',
+        outputRel: join('tmp', 'libarchive-rust-output'),
+        oracleScript: 'verify-libarchive-rust.mjs',
+        apiCompat: 'contract-defined',
+        requiredGuidance: 'crates/libarchive-capi',
+      },
+      {
+        dir: 'slang-rust-project',
+        projectName: 'slang-to-rust',
+        sourceRel: join('slang-src', 'slang'),
+        sourceLang: 'cpp',
+        outputRel: join('tmp', 'slang-rust-output'),
+        oracleScript: 'verify-slang-rust.mjs',
+        apiCompat: 'idiomatic',
+        requiredGuidance: 'wasm32-unknown-unknown',
+      },
+      {
+        dir: 'jts-rust-project',
+        projectName: 'jts-to-rust',
+        sourceRel: join('jts-src', 'jts'),
+        sourceLang: 'java',
+        outputRel: join('tmp', 'jts-rust-output'),
+        oracleScript: 'verify-jts-rust.mjs',
+        apiCompat: 'idiomatic',
+        requiredGuidance: 'geo-types',
+      },
+    ] as const;
+
+    for (const tc of cases) {
+      const fixtureDir = join(import.meta.dirname, '..', 'fixtures', tc.dir);
+      const config = await loadConfig(join(fixtureDir, 'migration.config.json'));
+
+      expect(config.projectName).toBe(tc.projectName);
+      expect(config.source.path).toBe(join(fixtureDir, tc.sourceRel));
+      expect(config.source.language).toBe(tc.sourceLang);
+      expect(config.target.outputPath).toBe(join(fixtureDir, tc.outputRel));
+      expect(config.target.language).toBe('rust');
+      expect(config.policy?.style).toBe('native-rewrite');
+      expect(config.policy?.ffi).toBe('forbid');
+      expect(config.policy?.apiCompatibility).toBe(tc.apiCompat);
+      expect(config.policy?.waivers).toBe('disallow');
+      expect(config.oracle?.captureCommand).toContain(`${tc.oracleScript} --capture`);
+      expect(config.oracle?.policyCommand).toContain(`${tc.oracleScript} --policy`);
+      expect(config.oracle?.differentialCommand).toContain(`${tc.oracleScript} --differential`);
+      expect(config.pipeline.maxLinesPerTask).toBe(3_000);
+      expect(config.pipeline.interfaceContracts?.enabled).toBe(true);
+      expect(config.pipeline.migration.epochs.scheduler).toBe('ready-dag');
+      expect(config.agent.model).toBe('gpt-6.2-sol');
+      expect(config.agent.context).toBe('long_context');
+      expect(config.agent.byAgent?.['migration-planner']).toEqual({ model: 'gpt-6.2-astra', effort: 'max' });
+      expect((config.guidance ?? []).join('\n')).toContain(tc.requiredGuidance);
+    }
+  });
+
   it('loads and validates all checked-in fixture configs', async () => {
     const fixturesDir = join(import.meta.dirname, '..', 'fixtures');
     const configs = [
       'coreclr-cpp-project/migration.config.json',
       'jq-c-project/migration.config.json',
+      'jts-rust-project/migration.config.json',
+      'libarchive-rust-project/migration.config.json',
       'lz4-c-project/migration-kb.config.json',
       'lz4-c-project/migration.config.json',
       'protobuf-upb-project/migration.config.json',
+      'slang-rust-project/migration.config.json',
       'sqlite-c-project/migration.config.json',
       'sqlite-rust-project/migration.config.json',
       'tiny-python-project/migration.config.json',
