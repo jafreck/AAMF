@@ -995,6 +995,7 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
   ctx.patternsMd = patternsMd;
   ctx.charterMd = charterMd;
   ctx.boundaryReview = finalBoundaryReview;
+  ctx.progress.setProposalPreview(validatedProposal.units);
   ctx.progress.onSafePointRecorded(safePoint.name, safePoint.kind);
 
   const output: Stage1Output = {

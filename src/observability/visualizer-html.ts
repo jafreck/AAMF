@@ -24,6 +24,7 @@ import {
   type UnitGraphLayout,
   type UnitGraphNode,
 } from './graph-layout.js';
+import { formatCostUsd } from './node-inspector.js';
 import type { ProgressSnapshot } from './progress.js';
 
 export interface VisualizerRenderOptions {
@@ -265,10 +266,14 @@ export function renderMigrationVisualizerHtml(
       : 0;
   const cachePct = (snapshot.cacheHitRate * 100).toFixed(1);
   const liveMode = Boolean(options.liveEndpoint);
+  const initialMode: 'tasks' | 'units' =
+    taskLayout.nodes.length === 0 && unitLayout.nodes.length > 0 ? 'units' : 'tasks';
   const initialSvg =
-    taskLayout.nodes.length > 0
-      ? renderGraphSvg(taskLayout, 'tasks')
-      : `<div class="empty-graph"><h3>Waiting for Task DAG</h3><p>${escapeHtml(snapshot.stageLabel)} — the left-to-right task graph will appear automatically once Stage 2 freezes the executable plan.</p></div>`;
+    initialMode === 'units'
+      ? renderGraphSvg(unitLayout, 'units')
+      : taskLayout.nodes.length > 0
+        ? renderGraphSvg(taskLayout, 'tasks')
+        : `<div class="empty-graph"><h3>Waiting for Migration Plan</h3><p>${escapeHtml(snapshot.stageLabel)} — the left-to-right plan and task graph will appear automatically as soon as Stage 1 proposes units or Stage 2 freezes the executable plan.</p></div>`;
 
   const unitOptions = snapshot.units
     .map((u) => `<option value="${escapeHtml(u.unitId)}">${escapeHtml(u.name)} (${escapeHtml(u.unitId)})</option>`)
@@ -481,11 +486,14 @@ export function renderMigrationVisualizerHtml(
     main {
       flex: 1;
       display: grid;
-      grid-template-columns: 1fr 320px;
+      grid-template-columns: 1fr 420px;
       min-height: 480px;
     }
-    @media (max-width: 980px) {
-      main { grid-template-columns: 1fr; }
+    main.inspector-expanded {
+      grid-template-columns: 1fr 680px;
+    }
+    @media (max-width: 1080px) {
+      main, main.inspector-expanded { grid-template-columns: 1fr; }
       aside.inspector { border-left: none; border-top: 1px solid var(--border); }
     }
     .canvas-wrap {
@@ -563,6 +571,75 @@ export function renderMigrationVisualizerHtml(
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       white-space: pre-wrap; word-break: break-word;
     }
+    .inspector-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .inspector-tabs {
+      display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px;
+    }
+    .itab-btn {
+      background: var(--panel-2); color: var(--muted);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 4px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+    .itab-btn.active { background: #1d4ed8; border-color: #60a5fa; color: #ffffff; }
+    .log-controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px;
+    }
+    .log-console {
+      margin: 0; padding: 10px; border-radius: 8px;
+      background: #060b16; border: 1px solid var(--border-strong);
+      color: #e2e8f0; font-size: 11.5px; line-height: 1.45;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      max-height: 360px; overflow: auto;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .timeline-list {
+      display: flex; flex-direction: column; gap: 4px;
+      max-height: 220px; overflow-y: auto;
+      background: #060b16; border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+    }
+    .log-row { display: flex; gap: 6px; line-height: 1.35; }
+    .log-ts { color: #64748b; flex-shrink: 0; }
+    .log-lvl-info { color: #60a5fa; flex-shrink: 0; }
+    .log-lvl-warn { color: #fbbf24; flex-shrink: 0; }
+    .log-lvl-error { color: #f87171; flex-shrink: 0; }
+    .log-lvl-debug { color: #94a3b8; flex-shrink: 0; }
+    .log-msg { color: #e2e8f0; word-break: break-word; }
+    .card-item {
+      background: var(--panel-2); border: 1px solid var(--border-strong);
+      border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 5px;
+      font-size: 12px;
+    }
+    .card-item-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    }
+    .card-meta { font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .mini-badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+    }
+    .mini-ok { background: #065f46; color: #d1fae5; }
+    .mini-run { background: #1d4ed8; color: #dbeafe; }
+    .mini-fail { background: #991b1b; color: #fee2e2; }
+    .finding-row {
+      background: #0c1424; border-left: 3px solid #f59e0b; padding: 6px 8px; border-radius: 4px;
+      font-size: 11.5px; line-height: 1.4;
+    }
+    .finding-row.sev-critical { border-left-color: #ef4444; }
+    .path-list {
+      margin: 4px 0 0 0; padding-left: 16px; font-size: 11.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #cbd5e1;
+    }
+    .activity-drawer {
+      display: none; background: #0a101d; border-top: 1px solid var(--border-strong);
+      padding: 10px 20px;
+    }
+    .activity-drawer.open { display: block; }
+    .activity-head {
+      display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;
+    }
     .muted { color: var(--muted); }
   </style>
 </head>
@@ -605,7 +682,7 @@ export function renderMigrationVisualizerHtml(
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Cost &amp; Prompt Cache</div>
-      <div class="kpi-value"><span id="kpi-cost">$${snapshot.costUsd.toFixed(4)}</span></div>
+      <div class="kpi-value"><span id="kpi-cost">${escapeHtml(formatCostUsd(snapshot.costUsd))}</span></div>
       <div class="kpi-sub" id="kpi-tokens">${snapshot.invocations} calls · ${cachePct}% cache hit · ${snapshot.inputTokens.toLocaleString()} in / ${snapshot.outputTokens.toLocaleString()} out</div>
     </div>
     <div class="kpi-card">
@@ -639,6 +716,7 @@ export function renderMigrationVisualizerHtml(
       <input class="ctrl-input" id="search-input" type="search" placeholder="Search task or unit…" aria-label="Search tasks or units" />
     </div>
     <div class="controls-group">
+      <button type="button" class="ctrl-btn" id="toggle-activity" title="Toggle live migration activity log">Activity Log</button>
       <button type="button" class="ctrl-btn active" id="toggle-transitive" title="Hide redundant transitive dependency edges for readability">Direct edges</button>
       <button type="button" class="ctrl-btn" id="zoom-active" title="Center on running, ready, or failed nodes">Focus Active</button>
       <button type="button" class="ctrl-btn" id="zoom-out" title="Zoom out">−</button>
@@ -649,17 +727,28 @@ export function renderMigrationVisualizerHtml(
     </div>
   </section>
 
-  <main>
+  <main id="main-grid">
     <div class="canvas-wrap" id="canvas-wrap">
       <div class="canvas-stage" id="canvas-stage">${initialSvg}</div>
     </div>
     <aside class="inspector" id="inspector" aria-label="Node inspector">
-      <h2>Node Inspector</h2>
+      <div class="inspector-head">
+        <h2>Node Inspector</h2>
+        <button type="button" class="ctrl-btn" id="inspector-expand" title="Widen inspector for reading logs">Expand</button>
+      </div>
       <div id="inspector-body" class="inspector-empty">
-        Select any task or compilation unit node in the graph to inspect its current state, upstream dependencies, downstream dependents, and error details.
+        Select any task or compilation unit node in the graph to inspect its state, live running agent output, historical logs, gate findings, and dependencies.
       </div>
     </aside>
   </main>
+
+  <section class="activity-drawer" id="activity-drawer" aria-label="Live migration activity log">
+    <div class="activity-head">
+      <span class="safepoints-title">Live Migration Activity Log (migration.log)</span>
+      <button type="button" class="ctrl-btn" id="activity-close">Close</button>
+    </div>
+    <div class="timeline-list" id="activity-list"><span class="muted">Loading migration log…</span></div>
+  </section>
 
   <script>
   (function () {
@@ -669,11 +758,21 @@ export function renderMigrationVisualizerHtml(
       taskLayout: CONFIG.taskLayout,
       unitLayout: CONFIG.unitLayout,
     };
-    let mode = 'tasks';
+    let mode = (CONFIG.taskLayout.nodes.length === 0 && CONFIG.unitLayout.nodes.length > 0) ? 'units' : 'tasks';
     let stateFilter = null;
     let unitFilter = '';
     let searchQuery = '';
     let selectedId = null;
+    let inspectorTab = 'details';
+    let selectedInvocationId = null;
+    let rawOutputMode = false;
+    let followLiveOutput = true;
+    let nodeDetail = null;
+    let nodeDetailKey = '';
+    let lastNodeDetailJson = '';
+    let nodeDetailTimer = null;
+    let activityOpen = false;
+    let activityTimer = null;
     let hideTransitive = true;
     let scale = 1;
     let panX = 0;
@@ -683,6 +782,12 @@ export function renderMigrationVisualizerHtml(
     const $ = (id) => document.getElementById(id);
     const canvasWrap = $('canvas-wrap');
     const canvasStage = $('canvas-stage');
+
+    function fmtCost(v) {
+      const safe = Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0;
+      const truncated = Math.floor((safe + 1e-9) * 100) / 100;
+      return '$' + truncated.toFixed(2);
+    }
 
     function esc(str) {
       return String(str)
@@ -908,58 +1013,306 @@ export function renderMigrationVisualizerHtml(
       });
     }
 
+    function stopNodeDetailPoll() {
+      if (nodeDetailTimer) {
+        clearInterval(nodeDetailTimer);
+        nodeDetailTimer = null;
+      }
+    }
+
+    async function fetchNodeDetail(forMode, forId, invId) {
+      if (!CONFIG.liveEndpoint && !CONFIG.pollEndpoint) return;
+      const key = forMode + ':' + forId;
+      const qs = invId ? '?invocation=' + encodeURIComponent(invId) : '';
+      try {
+        const res = await fetch('/api/node/' + forMode + '/' + encodeURIComponent(forId) + qs, { cache: 'no-store' });
+        if (!res.ok) return;
+        const rawJson = await res.text();
+        if (selectedId !== forId || mode !== forMode) return;
+        if (rawJson === lastNodeDetailJson && nodeDetailKey === key) return;
+        lastNodeDetailJson = rawJson;
+        const data = JSON.parse(rawJson);
+        nodeDetail = data;
+        nodeDetailKey = key;
+        if (!selectedInvocationId && data.selectedInvocationId) {
+          selectedInvocationId = data.selectedInvocationId;
+        }
+        renderInspector();
+      } catch {
+        // Ignore transient fetch errors
+      }
+    }
+
+    function ensureNodeDetailLoaded() {
+      stopNodeDetailPoll();
+      if (!selectedId) {
+        nodeDetail = null;
+        nodeDetailKey = '';
+        lastNodeDetailJson = '';
+        selectedInvocationId = null;
+        return;
+      }
+      const key = mode + ':' + selectedId;
+      if (nodeDetailKey !== key) {
+        nodeDetail = null;
+        nodeDetailKey = key;
+        lastNodeDetailJson = '';
+        selectedInvocationId = null;
+      }
+      const forMode = mode;
+      const forId = selectedId;
+      void fetchNodeDetail(forMode, forId, selectedInvocationId);
+      if (CONFIG.liveEndpoint || CONFIG.pollEndpoint) {
+        nodeDetailTimer = setInterval(() => {
+          if (selectedId !== forId || mode !== forMode) {
+            stopNodeDetailPoll();
+            return;
+          }
+          const node = activeLayout().nodes.find((n) => n.id === forId);
+          const hasLiveInv = Boolean(nodeDetail && nodeDetail.invocations && nodeDetail.invocations.some((i) => i.status === 'running'));
+          if (hasLiveInv || (node && (node.state === 'running' || node.state === 'in-progress'))) {
+            void fetchNodeDetail(forMode, forId, selectedInvocationId);
+          }
+        }, 1500);
+      }
+    }
+
+    function renderLogRows(items) {
+      if (!items || items.length === 0) {
+        return '<span class="muted">No matching runtime log entries yet.</span>';
+      }
+      return items.map((item) => {
+        const ts = item.timestamp ? item.timestamp.slice(11, 19) : '';
+        const lvl = (item.level || 'info').toLowerCase();
+        return '<div class="log-row">'
+          + '<span class="log-ts">' + esc(ts) + '</span>'
+          + '<span class="log-lvl-' + esc(lvl) + '">' + esc(lvl.toUpperCase().padEnd(5)) + '</span>'
+          + '<span class="log-msg">' + esc(item.message) + '</span>'
+          + '</div>';
+      }).join('');
+    }
+
     function renderInspector() {
       const body = $('inspector-body');
       const layout = activeLayout();
       const node = selectedId ? layout.nodes.find((n) => n.id === selectedId) : null;
       if (!node) {
         body.className = 'inspector-empty';
-        body.textContent = 'Select any task or compilation unit node in the graph to inspect its current state, upstream dependencies, downstream dependents, and error details.';
+        body.textContent = 'Select any task or compilation unit node in the graph to inspect its state, live running agent output, historical logs, gate findings, and dependencies.';
         return;
       }
+      const prevConsole = $('agent-output-console');
+      const prevScrollTop = prevConsole ? prevConsole.scrollTop : 0;
+
       body.className = '';
       const st = activeStyles()[node.state];
-      const depsHtml = node.dependsOn.length > 0
-        ? node.dependsOn.map((d) => '<button type="button" class="dep-chip" data-jump-id="' + esc(d) + '">' + esc(d) + '</button>').join('')
-        : '<span class="muted">None (root)</span>';
-      const dependentsHtml = node.dependents.length > 0
-        ? node.dependents.map((d) => '<button type="button" class="dep-chip" data-jump-id="' + esc(d) + '">' + esc(d) + '</button>').join('')
-        : '<span class="muted">None (leaf)</span>';
+      const detail = nodeDetail && nodeDetail.nodeId === node.id && nodeDetail.mode === mode ? nodeDetail : null;
+      const invCount = detail ? detail.invocations.length : 0;
+      const gateCount = detail ? detail.gates.length + detail.attempts.length : 0;
+      const hasLiveInv = Boolean(detail && detail.invocations.some((i) => i.status === 'running'));
 
-      const modeLabel = (m) => m === 'wide-unit' ? 'Wide-Unit (parallel leaves)' : 'Sequential (1 worker/unit)';
-      const kvRows = mode === 'tasks'
-        ? '<dt>Unit</dt><dd>' + esc(node.unitName) + ' (' + esc(node.unitId) + ')</dd>'
-          + '<dt>Unit Mode</dt><dd>' + esc(modeLabel(node.unitExecutionMode)) + '</dd>'
-          + '<dt>Column</dt><dd>Layer ' + (node.column + 1) + ' of ' + layout.columnCount + '</dd>'
-          + (node.difficulty ? '<dt>Difficulty</dt><dd>' + esc(node.difficulty) + '</dd>' : '')
-          + (node.estimatedLines !== undefined ? '<dt>Est. Lines</dt><dd>' + node.estimatedLines + '</dd>' : '')
-          + (node.waitReason ? '<dt>Schedule</dt><dd>' + esc(node.waitReason) + '</dd>' : '')
-        : '<dt>Target Path</dt><dd>' + esc(node.targetPath || node.unitId) + '</dd>'
-          + '<dt>Mode</dt><dd>' + esc(modeLabel(node.executionMode)) + '</dd>'
-          + '<dt>Column</dt><dd>Layer ' + (node.column + 1) + ' of ' + layout.columnCount + '</dd>'
-          + '<dt>Tasks</dt><dd>' + node.completedTasks + ' / ' + node.totalTasks + '</dd>';
-
-      const errHtml = node.lastError
-        ? '<div class="dep-section"><h3>Last Error</h3><div class="error-box">' + esc(node.lastError) + '</div></div>'
-        : '';
-
-      body.innerHTML = '<div>'
+      const headerHtml = '<div>'
         + '<h3 class="detail-title">' + esc(node.name) + '</h3>'
         + '<div class="detail-id">' + esc(node.id) + '</div>'
+        + '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
         + '<div class="detail-badge" style="background:' + st.badgeBg + ';color:' + st.badgeText + '">' + st.symbol + ' ' + esc(st.label) + '</div>'
-        + '<dl class="detail-kv">' + kvRows + '</dl>'
+        + (hasLiveInv ? '<span class="mini-badge mini-run">● AGENT STREAMING</span>' : '')
         + '</div>'
-        + '<div class="dep-section"><h3>Depends On (' + node.dependsOn.length + ')</h3><div class="dep-list">' + depsHtml + '</div></div>'
-        + '<div class="dep-section"><h3>Dependents (' + node.dependents.length + ')</h3><div class="dep-list">' + dependentsHtml + '</div></div>'
-        + errHtml;
+        + '</div>'
+        + '<div class="inspector-tabs">'
+        + '<button type="button" class="itab-btn' + (inspectorTab === 'details' ? ' active' : '') + '" data-itab="details">Details</button>'
+        + '<button type="button" class="itab-btn' + (inspectorTab === 'output' ? ' active' : '') + '" data-itab="output">Output &amp; Logs' + (invCount > 0 ? ' (' + invCount + ')' : '') + '</button>'
+        + '<button type="button" class="itab-btn' + (inspectorTab === 'gates' ? ' active' : '') + '" data-itab="gates">Attempts &amp; Gates' + (gateCount > 0 ? ' (' + gateCount + ')' : '') + '</button>'
+        + '</div>';
 
+      let tabBodyHtml = '';
+      if (inspectorTab === 'details') {
+        const depsHtml = node.dependsOn.length > 0
+          ? node.dependsOn.map((d) => '<button type="button" class="dep-chip" data-jump-id="' + esc(d) + '">' + esc(d) + '</button>').join('')
+          : '<span class="muted">None (root)</span>';
+        const dependentsHtml = node.dependents.length > 0
+          ? node.dependents.map((d) => '<button type="button" class="dep-chip" data-jump-id="' + esc(d) + '">' + esc(d) + '</button>').join('')
+          : '<span class="muted">None (leaf)</span>';
+
+        const modeLabel = (m) => m === 'wide-unit' ? 'Wide-Unit (parallel leaves)' : 'Sequential (1 worker/unit)';
+        const kvRows = mode === 'tasks'
+          ? '<dt>Unit</dt><dd>' + esc(node.unitName) + ' (' + esc(node.unitId) + ')</dd>'
+            + '<dt>Unit Mode</dt><dd>' + esc(modeLabel(node.unitExecutionMode)) + '</dd>'
+            + '<dt>Column</dt><dd>Layer ' + (node.column + 1) + ' of ' + layout.columnCount + '</dd>'
+            + (node.difficulty ? '<dt>Difficulty</dt><dd>' + esc(node.difficulty) + '</dd>' : '')
+            + (node.estimatedLines !== undefined ? '<dt>Est. Lines</dt><dd>' + node.estimatedLines + '</dd>' : '')
+            + (node.waitReason ? '<dt>Schedule</dt><dd>' + esc(node.waitReason) + '</dd>' : '')
+          : '<dt>Target Path</dt><dd>' + esc(node.targetPath || node.unitId) + '</dd>'
+            + '<dt>Mode</dt><dd>' + esc(modeLabel(node.executionMode)) + '</dd>'
+            + '<dt>Column</dt><dd>Layer ' + (node.column + 1) + ' of ' + layout.columnCount + '</dd>'
+            + '<dt>Tasks</dt><dd>' + node.completedTasks + ' / ' + node.totalTasks + '</dd>';
+
+        const planMeta = detail && detail.plan ? detail.plan : null;
+        const planHtml = planMeta
+          ? (planMeta.description ? '<div class="dep-section"><h3>Description</h3><div style="font-size:12px;line-height:1.45;color:#cbd5e1">' + esc(planMeta.description) + '</div></div>' : '')
+            + (planMeta.sourceFiles && planMeta.sourceFiles.length > 0
+              ? '<div class="dep-section"><h3>Source Files (' + planMeta.sourceFiles.length + ')</h3><ul class="path-list">' + planMeta.sourceFiles.slice(0, 12).map((p) => '<li>' + esc(p) + '</li>').join('') + (planMeta.sourceFiles.length > 12 ? '<li class="muted">+' + (planMeta.sourceFiles.length - 12) + ' more</li>' : '') + '</ul></div>'
+              : '')
+            + (planMeta.ownedPaths && planMeta.ownedPaths.length > 0
+              ? '<div class="dep-section"><h3>Target Owned Paths</h3><ul class="path-list">' + planMeta.ownedPaths.map((p) => '<li>' + esc(p) + '</li>').join('') + '</ul></div>'
+              : '')
+          : '';
+
+        const errHtml = node.lastError
+          ? '<div class="dep-section"><h3>Last Error</h3><div class="error-box">' + esc(node.lastError) + '</div></div>'
+          : '';
+
+        tabBodyHtml = '<dl class="detail-kv">' + kvRows + '</dl>'
+          + planHtml
+          + '<div class="dep-section"><h3>Depends On (' + node.dependsOn.length + ')</h3><div class="dep-list">' + depsHtml + '</div></div>'
+          + '<div class="dep-section"><h3>Dependents (' + node.dependents.length + ')</h3><div class="dep-list">' + dependentsHtml + '</div></div>'
+          + errHtml;
+      } else if (inspectorTab === 'output') {
+        if (!CONFIG.liveEndpoint && !CONFIG.pollEndpoint) {
+          tabBodyHtml = '<div class="inspector-empty">Live &amp; historical agent logs require the visualization server (<code>aamf visualize</code> or <code>aamf run --visualize</code>).</div>';
+        } else if (!detail) {
+          tabBodyHtml = '<div class="inspector-empty">Loading agent output and logs…</div>';
+        } else {
+          const invOpts = detail.invocations.map((inv) => {
+            const sym = inv.status === 'running' ? '● LIVE' : inv.status === 'ok' ? '✓' : '✕';
+            const dur = inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '';
+            const cost = inv.costUsd > 0 ? ' · ' + fmtCost(inv.costUsd) : '';
+            const logMark = inv.hasLogFile ? '' : ' (metadata only)';
+            return '<option value="' + esc(inv.id) + '"' + (inv.id === (selectedInvocationId || detail.selectedInvocationId) ? ' selected' : '') + '>'
+              + esc(sym + ' ' + inv.role + ' #' + inv.attempt + ' [' + inv.model + ']' + dur + cost + logMark)
+              + '</option>';
+          }).join('');
+
+          const chosenInv = detail.invocations.find((i) => i.id === (selectedInvocationId || detail.selectedInvocationId));
+          const outputText = rawOutputMode ? detail.outputRaw : detail.outputFormatted;
+          let consoleContent = outputText;
+          if (!consoleContent) {
+            const latestCmdOut = [...detail.attempts].reverse().find((a) => a.commandOutput);
+            if (chosenInv && !chosenInv.hasLogFile) {
+              consoleContent = 'No raw stdout log file recorded for this invocation (run started before live agent log streaming was enabled).\\n'
+                + (chosenInv.error ? '\\nInvocation error: ' + chosenInv.error + '\\n' : '')
+                + (latestCmdOut ? '\\n--- Latest Gate Command Output ---\\n' + latestCmdOut.commandOutput : '');
+            } else if (chosenInv && chosenInv.status === 'running') {
+              consoleContent = 'Agent is running — waiting for output chunks…';
+            } else {
+              consoleContent = 'No agent invocations have started for this node yet.';
+            }
+          }
+
+          tabBodyHtml = '<div class="dep-section"><h3>Agent Output</h3>'
+            + (detail.invocations.length > 0
+              ? '<div class="log-controls">'
+                + '<select class="ctrl-select" id="inv-select" style="flex:1;min-width:160px">' + invOpts + '</select>'
+                + '<button type="button" class="ctrl-btn" id="toggle-raw">' + (rawOutputMode ? 'Formatted' : 'Raw') + '</button>'
+                + '<label style="font-size:11px;color:var(--muted);display:inline-flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="toggle-follow"' + (followLiveOutput ? ' checked' : '') + ' /> Follow</label>'
+                + '</div>'
+              : '')
+            + '<pre class="log-console" id="agent-output-console">' + esc(consoleContent) + '</pre>'
+            + (detail.outputTruncated ? '<div class="card-meta" style="margin-top:4px">Showing latest 64 KB of output.</div>' : '')
+            + '</div>'
+            + '<div class="dep-section"><h3>Task Timeline (migration.log)</h3><div class="timeline-list">' + renderLogRows(detail.logs) + '</div></div>';
+        }
+      } else {
+        if (!CONFIG.liveEndpoint && !CONFIG.pollEndpoint) {
+          tabBodyHtml = '<div class="inspector-empty">Historical attempts and gate results require the visualization server.</div>';
+        } else if (!detail) {
+          tabBodyHtml = '<div class="inspector-empty">Loading invocations, attempts, and gates…</div>';
+        } else {
+          const invCards = detail.invocations.length > 0
+            ? detail.invocations.map((inv) => {
+                const badgeCls = inv.status === 'ok' ? 'mini-ok' : inv.status === 'running' ? 'mini-run' : 'mini-fail';
+                return '<div class="card-item">'
+                  + '<div class="card-item-head"><strong>' + esc(inv.role) + ' #' + inv.attempt + '</strong><span class="mini-badge ' + badgeCls + '">' + esc(inv.status) + '</span></div>'
+                  + '<div class="card-meta">' + esc(inv.model) + (inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '') + ' · ' + fmtCost(inv.costUsd) + '</div>'
+                  + '<div class="card-meta">' + inv.inputTokens.toLocaleString() + ' in (' + inv.cachedTokens.toLocaleString() + ' cached) / ' + inv.outputTokens.toLocaleString() + ' out</div>'
+                  + (inv.error ? '<div class="error-box" style="padding:6px;font-size:11px">' + esc(inv.error) + '</div>' : '')
+                  + (inv.hasLogFile ? '<div><button type="button" class="dep-chip" data-view-inv="' + esc(inv.id) + '">View Agent Output →</button></div>' : '')
+                  + '</div>';
+              }).join('')
+            : '<div class="muted" style="font-size:12px">No agent invocations recorded yet.</div>';
+
+          const gateCards = detail.gates.length > 0
+            ? detail.gates.map((g) => {
+                const findingsHtml = g.findings.map((f) =>
+                  '<div class="finding-row sev-' + esc(f.severity) + '">'
+                  + '<strong>[' + esc(f.severity) + '/' + esc(f.category) + ']</strong> '
+                  + (f.filePath ? '<code>' + esc(f.filePath) + (f.line ? ':' + f.line : '') + '</code> — ' : '')
+                  + esc(f.message)
+                  + (f.suggestedFix ? '<div class="muted" style="margin-top:3px">Fix: ' + esc(f.suggestedFix) + '</div>' : '')
+                  + '</div>',
+                ).join('');
+                return '<div class="card-item">'
+                  + '<div class="card-item-head"><strong>' + esc(g.gateName) + '</strong><span class="mini-badge ' + (g.passed ? 'mini-ok' : 'mini-fail') + '">' + (g.passed ? 'PASS' : 'FAIL') + '</span></div>'
+                  + '<div class="card-meta">' + esc(g.createdAt) + '</div>'
+                  + findingsHtml
+                  + '</div>';
+              }).join('')
+            : '<div class="muted" style="font-size:12px">No verification gate results recorded yet.</div>';
+
+          const attemptCards = detail.attempts.length > 0
+            ? detail.attempts.map((a) =>
+                '<div class="card-item">'
+                + '<div class="card-item-head"><strong>' + esc(a.attemptId) + '</strong><span class="mini-badge ' + (a.status === 'failed' ? 'mini-fail' : 'mini-ok') + '">' + esc(a.status) + '</span></div>'
+                + (a.summary ? '<div class="card-meta">' + esc(a.summary) + '</div>' : '')
+                + (a.commandOutput ? '<details><summary style="cursor:pointer;font-size:11px;color:var(--accent)">Build/Test Output</summary><pre class="log-console" style="max-height:180px;margin-top:6px">' + esc(a.commandOutput) + '</pre></details>' : '')
+                + '</div>',
+              ).join('')
+            : '';
+
+          tabBodyHtml = '<div class="dep-section"><h3>Invocations (' + detail.invocations.length + ')</h3><div style="display:flex;flex-direction:column;gap:8px">' + invCards + '</div></div>'
+            + '<div class="dep-section"><h3>Verification Gates (' + detail.gates.length + ')</h3><div style="display:flex;flex-direction:column;gap:8px">' + gateCards + '</div></div>'
+            + (attemptCards ? '<div class="dep-section"><h3>Recorded Attempts (' + detail.attempts.length + ')</h3><div style="display:flex;flex-direction:column;gap:8px">' + attemptCards + '</div></div>' : '');
+        }
+      }
+
+      body.innerHTML = headerHtml + tabBodyHtml;
+
+      body.querySelectorAll('[data-itab]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          inspectorTab = btn.getAttribute('data-itab');
+          renderInspector();
+        });
+      });
       body.querySelectorAll('[data-jump-id]').forEach((btn) => {
         btn.addEventListener('click', () => {
           selectedId = btn.getAttribute('data-jump-id');
           applyHighlights();
+          ensureNodeDetailLoaded();
           renderInspector();
         });
       });
+      body.querySelectorAll('[data-view-inv]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          selectedInvocationId = btn.getAttribute('data-view-inv');
+          inspectorTab = 'output';
+          void fetchNodeDetail(mode, node.id, selectedInvocationId);
+          renderInspector();
+        });
+      });
+      const invSel = $('inv-select');
+      if (invSel) {
+        invSel.addEventListener('change', (ev) => {
+          selectedInvocationId = ev.target.value;
+          void fetchNodeDetail(mode, node.id, selectedInvocationId);
+        });
+      }
+      const rawBtn = $('toggle-raw');
+      if (rawBtn) {
+        rawBtn.addEventListener('click', () => {
+          rawOutputMode = !rawOutputMode;
+          renderInspector();
+        });
+      }
+      const followChk = $('toggle-follow');
+      if (followChk) {
+        followChk.addEventListener('change', (ev) => {
+          followLiveOutput = ev.target.checked;
+        });
+      }
+      const newConsole = $('agent-output-console');
+      if (newConsole) {
+        newConsole.scrollTop = followLiveOutput ? newConsole.scrollHeight : prevScrollTop;
+      }
     }
 
     function renderLegend() {
@@ -1022,7 +1375,7 @@ export function renderMigrationVisualizerHtml(
       $('kpi-units').textContent = s.unitsCertified + ' / ' + s.unitsTotal;
       $('kpi-units-detail').textContent = 'provisional: ' + (s.unitsProvisional || 0) + ' · in-progress: ' + current.unitLayout.stateCounts['in-progress'] + ' · failed: ' + current.unitLayout.stateCounts.failed;
 
-      $('kpi-cost').textContent = '$' + s.costUsd.toFixed(4);
+      $('kpi-cost').textContent = fmtCost(s.costUsd);
       $('kpi-tokens').textContent = s.invocations + ' calls · ' + (s.cacheHitRate * 100).toFixed(1) + '% cache hit · ' + s.inputTokens.toLocaleString() + ' in / ' + s.outputTokens.toLocaleString() + ' out';
 
       $('kpi-workers').textContent = s.maxWorkers !== undefined ? s.activeWorkers + ' / ' + s.maxWorkers : String(s.activeWorkers);
@@ -1073,6 +1426,7 @@ export function renderMigrationVisualizerHtml(
           const id = el.getAttribute('data-node-id');
           selectedId = selectedId === id ? null : id;
           applyHighlights();
+          ensureNodeDetailLoaded();
           renderInspector();
         };
         el.addEventListener('click', (ev) => { ev.stopPropagation(); select(); });
@@ -1082,13 +1436,49 @@ export function renderMigrationVisualizerHtml(
       });
     }
 
+    async function refreshActivityLog() {
+      if (!activityOpen || (!CONFIG.liveEndpoint && !CONFIG.pollEndpoint)) return;
+      try {
+        const res = await fetch('/api/logs', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const el = $('activity-list');
+        if (el) {
+          el.innerHTML = renderLogRows(data.logs || []);
+          el.scrollTop = el.scrollHeight;
+        }
+      } catch {
+        // Ignore transient log poll errors
+      }
+    }
+
+    function setActivityOpen(open) {
+      activityOpen = open;
+      $('activity-drawer').classList.toggle('open', open);
+      $('toggle-activity').classList.toggle('tab-btn', true);
+      $('toggle-activity').classList.toggle('active', open);
+      if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
+      if (open) {
+        void refreshActivityLog();
+        activityTimer = setInterval(() => { void refreshActivityLog(); }, 2000);
+      }
+    }
+
+    $('toggle-activity').addEventListener('click', () => { setActivityOpen(!activityOpen); });
+    $('activity-close').addEventListener('click', () => { setActivityOpen(false); });
+    $('inspector-expand').addEventListener('click', () => {
+      const grid = $('main-grid');
+      const expanded = grid.classList.toggle('inspector-expanded');
+      $('inspector-expand').textContent = expanded ? 'Collapse' : 'Expand';
+    });
+
     $('tab-tasks').addEventListener('click', () => {
       if (mode === 'tasks') return;
-      mode = 'tasks'; stateFilter = null; selectedId = null; hasFittedOnce = false; renderAll(true);
+      mode = 'tasks'; stateFilter = null; selectedId = null; ensureNodeDetailLoaded(); hasFittedOnce = false; renderAll(true);
     });
     $('tab-units').addEventListener('click', () => {
       if (mode === 'units') return;
-      mode = 'units'; stateFilter = null; selectedId = null; hasFittedOnce = false; renderAll(true);
+      mode = 'units'; stateFilter = null; selectedId = null; ensureNodeDetailLoaded(); hasFittedOnce = false; renderAll(true);
     });
     $('unit-filter').addEventListener('change', (ev) => {
       unitFilter = ev.target.value;
@@ -1129,7 +1519,7 @@ export function renderMigrationVisualizerHtml(
     });
     canvasWrap.addEventListener('click', (ev) => {
       if (!ev.target.closest || !ev.target.closest('.dag-node')) {
-        if (selectedId !== null) { selectedId = null; applyHighlights(); renderInspector(); }
+        if (selectedId !== null) { selectedId = null; ensureNodeDetailLoaded(); applyHighlights(); renderInspector(); }
       }
     });
     canvasWrap.addEventListener('wheel', (ev) => {
@@ -1183,9 +1573,20 @@ export function renderMigrationVisualizerHtml(
       es.addEventListener('snapshot', (ev) => {
         try {
           const next = JSON.parse(ev.data);
+          const hadTasks = current.taskLayout.nodes.length > 0;
           current = next;
+          if (!hadTasks && next.taskLayout.nodes.length > 0 && mode === 'units' && !selectedId) {
+            mode = 'tasks';
+            hasFittedOnce = false;
+          } else if (next.taskLayout.nodes.length === 0 && next.unitLayout.nodes.length > 0 && mode === 'tasks' && !selectedId) {
+            mode = 'units';
+            hasFittedOnce = false;
+          }
           setConnectionStatus('live');
           renderAll(false);
+          if (selectedId) {
+            void fetchNodeDetail(mode, selectedId, selectedInvocationId);
+          }
         } catch {
           // Ignore malformed event frames
         }

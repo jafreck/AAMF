@@ -80,6 +80,8 @@ export interface SandboxExecRequest {
   readonly progressTimeoutMs?: number;
   /** Optional predicate identifying stdout/stderr chunks that count as meaningful progress. */
   readonly isProgressChunk?: (chunk: string, stream: 'stdout' | 'stderr') => boolean;
+  /** Optional streaming callback invoked as stdout/stderr chunks arrive from the subprocess. */
+  readonly onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /** Optional explicit total budget timeout (ms) superseding `timeoutMs`. */
   readonly totalTimeoutMs?: number;
   /** Optional abort signal for cooperative cancellation. */

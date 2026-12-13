@@ -840,15 +840,23 @@ export class SandboxService implements SandboxExecutor {
       child.stdout.on('data', (chunk: Buffer) => {
         stdoutChunks.push(chunk);
         timeoutController.noteActivity();
-        if (request.isProgressChunk?.(chunk.toString('utf-8'), 'stdout')) {
-          timeoutController.noteProgress();
+        if (request.isProgressChunk || request.onOutputChunk) {
+          const text = chunk.toString('utf-8');
+          if (request.isProgressChunk?.(text, 'stdout')) {
+            timeoutController.noteProgress();
+          }
+          request.onOutputChunk?.(text, 'stdout');
         }
       });
       child.stderr.on('data', (chunk: Buffer) => {
         stderrChunks.push(chunk);
         timeoutController.noteActivity();
-        if (request.isProgressChunk?.(chunk.toString('utf-8'), 'stderr')) {
-          timeoutController.noteProgress();
+        if (request.isProgressChunk || request.onOutputChunk) {
+          const text = chunk.toString('utf-8');
+          if (request.isProgressChunk?.(text, 'stderr')) {
+            timeoutController.noteProgress();
+          }
+          request.onOutputChunk?.(text, 'stderr');
         }
       });
 
