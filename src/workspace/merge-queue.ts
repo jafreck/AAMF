@@ -214,16 +214,48 @@ export interface MergeQueueMetrics {
 }
 
 function normalizeRelPath(p: string): string {
-  return posix.normalize(p.replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/$/, '');
+  return posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
 }
 
-function matchesOwnedPath(filePath: string, ownedPattern: string): boolean {
+export function isPathInsidePrefix(filePath: string, prefixPath: string): boolean {
   const file = normalizeRelPath(filePath);
-  const owned = normalizeRelPath(ownedPattern);
+  const owned = normalizeRelPath(prefixPath);
   if (owned === '' || owned === '.') return true;
-  if (file === owned) return true;
-  return file.startsWith(`${owned}/`);
+  return file === owned || file.startsWith(`${owned}/`);
 }
+
+/**
+ * Pure Git tree helper: extract diffs from `fromBaseTree` to `fromTargetTree`
+ * filtered strictly to `allowedPaths`, and overlay those entries onto
+ * `ontoBaseTree` without touching any files outside `allowedPaths`.
+ */
+export async function overlayScopedDelta(
+  gitRepo: GitWorkspaceRepo,
+  fromBaseTree: string,
+  fromTargetTree: string,
+  ontoBaseTree: string,
+  allowedPaths: readonly string[],
+): Promise<string> {
+  const diffs = await gitRepo.diffTrees(fromBaseTree, fromTargetTree);
+  const scopedDiffs = diffs.filter((d) =>
+    allowedPaths.some((p) => isPathInsidePrefix(d.path, p)),
+  );
+  if (scopedDiffs.length === 0) return ontoBaseTree;
+
+  const baseEntries = new Map<string, TreeEntry>(await gitRepo.readTreeEntries(ontoBaseTree));
+  const targetEntries = await gitRepo.readTreeEntries(fromTargetTree);
+
+  for (const d of scopedDiffs) {
+    if (d.status === 'D') {
+      baseEntries.delete(d.path);
+    } else {
+      baseEntries.set(d.path, targetEntries.get(d.path) ?? { mode: d.newMode, oid: d.newOid });
+    }
+  }
+  return gitRepo.buildTreeFromEntries(baseEntries);
+}
+
+const matchesOwnedPath = isPathInsidePrefix;
 
 function isProtectedRootManifest(filePath: string, pack?: LanguagePack): boolean {
   if (!pack) return false;
@@ -326,27 +358,13 @@ export class UnitLocalMergeQueue {
         return { ...this.getTip(), changed: false };
       }
 
-      const unitDiffs = await this.gitRepo.diffTrees(this.forkTreeOid, this.currentTreeOid);
-      const freshEntries = new Map<string, TreeEntry>(
-        await this.gitRepo.readTreeEntries(input.newBaseTreeOid),
+      const rebasedTreeOid = await overlayScopedDelta(
+        this.gitRepo,
+        this.forkTreeOid,
+        this.currentTreeOid,
+        input.newBaseTreeOid,
+        [this.unitTargetPath],
       );
-      const unitEntries = await this.gitRepo.readTreeEntries(this.currentTreeOid);
-
-      for (const d of unitDiffs) {
-        if (!matchesOwnedPath(d.path, this.unitTargetPath)) continue;
-        if (d.status === 'D') {
-          freshEntries.delete(d.path);
-        } else {
-          const entry = unitEntries.get(d.path);
-          if (entry) {
-            freshEntries.set(d.path, entry);
-          } else {
-            freshEntries.set(d.path, { mode: d.newMode, oid: d.newOid });
-          }
-        }
-      }
-
-      const rebasedTreeOid = await this.gitRepo.buildTreeFromEntries(freshEntries);
       const hookRes = await input.onRebased?.({
         prevForkCommit: this.forkCommit,
         prevForkTreeOid: this.forkTreeOid,
