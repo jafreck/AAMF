@@ -3164,6 +3164,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 if (
                   req.prompt.includes('targetUnit: "wide"')
                   && req.prompt.includes('NEVER ask the spine to import, register, or wire your own unmerged leaf files')
+                  && req.prompt.includes('source-level dead-code-as-error pragma/attribute')
                 ) {
                   leafAPromptPolicyMatched = true;
                 }
@@ -3291,6 +3292,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(spinePrompt).toContain('Wide-Unit Step B Leaf Ownership & Spine Visibility Contract');
     expect(spinePrompt).toContain('Package/unit-internal visibility');
     expect(spinePrompt).toContain('No path collisions with planned leaf files');
+    expect(spinePrompt).toContain('Defer source-level dead-code hard-errors to Step C / Unit Gate');
     expect(spinePrompt).toContain('crates/wide/src/a.rs');
     expect(spinePrompt).toContain('crates/wide/src/b.rs');
     expect(spinePrompt).toContain('crates/wide/src/c.rs');
