@@ -878,4 +878,89 @@ describe('MergeQueue & WorktreePool', () => {
     expect(await stat(staleAdminDir).then(() => true, () => false)).toBe(false);
     expect(await readFile(join(otherRunDir, 'sentinel.txt'), 'utf-8')).toBe('keep');
   });
+
+  it('uses Cadre CoW commit-seed checkout alongside CoW build-cache seeding on non-empty commits', async () => {
+    const { stateDir, repo, ledger, pool, init } = await createHarness('worktree-pool-cow-checkout');
+    const cacheSeed = TEST_LANG_PACK.cacheSeed!;
+    try {
+      // Create a non-empty commit so checkout exercises commit-seed creation and CoW cloning.
+      const seedLease = await pool.acquire(init.commitOid);
+      await mkdir(join(seedLease.path, 'src'), { recursive: true });
+      await writeFile(join(seedLease.path, 'package.json'), '{"name":"cow-demo","version":"1.0.0"}\n');
+      await writeFile(join(seedLease.path, 'src', 'index.ts'), 'export const answer = 42;\n');
+      const baseTree = await repo.writeTreeFromDir(seedLease.path);
+      await seedLease.release();
+
+      const stage = await repo.promote(ledger, {
+        generation: 0,
+        planHash: 'plan-mq',
+        kind: 'stage',
+        expectedParentCommit: init.commitOid,
+        resultTreeOid: baseTree,
+      });
+
+      // Acquire lease 1 at the non-empty commit and promote a build cache seed.
+      const lease1 = await pool.acquire(stage.commitOid, { cacheSeed });
+      if (process.platform === 'darwin' || process.platform === 'linux') {
+        expect(lease1.usedCowCheckout).toBe(true);
+      }
+      expect(await readFile(join(lease1.path, 'src', 'index.ts'), 'utf-8')).toBe(
+        'export const answer = 42;\n',
+      );
+      expect(
+        await stat(join(stateDir, 'checkout-seeds', 'commits', stage.commitOid)).then(
+          () => true,
+          () => false,
+        ),
+      ).toBe(true);
+
+      const hashes = await hashLockfiles(lease1.path, cacheSeed.lockfiles);
+      const cacheKey = computeCacheSeedKey({
+        toolchainVersion: 'node-24',
+        lockfileHashes: hashes,
+        buildProfile: 'debug',
+      });
+      await writeFile(join(lease1.cacheDir!, 'cached.o'), 'warm-object');
+      await writeFile(join(lease1.cacheDir!, '.cache-lock'), 'transient-lock');
+      expect(await pool.promoteSeed(lease1.cacheDir!, cacheKey, cacheSeed)).toBe(true);
+
+      // Mutate lease1 checkout to verify CoW isolation from the commit seed and subsequent leases.
+      await writeFile(join(lease1.path, 'src', 'index.ts'), 'export const answer = 99;\n');
+
+      // Acquire lease 2 with both CoW commit-seed checkout and CoW build-cache seeding.
+      const lease2 = await pool.acquire(stage.commitOid, { cacheSeed, cacheKey });
+      if (process.platform === 'darwin' || process.platform === 'linux') {
+        expect(lease2.usedCowCheckout).toBe(true);
+      }
+      expect(await readFile(join(lease2.path, 'src', 'index.ts'), 'utf-8')).toBe(
+        'export const answer = 42;\n',
+      );
+      expect(await readFile(join(lease2.cacheDir!, 'cached.o'), 'utf-8')).toBe('warm-object');
+      expect(
+        await stat(join(lease2.cacheDir!, '.cache-lock')).then(
+          () => true,
+          () => false,
+        ),
+      ).toBe(false);
+
+      await lease1.release();
+      await lease2.release();
+
+      // Explicit git-worktree strategy disables CoW commit-seed checkout.
+      const gitOnlyPool = new WorktreePool({
+        gitDir: pool.gitDir,
+        stateDir,
+        runId: 'run-mq-git-only',
+        checkoutStrategy: 'git-worktree',
+      });
+      const lease3 = await gitOnlyPool.acquire(stage.commitOid);
+      expect(lease3.usedCowCheckout).toBe(false);
+      expect(await readFile(join(lease3.path, 'src', 'index.ts'), 'utf-8')).toBe(
+        'export const answer = 42;\n',
+      );
+      await lease3.release();
+    } finally {
+      ledger.close();
+    }
+  });
 });

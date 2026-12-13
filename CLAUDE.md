@@ -8,7 +8,7 @@ For user-facing pipeline overview and full configuration/CLI references, see [RE
 
 ## Ownership Boundaries
 
-- **`@cadre-dev/framework` (Cadre)** owns flow execution (`FlowRunner`), continuous Ready-DAG scheduling (`concurrentNodes: true`), loops/gates, subprocess lifecycle, streaming/cancellation, fenced-output extraction, pricing math, and flow checkpoint contracts.
+- **`@cadre-dev/framework` (Cadre)** owns flow execution (`FlowRunner`), continuous Ready-DAG scheduling (`concurrentNodes: true`), loops/gates, subprocess lifecycle, OS confinement (`SandboxService`), disposable Git worktree pooling & CoW commit/build-cache seeding (`WorktreePool`, `CowSeedCache`), streaming/cancellation, fenced-output extraction, pricing math, and flow checkpoint contracts.
 - **`@jafreck/lore` (Lore)** owns SCIP structural indexing, fingerprinting, symbol/call/type graph queries, structural clustering (`buildCodebaseSummary`), and in-process HTTP MCP servers (`LoreHttpServer`).
 - **AAMF** owns migration policy: minimal-to-expressive `MigrationSpec`, declarative Language Packs, source-to-target decomposition & context slicing, 7-role prompt assembly & model routing, single-authority Git refs + `node:sqlite` ledger + optimistic `MergeQueue`, host-owned `SandboxService`, Verification Pyramid + Obligation Ledger, and observability reports.
 
