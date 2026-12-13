@@ -736,6 +736,91 @@ describe('MergeQueue & WorktreePool', () => {
     }
   });
 
+  it('UnitLocalMergeQueue.applyUnitEvolution advances tree/epoch, rejects out-of-unit paths/symlinks, and fails closed on throw', async () => {
+    const { repo, ledger, pool, init } = await createHarness('unit-local-evolution');
+    try {
+      const seed = await pool.acquire(init.commitOid);
+      await mkdir(join(seed.path, 'packages/core/src'), { recursive: true });
+      await mkdir(join(seed.path, 'packages/wide/src'), { recursive: true });
+      await writeFile(join(seed.path, 'packages/core/src/api.ts'), 'export const c = 1;\n');
+      await writeFile(join(seed.path, 'packages/wide/src/spine.ts'), 'const s = 1;\n');
+      const baseTree = await repo.writeTreeFromDir(seed.path);
+      await seed.release();
+
+      const localQueue = new UnitLocalMergeQueue({
+        gitRepo: repo,
+        unitId: 'wide',
+        unitTargetPath: 'packages/wide',
+        initialCommit: init.commitOid,
+        initialTreeOid: baseTree,
+      });
+      const initialTip = localQueue.getTip();
+
+      // 1. Throwing evolve leaves queue state untouched
+      await expect(
+        localQueue.applyUnitEvolution({
+          evolve: async () => {
+            throw new Error('spine evolution failed');
+          },
+        }),
+      ).rejects.toThrow('spine evolution failed');
+      expect(localQueue.getTip()).toEqual(initialTip);
+
+      // 2. Out-of-unit diff throws OwnershipViolationError and leaves state untouched
+      const badLease = await pool.acquire(init.commitOid);
+      await repo.materializeTreeToDir(baseTree, badLease.path);
+      await writeFile(join(badLease.path, 'packages/core/src/api.ts'), 'export const c = 999;\n');
+      const outOfUnitTree = await repo.writeTreeFromDir(badLease.path);
+      await badLease.release();
+
+      await expect(
+        localQueue.applyUnitEvolution({
+          evolve: async () => ({ treeOid: outOfUnitTree }),
+        }),
+      ).rejects.toThrow(OwnershipViolationError);
+      expect(localQueue.getTip()).toEqual(initialTip);
+
+      // 3. Symlink diff throws OwnershipViolationError and leaves state untouched
+      const symLease = await pool.acquire(init.commitOid);
+      await repo.materializeTreeToDir(baseTree, symLease.path);
+      await symlink('spine.ts', join(symLease.path, 'packages/wide/src/link.ts'));
+      const symTree = await repo.writeTreeFromDir(symLease.path);
+      await symLease.release();
+
+      await expect(
+        localQueue.applyUnitEvolution({
+          evolve: async () => ({ treeOid: symTree }),
+        }),
+      ).rejects.toThrow(OwnershipViolationError);
+      expect(localQueue.getTip()).toEqual(initialTip);
+
+      // 4. Valid in-unit evolution advances treeOid, commitOid, and epoch while preserving forkCommit
+      const okLease = await pool.acquire(init.commitOid);
+      await repo.materializeTreeToDir(baseTree, okLease.path);
+      await writeFile(join(okLease.path, 'packages/wide/src/spine.ts'), 'export const s = 2;\n');
+      const evolvedTree = await repo.writeTreeFromDir(okLease.path);
+      await okLease.release();
+
+      const evolved = await localQueue.applyUnitEvolution({
+        evolve: async ({ currentTreeOid, forkCommit, forkTreeOid }) => {
+          expect(currentTreeOid).toBe(baseTree);
+          expect(forkCommit).toBe(init.commitOid);
+          expect(forkTreeOid).toBe(baseTree);
+          return { treeOid: evolvedTree, changelogDiff: '+export const s = 2;\n' };
+        },
+      });
+      expect(evolved.treeOid).toBe(evolvedTree);
+      expect(evolved.epoch).toBe(1);
+      expect(evolved.forkCommit).toBe(init.commitOid);
+      expect(evolved.forkTreeOid).toBe(baseTree);
+      expect(evolved.changelogDiff).toBe('+export const s = 2;\n');
+      expect(localQueue.getTip().epoch).toBe(1);
+      expect(localQueue.getTip().treeOid).toBe(evolvedTree);
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('promotes CoW cache seeds with lockfile stripping, sanitizes symlinks, and cleans only own orphans', async () => {
     const { stateDir, pool, init } = await createHarness('worktree-pool-cow');
     const cacheSeed = TEST_LANG_PACK.cacheSeed!;

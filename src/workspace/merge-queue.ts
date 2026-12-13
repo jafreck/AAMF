@@ -335,6 +335,27 @@ export class UnitLocalMergeQueue {
     };
   }
 
+  private async validateUnitTreeDiffs(
+    fromTreeOid: string,
+    toTreeOid: string,
+    symlinkReason: string,
+  ): Promise<void> {
+    if (toTreeOid === fromTreeOid) return;
+    const diffs = await this.gitRepo.diffTrees(fromTreeOid, toTreeOid);
+    for (const d of diffs) {
+      if (d.newMode === '120000' || d.oldMode === '120000') {
+        throw new OwnershipViolationError(this.unitId, [d.path], symlinkReason);
+      }
+      if (!matchesOwnedPath(d.path, this.unitTargetPath)) {
+        throw new OwnershipViolationError(
+          this.unitId,
+          [d.path],
+          `outside unit targetPath "${this.unitTargetPath}"`,
+        );
+      }
+    }
+  }
+
   /**
    * Rebase the entire unit's accumulated delta (`forkTreeOid -> currentTreeOid`)
    * strictly inside `unitTargetPath` onto a fresh integration tip under the
@@ -374,25 +395,11 @@ export class UnitLocalMergeQueue {
       });
 
       const finalTreeOid = hookRes?.treeOid ?? rebasedTreeOid;
-      if (finalTreeOid !== rebasedTreeOid) {
-        const hookDiffs = await this.gitRepo.diffTrees(rebasedTreeOid, finalTreeOid);
-        for (const d of hookDiffs) {
-          if (d.newMode === '120000' || d.oldMode === '120000') {
-            throw new OwnershipViolationError(
-              this.unitId,
-              [d.path],
-              'symlinks are prohibited in rebase hook deltas',
-            );
-          }
-          if (!matchesOwnedPath(d.path, this.unitTargetPath)) {
-            throw new OwnershipViolationError(
-              this.unitId,
-              [d.path],
-              `outside unit targetPath "${this.unitTargetPath}"`,
-            );
-          }
-        }
-      }
+      await this.validateUnitTreeDiffs(
+        rebasedTreeOid,
+        finalTreeOid,
+        'symlinks are prohibited in rebase hook deltas',
+      );
 
       const finalCommitOid =
         hookRes?.commitOid
@@ -409,6 +416,53 @@ export class UnitLocalMergeQueue {
       this.rebaseEpoch += 1;
 
       return { ...this.getTip(), changed: true };
+    });
+  }
+
+  /**
+   * Apply a serialized unit-scoped evolution (such as Wide-Unit Step B
+   * intra-unit spine evolution) onto the unit's local tip under `this.lock`.
+   * Fails closed (leaving queue state untouched) on error or path violation.
+   */
+  async applyUnitEvolution(input: {
+    readonly evolve: (ctx: {
+      readonly currentTreeOid: string;
+      readonly forkCommit: string;
+      readonly forkTreeOid: string;
+    }) => Promise<{
+      readonly treeOid: string;
+      readonly commitOid?: string;
+      readonly changelogDiff?: string;
+    }>;
+  }): Promise<UnitLocalTip & { readonly changelogDiff?: string }> {
+    return this.lock(async () => {
+      const res = await input.evolve({
+        currentTreeOid: this.currentTreeOid,
+        forkCommit: this.forkCommit,
+        forkTreeOid: this.forkTreeOid,
+      });
+      await this.validateUnitTreeDiffs(
+        this.currentTreeOid,
+        res.treeOid,
+        'symlinks are prohibited in unit evolution deltas',
+      );
+
+      const finalCommitOid =
+        res.commitOid
+        ?? (await this.gitRepo.createLocalCheckpointCommit(
+          this.currentCommit,
+          res.treeOid,
+          `aamf: unit ${this.unitId} evolution`,
+        ));
+
+      this.currentTreeOid = res.treeOid;
+      this.currentCommit = finalCommitOid;
+      this.rebaseEpoch += 1;
+
+      return {
+        ...this.getTip(),
+        ...(res.changelogDiff ? { changelogDiff: res.changelogDiff } : {}),
+      };
     });
   }
 

@@ -3056,4 +3056,253 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(await gitRepo.readBlob(entries.get('crates/wide/src/c.rs')!.oid)).toContain('ADAPTED_FOR_CORE_V2');
     expect(await gitRepo.readBlob(entries.get('crates/wide/src/b.rs')!.oid)).toContain('COMPAT_LEAF_B');
   });
+
+  it('Wide-Unit Step A receives planned leaf ownership/visibility contract and Step B supports intra-unit spine evolution (implementer + auditor + concurrent StaleUnitEpochError)', async () => {
+    const root = await makeTempDir('wide-unit-spine-evo');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    for (const f of ['a', 'b', 'c']) {
+      await writeFile(join(sourceDir, `src/${f}.c`), `int fn_${f}(int x) { return x; }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'wide-spine-evo-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-unit-build -p {unit}',
+          unitTest: 'mock-unit-test -p {unit}',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+      verification: { auditMode: 'every-task', maxTaskRetries: 2 },
+    });
+
+    let spinePrompt = '';
+    let leafAPromptPolicyMatched = false;
+    let leafASawPreservedPriorEdit = false;
+    let leafASawSpineChangelog = false;
+    let leafCSawPreservedCandidate = false;
+    let leafCSawAuditorSpineChangelog = false;
+    let leafACalls = 0;
+    let leafBCalls = 0;
+    let leafCCalls = 0;
+    let leafCAuditCalls = 0;
+    let resolverCalls = 0;
+    let spineEvoRanWithoutTempWiringLeak = false;
+
+    let leavesStarted = 0;
+    let releaseLeavesStarted!: () => void;
+    const leavesStartedPromise = new Promise<void>((r) => {
+      releaseLeavesStarted = r;
+    });
+    let releaseSpineEvolved!: () => void;
+    const spineEvolvedPromise = new Promise<void>((r) => {
+      releaseSpineEvolved = r;
+    });
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-wide-spine-evo',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: '1 wide unit',
+              outputFiles: [],
+              units: [
+                { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.taskId === 'spine:wide') {
+              spinePrompt = req.prompt;
+              await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', '// PURE_LIB\npub mod spine;\n');
+              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', '// SPINE_V1\npub struct Spine;\n');
+              return {
+                status: 'completed',
+                summary: 'spine v1',
+                taskId: req.taskId,
+                implementedFiles: ['crates/wide/src/lib.rs', 'crates/wide/src/spine.rs'],
+                testFiles: [],
+                dischargedPlaceholders: [],
+              };
+            }
+            if (req.taskId === 'integrate:wide') {
+              return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            }
+
+            if (req.prompt.includes('src/a.c')) {
+              leafACalls += 1;
+              if (leafACalls === 1) {
+                if (req.prompt.includes('targetUnit: "wide"')) leafAPromptPolicyMatched = true;
+                leavesStarted += 1;
+                if (leavesStarted === 3) releaseLeavesStarted();
+                await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+                await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_PRIOR_EDIT\n// NEEDS_SPINE_V2\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+                return { status: 'completed', summary: 'a attempt 1', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+              }
+              if (leafACalls === 2) {
+                return {
+                  status: 'needs-review',
+                  summary: 'a requests local spine visibility update',
+                  taskId: req.taskId,
+                  implementedFiles: [],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                  apiChangeRequest: {
+                    targetUnit: 'wide',
+                    kind: 'additive',
+                    reason: 'Expose spine_helper as pub(crate) for Step B leaves',
+                    proposedApi: 'pub(crate) fn spine_helper() -> i32',
+                  },
+                };
+              }
+              // Attempt 3 after local spine evolution: prior edit preserved + changelogDiff present!
+              const existingA = await readFile(join(req.cwd, 'crates/wide/src/a.rs'), 'utf-8').catch(() => '');
+              const spineRs = await readFile(join(req.cwd, 'crates/wide/src/spine.rs'), 'utf-8').catch(() => '');
+              const libRs = await readFile(join(req.cwd, 'crates/wide/src/lib.rs'), 'utf-8').catch(() => '');
+              if (existingA.includes('LEAF_A_PRIOR_EDIT')) leafASawPreservedPriorEdit = true;
+              if (req.prompt.includes('SPINE_V2') && spineRs.includes('SPINE_V2')) leafASawSpineChangelog = true;
+              if (libRs.includes('// PURE_LIB') && !libRs.includes('pub mod a;')) spineEvoRanWithoutTempWiringLeak = true;
+              releaseSpineEvolved();
+              await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_FINAL\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { status: 'completed', summary: 'a final', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+            }
+
+            if (req.prompt.includes('src/b.c')) {
+              leafBCalls += 1;
+              leavesStarted += 1;
+              if (leavesStarted === 3) releaseLeavesStarted();
+              await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+              await writeTargetFile(req.cwd, 'crates/wide/src/b.rs', '// LEAF_B_OK\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              await Promise.race([spineEvolvedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              return { status: 'completed', summary: 'b', taskId: req.taskId, implementedFiles: ['crates/wide/src/b.rs'], testFiles: ['crates/wide/src/b.rs'], dischargedPlaceholders: [] };
+            }
+
+            // Leaf C: passes build+test on attempt 1, auditor requests local spine evolution -> attempt 2 sees preserved candidate + SPINE_V3!
+            leafCCalls += 1;
+            if (leafCCalls === 1) {
+              leavesStarted += 1;
+              if (leavesStarted === 3) releaseLeavesStarted();
+              await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+              await Promise.race([spineEvolvedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// LEAF_C_V1\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return { status: 'completed', summary: 'c v1', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+            }
+            const existingC = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
+            const spineRs = await readFile(join(req.cwd, 'crates/wide/src/spine.rs'), 'utf-8').catch(() => '');
+            if (existingC.includes('LEAF_C_V1')) leafCSawPreservedCandidate = true;
+            if (req.prompt.includes('SPINE_V3') && spineRs.includes('SPINE_V3')) leafCSawAuditorSpineChangelog = true;
+            await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// LEAF_C_V2\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { status: 'completed', summary: 'c v2', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+          }
+          if (req.role === 'resolver') {
+            resolverCalls += 1;
+            if (req.prompt.includes('spine_helper')) {
+              await writeTargetFile(
+                req.cwd,
+                'crates/wide/src/spine.rs',
+                '// SPINE_V2\npub struct Spine;\npub(crate) fn spine_helper() -> i32 { 42 }\n',
+              );
+              return { status: 'completed', summary: 'evolved spine to v2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/spine.rs'] };
+            }
+            await writeTargetFile(
+              req.cwd,
+              'crates/wide/src/spine.rs',
+              '// SPINE_V3\npub struct Spine;\npub(crate) fn spine_helper() -> i32 { 42 }\npub(crate) fn spine_c_helper() -> i32 { 7 }\n',
+            );
+            return { status: 'completed', summary: 'evolved spine to v3', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/spine.rs'] };
+          }
+          if (req.role === 'auditor') {
+            const cRs = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
+            if (req.taskId && req.prompt.includes('crates/wide/src/c.rs') && cRs.includes('LEAF_C_V1') && leafCAuditCalls === 0) {
+              leafCAuditCalls += 1;
+              return {
+                status: 'completed',
+                summary: 'needs spine_c_helper',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/wide/src/c.rs'], checkedSymbols: ['fn_c'] },
+                findings: [{ id: 'aud-c-1', severity: 'major', category: 'parity', filePath: 'crates/wide/src/c.rs', message: 'Use shared spine_c_helper instead of inline constant' }],
+                apiChangeRequest: {
+                  targetUnit: 'wide',
+                  kind: 'additive',
+                  reason: 'Expose spine_c_helper on shared spine',
+                  proposedApi: 'pub(crate) fn spine_c_helper() -> i32',
+                },
+              };
+            }
+            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['fn_a'] }, findings: [] };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('mock-unit-build -p wide')) {
+            const spineRs = await readFile(join(req.cwd, 'crates/wide/src/spine.rs'), 'utf-8').catch(() => '');
+            const aRs = await readFile(join(req.cwd, 'crates/wide/src/a.rs'), 'utf-8').catch(() => '');
+            if (aRs.includes('NEEDS_SPINE_V2') && !spineRs.includes('SPINE_V2')) {
+              return { exitCode: 1, stdout: '', stderr: 'error[E0603]: function `spine_helper` is private', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:wide' });
+    expect(res.status).toBe('completed');
+
+    // Fix 1 assertions: Step A spine prompt contains sorted leaf ownership & visibility/non-collision contract
+    expect(spinePrompt).toContain('Wide-Unit Step B Leaf Ownership & Spine Visibility Contract');
+    expect(spinePrompt).toContain('Package/unit-internal visibility');
+    expect(spinePrompt).toContain('No path collisions with planned leaf files');
+    expect(spinePrompt).toContain('crates/wide/src/a.rs');
+    expect(spinePrompt).toContain('crates/wide/src/b.rs');
+    expect(spinePrompt).toContain('crates/wide/src/c.rs');
+    expect(spinePrompt.indexOf('crates/wide/src/a.rs')).toBeLessThan(spinePrompt.indexOf('crates/wide/src/b.rs'));
+    expect(spinePrompt.indexOf('crates/wide/src/b.rs')).toBeLessThan(spinePrompt.indexOf('crates/wide/src/c.rs'));
+
+    // Fix 2 assertions: implementer + auditor local spine evolution, zero temp-wiring leak, preserved edits, concurrent rebase!
+    expect(leafAPromptPolicyMatched).toBe(true);
+    expect(leafASawPreservedPriorEdit).toBe(true);
+    expect(leafASawSpineChangelog).toBe(true);
+    expect(spineEvoRanWithoutTempWiringLeak).toBe(true);
+    expect(leafCSawPreservedCandidate).toBe(true);
+    expect(leafCSawAuditorSpineChangelog).toBe(true);
+    expect(leafBCalls).toBe(1); // Concurrent sibling leaf rebased via StaleUnitEpochError at $0 LLM cost!
+    expect(resolverCalls).toBe(2);
+
+    const wideCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'wide');
+    expect(wideCert).toBeDefined();
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-spine-evo' });
+    const entries = await gitRepo.readTreeEntries(wideCert!.treeOid);
+    expect(await gitRepo.readBlob(entries.get('crates/wide/src/spine.rs')!.oid)).toContain('SPINE_V3');
+    expect(await gitRepo.readBlob(entries.get('crates/wide/src/a.rs')!.oid)).toContain('LEAF_A_FINAL');
+    expect(await gitRepo.readBlob(entries.get('crates/wide/src/b.rs')!.oid)).toContain('LEAF_B_OK');
+    expect(await gitRepo.readBlob(entries.get('crates/wide/src/c.rs')!.oid)).toContain('LEAF_C_V2');
+  });
 });
