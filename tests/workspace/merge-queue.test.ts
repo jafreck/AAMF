@@ -9,6 +9,7 @@ import {
   OwnershipViolationError,
   PreimageConflictError,
   RunLedger,
+  StaleUnitEpochError,
   UnitLocalMergeQueue,
   WorktreePool,
   computeCacheSeedKey,
@@ -528,6 +529,208 @@ describe('MergeQueue & WorktreePool', () => {
       expect(localQueue.getTip().commitOid).toBe(merged3.commitOid);
       const entries3 = await repo.readTreeEntries(localQueue.getTip().treeOid);
       expect(entries3.has('packages/wide/src/leaf3.ts')).toBe(true);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('supports UnitLocalMergeQueue.rebaseOntoFreshTip (idempotent, fail-closed, path-validated) and StaleUnitEpochError', async () => {
+    const { repo, ledger, pool, init } = await createHarness('unit-local-rebase-epoch');
+    try {
+      // Seed base commit with core@v1 and wide skeleton
+      const seed = await pool.acquire(init.commitOid);
+      await mkdir(join(seed.path, 'packages/core/src'), { recursive: true });
+      await mkdir(join(seed.path, 'packages/wide/src'), { recursive: true });
+      await writeFile(join(seed.path, 'packages/core/src/api.ts'), 'export const v = 1;\n');
+      await writeFile(join(seed.path, 'packages/wide/src/obsolete.ts'), 'export const old = 1;\n');
+      const forkTree = await repo.writeTreeFromDir(seed.path);
+      await seed.release();
+      const basePromo = await repo.promote(ledger, {
+        generation: 0,
+        planHash: 'plan-mq',
+        kind: 'stage',
+        expectedParentCommit: init.commitOid,
+        resultTreeOid: forkTree,
+      });
+
+      // Unit-local spine adds spine.ts and deletes obsolete.ts on top of forkCommit
+      const spineLease = await pool.acquire(basePromo.commitOid);
+      await writeFile(join(spineLease.path, 'packages/wide/src/spine.ts'), 'export const spine = 1;\n');
+      await rm(join(spineLease.path, 'packages/wide/src/obsolete.ts'));
+      const spineTree = await repo.writeTreeFromDir(spineLease.path);
+      await spineLease.release();
+      const spineCommit = await repo.createLocalCheckpointCommit(
+        basePromo.commitOid,
+        spineTree,
+        'aamf: wide spine',
+      );
+
+      const localQueue = new UnitLocalMergeQueue({
+        gitRepo: repo,
+        unitId: 'wide',
+        unitTargetPath: 'packages/wide',
+        initialCommit: spineCommit,
+        initialTreeOid: spineTree,
+        initialForkCommit: basePromo.commitOid,
+        initialForkTreeOid: forkTree,
+      });
+      expect(localQueue.getTip()).toEqual({
+        commitOid: spineCommit,
+        treeOid: spineTree,
+        forkCommit: basePromo.commitOid,
+        forkTreeOid: forkTree,
+        epoch: 0,
+      });
+
+      // Prepare a leaf delta against epoch 0 BEFORE upstream evolves
+      const leafLease = await pool.acquire(basePromo.commitOid);
+      await repo.materializeTreeToDir(spineTree, leafLease.path);
+      await writeFile(join(leafLease.path, 'packages/wide/src/leaf_b.ts'), 'export const b = 1;\n');
+      const leafBTree = await repo.writeTreeFromDir(leafLease.path);
+      await leafLease.release();
+
+      // Upstream core evolves to v2 on integration
+      const coreLease = await pool.acquire(basePromo.commitOid);
+      await writeFile(join(coreLease.path, 'packages/core/src/api.ts'), 'export const v = 2;\n');
+      const coreV2Tree = await repo.writeTreeFromDir(coreLease.path);
+      await coreLease.release();
+      const coreV2 = await repo.promote(ledger, {
+        generation: 0,
+        planHash: 'plan-mq',
+        kind: 'api-evolution',
+        unitId: 'core',
+        expectedParentCommit: basePromo.commitOid,
+        resultTreeOid: coreV2Tree,
+      });
+
+      // 1. Idempotent no-op when newBaseCommit === forkCommit
+      let hookCalled = false;
+      const noop = await localQueue.rebaseOntoFreshTip({
+        newBaseCommit: basePromo.commitOid,
+        newBaseTreeOid: forkTree,
+        onRebased: async () => {
+          hookCalled = true;
+        },
+      });
+      expect(noop.changed).toBe(false);
+      expect(noop.epoch).toBe(0);
+      expect(hookCalled).toBe(false);
+
+      // 2. Fail-closed when onRebased throws -> queue state untouched
+      const tipBeforeFail = localQueue.getTip();
+      await expect(
+        localQueue.rebaseOntoFreshTip({
+          newBaseCommit: coreV2.commitOid,
+          newBaseTreeOid: coreV2.treeOid,
+          onRebased: async () => {
+            throw new Error('repair failed');
+          },
+        }),
+      ).rejects.toThrow('repair failed');
+      expect(localQueue.getTip()).toEqual(tipBeforeFail);
+
+      // 3. Rejects onRebased treeOid with out-of-unit edit or symlink -> queue state untouched
+      const badLease = await pool.acquire(coreV2.commitOid);
+      await writeFile(join(badLease.path, 'packages/core/src/api.ts'), 'export const v = 999;\n');
+      const badOutOfUnitTree = await repo.writeTreeFromDir(badLease.path);
+      await badLease.release();
+      await expect(
+        localQueue.rebaseOntoFreshTip({
+          newBaseCommit: coreV2.commitOid,
+          newBaseTreeOid: coreV2.treeOid,
+          onRebased: async () => ({ treeOid: badOutOfUnitTree }),
+        }),
+      ).rejects.toThrow(OwnershipViolationError);
+      expect(localQueue.getTip()).toEqual(tipBeforeFail);
+
+      const symLease = await pool.acquire(coreV2.commitOid);
+      await symlink('spine.ts', join(symLease.path, 'packages/wide/src/bad_link.ts'));
+      const symTree = await repo.writeTreeFromDir(symLease.path);
+      await symLease.release();
+      await expect(
+        localQueue.rebaseOntoFreshTip({
+          newBaseCommit: coreV2.commitOid,
+          newBaseTreeOid: coreV2.treeOid,
+          onRebased: async () => ({ treeOid: symTree }),
+        }),
+      ).rejects.toThrow(OwnershipViolationError);
+      expect(localQueue.getTip()).toEqual(tipBeforeFail);
+
+      // 4. Valid rebaseOntoFreshTip with in-unit repair tree + custom commit advances fork & epoch
+      const rebased = await localQueue.rebaseOntoFreshTip({
+        newBaseCommit: coreV2.commitOid,
+        newBaseTreeOid: coreV2.treeOid,
+        onRebased: async ({ rebasedTreeOid }) => {
+          const repairLease = await pool.acquire(coreV2.commitOid);
+          try {
+            await repo.materializeTreeToDir(rebasedTreeOid, repairLease.path);
+            await writeFile(join(repairLease.path, 'packages/wide/src/spine.ts'), 'export const spine = 2;\n');
+            const repairedTree = await repo.writeTreeFromDir(repairLease.path);
+            const customCommit = await repo.createLocalCheckpointCommit(
+              coreV2.commitOid,
+              repairedTree,
+              'aamf: wide rebased+repaired',
+            );
+            return { treeOid: repairedTree, commitOid: customCommit };
+          } finally {
+            await repairLease.release();
+          }
+        },
+      });
+      expect(rebased.changed).toBe(true);
+      expect(rebased.epoch).toBe(1);
+      expect(rebased.forkCommit).toBe(coreV2.commitOid);
+      expect(rebased.forkTreeOid).toBe(coreV2.treeOid);
+      const rebasedEntries = await repo.readTreeEntries(rebased.treeOid);
+      expect(await repo.readBlob(rebasedEntries.get('packages/core/src/api.ts')!.oid)).toContain('v = 2');
+      expect(await repo.readBlob(rebasedEntries.get('packages/wide/src/spine.ts')!.oid)).toContain('spine = 2');
+      expect(rebasedEntries.has('packages/wide/src/obsolete.ts')).toBe(false);
+
+      // 5. Re-calling rebaseOntoFreshTip on the same newBaseCommit is idempotent
+      const noop2 = await localQueue.rebaseOntoFreshTip({
+        newBaseCommit: coreV2.commitOid,
+        newBaseTreeOid: coreV2.treeOid,
+      });
+      expect(noop2.changed).toBe(false);
+      expect(noop2.epoch).toBe(1);
+
+      // 6. Stale-epoch leaf merge fails with StaleUnitEpochError without mutating state
+      let caught: unknown;
+      try {
+        await localQueue.mergeLeafDelta({
+          taskId: 'wide-leaf-b',
+          baseTreeOid: spineTree,
+          leafTreeOid: leafBTree,
+          ownedPaths: ['packages/wide/src/leaf_b.ts'],
+          expectedEpoch: 0,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(StaleUnitEpochError);
+      const staleErr = caught as StaleUnitEpochError;
+      expect(staleErr.taskId).toBe('wide-leaf-b');
+      expect(staleErr.expectedEpoch).toBe(0);
+      expect(staleErr.actualEpoch).toBe(1);
+      expect(staleErr.currentTip).toEqual(localQueue.getTip());
+
+      // 7. Rebased leaf with matching expectedEpoch: 1 merges cleanly
+      const rebasedLeafLease = await pool.acquire(coreV2.commitOid);
+      await repo.materializeTreeToDir(rebased.treeOid, rebasedLeafLease.path);
+      await writeFile(join(rebasedLeafLease.path, 'packages/wide/src/leaf_b.ts'), 'export const b = 2;\n');
+      const rebasedLeafTree = await repo.writeTreeFromDir(rebasedLeafLease.path);
+      await rebasedLeafLease.release();
+
+      const merged = await localQueue.mergeLeafDelta({
+        taskId: 'wide-leaf-b',
+        baseTreeOid: rebased.treeOid,
+        leafTreeOid: rebasedLeafTree,
+        ownedPaths: ['packages/wide/src/leaf_b.ts'],
+        expectedEpoch: 1,
+      });
+      const finalEntries = await repo.readTreeEntries(merged.treeOid);
+      expect(finalEntries.has('packages/wide/src/leaf_b.ts')).toBe(true);
+      expect(await repo.readBlob(finalEntries.get('packages/core/src/api.ts')!.oid)).toContain('v = 2');
     } finally {
       ledger.close();
     }

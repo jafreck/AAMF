@@ -68,6 +68,37 @@ export class MaxRebaseAttemptsError extends Error {
   }
 }
 
+export interface UnitLocalTip {
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly forkCommit: string;
+  readonly forkTreeOid: string;
+  readonly epoch: number;
+}
+
+export class StaleUnitEpochError extends Error {
+  readonly taskId: string;
+  readonly expectedEpoch: number;
+  readonly actualEpoch: number;
+  readonly currentTip: UnitLocalTip;
+
+  constructor(input: {
+    readonly taskId: string;
+    readonly expectedEpoch: number;
+    readonly actualEpoch: number;
+    readonly currentTip: UnitLocalTip;
+  }) {
+    super(
+      `Stale unit epoch for ${input.taskId}: expected epoch ${input.expectedEpoch}, actual epoch ${input.actualEpoch}`,
+    );
+    this.name = 'StaleUnitEpochError';
+    this.taskId = input.taskId;
+    this.expectedEpoch = input.expectedEpoch;
+    this.actualEpoch = input.actualEpoch;
+    this.currentTip = input.currentTip;
+  }
+}
+
 export interface MergeQueueOptions {
   readonly gitRepo: GitWorkspaceRepo;
   readonly ledger: RunLedger;
@@ -183,16 +214,48 @@ export interface MergeQueueMetrics {
 }
 
 function normalizeRelPath(p: string): string {
-  return posix.normalize(p.replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/$/, '');
+  return posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
 }
 
-function matchesOwnedPath(filePath: string, ownedPattern: string): boolean {
+export function isPathInsidePrefix(filePath: string, prefixPath: string): boolean {
   const file = normalizeRelPath(filePath);
-  const owned = normalizeRelPath(ownedPattern);
+  const owned = normalizeRelPath(prefixPath);
   if (owned === '' || owned === '.') return true;
-  if (file === owned) return true;
-  return file.startsWith(`${owned}/`);
+  return file === owned || file.startsWith(`${owned}/`);
 }
+
+/**
+ * Pure Git tree helper: extract diffs from `fromBaseTree` to `fromTargetTree`
+ * filtered strictly to `allowedPaths`, and overlay those entries onto
+ * `ontoBaseTree` without touching any files outside `allowedPaths`.
+ */
+export async function overlayScopedDelta(
+  gitRepo: GitWorkspaceRepo,
+  fromBaseTree: string,
+  fromTargetTree: string,
+  ontoBaseTree: string,
+  allowedPaths: readonly string[],
+): Promise<string> {
+  const diffs = await gitRepo.diffTrees(fromBaseTree, fromTargetTree);
+  const scopedDiffs = diffs.filter((d) =>
+    allowedPaths.some((p) => isPathInsidePrefix(d.path, p)),
+  );
+  if (scopedDiffs.length === 0) return ontoBaseTree;
+
+  const baseEntries = new Map<string, TreeEntry>(await gitRepo.readTreeEntries(ontoBaseTree));
+  const targetEntries = await gitRepo.readTreeEntries(fromTargetTree);
+
+  for (const d of scopedDiffs) {
+    if (d.status === 'D') {
+      baseEntries.delete(d.path);
+    } else {
+      baseEntries.set(d.path, targetEntries.get(d.path) ?? { mode: d.newMode, oid: d.newOid });
+    }
+  }
+  return gitRepo.buildTreeFromEntries(baseEntries);
+}
+
+const matchesOwnedPath = isPathInsidePrefix;
 
 function isProtectedRootManifest(filePath: string, pack?: LanguagePack): boolean {
   if (!pack) return false;
@@ -238,8 +301,11 @@ export class UnitLocalMergeQueue {
   private readonly unitId: string;
   private readonly unitTargetPath: string;
   private readonly lock = pLimit(1);
+  private forkCommit: string;
+  private forkTreeOid: string;
   private currentCommit: string;
   private currentTreeOid: string;
+  private rebaseEpoch = 0;
 
   constructor(options: {
     readonly gitRepo: GitWorkspaceRepo;
@@ -247,21 +313,110 @@ export class UnitLocalMergeQueue {
     readonly unitTargetPath: string;
     readonly initialCommit: string;
     readonly initialTreeOid: string;
+    readonly initialForkCommit?: string;
+    readonly initialForkTreeOid?: string;
   }) {
     this.gitRepo = options.gitRepo;
     this.unitId = options.unitId;
     this.unitTargetPath = options.unitTargetPath;
     this.currentCommit = options.initialCommit;
     this.currentTreeOid = options.initialTreeOid;
+    this.forkCommit = options.initialForkCommit ?? options.initialCommit;
+    this.forkTreeOid = options.initialForkTreeOid ?? options.initialTreeOid;
   }
 
-  getTip(): { readonly commitOid: string; readonly treeOid: string } {
-    return { commitOid: this.currentCommit, treeOid: this.currentTreeOid };
+  getTip(): UnitLocalTip {
+    return {
+      commitOid: this.currentCommit,
+      treeOid: this.currentTreeOid,
+      forkCommit: this.forkCommit,
+      forkTreeOid: this.forkTreeOid,
+      epoch: this.rebaseEpoch,
+    };
+  }
+
+  /**
+   * Rebase the entire unit's accumulated delta (`forkTreeOid -> currentTreeOid`)
+   * strictly inside `unitTargetPath` onto a fresh integration tip under the
+   * serialization lock, advancing `forkCommit`, `forkTreeOid`, and `epoch`.
+   * Fails closed (leaves queue state untouched) if `onRebased` throws or returns
+   * edits outside `unitTargetPath` or containing symlinks.
+   */
+  async rebaseOntoFreshTip(input: {
+    readonly newBaseCommit: string;
+    readonly newBaseTreeOid: string;
+    readonly onRebased?: (ctx: {
+      readonly prevForkCommit: string;
+      readonly prevForkTreeOid: string;
+      readonly newBaseCommit: string;
+      readonly newBaseTreeOid: string;
+      readonly rebasedTreeOid: string;
+    }) => Promise<{ readonly treeOid?: string; readonly commitOid?: string } | void>;
+  }): Promise<UnitLocalTip & { readonly changed: boolean }> {
+    return this.lock(async () => {
+      if (input.newBaseCommit === this.forkCommit) {
+        return { ...this.getTip(), changed: false };
+      }
+
+      const rebasedTreeOid = await overlayScopedDelta(
+        this.gitRepo,
+        this.forkTreeOid,
+        this.currentTreeOid,
+        input.newBaseTreeOid,
+        [this.unitTargetPath],
+      );
+      const hookRes = await input.onRebased?.({
+        prevForkCommit: this.forkCommit,
+        prevForkTreeOid: this.forkTreeOid,
+        newBaseCommit: input.newBaseCommit,
+        newBaseTreeOid: input.newBaseTreeOid,
+        rebasedTreeOid,
+      });
+
+      const finalTreeOid = hookRes?.treeOid ?? rebasedTreeOid;
+      if (finalTreeOid !== rebasedTreeOid) {
+        const hookDiffs = await this.gitRepo.diffTrees(rebasedTreeOid, finalTreeOid);
+        for (const d of hookDiffs) {
+          if (d.newMode === '120000' || d.oldMode === '120000') {
+            throw new OwnershipViolationError(
+              this.unitId,
+              [d.path],
+              'symlinks are prohibited in rebase hook deltas',
+            );
+          }
+          if (!matchesOwnedPath(d.path, this.unitTargetPath)) {
+            throw new OwnershipViolationError(
+              this.unitId,
+              [d.path],
+              `outside unit targetPath "${this.unitTargetPath}"`,
+            );
+          }
+        }
+      }
+
+      const finalCommitOid =
+        hookRes?.commitOid
+        ?? (await this.gitRepo.createLocalCheckpointCommit(
+          input.newBaseCommit,
+          finalTreeOid,
+          `aamf: unit ${this.unitId} rebase onto ${input.newBaseCommit.slice(0, 8)}`,
+        ));
+
+      this.forkCommit = input.newBaseCommit;
+      this.forkTreeOid = input.newBaseTreeOid;
+      this.currentTreeOid = finalTreeOid;
+      this.currentCommit = finalCommitOid;
+      this.rebaseEpoch += 1;
+
+      return { ...this.getTip(), changed: true };
+    });
   }
 
   /**
    * Compose a leaf sub-branch's delta relative to `baseTreeOid` onto the unit's
    * local tip atomically (fast CAS lock only — verification runs outside).
+   * When `expectedEpoch` is provided and differs from the queue's current rebase
+   * epoch, throws `StaleUnitEpochError` before mutating any state.
    * When `onBeforeAdvance` is supplied, it runs inside the serialization lock
    * before advancing the tip and may return the durable checkpoint commit OID.
    */
@@ -270,6 +425,7 @@ export class UnitLocalMergeQueue {
     readonly baseTreeOid: string;
     readonly leafTreeOid: string;
     readonly ownedPaths: readonly string[];
+    readonly expectedEpoch?: number;
     readonly onBeforeAdvance?: (ctx: {
       readonly prevCommitOid: string;
       readonly nextTreeOid: string;
@@ -290,6 +446,15 @@ export class UnitLocalMergeQueue {
     }
 
     return this.lock(async () => {
+      if (input.expectedEpoch !== undefined && input.expectedEpoch !== this.rebaseEpoch) {
+        throw new StaleUnitEpochError({
+          taskId: input.taskId,
+          expectedEpoch: input.expectedEpoch,
+          actualEpoch: this.rebaseEpoch,
+          currentTip: this.getTip(),
+        });
+      }
+
       const tipEntries = await this.gitRepo.readTreeEntries(this.currentTreeOid);
       const nextEntries = new Map<string, TreeEntry>(tipEntries);
       for (const d of diffs) {
