@@ -484,7 +484,17 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       sourceIndexService,
     });
 
-    const res = await runtime.run();
+    const visualizerUrls: string[] = [];
+    const res = await runtime.run({
+      visualize: true,
+      visualizePort: 0,
+      onVisualizerStarted: (url) => visualizerUrls.push(url),
+    });
+    expect(visualizerUrls).toHaveLength(1);
+    expect(visualizerUrls[0]).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    const progressHtml = await readFile(join(stateDir, 'progress.html'), 'utf-8');
+    expect(progressHtml).toContain('e2e-full');
+    expect(progressHtml).toContain('State Legend');
     expect(res.status).toBe('completed');
     expect(architectCalls).toBe(2);
     expect(res.stage1?.repairRounds).toBe(1);

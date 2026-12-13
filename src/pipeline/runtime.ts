@@ -29,7 +29,10 @@ import {
 } from '../agents/index.js';
 import { applyOfflineVerifyFlag, resolveTargetLanguagePack } from '../languages/registry.js';
 import { Logger } from '../logging/logger.js';
-import { ProgressReporter } from '../observability/progress.js';
+import {
+  MigrationVisualizerServer,
+  ProgressReporter,
+} from '../observability/index.js';
 import type {
   AuthoredDelta,
   FrozenPlan,
@@ -118,13 +121,20 @@ export interface AamfRuntimeOptions {
   readonly faultInjector?: FaultInjector;
 }
 
-export interface RunOptions {
+export interface VisualizerRunOptions {
+  readonly visualize?: boolean;
+  readonly visualizePort?: number;
+  readonly visualizeHost?: string;
+  readonly onVisualizerStarted?: (url: string) => void;
+}
+
+export interface RunOptions extends VisualizerRunOptions {
   readonly until?: StopBoundary;
   readonly dryRun?: boolean;
   readonly signal?: AbortSignal;
 }
 
-export interface ResumeOptions {
+export interface ResumeOptions extends VisualizerRunOptions {
   readonly fromSafePoint?: string;
   readonly until?: StopBoundary;
   readonly signal?: AbortSignal;
@@ -294,7 +304,9 @@ export class AamfRuntime {
       freezeExistingBaseline: false,
     });
 
+    let visualizer: MigrationVisualizerServer | undefined;
     try {
+      visualizer = await this.maybeStartVisualizer(resources.ctx.progress, opts);
       const init = await resources.gitRepo.initIntegration({
         planHash: computeSpecPlanHash(this.spec, runId),
         generation: 0,
@@ -336,6 +348,7 @@ export class AamfRuntime {
         stage4: resources.ctx.stage4,
       };
     } finally {
+      await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);
       await locks.release();
     }
@@ -359,7 +372,9 @@ export class AamfRuntime {
       signal: opts.signal,
     });
 
+    let visualizer: MigrationVisualizerServer | undefined;
     try {
+      visualizer = await this.maybeStartVisualizer(resources.ctx.progress, opts);
       if (opts.fromSafePoint) {
         await resources.gitRepo.rewindToSafePoint(
           resources.ledger,
@@ -459,6 +474,7 @@ export class AamfRuntime {
         stage4: resources.ctx.stage4,
       };
     } finally {
+      await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);
       await locks.release();
     }
@@ -1282,6 +1298,7 @@ export class AamfRuntime {
     const progress = new ProgressReporter({
       projectName: spec.projectName,
       runId,
+      maxWorkers: spec.agents.concurrency,
     });
 
     const promptAssembler = new PromptAssembler(spec, {
@@ -1407,6 +1424,25 @@ export class AamfRuntime {
     };
 
     return { gitRepo, ledger, worktreePool, targetIndex, ctx };
+  }
+
+  private async maybeStartVisualizer(
+    reporter: ProgressReporter,
+    opts: VisualizerRunOptions,
+  ): Promise<MigrationVisualizerServer | undefined> {
+    if (!opts.visualize) return undefined;
+    const server = new MigrationVisualizerServer({
+      reporter,
+      stateDir: this.stateDir,
+      projectName: this.spec.projectName,
+      maxWorkers: this.spec.agents.concurrency,
+      host: opts.visualizeHost,
+      port: opts.visualizePort,
+    });
+    const addr = await server.start();
+    this.logger.info(`Migration visualizer live at ${addr.url}`);
+    opts.onVisualizerStarted?.(addr.url);
+    return server;
   }
 
   private async closeResources(resources: {

@@ -14,10 +14,12 @@ import type {
   FrozenPlan,
   InvocationRecord,
   SafePointKind,
+  TaskDifficulty,
 } from '../spec/contracts.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
 import type { RunLedger } from '../workspace/run-ledger.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
+import { renderMigrationVisualizerHtml } from './visualizer-html.js';
 
 export type ProgressLedgerSource = Pick<
   RunLedger,
@@ -33,11 +35,15 @@ const STAGE_LABELS: Readonly<Record<number, string>> = {
 };
 
 export type TaskProgressStatus = 'pending' | 'running' | 'integrated' | 'failed';
-export type UnitProgressStatus = 'pending' | 'in-progress' | 'certified' | 'failed';
+export type UnitProgressStatus = 'pending' | 'in-progress' | 'certified' | 'provisional' | 'failed';
 
 export interface TaskProgressEntry {
   readonly taskId: string;
   readonly unitId: string;
+  readonly name: string;
+  readonly dependsOn: readonly string[];
+  readonly difficulty?: TaskDifficulty;
+  readonly estimatedLines?: number;
   readonly status: TaskProgressStatus;
   readonly lastError?: string;
 }
@@ -45,6 +51,8 @@ export interface TaskProgressEntry {
 export interface UnitProgressEntry {
   readonly unitId: string;
   readonly name: string;
+  readonly targetPath?: string;
+  readonly dependsOn: readonly string[];
   readonly status: UnitProgressStatus;
   readonly totalTasks: number;
   readonly completedTasks: number;
@@ -65,12 +73,14 @@ export interface ProgressSnapshot {
   readonly updatedAt: string;
   readonly wallTimeMs: number;
   readonly activeWorkers: number;
+  readonly maxWorkers?: number;
   readonly tasksTotal: number;
   readonly tasksCompleted: number;
   readonly tasksFailed: number;
   readonly tasksRunning: number;
   readonly unitsTotal: number;
   readonly unitsCertified: number;
+  readonly unitsProvisional: number;
   readonly effectiveParallelWidth: number;
   readonly serializationRatio: number;
   readonly invocations: number;
@@ -87,11 +97,30 @@ export interface ProgressSnapshot {
   readonly tasks: readonly TaskProgressEntry[];
 }
 
+export type ProgressSnapshotListener = (snapshot: ProgressSnapshot) => void;
+
 export interface ProgressReporterOptions {
   readonly projectName: string;
   readonly runId: string;
+  readonly maxWorkers?: number;
   readonly now?: () => number;
   readonly startedAt?: string | number;
+}
+
+interface InternalTaskState {
+  readonly unitId: string;
+  readonly name: string;
+  readonly dependsOn: readonly string[];
+  readonly difficulty?: TaskDifficulty;
+  readonly estimatedLines?: number;
+  readonly status: TaskProgressStatus;
+  readonly lastError?: string;
+}
+
+interface InternalUnitMeta {
+  readonly name: string;
+  readonly targetPath?: string;
+  readonly dependsOn: readonly string[];
 }
 
 function round(value: number, decimals = 4): number {
@@ -102,6 +131,7 @@ function round(value: number, decimals = 4): number {
 export class ProgressReporter {
   private readonly projectName: string;
   private readonly runId: string;
+  private readonly maxWorkers?: number;
   private readonly nowFn: () => number;
   private startedAtMs: number;
   private startedAtIso: string;
@@ -122,14 +152,16 @@ export class ProgressReporter {
   private rebaseRetries = 0;
   private discardedCandidates = 0;
 
-  private readonly unitNames = new Map<string, string>();
+  private readonly unitMeta = new Map<string, InternalUnitMeta>();
   private readonly unitStatuses = new Map<string, UnitProgressStatus>();
-  private readonly taskStatuses = new Map<string, { unitId: string; status: TaskProgressStatus; lastError?: string }>();
+  private readonly taskStatuses = new Map<string, InternalTaskState>();
   private readonly safePoints: SafePointSummary[] = [];
+  private readonly listeners = new Set<ProgressSnapshotListener>();
 
   constructor(options: ProgressReporterOptions) {
     this.projectName = options.projectName;
     this.runId = options.runId;
+    this.maxWorkers = options.maxWorkers;
     this.nowFn = options.now ?? (() => Date.now());
     this.startedAtMs = this.nowFn();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
@@ -181,19 +213,26 @@ export class ProgressReporter {
 
     this.activeWorkers = 0;
     for (const unit of ledger.listUnits()) {
-      if (!this.unitNames.has(unit.unitId)) {
-        this.unitNames.set(unit.unitId, unit.packageName ?? unit.unitId);
+      if (!this.unitMeta.has(unit.unitId)) {
+        this.unitMeta.set(unit.unitId, {
+          name: unit.packageName ?? unit.unitId,
+          targetPath: unit.targetPath,
+          dependsOn: [],
+        });
       }
       const status: UnitProgressStatus =
-        unit.status === 'certified' || unit.status === 'provisional'
-          ? 'certified'
-          : unit.status === 'blocked' || unit.status === 'failed'
-            ? 'failed'
-            : 'pending';
+        unit.status === 'provisional' || unit.cert?.status === 'provisional'
+          ? 'provisional'
+          : unit.status === 'certified' || unit.cert?.status === 'certified'
+            ? 'certified'
+            : unit.status === 'blocked' || unit.status === 'failed'
+              ? 'failed'
+              : 'pending';
       this.unitStatuses.set(unit.unitId, status);
     }
 
     for (const task of ledger.listTasks()) {
+      const prev = this.taskStatuses.get(task.taskId);
       const status: TaskProgressStatus =
         task.status === 'integrated'
           ? 'integrated'
@@ -202,7 +241,12 @@ export class ProgressReporter {
             : 'pending';
       this.taskStatuses.set(task.taskId, {
         unitId: task.unitId,
+        name: prev?.name ?? task.taskId,
+        dependsOn: prev?.dependsOn ?? [...task.dependsOn],
+        ...(prev?.difficulty !== undefined ? { difficulty: prev.difficulty } : {}),
+        ...(prev?.estimatedLines !== undefined ? { estimatedLines: prev.estimatedLines } : {}),
         status,
+        ...(prev?.lastError !== undefined && status === 'failed' ? { lastError: prev.lastError } : {}),
       });
       if (status === 'integrated' && this.unitStatuses.get(task.unitId) === 'pending') {
         this.unitStatuses.set(task.unitId, 'in-progress');
@@ -231,18 +275,42 @@ export class ProgressReporter {
     }
   }
 
+  /**
+   * Subscribe to live `ProgressSnapshot` updates emitted whenever stage, plan,
+   * task, unit, invocation, merge, or safe-point state changes.
+   */
+  subscribe(listener: ProgressSnapshotListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(): void {
+    if (this.listeners.size === 0) return;
+    const snapshot = this.getSnapshot();
+    for (const listener of this.listeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Never allow observability listeners to interrupt migration execution
+      }
+    }
+  }
+
   setStage(stage: number, label: string): void {
     this.currentStage = stage;
     this.stageLabel = label;
+    this.emit();
   }
 
   setPlanSummary(plan: FrozenPlan): void {
     this.effectiveParallelWidth = plan.effectiveParallelWidth;
     this.serializationRatio = plan.serializationRatio;
     const validUnitIds = new Set(plan.units.map((u) => u.id));
-    for (const id of [...this.unitNames.keys()]) {
+    for (const id of [...this.unitMeta.keys()]) {
       if (!validUnitIds.has(id)) {
-        this.unitNames.delete(id);
+        this.unitMeta.delete(id);
         this.unitStatuses.delete(id);
       }
     }
@@ -253,29 +321,54 @@ export class ProgressReporter {
       }
     }
     for (const unit of plan.units) {
-      this.unitNames.set(unit.id, unit.name);
+      this.unitMeta.set(unit.id, {
+        name: unit.name,
+        targetPath: unit.targetPath,
+        dependsOn: [...unit.dependsOn],
+      });
       if (!this.unitStatuses.has(unit.id)) {
         this.unitStatuses.set(unit.id, 'pending');
       }
     }
     for (const task of plan.tasks) {
       const existing = this.taskStatuses.get(task.id);
-      if (!existing || existing.unitId !== task.unitId) {
-        this.taskStatuses.set(task.id, { unitId: task.unitId, status: 'pending' });
-      }
+      const status: TaskProgressStatus =
+        existing && existing.unitId === task.unitId ? existing.status : 'pending';
+      const lastError =
+        existing && existing.unitId === task.unitId ? existing.lastError : undefined;
+      this.taskStatuses.set(task.id, {
+        unitId: task.unitId,
+        name: task.name,
+        dependsOn: [...task.dependsOn],
+        difficulty: task.difficulty,
+        estimatedLines: task.estimatedLines,
+        status,
+        ...(lastError !== undefined ? { lastError } : {}),
+      });
     }
+    this.emit();
   }
 
   setActiveWorkers(count: number): void {
     this.activeWorkers = Math.max(0, count);
+    this.emit();
   }
 
   onTaskStarted(taskId: string, unitId: string): void {
-    this.taskStatuses.set(taskId, { unitId, status: 'running' });
+    const prev = this.taskStatuses.get(taskId);
+    this.taskStatuses.set(taskId, {
+      unitId,
+      name: prev?.name ?? taskId,
+      dependsOn: prev?.dependsOn ?? [],
+      ...(prev?.difficulty !== undefined ? { difficulty: prev.difficulty } : {}),
+      ...(prev?.estimatedLines !== undefined ? { estimatedLines: prev.estimatedLines } : {}),
+      status: 'running',
+    });
     if (this.unitStatuses.get(unitId) === 'pending') {
       this.unitStatuses.set(unitId, 'in-progress');
     }
     this.activeWorkers += 1;
+    this.emit();
   }
 
   onTaskCompleted(taskId: string, unitId: string): void {
@@ -283,10 +376,18 @@ export class ProgressReporter {
     if (prev?.status === 'running' && this.activeWorkers > 0) {
       this.activeWorkers -= 1;
     }
-    this.taskStatuses.set(taskId, { unitId, status: 'integrated' });
+    this.taskStatuses.set(taskId, {
+      unitId,
+      name: prev?.name ?? taskId,
+      dependsOn: prev?.dependsOn ?? [],
+      ...(prev?.difficulty !== undefined ? { difficulty: prev.difficulty } : {}),
+      ...(prev?.estimatedLines !== undefined ? { estimatedLines: prev.estimatedLines } : {}),
+      status: 'integrated',
+    });
     if (this.unitStatuses.get(unitId) === 'pending') {
       this.unitStatuses.set(unitId, 'in-progress');
     }
+    this.emit();
   }
 
   onTaskFailed(taskId: string, unitId: string, reason: string): void {
@@ -294,15 +395,26 @@ export class ProgressReporter {
     if (prev?.status === 'running' && this.activeWorkers > 0) {
       this.activeWorkers -= 1;
     }
-    this.taskStatuses.set(taskId, { unitId, status: 'failed', lastError: reason });
+    this.taskStatuses.set(taskId, {
+      unitId,
+      name: prev?.name ?? taskId,
+      dependsOn: prev?.dependsOn ?? [],
+      ...(prev?.difficulty !== undefined ? { difficulty: prev.difficulty } : {}),
+      ...(prev?.estimatedLines !== undefined ? { estimatedLines: prev.estimatedLines } : {}),
+      status: 'failed',
+      lastError: reason,
+    });
+    this.emit();
   }
 
-  onUnitCertified(unitId: string): void {
-    this.unitStatuses.set(unitId, 'certified');
+  onUnitCertified(unitId: string, status: 'certified' | 'provisional' = 'certified'): void {
+    this.unitStatuses.set(unitId, status);
+    this.emit();
   }
 
   onUnitFailed(unitId: string): void {
     this.unitStatuses.set(unitId, 'failed');
+    this.emit();
   }
 
   onSafePointRecorded(name: string, kind: SafePointKind, recordedAt?: string): void {
@@ -314,6 +426,7 @@ export class ProgressReporter {
     } else {
       this.safePoints.push(entry);
     }
+    this.emit();
   }
 
   recordInvocation(record: Pick<InvocationRecord, 'inputTokens' | 'cachedTokens' | 'outputTokens' | 'costUsd'>): void {
@@ -322,12 +435,14 @@ export class ProgressReporter {
     this.cachedTokens += record.cachedTokens;
     this.outputTokens += record.outputTokens;
     this.costUsd += record.costUsd;
+    this.emit();
   }
 
   updateMergeMetrics(metrics: Pick<MergeQueueMetrics, 'mergeQueueWaitMs' | 'rebaseRetries' | 'discardedCandidates'>): void {
     this.mergeQueueWaitMs = metrics.mergeQueueWaitMs;
     this.rebaseRetries = metrics.rebaseRetries;
     this.discardedCandidates = metrics.discardedCandidates;
+    this.emit();
   }
 
   getSnapshot(): ProgressSnapshot {
@@ -344,6 +459,10 @@ export class ProgressReporter {
       tasks.push({
         taskId,
         unitId: entry.unitId,
+        name: entry.name,
+        dependsOn: [...entry.dependsOn],
+        ...(entry.difficulty !== undefined ? { difficulty: entry.difficulty } : {}),
+        ...(entry.estimatedLines !== undefined ? { estimatedLines: entry.estimatedLines } : {}),
         status: entry.status,
         ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
       });
@@ -360,11 +479,16 @@ export class ProgressReporter {
 
     const units: UnitProgressEntry[] = [];
     let unitsCertified = 0;
+    let unitsProvisional = 0;
     for (const [unitId, status] of [...this.unitStatuses.entries()].sort(([a], [b]) => a.localeCompare(b))) {
       if (status === 'certified') unitsCertified += 1;
+      else if (status === 'provisional') unitsProvisional += 1;
+      const meta = this.unitMeta.get(unitId);
       units.push({
         unitId,
-        name: this.unitNames.get(unitId) ?? unitId,
+        name: meta?.name ?? unitId,
+        ...(meta?.targetPath !== undefined ? { targetPath: meta.targetPath } : {}),
+        dependsOn: [...(meta?.dependsOn ?? [])],
         status,
         totalTasks: unitTaskTotals.get(unitId) ?? 0,
         completedTasks: unitTaskDone.get(unitId) ?? 0,
@@ -382,12 +506,14 @@ export class ProgressReporter {
       updatedAt: new Date(nowMs).toISOString(),
       wallTimeMs: Math.max(0, nowMs - this.startedAtMs),
       activeWorkers: this.activeWorkers,
+      ...(this.maxWorkers !== undefined ? { maxWorkers: this.maxWorkers } : {}),
       tasksTotal: tasks.length,
       tasksCompleted,
       tasksFailed,
       tasksRunning,
       unitsTotal: units.length,
       unitsCertified,
+      unitsProvisional,
       effectiveParallelWidth: this.effectiveParallelWidth,
       serializationRatio: this.serializationRatio,
       invocations: this.invocations,
@@ -455,18 +581,35 @@ export class ProgressReporter {
       lines.push('');
     }
 
+    if (s.tasks.length > 0) {
+      lines.push('## Tasks', '', '| Task | Unit | Status | Depends On |', '|------|------|--------|------------|');
+      for (const t of s.tasks) {
+        const deps = t.dependsOn.length > 0 ? t.dependsOn.map((d) => `\`${d}\``).join(', ') : '—';
+        lines.push(`| \`${t.taskId}\` | \`${t.unitId}\` | ${t.status} | ${deps} |`);
+      }
+      lines.push('');
+    }
+
+    lines.push('Interactive visualization: [`progress.html`](./progress.html)', '');
+
     return lines.join('\n');
   }
 
-  async writeSnapshot(stateDir: string): Promise<{ readonly markdownPath: string; readonly jsonPath: string }> {
+  async writeSnapshot(stateDir: string): Promise<{
+    readonly markdownPath: string;
+    readonly jsonPath: string;
+    readonly htmlPath: string;
+  }> {
     await ensureDir(stateDir);
     const snapshot = this.getSnapshot();
     const jsonPath = join(stateDir, 'progress.json');
     const markdownPath = join(stateDir, 'progress.md');
+    const htmlPath = join(stateDir, 'progress.html');
     await Promise.all([
       writeJson(jsonPath, snapshot),
       atomicWrite(markdownPath, this.renderMarkdown()),
+      atomicWrite(htmlPath, renderMigrationVisualizerHtml(snapshot)),
     ]);
-    return { markdownPath, jsonPath };
+    return { markdownPath, jsonPath, htmlPath };
   }
 }
