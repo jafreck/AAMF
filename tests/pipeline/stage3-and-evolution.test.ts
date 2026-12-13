@@ -3094,6 +3094,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     let spinePrompt = '';
     let leafAPromptPolicyMatched = false;
+    let resolverSawUnmergedLeafGuidance = false;
     let leafASawPreservedPriorEdit = false;
     let leafASawSpineChangelog = false;
     let leafCSawPreservedCandidate = false;
@@ -3160,7 +3161,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             if (req.prompt.includes('src/a.c')) {
               leafACalls += 1;
               if (leafACalls === 1) {
-                if (req.prompt.includes('targetUnit: "wide"')) leafAPromptPolicyMatched = true;
+                if (
+                  req.prompt.includes('targetUnit: "wide"')
+                  && req.prompt.includes('NEVER ask the spine to import, register, or wire your own unmerged leaf files')
+                ) {
+                  leafAPromptPolicyMatched = true;
+                }
                 leavesStarted += 1;
                 if (leavesStarted === 3) releaseLeavesStarted();
                 await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
@@ -3224,6 +3230,9 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           }
           if (req.role === 'resolver') {
             resolverCalls += 1;
+            if (req.prompt.includes('unmerged files are intentionally absent')) {
+              resolverSawUnmergedLeafGuidance = true;
+            }
             if (req.prompt.includes('spine_helper')) {
               await writeTargetFile(
                 req.cwd,
@@ -3290,6 +3299,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     // Fix 2 assertions: implementer + auditor local spine evolution, zero temp-wiring leak, preserved edits, concurrent rebase!
     expect(leafAPromptPolicyMatched).toBe(true);
+    expect(resolverSawUnmergedLeafGuidance).toBe(true);
     expect(leafASawPreservedPriorEdit).toBe(true);
     expect(leafASawSpineChangelog).toBe(true);
     expect(spineEvoRanWithoutTempWiringLeak).toBe(true);
