@@ -2079,6 +2079,70 @@ async function runReferenceCapture(opts) {
   }
 }
 
+function deriveTclFamilyPrefix(testName) {
+  const stem = testName.replace(/\.test$/i, '').toLowerCase();
+  const firstToken = stem.split(/[_-]+/)[0] || stem;
+  const versioned = /^([a-z]{2,}\d+)[a-z]/.exec(firstToken);
+  if (versioned) return versioned[1];
+  const stripped = firstToken.replace(/\d+$/, '');
+  return stripped.length >= 2 ? stripped : firstToken;
+}
+
+function formatGroupedTclFailures(tclFailures, scriptPath) {
+  const MAX_GROUPED_CHARS = 24 * 1024;
+  const MAX_FILES_PER_BUCKET = 40;
+  const lines = [`  Grouped failing Tcl test files (${tclFailures.length} total):`];
+  let totalChars = lines[0].length;
+
+  const pushBounded = (line) => {
+    if (totalChars + line.length + 1 > MAX_GROUPED_CHARS) return false;
+    lines.push(line);
+    totalChars += line.length + 1;
+    return true;
+  };
+
+  const formatBucket = (label, files) => {
+    const shown = files.slice(0, MAX_FILES_PER_BUCKET);
+    const extra = files.length > shown.length ? `, ... (+${files.length - shown.length} more)` : '';
+    return `    ${label} (${files.length}): ${shown.join(', ')}${extra}`;
+  };
+
+  const timedOutNames = tclFailures.filter(f => f.timedOut).map(f => f.testName).sort();
+  if (timedOutNames.length > 0) {
+    pushBounded(formatBucket('Timed out', timedOutNames));
+  }
+
+  const byFamily = new Map();
+  for (const f of tclFailures) {
+    const fam = deriveTclFamilyPrefix(f.testName);
+    let list = byFamily.get(fam);
+    if (!list) {
+      list = [];
+      byFamily.set(fam, list);
+    }
+    list.push(f.testName);
+  }
+
+  const sortedFamilies = [...byFamily.entries()].sort(
+    (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
+  );
+
+  let omittedBuckets = 0;
+  for (const [fam, files] of sortedFamilies) {
+    files.sort();
+    if (!pushBounded(formatBucket(`${fam}*`, files))) {
+      omittedBuckets += 1;
+    }
+  }
+  if (omittedBuckets > 0) {
+    lines.push(`    ... (${omittedBuckets} additional family bucket(s) omitted for brevity)`);
+  }
+
+  const sampleTest = tclFailures[0]?.testName || 'select1.test';
+  lines.push(`  Fast single-test repro: node ${scriptPath} --differential --tests ${sampleTest}`);
+  return lines.join('\n');
+}
+
 async function runDifferentialCheck(opts) {
   const baselinePath = join(opts.oracleDir, 'reference-baseline.json');
 
@@ -2167,6 +2231,9 @@ async function runDifferentialCheck(opts) {
       }
       if (tclFailures.length > 25) {
         console.error(`  ... (${tclFailures.length - 25} more failing Tcl test files)`);
+      }
+      if (tclFailures.length > 0) {
+        console.error(formatGroupedTclFailures(tclFailures, fileURLToPath(import.meta.url)));
       }
       if (!rustSltResult.passed) {
         console.error('  [SLT FAIL]\n' + (rustSltResult.stderr || rustSltResult.stdout).split('\n').slice(0, 20).join('\n'));

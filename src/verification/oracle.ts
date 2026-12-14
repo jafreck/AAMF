@@ -59,6 +59,7 @@ export interface VerifyTargetOptions {
   readonly includePolicy?: boolean;
   readonly requireBaselineManifest?: boolean;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly writableRoots?: readonly string[];
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }
@@ -256,6 +257,9 @@ export class OracleRunner {
     const findings: GateFinding[] = [];
     const outputs: Record<string, { exitCode: number; stdout: string; stderr: string }> = {};
     const readableRoots = [resolvedBaseline, resolvedTarget, ...(opts.sourceRoot ? [resolve(opts.sourceRoot)] : [])];
+    const writableRoots = [
+      ...new Set([resolvedTarget, ...(opts.writableRoots ?? []).map((p) => resolve(p))]),
+    ];
 
     for (const item of commands) {
       const cmdEnv = {
@@ -271,7 +275,7 @@ export class OracleRunner {
         shell: true,
         cwd: resolvedTarget,
         profile: 'offline-verify',
-        writableRoots: [resolvedTarget],
+        writableRoots,
         readableRoots: [...readableRoots, ...scriptReads],
         env: cmdEnv,
         timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
