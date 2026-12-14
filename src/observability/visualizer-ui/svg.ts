@@ -143,6 +143,11 @@ function renderUnitGroupSvg(group: UnitGroupBox): string {
   ].join('\n');
 }
 
+function buildLeftAccentPath(height: number): string {
+  const yBot = (height - 1.92).toFixed(2);
+  return `M 5.6 1.92 A 9.2 9.2 0 0 0 0.8 10 V ${height - 10} A 9.2 9.2 0 0 0 5.6 ${yBot} Z`;
+}
+
 function renderNodeCardSvg(opts: {
   readonly id: string;
   readonly unitId: string;
@@ -167,7 +172,7 @@ function renderNodeCardSvg(opts: {
   return [
     `<g class="dag-node${opts.extraClasses ?? ''}" data-node-id="${escapeHtml(opts.id)}" data-unit-id="${escapeHtml(opts.unitId)}" data-state="${opts.state}" transform="translate(${opts.x},${opts.y})" role="button" tabindex="0" aria-label="${escapeHtml(opts.ariaName)} (${style.label})">`,
     `  <rect class="dag-node-bg" x="0" y="0" width="${width}" height="${height}" rx="10" ry="10" fill="${style.fill}" stroke="${style.stroke}" stroke-width="1.6"${opts.dashedStroke ?? ''} />`,
-    `  <rect class="dag-node-accent" x="0" y="0" width="5.5" height="${height}" rx="3" fill="${style.accent}" />`,
+    `  <path class="dag-node-accent" d="${buildLeftAccentPath(height)}" fill="${style.accent}" />`,
     `  <rect class="dag-badge-bg" x="${badgeX}" y="8" width="${badgeWidth}" height="19" rx="9.5" fill="${style.badgeBg}" />`,
     `  <text class="dag-badge-text" x="${badgeTextX}" y="21" text-anchor="middle" font-size="10" font-weight="650" fill="${style.badgeText}">${style.symbol} ${escapeHtml(style.label)}</text>`,
     `  <text class="dag-node-title" x="14" y="22.5" font-size="12" font-weight="650" fill="#f8fafc">${escapeHtml(opts.title)}</text>`,

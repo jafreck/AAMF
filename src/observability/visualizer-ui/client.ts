@@ -650,7 +650,7 @@ export function renderVisualizerClientScript(): string {
           const bx = n.width - 92;
           return '<g class="dag-node' + (animateActive && n.state === 'in-progress' ? ' dag-node-running' : '') + '" data-node-id="' + esc(n.id) + '" data-unit-id="' + esc(n.unitId) + '" data-state="' + n.state + '" transform="translate(' + n.x + ',' + n.y + ')" role="button" tabindex="0">'
             + '<rect class="dag-node-bg" x="0" y="0" width="' + n.width + '" height="' + n.height + '" rx="10" ry="10" fill="' + sty.fill + '" stroke="' + sty.stroke + '" stroke-width="1.6" />'
-            + '<rect class="dag-node-accent" x="0" y="0" width="5.5" height="' + n.height + '" rx="3" fill="' + sty.accent + '" />'
+            + '<path class="dag-node-accent" d="M 5.6 1.92 A 9.2 9.2 0 0 0 0.8 10 V ' + (n.height - 10) + ' A 9.2 9.2 0 0 0 5.6 ' + (n.height - 1.92).toFixed(2) + ' Z" fill="' + sty.accent + '" />'
             + '<rect class="dag-badge-bg" x="' + bx + '" y="8" width="82" height="19" rx="9.5" fill="' + sty.badgeBg + '" />'
             + '<text class="dag-badge-text" x="' + (bx + 41) + '" y="21" text-anchor="middle" font-size="10" font-weight="650" fill="' + sty.badgeText + '">' + sty.symbol + ' ' + esc(sty.label) + '</text>'
             + '<text class="dag-node-title" x="14" y="22.5" font-size="12" font-weight="650" fill="#f8fafc">' + esc(trunc(n.name, 18)) + '</text>'
@@ -676,7 +676,7 @@ export function renderVisualizerClientScript(): string {
           : '<g class="dag-wip-badge"></g>';
         return '<g class="dag-node' + kindCls + pulse + '" data-node-id="' + esc(n.id) + '" data-unit-id="' + esc(n.unitId) + '" data-state="' + n.state + '" transform="translate(' + n.x + ',' + n.y + ')" role="button" tabindex="0">'
           + '<rect class="dag-node-bg" x="0" y="0" width="' + n.width + '" height="' + n.height + '" rx="10" ry="10" fill="' + sty.fill + '" stroke="' + sty.stroke + '" stroke-width="1.6"' + dash + ' />'
-          + '<rect class="dag-node-accent" x="0" y="0" width="5.5" height="' + n.height + '" rx="3" fill="' + sty.accent + '" />'
+          + '<path class="dag-node-accent" d="M 5.6 1.92 A 9.2 9.2 0 0 0 0.8 10 V ' + (n.height - 10) + ' A 9.2 9.2 0 0 0 5.6 ' + (n.height - 1.92).toFixed(2) + ' Z" fill="' + sty.accent + '" />'
           + '<rect class="dag-badge-bg" x="' + bx + '" y="8" width="74" height="19" rx="9.5" fill="' + sty.badgeBg + '" />'
           + '<text class="dag-badge-text" x="' + (bx + 37) + '" y="21" text-anchor="middle" font-size="10" font-weight="650" fill="' + sty.badgeText + '">' + sty.symbol + ' ' + esc(sty.label) + '</text>'
           + '<text class="dag-node-title" x="14" y="22.5" font-size="12" font-weight="650" fill="#f8fafc">' + esc(trunc(label, 20)) + '</text>'
