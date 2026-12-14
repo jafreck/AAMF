@@ -469,6 +469,11 @@ export class MigrationVisualizerServer {
           return t;
         });
 
+        const mergedLifecycle =
+          snapshot.lifecycleTasks || projected.lifecycleTasks
+            ? { ...(projected.lifecycleTasks ?? {}), ...(snapshot.lifecycleTasks ?? {}) }
+            : undefined;
+
         return {
           ...snapshot,
           ...(projected.generation !== undefined ? { generation: projected.generation } : {}),
@@ -488,6 +493,7 @@ export class MigrationVisualizerServer {
           discardedCandidates: Math.max(snapshot.discardedCandidates, projected.discardedCandidates),
           ...(projected.safePoints.length > 0 ? { safePoints: projected.safePoints } : {}),
           tasks: mergedTasks,
+          ...(mergedLifecycle !== undefined ? { lifecycleTasks: mergedLifecycle } : {}),
           ...(projected.unitTelemetry !== undefined ? { unitTelemetry: projected.unitTelemetry } : {}),
           ...(projected.taskTelemetry !== undefined ? { taskTelemetry: projected.taskTelemetry } : {}),
           ...(projected.stage4 !== undefined ? { stage4: projected.stage4 } : {}),

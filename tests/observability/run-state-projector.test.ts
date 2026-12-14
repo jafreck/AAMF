@@ -1482,4 +1482,113 @@ describe('observability/run-state-projector', () => {
     expect(snap?.runStatus).not.toBe('completed');
     expect(snap?.runStatus).toBe('stopped');
   });
+
+  it('projects completed and running wide-unit spine:/integrate: lifecycle statuses without inflating tasksTotal', async () => {
+    const dir = await makeTempDir('lifecycle-status');
+    await mkdir(join(dir, 'plan'), { recursive: true });
+    await writeJson(join(dir, 'plan', 'frozen-plan.json'), {
+      units: [
+        { id: 'wide-u', name: 'Wide Unit', targetPath: 'crates/wide-u', sourceFiles: ['a.c'], dependsOn: [] },
+        { id: 'wide-u2', name: 'Wide Unit 2', targetPath: 'crates/wide-u2', sourceFiles: ['b.c'], dependsOn: [] },
+      ],
+      tasks: [
+        { id: 'w1', unitId: 'wide-u', name: 'W1', dependsOn: [], estimatedLines: 4000, ownedPaths: ['a1.rs'], sourceFiles: ['a.c'], symbolNames: [], acceptanceCriteria: [], description: '' },
+        { id: 'w2', unitId: 'wide-u', name: 'W2', dependsOn: [], estimatedLines: 4000, ownedPaths: ['a2.rs'], sourceFiles: ['a.c'], symbolNames: [], acceptanceCriteria: [], description: '' },
+        { id: 'w3', unitId: 'wide-u', name: 'W3', dependsOn: [], estimatedLines: 4000, ownedPaths: ['a3.rs'], sourceFiles: ['a.c'], symbolNames: [], acceptanceCriteria: [], description: '' },
+        { id: 'w4', unitId: 'wide-u2', name: 'W4', dependsOn: [], estimatedLines: 4000, ownedPaths: ['b1.rs'], sourceFiles: ['b.c'], symbolNames: [], acceptanceCriteria: [], description: '' },
+        { id: 'w5', unitId: 'wide-u2', name: 'W5', dependsOn: [], estimatedLines: 4000, ownedPaths: ['b2.rs'], sourceFiles: ['b.c'], symbolNames: [], acceptanceCriteria: [], description: '' },
+        { id: 'w6', unitId: 'wide-u2', name: 'W6', dependsOn: [], estimatedLines: 4000, ownedPaths: ['b3.rs'], sourceFiles: ['b.c'], symbolNames: [], acceptanceCriteria: [], description: '' },
+      ],
+      effectiveParallelWidth: 3,
+      serializationRatio: 0.2,
+    });
+
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({ runId: 'r-lc', planHash: 'ph', activeCommit: 'c0', status: 'running' });
+      ledger.upsertUnit(0, { unitId: 'wide-u', targetPath: 'crates/wide-u', status: 'in-progress' });
+      ledger.upsertUnit(0, { unitId: 'wide-u2', targetPath: 'crates/wide-u2', status: 'in-progress' });
+      for (const [id, u] of [
+        ['w1', 'wide-u'], ['w2', 'wide-u'], ['w3', 'wide-u'],
+        ['w4', 'wide-u2'], ['w5', 'wide-u2'], ['w6', 'wide-u2'],
+      ] as const) {
+        ledger.upsertTask(0, { taskId: id, unitId: u, ownedPaths: [], dependsOn: [], status: 'pending' });
+        ledger.markTaskWipCompleted(0, id, u, true);
+      }
+      // wide-u finished integrate:wide-u and entered Unit Gate audit (no activity_spans, legacy DB signal)
+      ledger.recordInvocation({
+        id: 'inv-int-1',
+        generation: 0,
+        stage: 3,
+        role: 'implementer',
+        taskId: 'integrate:wide-u',
+        unitId: 'wide-u',
+        model: 'gpt-6.2-sol',
+        attempt: 1,
+        inputTokens: 1000,
+        cachedTokens: 500,
+        outputTokens: 200,
+        costUsd: 0.42,
+        durationMs: 90_000,
+        transportRetries: 0,
+        status: 'ok',
+        createdAt: '2026-12-14T10:10:00.000Z',
+      });
+      ledger.recordInvocation({
+        id: 'inv-unit-aud-1',
+        generation: 0,
+        stage: 3,
+        role: 'auditor',
+        unitId: 'wide-u',
+        model: 'gpt-6.2-sol',
+        attempt: 1,
+        inputTokens: 800,
+        cachedTokens: 400,
+        outputTokens: 100,
+        costUsd: 0.25,
+        durationMs: 45_000,
+        transportRetries: 0,
+        status: 'ok',
+        createdAt: '2026-12-14T10:15:00.000Z',
+      });
+      // wide-u2 has an explicit ok integrate span
+      const spId = ledger.startSpan({
+        generation: 0,
+        stage: 3,
+        kind: 'integrate',
+        unitId: 'wide-u2',
+        taskId: 'integrate:wide-u2',
+        startedAt: '2026-12-14T10:05:00.000Z',
+      });
+      ledger.endSpan(spId, { status: 'ok', endedAt: '2026-12-14T10:08:00.000Z' });
+    } finally {
+      ledger.close();
+    }
+
+    const snap = await projectRunState(dir, {
+      fallbackProjectName: 'lc-proj',
+      now: () => Date.parse('2026-12-14T10:20:00.000Z'),
+    });
+    expect(snap).toBeDefined();
+    expect(snap!.tasksTotal).toBe(6);
+    expect(snap!.lifecycleTasks?.['spine:wide-u']).toBe('integrated');
+    expect(snap!.lifecycleTasks?.['integrate:wide-u']).toBe('integrated');
+    expect(snap!.lifecycleTasks?.['integrate:wide-u2']).toBe('integrated');
+    expect(snap!.taskTelemetry?.['integrate:wide-u']?.costUsd).toBe(0.42);
+    expect(snap!.taskTelemetry?.['integrate:wide-u']?.durationMs).toBe(90_000);
+
+    const { computeUnitScopedTaskGraphLayout, computeTaskGraphLayout } = await import(
+      '../../src/observability/graph-layout.js'
+    );
+    const scoped = await computeUnitScopedTaskGraphLayout(snap!, 'wide-u', {
+      telemetry: { tasks: snap!.taskTelemetry },
+    });
+    const integrateNode = scoped.nodes.find((n) => n.taskId === 'integrate:wide-u');
+    expect(integrateNode?.state).toBe('integrated');
+    expect(integrateNode?.costUsd).toBe(0.42);
+
+    const compound = await computeTaskGraphLayout(snap!);
+    expect(compound.nodes.find((n) => n.taskId === 'integrate:wide-u2')?.state).toBe('integrated');
+    expect(compound.plannedStateCounts.integrated).toBe(6);
+  });
 });

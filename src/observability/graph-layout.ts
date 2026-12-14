@@ -845,6 +845,7 @@ export function augmentWideUnitLifecycleTasks(
   tasks: readonly TaskProgressEntry[],
   units: readonly UnitProgressEntry[],
   unitModes?: ReadonlyMap<string, UnitExecutionModeVisual>,
+  lifecycleStatuses?: Readonly<Record<string, TaskProgressEntry['status']>>,
 ): readonly TaskProgressEntry[] {
   if (units.length === 0 || tasks.length === 0) return tasks;
 
@@ -900,7 +901,7 @@ export function augmentWideUnitLifecycleTasks(
 
     const spineStatus: TaskProgressEntry['status'] = unitDone
       ? 'integrated'
-      : existingSpine?.status ?? (anyLeafStarted ? 'integrated' : 'pending');
+      : lifecycleStatuses?.[spineId] ?? existingSpine?.status ?? (anyLeafStarted ? 'integrated' : 'pending');
 
     result.push(
       buildLifecycleEntry({
@@ -921,6 +922,10 @@ export function augmentWideUnitLifecycleTasks(
     ]);
     integrateDeps.delete(integrateId);
 
+    const integrateStatus: TaskProgressEntry['status'] = unitDone
+      ? 'integrated'
+      : lifecycleStatuses?.[integrateId] ?? existingIntegrate?.status ?? 'pending';
+
     result.push(
       buildLifecycleEntry({
         taskId: integrateId,
@@ -928,7 +933,7 @@ export function augmentWideUnitLifecycleTasks(
         defaultName: 'Final Unit Integration',
         defaultLines: 150,
         dependsOn: [...integrateDeps].sort(cmp),
-        status: unitDone ? 'integrated' : existingIntegrate?.status ?? 'pending',
+        status: integrateStatus,
         existing: existingIntegrate,
       }),
     );
@@ -1718,7 +1723,12 @@ export async function computeTaskGraphLayout(
   const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
   const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
-  const effectiveTasks = augmentWideUnitLifecycleTasks(snapshot.tasks, snapshot.units, unitModes);
+  const effectiveTasks = augmentWideUnitLifecycleTasks(
+    snapshot.tasks,
+    snapshot.units,
+    unitModes,
+    snapshot.lifecycleTasks,
+  );
 
   if (effectiveTasks.length === 0) return createEmptyTaskGraphLayout(cfg);
 
@@ -1818,7 +1828,12 @@ export async function computeUnitScopedTaskGraphLayout(
   const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
   const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
-  const effectiveTasks = augmentWideUnitLifecycleTasks(snapshot.tasks, snapshot.units, unitModes);
+  const effectiveTasks = augmentWideUnitLifecycleTasks(
+    snapshot.tasks,
+    snapshot.units,
+    unitModes,
+    snapshot.lifecycleTasks,
+  );
   const scopedTasks = effectiveTasks.filter((t) => t.unitId === unitId);
 
   if (scopedTasks.length === 0) return createEmptyTaskGraphLayout(cfg);

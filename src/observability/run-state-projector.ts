@@ -1299,7 +1299,7 @@ function buildNodeTelemetry(params: {
   for (const sp of spans) {
     const live = isSpanLive(sp, lockActive, currentGeneration, activeSession);
     const dur = computeSpanDurationMs(sp, live, sessions, nowMs);
-    if (sp.taskId && sp.kind === 'task') {
+    if (sp.taskId && (sp.kind === 'task' || sp.kind === 'spine' || sp.kind === 'integrate')) {
       spanDurationByTask.set(sp.taskId, (spanDurationByTask.get(sp.taskId) ?? 0) + dur);
     }
     if (sp.unitId && sp.kind === 'unit') {
@@ -1326,6 +1326,35 @@ function buildNodeTelemetry(params: {
       invocations: tInvs.length,
       ...(t.wipCompleted ? { wipCompleted: true } : {}),
       ...(ownedPaths && ownedPaths.length > 0 ? { ownedPaths } : {}),
+    };
+  }
+
+  // Also emit telemetry for synthetic wide-unit lifecycle nodes (spine:<unit>, integrate:<unit>)
+  const lifecycleTaskIds = new Set<string>();
+  for (const key of invByTask.keys()) {
+    if (isSyntheticLifecycleTaskId(key)) lifecycleTaskIds.add(key);
+  }
+  for (const key of spanDurationByTask.keys()) {
+    if (isSyntheticLifecycleTaskId(key)) lifecycleTaskIds.add(key);
+  }
+  for (const key of attemptsByTask.keys()) {
+    if (isSyntheticLifecycleTaskId(key)) lifecycleTaskIds.add(key);
+  }
+  for (const lcId of lifecycleTaskIds) {
+    const tInvs = invByTask.get(lcId) ?? [];
+    const computeMs = tInvs.reduce((s, i) => s + Math.max(0, i.durationMs), 0);
+    const costUsd = roundNum(tInvs.reduce((s, i) => s + Math.max(0, i.costUsd), 0), 6);
+    const maxInvAttempt = tInvs.reduce((m, i) => Math.max(m, i.attempt), 0);
+    const attemptCount = Math.max(attemptsByTask.get(lcId) ?? 0, maxInvAttempt);
+    const taskGateMs = gateMsByScope.get(lcId) ?? 0;
+    const spanDur = spanDurationByTask.get(lcId);
+    const durationMs = spanDur !== undefined && spanDur > 0 ? Math.round(spanDur) : Math.round(computeMs + taskGateMs);
+    taskTelemetry[lcId] = {
+      durationMs,
+      computeMs: Math.round(computeMs),
+      costUsd,
+      attempts: attemptCount,
+      invocations: tInvs.length,
     };
   }
 
@@ -1420,6 +1449,175 @@ function deriveUnitActivePhase(
   const liveImpls = liveUnitAgents.filter((a) => a.role === 'implementer' || a.taskId !== undefined);
   if (liveImpls.length > 0) return `Implementing ${liveImpls.length}`;
   return undefined;
+}
+
+function projectLifecycleTaskStatuses(params: {
+  readonly units: readonly UnitProgressEntry[];
+  readonly tasks: readonly TaskProgressEntry[];
+  readonly activeAgents: readonly ActiveAgentSummary[];
+  readonly liveSpans: readonly ActivitySpanRow[];
+  readonly spans: readonly ActivitySpanRow[];
+  readonly gates: readonly GateResultRow[];
+  readonly invocations: readonly InvocationLedgerRow[];
+  readonly progressJson?: ProgressSnapshot;
+  readonly canSupplementProgress: boolean;
+  readonly canTrustProgressRunning: boolean;
+  readonly currentGeneration: number;
+}): Readonly<Record<string, TaskProgressStatus>> | undefined {
+  const {
+    units,
+    tasks,
+    activeAgents,
+    liveSpans,
+    spans,
+    gates,
+    invocations,
+    progressJson,
+    canSupplementProgress,
+    canTrustProgressRunning,
+    currentGeneration,
+  } = params;
+
+  const result: Record<string, TaskProgressStatus> = {};
+  const liveAgentIds = new Set(
+    activeAgents.map((a) => a.taskId).filter((id): id is string => id !== undefined && isSyntheticLifecycleTaskId(id)),
+  );
+  const liveSpanIds = new Set(
+    liveSpans.map((s) => s.taskId).filter((id): id is string => id !== undefined && isSyntheticLifecycleTaskId(id)),
+  );
+
+  // Collect generation-guarded lifecycle statuses from progress.json (both new `lifecycleTasks` and legacy `tasks`)
+  const progressLifecycle = new Map<string, TaskProgressStatus>();
+  if (canSupplementProgress && progressJson) {
+    if (progressJson.lifecycleTasks) {
+      for (const [id, st] of Object.entries(progressJson.lifecycleTasks)) {
+        if (isSyntheticLifecycleTaskId(id)) {
+          if (st !== 'running' || canTrustProgressRunning) {
+            progressLifecycle.set(id, st);
+          }
+        }
+      }
+    }
+    for (const t of progressJson.tasks ?? []) {
+      if (isSyntheticLifecycleTaskId(t.taskId) && !progressLifecycle.has(t.taskId)) {
+        if (t.status !== 'running' || canTrustProgressRunning) {
+          progressLifecycle.set(t.taskId, t.status);
+        }
+      }
+    }
+  }
+
+  // Current-generation spans by lifecycle taskId (ordered chronologically)
+  const genSpansByLifecycle = new Map<string, ActivitySpanRow[]>();
+  for (const sp of spans) {
+    if (sp.generation !== currentGeneration) continue;
+    if (sp.taskId && isSyntheticLifecycleTaskId(sp.taskId) && (sp.kind === 'spine' || sp.kind === 'integrate')) {
+      const list = genSpansByLifecycle.get(sp.taskId) ?? [];
+      list.push(sp);
+      genSpansByLifecycle.set(sp.taskId, list);
+    }
+  }
+
+  // Current-generation unit-gate / unit-audit signals indicating Step C (`integrate:<unit>`) already completed
+  const unitsInOrPastUnitGate = new Set<string>();
+  const latestIntegrateInvAtByUnit = new Map<string, string>();
+  for (const inv of invocations) {
+    if (inv.generation !== currentGeneration) continue;
+    if (inv.taskId?.startsWith('integrate:')) {
+      const uid = inv.taskId.slice('integrate:'.length);
+      const prev = latestIntegrateInvAtByUnit.get(uid);
+      if (!prev || inv.createdAt > prev) {
+        latestIntegrateInvAtByUnit.set(uid, inv.createdAt);
+      }
+    }
+  }
+  for (const g of gates) {
+    if (g.generation !== currentGeneration) continue;
+    if (g.scopeKind === 'unit') {
+      const integrateAt = latestIntegrateInvAtByUnit.get(g.scopeId);
+      if (!integrateAt || g.createdAt >= integrateAt) {
+        unitsInOrPastUnitGate.add(g.scopeId);
+      }
+    }
+  }
+  for (const inv of invocations) {
+    if (inv.generation !== currentGeneration) continue;
+    if (inv.unitId && !inv.taskId && (inv.role === 'auditor' || inv.role === 'resolver')) {
+      const integrateAt = latestIntegrateInvAtByUnit.get(inv.unitId);
+      if (integrateAt && inv.createdAt >= integrateAt) {
+        unitsInOrPastUnitGate.add(inv.unitId);
+      }
+    }
+  }
+  for (const sp of spans) {
+    if (sp.generation !== currentGeneration || !sp.unitId) continue;
+    if (
+      sp.kind === 'unit-gate-det'
+      || sp.kind === 'unit-gate-audit'
+      || sp.kind === 'unit-audit-shard'
+      || sp.kind === 'unit-publish'
+    ) {
+      unitsInOrPastUnitGate.add(sp.unitId);
+    }
+  }
+  for (const a of activeAgents) {
+    if (a.unitId && !a.taskId && (a.role === 'auditor' || a.role === 'resolver')) {
+      const integrateAt = latestIntegrateInvAtByUnit.get(a.unitId);
+      if (integrateAt && a.startedAt >= integrateAt) {
+        unitsInOrPastUnitGate.add(a.unitId);
+      }
+    }
+  }
+
+  const leavesByUnit = new Map<string, TaskProgressEntry[]>();
+  for (const t of tasks) {
+    const list = leavesByUnit.get(t.unitId) ?? [];
+    list.push(t);
+    leavesByUnit.set(t.unitId, list);
+  }
+
+  for (const u of units) {
+    const unitDone = u.status === 'certified' || u.status === 'provisional';
+    const leaves = leavesByUnit.get(u.unitId) ?? [];
+    const anyLeafStarted = leaves.some((t) => t.status !== 'pending');
+    const allLeavesIntegrated = leaves.length > 0 && leaves.every((t) => t.status === 'integrated');
+
+    for (const prefix of ['spine:', 'integrate:'] as const) {
+      const lcId = `${prefix}${u.unitId}`;
+      const isSpine = prefix === 'spine:';
+      let resolved: TaskProgressStatus | undefined;
+
+      if (unitDone) {
+        resolved = 'integrated';
+      } else if (liveAgentIds.has(lcId) || liveSpanIds.has(lcId)) {
+        resolved = 'running';
+      } else {
+        const lcSpans = genSpansByLifecycle.get(lcId) ?? [];
+        if (lcSpans.some((s) => s.status === 'ok')) {
+          resolved = 'integrated';
+        } else {
+          const progStatus = progressLifecycle.get(lcId);
+          if (progStatus === 'integrated') {
+            resolved = 'integrated';
+          } else if (!isSpine && allLeavesIntegrated && unitsInOrPastUnitGate.has(u.unitId)) {
+            resolved = 'integrated';
+          } else if (isSpine && anyLeafStarted) {
+            resolved = 'integrated';
+          } else if (progStatus === 'running') {
+            resolved = 'running';
+          } else if (progStatus === 'failed' || lcSpans[lcSpans.length - 1]?.status === 'failed') {
+            resolved = 'failed';
+          }
+        }
+      }
+
+      if (resolved !== undefined) {
+        result[lcId] = resolved;
+      }
+    }
+  }
+
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function inferStageFromState(params: {
@@ -2047,6 +2245,20 @@ async function projectRunStateInternal(
       activeSession: sessionProj.activeSession,
     });
 
+    const lifecycleTasks = projectLifecycleTaskStatuses({
+      units,
+      tasks,
+      activeAgents,
+      liveSpans,
+      spans: dataset.spans,
+      gates: dataset.gates,
+      invocations: dataset.invocations,
+      progressJson,
+      canSupplementProgress: canSupplementProgressWip,
+      canTrustProgressRunning: canTrustProgressRunning && lock.state === 'active',
+      currentGeneration,
+    });
+
     const { unitTelemetry, taskTelemetry } = buildNodeTelemetry({
       units,
       tasks,
@@ -2148,6 +2360,7 @@ async function projectRunStateInternal(
         safePoints,
         units,
         tasks,
+        ...(lifecycleTasks !== undefined ? { lifecycleTasks } : {}),
         ...(stage4 !== undefined ? { stage4 } : {}),
         unitTelemetry,
         taskTelemetry,
@@ -2280,6 +2493,20 @@ async function projectRunStateInternal(
       nowMs,
     });
 
+    const fallbackLifecycle: Record<string, TaskProgressStatus> = {};
+    if (progressJson.lifecycleTasks) {
+      for (const [id, st] of Object.entries(progressJson.lifecycleTasks)) {
+        if (isSyntheticLifecycleTaskId(id)) {
+          fallbackLifecycle[id] = st === 'running' && !canTrustRunning ? 'pending' : st;
+        }
+      }
+    }
+    for (const t of progressJson.tasks ?? []) {
+      if (isSyntheticLifecycleTaskId(t.taskId) && fallbackLifecycle[t.taskId] === undefined) {
+        fallbackLifecycle[t.taskId] = t.status === 'running' && !canTrustRunning ? 'pending' : t.status;
+      }
+    }
+
     return {
       snapshot: {
         ...progressJson,
@@ -2309,6 +2536,7 @@ async function projectRunStateInternal(
         serializationRatio: plan?.serializationRatio || progressJson.serializationRatio,
         units,
         tasks,
+        ...(Object.keys(fallbackLifecycle).length > 0 ? { lifecycleTasks: fallbackLifecycle } : {}),
       },
       lock,
       nowMs,

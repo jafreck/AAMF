@@ -287,6 +287,8 @@ export interface ProgressSnapshot {
   readonly safePoints: readonly SafePointSummary[];
   readonly units: readonly UnitProgressEntry[];
   readonly tasks: readonly TaskProgressEntry[];
+  /** Authoritative status of synthetic wide-unit lifecycle steps (`spine:<unit>`, `integrate:<unit>`), kept out of `tasks` so `tasksTotal` reflects planned tasks only. */
+  readonly lifecycleTasks?: Readonly<Record<string, TaskProgressStatus>>;
   readonly stage4?: Stage4ProgressView;
   readonly unitTelemetry?: Readonly<Record<string, UnitNodeTelemetry>>;
   readonly taskTelemetry?: Readonly<Record<string, TaskNodeTelemetry>>;
@@ -890,6 +892,9 @@ export class ProgressReporter {
       safePoints: [...this.safePoints],
       units,
       tasks,
+      ...(this.lifecycleStatuses.size > 0
+        ? { lifecycleTasks: Object.fromEntries([...this.lifecycleStatuses.entries()].sort(([a], [b]) => a.localeCompare(b))) }
+        : {}),
     };
   }
 
