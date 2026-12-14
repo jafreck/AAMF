@@ -353,6 +353,90 @@ describe('Stage 4 failure clustering and manifest formatting', () => {
     expect(md).toContain('Dominant global blocker detected');
   });
 
+  it('canonicalizes detailed and overflow timeout reasons so 45/45 timeouts across 5 families trigger dominant-global-blocker serial fallback', () => {
+    const familyNames = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'];
+    const detailedLines: string[] = [];
+    const overflowSubjects: string[] = [];
+    for (const fam of familyNames) {
+      for (let i = 1; i <= 5; i++) {
+        detailedLines.push(
+          `  [TCL FAIL] ${fam}0${i}.test (errors=1/1): timed out after 20000ms`,
+        );
+      }
+      for (let i = 6; i <= 9; i++) {
+        overflowSubjects.push(`${fam}0${i}.test`);
+      }
+    }
+
+    const oracleGate: GateResult = {
+      gateName: 'verified-oracle',
+      tier: 3,
+      passed: false,
+      treeOid: 'd'.repeat(40),
+      durationMs: 30,
+      findings: [{ id: 'o-timeout', severity: 'critical', category: 'oracle', message: '45 tests timed out' }],
+      evidence: {
+        gateKind: 'oracle',
+        stderr: [
+          ...detailedLines,
+          '  Grouped failing files (45 total):',
+          `    Timed out (20): ${overflowSubjects.join(', ')}`,
+        ].join('\n'),
+      },
+    };
+
+    const partition = partitionStage4FailureClusters({
+      results: [oracleGate],
+      maxClusters: 4,
+    });
+    expect(partition.totalItems).toBe(45);
+    expect(partition.families).toHaveLength(5);
+    expect(partition.clusters).toEqual([]);
+    expect(partition.fallbackReason).toBe('dominant-global-blocker');
+    expect(partition.dominantBlocker).toEqual({
+      reason: 'timed out',
+      count: 45,
+      totalReasoned: 45,
+      ratio: 1,
+    });
+  });
+
+  it('unifies btree.test and btree01.test..btree03.test into a single unit:btree family when unit id "btree" exists', () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'btree', name: 'BTree', targetPath: 'crates/btree', sourceFiles: ['src/btree.c'], dependsOn: [] },
+    ];
+    const oracleGate: GateResult = {
+      gateName: 'verified-oracle',
+      tier: 3,
+      passed: false,
+      treeOid: 'e'.repeat(40),
+      durationMs: 12,
+      findings: [{ id: 'o-btree', severity: 'critical', category: 'oracle', message: 'btree failures' }],
+      evidence: {
+        gateKind: 'oracle',
+        stderr: [
+          '  [TCL FAIL] btree.test (errors=1/5): ! btree-1.1 root split mismatch',
+          '  [TCL FAIL] btree01.test (errors=1/5): ! btree01-2.1 interior cell order',
+          '  [TCL FAIL] btree02.test (errors=1/5): ! btree02-3.4 overflow chain truncated',
+          '  [TCL FAIL] btree03.test (errors=1/5): ! btree03-4.2 cursor delete reseek',
+        ].join('\n'),
+      },
+    };
+
+    const partition = partitionStage4FailureClusters({
+      results: [oracleGate],
+      maxClusters: 3,
+      units,
+    });
+    expect(partition.totalItems).toBe(4);
+    expect(partition.families).toHaveLength(1);
+    expect(partition.families[0]?.family).toBe('unit:btree');
+    expect(partition.families[0]?.targetUnits).toEqual(['btree']);
+    expect(partition.families[0]?.count).toBe(4);
+    expect(partition.clusters).toEqual([]);
+    expect(partition.fallbackReason).toBe('too-few-families');
+  });
+
   it('falls back to serial when fewer than 4 items, fewer than 2 families, or width < 2', () => {
     const makeGate = (stderr: string): GateResult => ({
       gateName: 'verified-oracle',
@@ -1073,5 +1157,236 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     expect(sawWavePrompt).toBe(false);
     expect(sawSerialFailureSummaryPointer).toBe(true);
     expect(serialResolverCalls).toBe(1);
+  });
+
+  it('restores auto-generated Cargo.lock before snapshotting wave workers so concurrent lockfile dirtiness does not cause 3-way merge conflicts', async () => {
+    const root = await makeTempDir('parallel-wave-lockfile');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-parallel-lockfile',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 2 },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: [] },
+    ];
+
+    let waveWorkers = 0;
+    let serialWorkers = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      resolver: async (req) => {
+        if (!req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
+          serialWorkers += 1;
+          return {
+            json: {
+              status: 'completed',
+              summary: 'unexpected serial',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: [],
+            },
+          };
+        }
+        waveWorkers += 1;
+        if (req.prompt.includes('`alpha`')) {
+          await writeTargetFile(req.cwd, 'Cargo.lock', '# dirty from alpha worker\nversion = 3\n');
+          await writeTargetFile(
+            req.cwd,
+            'crates/u1/src/impl_u1.rs',
+            '// ALPHA_FIXED\npub fn run_u1() -> i32 { 10 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), 10); } }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Fixed alpha',
+              resolvedFindingIds: ['alpha'],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+            },
+          };
+        }
+
+        await writeTargetFile(req.cwd, 'Cargo.lock', '# dirty from beta worker\nversion = 4\n');
+        await writeTargetFile(
+          req.cwd,
+          'crates/u2/src/impl_u2.rs',
+          '// BETA_FIXED\npub fn run_u2() -> i32 { 20 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u2(), 20); } }\n',
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Fixed beta',
+            resolvedFindingIds: ['beta'],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/u2/src/impl_u2.rs'],
+          },
+        };
+      },
+    });
+
+    let oracleCalls = 0;
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'verify-oracle') {
+        oracleCalls += 1;
+        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+        const missing: string[] = [];
+        if (!u1.includes('ALPHA_FIXED')) {
+          missing.push('  [TCL FAIL] alpha1.test (errors=1/4): ! alpha-1.1 wrong value');
+          missing.push('  [TCL FAIL] alpha2.test (errors=1/4): ! alpha-2.1 wrong value');
+        }
+        if (!u2.includes('BETA_FIXED')) {
+          missing.push('  [TCL FAIL] beta1.test (errors=1/4): ! beta-1.1 wrong value');
+          missing.push('  [TCL FAIL] beta2.test (errors=1/4): ! beta-2.1 wrong value');
+        }
+        if (missing.length > 0) {
+          return { exitCode: 1, stdout: '', stderr: missing.join('\n'), durationMs: 1, timedOut: false };
+        }
+        return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-parallel-lockfile',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(waveWorkers).toBe(2);
+    expect(serialWorkers).toBe(0);
+    expect(oracleCalls).toBe(3);
+  });
+
+  it('aborts cleanly when cancelled during wave merge verification instead of treating cancellation as a gate regression', async () => {
+    const root = await makeTempDir('parallel-wave-cancel');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-parallel-cancel',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 2 },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: [] },
+    ];
+
+    const ac = new AbortController();
+    let waveCheckBuilds = 0;
+    let serialWorkers = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      resolver: async (req) => {
+        if (!req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
+          serialWorkers += 1;
+        }
+        if (req.prompt.includes('`alpha`')) {
+          await writeTargetFile(
+            req.cwd,
+            'crates/u1/src/impl_u1.rs',
+            '// ALPHA_FIXED\npub fn run_u1() -> i32 { 10 }\n',
+          );
+        } else {
+          await writeTargetFile(
+            req.cwd,
+            'crates/u2/src/impl_u2.rs',
+            '// BETA_FIXED\npub fn run_u2() -> i32 { 20 }\n',
+          );
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'wave edit',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: [],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'mock-build' && req.cwd.includes('stage4-wave-check-')) {
+        waveCheckBuilds += 1;
+        ac.abort();
+        return {
+          exitCode: 130,
+          stdout: '',
+          stderr: 'cancelled',
+          durationMs: 1,
+          timedOut: false,
+          cancelled: true,
+        };
+      }
+      if (req.command === 'verify-oracle') {
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: [
+            '  [TCL FAIL] alpha1.test (errors=1/4): ! alpha-1.1 wrong value',
+            '  [TCL FAIL] alpha2.test (errors=1/4): ! alpha-2.1 wrong value',
+            '  [TCL FAIL] beta1.test (errors=1/4): ! beta-1.1 wrong value',
+            '  [TCL FAIL] beta2.test (errors=1/4): ! beta-2.1 wrong value',
+          ].join('\n'),
+          durationMs: 1,
+          timedOut: false,
+        };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-parallel-cancel',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    await expect(runtime.run({ until: 'verified', signal: ac.signal })).rejects.toThrow(
+      /Stage 4 parallel wave cancelled/i,
+    );
+    expect(waveCheckBuilds).toBe(1);
+    expect(serialWorkers).toBe(0);
   });
 });

@@ -591,5 +591,31 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     expect(conflictRes.clean).toBe(false);
     expect(conflictRes.treeOid).toBeUndefined();
     expect(conflictRes.conflictedPaths).toEqual(['shared.txt']);
+
+    // Delete/modify conflict: ours deletes a.txt while theirs modifies a.txt
+    await writeFile(join(oursDir, 'shared.txt'), sharedBase);
+    await writeFile(join(theirsDir, 'shared.txt'), sharedBase);
+    await rm(join(oursDir, 'a.txt'));
+    await writeFile(join(theirsDir, 'a.txt'), 'a-modified-by-theirs\n');
+    const deleteOursTree = await repo.writeTreeFromDir(oursDir);
+    const modifyTheirsTree = await repo.writeTreeFromDir(theirsDir);
+    const deleteModifyRes = await repo.mergeTrees(baseTree, deleteOursTree, modifyTheirsTree);
+    expect(deleteModifyRes.clean).toBe(false);
+    expect(deleteModifyRes.treeOid).toBeUndefined();
+    expect(deleteModifyRes.conflictedPaths).toEqual(['a.txt']);
+
+    // Binary-file conflict: both sides modify blob.bin with differing binary content
+    await writeFile(join(baseDir, 'blob.bin'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    await writeFile(join(oursDir, 'a.txt'), 'a-base\n');
+    await writeFile(join(theirsDir, 'a.txt'), 'a-base\n');
+    await writeFile(join(oursDir, 'blob.bin'), Buffer.from([0x00, 0xff, 0x02, 0x03]));
+    await writeFile(join(theirsDir, 'blob.bin'), Buffer.from([0x00, 0xaa, 0x02, 0x03]));
+    const binBaseTree = await repo.writeTreeFromDir(baseDir);
+    const binOursTree = await repo.writeTreeFromDir(oursDir);
+    const binTheirsTree = await repo.writeTreeFromDir(theirsDir);
+    const binConflictRes = await repo.mergeTrees(binBaseTree, binOursTree, binTheirsTree);
+    expect(binConflictRes.clean).toBe(false);
+    expect(binConflictRes.treeOid).toBeUndefined();
+    expect(binConflictRes.conflictedPaths).toEqual(['blob.bin']);
   });
 });
