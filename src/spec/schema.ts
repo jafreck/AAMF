@@ -81,6 +81,8 @@ export const TargetCommandsSchema = z.object({
   test: z.string().min(1).optional(),
   unitBuild: z.string().min(1).optional(),
   unitTest: z.string().min(1).optional(),
+  /** Optional deterministic boundary/export verification command run on public-boundary units (supports `{unit}`). */
+  unitBoundaryCheck: z.string().min(1).optional(),
   lint: z.string().min(1).optional(),
   format: z.string().min(1).optional(),
 }).strict();
@@ -209,6 +211,10 @@ export const VerificationSpecSchema = z.object({
   /** Maximum focused resolver rounds on the frozen unit audit finding queue F_0. */
   maxAuditRounds: z.number().int().min(1).max(10).default(2),
   maxFinalRetries: z.number().int().min(0).max(20).default(3),
+  /** Maximum iterative full-workspace convergence rounds in Stage 4. */
+  maxStage4Rounds: z.number().int().min(1).max(50).default(15),
+  /** Optional explicit safety ceiling for cross-unit API evolutions per task/unit gate. */
+  maxApiEvolutionsPerUnit: z.number().int().min(1).max(100).optional(),
   /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */
   offlineVerify: z.boolean().default(false),
   commandTimeoutMs: z.number().int().min(1).default(300_000),

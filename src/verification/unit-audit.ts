@@ -23,12 +23,22 @@ import type {
   ObligationRecord,
   UnitCertStatus,
 } from '../spec/contracts.js';
+import type { OperatorWaiver } from '../spec/schema.js';
 import { computeDeterministicSampleValue, isCommentOnlyLine } from './risk-gate.js';
 
 export const DEFAULT_SHARD_LOC_TRIGGER = 5_000;
 export const DEFAULT_SHARD_FILE_TRIGGER = 16;
 export const DEFAULT_TARGET_LOC_PER_SHARD = 5_000;
 export const DEFAULT_MAX_FILES_PER_SHARD = 16;
+
+/**
+ * Audit finding categories representing structural completeness or wiring gaps
+ * that MUST block unit certification rather than aging out into `'provisional'`.
+ */
+export const STRUCTURAL_BLOCKING_AUDIT_CATEGORIES: ReadonlySet<string> = new Set([
+  'unwired-integration',
+  'missing-export',
+]);
 
 export interface AuditFileInfo {
   readonly path: string;
@@ -414,19 +424,57 @@ export function filterCausalReauditFindings(
   return { retainedFindings, droppedUnlinkedFindings };
 }
 
+function isAuditFindingWaived(
+  finding: GateFinding,
+  waivers: readonly OperatorWaiver[] | undefined,
+  unitId?: string,
+): boolean {
+  if (!waivers || waivers.length === 0) return false;
+  return waivers.some(
+    (w) =>
+      w.scope === '*'
+      || w.scope === finding.id
+      || w.scope === finding.category
+      || w.scope === 'audit-debt:*'
+      || (unitId !== undefined && w.scope === `audit-debt:${unitId}`),
+  );
+}
+
+/**
+ * Return unwaived critical/major findings whose category belongs to
+ * `STRUCTURAL_BLOCKING_AUDIT_CATEGORIES`.
+ */
+export function getStructuralBlockingAuditFindings(
+  findings: readonly GateFinding[],
+  waivers?: readonly OperatorWaiver[],
+  unitId?: string,
+): readonly GateFinding[] {
+  return findings.filter(
+    (f) =>
+      (f.severity === 'critical' || f.severity === 'major')
+      && STRUCTURAL_BLOCKING_AUDIT_CATEGORIES.has(f.category)
+      && !isAuditFindingWaived(f, waivers, unitId),
+  );
+}
+
 /**
  * Determine three-state unit certification status:
  * - Any deterministic failure (build, test, lint, static policy, unresolved
  *   intra-unit placeholders, unit/slice oracle) → `'blocked'`.
+ * - Any unwaived critical/major structural completeness finding
+ *   (`unwired-integration`, `missing-export`) → `'blocked'` (never ages out
+ *   into `'provisional'`).
  * - Deterministic gates pass + zero unresolved critical/major in-unit audit
  *   findings → `'certified'`.
  * - Deterministic gates pass + max audit rounds exhausted + only contested
- *   static LLM audit findings remain → `'provisional'`.
+ *   behavioral/parity LLM audit findings remain → `'provisional'`.
  */
 export function determineUnitCertificationStatus(input: {
   readonly deterministicPassed: boolean;
   readonly remainingAuditFindings: readonly GateFinding[];
   readonly auditRoundsExhausted: boolean;
+  readonly waivers?: readonly OperatorWaiver[];
+  readonly unitId?: string;
 }): UnitCertStatus {
   if (!input.deterministicPassed) {
     return 'blocked';
@@ -436,6 +484,9 @@ export function determineUnitCertificationStatus(input: {
   );
   if (blockingAudit.length === 0) {
     return 'certified';
+  }
+  if (getStructuralBlockingAuditFindings(blockingAudit, input.waivers, input.unitId).length > 0) {
+    return 'blocked';
   }
   return input.auditRoundsExhausted ? 'provisional' : 'blocked';
 }

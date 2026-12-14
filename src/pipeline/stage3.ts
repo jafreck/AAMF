@@ -73,6 +73,7 @@ import {
   externalDepsGuardGate,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
+  getStructuralBlockingAuditFindings,
   partitionSinglePassUnitAuditFiles,
   prohibitedDepsGate,
   resolveUnitPublicBoundaryPaths,
@@ -112,13 +113,119 @@ import {
   type Stage3Output,
 } from './types.js';
 
-const MAX_API_EVOLUTIONS_PER_UNIT = 3;
+const MAX_CONSECUTIVE_FAILED_EVOLUTIONS = 2;
 const MAX_NON_SEMANTIC_SCHEMA_RETRIES = 2;
 const UNIT_AUDIT_RESOLVER_CHUNK_SIZE = 8;
 const MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS = 2;
 const UNIT_AUDIT_RECALL_SAMPLE_RATE = 0.15;
 const MAX_COALESCED_SPINE_EVOLUTIONS = 4;
 const GLOB_REEXPORT_MODULE_PACKS: ReadonlySet<string> = new Set(['typescript', 'javascript']);
+
+export function computeTaskApiEvolutionCeiling(
+  unit: Pick<CompilationUnitSpec, 'dependsOn'>,
+  override?: number,
+): number {
+  return override ?? Math.max(5, unit.dependsOn.length + 2);
+}
+
+export function computeUnitGateApiEvolutionCeiling(
+  unit: Pick<CompilationUnitSpec, 'dependsOn'>,
+  override?: number,
+): number {
+  return override ?? Math.max(8, unit.dependsOn.length * 2);
+}
+
+export interface ApiEvolutionBudgetCheck {
+  readonly allowed: boolean;
+  readonly reason?: string;
+}
+
+/**
+ * Convergence and stall tracker for `apiChangeRequest` dispatches.
+ *
+ * Replaces fixed tiny evolution caps with:
+ * - Duplicate `(targetUnit, proposedApi)` detection (stops non-converging loops)
+ * - Consecutive unmerged/failed evolution stall detection (`>= 2`)
+ * - Fan-in scaled safety ceiling (overridable via `verification.maxApiEvolutionsPerUnit`)
+ */
+export class ApiEvolutionBudget {
+  private used = 0;
+  private consecutiveFailures = 0;
+  private readonly seenKeys = new Set<string>();
+  readonly unitId: string;
+  readonly maxEvolutions: number;
+
+  constructor(unitId: string, maxEvolutions: number) {
+    this.unitId = unitId;
+    this.maxEvolutions = maxEvolutions;
+  }
+
+  static normalizeKey(req: Pick<ApiChangeRequest, 'targetUnit' | 'proposedApi'>): string {
+    return `${req.targetUnit.trim().toLowerCase()}\0${req.proposedApi.trim().replace(/\s+/g, ' ')}`;
+  }
+
+  get count(): number {
+    return this.used;
+  }
+
+  get consecutiveFailedCount(): number {
+    return this.consecutiveFailures;
+  }
+
+  get isExhaustedOrStalled(): boolean {
+    return this.used >= this.maxEvolutions || this.consecutiveFailures >= MAX_CONSECUTIVE_FAILED_EVOLUTIONS;
+  }
+
+  tryAcquire(req: Pick<ApiChangeRequest, 'targetUnit' | 'proposedApi'>): ApiEvolutionBudgetCheck {
+    const key = ApiEvolutionBudget.normalizeKey(req);
+    if (this.seenKeys.has(key)) {
+      return {
+        allowed: false,
+        reason: `Duplicate API evolution request for unit "${this.unitId}" targeting "${req.targetUnit}" did not converge`,
+      };
+    }
+    if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILED_EVOLUTIONS) {
+      return {
+        allowed: false,
+        reason: `API evolution stalled for unit "${this.unitId}" after ${this.consecutiveFailures} consecutive failed evolutions (target "${req.targetUnit}")`,
+      };
+    }
+    if (this.used >= this.maxEvolutions) {
+      return {
+        allowed: false,
+        reason: `API evolution limit reached for unit "${this.unitId}" (${this.used}/${this.maxEvolutions}, target "${req.targetUnit}")`,
+      };
+    }
+    this.seenKeys.add(key);
+    this.used += 1;
+    return { allowed: true };
+  }
+
+  recordOutcome(merged: boolean): void {
+    if (merged) {
+      this.consecutiveFailures = 0;
+    } else {
+      this.consecutiveFailures += 1;
+    }
+  }
+}
+
+function buildUnitStructuralGuidance(
+  unit: Pick<CompilationUnitSpec, 'id' | 'dependsOn' | 'isPublicBoundary'>,
+): Record<string, string> {
+  const lines: string[] = [];
+  if (unit.dependsOn.length >= 2) {
+    lines.push(
+      `This is a multi-dependency integrator unit (\`dependsOn\`: ${unit.dependsOn.map((d) => `\`${d}\``).join(', ')}). Production entry points MUST wire real upstream dependency implementations rather than leaving test fixtures, stubs, or mocks as the only implementation or caller. Leaving test-only hosts as the sole integration path is a critical \`unwired-integration\` defect that blocks certification.`,
+    );
+  }
+  if (unit.isPublicBoundary) {
+    lines.push(
+      'This is a public-boundary unit (`isPublicBoundary: true`). It MUST directly export all declared public boundary symbols/ABI rather than leaving stub declarations or unexported wrappers. Omitting declared public boundary exports is a critical `missing-export` defect that blocks certification.',
+    );
+  }
+  return lines.length > 0 ? { 'Structural Wiring & Public Boundary Contract': lines.join('\n') } : {};
+}
 
 function extractGateCommandOutput(result: GateResult | undefined): string {
   if (!result?.evidence) return '';
@@ -1147,7 +1254,10 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
   let frozenTaskAuditQueue: GateFinding[] | undefined;
   let diagnosticPack: PromptDiagnosticPack | undefined = input.initialMaterialized?.diagnosticPack;
   let lastError = `Task "${task.id}" failed`;
-  let apiEvolutionsUsed = 0;
+  const taskApiBudget = new ApiEvolutionBudget(
+    unit.id,
+    computeTaskApiEvolutionCeiling(unit, ctx.spec.verification.maxApiEvolutionsPerUnit),
+  );
   let nonSemanticRetriesUsed = 0;
   let lastFailureWasLocalized = false;
   let taskAuditFailures = 0;
@@ -1253,6 +1363,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
 
   const baseExtraSections: Record<string, string> = {
     'Writable Unit Ownership': `You own \`${allowedWritePaths.join('`, `')}\` on unit \`${unit.id}\`'s branch. Keep all edits strictly inside those paths (never edit upstream/sibling units or root workspace manifests).`,
+    ...buildUnitStructuralGuidance(unit),
   };
   if (!ownsFullUnit) {
     baseExtraSections['Wide-Unit Leaf Wiring Policy'] = [
@@ -1497,20 +1608,21 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
           continue;
         }
       }
-      if (apiEvolutionsUsed >= MAX_API_EVOLUTIONS_PER_UNIT) {
-        lastError = `API evolution limit reached for unit "${unit.id}" (${req.targetUnit})`;
+      const budgetCheck = taskApiBudget.tryAcquire(req);
+      if (!budgetCheck.allowed) {
+        lastError = budgetCheck.reason!;
         ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts}: ${lastError}`);
         await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
         diagnosticPack = {
           attempt,
           reason:
-            `${lastError}. Do NOT emit another \`apiChangeRequest\` on subsequent attempts; implement this task directly inside your owned paths (\`${allowedWritePaths.join('`, `')}\`) using the currently available APIs, and leave cross-module or leaf-to-spine wiring to Step C.`,
+            `${lastError}. Do NOT emit another \`apiChangeRequest\` for this API; implement this task directly inside your owned paths (\`${allowedWritePaths.join('`, `')}\`) using the currently available APIs, and leave cross-module or leaf-to-spine wiring to Step C.`,
         };
         continue;
       }
-      apiEvolutionsUsed += 1;
       const oldCheckpointTreeOid = checkpointTreeOid;
       const evo = await dispatchApiChangeRequest(req, attempt);
+      taskApiBudget.recordOutcome(evo.merged);
       if (evo.merged) {
         checkpointTreeOid = evo.nextCheckpointTreeOid;
         if (lastValidAttemptTreeOid) {
@@ -2086,6 +2198,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       const auditExtraSections: Record<string, string> = {
         'Audit Risk Triggers': risk.reasons.join(', '),
         'Tree OID': candidateTreeOid,
+        ...buildUnitStructuralGuidance(unit),
       };
       if (!ownsFullUnit) {
         auditExtraSections['Wide-Unit Leaf Wiring'] =
@@ -2191,29 +2304,35 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         if (auditorSelfRefErr) {
           ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts}: rejected invalid auditor local spine request at $0: ${auditorSelfRefErr}`);
           apiEvoNote = ` ${auditorSelfRefErr}`;
-        } else if (auditorApiReq && apiEvolutionsUsed < MAX_API_EVOLUTIONS_PER_UNIT) {
-          apiEvolutionsUsed += 1;
-          const oldCheckpointTreeOid = checkpointTreeOid;
-          const evo = await dispatchApiChangeRequest(auditorApiReq, attempt);
-          if (evo.merged) {
-            checkpointTreeOid = evo.nextCheckpointTreeOid;
-            const rebasedCandidateTreeOid = await overlayScopedDelta(
-              ctx.gitRepo,
-              oldCheckpointTreeOid,
-              candidateTreeOid,
-              checkpointTreeOid,
-              allowedWritePaths,
-            );
-            await ctx.gitRepo.materializeTreeToDir(rebasedCandidateTreeOid, worktreePath);
-            effectiveCandidateTreeOid = rebasedCandidateTreeOid;
-            rebasedOnAuditorRequest = true;
-            apiEvoChangelogDiff = evo.changelogDiff;
-            effectiveMaxAttempts += 1;
-            apiEvoNote = ` ${evo.summaryNote} per auditor request.`;
+        } else if (auditorApiReq) {
+          const budgetCheck = taskApiBudget.tryAcquire(auditorApiReq);
+          if (!budgetCheck.allowed) {
+            ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts}: auditor apiChangeRequest not dispatched: ${budgetCheck.reason}`);
+            apiEvoNote = ` ${budgetCheck.reason!}. Resolve the audit findings strictly within your owned files.`;
           } else {
-            const rejectMsg = `Auditor API change request for "${auditorApiReq.targetUnit}" rejected: ${evo.error ?? 'unknown error'}. Resolve the audit findings strictly within your owned files.`;
-            ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts}: ${rejectMsg}`);
-            apiEvoNote = ` ${rejectMsg}`;
+            const oldCheckpointTreeOid = checkpointTreeOid;
+            const evo = await dispatchApiChangeRequest(auditorApiReq, attempt);
+            taskApiBudget.recordOutcome(evo.merged);
+            if (evo.merged) {
+              checkpointTreeOid = evo.nextCheckpointTreeOid;
+              const rebasedCandidateTreeOid = await overlayScopedDelta(
+                ctx.gitRepo,
+                oldCheckpointTreeOid,
+                candidateTreeOid,
+                checkpointTreeOid,
+                allowedWritePaths,
+              );
+              await ctx.gitRepo.materializeTreeToDir(rebasedCandidateTreeOid, worktreePath);
+              effectiveCandidateTreeOid = rebasedCandidateTreeOid;
+              rebasedOnAuditorRequest = true;
+              apiEvoChangelogDiff = evo.changelogDiff;
+              effectiveMaxAttempts += 1;
+              apiEvoNote = ` ${evo.summaryNote} per auditor request.`;
+            } else {
+              const rejectMsg = `Auditor API change request for "${auditorApiReq.targetUnit}" rejected: ${evo.error ?? 'unknown error'}. Resolve the audit findings strictly within your owned files.`;
+              ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts}: ${rejectMsg}`);
+              apiEvoNote = ` ${rejectMsg}`;
+            }
           }
         }
         const pack = buildDiagnosticPack(enforcedAudit.failedResults, { unifiedDiff });
@@ -2454,7 +2573,8 @@ async function runAndMergeStepBLeaf(input: {
     shouldStop,
   } = input;
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
-  const maxEpochRetries = MAX_API_EVOLUTIONS_PER_UNIT + 2;
+  const maxEpochRetries =
+    computeTaskApiEvolutionCeiling(unit, ctx.spec.verification.maxApiEvolutionsPerUnit) + 2;
   const tip = localQueue.getTip();
   let leafEpoch = tip.epoch;
   let leafBaseTreeOid = tip.treeOid;
@@ -2773,6 +2893,7 @@ async function runUnitDeterministicGates(
 
   const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
   let unitBuildPassed = false;
+  let unitBoundaryCheckPassed = true;
   const effectiveBuildCmd = buildTpl ? applyOffline(ctx, expandUnitCommand(buildTpl, unitPkg)) : undefined;
   if (effectiveBuildCmd) {
     const unitBuildGate = createCommandGate({
@@ -2796,6 +2917,40 @@ async function runUnitDeterministicGates(
       run: async (): Promise<GateResult> => {
         const res = await unitBuildGate.run({ treeOid });
         unitBuildPassed = res.passed;
+        return res;
+      },
+    });
+  }
+
+  const boundaryCheckTpl = ctx.spec.target.commands.unitBoundaryCheck;
+  if (boundaryCheckTpl && (unit.isPublicBoundary || Boolean(unit.externalContract))) {
+    const boundaryCheckCmd = applyOffline(ctx, expandUnitCommand(boundaryCheckTpl, unitPkg));
+    const boundaryCheckGate = createCommandGate({
+      name: `unit-boundary-check:${unit.id}`,
+      tier: 2,
+      kind: 'build',
+      command: boundaryCheckCmd,
+      cwd: worktreePath,
+      sandbox: ctx.sandbox,
+      env: {
+        ...env,
+        AAMF_UNIT_ID: unit.id,
+        AAMF_UNIT_PACKAGE: unitPkg,
+        AAMF_UNIT_PATH: unit.targetPath,
+      },
+      writableRoots,
+      timeoutMs: ctx.spec.verification.commandTimeoutMs,
+      signal: ctx.signal,
+      targetLanguage: ctx.spec.target.language,
+      customPacks: ctx.spec.languages,
+    });
+    steps.push({
+      name: boundaryCheckGate.name,
+      tier: 2,
+      gateKind: 'contract-witness',
+      run: async (): Promise<GateResult> => {
+        const res = await boundaryCheckGate.run({ treeOid });
+        unitBoundaryCheckPassed = res.passed;
         return res;
       },
     });
@@ -2895,28 +3050,33 @@ async function runUnitDeterministicGates(
       name: `contract-witness:${unit.id}`,
       tier: 2,
       gateKind: 'contract-witness',
-      run: async (): Promise<GateResult> => ({
-        gateName: `contract-witness:${unit.id}`,
-        tier: 2,
-        passed: unitBuildPassed,
-        treeOid,
-        durationMs: 0,
-        findings: unitBuildPassed
-          ? []
-          : [{
-              id: `contract-witness:${unit.id}:witness-failed`,
-              severity: 'critical',
-              category: 'contract-witness-failure',
-              message: `Public boundary witness '${unit.id}' failed because unit-build did not pass`,
-            }],
-        evidence: {
-          gateKind: 'contract-witness',
-          boundaryId: unit.id,
-          witnessCommand: effectiveBuildCmd,
-          reusedGate: `unit-build:${unit.id}`,
-          exitCode: unitBuildPassed ? 0 : 1,
-        },
-      }),
+      run: async (): Promise<GateResult> => {
+        const witnessPassed = unitBuildPassed && unitBoundaryCheckPassed;
+        return {
+          gateName: `contract-witness:${unit.id}`,
+          tier: 2,
+          passed: witnessPassed,
+          treeOid,
+          durationMs: 0,
+          findings: witnessPassed
+            ? []
+            : [{
+                id: `contract-witness:${unit.id}:witness-failed`,
+                severity: 'critical',
+                category: 'contract-witness-failure',
+                message: !unitBuildPassed
+                  ? `Public boundary witness '${unit.id}' failed because unit-build did not pass`
+                  : `Public boundary witness '${unit.id}' failed because unit-boundary-check did not pass`,
+              }],
+          evidence: {
+            gateKind: 'contract-witness',
+            boundaryId: unit.id,
+            witnessCommand: effectiveBuildCmd,
+            reusedGate: `unit-build:${unit.id}`,
+            exitCode: witnessPassed ? 0 : 1,
+          },
+        };
+      },
     });
   }
 
@@ -3103,6 +3263,7 @@ async function runShardedUnitAuditSweep(
               ? 'Re-audit ONLY the frozen finding queue F_0 below. Report a new finding ONLY if you provide a concrete `causedByChange` referencing a file/symbol modified by the resolver.'
               : 'Sweep 1: inspect EVERY assigned shard file and list all of them in `coverage.checkedFiles`; report EVERY genuine critical/major defect in this shard together in one complete batch.',
           ].join('\n'),
+      ...buildUnitStructuralGuidance(unit),
     };
     if (isReaudit) {
       extraSections['Prior Unit Gate Audit Findings (Frozen Queue F_0)'] = activeReauditFindings
@@ -3330,6 +3491,39 @@ async function runUnitGateOnBranch(input: {
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
   const maxDeterministicAttempts = 1 + ctx.spec.verification.maxUnitRetries;
   const maxAuditRounds = ctx.spec.verification.maxAuditRounds;
+  const unitApiBudget = new ApiEvolutionBudget(
+    unit.id,
+    computeUnitGateApiEvolutionCeiling(unit, ctx.spec.verification.maxApiEvolutionsPerUnit),
+  );
+  const apiEvolutionNotes: string[] = [];
+
+  const dispatchUnitGateApiEvolution = async (
+    req: ApiChangeRequest,
+    attempt: number,
+    sourceLabel: string,
+  ): Promise<{ readonly merged: boolean; readonly rebasedTreeOid?: string; readonly note?: string }> => {
+    const check = unitApiBudget.tryAcquire(req);
+    if (!check.allowed) {
+      const note = `${check.reason!}. Resolve remaining issues strictly inside "${unit.targetPath}" without re-requesting this upstream API evolution.`;
+      ctx.logger.warn(`Unit "${unit.id}" ${sourceLabel} apiChangeRequest not dispatched: ${check.reason}`);
+      if (!apiEvolutionNotes.includes(note)) {
+        apiEvolutionNotes.push(note);
+      }
+      return { merged: false, note };
+    }
+    const evo = await input.apiEvolution.evolve(unit.id, req, attempt);
+    unitApiBudget.recordOutcome(evo.merged);
+    if (evo.merged) {
+      const rebased = await input.onUnitRebased(activeTreeOid);
+      return { merged: true, rebasedTreeOid: rebased.rebasedTreeOid };
+    }
+    const note = `Upstream API evolution for "${req.targetUnit}" did not merge: ${evo.error ?? 'unknown error'}. Resolve remaining issues strictly inside "${unit.targetPath}".`;
+    ctx.logger.warn(`Unit "${unit.id}" ${sourceLabel}: ${note}`);
+    if (!apiEvolutionNotes.includes(note)) {
+      apiEvolutionNotes.push(note);
+    }
+    return { merged: false, note };
+  };
 
   let activeTreeOid = input.currentTreeOid;
   let lastDetError = `Unit deterministic gates failed for "${unit.id}"`;
@@ -3364,7 +3558,12 @@ async function runUnitGateOnBranch(input: {
     const resolverPrompt = await ctx.promptAssembler.assemble({
       role: 'resolver',
       unitId: unit.id,
-      taskContext: { targetFiles: [unit.targetPath] },
+      taskContext: {
+        targetFiles: [unit.targetPath],
+        ...(apiEvolutionNotes.length > 0
+          ? { extraSections: { 'API Evolution Constraints': apiEvolutionNotes.map((n) => `- ${n}`).join('\n') } }
+          : {}),
+      },
       diagnosticPack: {
         attempt,
         reason: `Unit "${unit.id}" deterministic gate failure`,
@@ -3399,10 +3598,16 @@ async function runUnitGateOnBranch(input: {
 
     const resolverOut = resolved.ok ? resolved.output : resolved.output!;
     if (resolverOut.apiChangeRequest) {
-      const evo = await input.apiEvolution.evolve(unit.id, resolverOut.apiChangeRequest, attempt);
-      if (evo.merged) {
-        const rebased = await input.onUnitRebased(activeTreeOid);
-        activeTreeOid = rebased.rebasedTreeOid;
+      const evo = await dispatchUnitGateApiEvolution(
+        resolverOut.apiChangeRequest,
+        attempt,
+        `deterministic resolver (attempt ${attempt})`,
+      );
+      if (evo.merged && evo.rebasedTreeOid) {
+        activeTreeOid = evo.rebasedTreeOid;
+      } else {
+        if (evo.note) lastDetError = evo.note;
+        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
       }
       continue;
     }
@@ -3455,17 +3660,15 @@ async function runUnitGateOnBranch(input: {
   let latestAuditResults = sweep1.gateResults;
   let remainingFindings = sweep1.inUnitBlockingFindings;
   const frozenQueue = sweep1.inUnitBlockingFindings;
-  let auditApiEvolutionsUsed = 0;
 
   // Dispatch any auditor-emitted apiChangeRequest from Sweep 1 before handing findings to resolver (Issue 8)
   for (const auditReq of sweep1.apiChangeRequests) {
-    if (auditApiEvolutionsUsed >= MAX_API_EVOLUTIONS_PER_UNIT) break;
-    auditApiEvolutionsUsed += 1;
-    const evo = await input.apiEvolution.evolve(unit.id, auditReq, 1);
-    if (evo.merged) {
-      const rebased = await input.onUnitRebased(activeTreeOid);
-      activeTreeOid = rebased.rebasedTreeOid;
+    const evo = await dispatchUnitGateApiEvolution(auditReq, 1, 'Sweep 1 auditor');
+    if (evo.merged && evo.rebasedTreeOid) {
+      activeTreeOid = evo.rebasedTreeOid;
       await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-rebase');
+    } else if (unitApiBudget.isExhaustedOrStalled) {
+      break;
     }
   }
 
@@ -3489,7 +3692,12 @@ async function runUnitGateOnBranch(input: {
     const resolverPrompt = await ctx.promptAssembler.assemble({
       role: 'resolver',
       unitId: unit.id,
-      taskContext: { targetFiles: [unit.targetPath] },
+      taskContext: {
+        targetFiles: [unit.targetPath],
+        ...(apiEvolutionNotes.length > 0
+          ? { extraSections: { 'API Evolution Constraints': apiEvolutionNotes.map((n) => `- ${n}`).join('\n') } }
+          : {}),
+      },
       diagnosticPack: {
         attempt: round,
         reason: `Resolve frozen Unit Gate audit queue F_0 for unit "${unit.id}"${chunkLabel}`,
@@ -3514,25 +3722,29 @@ async function runUnitGateOnBranch(input: {
     if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
       throw new Error(`Unit "${unit.id}" audit resolver cancelled: ${resolved.error}`);
     }
+    const hasApiChangeRequest =
+      !resolved.ok
+      && resolved.errorKind === 'semantic'
+      && resolved.output?.apiChangeRequest !== undefined;
     const isPartial =
       !resolved.ok
       && resolved.errorKind === 'semantic'
       && resolved.output !== undefined
       && resolved.output.resolvedFindingIds.length > 0;
-    if (!resolved.ok && !isPartial) {
+    if (!resolved.ok && !isPartial && !hasApiChangeRequest) {
       await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
       return { status: 'skipped' };
     }
 
     const resolverOut = resolved.ok ? resolved.output : resolved.output!;
     if (resolverOut.apiChangeRequest) {
-      if (auditApiEvolutionsUsed < MAX_API_EVOLUTIONS_PER_UNIT) {
-        auditApiEvolutionsUsed += 1;
-        const evo = await input.apiEvolution.evolve(unit.id, resolverOut.apiChangeRequest, round);
-        if (evo.merged) {
-          const rebased = await input.onUnitRebased(activeTreeOid);
-          return { status: 'rebased', treeOid: rebased.rebasedTreeOid };
-        }
+      const evo = await dispatchUnitGateApiEvolution(
+        resolverOut.apiChangeRequest,
+        round,
+        `audit resolver${chunkLabel}`,
+      );
+      if (evo.merged && evo.rebasedTreeOid) {
+        return { status: 'rebased', treeOid: evo.rebasedTreeOid };
       }
       await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
       return { status: 'skipped' };
@@ -3747,13 +3959,12 @@ async function runUnitGateOnBranch(input: {
     remainingFindings = reaudit.inUnitBlockingFindings;
 
     for (const auditReq of reaudit.apiChangeRequests) {
-      if (auditApiEvolutionsUsed >= MAX_API_EVOLUTIONS_PER_UNIT) break;
-      auditApiEvolutionsUsed += 1;
-      const evo = await input.apiEvolution.evolve(unit.id, auditReq, round + 1);
-      if (evo.merged) {
-        const rebased = await input.onUnitRebased(activeTreeOid);
-        activeTreeOid = rebased.rebasedTreeOid;
+      const evo = await dispatchUnitGateApiEvolution(auditReq, round + 1, `re-audit round ${round} auditor`);
+      if (evo.merged && evo.rebasedTreeOid) {
+        activeTreeOid = evo.rebasedTreeOid;
         await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-rebase');
+      } else if (unitApiBudget.isExhaustedOrStalled) {
+        break;
       }
     }
   }
@@ -3762,7 +3973,31 @@ async function runUnitGateOnBranch(input: {
     deterministicPassed: true,
     remainingAuditFindings: remainingFindings,
     auditRoundsExhausted: true,
+    waivers: ctx.spec.policy.waivers,
+    unitId: unit.id,
   });
+
+  if (certStatus === 'blocked') {
+    const structuralBlockers = getStructuralBlockingAuditFindings(
+      remainingFindings,
+      ctx.spec.policy.waivers,
+      unit.id,
+    );
+    const details = (structuralBlockers.length > 0 ? structuralBlockers : remainingFindings)
+      .map((f) => `[${f.severity}/${f.category}] ${f.id}: ${f.message}`)
+      .join('; ');
+    ctx.ledger.upsertUnit(generation, {
+      unitId: unit.id,
+      packageName: unit.packageName,
+      targetPath: unit.targetPath,
+      status: 'blocked',
+    });
+    ctx.progress.onUnitFailed(unit.id);
+    await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+    throw new Error(
+      `Unit "${unit.id}" blocked on structural completeness audit finding(s) (cannot certify as provisional): ${details}`,
+    );
+  }
 
   return {
     certStatus: certStatus === 'provisional' ? 'provisional' : 'certified',

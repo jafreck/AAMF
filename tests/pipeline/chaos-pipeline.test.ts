@@ -201,6 +201,9 @@ interface AgentHandlerContext {
   readonly unitId?: string;
   readonly attempt: number;
   readonly prompt: string;
+  readonly writableRoots?: readonly string[];
+  readonly readableRoots?: readonly string[];
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 interface AgentHandlerResponse {
@@ -258,6 +261,9 @@ function createMockSandbox(
           ...(unitId ? { unitId } : {}),
           attempt: Number(attemptStr || '1'),
           prompt: req.stdin ?? '',
+          writableRoots: req.writableRoots,
+          readableRoots: req.readableRoots,
+          env: req.env,
         });
         const textContent = `Completed ${role}.\n\n\`\`\`aamf-json\n${JSON.stringify(res.json, null, 2)}\n\`\`\`\n`;
         return {
@@ -1315,6 +1321,353 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       });
 
       await expect(runtime.run()).rejects.toThrow(/post-refactorer verification failed/);
+    }
+  });
+
+  it('6. Stage 4 iterative full-workspace convergence: full-workspace prompt, warm cache env, untruncated read-only log, open audit-debt, multi-round convergence, and fast stall detection', async () => {
+    const { computeStage4FailureSignature } = await import('../../src/pipeline/index.js');
+
+    const sigA = computeStage4FailureSignature([
+      {
+        gateName: 'verified-oracle',
+        tier: 3,
+        passed: false,
+        treeOid: 'a'.repeat(40),
+        durationMs: 5,
+        findings: [{ id: 'f1', severity: 'critical', category: 'oracle', message: 'missing 88 symbols' }],
+        evidence: { stderr: 'missing 88 symbols' },
+      },
+    ]);
+    const sigB = computeStage4FailureSignature([
+      {
+        gateName: 'verified-oracle',
+        tier: 3,
+        passed: false,
+        treeOid: 'b'.repeat(40),
+        durationMs: 5,
+        findings: [{ id: 'f1', severity: 'critical', category: 'oracle', message: 'missing 40 symbols' }],
+        evidence: { stderr: 'missing 40 symbols' },
+      },
+    ]);
+    expect(sigA.signature).not.toBe(sigB.signature);
+
+    // 6a: Multi-round iterative convergence (>3 rounds) with:
+    // - Open audit-debt fed into Stage 4 resolver prompt
+    // - Untruncated verification log written in readOnlyDirs (NEVER committed into promoted Git tree!)
+    // - Warm cache env (`CARGO_TARGET_DIR`) + `cacheDir` in `writableRoots`
+    // - Round 1: emits ignored apiChangeRequest with 0 edits -> retry reminder on Round 2
+    // - Round 2: returns partial `status: "failed"` WITH real edits -> preserved & promoted!
+    // - Round 3: makes incremental progress (remaining symbols 2 -> 1) -> resets stall counter
+    // - Round 4: fixes final symbol -> passes all cold gates + oracle!
+    {
+      const root = await makeTempDir('stage4-iterative-convergence');
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x + 1; }\n');
+
+      const spec = parseMigrationSpec({
+        projectName: 'stage4-convergence',
+        source: { path: sourceDir, language: 'c' },
+        target: {
+          outputPath: targetDir,
+          language: 'rust',
+          commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+        },
+        oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1, maxStage4Rounds: 8 },
+        agents: { runtime: 'replay', concurrency: 1 },
+        pipeline: { stateDir, confinement: { enabled: false } },
+      });
+
+      const units: CompilationUnitSpec[] = [
+        { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ];
+
+      let stage4ResolverRound = 0;
+      let sawFullWorkspaceContract = false;
+      let sawOpenAuditDebtInPrompt = false;
+      let sawWarmCacheEnvAndWritableDir = false;
+      let sawStallReminderAfterApiReq = false;
+      let untruncatedDiagLogPath: string | undefined;
+      let untruncatedLogContent = '';
+
+      const handler = makeStandardAgentHandler(units, {
+        implementer: async (req) => {
+          await writeTargetFile(
+            req.cwd,
+            'crates/u1/src/core.rs',
+            '// STAGE4_MISSING=3\npub fn core_fn(x: i32) -> i32 { x }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::core_fn(1), 1); } }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: 'initial impl',
+              taskId: req.taskId!,
+              implementedFiles: ['crates/u1/src/core.rs'],
+              testFiles: ['crates/u1/src/core.rs'],
+              dischargedPlaceholders: [],
+            },
+          };
+        },
+        auditor: async (req) => {
+          // Leave contested parity debt on Stage 3 unit gate so Stage 4 sees open audit-debt!
+          if (req.unitId === 'u1') {
+            return {
+              json: {
+                status: 'completed',
+                summary: 'contested parity debt',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/u1/src/core.rs'], checkedSymbols: ['core_fn'] },
+                findings: [
+                  {
+                    id: 'parity:crates/u1/src/core.rs:edge_case',
+                    severity: 'major',
+                    category: 'parity',
+                    message: 'edge case parity debt for stage4',
+                    filePath: 'crates/u1/src/core.rs',
+                  },
+                ],
+              },
+            };
+          }
+          return {
+            json: {
+              status: 'completed',
+              summary: 'stage4 cross-unit audit clean',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/core.rs'], checkedSymbols: ['core_fn'] },
+              findings: [],
+            },
+          };
+        },
+        resolver: async (req) => {
+          // Stage 3 unit-gate audit resolver (scoped to u1)
+          if (req.unitId === 'u1') {
+            await writeTargetFile(
+              req.cwd,
+              'crates/u1/src/core.rs',
+              '// STAGE4_MISSING=3\n// tuned\npub fn core_fn(x: i32) -> i32 { x }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::core_fn(1), 1); } }\n',
+            );
+            return {
+              json: {
+                status: 'completed',
+                summary: 'stage3 tuned',
+                resolvedFindingIds: [],
+                unresolvedFindingIds: ['parity:crates/u1/src/core.rs:edge_case'],
+                modifiedFiles: ['crates/u1/src/core.rs'],
+              },
+            };
+          }
+
+          // Stage 4 full-workspace resolver
+          stage4ResolverRound += 1;
+          if (
+            req.prompt.includes('Stage 4 Full-Workspace Repair Contract')
+            && req.prompt.includes('DO NOT emit `apiChangeRequest`')
+          ) {
+            sawFullWorkspaceContract = true;
+          }
+          if (
+            req.prompt.includes('Open Audit-Debt Obligations')
+            && req.prompt.includes('edge case parity debt for stage4')
+          ) {
+            sawOpenAuditDebtInPrompt = true;
+          }
+          const cacheDir = req.env?.['CARGO_TARGET_DIR'];
+          if (cacheDir && req.writableRoots?.includes(cacheDir)) {
+            sawWarmCacheEnvAndWritableDir = true;
+          }
+          const logMatch = /`([^`]+verification-output\.log)`/.exec(req.prompt);
+          if (logMatch?.[1]) {
+            untruncatedDiagLogPath = logMatch[1];
+            const logDir = untruncatedDiagLogPath.slice(0, untruncatedDiagLogPath.lastIndexOf('/'));
+            expect(req.readableRoots).toContain(logDir);
+            expect(untruncatedDiagLogPath.startsWith(req.cwd)).toBe(false);
+            if (stage4ResolverRound === 1) {
+              untruncatedLogContent = await readFile(untruncatedDiagLogPath, 'utf-8');
+            }
+          }
+
+          if (stage4ResolverRound === 1) {
+            // Ignored apiChangeRequest with ZERO edits -> stall 1/2, should retry with reminder!
+            return {
+              json: {
+                status: 'needs-review',
+                summary: 'mistakenly emitted apiChangeRequest in stage4',
+                resolvedFindingIds: [],
+                unresolvedFindingIds: ['oracle'],
+                modifiedFiles: [],
+                apiChangeRequest: {
+                  targetUnit: 'u1',
+                  kind: 'additive',
+                  reason: 'not allowed in stage4',
+                  proposedApi: 'pub fn foo()',
+                },
+              },
+            };
+          }
+          if (stage4ResolverRound === 2) {
+            if (req.prompt.includes('Previous Round Stall Reminder')) {
+              sawStallReminderAfterApiReq = true;
+            }
+            // Partial progress with status='failed' -> MUST still promote edits!
+            await writeTargetFile(
+              req.cwd,
+              'crates/u1/src/core.rs',
+              '// STAGE4_MISSING=2\npub fn core_fn(x: i32) -> i32 { x }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::core_fn(1), 1); } }\n',
+            );
+            return {
+              json: {
+                status: 'failed',
+                summary: 'partial progress: 1 of 3 missing symbols fixed',
+                resolvedFindingIds: [],
+                unresolvedFindingIds: ['oracle'],
+                modifiedFiles: ['crates/u1/src/core.rs'],
+              },
+            };
+          }
+          if (stage4ResolverRound === 3) {
+            await writeTargetFile(
+              req.cwd,
+              'crates/u1/src/core.rs',
+              '// STAGE4_MISSING=1\npub fn core_fn(x: i32) -> i32 { x }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::core_fn(1), 1); } }\n',
+            );
+            return {
+              json: {
+                status: 'completed',
+                summary: 'incremental progress: 2 of 3 fixed',
+                resolvedFindingIds: [],
+                unresolvedFindingIds: ['oracle'],
+                modifiedFiles: ['crates/u1/src/core.rs'],
+              },
+            };
+          }
+          await writeTargetFile(
+            req.cwd,
+            'crates/u1/src/core.rs',
+            '// STAGE4_MISSING=0\npub fn core_fn(x: i32) -> i32 { x + 1 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::core_fn(1), 2); } }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: 'all missing symbols resolved',
+              resolvedFindingIds: ['oracle'],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u1/src/core.rs'],
+            },
+          };
+        },
+      });
+
+      const longTailMarker = 'UNTRUNCATED_SYMBOL_88_TAIL_MARKER';
+      const sandbox = createMockSandbox(handler, async (req) => {
+        if (req.command === 'verify-oracle') {
+          const content = await readFile(join(req.cwd, 'crates/u1/src/core.rs'), 'utf-8').catch(() => '');
+          const m = /STAGE4_MISSING=(\d+)/.exec(content);
+          const remaining = m ? Number(m[1]) : 0;
+          if (remaining > 0) {
+            const filler = 'x'.repeat(10_000);
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: `oracle mismatch: ${remaining} missing symbols\n${filler}\n${longTailMarker}\n`,
+              durationMs: 2,
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 2, timedOut: false };
+        }
+        return undefined;
+      });
+
+      const runtime = new AamfRuntime(spec, {
+        runId: 'run-stage4-convergence',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      });
+
+      const res = await runtime.run({ until: 'verified' });
+      expect(res.status).toBe('completed');
+      expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+      expect(stage4ResolverRound).toBe(4);
+      expect(sawFullWorkspaceContract).toBe(true);
+      expect(sawOpenAuditDebtInPrompt).toBe(true);
+      expect(sawWarmCacheEnvAndWritableDir).toBe(true);
+      expect(sawStallReminderAfterApiReq).toBe(true);
+      expect(untruncatedLogContent).toContain(longTailMarker);
+
+      // Scratch diagnostic file cleaned up AND never leaked into the promoted Git tree
+      expect(untruncatedDiagLogPath).toBeDefined();
+      expect(await access(untruncatedDiagLogPath!).then(() => true, () => false)).toBe(false);
+      const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-stage4-convergence' });
+      const entries = await gitRepo.readTreeEntries(res.stage4!.verifiedTree);
+      expect([...entries.keys()].some((p) => p.includes('verification-output.log'))).toBe(false);
+    }
+
+    // 6b: Fast fail on 2 consecutive zero-progress stalled rounds (does NOT burn all 15 rounds!)
+    {
+      const root = await makeTempDir('stage4-stall-fast-fail');
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+      const spec = parseMigrationSpec({
+        projectName: 'stage4-stall',
+        source: { path: sourceDir, language: 'c' },
+        target: {
+          outputPath: targetDir,
+          language: 'rust',
+          commands: { build: 'mock-build', test: 'mock-test' },
+        },
+        oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 15 },
+        agents: { runtime: 'replay', concurrency: 1 },
+        pipeline: { stateDir, confinement: { enabled: false } },
+      });
+
+      const units: CompilationUnitSpec[] = [
+        { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ];
+      let stallResolverCalls = 0;
+
+      const handler = makeStandardAgentHandler(units, {
+        resolver: async () => {
+          stallResolverCalls += 1;
+          return {
+            json: {
+              status: 'needs-review',
+              summary: 'stalled with zero edits',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: ['oracle'],
+              modifiedFiles: [],
+            },
+          };
+        },
+      });
+
+      const sandbox = createMockSandbox(handler, async (req) => {
+        if (req.command === 'verify-oracle') {
+          return { exitCode: 1, stdout: '', stderr: 'permanent oracle failure', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      });
+
+      const runtime = new AamfRuntime(spec, {
+        runId: 'run-stage4-stall',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      });
+
+      await expect(runtime.run({ until: 'verified' })).rejects.toThrow(/Stage 4 convergence stalled/);
+      expect(stallResolverCalls).toBe(2);
     }
   });
 });

@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  STRUCTURAL_BLOCKING_AUDIT_CATEGORIES,
   buildUnitAuditShards,
   determineUnitCertificationStatus,
   explainAssuranceLevel,
   externalDepsGuardGate,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
+  getStructuralBlockingAuditFindings,
   routeAuditFindings,
 } from '../../src/verification/index.js';
 import { applyOfflineVerifyFlag } from '../../src/languages/index.js';
@@ -196,6 +198,54 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
         deterministicPassed: true,
         remainingAuditFindings: [{ id: 'f1', severity: 'major', category: 'parity', message: 'contested' }],
         auditRoundsExhausted: true,
+      }),
+    ).toBe('provisional');
+
+    // Structural completeness categories NEVER silently age out into 'provisional'
+    expect(STRUCTURAL_BLOCKING_AUDIT_CATEGORIES.has('unwired-integration')).toBe(true);
+    expect(STRUCTURAL_BLOCKING_AUDIT_CATEGORIES.has('missing-export')).toBe(true);
+    const unwiredFinding: GateFinding = {
+      id: 'unwired-integration:crates/app/src/lib.rs:host',
+      severity: 'critical',
+      category: 'unwired-integration',
+      message: 'Production host only wired in test fixtures',
+    };
+    const missingExportFinding: GateFinding = {
+      id: 'missing-export:crates/capi/src/lib.rs:exports',
+      severity: 'major',
+      category: 'missing-export',
+      message: '88/90 public boundary exports missing',
+    };
+    expect(getStructuralBlockingAuditFindings([unwiredFinding, missingExportFinding])).toHaveLength(2);
+    expect(
+      determineUnitCertificationStatus({
+        deterministicPassed: true,
+        remainingAuditFindings: [unwiredFinding],
+        auditRoundsExhausted: true,
+      }),
+    ).toBe('blocked');
+    expect(
+      determineUnitCertificationStatus({
+        deterministicPassed: true,
+        remainingAuditFindings: [missingExportFinding],
+        auditRoundsExhausted: true,
+      }),
+    ).toBe('blocked');
+    // Minor structural findings do not block; explicit operator waiver allows provisional
+    expect(
+      determineUnitCertificationStatus({
+        deterministicPassed: true,
+        remainingAuditFindings: [{ ...missingExportFinding, severity: 'minor' }],
+        auditRoundsExhausted: true,
+      }),
+    ).toBe('certified');
+    expect(
+      determineUnitCertificationStatus({
+        deterministicPassed: true,
+        remainingAuditFindings: [missingExportFinding],
+        auditRoundsExhausted: true,
+        unitId: 'capi',
+        waivers: [{ id: 'W-1', scope: 'missing-export', reason: 'staged rollout' }],
       }),
     ).toBe('provisional');
 
