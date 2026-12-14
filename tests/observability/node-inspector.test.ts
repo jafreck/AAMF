@@ -1148,4 +1148,140 @@ describe('observability/node-inspector', () => {
       truncated: false,
     });
   });
+
+  it('populates accurate status and unitId for synthetic spine:/integrate: lifecycle tasks and running/WIP tasks', async () => {
+    const stateDir = await makeTempDir('lifecycle-task-status');
+    await mkdir(join(stateDir, 'plan'), { recursive: true });
+    await mkdir(join(stateDir, 'logs', 'agents'), { recursive: true });
+    await writeJson(join(stateDir, 'plan', 'frozen-plan.json'), {
+      planHash: 'f'.repeat(64),
+      units: [
+        { id: 'u-opt', name: 'Optimizer', targetPath: 'crates/u-opt', sourceFiles: ['opt.c'], dependsOn: [] },
+        { id: 'u-jit', name: 'JIT Core', targetPath: 'crates/u-jit', sourceFiles: ['jit.c'], dependsOn: [] },
+      ],
+      tasks: [
+        { id: 'u-opt-t1', unitId: 'u-opt', name: 'Opt T1', description: '', sourceFiles: ['opt.c'], symbolNames: [], ownedPaths: ['crates/u-opt/src/t1.rs'], dependsOn: [], difficulty: 'medium', estimatedLines: 200, acceptanceCriteria: [] },
+        { id: 'u-jit-t1', unitId: 'u-jit', name: 'JIT T1', description: '', sourceFiles: ['jit.c'], symbolNames: [], ownedPaths: ['crates/u-jit/src/t1.rs'], dependsOn: [], difficulty: 'medium', estimatedLines: 200, acceptanceCriteria: [] },
+      ],
+      effectiveParallelWidth: 2,
+      serializationRatio: 0,
+      createdAt: '2026-12-14T10:00:00.000Z',
+    });
+
+    await writeJson(join(stateDir, 'run.lock'), {
+      version: 1,
+      projectName: 'test',
+      runId: 'r-lc-insp',
+      pid: process.pid,
+      hostname: 'test-host',
+      acquiredAt: '2026-12-14T10:00:00.000Z',
+    });
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      ledger.initRun({ runId: 'r-lc-insp', planHash: 'f'.repeat(64), activeCommit: 'a'.repeat(40), status: 'running', generation: 0 });
+      ledger.upsertUnit(0, { unitId: 'u-opt', targetPath: 'crates/u-opt', status: 'in-progress' });
+      ledger.upsertUnit(0, { unitId: 'u-jit', targetPath: 'crates/u-jit', status: 'in-progress' });
+      ledger.upsertTask(0, { taskId: 'u-opt-t1', unitId: 'u-opt', ownedPaths: [], dependsOn: [], status: 'pending' });
+      ledger.upsertTask(0, { taskId: 'u-jit-t1', unitId: 'u-jit', ownedPaths: [], dependsOn: [], status: 'pending' });
+      ledger.markTaskWipCompleted(0, 'u-jit-t1', 'u-jit', true);
+
+      // integrate:u-jit completed and entered unit-level audit
+      ledger.recordInvocation({
+        id: 'inv-int-jit',
+        generation: 0,
+        stage: 3,
+        role: 'implementer',
+        taskId: 'integrate:u-jit',
+        unitId: 'u-jit',
+        model: 'gpt-6.2-sol',
+        attempt: 1,
+        inputTokens: 100,
+        cachedTokens: 0,
+        outputTokens: 50,
+        costUsd: 0.1,
+        durationMs: 2000,
+        transportRetries: 0,
+        status: 'ok',
+        createdAt: '2026-12-14T10:05:00.000Z',
+      });
+      ledger.recordInvocation({
+        id: 'inv-aud-jit',
+        generation: 0,
+        stage: 3,
+        role: 'auditor',
+        unitId: 'u-jit',
+        model: 'gpt-6.2-sol',
+        attempt: 1,
+        inputTokens: 100,
+        cachedTokens: 0,
+        outputTokens: 50,
+        costUsd: 0.08,
+        durationMs: 1500,
+        transportRetries: 0,
+        status: 'ok',
+        createdAt: '2026-12-14T10:06:00.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    // Active running auditor for spine:u-opt
+    await writeJson(join(stateDir, 'logs', 'agents', 'inv-opt-run.meta.json'), {
+      id: 'inv-opt-run',
+      role: 'auditor',
+      stage: 'stage3',
+      taskId: 'spine:u-opt',
+      unitId: 'u-opt',
+      model: 'gemini-4-neon',
+      attempt: 2,
+      status: 'running',
+      startedAt: '2026-12-14T10:07:00.000Z',
+      pid: process.pid,
+      hostname: 'test-host',
+      generation: 0,
+    });
+    await writeFile(join(stateDir, 'logs', 'agents', 'inv-opt-run.log'), 'auditing spine\n', 'utf-8');
+
+    const spineRunning = await loadEntityInspection(stateDir, 'task', 'spine:u-opt', {
+      hostname: 'test-host',
+      isPidAlive: () => true,
+    });
+    expect(spineRunning.status).toBe('running');
+    expect(spineRunning.summary?.['unitId']).toBe('u-opt');
+
+    const spineDone = await loadEntityInspection(stateDir, 'task', 'spine:u-jit', {
+      hostname: 'test-host',
+      isPidAlive: () => true,
+    });
+    expect(spineDone.status).toBe('integrated');
+    expect(spineDone.summary?.['unitId']).toBe('u-jit');
+
+    const integrateDone = await loadEntityInspection(stateDir, 'task', 'integrate:u-jit', {
+      hostname: 'test-host',
+      isPidAlive: () => true,
+    });
+    expect(integrateDone.status).toBe('integrated');
+    expect(integrateDone.summary?.['unitId']).toBe('u-jit');
+
+    const wipTask = await loadEntityInspection(stateDir, 'task', 'u-jit-t1', {
+      hostname: 'test-host',
+      isPidAlive: () => true,
+    });
+    expect(wipTask.status).toBe('integrated');
+    expect(wipTask.summary?.['wipCompleted']).toBe(true);
+
+    const integratePending = await loadEntityInspection(stateDir, 'task', 'integrate:u-opt', {
+      hostname: 'test-host',
+      isPidAlive: () => true,
+    });
+    expect(integratePending.status).toBe('pending');
+    expect(integratePending.summary?.['unitId']).toBe('u-opt');
+
+    const pendingTask = await loadEntityInspection(stateDir, 'task', 'u-opt-t1', {
+      hostname: 'test-host',
+      isPidAlive: () => true,
+    });
+    expect(pendingTask.status).toBe('pending');
+  });
 });

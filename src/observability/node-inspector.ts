@@ -1576,6 +1576,38 @@ function gateBelongsToStage(gate: GateResultRow, stage: number): boolean {
  * Unified read-only entity inspector supporting all 6 visualizer entity kinds:
  * `stage`, `session`, `unit`, `task`, `invocation`, and `safe-point`.
  */
+async function readTrustedProgressSnapshot(
+  resolvedDir: string,
+  runMeta: { readonly runId: string; readonly updatedAt: string } | undefined,
+  currentGeneration: number | undefined,
+): Promise<ProgressSnapshot | undefined> {
+  const progressPath = join(resolvedDir, 'progress.json');
+  if (!(await fileExists(progressPath))) return undefined;
+  try {
+    const progressJson = await readJson<ProgressSnapshot>(progressPath);
+    const progressSameRun =
+      runMeta === undefined
+      || progressJson.runId === runMeta.runId
+      || progressJson.runId === 'waiting';
+    const gen = currentGeneration ?? 0;
+    const progressGenOk =
+      gen === 0
+        ? progressJson.generation === undefined || progressJson.generation === 0
+        : progressJson.generation === gen;
+    const progressUpdatedMs = progressJson.updatedAt ? Date.parse(progressJson.updatedAt) : Number.NaN;
+    const metaUpdatedMs = runMeta?.updatedAt ? Date.parse(runMeta.updatedAt) : Number.NaN;
+    const canTrust =
+      progressSameRun
+      && progressGenOk
+      && (gen === 0
+        || (Number.isFinite(progressUpdatedMs)
+          && (!Number.isFinite(metaUpdatedMs) || progressUpdatedMs >= metaUpdatedMs - PROGRESS_JSON_WIP_GRACE_MS)));
+    return canTrust ? progressJson : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function loadEntityInspection(
   stateDir: string,
   kind: InspectionEntityKind,
@@ -1635,36 +1667,10 @@ export async function loadEntityInspection(
           const unitPublished = status === 'certified' || status === 'provisional';
           const progressIntegratedTaskIds = new Set<string>();
           if (!unitPublished) {
-            const progressPath = join(resolvedDir, 'progress.json');
-            if (await fileExists(progressPath)) {
-              try {
-                const progressJson = await readJson<ProgressSnapshot>(progressPath);
-                const progressSameRun =
-                  runMeta === undefined
-                  || progressJson.runId === runMeta.runId
-                  || progressJson.runId === 'waiting';
-                const gen = currentGeneration ?? 0;
-                const progressGenOk =
-                  gen === 0
-                    ? progressJson.generation === undefined || progressJson.generation === 0
-                    : progressJson.generation === gen;
-                const progressUpdatedMs = progressJson.updatedAt ? Date.parse(progressJson.updatedAt) : Number.NaN;
-                const metaUpdatedMs = runMeta?.updatedAt ? Date.parse(runMeta.updatedAt) : Number.NaN;
-                const canSupplementProgressWip =
-                  progressSameRun
-                  && progressGenOk
-                  && (gen === 0
-                    || (Number.isFinite(progressUpdatedMs)
-                      && (!Number.isFinite(metaUpdatedMs) || progressUpdatedMs >= metaUpdatedMs - PROGRESS_JSON_WIP_GRACE_MS)));
-                if (canSupplementProgressWip && Array.isArray(progressJson.tasks)) {
-                  for (const pt of progressJson.tasks) {
-                    if (pt.status === 'integrated') {
-                      progressIntegratedTaskIds.add(pt.taskId);
-                    }
-                  }
-                }
-              } catch {
-                // Ignore unreadable progress.json
+            const progressJson = await readTrustedProgressSnapshot(resolvedDir, runMeta, currentGeneration);
+            for (const pt of progressJson?.tasks ?? []) {
+              if (pt.status === 'integrated') {
+                progressIntegratedTaskIds.add(pt.taskId);
               }
             }
           }
@@ -1708,10 +1714,85 @@ export async function loadEntityInspection(
           };
         } else {
           const taskRow = ledger.getTask(id);
-          status = taskRow?.status;
+          const isSpine = id.startsWith('spine:');
+          const isIntegrate = id.startsWith('integrate:');
+          const isLifecycle = isSpine || isIntegrate;
+          const resolvedUnitId =
+            taskRow?.unitId ?? (isLifecycle ? id.slice(id.indexOf(':') + 1) : detail.invocations[0]?.unitId);
+          const hasRunningInvocation = detail.invocations.some((i) => i.status === 'running');
+
+          const progressJson = await readTrustedProgressSnapshot(resolvedDir, runMeta, currentGeneration);
+          const progressTaskStatus =
+            (isLifecycle ? progressJson?.lifecycleTasks?.[id] : undefined)
+            ?? progressJson?.tasks?.find((t) => t.taskId === id)?.status;
+
+          let wipCompleted = false;
+          if (taskRow) {
+            if (taskRow.status === 'integrated') {
+              status = 'integrated';
+            } else if (hasRunningInvocation) {
+              status = 'running';
+            } else if (taskRow.status === 'failed') {
+              status = 'failed';
+            } else if (Boolean(taskRow.wipCompleted) || progressTaskStatus === 'integrated') {
+              status = 'integrated';
+              wipCompleted = true;
+            } else {
+              status = taskRow.status;
+            }
+          } else if (isLifecycle && resolvedUnitId) {
+            const owningUnit = ledger.getUnit(resolvedUnitId);
+            const unitDone =
+              owningUnit?.status === 'certified'
+              || owningUnit?.status === 'provisional'
+              || owningUnit?.cert !== undefined;
+            const currentGenSpans = spans.filter((s) => currentGeneration === undefined || s.generation === currentGeneration);
+            if (unitDone) {
+              status = 'integrated';
+            } else if (hasRunningInvocation) {
+              status = 'running';
+            } else if (currentGenSpans.some((s) => s.status === 'ok') || progressTaskStatus === 'integrated') {
+              status = 'integrated';
+            } else if (isSpine) {
+              const unitTasks = ledger.listTasks({ unitId: resolvedUnitId });
+              const anyLeafStarted = unitTasks.some((t) => t.status !== 'pending' || Boolean(t.wipCompleted));
+              status = anyLeafStarted
+                ? 'integrated'
+                : currentGenSpans[currentGenSpans.length - 1]?.status === 'failed' || progressTaskStatus === 'failed'
+                  ? 'failed'
+                  : 'pending';
+            } else {
+              // integrate:<unit> — check if unit already entered Unit Gate / unit-level audit after latest integrate invocation
+              const gen = currentGeneration ?? 0;
+              const latestIntegrateAt = detail.invocations[0]?.completedAt ?? detail.invocations[0]?.startedAt;
+              const unitGates = ledger.listGateResults({ scopeKind: 'unit', scopeId: resolvedUnitId, generation: gen });
+              const hasPostIntegrateUnitGate = unitGates.some((g) => !latestIntegrateAt || g.createdAt >= latestIntegrateAt);
+              const hasPostIntegrateUnitInv =
+                latestIntegrateAt !== undefined
+                && ledger
+                  .listInvocations()
+                  .some(
+                    (i) =>
+                      i.generation === gen
+                      && i.unitId === resolvedUnitId
+                      && !i.taskId
+                      && (i.role === 'auditor' || i.role === 'resolver')
+                      && i.createdAt >= latestIntegrateAt,
+                  );
+              status =
+                hasPostIntegrateUnitGate || hasPostIntegrateUnitInv
+                  ? 'integrated'
+                  : currentGenSpans[currentGenSpans.length - 1]?.status === 'failed' || progressTaskStatus === 'failed'
+                    ? 'failed'
+                    : 'pending';
+            }
+          } else if (hasRunningInvocation) {
+            status = 'running';
+          }
+
           summary = {
-            unitId: taskRow?.unitId,
-            wipCompleted: Boolean(taskRow?.wipCompleted) && taskRow?.status !== 'integrated',
+            unitId: resolvedUnitId,
+            wipCompleted,
             invocations: detail.invocations.length,
             attempts: detail.attempts.length,
             costUsd: Math.round(detail.invocations.reduce((s, i) => s + i.costUsd, 0) * 1_000_000) / 1_000_000,

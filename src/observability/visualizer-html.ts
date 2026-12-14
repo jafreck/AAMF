@@ -401,7 +401,7 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
     })
     .join('');
 
-  const finInvs = s4.finalizationInvocations ?? [];
+  const finInvs = [...(s4.finalizationInvocations ?? [])].reverse();
   const finHtml =
     finInvs.length > 0
       ? '<div class="stage4-section">'

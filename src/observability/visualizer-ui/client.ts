@@ -1325,8 +1325,8 @@ export function renderVisualizerClientScript(): string {
           + '</tr>';
       }).join('');
 
-      // Finalization & Audit Invocations
-      const finInvs = Array.isArray(s4.finalizationInvocations) ? s4.finalizationInvocations : [];
+      // Finalization & Audit Invocations (newest first)
+      const finInvs = Array.isArray(s4.finalizationInvocations) ? [...s4.finalizationInvocations].reverse() : [];
       const finHtml = finInvs.length > 0
         ? '<div class="stage4-section"><div class="stage4-section-head"><span>Finalization &amp; Audit Invocations (' + finInvs.length + ')</span></div>'
           + '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Role</th><th>Model</th><th>Status</th><th>Duration</th><th>Cost</th><th></th></tr></thead><tbody>'
@@ -1766,7 +1766,7 @@ export function renderVisualizerClientScript(): string {
       const gateMap = new Map((d.gates || []).map((g) => [g.id || (g.gateName + ':' + g.createdAt), g]));
       const attMap = new Map((d.attempts || []).map((a) => [a.attemptId, a]));
 
-      const items = Array.isArray(d.trace) ? d.trace : [];
+      const items = Array.isArray(d.trace) ? [...d.trace].reverse() : [];
       if (items.length === 0) {
         return priorToggle + '<div class="muted">No trace events recorded yet.</div>';
       }
@@ -1850,7 +1850,7 @@ export function renderVisualizerClientScript(): string {
         + '<label class="card-meta" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="insp-logs-warn"' + (logsWarnErrorOnly ? ' checked' : '') + ' /> Warn / Error only (' + allLogs.length + ' total)</label>'
         + '</div>';
       if (filtered.length === 0) return head + '<div class="muted">No matching migration.log entries.</div>';
-      return head + filtered.map((l) =>
+      return head + [...filtered].reverse().map((l) =>
         '<div class="log-row log-level-' + esc(l.level) + '">'
         + '<div class="trace-item-head"><span class="card-meta">' + esc(fmtTimeShort(l.timestamp)) + ' · ' + esc(l.source) + '</span>'
         + '<span class="mini-badge ' + statusBadgeClass(l.level) + '">' + esc(l.level) + '</span></div>'
@@ -2068,7 +2068,7 @@ export function renderVisualizerClientScript(): string {
       if (historySubTab === 'sessions') {
         const sesTable = data.sessions.length > 0
           ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th class="nowrap">#</th><th class="nowrap">Command</th><th class="nowrap">Gen</th><th class="nowrap">Status</th><th class="nowrap">Started</th><th class="nowrap">Active</th><th class="nowrap">Calls</th><th class="nowrap">Spend</th><th>Reason</th></tr></thead><tbody>'
-            + data.sessions.map((ses) =>
+            + [...data.sessions].reverse().map((ses) =>
                 '<tr class="clickable-row" data-inspect-kind="session" data-inspect-id="' + esc(ses.sessionId) + '">'
                 + '<td class="mono nowrap"><strong>#' + ses.index + '</strong></td>'
                 + '<td class="mono nowrap">' + esc(ses.command) + '</td>'
@@ -2084,7 +2084,7 @@ export function renderVisualizerClientScript(): string {
 
         const spTable = data.safePoints.length > 0
           ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th class="nowrap">Safe Point</th><th class="nowrap">Kind</th><th class="nowrap">Gen</th><th class="nowrap">Line</th><th class="nowrap">Commit</th><th class="nowrap">Recorded</th></tr></thead><tbody>'
-            + data.safePoints.map((sp) =>
+            + [...data.safePoints].reverse().map((sp) =>
                 '<tr class="clickable-row" data-inspect-kind="safe-point" data-inspect-id="' + esc(sp.name) + '">'
                 + '<td class="mono nowrap"><strong>' + esc(sp.name) + '</strong></td>'
                 + '<td class="nowrap"><span class="mini-badge mini-neutral">' + esc(sp.kind) + '</span></td>'
