@@ -4600,4 +4600,164 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(run2UnitStatusDuringGateInLedger).toBe('in-progress');
     expect(resumed.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
   });
+
+  it('scopes Round-2+ multi-shard Unit-Gate re-audits to still-unresolved activeFindings and resolverChangedFiles rather than all Sweep-1 frozenQueue shards', async () => {
+    const root = await makeTempDir('reaudit-shard-scoping');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'reaudit-shard-scoping',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 2 },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const shardsByAttempt = new Map<number, number[]>();
+    let round2PromptSeen = '';
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-reaudit-shard-scoping',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/core.c', symbol: 'core_fn', lines: 20 },
+      ]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: '1 unit',
+            outputFiles: [],
+            units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          const padding = '\n// pad'.repeat(900);
+          const implementedFiles: string[] = [];
+          for (let i = 1; i <= 14; i++) {
+            const rel = `crates/core/src/mod_${String(i).padStart(2, '0')}.rs`;
+            await writeTargetFile(req.cwd, rel, `pub fn f_${i}(x: i32) -> i32 { x + ${i} }${padding}\n`);
+            implementedFiles.push(rel);
+          }
+          await writeTargetFile(req.cwd, 'crates/core/src/lib.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+          implementedFiles.push('crates/core/src/lib.rs');
+          return {
+            status: 'completed',
+            summary: 'authored 15 files',
+            taskId: req.taskId,
+            implementedFiles,
+            testFiles: ['crates/core/src/lib.rs'],
+            dischargedPlaceholders: [],
+          };
+        }
+        if (req.role === 'auditor') {
+          const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
+          const shardNum = match ? Number(match[1]) : 1;
+          const list = shardsByAttempt.get(req.attempt) ?? [];
+          list.push(shardNum);
+          shardsByAttempt.set(req.attempt, list);
+
+          if (req.attempt === 1) {
+            if (shardNum === 1) {
+              return {
+                status: 'completed',
+                summary: 'shard 1 failed',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
+                findings: [{ id: 'parity:s1:bug', severity: 'major', category: 'parity', message: 'bug 1', filePath: 'crates/core/src/mod_01.rs', line: 1 }],
+              };
+            }
+            if (shardNum === 3) {
+              return {
+                status: 'completed',
+                summary: 'shard 3 failed',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
+                findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3', filePath: 'crates/core/src/mod_14.rs', line: 1 }],
+              };
+            }
+            return {
+              status: 'completed',
+              summary: 'shard 2 ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/core/src/mod_07.rs'], checkedSymbols: ['f_7'] },
+              findings: [],
+            };
+          }
+
+          if (req.attempt === 2) {
+            // Round-1 re-audit: shard 1 is now resolved, shard 3 still has parity:s3:bug
+            if (shardNum === 3) {
+              return {
+                status: 'completed',
+                summary: 'shard 3 still failing',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
+                findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3 remains', filePath: 'crates/core/src/mod_14.rs', line: 1 }],
+              };
+            }
+            return {
+              status: 'completed',
+              summary: 'shard 1 resolved',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
+              findings: [],
+            };
+          }
+
+          // Round-2 re-audit (attempt === 3): MUST run ONLY shard 3 and show ONLY parity:s3:bug
+          round2PromptSeen = req.prompt;
+          return {
+            status: 'completed',
+            summary: 'shard 3 resolved',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
+            findings: [],
+          };
+        }
+        if (req.role === 'resolver') {
+          if (req.attempt === 1) {
+            const p1 = await readFile(join(req.cwd, 'crates/core/src/mod_01.rs'), 'utf-8');
+            const p14 = await readFile(join(req.cwd, 'crates/core/src/mod_14.rs'), 'utf-8');
+            await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', `// fixed s1\n${p1}`);
+            await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', `// partial s3\n${p14}`);
+            return { status: 'completed', summary: 'r1', resolvedFindingIds: ['parity:s1:bug'], unresolvedFindingIds: ['parity:s3:bug'], modifiedFiles: ['crates/core/src/mod_01.rs', 'crates/core/src/mod_14.rs'] };
+          }
+          const p14 = await readFile(join(req.cwd, 'crates/core/src/mod_14.rs'), 'utf-8');
+          await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', `// fixed s3\n${p14}`);
+          return { status: 'completed', summary: 'r2', resolvedFindingIds: ['parity:s3:bug'], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/mod_14.rs'] };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }),
+    });
+
+    const res = await rt.run({ until: 'unit:core' });
+    expect(res.status).toBe('completed');
+    expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
+    expect((shardsByAttempt.get(1) ?? []).sort((a, b) => a - b)).toEqual([1, 2, 3]);
+    expect((shardsByAttempt.get(2) ?? []).sort((a, b) => a - b)).toEqual([1, 3]);
+    // Round-2 re-audit MUST run ONLY shard 3 (not already-clean shard 1 or shard 2)
+    expect(shardsByAttempt.get(3)).toEqual([3]);
+    expect(round2PromptSeen).toContain('parity:s3:bug');
+    expect(round2PromptSeen).not.toContain('parity:s1:bug');
+  });
 });
