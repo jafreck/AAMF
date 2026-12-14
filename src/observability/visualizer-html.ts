@@ -450,7 +450,6 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
     + '<div class="stage4-head-right">'
     + `<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 spend: ${escapeHtml(formatCostUsd(s4.totalCostUsd))} · Elapsed: <span id="stage4-elapsed">${escapeHtml(formatDuration(activeElapsed))}</span></span>`
     + '<button type="button" class="ctrl-btn" id="s4-view-stage3-btn">View Stage 3 Graph →</button>'
-    + '<button type="button" class="ctrl-btn" id="stage4-toggle">Hide Details</button>'
     + '</div>'
     + '</div>'
     + substepsHtml
@@ -518,7 +517,7 @@ function renderStagesStrip(snapshot: ProgressSnapshot, runStatus: RunProcessStat
     const focusedAttr = def.stage === snapshot.currentStage ? ' data-focused="true"' : '';
     const arrow = idx < DEFAULT_STAGES.length - 1 ? '<span class="stage-arrow" aria-hidden="true">→</span>' : '';
     return (
-      `<button type="button" class="${cls}" data-stage="${def.stage}"${focusedAttr}>`
+      `<button type="button" class="${cls}" data-stage="${def.stage}"${focusedAttr} title="${def.stage} ${escapeHtml(def.title)} — ${escapeHtml(sub)}">`
       + `<span class="stage-dot">${icon}</span>`
       + `<span class="stage-meta"><span class="stage-meta-top"><strong>${def.stage} ${escapeHtml(def.title)}</strong></span>`
       + `<span class="stage-meta-sub">${escapeHtml(sub)}</span></span>`
@@ -745,7 +744,7 @@ export function renderVisualizerPayloadHtml(
                   ${unitOptions}
                 </select>
                 <input type="search" class="ctrl-input" id="graph-search" placeholder="Search nodes… (/)" />
-                <button type="button" class="ctrl-btn${initialScope === 'tasks' ? '' : ' hidden'}" id="toggle-collapse-done">Collapse Done Units</button>
+                <button type="button" class="ctrl-btn${initialScope === 'tasks' ? '' : ' hidden'}" id="toggle-collapse-done">Collapse Done</button>
               </div>
               <div class="toolbar-group">
                 <button type="button" class="ctrl-btn" id="btn-focus-active" title="Focus active or failed nodes (f)">Focus Active</button>

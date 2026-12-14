@@ -258,12 +258,12 @@ export function renderVisualizerStyles(): string {
       white-space: nowrap;
     }
 
-    /* Row 2: Interactive 5-Stage Pipeline Rail (~52px) */
+    /* Row 2: Interactive 5-Stage Pipeline Rail (~50px) */
     .stages-strip {
       display: flex;
       align-items: center;
-      gap: 6px;
-      padding: 6px 14px;
+      gap: 4px;
+      padding: 5px 12px;
       background: #0c1322;
       border-bottom: 1px solid var(--border);
       overflow-x: auto;
@@ -274,8 +274,8 @@ export function renderVisualizerStyles(): string {
     .stage-step {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      padding: 5px 10px;
+      gap: 6px;
+      padding: 5px 8px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--surface);
@@ -284,8 +284,12 @@ export function renderVisualizerStyles(): string {
       font-family: inherit;
       text-align: left;
       transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
-      flex: 1 1 0;
-      min-width: 158px;
+      flex: 1 1 138px;
+      min-width: 138px;
+    }
+    .stage-step[data-stage="4"] {
+      flex: 1.3 1 178px;
+      min-width: 172px;
     }
     .stage-step:hover { border-color: var(--border-strong); background: var(--surface-2); }
     .stage-step[data-focused="true"] {
@@ -294,13 +298,13 @@ export function renderVisualizerStyles(): string {
       background: #13223b;
     }
     .stage-dot {
-      width: 22px;
-      height: 22px;
+      width: 20px;
+      height: 20px;
       border-radius: 50%;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
       flex-shrink: 0;
       background: var(--surface-2);
@@ -325,7 +329,7 @@ export function renderVisualizerStyles(): string {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
+      gap: 4px;
     }
     .stage-meta strong {
       font-size: 11.5px;
@@ -338,6 +342,7 @@ export function renderVisualizerStyles(): string {
     .stage-meta-sub {
       font-size: 10.5px;
       font-family: var(--mono);
+      letter-spacing: -0.02em;
       color: var(--muted);
       white-space: nowrap;
       overflow: hidden;
@@ -346,7 +351,8 @@ export function renderVisualizerStyles(): string {
     }
     .stage-arrow {
       color: var(--muted-2);
-      font-size: 12px;
+      font-size: 10px;
+      padding: 0 2px;
       flex-shrink: 0;
       user-select: none;
     }
@@ -434,17 +440,21 @@ export function renderVisualizerStyles(): string {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 7px 14px;
+      gap: 6px;
+      padding: 5px 10px;
       background: var(--surface);
       border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
       flex-shrink: 0;
     }
+    .graph-toolbar .ctrl-btn { padding: 3px 8px; font-size: 11px; }
+    .graph-toolbar .ctrl-input, .graph-toolbar .ctrl-select { padding: 3px 7px; font-size: 11px; }
+    #graph-search { width: 145px; }
+    #unit-filter { max-width: 165px; }
     .toolbar-group {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       flex-wrap: wrap;
     }
     .scope-bar {
@@ -459,9 +469,9 @@ export function renderVisualizerStyles(): string {
       background: transparent;
       border: none;
       color: var(--muted);
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
-      padding: 3px 9px;
+      padding: 2px 8px;
       border-radius: 5px;
       cursor: pointer;
     }
@@ -472,11 +482,12 @@ export function renderVisualizerStyles(): string {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 6px 14px;
+      flex-wrap: nowrap;
+      gap: 8px;
+      padding: 4px 10px;
       background: #0d1a30;
       border-bottom: 1px solid #1e3a5f;
-      font-size: 12px;
+      font-size: 11.5px;
       flex-shrink: 0;
     }
     .crumb-trail {
@@ -485,6 +496,25 @@ export function renderVisualizerStyles(): string {
       gap: 6px;
       flex-wrap: wrap;
       min-width: 0;
+    }
+    .unit-breadcrumb-bar .crumb-trail {
+      flex-wrap: nowrap;
+      overflow: hidden;
+    }
+    .unit-breadcrumb-bar .crumb-current {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .unit-breadcrumb-bar .crumb-link,
+    .unit-breadcrumb-bar .card-meta {
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .unit-breadcrumb-bar .toolbar-group {
+      flex-wrap: nowrap;
+      flex-shrink: 0;
     }
     .crumb-link {
       background: none;
@@ -504,26 +534,26 @@ export function renderVisualizerStyles(): string {
     .legend-bar {
       display: flex;
       align-items: center;
-      gap: 6px;
-      padding: 5px 14px;
+      gap: 5px;
+      padding: 4px 10px;
       background: #0b1220;
       border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
       flex-shrink: 0;
     }
     .legend-title {
-      font-size: 10px;
+      font-size: 9.5px;
       font-weight: 700;
       text-transform: uppercase;
-      letter-spacing: 0.06em;
+      letter-spacing: 0.05em;
       color: var(--muted);
-      margin-right: 4px;
+      margin-right: 2px;
     }
     .legend-chip {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 2px 8px 2px 4px;
+      gap: 4px;
+      padding: 2px 7px 2px 4px;
       border-radius: 999px;
       border: 1px solid var(--border);
       background: var(--surface);
@@ -536,13 +566,13 @@ export function renderVisualizerStyles(): string {
     .legend-chip:hover { border-color: var(--border-strong); background: var(--surface-2); }
     .legend-chip.active { border-color: var(--accent); background: #0f2942; }
     .legend-swatch {
-      width: 16px;
-      height: 16px;
+      width: 14px;
+      height: 14px;
       border-radius: 50%;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      font-size: 9.5px;
+      font-size: 9px;
       font-weight: 700;
       color: #0b1120;
       border: 1px solid transparent;
@@ -645,18 +675,60 @@ export function renderVisualizerStyles(): string {
     /* Corner Minimap */
     .minimap-box {
       position: absolute;
-      right: 14px;
-      bottom: 14px;
-      width: 200px;
-      height: 126px;
-      background: rgba(16, 24, 43, 0.9);
+      right: 12px;
+      bottom: 12px;
+      width: 156px;
+      height: 96px;
+      background: rgba(16, 24, 43, 0.78);
+      backdrop-filter: blur(4px);
       border: 1px solid var(--border-strong);
-      border-radius: 8px;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      border-radius: 7px;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
       overflow: hidden;
       z-index: 15;
       cursor: crosshair;
     }
+    .minimap-box.minimap-collapsed {
+      width: auto;
+      height: auto;
+      background: transparent;
+      backdrop-filter: none;
+      border: none;
+      box-shadow: none;
+      overflow: visible;
+      cursor: default;
+    }
+    .minimap-toggle-btn {
+      position: absolute;
+      top: 3px;
+      right: 3px;
+      z-index: 16;
+      padding: 0 5px;
+      height: 17px;
+      line-height: 15px;
+      font-size: 10px;
+      font-weight: 700;
+      border-radius: 4px;
+      background: rgba(9, 14, 26, 0.85);
+      border: 1px solid var(--border-strong);
+      color: var(--muted);
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .minimap-toggle-btn:hover { color: var(--text-strong); border-color: var(--accent); }
+    .minimap-restore-btn {
+      padding: 3px 8px;
+      font-size: 10.5px;
+      font-weight: 650;
+      border-radius: 6px;
+      background: rgba(16, 24, 43, 0.85);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      cursor: pointer;
+      font-family: inherit;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+    }
+    .minimap-restore-btn:hover { border-color: var(--accent); background: var(--surface-3); }
     .minimap-svg { width: 100%; height: 100%; display: block; }
     .minimap-viewport {
       fill: rgba(56, 189, 248, 0.16);
@@ -715,9 +787,10 @@ export function renderVisualizerStyles(): string {
     .stage4-stepper {
       display: flex;
       align-items: center;
-      gap: 6px;
-      overflow-x: auto;
-      padding: 10px 12px;
+      flex-wrap: wrap;
+      row-gap: 6px;
+      column-gap: 5px;
+      padding: 8px 10px;
       border-radius: 10px;
       background: var(--surface);
       border: 1px solid var(--border);
@@ -725,12 +798,12 @@ export function renderVisualizerStyles(): string {
     .substep-pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 5px 10px;
+      gap: 5px;
+      padding: 4px 8px;
       border-radius: 7px;
       border: 1px solid var(--border);
       background: var(--surface-2);
-      font-size: 11.5px;
+      font-size: 11px;
       white-space: nowrap;
       color: var(--muted);
     }
@@ -744,7 +817,6 @@ export function renderVisualizerStyles(): string {
       flex-direction: column;
       gap: 14px;
     }
-    .stage4-body.collapsed { display: none; }
     .stage4-section, .panel-card {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -765,6 +837,16 @@ export function renderVisualizerStyles(): string {
       text-transform: uppercase;
       letter-spacing: 0.06em;
       color: var(--muted);
+    }
+    .stage4-section-head .card-meta,
+    .panel-card-head .card-meta,
+    .stage4-section-head .muted,
+    .panel-card-head .muted,
+    .stage4-section-head .toolbar-group,
+    .panel-card-head .toolbar-group {
+      text-transform: none;
+      letter-spacing: normal;
+      font-weight: 500;
     }
     .stage4-gates-grid {
       display: grid;
@@ -834,10 +916,17 @@ export function renderVisualizerStyles(): string {
     }
     .stage4-rounds-table th, .stage4-rounds-table td,
     .data-table th, .data-table td {
-      padding: 7px 10px;
+      padding: 6px 8px;
       text-align: left;
       border-bottom: 1px solid var(--border);
       vertical-align: top;
+    }
+    td.nowrap, th.nowrap {
+      white-space: nowrap;
+    }
+    .session-reason-cell {
+      min-width: 110px;
+      word-break: break-word;
     }
     .stage4-rounds-table tr:last-child td, .data-table tr:last-child td { border-bottom: none; }
     .stage4-rounds-table th, .data-table th {
@@ -1157,6 +1246,15 @@ export function renderVisualizerStyles(): string {
       color: var(--muted);
       font-weight: 600;
     }
+    .metric-box-label.artifact-name {
+      text-transform: none;
+      letter-spacing: 0;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 650;
+      color: var(--text-strong);
+      word-break: break-all;
+    }
     .metric-box-val {
       margin-top: 2px;
       font-size: 12.5px;
@@ -1223,6 +1321,13 @@ export function renderVisualizerStyles(): string {
       gap: 6px;
       flex-wrap: wrap;
     }
+    .trace-item-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
     .trace-kind {
       font-family: var(--mono);
       font-size: 10px;
@@ -1232,6 +1337,29 @@ export function renderVisualizerStyles(): string {
       background: var(--bg);
       border: 1px solid var(--border-strong);
       color: #93c5fd;
+    }
+    .trace-task-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--bg);
+      border: 1px solid var(--border-strong);
+      color: #7dd3fc;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      max-width: 210px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      transition: border-color 0.12s, background 0.12s, color 0.12s;
+    }
+    .trace-task-chip:hover {
+      border-color: var(--accent);
+      background: #0f2942;
+      color: #e0f2fe;
     }
     .output-toolbar {
       display: flex;

@@ -225,6 +225,16 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(css).toContain('.is-downstream');
     expect(css).toContain('.pause-gap-banner');
     expect(css).toContain('overscroll-behavior: contain');
+    expect(css).toContain('.trace-task-chip');
+    expect(css).toContain('.stage4-stepper');
+    expect(css).toContain('flex-wrap: wrap;');
+    expect(css).toContain('.stage-step[data-stage="4"]');
+    expect(css).toContain('width: 156px;');
+    expect(css).toContain('height: 96px;');
+    expect(css).toContain('td.nowrap, th.nowrap');
+    expect(css).toContain('.metric-box-label.artifact-name');
+    expect(css).toContain('.panel-card-head .card-meta');
+    expect(css).toContain('text-transform: none;');
 
     // Client script parses cleanly with zero syntax errors and exposes key capabilities
     const js = renderVisualizerClientScript();
@@ -246,6 +256,35 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(js).toContain("esc(kindTag[it.kind] || it.kind)");
     expect(js).toContain("? 'Collapse' : 'Expand'");
     expect(js).toContain("sp.name === 'final' && sp.activeLine !== false");
+    // Bug #2: clickable taskId badge in trace cards
+    expect(js).toContain('trace-task-chip');
+    expect(js).toContain("!(d.kind === 'task' && d.id === it.taskId)");
+    // Bug #4 & #9: no leftover Hide Details toggle
+    expect(js).not.toContain('stage4-toggle');
+    expect(html).not.toContain('stage4-toggle');
+    expect(html).not.toContain('Hide Details');
+    // Bug #5: unclamped fit + smart initialGraphFit + activeGroups focus
+    expect(js).toContain('function initialGraphFit(');
+    expect(js).toContain('Math.max(0.03, Math.min(1.15');
+    expect(js).toContain('fullFitScale < 0.25');
+    expect(js).toContain('activeGroups');
+    // Bug #6: compact toolbar + dismissible minimap
+    expect(js).toContain('minimapDismissed');
+    expect(js).toContain('minimap-toggle');
+    expect(html).toContain('>Collapse Done<');
+    // Bug #7: proportional timeline session bars
+    expect(js).toContain('maxSessionDur');
+    expect(js).toContain('session-bar-track');
+    // Bug #8: compact nowrap History timestamps
+    expect(js).toContain('function fmtTimeCompact(');
+    expect(js).toContain('class="mono nowrap"');
+    // Bug #10: natural-case artifact filenames + invocations above artifacts + omit empty substeps/gates
+    expect(js).toContain('artifact-name');
+    expect(js.indexOf("Invocations</span></div>' + invsHtml")).toBeLessThan(
+      js.indexOf("Stage Artifacts</span></div>' + artifactsHtml"),
+    );
+    expect(js).not.toContain('No recorded substeps yet for Stage');
+    expect(js).not.toContain('No stage gates recorded yet for Stage');
 
     // Fallback when unitLayout is empty but taskLayout has tasks (wide-unit milestone legend note!)
     const taskOnlyPayload = {

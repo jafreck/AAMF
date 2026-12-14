@@ -68,7 +68,7 @@ export function renderVisualizerClientScript(): string {
 
     let stage4ObUnitFilter = 'all';
     let stage4ObKindFilter = 'all';
-    let stage4DetailsCollapsed = false;
+    let minimapDismissed = false;
     let stageEarlyDetail = null;
     let stageEarlyLoadedStage = null;
     let stageEarlyLoadedSig = '';
@@ -142,6 +142,14 @@ export function renderVisualizerClientScript(): string {
       const d = new Date(iso);
       if (!Number.isFinite(d.getTime())) return String(iso);
       return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+    }
+
+    function fmtTimeCompact(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (!Number.isFinite(d.getTime())) return String(iso);
+      const s = d.toISOString();
+      return s.slice(5, 10) + ' ' + s.slice(11, 16) + 'Z';
     }
 
     function isOnline() {
@@ -428,7 +436,7 @@ export function renderVisualizerClientScript(): string {
           sub = state === 'pending' ? 'pending' : state;
         }
         const arrow = idx < stageList.length - 1 ? '<span class="stage-arrow" aria-hidden="true">→</span>' : '';
-        return '<button type="button" class="stage-step ' + (clsMap[state] || 'stage-pending') + '" data-stage="' + st.stage + '"' + (isFocused ? ' data-focused="true"' : '') + '>'
+        return '<button type="button" class="stage-step ' + (clsMap[state] || 'stage-pending') + '" data-stage="' + st.stage + '"' + (isFocused ? ' data-focused="true"' : '') + ' title="' + st.stage + ' ' + esc(st.title) + ' — ' + esc(sub) + '">'
           + '<span class="stage-dot">' + esc(iconMap[state] || String(st.stage)) + '</span>'
           + '<span class="stage-meta"><span class="stage-meta-top"><strong>' + st.stage + ' ' + esc(st.title) + '</strong></span>'
           + '<span class="stage-meta-sub">' + esc(sub) + '</span></span>'
@@ -527,12 +535,12 @@ export function renderVisualizerClientScript(): string {
             '<div class="crumb-trail">'
             + '<button type="button" class="crumb-link" id="crumb-all-units">All Units (' + totalUnits + ')</button>'
             + '<span class="crumb-sep">›</span>'
-            + '<span class="crumb-current">' + esc(u ? u.name : scopedUnitId) + '</span>'
-            + '<span class="card-meta">(' + (u ? u.completedTasks + '/' + u.totalTasks + ' tasks · ' + uPct + '%' : (layout.nodes.length + ' nodes')) + ')</span>'
+            + '<span class="crumb-current" title="' + esc(u ? u.name : scopedUnitId) + '">' + esc(u ? u.name : scopedUnitId) + '</span>'
+            + '<span class="card-meta">(' + (u ? u.completedTasks + '/' + u.totalTasks + ' · ' + uPct + '%' : (layout.nodes.length + ' nodes')) + ')</span>'
             + '</div>'
             + '<div class="toolbar-group">'
             + '<button type="button" class="ctrl-btn ctrl-btn-sm" id="crumb-inspect-unit">Inspect Unit</button>'
-            + '<button type="button" class="ctrl-btn ctrl-btn-sm" id="crumb-full-tasks">View Full Compound Graph</button>'
+            + '<button type="button" class="ctrl-btn ctrl-btn-sm" id="crumb-full-tasks">All Tasks</button>'
             + '</div>';
         } else {
           crumbBar.classList.add('hidden');
@@ -939,7 +947,7 @@ export function renderVisualizerClientScript(): string {
       applyCollapsedGroupsToSvg();
       applyGraphFilteringAndHighlight(layout);
       if (forceFit || !hasFittedOnce) {
-        fitGraphToViewport(layout);
+        initialGraphFit(layout);
         hasFittedOnce = true;
       } else {
         applyTransform();
@@ -964,18 +972,50 @@ export function renderVisualizerClientScript(): string {
       const pad = 28;
       const sx = (vw - pad * 2) / l.width;
       const sy = (vh - pad * 2) / l.height;
-      scale = Math.max(0.18, Math.min(1.15, Math.min(sx, sy)));
-      panX = Math.max(16, (vw - l.width * scale) / 2);
-      panY = Math.max(16, (vh - l.height * scale) / 2);
+      scale = Math.max(0.03, Math.min(1.15, Math.min(sx, sy)));
+      panX = (vw - l.width * scale) / 2;
+      panY = (vh - l.height * scale) / 2;
       applyTransform();
+    }
+
+    function initialGraphFit(layout) {
+      const l = layout || getActiveGraphLayout();
+      const vp = $('canvas-viewport');
+      if (!vp || !l || !l.width || !l.height) return;
+      if (graphScope === 'tasks') {
+        const vw = vp.clientWidth || 960;
+        const vh = vp.clientHeight || 600;
+        const pad = 28;
+        const fullFitScale = Math.min((vw - pad * 2) / l.width, (vh - pad * 2) / l.height);
+        const hasActiveNodes = (l.nodes || []).some((n) => n.state === 'running' || n.state === 'in-progress' || n.state === 'failed');
+        const hasActiveGroups = Array.isArray(l.groups) && l.groups.some((g) => g.state === 'in-progress' || g.state === 'failed');
+        if (fullFitScale < 0.25 && (hasActiveNodes || hasActiveGroups)) {
+          focusActiveNodes();
+          return;
+        }
+      }
+      fitGraphToViewport(l);
     }
 
     function focusActiveNodes() {
       const layout = getActiveGraphLayout();
       const vp = $('canvas-viewport');
       if (!layout || !vp || !layout.nodes.length) return;
-      const active = layout.nodes.filter((n) => n.state === 'running' || n.state === 'in-progress' || n.state === 'failed');
-      const targets = active.length > 0 ? active : layout.nodes;
+      const activeNodes = layout.nodes.filter((n) => n.state === 'running' || n.state === 'in-progress' || n.state === 'failed');
+      const activeGroups = (graphScope === 'tasks' && Array.isArray(layout.groups))
+        ? layout.groups.filter((g) => g.state === 'in-progress' || g.state === 'failed')
+        : [];
+      let targets = [];
+      if (graphScope === 'tasks' && activeGroups.length > 0) {
+        const groupUnits = new Set(activeGroups.map((g) => g.unitId));
+        targets = activeGroups.concat(activeNodes.filter((n) => !groupUnits.has(n.unitId)));
+      } else if (activeNodes.length > 0) {
+        targets = activeNodes;
+      }
+      if (targets.length === 0) {
+        fitGraphToViewport(layout);
+        return;
+      }
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (const n of targets) {
         minX = Math.min(minX, n.x); minY = Math.min(minY, n.y);
@@ -985,7 +1025,7 @@ export function renderVisualizerClientScript(): string {
       const bh = Math.max(140, maxY - minY + 80);
       const vw = vp.clientWidth || 960;
       const vh = vp.clientHeight || 600;
-      scale = Math.max(0.25, Math.min(1.1, Math.min(vw / bw, vh / bh)));
+      scale = Math.max(0.12, Math.min(1.1, Math.min(vw / bw, vh / bh)));
       panX = vw / 2 - ((minX + maxX) / 2) * scale;
       panY = vh / 2 - ((minY + maxY) / 2) * scale;
       applyTransform();
@@ -998,9 +1038,16 @@ export function renderVisualizerClientScript(): string {
       if (!box) return;
       if (!layout || !layout.nodes || layout.nodes.length <= 25) {
         box.classList.add('hidden');
+        box.classList.remove('minimap-collapsed');
         return;
       }
       box.classList.remove('hidden');
+      if (minimapDismissed) {
+        box.classList.add('minimap-collapsed');
+        box.innerHTML = '<button type="button" class="minimap-restore-btn" id="minimap-toggle" title="Show minimap">Map</button>';
+        return;
+      }
+      box.classList.remove('minimap-collapsed');
       const isUnits = graphScope === 'units';
       const styles = isUnits ? CONFIG.unitStyles : CONFIG.taskStyles;
       const rects = layout.nodes.map((n) => {
@@ -1008,7 +1055,8 @@ export function renderVisualizerClientScript(): string {
         return '<rect x="' + n.x + '" y="' + n.y + '" width="' + n.width + '" height="' + n.height + '" rx="6" fill="' + sty.accent + '" fill-opacity="0.75" />';
       }).join('');
       box.innerHTML =
-        '<svg class="minimap-svg" id="minimap-svg" viewBox="0 0 ' + layout.width + ' ' + layout.height + '" preserveAspectRatio="xMidYMid meet">'
+        '<button type="button" class="minimap-toggle-btn" id="minimap-toggle" title="Hide minimap" aria-label="Hide minimap">×</button>'
+        + '<svg class="minimap-svg" id="minimap-svg" viewBox="0 0 ' + layout.width + ' ' + layout.height + '" preserveAspectRatio="xMidYMid meet">'
         + rects
         + '<rect class="minimap-viewport" id="minimap-vp" x="0" y="0" width="100" height="100" />'
         + '</svg>';
@@ -1088,16 +1136,18 @@ export function renderVisualizerClientScript(): string {
       }
 
       const d = stageEarlyDetail;
-      const substepsHtml = (st.substeps || []).length > 0
-        ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Substep</th><th>Status</th><th>Count</th><th>Duration</th></tr></thead><tbody>'
+      const hasSubsteps = (st.substeps || []).length > 0;
+      const substepsCard = hasSubsteps
+        ? '<div class="panel-card"><div class="panel-card-head"><span>Substeps</span></div>'
+          + '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Substep</th><th>Status</th><th>Count</th><th>Duration</th></tr></thead><tbody>'
           + st.substeps.map((sub) =>
-            '<tr><td><strong>' + esc(sub.label) + '</strong></td><td><span class="mini-badge ' + statusBadgeClass(sub.status) + '">' + esc(sub.status) + '</span></td><td class="num">' + sub.count + '</td><td class="mono">' + esc(fmtDuration(sub.durationMs)) + '</td></tr>'
-          ).join('') + '</tbody></table></div>'
-        : '<div class="muted">No recorded substeps yet for Stage ' + stageNum + '.</div>';
+            '<tr><td><strong>' + esc(sub.label) + '</strong></td><td class="nowrap"><span class="mini-badge ' + statusBadgeClass(sub.status) + '">' + esc(sub.status) + '</span></td><td class="num nowrap">' + sub.count + '</td><td class="mono nowrap">' + esc(fmtDuration(sub.durationMs)) + '</td></tr>'
+          ).join('') + '</tbody></table></div></div>'
+        : '';
 
       const artifactsHtml = d && Array.isArray(d.artifacts) && d.artifacts.length > 0
         ? '<div class="stage-early-grid">' + d.artifacts.map((art) =>
-            '<div class="metric-box"><div class="metric-box-label">' + esc(art.name) + '</div>'
+            '<div class="metric-box"><div class="metric-box-label artifact-name">' + esc(art.name) + '</div>'
             + '<div class="metric-box-val">' + (art.exists ? '<span class="mini-badge mini-ok">✓ present</span>' : '<span class="mini-badge mini-neutral">pending</span>') + '</div>'
             + '<div class="card-meta" style="margin-top:4px">' + esc(art.path) + '</div></div>'
           ).join('') + '</div>'
@@ -1107,24 +1157,26 @@ export function renderVisualizerClientScript(): string {
         ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Role</th><th>Model</th><th>Status</th><th>Duration</th><th>Cost</th><th></th></tr></thead><tbody>'
           + d.invocations.map((inv) =>
             '<tr class="clickable-row" data-inspect-kind="invocation" data-inspect-id="' + esc(inv.id) + '">'
-            + '<td><strong>' + esc(inv.role) + '</strong> #' + inv.attempt + '</td>'
-            + '<td class="mono">' + esc(inv.model) + '</td>'
-            + '<td><span class="mini-badge ' + statusBadgeClass(inv.status) + '">' + esc(inv.status) + '</span></td>'
-            + '<td class="mono">' + esc(inv.durationMs != null ? fmtDuration(inv.durationMs) : '—') + '</td>'
-            + '<td class="mono">' + esc(fmtCost(inv.costUsd)) + '</td>'
-            + '<td><button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="' + esc(inv.id) + '">Stream Output →</button></td>'
+            + '<td class="nowrap"><strong>' + esc(inv.role) + '</strong> #' + inv.attempt + '</td>'
+            + '<td class="mono nowrap">' + esc(inv.model) + '</td>'
+            + '<td class="nowrap"><span class="mini-badge ' + statusBadgeClass(inv.status) + '">' + esc(inv.status) + '</span></td>'
+            + '<td class="mono nowrap">' + esc(inv.durationMs != null ? fmtDuration(inv.durationMs) : '—') + '</td>'
+            + '<td class="mono nowrap">' + esc(fmtCost(inv.costUsd)) + '</td>'
+            + '<td class="nowrap"><button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="' + esc(inv.id) + '">Stream Output →</button></td>'
             + '</tr>'
           ).join('') + '</tbody></table></div>'
         : '<div class="muted">No agent invocations recorded in Stage ' + stageNum + '.</div>';
 
-      const gatesHtml = d && Array.isArray(d.gates) && d.gates.length > 0
-        ? '<div class="stage4-gates-grid">' + d.gates.map((g) =>
+      const hasGates = Boolean(d && Array.isArray(d.gates) && d.gates.length > 0);
+      const gatesCard = hasGates
+        ? '<div class="panel-card"><div class="panel-card-head"><span>Stage Gates</span></div>'
+          + '<div class="stage4-gates-grid">' + d.gates.map((g) =>
             '<div class="stage4-gate-card ' + (g.passed ? 'stage4-gate-pass' : 'stage4-gate-fail') + '">'
             + '<div class="stage4-gate-top"><span class="stage4-gate-name">' + esc(g.gateName) + '</span>'
             + '<span class="mini-badge ' + (g.passed ? 'mini-ok' : 'mini-fail') + '">' + (g.passed ? '✓ PASS' : '✕ FAIL') + '</span></div>'
-            + '<div class="stage4-gate-meta"><span>' + (g.findings ? g.findings.length : 0) + ' findings</span><span>' + esc(fmtTimeShort(g.createdAt)) + '</span></div></div>'
-          ).join('') + '</div>'
-        : '<div class="muted">No stage gates recorded yet for Stage ' + stageNum + '.</div>';
+            + '<div class="stage4-gate-meta"><span>' + (g.findings ? g.findings.length : 0) + ' findings</span><span title="' + esc(fmtTimeShort(g.createdAt)) + '">' + esc(fmtTimeCompact(g.createdAt)) + '</span></div></div>'
+          ).join('') + '</div></div>'
+        : '';
 
       const previewBtn = (current.unitLayout && current.unitLayout.nodes.length > 0)
         ? '<button type="button" class="ctrl-btn ctrl-btn-primary" id="early-preview-units">Preview Proposed Units Graph (' + current.unitLayout.nodes.length + ') →</button>'
@@ -1140,10 +1192,10 @@ export function renderVisualizerClientScript(): string {
         + '<span class="stage4-meta-text">Active: ' + esc(fmtDuration(st.activeDurationMs || 0)) + ' · Spend: ' + esc(fmtCost(st.costUsd || 0)) + ' · Calls: ' + (st.invocations || 0) + '</span>'
         + previewBtn
         + '</div></div>'
-        + '<div class="panel-card"><div class="panel-card-head"><span>Substeps</span></div>' + substepsHtml + '</div>'
+        + '<div class="panel-card"><div class="panel-card-head"><span>Stage ' + stageNum + ' Invocations</span></div>' + invsHtml + '</div>'
         + '<div class="panel-card"><div class="panel-card-head"><span>Stage Artifacts</span></div>' + artifactsHtml + '</div>'
-        + '<div class="panel-card"><div class="panel-card-head"><span>Stage Gates</span></div>' + gatesHtml + '</div>'
-        + '<div class="panel-card"><div class="panel-card-head"><span>Stage ' + stageNum + ' Invocations</span></div>' + invsHtml + '</div>';
+        + substepsCard
+        + gatesCard;
     }
 
     // ─── Stage 4 Dedicated Workspace ────────────────────────────────────────
@@ -1328,10 +1380,9 @@ export function renderVisualizerClientScript(): string {
         + '<div class="stage4-head-right">'
         + '<span class="stage4-meta-text" title="' + esc(calTip) + '">Stage 4 spend: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(activeElapsed)) + '</span></span>'
         + '<button type="button" class="ctrl-btn" id="s4-view-stage3-btn">View Stage 3 Graph →</button>'
-        + '<button type="button" class="ctrl-btn" id="stage4-toggle">' + (stage4DetailsCollapsed ? 'Show Details' : 'Hide Details') + '</button>'
         + '</div></div>'
         + substepsHtml
-        + '<div class="stage4-body' + (stage4DetailsCollapsed ? ' collapsed' : '') + '" id="stage4-body">'
+        + '<div class="stage4-body" id="stage4-body">'
         + '<div class="stage4-section"><div class="stage4-section-head"><span>Latest Verification Gates</span></div><div class="stage4-gates-grid">' + gatesHtml + '</div></div>'
         + (newestRounds.length > 0
           ? '<div class="stage4-section"><div class="stage4-section-head"><span>Convergence Timeline (' + newestRounds.length + ' round' + (newestRounds.length === 1 ? '' : 's') + ', newest first)</span></div>'
@@ -1748,8 +1799,11 @@ export function renderVisualizerClientScript(): string {
               + '</div></details>';
           }
         }
+        const taskChip = it.taskId && !(d.kind === 'task' && d.id === it.taskId)
+          ? '<button type="button" class="trace-task-chip" data-inspect-kind="task" data-inspect-id="' + esc(it.taskId) + '" title="Inspect task ' + esc(it.taskId) + '">' + esc(it.taskId) + '</button>'
+          : '';
         return '<div class="trace-item">'
-          + '<div class="trace-item-head"><span><span class="trace-kind">' + esc(kindTag[it.kind] || it.kind) + '</span> <strong>' + esc(it.title) + '</strong></span>'
+          + '<div class="trace-item-head"><span class="trace-item-title"><span class="trace-kind">' + esc(kindTag[it.kind] || it.kind) + '</span><strong>' + esc(it.title) + '</strong>' + taskChip + '</span>'
           + '<span class="mini-badge ' + statusBadgeClass(it.status) + '">' + esc(it.status) + '</span></div>'
           + (it.subtitle ? '<div class="card-meta">' + esc(it.subtitle) + '</div>' : '')
           + '<div class="trace-item-head"><span class="card-meta">' + esc(fmtTimeShort(it.timestamp)) + (meta.length ? ' · ' + esc(meta.join(' · ')) : '') + '</span>' + streamBtn + '</div>'
@@ -1896,7 +1950,8 @@ export function renderVisualizerClientScript(): string {
       const el = $('timeline-content');
       if (!el) return;
 
-      // Session strip with collapsed pause-gap markers
+      // Session strip with collapsed pause-gap markers & proportional duration bars
+      const maxSessionDur = Math.max(1, ...data.sessions.map((s) => s.durationMs || 0));
       const sessionsHtml = data.sessions.length > 0
         ? data.sessions.map((ses, idx) => {
             const prev = idx > 0 ? data.sessions[idx - 1] : null;
@@ -1904,10 +1959,12 @@ export function renderVisualizerClientScript(): string {
             const pause = ses.pauseBeforeMs > 0
               ? '<div class="pause-gap-banner">⏸ ' + esc(fmtCompact(ses.pauseBeforeMs)) + ' paused · ' + esc(prevStatus + (ses.command || 'resumed')) + '</div>'
               : '';
+            const dur = ses.durationMs || 0;
+            const barWidth = Math.max(4, Math.round((dur / maxSessionDur) * 100));
             return pause + '<div class="gantt-row" data-inspect-kind="session" data-inspect-id="' + esc(ses.sessionId) + '">'
               + '<span class="gantt-label">Session #' + ses.index + ' (' + esc(ses.command) + ')</span>'
-              + '<div class="gantt-track"><div class="gantt-bar" style="left:0;width:100%;background:' + (ses.exitStatus === 'running' ? '#38bdf8' : ses.exitStatus === 'failed' || ses.exitStatus === 'crashed' ? '#f87171' : '#10b981') + '"></div></div>'
-              + '<span class="gantt-meta">' + esc(fmtCompact(ses.durationMs)) + ' · ' + esc(fmtCost(ses.costUsd)) + '</span></div>';
+              + '<div class="gantt-track session-bar-track"><div class="gantt-bar" style="left:0;width:' + barWidth + '%;background:' + (ses.exitStatus === 'running' ? '#38bdf8' : ses.exitStatus === 'failed' || ses.exitStatus === 'crashed' ? '#f87171' : '#10b981') + '"></div></div>'
+              + '<span class="gantt-meta">' + esc(fmtCompact(dur)) + ' · ' + esc(fmtCost(ses.costUsd)) + '</span></div>';
           }).join('')
         : '<div class="muted">Single-session run or no session ledger rows recorded.</div>';
 
@@ -2010,31 +2067,31 @@ export function renderVisualizerClientScript(): string {
       let bodyHtml = '';
       if (historySubTab === 'sessions') {
         const sesTable = data.sessions.length > 0
-          ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>#</th><th>Command</th><th>Gen</th><th>Status</th><th>Started</th><th>Active</th><th>Calls</th><th>Spend</th><th>Reason</th></tr></thead><tbody>'
+          ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th class="nowrap">#</th><th class="nowrap">Command</th><th class="nowrap">Gen</th><th class="nowrap">Status</th><th class="nowrap">Started</th><th class="nowrap">Active</th><th class="nowrap">Calls</th><th class="nowrap">Spend</th><th>Reason</th></tr></thead><tbody>'
             + data.sessions.map((ses) =>
                 '<tr class="clickable-row" data-inspect-kind="session" data-inspect-id="' + esc(ses.sessionId) + '">'
-                + '<td class="mono"><strong>#' + ses.index + '</strong></td>'
-                + '<td class="mono">' + esc(ses.command) + '</td>'
-                + '<td class="mono">G' + ses.generation + '</td>'
-                + '<td><span class="mini-badge ' + statusBadgeClass(ses.exitStatus) + '">' + esc(ses.exitStatus) + '</span></td>'
-                + '<td class="mono">' + esc(fmtTimeShort(ses.startedAt)) + '</td>'
-                + '<td class="mono">' + esc(fmtCompact(ses.durationMs)) + '</td>'
-                + '<td class="num">' + ses.invocations + '</td>'
-                + '<td class="mono">' + esc(fmtCost(ses.costUsd)) + '</td>'
-                + '<td class="muted">' + esc(trunc(ses.exitReason || '—', 80)) + '</td></tr>'
+                + '<td class="mono nowrap"><strong>#' + ses.index + '</strong></td>'
+                + '<td class="mono nowrap">' + esc(ses.command) + '</td>'
+                + '<td class="mono nowrap">G' + ses.generation + '</td>'
+                + '<td class="nowrap"><span class="mini-badge ' + statusBadgeClass(ses.exitStatus) + '">' + esc(ses.exitStatus) + '</span></td>'
+                + '<td class="mono nowrap" title="' + esc(fmtTimeShort(ses.startedAt)) + '">' + esc(fmtTimeCompact(ses.startedAt)) + '</td>'
+                + '<td class="mono nowrap">' + esc(fmtCompact(ses.durationMs)) + '</td>'
+                + '<td class="num nowrap">' + ses.invocations + '</td>'
+                + '<td class="mono nowrap">' + esc(fmtCost(ses.costUsd)) + '</td>'
+                + '<td class="muted session-reason-cell">' + esc(trunc(ses.exitReason || '—', 80)) + '</td></tr>'
               ).join('') + '</tbody></table></div>'
           : '<div class="muted">No session ledger entries recorded.</div>';
 
         const spTable = data.safePoints.length > 0
-          ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Safe Point</th><th>Kind</th><th>Gen</th><th>Line</th><th>Commit</th><th>Recorded</th></tr></thead><tbody>'
+          ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th class="nowrap">Safe Point</th><th class="nowrap">Kind</th><th class="nowrap">Gen</th><th class="nowrap">Line</th><th class="nowrap">Commit</th><th class="nowrap">Recorded</th></tr></thead><tbody>'
             + data.safePoints.map((sp) =>
                 '<tr class="clickable-row" data-inspect-kind="safe-point" data-inspect-id="' + esc(sp.name) + '">'
-                + '<td class="mono"><strong>' + esc(sp.name) + '</strong></td>'
-                + '<td><span class="mini-badge mini-neutral">' + esc(sp.kind) + '</span></td>'
-                + '<td class="mono">G' + (sp.generation != null ? sp.generation : 0) + '</td>'
-                + '<td>' + (sp.activeLine === false ? '<span class="mini-badge mini-warn">rewound</span>' : '<span class="mini-badge mini-ok">active</span>') + '</td>'
-                + '<td class="mono">' + esc((sp.commitOid || '—').slice(0, 10)) + '</td>'
-                + '<td class="mono">' + esc(fmtTimeShort(sp.recordedAt)) + '</td></tr>'
+                + '<td class="mono nowrap"><strong>' + esc(sp.name) + '</strong></td>'
+                + '<td class="nowrap"><span class="mini-badge mini-neutral">' + esc(sp.kind) + '</span></td>'
+                + '<td class="mono nowrap">G' + (sp.generation != null ? sp.generation : 0) + '</td>'
+                + '<td class="nowrap">' + (sp.activeLine === false ? '<span class="mini-badge mini-warn">rewound</span>' : '<span class="mini-badge mini-ok">active</span>') + '</td>'
+                + '<td class="mono nowrap">' + esc((sp.commitOid || '—').slice(0, 10)) + '</td>'
+                + '<td class="mono nowrap" title="' + esc(fmtTimeShort(sp.recordedAt)) + '">' + esc(fmtTimeCompact(sp.recordedAt)) + '</td></tr>'
               ).join('') + '</tbody></table></div>'
           : '<div class="muted">No safe points recorded yet.</div>';
 
@@ -2066,14 +2123,14 @@ export function renderVisualizerClientScript(): string {
 
         const rows = filtered.slice(0, 200).map((i) =>
           '<tr class="clickable-row" data-open-output="' + esc(i.id) + '">'
-          + '<td class="mono">S' + i.stage + '</td>'
-          + '<td><strong>' + esc(i.role) + '</strong> #' + i.attempt + '</td>'
-          + '<td class="mono">' + esc(i.taskId || i.unitId || 'workspace') + '</td>'
-          + '<td class="mono">' + esc(trunc(i.model, 22)) + '</td>'
-          + '<td><span class="mini-badge ' + statusBadgeClass(i.status) + '">' + esc(i.status) + '</span></td>'
-          + '<td class="mono">' + esc(fmtCompact(i.durationMs)) + '</td>'
-          + '<td class="mono">' + esc(fmtCost(i.costUsd)) + '</td>'
-          + '<td class="mono">' + esc(fmtTimeShort(i.createdAt)) + '</td></tr>'
+          + '<td class="mono nowrap">S' + i.stage + '</td>'
+          + '<td class="nowrap"><strong>' + esc(i.role) + '</strong> #' + i.attempt + '</td>'
+          + '<td class="mono nowrap">' + esc(i.taskId || i.unitId || 'workspace') + '</td>'
+          + '<td class="mono nowrap">' + esc(trunc(i.model, 22)) + '</td>'
+          + '<td class="nowrap"><span class="mini-badge ' + statusBadgeClass(i.status) + '">' + esc(i.status) + '</span></td>'
+          + '<td class="mono nowrap">' + esc(fmtCompact(i.durationMs)) + '</td>'
+          + '<td class="mono nowrap">' + esc(fmtCost(i.costUsd)) + '</td>'
+          + '<td class="mono nowrap" title="' + esc(fmtTimeShort(i.createdAt)) + '">' + esc(fmtTimeCompact(i.createdAt)) + '</td></tr>'
         ).join('');
 
         bodyHtml = '<div class="panel-card"><div class="panel-card-head"><span>Invocations (' + filtered.length + ' shown)</span>' + controls + '</div>'
@@ -2103,10 +2160,10 @@ export function renderVisualizerClientScript(): string {
                 const targetKind = f.kind === 'task' ? 'task' : f.kind === 'invocation' ? 'invocation' : (f.unitId ? 'unit' : 'stage');
                 const targetId = f.kind === 'task' ? (f.taskId || f.id) : f.kind === 'invocation' ? f.id : (f.unitId || String(f.stage || 4));
                 return '<tr class="clickable-row" data-inspect-kind="' + targetKind + '" data-inspect-id="' + esc(targetId) + '">'
-                  + '<td><span class="mini-badge mini-fail">' + esc(f.kind) + '</span></td>'
-                  + '<td class="mono"><strong>' + esc(f.title) + '</strong></td>'
+                  + '<td class="nowrap"><span class="mini-badge mini-fail">' + esc(f.kind) + '</span></td>'
+                  + '<td class="mono nowrap"><strong>' + esc(f.title) + '</strong></td>'
                   + '<td>' + esc(trunc(f.detail || '—', 120)) + '</td>'
-                  + '<td class="mono">' + esc(fmtTimeShort(f.timestamp)) + '</td></tr>';
+                  + '<td class="mono nowrap" title="' + esc(fmtTimeShort(f.timestamp)) + '">' + esc(fmtTimeCompact(f.timestamp)) + '</td></tr>';
               }).join('') + '</tbody></table></div>'
           : '<div class="muted">No failures recorded.</div>';
 
@@ -2276,7 +2333,15 @@ export function renderVisualizerClientScript(): string {
       if (target.closest('#btn-fit')) { fitGraphToViewport(); return; }
       if (target.closest('#btn-focus-active')) { focusActiveNodes(); return; }
       if (target.closest('#btn-zoom-in')) { scale = Math.min(2.2, scale * 1.2); applyTransform(); return; }
-      if (target.closest('#btn-zoom-out')) { scale = Math.max(0.15, scale / 1.2); applyTransform(); return; }
+      if (target.closest('#btn-zoom-out')) { scale = Math.max(0.03, scale / 1.2); applyTransform(); return; }
+
+      // Minimap dismiss/restore toggle
+      if (target.closest('#minimap-toggle')) {
+        ev.stopPropagation();
+        minimapDismissed = !minimapDismissed;
+        renderMinimap(getActiveGraphLayout());
+        return;
+      }
 
       // Early stage preview units button
       if (target.closest('#early-preview-units')) {
@@ -2291,11 +2356,6 @@ export function renderVisualizerClientScript(): string {
         focusedStage = 3;
         renderHeaderAndRail();
         renderWorkspaces(true);
-        return;
-      }
-      if (target.closest('#stage4-toggle')) {
-        stage4DetailsCollapsed = !stage4DetailsCollapsed;
-        renderStage4Workspace();
         return;
       }
       const s4ObUnit = target.closest('[data-s4-ob-unit]');
@@ -2538,7 +2598,12 @@ export function renderVisualizerClientScript(): string {
     }
     const mmBox = $('minimap-box');
     if (mmBox) {
-      mmBox.addEventListener('mousedown', (ev) => { ev.stopPropagation(); draggingMinimap = true; panFromMinimapEvent(ev); });
+      mmBox.addEventListener('mousedown', (ev) => {
+        if (ev.target instanceof Element && ev.target.closest('#minimap-toggle')) return;
+        ev.stopPropagation();
+        draggingMinimap = true;
+        panFromMinimapEvent(ev);
+      });
       window.addEventListener('mousemove', (ev) => { if (draggingMinimap) panFromMinimapEvent(ev); });
       window.addEventListener('mouseup', () => { draggingMinimap = false; });
     }

@@ -700,12 +700,12 @@ function buildStage4Substeps(params: {
           : 'pending';
 
   const obligationsStatus: Stage4SubstepSummary['status'] =
-    openObligations.total === 0 && (hasVerified || hasFinal || status === 'passed')
+    hasVerified || hasFinal || (verifyStatus === 'done' && auditStatus === 'done' && openObligations.total === 0)
       ? 'done'
-      : openObligations.total > 0 && isTerminalFail
-        ? 'failed'
-        : openObligations.total > 0 && isRunning && (status === 'finalizing' || status === 'auditing' || status === 'resolving')
-          ? 'active'
+      : verifyStatus === 'done' && auditStatus === 'done' && isRunning
+        ? 'active'
+        : verifyStatus === 'done' && auditStatus === 'done' && isTerminalFail && openObligations.total > 0
+          ? 'failed'
           : 'pending';
 
   const e2eStats = roleStats((r) => r === 'e2e-tester' || r.includes('e2e'));

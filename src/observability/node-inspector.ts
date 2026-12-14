@@ -10,13 +10,10 @@
  * @module observability/node-inspector
  */
 
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { hostname as osHostname } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import {
-  formatAgentOutputStream,
-  readAgentLogTail,
-} from '@cadre-dev/framework/runtime';
+import { formatAgentOutputStream } from '@cadre-dev/framework/runtime';
 import type {
   FrozenPlan,
   GateFinding,
@@ -37,6 +34,8 @@ import {
   isPidAlive,
   type RunLockInspection,
 } from '../workspace/run-lock.js';
+import { disambiguateUnitTaskLabels } from './graph-layout.js';
+import type { ProgressSnapshot } from './progress.js';
 
 export { formatAgentOutputStream, formatAgentOutputStream as formatAgentOutputText };
 
@@ -116,6 +115,7 @@ export interface NodeAttemptDetail {
 export interface NodeGateDetail {
   readonly id?: string;
   readonly gateName: string;
+  readonly scopeKind?: string;
   readonly scopeId: string;
   readonly passed: boolean;
   readonly createdAt: string;
@@ -260,10 +260,19 @@ interface ProposalFileShape {
 }
 
 const MAX_AGENT_LOG_CHARS = 64_000;
+const MAX_AGENT_LOG_READ_BYTES = 512_000;
 const MAX_COMMAND_OUTPUT_CHARS = 12_000;
 const MAX_MIGRATION_LOG_TAIL_BYTES = 512_000;
 const DEFAULT_RECENT_META_LIMIT = 24;
 const LEGACY_META_LOCK_GRACE_MS = 2_000;
+const PROGRESS_JSON_WIP_GRACE_MS = 5_000;
+
+const REASONING_FRAGMENT_RE =
+  /"type"\s*:\s*"(?:assistant\.)?reasoning(?:_delta)?"|"(?:encrypted_?[Cc]ontent|reasoningOpaque|reasoning_opaque)"\s*:/;
+const JSONL_TAIL_FRAGMENT_RE =
+  /(?:^,\s*"[A-Za-z0-9_]+":|^[^"{}]*"\s*[,:])[\s\S]*\}$/;
+const LONG_BASE64_RUN_RE = /[A-Za-z0-9+/=_-]{256,}/;
+const PURE_LONG_BASE64_RE = /^[A-Za-z0-9+/=_-]{4096,}$/;
 
 const STAGE_TITLES: Readonly<Record<number, string>> = Object.freeze({
   0: 'Stage 0: Index & Baseline',
@@ -365,6 +374,141 @@ function tailText(
 ): { readonly text: string; readonly truncated: boolean } {
   if (text.length <= maxChars) return { text, truncated: false };
   return { text: text.slice(-maxChars), truncated: true };
+}
+
+function tailTextAtLineBoundary(
+  text: string,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } {
+  if (text.length <= maxChars) return { text, truncated: false };
+  if (maxChars <= 0) return { text: '', truncated: true };
+  const sliced = text.slice(-maxChars);
+  const firstNewline = sliced.indexOf('\n');
+  if (firstNewline >= 0 && firstNewline < sliced.length - 1) {
+    return { text: sliced.slice(firstNewline + 1), truncated: true };
+  }
+  return { text: sliced, truncated: true };
+}
+
+function tryParseJsonObject(trimmed: string): boolean {
+  if (!trimmed.startsWith('{')) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+function isCorruptedJsonlFragment(trimmed: string): boolean {
+  if (trimmed.length === 0) return false;
+  const suspicious =
+    REASONING_FRAGMENT_RE.test(trimmed)
+    || PURE_LONG_BASE64_RE.test(trimmed)
+    || (!trimmed.startsWith('{') && JSONL_TAIL_FRAGMENT_RE.test(trimmed))
+    || (
+      LONG_BASE64_RUN_RE.test(trimmed)
+      && (trimmed.endsWith('}') || trimmed.includes('":"') || trimmed.includes('","'))
+    );
+  if (!suspicious) return false;
+  return !tryParseJsonObject(trimmed);
+}
+
+function cleanAgentLogTailText(decoded: string, readTruncated: boolean): string {
+  const lines = decoded.split(/\r?\n/);
+  let startIdx = 0;
+  if (readTruncated && lines.length > 0) {
+    const firstTrimmed = lines[0]!.trim();
+    if (!tryParseJsonObject(firstTrimmed)) {
+      const hasSubsequentJsonl = lines.slice(1).some((l) => tryParseJsonObject(l.trim()));
+      if (hasSubsequentJsonl || isCorruptedJsonlFragment(firstTrimmed)) {
+        startIdx = 1;
+      }
+    }
+  }
+  const kept: string[] = [];
+  for (let i = startIdx; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (isCorruptedJsonlFragment(line.trim())) continue;
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
+export interface CleanAgentOutputTail {
+  readonly raw: string;
+  readonly formatted: string;
+  readonly truncated: boolean;
+}
+
+/**
+ * Read a large tail window (up to 512 KB) from an agent JSONL/text log,
+ * drop any mid-line truncated JSONL head fragment or corrupted encrypted
+ * reasoning blob, format cleanly, and tail-cap both `formatted` and `raw`
+ * to `maxFormattedChars` (default 64 KB) at line boundaries where possible.
+ */
+export async function readCleanAgentOutputTail(
+  logPath: string,
+  maxFormattedChars = MAX_AGENT_LOG_CHARS,
+): Promise<CleanAgentOutputTail> {
+  const limit = Number.isFinite(maxFormattedChars)
+    ? Math.max(0, Math.floor(maxFormattedChars))
+    : MAX_AGENT_LOG_CHARS;
+  let handle;
+  try {
+    handle = await open(logPath, 'r');
+    const fileStat = await handle.stat();
+    const fileSize = fileStat.size;
+    if (fileSize === 0) {
+      return { raw: '', formatted: '', truncated: false };
+    }
+    if (limit === 0) {
+      return { raw: '', formatted: '', truncated: true };
+    }
+
+    const maxReadBytes = Math.max(MAX_AGENT_LOG_READ_BYTES, limit);
+    const readOffset = fileSize > maxReadBytes ? fileSize - maxReadBytes : 0;
+    const bytesToRead = fileSize - readOffset;
+    const buf = Buffer.allocUnsafe(bytesToRead);
+    let totalRead = 0;
+    while (totalRead < bytesToRead) {
+      const { bytesRead } = await handle.read(
+        buf,
+        totalRead,
+        bytesToRead - totalRead,
+        readOffset + totalRead,
+      );
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+    }
+
+    let startByte = 0;
+    if (readOffset > 0) {
+      // Skip up to 3 leading UTF-8 continuation bytes (10xxxxxx) if we started mid-codepoint.
+      while (startByte < totalRead && startByte < 3 && (buf[startByte]! & 0xc0) === 0x80) {
+        startByte += 1;
+      }
+    }
+    let decoded = buf.subarray(startByte, totalRead).toString('utf-8');
+    if (decoded.length > 0 && decoded.charCodeAt(0) >= 0xdc00 && decoded.charCodeAt(0) <= 0xdfff) {
+      decoded = decoded.slice(1);
+    }
+
+    const readTruncated = readOffset > 0;
+    const cleanedRaw = cleanAgentLogTailText(decoded, readTruncated);
+    const fullFormatted = formatAgentOutputStream(cleanedRaw);
+    const cappedFormatted = tailTextAtLineBoundary(fullFormatted, limit);
+    const cappedRaw = tailTextAtLineBoundary(decoded, limit);
+    return {
+      raw: cappedRaw.text,
+      formatted: cappedFormatted.text,
+      truncated: readTruncated || cappedFormatted.truncated || cappedRaw.truncated,
+    };
+  } catch {
+    return { raw: '', formatted: '', truncated: false };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
 }
 
 async function readTailUtf8(filePath: string, maxBytes: number): Promise<string> {
@@ -684,6 +828,7 @@ function mapLedgerGate(row: GateResultRow): NodeGateDetail {
   return {
     id: row.id,
     gateName: row.gateName,
+    scopeKind: row.scopeKind,
     scopeId: row.scopeId,
     passed: row.passed,
     createdAt: row.createdAt,
@@ -723,6 +868,10 @@ function buildChronologicalTrace(params: {
   const invocationIds = new Set(params.invocations.map((i) => i.id));
 
   for (const inv of params.invocations) {
+    const baseSubtitle = inv.model || inv.stage;
+    const subtitle = inv.taskId
+      ? (baseSubtitle ? `${inv.taskId} · ${baseSubtitle}` : inv.taskId)
+      : baseSubtitle;
     items.push({
       kind: 'invocation',
       id: inv.id,
@@ -731,7 +880,7 @@ function buildChronologicalTrace(params: {
       ...(inv.durationMs !== undefined ? { durationMs: inv.durationMs } : {}),
       status: inv.status,
       title: `${inv.role} (attempt #${inv.attempt})`,
-      subtitle: inv.model || inv.stage,
+      subtitle,
       ...(inv.generation !== undefined ? { generation: inv.generation } : {}),
       ...(inv.sessionId !== undefined ? { sessionId: inv.sessionId } : {}),
       role: inv.role,
@@ -743,13 +892,16 @@ function buildChronologicalTrace(params: {
   }
 
   for (const att of params.attempts) {
+    const subtitle = att.summary
+      ? (att.summary.includes(att.taskId) ? att.summary : `${att.taskId} · ${att.summary}`)
+      : att.taskId;
     items.push({
       kind: 'attempt',
       id: att.attemptId,
       timestamp: att.createdAt,
       status: att.status,
       title: `Attempt ${att.attemptId}`,
-      ...(att.summary !== undefined ? { subtitle: att.summary } : {}),
+      subtitle,
       ...(att.generation !== undefined ? { generation: att.generation } : {}),
       taskId: att.taskId,
       findingCount: att.findings.length,
@@ -757,6 +909,14 @@ function buildChronologicalTrace(params: {
   }
 
   for (const gate of params.gates) {
+    const gateTaskId =
+      gate.scopeKind === 'task' || (gate.scopeKind === undefined && gate.gateName.startsWith('task-'))
+        ? gate.scopeId
+        : undefined;
+    const gateUnitId =
+      gate.scopeKind === 'unit' || (gate.scopeKind === undefined && gate.gateName.startsWith('unit-'))
+        ? gate.scopeId
+        : undefined;
     items.push({
       kind: 'gate',
       id: gate.id ?? `${gate.gateName}:${gate.createdAt}`,
@@ -767,12 +927,15 @@ function buildChronologicalTrace(params: {
       subtitle: gate.scopeId,
       ...(gate.generation !== undefined ? { generation: gate.generation } : {}),
       ...(gate.sessionId !== undefined ? { sessionId: gate.sessionId } : {}),
+      ...(gateTaskId !== undefined ? { taskId: gateTaskId } : {}),
+      ...(gateUnitId !== undefined ? { unitId: gateUnitId } : {}),
       findingCount: gate.findings.length,
     });
   }
 
   for (const span of params.spans) {
     if (span.invocationId && invocationIds.has(span.invocationId)) continue;
+    const subtitle = span.taskId ? `${span.taskId} · ${span.kind}` : span.kind;
     items.push({
       kind: 'span',
       id: span.spanId,
@@ -781,7 +944,7 @@ function buildChronologicalTrace(params: {
       ...(span.durationMs !== undefined ? { durationMs: span.durationMs } : {}),
       status: span.status,
       title: span.label ?? span.kind,
-      subtitle: span.kind,
+      subtitle,
       generation: span.generation,
       ...(span.sessionId !== undefined ? { sessionId: span.sessionId } : {}),
       ...(span.taskId !== undefined ? { taskId: span.taskId } : {}),
@@ -1086,7 +1249,7 @@ async function selectAndReadInvocationTail(
 
   const logPath = selectedId ? logPathById.get(selectedId) : undefined;
   const tail = logPath
-    ? await readAgentLogTail(logPath, MAX_AGENT_LOG_CHARS)
+    ? await readCleanAgentOutputTail(logPath, MAX_AGENT_LOG_CHARS)
     : { raw: '', formatted: '', truncated: false };
 
   return {
@@ -1443,7 +1606,8 @@ export async function loadEntityInspection(
       let ledger: RunLedger | undefined;
       try {
         ledger = new RunLedger(dbPath, { readOnly: true });
-        currentGeneration = ledger.getRunMeta()?.generation;
+        const runMeta = ledger.getRunMeta();
+        currentGeneration = runMeta?.generation;
         const genOk = (g: number): boolean => includePrior || currentGeneration === undefined || g === currentGeneration;
         spans = ledger
           .listSpans(kind === 'task' ? { taskId: id } : { unitId: id })
@@ -1455,21 +1619,84 @@ export async function loadEntityInspection(
           obligations = ledger.listObligations({ unitId: id });
           const unitTasks = ledger.listTasks({ unitId: id });
           const frozenPath = join(resolvedDir, 'plan', 'frozen-plan.json');
-          const taskNames = new Map<string, string>();
+          const planTasksById = new Map<string, FrozenPlan['tasks'][number]>();
+          let unitName = id;
           if (await fileExists(frozenPath)) {
             try {
               const fp = await readJson<FrozenPlan>(frozenPath);
-              for (const t of fp.tasks) taskNames.set(t.id, t.name);
+              const fpUnit = fp.units.find((u) => u.id === id);
+              if (fpUnit?.name) unitName = fpUnit.name;
+              for (const t of fp.tasks) planTasksById.set(t.id, t);
             } catch {
               // Ignore unreadable plan
             }
           }
-          tasks = unitTasks.map((t) => ({
-            taskId: t.taskId,
-            name: taskNames.get(t.taskId) ?? t.taskId,
-            status: t.status,
-            ...(t.wipCompleted && t.status !== 'integrated' ? { wipCompleted: true } : {}),
-          }));
+
+          const unitPublished = status === 'certified' || status === 'provisional';
+          const progressIntegratedTaskIds = new Set<string>();
+          if (!unitPublished) {
+            const progressPath = join(resolvedDir, 'progress.json');
+            if (await fileExists(progressPath)) {
+              try {
+                const progressJson = await readJson<ProgressSnapshot>(progressPath);
+                const progressSameRun =
+                  runMeta === undefined
+                  || progressJson.runId === runMeta.runId
+                  || progressJson.runId === 'waiting';
+                const gen = currentGeneration ?? 0;
+                const progressGenOk =
+                  gen === 0
+                    ? progressJson.generation === undefined || progressJson.generation === 0
+                    : progressJson.generation === gen;
+                const progressUpdatedMs = progressJson.updatedAt ? Date.parse(progressJson.updatedAt) : Number.NaN;
+                const metaUpdatedMs = runMeta?.updatedAt ? Date.parse(runMeta.updatedAt) : Number.NaN;
+                const canSupplementProgressWip =
+                  progressSameRun
+                  && progressGenOk
+                  && (gen === 0
+                    || (Number.isFinite(progressUpdatedMs)
+                      && (!Number.isFinite(metaUpdatedMs) || progressUpdatedMs >= metaUpdatedMs - PROGRESS_JSON_WIP_GRACE_MS)));
+                if (canSupplementProgressWip && Array.isArray(progressJson.tasks)) {
+                  for (const pt of progressJson.tasks) {
+                    if (pt.status === 'integrated') {
+                      progressIntegratedTaskIds.add(pt.taskId);
+                    }
+                  }
+                }
+              } catch {
+                // Ignore unreadable progress.json
+              }
+            }
+          }
+
+          const disambiguatedNames = disambiguateUnitTaskLabels(
+            unitTasks.map((t) => {
+              const pt = planTasksById.get(t.taskId);
+              const ownedPaths = pt?.ownedPaths && pt.ownedPaths.length > 0 ? pt.ownedPaths : t.ownedPaths;
+              return {
+                taskId: t.taskId,
+                name: pt?.name ?? t.taskId,
+                ...(ownedPaths.length > 0 ? { ownedPaths } : {}),
+              };
+            }),
+            unitName,
+          );
+          tasks = unitTasks.map((t) => {
+            const isWipIntegrated =
+              t.status === 'pending' && (Boolean(t.wipCompleted) || progressIntegratedTaskIds.has(t.taskId));
+            const effectiveStatus = isWipIntegrated ? 'integrated' : t.status;
+            const wipCompleted =
+              effectiveStatus === 'integrated'
+                ? isWipIntegrated
+                : Boolean(t.wipCompleted);
+            const rawName = planTasksById.get(t.taskId)?.name ?? t.taskId;
+            return {
+              taskId: t.taskId,
+              name: disambiguatedNames.get(t.taskId) ?? rawName,
+              status: effectiveStatus,
+              ...(wipCompleted ? { wipCompleted: true } : {}),
+            };
+          });
           summary = {
             unitVersion: unitRow?.unitVersion ?? 0,
             targetPath: unitRow?.targetPath,

@@ -1658,4 +1658,143 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(failView?.substeps?.find((s) => s.key === 'polish')?.status).toBe('failed');
     expect(failView?.substeps?.find((s) => s.key === 'final')?.status).toBe('failed');
   });
+
+  it('keeps obligations substep pending during Stage 4 verification/audit and only activates or closes it after cross-unit-audit passes (Bug #4)', async () => {
+    const dir = await makeTempDir('stage4-obligations-substep');
+    const dbPath = join(dir, 'run.db');
+    const tree1 = '1'.repeat(40);
+    const tree2 = '2'.repeat(40);
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-s4-ob',
+        planHash: 'o'.repeat(64),
+        activeCommit: tree1,
+        status: 'running',
+        generation: 0,
+      });
+      // Open obligations exist while Stage 4 is still in Verification & Convergence
+      ledger.upsertObligation(0, { id: 'ob-1', kind: 'audit-debt', subject: 'debt A', unitId: 'api', status: 'open' });
+      ledger.upsertObligation(0, { id: 'ob-2', kind: 'entry-point', subject: 'main', status: 'open' });
+      recordVerificationPass(ledger, 0, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T15:00:00.000Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'f1', severity: 'critical', category: 'oracle', message: 'mismatch' }],
+      });
+    } finally {
+      ledger.close();
+    }
+
+    // 1. Active verification/resolver round with open obligations: verify='active', audit='pending', obligations='pending'
+    const verifyingView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(verifyingView?.openObligations.total).toBe(2);
+    expect(verifyingView?.substeps?.find((s) => s.key === 'verify')?.status).toBe('active');
+    expect(verifyingView?.substeps?.find((s) => s.key === 'cross-unit-audit')?.status).toBe('pending');
+    expect(verifyingView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('pending');
+
+    // 2. Failed during verification with open obligations: obligations MUST stay 'pending' (not 'failed')
+    const failedVerifyView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'failed',
+      safePoints: [],
+    });
+    expect(failedVerifyView?.substeps?.find((s) => s.key === 'verify')?.status).toBe('failed');
+    expect(failedVerifyView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('pending');
+
+    // 3. Verification passes, now running cross-unit-audit: verify='done', audit='active', obligations='pending'
+    const ledger2 = new RunLedger(dbPath);
+    try {
+      recordVerificationPass(ledger2, 0, {
+        treeOid: tree2,
+        createdAt: '2026-12-14T15:05:00.000Z',
+        oraclePassed: true,
+      });
+    } finally {
+      ledger2.close();
+    }
+    const auditingView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(auditingView?.substeps?.find((s) => s.key === 'verify')?.status).toBe('done');
+    expect(auditingView?.substeps?.find((s) => s.key === 'cross-unit-audit')?.status).toBe('active');
+    expect(auditingView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('pending');
+
+    // 4. Cross-unit-audit passes while obligations are still open: obligations becomes 'active' when running, 'failed' on failure
+    const ledger3 = new RunLedger(dbPath);
+    try {
+      ledger3.recordGateResult(0, {
+        id: 'stage4:verified:verified-cross-unit-audit:1',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-cross-unit-audit',
+        treeOid: tree2,
+        passed: true,
+        findings: [],
+        createdAt: '2026-12-14T15:06:00.000Z',
+      });
+    } finally {
+      ledger3.close();
+    }
+    const postAuditRunning = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(postAuditRunning?.substeps?.find((s) => s.key === 'verify')?.status).toBe('done');
+    expect(postAuditRunning?.substeps?.find((s) => s.key === 'cross-unit-audit')?.status).toBe('done');
+    expect(postAuditRunning?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('active');
+
+    const postAuditFailed = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'failed',
+      safePoints: [],
+    });
+    expect(postAuditFailed?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('failed');
+
+    // 5. Verified safe point marks obligations 'done'
+    const verifiedSafePointView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T15:07:00.000Z' }],
+    });
+    expect(verifiedSafePointView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('done');
+
+    // 6. All obligations discharged after cross-unit-audit passes marks obligations 'done' even before safe point
+    const ledger4 = new RunLedger(dbPath);
+    try {
+      ledger4.upsertObligation(0, { id: 'ob-1', kind: 'audit-debt', subject: 'debt A', unitId: 'api', status: 'discharged' });
+      ledger4.upsertObligation(0, { id: 'ob-2', kind: 'entry-point', subject: 'main', status: 'discharged' });
+    } finally {
+      ledger4.close();
+    }
+    const allDischargedView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(allDischargedView?.openObligations.total).toBe(0);
+    expect(allDischargedView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('done');
+  });
 });

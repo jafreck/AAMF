@@ -11,6 +11,7 @@ import {
   loadNodeDetail,
   loadRecentMigrationLogs,
   readAgentMetaById,
+  readCleanAgentOutputTail,
 } from '../../src/observability/index.js';
 import type { FrozenPlan, UnitCertificate } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
@@ -782,5 +783,369 @@ describe('observability/node-inspector', () => {
     expect(badLogInsp.outputFormatted).toBe('');
     expect(badLogInsp.outputRaw).toBe('');
     expect(badLogInsp.outputRaw).not.toContain(outsideSecret);
+  });
+
+  it('reconciles legacy WIP-completed unit tasks with generation guard and disambiguates repeated task names (Bug #1)', async () => {
+    const stateDir = await makeTempDir('unit-wip-disambig');
+    const plan: FrozenPlan = {
+      planHash: 'w'.repeat(64),
+      units: [
+        {
+          id: 'ryujit',
+          name: 'RyuJIT',
+          targetPath: 'crates/ryujit',
+          sourceFiles: ['src/ir.cpp', 'src/vn.cpp', 'src/ssa.cpp', 'src/opt.cpp'],
+          dependsOn: [],
+        },
+      ],
+      tasks: [
+        {
+          id: 'ryujit-t1',
+          unitId: 'ryujit',
+          name: 'RyuJIT Core IR, Compilation Pipeline & Morphing — BasicBlock IR',
+          description: 'Port BasicBlock IR',
+          sourceFiles: ['src/ir.cpp'],
+          symbolNames: ['BasicBlock'],
+          ownedPaths: ['crates/ryujit/src/basic_block.rs'],
+          dependsOn: [],
+          difficulty: 'medium',
+          estimatedLines: 300,
+          acceptanceCriteria: [],
+        },
+        {
+          id: 'ryujit-t2',
+          unitId: 'ryujit',
+          name: 'RyuJIT Core IR, Compilation Pipeline & Morphing — Value Numbering',
+          description: 'Port Value Numbering',
+          sourceFiles: ['src/vn.cpp'],
+          symbolNames: ['ValueNumStore'],
+          ownedPaths: ['crates/ryujit/src/value_num.rs'],
+          dependsOn: ['ryujit-t1'],
+          difficulty: 'high',
+          estimatedLines: 400,
+          acceptanceCriteria: [],
+        },
+        {
+          id: 'ryujit-t3',
+          unitId: 'ryujit',
+          name: 'RyuJIT Core IR, Compilation Pipeline & Morphing — SSA Builder',
+          description: 'Port SSA Builder',
+          sourceFiles: ['src/ssa.cpp'],
+          symbolNames: ['SsaBuilder'],
+          ownedPaths: ['crates/ryujit/src/ssa_builder.rs'],
+          dependsOn: ['ryujit-t2'],
+          difficulty: 'high',
+          estimatedLines: 350,
+          acceptanceCriteria: [],
+        },
+      ],
+      effectiveParallelWidth: 1,
+      serializationRatio: 0.8,
+      createdAt: '2026-12-14T10:00:00.000Z',
+    };
+    await mkdir(join(stateDir, 'plan'), { recursive: true });
+    await writeJson(join(stateDir, 'plan', 'frozen-plan.json'), plan);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-wip-1',
+        planHash: plan.planHash,
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.upsertUnit(0, { unitId: 'ryujit', targetPath: 'crates/ryujit', status: 'in-progress' });
+      ledger.upsertTask(0, { taskId: 'ryujit-t1', unitId: 'ryujit', ownedPaths: ['crates/ryujit/src/basic_block.rs'], dependsOn: [], status: 'pending' });
+      ledger.upsertTask(0, { taskId: 'ryujit-t2', unitId: 'ryujit', ownedPaths: ['crates/ryujit/src/value_num.rs'], dependsOn: ['ryujit-t1'], status: 'pending', wipCompleted: true });
+      ledger.upsertTask(0, { taskId: 'ryujit-t3', unitId: 'ryujit', ownedPaths: ['crates/ryujit/src/ssa_builder.rs'], dependsOn: ['ryujit-t2'], status: 'pending' });
+    } finally {
+      ledger.close();
+    }
+
+    // Legacy Gen-0 progress.json marks ryujit-t1 integrated while run.db still shows pending
+    await writeJson(join(stateDir, 'progress.json'), {
+      runId: 'run-wip-1',
+      projectName: 'ryujit-proj',
+      runStatus: 'running',
+      currentStage: 3,
+      stageLabel: 'Stage 3',
+      updatedAt: '2026-12-14T10:05:00.000Z',
+      tasks: [
+        { taskId: 'ryujit-t1', unitId: 'ryujit', name: 'BasicBlock', dependsOn: [], status: 'integrated' },
+        { taskId: 'ryujit-t2', unitId: 'ryujit', name: 'ValueNum', dependsOn: ['ryujit-t1'], status: 'integrated' },
+        { taskId: 'ryujit-t3', unitId: 'ryujit', name: 'SSA', dependsOn: ['ryujit-t2'], status: 'pending' },
+      ],
+    });
+
+    const gen0Insp = await loadEntityInspection(stateDir, 'unit', 'ryujit');
+    expect(gen0Insp.tasks).toHaveLength(3);
+    const t1 = gen0Insp.tasks!.find((t) => t.taskId === 'ryujit-t1');
+    const t2 = gen0Insp.tasks!.find((t) => t.taskId === 'ryujit-t2');
+    const t3 = gen0Insp.tasks!.find((t) => t.taskId === 'ryujit-t3');
+
+    // Legacy progress.json WIP + DB wipCompleted both project integrated + wipCompleted: true
+    expect(t1).toMatchObject({ taskId: 'ryujit-t1', status: 'integrated', wipCompleted: true });
+    expect(t2).toMatchObject({ taskId: 'ryujit-t2', status: 'integrated', wipCompleted: true });
+    expect(t3).toMatchObject({ taskId: 'ryujit-t3', status: 'pending' });
+    expect(t3?.wipCompleted).toBeUndefined();
+
+    // Shared boilerplate prefix stripped via disambiguateUnitTaskLabels while keeping taskId intact
+    expect(t1?.name).toBe('BasicBlock IR');
+    expect(t2?.name).toBe('Value Numbering');
+    expect(t3?.name).toBe('SSA Builder');
+
+    // Rewind to Generation 1: un-versioned Gen-0 progress.json MUST NOT leak into Gen-1!
+    const ledger2 = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      ledger2.bumpGeneration('a'.repeat(40), 'rewind');
+      ledger2.upsertUnit(1, { unitId: 'ryujit', targetPath: 'crates/ryujit', status: 'in-progress' });
+      ledger2.upsertTask(1, { taskId: 'ryujit-t1', unitId: 'ryujit', ownedPaths: ['crates/ryujit/src/basic_block.rs'], dependsOn: [], status: 'pending' });
+      ledger2.upsertTask(1, { taskId: 'ryujit-t2', unitId: 'ryujit', ownedPaths: ['crates/ryujit/src/value_num.rs'], dependsOn: ['ryujit-t1'], status: 'pending' });
+      ledger2.upsertTask(1, { taskId: 'ryujit-t3', unitId: 'ryujit', ownedPaths: ['crates/ryujit/src/ssa_builder.rs'], dependsOn: ['ryujit-t2'], status: 'pending' });
+    } finally {
+      ledger2.close();
+    }
+
+    const gen1StaleJson = await loadEntityInspection(stateDir, 'unit', 'ryujit');
+    expect(gen1StaleJson.tasks?.find((t) => t.taskId === 'ryujit-t1')?.status).toBe('pending');
+    expect(gen1StaleJson.tasks?.find((t) => t.taskId === 'ryujit-t1')?.wipCompleted).toBeUndefined();
+
+    // Matching Generation-1 progress.json DOES reconcile WIP-completed tasks
+    await writeJson(join(stateDir, 'progress.json'), {
+      runId: 'run-wip-1',
+      generation: 1,
+      projectName: 'ryujit-proj',
+      runStatus: 'running',
+      currentStage: 3,
+      stageLabel: 'Stage 3',
+      updatedAt: new Date(Date.now() + 60_000).toISOString(),
+      tasks: [
+        { taskId: 'ryujit-t1', unitId: 'ryujit', name: 'BasicBlock', dependsOn: [], status: 'integrated' },
+      ],
+    });
+    const gen1FreshJson = await loadEntityInspection(stateDir, 'unit', 'ryujit');
+    expect(gen1FreshJson.tasks?.find((t) => t.taskId === 'ryujit-t1')).toMatchObject({
+      status: 'integrated',
+      wipCompleted: true,
+    });
+  });
+
+  it('populates taskId and unitId on chronological trace invocations, attempts, gates, and spans (Bug #2)', async () => {
+    const stateDir = await makeTempDir('trace-taskid');
+    const plan: FrozenPlan = {
+      planHash: 't'.repeat(64),
+      units: [{ id: 'vdbe', name: 'VDBE', targetPath: 'crates/vdbe', sourceFiles: ['vdbe.c'], dependsOn: [] }],
+      tasks: [
+        {
+          id: 'vdbe-t1',
+          unitId: 'vdbe',
+          name: 'Opcode Table',
+          description: 'Port opcodes',
+          sourceFiles: ['vdbe.c'],
+          symbolNames: ['op_table'],
+          ownedPaths: ['crates/vdbe/src/opcodes.rs'],
+          dependsOn: [],
+          difficulty: 'medium',
+          estimatedLines: 200,
+          acceptanceCriteria: [],
+        },
+      ],
+      effectiveParallelWidth: 1,
+      serializationRatio: 0,
+      createdAt: '2026-12-14T10:00:00.000Z',
+    };
+    await mkdir(join(stateDir, 'plan'), { recursive: true });
+    await writeJson(join(stateDir, 'plan', 'frozen-plan.json'), plan);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-trace-1',
+        planHash: plan.planHash,
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.upsertUnit(0, { unitId: 'vdbe', targetPath: 'crates/vdbe', status: 'in-progress' });
+      ledger.upsertTask(0, { taskId: 'vdbe-t1', unitId: 'vdbe', ownedPaths: ['crates/vdbe/src/opcodes.rs'], dependsOn: [], status: 'integrated', integratedCommit: 'a'.repeat(40) });
+      ledger.recordInvocation({
+        id: 'inv-vdbe-1',
+        generation: 0,
+        stage: 3,
+        role: 'implementer',
+        taskId: 'vdbe-t1',
+        unitId: 'vdbe',
+        model: 'gpt-6.2-sol',
+        attempt: 1,
+        inputTokens: 500,
+        cachedTokens: 0,
+        outputTokens: 200,
+        costUsd: 0.05,
+        durationMs: 3000,
+        transportRetries: 0,
+        status: 'ok',
+        createdAt: '2026-12-14T10:01:00.000Z',
+      });
+      ledger.recordAttempt(0, {
+        attemptId: 'vdbe-t1:g0:a1',
+        taskId: 'vdbe-t1',
+        baseCommit: 'a'.repeat(40),
+        status: 'passed',
+        diagnostic: { summary: 'all checks passed', findings: [] },
+        createdAt: '2026-12-14T10:01:05.000Z',
+      });
+      ledger.recordGateResult(0, {
+        id: 'gate-task-vdbe',
+        scopeKind: 'task',
+        scopeId: 'vdbe-t1',
+        gateName: 'task-build:vdbe-t1',
+        treeOid: 'b'.repeat(40),
+        passed: true,
+        findings: [],
+        durationMs: 1200,
+        createdAt: '2026-12-14T10:01:04.000Z',
+      });
+      ledger.recordGateResult(0, {
+        id: 'gate-unit-vdbe',
+        scopeKind: 'unit',
+        scopeId: 'vdbe',
+        gateName: 'unit-build:vdbe',
+        treeOid: 'c'.repeat(40),
+        passed: true,
+        findings: [],
+        durationMs: 2400,
+        createdAt: '2026-12-14T10:02:00.000Z',
+      });
+      const taskSpan = ledger.startSpan({
+        generation: 0,
+        stage: 3,
+        kind: 'task',
+        unitId: 'vdbe',
+        taskId: 'vdbe-t1',
+        label: 'Task vdbe-t1',
+        startedAt: '2026-12-14T10:00:50.000Z',
+      });
+      ledger.endSpan(taskSpan, { status: 'ok', endedAt: '2026-12-14T10:01:06.000Z' });
+    } finally {
+      ledger.close();
+    }
+
+    const unitInsp = await loadEntityInspection(stateDir, 'unit', 'vdbe');
+    const invTrace = unitInsp.trace.find((i) => i.kind === 'invocation' && i.id === 'inv-vdbe-1');
+    const attTrace = unitInsp.trace.find((i) => i.kind === 'attempt' && i.id === 'vdbe-t1:g0:a1');
+    const taskGateTrace = unitInsp.trace.find((i) => i.kind === 'gate' && i.id === 'gate-task-vdbe');
+    const unitGateTrace = unitInsp.trace.find((i) => i.kind === 'gate' && i.id === 'gate-unit-vdbe');
+    const spanTrace = unitInsp.trace.find((i) => i.kind === 'span' && i.taskId === 'vdbe-t1');
+
+    expect(invTrace?.taskId).toBe('vdbe-t1');
+    expect(invTrace?.unitId).toBe('vdbe');
+    expect(invTrace?.subtitle).toContain('vdbe-t1');
+    expect(invTrace?.subtitle).toContain('gpt-6.2-sol');
+
+    expect(attTrace?.taskId).toBe('vdbe-t1');
+    expect(attTrace?.subtitle).toContain('vdbe-t1');
+
+    expect(taskGateTrace?.taskId).toBe('vdbe-t1');
+    expect(taskGateTrace?.unitId).toBeUndefined();
+
+    expect(unitGateTrace?.unitId).toBe('vdbe');
+    expect(unitGateTrace?.taskId).toBeUndefined();
+
+    expect(spanTrace?.taskId).toBe('vdbe-t1');
+    expect(spanTrace?.unitId).toBe('vdbe');
+    expect(spanTrace?.subtitle).toContain('vdbe-t1');
+  });
+
+  it('cleanly skips >100KB encrypted reasoning JSONL lines and mid-line 512KB tail splits without dumping base64 garbage (Bug #3)', async () => {
+    const dir = await makeTempDir('clean-agent-tail');
+    const base64Blob120k = 'ERSzDVZlmuv9A8xK'.repeat(7_600); // ~121.6 KB of base64
+
+    // 1. >100 KB encrypted reasoning JSONL line followed by tool & assistant events
+    const logPath1 = join(dir, 'reasoning-120k.log');
+    await writeFile(
+      logPath1,
+      [
+        JSON.stringify({ type: 'reasoning', encrypted_content: base64Blob120k, timestamp: '2026-12-14T12:00:00.000Z' }),
+        JSON.stringify({ type: 'tool.execution_start', data: { toolName: 'rg', arguments: { pattern: 'sqlite3Btree' } } }),
+        JSON.stringify({ type: 'tool.execution_complete', data: { toolName: 'rg', success: true } }),
+        JSON.stringify({ type: 'assistant.message', data: { content: 'Ported B-tree cursor step logic.' } }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+
+    const tail1 = await readCleanAgentOutputTail(logPath1);
+    expect(tail1.formatted).not.toContain('ERSzDVZlmuv');
+    expect(tail1.formatted).not.toContain('"type":"reasoning"');
+    expect(tail1.formatted).toContain('[tool → rg]');
+    expect(tail1.formatted).toContain('[tool ✓ rg]');
+    expect(tail1.formatted).toContain('Ported B-tree cursor step logic.');
+    expect(tail1.raw.length).toBeLessThanOrEqual(64_000);
+    expect(tail1.truncated).toBe(true);
+
+    // 2. >600 KB log file where the 512 KB read window slices mid-way through an encrypted reasoning line
+    const logPath2 = join(dir, 'reasoning-650k.log');
+    const hugeLines = [
+      JSON.stringify({ type: 'assistant.reasoning', data: { encryptedContent: base64Blob120k } }),
+      JSON.stringify({ type: 'assistant.reasoning', data: { encryptedContent: base64Blob120k } }),
+      JSON.stringify({ type: 'assistant.reasoning', data: { encryptedContent: base64Blob120k } }),
+      JSON.stringify({ type: 'assistant.reasoning', data: { encryptedContent: base64Blob120k } }),
+      JSON.stringify({ type: 'assistant.reasoning', data: { encryptedContent: base64Blob120k } }),
+      JSON.stringify({ type: 'tool.execution_start', data: { toolName: 'rg', arguments: { path: 'crates/vdbe' } } }),
+      JSON.stringify({ type: 'tool.execution_complete', data: { toolName: 'rg', success: true } }),
+      JSON.stringify({ type: 'assistant.message', data: { content: 'Verified all VDBE opcodes.' } }),
+    ];
+    await writeFile(logPath2, `${hugeLines.join('\n')}\n`, 'utf-8');
+
+    const tail2 = await readCleanAgentOutputTail(logPath2);
+    expect(tail2.truncated).toBe(true);
+    expect(tail2.formatted).not.toContain('ERSzDVZlmuv');
+    expect(tail2.formatted).not.toContain('encryptedContent');
+    expect(tail2.formatted).toContain('[tool → rg] crates/vdbe');
+    expect(tail2.formatted).toContain('Verified all VDBE opcodes.');
+
+    // 3. Standalone truncated/corrupted reasoning & JSONL tail fragments are filtered out cleanly
+    const logPath3 = join(dir, 'corrupted-fragments.log');
+    await writeFile(
+      logPath3,
+      [
+        `${'ERSzDVZlmuv9A8xK'.repeat(30)}","type":"reasoning"}`,
+        ',"timestamp":"2026-12-14T12:01:00.000Z"}',
+        'A'.repeat(5000),
+        JSON.stringify({ type: 'tool.execution_start', data: { toolName: 'bash', arguments: { command: 'cargo test' } } }),
+        JSON.stringify({ type: 'assistant.message', data: { content: 'All unit tests pass.' } }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const tail3 = await readCleanAgentOutputTail(logPath3);
+    expect(tail3.formatted).not.toContain('ERSzDVZlmuv');
+    expect(tail3.formatted).not.toContain('timestamp');
+    expect(tail3.formatted).not.toContain('AAAA');
+    expect(tail3.formatted).toContain('[tool → bash] cargo test');
+    expect(tail3.formatted).toContain('All unit tests pass.');
+
+    // 4. Tail-capping preserves line boundaries + handles empty/zero/missing edge cases
+    const logPath4 = join(dir, 'capped.log');
+    const manyMessages = Array.from({ length: 20 }, (_, i) =>
+      JSON.stringify({ type: 'assistant.message', data: { content: `Line number ${String(i + 1).padStart(2, '0')} message` } }),
+    ).join('\n');
+    await writeFile(logPath4, `${manyMessages}\n`, 'utf-8');
+    const capped = await readCleanAgentOutputTail(logPath4, 80);
+    expect(capped.truncated).toBe(true);
+    expect(capped.formatted.length).toBeLessThanOrEqual(80);
+    expect(capped.formatted.startsWith('Line number ')).toBe(true);
+    expect(capped.formatted).toContain('Line number 20 message');
+
+    const zeroCap = await readCleanAgentOutputTail(logPath4, 0);
+    expect(zeroCap).toEqual({ raw: '', formatted: '', truncated: true });
+
+    const emptyPath = join(dir, 'empty.log');
+    await writeFile(emptyPath, '', 'utf-8');
+    expect(await readCleanAgentOutputTail(emptyPath)).toEqual({ raw: '', formatted: '', truncated: false });
+    expect(await readCleanAgentOutputTail(join(dir, 'does-not-exist.log'))).toEqual({
+      raw: '',
+      formatted: '',
+      truncated: false,
+    });
   });
 });
