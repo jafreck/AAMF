@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ObligationLedger,
+  STRUCTURAL_BLOCKING_AUDIT_CATEGORIES,
   buildUnitAuditShards,
   determineUnitCertificationStatus,
   explainAssuranceLevel,
   externalDepsGuardGate,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
+  getStructuralBlockingAuditFindings,
   routeAuditFindings,
 } from '../../src/verification/index.js';
 import { applyOfflineVerifyFlag } from '../../src/languages/index.js';
@@ -198,6 +201,116 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
         auditRoundsExhausted: true,
       }),
     ).toBe('provisional');
+
+    // Structural completeness categories NEVER silently age out into 'provisional'
+    expect(STRUCTURAL_BLOCKING_AUDIT_CATEGORIES.has('unwired-integration')).toBe(true);
+    expect(STRUCTURAL_BLOCKING_AUDIT_CATEGORIES.has('missing-export')).toBe(true);
+    const unwiredFinding: GateFinding = {
+      id: 'unwired-integration:crates/app/src/lib.rs:host',
+      severity: 'critical',
+      category: 'unwired-integration',
+      message: 'Production host only wired in test fixtures',
+    };
+    const missingExportFinding: GateFinding = {
+      id: 'missing-export:crates/capi/src/lib.rs:exports',
+      severity: 'major',
+      category: 'missing-export',
+      message: '88/90 public boundary exports missing',
+    };
+    expect(getStructuralBlockingAuditFindings([unwiredFinding, missingExportFinding])).toHaveLength(2);
+    expect(
+      determineUnitCertificationStatus({
+        deterministicPassed: true,
+        remainingAuditFindings: [unwiredFinding],
+        auditRoundsExhausted: true,
+      }),
+    ).toBe('blocked');
+    expect(
+      determineUnitCertificationStatus({
+        deterministicPassed: true,
+        remainingAuditFindings: [missingExportFinding],
+        auditRoundsExhausted: true,
+      }),
+    ).toBe('blocked');
+    // Minor structural findings do not block; explicit operator waiver allows provisional
+    expect(
+      determineUnitCertificationStatus({
+        deterministicPassed: true,
+        remainingAuditFindings: [{ ...missingExportFinding, severity: 'minor' }],
+        auditRoundsExhausted: true,
+      }),
+    ).toBe('certified');
+    expect(
+      determineUnitCertificationStatus({
+        deterministicPassed: true,
+        remainingAuditFindings: [missingExportFinding],
+        auditRoundsExhausted: true,
+        unitId: 'capi',
+        waivers: [{ id: 'W-1', scope: 'missing-export', reason: 'staged rollout' }],
+      }),
+    ).toBe('provisional');
+
+    // Unified waiver matching: certification AND ObligationLedger settlement MUST agree on
+    // finding ID, category, unit-scoped category, and full `audit-debt:<unitId>:<findingId>` scopes,
+    // and both MUST reject wrong-unit scopes.
+    const matchingScopes = [
+      'missing-export',
+      missingExportFinding.id,
+      `audit-debt:capi:${missingExportFinding.id}`,
+      'audit-debt:capi:missing-export',
+      'audit-debt:capi',
+    ];
+    for (const scope of matchingScopes) {
+      const waiver = { id: `W-${scope}`, scope, reason: 'approved' };
+      expect(
+        determineUnitCertificationStatus({
+          deterministicPassed: true,
+          remainingAuditFindings: [missingExportFinding],
+          auditRoundsExhausted: true,
+          unitId: 'capi',
+          waivers: [waiver],
+        }),
+      ).toBe('provisional');
+      const ledger = new ObligationLedger({ waivers: [waiver] });
+      const obId = `audit-debt:capi:${missingExportFinding.id}`;
+      ledger.seed([
+        {
+          id: obId,
+          kind: 'audit-debt',
+          subject: `[${missingExportFinding.category}] crates/capi/src/lib.rs: ${missingExportFinding.message}`,
+          unitId: 'capi',
+        },
+      ]);
+      expect(ledger.waive(obId, waiver).status).toBe('waived');
+    }
+
+    const wrongUnitScopes = [
+      'audit-debt:other:missing-export',
+      `audit-debt:other:${missingExportFinding.id}`,
+    ];
+    for (const scope of wrongUnitScopes) {
+      const waiver = { id: `W-wrong-${scope}`, scope, reason: 'wrong unit' };
+      expect(
+        determineUnitCertificationStatus({
+          deterministicPassed: true,
+          remainingAuditFindings: [missingExportFinding],
+          auditRoundsExhausted: true,
+          unitId: 'capi',
+          waivers: [waiver],
+        }),
+      ).toBe('blocked');
+      const ledger = new ObligationLedger({ waivers: [waiver] });
+      const obId = `audit-debt:capi:${missingExportFinding.id}`;
+      ledger.seed([
+        {
+          id: obId,
+          kind: 'audit-debt',
+          subject: `[${missingExportFinding.category}] crates/capi/src/lib.rs: ${missingExportFinding.message}`,
+          unitId: 'capi',
+        },
+      ]);
+      expect(() => ledger.waive(obId, waiver)).toThrow(/does not cover/);
+    }
 
     const treeOid = 'a'.repeat(40);
     const baseGates = [

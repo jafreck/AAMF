@@ -42,6 +42,8 @@ export interface LanguageDefaultCommands {
   readonly unitBuild?: string;
   /** Compilation-unit-scoped test command (supports `{unit}` placeholder). */
   readonly unitTest?: string;
+  /** Optional deterministic boundary/export verification command for public-boundary units (supports `{unit}`). */
+  readonly unitBoundaryCheck?: string;
   /** Workspace-wide strict lint command. */
   readonly lint?: string;
   /** Workspace-wide formatting command. */
