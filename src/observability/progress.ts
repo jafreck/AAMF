@@ -687,10 +687,11 @@ export class ProgressReporter {
     const jsonPath = join(stateDir, 'progress.json');
     const markdownPath = join(stateDir, 'progress.md');
     const htmlPath = join(stateDir, 'progress.html');
+    const html = await renderMigrationVisualizerHtml(snapshot);
     await Promise.all([
       writeJson(jsonPath, snapshot),
       atomicWrite(markdownPath, this.renderMarkdown()),
-      atomicWrite(htmlPath, renderMigrationVisualizerHtml(snapshot)),
+      atomicWrite(htmlPath, html),
     ]);
     return { markdownPath, jsonPath, htmlPath };
   }

@@ -69,7 +69,7 @@ describe('observability/graph-layout', () => {
     expect(states.get('t-blocked-2')).toBe('blocked');
   });
 
-  it('handles defensive cycles without throwing or infinite recursion', () => {
+  it('handles defensive cycles without throwing or infinite recursion', async () => {
     const tasks: TaskProgressEntry[] = [
       { taskId: 'a', unitId: 'u1', name: 'A', dependsOn: ['b'], status: 'pending' },
       { taskId: 'b', unitId: 'u1', name: 'B', dependsOn: ['a'], status: 'pending' },
@@ -78,12 +78,12 @@ describe('observability/graph-layout', () => {
     expect(states.get('a')).toBe('pending');
     expect(states.get('b')).toBe('pending');
 
-    const layout = computeTaskGraphLayout(makeSnapshot({ tasks, tasksTotal: 2 }));
+    const layout = await computeTaskGraphLayout(makeSnapshot({ tasks, tasksTotal: 2 }));
     expect(layout.nodes).toHaveLength(2);
     expect(layout.edges).toHaveLength(2);
   });
 
-  it('places every dependency strictly to the left of its dependent and curves multi-column skip edges', () => {
+  it('places every dependency strictly to the left of its dependent and routes unit edges cleanly outside boxes', async () => {
     const snapshot = makeSnapshot({
       units: [
         { unitId: 'core', name: 'Core', targetPath: 'crates/core', dependsOn: [], status: 'certified', totalTasks: 2, completedTasks: 2 },
@@ -106,12 +106,13 @@ describe('observability/graph-layout', () => {
       unitsCertified: 1,
     });
 
-    const layout = computeTaskGraphLayout(snapshot);
+    const layout = await computeTaskGraphLayout(snapshot);
     expect(layout.columnCount).toBe(4);
     expect(layout.nodes).toHaveLength(6);
     expect(layout.groups).toHaveLength(3);
-    // Transitive skip edge core-types -> cli-main is pruned; only 7 direct edges remain
-    expect(layout.edges).toHaveLength(7);
+    // 1 intra-unit direct edge (core-types -> core-io) + 2 direct inter-unit edges (core -> codec, codec -> cli);
+    // transitive unit edge core -> cli is pruned.
+    expect(layout.edges).toHaveLength(3);
     expect(layout.stateCounts).toEqual({
       integrated: 2,
       running: 1,
@@ -150,26 +151,28 @@ describe('observability/graph-layout', () => {
     expect(byId.get('codec-dec')?.state).toBe('pending');
     expect(byId.get('codec-dec')?.waitReason).toContain('sequential unit branch (codec)');
     for (const edge of layout.edges) {
-      const src = byId.get(edge.from)!;
-      const dst = byId.get(edge.to)!;
-      expect(src.column).toBeLessThan(dst.column);
-      expect(src.x + src.width).toBeLessThan(dst.x);
-      expect(edge.x1).toBe(src.x + src.width);
-      expect(edge.x2).toBe(dst.x);
+      expect(edge.path).toMatch(/^M \d+/);
+      if (edge.kind === 'task') {
+        const src = byId.get(edge.from)!;
+        const dst = byId.get(edge.to)!;
+        expect(src.column).toBeLessThan(dst.column);
+        expect(src.x + src.width).toBeLessThan(dst.x);
+      } else {
+        const src = groupByUnit.get(edge.from)!;
+        const dst = groupByUnit.get(edge.to)!;
+        expect(src.x + src.width).toBeLessThan(dst.x);
+      }
     }
 
-    // Transitive skip edge core-types -> cli-main is omitted (direct edges only)
-    expect(layout.edges.find((e) => e.from === 'core-types' && e.to === 'cli-main')).toBeUndefined();
-
-    const activeEdge = layout.edges.find((e) => e.from === 'core-io' && e.to === 'codec-enc');
-    expect(activeEdge?.state).toBe('active');
-    const satisfiedEdge = layout.edges.find((e) => e.from === 'core-types' && e.to === 'core-io');
-    expect(satisfiedEdge?.state).toBe('satisfied');
+    // Transitive unit edge core -> cli is omitted (direct edges only)
+    expect(layout.edges.find((e) => e.from === 'core' && e.to === 'cli')).toBeUndefined();
+    expect(layout.edges.find((e) => e.from === 'core' && e.to === 'codec')?.state).toBe('active');
+    expect(layout.edges.find((e) => e.from === 'core-types' && e.to === 'core-io')?.state).toBe('satisfied');
   });
 
-  it('computes unit dependency layouts and handles empty snapshots gracefully', () => {
+  it('computes unit dependency layouts and handles empty snapshots gracefully', async () => {
     const empty = makeSnapshot();
-    const emptyTaskLayout = computeTaskGraphLayout(empty);
+    const emptyTaskLayout = await computeTaskGraphLayout(empty);
     expect(emptyTaskLayout.columnCount).toBe(0);
     expect(emptyTaskLayout.nodes).toEqual([]);
     expect(emptyTaskLayout.edges).toEqual([]);
@@ -186,7 +189,7 @@ describe('observability/graph-layout', () => {
       unitsProvisional: 1,
     });
 
-    const unitLayout = computeUnitGraphLayout(unitSnapshot);
+    const unitLayout = await computeUnitGraphLayout(unitSnapshot);
     expect(unitLayout.columnCount).toBe(3);
     expect(unitLayout.stateCounts).toEqual({
       certified: 1,
@@ -211,7 +214,7 @@ describe('observability/graph-layout', () => {
     }
   });
 
-  it('enforces unit-DAG publication gates, column floors, failed-unit blocking, and wide-unit parallel readiness', () => {
+  it('enforces unit-DAG publication gates, column floors, failed-unit blocking, and wide-unit parallel readiness', async () => {
     const snapshot = makeSnapshot({
       units: [
         { unitId: 'vfs', name: 'VFS', dependsOn: [], status: 'in-progress', totalTasks: 2, completedTasks: 0 },
@@ -241,7 +244,7 @@ describe('observability/graph-layout', () => {
     expect(modes.get('vfs')).toBe('stateful-unit-branch');
     expect(modes.get('wide')).toBe('wide-unit');
 
-    const taskLayout = computeTaskGraphLayout(snapshot);
+    const taskLayout = await computeTaskGraphLayout(snapshot);
     const byId = new Map(taskLayout.nodes.map((n) => [n.id, n]));
 
     // Sequential unit branch serializes vfs-2 behind vfs-1
@@ -268,12 +271,12 @@ describe('observability/graph-layout', () => {
     expect(byId.get('after-bad-1')?.state).toBe('blocked');
     expect(byId.get('after-bad-1')?.waitReason).toContain('Blocked by failed upstream unit(s): bad');
 
-    const unitLayout = computeUnitGraphLayout(snapshot);
+    const unitLayout = await computeUnitGraphLayout(snapshot);
     expect(unitLayout.nodes.find((u) => u.unitId === 'wide')?.executionMode).toBe('wide-unit');
     expect(unitLayout.nodes.find((u) => u.unitId === 'vfs')?.executionMode).toBe('stateful-unit-branch');
   });
 
-  it('wires wide-unit spine and integration dependencies so leaf tasks are not ready while spine is running', () => {
+  it('wires wide-unit spine and integration dependencies so leaf tasks are not ready while spine is running', async () => {
     const snapshot = makeSnapshot({
       units: [
         { unitId: 'serial-root', name: 'Serial Root', dependsOn: [], status: 'certified', totalTasks: 2, completedTasks: 2 },
@@ -305,7 +308,7 @@ describe('observability/graph-layout', () => {
       unitsCertified: 2,
     });
 
-    const layout = computeTaskGraphLayout(snapshot);
+    const layout = await computeTaskGraphLayout(snapshot);
     const byId = new Map(layout.nodes.map((n) => [n.id, n]));
 
     // Certified upstream wide unit synthesizes integrated spine and integrate nodes
@@ -313,13 +316,14 @@ describe('observability/graph-layout', () => {
     expect(byId.get('integrate:base')?.state).toBe('integrated');
     // Idle wide unit depending on certified serial-root has ready spine and pending leaves
     expect(byId.get('spine:idle-wide')?.state).toBe('ready');
+    expect(byId.get('spine:idle-wide')?.dependsOn).toContain('sr-2');
     expect(byId.get('iw-1')?.state).toBe('pending');
     expect(byId.get('iw-1')?.waitReason).toContain('spine:idle-wide');
-    expect(layout.edges.some((e) => e.from === 'sr-2' && e.to === 'spine:idle-wide')).toBe(true);
 
     // Running spine blocks all GC leaf tasks from appearing ready
     expect(byId.get('spine:gc')?.state).toBe('running');
     expect(byId.get('spine:gc')?.taskKind).toBe('spine');
+    expect(byId.get('spine:gc')?.dependsOn).toContain('integrate:base');
     expect(byId.get('gc-1')?.state).toBe('pending');
     expect(byId.get('gc-1')?.waitReason).toContain('spine:gc');
     expect(byId.get('gc-2')?.state).toBe('pending');
@@ -331,23 +335,32 @@ describe('observability/graph-layout', () => {
     expect(byId.get('integrate:gc')?.taskKind).toBe('integrate');
     expect(byId.get('integrate:gc')?.name).toBe('Final Unit Integration: GC');
     expect(byId.get('integrate:gc')?.dependsOn).toEqual(['gc-1', 'gc-2', 'gc-3']);
+    expect(byId.get('app-1')?.dependsOn).toContain('integrate:gc');
     expect(byId.get('spine:gc')!.column).toBeLessThan(byId.get('gc-1')!.column);
     expect(byId.get('gc-3')!.column).toBeLessThan(byId.get('integrate:gc')!.column);
     expect(byId.get('integrate:gc')!.column).toBeLessThan(byId.get('app-1')!.column);
 
-    // Cross-unit direct edge connects integrate:base -> spine:gc (skip edge base-1 -> gc-1 pruned)
-    expect(layout.edges.some((e) => e.from === 'integrate:base' && e.to === 'spine:gc')).toBe(true);
-    expect(layout.edges.some((e) => e.from === 'base-1' && e.to === 'gc-1')).toBe(false);
     // Intra-unit direct edges connect spine:gc -> gc-1, gc-2 (skip edge spine:gc -> gc-3 pruned)
-    expect(layout.edges.some((e) => e.from === 'spine:gc' && e.to === 'gc-1')).toBe(true);
-    expect(layout.edges.some((e) => e.from === 'spine:gc' && e.to === 'gc-2')).toBe(true);
-    expect(layout.edges.some((e) => e.from === 'spine:gc' && e.to === 'gc-3')).toBe(false);
-    // Downstream app-1 receives direct edge from integrate:gc (skip edges base-1/gc-3 -> app-1 pruned)
-    expect(layout.edges.some((e) => e.from === 'integrate:gc' && e.to === 'app-1')).toBe(true);
-    expect(layout.edges.some((e) => e.from === 'gc-3' && e.to === 'app-1')).toBe(false);
+    expect(layout.edges.some((e) => e.kind === 'task' && e.from === 'spine:gc' && e.to === 'gc-1')).toBe(true);
+    expect(layout.edges.some((e) => e.kind === 'task' && e.from === 'spine:gc' && e.to === 'gc-2')).toBe(true);
+    expect(layout.edges.some((e) => e.kind === 'task' && e.from === 'spine:gc' && e.to === 'gc-3')).toBe(false);
+    // Inter-unit direct edges route between unit boxes (transitive unit edges pruned)
+    expect(layout.edges.some((e) => e.kind === 'unit' && e.from === 'serial-root' && e.to === 'base')).toBe(true);
+    expect(layout.edges.some((e) => e.kind === 'unit' && e.from === 'serial-root' && e.to === 'idle-wide')).toBe(true);
+    expect(layout.edges.some((e) => e.kind === 'unit' && e.from === 'base' && e.to === 'gc')).toBe(true);
+    expect(layout.edges.some((e) => e.kind === 'unit' && e.from === 'gc' && e.to === 'app')).toBe(true);
+    expect(layout.edges.some((e) => e.kind === 'unit' && e.from === 'serial-root' && e.to === 'gc')).toBe(false);
+    expect(layout.edges.some((e) => e.kind === 'unit' && e.from === 'base' && e.to === 'app')).toBe(false);
 
-    // Unit graph also emits direct edges only (base -> app and serial-root -> gc are transitive)
-    const unitLayout = computeUnitGraphLayout(snapshot);
+    // Second call with changed task status reuses cached ELK geometry cleanly
+    const cachedLayout = await computeTaskGraphLayout({
+      ...snapshot,
+      tasks: snapshot.tasks.map((t) => (t.taskId === 'spine:gc' ? { ...t, status: 'integrated' as const } : t)),
+    });
+    expect(cachedLayout.stateCounts.ready).toBe(3); // spine:idle-wide + gc-1 + gc-2
+
+    // Unit graph also emits direct edges only
+    const unitLayout = await computeUnitGraphLayout(snapshot);
     expect(unitLayout.edges.some((e) => e.from === 'base' && e.to === 'gc')).toBe(true);
     expect(unitLayout.edges.some((e) => e.from === 'gc' && e.to === 'app')).toBe(true);
     expect(unitLayout.edges.some((e) => e.from === 'base' && e.to === 'app')).toBe(false);

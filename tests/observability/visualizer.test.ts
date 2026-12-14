@@ -209,7 +209,7 @@ function openSseClient(url: string): {
 }
 
 describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
-  it('escapes HTML and script JSON safely and renders legend, stages, and L->R SVG', () => {
+  it('escapes HTML and script JSON safely and renders legend, stages, and L->R SVG', async () => {
     expect(escapeHtml(`<a href="x">&'test'</a>`)).toBe('&lt;a href=&quot;x&quot;&gt;&amp;&#39;test&#39;&lt;/a&gt;');
     expect(safeJsonForScript({ msg: '</script><img src=x>&\u2028\u2029' })).not.toContain('</script>');
 
@@ -227,8 +227,8 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     reporter.onSafePointRecorded('skeleton', 'stage');
 
     const snapshot = reporter.getSnapshot();
-    const taskSvg = renderGraphSvg(computeTaskGraphLayout(snapshot), 'tasks');
-    const unitSvg = renderGraphSvg(computeUnitGraphLayout(snapshot), 'units');
+    const taskSvg = renderGraphSvg(await computeTaskGraphLayout(snapshot), 'tasks');
+    const unitSvg = renderGraphSvg(await computeUnitGraphLayout(snapshot), 'units');
     expect(taskSvg).toContain('data-node-id="t1"');
     expect(taskSvg).toContain('data-group-unit="core"');
     expect(taskSvg).toContain('data-state="integrated"');
@@ -238,7 +238,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
 
     // Render wide-unit SVG with spine and integration lifecycle nodes
     const wideSvg = renderGraphSvg(
-      computeTaskGraphLayout({
+      await computeTaskGraphLayout({
         ...snapshot,
         units: [{ unitId: 'wide', name: 'Wide', dependsOn: [], status: 'in-progress', totalTasks: 3, completedTasks: 0 }],
         tasks: [
@@ -254,7 +254,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(wideSvg).toContain('SPINE');
     expect(wideSvg).toContain('INTEGRATE');
 
-    const staticHtml = renderMigrationVisualizerHtml({ ...snapshot, wallTimeMs: 3_725_000, maxWorkers: 8, costUsd: 5.4299 });
+    const staticHtml = await renderMigrationVisualizerHtml({ ...snapshot, wallTimeMs: 3_725_000, maxWorkers: 8, costUsd: 5.4299 });
     expect(staticHtml).toContain('STATIC SNAPSHOT');
     expect(staticHtml).toContain('1h 2m 5s');
     expect(staticHtml).toContain('0 / 8');
@@ -269,13 +269,14 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(staticHtml).not.toContain('toggle-transitive');
     expect(staticHtml).toContain('collapsible-section');
     expect(staticHtml).toContain('overscroll-behavior: contain');
+    expect(staticHtml).toContain('inspector-resizer');
     expect(staticHtml).toContain('safe-&lt;demo&gt;');
     expect(staticHtml).not.toContain('</script><script>alert(1)');
 
-    const minsHtml = renderMigrationVisualizerHtml({ ...snapshot, wallTimeMs: 125_000 });
+    const minsHtml = await renderMigrationVisualizerHtml({ ...snapshot, wallTimeMs: 125_000 });
     expect(minsHtml).toContain('2m 5s');
 
-    const waitingHtml = renderMigrationVisualizerHtml(createWaitingSnapshot('pending-proj'), {
+    const waitingHtml = await renderMigrationVisualizerHtml(createWaitingSnapshot('pending-proj'), {
       liveEndpoint: '/api/events',
       pollEndpoint: '/api/snapshot',
     });
@@ -707,7 +708,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(propSnap!.unitsTotal).toBe(2);
     expect(propSnap!.tasksTotal).toBe(0);
     expect(propSnap!.stageLabel).toContain('Plan Preview');
-    const propHtml = renderMigrationVisualizerHtml(propSnap!);
+    const propHtml = await renderMigrationVisualizerHtml(propSnap!);
     expect(propHtml).toContain('data-node-id="core"');
 
     // 2. Frozen plan file directly (ahead of starting Stage 3)
@@ -858,7 +859,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(failedSnap!.costUsd).toBe(1.25);
 
     // HTML renders prominent EXITED · FAILED pill, banner, [FAILED] title, stage-failed, and no pulsing nodes
-    const failedHtml = renderMigrationVisualizerHtml(failedSnap!, {
+    const failedHtml = await renderMigrationVisualizerHtml(failedSnap!, {
       liveEndpoint: '/api/events',
       pollEndpoint: '/api/snapshot',
     });
@@ -868,7 +869,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(failedHtml).toContain('Unit &quot;app&quot; blocked on deterministic gate failure');
     expect(failedHtml).toContain('stage-failed');
     expect(failedHtml).not.toContain('class="dag-node dag-node-running"');
-    expect(renderGraphSvg(computeTaskGraphLayout(failedSnap!), 'tasks', false)).not.toContain('dag-node-running');
+    expect(renderGraphSvg(await computeTaskGraphLayout(failedSnap!), 'tasks', false)).not.toContain('dag-node-running');
     const failedScript = failedHtml.match(/<script>([\s\S]*?)<\/script>/);
     expect(() => new Script(failedScript![1]!)).not.toThrow();
 
@@ -942,7 +943,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(crashedSnap!.activeWorkers).toBe(0);
     expect(crashedSnap!.tasksRunning).toBe(0);
 
-    const stoppedHtml = renderMigrationVisualizerHtml(crashedSnap!);
+    const stoppedHtml = await renderMigrationVisualizerHtml(crashedSnap!);
     expect(stoppedHtml).toContain('[EXITED] AAMF Migration Visualizer — crash-proj');
     expect(stoppedHtml).toContain('run-banner-stopped');
     expect(stoppedHtml).toContain('stage-stopped');
@@ -972,7 +973,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     }
     const doneSnap = await loadSnapshotFromStateDir(doneDir, 'done-proj');
     expect(doneSnap!.runStatus).toBe('completed');
-    const doneHtml = renderMigrationVisualizerHtml(doneSnap!);
+    const doneHtml = await renderMigrationVisualizerHtml(doneSnap!);
     expect(doneHtml).toContain('[DONE] AAMF Migration Visualizer — done-proj');
     expect(doneHtml).toContain('run-banner-completed');
 
@@ -988,7 +989,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       const startSnap = await loadSnapshotFromStateDir(startingDir, 'starting-proj');
       expect(startSnap?.runStatus).toBe('running');
       expect(startSnap?.runPid).toBe(process.pid);
-      const startHtml = renderMigrationVisualizerHtml(startSnap!, { liveEndpoint: '/api/events' });
+      const startHtml = await renderMigrationVisualizerHtml(startSnap!, { liveEndpoint: '/api/events' });
       expect(startHtml).toContain(`RUNNING · PID ${process.pid}`);
     } finally {
       await startingLock.release();
@@ -1079,7 +1080,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(taskFailSnap?.runStatusReason).toContain('compile err');
 
     // Plan preview renders PLAN PREVIEW pill cleanly
-    const previewHtml = renderMigrationVisualizerHtml({
+    const previewHtml = await renderMigrationVisualizerHtml({
       ...createWaitingSnapshot('prev-proj'),
       runId: 'plan-preview',
       runStatus: 'plan-preview',

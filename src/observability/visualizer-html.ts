@@ -204,11 +204,15 @@ function renderEdgesSvg(
           : edge.state === 'blocked'
             ? ' stroke-dasharray="4 4"'
             : '';
+      const isUnitEdge = edge.kind === 'unit';
+      const strokeW = isUnitEdge
+        ? (edge.state === 'active' ? '2.8' : '2.2')
+        : (edge.state === 'active' ? '2.1' : '1.6');
       const cls = animateActive && edge.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge';
       return (
         `<path class="${cls}" data-edge-from="${escapeHtml(edge.from)}" data-edge-to="${escapeHtml(edge.to)}" `
-        + `data-edge-state="${edge.state}" d="${edge.path}" fill="none" stroke="${color}" `
-        + `stroke-width="${edge.state === 'active' ? '2.2' : '1.75'}"${dash} `
+        + `data-edge-kind="${edge.kind ?? 'task'}" data-edge-state="${edge.state}" d="${edge.path}" fill="none" stroke="${color}" `
+        + `stroke-width="${strokeW}" stroke-linejoin="round" stroke-linecap="round"${dash} `
         + `marker-end="url(#${prefix}-arrow-${edge.state})" />`
       );
     })
@@ -377,25 +381,29 @@ function renderStagesStrip(currentStage: number, runStatus: RunProcessStatus = '
 
 /**
  * Build the structured visualizer payload containing the snapshot and both
- * precomputed left-to-right layouts.
+ * precomputed ELK left-to-right orthogonal layouts.
  */
-export function buildVisualizerPayload(snapshot: ProgressSnapshot): VisualizerPayload {
+export async function buildVisualizerPayload(snapshot: ProgressSnapshot): Promise<VisualizerPayload> {
+  const [taskLayout, unitLayout] = await Promise.all([
+    computeTaskGraphLayout(snapshot),
+    computeUnitGraphLayout(snapshot),
+  ]);
   return {
     snapshot,
-    taskLayout: computeTaskGraphLayout(snapshot),
-    unitLayout: computeUnitGraphLayout(snapshot),
+    taskLayout,
+    unitLayout,
   };
 }
 
 /**
- * Render the complete, self-contained HTML migration visualization dashboard.
+ * Render the complete, self-contained HTML migration visualization dashboard
+ * synchronously from a precomputed `VisualizerPayload`.
  */
-export function renderMigrationVisualizerHtml(
-  snapshot: ProgressSnapshot,
+export function renderVisualizerPayloadHtml(
+  payload: VisualizerPayload,
   options: VisualizerRenderOptions = {},
 ): string {
-  const payload = buildVisualizerPayload(snapshot);
-  const { taskLayout, unitLayout } = payload;
+  const { snapshot, taskLayout, unitLayout } = payload;
 
   const pct =
     snapshot.tasksTotal > 0
@@ -658,18 +666,52 @@ export function renderMigrationVisualizerHtml(
     #unit-filter { max-width: 240px; text-overflow: ellipsis; }
     #search-input { width: 170px; }
     main {
+      --inspector-width: clamp(340px, 35vw, 440px);
       flex: 1 1 0;
       min-height: 0;
       overflow: hidden;
       display: grid;
-      grid-template-columns: minmax(0, 1fr) clamp(340px, 35vw, 440px);
+      grid-template-columns: minmax(200px, 1fr) 6px var(--inspector-width);
     }
     main.inspector-expanded {
-      grid-template-columns: minmax(0, 1fr) min(680px, 58vw);
+      --inspector-width: min(720px, 60vw);
+    }
+    body.resizing-inspector {
+      cursor: col-resize;
+      user-select: none;
+    }
+    .inspector-resizer {
+      width: 6px;
+      height: 100%;
+      cursor: col-resize;
+      background: var(--border);
+      position: relative;
+      transition: background-color 0.15s ease;
+    }
+    .inspector-resizer::after {
+      content: '';
+      position: absolute;
+      top: 50%;
+      left: 2px;
+      width: 2px;
+      height: 36px;
+      transform: translateY(-50%);
+      border-radius: 999px;
+      background: #475569;
+      transition: background-color 0.15s ease;
+    }
+    .inspector-resizer:hover,
+    .inspector-resizer.dragging {
+      background: #1d4ed8;
+    }
+    .inspector-resizer:hover::after,
+    .inspector-resizer.dragging::after {
+      background: #93c5fd;
     }
     @media (max-width: 780px) {
       html, body { height: auto; overflow: auto; }
       main, main.inspector-expanded { grid-template-columns: 1fr; overflow: visible; flex: 1 0 auto; }
+      .inspector-resizer { display: none; }
       .canvas-wrap { min-height: 460px; }
       aside.inspector { border-left: none; border-top: 1px solid var(--border); height: auto; max-height: 70vh; }
     }
@@ -719,8 +761,9 @@ export function renderMigrationVisualizerHtml(
     aside.inspector {
       height: 100%;
       min-height: 0;
+      min-width: 0;
+      width: 100%;
       background: var(--panel);
-      border-left: 1px solid var(--border);
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -862,14 +905,6 @@ export function renderMigrationVisualizerHtml(
       user-select: none;
     }
     .collapsible-section > summary::-webkit-details-marker { display: none; }
-    .collapsible-section > summary::before {
-      content: '▸';
-      display: inline-block;
-      margin-right: 6px;
-      color: var(--muted);
-      transition: transform 0.15s ease;
-    }
-    .collapsible-section[open] > summary::before { transform: rotate(90deg); }
     .collapsible-section-title {
       display: inline-flex;
       align-items: center;
@@ -878,6 +913,13 @@ export function renderMigrationVisualizerHtml(
       letter-spacing: 0.05em;
       font-size: 11.5px;
     }
+    .collapsible-section-title::before {
+      content: '▸';
+      display: inline-block;
+      color: var(--muted);
+      transition: transform 0.15s ease;
+    }
+    .collapsible-section[open] > summary .collapsible-section-title::before { transform: rotate(90deg); }
     .collapsible-section > summary > .card-meta { white-space: nowrap; flex-shrink: 0; }
     .collapsible-section-body {
       padding: 10px;
@@ -1083,6 +1125,7 @@ export function renderMigrationVisualizerHtml(
     <div class="canvas-wrap" id="canvas-wrap">
       <div class="canvas-stage" id="canvas-stage">${initialSvg}</div>
     </div>
+    <div class="inspector-resizer" id="inspector-resizer" role="separator" aria-orientation="vertical" aria-label="Resize node inspector panel" title="Drag to resize node inspector (double-click to reset)"></div>
     <aside class="inspector" id="inspector" aria-label="Node inspector">
       <div class="inspector-head">
         <h2>Node Inspector</h2>
@@ -1384,8 +1427,12 @@ export function renderMigrationVisualizerHtml(
       const edges = layout.edges.map((e) => {
         const col = CONFIG.edgeColors[e.state] || '#475569';
         const dash = e.state === 'active' ? ' stroke-dasharray="6 4"' : e.state === 'blocked' ? ' stroke-dasharray="4 4"' : '';
+        const isUnitEdge = e.kind === 'unit';
+        const strokeW = isUnitEdge
+          ? (e.state === 'active' ? '2.8' : '2.2')
+          : (e.state === 'active' ? '2.1' : '1.6');
         const cls = isRunActive && e.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge';
-        return '<path class="' + cls + '" data-edge-from="' + esc(e.from) + '" data-edge-to="' + esc(e.to) + '" data-edge-state="' + e.state + '" d="' + e.path + '" fill="none" stroke="' + col + '" stroke-width="' + (e.state === 'active' ? '2.2' : '1.75') + '"' + dash + ' marker-end="url(#' + prefix + '-arrow-' + e.state + ')" />';
+        return '<path class="' + cls + '" data-edge-from="' + esc(e.from) + '" data-edge-to="' + esc(e.to) + '" data-edge-kind="' + esc(e.kind || 'task') + '" data-edge-state="' + e.state + '" d="' + e.path + '" fill="none" stroke="' + col + '" stroke-width="' + strokeW + '" stroke-linejoin="round" stroke-linecap="round"' + dash + ' marker-end="url(#' + prefix + '-arrow-' + e.state + ')" />';
       }).join('');
       const styles = activeStyles();
       const nodes = layout.nodes.map((n) => {
@@ -1470,7 +1517,10 @@ export function renderMigrationVisualizerHtml(
       canvasStage.querySelectorAll('.dag-edge').forEach((el) => {
         const from = el.getAttribute('data-edge-from');
         const to = el.getAttribute('data-edge-to');
-        const both = visible.has(from) && visible.has(to);
+        const kind = el.getAttribute('data-edge-kind');
+        const both = kind === 'unit' && mode === 'tasks'
+          ? (visibleUnits.has(from) && visibleUnits.has(to))
+          : (visible.has(from) && visible.has(to));
         el.classList.toggle('dimmed', filtering && !both);
         el.classList.toggle('highlighted', Boolean(chain && both));
       });
@@ -2064,11 +2114,85 @@ export function renderMigrationVisualizerHtml(
       });
     }
     $('activity-close').addEventListener('click', () => { setActivityOpen(false); });
+    const mainGridEl = $('main-grid');
+    const resizerEl = $('inspector-resizer');
+    const INSPECTOR_WIDTH_KEY = 'aamf-visualizer-inspector-width';
+    let customInspectorWidth = null;
+
+    function clampInspectorWidth(px) {
+      const maxW = Math.max(360, Math.floor(window.innerWidth - 220));
+      return Math.max(280, Math.min(maxW, Math.round(px)));
+    }
+
+    function applyInspectorWidth(px, persist) {
+      if (!mainGridEl) return;
+      if (px === null) {
+        customInspectorWidth = null;
+        mainGridEl.style.removeProperty('--inspector-width');
+        if (persist) { try { localStorage.removeItem(INSPECTOR_WIDTH_KEY); } catch {} }
+        return;
+      }
+      const clamped = clampInspectorWidth(px);
+      customInspectorWidth = clamped;
+      mainGridEl.classList.remove('inspector-expanded');
+      mainGridEl.style.setProperty('--inspector-width', clamped + 'px');
+      $('inspector-expand').textContent = clamped >= Math.min(640, window.innerWidth * 0.52) ? 'Collapse' : 'Expand';
+      if (persist) { try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(clamped)); } catch {} }
+    }
+
+    try {
+      const savedW = Number(localStorage.getItem(INSPECTOR_WIDTH_KEY));
+      if (Number.isFinite(savedW) && savedW >= 280) {
+        applyInspectorWidth(savedW, false);
+      }
+    } catch {}
+
     $('inspector-expand').addEventListener('click', () => {
-      const grid = $('main-grid');
-      const expanded = grid.classList.toggle('inspector-expanded');
-      $('inspector-expand').textContent = expanded ? 'Collapse' : 'Expand';
+      if (!mainGridEl) return;
+      const currentW = $('inspector') ? $('inspector').getBoundingClientRect().width : 400;
+      const targetExpanded = Math.min(720, Math.round(window.innerWidth * 0.6));
+      if (currentW >= targetExpanded - 40) {
+        mainGridEl.classList.remove('inspector-expanded');
+        applyInspectorWidth(null, true);
+        $('inspector-expand').textContent = 'Expand';
+      } else {
+        applyInspectorWidth(targetExpanded, true);
+        $('inspector-expand').textContent = 'Collapse';
+      }
     });
+
+    if (resizerEl && mainGridEl) {
+      let resizing = false;
+      resizerEl.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        resizing = true;
+        resizerEl.classList.add('dragging');
+        document.body.classList.add('resizing-inspector');
+      });
+      window.addEventListener('mousemove', (ev) => {
+        if (!resizing) return;
+        const rect = mainGridEl.getBoundingClientRect();
+        applyInspectorWidth(rect.right - ev.clientX, false);
+      });
+      window.addEventListener('mouseup', () => {
+        if (!resizing) return;
+        resizing = false;
+        resizerEl.classList.remove('dragging');
+        document.body.classList.remove('resizing-inspector');
+        if (customInspectorWidth !== null) {
+          applyInspectorWidth(customInspectorWidth, true);
+        }
+      });
+      resizerEl.addEventListener('dblclick', () => {
+        applyInspectorWidth(null, true);
+        $('inspector-expand').textContent = 'Expand';
+      });
+      window.addEventListener('resize', () => {
+        if (customInspectorWidth !== null) {
+          applyInspectorWidth(customInspectorWidth, false);
+        }
+      });
+    }
 
     const inspectorEl = $('inspector');
     if (inspectorEl) {
@@ -2215,4 +2339,16 @@ export function renderMigrationVisualizerHtml(
 </body>
 </html>
 `;
+}
+
+/**
+ * Compute ELK layouts and render the complete, self-contained HTML migration
+ * visualization dashboard.
+ */
+export async function renderMigrationVisualizerHtml(
+  snapshot: ProgressSnapshot,
+  options: VisualizerRenderOptions = {},
+): Promise<string> {
+  const payload = await buildVisualizerPayload(snapshot);
+  return renderVisualizerPayloadHtml(payload, options);
 }
