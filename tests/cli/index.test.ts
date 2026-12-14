@@ -379,7 +379,10 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       }), 'utf-8');
       const planCli = makeHarness();
       await planCli.cli.parseAsync(['visualize', '--plan', planFile, '--output', planExportHtml], { from: 'user' });
-      expect(await readFile(planExportHtml, 'utf-8')).toContain('data-node-id="t1"');
+      const planHtml = await readFile(planExportHtml, 'utf-8');
+      expect(planHtml).toContain('data-node-id="core"');
+      expect(planHtml).toContain('"taskId":"t1"');
+      expect(planHtml).toContain('PLAN PREVIEW');
       expect(planCli.exitCodes).toEqual([]);
 
       // Missing both -c and --plan fails cleanly

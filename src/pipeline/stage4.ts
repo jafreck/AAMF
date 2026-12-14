@@ -35,6 +35,7 @@ import {
   auditorOutputToGateResult,
   materializeDeclaredAssets,
   parseStopBoundary,
+  runWithSpan,
   type PipelineContext,
   type Stage4Output,
 } from './types.js';
@@ -270,6 +271,8 @@ function recordStage4Gates(
       evidence: r.evidence,
       deferred: r.deferred,
       deferralReason: r.deferralReason,
+      durationMs: r.durationMs,
+      sessionId: ctx.sessionId,
     });
   }
   ctx.progress.notify();
@@ -280,6 +283,26 @@ function recordStage4Gates(
  * and oracle) in a cold-cache worktree under `offline-verify` confinement.
  */
 async function runColdFullVerification(
+  ctx: PipelineContext,
+  commitOid: string,
+  treeOid: string,
+  scopeLabel: string,
+  parentSpanId?: string,
+): Promise<FullVerifyOutcome> {
+  return runWithSpan(
+    ctx,
+    {
+      stage: 4,
+      kind: 'stage4-verify',
+      ...(parentSpanId ? { parentSpanId } : {}),
+      label: `Cold full verification (${scopeLabel})`,
+      meta: { scopeLabel },
+    },
+    () => runColdFullVerificationImpl(ctx, commitOid, treeOid, scopeLabel),
+  );
+}
+
+async function runColdFullVerificationImpl(
   ctx: PipelineContext,
   commitOid: string,
   treeOid: string,
@@ -515,6 +538,26 @@ async function runCrossUnitAudit(
   commitOid: string,
   treeOid: string,
   scopeLabel: string,
+  parentSpanId?: string,
+): Promise<GateResult> {
+  return runWithSpan(
+    ctx,
+    {
+      stage: 4,
+      kind: 'stage4-audit',
+      ...(parentSpanId ? { parentSpanId } : {}),
+      label: `Cross-unit audit (${scopeLabel})`,
+      meta: { scopeLabel },
+    },
+    () => runCrossUnitAuditImpl(ctx, commitOid, treeOid, scopeLabel),
+  );
+}
+
+async function runCrossUnitAuditImpl(
+  ctx: PipelineContext,
+  commitOid: string,
+  treeOid: string,
+  scopeLabel: string,
 ): Promise<GateResult> {
   const generation = ctx.getGeneration();
   const lease = await ctx.worktreePool.acquire(commitOid, {
@@ -656,6 +699,35 @@ async function runFinalizationRole(
   ctx: PipelineContext,
   role: 'e2e-tester' | 'doc-writer' | 'refactorer',
   description: string,
+  parentSpanId?: string,
+): Promise<{
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly verifyOutcome: FullVerifyOutcome;
+}> {
+  const kind =
+    role === 'e2e-tester'
+      ? 'stage4-e2e'
+      : role === 'doc-writer'
+        ? 'stage4-docs'
+        : 'stage4-polish';
+  return runWithSpan(
+    ctx,
+    {
+      stage: 4,
+      kind,
+      ...(parentSpanId ? { parentSpanId } : {}),
+      label: `Stage 4 ${role}`,
+    },
+    (roleSpanId) => runFinalizationRoleImpl(ctx, role, description, roleSpanId),
+  );
+}
+
+async function runFinalizationRoleImpl(
+  ctx: PipelineContext,
+  role: 'e2e-tester' | 'doc-writer' | 'refactorer',
+  description: string,
+  roleSpanId: string,
 ): Promise<{
   readonly commitOid: string;
   readonly treeOid: string;
@@ -722,7 +794,13 @@ async function runFinalizationRole(
     }
 
     // Re-verify ALL build, lint, test, and oracle gates on the exact resulting tree
-    const verifyOutcome = await runColdFullVerification(ctx, activeCommit, activeTree, `final-${role}`);
+    const verifyOutcome = await runColdFullVerification(
+      ctx,
+      activeCommit,
+      activeTree,
+      `final-${role}`,
+      roleSpanId,
+    );
     if (!verifyOutcome.passed) {
       const pack = buildDiagnosticPack(verifyOutcome.results);
       throw new Error(`Stage 4 post-${role} verification failed: ${pack.summary}`);
@@ -738,6 +816,14 @@ async function runFinalizationRole(
  * Execute Stage 4: Finalize & Certify (`safe/verified` → `safe/final`).
  */
 export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
+  return runWithSpan(
+    ctx,
+    { stage: 4, kind: 'stage', label: 'Stage 4: Finalize & Certify' },
+    (stageSpanId) => runStage4Impl(ctx, stageSpanId),
+  );
+}
+
+async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise<Stage4Output> {
   ctx.progress.setStage(4, 'Stage 4: Finalize & Certify');
   await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
   ctx.logger.info('Starting Stage 4: Cold-cache full verification, oracle certification, and finalization');
@@ -813,187 +899,220 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
 
   try {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      verifiedCommit = await ctx.gitRepo.getTipCommit();
-      verifiedTree = await ctx.gitRepo.getCommitTree(verifiedCommit);
+      const roundStatus = await runWithSpan(
+        ctx,
+        {
+          stage: 4,
+          kind: 'stage4-round',
+          ...(stageSpanId ? { parentSpanId: stageSpanId } : {}),
+          label: `Stage 4 round ${attempt}/${maxAttempts}`,
+          meta: { attempt, maxAttempts },
+        },
+        async (roundSpanId): Promise<'passed' | 'continue'> => {
+          verifiedCommit = await ctx.gitRepo.getTipCommit();
+          verifiedTree = await ctx.gitRepo.getCommitTree(verifiedCommit);
 
-      if (!verifyOutcome || lastVerifiedTree !== verifiedTree) {
-        verifyOutcome = await runColdFullVerification(ctx, verifiedCommit, verifiedTree, 'verified');
-        lastVerifiedTree = verifiedTree;
-        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-        if (verifyOutcome.passed) break;
-
-        const currentSig = computeStage4FailureSignature(verifyOutcome.results);
-        if (previousFailureSig) {
-          if (currentSig.signature === previousFailureSig.signature) {
-            consecutiveSameFailureWithEdits += 1;
-            ctx.logger.warn(
-              `Stage 4 round ${attempt}/${maxAttempts} produced identical failure signature after edits (${currentSig.signature}; ${currentSig.failedGateCount} failed gate(s), ${currentSig.totalUniqueFindings} finding(s)) — unchanged-failure ${consecutiveSameFailureWithEdits}/${MAX_STAGE4_SAME_FAILURE_WITH_EDITS}`,
+          if (!verifyOutcome || lastVerifiedTree !== verifiedTree) {
+            verifyOutcome = await runColdFullVerification(
+              ctx,
+              verifiedCommit,
+              verifiedTree,
+              'verified',
+              roundSpanId,
             );
-            if (consecutiveSameFailureWithEdits >= MAX_STAGE4_SAME_FAILURE_WITH_EDITS) {
-              const stallPack = buildDiagnosticPack(verifyOutcome.results);
-              throw new Error(
-                `Stage 4 convergence stalled after ${consecutiveSameFailureWithEdits} consecutive edit round(s) with identical failure signature (round ${attempt}/${maxAttempts}): ${stallPack.summary}`,
-              );
+            lastVerifiedTree = verifiedTree;
+            await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+            if (verifyOutcome.passed) return 'passed';
+
+            const currentSig = computeStage4FailureSignature(verifyOutcome.results);
+            if (previousFailureSig) {
+              if (currentSig.signature === previousFailureSig.signature) {
+                consecutiveSameFailureWithEdits += 1;
+                ctx.logger.warn(
+                  `Stage 4 round ${attempt}/${maxAttempts} produced identical failure signature after edits (${currentSig.signature}; ${currentSig.failedGateCount} failed gate(s), ${currentSig.totalUniqueFindings} finding(s)) — unchanged-failure ${consecutiveSameFailureWithEdits}/${MAX_STAGE4_SAME_FAILURE_WITH_EDITS}`,
+                );
+                if (consecutiveSameFailureWithEdits >= MAX_STAGE4_SAME_FAILURE_WITH_EDITS) {
+                  const stallPack = buildDiagnosticPack(verifyOutcome.results);
+                  throw new Error(
+                    `Stage 4 convergence stalled after ${consecutiveSameFailureWithEdits} consecutive edit round(s) with identical failure signature (round ${attempt}/${maxAttempts}): ${stallPack.summary}`,
+                  );
+                }
+              } else {
+                ctx.logger.info(
+                  `Stage 4 round ${attempt}/${maxAttempts} progressed: ${previousFailureSig.failedGateCount} -> ${currentSig.failedGateCount} failed gate(s), ${previousFailureSig.totalUniqueFindings} -> ${currentSig.totalUniqueFindings} finding(s)`,
+                );
+                consecutiveSameFailureWithEdits = 0;
+              }
             }
-          } else {
-            ctx.logger.info(
-              `Stage 4 round ${attempt}/${maxAttempts} progressed: ${previousFailureSig.failedGateCount} -> ${currentSig.failedGateCount} failed gate(s), ${previousFailureSig.totalUniqueFindings} -> ${currentSig.totalUniqueFindings} finding(s)`,
-            );
-            consecutiveSameFailureWithEdits = 0;
+            previousFailureSig = currentSig;
           }
-        }
-        previousFailureSig = currentSig;
-      }
 
-      const pack = buildDiagnosticPack(verifyOutcome.results);
-      if (attempt >= maxAttempts) {
-        throw new Error(
-          `Stage 4 cold-cache verification failed after ${maxAttempts} attempt(s): ${pack.summary}`,
-        );
-      }
-
-      ctx.logger.warn(
-        `Stage 4 verification failed (round ${attempt}/${maxAttempts}); invoking full-workspace resolver`,
-      );
-
-      // Persist full untruncated verification/oracle diagnostics in a read-only scratch directory
-      // outside the worktree so `writeTreeFromDir` can never commit scratch logs into the target repo.
-      const roundDiagDir = join(stage4DiagRoot, `round-${attempt}`);
-      await ensureDir(roundDiagDir);
-      const diagLogPath = join(roundDiagDir, 'verification-output.log');
-      await writeFile(diagLogPath, formatFullStage4Diagnostics(verifyOutcome.results), 'utf-8');
-
-      const extraSections: Record<string, string> = {
-        'Stage 4 Full-Workspace Repair Contract': [
-          'You have write access to **ALL compilation units and packages** in this Stage 4 workspace.',
-          '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!** Edit upstream and downstream units directly.',
-          'For multi-subsystem repairs, land clean compiling incremental progress and note remaining work in `summary` for the next round.',
-        ].join('\n'),
-        'Full Untruncated Verification Log': `Read-only full verification/oracle output: \`${diagLogPath}\`. Inspect it directly if the summary below is truncated.`,
-      };
-
-      const openAuditDebt = ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' });
-      if (openAuditDebt.length > 0) {
-        const debtLogPath = join(roundDiagDir, 'open-audit-debt.md');
-        const formattedDebt = formatOpenAuditDebtSummary(openAuditDebt, debtLogPath);
-        if (formattedDebt.truncated) {
-          await writeFile(debtLogPath, formattedDebt.full, 'utf-8');
-        }
-        extraSections['Open Audit-Debt Obligations'] = formattedDebt.inline;
-      }
-
-      if (previousStallReminder) {
-        extraSections['Previous Round Stall Reminder'] = previousStallReminder;
-        previousStallReminder = undefined;
-      }
-
-      const repairLease = await ctx.worktreePool.acquire(verifiedCommit, {
-        leaseId: `stage4-resolver-a${attempt}-${randomUUID().slice(0, 6)}`,
-        cacheSeed: ctx.languagePack.cacheSeed,
-        cacheKey: ctx.cacheKey,
-      });
-      if (repairLease.cacheDir) {
-        await ensureDir(repairLease.cacheDir);
-      }
-
-      try {
-        const prompt = await ctx.promptAssembler.assemble({
-          role: 'resolver',
-          taskContext: {
-            extraSections,
-          },
-          diagnosticPack: {
-            attempt,
-            reason: `Stage 4 full verification / oracle failed (round ${attempt}/${maxAttempts})`,
-            commandOutput: pack.commandOutput ?? pack.summary,
-            findings: pack.findings.map((f) => ({
-              id: f.id,
-              severity: f.severity,
-              category: f.category,
-              message: f.message,
-              ...(f.filePath ? { filePath: f.filePath } : {}),
-              ...(f.line !== undefined ? { line: f.line } : {}),
-            })),
-          },
-        });
-        ctx.progress.notify();
-        const resolved = await ctx.launcher.launch({
-          role: 'resolver',
-          stage: 'stage4',
-          generation,
-          prompt,
-          cwd: repairLease.path,
-          writableDirs: [repairLease.path, ...(repairLease.cacheDir ? [repairLease.cacheDir] : [])],
-          readOnlyDirs: [ctx.spec.source.path, roundDiagDir],
-          attempt,
-          mcpServers: ctx.getMcpServers(),
-          signal: ctx.signal,
-          extraEnv: repairLease.env,
-        });
-        if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-          throw new Error(`Stage 4 resolver cancelled on attempt ${attempt}: ${resolved.error}`);
-        }
-        const canPreservePartial =
-          !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
-        if (!resolved.ok && !canPreservePartial) {
-          throw new Error(`Stage 4 resolver failed on attempt ${attempt}: ${resolved.error}`);
-        }
-
-        const resolverOut = resolved.ok ? resolved.output : resolved.output!;
-        const emittedApiReq = Boolean(resolverOut.apiChangeRequest);
-        const repairedTree = await ctx.gitRepo.writeTreeFromDir(
-          repairLease.path,
-          ctx.excludeMatcher,
-        );
-        if (repairedTree !== verifiedTree) {
-          consecutiveZeroEditRounds = 0;
-          const diffs = await ctx.gitRepo.diffTrees(verifiedTree, repairedTree);
-          const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-            generation,
-            planHash: runPlanHash,
-            kind: 'repair',
-            expectedParentCommit: verifiedCommit,
-            resultTreeOid: repairedTree,
-            authoredDelta: {
-              added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-              modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-              deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-            },
-            subject: `aamf: stage4 repair attempt ${attempt}`,
-          });
-          verifiedCommit = promoted.commitOid;
-          verifiedTree = promoted.treeOid;
-          if (emittedApiReq) {
-            ctx.logger.warn(
-              `Stage 4 resolver round ${attempt} emitted apiChangeRequest (unsupported in Stage 4); ignoring request and promoting ${diffs.length} workspace file edit(s)`,
-            );
-            previousStallReminder =
-              'Your previous round emitted `apiChangeRequest`, which is ignored in Stage 4. Edit upstream and downstream units directly in this worktree.';
-          } else if (!resolved.ok) {
-            ctx.logger.info(
-              `Stage 4 resolver round ${attempt} reported partial progress (status=${resolverOut.status}); promoted ${diffs.length} workspace file edit(s) for next convergence round`,
-            );
-          }
-        } else {
-          consecutiveZeroEditRounds += 1;
-          ctx.logger.warn(
-            emittedApiReq
-              ? `Stage 4 resolver round ${attempt} emitted apiChangeRequest (unsupported in Stage 4) with zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`
-              : `Stage 4 resolver round ${attempt} produced zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
-          );
-          previousStallReminder = emittedApiReq
-            ? 'Your previous round emitted `apiChangeRequest` with zero file edits. There is NO ApiEvolutionCoordinator in Stage 4 — edit all required units directly in this worktree.'
-            : 'Your previous round produced zero file edits. Apply concrete compiling fixes directly across the workspace.';
-          if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
+          const pack = buildDiagnosticPack(verifyOutcome.results);
+          if (attempt >= maxAttempts) {
             throw new Error(
-              `Stage 4 convergence stalled after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (round ${attempt}/${maxAttempts}): ${pack.summary}`,
+              `Stage 4 cold-cache verification failed after ${maxAttempts} attempt(s): ${pack.summary}`,
             );
           }
-        }
-      } finally {
-        await repairLease.release();
-        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-      }
+
+          ctx.logger.warn(
+            `Stage 4 verification failed (round ${attempt}/${maxAttempts}); invoking full-workspace resolver`,
+          );
+
+          await runWithSpan(
+            ctx,
+            {
+              stage: 4,
+              kind: 'stage4-resolver',
+              ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
+              label: `Stage 4 resolver round ${attempt}`,
+              meta: { attempt },
+            },
+            async () => {
+              // Persist full untruncated verification/oracle diagnostics in a read-only scratch directory
+              // outside the worktree so `writeTreeFromDir` can never commit scratch logs into the target repo.
+              const roundDiagDir = join(stage4DiagRoot, `round-${attempt}`);
+              await ensureDir(roundDiagDir);
+              const diagLogPath = join(roundDiagDir, 'verification-output.log');
+              await writeFile(diagLogPath, formatFullStage4Diagnostics(verifyOutcome!.results), 'utf-8');
+
+              const extraSections: Record<string, string> = {
+                'Stage 4 Full-Workspace Repair Contract': [
+                  'You have write access to **ALL compilation units and packages** in this Stage 4 workspace.',
+                  '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!** Edit upstream and downstream units directly.',
+                  'For multi-subsystem repairs, land clean compiling incremental progress and note remaining work in `summary` for the next round.',
+                ].join('\n'),
+                'Full Untruncated Verification Log': `Read-only full verification/oracle output: \`${diagLogPath}\`. Inspect it directly if the summary below is truncated.`,
+              };
+
+              const openAuditDebt = ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' });
+              if (openAuditDebt.length > 0) {
+                const debtLogPath = join(roundDiagDir, 'open-audit-debt.md');
+                const formattedDebt = formatOpenAuditDebtSummary(openAuditDebt, debtLogPath);
+                if (formattedDebt.truncated) {
+                  await writeFile(debtLogPath, formattedDebt.full, 'utf-8');
+                }
+                extraSections['Open Audit-Debt Obligations'] = formattedDebt.inline;
+              }
+
+              if (previousStallReminder) {
+                extraSections['Previous Round Stall Reminder'] = previousStallReminder;
+                previousStallReminder = undefined;
+              }
+
+              const repairLease = await ctx.worktreePool.acquire(verifiedCommit, {
+                leaseId: `stage4-resolver-a${attempt}-${randomUUID().slice(0, 6)}`,
+                cacheSeed: ctx.languagePack.cacheSeed,
+                cacheKey: ctx.cacheKey,
+              });
+              if (repairLease.cacheDir) {
+                await ensureDir(repairLease.cacheDir);
+              }
+
+              try {
+                const prompt = await ctx.promptAssembler.assemble({
+                  role: 'resolver',
+                  taskContext: {
+                    extraSections,
+                  },
+                  diagnosticPack: {
+                    attempt,
+                    reason: `Stage 4 full verification / oracle failed (round ${attempt}/${maxAttempts})`,
+                    commandOutput: pack.commandOutput ?? pack.summary,
+                    findings: pack.findings.map((f) => ({
+                      id: f.id,
+                      severity: f.severity,
+                      category: f.category,
+                      message: f.message,
+                      ...(f.filePath ? { filePath: f.filePath } : {}),
+                      ...(f.line !== undefined ? { line: f.line } : {}),
+                    })),
+                  },
+                });
+                ctx.progress.notify();
+                const resolved = await ctx.launcher.launch({
+                  role: 'resolver',
+                  stage: 'stage4',
+                  generation,
+                  prompt,
+                  cwd: repairLease.path,
+                  writableDirs: [repairLease.path, ...(repairLease.cacheDir ? [repairLease.cacheDir] : [])],
+                  readOnlyDirs: [ctx.spec.source.path, roundDiagDir],
+                  attempt,
+                  mcpServers: ctx.getMcpServers(),
+                  signal: ctx.signal,
+                  extraEnv: repairLease.env,
+                });
+                if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
+                  throw new Error(`Stage 4 resolver cancelled on attempt ${attempt}: ${resolved.error}`);
+                }
+                const canPreservePartial =
+                  !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
+                if (!resolved.ok && !canPreservePartial) {
+                  throw new Error(`Stage 4 resolver failed on attempt ${attempt}: ${resolved.error}`);
+                }
+
+                const resolverOut = resolved.ok ? resolved.output : resolved.output!;
+                const emittedApiReq = Boolean(resolverOut.apiChangeRequest);
+                const repairedTree = await ctx.gitRepo.writeTreeFromDir(
+                  repairLease.path,
+                  ctx.excludeMatcher,
+                );
+                if (repairedTree !== verifiedTree) {
+                  consecutiveZeroEditRounds = 0;
+                  const diffs = await ctx.gitRepo.diffTrees(verifiedTree, repairedTree);
+                  const promoted = await ctx.gitRepo.promote(ctx.ledger, {
+                    generation,
+                    planHash: runPlanHash,
+                    kind: 'repair',
+                    expectedParentCommit: verifiedCommit,
+                    resultTreeOid: repairedTree,
+                    authoredDelta: {
+                      added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
+                      modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
+                      deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
+                    },
+                    subject: `aamf: stage4 repair attempt ${attempt}`,
+                  });
+                  verifiedCommit = promoted.commitOid;
+                  verifiedTree = promoted.treeOid;
+                  if (emittedApiReq) {
+                    ctx.logger.warn(
+                      `Stage 4 resolver round ${attempt} emitted apiChangeRequest (unsupported in Stage 4); ignoring request and promoting ${diffs.length} workspace file edit(s)`,
+                    );
+                    previousStallReminder =
+                      'Your previous round emitted `apiChangeRequest`, which is ignored in Stage 4. Edit upstream and downstream units directly in this worktree.';
+                  } else if (!resolved.ok) {
+                    ctx.logger.info(
+                      `Stage 4 resolver round ${attempt} reported partial progress (status=${resolverOut.status}); promoted ${diffs.length} workspace file edit(s) for next convergence round`,
+                    );
+                  }
+                } else {
+                  consecutiveZeroEditRounds += 1;
+                  ctx.logger.warn(
+                    emittedApiReq
+                      ? `Stage 4 resolver round ${attempt} emitted apiChangeRequest (unsupported in Stage 4) with zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`
+                      : `Stage 4 resolver round ${attempt} produced zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
+                  );
+                  previousStallReminder = emittedApiReq
+                    ? 'Your previous round emitted `apiChangeRequest` with zero file edits. There is NO ApiEvolutionCoordinator in Stage 4 — edit all required units directly in this worktree.'
+                    : 'Your previous round produced zero file edits. Apply concrete compiling fixes directly across the workspace.';
+                  if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
+                    throw new Error(
+                      `Stage 4 convergence stalled after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (round ${attempt}/${maxAttempts}): ${pack.summary}`,
+                    );
+                  }
+                }
+              } finally {
+                await repairLease.release();
+                await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+              }
+            },
+          );
+
+          return 'continue';
+        },
+      );
+      if (roundStatus === 'passed') break;
     }
   } finally {
     await rm(stage4DiagRoot, { recursive: true, force: true }).catch(() => undefined);
@@ -1003,7 +1122,13 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
   //    Run cross-unit audit FIRST so routed out-of-unit findings (`routed-audit:*`)
   //    are verified and discharged when Stage 4's cross-unit audit passes (Issue 7),
   //    while provisional unit `audit-debt:<unitId>:*` remains gated on differential oracle or waiver.
-  const verifiedAudit = await runCrossUnitAudit(ctx, verifiedCommit, verifiedTree, 'verified');
+  const verifiedAudit = await runCrossUnitAudit(
+    ctx,
+    verifiedCommit,
+    verifiedTree,
+    'verified',
+    stageSpanId,
+  );
   if (!verifiedAudit.passed) {
     const pack = buildDiagnosticPack([verifiedAudit]);
     throw new Error(`Stage 4 cross-unit audit failed before safe/verified: ${pack.summary}`);
@@ -1085,6 +1210,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
       ctx,
       'e2e-tester',
       'Author and execute cross-unit end-to-end integration tests.',
+      stageSpanId,
     );
     finalCommit = e2eRes.commitOid;
     finalTree = e2eRes.treeOid;
@@ -1094,6 +1220,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
       ctx,
       'doc-writer',
       'Generate migration documentation, architecture overview, and usage notes.',
+      stageSpanId,
     );
     finalCommit = docRes.commitOid;
     finalTree = docRes.treeOid;
@@ -1104,6 +1231,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
         ctx,
         'refactorer',
         'Perform idiomatic refactoring pass preserving all tests and oracle behavior.',
+        stageSpanId,
       );
       finalCommit = polishRes.commitOid;
       finalTree = polishRes.treeOid;
@@ -1112,7 +1240,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
 
     // Bind cross-unit audit evidence to exact finalTree if finalization mutated the tree
     if (finalTree !== verifiedTree) {
-      const finalAudit = await runCrossUnitAudit(ctx, finalCommit, finalTree, 'final');
+      const finalAudit = await runCrossUnitAudit(ctx, finalCommit, finalTree, 'final', stageSpanId);
       if (!finalAudit.passed) {
         const pack = buildDiagnosticPack([finalAudit]);
         throw new Error(`Stage 4 final cross-unit audit failed: ${pack.summary}`);
@@ -1158,7 +1286,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
       tier: 3,
       passed: row.passed,
       treeOid: row.treeOid,
-      durationMs: 0,
+      durationMs: row.durationMs,
       findings: row.findings,
       ...(row.evidence !== undefined ? { evidence: row.evidence } : {}),
       ...(row.deferred ? { deferred: true } : {}),

@@ -57,6 +57,7 @@ import {
   type GitWorkspaceRepo,
   type MergeQueue,
   type RunLedger,
+  type SpanStatus,
   type WorktreePool,
 } from '../workspace/index.js';
 export { isPathInsidePrefix, overlayScopedDelta } from '../workspace/index.js';
@@ -197,6 +198,23 @@ export interface PipelineContext {
     readonly sourceCommitOid: string;
     readonly capturedFromCommitOid: string;
   };
+  readonly sessionId?: string;
+  readonly startSpan?: (
+    input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
+      readonly generation?: number;
+    },
+  ) => string;
+  readonly endSpan?: (
+    spanId: string,
+    status: Exclude<SpanStatus, 'running'>,
+    meta?: Record<string, unknown>,
+  ) => void;
+  readonly withSpan?: <T>(
+    input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
+      readonly generation?: number;
+    },
+    fn: (spanId: string) => Promise<T>,
+  ) => Promise<T>;
 
   // Mutable stage-populated state
   sourceIndex?: SourceIndexResult;
@@ -218,6 +236,24 @@ export interface PipelineContext {
   getGeneration(): number;
   getRunPlanHash(): string;
   getMcpServers(): Readonly<Record<string, McpServerConfig>> | undefined;
+}
+
+/**
+ * Execute `fn` inside a structured telemetry activity span when `ctx.withSpan`
+ * is provided, falling back transparently to direct execution for minimal test
+ * contexts.
+ */
+export async function runWithSpan<T>(
+  ctx: Pick<PipelineContext, 'withSpan'>,
+  input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
+    readonly generation?: number;
+  },
+  fn: (spanId: string) => Promise<T>,
+): Promise<T> {
+  if (ctx.withSpan) {
+    return ctx.withSpan(input, fn);
+  }
+  return fn('');
 }
 
 const OS_METADATA_EXCLUDES: ReadonlySet<string> = new Set([

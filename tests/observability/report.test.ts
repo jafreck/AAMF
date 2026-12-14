@@ -233,7 +233,8 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
     expect(json['cacheHitRate']).toBe(0.75);
     expect(html).toContain('demo-proj');
     expect(html).toContain('State Legend');
-    expect(html).toContain('data-node-id="t1"');
+    expect(html).toContain('data-node-id="u1"');
+    expect(html).toContain('"taskId":"t1"');
 
     // Provisional unit certification increments unitsProvisional
     progress.onUnitCertified('u1', 'provisional');

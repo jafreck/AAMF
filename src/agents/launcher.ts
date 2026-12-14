@@ -11,6 +11,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { readdir, stat } from 'node:fs/promises';
+import { hostname as osHostname } from 'node:os';
+import { join } from 'node:path';
 import pLimit from 'p-limit';
 import { AgentLogStreamWriter, RateLimitGate } from '@cadre-dev/framework/runtime';
 import {
@@ -23,6 +26,8 @@ import {
 } from '../spec/contracts.js';
 import type { MigrationSpec } from '../spec/schema.js';
 import { CostEstimator, type CostOverride } from '../budget/cost-estimator.js';
+import { fileExists, readJson, writeJson } from '../util/fs.js';
+import { isPidAlive } from '../workspace/run-lock.js';
 import { getRoleDefinition } from './roles.js';
 import { parseRoleOutput, type RoleOutputMap } from './role-schemas.js';
 import type { AssembledPrompt } from './prompt-assembler.js';
@@ -33,6 +38,132 @@ import {
   type McpServerConfig,
 } from './backends.js';
 
+export interface ReconcileOrphanedAgentMetaOptions {
+  readonly localHostname?: string;
+  readonly isPidAlive?: (pid: number) => boolean;
+  readonly currentSessionId?: string;
+  readonly lockAcquiredAt?: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+async function patchAgentMetaFile(
+  metaPath: string,
+  extra: Readonly<Record<string, unknown>>,
+): Promise<void> {
+  try {
+    const existing = await readJson<unknown>(metaPath);
+    if (!isPlainRecord(existing)) return;
+    await writeJson(metaPath, { ...existing, ...extra });
+  } catch {
+    // Best-effort metadata enrichment; never disrupt agent execution
+  }
+}
+
+/**
+ * Scan `<agentsDir>/*.meta.json` and atomically transition any orphaned
+ * `status === 'running'` agent invocation metadata files to `'cancelled'`.
+ */
+export async function reconcileOrphanedAgentMetaFiles(
+  agentsDir: string,
+  opts?: ReconcileOrphanedAgentMetaOptions,
+): Promise<number> {
+  if (!(await fileExists(agentsDir))) return 0;
+  let entries: string[];
+  try {
+    entries = await readdir(agentsDir);
+  } catch {
+    return 0;
+  }
+
+  const localHost = opts?.localHostname ?? osHostname();
+  const checkPidAlive = opts?.isPidAlive ?? isPidAlive;
+  const lockAcquiredMs =
+    opts?.lockAcquiredAt !== undefined ? Date.parse(opts.lockAcquiredAt) : Number.NaN;
+
+  let reconciled = 0;
+  for (const name of entries) {
+    if (!name.endsWith('.meta.json')) continue;
+    const metaPath = join(agentsDir, name);
+    let parsed: unknown;
+    try {
+      parsed = await readJson<unknown>(metaPath);
+    } catch {
+      continue;
+    }
+    if (!isPlainRecord(parsed)) continue;
+    if (parsed['status'] !== 'running') continue;
+
+    if (
+      typeof parsed['sessionId'] === 'string'
+      && opts?.currentSessionId !== undefined
+      && parsed['sessionId'] === opts.currentSessionId
+    ) {
+      continue;
+    }
+
+    if (typeof parsed['hostname'] === 'string' && parsed['hostname'] !== localHost) {
+      continue;
+    }
+
+    let isOrphaned = false;
+    if (
+      typeof parsed['sessionId'] === 'string'
+      && opts?.currentSessionId !== undefined
+      && parsed['sessionId'] !== opts.currentSessionId
+    ) {
+      isOrphaned = true;
+    } else if (typeof parsed['pid'] === 'number') {
+      isOrphaned = !checkPidAlive(parsed['pid']);
+    } else if (Number.isFinite(lockAcquiredMs)) {
+      const startedMs =
+        typeof parsed['startedAt'] === 'string' ? Date.parse(parsed['startedAt']) : Number.NaN;
+      isOrphaned = !Number.isFinite(startedMs) || startedMs <= lockAcquiredMs;
+    } else {
+      isOrphaned = true;
+    }
+
+    if (!isOrphaned) continue;
+
+    const fileStat = await stat(metaPath).catch(() => undefined);
+    const fallbackCompletedAt = fileStat
+      ? new Date(fileStat.mtimeMs).toISOString()
+      : new Date().toISOString();
+    const completedAt =
+      typeof parsed['completedAt'] === 'string' ? parsed['completedAt'] : fallbackCompletedAt;
+    const error =
+      typeof parsed['error'] === 'string'
+        ? parsed['error']
+        : 'Process exited before agent invocation completed';
+
+    let computedDurationMs: number | undefined;
+    if (parsed['durationMs'] === undefined && typeof parsed['startedAt'] === 'string') {
+      const s = Date.parse(parsed['startedAt']);
+      const e = Date.parse(completedAt);
+      if (Number.isFinite(s) && Number.isFinite(e)) {
+        computedDurationMs = Math.max(0, Math.round(e - s));
+      }
+    }
+
+    try {
+      await writeJson(metaPath, {
+        ...parsed,
+        status: 'cancelled',
+        completedAt,
+        ...(computedDurationMs !== undefined ? { durationMs: computedDurationMs } : {}),
+        error,
+      });
+      reconciled += 1;
+    } catch {
+      // Ignore individual write failures during best-effort orphan sweep
+    }
+  }
+
+  return reconciled;
+}
+
 export interface AgentLauncherOptions {
   readonly spec: MigrationSpec;
   readonly sandbox: SandboxExecutor;
@@ -42,6 +173,10 @@ export interface AgentLauncherOptions {
   readonly onInvocation?: (record: InvocationRecord) => void | Promise<void>;
   /** Optional directory where live & historical per-invocation agent output logs are written. */
   readonly agentLogDir?: string;
+  /** Optional active run session identifier persisted into agent metadata files. */
+  readonly sessionId?: string;
+  /** Host process PID persisted into agent metadata files (defaults to `process.pid`). */
+  readonly pid?: number;
   /** Maximum transport/rate-limit retries per invocation (never consumes semantic attempts). */
   readonly maxTransportRetries?: number;
   /** Maximum neutral-reframing retries on provider HTTP 422 safety/cybersecurity refusals. */
@@ -70,6 +205,8 @@ export interface LaunchAgentRequest<R extends AgentRole = AgentRole> {
   readonly readOnlyDirs?: readonly string[];
   readonly taskId?: string;
   readonly unitId?: string;
+  readonly sessionId?: string;
+  readonly pid?: number;
   readonly difficulty?: TaskDifficulty;
   /** Caller-owned 1-based semantic attempt number (never incremented by transport retries). */
   readonly attempt?: number;
@@ -195,6 +332,8 @@ export class AgentLauncher {
   private readonly backend: AgentBackendAdapter;
   private readonly onInvocation?: (record: InvocationRecord) => void | Promise<void>;
   private readonly agentLogDir?: string;
+  private readonly sessionId?: string;
+  private readonly pid: number;
   private readonly maxTransportRetries: number;
   private readonly maxSafetyRetries: number;
   private readonly baseTransportBackoffMs: number;
@@ -218,6 +357,8 @@ export class AgentLauncher {
       });
     this.onInvocation = options.onInvocation;
     this.agentLogDir = options.agentLogDir;
+    this.sessionId = options.sessionId;
+    this.pid = options.pid ?? process.pid;
     this.maxTransportRetries = options.maxTransportRetries ?? 4;
     this.maxSafetyRetries = options.maxSafetyRetries ?? 1;
     this.baseTransportBackoffMs = options.baseTransportBackoffMs ?? 1_000;
@@ -382,6 +523,14 @@ export class AgentLauncher {
 
     const invocationId = this.idGenerator();
     const startedAtIso = new Date(this.nowFn()).toISOString();
+    const effectiveSessionId = req.sessionId ?? this.sessionId;
+    const effectivePid = req.pid ?? this.pid;
+    const extraMeta: Record<string, unknown> = {
+      generation: req.generation,
+      pid: effectivePid,
+      hostname: osHostname(),
+      ...(effectiveSessionId !== undefined ? { sessionId: effectiveSessionId } : {}),
+    };
     const logWriter = this.agentLogDir
       ? new AgentLogStreamWriter({
           logDir: this.agentLogDir,
@@ -398,7 +547,12 @@ export class AgentLauncher {
           },
         })
       : undefined;
-    void logWriter?.start();
+    const startMetaChain = logWriter
+      ? logWriter
+          .start()
+          .then(() => patchAgentMetaFile(logWriter.metaPath, extraMeta))
+          .catch(() => undefined)
+      : undefined;
     let logCompleted = false;
 
     try {
@@ -567,6 +721,7 @@ export class AgentLauncher {
         );
         if (logWriter) {
           logCompleted = true;
+          await startMetaChain;
           await logWriter.complete({
             status: record.status,
             completedAt: record.createdAt,
@@ -577,6 +732,7 @@ export class AgentLauncher {
             costUsd: record.costUsd,
             ...(record.error !== undefined ? { error: record.error } : {}),
           });
+          await patchAgentMetaFile(logWriter.metaPath, extraMeta);
         }
         return record;
       };
@@ -641,12 +797,14 @@ export class AgentLauncher {
     } catch (err) {
       if (logWriter && !logCompleted) {
         logCompleted = true;
+        await startMetaChain;
         await logWriter.complete({
           status: req.signal?.aborted ? 'cancelled' : 'failed',
           completedAt: new Date(this.nowFn()).toISOString(),
           durationMs: totalDurationMs,
           error: err instanceof Error ? err.message : String(err),
         });
+        await patchAgentMetaFile(logWriter.metaPath, extraMeta);
       }
       throw err;
     }
