@@ -2725,6 +2725,8 @@ async function runShardedUnitAuditSweep(
   attempt: number,
   options: {
     readonly frozenQueue?: readonly GateFinding[];
+    /** Still-unresolved findings entering this re-audit round (defaults to `frozenQueue`). */
+    readonly activeFindings?: readonly GateFinding[];
     readonly resolverChangedFiles?: ReadonlySet<string>;
     readonly resolverDiffInfo?: ChangedDiffInfo;
     readonly auditedFileBlobs?: Readonly<Record<string, string>>;
@@ -2794,16 +2796,18 @@ async function runShardedUnitAuditSweep(
   const rawInUnitFindings: GateFinding[] = [];
   const apiChangeRequests: ApiChangeRequest[] = [];
 
-  // Multi-shard re-audit shard selection (Issue 1):
-  // Match exact files OR directory/prefix paths, and fall back to ALL shards whenever
-  // any frozen finding lacks a filePath or no shard matched (e.g. renamed/deleted file).
+  const activeReauditFindings = options.activeFindings ?? options.frozenQueue ?? [];
+
+  // Multi-shard re-audit shard selection:
+  // Scope to shards owning still-unresolved `activeFindings` OR files modified by this round's
+  // resolver (never re-running already-clean Sweep-1 shards whose files were untouched).
+  // Fall back fail-closed to ALL shards whenever any active finding lacks a filePath or nothing matches.
   let shardsToRun = shards;
   if (isReaudit && shards.length > 1) {
-    const frozenList = options.frozenQueue ?? [];
-    const hasUnscopedFrozen = frozenList.some((f) => !f.filePath);
-    if (!hasUnscopedFrozen) {
+    const hasUnscopedActive = activeReauditFindings.some((f) => !f.filePath);
+    if (!hasUnscopedActive) {
       const relevant = [
-        ...frozenList.map((f) => f.filePath!).map(normPath),
+        ...activeReauditFindings.map((f) => f.filePath!).map(normPath),
         ...[...(options.resolverChangedFiles ?? [])].map(normPath),
       ];
       const matched = shards.filter((shard) =>
@@ -2823,6 +2827,10 @@ async function runShardedUnitAuditSweep(
   if (shardsToRun.length > 1) {
     ctx.logger.info(
       `Stage 3 unit "${unit.id}" running ${shardsToRun.length} audit shard(s) concurrently`,
+    );
+  } else if (isReaudit && shards.length > 1 && shardsToRun.length === 1) {
+    ctx.logger.info(
+      `Stage 3 unit "${unit.id}" re-auditing 1/${shards.length} affected shard (${shardsToRun[0]!.label})`,
     );
   }
 
@@ -2863,7 +2871,7 @@ async function runShardedUnitAuditSweep(
             ].join('\n'),
       };
       if (isReaudit) {
-        extraSections['Prior Unit Gate Audit Findings (Frozen Queue F_0)'] = (options.frozenQueue ?? [])
+        extraSections['Prior Unit Gate Audit Findings (Frozen Queue F_0)'] = activeReauditFindings
           .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
           .join('\n');
       }
@@ -2933,8 +2941,8 @@ async function runShardedUnitAuditSweep(
         evidence: { gateKind: 'semantic-audit', status: 'failed' },
       };
       gateResults.push(failedResult);
-      if (isReaudit) {
-        for (const f of options.frozenQueue ?? []) {
+      if (isReaudit && activeReauditFindings.length > 0) {
+        for (const f of activeReauditFindings) {
           if (!rawInUnitFindings.some((x) => x.id === f.id)) {
             rawInUnitFindings.push(f);
           }
@@ -2979,7 +2987,10 @@ async function runShardedUnitAuditSweep(
     // Apply causal re-audit filter on re-audit sweeps
     let effectiveInUnit = routed.inUnitFindings;
     if (isReaudit) {
-      const frozenIds = new Set((options.frozenQueue ?? []).map((f) => f.id));
+      const frozenIds = new Set([
+        ...(options.frozenQueue ?? []).map((f) => f.id),
+        ...activeReauditFindings.map((f) => f.id),
+      ]);
       const causal = filterCausalReauditFindings(
         routed.inUnitFindings,
         frozenIds,
@@ -3448,7 +3459,12 @@ async function runUnitGateOnBranch(input: {
       worktreePath,
       activeTreeOid,
       round + 1,
-      { frozenQueue, resolverChangedFiles: new Set(cumulativeRoundChangedFiles), resolverDiffInfo },
+      {
+        frozenQueue,
+        activeFindings: remainingFindings,
+        resolverChangedFiles: new Set(cumulativeRoundChangedFiles),
+        resolverDiffInfo,
+      },
     );
     cumulativeRoundChangedFiles.clear();
     cumulativeRoundPatches.length = 0;
