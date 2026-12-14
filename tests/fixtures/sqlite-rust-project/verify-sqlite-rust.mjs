@@ -876,6 +876,7 @@ const ORACLE_TCL_PRELUDE = String.raw`
 # tclsqlite.c + public sqlite3.h (shared verbatim between C reference and Rust target).
 
 proc breakpoint {args} {}
+proc working_64bit_int {} { return 1 }
 proc install_malloc_faultsim {args} { return 0 }
 proc autoinstall_test_functions {args} {}
 proc database_never_corrupt {args} {}
@@ -1871,6 +1872,11 @@ function runSingleTclTest({ tclBin, tclPreludePath, testPath, testName, workDir,
       const reportedTests = summaryMatch ? Number(summaryMatch[2]) : undefined;
       const scriptError = stderr.includes('ORACLE_SCRIPT_ERROR:') || stderr.includes('ORACLE_PROBE_ERROR:');
       const passed = !timedOut && code === 0 && !scriptError && (reportedErrors === undefined || reportedErrors === 0) && (reportedTests === undefined || reportedTests > 0);
+      const assertionFailureLines = stdout
+        .split(/\r?\n/)
+        .filter(line => line.startsWith('! '))
+        .slice(0, 4)
+        .map(line => (line.length > 240 ? `${line.slice(0, 240)}...` : line));
       resolvePromise({
         testName,
         passed,
@@ -1880,6 +1886,7 @@ function runSingleTclTest({ tclBin, tclPreludePath, testPath, testName, workDir,
         reportedTests: reportedTests ?? 0,
         reportedErrors: reportedErrors ?? (passed ? 0 : 1),
         scriptError,
+        failureExcerpt: assertionFailureLines.join(' | '),
         stderr: stderr.trim(),
         stdoutTail: stdout.trim().split(/\r?\n/).slice(-12).join('\n'),
       });
@@ -2149,14 +2156,17 @@ async function runDifferentialCheck(opts) {
         `(${tclFailures.length} failed); sqllogictest ${rustSltResult.passed ? 'PASSED' : 'FAILED'} ` +
         `(checks=${rustSltResult.checks}, failures=${rustSltResult.failures}).`,
       );
-      for (const f of tclFailures.slice(0, 15)) {
+      for (const f of tclFailures.slice(0, 25)) {
+        const stderrFirstLine = f.stderr ? f.stderr.split('\n')[0] : '';
         const reason = f.timedOut
           ? `timed out after ${opts.testTimeoutMs}ms`
-          : f.stderr || f.stdoutTail || `exit code ${f.exitCode}`;
-        console.error(`  [TCL FAIL] ${f.testName} (errors=${f.reportedErrors}/${f.reportedTests}): ${reason.split('\n')[0]}`);
+          : f.failureExcerpt
+            ? (f.scriptError && stderrFirstLine ? `${f.failureExcerpt} | ${stderrFirstLine}` : f.failureExcerpt)
+            : stderrFirstLine || (f.stdoutTail ? f.stdoutTail.split('\n')[0] : '') || `exit code ${f.exitCode}`;
+        console.error(`  [TCL FAIL] ${f.testName} (errors=${f.reportedErrors}/${f.reportedTests}): ${reason}`);
       }
-      if (tclFailures.length > 15) {
-        console.error(`  ... (${tclFailures.length - 15} more failing Tcl test files)`);
+      if (tclFailures.length > 25) {
+        console.error(`  ... (${tclFailures.length - 25} more failing Tcl test files)`);
       }
       if (!rustSltResult.passed) {
         console.error('  [SLT FAIL]\n' + (rustSltResult.stderr || rustSltResult.stdout).split('\n').slice(0, 20).join('\n'));
