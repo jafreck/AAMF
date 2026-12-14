@@ -335,6 +335,14 @@ function reconcileRunLiveness(
 
   const hasFinalSafePoint = snapshot.safePoints.some((sp) => sp.name === 'final');
   const failedReason = deriveFailureReason(snapshot);
+  const isExplicitFailure =
+    meta?.status === 'failed'
+    || (isFlowCurrent && flow?.status === 'failed')
+    || snapshot.runStatus === 'failed';
+  const failureReason =
+    (isFlowCurrent ? flow?.error : undefined)
+    ?? snapshot.runStatusReason
+    ?? failedReason;
 
   let runStatus: RunProcessStatus;
   let runStatusReason: string | undefined;
@@ -342,21 +350,8 @@ function reconcileRunLiveness(
   if (lock.state === 'stale') {
     const pidLabel = typeof lock.metadata.pid === 'number' ? ` (PID ${lock.metadata.pid})` : '';
     const staleMsg = `Migration process${pidLabel} exited unexpectedly (stale run.lock)`;
-    if (
-      meta?.status === 'failed'
-      || (isFlowCurrent && flow?.status === 'failed')
-      || snapshot.runStatus === 'failed'
-    ) {
-      runStatus = 'failed';
-      runStatusReason =
-        (isFlowCurrent ? flow?.error : undefined)
-        ?? snapshot.runStatusReason
-        ?? failedReason
-        ?? staleMsg;
-    } else {
-      runStatus = 'stopped';
-      runStatusReason = staleMsg;
-    }
+    runStatus = isExplicitFailure ? 'failed' : 'stopped';
+    runStatusReason = isExplicitFailure ? (failureReason ?? staleMsg) : staleMsg;
   } else if (
     meta?.status === 'completed'
     || hasFinalSafePoint
@@ -364,17 +359,9 @@ function reconcileRunLiveness(
   ) {
     runStatus = 'completed';
     runStatusReason = snapshot.runStatusReason;
-  } else if (
-    meta?.status === 'failed'
-    || (isFlowCurrent && flow?.status === 'failed')
-    || snapshot.runStatus === 'failed'
-  ) {
+  } else if (isExplicitFailure) {
     runStatus = 'failed';
-    runStatusReason =
-      (isFlowCurrent ? flow?.error : undefined)
-      ?? snapshot.runStatusReason
-      ?? failedReason
-      ?? 'Migration exited with failure';
+    runStatusReason = failureReason ?? 'Migration exited with failure';
   } else if (
     meta?.status === 'cancelled'
     || (isFlowCurrent && flow?.status === 'cancelled')
@@ -391,7 +378,10 @@ function reconcileRunLiveness(
   } else {
     runStatus = 'stopped';
     runStatusReason =
-      snapshot.runStatusReason ?? 'No active migration process detected (run.lock absent)';
+      snapshot.runStatusReason
+      ?? (lock.state === 'corrupt'
+        ? 'No active migration process detected (run.lock unreadable)'
+        : 'No active migration process detected (run.lock absent)');
   }
 
   const tasks: TaskProgressEntry[] = snapshot.tasks.map((t) =>
@@ -550,8 +540,9 @@ function enrichSnapshotFromLedger(
   snapshot: ProgressSnapshot,
   dbPath: string,
 ): { readonly snapshot: ProgressSnapshot; readonly ledgerCtx: LedgerStatusContext } {
-  const ledger = new RunLedger(dbPath, { readOnly: true });
+  let ledger: RunLedger | undefined;
   try {
+    ledger = new RunLedger(dbPath, { readOnly: true });
     const meta = ledger.getRunMeta();
     const flow = extractLatestFlowStatus(ledger.listFlowSnapshots(), meta?.generation);
     const ledgerSafePoints = ledger.listSafePoints().map((sp) => ({
@@ -662,7 +653,7 @@ function enrichSnapshotFromLedger(
   } catch {
     return { snapshot, ledgerCtx: {} };
   } finally {
-    ledger.close();
+    ledger?.close();
   }
 }
 

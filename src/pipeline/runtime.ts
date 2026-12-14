@@ -320,75 +320,12 @@ export class AamfRuntime {
       });
       resources.ctx.progress.hydrateFromLedger(resources.ledger);
 
-      const flow = this.recipe.buildFlow(resources.ctx);
-      const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
-        ledger: resources.ledger,
-        gitRepo: resources.gitRepo,
-        getExpectedGeneration: () => resources.ctx.getGeneration(),
-      });
-
-      const result = await new FlowRunner<PipelineContext>().run(flow, resources.ctx, {
-        checkpoint,
-        signal: opts.signal,
-      });
-      if (result.status !== 'completed') {
-        const message =
-          result.error?.message
-          ?? `Migration flow "${flow.id}" ended with status "${result.status}"`;
-        const isCancelled = opts.signal?.aborted || result.status === 'cancelled';
-        try {
-          resources.ledger.updateRunStatus(
-            resources.ctx.getGeneration(),
-            isCancelled ? 'cancelled' : 'failed',
-          );
-        } catch {
-          // Best-effort status update; never mask the flow failure
-        }
-        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-        throw new Error(
-          `Migration flow "${flow.id}" ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
-        );
-      }
-
-      const isFullyCompleted =
-        !opts.until
-        || resources.ledger.getSafePoint('final') !== undefined
-        || resources.ledger.getRunMeta()?.status === 'completed';
-      if (isFullyCompleted) {
-        resources.ctx.progress.setRunStatus('completed');
-      } else {
-        resources.ctx.progress.setRunStatus('stopped', `Stopped cleanly at --until ${opts.until}`);
-      }
-      await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-
-      return {
+      return await this.executeFlow(resources, {
         runId,
-        generation: resources.ctx.getGeneration(),
-        status: 'completed',
-        stage0: resources.ctx.stage0,
-        stage1: resources.ctx.stage1,
-        stage2: resources.ctx.stage2,
-        stage3: resources.ctx.stage3,
-        stage4: resources.ctx.stage4,
-      };
-    } catch (err) {
-      const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
-      if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
-        const message = err instanceof Error ? err.message : String(err);
-        const isCancelled = Boolean(opts.signal?.aborted);
-        try {
-          resources.ledger.updateRunStatus(
-            resources.ctx.getGeneration(),
-            isCancelled ? 'cancelled' : 'failed',
-          );
-        } catch {
-          // Best-effort status update
-        }
-        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-      }
-      throw err;
+        until: opts.until,
+        signal: opts.signal,
+        errorLabel: 'Migration flow',
+      });
     } finally {
       await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);
@@ -464,6 +401,7 @@ export class AamfRuntime {
       });
       resources.ledger.updateRunStatus(resources.ctx.getGeneration(), 'running');
       resources.ctx.progress.setRunStatus('running');
+      await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
 
       // If previous run stopped early at --until unit:<id> or --until verified,
       // allow Stage 3 / Stage 4 to continue completing remaining units / finalization.
@@ -496,75 +434,12 @@ export class AamfRuntime {
         }
       }
 
-      const flow = this.recipe.buildFlow(resources.ctx);
-      const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
-        ledger: resources.ledger,
-        gitRepo: resources.gitRepo,
-        getExpectedGeneration: () => resources.ctx.getGeneration(),
-      });
-
-      const result = await new FlowRunner<PipelineContext>().run(flow, resources.ctx, {
-        checkpoint,
-        signal: opts.signal,
-      });
-      if (result.status !== 'completed') {
-        const message =
-          result.error?.message
-          ?? `Resumed migration flow "${flow.id}" ended with status "${result.status}"`;
-        const isCancelled = opts.signal?.aborted || result.status === 'cancelled';
-        try {
-          resources.ledger.updateRunStatus(
-            resources.ctx.getGeneration(),
-            isCancelled ? 'cancelled' : 'failed',
-          );
-        } catch {
-          // Best-effort status update; never mask the flow failure
-        }
-        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-        throw new Error(
-          `Resumed migration flow "${flow.id}" ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
-        );
-      }
-
-      const isFullyCompleted =
-        !opts.until
-        || resources.ledger.getSafePoint('final') !== undefined
-        || resources.ledger.getRunMeta()?.status === 'completed';
-      if (isFullyCompleted) {
-        resources.ctx.progress.setRunStatus('completed');
-      } else {
-        resources.ctx.progress.setRunStatus('stopped', `Stopped cleanly at --until ${opts.until}`);
-      }
-      await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-
-      return {
+      return await this.executeFlow(resources, {
         runId,
-        generation: resources.ctx.getGeneration(),
-        status: 'completed',
-        stage0: resources.ctx.stage0,
-        stage1: resources.ctx.stage1,
-        stage2: resources.ctx.stage2,
-        stage3: resources.ctx.stage3,
-        stage4: resources.ctx.stage4,
-      };
-    } catch (err) {
-      const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
-      if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
-        const message = err instanceof Error ? err.message : String(err);
-        const isCancelled = Boolean(opts.signal?.aborted);
-        try {
-          resources.ledger.updateRunStatus(
-            resources.ctx.getGeneration(),
-            isCancelled ? 'cancelled' : 'failed',
-          );
-        } catch {
-          // Best-effort status update
-        }
-        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-      }
-      throw err;
+        until: opts.until,
+        signal: opts.signal,
+        errorLabel: 'Resumed migration flow',
+      });
     } finally {
       await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);
@@ -1536,6 +1411,86 @@ export class AamfRuntime {
     this.logger.info(`Migration visualizer live at ${addr.url}`);
     opts.onVisualizerStarted?.(addr.url);
     return server;
+  }
+
+  private async executeFlow(
+    resources: {
+      readonly ledger: RunLedger;
+      readonly gitRepo: GitWorkspaceRepo;
+      readonly ctx: PipelineContext;
+    },
+    opts: {
+      readonly runId: string;
+      readonly until?: StopBoundary;
+      readonly signal?: AbortSignal;
+      readonly errorLabel: string;
+    },
+  ): Promise<RuntimeRunResult> {
+    const flow = this.recipe.buildFlow(resources.ctx);
+    const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
+      ledger: resources.ledger,
+      gitRepo: resources.gitRepo,
+      getExpectedGeneration: () => resources.ctx.getGeneration(),
+    });
+
+    const recordTerminalFailure = async (message: string, isCancelled: boolean): Promise<void> => {
+      try {
+        resources.ledger.updateRunStatus(
+          resources.ctx.getGeneration(),
+          isCancelled ? 'cancelled' : 'failed',
+        );
+      } catch {
+        // Best-effort status update; never mask the flow failure
+      }
+      resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
+      await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
+    };
+
+    try {
+      const result = await new FlowRunner<PipelineContext>().run(flow, resources.ctx, {
+        checkpoint,
+        signal: opts.signal,
+      });
+      if (result.status !== 'completed') {
+        const message =
+          result.error?.message
+          ?? `${opts.errorLabel} "${flow.id}" ended with status "${result.status}"`;
+        const isCancelled = Boolean(opts.signal?.aborted || result.status === 'cancelled');
+        await recordTerminalFailure(message, isCancelled);
+        throw new Error(
+          `${opts.errorLabel} "${flow.id}" ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
+        );
+      }
+
+      const isFullyCompleted =
+        !opts.until
+        || resources.ledger.getSafePoint('final') !== undefined
+        || resources.ledger.getRunMeta()?.status === 'completed';
+      if (isFullyCompleted) {
+        resources.ctx.progress.setRunStatus('completed');
+      } else {
+        resources.ctx.progress.setRunStatus('stopped', `Stopped cleanly at --until ${opts.until}`);
+      }
+      await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
+
+      return {
+        runId: opts.runId,
+        generation: resources.ctx.getGeneration(),
+        status: 'completed',
+        stage0: resources.ctx.stage0,
+        stage1: resources.ctx.stage1,
+        stage2: resources.ctx.stage2,
+        stage3: resources.ctx.stage3,
+        stage4: resources.ctx.stage4,
+      };
+    } catch (err) {
+      const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
+      if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
+        const message = err instanceof Error ? err.message : String(err);
+        await recordTerminalFailure(message, Boolean(opts.signal?.aborted));
+      }
+      throw err;
+    }
   }
 
   private async closeResources(resources: {

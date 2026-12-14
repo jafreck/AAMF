@@ -112,10 +112,7 @@ function resolveRunStatus(snapshot: ProgressSnapshot): RunProcessStatus {
   return 'running';
 }
 
-function getRunStatusPresentation(
-  status: RunProcessStatus,
-  runPid?: number,
-): {
+interface RunStatusVisual {
   readonly pillClass: string;
   readonly icon: string;
   readonly label: string;
@@ -123,70 +120,74 @@ function getRunStatusPresentation(
   readonly showBanner: boolean;
   readonly bannerClass: string;
   readonly bannerHeadline: string;
-} {
-  switch (status) {
-    case 'running':
-      return {
-        pillClass: 'pill-run-running',
-        icon: '●',
-        label: runPid !== undefined ? `RUNNING · PID ${runPid}` : 'RUNNING',
-        titlePrefix: '',
-        showBanner: false,
-        bannerClass: '',
-        bannerHeadline: '',
-      };
-    case 'completed':
-      return {
-        pillClass: 'pill-run-completed',
-        icon: '✓',
-        label: 'COMPLETED',
-        titlePrefix: '[DONE] ',
-        showBanner: true,
-        bannerClass: 'run-banner-completed',
-        bannerHeadline: '✓ Migration completed',
-      };
-    case 'failed':
-      return {
-        pillClass: 'pill-run-failed',
-        icon: '✕',
-        label: 'EXITED · FAILED',
-        titlePrefix: '[FAILED] ',
-        showBanner: true,
-        bannerClass: 'run-banner-failed',
-        bannerHeadline: '✕ Migration exited with failure',
-      };
-    case 'stopped':
-      return {
-        pillClass: 'pill-run-stopped',
-        icon: '■',
-        label: 'EXITED',
-        titlePrefix: '[EXITED] ',
-        showBanner: true,
-        bannerClass: 'run-banner-stopped',
-        bannerHeadline: '■ Migration process exited',
-      };
-    case 'plan-preview':
-      return {
-        pillClass: 'pill-run-preview',
-        icon: '◎',
-        label: 'PLAN PREVIEW',
-        titlePrefix: '',
-        showBanner: false,
-        bannerClass: '',
-        bannerHeadline: '',
-      };
-    case 'waiting':
-    default:
-      return {
-        pillClass: 'pill-run-waiting',
-        icon: '○',
-        label: 'WAITING',
-        titlePrefix: '',
-        showBanner: false,
-        bannerClass: '',
-        bannerHeadline: '',
-      };
+}
+
+const RUN_STATUS_STYLES: Readonly<Record<RunProcessStatus, RunStatusVisual>> = Object.freeze({
+  running: {
+    pillClass: 'pill-run-running',
+    icon: '●',
+    label: 'RUNNING',
+    titlePrefix: '',
+    showBanner: false,
+    bannerClass: '',
+    bannerHeadline: '',
+  },
+  completed: {
+    pillClass: 'pill-run-completed',
+    icon: '✓',
+    label: 'COMPLETED',
+    titlePrefix: '[DONE] ',
+    showBanner: true,
+    bannerClass: 'run-banner-completed',
+    bannerHeadline: '✓ Migration completed',
+  },
+  failed: {
+    pillClass: 'pill-run-failed',
+    icon: '✕',
+    label: 'EXITED · FAILED',
+    titlePrefix: '[FAILED] ',
+    showBanner: true,
+    bannerClass: 'run-banner-failed',
+    bannerHeadline: '✕ Migration exited with failure',
+  },
+  stopped: {
+    pillClass: 'pill-run-stopped',
+    icon: '■',
+    label: 'EXITED',
+    titlePrefix: '[EXITED] ',
+    showBanner: true,
+    bannerClass: 'run-banner-stopped',
+    bannerHeadline: '■ Migration process exited',
+  },
+  'plan-preview': {
+    pillClass: 'pill-run-preview',
+    icon: '◎',
+    label: 'PLAN PREVIEW',
+    titlePrefix: '',
+    showBanner: false,
+    bannerClass: '',
+    bannerHeadline: '',
+  },
+  waiting: {
+    pillClass: 'pill-run-waiting',
+    icon: '○',
+    label: 'WAITING',
+    titlePrefix: '',
+    showBanner: false,
+    bannerClass: '',
+    bannerHeadline: '',
+  },
+});
+
+function getRunStatusPresentation(
+  status: RunProcessStatus,
+  runPid?: number,
+): RunStatusVisual {
+  const base = RUN_STATUS_STYLES[status] ?? RUN_STATUS_STYLES.waiting;
+  if (status === 'running' && runPid !== undefined) {
+    return { ...base, label: `RUNNING · PID ${runPid}` };
   }
+  return base;
 }
 
 function renderEdgesSvg(
@@ -405,6 +406,7 @@ export function renderMigrationVisualizerHtml(
     taskOrder: TASK_STATE_ORDER,
     unitOrder: UNIT_STATE_ORDER,
     edgeColors: EDGE_COLORS,
+    runStatusStyles: RUN_STATUS_STYLES,
   });
 
   return `<!DOCTYPE html>
@@ -953,70 +955,11 @@ export function renderMigrationVisualizerHtml(
     }
 
     function clientRunMeta(status, runPid) {
-      if (status === 'running') {
-        return {
-          pillClass: 'pill-run-running',
-          icon: '●',
-          label: runPid !== undefined && runPid !== null ? 'RUNNING · PID ' + runPid : 'RUNNING',
-          titlePrefix: '',
-          showBanner: false,
-          bannerClass: '',
-          bannerHeadline: '',
-        };
+      const base = CONFIG.runStatusStyles[status] || CONFIG.runStatusStyles.waiting;
+      if (status === 'running' && runPid !== undefined && runPid !== null) {
+        return Object.assign({}, base, { label: 'RUNNING · PID ' + runPid });
       }
-      if (status === 'completed') {
-        return {
-          pillClass: 'pill-run-completed',
-          icon: '✓',
-          label: 'COMPLETED',
-          titlePrefix: '[DONE] ',
-          showBanner: true,
-          bannerClass: 'run-banner-completed',
-          bannerHeadline: '✓ Migration completed',
-        };
-      }
-      if (status === 'failed') {
-        return {
-          pillClass: 'pill-run-failed',
-          icon: '✕',
-          label: 'EXITED · FAILED',
-          titlePrefix: '[FAILED] ',
-          showBanner: true,
-          bannerClass: 'run-banner-failed',
-          bannerHeadline: '✕ Migration exited with failure',
-        };
-      }
-      if (status === 'stopped') {
-        return {
-          pillClass: 'pill-run-stopped',
-          icon: '■',
-          label: 'EXITED',
-          titlePrefix: '[EXITED] ',
-          showBanner: true,
-          bannerClass: 'run-banner-stopped',
-          bannerHeadline: '■ Migration process exited',
-        };
-      }
-      if (status === 'plan-preview') {
-        return {
-          pillClass: 'pill-run-preview',
-          icon: '◎',
-          label: 'PLAN PREVIEW',
-          titlePrefix: '',
-          showBanner: false,
-          bannerClass: '',
-          bannerHeadline: '',
-        };
-      }
-      return {
-        pillClass: 'pill-run-waiting',
-        icon: '○',
-        label: 'WAITING',
-        titlePrefix: '',
-        showBanner: false,
-        bannerClass: '',
-        bannerHeadline: '',
-      };
+      return base;
     }
 
     const $ = (id) => document.getElementById(id);
@@ -1739,7 +1682,11 @@ export function renderMigrationVisualizerHtml(
       if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
       if (open) {
         void refreshActivityLog();
-        activityTimer = setInterval(() => { void refreshActivityLog(); }, 2000);
+        activityTimer = setInterval(() => {
+          if (resolveClientRunStatus(current.snapshot) === 'running') {
+            void refreshActivityLog();
+          }
+        }, 2000);
       }
     }
 
@@ -1869,6 +1816,9 @@ export function renderMigrationVisualizerHtml(
           renderAll(false);
           if (selectedId) {
             void fetchNodeDetail(mode, selectedId, selectedInvocationId);
+          }
+          if (activityOpen) {
+            void refreshActivityLog();
           }
         } catch {
           // Ignore malformed event frames

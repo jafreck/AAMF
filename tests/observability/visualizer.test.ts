@@ -1055,6 +1055,26 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(taskFailSnap?.runStatus).toBe('failed');
     expect(taskFailSnap?.runStatusReason).toContain('compile err');
 
+    // Corrupt run.lock and unreadable run.db degrade gracefully to progress.json
+    const corruptDir = await makeTempDir('liveness-corrupt');
+    await writeJson(join(corruptDir, 'progress.json'), {
+      ...createWaitingSnapshot('corrupt-proj'),
+      runId: 'run-corrupt-1',
+      runStatus: 'running',
+      activeWorkers: 2,
+      tasksTotal: 1,
+      tasks: [
+        { taskId: 't1', unitId: 'core', name: 'Core Types', dependsOn: [], status: 'pending' },
+      ],
+    });
+    await writeFile(join(corruptDir, 'run.lock'), '{broken', 'utf-8');
+    await writeFile(join(corruptDir, 'run.db'), 'not-a-sqlite-db', 'utf-8');
+    const corruptSnap = await loadSnapshotFromStateDir(corruptDir, 'corrupt-proj');
+    expect(corruptSnap?.runId).toBe('run-corrupt-1');
+    expect(corruptSnap?.runStatus).toBe('stopped');
+    expect(corruptSnap?.runStatusReason).toContain('run.lock unreadable');
+    expect(corruptSnap?.activeWorkers).toBe(0);
+
     // Plan preview renders PLAN PREVIEW pill cleanly
     const previewHtml = renderMigrationVisualizerHtml({
       ...createWaitingSnapshot('prev-proj'),
