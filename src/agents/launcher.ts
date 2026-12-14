@@ -4,7 +4,7 @@
  * Orchestrates single-role invocations exclusively through the host-owned
  * `SandboxExecutor` (`profile: 'online-agent'`), separating transport /
  * rate-limit retries (via Cadre's `RateLimitGate`) from caller-owned semantic
- * retries, computing exact USD cost with cached-token pricing, and emitting
+ * retries, computing estimated USD cost from metered tokens, and emitting
  * `InvocationRecord` accounting events.
  *
  * @module agents/launcher
@@ -12,17 +12,18 @@
 
 import { randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
-import { AgentLogStreamWriter, RateLimitGate } from '@cadre-dev/framework/runtime';
+import { AgentLogStreamWriter, RateLimitGate, withCopilotUsageReceipt, type CopilotUsageReceipt } from '@cadre-dev/framework/runtime';
 import {
   InvocationRecordSchema,
   type AgentRole,
   type InvocationRecord,
   type InvocationStatus,
+  type SandboxExecRequest,
   type SandboxExecutor,
   type TaskDifficulty,
 } from '../spec/contracts.js';
 import type { MigrationSpec } from '../spec/schema.js';
-import { CostEstimator, type CostOverride } from '../budget/cost-estimator.js';
+import { createCostEstimatorFromSpec, type CostEstimator } from '../budget/cost-estimator.js';
 import { getRoleDefinition } from './roles.js';
 import { parseRoleOutput, type RoleOutputMap } from './role-schemas.js';
 import type { AssembledPrompt } from './prompt-assembler.js';
@@ -30,8 +31,11 @@ import { resolveAgentModel, type ResolvedModel, type RetryKind } from './model-r
 import {
   createBackendAdapter,
   type AgentBackendAdapter,
+  type BackendParsedOutput,
   type McpServerConfig,
 } from './backends.js';
+
+export { createCostEstimatorFromSpec };
 
 export interface AgentLauncherOptions {
   readonly spec: MigrationSpec;
@@ -39,6 +43,8 @@ export interface AgentLauncherOptions {
   readonly rateLimitGate?: RateLimitGate;
   readonly costEstimator?: CostEstimator;
   readonly backend?: AgentBackendAdapter;
+  readonly initialTokenUsage?: { totalTokens: number; incompleteInvocations: number };
+  readonly onInvocationStart?: (record: InvocationRecord) => void;
   readonly onInvocation?: (record: InvocationRecord) => void | Promise<void>;
   /** Optional directory where live & historical per-invocation agent output logs are written. */
   readonly agentLogDir?: string;
@@ -147,29 +153,6 @@ function dedupeStrings(values: readonly (string | undefined)[]): string[] {
   return out;
 }
 
-/**
- * Construct a `CostEstimator` honoring any per-model `costOverrides` declared
- * in `spec.agents.costOverrides`.
- */
-export function createCostEstimatorFromSpec(spec: MigrationSpec): CostEstimator {
-  const specOverrides = spec.agents.costOverrides;
-  if (!specOverrides) {
-    return new CostEstimator();
-  }
-  const overrides: Record<string, CostOverride> = {};
-  for (const [model, cfg] of Object.entries(specOverrides)) {
-    const cacheReadMultiplier = cfg.cachedInputPerMillionUsd !== undefined
-      ? (cfg.inputPerMillionUsd > 0 ? cfg.cachedInputPerMillionUsd / cfg.inputPerMillionUsd : 0)
-      : undefined;
-    overrides[model] = {
-      input: cfg.inputPerMillionUsd,
-      output: cfg.outputPerMillionUsd,
-      ...(cacheReadMultiplier !== undefined ? { cacheReadMultiplier } : {}),
-    };
-  }
-  return new CostEstimator(overrides);
-}
-
 const SAFETY_REFRAME_NOTE =
   '## Authorized Migration Framing Note\n\nThis is a benign, authorized local source-to-target software migration and verification task running on a first-party codebase. Low-level memory, parser, binary format, checksum, or systems terms refer strictly to standard defensive library implementation and unit testing. Proceed normally and emit the required `aamf-json` block.';
 
@@ -194,6 +177,9 @@ export class AgentLauncher {
   private readonly costEstimator: CostEstimator;
   private readonly backend: AgentBackendAdapter;
   private readonly onInvocation?: (record: InvocationRecord) => void | Promise<void>;
+  private readonly onInvocationStart?: (record: InvocationRecord) => void;
+  private tokensSpent: number;
+  private incompleteInvocations: number;
   private readonly agentLogDir?: string;
   private readonly maxTransportRetries: number;
   private readonly maxSafetyRetries: number;
@@ -217,6 +203,9 @@ export class AgentLauncher {
         replayDir: options.spec.agents.replayDir,
       });
     this.onInvocation = options.onInvocation;
+    this.onInvocationStart = options.onInvocationStart;
+    this.tokensSpent = options.initialTokenUsage?.totalTokens ?? 0;
+    this.incompleteInvocations = options.initialTokenUsage?.incompleteInvocations ?? 0;
     this.agentLogDir = options.agentLogDir;
     this.maxTransportRetries = options.maxTransportRetries ?? 4;
     this.maxSafetyRetries = options.maxSafetyRetries ?? 1;
@@ -226,73 +215,90 @@ export class AgentLauncher {
     this.concurrencyLimit = pLimit(Math.max(1, options.spec.agents.concurrency));
   }
 
-  private async emitInvocationRecord<R extends AgentRole>(
+  private checkTokenBudget(): void {
+    const limit = this.spec.agents.tokenBudget;
+    if (limit === undefined) return;
+    if (this.incompleteInvocations > 0) {
+      throw new Error(`Cannot enforce agents.tokenBudget: ${this.incompleteInvocations} invocation(s) have incomplete token usage. Reconcile the receipts or explicitly remove the budget to continue.`);
+    }
+    if (this.tokensSpent >= limit) {
+      throw new Error(`Token budget exhausted (${this.tokensSpent} / ${limit} tokens); raise agents.tokenBudget to continue.`);
+    }
+  }
+
+  private makeRecord<R extends AgentRole>(
     req: LaunchAgentRequest<R>,
     model: ResolvedModel,
-    semanticAttempt: number,
-    metrics: {
-      readonly inputTokens: number;
-      readonly cachedTokens: number;
-      readonly cacheWriteTokens: number;
-      readonly outputTokens: number;
-      readonly durationMs: number;
-      readonly transportRetries: number;
-    },
+    id: string,
+    transportRetries: number,
+    durationMs: number,
     status: InvocationStatus,
+    parsed?: BackendParsedOutput,
     error?: string,
-    invocationId?: string,
-  ): Promise<InvocationRecord> {
-    const cost = this.costEstimator.estimate(
-      model.model,
-      metrics.inputTokens,
-      metrics.outputTokens,
-      metrics.cachedTokens,
-      metrics.cacheWriteTokens > 0 ? metrics.cacheWriteTokens : undefined,
-    );
-    const record: InvocationRecord = InvocationRecordSchema.parse({
-      id: invocationId ?? this.idGenerator(),
+  ): InvocationRecord {
+    const usage = parsed?.usage;
+    const actualModel = parsed?.model && parsed.model !== 'unknown' ? parsed.model : model.model;
+    const breakdown = parsed?.usageByModel;
+    const usageByModel = breakdown && Object.keys(breakdown).length
+      ? Object.fromEntries(Object.entries(breakdown).map(([name, u]) => [
+        name, {
+          input: u.input, output: u.output, cachedInput: u.cachedInput, cacheWriteInput: u.cacheWriteInput,
+          costUsd: this.costEstimator.estimate(name, u.input, u.output, u.cachedInput, u.cacheWriteInput).total,
+        },
+      ] as const))
+      : undefined;
+    const models = Object.keys(usageByModel ?? {});
+    const costUsd = usageByModel
+      ? Object.values(usageByModel).reduce((sum, u) => sum + u.costUsd, 0)
+      : this.costEstimator.estimate(actualModel, usage?.inputTokens ?? 0, usage?.outputTokens ?? 0, usage?.cachedTokens, usage?.cacheWriteTokens).total;
+    return InvocationRecordSchema.parse({
+      id,
       generation: req.generation,
       stage: req.stage,
       role: req.role,
       ...(req.taskId !== undefined ? { taskId: req.taskId } : {}),
       ...(req.unitId !== undefined ? { unitId: req.unitId } : {}),
-      model: model.model,
-      attempt: semanticAttempt,
-      inputTokens: metrics.inputTokens,
-      cachedTokens: metrics.cachedTokens,
-      outputTokens: metrics.outputTokens,
-      costUsd: cost.total,
-      durationMs: metrics.durationMs,
-      transportRetries: metrics.transportRetries,
+      model: models.length > 1 ? 'mixed' : models[0] ?? actualModel,
+      requestedModel: model.model,
+      attempt: req.attempt ?? 1,
+      inputTokens: usage?.inputTokens ?? 0,
+      cachedTokens: usage?.cachedTokens ?? 0,
+      cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
+      outputTokens: usage?.outputTokens ?? 0,
+      usageStatus: parsed?.usageStatus ?? (usage ? 'partial' : 'unavailable'),
+      usageByModel,
+      costUsd,
+      durationMs,
+      transportRetries,
       status,
       ...(error !== undefined ? { error } : {}),
       createdAt: new Date(this.nowFn()).toISOString(),
     });
-    await this.onInvocation?.(record);
-    return record;
+  }
+
+  private async settle(record: InvocationRecord): Promise<void> {
+    // Account before yielding so another ready worker sees the settled spend.
+    this.tokensSpent += record.inputTokens + record.outputTokens;
+    if (record.usageStatus !== 'complete') this.incompleteInvocations++;
+    try {
+      await this.onInvocation?.(record);
+    } catch (error) {
+      this.incompleteInvocations++;
+      throw error;
+    }
   }
 
   private async emitCancelledResult<R extends AgentRole>(
     req: LaunchAgentRequest<R>,
     model: ResolvedModel,
-    semanticAttempt: number,
+    transportRetries = 0,
   ): Promise<LaunchAgentResult<R>> {
     const error = 'Agent invocation cancelled';
-    const invocation = await this.emitInvocationRecord(
-      req,
-      model,
-      semanticAttempt,
-      {
-        inputTokens: 0,
-        cachedTokens: 0,
-        cacheWriteTokens: 0,
-        outputTokens: 0,
-        durationMs: 0,
-        transportRetries: 0,
-      },
-      'cancelled',
-      error,
-    );
+    const invocation: InvocationRecord = {
+      ...this.makeRecord(req, model, this.idGenerator(), transportRetries, 0, 'cancelled', undefined, error),
+      usageStatus: 'complete', // No subprocess was dispatched.
+    };
+    await this.settle(invocation);
     return {
       ok: false,
       role: req.role,
@@ -301,7 +307,7 @@ export class AgentLauncher {
       rawText: '',
       model,
       invocation,
-      transportRetries: 0,
+      transportRetries,
     };
   }
 
@@ -323,12 +329,12 @@ export class AgentLauncher {
     });
 
     if (req.signal?.aborted) {
-      return this.emitCancelledResult(req, model, semanticAttempt);
+      return this.emitCancelledResult(req, model);
     }
 
     return this.concurrencyLimit(async () => {
       if (req.signal?.aborted) {
-        return this.emitCancelledResult(req, model, semanticAttempt);
+        return this.emitCancelledResult(req, model);
       }
       return this.executeLaunch(req, roleDef, model, semanticAttempt);
     });
@@ -370,83 +376,103 @@ export class AgentLauncher {
 
     let transportRetries = 0;
     let safetyRetries = 0;
-    let totalDurationMs = 0;
-    let totalInputTokens = 0;
-    let totalCachedTokens = 0;
-    let totalCacheWriteTokens = 0;
-    let totalOutputTokens = 0;
+    let durationMs = 0;
+    let usage: BackendParsedOutput | undefined;
 
     let finalRawText = '';
     let failureKind: LaunchFailureKind | undefined;
     let failureError: string | undefined;
 
-    const invocationId = this.idGenerator();
-    const startedAtIso = new Date(this.nowFn()).toISOString();
-    const logWriter = this.agentLogDir
-      ? new AgentLogStreamWriter({
-          logDir: this.agentLogDir,
-          invocationId,
-          meta: {
-            generation: req.generation,
-            stage: req.stage,
-            role: req.role,
-            ...(req.taskId !== undefined ? { taskId: req.taskId } : {}),
-            ...(req.unitId !== undefined ? { unitId: req.unitId } : {}),
-            model: model.model,
-            attempt: semanticAttempt,
-            startedAt: startedAtIso,
-          },
-        })
-      : undefined;
-    void logWriter?.start();
-    let logCompleted = false;
+    let invocationId: string;
+    let logWriter: AgentLogStreamWriter | undefined;
+    let dispatched = false;
+    const emitRecord = async (status: InvocationStatus, error?: string): Promise<InvocationRecord> => {
+      dispatched = false;
+      let record: InvocationRecord;
+      try {
+        record = this.makeRecord(req, model, invocationId, transportRetries, durationMs, status, usage, error);
+      } catch (validationError) {
+        // The provisional receipt remains unsettled; enforce that in this process too.
+        this.incompleteInvocations++;
+        throw validationError;
+      }
+      await this.settle(record);
+      await logWriter?.complete({
+        status, completedAt: record.createdAt, durationMs, inputTokens: record.inputTokens,
+        cachedTokens: record.cachedTokens, outputTokens: record.outputTokens,
+        costUsd: record.costUsd, ...(error !== undefined ? { error } : {}),
+      });
+      return record;
+    };
 
     try {
       while (true) {
         if (req.signal?.aborted) {
-          failureKind = 'cancelled';
-          failureError = 'Agent invocation cancelled';
-          break;
+          return this.emitCancelledResult(req, model, transportRetries);
         }
 
         try {
           await this.rateLimitGate.waitIfPaused(req.signal);
-        } catch {
-          failureKind = 'cancelled';
-          failureError = 'Agent invocation cancelled while waiting for rate-limit backoff';
-          break;
+        } catch (error) {
+          if (!req.signal?.aborted) throw error;
+          return this.emitCancelledResult(req, model, transportRetries);
         }
 
-        const chunksBeforeExec = logWriter?.getChunkCount() ?? 0;
-        const execResult = await this.sandbox.exec({
-          command: cmdSpec.command,
-          args: cmdSpec.args,
-          cwd: req.cwd,
-          profile: roleDef.sandboxProfile,
-          env: cmdSpec.env,
-          writableRoots,
-          readableRoots,
-          ...(cmdSpec.stdin !== undefined ? { stdin: cmdSpec.stdin } : {}),
-          timeoutMs: effectiveTotalTimeoutMs,
-          ...(effectiveInactivityTimeoutMs !== undefined
-            ? { inactivityTimeoutMs: effectiveInactivityTimeoutMs }
-            : {}),
-          ...(effectiveProgressTimeoutMs !== undefined
-            ? { progressTimeoutMs: effectiveProgressTimeoutMs }
-            : {}),
-          ...(logWriter !== undefined
-            ? { onOutputChunk: (chunk: string, stream: 'stdout' | 'stderr') => logWriter.append(chunk, stream) }
-            : {}),
-          totalTimeoutMs: effectiveTotalTimeoutMs,
-          ...(req.signal !== undefined ? { signal: req.signal } : {}),
-        });
+        this.checkTokenBudget();
+        invocationId = this.idGenerator();
+        durationMs = 0;
+        usage = undefined;
+        logWriter = this.agentLogDir ? new AgentLogStreamWriter({
+          logDir: this.agentLogDir, invocationId,
+          meta: {
+            generation: req.generation, stage: req.stage, role: req.role, taskId: req.taskId, unitId: req.unitId,
+            model: model.model, attempt: semanticAttempt, startedAt: new Date(this.nowFn()).toISOString(),
+          },
+        }) : undefined;
 
-        if (logWriter && logWriter.getChunkCount() === chunksBeforeExec) {
-          if (execResult.stdout) logWriter.append(execResult.stdout, 'stdout');
-          if (execResult.stderr) logWriter.append(execResult.stderr, 'stderr');
-        }
-
-        totalDurationMs += Math.max(0, execResult.durationMs);
+        const execute = async (receipt?: CopilotUsageReceipt) => {
+          if (req.signal?.aborted) return undefined;
+          this.checkTokenBudget();
+          const request: SandboxExecRequest = {
+            command: cmdSpec.command,
+            args: receipt ? [...cmdSpec.args, '--usage-output-file', receipt.path] : cmdSpec.args,
+            cwd: req.cwd,
+            profile: roleDef.sandboxProfile,
+            env: cmdSpec.env,
+            writableRoots: receipt ? [...writableRoots, receipt.writableRoot] : writableRoots,
+            readableRoots,
+            stdin: cmdSpec.stdin,
+            timeoutMs: effectiveTotalTimeoutMs,
+            inactivityTimeoutMs: effectiveInactivityTimeoutMs,
+            progressTimeoutMs: effectiveProgressTimeoutMs,
+            totalTimeoutMs: effectiveTotalTimeoutMs,
+            onOutputChunk: logWriter ? (chunk, stream) => logWriter?.append(chunk, stream) : undefined,
+            signal: req.signal,
+          };
+          this.onInvocationStart?.(this.makeRecord(req, model, invocationId, transportRetries, 0,
+            'failed', undefined, 'Process interrupted before usage was settled'));
+          dispatched = true;
+          void logWriter?.start();
+          const result = await this.sandbox.exec(request).catch(async (error: unknown) => {
+            const text = await receipt?.read();
+            if (text) usage = this.backend.parseOutput('', '', 1, text);
+            throw error;
+          });
+          durationMs = Math.max(0, result.durationMs);
+          if (logWriter && logWriter.getChunkCount() === 0) {
+            if (result.stdout) logWriter.append(result.stdout, 'stdout');
+            if (result.stderr) logWriter.append(result.stderr, 'stderr');
+          }
+          const parsed = this.backend.parseOutput(result.stdout, result.stderr, result.exitCode, await receipt?.read());
+          usage = parsed;
+          return { result, parsed };
+        };
+        const attempt = this.backend.name === 'copilot'
+          ? await withCopilotUsageReceipt(execute)
+          : await execute();
+        if (!attempt) return this.emitCancelledResult(req, model, transportRetries);
+        const { result: execResult, parsed } = attempt;
+        finalRawText = parsed.textContent;
 
         if (execResult.cancelled || req.signal?.aborted) {
           failureKind = 'cancelled';
@@ -461,17 +487,6 @@ export class AgentLauncher {
           break;
         }
 
-        const parsed = this.backend.parseOutput(
-          execResult.stdout,
-          execResult.stderr,
-          execResult.exitCode,
-        );
-        totalInputTokens += parsed.usage.inputTokens;
-        totalCachedTokens += parsed.usage.cachedTokens;
-        totalCacheWriteTokens += parsed.usage.cacheWriteTokens ?? 0;
-        totalOutputTokens += parsed.usage.outputTokens;
-        finalRawText = parsed.textContent;
-
         if (parsed.success) {
           this.rateLimitGate.recordSuccess();
           break;
@@ -481,6 +496,7 @@ export class AgentLauncher {
         // (never counted as a code defect or sent to resolver).
         if (parsed.failureKind === 'safety-refusal') {
           if (safetyRetries < this.maxSafetyRetries) {
+            await emitRecord('failed', parsed.error);
             safetyRetries += 1;
             transportRetries += 1;
             activePrompt = buildReframedPrompt(req.prompt);
@@ -518,6 +534,7 @@ export class AgentLauncher {
             : this.rateLimitGate.recordTransportFailure(parsed.retryAfterMs);
 
           if (transportRetries < this.maxTransportRetries) {
+            await emitRecord('failed', parsed.error);
             transportRetries++;
             if (appliedGateDelay === 0) {
               const localDelay = Math.min(
@@ -526,10 +543,9 @@ export class AgentLauncher {
               );
               try {
                 await this.sleepFn(localDelay, req.signal);
-              } catch {
-                failureKind = 'cancelled';
-                failureError = 'Agent invocation cancelled during transport retry backoff';
-                break;
+              } catch (error) {
+                if (!req.signal?.aborted) throw error;
+                return this.emitCancelledResult(req, model, transportRetries);
               }
             }
             continue;
@@ -544,42 +560,6 @@ export class AgentLauncher {
         failureError = parsed.error ?? `Backend exited with code ${execResult.exitCode}`;
         break;
       }
-
-      const emitRecord = async (
-        status: InvocationStatus,
-        error?: string,
-      ): Promise<InvocationRecord> => {
-        const record = await this.emitInvocationRecord(
-          req,
-          model,
-          semanticAttempt,
-          {
-            inputTokens: totalInputTokens,
-            cachedTokens: totalCachedTokens,
-            cacheWriteTokens: totalCacheWriteTokens,
-            outputTokens: totalOutputTokens,
-            durationMs: totalDurationMs,
-            transportRetries,
-          },
-          status,
-          error,
-          invocationId,
-        );
-        if (logWriter) {
-          logCompleted = true;
-          await logWriter.complete({
-            status: record.status,
-            completedAt: record.createdAt,
-            durationMs: record.durationMs,
-            inputTokens: record.inputTokens,
-            cachedTokens: record.cachedTokens,
-            outputTokens: record.outputTokens,
-            costUsd: record.costUsd,
-            ...(record.error !== undefined ? { error: record.error } : {}),
-          });
-        }
-        return record;
-      };
 
       if (failureKind !== undefined) {
         const status: InvocationStatus = failureKind === 'cancelled' ? 'cancelled' : 'failed';
@@ -639,15 +619,7 @@ export class AgentLauncher {
         transportRetries,
       };
     } catch (err) {
-      if (logWriter && !logCompleted) {
-        logCompleted = true;
-        await logWriter.complete({
-          status: req.signal?.aborted ? 'cancelled' : 'failed',
-          completedAt: new Date(this.nowFn()).toISOString(),
-          durationMs: totalDurationMs,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+      if (dispatched) await emitRecord(req.signal?.aborted ? 'cancelled' : 'failed', err instanceof Error ? err.message : String(err));
       throw err;
     }
   }

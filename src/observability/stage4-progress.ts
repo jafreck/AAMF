@@ -517,6 +517,7 @@ export async function loadStage4Progress(
   let generation = 0;
   let gateStatuses: Stage4GateStatus[] = [];
   let invocations: Stage4InvocationSummary[] = [];
+  const pendingIds = new Set<string>();
   let openObligations: Stage4OpenObligationsSummary = { total: 0, byUnit: [], byKind: {} };
 
   try {
@@ -550,7 +551,7 @@ export async function loadStage4Progress(
 
     const invRows = db
       .prepare(
-        `SELECT id, role, attempt, model, duration_ms, cost_usd, status, error, created_at
+        `SELECT *
          FROM invocations
          WHERE generation = ?
            AND (stage = 4 OR CAST(stage AS TEXT) = 'stage4')
@@ -573,13 +574,14 @@ export async function loadStage4Progress(
 
     invocations = invRows.map((row) => {
       const id = asOptionalString(row['id']);
+      if (id && row['pending'] === 1) pendingIds.add(id);
       const model = asOptionalString(row['model']);
       const rawError = asOptionalString(row['error']);
       return {
         ...(id !== undefined ? { id } : {}),
         role: asString(row['role']) || 'resolver',
         attempt: Math.max(1, asNumber(row['attempt']) || 1),
-        status: mapInvocationStatus(asString(row['status'])),
+        status: row['pending'] === 1 ? 'unsettled' : mapInvocationStatus(asString(row['status'])),
         ...(model !== undefined ? { model } : {}),
         durationMs: Math.max(0, asNumber(row['duration_ms'])),
         costUsd: Math.max(0, asNumber(row['cost_usd'])),
@@ -615,7 +617,7 @@ export async function loadStage4Progress(
   let activeMeta: Stage4InvocationSummary | undefined;
   if (options.runStatus === 'running') {
     const completedIds = new Set(
-      invocations.map((inv) => inv.id).filter((id): id is string => id !== undefined),
+      invocations.map((inv) => inv.id).filter((id): id is string => id !== undefined && !pendingIds.has(id)),
     );
     let lockAcquiredAt: string | undefined;
     if (options.lockAcquiredAt !== undefined) {
@@ -632,6 +634,18 @@ export async function loadStage4Progress(
       latestGateAt,
       lockAcquiredAt,
     });
+    const lockMs = Date.parse(lockAcquiredAt ?? '');
+    const activePending = invocations.filter((inv) => inv.id && pendingIds.has(inv.id)
+      && (inv.id === activeMeta?.id || Date.parse(inv.createdAt) >= lockMs));
+    if (activePending.length > 0) {
+      const last = activePending.at(-1)!;
+      activeMeta ??= {
+        id: last.id, role: last.role, model: last.model, attempt: last.attempt,
+        status: 'running', startedAt: last.createdAt, createdAt: last.createdAt,
+      };
+      const activeIds = new Set(activePending.map((inv) => inv.id));
+      invocations = invocations.filter((inv) => !activeIds.has(inv.id));
+    }
   }
 
   const mutableRounds = groupGatesIntoRounds(gateStatuses);

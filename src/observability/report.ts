@@ -18,10 +18,11 @@ import type {
 } from '../spec/contracts.js';
 import type { GitWorkspaceRepo } from '../workspace/git-repo.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
-import type { CostBreakdown, RunLedger } from '../workspace/run-ledger.js';
+import type { CostBreakdown, RunLedger, UsageCoverage } from '../workspace/run-ledger.js';
 import type { ClosureReport, ObligationLedger } from '../verification/obligation-ledger.js';
 import { explainAssuranceLevel } from '../verification/oracle.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
+import { formatUsageCoverage } from './usage.js';
 
 export interface ReportGeneratorInput {
   readonly projectName: string;
@@ -57,10 +58,13 @@ export interface ObservabilityReport {
     readonly waivedObligations: readonly ObligationRecord[];
   };
   readonly cost: {
+    readonly costBasis: 'estimated';
+    readonly usageCoverage: UsageCoverage;
     readonly costUsd: number;
     readonly totalTokens: number;
     readonly inputTokens: number;
     readonly cachedTokens: number;
+    readonly cacheWriteTokens: number;
     readonly outputTokens: number;
     readonly cacheHitRate: number;
     readonly totalInvocations: number;
@@ -260,10 +264,13 @@ export class ReportGenerator {
         waivedObligations,
       },
       cost: {
+        costBasis: costSummary.costBasis,
+        usageCoverage: costSummary.usageCoverage,
         costUsd: round(costSummary.costUsd, 6),
         totalTokens,
         inputTokens: costSummary.inputTokens,
         cachedTokens: costSummary.cachedTokens,
+        cacheWriteTokens: costSummary.cacheWriteTokens,
         outputTokens: costSummary.outputTokens,
         cacheHitRate,
         totalInvocations: costSummary.invocations,
@@ -360,37 +367,29 @@ export class ReportGenerator {
     lines.push(
       '## Cost & Token Usage',
       '',
-      `- **Billed Cost**: $${report.cost.costUsd.toFixed(4)}`,
-      `- **Total Tokens**: ${report.cost.totalTokens} (${report.cost.inputTokens} input, ${report.cost.outputTokens} output)`,
-      `- **Cached Tokens**: ${report.cost.cachedTokens} (${cachePct}% prompt cache hit rate)`,
-      `- **Total Invocations**: ${report.cost.totalInvocations}`,
+      `- **Estimated Cost**: $${report.cost.costUsd.toFixed(4)}`,
+      `- **Recorded Tokens**: ${report.cost.totalTokens} (${report.cost.inputTokens} input, ${report.cost.outputTokens} output)`,
+      `- **Cache Reads / Writes**: ${report.cost.cachedTokens} / ${report.cost.cacheWriteTokens} (${cachePct}% prompt cache hit rate)`,
+      `- **Usage Coverage**: ${report.cost.totalInvocations} invocations (${formatUsageCoverage(report.cost.usageCoverage)})`,
       '',
     );
 
-    const roleEntries = Object.entries(report.cost.byRole).sort(([a], [b]) => a.localeCompare(b));
-    if (roleEntries.length > 0) {
+    const breakdowns = [
+      ['Role', Object.entries(report.cost.byRole).sort(([a], [b]) => a.localeCompare(b))],
+      ['Stage', Object.entries(report.cost.byStage).sort(([a], [b]) => Number(a) - Number(b))],
+      ['Model', Object.entries(report.cost.byModel).sort(([a], [b]) => a.localeCompare(b))],
+    ] as const;
+    for (const [label, entries] of breakdowns) {
+      if (entries.length === 0) continue;
       lines.push(
-        '### Invocations by Role',
+        `### Invocations by ${label}`,
         '',
-        '| Role | Invocations | Input | Cached | Output | Cost (USD) |',
-        '|------|------------:|------:|-------:|-------:|-----------:|',
+        `| ${label} | Invocations | Input | Cache Reads | Cache Writes | Output | Estimated USD |`,
+        '|------|------------:|------:|------------:|-------------:|-------:|--------------:|',
       );
-      for (const [role, b] of roleEntries) {
-        lines.push(`| \`${role}\` | ${b.invocations} | ${b.inputTokens} | ${b.cachedTokens} | ${b.outputTokens} | $${b.costUsd.toFixed(4)} |`);
-      }
-      lines.push('');
-    }
-
-    const stageEntries = Object.entries(report.cost.byStage).sort(([a], [b]) => Number(a) - Number(b));
-    if (stageEntries.length > 0) {
-      lines.push(
-        '### Invocations by Stage',
-        '',
-        '| Stage | Invocations | Input | Cached | Output | Cost (USD) |',
-        '|------:|------------:|------:|-------:|-------:|-----------:|',
-      );
-      for (const [stage, b] of stageEntries) {
-        lines.push(`| Stage ${stage} | ${b.invocations} | ${b.inputTokens} | ${b.cachedTokens} | ${b.outputTokens} | $${b.costUsd.toFixed(4)} |`);
+      for (const [key, b] of entries) {
+        const name = label === 'Stage' ? `Stage ${key}` : `\`${key}\``;
+        lines.push(`| ${name} | ${b.invocations} | ${b.inputTokens} | ${b.cachedTokens} | ${b.cacheWriteTokens} | ${b.outputTokens} | $${b.costUsd.toFixed(4)} |`);
       }
       lines.push('');
     }

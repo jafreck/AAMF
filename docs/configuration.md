@@ -106,7 +106,7 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
       "tier": "frontier",
       "onAttempt": 2
     },
-    "budgetUsd": 150
+    "tokenBudget": 2000000
   },
   "pipeline": {
     "stateDir": ".aamf",
@@ -125,10 +125,20 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `policy` | `style` (`native-rewrite` \| `idiomatic-redesign` \| `safe-bindings` \| `incremental-strangler` \| `framework-upgrade`), `ffi` (`forbid` \| `allow-internal` \| `allow`), `apiCompatibility` (`idiomatic` \| `strict` \| `contract-defined`), `prohibitedDependencies`, `allowedDependencies`, `allowExternalDependencies` (`true`), `nonFunctionalRequirements`, `waivers`, `strictDeadCodeLint` (`true`) |
 | `verification` | `auditMode` (`risk-gated` \| `every-task`), `sampleRate` (`0.15`), `maxTaskRetries` (`3`), `maxUnitRetries` (`2`), `maxAuditRounds` (`2`), `maxFinalRetries` (`3`), `maxStage4Rounds` (`15`, or `1 + maxFinalRetries` when `maxFinalRetries` is explicitly set), optional `maxApiEvolutionsPerUnit`, `offlineVerify` (`false`), `commandTimeoutMs` (`300000`) |
 | `oracle` | Optional `captureCommand`, `verifyCommand`, `differentialCommand`, `unitCommand`, `sliceCommands` (per-unit progressive slices), `policyCommand`, `synthesize` (`false`), `timeoutMs` |
-| `agents` | `runtime` (`copilot` \| `claude-code` \| `replay`), `cliCommand`, `concurrency` (`4`), `timeoutMs` (`600000`), optional `inactivityTimeoutMs` / `progressTimeoutMs` / `totalBudgetTimeoutMs`, `tiers.{fast,balanced,frontier}`, `byRole`, `retryEscalation`, `costOverrides`, `budgetUsd`, `replayDir` |
+| `agents` | `runtime` (`copilot` \| `claude-code` \| `replay`), `cliCommand`, `concurrency` (`4`), `timeoutMs` (`600000`), optional `inactivityTimeoutMs` / `progressTimeoutMs` / `totalBudgetTimeoutMs`, `tiers.{fast,balanced,frontier}`, `byRole`, `retryEscalation`, `costOverrides`, `tokenBudget`, `replayDir` |
 | `pipeline` | `stateDir` (`".aamf"`), `maxLinesPerTask` (`1500`), `coalesceSmallTasks` (`true`), `wideUnit.{minParallelWidth: 3, minEstimatedLines: 10000}`, `polish.enabled` (`false`), `confinement.enabled` (`true`) |
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
+
+### Token budget and USD estimates
+
+`agents.tokenBudget` is an optional positive integer. Before admitting each new agent call or retry, AAMF checks tokens already consumed across attempts. Once consumption **reaches or exceeds** the limit, no new attempt starts. This is not a reservation or cancellation mechanism: calls already in flight may finish and take consumption above the limit.
+
+An enabled cap also blocks new calls and retries when any attempt has unmetered or only partially metered usage. Historical records without a metering status are incomplete, even if they contain token counts or a dollar amount. Omit `tokenBudget` to run without this admission check. The obsolete `agents.budgetUsd` key is rejected; choose a token limit explicitly rather than converting dollars.
+
+USD is an estimate derived from tokens, not a provider invoice or a budget. In `agents.costOverrides`, each model has `inputPerMillionUsd` (fresh input) and `outputPerMillionUsd`. Optional `cachedInputPerMillionUsd` (cache reads) and `cacheWritePerMillionUsd` (cache writes) are separate, absolute prices per million tokens, including when fresh input is free. If omitted, cache reads use 10% of the fresh rate; cache writes use 125% for listed Claude models and 100% otherwise. Cache reads and writes are part of input, not additional fresh tokens.
+
+An unrecognized model uses the `default` rates ($5 fresh input / $15 output per million unless overridden). Set an override for the observed model ID to use a different estimate. Changing prices does not change token-budget consumption or reprice existing ledger entries.
 
 ---
 

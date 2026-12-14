@@ -18,11 +18,12 @@ import type {
   TaskDifficulty,
 } from '../spec/contracts.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
-import type { RunLedger } from '../workspace/run-ledger.js';
+import { emptyUsageCoverage, type RunLedger, type UsageCoverage } from '../workspace/run-ledger.js';
 import { atomicWrite, ensureDir, fileExists, writeJson } from '../util/fs.js';
 import { formatCostUsd } from './node-inspector.js';
 import { reconcileStage4Snapshot } from './stage4-progress.js';
 import { renderMigrationVisualizerHtml } from './visualizer-html.js';
+import { formatUsageCoverage } from './usage.js';
 
 export type ProgressLedgerSource = Pick<
   RunLedger,
@@ -105,7 +106,7 @@ export interface Stage4InvocationSummary {
   readonly id?: string;
   readonly role: string;
   readonly attempt: number;
-  readonly status: 'running' | 'ok' | 'failed' | 'cancelled';
+  readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled';
   readonly model?: string;
   readonly durationMs?: number;
   readonly costUsd?: number;
@@ -178,6 +179,9 @@ export interface ProgressSnapshot {
   readonly invocations: number;
   readonly inputTokens: number;
   readonly cachedTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly usageCoverage: UsageCoverage;
+  readonly costBasis: 'estimated';
   readonly outputTokens: number;
   readonly cacheHitRate: number;
   readonly costUsd: number;
@@ -242,6 +246,8 @@ export class ProgressReporter {
   private invocations = 0;
   private inputTokens = 0;
   private cachedTokens = 0;
+  private cacheWriteTokens = 0;
+  private usageCoverage = emptyUsageCoverage();
   private outputTokens = 0;
   private costUsd = 0;
 
@@ -296,6 +302,8 @@ export class ProgressReporter {
     this.invocations = cost.invocations;
     this.inputTokens = cost.inputTokens;
     this.cachedTokens = cost.cachedTokens;
+    this.cacheWriteTokens = cost.cacheWriteTokens;
+    this.usageCoverage = { ...cost.usageCoverage };
     this.outputTokens = cost.outputTokens;
     this.costUsd = cost.costUsd;
 
@@ -599,10 +607,13 @@ export class ProgressReporter {
     this.emit();
   }
 
-  recordInvocation(record: Pick<InvocationRecord, 'inputTokens' | 'cachedTokens' | 'outputTokens' | 'costUsd'>): void {
+  recordInvocation(record: Pick<InvocationRecord,
+    'inputTokens' | 'cachedTokens' | 'cacheWriteTokens' | 'outputTokens' | 'costUsd' | 'usageStatus'>): void {
     this.invocations += 1;
     this.inputTokens += record.inputTokens;
     this.cachedTokens += record.cachedTokens;
+    this.cacheWriteTokens += record.cacheWriteTokens ?? 0;
+    this.usageCoverage[record.usageStatus ?? 'unknown']++;
     this.outputTokens += record.outputTokens;
     this.costUsd += record.costUsd;
     this.emit();
@@ -691,6 +702,9 @@ export class ProgressReporter {
       invocations: this.invocations,
       inputTokens: this.inputTokens,
       cachedTokens: this.cachedTokens,
+      cacheWriteTokens: this.cacheWriteTokens,
+      usageCoverage: { ...this.usageCoverage },
+      costBasis: 'estimated',
       outputTokens: this.outputTokens,
       cacheHitRate,
       costUsd: round(this.costUsd, 6),
@@ -709,7 +723,8 @@ export class ProgressReporter {
     const cachePct = (s.cacheHitRate * 100).toFixed(1);
     const lines = [
       `[${s.projectName}] ${s.stageLabel} | Units: ${s.unitsCertified}/${s.unitsTotal} | Tasks: ${s.tasksCompleted}/${s.tasksTotal} (${pct}%)`,
-      `Active workers: ${s.activeWorkers} | Cost: ${formatCostUsd(s.costUsd)} | Cache hit: ${cachePct}% | Merge wait: ${s.mergeQueueWaitMs}ms (rebases: ${s.rebaseRetries})`,
+      `Active workers: ${s.activeWorkers} | Estimated cost: ${formatCostUsd(s.costUsd)} | Cache hit: ${cachePct}% (${s.cacheWriteTokens} cache writes) | Merge wait: ${s.mergeQueueWaitMs}ms (rebases: ${s.rebaseRetries})`,
+      `Usage coverage: ${formatUsageCoverage(s.usageCoverage)}`,
     ];
     if (s.safePoints.length > 0) {
       lines.push(`Safe points: ${s.safePoints.map((sp) => sp.name).join(', ')}`);
@@ -734,8 +749,9 @@ export class ProgressReporter {
       `- **Units Certified**: ${s.unitsCertified} / ${s.unitsTotal}`,
       `- **Tasks Integrated**: ${s.tasksCompleted} / ${s.tasksTotal} (running: ${s.tasksRunning}, failed: ${s.tasksFailed})`,
       `- **Effective Parallel Width**: ${s.effectiveParallelWidth} (serialization ratio: ${s.serializationRatio})`,
-      `- **Billed Cost**: ${formatCostUsd(s.costUsd)} (${s.invocations} invocations)`,
-      `- **Tokens**: ${s.inputTokens} input (${s.cachedTokens} cached, ${cachePct}% cache hit), ${s.outputTokens} output`,
+      `- **Estimated Cost**: ${formatCostUsd(s.costUsd)} (${s.invocations} invocations)`,
+      `- **Recorded Tokens**: ${s.inputTokens} input (${s.cachedTokens} cache reads, ${s.cacheWriteTokens} cache writes, ${cachePct}% cache hit), ${s.outputTokens} output`,
+      `- **Usage Coverage**: ${formatUsageCoverage(s.usageCoverage)}`,
       `- **Merge Queue**: wait ${s.mergeQueueWaitMs}ms, rebases ${s.rebaseRetries}, discarded ${s.discardedCandidates}`,
       '',
     ];

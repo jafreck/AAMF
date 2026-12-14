@@ -24,7 +24,7 @@ import {
 import { join, resolve } from 'node:path';
 import type { FrozenPlan } from '../spec/contracts.js';
 import { fileExists, readJson } from '../util/fs.js';
-import { RunLedger, type FlowSnapshotRow, type RunMetaRow } from '../workspace/run-ledger.js';
+import { emptyUsageCoverage, RunLedger, type FlowSnapshotRow, type RunMetaRow } from '../workspace/run-ledger.js';
 import {
   inspectRunLock,
   type InspectRunLockOptions,
@@ -114,6 +114,9 @@ export function createWaitingSnapshot(
     invocations: 0,
     inputTokens: 0,
     cachedTokens: 0,
+    cacheWriteTokens: 0,
+    usageCoverage: emptyUsageCoverage(),
+    costBasis: 'estimated',
     outputTokens: 0,
     cacheHitRate: 0,
     costUsd: 0,
@@ -211,6 +214,9 @@ export function normalizeSnapshotWithPlan(
 
   return {
     ...raw,
+    costBasis: 'estimated',
+    cacheWriteTokens: raw.cacheWriteTokens ?? 0,
+    usageCoverage: raw.usageCoverage ?? { ...emptyUsageCoverage(), unknown: raw.invocations },
     unitsProvisional,
     units,
     tasks,
@@ -532,6 +538,9 @@ function synthesizeSnapshotFromLedger(
         invocations: cost.invocations,
         inputTokens: cost.inputTokens,
         cachedTokens: cost.cachedTokens,
+        cacheWriteTokens: cost.cacheWriteTokens,
+        usageCoverage: cost.usageCoverage,
+        costBasis: 'estimated',
         outputTokens: cost.outputTokens,
         cacheHitRate,
         costUsd: Math.round(cost.costUsd * 1_000_000) / 1_000_000,
@@ -619,15 +628,15 @@ function enrichSnapshotFromLedger(
     });
 
     const cost = ledger.getCostSummary();
-    const useLedgerCost = cost.invocations > snapshot.invocations || cost.costUsd > snapshot.costUsd;
-    const invocations = useLedgerCost ? cost.invocations : snapshot.invocations;
-    const inputTokens = useLedgerCost ? cost.inputTokens : snapshot.inputTokens;
-    const cachedTokens = useLedgerCost ? cost.cachedTokens : snapshot.cachedTokens;
-    const outputTokens = useLedgerCost ? cost.outputTokens : snapshot.outputTokens;
-    const costUsd = useLedgerCost
+    const useLedgerUsage = meta?.runId === snapshot.runId;
+    const invocations = useLedgerUsage ? cost.invocations : snapshot.invocations;
+    const inputTokens = useLedgerUsage ? cost.inputTokens : snapshot.inputTokens;
+    const cachedTokens = useLedgerUsage ? cost.cachedTokens : snapshot.cachedTokens;
+    const outputTokens = useLedgerUsage ? cost.outputTokens : snapshot.outputTokens;
+    const costUsd = useLedgerUsage
       ? Math.round(cost.costUsd * 1_000_000) / 1_000_000
       : snapshot.costUsd;
-    const cacheHitRate = useLedgerCost
+    const cacheHitRate = useLedgerUsage
       ? inputTokens > 0
         ? Math.round((cachedTokens / inputTokens) * 10_000) / 10_000
         : 0
@@ -650,6 +659,8 @@ function enrichSnapshotFromLedger(
         invocations,
         inputTokens,
         cachedTokens,
+        cacheWriteTokens: useLedgerUsage ? cost.cacheWriteTokens : snapshot.cacheWriteTokens,
+        usageCoverage: useLedgerUsage ? cost.usageCoverage : snapshot.usageCoverage,
         outputTokens,
         cacheHitRate,
         costUsd,

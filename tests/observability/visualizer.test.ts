@@ -313,6 +313,9 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     await writeJson(join(planDir, 'plan', 'frozen-plan.json'), plan);
     const legacySnap = {
       ...createWaitingSnapshot('legacy-proj'),
+      invocations: 3,
+      usageCoverage: undefined,
+      cacheWriteTokens: undefined,
       unitsProvisional: undefined,
       units: [{ unitId: 'core', name: '', dependsOn: [], status: 'provisional', totalTasks: 1, completedTasks: 1 }],
       tasks: [{ taskId: 't2', unitId: 'app', name: '', dependsOn: [], status: 'pending' }],
@@ -322,6 +325,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(normalized.tasks[0]?.dependsOn).toEqual(['t1']);
     expect(normalized.units[0]?.targetPath).toBe('crates/core');
     expect(normalized.unitsProvisional).toBe(1);
+    expect(normalized.usageCoverage).toEqual({ complete: 0, partial: 0, unavailable: 0, unknown: 3 });
 
     // Fallback to SQLite RunLedger when progress.json does not exist yet
     const ledgerDir = await makeTempDir('ledger-fallback');
@@ -398,6 +402,8 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
         attempt: 1,
         inputTokens: 2000,
         cachedTokens: 1000,
+        cacheWriteTokens: 300,
+        usageStatus: 'partial',
         outputTokens: 400,
         costUsd: 0.02,
         durationMs: 1500,
@@ -426,6 +432,8 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       expect(fromLedger!.tasksRunning).toBe(1);
       expect(fromLedger!.unitsCertified).toBe(1);
       expect(fromLedger!.cacheHitRate).toBe(0.5);
+      expect(fromLedger!.cacheWriteTokens).toBe(300);
+      expect(fromLedger!.usageCoverage.partial).toBe(1);
       expect(fromLedger!.tasks.find((t) => t.taskId === 't2')?.dependsOn).toEqual(['t1']);
     } finally {
       await activeLock.release();
@@ -835,8 +843,9 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       unitsTotal: 2,
       unitsCertified: 1,
       unitsProvisional: 0,
-      invocations: 0,
-      costUsd: 0,
+      // Stale projections cannot override the matching ledger, even when larger.
+      invocations: 2,
+      costUsd: 5,
       units: [
         { unitId: 'core', name: 'Core Library', dependsOn: [], status: 'certified', totalTasks: 1, completedTasks: 1 },
         { unitId: 'app', name: 'App Binary', dependsOn: ['core'], status: 'in-progress', totalTasks: 1, completedTasks: 0 },

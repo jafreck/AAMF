@@ -9,5 +9,6 @@ export * from './node-inspector.js';
 export * from './progress.js';
 export * from './report.js';
 export * from './stage4-progress.js';
+export * from './usage.js';
 export * from './visualizer-html.js';
 export * from './visualizer-server.js';

@@ -19,10 +19,12 @@ import {
 } from '@cadre-dev/framework/runtime';
 import type { FrozenPlan, GateFinding } from '../spec/contracts.js';
 import { fileExists, readJson } from '../util/fs.js';
+import { decodeInvocationMetering, type InvocationMetering } from '../workspace/run-ledger.js';
+import { inspectRunLock } from '../workspace/run-lock.js';
 
 export { formatAgentOutputStream, formatAgentOutputStream as formatAgentOutputText };
 
-export interface NodeInvocationDetail {
+export interface NodeInvocationDetail extends InvocationMetering {
   readonly id: string;
   readonly role: string;
   readonly stage: string;
@@ -30,7 +32,7 @@ export interface NodeInvocationDetail {
   readonly unitId?: string;
   readonly model: string;
   readonly attempt: number;
-  readonly status: 'running' | 'ok' | 'failed' | 'cancelled';
+  readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled';
   readonly startedAt: string;
   readonly completedAt?: string;
   readonly durationMs?: number;
@@ -291,25 +293,9 @@ function queryLedgerDetails(
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    const invRows = (
-      mode === 'tasks'
-        ? db
-          .prepare(
-            `SELECT id, stage, role, task_id, unit_id, model, attempt,
-                    input_tokens, cached_tokens, output_tokens, cost_usd,
-                    duration_ms, status, error, created_at
-             FROM invocations WHERE task_id = ? ORDER BY created_at ASC`,
-          )
-          .all(nodeId)
-        : db
-          .prepare(
-            `SELECT id, stage, role, task_id, unit_id, model, attempt,
-                    input_tokens, cached_tokens, output_tokens, cost_usd,
-                    duration_ms, status, error, created_at
-             FROM invocations WHERE unit_id = ? ORDER BY created_at ASC`,
-          )
-          .all(nodeId)
-    ) as Record<string, unknown>[];
+    const scopeColumn = mode === 'tasks' ? 'task_id' : 'unit_id';
+    const invRows = db.prepare(`SELECT * FROM invocations WHERE ${scopeColumn} = ? ORDER BY created_at ASC`)
+      .all(nodeId);
 
     const invocations: NodeInvocationDetail[] = invRows.map((r) => {
       const taskId = asOptionalString(r['task_id']);
@@ -317,6 +303,7 @@ function queryLedgerDetails(
       const error = asOptionalString(r['error']);
       const createdAt = asString(r['created_at']);
       return {
+        ...decodeInvocationMetering(r),
         id: asString(r['id']),
         role: asString(r['role']),
         stage: `stage${Number(r['stage'] ?? 0)}`,
@@ -324,10 +311,9 @@ function queryLedgerDetails(
         ...(unitId !== undefined ? { unitId } : {}),
         model: asString(r['model']),
         attempt: Number(r['attempt'] ?? 1),
-        status: asString(r['status']) as NodeInvocationDetail['status'],
+        status: r['pending'] === 1 ? 'unsettled' : asString(r['status']) as NodeInvocationDetail['status'],
         startedAt: createdAt,
-        completedAt: createdAt,
-        durationMs: Number(r['duration_ms'] ?? 0),
+        ...(r['pending'] === 1 ? {} : { completedAt: createdAt, durationMs: Number(r['duration_ms'] ?? 0) }),
         inputTokens: Number(r['input_tokens'] ?? 0),
         cachedTokens: Number(r['cached_tokens'] ?? 0),
         outputTokens: Number(r['output_tokens'] ?? 0),
@@ -441,14 +427,23 @@ export async function loadNodeDetail(
 
   const logPathById = new Map<string, string>();
   const mergedById = new Map<string, NodeInvocationDetail>();
+  const lock = fromDb.invocations.some((inv) => inv.pending)
+    ? await inspectRunLock(join(resolvedDir, 'run.lock')) : undefined;
   for (const inv of fromDb.invocations) {
-    mergedById.set(inv.id, inv);
+    const live = inv.pending && lock?.state === 'active' && lock.metadata.acquiredAt
+      && Date.parse(inv.startedAt) >= Date.parse(lock.metadata.acquiredAt);
+    mergedById.set(inv.id, live ? { ...inv, status: 'running', error: undefined } : inv);
   }
 
   for (const { meta, logPath } of matchingMeta) {
     const hasLog = await fileExists(logPath);
     if (hasLog) logPathById.set(meta.id, logPath);
     const existing = mergedById.get(meta.id);
+    if (existing) {
+      // Dispatch metadata can retain the requested model and obsolete counters after settlement.
+      mergedById.set(meta.id, { ...existing, startedAt: meta.startedAt, hasLogFile: hasLog });
+      continue;
+    }
     mergedById.set(meta.id, {
       id: meta.id,
       role: meta.role,
@@ -457,15 +452,15 @@ export async function loadNodeDetail(
       ...(meta.unitId !== undefined ? { unitId: meta.unitId } : {}),
       model: meta.model,
       attempt: meta.attempt,
-      status: existing && existing.status !== 'running' ? existing.status : meta.status,
+      status: meta.status,
       startedAt: meta.startedAt,
-      ...(meta.completedAt ?? existing?.completedAt ? { completedAt: meta.completedAt ?? existing?.completedAt } : {}),
-      ...(meta.durationMs ?? existing?.durationMs !== undefined ? { durationMs: meta.durationMs ?? existing?.durationMs } : {}),
-      inputTokens: meta.inputTokens ?? existing?.inputTokens ?? 0,
-      cachedTokens: meta.cachedTokens ?? existing?.cachedTokens ?? 0,
-      outputTokens: meta.outputTokens ?? existing?.outputTokens ?? 0,
-      costUsd: meta.costUsd ?? existing?.costUsd ?? 0,
-      ...(meta.error ?? existing?.error ? { error: meta.error ?? existing?.error } : {}),
+      completedAt: meta.completedAt,
+      durationMs: meta.durationMs,
+      inputTokens: meta.inputTokens ?? 0,
+      cachedTokens: meta.cachedTokens ?? 0,
+      outputTokens: meta.outputTokens ?? 0,
+      costUsd: meta.costUsd ?? 0,
+      error: meta.error,
       hasLogFile: hasLog,
     });
   }

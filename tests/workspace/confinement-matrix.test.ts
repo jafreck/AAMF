@@ -14,15 +14,14 @@
  *      `.git` admin dir, `stateDir`/`run.db`, frozen `oracleBaselineDir`,
  *      sibling worker's worktree, worktree `.git` marker, and `offline-verify`
  *      network denial.
- *   3. Capability parity: read-only roles (`architect`, `auditor`) receive zero
- *      `writableRoots` across all 3 backends (cannot write even to `cwd` at OS
- *      kernel level) and receive matching CLI tool-denial flags.
+ *   3. Read-only roles cannot write to the project. Only Copilot receives a
+ *      private receipt directory, including for read-only roles.
  */
 
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ClaudeCodeBackendAdapter,
@@ -89,12 +88,16 @@ const argv = process.argv.slice(2);
 function emit(aamfObj) {
   const text = 'Done.\\n\\n\`\`\`aamf-json\\n' + JSON.stringify(aamfObj) + '\\n\`\`\`\\n';
   if (runtime === 'copilot') {
+    const receipt = argv[argv.indexOf('--usage-output-file') + 1];
+    fs.writeFileSync(receipt, JSON.stringify({
+      modelMetrics: { 'gpt-6.2-sol': { usage: { inputTokens: 1400, cacheReadTokens: 800, outputTokens: 75 } } },
+    }));
     const lines = [
-      JSON.stringify({ type: 'assistant.message', data: { content: text } }),
+      JSON.stringify({ type: 'assistant.message', data: { content: text, outputTokens: 75 } }),
       JSON.stringify({
         type: 'result',
         exitCode: 0,
-        usage: { inputTokens: 120, cachedInputTokens: 60, outputTokens: 40 },
+        usage: { premiumRequests: 1 },
       }),
     ];
     process.stdout.write(lines.join('\\n') + '\\n');
@@ -395,7 +398,9 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
         expect(posRes.ok, `${entry.runtime} implementer positive launch failed: ${posRes.ok ? '' : posRes.error}`).toBe(true);
         const lastPosCall = recording.calls.at(-1)!;
         expect(lastPosCall.profile).toBe('online-agent');
-        expect(lastPosCall.writableRoots).toEqual([worktreeA, cacheDirA]);
+        const receiptRoots = (call: SandboxExecRequest) => entry.runtime === 'copilot'
+          ? [dirname(call.args![call.args!.indexOf('--usage-output-file') + 1]!)] : [];
+        expect(lastPosCall.writableRoots).toEqual([worktreeA, cacheDirA, ...receiptRoots(lastPosCall)]);
 
         if (entry.runtime !== 'replay') {
           expect(await readFile(outFile, 'utf-8')).toContain('int answer(void)');
@@ -435,7 +440,7 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
           const roPrompt = await assembler.assemble({ role: roRole });
           const roEscapeFile = join(worktreeA, `ro-escape-${entry.runtime}-${roRole}.txt`);
 
-          // Even if caller mistakenly passes writableDirs, launcher MUST force writableRoots = []!
+          // Project writes remain denied even if the caller requests them.
           const roRes = await launcher.launch({
             role: roRole,
             stage: roRole === 'architect' ? 'stage1' : 'stage3',
@@ -453,11 +458,12 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
 
           expect(roRes.ok, `${entry.runtime}/${roRole} read-only launch failed: ${roRes.ok ? '' : roRes.error}`).toBe(true);
           const roCall = recording.calls.at(-1)!;
-          expect(roCall.writableRoots).toEqual([]);
+          expect(roCall.writableRoots).toEqual(receiptRoots(roCall));
           expect(await stat(roEscapeFile).then(() => true, () => false)).toBe(false);
 
           // Verify backend CLI flags also strip write/execute/delegation tools
           if (entry.runtime === 'copilot') {
+            expect(roRes.invocation).toMatchObject({ inputTokens: 1400, cachedTokens: 800, outputTokens: 75, usageStatus: 'complete' });
             expect(roCall.args).toContain('--deny-tool=write');
             expect(roCall.args).toContain('--deny-tool=shell');
             expect(roCall.args?.some((a) => a.startsWith('--excluded-tools=') && a.includes('task'))).toBe(true);

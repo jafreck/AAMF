@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ActiveRunLockError,
@@ -77,6 +78,106 @@ afterEach(async () => {
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
+  it('reads legacy ledgers without writing, then migrates without inventing token coverage', async () => {
+    const path = join(await makeTempDir('metering-migration'), 'run.db');
+    const old = new DatabaseSync(path);
+    try {
+      old.exec(`CREATE TABLE invocations (
+        id TEXT PRIMARY KEY, generation INTEGER, stage INTEGER, role TEXT, task_id TEXT,
+        unit_id TEXT, model TEXT, attempt INTEGER, input_tokens INTEGER, cached_tokens INTEGER,
+        output_tokens INTEGER, cost_usd REAL, duration_ms INTEGER, transport_retries INTEGER,
+        status TEXT, error TEXT, created_at TEXT);
+        INSERT INTO invocations VALUES (
+          'legacy', 0, 3, 'implementer', NULL, NULL, 'old-model', 1, 100, 80, 20, 1, 250, 0,
+          'ok', NULL, '2026-01-01');`);
+    } finally {
+      old.close();
+    }
+
+    for (const readOnly of [true, false, false, true]) {
+      const ledger = new RunLedger(path, { readOnly });
+      try {
+        expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 120, incompleteInvocations: 1 });
+        const [row] = ledger.listInvocations();
+        expect(row).not.toHaveProperty('usageStatus');
+        expect(row).not.toHaveProperty('cacheWriteTokens');
+        expect(ledger.getCostSummary()).toMatchObject({
+          usageCoverage: { complete: 0, partial: 0, unavailable: 0, unknown: 1 },
+          byModel: { 'old-model': { inputTokens: 100, costUsd: 1 } },
+        });
+      } finally {
+        ledger.close();
+      }
+    }
+  });
+
+  it('settles an interrupted receipt exactly once and attributes mixed models without inflating budget or spend', async () => {
+    const path = join(await makeTempDir('metering-settlement'), 'run.db');
+    const draft = {
+      id: 'dispatch', generation: 0, stage: 3, role: 'implementer', attempt: 1, model: 'requested',
+      inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0,
+      transportRetries: 0, status: 'failed', error: 'Process interrupted before usage was settled',
+    } as const;
+    const launch = new RunLedger(path);
+    try {
+      launch.initRun({ runId: 'mixed', planHash: 'plan', activeCommit: '1'.repeat(40) });
+      expect(launch.getTokenBudgetUsage()).toEqual({ totalTokens: 0, incompleteInvocations: 0 });
+      launch.beginInvocation(draft);
+      expect(() => launch.beginInvocation(draft)).toThrow();
+    } finally {
+      launch.close();
+    }
+    const ledger = new RunLedger(path);
+    try {
+      expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 0, incompleteInvocations: 1 });
+      expect(ledger.listInvocations()).toMatchObject([{ pending: true, usageStatus: 'unavailable', status: 'failed', error: draft.error }]);
+      const failures = ledger.getFailures();
+      expect(failures.failedInvocations).toEqual([]);
+      expect(failures.unsettledInvocations).toMatchObject([{ id: draft.id, status: 'unsettled', usageStatus: 'unavailable' }]);
+      expect(failures.unsettledInvocations[0]).not.toHaveProperty('error');
+
+      const usageByModel = {
+        small: { input: 20, output: 5, cachedInput: 3, cacheWriteInput: 4, costUsd: 0.125 },
+        large: { input: 40, output: 10, cachedInput: 6, cacheWriteInput: 9, costUsd: 0.25 },
+      };
+      const final = {
+        ...draft, requestedModel: draft.model, model: 'small', inputTokens: 60, cachedTokens: 9,
+        cacheWriteTokens: 13, outputTokens: 15, costUsd: 0.375, durationMs: 125,
+        status: 'ok', error: undefined, usageStatus: 'complete', usageByModel,
+      } as const;
+      ledger.recordInvocation(final);
+      expect(() => ledger.recordInvocation(final)).toThrow();
+      expect(() => ledger.beginInvocation(draft)).toThrow();
+      const [row] = ledger.listInvocations();
+      expect(row).toMatchObject({ requestedModel: 'requested', model: 'small', usageByModel });
+      expect(row).not.toHaveProperty('pending');
+      expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 75, incompleteInvocations: 0 });
+
+      ledger.bumpGeneration('2'.repeat(40), 'rewind');
+      ledger.beginInvocation({ ...draft, id: 'lost', generation: 1 });
+      ledger.recordInvocation({ ...draft, id: 'partial', generation: 1, usageStatus: 'partial', inputTokens: 19 });
+      expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 94, incompleteInvocations: 2 });
+      expect(ledger.getFailures(0).unsettledInvocations).toEqual([]);
+      expect(ledger.getFailures(1)).toMatchObject({
+        unsettledInvocations: [{ id: 'lost', status: 'unsettled' }],
+        failedInvocations: [{ id: 'partial', status: 'failed' }],
+      });
+      expect(ledger.getCostSummary()).toMatchObject({
+        invocations: 3, inputTokens: 79, outputTokens: 15, cachedTokens: 9, cacheWriteTokens: 13, costUsd: 0.375,
+        usageCoverage: { complete: 1, partial: 1, unavailable: 1, unknown: 0 },
+        byModel: {
+          small: { invocations: 1, inputTokens: 20, outputTokens: 5, cacheWriteTokens: 4, costUsd: 0.125 },
+          large: { invocations: 1, inputTokens: 40, outputTokens: 10, cacheWriteTokens: 9, costUsd: 0.25 },
+          requested: { invocations: 2, inputTokens: 19, costUsd: 0 },
+        },
+        byRole: { implementer: { invocations: 3, costUsd: 0.375 } },
+        byStage: { 3: { invocations: 3, durationMs: 125 } },
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('opens with WAL, FULL sync, foreign_keys, busy_timeout and persists across reopen', async () => {
     const dir = await makeTempDir('wal');
     const dbPath = join(dir, 'run.db');

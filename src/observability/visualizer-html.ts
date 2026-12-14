@@ -28,6 +28,7 @@ import {
   type UnitGroupBox,
 } from './graph-layout.js';
 import { formatCostUsd } from './node-inspector.js';
+import { formatUsageCoverage } from './usage.js';
 import type {
   ProgressSnapshot,
   RunProcessStatus,
@@ -538,6 +539,9 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
             '<span class="mini-badge mini-run">● running…</span>'
             + `<span class="card-meta">#${rv.attempt}${rv.model ? ` · ${escapeHtml(rv.model)}` : ''}${escapeHtml(attemptsText)}${liveDur}</span>`;
           notesHtml = `<span>${escapeHtml(`In-flight ${rv.role} (attempt #${rv.attempt}${rv.model ? ` · ${rv.model}` : ''})`)}</span>`;
+        } else if (rv.status === 'unsettled') {
+          resolverHtml = '<span class="mini-badge">Unsettled</span>';
+          notesHtml = '<span class="muted">No final invocation receipt</span>';
         } else {
           const bCls = rv.status === 'ok' ? 'mini-ok' : 'mini-fail';
           const sym = rv.status === 'ok' ? '✓' : '✕';
@@ -599,7 +603,7 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
     + `<span class="pill pill-mono" id="stage4-round-pill">${escapeHtml(roundLabel)}</span>`
     + '</div>'
     + '<div class="stage4-head-right">'
-    + `<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 spend: ${escapeHtml(formatCostUsd(s4.totalCostUsd))} · Elapsed: <span id="stage4-elapsed">${escapeHtml(formatDuration(s4.elapsedMs))}</span></span>`
+    + `<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 estimate: ${escapeHtml(formatCostUsd(s4.totalCostUsd))} · Elapsed: <span id="stage4-elapsed">${escapeHtml(formatDuration(s4.elapsedMs))}</span></span>`
     + '<button type="button" class="ctrl-btn" id="stage4-toggle">Hide Details</button>'
     + '</div>'
     + '</div>'
@@ -1533,9 +1537,9 @@ export function renderVisualizerPayloadHtml(
       <div class="kpi-sub" id="kpi-units-detail">provisional: ${snapshot.unitsProvisional} · in-progress: ${unitLayout.stateCounts['in-progress']} · failed: ${unitLayout.stateCounts.failed}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Cost &amp; Prompt Cache</div>
+      <div class="kpi-label">Estimated Cost &amp; Prompt Cache</div>
       <div class="kpi-value"><span id="kpi-cost">${escapeHtml(formatCostUsd(snapshot.costUsd))}</span></div>
-      <div class="kpi-sub" id="kpi-tokens">${snapshot.invocations} calls · ${cachePct}% cache hit · ${snapshot.inputTokens.toLocaleString()} in / ${snapshot.outputTokens.toLocaleString()} out</div>
+      <div class="kpi-sub" id="kpi-tokens" title="${escapeHtml(formatUsageCoverage(snapshot.usageCoverage))}">${snapshot.usageCoverage.complete}/${snapshot.invocations} calls fully metered · ${cachePct}% cache hit · ${snapshot.cacheWriteTokens.toLocaleString()} cache writes · ${snapshot.inputTokens.toLocaleString()} in / ${snapshot.outputTokens.toLocaleString()} out</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Workers &amp; Merge Queue</div>
@@ -2120,9 +2124,9 @@ export function renderVisualizerPayloadHtml(
         } else {
           const sortedInvs = sortNewestFirst(detail.invocations, (i) => i.startedAt);
           const invOpts = sortedInvs.map((inv) => {
-            const sym = inv.status === 'running' ? '● LIVE' : inv.status === 'ok' ? '✓' : '✕';
+            const sym = inv.status === 'running' ? '● LIVE' : inv.status === 'unsettled' ? '○ UNSETTLED' : inv.status === 'ok' ? '✓' : '✕';
             const dur = inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '';
-            const cost = inv.costUsd > 0 ? ' · ' + fmtCost(inv.costUsd) : '';
+            const cost = inv.costUsd > 0 ? ' · est. ' + fmtCost(inv.costUsd) : '';
             const logMark = inv.hasLogFile ? '' : ' (metadata only)';
             return '<option value="' + esc(inv.id) + '"' + (inv.id === (selectedInvocationId || detail.selectedInvocationId) ? ' selected' : '') + '>'
               + esc(sym + ' ' + inv.role + ' #' + inv.attempt + ' [' + inv.model + ']' + dur + cost + logMark)
@@ -2197,11 +2201,13 @@ export function renderVisualizerPayloadHtml(
 
           const invCards = sortedInvs.length > 0
             ? sortedInvs.map((inv, idx) => {
-                const badgeCls = inv.status === 'ok' ? 'mini-ok' : inv.status === 'running' ? 'mini-run' : 'mini-fail';
+                const badgeCls = inv.status === 'ok' ? 'mini-ok' : inv.status === 'running' ? 'mini-run' : inv.status === 'unsettled' ? '' : 'mini-fail';
                 const ts = inv.startedAt ? '<span class="card-meta">' + esc(inv.startedAt.slice(11, 19)) + '</span>' : '';
                 const badge = '<span class="mini-badge ' + badgeCls + '">' + esc(inv.status) + '</span>';
-                const cardBody = '<div class="card-meta">' + esc(inv.model) + (inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '') + ' · ' + fmtCost(inv.costUsd) + '</div>'
-                  + '<div class="card-meta">' + inv.inputTokens.toLocaleString() + ' in (' + inv.cachedTokens.toLocaleString() + ' cached) / ' + inv.outputTokens.toLocaleString() + ' out</div>'
+                const model = Object.keys(inv.usageByModel || {}).join(', ') || inv.model;
+                const usage = inv.status === 'running' ? 'pending' : inv.usageStatus || 'unknown';
+                const cardBody = '<div class="card-meta">' + esc(model) + (inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '') + ' · est. ' + fmtCost(inv.costUsd) + '</div>'
+                  + '<div class="card-meta">Usage: ' + esc(usage) + ' · ' + inv.inputTokens.toLocaleString() + ' in (' + inv.cachedTokens.toLocaleString() + ' cache reads' + (inv.cacheWriteTokens != null ? ', ' + inv.cacheWriteTokens.toLocaleString() + ' cache writes' : '') + ') / ' + inv.outputTokens.toLocaleString() + ' out</div>'
                   + (inv.error ? '<div class="error-box" style="padding:6px;font-size:11px">' + esc(inv.error) + '</div>' : '')
                   + (inv.hasLogFile ? '<div><button type="button" class="dep-chip" data-view-inv="' + esc(inv.id) + '">View Agent Output →</button></div>' : '');
                 return renderCardDetails(node.id + ':inv:' + inv.id, idx === 0 || inv.status === 'running' || inv.status === 'failed', inv.role + ' #' + inv.attempt, ts + badge, cardBody);
@@ -2332,6 +2338,9 @@ export function renderVisualizerPayloadHtml(
           resolverHtml = '<span class="mini-badge mini-run">● running…</span>'
             + '<span class="card-meta">#' + rv.attempt + (rv.model ? ' · ' + esc(rv.model) : '') + esc(attemptsText) + liveDur + '</span>';
           notesHtml = '<span>' + esc('In-flight ' + rv.role + ' (attempt #' + rv.attempt + (rv.model ? ' · ' + rv.model : '') + ')') + '</span>';
+        } else if (rv.status === 'unsettled') {
+          resolverHtml = '<span class="mini-badge">Unsettled</span>';
+          notesHtml = '<span class="muted">No final invocation receipt</span>';
         } else {
           const bCls = rv.status === 'ok' ? 'mini-ok' : 'mini-fail';
           const metaParts = [];
@@ -2395,7 +2404,7 @@ export function renderVisualizerPayloadHtml(
         + '<span class="pill ' + sm.cls + '" id="stage4-status-pill">' + (sm.live ? '<span class="live-dot"></span>' : '') + esc(sm.label) + '</span>'
         + '<span class="pill pill-mono" id="stage4-round-pill">' + esc(roundLabel) + '</span></div>'
         + '<div class="stage4-head-right">'
-        + '<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 spend: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(computeLiveStage4Elapsed(s4, runStatus))) + '</span></span>'
+        + '<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 estimate: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(computeLiveStage4Elapsed(s4, runStatus))) + '</span></span>'
         + '<button type="button" class="ctrl-btn" id="stage4-toggle">' + (stage4Collapsed ? 'Show Details' : 'Hide Details') + '</button></div></div>'
         + '<div class="stage4-body" id="stage4-body">'
         + '<div class="stage4-section"><div class="stage4-section-head"><span>Latest Verification Gates</span></div><div class="stage4-gates-grid">' + gatesHtml + '</div></div>'
@@ -2518,7 +2527,9 @@ export function renderVisualizerPayloadHtml(
       $('kpi-units-detail').textContent = 'provisional: ' + (s.unitsProvisional || 0) + ' · in-progress: ' + current.unitLayout.stateCounts['in-progress'] + ' · failed: ' + current.unitLayout.stateCounts.failed;
 
       $('kpi-cost').textContent = fmtCost(s.costUsd);
-      $('kpi-tokens').textContent = s.invocations + ' calls · ' + (s.cacheHitRate * 100).toFixed(1) + '% cache hit · ' + s.inputTokens.toLocaleString() + ' in / ' + s.outputTokens.toLocaleString() + ' out';
+      const cov = s.usageCoverage;
+      $('kpi-tokens').title = cov.complete + ' complete, ' + cov.partial + ' partial, ' + cov.unavailable + ' unavailable, ' + cov.unknown + ' unknown';
+      $('kpi-tokens').textContent = cov.complete + '/' + s.invocations + ' calls fully metered · ' + (s.cacheHitRate * 100).toFixed(1) + '% cache hit · ' + s.cacheWriteTokens.toLocaleString() + ' cache writes · ' + s.inputTokens.toLocaleString() + ' in / ' + s.outputTokens.toLocaleString() + ' out';
 
       $('kpi-workers').textContent = s.maxWorkers !== undefined ? s.activeWorkers + ' / ' + s.maxWorkers : String(s.activeWorkers);
       $('kpi-merge').textContent = 'width: ' + s.effectiveParallelWidth + ' · wait: ' + s.mergeQueueWaitMs + 'ms · rebases: ' + s.rebaseRetries;

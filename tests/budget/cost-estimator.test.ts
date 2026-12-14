@@ -1,8 +1,40 @@
 import { describe, it, expect } from 'vitest';
-import { CostEstimator } from '../../src/budget/cost-estimator.js';
+import { CostEstimator, createCostEstimatorFromSpec } from '../../src/budget/cost-estimator.js';
+import { DEFAULT_MODEL_TIERS, MigrationSpecSchema } from '../../src/spec/schema.js';
 
 describe('CostEstimator', () => {
   const estimator = new CostEstimator();
+
+  it.each([
+    ['fast', 1, 5],
+    ['balanced', 3, 15],
+    ['frontier', 5, 25],
+  ] as const)('prices the shipped %s tier by name, including both cache buckets', (tier, input, output) => {
+    const model = DEFAULT_MODEL_TIERS[tier].model;
+    expect(estimator.getSupportedModels()).toContain(model);
+    const estimate = estimator.estimate(model, 3_000_000, 1_000_000, 1_000_000, 1_000_000);
+    expect(estimate.input).toBe(input + 1.25 * input);
+    expect(estimate.cached).toBeCloseTo(0.1 * input);
+    expect(estimate.output).toBe(output);
+  });
+
+  it('uses independent absolute cache prices from the spec when fresh input is free', () => {
+    const spec = MigrationSpecSchema.parse({
+      projectName: 'codec',
+      source: { path: 'src', language: 'c' },
+      target: { outputPath: 'out', language: 'rust' },
+      agents: { costOverrides: {
+        'custom-model': {
+          inputPerMillionUsd: 0,
+          outputPerMillionUsd: 5,
+          cachedInputPerMillionUsd: 2,
+          cacheWritePerMillionUsd: 3,
+        },
+      } },
+    });
+    const estimate = createCostEstimatorFromSpec(spec).estimate('custom-model', 4_000_000, 1_000_000, 2_000_000, 1_000_000);
+    expect(estimate).toEqual({ input: 3, cached: 4, output: 5, total: 12 });
+  });
 
   it('should calculate correct pricing for claude-opus-5.5 (1M tokens each)', () => {
     const result = estimator.estimate('claude-opus-5.5', 1_000_000, 1_000_000);
